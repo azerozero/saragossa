@@ -1,19 +1,19 @@
-//! Orchestration Metal des pas linear-attention.
+//! Metal orchestration of the linear-attention steps.
 
 use super::*;
 
-/// Lignes réservées dans le journal SSM (`LINEAR_ATTN_JOURNAL_ROWS` de
-/// `kernels.metal`) : 8 captures plus la ligne finale du scan en chaîne, jusqu'à
-/// 16 lignes d'un arbre de vérification DFlash (B ≤ 15).
-/// NOTE: disposition fixe partagée par le journal chaîne (MTP/DFlash, opt-in) et
-/// le journal arbre : la chaîne n'en remplit que ses 9 premières lignes, scan et
-/// replay calculant les mêmes décalages depuis cette seule constante.
+/// Rows reserved in the SSM journal (`LINEAR_ATTN_JOURNAL_ROWS` in
+/// `kernels.metal`): 8 captures plus the final row of the chain scan, up to
+/// 16 rows of a DFlash verification tree (B ≤ 15).
+/// NOTE: fixed layout shared by the chain journal (MTP/DFlash, opt-in) and
+/// the tree journal: the chain fills only its first 9 rows, with scan and
+/// replay computing the same offsets from this single constant.
 pub(super) const LINEAR_ATTN_JOURNAL_ROWS: usize = 16;
 
-/// Une série de `rows` captures passe en mode journal quand le scan fusionné f32
-/// l'écrira (même éligibilité que le chemin en lignes) et que le journal tient dans
-/// le `ssm` de la capture 1. Décidé une fois à l'allocation et mémorisé dans
-/// `ssm_journal` : l'encodage et la restauration lisent ce marqueur.
+/// A series of `rows` captures switches to journal mode when the fused f32 scan
+/// will write it (same eligibility as the row path) and the journal fits in
+/// the `ssm` of capture 1. Decided once at allocation and stored in
+/// `ssm_journal`: encoding and restore read this marker.
 fn linear_capture_journal(state: &LinearAttentionMetalState, rows: usize) -> bool {
     let journal_len = state
         .num_value_heads
@@ -31,7 +31,7 @@ fn linear_capture_journal(state: &LinearAttentionMetalState, rows: usize) -> boo
         && journal_len.is_some_and(|len| len <= state.ssm_len)
 }
 
-/// Forme d'un état linéaire vue par l'éligibilité du journal arbre.
+/// Shape of a linear state as seen by the tree-journal eligibility check.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LinearTreeShape {
     pub(crate) ssm_bf16: bool,
@@ -42,10 +42,10 @@ pub(crate) struct LinearTreeShape {
     pub(crate) ssm_len: usize,
 }
 
-/// Raison du refus d'un arbre de `rows` lignes sur un état de forme `shape`
-/// (`None` : supporté). Scan arbre f32 dk128 et conv k4 batchée (`kernels`),
-/// journal de `rows ≤ LINEAR_ATTN_JOURNAL_ROWS` lignes tenant dans le `ssm`
-/// de la capture 0. Indépendant du flag journal de la chaîne.
+/// Reason a tree of `rows` rows is refused on a state of shape `shape`
+/// (`None`: supported). f32 dk128 tree scan and batched k4 conv (`kernels`),
+/// journal of `rows ≤ LINEAR_ATTN_JOURNAL_ROWS` rows fitting in the `ssm`
+/// of capture 0. Independent of the chain journal flag.
 pub(crate) fn linear_tree_refusal(
     shape: LinearTreeShape,
     rows: usize,
@@ -57,29 +57,29 @@ pub(crate) fn linear_tree_refusal(
         .and_then(|per_row| per_row.checked_mul(LINEAR_ATTN_JOURNAL_ROWS));
     if !(2..=LINEAR_ATTN_JOURNAL_ROWS).contains(&rows) {
         return Some(format!(
-            "{rows} lignes hors du journal arbre de {LINEAR_ATTN_JOURNAL_ROWS} lignes (B ≤ {})",
+            "{rows} rows exceed the {LINEAR_ATTN_JOURNAL_ROWS}-row tree journal (B ≤ {})",
             LINEAR_ATTN_JOURNAL_ROWS - 1
         ));
     }
     if shape.ssm_bf16 {
-        return Some("état SSM bf16".to_string());
+        return Some("bf16 SSM state".to_string());
     }
     if shape.conv_kernel_dim != 4 || shape.key_head_dim != 128 || shape.value_head_dim != 128 {
         return Some(format!(
-            "conv k{} dk{}/dv{} (attendu k4 dk128/dv128)",
+            "conv k{} dk{}/dv{} (expected k4 dk128/dv128)",
             shape.conv_kernel_dim, shape.key_head_dim, shape.value_head_dim
         ));
     }
     if !kernels {
-        return Some("delta dk128 ou chemin linéaire batché désactivé".to_string());
+        return Some("delta dk128 or batched linear path disabled".to_string());
     }
     if journal_len.is_none_or(|len| len > shape.ssm_len) {
-        return Some("journal arbre plus grand que l'état SSM".to_string());
+        return Some("tree journal larger than the SSM state".to_string());
     }
     None
 }
 
-/// Refus d'un arbre de `rows` lignes pour cet état (cf. [`linear_tree_refusal`]).
+/// Refusal of a tree of `rows` rows for this state (see [`linear_tree_refusal`]).
 pub(crate) fn linear_tree_journal_refusal(
     state: &LinearAttentionMetalState,
     rows: usize,
@@ -98,7 +98,7 @@ pub(crate) fn linear_tree_journal_refusal(
     )
 }
 
-/// Vrai si l'état supporte un arbre de `rows` lignes.
+/// True if the state supports a tree of `rows` rows.
 pub(crate) fn linear_tree_journal_supported(
     state: &LinearAttentionMetalState,
     rows: usize,
@@ -111,10 +111,10 @@ type LinearAttentionStateCaptures = (
     Vec<crate::decode_resident::ScratchLease>,
 );
 
-/// Sources `(buffer, offset octets)` d'UNE ligne du pas linear-attn : qkv (entrée
-/// de la conv), z (rms-gate), beta et gate (normes/gates). Les variantes concat,
-/// paires et z+beta+gate du solo, comme les lignes d'un pas multi-flux, ne
-/// diffèrent que par ces vues.
+/// Sources `(buffer, byte offset)` of ONE row of the linear-attn step: qkv (conv
+/// input), z (rms-gate), beta and gate (norms/gates). The solo concat,
+/// pair and z+beta+gate variants, like the rows of a multi-stream step,
+/// differ only by these views.
 pub(super) struct LinearAttnRowSources<'a> {
     pub(super) qkv: (&'a BufferRef, u64),
     pub(super) z: (&'a BufferRef, u64),
@@ -123,8 +123,8 @@ pub(super) struct LinearAttnRowSources<'a> {
 }
 
 impl<'a> LinearAttnRowSources<'a> {
-    /// Vues d'une ligne de la projection concaténée `[qkv | z | beta | gate]`
-    /// commençant à l'élément `row_base`.
+    /// Views of one row of the concatenated projection `[qkv | z | beta | gate]`
+    /// starting at element `row_base`.
     pub(super) fn concat(
         buffer: &'a BufferRef,
         row_base: usize,
@@ -134,7 +134,7 @@ impl<'a> LinearAttnRowSources<'a> {
     ) -> Result<Self> {
         let at = |elements: Option<usize>, label: &'static str| {
             elements
-                .ok_or_else(|| InferError::Dimension(format!("{label} déborde")))
+                .ok_or_else(|| InferError::Dimension(format!("{label} overflows")))
                 .and_then(|elements| byte_offset_f32(elements, label))
         };
         let z = row_base.checked_add(conv_dim);
@@ -149,7 +149,7 @@ impl<'a> LinearAttnRowSources<'a> {
     }
 }
 
-/// Poids par ligne du cœur linear-attn, communs aux variantes concat et dense.
+/// Per-row weights of the linear-attn core, shared by the concat and dense variants.
 #[derive(Clone, Copy)]
 pub(super) struct LinearAttnCoreWeights<'a> {
     conv_weight: &'a BufferRef,
@@ -180,7 +180,7 @@ impl<'a> LinearAttnCoreWeights<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "wrappers d'encodage Metal: buffers, dimensions et offsets restent explicites"
+    reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
     fn uncached_linear_ssm_buffer(
@@ -191,7 +191,7 @@ impl MetalExecutor {
     ) -> Result<metal::Buffer> {
         if bf16 {
             if len == 0 {
-                return Err(InferError::Metal(format!("buffer {label} vide")));
+                return Err(InferError::Metal(format!("buffer {label} is empty")));
             }
             return Ok(self
                 .device
@@ -212,10 +212,10 @@ impl MetalExecutor {
         self.buffer_from_f32(seed, label)
     }
 
-    /// Captures de `rows` lignes par couche linéaire. `tree` : série d'un arbre
-    /// de vérification (journal arbre, une fenêtre conv par ligne, cf. le champ
-    /// `tree` de [`LinearAttentionMetalState`]), refusée si une couche ne la
-    /// supporte pas ([`linear_tree_journal_supported`]).
+    /// Captures of `rows` rows per linear layer. `tree`: series of a verification
+    /// tree (tree journal, one conv window per row, see the field
+    /// `tree` of [`LinearAttentionMetalState`]), refused if a layer does not
+    /// support it ([`linear_tree_journal_supported`]).
     pub(crate) fn lease_linear_attn_state_captures(
         &self,
         scratch: &crate::decode_resident::ScratchPool,
@@ -226,7 +226,7 @@ impl MetalExecutor {
         let _ = self;
         if rows == 0 {
             return Err(InferError::Dimension(
-                "captures linear-attn rows vide".to_string(),
+                "empty linear-attn rows captures".to_string(),
             ));
         }
         let mut leases = Vec::new();
@@ -238,7 +238,7 @@ impl MetalExecutor {
             };
             if tree && !linear_tree_journal_supported(state, rows) {
                 return Err(InferError::Config(format!(
-                    "captures linear-attn arbre non supportées ({rows} lignes, ssm bf16={}, conv k{}, dk{}/dv{})",
+                    "unsupported linear-attn tree captures ({rows} rows, ssm bf16={}, conv k{}, dk{}/dv{})",
                     state.ssm_bf16, state.conv_kernel_dim, state.key_head_dim, state.value_head_dim
                 )));
             }
@@ -252,8 +252,8 @@ impl MetalExecutor {
                 } else {
                     crate::decode_resident::GpuElement::F32
                 };
-                // Arbre : seul le `ssm` de la capture 0 (journal) sert ; les autres
-                // le partagent sans jamais y toucher (ni bail ni mémoire en plus).
+                // Tree: only the `ssm` of capture 0 (journal) is used; the others
+                // share it without ever touching it (no extra lease or memory).
                 let (ssm, ssm_lease) = match rows_out.first() {
                     Some(first) if tree => (first.ssm.clone(), None),
                     _ => {
@@ -289,10 +289,10 @@ impl MetalExecutor {
         state: &LinearAttentionMetalState,
         capture: &LinearAttentionMetalState,
     ) -> Result<()> {
-        // Copie d'un état complet : une série en journal n'en attend que du scan.
+        // Copy of a full state: a journal series expects it only from the scan.
         if capture.ssm_journal || capture.tree {
             return Err(InferError::Config(
-                "capture linear-attn en journal hors du scan fusionné".to_string(),
+                "journaled linear-attn capture outside the fused scan".to_string(),
             ));
         }
         self.encode_capture_linear_attn_conv_state(encoder, state, capture)?;
@@ -311,8 +311,8 @@ impl MetalExecutor {
         self.encode_copy_with_offsets(encoder, &state.ssm, 0, &capture.ssm, 0, state.ssm_len)
     }
 
-    /// Encode (sans commit) la capture de chaque `(état, capture)` : capture
-    /// pré-cycle du bloc MTP GPU, restaurée conditionnellement sur GPU.
+    /// Encodes (without commit) the capture of each `(state, capture)`: pre-cycle
+    /// capture of the GPU MTP block, conditionally restored on GPU.
     pub(crate) fn encode_capture_linear_attn_states(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -335,7 +335,7 @@ impl MetalExecutor {
             || state.ssm_bf16 != capture.ssm_bf16
         {
             return Err(InferError::Shape(format!(
-                "capture linear-attn: capture conv={}/ssm={}/bf16={} ≠ état conv={}/ssm={}/bf16={}",
+                "linear-attn capture: capture conv={}/ssm={}/bf16={} ≠ state conv={}/ssm={}/bf16={}",
                 capture.conv_len,
                 capture.ssm_len,
                 capture.ssm_bf16,
@@ -347,11 +347,11 @@ impl MetalExecutor {
         self.encode_copy_with_offsets(encoder, &state.conv, 0, &capture.conv, 0, state.conv_len)
     }
 
-    /// Exécute le step cached linear attention avec état SSM résident GPU.
+    /// Runs the cached linear attention step with a GPU-resident SSM state.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions divergent ou si Metal échoue.
+    /// Returns an error if the dimensions diverge or if Metal fails.
     pub(crate) fn linear_attention_cached_step_resident(
         &self,
         input: &Tensor,
@@ -377,7 +377,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "linear-attn résident Metal attend batch=1, reçu {batch}"
+                "resident linear-attn Metal expects batch=1, got {batch}"
             )));
         }
         if spec.num_key_heads == 0
@@ -388,7 +388,7 @@ impl MetalExecutor {
             || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
         {
             return Err(InferError::Dimension(format!(
-                "linear-attn résident Metal dims invalides: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
+                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
                 spec.num_key_heads,
                 spec.num_value_heads,
                 spec.key_head_dim,
@@ -405,7 +405,7 @@ impl MetalExecutor {
         let conv_dim = key_dim
             .checked_mul(2)
             .and_then(|twice| twice.checked_add(value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
         let keep = spec.conv_kernel_dim - 1;
         let conv_len = checked_len(keep, conv_dim, "linear-attn conv state")?;
         let ssm_len = checked_len(
@@ -419,7 +419,7 @@ impl MetalExecutor {
         )?;
         if conv_state_seed.len() != conv_len || ssm_state_seed.len() != ssm_len {
             return Err(InferError::Dimension(format!(
-                "linear-attn résident seed conv={}, ssm={}, attendu conv={conv_len}, ssm={ssm_len}",
+                "resident linear-attn seed conv={}, ssm={}, expected conv={conv_len}, ssm={ssm_len}",
                 conv_state_seed.len(),
                 ssm_state_seed.len()
             )));
@@ -456,7 +456,7 @@ impl MetalExecutor {
                 if *channels == conv_dim && *one == 1 && *kernel == spec.conv_kernel_dim => {}
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "linear_attn.conv1d.weight résident attendu [{conv_dim},{},1] ou [{conv_dim},1,{}], reçu {shape:?}",
+                    "resident linear_attn.conv1d.weight expected [{conv_dim},{},1] or [{conv_dim},1,{}], got {shape:?}",
                     spec.conv_kernel_dim, spec.conv_kernel_dim
                 )))
             }
@@ -477,7 +477,7 @@ impl MetalExecutor {
         )?;
         let Some(state) = state.as_ref() else {
             return Err(InferError::Metal(
-                "état linear-attn résident non initialisé".to_string(),
+                "resident linear-attn state not initialized".to_string(),
             ));
         };
 
@@ -521,15 +521,15 @@ impl MetalExecutor {
         Tensor::from_vec(vec![1, out_dim], output)
     }
 
-    /// Exécute plusieurs positions linear-attn en batch : les projections et la
-    /// sortie sont encodées en batch, tandis que le scan conv/SSM reste ordonné.
+    /// Runs several linear-attn positions as a batch: the projections and the
+    /// output are encoded as a batch, while the conv/SSM scan stays ordered.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions divergent ou si Metal échoue.
+    /// Returns an error if the dimensions diverge or if Metal fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror du wrapper résident single-step"
+        reason = "mirror of the resident single-step wrapper"
     )]
     pub(crate) fn linear_attention_cached_batch_resident(
         &self,
@@ -556,7 +556,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch == 0 {
             return Err(InferError::Dimension(
-                "linear-attn résident batch vide".to_string(),
+                "empty resident linear-attn batch".to_string(),
             ));
         }
         if spec.num_key_heads == 0
@@ -567,7 +567,7 @@ impl MetalExecutor {
             || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
         {
             return Err(InferError::Dimension(format!(
-                "linear-attn résident Metal dims invalides: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
+                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
                 spec.num_key_heads,
                 spec.num_value_heads,
                 spec.key_head_dim,
@@ -584,7 +584,7 @@ impl MetalExecutor {
         let conv_dim = key_dim
             .checked_mul(2)
             .and_then(|twice| twice.checked_add(value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
         let keep = spec.conv_kernel_dim - 1;
         let conv_len = checked_len(keep, conv_dim, "linear-attn conv state")?;
         let ssm_len = checked_len(
@@ -598,7 +598,7 @@ impl MetalExecutor {
         )?;
         if conv_state_seed.len() != conv_len || ssm_state_seed.len() != ssm_len {
             return Err(InferError::Dimension(format!(
-                "linear-attn résident seed conv={}, ssm={}, attendu conv={conv_len}, ssm={ssm_len}",
+                "resident linear-attn seed conv={}, ssm={}, expected conv={conv_len}, ssm={ssm_len}",
                 conv_state_seed.len(),
                 ssm_state_seed.len()
             )));
@@ -635,7 +635,7 @@ impl MetalExecutor {
                 if *channels == conv_dim && *one == 1 && *kernel == spec.conv_kernel_dim => {}
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "linear_attn.conv1d.weight résident attendu [{conv_dim},{},1] ou [{conv_dim},1,{}], reçu {shape:?}",
+                    "resident linear_attn.conv1d.weight expected [{conv_dim},{},1] or [{conv_dim},1,{}], got {shape:?}",
                     spec.conv_kernel_dim, spec.conv_kernel_dim
                 )))
             }
@@ -656,7 +656,7 @@ impl MetalExecutor {
         )?;
         let Some(state) = state.as_ref() else {
             return Err(InferError::Metal(
-                "état linear-attn résident non initialisé".to_string(),
+                "resident linear-attn state not initialized".to_string(),
             ));
         };
         let input_buffer = self.upload_f32_buffer(input.data(), "linear_attn_batch_input")?;
@@ -758,9 +758,9 @@ impl MetalExecutor {
                 "linear_attn_batch_y_seq",
             )?;
             if spec.conv_kernel_dim == 4 && spec.value_head_dim == 128 && spec.key_head_dim == 128 {
-                // Brick #8/#9 : conv+norm+gates BATCHÉ (1 dispatch + finalize conv_state) au
-                // lieu de la boucle per-token (~16384 dispatches/couche → 2). Fait le calcul
-                // fusé conv+norm+gates → correct quel que soit SARAGOSSA_RUST_LINEAR_CONV_NORM_FUSED.
+                // Brick #8/#9: BATCHED conv+norm+gates (1 dispatch + finalize conv_state) instead
+                // of the per-token loop (~16384 dispatches/layer → 2). Does the
+                // fused conv+norm+gates math → correct whatever SARAGOSSA_RUST_LINEAR_CONV_NORM_FUSED is.
                 self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
                     encoder,
                     &qkv_buffer,
@@ -868,7 +868,7 @@ impl MetalExecutor {
                 }
             }
             if linear_chunked_enabled() {
-                // Refus explicite du flag historique avant toute soumission GPU.
+                // Explicit refusal of the legacy flag before any GPU submission.
                 self.encode_chunk_delta_seq_layout(
                     encoder,
                     &conv_out_buffer,
@@ -897,7 +897,7 @@ impl MetalExecutor {
                 )?;
             }
             if spec.value_head_dim == 128 {
-                // Brick #8 : rms-gate batché (1 dispatch) au lieu de la boucle per-token.
+                // Brick #8: batched rms-gate (1 dispatch) instead of the per-token loop.
                 self.encode_linear_attn_rms_gate_batch(
                     encoder,
                     &y_buffer,
@@ -1022,19 +1022,19 @@ impl MetalExecutor {
         Tensor::from_vec(vec![batch, out_dim], output)
     }
 
-    /// Encode un batch linear-attn à partir de buffers déjà résidents.
+    /// Encodes a linear-attn batch from already resident buffers.
     ///
-    /// Contrairement à [`Self::linear_attention_cached_batch_resident`], ce
-    /// helper ne fait ni upload d'entrée, ni commit, ni readback. Il conserve les
-    /// kernels batchés du chemin prefill linéaire pour pouvoir s'enchaîner dans
-    /// le command buffer prefill global.
+    /// Unlike [`Self::linear_attention_cached_batch_resident`], this
+    /// helper does no input upload, commit or readback. It keeps the
+    /// batched kernels of the linear prefill path so it can chain into
+    /// the global prefill command buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions divergent ou si Metal échoue.
+    /// Returns an error if the dimensions diverge or if Metal fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror du wrapper résident batch sans upload/readback"
+        reason = "mirror of the resident batch wrapper without upload/readback"
     )]
     pub(crate) fn encode_linear_attn_batch_resident(
         &self,
@@ -1056,7 +1056,7 @@ impl MetalExecutor {
         ensure_biasless(weights.out_proj, "linear_attn.out_proj")?;
         if rows == 0 {
             return Err(InferError::Dimension(
-                "linear-attn résident batch vide".to_string(),
+                "empty resident linear-attn batch".to_string(),
             ));
         }
         if spec.num_key_heads == 0
@@ -1067,7 +1067,7 @@ impl MetalExecutor {
             || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
         {
             return Err(InferError::Dimension(format!(
-                "linear-attn résident Metal dims invalides: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
+                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
                 spec.num_key_heads,
                 spec.num_value_heads,
                 spec.key_head_dim,
@@ -1091,13 +1091,13 @@ impl MetalExecutor {
         let expected_conv_dim = expected_key_dim
             .checked_mul(2)
             .and_then(|twice| twice.checked_add(expected_value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
         if key_dim != expected_key_dim
             || value_dim != expected_value_dim
             || conv_dim != expected_conv_dim
         {
             return Err(InferError::Dimension(format!(
-                "linear-attn résident dims incohérentes: key_dim={key_dim}/{expected_key_dim}, value_dim={value_dim}/{expected_value_dim}, conv_dim={conv_dim}/{expected_conv_dim}"
+                "resident linear-attn inconsistent dims: key_dim={key_dim}/{expected_key_dim}, value_dim={value_dim}/{expected_value_dim}, conv_dim={conv_dim}/{expected_conv_dim}"
             )));
         }
         expect_linear_shape(
@@ -1132,28 +1132,28 @@ impl MetalExecutor {
                 if *channels == conv_dim && *one == 1 && *kernel == spec.conv_kernel_dim => {}
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "linear_attn.conv1d.weight résident attendu [{conv_dim},{},1] ou [{conv_dim},1,{}], reçu {shape:?}",
+                    "resident linear_attn.conv1d.weight expected [{conv_dim},{},1] or [{conv_dim},1,{}], got {shape:?}",
                     spec.conv_kernel_dim, spec.conv_kernel_dim
                 )))
             }
         }
         if weights.a_log.len() != spec.num_value_heads {
             return Err(InferError::Dimension(format!(
-                "linear_attn.A_log len={} attendu {}",
+                "linear_attn.A_log len={} expected {}",
                 weights.a_log.len(),
                 spec.num_value_heads
             )));
         }
         if weights.dt_bias.len() != spec.num_value_heads {
             return Err(InferError::Dimension(format!(
-                "linear_attn.dt_bias len={} attendu {}",
+                "linear_attn.dt_bias len={} expected {}",
                 weights.dt_bias.len(),
                 spec.num_value_heads
             )));
         }
         if weights.norm_weight.len() != spec.value_head_dim {
             return Err(InferError::Dimension(format!(
-                "linear_attn.norm.weight len={} attendu {}",
+                "linear_attn.norm.weight len={} expected {}",
                 weights.norm_weight.len(),
                 spec.value_head_dim
             )));
@@ -1207,8 +1207,8 @@ impl MetalExecutor {
             && spec.conv_kernel_dim == 4
             && spec.value_head_dim == 128
             && spec.key_head_dim == 128;
-        // b/a bf16 en un GEMM `[rows, 2·heads]`, lu par le seul noyau k4 dk128
-        // via `LinearAttnBatchLayout` (beta à 0, gate à `heads`).
+        // b/a bf16 in one `[rows, 2·heads]` GEMM, read only by the k4 dk128 kernel
+        // via `LinearAttnBatchLayout` (beta at 0, gate at `heads`).
         let beta_gate = if k4_dk128 {
             self.encode_dense_bf16_pair_gemm(
                 encoder,
@@ -1421,7 +1421,7 @@ impl MetalExecutor {
                     spec,
                 )?
             {
-                // Récurrence faite par le noyau NAX.
+                // Recurrence done by the NAX kernel.
             } else {
                 self.encode_linear_attn_gated_delta_seq_dk128(
                     encoder,
@@ -1558,21 +1558,21 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode le pas linear-attn résident (9 kernels chaînés) dans un encoder
-    /// PARTAGÉ, écrivant l'output dans `output_buffer` (RÉSIDENT, pas de readback).
+    /// Encodes the resident linear-attn step (9 chained kernels) into a SHARED
+    /// encoder, writing the output into `output_buffer` (RESIDENT, no readback).
     ///
-    /// Cœur extrait de [`Self::linear_attention_cached_step_resident`] (dont la
-    /// méthode publique est désormais un wrapper : upload + encoder + cet encode +
-    /// commit + readback). Réutilisé par l'orchestration résidente 1c pour chaîner
-    /// la couche sans commit intermédiaire. Les états `conv`/`ssm` (résidents)
-    /// sont lus puis mis à jour in-place par les kernels conv/gated_delta.
+    /// Core extracted from [`Self::linear_attention_cached_step_resident`] (whose
+    /// public method is now a wrapper: upload + encoder + this encode +
+    /// commit + readback). Reused by the resident 1c orchestration to chain
+    /// the layer without an intermediate commit. The (resident) `conv`/`ssm` states
+    /// are read then updated in place by the conv/gated_delta kernels.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un dispatch ou une allocation de buffer échoue.
+    /// Returns an error if a dispatch or a buffer allocation fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des paramètres du pas linear-attn (poids + dims)"
+        reason = "mirror of the linear-attn step parameters (weights + dims)"
     )]
     pub(crate) fn encode_linear_attn_resident(
         &self,
@@ -1700,11 +1700,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Cœur d'UNE ligne du pas linear-attn sur l'état `state` : conv → normes et
-    /// gates → delta → rms-gate écrit à `gated`. `full_kernels` reprend le choix
-    /// de kernels du chemin concaténé (conv+normes fusionnées, delta `inv`), sinon
-    /// celui du chemin dense par paires. Le solo et le pas multi-flux passent par
-    /// ici : une ligne de flux exécute exactement les dispatches du solo.
+    /// Core of ONE row of the linear-attn step on state `state`: conv → norms and
+    /// gates → delta → rms-gate written to `gated`. `full_kernels` takes the kernel
+    /// choice of the concatenated path (fused conv+norms, delta `inv`), otherwise
+    /// that of the dense pairs path. The solo and the multi-stream step go through
+    /// here: a stream row runs exactly the solo dispatches.
     pub(super) fn encode_linear_attn_row_core(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1849,11 +1849,11 @@ impl MetalExecutor {
         )
     }
 
-    /// Variante résidente du pas linear-attn utilisant des buffers de poids déjà
-    /// résolus au setup de la génération.
+    /// Resident variant of the linear-attn step using weight buffers already
+    /// resolved at generation setup.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des paramètres du pas linear-attn (poids + dims)"
+        reason = "mirror of the linear-attn step parameters (weights + dims)"
     )]
     pub(crate) fn encode_linear_attn_resident_buffers(
         &self,
@@ -1877,7 +1877,7 @@ impl MetalExecutor {
             .and_then(|value| value.checked_add(spec.num_value_heads))
             .and_then(|value| value.checked_add(spec.num_value_heads))
             .ok_or_else(|| {
-                InferError::Dimension("linear-attn in_proj concat déborde".to_string())
+                InferError::Dimension("linear-attn in_proj concat overflows".to_string())
             })?;
         let in_proj_buffer = self.private_f32_buffer(in_proj_dim, "linear_attn_in_proj")?;
         let gated_buffer = self.private_f32_buffer(value_dim, "linear_attn_gated")?;
@@ -1945,11 +1945,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Variante dense résidente par paires de projections concaténées quand les
-    /// poids OptiQ ont le même format quantifié.
+    /// Resident dense variant using pairs of concatenated projections when the
+    /// OptiQ weights share the same quantized format.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des paramètres du pas linear-attn dense (poids + dims)"
+        reason = "mirror of the dense linear-attn step parameters (weights + dims)"
     )]
     pub(crate) fn encode_linear_attn_resident_dense_buffers(
         &self,
@@ -1991,14 +1991,15 @@ impl MetalExecutor {
 
         let qkv_z_concat_len = conv_dim
             .checked_add(value_dim)
-            .ok_or_else(|| InferError::Dimension("linear-attn qkv+z déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("linear-attn qkv+z overflows".to_string()))?;
         let beta_gate_concat_len = spec
             .num_value_heads
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("linear-attn beta+gate déborde".to_string()))?;
-        let z_beta_gate_concat_len = value_dim
-            .checked_add(beta_gate_concat_len)
-            .ok_or_else(|| InferError::Dimension("linear-attn z+beta+gate déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("linear-attn beta+gate overflows".to_string()))?;
+        let z_beta_gate_concat_len =
+            value_dim.checked_add(beta_gate_concat_len).ok_or_else(|| {
+                InferError::Dimension("linear-attn z+beta+gate overflows".to_string())
+            })?;
 
         let normed_buffer = match input_norm {
             Some((norm_weight, eps)) => {
@@ -2078,18 +2079,18 @@ impl MetalExecutor {
             };
             if qkv_dim != conv_dim {
                 return Err(InferError::Dimension(format!(
-                    "linear-attn qkv concat attendu {conv_dim}, reçu {qkv_dim}"
+                    "linear-attn qkv concat expected {conv_dim}, got {qkv_dim}"
                 )));
             }
             if z_beta_gate_dim != z_beta_gate_concat_len {
                 return Err(InferError::Dimension(format!(
-                    "linear-attn z+beta+gate attendu {z_beta_gate_concat_len}, reçu {z_beta_gate_dim}"
+                    "linear-attn z+beta+gate expected {z_beta_gate_concat_len}, got {z_beta_gate_dim}"
                 )));
             }
             let beta_offset = byte_offset_f32(value_dim, "linear-attn zbg beta offset")?;
             let gate_offset = byte_offset_f32(
                 value_dim.checked_add(spec.num_value_heads).ok_or_else(|| {
-                    InferError::Dimension("linear-attn zbg gate offset déborde".to_string())
+                    InferError::Dimension("linear-attn zbg gate offset overflows".to_string())
                 })?,
                 "linear-attn zbg gate offset",
             )?;
@@ -2274,7 +2275,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 || in_dim != dims.in_dim {
             return Err(InferError::Dimension(format!(
-                "split linear-attn full attend [1,{}], reçu {:?}",
+                "split linear-attn full expects [1,{}], got {:?}",
                 dims.in_dim,
                 input.shape()
             )));
@@ -2285,7 +2286,7 @@ impl MetalExecutor {
             .and_then(|value| value.checked_add(spec.num_value_heads))
             .and_then(|value| value.checked_add(spec.num_value_heads))
             .ok_or_else(|| {
-                InferError::Dimension("split linear-attn full in_proj déborde".to_string())
+                InferError::Dimension("split linear-attn full in_proj overflows".to_string())
             })?;
         let conv_len = checked_len(
             dims.conv_dim,
@@ -2315,7 +2316,7 @@ impl MetalExecutor {
             spec,
         )?;
         let state = state.as_ref().ok_or_else(|| {
-            InferError::Metal("état linear-attn full split non initialisé".to_string())
+            InferError::Metal("linear-attn full split state not initialized".to_string())
         })?;
 
         let input_buffer = self.upload_f32_buffer(input.data(), "linear_split_full_input")?;
@@ -2346,13 +2347,13 @@ impl MetalExecutor {
         let output_buffer = self.private_f32_buffer(dims.in_dim, "linear_split_full_output")?;
         let z_offset = byte_offset_f32(dims.conv_dim, "split linear-attn full z offset")?;
         let beta_start = dims.conv_dim.checked_add(dims.value_dim).ok_or_else(|| {
-            InferError::Dimension("split linear-attn full beta offset déborde".to_string())
+            InferError::Dimension("split linear-attn full beta offset overflows".to_string())
         })?;
         let beta_offset = byte_offset_f32(beta_start, "split linear-attn full beta offset")?;
         let gate_start = beta_start
             .checked_add(spec.num_value_heads)
             .ok_or_else(|| {
-                InferError::Dimension("split linear-attn full gate offset déborde".to_string())
+                InferError::Dimension("split linear-attn full gate offset overflows".to_string())
             })?;
         let gate_offset = byte_offset_f32(gate_start, "split linear-attn full gate offset")?;
         let iters = 64_u32;
@@ -2401,7 +2402,7 @@ impl MetalExecutor {
                 )?;
                 if out != in_proj_dim {
                     return Err(InferError::Dimension(format!(
-                        "split linear-attn full in_proj sort {out}, attendu {in_proj_dim}"
+                        "split linear-attn full in_proj outputs {out}, expected {in_proj_dim}"
                     )));
                 }
             }
@@ -2473,7 +2474,7 @@ impl MetalExecutor {
             )?;
             if out != dims.in_dim {
                 return Err(InferError::Dimension(format!(
-                    "split linear-attn full out_proj sort {out}, attendu {}",
+                    "split linear-attn full out_proj outputs {out}, expected {}",
                     dims.in_dim
                 )));
             }
@@ -2482,7 +2483,7 @@ impl MetalExecutor {
 
         let pure = |segment_ms: f64| (segment_ms - overhead_ms).max(0.0);
         Ok(format!(
-            "split linear-attn full ({iters} itér, ms+CB/pur): \
+            "split linear-attn full ({iters} iters, ms+CB/pure): \
              full_in_proj {full_in_proj_ms:.3}/{in_pure:.3}, \
              conv {conv_ms:.3}/{conv_pure:.3}, norm_gates {norm_gates_ms:.3}/{norm_pure:.3}, \
              delta {delta_ms:.3}/{delta_pure:.3}, rms_gate {rms_gate_ms:.3}/{rms_pure:.3}, \
@@ -2496,12 +2497,12 @@ impl MetalExecutor {
         ))
     }
 
-    /// Profil segmenté d'un pas linear-attn dense résident.
+    /// Segmented profile of a resident dense linear-attn step.
     ///
-    /// Diagnostic uniquement: chaque segment est rejoué dans son propre command
-    /// buffer pour classer les coûts. Les temps ne doivent pas être additionnés
-    /// comme un temps de couche réel, mais ils indiquent les noyaux à fusionner ou
-    /// spécialiser.
+    /// Diagnostic only: each segment is replayed in its own command
+    /// buffer to rank the costs. The times must not be summed
+    /// as a real layer time, but they show the kernels to fuse or
+    /// specialize.
     pub(crate) fn profile_linear_attn_dense_segments(
         &self,
         input: &Tensor,
@@ -2514,7 +2515,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 || in_dim != dims.in_dim {
             return Err(InferError::Dimension(format!(
-                "split linear-attn attend [1,{}], reçu {:?}",
+                "split linear-attn expects [1,{}], got {:?}",
                 dims.in_dim,
                 input.shape()
             )));
@@ -2540,7 +2541,7 @@ impl MetalExecutor {
             ) if linear_z_beta_gate_enabled() => (qkv_weight, z_beta_gate_weight),
             _ => {
                 return Err(InferError::Config(
-                    "split linear-attn implémenté pour qkv split + z_beta_gate".to_string(),
+                    "split linear-attn implemented for qkv split + z_beta_gate".to_string(),
                 ))
             }
         };
@@ -2573,7 +2574,7 @@ impl MetalExecutor {
             spec,
         )?;
         let state = state.as_ref().ok_or_else(|| {
-            InferError::Metal("état linear-attn split non initialisé".to_string())
+            InferError::Metal("linear-attn split state not initialized".to_string())
         })?;
 
         let input_buffer = self.upload_f32_buffer(input.data(), "linear_split_input")?;
@@ -2599,7 +2600,7 @@ impl MetalExecutor {
         let beta_gate_len =
             checked_len(spec.num_value_heads, 2, "split linear-attn beta_gate len")?;
         let z_beta_gate_len = dims.value_dim.checked_add(beta_gate_len).ok_or_else(|| {
-            InferError::Dimension("split linear-attn z_beta_gate déborde".to_string())
+            InferError::Dimension("split linear-attn z_beta_gate overflows".to_string())
         })?;
         let z_beta_gate_buffer =
             self.private_f32_buffer(z_beta_gate_len, "linear_split_z_beta_gate")?;
@@ -2643,7 +2644,7 @@ impl MetalExecutor {
             )?;
             if out != dims.conv_dim {
                 return Err(InferError::Dimension(format!(
-                    "split linear-attn qkv sort {out}, attendu {}",
+                    "split linear-attn qkv outputs {out}, expected {}",
                     dims.conv_dim
                 )));
             }
@@ -2662,7 +2663,7 @@ impl MetalExecutor {
             )?;
             if out != z_beta_gate_len {
                 return Err(InferError::Dimension(format!(
-                    "split linear-attn zbg sort {out}, attendu {z_beta_gate_len}"
+                    "split linear-attn zbg outputs {out}, expected {z_beta_gate_len}"
                 )));
             }
             let _ = owned;
@@ -2684,7 +2685,7 @@ impl MetalExecutor {
             .value_dim
             .checked_add(spec.num_value_heads)
             .ok_or_else(|| {
-                InferError::Dimension("split linear-attn gate offset déborde".to_string())
+                InferError::Dimension("split linear-attn gate offset overflows".to_string())
             })?;
         let gate_offset = byte_offset_f32(gate_start, "split linear-attn gate offset")?;
         let norm_gates_ms = profile_linear_segment(self, warmup, iters, |encoder, _owned| {
@@ -2741,7 +2742,7 @@ impl MetalExecutor {
             )?;
             if out != dims.in_dim {
                 return Err(InferError::Dimension(format!(
-                    "split linear-attn out_proj sort {out}, attendu {}",
+                    "split linear-attn out_proj outputs {out}, expected {}",
                     dims.in_dim
                 )));
             }
@@ -2751,7 +2752,7 @@ impl MetalExecutor {
 
         let pure = |segment_ms: f64| (segment_ms - overhead_ms).max(0.0);
         Ok(format!(
-            "split linear-attn fixed-input ({iters} itér, ms+CB/pur): \
+            "split linear-attn fixed-input ({iters} iters, ms+CB/pure): \
              input_norm {input_norm_ms:.3}/{input_norm_pure:.3}, \
              qkv {qkv_ms:.3}/{qkv_pure:.3}, zbg {z_beta_gate_ms:.3}/{zbg_pure:.3}, \
              conv {conv_ms:.3}/{conv_pure:.3}, norm_gates {norm_gates_ms:.3}/{norm_pure:.3}, \
@@ -2768,12 +2769,12 @@ impl MetalExecutor {
         ))
     }
 
-    /// Variante résidente dense sur plusieurs positions contiguës. Les matmuls
-    /// lisent les poids une seule fois pour `rows`, puis le scan conv/SSM reste
-    /// strictement ordonné position par position.
+    /// Resident dense variant over several contiguous positions. The matmuls
+    /// read the weights once for `rows`, then the conv/SSM scan stays
+    /// strictly ordered position by position.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror batché du pas linear-attn dense résident"
+        reason = "batched mirror of the resident dense linear-attn step"
     )]
     pub(crate) fn encode_linear_attn_resident_dense_buffers_rows(
         &self,
@@ -2790,27 +2791,27 @@ impl MetalExecutor {
     ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(
-                "linear-attn résident rows vide".to_string(),
+                "empty resident linear-attn rows".to_string(),
             ));
         }
-        // Arbre de vérification : uniquement le chemin batché (conv, scan arbre et
-        // une fenêtre conv par ligne), avec une série de captures arbre complète.
+        // Verification tree: batched path only (conv, tree scan and
+        // one conv window per row), with a complete tree capture series.
         let tree = super::verify_tree();
         let tree_captures = match &tree {
             Some(tree) => {
-                tree.check_rows(rows, "linear-attn en lignes")?;
+                tree.check_rows(rows, "linear-attn rows")?;
                 let captures = captures
                     .filter(|captures| {
                         captures.len() == rows && captures.iter().all(|capture| capture.tree)
                     })
                     .ok_or_else(|| {
                         InferError::Config(
-                            "linear-attn arbre sans série de captures arbre complète".to_string(),
+                            "linear-attn tree without a complete tree capture series".to_string(),
                         )
                     })?;
                 if !linear_tree_journal_supported(state, rows) {
                     return Err(InferError::Config(
-                        "linear-attn arbre non supporté pour cet état".to_string(),
+                        "linear-attn tree unsupported for this state".to_string(),
                     ));
                 }
                 let mut data = tree.parents().to_vec();
@@ -2854,8 +2855,8 @@ impl MetalExecutor {
             key_dim,
         } = dims;
         enum PairOutput {
-            // `offset` : décalage en octets de la paire dans la ligne (non nul
-            // seulement pour beta/gate lus dans la projection complète).
+            // `offset`: byte offset of the pair within the row (non-zero
+            // only for beta/gate read from the full projection).
             Concat {
                 buffer: Buffer,
                 stride: usize,
@@ -2873,9 +2874,9 @@ impl MetalExecutor {
             Some((norm_weight, eps)) => {
                 let normed_len = checked_len(rows, in_dim, "linear-attn rows normed")?;
                 let normed = self.private_f32_buffer(normed_len, "linear_attn_rows_normed")?;
-                // Le mono à projection concaténée fusionne la norme au prologue
-                // du matmul (réduction de `rms_norm_simd`, autre arbre que
-                // `rms_norm_rows`) : on normalise comme lui pour garder ses bits.
+                // The single-row concat-projection path fuses the norm into the matmul
+                // prologue (`rms_norm_simd` reduction, a different tree than
+                // `rms_norm_rows`): we normalize like it to keep its bits.
                 match weights
                     .full
                     .as_ref()
@@ -2922,15 +2923,15 @@ impl MetalExecutor {
 
         let qkv_z_concat_len = conv_dim
             .checked_add(value_dim)
-            .ok_or_else(|| InferError::Dimension("linear-attn qkv+z déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("linear-attn qkv+z overflows".to_string()))?;
         let beta_gate_concat_len = spec
             .num_value_heads
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("linear-attn beta+gate déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("linear-attn beta+gate overflows".to_string()))?;
 
-        // Chantier 3' : conv/normes/gates et rms-gate batchés sur les lignes (kernels
-        // du prefill), delta et captures par ligne. La conv lit l'état initial et les
-        // captures le glissent elles-mêmes ; l'état n'avance qu'après les captures.
+        // Workstream 3': conv/norms/gates and rms-gate batched over the rows (kernels
+        // of the prefill), delta and captures per row. The conv reads the initial state and the
+        // captures slide it themselves; the state only advances after the captures.
         // Flash-Next (l2/σ) has its own batched conv/norm and rms-gate kernels,
         // with the bits of the single-row sequence.
         let batched = spec.conv_kernel_dim == 4
@@ -2938,10 +2939,10 @@ impl MetalExecutor {
             && spec.value_head_dim == 128
             && linear_delta_dk128_enabled()
             && linear_rows_batched_enabled();
-        // Projection complète qkv|z|beta|gate en UN matmul en lignes, comme le
-        // mono-ligne (`weights.full`, `SARAGOSSA_RUST_LINEAR_FULL_CONCAT`) : quatre
-        // dispatches (dont deux qmm de 32 sorties, pure latence) en un seul. Le
-        // chemin batché lit les quatre parts par décalage et pas de ligne.
+        // Full qkv|z|beta|gate projection in ONE row-wise matmul, like the
+        // single-row path (`weights.full`, `SARAGOSSA_RUST_LINEAR_FULL_CONCAT`): four
+        // dispatches (two of them 32-output qmm, pure latency) in one. The
+        // batched path reads the four parts by offset and row stride.
         let full_in_proj = if batched && linear_full_concat_enabled() {
             weights.full.as_ref().map(|full| &full.in_proj)
         } else {
@@ -2952,7 +2953,7 @@ impl MetalExecutor {
                 let stride = qkv_z_concat_len
                     .checked_add(beta_gate_concat_len)
                     .ok_or_else(|| {
-                        InferError::Dimension("linear-attn in_proj complet déborde".to_string())
+                        InferError::Dimension("linear-attn full in_proj overflows".to_string())
                     })?;
                 let buffer = self.private_f32_buffer(
                     checked_len(rows, stride, "linear-attn rows in_proj complet")?,
@@ -2969,7 +2970,7 @@ impl MetalExecutor {
                 )?;
                 if projected != stride {
                     return Err(InferError::Dimension(format!(
-                        "linear-attn rows in_proj complet sort {projected}, attendu {stride}"
+                        "linear-attn rows full in_proj outputs {projected}, expected {stride}"
                     )));
                 }
                 Some((buffer, stride))
@@ -3108,7 +3109,7 @@ impl MetalExecutor {
 
         if tree_captures.is_some() && !batched {
             return Err(InferError::Config(
-                "linear-attn arbre hors du chemin batché".to_string(),
+                "linear-attn tree outside the batched path".to_string(),
             ));
         }
         if batched {
@@ -3144,7 +3145,9 @@ impl MetalExecutor {
                                 "linear-attn rows gate offset",
                             )?)
                             .ok_or_else(|| {
-                                InferError::Dimension("linear-attn rows gate offset déborde".into())
+                                InferError::Dimension(
+                                    "linear-attn rows gate offset overflows".into(),
+                                )
                             })?,
                         gate_stride: *stride,
                     },
@@ -3190,10 +3193,10 @@ impl MetalExecutor {
                 "linear_attn_rows_y_batch",
             )?;
             if let (Some((captures, data)), Some(tree)) = (&tree_captures, &tree) {
-                // Arbre : conv par ancêtres, scan par parent (journal dans le `ssm`
-                // de la capture 0), fenêtre conv de chaque ligne ; l'état d'entrée
-                // (conv et SSM) reste intact, le rollback le fait avancer le long
-                // du chemin accepté.
+                // Tree: conv by ancestors, scan by parent (journal in the `ssm`
+                // of capture 0), conv window of each row; the input state
+                // (conv and SSM) stays intact, the rollback advances it along
+                // the accepted path.
                 self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
                     encoder,
                     qkv_buffer,
@@ -3282,21 +3285,21 @@ impl MetalExecutor {
                 false,
                 None,
             )?;
-            // Delta : un dispatch par séquence qui écrit aussi les captures SSM
-            // (f32, au plus 8 captures), sinon la boucle par ligne avec copies.
+            // Delta: one dispatch per sequence that also writes the SSM captures
+            // (f32, at most 8 captures), otherwise the per-row loop with copies.
             let capture_rows = captures.map_or(0, |c| c.len().min(rows.saturating_sub(1)));
             let fused_seq = !state.ssm_bf16
                 && capture_rows <= Self::LINEAR_ATTN_SEQ_MAX_CAPTURES
                 && linear_rows_seq_delta_enabled();
-            // Mode journal (décidé à l'allocation) : capture 0 = état d'entrée, capture 1
-            // = journal ; seul le scan fusionné sait l'écrire, sur au plus
-            // `LINEAR_ATTN_JOURNAL_ROWS` lignes.
+            // Journal mode (decided at allocation): capture 0 = input state, capture 1
+            // = journal; only the fused scan can write it, over at most
+            // `LINEAR_ATTN_JOURNAL_ROWS` rows.
             let journal = captures
                 .and_then(|c| c.first())
                 .is_some_and(|first| first.ssm_journal);
             if journal && (!fused_seq || capture_rows < 2 || rows > LINEAR_ATTN_JOURNAL_ROWS) {
                 return Err(InferError::Config(format!(
-                    "captures linear-attn en journal hors du scan fusionné ({capture_rows} captures, {rows} lignes)"
+                    "journaled linear-attn captures outside the fused scan ({capture_rows} captures, {rows} rows)"
                 )));
             }
             if fused_seq {
@@ -3539,7 +3542,7 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Octets alloués par un état DeltaNet résident (conv + SSM).
+    /// Bytes allocated by a resident DeltaNet state (conv + SSM).
     pub(crate) fn linear_attn_state_bytes(state: &LinearAttentionMetalState) -> u64 {
         state.conv.length() + state.ssm.length()
     }
@@ -3593,16 +3596,16 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Snapshot (copie profonde, blit) de l'état GDN/linear-attn résident.
+    /// Snapshot (deep copy, blit) of the resident GDN/linear-attn state.
     ///
-    /// MTP : avant un verify spéculatif batché M positions, on capture l'état
-    /// (`conv` + `ssm`, ≈ 3.27 Mo/couche) pour pouvoir le rejouer J pas après
-    /// acceptation partielle (rollback sans re-matmul). Le blit ≈ 0.4 ms pour les
-    /// 48 couches (157 Mo @ ~400 Go/s) → < 1 % d'overhead.
+    /// MTP: before a speculative verify batched over M positions, the state is captured
+    /// (`conv` + `ssm`, about 3.27 MB/layer) so it can be replayed J steps after
+    /// partial acceptance (rollback without re-matmul). The blit takes about 0.4 ms for the
+    /// 48 layers (157 MB @ ~400 GB/s) → < 1% overhead.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur d'allocation ou de soumission Metal.
+    /// Returns a Metal allocation or submission error.
     pub(crate) fn snapshot_linear_attn_state(
         &self,
         state: &LinearAttentionMetalState,
@@ -3679,11 +3682,11 @@ impl MetalExecutor {
         Ok(snapshots)
     }
 
-    /// Compare deux états linear-attn déjà synchronisés côté GPU.
+    /// Compares two linear-attn states already synchronized on the GPU side.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes divergent ou si un readback échoue.
+    /// Returns an error if the shapes diverge or if a readback fails.
     #[cfg(feature = "devtools")]
     pub(crate) fn diff_linear_attn_states(
         &self,
@@ -3732,12 +3735,12 @@ impl MetalExecutor {
         })
     }
 
-    /// Restaure l'état GDN/linear-attn résident depuis un snapshot (blit inverse,
-    /// in-place). Utilisé sur rejet ou acceptation partielle du verify spéculatif.
+    /// Restores the resident GDN/linear-attn state from a snapshot (reverse blit,
+    /// in place). Used on rejection or partial acceptance of the speculative verify.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les longueurs diffèrent ou si le blit échoue.
+    /// Returns an error if the lengths differ or if the blit fails.
     pub(crate) fn restore_linear_attn_state(
         &self,
         state: &LinearAttentionMetalState,
@@ -3748,7 +3751,7 @@ impl MetalExecutor {
             || state.ssm_bf16 != snapshot.ssm_bf16
         {
             return Err(InferError::Shape(format!(
-                "restore linear-attn: snapshot conv={}/ssm={}/bf16={} ≠ état conv={}/ssm={}/bf16={}",
+                "restore linear-attn: snapshot conv={}/ssm={}/bf16={} ≠ state conv={}/ssm={}/bf16={}",
                 snapshot.conv_len,
                 snapshot.ssm_len,
                 snapshot.ssm_bf16,
@@ -3772,14 +3775,14 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Restaure chaque état linéaire à sa capture `row` (état après la ligne `row` de
-    /// la vérification) : copie de la capture, ou replay du journal pour une série en
-    /// mode journal (`ssm_journal`), en un command buffer.
+    /// Restores each linear state to its capture `row` (state after row `row` of
+    /// the verification): copy of the capture, or journal replay for a series in
+    /// journal mode (`ssm_journal`), in one command buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `row` sort des captures, si les formes divergent ou si
-    /// l'encodage échoue.
+    /// Returns an error if `row` is outside the captures, if the shapes diverge or if
+    /// encoding fails.
     pub(crate) fn restore_linear_attn_captures(
         &self,
         layers: &[(&LinearAttentionMetalState, &[LinearAttentionMetalState])],
@@ -3802,12 +3805,12 @@ impl MetalExecutor {
                 || state.ssm_bf16 != capture.ssm_bf16
             {
                 return Err(InferError::Shape(
-                    "restore linear-attn: capture et état de formes différentes".to_string(),
+                    "restore linear-attn: capture and state have different shapes".to_string(),
                 ));
             }
             if captures.iter().any(|capture| capture.tree) {
                 return Err(InferError::Config(
-                    "restore linear-attn: captures d'arbre hors de restore_linear_attn_tree"
+                    "restore linear-attn: tree captures outside restore_linear_attn_tree"
                         .to_string(),
                 ));
             }
@@ -3822,9 +3825,9 @@ impl MetalExecutor {
             }
             copies.push((*state, capture, !journal));
         }
-        // Chaîne : pas `0..=row` du journal, dans l'ordre.
+        // Chain: journal steps `0..=row`, in order.
         let chain_rows = (0..=row)
-            .map(|step| checked_u32(step, "restore linear-attn ligne"))
+            .map(|step| checked_u32(step, "restore linear-attn row"))
             .collect::<Result<Vec<_>>>()?;
         let command_buffer = self.queue.new_command_buffer();
         if !replays.is_empty() {
@@ -3859,15 +3862,15 @@ impl MetalExecutor {
         commit_and_wait(command_buffer)
     }
 
-    /// Avance chaque état linéaire le long du chemin accepté `path` (lignes de
-    /// l'arbre, racine comprise, ordre topologique) d'une vérification en arbre :
-    /// rejoue le journal de ces lignes depuis l'état d'entrée, resté intact dans
-    /// l'état, et copie la fenêtre conv de la dernière ligne. En un command buffer.
+    /// Advances each linear state along the accepted path `path` (rows of
+    /// the tree, root included, topological order) of a tree verification:
+    /// replays the journal of these rows from the input state, left intact in
+    /// the state, and copies the conv window of the last row. In one command buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une série n'est pas une série arbre complète, si le
-    /// chemin est vide ou sort des captures, ou si l'encodage échoue.
+    /// Returns an error if a series is not a complete tree series, if the
+    /// path is empty or leaves the captures, or if encoding fails.
     #[cfg(feature = "devtools")]
     pub(crate) fn restore_linear_attn_tree(
         &self,
@@ -3876,7 +3879,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         let Some(&leaf) = path.last() else {
             return Err(InferError::Dimension(
-                "restore linear-attn arbre: chemin vide".to_string(),
+                "restore linear-attn tree: empty path".to_string(),
             ));
         };
         if layers.is_empty() {
@@ -3884,7 +3887,7 @@ impl MetalExecutor {
         }
         let rows = path
             .iter()
-            .map(|&row| checked_u32(row, "restore linear-attn arbre ligne"))
+            .map(|&row| checked_u32(row, "restore linear-attn tree row"))
             .collect::<Result<Vec<_>>>()?;
         for (state, captures) in layers {
             if leaf >= captures.len()
@@ -3893,7 +3896,7 @@ impl MetalExecutor {
                 || state.ssm_len != captures[0].ssm_len
             {
                 return Err(InferError::Shape(format!(
-                    "restore linear-attn arbre: ligne {leaf} sur {} captures arbre",
+                    "restore linear-attn tree: row {leaf} of {} tree captures",
                     captures.len()
                 )));
             }
@@ -3941,7 +3944,7 @@ impl MetalExecutor {
                 || state.ssm_bf16 != snapshot.ssm_bf16
             {
                 return Err(InferError::Shape(format!(
-                    "restore linear-attn batch: snapshot conv={}/ssm={}/bf16={} ≠ état conv={}/ssm={}/bf16={}",
+                    "restore linear-attn batch: snapshot conv={}/ssm={}/bf16={} ≠ state conv={}/ssm={}/bf16={}",
                     snapshot.conv_len,
                     snapshot.ssm_len,
                     snapshot.ssm_bf16,

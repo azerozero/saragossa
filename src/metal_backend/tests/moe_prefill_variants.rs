@@ -10,8 +10,8 @@ fn kb_reps() -> usize {
         .clamp(1, 31)
 }
 
-/// MoE routé coop complet, 256/top-8 et 512/top-10, hidden 2048, inter 512,
-/// u4 gs64 : 16×32 contre tuilé BM32 (override de test).
+/// Full coop routed MoE, 256/top-8 and 512/top-10, hidden 2048, inter 512,
+/// u4 gs64: 16×32 versus tiled BM32 (test override).
 #[test]
 #[ignore = "kbench"]
 fn kb_moe_coop() -> Result<()> {
@@ -22,7 +22,7 @@ fn kb_moe_coop() -> Result<()> {
         .na_gemm_coop_qb_grouped_gate_up_swiglu_u4_tiled
         .is_none()
     {
-        eprintln!("KB moe: tuilé indisponible");
+        eprintln!("KB moe: tiled unavailable");
         return Ok(());
     }
     for (experts, top_k) in [(256_usize, 8_usize), (512, 10)] {
@@ -44,7 +44,7 @@ fn kb_moe_coop() -> Result<()> {
             },
         };
         let reps = kb_reps();
-        // Experts distincts, base décalée pour répartir les slots sur le routeur.
+        // Distinct experts, shifted base to spread the slots over the router.
         let select = |t: usize| {
             (0..top_k)
                 .map(|j| (t * 97 + j * (experts / top_k)) % experts)
@@ -68,7 +68,7 @@ fn kb_moe_coop() -> Result<()> {
             let down_buf = executor.uncached_f32_buffer(total * hidden, "kb_d")?;
             let out_buf = executor.uncached_f32_buffer(rows * hidden, "kb_o")?;
             let flops = 2.0 * total as f64 * (3 * inter * hidden) as f64;
-            // u4 : 0,5 o/poids + scale/bias bf16 par groupe de 64 (4 o / 64).
+            // u4: 0.5 B/weight + bf16 scale/bias per group of 64 (4 B / 64).
             let wbytes = (experts * 3 * inter * hidden) as f64 * (0.5 + 4.0 / 64.0);
             let mut outs = Vec::new();
             for tiled in [false, true] {
@@ -105,8 +105,8 @@ fn kb_moe_coop() -> Result<()> {
                 outs.push(read_f32_buffer(&out_buf, rows * hidden)?);
                 let (mn, md, mx) = kb_stats(ts);
                 eprintln!(
-                "KB moe experts={experts} rows={rows} {}: min {:.3} med {:.3} max {:.3} ms, {:.2} TFLOP/s, {:.0} Go/s poids uniques (med)",
-                if tiled { "tuile BM32" } else { "coop 16x32" },
+                "KB moe experts={experts} rows={rows} {}: min {:.3} med {:.3} max {:.3} ms, {:.2} TFLOP/s, {:.0} GB/s unique weights (med)",
+                if tiled { "tiled BM32" } else { "coop 16x32" },
                 mn * 1e3,
                 md * 1e3,
                 mx * 1e3,
@@ -138,13 +138,13 @@ fn kb_moe_coop() -> Result<()> {
                 .zip(&outs[1])
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
-            eprintln!("KB moe experts={experts} rows={rows} ecart 16x32/tuile max {gap:e}");
+            eprintln!("KB moe experts={experts} rows={rows} gap 16x32/tiled max {gap:e}");
         }
     }
     Ok(())
 }
 
-/// Couvre le grouping BM32 du chemin partagé, le résidu et sa queue partielle.
+/// Covers the BM32 grouping of the shared path, the remainder and its partial tail.
 #[test]
 fn moe_shared_coop_tiled_matches_16x32() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -200,7 +200,7 @@ fn moe_shared_coop_tiled_matches_16x32() -> Result<()> {
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "shared rows={rows}"
             );
-            // Un pipeline absent doit revenir au même BM16, grouping compris.
+            // A missing pipeline must fall back to the same BM16, grouping included.
             let pipeline = executor.na_gemm_coop_qb_grouped_scatter_u4_tiled.take();
             let fallback = run(&executor, true, 0)?;
             executor.na_gemm_coop_qb_grouped_scatter_u4_tiled = pipeline;

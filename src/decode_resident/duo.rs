@@ -1,26 +1,26 @@
-//! Couches duo (light-batch M=2, E2.2) : projections denses batchées qmm2,
-//! attention/RoPE/KV et MoE PAR FLUX sur l'état de chaque flux.
+//! Duo layers (light-batch M=2, E2.2): qmm2 batched dense projections,
+//! attention/RoPE/KV and MoE PER STREAM on the state of each stream.
 //!
-//! Chaque composition dé-fusionnée est BIT-exacte vs le chemin solo fusionné
-//! (oracles E2.2a) : `rms_norm_simd` rows=2 → qmm2 ≡ `qkv_split_rms` fusionné ;
-//! `attn_gate` → qmm2 ≡ `gated_input` fusionné ; les dispatches par flux
-//! (RoPE, append KV, attention, conv/SSM, MoE) sont les kernels du solo sur
-//! l'état du flux → byte-identité par flux par composition.
+//! Each unfused composition is BIT-exact vs the fused solo path
+//! (oracles E2.2a): `rms_norm_simd` rows=2 → qmm2 ≡ fused `qkv_split_rms`;
+//! `attn_gate` → qmm2 ≡ fused `gated_input`; the per-stream dispatches
+//! (RoPE, KV append, attention, conv/SSM, MoE) are the solo kernels on
+//! the stream state → byte identity per stream by composition.
 
 use super::utils::byte_offset_f32;
 use super::*;
 
 impl DecodeResidentState {
-    /// Encode UNE couche full-attn MoE duo dans l'encoder partagé :
-    /// `layer_in [2, hidden]` → `layer_out [2, hidden]`. Les positions RoPE et
-    /// les états KV sont PAR FLUX ; les projections qkv/o sont batchées qmm2.
+    /// Encodes ONE duo full-attn MoE layer in the shared encoder:
+    /// `layer_in [2, hidden]` → `layer_out [2, hidden]`. The RoPE positions and
+    /// the KV states are PER STREAM; the qkv/o projections are qmm2 batched.
     ///
     /// # Errors
     ///
-    /// Propage toute erreur d'encodage (dimension, overflow KV, Metal).
+    /// Propagates any encoding error (dimension, KV overflow, Metal).
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow duo d'une couche : exécuteur + 2 KV + poids + dims + ping-pong"
+        reason = "duo data flow of one layer: executor + 2 KV + weights + dims + ping-pong"
     )]
     pub(crate) fn encode_full_attn_moe_layer_duo(
         &self,
@@ -37,27 +37,27 @@ impl DecodeResidentState {
     ) -> Result<()> {
         if !dims.attn_output_gate {
             return Err(InferError::Config(
-                "duo full-attn attend attn_output_gate=true".to_string(),
+                "duo full-attn expects attn_output_gate=true".to_string(),
             ));
         }
         let hidden = dims.hidden;
         let q_dim = dims
             .q_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("duo q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("duo q_dim overflows".to_string()))?;
         let kv_dim = dims
             .kv_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("duo kv_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("duo kv_dim overflows".to_string()))?;
         let q_gate_dim = q_dim
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("duo q_gate_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("duo q_gate_dim overflows".to_string()))?;
         let qkv_proj_dim = q_gate_dim
             .checked_add(kv_dim)
             .and_then(|value| value.checked_add(kv_dim))
-            .ok_or_else(|| InferError::Dimension("duo qkv concat déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("duo qkv concat overflows".to_string()))?;
         let qkv_proj = weights.qkv_proj.ok_or_else(|| {
-            InferError::Config("duo full-attn exige un concat qkv complet".to_string())
+            InferError::Config("duo full-attn requires a full qkv concat".to_string())
         })?;
 
         let normed2 = self.scratch().lease(2 * hidden, GpuElement::F32)?;
@@ -67,8 +67,8 @@ impl DecodeResidentState {
         let summed2 = self.scratch().lease(2 * hidden, GpuElement::F32)?;
         let post2 = self.scratch().lease(2 * hidden, GpuElement::F32)?;
 
-        // Norm d'entrée en miroir du solo (rms_simd si le solo fusionne le
-        // prologue 4-bit, rms_norm_rows sinon — DWQ 8-bit) → qkv qmm2.
+        // Input norm mirroring the solo path (rms_simd if solo fuses the
+        // 4-bit prologue, rms_norm_rows otherwise: DWQ 8-bit) → qkv qmm2.
         executor.encode_rms_norm_rows_matching_solo(
             encoder,
             layer_in,
@@ -91,7 +91,7 @@ impl DecodeResidentState {
         )?;
         if projected != qkv_proj_dim {
             return Err(InferError::Dimension(format!(
-                "duo qkv sort {projected}, attendu {qkv_proj_dim}"
+                "duo qkv outputs {projected}, expected {qkv_proj_dim}"
             )));
         }
 
@@ -99,25 +99,25 @@ impl DecodeResidentState {
             let _namespace = crate::metal_backend::install_scratch_namespace(slots[stream]);
             let row_base = stream
                 .checked_mul(qkv_proj_dim)
-                .ok_or_else(|| InferError::Dimension("duo qkv row déborde".to_string()))?;
+                .ok_or_else(|| InferError::Dimension("duo qkv row overflows".to_string()))?;
             let qkv_offset = byte_offset_f32(row_base, "duo qkv row offset")?;
             let k_offset = byte_offset_f32(
                 row_base
                     .checked_add(q_gate_dim)
-                    .ok_or_else(|| InferError::Dimension("duo k offset déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("duo k offset overflows".to_string()))?,
                 "duo k offset",
             )?;
             let v_offset = byte_offset_f32(
                 row_base
                     .checked_add(q_gate_dim)
                     .and_then(|value| value.checked_add(kv_dim))
-                    .ok_or_else(|| InferError::Dimension("duo v offset déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("duo v offset overflows".to_string()))?,
                 "duo v offset",
             )?;
             let score_cells = dims
                 .q_heads
                 .checked_mul(kv_state.capacity())
-                .ok_or_else(|| InferError::Dimension("duo scores débordent".to_string()))?;
+                .ok_or_else(|| InferError::Dimension("duo scores overflow".to_string()))?;
 
             let q_raw = self.scratch().lease(q_dim, GpuElement::F32)?;
             let gate = self.scratch().lease(q_dim, GpuElement::F32)?;
@@ -185,7 +185,7 @@ impl DecodeResidentState {
             let gated_offset = byte_offset_f32(
                 stream
                     .checked_mul(q_dim)
-                    .ok_or_else(|| InferError::Dimension("duo gated row déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("duo gated row overflows".to_string()))?,
                 "duo gated row offset",
             )?;
             executor.encode_copy_with_offsets(
@@ -209,7 +209,7 @@ impl DecodeResidentState {
         )?;
         if o_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "duo o_proj sort {o_dim}, attendu {hidden}"
+                "duo o_proj outputs {o_dim}, expected {hidden}"
             )));
         }
         executor.encode_add_rms_norm_rows(
@@ -237,16 +237,16 @@ impl DecodeResidentState {
         )
     }
 
-    /// Encode UNE couche linear-attn MoE duo : cœur conv/SSM par flux via
-    /// [`MetalExecutor::encode_linear_attn_resident_duo_buffers`], tail MoE
-    /// par flux.
+    /// Encodes ONE duo linear-attn MoE layer: per-stream conv/SSM core via
+    /// [`MetalExecutor::encode_linear_attn_resident_duo_buffers`], per-stream
+    /// MoE tail.
     ///
     /// # Errors
     ///
-    /// Propage toute erreur d'encodage (dimension, Metal).
+    /// Propagates any encoding error (dimension, Metal).
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow duo d'une couche : exécuteur + 2 états + poids + spec + ping-pong"
+        reason = "duo data flow of one layer: executor + 2 states + weights + spec + ping-pong"
     )]
     pub(crate) fn encode_linear_attn_moe_layer_duo(
         &self,
@@ -269,7 +269,7 @@ impl DecodeResidentState {
 
         let full_linear = weights.linear.full.as_ref().ok_or_else(|| {
             InferError::Config(
-                "linear-attn duo exige un concat complet des projections".to_string(),
+                "linear-attn duo requires a full concat of the projections".to_string(),
             )
         })?;
         executor.encode_linear_attn_resident_duo_buffers(
@@ -308,13 +308,13 @@ impl DecodeResidentState {
         )
     }
 
-    /// Tail MoE duo : router + shared expert batchés qmm2 quand les poids sont
-    /// éligibles (E2.3, kill-switch `SARAGOSSA_RUST_LIGHTBATCH_MOE2=0`), sinon repli
-    /// sur la composition solo par flux. Les deux variantes sont byte-identiques
-    /// par flux ; la trace `SARAGOSSA_RUST_TRACE_LIGHTBATCH=1` annonce le mode UNE fois.
+    /// Duo MoE tail: qmm2 batched router + shared expert when the weights are
+    /// eligible (E2.3, kill-switch `SARAGOSSA_RUST_LIGHTBATCH_MOE2=0`), otherwise fallback
+    /// to the per-stream solo composition. Both variants are byte-identical
+    /// per stream; the trace `SARAGOSSA_RUST_TRACE_LIGHTBATCH=1` announces the mode ONCE.
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail MoE duo : exécuteur + duo buffers + poids + slots"
+        reason = "duo MoE tail: executor + duo buffers + weights + slots"
     )]
     fn encode_moe_tail_duo(
         &self,
@@ -339,7 +339,7 @@ impl DecodeResidentState {
                     if moe_duo {
                         "duo (router+shared qmm2)"
                     } else {
-                        "par flux (composition solo)"
+                        "per stream (solo composition)"
                     }
                 );
             });
@@ -354,14 +354,14 @@ impl DecodeResidentState {
         )
     }
 
-    /// Tail MoE shared PAR FLUX : copies de la ligne du flux (entrée + résiduel)
-    /// vers des scratch dédiés, MoE mono-token du solo (mêmes kernels, scratch
-    /// exécuteur namespacé par slot), copie du résultat vers la ligne de sortie.
-    /// Les copies sont bit-exactes ; le routage MoE de chaque flux est identique
-    /// au solo.
+    /// Shared MoE tail PER STREAM: copies of the stream row (input + residual)
+    /// to dedicated scratch buffers, solo single-token MoE (same kernels, executor
+    /// scratch namespaced per slot), copy of the result to the output row.
+    /// The copies are bit-exact; the MoE routing of each stream is identical
+    /// to solo.
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail MoE duo : exécuteur + duo buffers + poids + slots"
+        reason = "duo MoE tail: executor + duo buffers + weights + slots"
     )]
     fn encode_moe_shared_per_stream(
         &self,
@@ -381,7 +381,7 @@ impl DecodeResidentState {
             let row_offset = byte_offset_f32(
                 stream
                     .checked_mul(hidden)
-                    .ok_or_else(|| InferError::Dimension("duo moe row déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("duo moe row overflows".to_string()))?,
                 "duo moe row offset",
             )?;
             let moe_in = self.scratch().lease(hidden, GpuElement::F32)?;

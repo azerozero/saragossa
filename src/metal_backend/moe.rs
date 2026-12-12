@@ -1,4 +1,4 @@
-//! Orchestration Metal du MoE routé.
+//! Metal orchestration of the routed MoE.
 
 use super::*;
 
@@ -24,7 +24,7 @@ impl MoeProjection {
             | LinearWeight::Dense(_)
             | LinearWeight::DenseBf16(_)
             | LinearWeight::DenseShared(_) => Err(InferError::Config(format!(
-                "expert MoE {} non affine quantifié",
+                "MoE expert {} is not affine quantized",
                 self.name()
             ))),
         }
@@ -93,12 +93,12 @@ impl MoeStackTraceContext {
 }
 
 impl MetalExecutor {
-    /// Exécute les experts MoE sélectionnés en une seule commande Metal.
+    /// Runs the selected MoE experts in a single Metal command.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les experts ont des biais, des formes incompatibles,
-    /// ou si une commande Metal échoue.
+    /// Returns an error if the experts have biases, incompatible shapes, or if
+    /// a Metal command fails.
     pub(crate) fn moe_gated_topk(
         &self,
         input: &Tensor,
@@ -108,11 +108,11 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "MoE Metal attend batch=1, reçu {batch}"
+                "MoE Metal expects batch=1, got {batch}"
             )));
         }
         if weighted_top.is_empty() {
-            return Err(InferError::Config("MoE Metal top-k vide".to_string()));
+            return Err(InferError::Config("MoE Metal top-k empty".to_string()));
         }
         if let Ok(stacked) = self.stacked_moe_buffers(experts) {
             let activation = experts
@@ -121,10 +121,10 @@ impl MetalExecutor {
             return self.moe_gated_topk_stacked(input, weighted_top, &stacked, activation);
         }
         let Some((first_expert, _)) = weighted_top.first() else {
-            return Err(InferError::Config("MoE Metal top-k vide".to_string()));
+            return Err(InferError::Config("MoE Metal top-k empty".to_string()));
         };
         let first = experts.get(*first_expert).ok_or_else(|| {
-            InferError::Dimension(format!("expert MoE {first_expert} hors bornes"))
+            InferError::Dimension(format!("MoE expert {first_expert} out of bounds"))
         })?;
         let (gate, up, down) = first.projections();
         let inter_dim = linear_out_dim(gate.weight())?;
@@ -133,7 +133,7 @@ impl MetalExecutor {
         let down_in_dim = linear_in_dim(down.weight())?;
         if inter_dim != up_dim || inter_dim != down_in_dim {
             return Err(InferError::Dimension(format!(
-                "formes MoE Metal incompatibles: gate={inter_dim}, up={up_dim}, down_in={down_in_dim}"
+                "incompatible Metal MoE shapes: gate={inter_dim}, up={up_dim}, down_in={down_in_dim}"
             )));
         }
 
@@ -151,7 +151,7 @@ impl MetalExecutor {
         let encoder_guard = EncoderEndGuard::new(encoder);
         for (expert_idx, scale) in weighted_top {
             let expert = experts.get(*expert_idx).ok_or_else(|| {
-                InferError::Dimension(format!("expert MoE {expert_idx} hors bornes"))
+                InferError::Dimension(format!("MoE expert {expert_idx} out of bounds"))
             })?;
             let (gate, up, down) = expert.projections();
             ensure_biasless(gate, "gate")?;
@@ -177,7 +177,7 @@ impl MetalExecutor {
             )?;
             if gate_dim != inter_dim || up_dim != inter_dim {
                 return Err(InferError::Dimension(format!(
-                    "expert MoE {expert_idx} inter_dim incohérent: gate={gate_dim}, up={up_dim}, attendu={inter_dim}"
+                    "MoE expert {expert_idx} inconsistent inter_dim: gate={gate_dim}, up={up_dim}, expected={inter_dim}"
                 )));
             }
             match expert.activation() {
@@ -209,7 +209,7 @@ impl MetalExecutor {
             )?;
             if down_dim != out_dim {
                 return Err(InferError::Dimension(format!(
-                    "expert MoE {expert_idx} out_dim incohérent: {down_dim}, attendu={out_dim}"
+                    "MoE expert {expert_idx} inconsistent out_dim: {down_dim}, expected={out_dim}"
                 )));
             }
             self.encode_accumulate_scaled(
@@ -228,12 +228,12 @@ impl MetalExecutor {
         Tensor::from_vec(vec![1, out_dim], output)
     }
 
-    /// Route et exécute un MoE top-k sans rapatrier les logits du routeur.
+    /// Routes and runs a top-k MoE without reading back the router logits.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le routeur ou les experts ne sont pas biasless et
-    /// quantifiés comme attendu par le chemin empilé Metal.
+    /// Returns an error if the router or the experts are not biasless and
+    /// quantized as the Metal stacked path expects.
     pub(crate) fn moe_gated_router_topk(
         &self,
         input: &Tensor,
@@ -245,14 +245,14 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "MoE Metal router attend batch=1, reçu {batch}"
+                "MoE Metal router expects batch=1, got {batch}"
             )));
         }
         let expert_count = linear_out_dim(router.weight())?;
         ensure_valid_top_k(top_k, expert_count)?;
         if expert_count != experts.len() {
             return Err(InferError::Dimension(format!(
-                "routeur MoE experts={expert_count}, poids experts={}",
+                "MoE router experts={expert_count}, expert weights={}",
                 experts.len()
             )));
         }
@@ -310,7 +310,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != expert_count {
             return Err(InferError::Dimension(format!(
-                "routeur MoE Metal sort {router_out_dim}, attendu {expert_count}"
+                "Metal MoE router outputs {router_out_dim}, expected {expert_count}"
             )));
         }
         self.encode_topk_softmax(
@@ -388,12 +388,12 @@ impl MetalExecutor {
         Tensor::from_vec(vec![1, out_dim], output)
     }
 
-    /// Route et exécute un MoE top-k avec shared expert sans rapatrier le gate.
+    /// Routes and runs a top-k MoE with a shared expert without reading back the gate.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les poids shared ou MoE ne correspondent pas aux
-    /// formes attendues par le chemin Metal.
+    /// Returns an error if the shared or MoE weights do not match the shapes
+    /// the Metal path expects.
     pub(crate) fn moe_gated_router_topk_shared(
         &self,
         input: &Tensor,
@@ -406,7 +406,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "MoE shared Metal router attend batch=1, reçu {batch}"
+                "MoE shared Metal router expects batch=1, got {batch}"
             )));
         }
         let out_dim = self.stacked_moe_buffers(experts)?.down.out_dim;
@@ -437,11 +437,11 @@ impl MetalExecutor {
         Tensor::from_vec(vec![1, out_dim], output)
     }
 
-    /// Route et exécute deux lignes MoE shared via le chemin duo qmm2.
+    /// Routes and runs two shared-MoE rows through the duo qmm2 path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les poids ne sont pas éligibles au duo ou si Metal échoue.
+    /// Returns an error if the weights are not eligible for the duo or if Metal fails.
     pub(crate) fn moe_gated_router_topk_shared_batch2(
         &self,
         input: &Tensor,
@@ -453,20 +453,20 @@ impl MetalExecutor {
     ) -> Result<Tensor> {
         if !crate::runtime_flags::lightbatch_moe2_enabled() {
             return Err(InferError::Metal(
-                "MoE shared batch2 désactivé par SARAGOSSA_RUST_LIGHTBATCH_MOE2".to_string(),
+                "MoE shared batch2 disabled by SARAGOSSA_RUST_LIGHTBATCH_MOE2".to_string(),
             ));
         }
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 2 {
             return Err(InferError::Dimension(format!(
-                "MoE shared batch2 attend batch=2, reçu {batch}"
+                "MoE shared batch2 expects batch=2, got {batch}"
             )));
         }
         let weights =
             self.resolve_moe_shared_weights(router, experts, shared_expert, shared_gate)?;
         if !self.moe_shared_duo_eligible(&weights) {
             return Err(InferError::Dimension(
-                "MoE shared batch2 poids non éligibles qmm2".to_string(),
+                "MoE shared batch2 weights not eligible for qmm2".to_string(),
             ));
         }
         let out_dim = weights.stacked.down.out_dim;
@@ -498,12 +498,12 @@ impl MetalExecutor {
         Tensor::from_vec(vec![2, out_dim], output)
     }
 
-    /// Route et exécute `batch` lignes MoE shared via les kernels rows génériques.
+    /// Routes and runs `batch` shared-MoE rows through the generic rows kernels.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le batch est vide, si les poids sont incompatibles,
-    /// ou si Metal échoue.
+    /// Returns an error if the batch is empty, if the weights are incompatible,
+    /// or if Metal fails.
     pub(crate) fn moe_gated_router_topk_shared_rows(
         &self,
         input: &Tensor,
@@ -516,7 +516,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch == 0 {
             return Err(InferError::Dimension(
-                "MoE shared rows attend un batch non vide".to_string(),
+                "MoE shared rows expects a non-empty batch".to_string(),
             ));
         }
         let weights =
@@ -527,9 +527,10 @@ impl MetalExecutor {
         let output_buffer = self.new_f32_buffer(output_len, "moe_shared_rows_output")?;
         let mut owned_buffers = Vec::new();
 
-        // Brick #13 : route via le coop tensor-core (gather_qmm porté) quand activé —
-        // le MoE des couches linéaires l'ignorait (encode_moe_shared_buffers_rows non-coop),
-        // alors que le chemin full-attn l'utilise. C'était 66% du prefill (post_linear).
+        // Brick #13: routes through the coop tensor-core (ported gather_qmm) when
+        // enabled. The MoE of the linear layers ignored it
+        // (encode_moe_shared_buffers_rows non-coop), while the full-attn path uses
+        // it. It was 66% of the prefill (post_linear).
         if moe_coop_enabled() && weights.coop_compatible() {
             self.moe_shared_rows_coop(
                 &input_buffer,
@@ -592,7 +593,7 @@ impl MetalExecutor {
         for (expert_idx, score) in weighted_top {
             if *expert_idx >= stacked.gate.experts {
                 return Err(InferError::Dimension(format!(
-                    "expert MoE {expert_idx} hors bornes pour {} experts",
+                    "MoE expert {expert_idx} out of bounds for {} experts",
                     stacked.gate.experts
                 )));
             }
@@ -733,11 +734,11 @@ impl MetalExecutor {
     ) -> Result<Tensor> {
         let (batch, in_dim) = input.as_matrix()?;
         if batch == 0 {
-            return Err(InferError::Dimension("MoE batch vide".to_string()));
+            return Err(InferError::Dimension("MoE batch empty".to_string()));
         }
         if weighted_top_rows.len() != batch {
             return Err(InferError::Dimension(format!(
-                "MoE batch rows={} mais top rows={}",
+                "MoE batch rows={} but top rows={}",
                 batch,
                 weighted_top_rows.len()
             )));
@@ -745,10 +746,10 @@ impl MetalExecutor {
         let topk = weighted_top_rows
             .first()
             .map(Vec::len)
-            .ok_or_else(|| InferError::Config("MoE batch top-k vide".to_string()))?;
+            .ok_or_else(|| InferError::Config("MoE batch top-k empty".to_string()))?;
         if weighted_top_rows.iter().any(|row| row.len() != topk) {
             return Err(InferError::Dimension(
-                "MoE batch top-k variable par ligne".to_string(),
+                "MoE batch top-k varies per row".to_string(),
             ));
         }
 
@@ -777,7 +778,7 @@ impl MetalExecutor {
             for (expert_idx, score) in row {
                 if *expert_idx >= stacked.gate.experts {
                     return Err(InferError::Dimension(format!(
-                        "expert MoE {expert_idx} hors bornes pour {} experts",
+                        "MoE expert {expert_idx} out of bounds for {} experts",
                         stacked.gate.experts
                     )));
                 }
@@ -814,8 +815,9 @@ impl MetalExecutor {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
         let encoder_guard = EncoderEndGuard::new(encoder);
-        // NOTE: l'activation vient des experts (GeGLU pour Gemma, SwiGLU sinon) ;
-        // l'ignorer calculait le MoE Gemma 4 en SiLU (divergence prefill résident).
+        // NOTE: the activation comes from the experts (GeGLU for Gemma, SwiGLU
+        // otherwise); ignoring it computed the Gemma 4 MoE in SiLU (resident
+        // prefill divergence).
         let activation = experts
             .first()
             .map_or(crate::Activation::Silu, GatedMlp::activation);
@@ -930,14 +932,14 @@ impl MetalExecutor {
         trace_context: MoeStackTraceContext,
     ) -> Result<StackedMoeBuffers> {
         if experts.is_empty() {
-            return Err(InferError::Config("MoE sans expert".to_string()));
+            return Err(InferError::Config("MoE without an expert".to_string()));
         }
         let key = moe_weight_key(experts)?;
         {
             let stacks = self
                 .moe_stacks
                 .lock()
-                .map_err(|_| InferError::Metal("cache MoE Metal empoisonné".to_string()))?;
+                .map_err(|_| InferError::Metal("Metal MoE cache poisoned".to_string()))?;
             if let Some(buffers) = stacks.get(&key) {
                 trace_moe_stack_resolution(trace_context, true, &key, buffers);
                 return Ok(buffers.clone());
@@ -951,7 +953,7 @@ impl MetalExecutor {
         let mut stacks = self
             .moe_stacks
             .lock()
-            .map_err(|_| InferError::Metal("cache MoE Metal empoisonné".to_string()))?;
+            .map_err(|_| InferError::Metal("Metal MoE cache poisoned".to_string()))?;
         stacks.insert(key.clone(), buffers.clone());
         trace_moe_stack_resolution(trace_context, false, &key, &buffers);
         Ok(buffers)
@@ -965,24 +967,24 @@ impl MetalExecutor {
         let first = projection.affine_weight(&experts[0])?;
         let [out_dim, in_dim] = first.shape() else {
             return Err(InferError::Dimension(format!(
-                "poids expert attendu rang 2, reçu {:?}",
+                "expert weight expected rank 2, got {:?}",
                 first.shape()
             )));
         };
         let [packed_rows, packed_cols] = first.packed_shape() else {
             return Err(InferError::Dimension(format!(
-                "poids expert packed attendu rang 2, reçu {:?}",
+                "packed expert weight expected rank 2, got {:?}",
                 first.packed_shape()
             )));
         };
         if *packed_rows != *out_dim {
             return Err(InferError::Dimension(format!(
-                "poids expert packed_rows={packed_rows}, out_dim={out_dim}"
+                "expert weight packed_rows={packed_rows}, out_dim={out_dim}"
             )));
         }
         let groups = in_dim
             .checked_div(first.group_size())
-            .ok_or_else(|| InferError::Metal("group_size quantifié nul".to_string()))?;
+            .ok_or_else(|| InferError::Metal("quantized group_size is zero".to_string()))?;
         let expected_affine_shape = [*out_dim, groups];
         let mut weights = Vec::with_capacity(experts.len());
         for (idx, expert) in experts.iter().enumerate() {
@@ -995,7 +997,7 @@ impl MetalExecutor {
                 || weight.biases_shape() != expected_affine_shape
             {
                 return Err(InferError::Dimension(format!(
-                    "expert MoE {idx} {:?} incompatible avec le premier expert",
+                    "MoE expert {idx} {:?} incompatible with the first expert",
                     projection
                 )));
             }
@@ -1069,15 +1071,15 @@ fn contiguous_metal_expert_stacks(
         .packed_data()
         .len()
         .checked_mul(std::mem::size_of::<u32>())
-        .ok_or_else(|| InferError::Shape("stride stack MoE trop grand".to_string()))?;
+        .ok_or_else(|| InferError::Shape("MoE stack stride too large".to_string()))?;
     let scales_stride_bytes = first
         .scales_len()
         .checked_mul(std::mem::size_of::<u16>())
-        .ok_or_else(|| InferError::Shape("stride scales MoE trop grand".to_string()))?;
+        .ok_or_else(|| InferError::Shape("MoE scales stride too large".to_string()))?;
     let biases_stride_bytes = first
         .biases_len()
         .checked_mul(std::mem::size_of::<u16>())
-        .ok_or_else(|| InferError::Shape("stride biases MoE trop grand".to_string()))?;
+        .ok_or_else(|| InferError::Shape("MoE biases stride too large".to_string()))?;
     for (index, weight) in weights.iter().enumerate() {
         let Some((buffer, offset)) = weight.packed_metal_view() else {
             return Ok(None);
@@ -1091,15 +1093,15 @@ fn contiguous_metal_expert_stacks(
         let expected_packed_offset = index
             .checked_mul(packed_stride_bytes)
             .and_then(|value| first_offset.checked_add(value))
-            .ok_or_else(|| InferError::Shape("offset stack MoE trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Shape("MoE stack offset too large".to_string()))?;
         let expected_scales_offset = index
             .checked_mul(scales_stride_bytes)
             .and_then(|value| first_scales_offset.checked_add(value))
-            .ok_or_else(|| InferError::Shape("offset scales MoE trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Shape("MoE scales offset too large".to_string()))?;
         let expected_biases_offset = index
             .checked_mul(biases_stride_bytes)
             .and_then(|value| first_biases_offset.checked_add(value))
-            .ok_or_else(|| InferError::Shape("offset biases MoE trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Shape("MoE biases offset too large".to_string()))?;
         if buffer.contents() != first_buffer.contents()
             || offset != expected_packed_offset
             || scales_buffer.contents() != first_scales_buffer.contents()

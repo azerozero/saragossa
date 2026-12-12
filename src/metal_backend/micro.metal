@@ -1,4 +1,4 @@
-// Codes MLX : E2M1, E4M3 (0x7f = 480), échelles E8M0 ou E4M3.
+// MLX codes: E2M1, E4M3 (0x7f = 480), E8M0 or E4M3 scales.
 inline float micro_e2m1(uint q) {
     float magnitude = float(as_type<half>(ushort((q & 7u) << 9))) * 16384.0f;
     return (q & 8u) ? -magnitude : magnitude;
@@ -15,10 +15,10 @@ template<uint B> inline float micro_code(uint q) {
     if (B == 4) return micro_e2m1(q);
     return micro_e4m3(q);
 }
-// Metal flush les sous-normaux f32 pendant une multiplication. Les échelles
-// extrêmes E8M0 se reconstruisent donc par exposant entier, sans arithmétique
-// flottante. Les codes E2M1/E4M3 ont au plus quatre bits significatifs : même
-// le décalage maximal (10 bits) reste exact dans le significand f32.
+// Metal flushes f32 subnormals during a multiplication. Extreme
+// E8M0 scales are therefore rebuilt through an integer exponent, with no
+// floating-point arithmetic. E2M1/E4M3 codes have at most four significant bits: even
+// the maximal shift (10 bits) stays exact in the f32 significand.
 template<uint B, uint G> inline float micro_scaled(uint q, uchar scale) {
     float value = micro_code<B>(q);
     if (G == 16 || (scale >= 10 && scale <= 246)) {
@@ -40,8 +40,8 @@ template<uint B, uint G> inline float micro_value(device const uint* w, device c
     return micro_scaled<B, G>(q, scales[i / G]);
 }
 
-// Le store NAX partagé ne masque que M : avec N non multiple de 64, les
-// colonnes du dernier bloc déborderaient sur la ligne suivante.
+// The shared NAX store only masks M: with N not a multiple of 64, the
+// columns of the last block would spill onto the next row.
 inline void micro_store_c(const thread metal::vec<float, 8>& src, device float* dst,
                           uint m_base, uint n_base, uint N, uint M) {
     short2 sc = NaxFrag::get_coord();
@@ -55,11 +55,11 @@ inline void micro_store_c(const thread metal::vec<float, 8>& src, device float* 
     }
 }
 
-// R lignes par simdgroup, un mot U32 par lane et par pas : le vecteur x est
-// lu une fois pour les R lignes (R = 1 retrouve l'ancien noyau). L'échelle est
-// décodée une fois par mot : dans la plage normale, `code * échelle` est le
-// même produit f32 exact que `micro_scaled`, et l'ordre des additions de chaque
-// ligne ne dépend pas de R. Les échelles extrêmes gardent le chemin entier.
+// R rows per simdgroup, one U32 word per lane and per step: the x vector is
+// read once for the R rows (R = 1 recovers the old kernel). The scale is
+// decoded once per word: in the normal range, `code * scale` is the
+// same exact f32 product as `micro_scaled`, and the order of additions of each
+// row does not depend on R. Extreme scales keep the integer path.
 template<uint B, uint G, uint R>
 inline void micro_qmv(device const float* x, device const uint* w, device const uchar* scales,
                       device float* y, constant uint3& dims, uint2 tg, uint sg, uint lane) {
@@ -101,8 +101,8 @@ inline void micro_qmv(device const float* x, device const uint* w, device const 
     }
 }
 
-// Chaque thread charge une demi-ligne (32 poids) et écrit quatre vecteurs
-// bf16 alignés. K est multiple de 64 ; le masque N traite les dernières lignes.
+// Each thread loads half a row (32 weights) and writes four aligned
+// bf16 vectors. K is a multiple of 64; the N mask handles the last rows.
 template<uint B, uint G>
 inline void micro_load_b(threadgroup bfloat* tile, device const uint* w,
                          device const uchar* scales, uint n0, uint k0,
@@ -124,8 +124,8 @@ inline void micro_load_b(threadgroup bfloat* tile, device const uint* w,
         uint word1 = B == 8 ? w[offset / P + block * 2 + 1] : word0;
         uchar scale = block < 2 ? s0 : s1;
         metal::vec<bfloat, 8> out;
-        // Même produit f32 que `micro_scaled` dans la plage normale, avec
-        // l'échelle décodée une fois par bloc de huit poids.
+        // Same f32 product as `micro_scaled` in the normal range, with
+        // the scale decoded once per block of eight weights.
         if (G == 16 || (scale >= 10 && scale <= 246)) {
             float s = micro_scale<G>(scale);
             for (uint j = 0; j < 8; ++j) {
@@ -319,11 +319,11 @@ kernel void micro_gemm_mxfp8(device const bfloat* A [[buffer(0)]],
   micro_store_c(c1b, C, m0 + 16u, n0 + ns + 16u, N, M);
 }
 
-// MLP fusionné gate+up+SwiGLU à micro-échelles : mêmes tuiles et même ordre
-// d'accumulation que `micro_gemm_*`, deux tuiles B par pas de K, sortie H bf16
-// par le store SwiGLU du u4 fusionné. Ce kernel est tiré d'une compilation en
-// fast-math (`micro_pipeline`), comme `swiglu_f32` : H reste égal au bit aux
-// passes séparées gate, up, swiglu, conversion bf16.
+// Fused gate+up+SwiGLU MLP with micro-scales: same tiles and same
+// accumulation order as `micro_gemm_*`, two B tiles per K step, bf16 H output
+// through the SwiGLU store of the fused u4. This kernel comes from a
+// fast-math compilation (`micro_pipeline`), like `swiglu_f32`: H stays bit-equal
+// to the separate gate, up, swiglu, bf16 conversion passes.
 #define MICRO_GATE_UP_SWIGLU(NAME, B, G)                                                     \
 kernel void micro_gemm_gate_up_swiglu_##NAME(device const bfloat* A [[buffer(0)]],          \
     device const uint* Gp [[buffer(1)]], device const uchar* Gs [[buffer(2)]],              \

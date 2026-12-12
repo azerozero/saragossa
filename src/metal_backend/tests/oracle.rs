@@ -1,11 +1,14 @@
-//! Comparaisons de sorties synthétiques, sans device ni poids de modèle.
+//! Comparisons of synthetic outputs, with no device and no model weights.
 
 fn check_finite(a: &[f32], b: &[f32]) {
-    assert_eq!(a.len(), b.len(), "longueurs différentes");
-    assert!(a.iter().chain(b).all(|v| v.is_finite()), "sortie non finie");
+    assert_eq!(a.len(), b.len(), "different lengths");
+    assert!(
+        a.iter().chain(b).all(|v| v.is_finite()),
+        "non-finite output"
+    );
 }
 
-/// Σ(gpu − cpu)² / Σcpu² ; référence nulle : 0 si identique, +∞ sinon.
+/// Σ(gpu − cpu)² / Σcpu²; zero reference: 0 if identical, +∞ otherwise.
 pub(crate) fn nmse(gpu: &[f32], cpu: &[f32]) -> f64 {
     check_finite(gpu, cpu);
     let mut error = 0.0;
@@ -33,7 +36,7 @@ pub(crate) fn assert_nmse(label: &str, gpu: &[f32], cpu: &[f32], max: f64) {
     );
 }
 
-/// Tolérance historique du decode résident : tol × (1 + |cpu[i]|).
+/// Historical tolerance of resident decode: tol × (1 + |cpu[i]|).
 pub(crate) fn assert_close_rel(label: &str, gpu: &[f32], cpu: &[f32], tol: f32) {
     assert_eq!(gpu.len(), cpu.len(), "{label}: longueurs");
     for (i, (g, c)) in gpu.iter().zip(cpu).enumerate() {
@@ -44,8 +47,8 @@ pub(crate) fn assert_close_rel(label: &str, gpu: &[f32], cpu: &[f32], tol: f32) 
     }
 }
 
-/// La fermeture doit attendre la fin du travail GPU qu'elle mesure.
-/// Sans opt-in : un appel ; avec opt-in : un warmup puis au moins une mesure.
+/// The closure must wait for the end of the GPU work it measures.
+/// Without opt-in: one call; with opt-in: one warmup then at least one measurement.
 pub(crate) fn time_gpu<T>(label: &str, iters: usize, mut f: impl FnMut() -> T) -> T {
     let mut result = f();
     if std::env::var("SARAGOSSA_KERNEL_PERF").as_deref() != Ok("1") {
@@ -65,8 +68,8 @@ pub(crate) fn time_gpu<T>(label: &str, iters: usize, mut f: impl FnMut() -> T) -
     result
 }
 
-// Les oracles historiques conservent aussi leurs diagnostics et le comportement
-// IEEE des comparaisons : ne pas leur appliquer check_finite.
+// Historical oracles also keep their diagnostics and the IEEE behavior
+// of comparisons: do not apply check_finite to them.
 pub(crate) fn assert_close_abs(left: &[f32], right: &[f32], tolerance: f32) {
     assert_eq!(left.len(), right.len());
     for (idx, (a, b)) in left.iter().zip(right).enumerate() {
@@ -77,12 +80,12 @@ pub(crate) fn assert_close_abs(left: &[f32], right: &[f32], tolerance: f32) {
     }
 }
 
-/// Le comparateur sink rejetait déjà les non-finis.
+/// The sink comparator already rejected non-finite values.
 pub(crate) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     assert!(
         a.iter().chain(b).all(|value| value.is_finite()),
-        "sortie non finie"
+        "non-finite output"
     );
     a.iter()
         .zip(b)
@@ -90,7 +93,7 @@ pub(crate) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// Le produit scalaire utilise zip, les normes portent sur les tranches entières.
+/// The dot product uses zip, the norms cover the whole slices.
 pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let dot = a
         .iter()
@@ -107,7 +110,7 @@ pub(crate) fn assert_close_l2(label: &str, gpu: &[f32], cpu: &[f32], tol: f64) {
     eprintln!("{label}: rel={rel:.3e} max_abs={max:.3e}");
     assert!(
         rel <= tol,
-        "{label}: erreur relative {rel:.3e} > {tol:.0e} (max {max:.3e})"
+        "{label}: relative error {rel:.3e} > {tol:.0e} (max {max:.3e})"
     );
 }
 
@@ -122,14 +125,14 @@ fn zero_reference() {
     assert_eq!(nmse(&[0.0], &[0.0]), 0.0);
     assert_eq!(nmse(&[1.0], &[0.0]), f64::INFINITY);
     assert_eq!(nmse(&[], &[]), 0.0);
-    assert_nmse("zéro", &[0.0], &[0.0], 0.0);
+    assert_nmse("zero", &[0.0], &[0.0], 0.0);
     assert!(
-        std::panic::catch_unwind(|| assert_nmse("zéro", &[1.0], &[0.0], f64::INFINITY)).is_err()
+        std::panic::catch_unwind(|| assert_nmse("zero", &[1.0], &[0.0], f64::INFINITY)).is_err()
     );
 }
 
 #[test]
-#[should_panic(expected = "sortie non finie")]
+#[should_panic(expected = "non-finite output")]
 fn nan_detected() {
     assert_nmse("NaN", &[f32::NAN], &[1.0], 1.0);
 }
@@ -156,7 +159,7 @@ fn nmse_non_finite_comparisons_rejected() {
 fn legacy_metrics_and_timing() {
     assert_close_rel("relatif", &[102.0, 0.01], &[100.0, 0.0], 0.02);
     assert_close_abs(&[1.25], &[1.0], 0.25);
-    assert_close_l2("norme", &[2.0, 2.0], &[1.0, 2.0], 0.45);
+    assert_close_l2("norm", &[2.0, 2.0], &[1.0, 2.0], 0.45);
     assert!(std::panic::catch_unwind(|| assert_close_abs(&[102.0], &[100.0], 0.02)).is_err());
     assert!(
         std::panic::catch_unwind(|| assert_close_rel("relatif", &[0.1], &[0.0], 0.02)).is_err()
@@ -178,9 +181,9 @@ fn legacy_metrics_and_timing() {
     assert_eq!(result, calls);
 }
 
-/// Compare le diagnostic complet, y compris les détails produits par assert_eq!.
+/// Compares the full diagnostic, including the details produced by assert_eq!.
 pub(crate) fn assert_panics_with(expected: &str, f: impl FnOnce() + std::panic::UnwindSafe) {
-    let payload = std::panic::catch_unwind(f).expect_err("le comparateur devait échouer");
+    let payload = std::panic::catch_unwind(f).expect_err("the comparator should have failed");
     let message = payload
         .downcast_ref::<String>()
         .map(String::as_str)
@@ -193,21 +196,21 @@ fn nmse_rejects_different_lengths() {
     for (a, b) in [(&[1.0][..], &[][..]), (&[][..], &[1.0][..])] {
         assert_panics_with(
             &format!(
-                "assertion `left == right` failed: longueurs différentes\n  left: {}\n right: {}",
+                "assertion `left == right` failed: different lengths\n  left: {}\n right: {}",
                 a.len(),
                 b.len()
             ),
-            || assert_nmse("longueurs", a, b, 1.0),
+            || assert_nmse("lengths", a, b, 1.0),
         );
     }
 }
 
 #[test]
 fn legacy_relative_edges_and_diagnostics() {
-    assert_close_rel("vide", &[], &[], f32::NAN);
-    assert_close_rel("infini", &[1.0], &[f32::INFINITY], 0.1);
-    assert_close_rel("infini", &[1.0], &[f32::NEG_INFINITY], 0.1);
-    assert_close_rel("tolérance", &[f32::INFINITY], &[1.0], f32::INFINITY);
+    assert_close_rel("empty", &[], &[], f32::NAN);
+    assert_close_rel("infinite", &[1.0], &[f32::INFINITY], 0.1);
+    assert_close_rel("infinite", &[1.0], &[f32::NEG_INFINITY], 0.1);
+    assert_close_rel("tolerance", &[f32::INFINITY], &[1.0], f32::INFINITY);
     for (g, c) in [
         (f32::NAN, 0.0),
         (0.0, f32::NAN),
@@ -259,7 +262,7 @@ fn legacy_sink_edges_and_diagnostics() {
     assert_eq!(max_abs_diff(&[f32::MAX], &[-f32::MAX]), f32::INFINITY);
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         for (a, b) in [([invalid], [0.0]), ([0.0], [invalid])] {
-            assert_panics_with("sortie non finie", || {
+            assert_panics_with("non-finite output", || {
                 max_abs_diff(&a, &b);
             });
         }
@@ -277,7 +280,7 @@ fn legacy_cosine_keeps_zip_and_non_finite_results() {
     assert_eq!(cosine(&[], &[]), 0.0);
     assert_eq!(cosine(&[], &[1.0]), 0.0);
     assert_eq!(cosine(&[1.0], &[]), 0.0);
-    // Les éléments sans partenaire comptent dans la norme, pas dans le produit.
+    // Elements without a partner count in the norm, not in the dot product.
     assert_eq!(cosine(&[3.0], &[3.0, 4.0]), 0.6);
     assert_eq!(cosine(&[3.0, 4.0], &[3.0]), 0.6);
     for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -290,11 +293,11 @@ fn legacy_cosine_keeps_zip_and_non_finite_results() {
 
 #[test]
 fn legacy_l2_keeps_zip_and_diagnostics() {
-    assert_close_l2("vide", &[], &[], 0.0);
+    assert_close_l2("empty", &[], &[], 0.0);
     assert_close_l2("zip", &[1.0, f32::NAN], &[1.0], 0.0);
     assert_close_l2("zip", &[1.0], &[1.0, f32::INFINITY], 0.0);
     assert_close_l2("zip", &[], &[f32::NAN], 0.0);
-    assert_close_l2("infini", &[f32::INFINITY], &[1.0], f64::INFINITY);
+    assert_close_l2("infinite", &[f32::INFINITY], &[1.0], f64::INFINITY);
     for (a, b, max) in [
         (f32::NAN, 1.0, "0.000e0"),
         (1.0, f32::NAN, "0.000e0"),
@@ -302,16 +305,13 @@ fn legacy_l2_keeps_zip_and_diagnostics() {
         (f32::INFINITY, f32::INFINITY, "0.000e0"),
     ] {
         assert_panics_with(
-            &format!("norme: erreur relative NaN > 1e-1 (max {max})"),
+            &format!("norm: relative error NaN > 1e-1 (max {max})"),
             || {
-                assert_close_l2("norme", &[a], &[b], 0.1);
+                assert_close_l2("norm", &[a], &[b], 0.1);
             },
         );
     }
-    assert_panics_with(
-        "norme: erreur relative 1.000e0 > 1e-1 (max 1.000e0)",
-        || {
-            assert_close_l2("norme", &[2.0], &[1.0], 0.1);
-        },
-    );
+    assert_panics_with("norm: relative error 1.000e0 > 1e-1 (max 1.000e0)", || {
+        assert_close_l2("norm", &[2.0], &[1.0], 0.1);
+    });
 }

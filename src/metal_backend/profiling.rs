@@ -1,4 +1,4 @@
-//! Instrumentation des chemins decode et prefill Metal.
+//! Instrumentation of the Metal decode and prefill paths.
 
 use crate::runtime_flags::env_flag;
 
@@ -7,17 +7,17 @@ use super::*;
 // ---------------------------------------------------------------------------
 // Instrumentation decode (SARAGOSSA_RUST_DECODE_PROFILE) — phase 1a
 //
-// Split par token : `encode_us` (CPU, dérivé = total − wait − read) / `wait_us`
-// (CPU bloqué sur le GPU dans `wait_until_completed`) / `read_us` (readback
-// GPU→CPU) + nombre de command buffers/token. Atomics globaux (le decode est
-// mono-thread) ; surcoût NUL quand le flag est absent (seul un test de bool
-// caché). Guide la priorisation 1b/1c du decode résident.
+// Per-token split: `encode_us` (CPU, derived = total - wait - read) / `wait_us`
+// (CPU blocked on the GPU in `wait_until_completed`) / `read_us` (GPU->CPU
+// readback) plus the number of command buffers per token. Global atomics (decode
+// is single-threaded); zero overhead when the flag is absent (only a cached bool
+// check). Guides the 1b/1c prioritization of resident decode.
 // ---------------------------------------------------------------------------
 pub(super) static DECODE_PROFILE_CB: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub(super) static DECODE_PROFILE_WAIT_NS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-/// Temps GPU cumulé des command buffers synchronisés (horodatage Metal).
+/// Cumulative GPU time of the synchronized command buffers (Metal timestamps).
 pub(super) static DECODE_PROFILE_GPU_NS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub(super) static DECODE_PROFILE_READ_NS: std::sync::atomic::AtomicU64 =
@@ -107,9 +107,9 @@ fn decode_profile_sites_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_PROFILE_SITES", false))
 }
 
-/// `(command_buffers, wait_ns, read_ns)` cumulés — bornés par l'appelant
-/// (decode loop) pour un split par token. Toujours disponible (zéros si le flag
-/// est absent, car `commit_and_wait`/`read_*_buffer` ne cumulent que si activé).
+/// `(command_buffers, wait_ns, read_ns)` cumulative, bounded by the caller
+/// (decode loop) for a per-token split. Always available (zeros if the flag is
+/// absent, since `commit_and_wait`/`read_*_buffer` only accumulate when enabled).
 #[doc(hidden)]
 pub fn decode_profile_snapshot() -> (u64, u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -121,8 +121,8 @@ pub fn decode_profile_snapshot() -> (u64, u64, u64, u64) {
     )
 }
 
-/// Temps GPU cumulé (ns) des command buffers passés par `commit_and_wait`
-/// sous `SARAGOSSA_RUST_DECODE_PROFILE` ; zéro sinon.
+/// Cumulative GPU time (ns) of the command buffers that went through `commit_and_wait`
+/// under `SARAGOSSA_RUST_DECODE_PROFILE`; zero otherwise.
 #[doc(hidden)]
 pub fn decode_profile_gpu_ns() -> u64 {
     DECODE_PROFILE_GPU_NS.load(std::sync::atomic::Ordering::Relaxed)
@@ -166,7 +166,7 @@ pub(crate) fn profile_dispatch() {
 
 #[cfg(test)]
 thread_local! {
-    // Observe les encodeurs appelés, sans activer le profilage global en test.
+    // Observes the encoders called, without enabling global profiling in tests.
     static TEST_DISPATCH_SHAPES: std::cell::RefCell<Vec<DispatchProfileShape>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }

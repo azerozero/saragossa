@@ -1,18 +1,18 @@
-//! Fin de bloc Olala sur Metal : géodésique du mélangeur, MoE, géodésique du
+//! Olala block end on Metal: mixer geodesic, MoE, geodesic of the
 //! MLP (`OlalaReference::finish_layer`).
 //!
-//! MoE : routeur σ f32 (`moe_gate` en produit séquentiel, comme la référence,
-//! pour que la sélection top-k sur marge faible soit celle du CPU), biais
-//! d'experts pour la seule sélection, renormalisation des σ non biaisés
-//! `× moe_routed_scaling_factor` ; latent `down_proj`, experts relu² sans gate,
-//! somme pondérée dans l'ordre croissant des experts, `up_proj` ; expert
-//! partagé relu² ; somme partagé + routé dans la géodésique. Les probas restent
-//! f32 (dtype d'entrée de la référence). L'ordre des opérations f32 est celui
-//! de `src/olala_ref/moe.rs` et `forward.rs`, sauf les matmuls `down_proj`,
-//! `up_proj` et l'expert partagé (réduction GPU). `exp`, `sqrt`, `sin`, `cos`
-//! et les divisions de la géodésique et du routeur sont correctement arrondis,
-//! comme la libm CPU, pour que l'entrée et les σ du routeur soient ceux de la
-//! référence au bit près.
+//! MoE: f32 σ router (`moe_gate` as a sequential product, like the reference,
+//! so that the top-k selection on a small margin matches the CPU one), expert
+//! bias for the selection only, renormalization of the unbiased σ
+//! `× moe_routed_scaling_factor`; latent `down_proj`, relu² experts without gate,
+//! sum weighted in ascending expert order, `up_proj`; shared
+//! expert relu²; shared + routed sum in the geodesic. The probabilities stay
+//! f32 (input dtype of the reference). The order of the f32 operations is that
+//! of `src/olala_ref/moe.rs` and `forward.rs`, except the `down_proj`,
+//! `up_proj` and shared expert matmuls (GPU reduction). `exp`, `sqrt`, `sin`, `cos`
+//! and the divisions of the geodesic and the router are correctly rounded,
+//! like the CPU libm, so that the input and the router σ are those of the
+//! reference bit for bit.
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
@@ -26,11 +26,11 @@ pub(super) const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// Fonctions correctement arrondies (hors cas à moins de ~2^-40 d'un milieu)
-// pour reproduire au bit la libm CPU de la référence : `sqrt` et division
-// corrigées par résidu fma, `exp`/`sin`/`cos` évaluées en double-float puis
-// arrondies une fois. Les versions Metal diffèrent de 1 à 2 ulp et basculent
-// le top-k du routeur sur les marges d'un ulp.
+// Correctly rounded functions (outside cases within ~2^-40 of a midpoint)
+// to reproduce the CPU libm of the reference bit for bit: `sqrt` and division
+// corrected by an fma residual, `exp`/`sin`/`cos` evaluated in double-float then
+// rounded once. The Metal versions differ by 1 to 2 ulp and flip
+// the router's top-k on 1-ulp margins.
 #pragma METAL fp contract(off)
 struct ff { float hi; float lo; };
 static inline ff two_sum(float a, float b) {
@@ -51,7 +51,7 @@ static inline ff ff_mul(ff a, ff b) {
     const float e = fma(a.hi, b.hi, -p);
     return quick_sum(p, e + (a.hi * b.lo + a.lo * b.hi));
 }
-// Horner `Σ c_i t^i` (`c` du degré 0 au degré `n - 1`).
+// Horner `Σ c_i t^i` (`c` from degree 0 to degree `n - 1`).
 static inline ff ff_poly(constant const float2* c, uint n, ff t) {
     ff p = {c[n - 1u].x, c[n - 1u].y};
     for (uint i = n - 1u; i > 0u; --i) {
@@ -106,7 +106,7 @@ static inline float exp_cr(float x) {
     const ff e = ff_poly(EXP_C, 13u, r);
     return ldexp(e.hi + e.lo, int(k));
 }
-// `(cos θ, sin θ)` pour |θ| ≤ 1 ; au-delà, fonctions Metal.
+// `(cos θ, sin θ)` for |θ| ≤ 1; beyond that, Metal functions.
 static inline float2 cos_sin_cr(float t) {
     if (fabs(t) > 1.0f) {
         return float2(cos(t), sin(t));
@@ -151,8 +151,8 @@ static inline float div_cr(float a, float b) {
     return best;
 }
 
-// Somme sur les 256 threads d'un threadgroup (8 simdgroups), mode rapide :
-// tous les threads reçoivent la somme. Ordre en arbre, pas celui du CPU.
+// Sum over the 256 threads of a threadgroup (8 simdgroups), fast mode:
+// all threads receive the sum. Tree order, not the CPU one.
 static inline float tg_sum256(float v, threadgroup float* part, uint tid) {
     v = simd_sum(v);
     if ((tid & 31u) == 0u) {
@@ -167,12 +167,12 @@ static inline float tg_sum256(float v, threadgroup float* part, uint tid) {
     return s;
 }
 
-// Géodésique de la ligne `row` (`geodesic` de la référence), un threadgroup
-// de 256 threads par ligne : `g = ga (+ gb)`, sommes séquentielles par le thread 0, planchers
-// 1e-12 (|x|²), 1e-8 (|g_⊥|) et 1e-6 (|x|). `MODE` 1 (rapide) : sommes en
-// arbre ; 2 (réorganisation exacte) : `x` et `g` d'abord copiés en mémoire de
-// threadgroup par tous les threads, puis les mêmes sommes séquentielles du
-// thread 0 y lisent sans latence mémoire.
+// Geodesic of row `row` (`geodesic` of the reference), one threadgroup
+// of 256 threads per row: `g = ga (+ gb)`, sequential sums by thread 0, floors
+// 1e-12 (|x|²), 1e-8 (|g_⊥|) and 1e-6 (|x|). `MODE` 1 (fast): tree
+// sums; 2 (exact reorganization): `x` and `g` first copied to
+// threadgroup memory by all threads, then the same sequential sums of
+// thread 0 read them with no memory latency.
 template <uint MODE>
 kernel void olala_geodesic(
     device const float* x [[buffer(0)]],
@@ -208,7 +208,7 @@ kernel void olala_geodesic(
         if (tid == 0u) {
             float norm_sq = 0.0f;
             float dotv = 0.0f;
-            // Lectures par float4, sommes toujours dans l'ordre des canaux.
+            // float4 reads, sums always in channel order.
             threadgroup const float4* x4 = (threadgroup const float4*)xs;
             threadgroup const float4* g4 = (threadgroup const float4*)gs;
             uint c = 0u;
@@ -301,11 +301,11 @@ kernel void olala_geodesic(
     }
 }
 
-// Routeur, un threadgroup de 256 threads par ligne `row` : logit séquentiel par expert, σ,
-// score biaisé ; le thread 0 prend les `k + 1` meilleurs scores biaisés
-// (égalité : plus petit indice), somme les σ choisis dans cet ordre + 1e-20,
-// poids `σ/somme·échelle`, puis range les `k` experts par indice croissant.
-// `weights[k]` reçoit la marge `biaisé_k − biaisé_{k+1}`.
+// Router, one threadgroup of 256 threads per row `row`: sequential logit per expert, σ,
+// biased score; thread 0 takes the `k + 1` best biased scores
+// (tie: smallest index), sums the chosen σ in that order + 1e-20,
+// weights `σ/sum·scale`, then stores the `k` experts by ascending index.
+// `weights[k]` receives the margin `biased_k − biased_{k+1}`.
 kernel void olala_router(
     device const float* x [[buffer(0)]],
     device const float* gate [[buffer(1)]],
@@ -392,9 +392,9 @@ kernel void olala_router(
     }
 }
 
-// Mode rapide, routeur en deux dispatchs. Logits : un simdgroup par expert
-// `tg.y·8 + sg` de la ligne `tg.x`, lanes sur la largeur (lecture coalescée),
-// `simd_sum` ; logit puis σ dans `trace` `[rows, 2, E]`.
+// Fast mode, router in two dispatches. Logits: one simdgroup per expert
+// `tg.y·8 + sg` of row `tg.x`, lanes over the width (coalesced read),
+// `simd_sum`; logit then σ in `trace` `[rows, 2, E]`.
 kernel void olala_router_logits_fast(
     device const float* x [[buffer(0)]],
     device const float* gate [[buffer(1)]],
@@ -424,9 +424,9 @@ kernel void olala_router_logits_fast(
     }
 }
 
-// Sélection : un simdgroup par ligne ; chacun des `k + 1` tours prend le
-// meilleur score biaisé (égalité : plus petit indice) par `simd_max` puis
-// `simd_min` des indices ; la lane 0 finit comme `olala_router`.
+// Selection: one simdgroup per row; each of the `k + 1` rounds takes the
+// best biased score (tie: smallest index) by `simd_max` then
+// `simd_min` of the indices; lane 0 finishes like `olala_router`.
 kernel void olala_router_select_fast(
     device const float* trace [[buffer(0)]],
     device const float* bias [[buffer(1)]],
@@ -502,8 +502,8 @@ kernel void olala_router_select_fast(
     }
 }
 
-// Entrée des experts choisis : `h[t, j, i] = relu²(latent_t · W_in[e_j, i])`,
-// produit séquentiel, un thread par `(t, j, i)` (`dims.w` lignes).
+// Input of the chosen experts: `h[t, j, i] = relu²(latent_t · W_in[e_j, i])`,
+// sequential product, one thread per `(t, j, i)` (`dims.w` rows).
 template <typename T>
 kernel void olala_expert_in(
     device const float* latent [[buffer(0)]],
@@ -532,8 +532,8 @@ kernel void olala_expert_in(
     h[idx] = m * m;
 }
 
-// Sortie des experts : `out[t, c] = Σ_j (h_{t,j} · W_out[e_j, c])·p_{t,j}`,
-// experts par indice croissant, produits séquentiels, un thread par `(t, c)`.
+// Output of the experts: `out[t, c] = Σ_j (h_{t,j} · W_out[e_j, c])·p_{t,j}`,
+// experts by ascending index, sequential products, one thread per `(t, c)`.
 template <typename T>
 kernel void olala_expert_out(
     device const float* h [[buffer(0)]],
@@ -566,8 +566,8 @@ kernel void olala_expert_out(
     out[idx] = acc;
 }
 
-// Mode rapide : entrée des experts, un simdgroup par `(t, j, i)` (8 par
-// threadgroup), lanes sur la largeur (lecture coalescée), `simd_sum`.
+// Fast mode: expert input, one simdgroup per `(t, j, i)` (8 per
+// threadgroup), lanes over the width (coalesced read), `simd_sum`.
 template <typename T>
 kernel void olala_expert_in_fast(
     device const float* latent [[buffer(0)]],
@@ -601,8 +601,8 @@ kernel void olala_expert_in_fast(
     }
 }
 
-// Mode rapide : sortie des experts, un simdgroup par `(t, c)` (8 par
-// threadgroup), experts par indice croissant, lanes sur `inter`, `simd_sum`.
+// Fast mode: expert output, one simdgroup per `(t, c)` (8 per
+// threadgroup), experts by ascending index, lanes over `inter`, `simd_sum`.
 template <typename T>
 kernel void olala_expert_out_fast(
     device const float* h [[buffer(0)]],
@@ -640,10 +640,10 @@ kernel void olala_expert_out_fast(
     }
 }
 
-// Mode rapide, morceau de plusieurs lignes : couples (ligne, rang) regroupés
-// par expert, un threadgroup de 256 threads. `offsets[e]..offsets[e + 1]`
-// borne les couples de l'expert `e` dans `slots` (ordre interne quelconque :
-// chaque couple se calcule seul).
+// Fast mode, multi-row chunk: (row, rank) pairs grouped
+// by expert, one threadgroup of 256 threads. `offsets[e]..offsets[e + 1]`
+// bounds the pairs of expert `e` in `slots` (any internal order:
+// each pair is computed on its own).
 kernel void olala_moe_group(
     device const uint* ids [[buffer(0)]],
     device uint* offsets [[buffer(1)]],
@@ -682,9 +682,9 @@ kernel void olala_moe_group(
     }
 }
 
-// Entrée des experts regroupée : un simdgroup par ligne `i = tg.y·8 + sg`
-// de l'expert `tg.x`, poids en registres une fois, puis chaque couple de
-// l'expert ; même ordre de somme que `olala_expert_in_fast` (`width ≤ 512`).
+// Grouped expert input: one simdgroup per row `i = tg.y·8 + sg`
+// of expert `tg.x`, weights in registers once, then each pair of
+// the expert; same sum order as `olala_expert_in_fast` (`width ≤ 512`).
 template <typename T>
 kernel void olala_expert_in_grouped(
     device const float* latent [[buffer(0)]],
@@ -731,9 +731,9 @@ kernel void olala_expert_in_grouped(
     }
 }
 
-// Sortie des experts regroupée : un simdgroup par ligne `c = tg.y·8 + sg`
-// de l'expert `tg.x`, produit `h_slot · W_out[e, c]` de chaque couple dans
-// `partial` ; même ordre de somme que `olala_expert_out_fast` (`inter ≤
+// Grouped expert output: one simdgroup per row `c = tg.y·8 + sg`
+// of expert `tg.x`, product `h_slot · W_out[e, c]` of each pair in
+// `partial`; same sum order as `olala_expert_out_fast` (`inter ≤
 // 1024`).
 template <typename T>
 kernel void olala_expert_out_grouped(
@@ -779,11 +779,11 @@ kernel void olala_expert_out_grouped(
     }
 }
 
-// Réorganisation exacte du routeur : logits répartis sur des threadgroups
-// de 64 threads (`e = tg.y·64 + tid` de la ligne `tg.x`, entrée copiée en
-// mémoire de threadgroup, poids lus par float4), produit séquentiel et σ
-// identiques à `olala_router` ; la sélection passe par
-// `olala_router_select_fast`, identique à celle d'`olala_router`.
+// Exact router reorganization: logits spread over threadgroups
+// of 64 threads (`e = tg.y·64 + tid` of row `tg.x`, input copied to
+// threadgroup memory, weights read by float4), sequential product and σ
+// identical to `olala_router`; the selection goes through
+// `olala_router_select_fast`, identical to that of `olala_router`.
 kernel void olala_router_logits_seq(
     device const float* x [[buffer(0)]],
     device const float* gate [[buffer(1)]],
@@ -807,8 +807,8 @@ kernel void olala_router_logits_seq(
     float acc = 0.0f;
     device const float* g = gate + ulong(e) * hidden;
     uint c = 0u;
-    // float4 seulement si chaque ligne de `gate` est alignée sur 16 octets ;
-    // sinon la boucle scalaire fait toute la somme, dans le même ordre.
+    // float4 only if each row of `gate` is aligned on 16 bytes;
+    // otherwise the scalar loop does the whole sum, in the same order.
     const uint vec_end = (hidden & 3u) == 0u ? hidden : 0u;
     for (; c + 4u <= vec_end; c += 4u) {
         const float4 w = *(device const float4*)(g + c);
@@ -825,14 +825,14 @@ kernel void olala_router_logits_seq(
     trace[experts + e] = div_cr(1.0f, 1.0f + exp_cr(-acc));
 }
 
-// Réorganisation exacte des experts au prefill, regroupés par expert
-// (`olala_moe_group`) : un threadgroup de 128 threads par (expert `tg.x`,
-// tuile `tg.y` de 128 sorties), un thread par sortie `n`. Les poids `[128,
-// 32]` et les entrées `[8 couples, 32]` passent par la mémoire de threadgroup
-// (lectures coalescées, poids lus une fois pour 8 couples) ; chaque thread
-// garde la somme séquentielle de l'exact sur `k` croissant, un accumulateur
-// par couple. `IN` : entrée (ligne `slot / k` de `x`, relu²), sinon sortie
-// (ligne `slot` de `x`, produit brut dans `out`, puis `olala_expert_combine`).
+// Exact reorganization of the experts at prefill, grouped by expert
+// (`olala_moe_group`): one threadgroup of 128 threads per (expert `tg.x`,
+// tile `tg.y` of 128 outputs), one thread per output `n`. The weights `[128,
+// 32]` and the inputs `[8 pairs, 32]` go through threadgroup memory
+// (coalesced reads, weights read once for 8 pairs); each thread
+// keeps the exact sequential sum over increasing `k`, one accumulator
+// per pair. `IN`: input (row `slot / k` of `x`, relu²), otherwise output
+// (row `slot` of `x`, raw product in `out`, then `olala_expert_combine`).
 template <typename T, bool IN>
 kernel void olala_expert_grouped_seq(
     device const float* x [[buffer(0)]],
@@ -912,8 +912,8 @@ template [[host_name("olala_expert_out_seq_bf16")]] kernel void olala_expert_gro
     device const float*, device const bfloat*, device const uint*, device const uint*,
     device float*, constant uint4&, uint, uint2);
 
-// Réorganisation exacte de la sortie des experts : un thread par
-// `(t, j, c)`, produit séquentiel identique à `olala_expert_out`, puis
+// Exact reorganization of the expert output: one thread per
+// `(t, j, c)`, sequential product identical to `olala_expert_out`, then
 // `olala_expert_combine`.
 template <typename T>
 kernel void olala_expert_out_parts(
@@ -946,8 +946,8 @@ template [[host_name("olala_expert_out_parts_bf16")]] kernel void olala_expert_o
     device const float*, device const bfloat*, device const uint*, device float*,
     constant uint4&, uint);
 
-// Somme pondérée des experts de chaque ligne dans l'ordre des rangs, comme
-// `olala_expert_out` et `olala_expert_out_fast`, un thread par `(t, c)`.
+// Weighted sum of the experts of each row in rank order, like
+// `olala_expert_out` and `olala_expert_out_fast`, one thread per `(t, c)`.
 kernel void olala_expert_combine(
     device const float* partial [[buffer(0)]],
     device const float* weights [[buffer(1)]],
@@ -1016,9 +1016,9 @@ template [[host_name("olala_expert_out_bf16")]] kernel void olala_expert_out<bfl
     device const float*, device const bfloat*, device const uint*, device const float*,
     device float*, constant uint4&, uint);
 
-// Embedding normalisé L2 du token `ids[row]` (`OlalaReference::embed`), 256
-// threads par ligne : somme séquentielle par le thread 0, plancher 1e-12, divisions
-// correctement arrondies.
+// L2-normalized embedding of token `ids[row]` (`OlalaReference::embed`), 256
+// threads per row: sequential sum by thread 0, floor 1e-12, divisions
+// correctly rounded.
 kernel void olala_embed(
     device const bfloat* table [[buffer(0)]],
     device float* out [[buffer(1)]],
@@ -1045,7 +1045,7 @@ kernel void olala_embed(
     }
 }
 
-// relu² en place.
+// relu² in place.
 kernel void olala_relu2(
     device float* v [[buffer(0)]],
     constant uint& n [[buffer(1)]],
@@ -1059,24 +1059,24 @@ kernel void olala_relu2(
 }
 "#;
 
-/// Pipelines de la fin de bloc ; experts `[f32, bf16]`.
+/// Pipelines of the block end; experts `[f32, bf16]`.
 struct Kernels {
     geodesic: ComputePipelineState,
-    /// Routeur exact, ou logits du routeur rapide.
+    /// Exact router, or fast router logits.
     router: ComputePipelineState,
-    /// Sélection top-k du routeur rapide.
+    /// Top-k selection of the fast router.
     router_select: ComputePipelineState,
-    /// Regroupement par expert et experts regroupés du prefill rapide.
+    /// Expert grouping and grouped experts of the fast prefill.
     group: ComputePipelineState,
     expert_in_grouped: [ComputePipelineState; 2],
     expert_out_grouped: [ComputePipelineState; 2],
     combine: ComputePipelineState,
-    /// Réorganisations exactes : logits séquentiels répartis, sortie des
-    /// experts par `(t, j, c)`.
+    /// Exact reorganizations: spread sequential logits, expert output
+    /// by `(t, j, c)`.
     router_seq: ComputePipelineState,
     expert_out_parts: [ComputePipelineState; 2],
     geodesic_reorg: ComputePipelineState,
-    /// Experts regroupés exacts du prefill réorganisé.
+    /// Exact grouped experts of the reorganized prefill.
     expert_in_seq: [ComputePipelineState; 2],
     expert_out_seq: [ComputePipelineState; 2],
     expert_in: [ComputePipelineState; 2],
@@ -1097,8 +1097,8 @@ struct QuantKernels {
     expert_out_seq: ComputePipelineState,
 }
 
-/// Poids empilés des experts routés, bf16 quand le checkpoint l'est
-/// exactement (lecture sans perte), f32 sinon ; affine codes when quantized
+/// Stacked weights of the routed experts, bf16 when the checkpoint is so
+/// exactly (lossless read), f32 otherwise; affine codes when quantized
 /// (`w_in`/`w_out` then hold the packed codes).
 struct Experts {
     w_in: Buffer,
@@ -1117,7 +1117,7 @@ struct AffineScales {
     out_biases: Buffer,
 }
 
-/// Fin de bloc résidente d'une couche.
+/// Resident block end of a layer.
 struct Layer {
     gate: Buffer,
     expert_bias: Buffer,
@@ -1126,33 +1126,33 @@ struct Layer {
     fc_1: MetalLinearWeightBuffers,
     fc_2: MetalLinearWeightBuffers,
     experts: Experts,
-    /// `(scale, bias)` des géodésiques du mélangeur et du MLP.
+    /// `(scale, bias)` of the geodesics of the mixer and the MLP.
     geo: [(f32, f32); 2],
 }
 
-/// Intermédiaires partagés par les couches.
+/// Intermediates shared by the layers.
 struct Scratch {
     mid: Buffer,
     latent: Buffer,
     ids: Buffer,
-    /// `[k]` poids puis la marge du routeur.
+    /// `[k]` weights then the router margin.
     weights: Buffer,
     h: Buffer,
     routed_latent: Buffer,
     routed: Buffer,
     shared_h: Buffer,
     shared: Buffer,
-    /// `[E]` logits puis `[E]` σ du routeur, pour le diagnostic des bascules.
+    /// `[E]` logits then `[E]` router σ, for the diagnosis of flips.
     trace: Buffer,
-    /// `[E + 1]` bornes des couples de chaque expert dans `slots`.
+    /// `[E + 1]` bounds of the pairs of each expert in `slots`.
     offsets: Buffer,
-    /// `[rows·k]` couples `t·k + j` triés par expert.
+    /// `[rows·k]` pairs `t·k + j` sorted by expert.
     slots: Buffer,
-    /// `[rows·k, latent]` produits de sortie de chaque couple.
+    /// `[rows·k, latent]` output products of each pair.
     partial: Buffer,
 }
 
-/// Dimensions du MoE.
+/// Dimensions of the MoE.
 #[derive(Clone, Copy)]
 struct Dims {
     hidden: usize,
@@ -1163,7 +1163,7 @@ struct Dims {
     shared_inter: usize,
 }
 
-/// Géodésiques et MoE d'Olala sur Metal.
+/// Geodesics and MoE of Olala on Metal.
 pub(super) struct OlalaMoeMetal {
     executor: MetalExecutor,
     kernels: Kernels,
@@ -1171,21 +1171,21 @@ pub(super) struct OlalaMoeMetal {
     scale: f32,
     layers: Vec<Layer>,
     scratch: Scratch,
-    /// Lignes au plus par passe.
+    /// Maximum rows per pass.
     rows: usize,
-    /// Kernels rapides (sommes en arbre, un simdgroup par produit scalaire
-    /// des experts et du routeur) au lieu des kernels exacts.
+    /// Fast kernels (tree sums, one simdgroup per dot product
+    /// of the experts and the router) instead of the exact kernels.
     fast: bool,
-    /// Réorganisations identiques au bit (routeur, sortie des experts).
+    /// Bit-identical reorganizations (router, expert output).
     reorg: bool,
-    /// Mesure : seule l'étape `k` de [`Self::encode`] est encodée (géodésique,
-    /// routeur, down, entrée et sortie des experts, up, expert partagé,
-    /// géodésique finale, de 0 à 7).
+    /// Measurement: only step `k` of [`Self::encode`] is encoded (geodesic,
+    /// router, down, expert input and output, up, shared expert,
+    /// final geodesic, from 0 to 7).
     #[cfg(test)]
     pub(super) only: std::cell::Cell<Option<u32>>,
 }
 
-/// Convertit en bf16 si chaque valeur l'est exactement.
+/// Converts to bf16 if every value is exactly so.
 pub(super) fn exact_bf16(data: &[f32]) -> Option<Vec<u16>> {
     data.iter()
         .all(|v| v.to_bits() & 0xffff == 0)
@@ -1243,7 +1243,7 @@ impl Dims {
     fn new(c: &OlalaConfig) -> Result<Self> {
         if c.hidden > 2048 || c.experts > 1024 || c.top_k == 0 || c.top_k > 64 {
             return Err(InferError::Config(format!(
-                "olala Metal : hidden {}, experts {}, top_k {} non supportés",
+                "olala Metal: hidden {}, experts {}, top_k {} unsupported",
                 c.hidden, c.experts, c.top_k
             )));
         }
@@ -1305,12 +1305,12 @@ fn quant_kernels(
 }
 
 impl OlalaMoeMetal {
-    /// Charge les géodésiques et MoE de toutes les couches de `reference`,
-    /// intermédiaires dimensionnés pour `rows` tokens par passe.
+    /// Loads the geodesics and MoE of all layers of `reference`,
+    /// intermediates sized for `rows` tokens per pass.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de config, de lecture ou de compilation Metal.
+    /// Returns an error on a config, read or Metal compilation failure.
     pub(super) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
@@ -1453,19 +1453,19 @@ impl OlalaMoeMetal {
         })
     }
 
-    /// Experts choisis (indices croissants) et marge du routeur du dernier
-    /// bloc encodé, à lire après exécution du command buffer.
+    /// Chosen experts (ascending indices) and router margin of the last
+    /// encoded block, to be read after the command buffer has run.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un buffer est illisible.
+    /// Returns an error if a buffer is unreadable.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     pub(super) fn route(&self) -> Result<(Vec<usize>, f32)> {
         let k = self.dims.top_k;
-        // Les indices u32 relus comme f32 gardent leurs bits.
+        // The u32 indices read back as f32 keep their bits.
         let ids = read_f32_buffer(&self.scratch.ids, k)?;
         let weights = read_f32_buffer(&self.scratch.weights, k + 1)?;
         Ok((
@@ -1474,8 +1474,8 @@ impl OlalaMoeMetal {
         ))
     }
 
-    /// Entrée du routeur (sortie de la première géodésique), logits et σ du
-    /// dernier bloc encodé, pour diagnostiquer une bascule de routage.
+    /// Router input (output of the first geodesic), logits and σ of the
+    /// last encoded block, to diagnose a routing flip.
     #[cfg(test)]
     pub(super) fn router_trace(&self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         let e = self.dims.experts;
@@ -1488,9 +1488,9 @@ impl OlalaMoeMetal {
         ))
     }
 
-    /// Encode les embeddings normalisés des tokens `ids` (au plus
-    /// [`super::MAX_ROWS`], passés en `set_bytes`) depuis `table` (bf16
-    /// `[vocab, hidden]`) dans `out` `[ids.len(), hidden]`.
+    /// Encodes the normalized embeddings of tokens `ids` (at most
+    /// [`super::MAX_ROWS`], passed as `set_bytes`) from `table` (bf16
+    /// `[vocab, hidden]`) into `out` `[ids.len(), hidden]`.
     pub(super) fn encode_embed(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1529,14 +1529,14 @@ impl OlalaMoeMetal {
         dispatch(encoder, (rows, 1), 256);
     }
 
-    /// Encode la fin du bloc `layer` sur `rows` tokens : entrée `x` et sortie
-    /// `y` du mélangeur (`[rows, hidden]` f32) → résiduel de sortie `out`.
-    /// Chaque ligne refait le calcul d'un token seul, dans le même ordre f32.
+    /// Encodes the end of block `layer` over `rows` tokens: input `x` and output
+    /// `y` of the mixer (`[rows, hidden]` f32) → output residual `out`.
+    /// Each row redoes the computation of a single token, in the same f32 order.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'existe pas, si `rows` dépasse la
-    /// capacité ou sur encodage d'un matmul.
+    /// Returns an error if `layer` does not exist, if `rows` exceeds the
+    /// capacity or on a matmul encoding failure.
     pub(super) fn encode(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1550,14 +1550,14 @@ impl OlalaMoeMetal {
         let s = &self.scratch;
         if rows == 0 || rows > self.rows {
             return Err(InferError::Shape(format!(
-                "olala Metal : {rows} lignes pour une capacité de {}",
+                "olala Metal: {rows} rows for a capacity of {}",
                 self.rows
             )));
         }
         let w = self
             .layers
             .get(layer)
-            .ok_or_else(|| InferError::Config(format!("olala Metal : couche {layer} absente")))?;
+            .ok_or_else(|| InferError::Config(format!("olala Metal: layer {layer} missing")))?;
         if self.step(0) {
             self.encode_geodesic(encoder, [x, y, y, &s.mid], false, w.geo[0], layer, rows);
         }
@@ -1571,8 +1571,8 @@ impl OlalaMoeMetal {
         if self.step(2) {
             matmul(&s.mid, d.hidden, &w.down, &s.latent)?;
         }
-        // Morceau de plusieurs lignes : couples regroupés par expert, poids
-        // lus une fois par morceau ; mêmes sommes que le chemin par ligne.
+        // Multi-row chunk: pairs grouped by expert, weights
+        // read once per chunk; same sums as the per-row path.
         let grouped = self.fast && rows > 1 && d.latent <= 512 && d.inter <= 1024;
         if self.step(3) {
             self.encode_experts_in(encoder, w, rows, grouped);
@@ -1604,8 +1604,8 @@ impl OlalaMoeMetal {
         Ok(())
     }
 
-    /// Routeur : experts choisis `ids`, poids et marge `weights`, logits et σ
-    /// dans `trace` (rapide, réorganisé exact ou exact).
+    /// Router: chosen experts `ids`, weights and margin `weights`, logits and σ
+    /// in `trace` (fast, exact reorganized or exact).
     fn encode_router(&self, encoder: &ComputeCommandEncoderRef, w: &Layer, rows: usize) {
         let (d, s) = (self.dims, &self.scratch);
         let dims = [d.hidden as u32, d.experts as u32, d.top_k as u32];
@@ -1637,8 +1637,8 @@ impl OlalaMoeMetal {
         dispatch(encoder, (rows, 1), 32);
     }
 
-    /// Entrée des experts choisis `h` : regroupée par expert (`grouped`), ou
-    /// par ligne (un simdgroup par sortie en rapide, un thread sinon).
+    /// Input of the chosen experts `h`: grouped by expert (`grouped`), or
+    /// per row (one simdgroup per output in fast mode, one thread otherwise).
     fn encode_experts_in(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1715,8 +1715,8 @@ impl OlalaMoeMetal {
         );
     }
 
-    /// Sortie des experts, somme pondérée dans `routed_latent` : regroupée,
-    /// réorganisée exacte par `(t, j, c)`, ou par ligne.
+    /// Output of the experts, weighted sum in `routed_latent`: grouped,
+    /// exact reorganized by `(t, j, c)`, or per row.
     fn encode_experts_out(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1793,13 +1793,13 @@ impl OlalaMoeMetal {
         dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
     }
 
-    /// Experts regroupés exacts : réorganisation sans réductions rapides, sur
-    /// un morceau de plusieurs lignes.
+    /// Exact grouped experts: reorganization without fast reductions, over
+    /// a multi-row chunk.
     fn seq_grouped(&self, rows: usize) -> bool {
         self.reorg && !self.fast && rows > 1
     }
 
-    /// Couples (ligne, rang) regroupés par expert dans `offsets`/`slots`.
+    /// (row, rank) pairs grouped by expert in `offsets`/`slots`.
     fn encode_group(&self, encoder: &ComputeCommandEncoderRef, rows: usize) {
         let (d, s) = (self.dims, &self.scratch);
         encoder.set_compute_pipeline_state(&self.kernels.group);
@@ -1808,8 +1808,8 @@ impl OlalaMoeMetal {
         dispatch(encoder, (1, 1), 256);
     }
 
-    /// Vrai si l'étape `k` de [`Self::encode`] est encodée : toujours, sauf
-    /// en mesure par étape (champ `only` des tests).
+    /// True if step `k` of [`Self::encode`] is encoded: always, except
+    /// in per-step measurement (`only` field of the tests).
     fn step(&self, k: u32) -> bool {
         #[cfg(test)]
         if let Some(only) = self.only.get() {

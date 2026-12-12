@@ -1,53 +1,53 @@
-//! K/V en buffers « placement sparse » Metal 4 : un buffer privé virtuel,
-//! dimensionné au contexte maximal, dont seules les tuiles mappées sur un heap
-//! de type placement occupent de la mémoire.
+//! K/V in Metal 4 "sparse placement" buffers: a virtual private buffer,
+//! sized to the maximum context, where only the tiles mapped onto a
+//! placement heap occupy memory.
 //!
-//! Fondation seule (A1) : rien n'est encore branché sur le prefill ni sur le
-//! decode, et `SARAGOSSA_RUST_KV_SPARSE` n'est lu par personne.
+//! Foundation only (A1): nothing is wired to the prefill or the
+//! decode yet, and `SARAGOSSA_RUST_KV_SPARSE` is read by nobody.
 //!
-//! # Synchronisation
+//! # Synchronization
 //!
-//! Les mappings passent par une `MTL4CommandQueue` propre au pool. Chaque lot
-//! d'opérations est suivi d'un signal monotone d'un `MTLSharedEvent`, puis
-//! d'une attente CPU bornée (`waitUntilSignaledValue:timeoutMS:`) : une
-//! commande soumise ensuite sur une file classique voit donc le mapping. Les
-//! changements de mapping sont sérialisés par le verrou du pool.
+//! Mappings go through an `MTL4CommandQueue` owned by the pool. Each batch
+//! of operations is followed by a monotonic signal of an `MTLSharedEvent`, then
+//! by a bounded CPU wait (`waitUntilSignaledValue:timeoutMS:`): a
+//! command submitted afterwards on a classic queue therefore sees the mapping. The
+//! mapping changes are serialized by the pool lock.
 //!
-//! Un unmap exige une preuve de fin d'usage ([`UseProof`]) : un
-//! `(MTLSharedEvent, valeur)` que l'appelant a signalé sur sa file classique
-//! après les dernières commandes qui lisent ou écrivent les tuiles retirées.
-//! Ordre : attente de la preuve, unmap, confirmation MTL4, recyclage. Tout
-//! échec (preuve absente, timeout, confirmation manquante) laisse les tuiles
-//! hors de la liste libre : une tuile peut-être encore lue ne sert jamais à un
-//! autre buffer. Une preuve qui expire empoisonne le buffer : le drop le perd
-//! au lieu de se fier à une preuve plus ancienne.
+//! An unmap requires a proof of end of use ([`UseProof`]): an
+//! `(MTLSharedEvent, value)` that the caller signaled on its classic queue
+//! after the last commands that read or write the removed tiles.
+//! Order: wait for the proof, unmap, MTL4 confirmation, recycling. Any
+//! failure (missing proof, timeout, missing confirmation) leaves the tiles
+//! out of the free list: a tile that may still be read never serves another
+//! buffer. A proof that expires poisons the buffer: the drop leaks it
+//! instead of trusting an older proof.
 //!
-//! **Toute soumission qui lie le buffer est suivie d'un
-//! [`SparseKvBuffer::record_use`]** avec une preuve signalée après elle : le
-//! drop recycle sur la dernière preuve connue, et recyclerait à tort des
-//! tuiles qu'une commande non déclarée lit encore.
+//! **Every submission that binds the buffer is followed by a
+//! [`SparseKvBuffer::record_use`]** with a proof signaled after it: the
+//! drop recycles on the last known proof, and would wrongly recycle
+//! tiles that an undeclared command still reads.
 //!
-//! # Contrats pour le branchement (A2)
+//! # Contracts for the wiring (A2)
 //!
-//! - **Snapshots.** Une vue (lignes `0..n`) suit le contrat de vivacité de
-//!   [`super::shared_rows::SharedRows`] : on n'écrit jamais sous une vue vivante. Un
-//!   prolongement n'écrit en place qu'au-delà de toutes les vues vivantes du
-//!   buffer ; sinon il recopie.
-//! - **Mapping avant écriture.** [`SparseKvBuffer::ensure_rows`] précède
-//!   chaque soumission qui écrit, marge spéculative comprise (lignes de
-//!   vérification MTP/DFlash), et pas seulement le prefill : la capacité
-//!   virtuelle ne garantit pas qu'une ligne est mappée.
-//! - **Écritures CPU.** Les chemins qui écrivent le K/V par `contents()`
-//!   (segments CPU recopiés dans `prefill/resident.rs`, append bf16 de
-//!   `decode_resident/attention.rs`) sont exclus de l'éligibilité sparse ; le
-//!   seul accès CPU passe par [`super::transfer`].
-//! - **Données recyclées.** Une tuile recyclée n'est pas remise à zéro : toute
-//!   ligne est écrite avant d'être lue.
-//! - **Résidence.** [`SparseKvBuffer::use_heaps`] s'appelle sur chaque encodeur
-//!   compute qui lie le buffer. Le choix contre un residency set (qui couvrirait
-//!   aussi les blits) se tranche en A2, mesure à l'appui.
-//! - **Mémoire.** Recycler une tuile ne rend pas de RAM tant que son heap vit :
-//!   seule la destruction d'un heap vide la rend.
+//! - **Snapshots.** A view (rows `0..n`) follows the liveness contract of
+//!   [`super::shared_rows::SharedRows`]: nothing is ever written under a live view. An
+//!   extension only writes in place beyond all the live views of the
+//!   buffer; otherwise it copies.
+//! - **Mapping before writing.** [`SparseKvBuffer::ensure_rows`] precedes
+//!   every submission that writes, speculative margin included (MTP/DFlash
+//!   verification rows), and not only the prefill: the virtual
+//!   capacity does not guarantee that a row is mapped.
+//! - **CPU writes.** The paths that write the K/V through `contents()`
+//!   (CPU segments copied in `prefill/resident.rs`, bf16 append of
+//!   `decode_resident/attention.rs`) are excluded from sparse eligibility; the
+//!   only CPU access goes through [`super::transfer`].
+//! - **Recycled data.** A recycled tile is not zeroed: every
+//!   row is written before being read.
+//! - **Residency.** [`SparseKvBuffer::use_heaps`] is called on each compute
+//!   encoder that binds the buffer. The choice against a residency set (which would also cover
+//!   the blits) is settled in A2, backed by measurements.
+//! - **Memory.** Recycling a tile does not return RAM while its heap lives:
+//!   only destroying an empty heap returns it.
 
 use super::*;
 use crate::memory_guard::{MemoryGuard, MemoryReservation};
@@ -57,51 +57,51 @@ use metal::objc::{Message, MessageArguments};
 use metal::{DeviceRef, Heap, HeapRef, MTLHeapType, MTLStorageMode, NSRange, SharedEvent};
 use std::sync::Arc;
 
-/// Taille d'un heap placement : 256 Mio, soit 4096 tuiles de 64 Kio. Assez
-/// grand pour amortir la création d'un heap, assez petit pour que la
-/// destruction d'un heap vide rende la RAM par paliers modérés. Pas de flag de
-/// réglage avant la télémétrie de A2.
+/// Size of a placement heap: 256 MiB, i.e. 4096 tiles of 64 KiB. Large enough
+/// to amortize heap creation, small enough that
+/// destroying an empty heap returns RAM in moderate steps. No tuning
+/// flag before the A2 telemetry.
 const HEAP_BYTES: u64 = 256 << 20;
-/// `MTLSparsePageSize64` : tuiles de 64 Kio, mesurées par la sonde sur M5 Max.
+/// `MTLSparsePageSize64`: 64 KiB tiles, measured by the probe on M5 Max.
 const SPARSE_PAGE_SIZE_64: i64 = 102;
 /// `MTLSparseTextureMappingModeMap` / `Unmap`.
 const MAPPING_MODE_MAP: NSUInteger = 0;
 const MAPPING_MODE_UNMAP: NSUInteger = 1;
-/// Attente CPU bornée d'un mapping ou d'une preuve de fin d'usage. Un mapping
-/// mesuré prend 1,65 ms par Gio : 5 s ne se dépassent que sur un GPU bloqué.
+/// Bounded CPU wait for a mapping or a proof of end of use. A measured mapping
+/// takes 1.65 ms per GiB: 5 s is only exceeded on a stuck GPU.
 const WAIT_TIMEOUT_MS: u64 = 5_000;
 
 /// `MTL4UpdateSparseBufferMappingOperation` (MTL4CommandQueue.h, macOS 26.0).
 #[repr(C)]
 struct MappingOperation {
     mode: NSUInteger,
-    /// Plage du buffer, en tuiles.
+    /// Range of the buffer, in tiles.
     buffer_range: NSRange,
-    /// Première tuile du heap, ignorée pour un unmap.
+    /// First tile of the heap, ignored for an unmap.
     heap_offset: NSUInteger,
 }
 
-/// `object` répond-il à `selector` (`respondsToSelector:` de `NSObject`) ?
-#[expect(unsafe_code, reason = "respondsToSelector: via le runtime ObjC")]
+/// Does `object` respond to `selector` (`respondsToSelector:` of `NSObject`)?
+#[expect(unsafe_code, reason = "respondsToSelector: through the ObjC runtime")]
 fn responds(object: *mut Object, selector: Sel) -> bool {
     if object.is_null() {
         return false;
     }
-    // SAFETY: `object` est un objet ObjC vivant non nul (contrat de
-    // l'appelant) ; `respondsToSelector:` prend un `SEL` et rend un `BOOL`.
+    // SAFETY: `object` is a live non-null ObjC object (caller
+    // contract); `respondsToSelector:` takes a `SEL` and returns a `BOOL`.
     let answer = unsafe {
         (*object).send_message::<_, BOOL>(Sel::register("respondsToSelector:"), (selector,))
     };
     answer.is_ok_and(|answer| answer == YES)
 }
 
-/// Envoie `selector` à `object` s'il y répond (testé à chaque appel).
+/// Sends `selector` to `object` if it responds (tested on every call).
 ///
 /// # Safety
 ///
-/// `object` est nul ou un objet ObjC vivant, et `A`, `R` correspondent
-/// exactement aux arguments et au retour de `selector`.
-#[expect(unsafe_code, reason = "envoi ObjC typé par l'appelant")]
+/// `object` is null or a live ObjC object, and `A`, `R` match
+/// exactly the arguments and the return of `selector`.
+#[expect(unsafe_code, reason = "ObjC send typed by the caller")]
 unsafe fn send<A: MessageArguments, R: std::any::Any>(
     object: *mut Object,
     selector: &str,
@@ -110,19 +110,19 @@ unsafe fn send<A: MessageArguments, R: std::any::Any>(
     let sel = Sel::register(selector);
     if !responds(object, sel) {
         return Err(InferError::Metal(format!(
-            "sélecteur Metal {selector} indisponible"
+            "Metal selector {selector} unavailable"
         )));
     }
-    // SAFETY: objet vivant non nul (vérifié par `responds`) ; signature
-    // garantie par l'appelant.
+    // SAFETY: live non-null object (checked by `responds`); signature
+    // guaranteed by the caller.
     unsafe { (*object).send_message(sel, args) }
         .map_err(|error| InferError::Metal(format!("{selector} : {error:?}")))
 }
 
-/// Taille de tuile en octets si `device` sait créer des buffers placement
-/// sparse (`supportsPlacementSparse`, annoté macOS 26.4) et une file Metal 4 ;
-/// `None` sinon. Chaque sélecteur est testé avant d'être appelé.
-#[expect(unsafe_code, reason = "sélecteurs Metal 4 absents de metal-rs 0.29")]
+/// Tile size in bytes if `device` can create sparse placement
+/// buffers (`supportsPlacementSparse`, annotated macOS 26.4) and a Metal 4 queue;
+/// `None` otherwise. Each selector is tested before being called.
+#[expect(unsafe_code, reason = "Metal 4 selectors absent from metal-rs 0.29")]
 pub(crate) fn supports(device: &DeviceRef) -> Option<u64> {
     let raw = device.as_ptr().cast::<Object>();
     let creates = [
@@ -131,13 +131,13 @@ pub(crate) fn supports(device: &DeviceRef) -> Option<u64> {
     ]
     .into_iter()
     .all(|selector| responds(raw, Sel::register(selector)));
-    // SAFETY: `raw` est le `id<MTLDevice>` vivant de `device` ; propriété
-    // `BOOL` en lecture seule.
+    // SAFETY: `raw` is the live `id<MTLDevice>` of `device`; read-only
+    // `BOOL` property.
     let supported = unsafe { send::<_, BOOL>(raw, "supportsPlacementSparse", ()) };
     if !creates || !supported.is_ok_and(|supported| supported == YES) {
         return None;
     }
-    // SAFETY: idem ; `MTLSparsePageSize` est un `NSInteger`, le retour un
+    // SAFETY: same; `MTLSparsePageSize` is an `NSInteger`, the return an
     // `NSUInteger`.
     let tile = unsafe {
         send::<_, NSUInteger>(
@@ -147,17 +147,17 @@ pub(crate) fn supports(device: &DeviceRef) -> Option<u64> {
         )
     }
     .ok()?;
-    // Le heap doit contenir un nombre entier de tuiles.
+    // The heap must hold a whole number of tiles.
     (tile > 0 && HEAP_BYTES.is_multiple_of(tile)).then_some(tile)
 }
 
-/// Attend au plus `timeout_ms` que `event` atteigne `value`.
+/// Waits at most `timeout_ms` for `event` to reach `value`.
 #[expect(
     unsafe_code,
     reason = "waitUntilSignaledValue: absent de metal-rs 0.29"
 )]
 fn wait_signaled(event: &SharedEvent, value: u64, timeout_ms: u64) -> bool {
-    // SAFETY: `id<MTLSharedEvent>` vivant ; arguments `uint64_t`, retour
+    // SAFETY: `id<MTLSharedEvent>` live; arguments `uint64_t`, return
     // `BOOL` (macOS 12).
     let reached = unsafe {
         send::<_, BOOL>(
@@ -168,24 +168,27 @@ fn wait_signaled(event: &SharedEvent, value: u64, timeout_ms: u64) -> bool {
     };
     match reached {
         Ok(reached) => reached == YES,
-        // Sélecteur absent : pas d'attente, seulement l'état courant.
+        // Selector absent: no wait, only the current state.
         Err(_) => event.signaled_value() >= value,
     }
 }
 
-/// `id<MTL4CommandQueue>` possédé (+1 de `newMTL4CommandQueue`).
+/// Owned `id<MTL4CommandQueue>` (+1 from `newMTL4CommandQueue`).
 struct Mtl4Queue(*mut Object);
 
-// SAFETY: une file Metal est utilisable depuis n'importe quel thread, et le
-// pool sérialise en plus tous ses appels derrière son verrou.
-#[expect(unsafe_code, reason = "file Metal 4 brute, thread-safe côté Metal")]
+// SAFETY: a Metal queue is usable from any thread, and the
+// pool also serializes all its calls behind its lock.
+#[expect(
+    unsafe_code,
+    reason = "raw Metal 4 queue, thread-safe on the Metal side"
+)]
 unsafe impl Send for Mtl4Queue {}
 
 impl Mtl4Queue {
     #[expect(unsafe_code, reason = "newMTL4CommandQueue absent de metal-rs 0.29")]
     fn new(device: &DeviceRef) -> Result<Self> {
-        // SAFETY: device vivant ; le retour est un objet +1 (ou nil) dont
-        // `Self` prend la propriété.
+        // SAFETY: live device; the return is a +1 object (or nil) of which
+        // `Self` takes ownership.
         let queue = Self(unsafe {
             send::<_, *mut Object>(device.as_ptr().cast::<Object>(), "newMTL4CommandQueue", ())?
         });
@@ -199,7 +202,7 @@ impl Mtl4Queue {
             Ok(queue)
         } else {
             Err(InferError::Metal(
-                "file Metal 4 sans mapping sparse".to_string(),
+                "Metal 4 queue without sparse mapping".to_string(),
             ))
         }
     }
@@ -215,10 +218,10 @@ impl Mtl4Queue {
             return Ok(());
         }
         let heap = heap.map_or(std::ptr::null_mut(), |heap| heap.as_ptr().cast::<Object>());
-        // SAFETY: file vivante ; buffer placement sparse vivant ; heap
-        // placement vivant, ou nil pour des unmaps seuls (autorisé par
-        // l'en-tête) ; `ops` est un tableau C de `ops.len()` structures au
-        // layout de l'en-tête, lu pendant l'appel seulement.
+        // SAFETY: live queue; live sparse placement buffer; live placement
+        // heap, or nil for unmaps only (allowed by the
+        // header); `ops` is a C array of `ops.len()` structures with the
+        // layout of the header, read during the call only.
         unsafe {
             send::<_, ()>(
                 self.0,
@@ -235,7 +238,7 @@ impl Mtl4Queue {
 
     #[expect(unsafe_code, reason = "signalEvent:value: de MTL4CommandQueue")]
     fn signal(&self, event: &SharedEvent, value: u64) -> Result<()> {
-        // SAFETY: file et événement vivants ; `(id<MTLEvent>, uint64_t)`.
+        // SAFETY: live queue and event; `(id<MTLEvent>, uint64_t)`.
         unsafe {
             send::<_, ()>(
                 self.0,
@@ -247,9 +250,9 @@ impl Mtl4Queue {
 }
 
 impl Drop for Mtl4Queue {
-    #[expect(unsafe_code, reason = "release de la file Metal 4 possédée")]
+    #[expect(unsafe_code, reason = "release of the owned Metal 4 queue")]
     fn drop(&mut self) {
-        // SAFETY: rend l'unique référence +1 prise à la création (nul : rien).
+        // SAFETY: returns the single +1 reference taken at creation (null: nothing).
         drop(unsafe { send::<_, ()>(self.0, "release", ()) });
     }
 }
@@ -261,7 +264,7 @@ fn new_placement_heap(device: &DeviceRef, bytes: u64) -> Result<Heap> {
     descriptor.set_storage_mode(MTLStorageMode::Private);
     descriptor.set_heap_type(MTLHeapType::Placement);
     let raw_descriptor = descriptor.as_ptr().cast::<Object>();
-    // SAFETY: descripteur vivant ; argument `MTLSparsePageSize` (`NSInteger`).
+    // SAFETY: live descriptor; argument `MTLSparsePageSize` (`NSInteger`).
     unsafe {
         send::<_, ()>(
             raw_descriptor,
@@ -269,8 +272,8 @@ fn new_placement_heap(device: &DeviceRef, bytes: u64) -> Result<Heap> {
             (SPARSE_PAGE_SIZE_64,),
         )?;
     }
-    // SAFETY: device et descripteur vivants ; retour +1 ou nil, vérifié avant
-    // la prise de propriété.
+    // SAFETY: live device and descriptor; +1 or nil return, checked before
+    // taking ownership.
     let raw = unsafe {
         send::<_, *mut Object>(
             device.as_ptr().cast::<Object>(),
@@ -280,13 +283,13 @@ fn new_placement_heap(device: &DeviceRef, bytes: u64) -> Result<Heap> {
     };
     if raw.is_null() {
         return Err(InferError::Metal(format!(
-            "heap placement de {bytes} octets refusé"
+            "placement heap of {bytes} bytes refused"
         )));
     }
-    // SAFETY: `raw` est un `id<MTLHeap>` +1 non nul dont `Heap` prend la
-    // propriété.
+    // SAFETY: `raw` is a non-null +1 `id<MTLHeap>` of which `Heap` takes
+    // ownership.
     let heap = unsafe { Heap::from_ptr(raw.cast()) };
-    // Le K/V vivant ne doit jamais être purgé sous pression mémoire.
+    // The live K/V must never be purged under memory pressure.
     heap.set_purgeable_state(MTLPurgeableState::NonVolatile);
     Ok(heap)
 }
@@ -296,9 +299,9 @@ fn new_placement_heap(device: &DeviceRef, bytes: u64) -> Result<Heap> {
     reason = "newBufferWithLength:options:placementSparsePageSize:"
 )]
 fn new_sparse_buffer(device: &DeviceRef, bytes: u64) -> Result<Buffer> {
-    // SAFETY: device vivant qui répond au sélecteur (vérifié par `supports`,
-    // préalable du pool) ; retour +1 ou nil, vérifié avant la prise de
-    // propriété. Le stockage privé est obligatoire pour un buffer sparse.
+    // SAFETY: live device that responds to the selector (checked by `supports`,
+    // a precondition of the pool); +1 or nil return, checked before taking
+    // ownership. Private storage is mandatory for a sparse buffer.
     let raw = unsafe {
         send::<_, *mut Object>(
             device.as_ptr().cast::<Object>(),
@@ -312,19 +315,19 @@ fn new_sparse_buffer(device: &DeviceRef, bytes: u64) -> Result<Buffer> {
     };
     if raw.is_null() {
         return Err(InferError::Metal(format!(
-            "buffer sparse de {bytes} octets refusé"
+            "sparse buffer of {bytes} bytes refused"
         )));
     }
-    // SAFETY: `raw` est un `id<MTLBuffer>` +1 non nul.
+    // SAFETY: `raw` is a non-null +1 `id<MTLBuffer>`.
     Ok(unsafe { Buffer::from_ptr(raw.cast()) })
 }
 
-/// `newBufferWithLength:options:` avec test de nil : metal-rs 0.29 construit
-/// sinon un wrapper non nul sur un retour nil.
+/// `newBufferWithLength:options:` with a nil test: metal-rs 0.29 otherwise builds
+/// a non-null wrapper on a nil return.
 ///
 /// # Errors
 ///
-/// Renvoie une erreur si Metal refuse le buffer.
+/// Returns an error if Metal refuses the buffer.
 #[expect(
     unsafe_code,
     reason = "retour nullable de newBufferWithLength:options:"
@@ -334,8 +337,8 @@ pub(crate) fn checked_buffer(
     bytes: u64,
     options: MTLResourceOptions,
 ) -> Result<Buffer> {
-    // SAFETY: device vivant ; `(NSUInteger, MTLResourceOptions)`, retour +1
-    // ou nil, vérifié avant la prise de propriété.
+    // SAFETY: live device; `(NSUInteger, MTLResourceOptions)`, +1 return
+    // or nil, checked before taking ownership.
     let raw = unsafe {
         send::<_, *mut Object>(
             device.as_ptr().cast::<Object>(),
@@ -345,30 +348,30 @@ pub(crate) fn checked_buffer(
     };
     if raw.is_null() {
         return Err(InferError::Metal(format!(
-            "buffer Metal de {} refusé : mémoire GPU insuffisante — quantification plus forte \
-             ou contexte plus court",
+            "Metal buffer of {} refused: insufficient GPU memory; use stronger quantization \
+             or a shorter context",
             crate::memory_guard::human_bytes(bytes)
         )));
     }
-    // SAFETY: `raw` est un `id<MTLBuffer>` +1 non nul.
+    // SAFETY: `raw` is a non-null +1 `id<MTLBuffer>`.
     Ok(unsafe { Buffer::from_ptr(raw.cast()) })
 }
 
-/// `newSharedEvent` avec test de nil (même raison que [`checked_buffer`]).
+/// `newSharedEvent` with a nil test (same reason as [`checked_buffer`]).
 #[expect(unsafe_code, reason = "retour nullable de newSharedEvent")]
 fn new_shared_event(device: &DeviceRef) -> Result<SharedEvent> {
-    // SAFETY: device vivant ; retour +1 ou nil, vérifié avant la prise de
-    // propriété.
+    // SAFETY: live device; +1 or nil return, checked before taking
+    // ownership.
     let raw =
         unsafe { send::<_, *mut Object>(device.as_ptr().cast::<Object>(), "newSharedEvent", ())? };
     if raw.is_null() {
-        return Err(InferError::Metal("événement partagé refusé".to_string()));
+        return Err(InferError::Metal("shared event refused".to_string()));
     }
-    // SAFETY: `raw` est un `id<MTLSharedEvent>` +1 non nul.
+    // SAFETY: `raw` is a non-null +1 `id<MTLSharedEvent>`.
     Ok(unsafe { SharedEvent::from_ptr(raw.cast()) })
 }
 
-/// Tuile `index` du heap rangé à `slot` dans le registre.
+/// Tile `index` of the heap stored at `slot` in the registry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tile {
     slot: usize,
@@ -378,16 +381,16 @@ struct Tile {
 #[derive(Debug)]
 struct HeapSlot<H> {
     heap: H,
-    /// Tuiles libres, triées en ordre décroissant : `pop` rend la plus basse,
-    /// ce qui garde des plages contiguës (un seul op de mapping par plage).
+    /// Free tiles, sorted in descending order: `pop` returns the lowest,
+    /// which keeps ranges contiguous (a single mapping op per range).
     free: Vec<u32>,
-    /// Tuiles prêtes à un buffer ou perdues (jamais recyclées).
+    /// Tiles ready for a buffer or lost (never recycled).
     used: u32,
-    /// Tuiles perdues : le heap ne doit jamais être libéré.
+    /// Lost tiles: the heap must never be freed.
     leaked: u32,
 }
 
-/// Registre des tuiles, sans appel Metal (testable sans GPU). `H` est le heap.
+/// Tile registry, with no Metal call (testable without a GPU). `H` is the heap.
 #[derive(Debug)]
 struct Ledger<H> {
     slots: Vec<Option<HeapSlot<H>>>,
@@ -421,7 +424,7 @@ impl<H> Ledger<H> {
         }
     }
 
-    /// Prend jusqu'à `count` tuiles libres, heaps les plus anciens d'abord.
+    /// Takes up to `count` free tiles, oldest heaps first.
     fn take(&mut self, count: usize, into: &mut Vec<Tile>) {
         for (slot, heap) in self.slots.iter_mut().enumerate() {
             let Some(heap) = heap else { continue };
@@ -445,8 +448,8 @@ impl<H> Ledger<H> {
         }
     }
 
-    /// Les tuiles restent comptées comme utilisées pour toujours : leur heap
-    /// n'est jamais détruit.
+    /// The tiles stay counted as used forever: their heap
+    /// is never destroyed.
     fn leak(&mut self, tiles: &[Tile]) {
         self.leaked_tiles += tiles.len() as u64;
         for tile in tiles {
@@ -456,8 +459,8 @@ impl<H> Ledger<H> {
         }
     }
 
-    /// Retire les heaps qui portent au moins une tuile perdue, pour que le
-    /// détenteur les garde à jamais.
+    /// Removes the heaps that carry at least one lost tile, so that the
+    /// holder keeps them forever.
     fn take_leaked_heaps(&mut self) -> Vec<H> {
         self.slots
             .iter_mut()
@@ -474,8 +477,8 @@ impl<H> Ledger<H> {
         self.heaps().map(|heap| u64::from(heap.used)).sum()
     }
 
-    /// Retire les heaps entièrement libres tant que la capacité libre dépasse
-    /// un heap : un seul heap libre reste pour la croissance suivante.
+    /// Removes the fully free heaps as long as the free capacity exceeds
+    /// one heap: a single free heap stays for the next growth.
     fn drain_empty_heaps(&mut self) -> Vec<H> {
         let mut drained = Vec::new();
         while self.free_tiles() > u64::from(self.tiles_per_heap) {
@@ -494,25 +497,25 @@ impl<H> Ledger<H> {
     }
 }
 
-/// Compteurs du pool (octets sauf mention).
+/// Pool counters (bytes unless noted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SparseKvStats {
     pub(crate) tile_bytes: u64,
-    /// Capacité virtuelle des buffers vivants (ou perdus) : aucune RAM.
+    /// Virtual capacity of the live (or lost) buffers: no RAM.
     pub(crate) virtual_bytes: u64,
-    /// Tuiles mappées par des buffers, perdues comprises.
+    /// Tiles mapped by buffers, lost ones included.
     pub(crate) mapped_tiles: u64,
-    /// Capacité des heaps détenus : ce que la RAM paie.
+    /// Capacity of the held heaps: what RAM pays for.
     pub(crate) heap_bytes: u64,
-    /// Capacité libre des heaps, réutilisable sans nouvelle allocation.
+    /// Free capacity of the heaps, reusable without a new allocation.
     pub(crate) free_bytes: u64,
-    /// Tuiles retirées à jamais (preuve absente, timeout, empoisonnement).
+    /// Tiles removed forever (missing proof, timeout, poisoning).
     pub(crate) leaked_tiles: u64,
 }
 
-/// Heap et sa réservation auprès de la garde mémoire, rendue avec lui.
-// ponytail: un heap écrit est compté deux fois (réservation et
-// `phys_footprint`) ; prudent, à compenser en A2 si la garde refuse trop tôt.
+/// A heap and its reservation with the memory guard, returned with it.
+// ponytail: a written heap is counted twice (reservation and
+// `phys_footprint`); conservative, to compensate in A2 if the guard refuses too early.
 struct PoolHeap {
     heap: Heap,
     _reservation: MemoryReservation,
@@ -522,14 +525,14 @@ struct PoolState {
     ledger: Ledger<PoolHeap>,
     queue: Mtl4Queue,
     event: SharedEvent,
-    /// Dernière valeur signalée sur `event` : strictement croissante.
+    /// Last value signaled on `event`: strictly increasing.
     event_value: u64,
     virtual_bytes: u64,
 }
 
 impl PoolState {
-    /// Signale la valeur suivante après les opérations déjà soumises et
-    /// l'attend, au plus `timeout_ms`.
+    /// Signals the next value after the operations already submitted and
+    /// waits for it, at most `timeout_ms`.
     fn confirm(&mut self, timeout_ms: u64) -> bool {
         self.event_value += 1;
         self.queue.signal(&self.event, self.event_value).is_ok()
@@ -539,12 +542,12 @@ impl PoolState {
 
 impl Drop for PoolState {
     fn drop(&mut self) {
-        // Une tuile perdue peut encore être lue par une commande en vol : son
-        // heap n'est jamais libéré, même quand le pool disparaît.
+        // A lost tile may still be read by an in-flight command: its
+        // heap is never freed, even when the pool goes away.
         let leaked = self.ledger.take_leaked_heaps();
         if !leaked.is_empty() {
             eprintln!(
-                "saragossa: pool K/V sparse détruit, {} heaps gardés (tuiles perdues)",
+                "saragossa: sparse K/V pool destroyed, {} heaps kept (lost tiles)",
                 leaked.len()
             );
         }
@@ -558,7 +561,7 @@ struct PoolShared {
     device: Device,
     tile_bytes: u64,
     guard: MemoryGuard,
-    /// Attente bornée des mappings et des preuves, lisible sans le verrou.
+    /// Bounded wait for the mappings and the proofs, readable without the lock.
     wait_timeout_ms: std::sync::atomic::AtomicU64,
     state: Mutex<PoolState>,
 }
@@ -572,29 +575,29 @@ impl PoolShared {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, PoolState>> {
         self.state
             .lock()
-            .map_err(|_| InferError::Metal("pool K/V sparse empoisonné".to_string()))
+            .map_err(|_| InferError::Metal("sparse K/V pool poisoned".to_string()))
     }
 }
 
-/// Pool de tuiles K/V, un par device : heaps placement partagés par toutes
-/// les couches, liste libre de tuiles, file MTL4 des mappings.
+/// Pool of K/V tiles, one per device: placement heaps shared by all
+/// layers, free list of tiles, MTL4 queue of the mappings.
 #[derive(Clone)]
 pub(crate) struct SparseKvPool {
     shared: Arc<PoolShared>,
 }
 
 impl SparseKvPool {
-    /// Pool vide : aucun heap avant le premier [`SparseKvBuffer::ensure_rows`].
-    /// Chaque nouveau heap est réservé auprès de `guard`.
+    /// Empty pool: no heap before the first [`SparseKvBuffer::ensure_rows`].
+    /// Each new heap is reserved with `guard`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le device ne gère pas le placement sparse.
+    /// Returns an error if the device does not support sparse placement.
     pub(crate) fn new(device: &DeviceRef, guard: MemoryGuard) -> Result<Self> {
         let tile_bytes = supports(device)
-            .ok_or_else(|| InferError::Metal("placement sparse indisponible".to_string()))?;
+            .ok_or_else(|| InferError::Metal("sparse placement unavailable".to_string()))?;
         let tiles_per_heap = u32::try_from(HEAP_BYTES / tile_bytes)
-            .map_err(|_| InferError::Metal("tuile sparse trop petite".to_string()))?;
+            .map_err(|_| InferError::Metal("sparse tile too small".to_string()))?;
         let state = PoolState {
             ledger: Ledger::new(tiles_per_heap),
             queue: Mtl4Queue::new(device)?,
@@ -613,11 +616,11 @@ impl SparseKvPool {
         })
     }
 
-    /// Instantané des compteurs.
+    /// Snapshot of the counters.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le verrou du pool est empoisonné.
+    /// Returns an error if the pool lock is poisoned.
     pub(crate) fn stats(&self) -> Result<SparseKvStats> {
         let state = self.shared.lock()?;
         let tile = self.shared.tile_bytes;
@@ -640,12 +643,12 @@ impl SparseKvPool {
         Ok(())
     }
 
-    /// Buffer virtuel de `capacity_rows` lignes de `row_bytes` octets, arrondi
-    /// à la tuile ; rien n'est mappé.
+    /// Virtual buffer of `capacity_rows` rows of `row_bytes` bytes, rounded up
+    /// to the tile; nothing is mapped.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la taille déborde ou si Metal refuse le buffer.
+    /// Returns an error if the size overflows or if Metal refuses the buffer.
     pub(crate) fn new_buffer(
         &self,
         capacity_rows: usize,
@@ -657,7 +660,7 @@ impl SparseKvPool {
             .and_then(|rows| rows.checked_mul(row_bytes))
             .and_then(|bytes| bytes.checked_next_multiple_of(tile))
             .filter(|bytes| *bytes > 0 && row_bytes > 0)
-            .ok_or_else(|| InferError::Dimension("buffer sparse vide ou trop grand".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("sparse buffer empty or too large".to_string()))?;
         let buffer = new_sparse_buffer(&self.shared.device, bytes)?;
         self.shared.lock()?.virtual_bytes += bytes;
         Ok(SparseKvBuffer {
@@ -673,33 +676,33 @@ impl SparseKvPool {
     }
 }
 
-/// Preuve de fin d'usage : `event` atteindra `value` quand les dernières
-/// commandes de l'appelant qui touchent le buffer seront terminées
-/// (`encode_signal_event` sur la file classique après elles).
+/// Proof of end of use: `event` will reach `value` when the last
+/// caller commands that touch the buffer are complete
+/// (`encode_signal_event` on the classic queue after them).
 #[derive(Clone, Debug)]
 pub(crate) struct UseProof {
     pub(crate) event: SharedEvent,
     pub(crate) value: u64,
 }
 
-/// Buffer K/V privé virtuel. Trois longueurs distinctes : capacité virtuelle
-/// ([`Self::capacity_rows`]), lignes mappées ([`Self::mapped_rows`]) et lignes
-/// valides ([`Self::valid_rows`], tenues par l'appelant).
+/// Private virtual K/V buffer. Three distinct lengths: virtual capacity
+/// ([`Self::capacity_rows`]), mapped rows ([`Self::mapped_rows`]) and
+/// valid rows ([`Self::valid_rows`], held by the caller).
 pub(crate) struct SparseKvBuffer {
     pool: Arc<PoolShared>,
     buffer: Buffer,
     row_bytes: u64,
     capacity_rows: usize,
     valid_rows: usize,
-    /// Tuile `i` du buffer → tuile du pool ; toujours un préfixe contigu.
+    /// Buffer tile `i` → pool tile; always a contiguous prefix.
     tiles: Vec<Tile>,
-    /// Mapping incertain après un échec : plus aucune opération, fuite au drop.
+    /// Uncertain mapping after a failure: no more operations, leak on drop.
     poisoned: bool,
     last_proof: Option<UseProof>,
 }
 
 impl SparseKvBuffer {
-    /// Buffer à lier (lecture ou écriture GPU des lignes mappées seulement).
+    /// Buffer to bind (GPU read or write of the mapped rows only).
     pub(crate) fn buffer(&self) -> &BufferRef {
         &self.buffer
     }
@@ -716,7 +719,7 @@ impl SparseKvBuffer {
         self.tiles.len() as u64 * self.pool.tile_bytes
     }
 
-    /// Lignes entières couvertes par les tuiles mappées, bornées à la capacité.
+    /// Whole rows covered by the mapped tiles, bounded by the capacity.
     pub(crate) fn mapped_rows(&self) -> usize {
         usize::try_from(self.mapped_bytes() / self.row_bytes)
             .map_or(self.capacity_rows, |rows| rows.min(self.capacity_rows))
@@ -726,15 +729,15 @@ impl SparseKvBuffer {
         self.poisoned
     }
 
-    /// Déclare `rows` lignes écrites et lisibles.
+    /// Declares `rows` rows written and readable.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si ces lignes ne sont pas toutes mappées.
+    /// Returns an error if these rows are not all mapped.
     pub(crate) fn set_valid_rows(&mut self, rows: usize) -> Result<()> {
         if rows > self.mapped_rows() {
             return Err(InferError::Dimension(format!(
-                "{rows} lignes valides pour {} mappées",
+                "{rows} valid rows for {} mapped",
                 self.mapped_rows()
             )));
         }
@@ -742,7 +745,7 @@ impl SparseKvBuffer {
         Ok(())
     }
 
-    /// Retient la preuve la plus récente pour le drop.
+    /// Retains the most recent proof for the drop.
     pub(crate) fn record_use(&mut self, proof: UseProof) {
         self.last_proof = Some(proof);
     }
@@ -753,32 +756,32 @@ impl SparseKvBuffer {
             .and_then(|rows| rows.checked_mul(self.row_bytes))
             .map(|bytes| bytes.div_ceil(self.pool.tile_bytes))
             .and_then(|tiles| usize::try_from(tiles).ok())
-            .ok_or_else(|| InferError::Dimension("lignes sparse trop nombreuses".to_string()))
+            .ok_or_else(|| InferError::Dimension("too many sparse rows".to_string()))
     }
 
     fn ensure_usable(&self) -> Result<()> {
         if self.poisoned {
             return Err(InferError::Metal(
-                "buffer K/V sparse empoisonné (mapping incertain)".to_string(),
+                "sparse K/V buffer poisoned (uncertain mapping)".to_string(),
             ));
         }
         Ok(())
     }
 
-    /// Mappe les tuiles des lignes `0..rows` qui ne le sont pas encore, puis
-    /// attend la confirmation MTL4 : une commande soumise ensuite peut les
-    /// écrire. Un nouveau heap est réservé auprès de la garde mémoire.
+    /// Maps the tiles of rows `0..rows` that are not yet, then
+    /// waits for the MTL4 confirmation: a command submitted afterwards may
+    /// write them. A new heap is reserved with the memory guard.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `rows` dépasse la capacité, si la garde ou Metal
-    /// refusent un heap, ou si la confirmation n'arrive pas : le buffer est
-    /// alors empoisonné et ses tuiles ne sont jamais recyclées.
+    /// Returns an error if `rows` exceeds the capacity, if the guard or Metal
+    /// refuse a heap, or if the confirmation does not arrive: the buffer is
+    /// then poisoned and its tiles are never recycled.
     pub(crate) fn ensure_rows(&mut self, rows: usize) -> Result<()> {
         self.ensure_usable()?;
         if rows > self.capacity_rows {
             return Err(InferError::Dimension(format!(
-                "{rows} lignes sparse pour une capacité de {}",
+                "{rows} sparse rows for a capacity of {}",
                 self.capacity_rows
             )));
         }
@@ -792,11 +795,11 @@ impl SparseKvBuffer {
         let mut taken = Vec::with_capacity(missing);
         state.ledger.take(missing, &mut taken);
         while taken.len() < missing {
-            // NOTE: la réservation vit avec le heap. Mesuré sur M5 Max : un heap
-            // placement n'entre dans `phys_footprint` qu'à la première écriture
-            // de ses tuiles, et sa destruction n'en sort qu'en différé
-            // (~0,5 s) ; une réservation rendue à la création laisserait
-            // passer plusieurs heaps contre un footprint encore nul.
+            // NOTE: the reservation lives with the heap. Measured on M5 Max: a placement
+            // heap only enters `phys_footprint` at the first write
+            // of its tiles, and its destruction only leaves it
+            // late (~0.5 s); a reservation returned at creation would let
+            // several heaps through against a still-null footprint.
             let heap = pool
                 .guard
                 .reserve_allocation(HEAP_BYTES)
@@ -810,7 +813,7 @@ impl SparseKvBuffer {
             match heap {
                 Ok(heap) => state.ledger.add_heap(heap),
                 Err(error) => {
-                    // Jamais mappées : elles retournent sans risque au pool.
+                    // Never mapped: they return to the pool without risk.
                     state.ledger.recycle(&taken);
                     drop(state.ledger.drain_empty_heaps());
                     return Err(error);
@@ -831,7 +834,7 @@ impl SparseKvBuffer {
                 Some(slot) => state
                     .queue
                     .update(&self.buffer, Some(&slot.heap.heap), &[op]),
-                None => Err(InferError::Metal("tuile sparse sans heap".to_string())),
+                None => Err(InferError::Metal("sparse tile without heap".to_string())),
             });
         }
         let timeout_ms = pool.timeout_ms();
@@ -840,22 +843,22 @@ impl SparseKvBuffer {
         if !confirmed {
             self.poison(&mut state);
             return Err(InferError::Metal(format!(
-                "mapping sparse non confirmé en {timeout_ms} ms"
+                "sparse mapping not confirmed within {timeout_ms} ms"
             )));
         }
         Ok(())
     }
 
-    /// Rend les tuiles au-delà de la ligne `row`, en gardant la tuile
-    /// partielle qui la contient. `quiesced` prouve que plus aucune commande
-    /// ne touche ces tuiles : elle est attendue (bornée) avant l'unmap. Sans
-    /// tuile à rendre, seule la longueur valide change.
+    /// Returns the tiles beyond row `row`, keeping the partial tile
+    /// that contains it. `quiesced` proves that no command
+    /// touches these tiles anymore: it is awaited (bounded) before the unmap. With no
+    /// tile to return, only the valid length changes.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le buffer est empoisonné, ou si la preuve ou la
-    /// confirmation de l'unmap n'arrivent pas : le buffer est alors
-    /// empoisonné et ses tuiles perdues.
+    /// Returns an error if the buffer is poisoned, or if the proof or the
+    /// unmap confirmation do not arrive: the buffer is then
+    /// poisoned and its tiles lost.
     pub(crate) fn release_from(&mut self, row: usize, quiesced: UseProof) -> Result<()> {
         self.ensure_usable()?;
         let keep = self.tiles_for_rows(row)?;
@@ -866,16 +869,16 @@ impl SparseKvBuffer {
         }
         let pool = Arc::clone(&self.pool);
         let timeout_ms = pool.timeout_ms();
-        // Attente hors du verrou : un decode lent ne bloque pas les mappings
-        // des autres buffers.
+        // Wait outside the lock: a slow decode does not block the mappings
+        // of the other buffers.
         if !wait_signaled(&quiesced.event, quiesced.value, timeout_ms) {
-            // Une commande peut encore lire : aucune preuve plus ancienne ne
-            // doit servir au drop, qui perdra le buffer.
+            // A command may still read: no older proof
+            // may serve the drop, which will leak the buffer.
             self.last_proof = None;
             let mut state = pool.lock()?;
             self.poison(&mut state);
             return Err(InferError::Metal(format!(
-                "preuve de fin d'usage {} non atteinte en {timeout_ms} ms : buffer empoisonné",
+                "proof of end of use {} not reached within {timeout_ms} ms: buffer poisoned",
                 quiesced.value
             )));
         }
@@ -891,7 +894,7 @@ impl SparseKvBuffer {
         if submitted.is_err() || !state.confirm(timeout_ms) {
             self.poison(&mut state);
             return Err(InferError::Metal(format!(
-                "unmap sparse non confirmé en {timeout_ms} ms"
+                "sparse unmap not confirmed within {timeout_ms} ms"
             )));
         }
         let released = self.tiles.split_off(keep);
@@ -900,13 +903,13 @@ impl SparseKvBuffer {
         Ok(())
     }
 
-    /// Déclare les heaps des tuiles mappées sur `encoder`. À appeler sur chaque
-    /// encodeur compute qui lie [`Self::buffer`]. Un encodeur blit n'a pas
-    /// d'équivalent : un residency set tranchera en A2.
+    /// Declares the heaps of the mapped tiles on `encoder`. To call on each
+    /// compute encoder that binds [`Self::buffer`]. A blit encoder has no
+    /// equivalent: a residency set will settle it in A2.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le verrou du pool est empoisonné.
+    /// Returns an error if the pool lock is poisoned.
     pub(crate) fn use_heaps(&self, encoder: &ComputeCommandEncoderRef) -> Result<()> {
         let state = self.pool.lock()?;
         let mut slots: Vec<usize> = self.tiles.iter().map(|tile| tile.slot).collect();
@@ -920,20 +923,20 @@ impl SparseKvBuffer {
         Ok(())
     }
 
-    /// Empoisonne le buffer : ses tuiles ne reviendront jamais au pool.
+    /// Poisons the buffer: its tiles will never return to the pool.
     fn poison(&mut self, state: &mut PoolState) {
         self.poisoned = true;
         state.ledger.leak(&self.tiles);
         self.tiles.clear();
     }
 
-    /// Perd le buffer et ses tuiles : l'objet `MTLBuffer` n'est jamais rendu,
-    /// donc ses mappings restent valides pour une commande encore en vol.
+    /// Leaks the buffer and its tiles: the `MTLBuffer` object is never returned,
+    /// so its mappings stay valid for a command still in flight.
     fn leak(&mut self, reason: &str) {
         let tiles = self.tiles.len();
-        // Un verrou empoisonné est repris quand même : sans la marque `leaked`,
-        // la destruction du dernier pool libérerait des heaps encore mappés par
-        // ce buffer. Marquer des tuiles perdues ne peut pas aggraver l'état.
+        // A poisoned lock is recovered anyway: without the `leaked` mark,
+        // destroying the last pool would free heaps still mapped by
+        // this buffer. Marking tiles as lost cannot worsen the state.
         let mut state = self
             .pool
             .state
@@ -945,19 +948,19 @@ impl SparseKvBuffer {
         drop(state);
         self.tiles.clear();
         std::mem::forget(self.buffer.clone());
-        eprintln!("saragossa: buffer K/V sparse perdu ({reason}, {tiles} tuiles) : jamais recyclé");
+        eprintln!("saragossa: sparse K/V buffer leaked ({reason}, {tiles} tiles): never recycled");
     }
 }
 
 impl Drop for SparseKvBuffer {
     fn drop(&mut self) {
         if self.poisoned {
-            self.leak("empoisonné");
+            self.leak("poisoned");
             return;
         }
         if !self.tiles.is_empty() {
             let Some(proof) = self.last_proof.take() else {
-                self.leak("sans preuve de fin d'usage");
+                self.leak("no proof of end of use");
                 return;
             };
             if let Err(error) = self.release_from(0, proof) {
@@ -971,8 +974,8 @@ impl Drop for SparseKvBuffer {
     }
 }
 
-/// Découpe `tiles` en plages contiguës à la fois dans le buffer et dans un
-/// même heap : `(début dans tiles, plage)`.
+/// Splits `tiles` into ranges that are contiguous both in the buffer and in a
+/// single heap: `(start in tiles, range)`.
 fn contiguous_runs(tiles: &[Tile]) -> impl Iterator<Item = (usize, &[Tile])> {
     let mut start = 0;
     std::iter::from_fn(move || {

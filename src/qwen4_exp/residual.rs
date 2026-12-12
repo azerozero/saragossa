@@ -1,15 +1,15 @@
-//! Gated residual (« hyper-connections ») de `qwen4_exp`.
+//! Gated residual ("hyper-connections") of `qwen4_exp`.
 //!
-//! Avec `n = RMSNorm_groupée(H)` (groupes de `hidden`, gain `1 + w`) :
-//! `a = σ(W_up · SiLU(W_down·n / hc))`, `x = mean_flux(a ⊙ n)` ;
-//! injection `2σ(W_inject·n / hc)` ajoutée au résiduel **non normalisé** :
-//! `H′_s = H_s + inj_s · F(x)`. Le mixer final applique le même mélange sans
-//! injection (transformers `Qwen4ExpTextGatedResidual`, l. 994-1030).
+//! With `n = grouped_RMSNorm(H)` (groups of `hidden`, gain `1 + w`):
+//! `a = σ(W_up · SiLU(W_down·n / hc))`, `x = mean_stream(a ⊙ n)`;
+//! the injection `2σ(W_inject·n / hc)` is added to the **unnormalized**
+//! residual: `H′_s = H_s + inj_s · F(x)`. The final mixer applies the same mix
+//! without injection (transformers `Qwen4ExpTextGatedResidual`, l. 994-1030).
 
 use super::math::{linear, rms_norm_1p, sigmoid, silu};
 use crate::{Result, Tensor};
 
-/// Poids d'un gated residual (mixer final : `inject = None`).
+/// Weights of a gated residual (final mixer: `inject = None`).
 pub(crate) struct GatedResidual {
     pub(crate) norm: Vec<f32>,
     pub(crate) down: Tensor,
@@ -17,14 +17,14 @@ pub(crate) struct GatedResidual {
     pub(crate) inject: Option<Tensor>,
 }
 
-/// Entrée de branche `x` `[T, hidden]` et poids d'injection `[T, hc]`.
+/// Branch input `x` `[T, hidden]` and injection weights `[T, hc]`.
 pub(crate) struct Mixed {
     pub(crate) input: Tensor,
     pub(crate) inject: Option<Tensor>,
 }
 
 impl GatedResidual {
-    /// Mélange les `hc` flux de `h` (`[T, hc·hidden]`).
+    /// Mixes the `hc` streams of `h` (`[T, hc·hidden]`).
     pub(crate) fn mix(&self, h: &Tensor, hc: usize, hidden: usize, eps: f32) -> Result<Mixed> {
         let (tokens, width) = h.as_matrix()?;
         let normed = Tensor::from_vec(
@@ -56,7 +56,7 @@ impl GatedResidual {
     }
 }
 
-/// `H′_s = H_s + inj_s · F(x)` pour chaque flux `s`.
+/// `H′_s = H_s + inj_s · F(x)` for each stream `s`.
 pub(crate) fn combine(h: &Tensor, branch: &Tensor, inject: &Tensor, hc: usize) -> Result<Tensor> {
     let (tokens, width) = h.as_matrix()?;
     let hidden = width / hc;

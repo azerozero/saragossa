@@ -1,16 +1,16 @@
-//! Attention decode avec sinks appris (flint) contre l'oracle CPU, et
-//! équivalence bit à bit des variantes avec sink neutre et sans sink.
+//! Decode attention with learned sinks (flint) against the CPU oracle, and
+//! bit-for-bit equivalence of the neutral-sink and no-sink variants.
 
 use super::*;
 use crate::decoder::attention_probs_in_place;
 use crate::oracle::max_abs_diff;
 
-/// Géométrie flint : 32 têtes Q, 4 têtes KV (GQA 8), d = 128.
+/// Flint geometry: 32 Q heads, 4 KV heads (GQA 8), d = 128.
 const Q_HEADS: usize = 32;
 const KV_HEADS: usize = 4;
 const HEAD_DIM: usize = 128;
-/// Sink assez négatif pour un `exp` nul et un max inchangé, sans `-inf`
-/// (les kernels sont compilés en fast-math).
+/// Sink negative enough for a zero `exp` and an unchanged max, without `-inf`
+/// (the kernels are compiled with fast-math).
 const NEUTRAL_SINK: f32 = -1.0e30;
 
 fn try_state() -> Result<Option<DecodeResidentState>> {
@@ -26,8 +26,8 @@ fn pattern(len: usize, modulo: usize, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Sinks variés : l'un domine les scores (8,0) pour exercer le recalage du
-/// numérateur quand le sink relève le maximum.
+/// Varied sinks: one dominates the scores (8.0) to exercise the rescaling of the
+/// numerator when the sink raises the maximum.
 fn sinks() -> Vec<f32> {
     (0..Q_HEADS)
         .map(|head| {
@@ -47,8 +47,8 @@ fn bf16_round(values: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Oracle CPU : scores `q·k/√d` sur la fenêtre, probabilités par
-/// `attention_probs_in_place` (le noyau de l'oracle CPU flint), somme pondérée.
+/// CPU oracle: scores `q·k/√d` over the window, probabilities via
+/// `attention_probs_in_place` (the flint CPU oracle kernel), weighted sum.
 fn cpu_sink_attention(
     q: &[f32],
     keys: &[f32],
@@ -117,8 +117,8 @@ fn kv_state(
     Ok(kv)
 }
 
-/// Couvre le 2-passes d128 (fenêtre nulle, court et au-delà du seuil 2048) et
-/// fenêtré (fenêtre flint de 513 lignes), en f32 et bf16.
+/// Covers the d128 2-pass (null window, short and beyond the 2048 threshold) and
+/// windowed (flint window of 513 rows), in f32 and bf16.
 #[test]
 fn sink_attention_matches_cpu_oracle() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -138,21 +138,21 @@ fn sink_attention_matches_cpu_oracle() -> Result<()> {
             let gap = max_abs_diff(&got, &expected);
             assert!(
                 gap <= eps,
-                "len={len} fenêtre={window_start} {format:?}: écart {gap}"
+                "len={len} window={window_start} {format:?}: gap {gap}"
             );
         }
     }
     Ok(())
 }
 
-/// Fenêtre flint de 513 lignes : le 2-passes sur la vue décalée du KV (choisi
-/// en production pour d128/GQA 8) contre le naïf avec sink et l'oracle CPU.
-/// L'ordre de réduction diffère (partitions entrelacées) : tolérance, pas bits.
-// NOTE: Mesuré le 30 oct. 2026 (M5 Max, trois exécutions identiques) : pire
-// écart 1,72e-8 contre le naïf et 1,68e-8 contre le CPU, en f32 comme en bf16.
-// 1e-6 laisse ~60× de marge tout en restant assez serré pour qu'un décalage de
-// vue K/V faux (lignes hors fenêtre) se voie ; les 2e-5 du test en fenêtre
-// nulle couvrent 3 000 lignes et le sink dominant, pas ce cas.
+/// Flint window of 513 rows: the 2-pass on the shifted KV view (chosen
+/// in production for d128/GQA 8) against the naive with sink and the CPU oracle.
+/// The reduction order differs (interleaved partitions): tolerance, not bits.
+// NOTE: Measured on 30 Oct 2026 (M5 Max, three identical runs): worst
+// gap 1.72e-8 against the naive and 1.68e-8 against the CPU, in f32 and in bf16.
+// 1e-6 leaves ~60× of margin while staying tight enough for a wrong
+// K/V view shift (rows outside the window) to show; the 2e-5 of the null-window
+// test cover 3,000 rows and the dominant sink, not this case.
 #[test]
 fn windowed_two_pass_sink_matches_naive_and_cpu_oracle() -> Result<()> {
     let Some(state) = try_state()? else {
@@ -172,33 +172,33 @@ fn windowed_two_pass_sink_matches_naive_and_cpu_oracle() -> Result<()> {
             let got = kv.attention_decode_sink_two_pass(&case.q, window_start)?;
             let naive = kv.attention_decode_sink_naive(&case.q, window_start)?;
             let production = kv.attention_decode_windowed(&case.q, window_start)?;
-            // La production prend le 2-passes (bits identiques), sauf si un flag
-            // runtime la ramène au naïf : comparée alors à tolérance.
+            // Production takes the 2-pass (identical bits), unless a runtime flag
+            // brings it back to the naive: then compared with a tolerance.
             assert!(max_abs_diff(&production, &got) <= 1.0e-6);
             let to_naive = max_abs_diff(&got, &naive);
             let to_cpu = max_abs_diff(&got, &expected);
             assert!(
                 to_naive <= 1.0e-6 && to_cpu <= 1.0e-6,
-                "len={len} fenêtre={window_start} {format:?}: écart naïf {to_naive}, CPU {to_cpu}"
+                "len={len} window={window_start} {format:?}: naive gap {to_naive}, CPU {to_cpu}"
             );
         }
     }
     Ok(())
 }
 
-/// Un sink neutre réduit les kernels avec sink à l'arithmétique historique :
-/// `max(m, s) = m` et `+ exp(s - m) = + 0`. Les deux sorties sont égales bit à
-/// bit, et les kernels sans sink (source distincte, inchangée) le restent par
-/// construction pour Qwen et Gemma.
+/// A neutral sink reduces the sink kernels to the historical arithmetic:
+/// `max(m, s) = m` and `+ exp(s - m) = + 0`. The two outputs are bit-for-bit
+/// equal, and the no-sink kernels (distinct, unchanged source) remain so by
+/// construction for Qwen and Gemma.
 #[test]
 fn neutral_sink_is_bit_identical_to_historical_kernels() -> Result<()> {
     let Some(state) = try_state()? else {
         return Ok(());
     };
     let neutral = vec![NEUTRAL_SINK; Q_HEADS];
-    // 3000 ≥ seuil 2-passes (fenêtre nulle) ; fenêtre > 0 : l'historique est
-    // le naïf, comparé au naïf avec sink (le 2-passes fenêtré n'existe qu'avec
-    // sink et se compare à tolérance ci-dessus).
+    // 3000 ≥ 2-pass threshold (null window); window > 0: the historical is
+    // the naive, compared to the naive with sink (the windowed 2-pass only exists with
+    // sink and is compared with a tolerance above).
     for (len, window_start) in [(3000, 0), (600, 600 - 513)] {
         let case = case(len);
         for format in [KvFormat::F32, KvFormat::Bf16] {
@@ -215,18 +215,18 @@ fn neutral_sink_is_bit_identical_to_historical_kernels() -> Result<()> {
                     .iter()
                     .zip(&with_sink)
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "len={len} fenêtre={window_start} {format:?}: sink neutre ≠ historique"
+                "len={len} window={window_start} {format:?}: neutral sink ≠ historical"
             );
         }
     }
     Ok(())
 }
 
-/// Arène bornée à la fenêtre 513 (queue semée à la ligne 0, base tenue côté
-/// hôte) contre l'arène pleine : octets identiques en f32 et bf16, sur le
-/// choix de production (2-passes fenêtré), le naïf et le 2-passes forcés, à
-/// 512, 513 et 514 lignes, puis pendant un decode qui franchit la fenêtre
-/// (`base + 513`, `+ 1`, `+ 513`). Positions sous la base refusées.
+/// Arena bounded to the 513 window (tail seeded at row 0, base held on the
+/// host side) against the full arena: identical bytes in f32 and bf16, on the
+/// production choice (windowed 2-pass), the naive and the forced 2-pass, at
+/// 512, 513 and 514 rows, then during a decode that crosses the window
+/// (`base + 513`, `+ 1`, `+ 513`). Positions below the base refused.
 #[test]
 fn bounded_arena_matches_full_arena_bit_for_bit() -> Result<()> {
     const WINDOW: usize = 513;
@@ -288,14 +288,14 @@ fn bounded_arena_matches_full_arena_bit_for_bit() -> Result<()> {
                             &full.attention_decode_sink_naive(&case.q, window_start)?,
                             &bounded.attention_decode_sink_naive(&case.q, window_start)?,
                         ),
-                        "{label}: naïf"
+                        "{label}: naive"
                     );
                     assert!(
                         same(
                             &full.attention_decode_sink_two_pass(&case.q, window_start)?,
                             &bounded.attention_decode_sink_two_pass(&case.q, window_start)?,
                         ),
-                        "{label}: 2-passes"
+                        "{label}: 2-pass"
                     );
                 }
                 if step < decode {
@@ -332,7 +332,7 @@ fn sinks_refused_on_quantized_kv() -> Result<()> {
     let case = case(64);
     let sinks = sinks();
     let err = kv_state(&state, &case, 64, KvFormat::Q8, Some(&sinks))
-        .expect_err("sinks refusés sur KV quantifié");
+        .expect_err("sinks rejected on quantized KV");
     assert!(err.to_string().contains("sinks"), "{err}");
     Ok(())
 }

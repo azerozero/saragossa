@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "requiert un device Metal ; poids synthétiques uniquement"]
+#[ignore = "requires a Metal device; synthetic weights only"]
 fn dense_bf16_qmv_matches_f32() -> Result<()> {
     let executor = MetalExecutor::new()?;
     for (out_dim, in_dim) in [(3, 35), (8, 512)] {
@@ -70,23 +70,23 @@ fn dense_bf16_qmv_matches_f32() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requiert Metal avec GEMM NA et SARAGOSSA_RUST_DENSE_BF16_GEMM actif (défaut) ; poids synthétiques"]
+#[ignore = "requires Metal with NA GEMM and SARAGOSSA_RUST_DENSE_BF16_GEMM active (default); synthetic weights"]
 fn dense_bf16_prefill_gemm_matches_f32() -> Result<()> {
-    // Hors portée `DenseBf16X1Scope` (tête MTP, drafter, Gemma, quantifiés) :
-    // GEMM hi + lo par défaut.
+    // Outside the `DenseBf16X1Scope` scope (MTP head, drafter, Gemma, quantized):
+    // hi + lo GEMM by default.
     dense_bf16_prefill_matches_f32("gemm_nax_bf16_nt_tiled_x2")
 }
 
 #[test]
-#[ignore = "requiert Metal avec GEMM NA ; poids synthétiques"]
+#[ignore = "requires Metal with NA GEMM; synthetic weights"]
 fn dense_bf16_prefill_x1_scope_rounds_activation_once() -> Result<()> {
-    // Couches du prefill résident Qwen dense bf16 : GEMM à un produit.
+    // Layers of the resident Qwen dense bf16 prefill: single-product GEMM.
     let _scope = crate::runtime_flags::DenseBf16X1Scope::enter(true);
     dense_bf16_prefill_matches_f32("gemm_nax_bf16_nt_bn128")
 }
 
 #[test]
-#[ignore = "requiert Metal avec GEMM NA ; poids synthétiques"]
+#[ignore = "requires Metal with NA GEMM; synthetic weights"]
 fn decision_dense_bf16_gemm_rounds_activation_once() -> Result<()> {
     crate::runtime_flags::with_decision_noncausal(|| {
         dense_bf16_prefill_matches_f32("gemm_nax_bf16_nt_bn128")
@@ -94,7 +94,7 @@ fn decision_dense_bf16_gemm_rounds_activation_once() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requiert Metal avec GEMM NA ; kill-switch isolé en sous-processus ; poids synthétiques"]
+#[ignore = "requires Metal with NA GEMM; kill-switch isolated in a subprocess; synthetic weights"]
 fn dense_bf16_prefill_kill_switch_selects_qmv(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "SARAGOSSA_TEST_DENSE_BF16_PREFILL_QMV_CHILD";
@@ -102,8 +102,9 @@ fn dense_bf16_prefill_kill_switch_selects_qmv(
         dense_bf16_prefill_matches_f32("dense_qmv_rhs_bf16_f32")?;
         return Ok(());
     }
-    // Le flag est mémorisé par OnceLock : l'isoler sans modifier l'environnement
-    // des autres tests, même si le processus parent a déjà sélectionné le GEMM.
+    // The flag is memoized by OnceLock: isolate it without changing the
+    // environment of the other tests, even if the parent process has already
+    // selected the GEMM.
     let output = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -123,11 +124,11 @@ fn dense_bf16_prefill_kill_switch_selects_qmv(
     Ok(())
 }
 
-/// Rejoue le test `name` en sous-processus avec `env` : les flags sont
-/// mémorisés par `OnceLock` et ne doivent pas fuir vers les autres tests.
+/// Replays test `name` in a subprocess with `env`: the flags are memoized by
+/// `OnceLock` and must not leak into the other tests.
 fn run_flag_child(name: &str, child: &str, env: (&str, &str)) {
     let output = std::process::Command::new(
-        std::env::current_exe().expect("invariant: binaire de test courant"),
+        std::env::current_exe().expect("invariant: current test binary"),
     )
     .args([
         "--exact",
@@ -138,7 +139,7 @@ fn run_flag_child(name: &str, child: &str, env: (&str, &str)) {
     .env(child, "1")
     .env(env.0, env.1)
     .output()
-    .expect("invariant: sous-processus de test lançable");
+    .expect("invariant: test subprocess can be launched");
     assert!(
         output.status.success(),
         "{}\n{}",
@@ -148,11 +149,11 @@ fn run_flag_child(name: &str, child: &str, env: (&str, &str)) {
 }
 
 #[test]
-#[ignore = "requiert Metal avec GEMM NA ; flag isolé en sous-processus ; poids synthétiques"]
+#[ignore = "requires Metal with NA GEMM; flag isolated in a subprocess; synthetic weights"]
 fn dense_bf16_prefill_x1_kill_switch_selects_hi_lo() -> Result<()> {
     const CHILD: &str = "SARAGOSSA_TEST_DENSE_BF16_X1_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        // `=0` coupe le GEMM à un produit même dans la portée.
+        // `=0` turns off the single-product GEMM even within scope.
         let _scope = crate::runtime_flags::DenseBf16X1Scope::enter(true);
         return dense_bf16_prefill_matches_f32("gemm_nax_bf16_nt_tiled_x2");
     }
@@ -164,7 +165,7 @@ fn dense_bf16_prefill_x1_kill_switch_selects_hi_lo() -> Result<()> {
     Ok(())
 }
 
-/// Poids bf16 synthétiques `[out_dim, in_dim]` non dyadiques, graine `seed`.
+/// Synthetic non-dyadic bf16 weights `[out_dim, in_dim]`, seed `seed`.
 fn synthetic_bf16(
     executor: &MetalExecutor,
     out_dim: usize,
@@ -174,7 +175,7 @@ fn synthetic_bf16(
     let values: Vec<f32> = (0..out_dim * in_dim)
         .map(|i| {
             let v = ((i * 40_503 + seed * 7919) % 997) as f32 / 997.0 - 0.5;
-            // Tronqué après l'échelle : la référence CPU lit exactement le poids bf16.
+            // Truncated after the scale: the CPU reference reads exactly the bf16 weight.
             f32::from_bits((v * 0.4).to_bits() & 0xffff_0000)
         })
         .collect();
@@ -197,7 +198,7 @@ fn bits_of(buffer: &Buffer, len: usize) -> Result<Vec<u32>> {
 }
 
 #[test]
-#[ignore = "requiert Metal avec GEMM NA ; flag isolé en sous-processus ; poids synthétiques"]
+#[ignore = "requires Metal with NA GEMM; flag isolated in a subprocess; synthetic weights"]
 fn dense_bf16_fused_mlp_matches_x1() -> Result<()> {
     const CHILD: &str = "SARAGOSSA_TEST_DENSE_BF16_FUSED_MLP_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -208,7 +209,7 @@ fn dense_bf16_fused_mlp_matches_x1() -> Result<()> {
         );
         return Ok(());
     }
-    // Le MLP fusionné ne sert que dans la portée X1 du prefill résident.
+    // The fused MLP is only used within the X1 scope of the resident prefill.
     let _scope = crate::runtime_flags::DenseBf16X1Scope::enter(true);
     let executor = MetalExecutor::new()?;
     let (hidden, inter) = (256_usize, 384_usize);
@@ -222,7 +223,7 @@ fn dense_bf16_fused_mlp_matches_x1() -> Result<()> {
     }
     let [gate, up, down] = [&resolved[0], &resolved[1], &resolved[2]];
     assert!(!executor.fused_dense_mlp_supported(63, hidden, gate, up, down, inter));
-    // Une tuile M pleine, une tuile masquée, plusieurs tuiles N.
+    // One full M tile, one masked tile, several N tiles.
     for m in [64_usize, 70, 130] {
         assert!(executor.fused_dense_mlp_supported(m, hidden, gate, up, down, inter));
         let x: Vec<f32> = (0..m * hidden)
@@ -251,7 +252,7 @@ fn dense_bf16_fused_mlp_matches_x1() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requiert Metal avec GEMM NA ; flag isolé en sous-processus ; poids synthétiques"]
+#[ignore = "requires Metal with NA GEMM; flag isolated in a subprocess; synthetic weights"]
 fn dense_bf16_pair_gemm_matches_f32() -> Result<()> {
     const CHILD: &str = "SARAGOSSA_TEST_DENSE_BF16_LA_BA_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -263,7 +264,7 @@ fn dense_bf16_pair_gemm_matches_f32() -> Result<()> {
         return Ok(());
     }
     let executor = MetalExecutor::new()?;
-    // N = 2·48 comme b/a du 27B : une tuile N pleine et une tuile masquée.
+    // N = 2*48 like b/a of the 27B: one full N tile and one masked tile.
     let (heads, in_dim) = (48_usize, 320_usize);
     let (b, b_values) = synthetic_bf16(&executor, heads, in_dim, 1)?;
     let (a, a_values) = synthetic_bf16(&executor, heads, in_dim, 2)?;
@@ -279,7 +280,7 @@ fn dense_bf16_pair_gemm_matches_f32() -> Result<()> {
         enc.end_encoding();
         commit_and_wait(cb)?;
         let Some(out) = out else {
-            assert!(rows < 64, "GEMM b/a attendu à M={rows}");
+            assert!(rows < 64, "GEMM b/a expected at M={rows}");
             continue;
         };
         assert!(rows >= 64);
@@ -297,7 +298,7 @@ fn dense_bf16_pair_gemm_matches_f32() -> Result<()> {
                     .map(|(&x, &w)| f64::from(x) * f64::from(w))
                     .sum();
                 let got = f64::from(actual[row * 2 * heads + col]);
-                // hi + lo : erreur relative d'activation vers 2⁻¹⁶.
+                // hi + lo: relative activation error around 2^-16.
                 assert!(
                     (got - e).abs() <= 1e-4 * e.abs().max(1.0),
                     "{row},{col}: {got} != {e}"
@@ -309,11 +310,11 @@ fn dense_bf16_pair_gemm_matches_f32() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requiert Metal avec GEMM NA ; flag isolé en sous-processus ; poids synthétiques"]
+#[ignore = "requires Metal with NA GEMM; flag isolated in a subprocess; synthetic weights"]
 fn dense_bf16_prefill_x1_forced_outside_scope() -> Result<()> {
     const CHILD: &str = "SARAGOSSA_TEST_DENSE_BF16_X1_FORCED_CHILD";
     if std::env::var_os(CHILD).is_some() {
-        // `=1` force le GEMM à un produit hors portée.
+        // `=1` forces the single-product GEMM outside the scope.
         return dense_bf16_prefill_matches_f32("gemm_nax_bf16_nt_bn128");
     }
     run_flag_child(
@@ -326,12 +327,12 @@ fn dense_bf16_prefill_x1_forced_outside_scope() -> Result<()> {
 
 fn dense_bf16_prefill_matches_f32(expected_kernel: &str) -> Result<()> {
     let executor = MetalExecutor::new()?;
-    // Sans pipeline NA, un qmv ne prouverait pas l'effet du kill-switch.
+    // Without an NA pipeline, a qmv would not prove the kill-switch effect.
     assert!(
         executor.na_gemm_bf16_nt_tiled_x2.is_some(),
-        "ce test exige le pipeline GEMM NA bf16"
+        "this test requires the bf16 NA GEMM pipeline"
     );
-    // 70 lignes : une tuile M pleine et une tuile masquée ; deux tuiles N.
+    // 70 rows: one full M tile and one masked tile; two N tiles.
     let (batch, out_dim, in_dim) = (70, 256, 192);
     let values: Vec<f32> = (0..out_dim * in_dim)
         .map(|i| ((i % 23) as f32 - 11.0) / 16.0)
@@ -346,7 +347,7 @@ fn dense_bf16_prefill_matches_f32(expected_kernel: &str) -> Result<()> {
     )?;
     let resolved = executor
         .resolve_linear_weight_buffers(&LinearWeight::DenseBf16(weight), "test_bf16_gemm")?;
-    // Activations non représentables en bf16 : le lo de la scission compte.
+    // Activations not representable in bf16: the lo of the split matters.
     let input = Tensor::from_vec(
         vec![batch, in_dim],
         (0..batch * in_dim)
@@ -354,7 +355,7 @@ fn dense_bf16_prefill_matches_f32(expected_kernel: &str) -> Result<()> {
             .collect(),
     )?;
     let rounded_once = expected_kernel == "gemm_nax_bf16_nt_bn128";
-    // Le GEMM à un produit arrondit l'activation en bf16 (au plus proche, pair).
+    // The single-product GEMM rounds the activation to bf16 (nearest, ties to even).
     let reference = if rounded_once {
         let rounded = input.data().iter().map(|&v| {
             let bits = v.to_bits();
@@ -376,7 +377,7 @@ fn dense_bf16_prefill_matches_f32(expected_kernel: &str) -> Result<()> {
         executor.encode_matmul_weight_buffers(enc, &lhs, batch, in_dim, &resolved, &out, false);
     let trace = super::profiling::OFFSET_TEST_DISPATCHES
         .with(|trace| trace.borrow_mut().take())
-        .expect("invariant: capture de dispatch active");
+        .expect("invariant: dispatch capture active");
     enc.end_encoding();
     encoded?;
     commit_and_wait(cb)?;
@@ -389,10 +390,10 @@ fn dense_bf16_prefill_matches_f32(expected_kernel: &str) -> Result<()> {
     ));
     assert_eq!(
         trace, expected_trace,
-        "le kernel attendu doit être réellement dispatché"
+        "the expected kernel must really be dispatched"
     );
     let actual = read_f32_buffer(&out, batch * out_dim)?;
-    // Tolérance f32 relative contre la référence à l'activation déjà arrondie.
+    // Relative f32 tolerance against the reference with the activation already rounded.
     for (index, (a, e)) in actual.iter().zip(expected.data()).enumerate() {
         assert!(
             (a - e).abs() <= 1e-3 * e.abs().max(1.0),
@@ -403,7 +404,7 @@ fn dense_bf16_prefill_matches_f32(expected_kernel: &str) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requiert un device Metal ; poids synthétiques uniquement"]
+#[ignore = "requires a Metal device; synthetic weights only"]
 fn dense_bf16_embedding_matches_f32() -> Result<()> {
     let executor = MetalExecutor::new()?;
     let values = vec![1.0, -2.0, 0.25, 4.0, -0.5, 3.0];
@@ -424,7 +425,7 @@ fn dense_bf16_embedding_matches_f32() -> Result<()> {
     assert!(crate::embedding::embed_weight_tokens(&table, &[3]).is_err());
     let resolved = executor.resolve_embedding_weight_buffers(&table)?;
     let MetalEmbeddingWeightBuffers::DenseBf16 { table: buffer, .. } = &resolved else {
-        panic!("embedding bf16 attendu");
+        panic!("bf16 embedding expected");
     };
     assert_eq!(buffer.contents(), weight.buffer().contents());
     let indices = executor.buffer_from_u32(&[2, 0], "test_bf16_indices")?;
@@ -477,8 +478,8 @@ fn stage_probe_run(
     Ok(start.elapsed().as_secs_f64() / reps as f64)
 }
 
-/// Compare le qmv bf16 à blocs de 256 au qmv par ligne, au bit près, puis
-/// mesure leur bande passante si `probe` (formes du 27B BF16).
+/// Compares the bf16 qmv with 256-wide blocks to the per-row qmv, bit for bit,
+/// then measures their bandwidth if `probe` (27B BF16 shapes).
 fn dense_bf16_stage_vs_row(shapes: &[(usize, usize, usize)], probe: bool) -> Result<()> {
     let metal = MetalExecutor::new()?;
     for &(n, k, batch) in shapes {
@@ -490,7 +491,7 @@ fn dense_bf16_stage_vs_row(shapes: &[(usize, usize, usize)], probe: bool) -> Res
             .collect();
         let rhs = metal.buffer_from_slice(&bits, "stage_rhs")?;
         drop(bits);
-        // Activations non représentables en bf16, signes mêlés.
+        // Activations not representable in bf16, mixed signs.
         let x: Vec<f32> = (0..batch * k)
             .map(|i| ((i * 40_503 % 997) as f32 / 997.0 - 0.5) * 1.37)
             .collect();
@@ -536,17 +537,17 @@ fn dense_bf16_stage_vs_row(shapes: &[(usize, usize, usize)], probe: bool) -> Res
 }
 
 #[test]
-#[ignore = "requiert un device Metal ; poids synthétiques uniquement"]
+#[ignore = "requires a Metal device; synthetic weights only"]
 fn dense_bf16_qmv_stage_matches_row_qmv_bitwise() -> Result<()> {
     let shapes = [(37, 512, 2), (5, 256, 1), (1024, 5120, 3), (48, 5120, 1)];
-    // L'identité vaut par construction au niveau source ; elle est vérifiée
-    // avec la compilation par défaut puis avec le fast-math coupé.
+    // The identity holds by construction at the source level; it is checked
+    // with the default compilation then with fast-math disabled.
     dense_bf16_stage_vs_row(&shapes, false)?;
     with_metal_fast_math_override(false, || dense_bf16_stage_vs_row(&shapes, false))
 }
 
-/// Le qmv bf16 en lignes rend au bit le qmv à blocs de chaque ligne : la
-/// vérification spéculative garde l'arithmétique du decode M=1.
+/// The row-wise bf16 qmv returns, bit for bit, the block qmv of each row:
+/// speculative verification keeps the arithmetic of M=1 decode.
 fn dense_bf16_rows_vs_stage(shapes: &[(usize, usize, usize)]) -> Result<()> {
     let metal = MetalExecutor::new()?;
     for &(n, k, batch) in shapes {
@@ -584,10 +585,10 @@ fn dense_bf16_rows_vs_stage(shapes: &[(usize, usize, usize)]) -> Result<()> {
 }
 
 #[test]
-#[ignore = "requiert un device Metal ; poids synthétiques uniquement"]
+#[ignore = "requires a Metal device; synthetic weights only"]
 fn dense_bf16_qmv_stage_rows_matches_stage_bitwise() -> Result<()> {
-    // 5 lignes = arbre DFlash B=4, 9 = B=8 ; 5-8 couvrent NR=1, 17 et 33
-    // traversent plusieurs groupes de 16.
+    // 5 rows = DFlash tree B=4, 9 = B=8; 5-8 cover NR=1, 17 and 33 cross
+    // several groups of 16.
     let shapes = [
         (37, 512, 2),
         (1024, 5120, 5),
@@ -603,8 +604,8 @@ fn dense_bf16_qmv_stage_rows_matches_stage_bitwise() -> Result<()> {
     with_metal_fast_math_override(false, || dense_bf16_rows_vs_stage(&shapes))
 }
 
-/// Temps moyen par dispatch du qmv bf16 de production (`rows` : noyau en
-/// lignes ; sinon qmv à blocs relu par ligne, comme sans le noyau en lignes).
+/// Mean time per dispatch of the production bf16 qmv (`rows`: row-wise
+/// kernel; otherwise block qmv re-read per row, as without the row kernel).
 fn rows_probe_run(
     metal: &MetalExecutor,
     rows: bool,
@@ -628,7 +629,7 @@ fn rows_probe_run(
 }
 
 #[test]
-#[ignore = "sonde qmv bf16 en lignes (vérification spéculative), GPU au repos"]
+#[ignore = "row-wise bf16 qmv probe (speculative verification), idle GPU"]
 fn dense_bf16_qmv_rows_probe() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let shapes = [
@@ -695,10 +696,10 @@ fn dense_bf16_qmv_rows_probe() -> Result<()> {
     Ok(())
 }
 
-// Temps commit/wait amortis sur plusieurs dispatches, ordre alterné : contrôle
-// local, pas une distribution sur GPU au repos.
+// commit/wait times amortized over several dispatches, alternating order: a
+// local check, not a distribution on an idle GPU.
 #[test]
-#[ignore = "sonde bande passante qmv bf16 par ligne contre blocs de 256, GPU au repos"]
+#[ignore = "bf16 qmv bandwidth probe, per row vs 256-wide blocks, idle GPU"]
 fn dense_bf16_qmv_stage_bandwidth_probe() -> Result<()> {
     dense_bf16_stage_vs_row(
         &[
@@ -713,7 +714,7 @@ fn dense_bf16_qmv_stage_bandwidth_probe() -> Result<()> {
     )
 }
 
-/// Temps moyen par dispatch d'une variante nommée du qmv bf16 en lignes.
+/// Mean time per dispatch of a named variant of the row-wise bf16 qmv.
 fn named_rows_probe_run(
     metal: &MetalExecutor,
     name: &str,
@@ -748,7 +749,7 @@ fn named_rows_probe_run(
 }
 
 #[test]
-#[ignore = "sonde du qmv bf16 en lignes par NR (lignes de poids par simdgroup), GPU au repos"]
+#[ignore = "row-wise bf16 qmv probe per NR (weight rows per simdgroup), idle GPU"]
 fn dense_bf16_qmv_rows_variants_probe() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for (n, k) in [(17408_usize, 5120_usize), (5120, 17408), (248_320, 5120)] {

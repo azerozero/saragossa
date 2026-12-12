@@ -1,9 +1,9 @@
-//! Projection lm_head, argmax et échantillonnage Metal.
+//! lm_head projection, argmax and Metal sampling.
 //!
-//! Les samplers reçoivent le softcap final du modèle : il est appliqué aux
-//! logits bruts dans leur premier kernel, avant température et filtrage.
-//! `None` ou un cap non positif le désactive, comme `finalize_logits` CPU.
-//! Les chemins argmax et les readbacks de logits bruts restent inchangés.
+//! The samplers receive the model's final softcap: it is applied to the raw
+//! logits in their first kernel, before temperature and filtering.
+//! `None` or a non-positive cap disables it, like the CPU `finalize_logits`.
+//! The argmax paths and the raw-logit readbacks stay unchanged.
 
 use super::*;
 
@@ -11,14 +11,14 @@ const LM_HEAD_TG_WIDTH: u64 = 256;
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "wrappers d'encodage Metal: buffers, dimensions et offsets restent explicites"
+    reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
-    /// Échantillonne une projection linéaire biasless sans lire les logits.
+    /// Samples a biasless linear projection without reading the logits.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'entrée, le top-k ou la projection sont invalides.
+    /// Returns an error if the input, the top-k or the projection are invalid.
     pub(crate) fn sample_linear_biasless_topk_topp(
         &self,
         input: &Tensor,
@@ -33,12 +33,12 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "sample Metal attend batch=1, reçu {batch}"
+                "sample Metal expects batch=1, got {batch}"
             )));
         }
         if top_k == 0 || top_k > MAX_SAMPLER_TOP_K {
             return Err(InferError::Dimension(format!(
-                "sample Metal top_k={top_k} invalide (max={MAX_SAMPLER_TOP_K})"
+                "sample Metal top_k={top_k} invalid (max={MAX_SAMPLER_TOP_K})"
             )));
         }
         let out_dim = linear_out_dim(linear.weight())?;
@@ -61,7 +61,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "sample Metal projection sort {projected_dim}, attendu {out_dim}"
+                "sample Metal projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         self.encode_sample_topk_topp(
@@ -81,16 +81,16 @@ impl MetalExecutor {
         let index = read_u32_buffer(&index_buffer, 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("sample Metal sans index".to_string()))?;
+            .ok_or_else(|| InferError::Metal("sample Metal has no index".to_string()))?;
         usize::try_from(index)
-            .map_err(|_| InferError::Metal(format!("sample Metal index trop grand: {index}")))
+            .map_err(|_| InferError::Metal(format!("sample Metal index too large: {index}")))
     }
 
-    /// Échantillonne une projection biasless par Gumbel-max exact.
+    /// Samples a biasless projection by exact Gumbel-max.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'entrée ou la projection sont invalides.
+    /// Returns an error if the input or the projection are invalid.
     pub(crate) fn sample_linear_biasless_gumbel(
         &self,
         input: &Tensor,
@@ -103,7 +103,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "sample Gumbel Metal attend batch=1, reçu {batch}"
+                "sample Gumbel Metal expects batch=1, got {batch}"
             )));
         }
         let out_dim = linear_out_dim(linear.weight())?;
@@ -126,7 +126,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "sample Gumbel projection sort {projected_dim}, attendu {out_dim}"
+                "sample Gumbel projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         self.encode_sample_gumbel(
@@ -144,24 +144,23 @@ impl MetalExecutor {
         let index = read_u32_buffer(&index_buffer, 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("sample Gumbel Metal sans index".to_string()))?;
-        usize::try_from(index).map_err(|_| {
-            InferError::Metal(format!("sample Gumbel Metal index trop grand: {index}"))
-        })
+            .ok_or_else(|| InferError::Metal("sample Gumbel Metal has no index".to_string()))?;
+        usize::try_from(index)
+            .map_err(|_| InferError::Metal(format!("sample Gumbel Metal index too large: {index}")))
     }
 
-    /// Calcule l'argmax d'une projection linéaire biasless sans lire le vocab complet.
+    /// Computes the argmax of a biasless linear projection without reading the full vocab.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'entrée n'est pas un batch unitaire ou si la
-    /// projection n'est pas compatible avec le kernel Metal.
+    /// Returns an error if the input is not a unit batch or if the
+    /// projection is not compatible with the Metal kernel.
     pub(crate) fn argmax_linear_biasless(&self, input: &Tensor, linear: &Linear) -> Result<usize> {
         ensure_biasless(linear, "argmax")?;
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "argmax Metal attend batch=1, reçu {batch}"
+                "argmax Metal expects batch=1, got {batch}"
             )));
         }
         let input_buffer = self.upload_f32_buffer(input.data(), "argmax_input")?;
@@ -185,22 +184,22 @@ impl MetalExecutor {
         let index = read_u32_buffer(&index_buffer, 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("argmax Metal sans index".to_string()))?;
+            .ok_or_else(|| InferError::Metal("argmax Metal has no index".to_string()))?;
         usize::try_from(index)
-            .map_err(|_| InferError::Metal(format!("argmax Metal index trop grand: {index}")))
+            .map_err(|_| InferError::Metal(format!("argmax Metal index too large: {index}")))
     }
 
-    /// Argmax greedy du talker TTS (cb0) sur GPU : matmul `codec_head·input` puis
-    /// `talker_greedy_argmax` (quantification `floor(x*4)/4` + suppression de la
-    /// plage `[suppress_start, vocab)` sauf `eos`, tie-break index le plus bas).
-    /// Renvoie l'id du token (1 `u32` relu), tuant le readback full-vocab + l'argmax
-    /// CPU `greedy_talker_token`. Byte-identique au CPU (mêmes logits GPU, même
-    /// quantification exacte). `linear` doit être biasless.
+    /// Greedy argmax of the TTS talker (cb0) on the GPU: `codec_head·input` matmul
+    /// then `talker_greedy_argmax` (`floor(x*4)/4` quantization + suppression of
+    /// the range `[suppress_start, vocab)` except `eos`, lowest-index tie-break).
+    /// Returns the token id (1 `u32` read back), removing the full-vocab readback
+    /// and the CPU argmax `greedy_talker_token`. Byte-identical to the CPU (same
+    /// GPU logits, same exact quantization). `linear` must be biasless.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `batch != 1`, si la projection déborde ou si l'encodage
-    /// Metal échoue.
+    /// Returns an error if `batch != 1`, if the projection overflows or if the
+    /// Metal encoding fails.
     pub(crate) fn talker_greedy_token_biasless(
         &self,
         input: &Tensor,
@@ -212,7 +211,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "talker greedy attend batch=1, reçu {batch}"
+                "talker greedy expects batch=1, got {batch}"
             )));
         }
         let out_dim = linear_out_dim(linear.weight())?;
@@ -235,7 +234,7 @@ impl MetalExecutor {
         )?;
         if projected != out_dim {
             return Err(InferError::Dimension(format!(
-                "talker greedy projection sort {projected}, attendu {out_dim}"
+                "talker greedy projection outputs {projected}, expected {out_dim}"
             )));
         }
         self.encode_talker_greedy_argmax(
@@ -252,14 +251,14 @@ impl MetalExecutor {
         let index = read_u32_buffer(&index_buffer, 1)?
             .into_iter()
             .next()
-            .ok_or_else(|| InferError::Metal("talker greedy sans index".to_string()))?;
+            .ok_or_else(|| InferError::Metal("talker greedy has no index".to_string()))?;
         usize::try_from(index)
-            .map_err(|_| InferError::Metal(format!("talker greedy index trop grand: {index}")))
+            .map_err(|_| InferError::Metal(format!("talker greedy index too large: {index}")))
     }
 
-    /// Encode l'argmax greedy talker (quantifié + suppression de plage) sur un
-    /// buffer de logits déjà calculé, écrivant 1 `u32` dans `out_index`. Un seul
-    /// threadgroup de 256, grid-stride (vocab talker = 3072).
+    /// Encodes the talker greedy argmax (quantized + range suppression) on an
+    /// already computed logits buffer, writing 1 `u32` into `out_index`. A single
+    /// 256 threadgroup, grid-stride (talker vocab = 3072).
     pub(crate) fn encode_talker_greedy_argmax(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -284,16 +283,16 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode `lm_head·input` puis l'argmax GPU dans l'encoder PARTAGÉ, écrivant
-    /// l'id du token (1 `u32`) dans `index_buffer`. **Aucun readback des logits**
-    /// (131K) : seul le `u32` final est lu par l'appelant. Cœur extrait d'
-    /// [`Self::argmax_linear_biasless`] (désormais wrapper), réutilisé par le decode
-    /// résident 1c pour clore le command buffer unique. `lm_head` doit être biasless
-    /// (garanti en amont par `supports_resident_full_decode`).
+    /// Encodes `lm_head·input` then the GPU argmax into the SHARED encoder,
+    /// writing the token id (1 `u32`) into `index_buffer`. **No logits readback**
+    /// (131K): the caller reads only the final `u32`. Core extracted from
+    /// [`Self::argmax_linear_biasless`] (now a wrapper), reused by resident
+    /// decode 1c to close the single command buffer. `lm_head` must be biasless
+    /// (guaranteed upstream by `supports_resident_full_decode`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si l'encodage échoue.
+    /// Returns an error if a dimension overflows or if the encoding fails.
     pub(crate) fn encode_lm_head_argmax(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -428,7 +427,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "argmax Metal projection sort {projected_dim}, attendu {out_dim}"
+                "argmax Metal projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         self.encode_argmax(
@@ -444,7 +443,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "sampler lm_head: buffers, dimensions et paramètres sampling explicites"
+        reason = "lm_head sampler: buffers, dimensions and sampling parameters stay explicit"
     )]
     pub(crate) fn encode_lm_head_sample_topk_topp_buffers(
         &self,
@@ -473,7 +472,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "sample Metal projection sort {projected_dim}, attendu {out_dim}"
+                "sample Metal projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         self.encode_sample_topk_topp(
@@ -489,11 +488,11 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode le `lm_head` puis un sampling Gumbel-max (`top_k=0`, `top_p=1`).
+    /// Encodes the `lm_head` then a Gumbel-max sampling (`top_k=0`, `top_p=1`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la projection sort une dimension inattendue.
+    /// Returns an error if the projection yields an unexpected dimension.
     pub(crate) fn encode_lm_head_sample_gumbel_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -518,7 +517,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "sample Gumbel projection sort {projected_dim}, attendu {out_dim}"
+                "sample Gumbel projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         self.encode_sample_gumbel(
@@ -532,12 +531,12 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode le `lm_head` dans le buffer partagé fourni pour sampling CPU exact.
-    /// L'appelant garde son bail jusqu'à la fin du command buffer et du readback.
+    /// Encodes the `lm_head` into the provided shared buffer for exact CPU sampling.
+    /// The caller keeps its lease until the end of the command buffer and the readback.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la projection sort une dimension inattendue.
+    /// Returns an error if the projection yields an unexpected dimension.
     pub(crate) fn encode_lm_head_logits_readback_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -548,7 +547,7 @@ impl MetalExecutor {
     ) -> Result<usize> {
         let out_dim = self.linear_weight_out_dim(lm_head);
         if logits_buffer.length() < byte_len::<f32>(out_dim)? {
-            return Err(InferError::Dimension("buffer readback trop petit".into()));
+            return Err(InferError::Dimension("readback buffer too small".into()));
         }
         let projected_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -561,14 +560,14 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "sample readback projection sort {projected_dim}, attendu {out_dim}"
+                "sample readback projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         Ok(out_dim)
     }
 
-    /// Variante en lignes de [`Self::encode_lm_head_logits_readback_buffers`] :
-    /// `rows` états contigus, logits `[rows, vocab]` dans un buffer partagé.
+    /// Row-wise variant of [`Self::encode_lm_head_logits_readback_buffers`]:
+    /// `rows` contiguous states, logits `[rows, vocab]` in a shared buffer.
     pub(crate) fn encode_lm_head_logits_rows_readback_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -580,7 +579,7 @@ impl MetalExecutor {
         let out_dim = self.linear_weight_out_dim(lm_head);
         let len = rows
             .checked_mul(out_dim)
-            .ok_or_else(|| InferError::Dimension("logits rows readback déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("logits rows readback overflows".to_string()))?;
         let logits_buffer = self.uncached_f32_buffer(len, "sample_logits_rows_readback")?;
         let projected_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -593,7 +592,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "logits rows readback projection sort {projected_dim}, attendu {out_dim}"
+                "logits rows readback projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         Ok((logits_buffer, len))
@@ -666,7 +665,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "argmax Metal projection sort {projected_dim}, attendu {out_dim}"
+                "argmax Metal projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         self.encode_argmax_blocks(
@@ -686,15 +685,15 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode `lm_head` + argmax pour deux lignes contiguës déjà résidentes.
+    /// Encodes `lm_head` + argmax for two contiguous, already resident rows.
     ///
-    /// La projection passe par le matmul batché (`rows=2`), qui route vers qmm2
-    /// pour les poids quantifiés éligibles. Les deux argmax restent séparés afin
-    /// de conserver le tie-break existant.
+    /// The projection goes through the batched matmul (`rows=2`), which routes to
+    /// qmm2 for eligible quantized weights. The two argmaxes stay separate to
+    /// keep the existing tie-break.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions divergent ou si Metal échoue.
+    /// Returns an error if the dimensions diverge or if Metal fails.
     pub(crate) fn encode_lm_head_argmax_two_rows_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -734,13 +733,13 @@ impl MetalExecutor {
     ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(
-                "argmax rows exige au moins une ligne".to_string(),
+                "argmax rows requires at least one row".to_string(),
             ));
         }
         let out_dim = self.linear_weight_out_dim(lm_head);
         let logits_len = rows
             .checked_mul(out_dim)
-            .ok_or_else(|| InferError::Dimension("argmax rows logits déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("argmax rows logits overflows".to_string()))?;
         let logits_buffer = self.private_f32_buffer(logits_len, "argmax_rows_logits")?;
         let input_rows;
         let matmul_input = if input_offset == 0 {
@@ -748,7 +747,7 @@ impl MetalExecutor {
         } else {
             let input_len = rows
                 .checked_mul(in_dim)
-                .ok_or_else(|| InferError::Dimension("argmax rows input déborde".to_string()))?;
+                .ok_or_else(|| InferError::Dimension("argmax rows input overflows".to_string()))?;
             input_rows = self.private_f32_buffer(input_len, "argmax_rows_input")?;
             self.encode_copy_with_offsets(
                 encoder,
@@ -771,7 +770,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "argmax rows projection sort {projected_dim}, attendu {out_dim}"
+                "argmax rows projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         let partial_count = out_dim.div_ceil(256);
@@ -781,17 +780,19 @@ impl MetalExecutor {
                 self.private_u32_buffer(partial_count, "argmax_partial_indices")?;
             let logits_offset = byte_offset_f32(
                 row.checked_mul(out_dim).ok_or_else(|| {
-                    InferError::Dimension("argmax rows logits offset déborde".to_string())
+                    InferError::Dimension("argmax rows logits offset overflows".to_string())
                 })?,
                 "argmax rows logits offset",
             )?;
             let row_index_offset = row
                 .checked_mul(std::mem::size_of::<u32>())
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("argmax rows index offset déborde".to_string()))?;
-            let out_offset = index_offset
-                .checked_add(row_index_offset)
-                .ok_or_else(|| InferError::Metal("argmax rows index offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("argmax rows index offset overflows".to_string())
+                })?;
+            let out_offset = index_offset.checked_add(row_index_offset).ok_or_else(|| {
+                InferError::Metal("argmax rows index offset overflows".to_string())
+            })?;
             self.encode_argmax_blocks_with_offset(
                 encoder,
                 &logits_buffer,
@@ -812,15 +813,15 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Lignes de logits `[rows, vocab]` → un token échantillonné par ligne, avec
-    /// l'état RNG propre à chaque ligne (`rng_states[row]`) : mêmes kernels que
-    /// le sampler résident solo (Gumbel si `top_k = 0` et `top_p = 1`, top-k/top-p
-    /// sinon), une passe par ligne comme la tête argmax en lignes.
+    /// Logit rows `[rows, vocab]` -> one sampled token per row, with the RNG
+    /// state specific to each row (`rng_states[row]`): same kernels as the solo
+    /// resident sampler (Gumbel if `top_k = 0` and `top_p = 1`, top-k/top-p
+    /// otherwise), one pass per row like the row-wise argmax head.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `rng_states` est vide, si les offsets débordent ou
-    /// si les paramètres sortent du sampler GPU.
+    /// Returns an error if `rng_states` is empty, if the offsets overflow or
+    /// if the parameters fall outside the GPU sampler.
     pub(crate) fn encode_sample_rows_with_states(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -834,13 +835,13 @@ impl MetalExecutor {
     ) -> Result<()> {
         if rng_states.is_empty() {
             return Err(InferError::Dimension(
-                "sample rows exige au moins une ligne".to_string(),
+                "sample rows requires at least one row".to_string(),
             ));
         }
         for (row, &rng_state) in rng_states.iter().enumerate() {
             let logits_offset = byte_offset_f32(
                 row.checked_mul(out_dim).ok_or_else(|| {
-                    InferError::Dimension("sample rows logits offset déborde".to_string())
+                    InferError::Dimension("sample rows logits offset overflows".to_string())
                 })?,
                 "sample rows logits offset",
             )?;
@@ -848,7 +849,9 @@ impl MetalExecutor {
                 .checked_mul(std::mem::size_of::<u32>())
                 .and_then(|value| u64::try_from(value).ok())
                 .and_then(|value| index_offset.checked_add(value))
-                .ok_or_else(|| InferError::Metal("sample rows index offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("sample rows index offset overflows".to_string())
+                })?;
             self.encode_sample_topk_topp_with_offsets(
                 encoder,
                 logits_buffer,
@@ -866,13 +869,13 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// lm_head projeté une fois pour toutes les lignes, puis un token
-    /// échantillonné par ligne (`encode_sample_rows_with_states`) : tête de la
-    /// vérification DFlash échantillonnée, aucun logit relu.
+    /// lm_head projected once for all rows, then one token sampled per row
+    /// (`encode_sample_rows_with_states`): head of the sampled DFlash
+    /// verification, no logit read back.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la projection ou l'échantillonnage échoue.
+    /// Returns an error if the projection or the sampling fails.
     pub(crate) fn encode_lm_head_sample_rows_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -888,11 +891,11 @@ impl MetalExecutor {
         let out_dim = self.linear_weight_out_dim(lm_head);
         let logits_len = rows
             .checked_mul(out_dim)
-            .ok_or_else(|| InferError::Dimension("sample rows logits déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("sample rows logits overflows".to_string()))?;
         let logits_buffer = self.private_f32_buffer(logits_len, "sample_rows_logits")?;
-        // NOTE: même option que les samplers solo (`prefer_fast_affine = false`) ;
-        // le kernel du matmul dépend toutefois du nombre de lignes, donc les
-        // logits peuvent différer de ceux du decode à une ligne aux arrondis près.
+        // NOTE: same option as the solo samplers (`prefer_fast_affine = false`);
+        // the matmul kernel nevertheless depends on the row count, so the logits
+        // may differ from those of single-row decode up to rounding.
         let projected_dim = self.encode_matmul_weight_buffers(
             encoder,
             input_buffer,
@@ -904,7 +907,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "sample rows projection sort {projected_dim}, attendu {out_dim}"
+                "sample rows projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         self.encode_sample_rows_with_states(
@@ -939,11 +942,15 @@ impl MetalExecutor {
                 .checked_mul(in_dim)
                 .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("argmax rows input offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("argmax rows input offset overflows".to_string())
+                })?;
             let index_offset = row
                 .checked_mul(std::mem::size_of::<u32>())
                 .and_then(|value| u64::try_from(value).ok())
-                .ok_or_else(|| InferError::Metal("argmax rows index offset déborde".to_string()))?;
+                .ok_or_else(|| {
+                    InferError::Metal("argmax rows index offset overflows".to_string())
+                })?;
             self.encode_lm_head_argmax_buffers_with_index_offset(
                 encoder,
                 &mut owned_buffers,
@@ -961,9 +968,8 @@ impl MetalExecutor {
         let raw = read_u32_buffer(&index_buffer, batch)?;
         raw.into_iter()
             .map(|index| {
-                usize::try_from(index).map_err(|_| {
-                    InferError::Metal(format!("argmax rows index trop grand: {index}"))
-                })
+                usize::try_from(index)
+                    .map_err(|_| InferError::Metal(format!("argmax rows index too large: {index}")))
             })
             .collect::<Result<Vec<_>>>()
             .map(Some)
@@ -971,7 +977,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "argmax fast avec offsets explicites pour batcher le verify MTP"
+        reason = "fast argmax with explicit offsets to batch the MTP verify"
     )]
     fn encode_lm_head_argmax_fast_buffers_with_offsets(
         &self,
@@ -1000,7 +1006,7 @@ impl MetalExecutor {
         } = lm_head
         else {
             return Err(InferError::Metal(
-                "argmax fast offset requiert des poids affine quantifiés".to_string(),
+                "argmax fast offset requires affine quantized weights".to_string(),
             ));
         };
         if !fast_argmax_qmv_enabled()
@@ -1010,7 +1016,7 @@ impl MetalExecutor {
             || self.linear_weight_in_dim(lm_head) != in_dim
         {
             return Err(InferError::Metal(
-                "argmax fast offset indisponible".to_string(),
+                "argmax fast offset unavailable".to_string(),
             ));
         }
         let partial_count = out_dim.div_ceil(8);
@@ -1076,7 +1082,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "argmax Metal projection sort {projected_dim}, attendu {out_dim}"
+                "argmax Metal projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
         self.encode_argmax(
@@ -1103,7 +1109,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         let [packed_rows, packed_cols] = weight.packed_shape() else {
             return Err(InferError::Dimension(format!(
-                "packed_shape argmax attendu rang 2, reçu {:?}",
+                "argmax packed_shape expected rank 2, got {:?}",
                 weight.packed_shape()
             )));
         };
@@ -1288,7 +1294,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Gumbel: buffers, offsets et paramètres sampling explicites"
+        reason = "Gumbel encoding: buffers, offsets and sampling parameters stay explicit"
     )]
     pub(super) fn encode_sample_gumbel_with_offsets(
         &self,
@@ -1357,7 +1363,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage sampler: paramètres sampling et buffers explicites"
+        reason = "sampler encoding: sampling parameters and buffers stay explicit"
     )]
     fn encode_sample_topk_topp(
         &self,
@@ -1386,12 +1392,12 @@ impl MetalExecutor {
         )
     }
 
-    /// Variante à offsets du sampler top-k/top-p : `logits_offset` adresse la
-    /// ligne du flux dans des logits `[M, vocab]`, `index_offset` la case u32 du
-    /// flux (duo light-batch, `rng_state` PAR FLUX). Mêmes kernels que le solo.
+    /// Offset variant of the top-k/top-p sampler: `logits_offset` addresses the
+    /// stream's row in `[M, vocab]` logits, `index_offset` the stream's u32 slot
+    /// (light-batch duo, `rng_state` PER STREAM). Same kernels as the solo.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage sampler: buffers + offsets + paramètres sampling explicites"
+        reason = "sampler encoding: buffers + offsets + sampling parameters stay explicit"
     )]
     pub(super) fn encode_sample_topk_topp_with_offsets(
         &self,
@@ -1422,7 +1428,7 @@ impl MetalExecutor {
         }
         if top_k == 0 || top_k > MAX_SAMPLER_TOP_K || top_k > count {
             return Err(InferError::Dimension(format!(
-                "sample top_k={top_k} invalide pour count={count}"
+                "sample top_k={top_k} invalid for count={count}"
             )));
         }
         let dims = [
@@ -1432,8 +1438,8 @@ impl MetalExecutor {
         let params = [temperature, top_p];
         let partial_count = count.div_ceil(256);
         let scan_groups = count.div_ceil(SAMPLER_SCAN_GROUP);
-        // Le dernier bloc de 256 doit garder au moins `top_k` logits : sinon le
-        // chemin historique répète des indices, que le balayage ne reproduit pas.
+        // The last 256 block must keep at least `top_k` logits: otherwise the
+        // legacy path repeats indices, which the sweep does not reproduce.
         let scan = crate::runtime_flags::sampler_topk_scan_enabled()
             && (count.is_multiple_of(256) || count % 256 >= top_k)
             && scan_groups <= SAMPLER_SCAN_MAX_GROUPS
@@ -1457,7 +1463,7 @@ impl MetalExecutor {
         };
         let partial_len = partial_count
             .checked_mul(top_k)
-            .ok_or_else(|| InferError::Metal("sample partial top-k déborde".to_string()))?;
+            .ok_or_else(|| InferError::Metal("sample partial top-k overflows".to_string()))?;
         let partial_values = self.private_f32_buffer(partial_len, "sample_partial_values")?;
         let partial_indices = self.private_u32_buffer(partial_len, "sample_partial_indices")?;
 
@@ -1493,12 +1499,12 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Balayage top-k (`sample_topk_scan_*`) : écrit le token quand chaque
-    /// logit est régulier et rend le drapeau qui relance, sinon, les kernels
-    /// historiques encodés à la suite.
+    /// Top-k sweep (`sample_topk_scan_*`): writes the token when every logit is
+    /// regular and returns the flag that triggers a rerun, otherwise the legacy
+    /// kernels encoded afterwards.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage sampler: buffers + offsets + paramètres sampling explicites"
+        reason = "sampler encoding: buffers + offsets + sampling parameters stay explicit"
     )]
     fn encode_sample_topk_scan(
         &self,
@@ -1514,7 +1520,7 @@ impl MetalExecutor {
         let top_k = dims[1] as usize;
         let list_len = groups
             .checked_mul(top_k)
-            .ok_or_else(|| InferError::Metal("sample scan top-k déborde".to_string()))?;
+            .ok_or_else(|| InferError::Metal("sample scan top-k overflows".to_string()))?;
         let values = self.private_f32_buffer(list_len, "sample_scan_values")?;
         let indices = self.private_u32_buffer(list_len, "sample_scan_indices")?;
         let flags = self.private_u32_buffer(groups * 32, "sample_scan_flags")?;
@@ -1555,24 +1561,24 @@ impl MetalExecutor {
 
 #[cfg(test)]
 thread_local! {
-    /// Drapeaux `run` des balayages encodés, pour que les oracles vérifient le
-    /// chemin réellement pris (0 : balayage, 1 : repli historique).
+    /// `run` flags of the encoded sweeps, so that the oracles verify the path
+    /// actually taken (0: sweep, 1: legacy fallback).
     static SAMPLER_SCAN_RUNS: std::cell::RefCell<Vec<metal::Buffer>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Vide et rend les drapeaux `run` des balayages encodés sur ce thread.
+/// Clears and returns the `run` flags of the sweeps encoded on this thread.
 #[cfg(test)]
 pub(super) fn take_sampler_scan_runs() -> Vec<metal::Buffer> {
     SAMPLER_SCAN_RUNS.with(|runs| std::mem::take(&mut *runs.borrow_mut()))
 }
 
-/// Logits par threadgroup du balayage top-k (1024 threads × 8).
+/// Logits per threadgroup of the top-k sweep (1024 threads x 8).
 const SAMPLER_SCAN_GROUP: usize = 8192;
-/// Listes fusionnées par `sample_topk_scan_finalize_f32` (`heads[1024]`).
+/// Lists merged by `sample_topk_scan_finalize_f32` (`heads[1024]`).
 const SAMPLER_SCAN_MAX_GROUPS: usize = 1024;
 
-/// Garde des kernels historiques : le drapeau GPU du balayage, sinon 1.
+/// Guard of the legacy kernels: the sweep's GPU flag, otherwise 1.
 fn bind_sampler_run(
     encoder: &ComputeCommandEncoderRef,
     index: NSUInteger,

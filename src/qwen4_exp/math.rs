@@ -1,10 +1,10 @@
-//! Opérations f32 de la référence CPU `qwen4_exp` (transcriptions transformers 5.20.2).
+//! f32 operations of the `qwen4_exp` CPU reference (transformers 5.20.2 transcriptions).
 
 use rayon::prelude::*;
 
 use crate::{Result, Tensor};
 
-/// `x · Wᵀ` pour `x` `[T, in]` et `W` `[out, in]`.
+/// `x · Wᵀ` for `x` `[T, in]` and `W` `[out, in]`.
 pub(crate) fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     x.matmul_rhs_t(weight)
 }
@@ -19,9 +19,9 @@ pub(crate) fn silu(value: f32) -> f32 {
     value * sigmoid(value)
 }
 
-/// `Qwen4ExpTextRMSNorm` : normalise chaque groupe de `group` valeurs (toute la
-/// ligne si `group` vaut sa largeur) puis multiplie par `1 + w` (gains centrés
-/// sur 0).
+/// `Qwen4ExpTextRMSNorm`: normalizes each group of `group` values (the whole
+/// row if `group` equals its width) then multiplies by `1 + w` (gains centered
+/// on 0).
 pub(crate) fn rms_norm_1p(
     x: &[f32],
     width: usize,
@@ -43,15 +43,15 @@ pub(crate) fn rms_norm_1p(
     out
 }
 
-/// RoPE partielle `rotate_half` sur les `2·freqs.len()` premières dimensions de
-/// chaque tête de `x` (`[heads, head_dim]` aplati), à la position `position`.
+/// Partial `rotate_half` RoPE on the first `2·freqs.len()` dimensions of
+/// each head of `x` (flattened `[heads, head_dim]`), at position `position`.
 ///
-/// En texte seul les trois axes mRoPE portent la même position : la
-/// recomposition entrelacée `[11,11,10]` est alors l'identité.
+/// In text-only mode the three mRoPE axes carry the same position, so the
+/// interleaved recomposition `[11,11,10]` is the identity.
 pub(crate) fn rope_in_place(head: &mut [f32], freqs: &[f32], position: usize) {
     let half = freqs.len();
     for (i, &freq) in freqs.iter().enumerate() {
-        // Même calcul que transformers : `pos·inv_freq` en f32, puis cos/sin.
+        // Same computation as transformers: `pos·inv_freq` in f32, then cos/sin.
         let angle = position as f32 * freq;
         let (sin, cos) = angle.sin_cos();
         let (a, b) = (head[i], head[i + half]);
@@ -60,7 +60,7 @@ pub(crate) fn rope_in_place(head: &mut [f32], freqs: &[f32], position: usize) {
     }
 }
 
-/// Erreur relative `‖a − b‖ / max(‖b‖, 1e-30)` et écart absolu maximal.
+/// Relative error `‖a − b‖ / max(‖b‖, 1e-30)` and maximum absolute difference.
 #[cfg(test)]
 pub(crate) fn relative_error(a: &[f32], b: &[f32]) -> (f64, f64) {
     let mut num = 0.0_f64;

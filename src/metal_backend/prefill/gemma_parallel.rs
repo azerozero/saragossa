@@ -1,12 +1,12 @@
-//! Encodage du tail FFN parallèle Gemma 4 pour le prefill résident.
+//! Encodes the Gemma 4 parallel FFN tail for the resident prefill.
 
 use super::*;
 
 impl MetalExecutor {
-    /// Encode le tail parallèle dense + MoE Gemma 4 sur toutes les lignes.
+    /// Encodes the Gemma 4 parallel dense + MoE tail over all rows.
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail Gemma parallèle batché: branches, normes et scratch restent explicites"
+        reason = "batched Gemma parallel tail: branches, norms and scratch stay explicit"
     )]
     pub(crate) fn encode_gemma_parallel_tail_rows(
         &self,
@@ -42,7 +42,7 @@ impl MetalExecutor {
         ffn_out: &BufferRef,
         ffn_normed: &BufferRef,
     ) -> Result<()> {
-        let hidden_len = checked_len(rows, hidden, "prefill Gemma parallèle hidden")?;
+        let hidden_len = checked_len(rows, hidden, "prefill Gemma parallel hidden")?;
         self.encode_gemma_dense_branch_rows(
             encoder,
             owned,
@@ -141,11 +141,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Exécute le tail parallèle Gemma 4 standalone dans un command buffer.
+    /// Runs the standalone Gemma 4 parallel tail in one command buffer.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la variante, les dimensions ou Metal sont invalides.
+    /// Returns an error if the variant, the dimensions or Metal are invalid.
     #[cfg(test)]
     pub(crate) fn gemma_parallel_tail_prefill_resident(
         &self,
@@ -173,7 +173,7 @@ impl MetalExecutor {
         } = tail
         else {
             return Err(InferError::Config(
-                "tail standalone attendu GemmaParallel".to_string(),
+                "standalone tail expected to be GemmaParallel".to_string(),
             ));
         };
         let shape = self.check_prefill_gemma_parallel_tail_shape(
@@ -213,7 +213,7 @@ impl MetalExecutor {
         } = shape
         else {
             return Err(InferError::Config(
-                "shape standalone GemmaParallel incohérent".to_string(),
+                "standalone GemmaParallel shape mismatch".to_string(),
             ));
         };
         let PrefillResidentTailScratch::GemmaParallel {
@@ -230,11 +230,11 @@ impl MetalExecutor {
         } = scratch
         else {
             return Err(InferError::Config(
-                "scratch standalone GemmaParallel incohérent".to_string(),
+                "standalone GemmaParallel scratch mismatch".to_string(),
             ));
         };
 
-        let hidden_len = checked_len(rows, hidden, "standalone Gemma parallèle hidden")?;
+        let hidden_len = checked_len(rows, hidden, "standalone Gemma parallel hidden")?;
         let hidden_buffer =
             self.upload_f32_buffer(hidden_state.data(), "standalone_gemma_parallel_hidden")?;
         let output_buffer =

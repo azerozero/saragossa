@@ -1,22 +1,22 @@
-//! Decode et prefill Metal des couches M d'Olala (Mamba-3 MIMO).
+//! Metal decode and prefill of Olala's M layers (Mamba-3 MIMO).
 //!
-//! Une passe de `T` tokens (1 en decode) par couche : projection fusionnée
-//! (un matmul sur les `T` lignes)
-//! (`in_proj` entrelacé par tête `[z, x, dt, A, trap]` puis `in_proj_dyn`
-//! `[B, C, angles]`), normes RMS de B et C, préparation par tête (pas de temps,
-//! angle cumulé non réduit, `q`/`k` biaisés et tournés), mise à jour de l'état
-//! SSM f32 `[H, P, N]` et sortie MIMO, puis `mixer_proj`. L'ordre des
-//! opérations f32 est celui de la référence CPU (`src/olala_ref/mamba.rs`) :
-//! sommes séquentielles, contraction FMA coupée. La préparation par tête et
-//! l'état SSM bouclent sur les `T` tokens dans l'ordre, un dispatch chacun :
-//! récurrence séquentielle avec état initial, identique au bit au decode
-//! token par token (pas de scan par blocs, dont la sommation différerait).
+//! One pass of `T` tokens (1 in decode) per layer: fused projection (one
+//! matmul over the `T` rows) (`in_proj` interleaved per head
+//! `[z, x, dt, A, trap]` then `in_proj_dyn` `[B, C, angles]`), RMS norms of B
+//! and C, per-head preparation (time step, unreduced cumulative angle, biased
+//! and rotated `q`/`k`), f32 SSM state update `[H, P, N]` and MIMO output,
+//! then `mixer_proj`. The order of f32 operations is that of the CPU
+//! reference (`src/olala_ref/mamba.rs`): sequential sums, split FMA
+//! contraction. The per-head preparation and the SSM state loop over the `T`
+//! tokens in order, one dispatch each: a sequential recurrence with an
+//! initial state, bit-identical to token-by-token decode (no block scan,
+//! whose summation would differ).
 //!
-//! Les états (angle, SSM, dernier `k` et dernier `x`) restent f32 exacts,
-//! comme `OlalaCache::exact` ; le dernier `k`/`x` alterne entre deux buffers
-//! selon la parité de la position. Le récurrent existant (gated delta, linear
-//! attention) ne s'applique pas : mise à jour de rang `R` trapézoïdale avec le
-//! terme du token précédent et rotation des paires.
+//! The states (angle, SSM, last `k` and last `x`) stay exact f32, like
+//! `OlalaCache::exact`. The last `k`/`x` alternates between two buffers by
+//! position parity. The existing recurrences (gated delta, linear attention)
+//! do not apply: this is a trapezoidal rank-`R` update with the previous
+//! token's term and pair rotation.
 
 use metal::{Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState};
 
@@ -35,8 +35,8 @@ const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// `ln(1 + eˣ)` à seuil 20 (`F.softplus`) ; `log1p` par la correction de
-// Goldberg, absente de Metal, pour suivre `ln_1p` de la référence.
+// `ln(1 + eˣ)` with threshold 20 (`F.softplus`). `log1p` uses Goldberg's
+// correction, which Metal lacks, to follow the reference `ln_1p`.
 static inline float softplus(float x) {
     if (x > 20.0f) {
         return x;
@@ -46,8 +46,8 @@ static inline float softplus(float x) {
     return u == 1.0f ? e : log(u) * (e / (u - 1.0f));
 }
 
-// Normes RMS (gain `1 + w`) des groupes `N` de B (tg.x < R) et C (tg.x ≥ R)
-// de la ligne `tg.y`, somme séquentielle, `N` threads.
+// RMS norms (gain `1 + w`) of the `N` groups of B (tg.x < R) and C (tg.x ≥ R)
+// of row `tg.y`, sequential sum, `N` threads.
 kernel void olala_m_bc_norm(
     device const float* proj [[buffer(0)]],
     device const float* b_norm [[buffer(1)]],
@@ -78,10 +78,10 @@ kernel void olala_m_bc_norm(
     bc[g * n + tid] = (proj[src + tid] * inv) * (1.0f + w);
 }
 
-// Préparation d'une tête `h` sur `rows.x` lignes dans l'ordre, `N` threads :
+// Preparation of head `h` over `rows.x` rows in order, `N` threads:
 // coefficients `(e^{A dt}, (1-trap)·dt·e^{A dt}, trap·dt)`, angle `+=
-// tanh(a)·dt·π` (cumul séquentiel d'une ligne à la suivante), `q = C + biais`
-// et `k = B + biais` tournés par paires `(i, i + N/2)`, `x` brut copié.
+// tanh(a)·dt·π` (sequential accumulation from one row to the next), `q = C + bias`
+// and `k = B + bias` rotated by pairs `(i, i + N/2)`, raw `x` copied.
 kernel void olala_m_head(
     device const float* proj [[buffer(0)]],
     device const float* bc [[buffer(1)]],
@@ -103,7 +103,7 @@ kernel void olala_m_head(
     const uint n = dims.y;
     const uint rank = dims.z;
     const uint angles = dims.w;
-    // rows : (lignes, début de `in_proj_dyn`, largeur de `proj`, têtes).
+    // rows: (rows, start of `in_proj_dyn`, width of `proj`, heads).
     const uint dyn_off = rows.y;
     const uint heads = rows.w;
     const uint head = h * (2u * p + 3u);
@@ -165,16 +165,15 @@ kernel void olala_m_head(
             qt[bias + tid] = qv;
             kt[bias + tid] = kv;
         }
-        // `dt`, `cs` et `sn` sont réécrits à la ligne suivante.
+        // `dt`, `cs` and `sn` are rewritten on the next row.
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-// Mode rapide, préparation en deux dispatchs. Angle cumulé d'une tête `h`
-// sur les `rows.x` lignes dans l'ordre, un thread par angle, sans barrière :
-// chaque thread recalcule le pas de temps de la ligne (même expression que
-// `olala_m_head`) et écrit l'angle courant de chaque ligne dans `angles_t`
-// `[rows, H, angles]`.
+// Fast mode, preparation in two dispatches. Cumulative angle of head `h`
+// over the `rows.x` rows in order, one thread per angle, no barrier: each
+// thread recomputes the row's time step (same expression as `olala_m_head`)
+// and writes each row's current angle into `angles_t` `[rows, H, angles]`.
 kernel void olala_m_angle(
     device const float* proj [[buffer(0)]],
     device const float* dt_bias [[buffer(1)]],
@@ -206,9 +205,9 @@ kernel void olala_m_angle(
     angle[h * angles + tid] = value;
 }
 
-// Mode rapide : le reste de `olala_m_head` pour la ligne `tg.y` et la tête
-// `tg.x` (coefficients, `q`/`k` tournés depuis `angles_t`, `x` copié), `N`
-// threads, toutes les lignes en parallèle.
+// Fast mode: the rest of `olala_m_head` for row `tg.y` and head `tg.x`
+// (coefficients, `q`/`k` rotated from `angles_t`, `x` copied), `N` threads,
+// all rows in parallel.
 kernel void olala_m_head_rows(
     device const float* proj [[buffer(0)]],
     device const float* bc [[buffer(1)]],
@@ -289,15 +288,15 @@ kernel void olala_m_head_rows(
     }
 }
 
-// État SSM d'une ligne `(h, pi)` sur `rows.x` tokens dans l'ordre, `N`
-// threads : `s·e^{A dt} + Σ_r β·v'_r k'_r + Σ_r γ·v_r k_r` avec `v_r =
-// x·mimo_x[h,r]` (terme précédent lu dans `k_prev`/`x_prev` pour le premier
-// token, absent à la position 0), puis sortie `Σ_r out[h,r,pi]·(s·q_r +
-// D·v_r)·silu(z·mimo_z[h,r,pi])` : le thread `r < R` fait le produit
-// séquentiel `s·q_r`, le thread 0 somme les `R` termes dans l'ordre.
-// `MODE` 1 (rapide) : `s·q_r` réduit par `simd_sum` puis entre simdgroups ;
-// 2 (réorganisation exacte, `N % 4 == 0`) : mêmes produits séquentiels lus
-// par float4.
+// SSM state of row `(h, pi)` over `rows.x` tokens in order, `N` threads:
+// `s·e^{A dt} + Σ_r β·v'_r k'_r + Σ_r γ·v_r k_r` with `v_r =
+// x·mimo_x[h,r]` (previous term read from `k_prev`/`x_prev` for the first
+// token, absent at position 0), then output `Σ_r out[h,r,pi]·(s·q_r +
+// D·v_r)·silu(z·mimo_z[h,r,pi])`: thread `r < R` does the sequential product
+// `s·q_r`, thread 0 sums the `R` terms in order.
+// `MODE` 1 (fast): `s·q_r` reduced by `simd_sum` then across simdgroups;
+// 2 (exact reorganization, `N % 4 == 0`): same sequential products read
+// as float4.
 template <uint MODE>
 kernel void olala_m_state(
     device const float* proj [[buffer(0)]],
@@ -327,7 +326,7 @@ kernel void olala_m_state(
     threadgroup float red[2048];
     const uint pi = tg.x;
     const uint h = tg.y;
-    // rows : (lignes, largeur de `proj`, têtes).
+    // rows: (rows, width of `proj`, heads).
     const uint heads = rows.z;
     const ulong kn = ulong(heads) * rank * n;
     const ulong xn = ulong(heads) * p;
@@ -420,10 +419,10 @@ template [[host_name("olala_m_state_reorg")]] kernel void olala_m_state<2u>(
     device const float*, device const float*, device const float*, device float*,
     device float*, constant uint4&, constant uint4&, uint, uint2);
 
-// Mode rapide, `N % 32 == 0` et `N ≤ 256` : un simdgroup par ligne `(h, pi)`
-// (`tg.x·8 + sg`), chaque lane porte les éléments `l + 32·i` de l'état. Mise
-// à jour élément par élément identique à `olala_m_state` ; `s·q_r` réduit
-// par `simd_sum`, sans barrière de threadgroup.
+// Fast mode, `N % 32 == 0` and `N ≤ 256`: one simdgroup per row `(h, pi)`
+// (`tg.x·8 + sg`), each lane carries the state elements `l + 32·i`.
+// Element-by-element update identical to `olala_m_state`; `s·q_r` reduced by
+// `simd_sum`, no threadgroup barrier.
 kernel void olala_m_state_simd(
     device const float* proj [[buffer(0)]],
     device const float* coef [[buffer(1)]],
@@ -508,9 +507,9 @@ kernel void olala_m_state_simd(
     }
 }
 
-// Arrondis du cache amont en fin d'appel (`round` de la référence) : dernier
-// `k`/`x` en bf16 au plus proche pair et, après un prefill (`dims.w`), angle
-// réduit `rem_euclid(2π)` ; `fmod` est exact.
+// Upstream cache rounding at the end of the call (`round` of the reference):
+// last `k`/`x` to bf16 round-to-nearest-even and, after a prefill (`dims.w`),
+// angle reduced by `rem_euclid(2π)`; `fmod` is exact.
 kernel void olala_m_round(
     device float* k [[buffer(0)]],
     device float* x [[buffer(1)]],
@@ -535,7 +534,7 @@ kernel void olala_m_round(
 }
 "#;
 
-/// Pipelines des couches M.
+/// Pipelines of the M layers.
 struct Kernels {
     bc_norm: ComputePipelineState,
     head: ComputePipelineState,
@@ -546,7 +545,7 @@ struct Kernels {
     state_simd: ComputePipelineState,
 }
 
-/// Dimensions de la projection fusionnée `[in_proj ; in_proj_dyn]`.
+/// Dimensions of the fused projection `[in_proj ; in_proj_dyn]`.
 #[derive(Clone, Copy, Debug)]
 struct Layout {
     hidden: usize,
@@ -555,11 +554,11 @@ struct Layout {
     n: usize,
     rank: usize,
     angles: usize,
-    /// Début de `in_proj_dyn` dans la projection.
+    /// Start of `in_proj_dyn` in the projection.
     dyn_off: usize,
     rows: usize,
-    /// Largeur d'une ligne de la projection (`rows` ; plus de complément
-    /// depuis le retrait du GEMM NAX).
+    /// Width of one projection row (`rows`; no padding since the NAX GEMM
+    /// was removed).
     stride: usize,
 }
 
@@ -581,14 +580,14 @@ impl Layout {
             || rank > n.min(64)
         {
             return Err(InferError::Config(format!(
-                "olala Metal : Mamba P {p}, N {n}, R {rank}, angles {angles} non supportés"
+                "olala Metal: Mamba P {p}, N {n}, R {rank}, angles {angles} not supported"
             )));
         }
         let dyn_off = c.in_proj_width();
         let rows = dyn_off + c.in_proj_dyn_width();
         if u32::try_from(rows.max(heads * p * n)).is_err() {
             return Err(InferError::Config(
-                "olala Metal : dimensions hors u32".into(),
+                "olala Metal: dimensions out of u32 range".into(),
             ));
         }
         Ok(Self {
@@ -613,7 +612,7 @@ impl Layout {
     }
 }
 
-/// Couche M résidente : poids et états f32.
+/// Resident M layer: f32 weights and states.
 struct MLayer {
     proj: MetalLinearWeightBuffers,
     mixer_proj: MetalLinearWeightBuffers,
@@ -626,66 +625,66 @@ struct MLayer {
     mimo_x: Buffer,
     mimo_z: Buffer,
     mimo_out: Buffer,
-    /// `[H, angles]`, cumulé sans réduction.
+    /// `[H, angles]`, accumulated without reduction.
     angle: Buffer,
     /// `[H, P, N]`.
     ssm: Buffer,
-    /// `k` `[H, R, N]` et `x` `[H, P]`, indexés par la parité de la position.
+    /// `k` `[H, R, N]` and `x` `[H, P]`, indexed by position parity.
     k: [Buffer; 2],
     x: [Buffer; 2],
     pos: usize,
 }
 
-/// Intermédiaires partagés par les couches, `rows` lignes.
+/// Intermediates shared by the layers, `rows` rows.
 struct Scratch {
     proj: Buffer,
     bc: Buffer,
     coef: Buffer,
     q: Buffer,
-    /// `k` `[rows, H, R, N]` et `x` `[rows, H, P]` d'un morceau.
+    /// `k` `[rows, H, R, N]` and `x` `[rows, H, P]` of one chunk.
     k: Buffer,
     x: Buffer,
     inner: Buffer,
-    /// `[rows, H, angles]` : angle cumulé de chaque ligne (mode rapide).
+    /// `[rows, H, angles]`: cumulative angle of each row (fast mode).
     angles_t: Buffer,
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     y: Buffer,
 }
 
-/// Couches M d'Olala sur Metal, pour le decode hybride.
+/// Olala M layers on Metal, for the hybrid decode.
 pub(crate) struct OlalaMambaMetal {
     executor: MetalExecutor,
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     queue: CommandQueue,
     kernels: Kernels,
     layout: Layout,
     eps: f32,
-    /// Une entrée par couche du modèle, `Some` pour les couches M.
+    /// One entry per model layer, `Some` for the M layers.
     layers: Vec<Option<MLayer>>,
     scratch: Scratch,
-    /// Tokens au plus par passe.
+    /// Maximum tokens per pass.
     rows: usize,
-    /// Sortie MIMO réduite par simdgroup au lieu du kernel exact.
+    /// MIMO output reduced per simdgroup instead of by the exact kernel.
     fast: bool,
-    /// Préparation par tête en deux dispatchs (lignes en parallèle),
-    /// identique au bit.
+    /// Per-head preparation in two dispatches (rows in parallel),
+    /// bit-identical.
     split: bool,
 }
 
 impl OlalaMambaMetal {
-    /// Charge les couches M de `reference` sur GPU, poids f32
-    /// (bf16 exacts si `fast`, voir [`super::weights`]), intermédiaires pour
-    /// des passes d'au plus `rows` tokens.
+    /// Loads the M layers of `reference` onto the GPU, f32 weights
+    /// (exact bf16 if `fast`, see [`super::weights`]), intermediates for
+    /// passes of at most `rows` tokens.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de config, de lecture ou de compilation Metal.
+    /// Returns a config, read or Metal compilation error.
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
@@ -809,8 +808,8 @@ impl OlalaMambaMetal {
         })
     }
 
-    /// Arrondit l'état de toutes les couches M comme le cache amont en fin
-    /// d'appel : dernier `k`/`x` en bf16, angle réduit mod 2π si `prefill`.
+    /// Rounds the state of all M layers like the upstream cache at the end of
+    /// the call: last `k`/`x` to bf16, angle reduced mod 2π if `prefill`.
     pub(super) fn encode_round(&self, encoder: &ComputeCommandEncoderRef, prefill: bool) {
         let lay = self.layout;
         let k_len = lay.heads * lay.rank * lay.n;
@@ -835,7 +834,7 @@ impl OlalaMambaMetal {
         }
     }
 
-    /// États à remettre à zéro avant une nouvelle séquence (SSM et angle).
+    /// States to zero before a new sequence (SSM and angle).
     pub(super) fn reset_buffers(&self) -> impl Iterator<Item = &Buffer> {
         self.layers
             .iter()
@@ -843,12 +842,12 @@ impl OlalaMambaMetal {
             .flat_map(|l| [&l.ssm, &l.angle])
     }
 
-    /// Repart de la position 0 (après remise à zéro de [`Self::reset_buffers`]).
+    /// Restarts from position 0 (after zeroing with [`Self::reset_buffers`]).
     pub(super) fn reset(&mut self) {
         self.layers.iter_mut().flatten().for_each(|l| l.pos = 0);
     }
 
-    /// États des couches M, bits par couche : SSM, angle, dernier `k` et `x`.
+    /// States of the M layers, bits per layer: SSM, angle, last `k` and `x`.
     #[cfg(test)]
     pub(super) fn snapshot(&self) -> Result<Vec<(String, Vec<u32>)>> {
         let lay = self.layout;
@@ -866,36 +865,36 @@ impl OlalaMambaMetal {
                     .iter()
                     .map(|v| v.to_bits())
                     .collect();
-                out.push((format!("couche {index} {what}"), bits));
+                out.push((format!("layer {index} {what}"), bits));
             }
         }
         Ok(out)
     }
 
-    /// Vrai si `layer` est une couche M chargée.
+    /// True if `layer` is a loaded M layer.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     pub(crate) fn is_mamba(&self, layer: usize) -> bool {
         matches!(self.layers.get(layer), Some(Some(_)))
     }
 
-    /// Mélangeur de la couche M `layer` sur `x` `[T, hidden]` (prefill joué
-    /// token par token) → `[T, hidden]` après `mixer_proj`.
+    /// Mixer of M layer `layer` on `x` `[T, hidden]` (prefill played token by
+    /// token) → `[T, hidden]` after `mixer_proj`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'est pas une couche M, sur forme ou
-    /// échec Metal.
+    /// Returns an error if `layer` is not an M layer, on a shape mismatch or a
+    /// Metal failure.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     pub(crate) fn mixer(&mut self, layer: usize, x: &Tensor) -> Result<Tensor> {
         let (tokens, width) = x.as_matrix()?;
         if width != self.layout.hidden {
-            return Err(InferError::Shape(format!("olala Metal : largeur {width}")));
+            return Err(InferError::Shape(format!("olala Metal: width {width}")));
         }
         let mut out = Vec::with_capacity(tokens * width);
         for row in x.data().chunks_exact(width) {
@@ -906,11 +905,11 @@ impl OlalaMambaMetal {
 
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
-        // ponytail: un buffer d'entrée par pas, comme les couches V ; le bloc
-        // complet passe par `OlalaBlocksMetal` sans relecture.
+        // ponytail: one input buffer per step, like the V layers. The full block
+        // goes through `OlalaBlocksMetal` without a re-read.
         let x_buf = f32_buffer(&self.executor, x);
         let command_buffer = self.queue.new_command_buffer().to_owned();
         let encoder = command_buffer.new_compute_command_encoder();
@@ -922,15 +921,15 @@ impl OlalaMambaMetal {
         read_f32_buffer(&y, self.layout.hidden)
     }
 
-    /// Encode le mélangeur de la couche M `layer` sur `rows` tokens, `x`
-    /// `[rows, hidden]` → `y` `[rows, hidden]`, et avance l'état d'autant :
-    /// projections en un matmul, récurrence séquentielle des tokens dans un
-    /// dispatch (même ordre f32 que le decode d'un token).
+    /// Encodes the mixer of M layer `layer` over `rows` tokens, `x`
+    /// `[rows, hidden]` → `y` `[rows, hidden]`, and advances the state by as
+    /// much: projections in one matmul, sequential token recurrence in one
+    /// dispatch (same f32 order as one-token decode).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `layer` n'est pas une couche M, si `rows` dépasse
-    /// la capacité ou sur encodage.
+    /// Returns an error if `layer` is not an M layer, if `rows` exceeds the
+    /// capacity, or on an encoding failure.
     pub(super) fn encode(
         &mut self,
         encoder: &ComputeCommandEncoderRef,
@@ -942,7 +941,7 @@ impl OlalaMambaMetal {
         let lay = self.layout;
         if rows == 0 || rows > self.rows {
             return Err(InferError::Shape(format!(
-                "olala Metal : {rows} lignes pour une capacité de {}",
+                "olala Metal: {rows} rows for a capacity of {}",
                 self.rows
             )));
         }
@@ -959,10 +958,10 @@ impl OlalaMambaMetal {
         let state = layers
             .get_mut(layer)
             .and_then(Option::as_mut)
-            .ok_or_else(|| InferError::Config(format!("olala Metal : couche {layer} non M")))?;
+            .ok_or_else(|| InferError::Config(format!("olala Metal: layer {layer} is not M")))?;
         let (last, prev) = ((state.pos + rows + 1) % 2, (state.pos + 1) % 2);
-        // Un token écrit `k`/`x` directement dans l'état ; un morceau passe
-        // par le scratch, dernière ligne copiée après la récurrence.
+        // One token writes `k`/`x` directly into the state. A chunk goes through
+        // the scratch, with the last row copied after the recurrence.
         let (k_rows, x_rows) = if rows == 1 {
             (state.k[last].clone(), state.x[last].clone())
         } else {

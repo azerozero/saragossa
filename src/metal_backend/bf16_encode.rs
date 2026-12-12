@@ -1,4 +1,4 @@
-//! Conversions bf16, GEMM NAX et biais partagés par les modalités.
+//! bf16 conversions, NAX GEMM and biases shared by the modalities.
 
 use super::*;
 use std::ffi::c_void;
@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::PoisonError;
 
 impl MetalExecutor {
-    /// Encode la conversion f32 → bf16 `[n]` (+ barrière).
+    /// Encodes the f32 → bf16 conversion `[n]` (+ barrier).
     pub(crate) fn encode_f32_to_bf16(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -17,8 +17,8 @@ impl MetalExecutor {
         self.encode_f32_to_bf16_at(encoder, input, out_bf16, 0, n)
     }
 
-    /// Encode la conversion f32 → bf16 des `n` éléments à partir de
-    /// l'élément `start` des deux buffers (+ barrière).
+    /// Encodes the f32 → bf16 conversion of the `n` elements starting at
+    /// element `start` of both buffers (+ barrier).
     pub(crate) fn encode_f32_to_bf16_at(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -30,8 +30,8 @@ impl MetalExecutor {
         self.encode_f32_to_bf16_offsets(encoder, input, start, out_bf16, start, n)
     }
 
-    /// Comme [`Self::encode_f32_to_bf16_at`], avec des éléments de départ
-    /// distincts en entrée (f32) et en sortie (bf16).
+    /// Like [`Self::encode_f32_to_bf16_at`], with distinct start elements
+    /// for the input (f32) and the output (bf16).
     pub(crate) fn encode_f32_to_bf16_offsets(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -58,17 +58,17 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// GEMM Neural Accelerators standalone `out[M,N] = lhs[M,K]·rhs[N,K]^T`
-    /// (bf16-input / f32-accum, = `matmul2d`). `lhs`/`rhs` f32 → convertis bf16 ;
-    /// `rhs` est transposé en `[K,N]` (= `rhs^T`) pour le matmul standard prouvé.
-    /// Renvoie `None` si la NA n'est pas dispo. Réservé au test de correctness
-    /// (le chemin prod passe par `cached_rhs_t_bf16` + `encode_na_gemm` résident).
-    /// Conservé comme façade standalone symétrique des encodeurs résidents,
-    /// exercé par `tests/na_gemm_delta.rs`.
+    /// Standalone Neural Accelerators GEMM `out[M,N] = lhs[M,K]·rhs[N,K]^T`
+    /// (bf16 input / f32 accumulation, = `matmul2d`). `lhs`/`rhs` f32 → converted to bf16;
+    /// `rhs` is transposed to `[K,N]` (= `rhs^T`) for the proven standard matmul.
+    /// Returns `None` if the NA is not available. Reserved for the correctness test
+    /// (the prod path goes through `cached_rhs_t_bf16` + resident `encode_na_gemm`).
+    /// Kept as a standalone facade symmetric to the resident encoders,
+    /// exercised by `tests/na_gemm_delta.rs`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions divergent ou si Metal échoue.
+    /// Returns an error if the dimensions diverge or if Metal fails.
     #[cfg(test)]
     pub(crate) fn na_gemm(&self, lhs: &Tensor, rhs: &Tensor) -> Result<Option<Tensor>> {
         let Some(pso) = self.na_gemm_bf16.clone() else {
@@ -133,26 +133,26 @@ impl MetalExecutor {
         )?))
     }
 
-    /// Construit (et cache par ptr source) le poids transposé bf16 `rhs^T [K,N]`
-    /// depuis `rhs [N,K]` f32, pour le GEMM NA résident. Transpose + arrondi bf16
-    /// (RTNE) une seule fois ; réutilisé sur toutes les transcriptions.
+    /// Builds (and caches by source ptr) the transposed bf16 weight `rhs^T [K,N]`
+    /// from f32 `rhs [N,K]`, for the resident NA GEMM. Transposes and rounds to bf16
+    /// (RTNE) only once; reused across all transcriptions.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `rhs` n'est pas une matrice ou si Metal échoue.
+    /// Returns an error if `rhs` is not a matrix or if Metal fails.
     #[cfg(feature = "stt")]
     pub(crate) fn cached_rhs_t_bf16(&self, rhs: &Tensor) -> Result<Buffer> {
         let (n, k) = rhs.as_matrix()?;
         self.cached_rhs_t_bf16_matrix(rhs.data(), n, k, rhs.data().as_ptr() as usize)
     }
 
-    /// Construit (et cache par clé stable) le poids transposé bf16 `rhs^T [K,N]`
-    /// depuis des données f32 interprétées comme `rhs [N,K]`.
+    /// Builds (and caches by stable key) the transposed bf16 weight `rhs^T [K,N]`
+    /// from f32 data interpreted as `rhs [N,K]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme ne correspond pas aux données ou si Metal
-    /// échoue.
+    /// Returns an error if the shape does not match the data or if Metal
+    /// fails.
     #[cfg(any(feature = "stt", test))]
     pub(crate) fn cached_rhs_t_bf16_matrix(
         &self,
@@ -164,12 +164,12 @@ impl MetalExecutor {
         let expected = checked_len(n, k, "rhs bf16 matrix")?;
         if data.len() != expected {
             return Err(InferError::Shape(format!(
-                "rhs bf16 matrix: len={}, attendu {expected} pour [{n},{k}]",
+                "rhs bf16 matrix: len={}, expected {expected} for [{n},{k}]",
                 data.len()
             )));
         }
-        // Le cache ne reçoit que des buffers entièrement construits, sans
-        // mutation de leur contenu sous verrou : l'empoisonnement les laisse valides.
+        // The cache only receives fully built buffers, with no
+        // content mutation under the lock: poisoning leaves them valid.
         if let Some(buf) = self
             .bf16_rhs_t_cache
             .lock()
@@ -178,7 +178,7 @@ impl MetalExecutor {
         {
             return Ok(buf.clone());
         }
-        // rhs [N,K] → rhs^T [K,N] + arrondi bf16 (RTNE) en un passage.
+        // rhs [N,K] → rhs^T [K,N] + bf16 rounding (RTNE) in one pass.
         let mut bf = vec![0u16; checked_len(k, n, "rhs_t bf16")?];
         for nn in 0..n {
             for kk in 0..k {
@@ -199,16 +199,13 @@ impl MetalExecutor {
         Ok(buffer)
     }
 
-    /// Encode le GEMM NA résident `out[M,N] = lhs_bf16[M,K]·rhs_t_bf16[K,N]`
-    /// (matmul2d, accum f32) dans un command buffer partagé. Opérandes déjà bf16.
+    /// Encodes the resident NA GEMM `out[M,N] = lhs_bf16[M,K]·rhs_t_bf16[K,N]`
+    /// (matmul2d, f32 accumulation) in a shared command buffer. Operands already bf16.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la NA est indisponible ou si les dims débordent.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "GEMM bas niveau (dims + buffers)"
-    )]
+    /// Returns an error if the NA is unavailable or if the dims overflow.
+    #[expect(clippy::too_many_arguments, reason = "low-level GEMM (dims + buffers)")]
     pub(crate) fn encode_na_gemm(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -230,7 +227,7 @@ impl MetalExecutor {
         } else {
             self.na_gemm_bf16.as_ref()
         }
-        .ok_or_else(|| InferError::Config("encode_na_gemm: NA indisponible".into()))?;
+        .ok_or_else(|| InferError::Config("encode_na_gemm: NA unavailable".into()))?;
         let tile_n = if use_bn128 && self.na_gemm_bf16_bn128.is_some() {
             128
         } else {
@@ -269,8 +266,8 @@ impl MetalExecutor {
     }
 
     #[cfg(any(feature = "stt", feature = "diar", feature = "tts"))]
-    /// Encode l'ajout du biais ligne à ligne (in-place) `data[r,c] += bias[c]`.
-    /// `data` peut être lié à un offset (épilogue d'un append KV résident).
+    /// Encodes the row-by-row bias add (in place) `data[r,c] += bias[c]`.
+    /// `data` may be bound at an offset (epilogue of a resident KV append).
     pub(crate) fn encode_add_row_bias(
         &self,
         encoder: &ComputeCommandEncoderRef,

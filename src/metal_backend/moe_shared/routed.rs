@@ -1,20 +1,20 @@
-//! Encodage Metal du MoE routed-only.
+//! Metal encoding of the routed-only MoE.
 
 use super::*;
 
 impl MetalExecutor {
-    /// Encode le MoE routé seul dans un encoder partagé.
+    /// Encodes the routed-only MoE in a shared encoder.
     ///
-    /// Reprend le préfixe routed de [`Self::encode_moe_shared_buffers`] sans
-    /// shared-expert. `residual = Some(buf)` fusionne `buf + MoE` via
-    /// `weighted_sum_add`, comme le tail résident shared.
+    /// Picks up the routed prefix of [`Self::encode_moe_shared_buffers`] without the
+    /// shared expert. `residual = Some(buf)` fuses `buf + MoE` via
+    /// `weighted_sum_add`, like the resident shared tail.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incompatible ou si un dispatch échoue.
+    /// Returns an error if a dimension is incompatible or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des poids MoE routed résolus (routeur + experts)"
+        reason = "mirror of the resolved routed MoE weights (router + experts)"
     )]
     pub(crate) fn encode_moe_routed_buffers(
         &self,
@@ -40,18 +40,18 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode le MoE routé seul avec l'activation d'expert demandée.
+    /// Encodes the routed-only MoE with the requested expert activation.
     ///
-    /// `Activation::Silu` garde strictement le chemin Qwen historique, y compris
-    /// la fusion gate+up+SwiGLU quand elle est disponible. `Activation::GeluTanh`
-    /// conserve le même routage/top-k/gather puis applique le kernel GeGLU.
+    /// `Activation::Silu` strictly keeps the historical Qwen path, including
+    /// the gate+up+SwiGLU fusion when it is available. `Activation::GeluTanh`
+    /// keeps the same routing/top-k/gather and then applies the GeGLU kernel.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incompatible ou si un dispatch échoue.
+    /// Returns an error if a dimension is incompatible or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des poids MoE routed résolus avec activation explicite"
+        reason = "mirror of the resolved routed MoE weights with explicit activation"
     )]
     pub(crate) fn encode_moe_routed_buffers_with_activation(
         &self,
@@ -81,17 +81,17 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode le MoE routé du routeur sigmoïde flint dans un encoder partagé.
+    /// Encodes the routed MoE of the flint sigmoid router in a shared encoder.
     ///
-    /// Même chemin que [`Self::encode_moe_routed_buffers`] (gather SwiGLU,
-    /// somme pondérée, résiduel fusionné) ; seul le top-k diffère.
+    /// Same path as [`Self::encode_moe_routed_buffers`] (SwiGLU gather,
+    /// weighted sum, fused residual); only the top-k differs.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incompatible ou si un dispatch échoue.
+    /// Returns an error if a dimension is incompatible or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des poids MoE routed résolus (routeur + experts)"
+        reason = "mirror of the resolved routed MoE weights (router + experts)"
     )]
     pub(crate) fn encode_moe_routed_sigmoid_buffers(
         &self,
@@ -120,10 +120,10 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode le MoE routé avec une entrée routeur et des échelles d'expert.
+    /// Encodes the routed MoE with a router input and expert scales.
     #[expect(
         clippy::too_many_arguments,
-        reason = "Gemma sépare l'entrée du routeur de celle des experts"
+        reason = "Gemma separates the router input from the expert input"
     )]
     fn encode_moe_routed_buffers_with_router_input_and_activation(
         &self,
@@ -159,7 +159,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != shape.expert_count {
             return Err(InferError::Dimension(format!(
-                "routeur MoE routed sort {router_out_dim}, attendu {}",
+                "MoE router routed outputs {router_out_dim}, expected {}",
                 shape.expert_count
             )));
         }
@@ -311,20 +311,20 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode le MoE routé batché avec l'activation d'expert demandée.
+    /// Encodes the batched routed MoE with the requested expert activation.
     ///
-    /// Le chemin mono-ligne délègue à
-    /// [`Self::encode_moe_routed_buffers_with_activation`] afin de préserver
-    /// strictement l'encodage historique du decode. Les batches utilisent les
-    /// mêmes kernels avec un top-k et une réduction groupés par ligne.
+    /// The single-row path delegates to
+    /// [`Self::encode_moe_routed_buffers_with_activation`] to strictly preserve
+    /// the historical decode encoding. Batches use the same kernels with a
+    /// top-k and a reduction grouped per row.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le batch est vide, si une dimension est incompatible
-    /// ou si un dispatch échoue.
+    /// Returns an error if the batch is empty, if a dimension is incompatible
+    /// or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror batché des poids MoE routed avec activation explicite"
+        reason = "batched mirror of the routed MoE weights with explicit activation"
     )]
     pub(crate) fn encode_moe_routed_buffers_rows_with_router_input_and_activation(
         &self,
@@ -384,7 +384,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != shape.expert_count {
             return Err(InferError::Dimension(format!(
-                "routeur MoE routed rows sort {router_out_dim}, attendu {}",
+                "MoE router routed rows outputs {router_out_dim}, expected {}",
                 shape.expert_count
             )));
         }
@@ -516,11 +516,11 @@ impl MetalExecutor {
         }
     }
 
-    /// Encode gate/up, activation et down des experts routés.
+    /// Encodes gate/up, activation and down of the routed experts.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une taille déborde ou si un dispatch échoue.
+    /// Returns an error if a size overflows or if a dispatch fails.
     pub(super) fn encode_moe_shared_routed_phase(
         &self,
         context: &mut MoeRoutedSharedPhase<'_>,
@@ -539,11 +539,11 @@ impl MetalExecutor {
         self.encode_moe_shared_routed_down_phase(context)
     }
 
-    /// Encode gate/up des experts routés et signale si l'activation est fusionnée.
+    /// Encodes gate/up of the routed experts and reports whether the activation is fused.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si un gather ou un dispatch fusionné échoue.
+    /// Returns an error if a gather or a fused dispatch fails.
     pub(super) fn encode_moe_shared_routed_gate_up_phase(
         &self,
         context: &mut MoeRoutedSharedPhase<'_>,
@@ -584,11 +584,11 @@ impl MetalExecutor {
         Ok(fused)
     }
 
-    /// Encode la projection down des experts routés.
+    /// Encodes the down projection of the routed experts.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le gather down échoue.
+    /// Returns an error if the down gather fails.
     pub(super) fn encode_moe_shared_routed_down_phase(
         &self,
         context: &mut MoeRoutedSharedPhase<'_>,

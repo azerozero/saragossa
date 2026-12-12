@@ -1,23 +1,23 @@
-//! Matmuls Metal et résolution des poids linéaires.
+//! Metal matmuls and linear weight resolution.
 
 use super::matmul_select::{select_u6_matmul_kernel, AffineMatmulKernel};
 use super::*;
 
-// Instrumentation Phase 2 (byte-id, hors chemin prod) : cumul du temps passé à
-// re-concaténer les poids linéaires (qkv, linear-attn) — non mémoïsé donc
-// re-payé à chaque génération. Lu et remis à zéro par la trace de setup MTP.
+// Phase 2 instrumentation (byte-id, outside the prod path): cumulated time spent
+// re-concatenating the linear weights (qkv, linear-attn), not memoized and so
+// paid again at each generation. Read and reset by the MTP setup trace.
 static CONCAT_PROFILE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CONCAT_PROFILE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Fraction du working-set Metal recommandé au-delà de laquelle on cesse de retenir
-/// les buffers concat fusionnés (cache adaptatif — voir `concat_cache_within_vram_budget`).
-/// En-deçà : cache plein (setup ~3,5 ms). Au-delà : rebuild par génération, sans OOM.
+/// Fraction of the recommended Metal working set beyond which we stop retaining
+/// the fused concat buffers (adaptive cache, see `concat_cache_within_vram_budget`).
+/// Below it: full cache (setup ~3.5 ms). Beyond it: rebuild per generation, no OOM.
 const CONCAT_CACHE_VRAM_FRACTION: f64 = 0.85;
 
-/// Renvoie puis remet à zéro `(micros cumulés, nombre de rebuilds)` de concat de
-/// poids non mémoïsés. Un rebuild = un cache-miss ayant re-concaténé/ré-uploadé
-/// (les hits ne sont pas comptés) : la trace de setup MTP le lit pour chiffrer le
-/// coût récurrent restant.
+/// Returns then resets `(cumulated micros, number of rebuilds)` of non-memoized
+/// weight concats. A rebuild = a cache miss that re-concatenated/re-uploaded
+/// (hits are not counted): the MTP setup trace reads it to quantify the
+/// remaining recurring cost.
 #[cfg(gpu_metal)]
 pub(crate) fn take_concat_profile() -> (u64, u64) {
     use std::sync::atomic::Ordering;
@@ -27,7 +27,7 @@ pub(crate) fn take_concat_profile() -> (u64, u64) {
     )
 }
 
-/// Renvoie l'identité stable d'un poids linéaire pour les caches Metal.
+/// Returns the stable identity of a linear weight for the Metal caches.
 fn linear_weight_id(weight: &LinearWeight) -> LinearWeightId {
     match weight {
         LinearWeight::Dense(tensor) => LinearWeightId::Dense(tensor.data().as_ptr().addr()),
@@ -38,9 +38,9 @@ fn linear_weight_id(weight: &LinearWeight) -> LinearWeightId {
     }
 }
 
-/// Octets du buffer que bâtirait la concaténation de `weights` (paquets u32,
-/// échelles et biais bf16 ; f32 en dense). `None` si les données CPU d'un poids
-/// quantifié sont libérées (concat impossible) ou si le compte déborde.
+/// Bytes of the buffer that the concatenation of `weights` would build (u32
+/// packs, bf16 scales and biases; f32 in dense). `None` if the CPU data of a
+/// quantized weight is released (concat impossible) or if the count overflows.
 fn concat_copy_bytes(weights: &[&LinearWeight]) -> Option<u64> {
     weights.iter().try_fold(0_u64, |total, weight| {
         let bytes = match weight {
@@ -73,13 +73,13 @@ fn concat_copy_bytes(weights: &[&LinearWeight]) -> Option<u64> {
 
 #[cfg(test)]
 thread_local! {
-    // Par thread : un test contraint le budget sans gêner les autres.
+    // Per thread: a test constrains the budget without disturbing the others.
     static CONCAT_VRAM_FRACTION_TEST_OVERRIDE: std::cell::Cell<Option<f64>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Force la fraction du budget VRAM des concats sur ce thread le temps de
-/// `run`, pour tester le repli sous budget contraint.
+/// Forces the VRAM budget fraction of the concats on this thread for the
+/// duration of `run`, to test the fallback under a constrained budget.
 #[cfg(test)]
 pub(crate) fn with_concat_vram_fraction_override<R>(fraction: f64, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<f64>);
@@ -93,9 +93,9 @@ pub(crate) fn with_concat_vram_fraction_override<R>(fraction: f64, run: impl FnO
     run()
 }
 
-/// Construit la clé de cache d'une concaténation : la suite ordonnée des identités
-/// sources. `None` si la liste est vide (l'appel échouera de toute façon), pour
-/// ne jamais mémoïser une entrée dégénérée.
+/// Builds the cache key of a concatenation: the ordered sequence of the source
+/// identities. `None` if the list is empty (the call will fail anyway), so a
+/// degenerate entry is never memoized.
 fn concat_weight_key(weights: &[&LinearWeight]) -> Option<ConcatWeightKey> {
     if weights.is_empty() {
         return None;
@@ -108,10 +108,10 @@ fn concat_weight_key(weights: &[&LinearWeight]) -> Option<ConcatWeightKey> {
     })
 }
 
-/// Active le chemin GEMM bf16 de l'encodeur Whisper (matmul2d Neural Accelerators)
-/// par défaut si disponible. `SARAGOSSA_STT_F32=1` force l'ancien chemin f32 ;
-/// `SARAGOSSA_STT_BF16=0` garde aussi un kill-switch compatible avec les anciens benches.
-/// bf16-input / accumulation f32.
+/// Enables the bf16 GEMM path of the Whisper encoder (matmul2d Neural Accelerators)
+/// by default if available. `SARAGOSSA_STT_F32=1` forces the old f32 path;
+/// `SARAGOSSA_STT_BF16=0` also keeps a kill-switch compatible with the old benches.
+/// bf16-input / f32 accumulation.
 #[cfg(any(feature = "stt", feature = "diar"))]
 pub(crate) fn whisper_bf16_gemm_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -126,9 +126,9 @@ pub(crate) fn whisper_bf16_gemm_enabled() -> bool {
     })
 }
 
-/// Projections d'attention du decode Whisper (q, k, v, o, cross q et o) sur les
-/// poids bf16 du QMV decode. Opt-in `SARAGOSSA_STT_DEC_ATTN_BF16=1` : l'arrondi
-/// bf16 des poids change les logits ; défaut OFF (f32, inchangé).
+/// Whisper decode attention projections (q, k, v, o, cross q and o) on the
+/// bf16 weights of the decode QMV. Opt-in `SARAGOSSA_STT_DEC_ATTN_BF16=1`: the bf16
+/// rounding of the weights changes the logits; default OFF (f32, unchanged).
 #[cfg(any(feature = "stt", feature = "diar"))]
 pub(crate) fn whisper_decode_attn_bf16_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -137,8 +137,8 @@ pub(crate) fn whisper_decode_attn_bf16_enabled() -> bool {
     })
 }
 
-/// Active le QMV decode Whisper avec poids bf16 row-major pour les projections
-/// M=1 où le microbench montre un gain. `SARAGOSSA_STT_F32=1` force le chemin f32.
+/// Enables the Whisper decode QMV with row-major bf16 weights for the M=1
+/// projections where the microbench shows a gain. `SARAGOSSA_STT_F32=1` forces the f32 path.
 pub(crate) fn whisper_decode_bf16_qmv_enabled() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
@@ -154,14 +154,14 @@ pub(crate) fn whisper_decode_bf16_qmv_enabled() -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "wrappers d'encodage Metal: buffers, dimensions et offsets restent explicites"
+    reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
-    /// Multiplie `input` par la transposée du poids dense logique `[out,in]`.
+    /// Multiplies `input` by the transpose of the logical dense weight `[out,in]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions sont incompatibles ou si Metal échoue.
+    /// Returns an error if the dimensions are incompatible or if Metal fails.
     pub fn matmul_rhs_t_dense(&self, input: &Tensor, rhs_out_in: &Tensor) -> Result<Tensor> {
         let (batch, in_dim) = input.as_matrix()?;
         let (out_dim, rhs_in_dim) = rhs_out_in.as_matrix()?;
@@ -178,7 +178,7 @@ impl MetalExecutor {
 
         let lhs_buffer = self.upload_f32_buffer(input.data(), "input")?;
         let rhs_buffer = self.cached_buffer_from_f32(rhs_out_in.data(), "rhs")?;
-        let output_len = checked_len(batch, out_dim, "sortie matmul Metal")?;
+        let output_len = checked_len(batch, out_dim, "Metal matmul output")?;
         let output_buffer = self.device.new_buffer(
             byte_len::<f32>(output_len)?,
             MTLResourceOptions::StorageModeShared,
@@ -216,11 +216,11 @@ impl MetalExecutor {
         Tensor::from_vec(vec![batch, out_dim], output)
     }
 
-    /// Encode le matmul dense **qmv** `out = lhs · rhs^T` dans un encoder PARTAGÉ
-    /// (buffers résidents, zéro readback) — cœur de [`Self::matmul_rhs_t_dense`]
-    /// réutilisé par le decode résident. MÊME kernel `dense_matmul_rhs_t_f32` ⇒
-    /// byte-identique au decode per-op (qui passe par `matmul_rhs_t_dense` en
-    /// batch=1). `out` peut être lié à un offset (append KV in-place).
+    /// Encodes the dense **qmv** matmul `out = lhs · rhs^T` into a SHARED encoder
+    /// (resident buffers, zero readback): core of [`Self::matmul_rhs_t_dense`]
+    /// reused by resident decode. SAME kernel `dense_matmul_rhs_t_f32`, so
+    /// byte-identical to per-op decode (which goes through `matmul_rhs_t_dense`
+    /// with batch=1). `out` can be bound at an offset (in-place KV append).
     pub(crate) fn encode_dense_qmv(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -260,7 +260,7 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Même qmv f32 (ou GEMM tuilé explicitement demandé) que le poids CPU.
+    /// Same f32 qmv (or explicitly requested tiled GEMM) as the CPU weight.
     pub(crate) fn matmul_rhs_t_shared_f32(
         &self,
         input: &Tensor,
@@ -271,11 +271,11 @@ impl MetalExecutor {
         let out_dim = weight.shape()[0];
         if batch == 0 || in_dim == 0 || in_dim != weight.shape()[1] {
             return Err(InferError::Dimension(
-                "matmul f32 partagé incompatible".into(),
+                "incompatible shared f32 matmul".into(),
             ));
         }
         let lhs = self.upload_f32_buffer(input.data(), "input")?;
-        let len = checked_len(batch, out_dim, "sortie matmul f32 partagé")?;
+        let len = checked_len(batch, out_dim, "shared f32 matmul output")?;
         let out = self
             .device
             .new_buffer(byte_len::<f32>(len)?, MTLResourceOptions::StorageModeShared);
@@ -345,20 +345,20 @@ impl MetalExecutor {
                 "matmul bf16 x=[{batch},{in_dim}] rhs=[{out_dim},{rhs_in_dim}]"
             )));
         }
-        // NOTE: GEMM bf16 à un produit (activation arrondie une fois en bf16)
-        // pour les modèles de décision et, par défaut, les couches du prefill
-        // résident d'un LLM Qwen dense bf16 (`DenseBf16X1Scope`) ; ailleurs
-        // (decode, vérification, tête MTP, drafter, Gemma, modèles quantifiés)
-        // hi + lo. KL du 27B BF16 dans docs/perf/prefill-bf16.md.
+        // NOTE: single-product bf16 GEMM (activation rounded once to bf16)
+        // for the decision models and, by default, the layers of the resident
+        // prefill of a dense bf16 Qwen LLM (`DenseBf16X1Scope`); elsewhere
+        // (decode, verification, MTP head, drafter, Gemma, quantized models)
+        // hi + lo. KL of the 27B BF16 in docs/perf/prefill-bf16.md.
         if let Some(pso) = self
             .na_gemm_bf16_nt_bn128
             .as_ref()
             .filter(|_| uses_dense_bf16_gemm_x1(batch, in_dim, out_dim))
         {
-            // NOTE: scratch bf16 M×K mis en cache par longueur : un tampon par
-            // K distinct (5120, 6144, 17408 sur le 27B), soit 2·M·K octets,
-            // 142 Mo pour le down_proj à 4096 lignes et 285 Mo à 8192.
-            let len = checked_len(batch, in_dim, "GEMM bf16 un produit A bf16")?;
+            // NOTE: bf16 MxK scratch cached by length: one buffer per distinct
+            // K (5120, 6144, 17408 on the 27B), i.e. 2*M*K bytes,
+            // 142 MB for the down_proj at 4096 rows and 285 MB at 8192.
+            let len = checked_len(batch, in_dim, "single-product bf16 GEMM A bf16")?;
             let lhs_bf16 = self.private_bf16_buffer(len, "dense_bf16_gemm_lhs_bf16")?;
             self.encode_f32_to_bf16(encoder, lhs, &lhs_bf16, len)?;
             self.dispatch_dense_bf16_gemm_x1(
@@ -378,10 +378,10 @@ impl MetalExecutor {
         Ok(out_dim)
     }
 
-    /// matmul2d bf16 `C[M,N] = A[M,K]·B[N,K]^T`, A déjà en bf16, N%128=0.
+    /// bf16 matmul2d `C[M,N] = A[M,K]·B[N,K]^T`, A already in bf16, N%128=0.
     #[expect(
         clippy::too_many_arguments,
-        reason = "dispatch Metal: pipeline, buffers et dimensions restent explicites"
+        reason = "Metal dispatch: pipeline, buffers and dimensions stay explicit"
     )]
     pub(super) fn dispatch_dense_bf16_gemm_x1(
         &self,
@@ -415,19 +415,19 @@ impl MetalExecutor {
             ),
             MTLSize::new(pso.thread_execution_width().max(1) * 8, 1, 1),
         );
-        // Barrière complète : le scratch A est réécrit par le GEMM suivant.
+        // Full barrier: the A scratch is rewritten by the next GEMM.
         post_dispatch_barrier(encoder);
         Ok(())
     }
 
-    /// Projections b/a bf16 denses de la linear attention au prefill : un GEMM
-    /// hi + lo (`gemm_nax_bf16_nt_tiled_x2_maskn`) sur la concaténation
-    /// `[first; second]`, sortie `[rows, 2·heads]`. `None` hors flag ou hors
-    /// forme : l'appelant garde ses deux qmv.
+    /// Dense bf16 b/a projections of the linear attention at prefill: one hi + lo
+    /// GEMM (`gemm_nax_bf16_nt_tiled_x2_maskn`) over the concatenation
+    /// `[first; second]`, output `[rows, 2*heads]`. `None` without the flag or
+    /// outside the shape: the caller keeps its two qmv.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la concaténation ou une dimension échoue.
+    /// Returns an error if the concatenation or a dimension fails.
     pub(crate) fn encode_dense_bf16_pair_gemm(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -452,7 +452,7 @@ impl MetalExecutor {
             self.resolve_concat_linear_weight_buffers(&[first, second], label)?
         else {
             return Err(InferError::Dimension(format!(
-                "{label}: concat bf16 attendue"
+                "{label}: bf16 concat expected"
             )));
         };
         let out = self.private_f32_buffer(checked_len(rows, out_dim, label)?, label)?;
@@ -460,7 +460,7 @@ impl MetalExecutor {
         Ok(Some(out))
     }
 
-    /// GEMM NA tuilé `C[M,N] = A[M,K]·B[N,K]^T`, A f32 scindé hi + lo, B bf16.
+    /// Tiled NA GEMM `C[M,N] = A[M,K]·B[N,K]^T`, A f32 split into hi + lo, B bf16.
     fn encode_dense_bf16_gemm(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -497,11 +497,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// QMV dense batch>=1 avec poids bf16 row-major `[out_dim,in_dim]`.
+    /// Dense QMV batch>=1 with row-major bf16 weights `[out_dim,in_dim]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si Metal échoue.
+    /// Returns an error if a dimension overflows or if Metal fails.
     pub(crate) fn encode_dense_qmv_rhs_bf16(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -515,8 +515,8 @@ impl MetalExecutor {
         self.encode_dense_qmv_rhs_bf16_at(encoder, lhs, rhs_bf16, out, 0, batch, out_dim, in_dim)
     }
 
-    /// [`Self::encode_dense_qmv_rhs_bf16`] avec un décalage d'écriture (append KV).
-    #[expect(clippy::too_many_arguments, reason = "qmv bas niveau (dims + buffers)")]
+    /// [`Self::encode_dense_qmv_rhs_bf16`] with a write offset (KV append).
+    #[expect(clippy::too_many_arguments, reason = "low-level qmv (dims + buffers)")]
     pub(crate) fn encode_dense_qmv_rhs_bf16_at(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -533,19 +533,19 @@ impl MetalExecutor {
             checked_u32(out_dim, "bf16 qmv out_dim")?,
             checked_u32(in_dim, "bf16 qmv in_dim")?,
         ];
-        // Le noyau à blocs de 256 garde l'ordre d'accumulation du qmv par ligne.
+        // The 256-block kernel keeps the accumulation order of the per-row qmv.
         let stage =
             in_dim.is_multiple_of(256) && crate::runtime_flags::dense_bf16_qmv_stage_enabled();
-        // Plusieurs lignes (vérification MTP/DFlash) : le bloc de poids est lu une
-        // fois pour R ≤ 16 lignes au lieu d'une, même arithmétique par ligne.
+        // Several rows (MTP/DFlash verification): the weight block is read once
+        // for R <= 16 rows instead of once per row, same arithmetic per row.
         let rows = (stage && batch > 1 && crate::runtime_flags::dense_bf16_qmv_rows_enabled())
             .then(|| batch.min(16));
-        // Lignes de poids par simdgroup : 1 jusqu'à 8 lignes d'activation, 4 au-delà
-        // pour réutiliser chaque activation chargée. Sonde
-        // `dense_bf16_qmv_rows_variants_probe` (27B, ms, NR = 1 contre NR = 4) :
-        // gate 17408×5120 R = 5 0,36/0,53, R = 6 0,36/0,58, R = 8 0,47/0,76,
-        // R = 9 0,93/0,70 ; down 5120×17408 R = 6 0,49/0,67 ; lm_head R = 6
-        // 4,7/7,5, R = 9 12,1/6,6. M = 1 : gate 0,35, down 0,38, lm_head 4,4.
+        // Weight rows per simdgroup: 1 up to 8 activation rows, 4 beyond, to
+        // reuse each loaded activation. Probe
+        // `dense_bf16_qmv_rows_variants_probe` (27B, ms, NR = 1 vs NR = 4):
+        // gate 17408x5120 R = 5 0.36/0.53, R = 6 0.36/0.58, R = 8 0.47/0.76,
+        // R = 9 0.93/0.70; down 5120x17408 R = 6 0.49/0.67; lm_head R = 6
+        // 4.7/7.5, R = 9 12.1/6.6. M = 1: gate 0.35, down 0.38, lm_head 4.4.
         let per_simdgroup = if batch <= 8 { 1 } else { 4 };
         let rows_pipeline = rows
             .map(|r| {
@@ -583,8 +583,8 @@ impl MetalExecutor {
             std::mem::size_of::<[u32; 3]>() as u64,
             dims.as_ptr().cast::<std::ffi::c_void>(),
         );
-        // Noyau à blocs : un simdgroup par ligne de poids, 4 par threadgroup ;
-        // noyau en lignes : 4 simdgroups de 4 lignes de poids chacun.
+        // Block kernel: one simdgroup per weight row, 4 per threadgroup;
+        // row-wise kernel: 4 simdgroups of 4 weight rows each.
         let threads_per_group = if rows.is_some() {
             128
         } else if stage {
@@ -606,15 +606,15 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Variante GEMM tuilée de [`Self::matmul_rhs_t_dense`] pour `batch ≫ 1`
-    /// (prefill encodeur Whisper). Le kernel qmv re-lit la ligne de poids par
-    /// ligne de batch (memory-bound) ; ici les tuiles 16×16 sont réutilisées en
-    /// mémoire threadgroup. Accumulation in-order (≈ `dot` CPU), pas l'ordre
-    /// `simd_sum` du qmv → résultats f32 voisins mais non bit-à-bit identiques.
+    /// Tiled GEMM variant of [`Self::matmul_rhs_t_dense`] for `batch >> 1`
+    /// (Whisper encoder prefill). The qmv kernel re-reads the weight row for each
+    /// batch row (memory-bound); here the 16x16 tiles are reused in threadgroup
+    /// memory. In-order accumulation (about CPU `dot`), not the qmv `simd_sum`
+    /// order, so f32 results are close but not bit-identical.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions sont incompatibles ou si Metal échoue.
+    /// Returns an error if the dimensions are incompatible or if Metal fails.
     pub(crate) fn matmul_rhs_t_dense_tiled(
         &self,
         input: &Tensor,
@@ -635,7 +635,7 @@ impl MetalExecutor {
 
         let lhs_buffer = self.upload_f32_buffer(input.data(), "gemm_input")?;
         let rhs_buffer = self.cached_buffer_from_f32(rhs_out_in.data(), "gemm_rhs")?;
-        let output_len = checked_len(batch, out_dim, "sortie gemm Metal")?;
+        let output_len = checked_len(batch, out_dim, "Metal gemm output")?;
         let output_buffer = self.device.new_buffer(
             byte_len::<f32>(output_len)?,
             MTLResourceOptions::StorageModeShared,
@@ -660,10 +660,10 @@ impl MetalExecutor {
         Tensor::from_vec(vec![batch, out_dim], output)
     }
 
-    /// Encode le GEMM dense tuilé `out = lhs · rhs^T` dans un encoder PARTAGÉ
-    /// (buffers résidents, zéro readback) — cœur de [`Self::matmul_rhs_t_dense_tiled`]
-    /// réutilisé par l'encodeur résident. MÊME kernel `dense_gemm_rhs_t_f32` ⇒
-    /// résultats byte-identiques au chemin standalone.
+    /// Encodes the tiled dense GEMM `out = lhs · rhs^T` into a SHARED encoder
+    /// (resident buffers, zero readback): core of [`Self::matmul_rhs_t_dense_tiled`]
+    /// reused by the resident encoder. SAME kernel `dense_gemm_rhs_t_f32`, so
+    /// results byte-identical to the standalone path.
     pub(crate) fn encode_dense_gemm(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -679,8 +679,8 @@ impl MetalExecutor {
             checked_u32(out_dim, "out_dim")?,
             checked_u32(in_dim, "in_dim")?,
         ];
-        // GEMM dense f32 byte-identique. Le chemin bf16 (encodeur) passe par le
-        // matmul2d NA résident (`encode_na_gemm`), pas par ce dispatch.
+        // Byte-identical dense f32 GEMM. The bf16 path (encoder) goes through the
+        // resident NA matmul2d (`encode_na_gemm`), not through this dispatch.
         encoder.set_compute_pipeline_state(&self.dense_gemm_rhs_t_f32);
         encoder.set_buffer(0, Some(lhs), 0);
         encoder.set_buffer(1, Some(rhs), 0);
@@ -690,7 +690,7 @@ impl MetalExecutor {
             std::mem::size_of::<[u32; 3]>() as u64,
             dims.as_ptr().cast::<std::ffi::c_void>(),
         );
-        const TILE: NSUInteger = 64; // tuile de sortie 64×64 (micro-bloc 4×4 / thread)
+        const TILE: NSUInteger = 64; // 64x64 output tile (4x4 micro-block / thread)
         const THREADS: NSUInteger = 16; // 16×16 = 256 threads
         let groups = MTLSize::new(
             checked_nsuint(out_dim, "out_dim")?.div_ceil(TILE),
@@ -703,11 +703,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Multiplie `input` par un poids affine compact MLX `[out,in]`.
+    /// Multiplies `input` by a compact MLX affine weight `[out,in]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les dimensions ou paramètres quantifiés divergent.
+    /// Returns an error if the quantized dimensions or parameters diverge.
     pub fn matmul_rhs_t_affine(
         &self,
         input: &Tensor,
@@ -716,33 +716,33 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         let [out_dim, weight_in_dim] = weight.shape() else {
             return Err(InferError::Dimension(format!(
-                "poids Metal quantifié attendu rang 2, reçu {:?}",
+                "quantized Metal weight expected rank 2, got {:?}",
                 weight.shape()
             )));
         };
         let [packed_rows, packed_cols] = weight.packed_shape() else {
             return Err(InferError::Dimension(format!(
-                "packed_shape Metal attendu rang 2, reçu {:?}",
+                "Metal packed_shape expected rank 2, got {:?}",
                 weight.packed_shape()
             )));
         };
         if batch == 0 || in_dim == 0 || *out_dim == 0 {
             return Err(InferError::Dimension(format!(
-                "matmul Metal quantifié dimensions nulles x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}]"
+                "quantized Metal matmul zero dimensions x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}]"
             )));
         }
         if in_dim != *weight_in_dim || *packed_rows != *out_dim {
             return Err(InferError::Dimension(format!(
-                "matmul Metal quantifié x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}] packed={:?}",
+                "quantized Metal matmul x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}] packed={:?}",
                 weight.packed_shape()
             )));
         }
         let groups = in_dim
             .checked_div(weight.group_size())
-            .ok_or_else(|| InferError::Metal("group_size quantifié nul".to_string()))?;
+            .ok_or_else(|| InferError::Metal("quantized group_size is zero".to_string()))?;
         if groups * weight.group_size() != in_dim {
             return Err(InferError::Dimension(format!(
-                "in_dim={in_dim} non divisible par group_size={}",
+                "in_dim={in_dim} not divisible by group_size={}",
                 weight.group_size()
             )));
         }
@@ -759,7 +759,7 @@ impl MetalExecutor {
             scales_offset,
             biases_offset,
         );
-        let output_len = checked_len(batch, *out_dim, "sortie matmul Metal quantifiée")?;
+        let output_len = checked_len(batch, *out_dim, "quantized Metal matmul output")?;
         let output_buffer = self.device.new_buffer(
             byte_len::<f32>(output_len)?,
             MTLResourceOptions::StorageModeShared,
@@ -992,14 +992,14 @@ impl MetalExecutor {
         Tensor::from_vec(vec![batch, *out_dim], output)
     }
 
-    /// Projette `N` couches linéaires indépendantes sur la même entrée dans une
-    /// seule commande ; chaque projection garde son propre noyau, donc les
-    /// mêmes octets qu'une projection seule.
+    /// Projects `N` independent linear layers onto the same input in a single
+    /// command; each projection keeps its own kernel, so the same bytes as a
+    /// single projection.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une projection porte un biais ou si les dimensions
-    /// sont incompatibles avec l'entrée.
+    /// Returns an error if a projection carries a bias or if the dimensions
+    /// are incompatible with the input.
     pub(crate) fn project_biasless<const N: usize>(
         &self,
         input: &Tensor,
@@ -1010,15 +1010,15 @@ impl MetalExecutor {
         }
         let (batch, in_dim) = input.as_matrix()?;
         let input_buffer = self.upload_f32_buffer(input.data(), "project_input")?;
-        // Un label par sortie : le scratch est indexé par label et taille, deux
-        // sorties de même forme partageraient sinon le même buffer.
+        // One label per output: the scratch is indexed by label and size, so two
+        // outputs of the same shape would otherwise share the same buffer.
         const LABELS: [&str; 4] = [
             "project_out0",
             "project_out1",
             "project_out2",
             "project_out3",
         ];
-        const { assert!(N <= 4, "au plus 4 projections") };
+        const { assert!(N <= 4, "at most 4 projections") };
         let mut outputs = Vec::with_capacity(N);
         for (linear, label) in linears.iter().zip(LABELS) {
             let out_dim = linear_out_dim(linear.weight())?;
@@ -1053,13 +1053,13 @@ impl MetalExecutor {
             .collect::<Result<Vec<_>>>()?;
         tensors
             .try_into()
-            .map_err(|_| InferError::Dimension("projections: nombre de sorties".to_string()))
+            .map_err(|_| InferError::Dimension("projections: number of outputs".to_string()))
     }
 
-    /// Encode un matmul `[batch,in_dim] · weightᵀ` (dense ou quantifié) vers
-    /// `output_buffer` résident, sans commit ni readback. Exposé `pub(crate)` pour
-    /// le chaînage des projections résidentes (prefill, attention, MoE, lm_head,
-    /// decode résident).
+    /// Encodes a matmul `[batch,in_dim] · weight^T` (dense or quantized) into the
+    /// resident `output_buffer`, with no commit or readback. Exposed `pub(crate)` for
+    /// chaining the resident projections (prefill, attention, MoE, lm_head,
+    /// resident decode).
     pub(crate) fn encode_matmul_weight(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1082,12 +1082,12 @@ impl MetalExecutor {
         )
     }
 
-    /// Résout les buffers Metal d'un poids linéaire une fois par session résidente.
+    /// Resolves the Metal buffers of a linear weight once per resident session.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme du poids est invalide ou si la création du
-    /// buffer Metal échoue.
+    /// Returns an error if the weight shape is invalid or if the creation of the
+    /// Metal buffer fails.
     pub(crate) fn resolve_linear_weight_buffers(
         &self,
         weight: &LinearWeight,
@@ -1120,24 +1120,24 @@ impl MetalExecutor {
             LinearWeight::AffineQuantized(weight) => {
                 let [out_dim, in_dim] = weight.shape() else {
                     return Err(InferError::Dimension(format!(
-                        "poids Metal quantifié attendu rang 2, reçu {:?}",
+                        "quantized Metal weight expected rank 2, got {:?}",
                         weight.shape()
                     )));
                 };
                 let [packed_rows, packed_cols] = weight.packed_shape() else {
                     return Err(InferError::Dimension(format!(
-                        "packed_shape Metal attendu rang 2, reçu {:?}",
+                        "Metal packed_shape expected rank 2, got {:?}",
                         weight.packed_shape()
                     )));
                 };
                 if *packed_rows != *out_dim {
                     return Err(InferError::Dimension(format!(
-                        "packed_rows={packed_rows} incompatible avec out_dim={out_dim}"
+                        "packed_rows={packed_rows} incompatible with out_dim={out_dim}"
                     )));
                 }
                 let groups = in_dim
                     .checked_div(weight.group_size())
-                    .ok_or_else(|| InferError::Metal("group_size quantifié nul".to_string()))?;
+                    .ok_or_else(|| InferError::Metal("quantized group_size is zero".to_string()))?;
                 Ok(MetalLinearWeightBuffers::AffineQuantized {
                     packed: self.cached_affine_packed(weight, label)?,
                     packed_offset: affine_packed_offset(weight)?,
@@ -1156,10 +1156,10 @@ impl MetalExecutor {
         }
     }
 
-    /// Vrai si une concaténation copierait des poids déjà adossés au stockage
-    /// single-copy (check STRUCTUREL pur). Utilisé tel quel pour les PETITES
-    /// paires (in_proj_a/b : la fusion vaut <1 % de decode, le split sur vues
-    /// est gratuit et déterministe).
+    /// True if a concatenation would copy weights already backed by the
+    /// single-copy storage (pure STRUCTURAL check). Used as is for the SMALL
+    /// pairs (in_proj_a/b: the fusion is worth <1% of decode, the split on views
+    /// is free and deterministic).
     pub(crate) fn concat_would_duplicate_affine_storage(&self, weights: &[&LinearWeight]) -> bool {
         weights.len() > 1
             && weights.iter().any(|weight| {
@@ -1170,12 +1170,12 @@ impl MetalExecutor {
             })
     }
 
-    /// Variante ADAPTATIVE pour la GROSSE concat qkv+z (même politique VRAM que
-    /// le cache concat MTP) : la concat fusée duplique les poids single-copy en
-    /// GPU (~+1 Go dense) mais vaut ~10 % de decode (mesuré 35,5 → 32,0 en
-    /// split forcé). Grosse RAM → concat (vitesse) ; budget VRAM tendu → split
-    /// sur les vues storage (mémoire) — byte-identique dans les deux cas.
-    /// Les matrices denses bf16 gardent les vues dès que le site permet le split.
+    /// ADAPTIVE variant for the BIG qkv+z concat (same VRAM policy as the MTP
+    /// concat cache): the fused concat duplicates the single-copy weights on the
+    /// GPU (~+1 GB dense) but is worth ~10% of decode (measured 35.5 -> 32.0 with
+    /// a forced split). Big RAM -> concat (speed); tight VRAM budget -> split on
+    /// the storage views (memory); byte-identical in both cases.
+    /// Dense bf16 matrices keep the views whenever the site allows the split.
     pub(crate) fn concat_duplication_worth_avoiding(&self, weights: &[&LinearWeight]) -> bool {
         weights
             .iter()
@@ -1184,41 +1184,42 @@ impl MetalExecutor {
                 && !(self.preserving_weight_caches() || self.concat_cache_within_vram_budget())
     }
 
-    /// Résout (et mémoïse) la concaténation de poids linéaires en un buffer Metal.
+    /// Resolves (and memoizes) the concatenation of linear weights into a Metal buffer.
     ///
-    /// Le buffer concaténé est une fonction pure des poids sources (invariants
-    /// sur la vie du process) : mémoïsé par la suite des identités sources, il
-    /// n'est bâti qu'une fois (upload compris) puis partagé entre générations.
-    /// C'était le poste dominant du setup MTP (concat re-payé à chaque
-    /// génération) ; le cache le ramène à un clone de poignée `metal::Buffer`.
+    /// The concatenated buffer is a pure function of the source weights (invariant
+    /// over the process lifetime): memoized by the sequence of source identities,
+    /// it is built only once (upload included) then shared across generations.
+    /// It was the dominant item of the MTP setup (concat paid again at each
+    /// generation); the cache brings it down to a clone of a `metal::Buffer` handle.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les poids sont incompatibles ou si l'upload échoue.
+    /// Returns an error if the weights are incompatible or if the upload fails.
     pub(crate) fn resolve_concat_linear_weight_buffers(
         &self,
         weights: &[&LinearWeight],
         label: &'static str,
     ) -> Result<MetalLinearWeightBuffers> {
-        // Coupe-circuit : le rebuild par génération reste accessible pour l'A/B
-        // et le repli prod. Le comportement est byte-identique (cache ⇒ mêmes
-        // octets ; verdict `Incompatible` ⇒ même repli split).
+        // Circuit breaker: the per-generation rebuild stays reachable for the A/B
+        // and the prod fallback. Behavior is byte-identical (cache => same
+        // bytes; `Incompatible` verdict => same split fallback).
         let cache_enabled = crate::runtime_flags::resident_concat_cache_enabled()
             || self.preserving_weight_caches();
         let key = cache_enabled.then(|| concat_weight_key(weights)).flatten();
-        // Court-circuit : un hit ne re-concatène ni ne ré-upload rien. Un buffer
-        // clone partage le même `MTLBuffer` (compté par référence) ; un verdict
-        // `Incompatible` renvoie l'erreur de dimension sans recopie partielle.
-        // Byte-identique dans les deux cas (issue invariante des poids).
+        // Short circuit: a hit neither re-concatenates nor re-uploads anything. A
+        // cloned buffer shares the same `MTLBuffer` (reference-counted); an
+        // `Incompatible` verdict returns the dimension error without a partial copy.
+        // Byte-identical in both cases (invariant outcome of the weights).
         if let Some(key) = key.as_ref() {
-            let cache = self.concat_buffers.lock().map_err(|_| {
-                InferError::Metal(format!("cache concat Metal empoisonné: {label}"))
-            })?;
+            let cache = self
+                .concat_buffers
+                .lock()
+                .map_err(|_| InferError::Metal(format!("Metal concat cache poisoned: {label}")))?;
             match cache.get(key) {
                 Some(ConcatCacheEntry::Buffers(buffers)) => return Ok(buffers.clone()),
                 Some(ConcatCacheEntry::Incompatible) => {
                     return Err(InferError::Dimension(format!(
-                        "{label}: poids concat incompatibles (mémoïsé)"
+                        "{label}: incompatible concat weights (memoized)"
                     )));
                 }
                 None => {}
@@ -1232,19 +1233,19 @@ impl MetalExecutor {
             Ordering::Relaxed,
         );
         CONCAT_PROFILE_COUNT.fetch_add(1, Ordering::Relaxed);
-        // Ne mémoïse que les issues INVARIANTES : succès (buffer) et incompatibilité
-        // structurelle (`Dimension`). Toute autre erreur (upload Metal, etc.) peut
-        // être transitoire → on la propage sans la cacher.
+        // Memoizes only the INVARIANT outcomes: success (buffer) and structural
+        // incompatibility (`Dimension`). Any other error (Metal upload, etc.) may
+        // be transient, so it is propagated without being cached.
         let entry = match &result {
             Ok(buffers) => Some(ConcatCacheEntry::Buffers(buffers.clone())),
             Err(InferError::Dimension(_)) => Some(ConcatCacheEntry::Incompatible),
             Err(_) => None,
         };
-        // Gate budget VRAM sur la RÉTENTION du buffer fusionné (les ~2,4 Go du 27B) :
-        // ne le retenir que s'il reste de la marge sous le working-set recommandé,
-        // sinon on le rebâtit à la prochaine génération (transitoire, aucun OOM ni
-        // pression sur le KV cache / STT / TTS). Le marqueur d'incompatibilité (sans
-        // donnée GPU) est toujours mémoïsé pour éviter de ré-échouer.
+        // VRAM budget gate on the RETENTION of the fused buffer (the ~2.4 GB of the
+        // 27B): retain it only if there is room under the recommended working set,
+        // otherwise rebuild it at the next generation (transient, no OOM or
+        // pressure on the KV cache / STT / TTS). The incompatibility marker (no
+        // GPU data) is always memoized to avoid failing again.
         let retain = match &entry {
             Some(ConcatCacheEntry::Buffers(_)) => {
                 self.preserving_weight_caches() || self.concat_cache_within_vram_budget()
@@ -1254,7 +1255,7 @@ impl MetalExecutor {
         if let (Some(key), Some(entry)) = (key, entry) {
             if retain {
                 let mut cache = self.concat_buffers.lock().map_err(|_| {
-                    InferError::Metal(format!("cache concat Metal empoisonné: {label}"))
+                    InferError::Metal(format!("Metal concat cache poisoned: {label}"))
                 })?;
                 cache.insert(key, entry);
             }
@@ -1262,9 +1263,9 @@ impl MetalExecutor {
         result
     }
 
-    /// Réutilise les blocs QKV et z d'un concat complet déjà retenu.
-    /// Les vues existantes gardent le même dispatch ; convertir un poids CPU
-    /// ici changerait la sélection concat/split et l'arrondi de ses affines.
+    /// Reuses the QKV and z blocks of an already retained full concat.
+    /// The existing views keep the same dispatch; converting a CPU weight
+    /// here would change the concat/split selection and the rounding of its affines.
     pub(crate) fn retained_linear_attn_qkv_z_aliases(
         &self,
         weights: LinearAttnResidentWeights<'_>,
@@ -1298,9 +1299,10 @@ impl MetalExecutor {
         let Some(key) = concat_weight_key(&sources) else {
             return Ok(None);
         };
-        let concats = self.concat_buffers.lock().map_err(|_| {
-            InferError::Metal("cache concat Metal empoisonné: alias QKV".to_string())
-        })?;
+        let concats = self
+            .concat_buffers
+            .lock()
+            .map_err(|_| InferError::Metal("Metal concat cache poisoned: alias QKV".to_string()))?;
         let Some(ConcatCacheEntry::Buffers(MetalLinearWeightBuffers::AffineQuantized {
             packed,
             packed_offset: 0,
@@ -1313,8 +1315,8 @@ impl MetalExecutor {
         else {
             return Ok(None);
         };
-        // Les offsets des vues sont en éléments (u32 / bf16), ceux de Metal
-        // en octets. Les tailles du préfixe évitent toute hypothèse de group_size.
+        // The view offsets are in elements (u32 / bf16), those of Metal
+        // in bytes. The prefix sizes avoid any group_size assumption.
         let packed_start = qkv.packed_len();
         let scales_start = qkv.scales_len();
         let biases_start = qkv.biases_len();
@@ -1325,11 +1327,11 @@ impl MetalExecutor {
         ) {
             return Ok(None);
         }
-        // Les vues conservent les longueurs propres à QKV/z. Les kernels bornent
-        // leurs lectures par N/K (tuiles u4 : K % 64, lecture uint4 de 32 poids),
-        // jamais par la longueur du buffer concat qui inclut aussi b/a.
-        // Valider les six vues sur des clones avant de toucher aux caches ou aux
-        // propriétaires : une erreur laisse QKV et z intacts, identités comprises.
+        // The views keep the lengths specific to QKV/z. The kernels bound
+        // their reads by N/K (u4 tiles: K % 64, uint4 read of 32 weights),
+        // never by the length of the concat buffer, which also includes b/a.
+        // Validate the six views on clones before touching the caches or the
+        // owners: an error leaves QKV and z intact, identities included.
         let mut alias = qkv.clone();
         alias.set_packed_metal_view(packed.clone(), 0)?;
         alias.set_affine_metal_views(scales.clone(), 0, biases.clone(), 0)?;
@@ -1341,9 +1343,10 @@ impl MetalExecutor {
             biases.clone(),
             biases_start,
         )?;
-        let mut cached = self.weight_buffers.lock().map_err(|_| {
-            InferError::Metal("cache poids Metal empoisonné: alias QKV".to_string())
-        })?;
+        let mut cached = self
+            .weight_buffers
+            .lock()
+            .map_err(|_| InferError::Metal("Metal weight cache poisoned: alias QKV".to_string()))?;
         for (key, buffer) in cached.iter_mut() {
             if let MetalBufferSource::Affine { weight_id, part } = key.source {
                 if weight_id == qkv.weight_id() || weight_id == z.weight_id() {
@@ -1358,10 +1361,10 @@ impl MetalExecutor {
         Ok(Some((alias, z_alias)))
     }
 
-    /// Vrai si le concat de `weights` sert sans reconstruction à chaque appel :
-    /// déjà mémoïsé, ou bâtissable depuis des données CPU encore présentes et
-    /// retenu ensuite. Après libération des poids CPU, un concat absent du cache
-    /// ne peut plus être bâti.
+    /// True if the concat of `weights` is served without a rebuild at each call:
+    /// already memoized, or buildable from CPU data still present and
+    /// retained afterwards. After the CPU weights are released, a concat absent from
+    /// the cache can no longer be built.
     pub(super) fn concat_reusable(&self, weights: &[&LinearWeight]) -> bool {
         let cache_enabled = crate::runtime_flags::resident_concat_cache_enabled()
             || self.preserving_weight_caches();
@@ -1375,7 +1378,7 @@ impl MetalExecutor {
                     })))
     }
 
-    /// Vrai si le concat de `weights` est déjà mémoïsé (rien à allouer).
+    /// True if the concat of `weights` is already memoized (nothing to allocate).
     fn concat_cached(&self, weights: &[&LinearWeight]) -> bool {
         let Some(key) = concat_weight_key(weights) else {
             return false;
@@ -1385,10 +1388,10 @@ impl MetalExecutor {
             .is_ok_and(|cache| matches!(cache.get(&key), Some(ConcatCacheEntry::Buffers(_))))
     }
 
-    /// Vrai si la copie concaténée de `weights` tient dans le budget VRAM,
-    /// nouvelle allocation comprise, y compris quand les caches de poids sont
-    /// préservés : déjà mémoïsée, ou bâtissable depuis les données CPU avec
-    /// `allocation courante + octets de la copie` sous le budget.
+    /// True if the concatenated copy of `weights` fits in the VRAM budget,
+    /// new allocation included, including when the weight caches are
+    /// preserved: already memoized, or buildable from the CPU data with
+    /// `current allocation + bytes of the copy` under the budget.
     pub(crate) fn concat_copy_fits_vram_budget(&self, weights: &[&LinearWeight]) -> bool {
         if self.concat_cached(weights) {
             return true;
@@ -1401,19 +1404,19 @@ impl MetalExecutor {
         })
     }
 
-    /// Renvoie `true` s'il reste de la marge VRAM pour retenir un buffer concat.
+    /// Returns `true` if there is VRAM headroom to retain a concat buffer.
     ///
-    /// Réutilise le working-set recommandé du device : au-delà de
-    /// [`CONCAT_CACHE_VRAM_FRACTION`] de l'allocation courante, on cesse de retenir
-    /// les fusions (rebuild par génération) — cache adaptatif, plein sur grosse RAM,
-    /// dégradé sans OOM sur machine tendue.
+    /// Reuses the device's recommended working set: beyond
+    /// [`CONCAT_CACHE_VRAM_FRACTION`] of the current allocation, we stop retaining
+    /// the fusions (rebuild per generation): adaptive cache, full on big RAM,
+    /// degraded without OOM on a tight machine.
     fn concat_cache_within_vram_budget(&self) -> bool {
         self.concat_vram_budget()
             .is_none_or(|budget| self.device.current_allocated_size() < budget)
     }
 
-    /// Budget VRAM des concats en octets ; `None` si le device n'annonce pas
-    /// de working-set recommandé.
+    /// VRAM budget of the concats in bytes; `None` if the device does not report
+    /// a recommended working set.
     fn concat_vram_budget(&self) -> Option<u64> {
         let recommended = self.device.recommended_max_working_set_size();
         if recommended == 0 {
@@ -1423,8 +1426,8 @@ impl MetalExecutor {
         if let Some(fraction) = CONCAT_VRAM_FRACTION_TEST_OVERRIDE.with(std::cell::Cell::get) {
             return Some((recommended as f64 * fraction) as u64);
         }
-        // Fraction ajustable par machine (`SARAGOSSA_RUST_CONCAT_CACHE_VRAM_FRACTION`) ;
-        // valeur hors ]0, +∞[ ignorée → défaut `CONCAT_CACHE_VRAM_FRACTION`.
+        // Fraction adjustable per machine (`SARAGOSSA_RUST_CONCAT_CACHE_VRAM_FRACTION`);
+        // a value outside ]0, +inf[ is ignored, the default `CONCAT_CACHE_VRAM_FRACTION` applies.
         let fraction = crate::runtime_flags::env_var("SARAGOSSA_RUST_CONCAT_CACHE_VRAM_FRACTION")
             .and_then(|value| value.trim().parse::<f64>().ok())
             .filter(|value| value.is_finite() && *value > 0.0)
@@ -1438,9 +1441,7 @@ impl MetalExecutor {
         label: &'static str,
     ) -> Result<MetalLinearWeightBuffers> {
         let Some(first) = weights.first() else {
-            return Err(InferError::Dimension(format!(
-                "{label}: liste de poids vide"
-            )));
+            return Err(InferError::Dimension(format!("{label}: empty weight list")));
         };
         match first {
             LinearWeight::MicroScaled(first_weight) => {
@@ -1452,15 +1453,15 @@ impl MetalExecutor {
                 for weight in weights {
                     let LinearWeight::MicroScaled(weight) = weight else {
                         return Err(InferError::Dimension(
-                            "concat micro avec stockage différent".into(),
+                            "micro concat with different storage".into(),
                         ));
                     };
                     if weight.mode() != mode || weight.shape()[1] != in_dim {
-                        return Err(InferError::Dimension("concat micro incompatible".into()));
+                        return Err(InferError::Dimension("incompatible micro concat".into()));
                     }
                     rows = rows
                         .checked_add(weight.shape()[0])
-                        .ok_or_else(|| InferError::Shape("concat micro trop grande".into()))?;
+                        .ok_or_else(|| InferError::Shape("micro concat too large".into()))?;
                     packed.extend_from_slice(weight.packed());
                     scales.extend_from_slice(weight.scales());
                 }
@@ -1475,24 +1476,20 @@ impl MetalExecutor {
                 ))
             }
             LinearWeight::DenseBf16(first_weight) => {
-                // Certains sites exigent encore une concat : la copie reste bf16
-                // et le vecteur temporaire disparaît après l'upload partagé.
+                // Some sites still require a concat: the copy stays bf16
+                // and the temporary vector disappears after the shared upload.
                 let in_dim = first_weight.shape()[1];
                 let mut out_dim = 0usize;
                 let mut data = Vec::new();
                 for weight in weights {
                     let LinearWeight::DenseBf16(weight) = weight else {
-                        return Err(InferError::Dimension(format!(
-                            "{label}: mélange de stockages"
-                        )));
+                        return Err(InferError::Dimension(format!("{label}: mixed storages")));
                     };
                     if weight.shape()[1] != in_dim {
-                        return Err(InferError::Dimension(format!(
-                            "{label}: in_dim incompatible"
-                        )));
+                        return Err(InferError::Dimension(format!("{label}: in_dim mismatch")));
                     }
                     out_dim = out_dim.checked_add(weight.shape()[0]).ok_or_else(|| {
-                        InferError::Dimension(format!("{label}: out_dim concat déborde"))
+                        InferError::Dimension(format!("{label}: concat out_dim overflows"))
                     })?;
                     data.extend_from_slice(weight.data());
                 }
@@ -1505,7 +1502,7 @@ impl MetalExecutor {
             LinearWeight::Dense(_) | LinearWeight::DenseShared(_) => {
                 let &[_, in_dim] = first.shape() else {
                     return Err(InferError::Dimension(format!(
-                        "{label}: matrice dense attendue"
+                        "{label}: dense matrix expected"
                     )));
                 };
                 let mut out_dim = 0usize;
@@ -1516,27 +1513,25 @@ impl MetalExecutor {
                         LinearWeight::DenseShared(weight) => (weight.shape(), weight.data()),
                         _ => {
                             return Err(InferError::Dimension(format!(
-                                "{label}: mélange dense/quantifié non supporté"
+                                "{label}: dense/quantized mix not supported"
                             )))
                         }
                     };
                     let &[rows, cols] = shape else {
                         return Err(InferError::Dimension(format!(
-                            "{label}: matrice dense attendue"
+                            "{label}: dense matrix expected"
                         )));
                     };
                     if cols != in_dim {
                         return Err(InferError::Dimension(format!(
-                            "{label}: in_dim incompatible {cols} != {in_dim}"
+                            "{label}: in_dim mismatch {cols} != {in_dim}"
                         )));
                     }
                     out_dim = out_dim.checked_add(rows).ok_or_else(|| {
-                        InferError::Dimension(format!("{label}: out_dim concat déborde"))
+                        InferError::Dimension(format!("{label}: concat out_dim overflows"))
                     })?;
                     if checked_len(rows, cols, "concat dense")? != values.len() {
-                        return Err(InferError::Shape(format!(
-                            "{label}: données denses absentes"
-                        )));
+                        return Err(InferError::Shape(format!("{label}: dense data missing")));
                     }
                     sources.push(values);
                 }
@@ -1559,13 +1554,13 @@ impl MetalExecutor {
             LinearWeight::AffineQuantized(first_weight) => {
                 let [_, in_dim] = first_weight.shape() else {
                     return Err(InferError::Dimension(format!(
-                        "{label}: poids quantifié attendu rang 2, reçu {:?}",
+                        "{label}: quantized weight expected rank 2, got {:?}",
                         first_weight.shape()
                     )));
                 };
                 let [_, packed_cols] = first_weight.packed_shape() else {
                     return Err(InferError::Dimension(format!(
-                        "{label}: packed_shape attendu rang 2, reçu {:?}",
+                        "{label}: packed_shape expected rank 2, got {:?}",
                         first_weight.packed_shape()
                     )));
                 };
@@ -1581,18 +1576,18 @@ impl MetalExecutor {
                 for weight in weights {
                     let LinearWeight::AffineQuantized(weight) = weight else {
                         return Err(InferError::Dimension(format!(
-                            "{label}: mélange dense/quantifié non supporté"
+                            "{label}: dense/quantized mix not supported"
                         )));
                     };
                     let [rows, cols] = weight.shape() else {
                         return Err(InferError::Dimension(format!(
-                            "{label}: poids quantifié attendu rang 2, reçu {:?}",
+                            "{label}: quantized weight expected rank 2, got {:?}",
                             weight.shape()
                         )));
                     };
                     let [packed_rows, cols_packed] = weight.packed_shape() else {
                         return Err(InferError::Dimension(format!(
-                            "{label}: packed_shape attendu rang 2, reçu {:?}",
+                            "{label}: packed_shape expected rank 2, got {:?}",
                             weight.packed_shape()
                         )));
                     };
@@ -1602,7 +1597,7 @@ impl MetalExecutor {
                         || weight.bits() != bits
                     {
                         return Err(InferError::Dimension(format!(
-                            "{label}: poids concat incompatibles cols={cols}/{in_dim} packed_cols={cols_packed}/{packed_cols} group_size={}/{} bits={}/{}",
+                            "{label}: incompatible concat weights cols={cols}/{in_dim} packed_cols={cols_packed}/{packed_cols} group_size={}/{} bits={}/{}",
                             weight.group_size(),
                             group_size,
                             weight.bits(),
@@ -1611,11 +1606,11 @@ impl MetalExecutor {
                     }
                     if packed_rows != rows {
                         return Err(InferError::Dimension(format!(
-                            "{label}: packed_rows={packed_rows} incompatible avec rows={rows}"
+                            "{label}: packed_rows={packed_rows} incompatible with rows={rows}"
                         )));
                     }
                     out_dim = out_dim.checked_add(*rows).ok_or_else(|| {
-                        InferError::Dimension(format!("{label}: out_dim concat déborde"))
+                        InferError::Dimension(format!("{label}: concat out_dim overflows"))
                     })?;
                     packed.extend_from_slice(weight.packed_data());
                     scales.extend_from_slice(weight.scales_f32().as_ref());
@@ -1640,14 +1635,14 @@ impl MetalExecutor {
     }
 }
 
-/// Plancher de lignes du GEMM NA bf16. En dessous (decode, vérification
-/// spéculative), le qmv garde son résultat par ligne indépendant du batch, ce
-/// qui préserve l'identité vérification/AR ; au-dessus (prefill), relire le
-/// poids par ligne bornait le débit à ~20 tok/s sur un 27B BF16.
-/// `SARAGOSSA_RUST_DENSE_BF16_GEMM_MIN_BATCH` (diagnostic seulement, de 1 à
-/// 64) abaisse le plancher pour mesurer le GEMM sur peu de lignes ; hors de
-/// cette plage, le plancher reste 64. L'alignement automatique des reprises
-/// (`runtime_flags::prefix_align_for_model`) suppose le plancher de 64.
+/// Row floor of the bf16 NA GEMM. Below it (decode, speculative
+/// verification), the qmv keeps its per-row result independent of the batch,
+/// which preserves the verification/AR identity; above it (prefill), re-reading
+/// the weight per row capped the throughput at ~20 tok/s on a 27B BF16.
+/// `SARAGOSSA_RUST_DENSE_BF16_GEMM_MIN_BATCH` (diagnostic only, from 1 to
+/// 64) lowers the floor to measure the GEMM on few rows; outside this
+/// range, the floor stays 64. The automatic alignment of resumes
+/// (`runtime_flags::prefix_align_for_model`) assumes the floor of 64.
 pub(crate) const DENSE_BF16_GEMM_MIN_BATCH: usize = 64;
 
 fn dense_bf16_gemm_min_batch() -> usize {
@@ -1660,8 +1655,8 @@ fn dense_bf16_gemm_min_batch() -> usize {
     })
 }
 
-/// Prédicat du GEMM bf16 à un produit (`gemm_nax_bf16_nt_bn128`), hors
-/// disponibilité du pipeline ; partagé avec le MLP bf16 fusionné.
+/// Predicate of the single-product bf16 GEMM (`gemm_nax_bf16_nt_bn128`), outside
+/// pipeline availability; shared with the fused bf16 MLP.
 pub(super) fn uses_dense_bf16_gemm_x1(batch: usize, in_dim: usize, out_dim: usize) -> bool {
     (crate::runtime_flags::decision_gemm_bf16_enabled()
         || crate::runtime_flags::dense_bf16_gemm_x1_enabled())
@@ -1685,13 +1680,13 @@ mod cache_key_tests {
         let scales = Tensor::from_vec(vec![1, 1], vec![0.5]).expect("invariant: scales valides");
         let biases = Tensor::from_vec(vec![1, 1], vec![0.0]).expect("invariant: biases valides");
         let affine = AffineQuantizedTensor::new(&[1, 1], vec![0x7654_3210], scales, biases, 8, 4)
-            .expect("invariant: poids affine valide");
+            .expect("invariant: valid affine weight");
         let mut weight = LinearWeight::AffineQuantized(affine);
-        let before = concat_weight_key(&[&weight]).expect("invariant: clé non vide");
+        let before = concat_weight_key(&[&weight]).expect("invariant: non-empty key");
 
         let mut released = Vec::new();
         weight.release_affine_cpu_data(&mut released);
-        let after = concat_weight_key(&[&weight]).expect("invariant: clé non vide");
+        let after = concat_weight_key(&[&weight]).expect("invariant: non-empty key");
 
         assert_eq!(before, after);
         assert_eq!(released.len(), 1);

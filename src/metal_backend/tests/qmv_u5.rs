@@ -62,29 +62,32 @@ fn affine_qmv_u5_eligibility_without_device() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis : routage du kill-switch u5, sans modèle"]
+#[ignore = "Metal device required: u5 kill-switch routing, no model"]
 fn affine_qmv_u5_runtime_flag_routes() -> Result<()> {
-    // Relancer dans deux processus avec SARAGOSSA_RUST_QMV_U5=0 puis =1 :
-    // le OnceLock de production doit être lu, sans override de test.
+    // Rerun in two processes with SARAGOSSA_RUST_QMV_U5=0 then =1:
+    // the production OnceLock must be read, with no test override.
     let executor = MetalExecutor::new()?;
     for (n, k) in [(13, 192), (64, 512)] {
         let weight = test_affine_varied_u5(n, k)?;
         let enabled = qmv_u5_enabled() && fast_affine_qmv_enabled(n);
         assert_eq!(
             executor.select_owned_affine_matmul_kernel(1, k, &weight, false),
-            if enabled { AffineMatmulKernel::FastQmvU5 } else { AffineMatmulKernel::Fallback }
+            if enabled {
+                AffineMatmulKernel::FastQmvU5
+            } else {
+                AffineMatmulKernel::Fallback
+            }
         );
         let input = Tensor::row(varied_row(k, 53))?;
         let cpu = input.matmul_rhs_t(&weight.dequantize()?)?;
         let direct = executor.matmul_rhs_t_affine(&input, &weight)?;
         let linear = LinearWeight::AffineQuantized(weight);
-        let (owned, resident) = routed_affine_outputs(
-            &executor, &linear, input.data(), 1, "qmv_u5_flag",
-        )?;
+        let (owned, resident) =
+            routed_affine_outputs(&executor, &linear, input.data(), 1, "qmv_u5_flag")?;
         for actual in [direct.data(), &owned, &resident] {
             assert_all_close_scaled(actual, cpu.data(), "qmv u5 flag/CPU");
             if !enabled {
-                assert_bits_equal(actual, direct.data(), "qmv u5 repli générique");
+                assert_bits_equal(actual, direct.data(), "qmv u5 generic fallback");
             }
         }
     }
@@ -92,9 +95,9 @@ fn affine_qmv_u5_runtime_flag_routes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis : petit oracle sans modèle"]
+#[ignore = "Metal device required: small oracle, no model"]
 fn affine_qmv_u5_gs64_dequantizes_like_cpu_bit_exact() -> Result<()> {
-    // Un lancement explicite doit échouer sans device, pas réussir sans calcul.
+    // An explicit run must fail without a device, not succeed without computing.
     let executor = MetalExecutor::new()?;
     for (out_dim, in_dim) in [(1, 64), (2, 128), (13, 192)] {
         let weight = test_affine_varied_u5(out_dim, in_dim)?;
@@ -110,7 +113,7 @@ fn affine_qmv_u5_gs64_dequantizes_like_cpu_bit_exact() -> Result<()> {
                 assert_eq!(
                     gpu.data()[col * out_dim + row].to_bits(),
                     cpu.data()[row * in_dim + col].to_bits(),
-                    "déquant u5 in_dim={in_dim}, row={row}, col={col}"
+                    "u5 dequant in_dim={in_dim}, row={row}, col={col}"
                 );
             }
         }
@@ -119,7 +122,7 @@ fn affine_qmv_u5_gs64_dequantizes_like_cpu_bit_exact() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis : petit oracle sans modèle"]
+#[ignore = "Metal device required: small oracle, no model"]
 fn affine_qmv_u5_gs64_matches_cpu_generic_and_routes() -> Result<()> {
     use super::profiling::take_dispatch_shapes_for_test;
 
@@ -155,19 +158,19 @@ fn affine_qmv_u5_gs64_matches_cpu_generic_and_routes() -> Result<()> {
         take_dispatch_shapes_for_test();
         let direct = executor.matmul_rhs_t_affine(&input, &weight)?;
         assert_eq!(take_dispatch_shapes_for_test(), [dispatch]);
-        // L'affine après 16/32 produits change l'association f32 comme u4.
-        // Même epsilon absolu que l'oracle u4 align64 ; le tail reste bit exact.
+        // The affine after 16/32 products changes the f32 association like u4.
+        // Same absolute epsilon as the u4 align64 oracle; the tail stays bit exact.
         if aligned {
             assert_close_eps(direct.data(), &generic, 1.0e-3);
         } else {
-            assert_bits_equal(direct.data(), &generic, "qmv u5/générique");
+            assert_bits_equal(direct.data(), &generic, "qmv u5/generic");
         }
         assert_all_close_scaled(direct.data(), cpu.data(), "qmv u5/CPU");
 
         let owned = LinearWeight::AffineQuantized(weight);
         let buffers = executor.resolve_linear_weight_buffers(&owned, "qmv_u5_resident")?;
         let lhs_buf = executor.upload_f32_buffer(&lhs, "qmv_u5_lhs")?;
-        // La sentinelle révèle une sortie manquante et une écriture après la fin.
+        // The sentinel reveals a missing output and a write past the end.
         let sentinel = -12345.0;
         let output =
             executor.upload_f32_buffer(&vec![sentinel; batch * out_dim + 32], "qmv_u5_out")?;
@@ -206,7 +209,7 @@ fn affine_qmv_u5_gs64_matches_cpu_generic_and_routes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis : offsets u5 uniquement, sans modèle"]
+#[ignore = "Metal device required: u5 offsets only, no model"]
 fn affine_qmv_u5_offsets_bit_exact() -> Result<()> {
     let executor = MetalExecutor::new()?;
     let _reset = OffsetKernelGuard;

@@ -1,8 +1,8 @@
-//! Hyper-connections résidentes de Flash-Next (gated residual), un token.
+//! Resident hyper-connections of Flash-Next (gated residual), one token.
 //!
-//! `n = RMSNorm_groupée(H)·(1+w)`, `a = σ(W_up·SiLU(W_down·n/hc))`,
-//! `x = mean_s(a ⊙ n)`, injection `2σ(W_inject·n/hc)` sur le résiduel non
-//! normalisé : `H′_s = H_s + inj_s·F(x)`. Le mixer final n'a pas d'injection.
+//! `n = grouped_RMSNorm(H)·(1+w)`, `a = σ(W_up·SiLU(W_down·n/hc))`,
+//! `x = mean_s(a ⊙ n)`, injection `2σ(W_inject·n/hc)` on the unnormalized
+//! residual: `H′_s = H_s + inj_s·F(x)`. The final mixer has no injection.
 
 use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLSize};
 
@@ -12,34 +12,34 @@ use super::{dispatch_1d, set_value};
 use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers};
 use crate::Result;
 
-/// Poids GPU d'une hyper-connection.
+/// GPU weights of a hyper-connection.
 pub(crate) struct HcWeights {
-    /// Gains `w` de la norme groupée, largeur `hc·hidden` (f32).
+    /// Gains `w` of the grouped norm, width `hc·hidden` (f32).
     pub(crate) norm: Buffer,
     pub(crate) down: MetalLinearWeightBuffers,
     pub(crate) up: MetalLinearWeightBuffers,
-    /// `[hc, hc·hidden]` en f32 ; `None` pour le mixer final.
+    /// `[hc, hc·hidden]` in f32; `None` for the final mixer.
     pub(crate) inject: Option<Buffer>,
 }
 
-/// Intermédiaires réutilisés d'une couche à l'autre (encodage séquentiel).
+/// Intermediates reused from one layer to the next (sequential encoding).
 pub(crate) struct HcScratch {
     pub(crate) normed: Buffer,
     pub(crate) low: Buffer,
     pub(crate) up: Buffer,
-    /// Sommes partielles de l'injection `[hc, INJECT_CHUNKS]`.
+    /// Partial sums of the injection `[hc, INJECT_CHUNKS]`.
     pub(crate) inject: Buffer,
-    /// Sommes partielles du Down `[lowrank, DOWN_CHUNKS]`.
+    /// Partial sums of the Down `[lowrank, DOWN_CHUNKS]`.
     pub(crate) down_partial: Buffer,
 }
 
-/// Tranches du Down en split-K (8 × 1280 colonnes à largeur 10240).
+/// Down slices in split-K (8 × 1280 columns at width 10240).
 pub(crate) const DOWN_CHUNKS: usize = 8;
 
-/// Tranches de la réduction de l'injection (16 × 640 à largeur 10240).
+/// Slices of the injection reduction (16 × 640 at width 10240).
 pub(crate) const INJECT_CHUNKS: usize = 16;
 
-/// Dimensions d'une hyper-connection.
+/// Dimensions of a hyper-connection.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HcDims {
     pub(crate) hidden: usize,
@@ -54,11 +54,11 @@ impl HcDims {
     }
 }
 
-/// Mélange les flux `h` (`[hc·hidden]`) vers l'entrée de branche `x`
-/// (`[hidden]`) ; écrit l'injection brute `W_inject·n` dans `scratch.inject`.
+/// Mixes the streams `h` (`[hc·hidden]`) into the branch input `x`
+/// (`[hidden]`); writes the raw injection `W_inject·n` into `scratch.inject`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : pipelines, poids, scratch et buffers explicites"
+    reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
 pub(crate) fn encode_hc_mix(
     kernels: &FlashNextKernels,
@@ -97,7 +97,7 @@ pub(crate) struct UpRows<'a> {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : pipelines, poids, scratch et buffers explicites"
+    reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
 pub(crate) fn encode_hc_mix_rows(
     kernels: &FlashNextKernels,
@@ -123,8 +123,8 @@ pub(crate) fn encode_hc_mix_rows(
     }
     post_dispatch_barrier(encoder);
 
-    // Down : split-K si u8 gs64 aligné (320 lignes, 10240 colonnes : le qmv
-    // standard n'occupe que 40 threadgroups), sinon qmv standard.
+    // Down: split-K if u8 gs64 aligned (320 rows, 10240 columns: the standard
+    // qmv only occupies 40 threadgroups), otherwise standard qmv.
     let mut down_chunks = 1;
     for scratch in scratches {
         down_chunks = match &weights.down {
@@ -187,8 +187,8 @@ pub(crate) fn encode_hc_mix_rows(
     let low_bytes = (dims.lowrank * std::mem::size_of::<f32>()) as u64;
     for (r, scratch) in scratches.iter().enumerate() {
         if let Some(inject) = &weights.inject {
-            // Injection : 4 lignes trop courtes pour un GEMV ; tranches en parallèle,
-            // sommes partielles réduites dans `encode_hc_combine`.
+            // Injection: 4 rows too short for a GEMV; slices in parallel,
+            // partial sums reduced in `encode_hc_combine`.
             encoder.set_compute_pipeline_state(&kernels.hc_inject_partial);
             encoder.set_buffer(0, Some(&scratch.normed), 0);
             encoder.set_buffer(1, Some(inject), 0);
@@ -264,8 +264,8 @@ pub(crate) fn encode_hc_mix_rows(
     Ok(())
 }
 
-/// `out = h + 2σ(inject/hc)·f` sur les `hc` flux ; `inject` est le produit
-/// brut laissé par [`encode_hc_mix`] dans `scratch.inject`.
+/// `out = h + 2σ(inject/hc)·f` over the `hc` streams; `inject` is the raw
+/// product left by [`encode_hc_mix`] in `scratch.inject`.
 pub(crate) fn encode_hc_combine(
     kernels: &FlashNextKernels,
     encoder: &ComputeCommandEncoderRef,
@@ -333,7 +333,7 @@ pub(crate) struct HcRowsScratch {
 /// weight word once per 8 rows: each row keeps the single-row bits.
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : pipelines, poids, scratch et buffers explicites"
+    reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
 pub(crate) fn encode_hc_mix_rows_contig(
     kernels: &FlashNextKernels,
@@ -463,7 +463,7 @@ pub(crate) fn encode_hc_mix_rows_contig(
 /// `h`/`out` `[rows, width]` and `f` `[rows, hidden]`, one dispatch.
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : pipelines, scratch et buffers explicites"
+    reason = "Metal encoding: explicit pipelines, scratch and buffers"
 )]
 pub(crate) fn encode_hc_combine_rows_contig(
     kernels: &FlashNextKernels,

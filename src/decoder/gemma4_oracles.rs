@@ -95,12 +95,12 @@ fn gemma4_resident_prefill_propagates_execution_error() -> Result<()> {
     model.final_norm = Tensor::from_vec(vec![3], vec![1.0; 3])?;
     let result = model.prefill_cache_state_metal_resident_for_test(&[0, 1]);
     assert!(matches!(result, Err(InferError::Dimension(ref message))
-        if message.contains("prefill résident input=")));
+        if message.contains("resident prefill input=")));
     // Also check the dispatch: it must propagate the same error instead
     // of trying the per-op path after the resident failure (including a d512 kernel).
     let result = model.prefill_cache_state_batched_for_test(&[0, 1]);
     assert!(matches!(result, Err(InferError::Dimension(ref message))
-        if message.contains("prefill résident input=")));
+        if message.contains("resident prefill input=")));
     Ok(())
 }
 

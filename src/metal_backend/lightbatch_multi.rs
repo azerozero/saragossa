@@ -1,17 +1,17 @@
-//! Encodage multi-flux dense (light-batch à N flux) : projections linear-attn
-//! batchées sur N lignes (poids lus une fois pour les N flux), cœur conv/SSM
-//! PAR FLUX sur l'état de chaque flux.
+//! Dense multi-stream encoding (light-batch with N streams): linear-attn projections
+//! batched over N rows (weights read once for the N streams), conv/SSM core
+//! PER STREAM on the state of each stream.
 //!
-//! Chaque ligne passe par le même cœur que le solo
-//! ([`MetalExecutor::encode_linear_attn_row_core`]) ; seules les projections
-//! changent de kernel (rows=N au lieu du qmv mono-ligne), d'où une dérive f32
-//! de l'ordre de 1e-6 mesurée par l'oracle multi-flux.
+//! Each row goes through the same core as the solo path
+//! ([`MetalExecutor::encode_linear_attn_row_core`]); only the projections
+//! change kernel (rows=N instead of the single-row qmv), hence an f32 drift
+//! of the order of 1e-6 measured by the multi-stream oracle.
 
 use super::linear_attention::{LinearAttnCoreWeights, LinearAttnRowSources};
 use super::*;
 
-/// Vue en lignes d'une sortie de projection : la ligne `row` commence à
-/// l'élément `row * stride + base`.
+/// Row view of a projection output: row `row` starts at
+/// element `row * stride + base`.
 struct RowView<'a> {
     buffer: &'a BufferRef,
     stride: usize,
@@ -23,20 +23,20 @@ impl<'a> RowView<'a> {
         let element = row
             .checked_mul(self.stride)
             .and_then(|value| value.checked_add(self.base))
-            .ok_or_else(|| InferError::Dimension("multi linear-attn ligne déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("multi linear-attn row overflows".to_string()))?;
         Ok((
             self.buffer,
-            byte_offset_f32(element, "multi linear-attn ligne")?,
+            byte_offset_f32(element, "multi linear-attn row")?,
         ))
     }
 }
 
 impl MetalExecutor {
-    /// Projette `[rows, in_dim]` par `weight` vers un buffer scratch étiqueté et
-    /// vérifie la largeur de sortie.
+    /// Projects `[rows, in_dim]` by `weight` into a labeled scratch buffer and
+    /// checks the output width.
     #[expect(
         clippy::too_many_arguments,
-        reason = "projection en lignes : entrée + dims + poids + label du scratch"
+        reason = "row projection: input + dims + weights + scratch label"
     )]
     fn project_multi_rows(
         &self,
@@ -53,24 +53,24 @@ impl MetalExecutor {
             .encode_matmul_weight_buffers(encoder, input, rows, in_dim, weight, &output, false)?;
         if projected != out_dim {
             return Err(InferError::Dimension(format!(
-                "{label} sort {projected}, attendu {out_dim}"
+                "{label} outputs {projected}, expected {out_dim}"
             )));
         }
         Ok(output)
     }
 
-    /// Encode UNE couche linear-attn dense pour `states.len()` flux : norme
-    /// d'entrée en miroir du solo, projections d'entrée batchées, cœur conv/SSM
-    /// par flux (scratch namespacé par `slots`), out_proj batchée.
+    /// Encodes ONE dense linear-attn layer for `states.len()` streams: input
+    /// norm mirroring the solo path, batched input projections, conv/SSM core
+    /// per stream (scratch namespaced by `slots`), batched out_proj.
     /// `input_buffer`/`output_buffer` = `[N, in_dim]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si moins de deux flux sont fournis, si une dimension
-    /// est incohérente ou si un encodage Metal échoue.
+    /// Returns an error if fewer than two streams are provided, if a dimension
+    /// is inconsistent or if a Metal encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow multi-flux : N états + poids + dims + ping-pong"
+        reason = "multi-stream data flow: N states + weights + dims + ping-pong"
     )]
     pub(crate) fn encode_linear_attn_resident_multi_buffers(
         &self,
@@ -87,7 +87,7 @@ impl MetalExecutor {
         let rows = states.len();
         if rows < 2 || slots.len() != rows {
             return Err(InferError::Dimension(format!(
-                "multi linear-attn: {rows} états pour {} slots (au moins 2)",
+                "multi linear-attn: {rows} states for {} slots (at least 2)",
                 slots.len()
             )));
         }
@@ -107,11 +107,11 @@ impl MetalExecutor {
             checked_len(rows, value_dim, "multi linear-attn gated")?,
             "lightbatch_multi_la_gated",
         )?;
-        // Les buffers de projection vivent jusqu'à la fin de l'encodage des
-        // lignes ; les vues ne font que les référencer.
+        // The projection buffers live until the end of the encoding of the
+        // rows; the views only reference them.
         let mut projections: Vec<Buffer> = Vec::with_capacity(2);
-        // Même aiguillage que le solo `encode_linear_attn_resident_dense_buffers` :
-        // concat complète, puis z+beta+gate, puis paires.
+        // Same routing as the solo `encode_linear_attn_resident_dense_buffers`:
+        // full concat, then z+beta+gate, then pairs.
         let full = weights
             .full
             .as_ref()
@@ -125,8 +125,8 @@ impl MetalExecutor {
             _ => None,
         };
         if let Some(full) = full {
-            // Le solo fusionne le prologue rms dans l'in_proj quand le poids s'y
-            // prête : la norme rows reprend alors la même réduction.
+            // The solo path fuses the rms prologue into in_proj when the weight
+            // allows it: the rows norm then reuses the same reduction.
             self.encode_rms_norm_rows_matching_solo(
                 encoder,
                 input_buffer,
@@ -155,15 +155,15 @@ impl MetalExecutor {
         });
         let qkv_z_len = conv_dim
             .checked_add(value_dim)
-            .ok_or_else(|| InferError::Dimension("multi qkv+z déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("multi qkv+z overflows".to_string()))?;
         let z_beta_gate_len = value_dim
             .checked_add(2 * heads)
-            .ok_or_else(|| InferError::Dimension("multi z+beta+gate déborde".to_string()))?;
-        // (index de projection, stride, base) de qkv, z, beta, gate.
+            .ok_or_else(|| InferError::Dimension("multi z+beta+gate overflows".to_string()))?;
+        // (projection index, stride, base) of qkv, z, beta, gate.
         let layout: [(usize, usize, usize); 4] = if let Some(full) = full {
             let in_proj_len = qkv_z_len
                 .checked_add(2 * heads)
-                .ok_or_else(|| InferError::Dimension("multi in_proj déborde".to_string()))?;
+                .ok_or_else(|| InferError::Dimension("multi in_proj overflows".to_string()))?;
             projections.push(self.project_multi_rows(
                 encoder,
                 &normed,
@@ -303,8 +303,8 @@ impl MetalExecutor {
             base: 0,
         };
         for (row, (state, slot)) in states.iter().zip(slots).enumerate() {
-            // Mêmes labels que le solo : le namespace du flux rend les scratch
-            // du cœur disjoints entre flux d'un même command buffer.
+            // Same labels as the solo path: the stream namespace makes the core
+            // scratch buffers disjoint across streams of one command buffer.
             let _namespace = install_scratch_namespace(*slot);
             self.encode_linear_attn_row_core(
                 encoder,
@@ -333,7 +333,7 @@ impl MetalExecutor {
         )?;
         if out_dim != in_dim {
             return Err(InferError::Dimension(format!(
-                "multi out_proj sort {out_dim}, attendu {in_dim}"
+                "multi out_proj outputs {out_dim}, expected {in_dim}"
             )));
         }
         Ok(())

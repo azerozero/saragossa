@@ -1,37 +1,37 @@
-//! Encodage duo (light-batch M=2, E2.2) : projections denses batchées en qmm2
-//! (poids lus UNE fois pour les 2 flux), cœur conv/SSM et argmax PAR FLUX sur
-//! l'état de chaque flux.
+//! Duo encoding (light-batch M=2, E2.2): dense projections batched in qmm2
+//! (weights read ONCE for the 2 streams), conv/SSM core and argmax PER STREAM on
+//! the state of each stream.
 //!
-//! Byte-identité : chaque composition dé-fusionnée utilisée ici est prouvée
-//! BIT-exacte vs le chemin solo fusionné (oracles `qmm2_bitwise_*`,
-//! `rms_simd_*`, `attn_gate_*` — commit E2.2a). Le routage qmm2 est GATÉ en
-//! amont ([`MetalExecutor::qmm2_eligible_weight`]) : jamais de repli silencieux
-//! vers le matmul générique (non bit-identique au qmv).
+//! Byte identity: each unfused composition used here is proven
+//! BIT-exact against the fused solo path (oracles `qmm2_bitwise_*`,
+//! `rms_simd_*`, `attn_gate_*`, commit E2.2a). The qmm2 routing is GATED
+//! upstream ([`MetalExecutor::qmm2_eligible_weight`]): never a silent fallback
+//! to the generic matmul (not bit-identical to qmv).
 
 use super::*;
 use std::cell::RefCell;
 
-/// Une entrée de collecte : `([indices_flux_a, indices_flux_b], top_k)` pour
-/// UNE couche MoE duo.
+/// One collection entry: `([stream_a_indices, stream_b_indices], top_k)` for
+/// ONE duo MoE layer.
 type ExpertIndicesPair = ([Buffer; 2], usize);
 
 thread_local! {
-    // Collecte diagnostique des indices d'experts du pas duo
-    // (SARAGOSSA_RUST_LIGHTBATCH_EXPERT_STATS) : une paire de buffers u32 [top_k]
-    // par couche MoE duo, dans l'ordre des couches. None = collecte inactive.
+    // Diagnostic collection of the expert indices of the duo step
+    // (SARAGOSSA_RUST_LIGHTBATCH_EXPERT_STATS): a pair of u32 [top_k] buffers
+    // per duo MoE layer, in layer order. None = collection inactive.
     static EXPERT_INDICES_COLLECTOR: RefCell<Option<Vec<ExpertIndicesPair>>> =
         const { RefCell::new(None) };
 }
 
-/// Arme la collecte des indices d'experts pour le PROCHAIN pas duo encodé sur
-/// ce thread (diagnostic disjonction M=2). À drainer via
-/// [`take_expert_indices_collection`] après le wait du command buffer.
+/// Arms the collection of expert indices for the NEXT duo step encoded on
+/// this thread (M=2 disjointness diagnostic). Drain it with
+/// [`take_expert_indices_collection`] after the command buffer wait.
 pub(crate) fn begin_expert_indices_collection() {
     EXPERT_INDICES_COLLECTOR.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
 }
 
-/// Draine la collecte armée par [`begin_expert_indices_collection`] : une
-/// entrée `([indices_flux_a, indices_flux_b], top_k)` par couche MoE duo.
+/// Drains the collection armed by [`begin_expert_indices_collection`]: one
+/// entry `([stream_a_indices, stream_b_indices], top_k)` per duo MoE layer.
 pub(crate) fn take_expert_indices_collection() -> Option<Vec<([Buffer; 2], usize)>> {
     EXPERT_INDICES_COLLECTOR.with(|slot| slot.borrow_mut().take())
 }
@@ -48,8 +48,8 @@ fn push_expert_indices_pair(pair: [Buffer; 2], top_k: usize) {
     });
 }
 
-/// Paramètres de sampling d'UN flux du pas duo (E2.4) : miroir métal-côté de
-/// `ResidentSampleSpec` (decoder), `rng_state` PAR FLUX.
+/// Sampling parameters of ONE stream of the duo step (E2.4): Metal-side mirror of
+/// `ResidentSampleSpec` (decoder), `rng_state` PER STREAM.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DuoSampleParams {
     pub(crate) temperature: f32,
@@ -59,9 +59,9 @@ pub(crate) struct DuoSampleParams {
 }
 
 impl MetalExecutor {
-    /// Renvoie `true` si `weight` route vers un kernel qmm2 à batch=2 (4-bit OU
-    /// 8-bit gs64, `in_dim % 512 == 0`, `out_dim % 8 == 0`) — précondition du
-    /// duo (jamais de repli silencieux vers le matmul générique).
+    /// Returns `true` if `weight` routes to a qmm2 kernel at batch=2 (4-bit OR
+    /// 8-bit gs64, `in_dim % 512 == 0`, `out_dim % 8 == 0`), a precondition of the
+    /// duo (never a silent fallback to the generic matmul).
     pub(crate) fn qmm2_eligible_weight(&self, weight: &MetalLinearWeightBuffers) -> bool {
         match weight {
             MetalLinearWeightBuffers::MicroScaled(_)
@@ -118,13 +118,13 @@ impl MetalExecutor {
         }
     }
 
-    /// Renvoie `true` si le chemin SOLO fusionne le prologue rms avec ce poids
+    /// Returns `true` if the SOLO path fuses the rms prologue with this weight
     /// (kernels `affine_qmv_rms_fast`/`affine_qkv_split_rms_qmv_fast`, 4-bit
-    /// gs64 uniquement). Le duo doit alors normaliser via `rms_norm_simd`
-    /// (réduction bit-identique au prologue fusionné) ; sinon le solo passe par
-    /// `rms_norm_rows` et le duo fait de même (rows=2, bit-identique par row).
-    /// `epilogue` : `true` pour le site qkv (gate supplémentaire
-    /// `fused_attn_epilogue`), `false` pour le site in_proj linear-attn.
+    /// gs64 only). The duo must then normalize via `rms_norm_simd`
+    /// (reduction bit-identical to the fused prologue); otherwise the solo goes through
+    /// `rms_norm_rows` and the duo does the same (rows=2, bit-identical per row).
+    /// `epilogue`: `true` for the qkv site (extra gate
+    /// `fused_attn_epilogue`), `false` for the linear-attn in_proj site.
     pub(crate) fn solo_rms_fusion_applies(
         &self,
         weight: &MetalLinearWeightBuffers,
@@ -169,12 +169,12 @@ impl MetalExecutor {
         }
     }
 
-    /// Encode la norm d'entrée de `rows` flux en MIROIR du chemin solo :
-    /// `rms_norm_simd` si le solo fusionne le prologue rms avec `weight`, sinon
-    /// `rms_norm_rows` (même kernel que le solo dé-fusionné, ligne par ligne).
+    /// Encodes the input norm of `rows` streams MIRRORING the solo path:
+    /// `rms_norm_simd` if the solo fuses the rms prologue with `weight`, otherwise
+    /// `rms_norm_rows` (same kernel as the unfused solo, row by row).
     #[expect(
         clippy::too_many_arguments,
-        reason = "wrapper d'encodage : buffers + dims + poids pilote du choix"
+        reason = "encoding wrapper: buffers + dims + weight driving the choice"
     )]
     pub(crate) fn encode_rms_norm_rows_matching_solo(
         &self,
@@ -240,8 +240,8 @@ impl MetalExecutor {
         }
     }
 
-    /// Renvoie `true` si les projections in/out de la linear-attn résidente
-    /// routent vers qmm2 à batch=2 (précondition du duo).
+    /// Returns `true` if the in/out projections of the resident linear-attn
+    /// route to qmm2 at batch=2 (precondition of the duo).
     pub(crate) fn qmm2_eligible_linear_attn(
         &self,
         weights: &MetalLinearAttnResidentDenseWeights,
@@ -252,18 +252,18 @@ impl MetalExecutor {
         self.qmm2_eligible_weight(&full.in_proj) && self.qmm2_eligible_weight(&full.out_proj)
     }
 
-    /// Encode UNE couche linear-attn duo : `rms_simd` rows=2 → in_proj qmm2 →
-    /// conv/gates/delta/rms_gate PAR FLUX (état de chaque flux, scratch
-    /// namespacé par slot) → out_proj qmm2. `input_buffer`/`output_buffer` =
+    /// Encodes ONE duo linear-attn layer: `rms_simd` rows=2 → in_proj qmm2 →
+    /// conv/gates/delta/rms_gate PER STREAM (state of each stream, scratch
+    /// namespaced per slot) → out_proj qmm2. `input_buffer`/`output_buffer` =
     /// `[2, in_dim]`/`[2, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incohérente ou si un encodage
-    /// Metal échoue.
+    /// Returns an error if a dimension is inconsistent or if a Metal encoding
+    /// fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow duo : 2 états + poids + dims + ping-pong"
+        reason = "duo data flow: 2 states + weights + dims + ping-pong"
     )]
     pub(crate) fn encode_linear_attn_resident_duo_buffers(
         &self,
@@ -287,7 +287,7 @@ impl MetalExecutor {
             .checked_add(value_dim)
             .and_then(|value| value.checked_add(spec.num_value_heads))
             .and_then(|value| value.checked_add(spec.num_value_heads))
-            .ok_or_else(|| InferError::Dimension("duo in_proj concat déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("duo in_proj concat overflows".to_string()))?;
         let normed2 = self.private_f32_buffer(2 * in_dim, "lightbatch_la_normed2")?;
         let in_proj2 = self.private_f32_buffer(2 * in_proj_dim, "lightbatch_la_in_proj2")?;
         let gated2 = self.private_f32_buffer(2 * value_dim, "lightbatch_la_gated2")?;
@@ -315,7 +315,7 @@ impl MetalExecutor {
         )?;
         if projected != in_proj_dim {
             return Err(InferError::Dimension(format!(
-                "duo in_proj sort {projected}, attendu {in_proj_dim}"
+                "duo in_proj outputs {projected}, expected {in_proj_dim}"
             )));
         }
 
@@ -323,19 +323,21 @@ impl MetalExecutor {
             let _namespace = install_scratch_namespace(slots[stream]);
             let row_base = stream
                 .checked_mul(in_proj_dim)
-                .ok_or_else(|| InferError::Dimension("duo in_proj row déborde".to_string()))?;
+                .ok_or_else(|| InferError::Dimension("duo in_proj row overflows".to_string()))?;
             let row_offset = byte_offset_f32(row_base, "duo in_proj row offset")?;
             let z_offset = byte_offset_f32(
                 row_base
                     .checked_add(conv_dim)
-                    .ok_or_else(|| InferError::Dimension("duo z offset déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("duo z offset overflows".to_string()))?,
                 "duo z offset",
             )?;
             let beta_offset = byte_offset_f32(
                 row_base
                     .checked_add(conv_dim)
                     .and_then(|value| value.checked_add(value_dim))
-                    .ok_or_else(|| InferError::Dimension("duo beta offset déborde".to_string()))?,
+                    .ok_or_else(|| {
+                        InferError::Dimension("duo beta offset overflows".to_string())
+                    })?,
                 "duo beta offset",
             )?;
             let gate_offset = byte_offset_f32(
@@ -343,12 +345,14 @@ impl MetalExecutor {
                     .checked_add(conv_dim)
                     .and_then(|value| value.checked_add(value_dim))
                     .and_then(|value| value.checked_add(spec.num_value_heads))
-                    .ok_or_else(|| InferError::Dimension("duo gate offset déborde".to_string()))?,
+                    .ok_or_else(|| {
+                        InferError::Dimension("duo gate offset overflows".to_string())
+                    })?,
                 "duo gate offset",
             )?;
 
-            // Mêmes labels que le chemin solo : le namespace par slot rend les
-            // buffers DISJOINTS entre flux (slot 0 réutilise ceux du solo).
+            // Same labels as the solo path: the per-slot namespace makes the
+            // buffers DISJOINT between streams (slot 0 reuses those of the solo).
             let conv_out = self.private_f32_buffer(conv_dim, "linear_attn_conv_out")?;
             let q_norm = self.private_f32_buffer(key_dim, "linear_attn_q_norm")?;
             let k_norm = self.private_f32_buffer(key_dim, "linear_attn_k_norm")?;
@@ -406,7 +410,7 @@ impl MetalExecutor {
             let gated_offset = byte_offset_f32(
                 stream
                     .checked_mul(value_dim)
-                    .ok_or_else(|| InferError::Dimension("duo gated row déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("duo gated row overflows".to_string()))?,
                 "duo gated row offset",
             )?;
             self.encode_copy_with_offsets(encoder, &gated, 0, &gated2, gated_offset, value_dim)?;
@@ -423,20 +427,20 @@ impl MetalExecutor {
         )?;
         if out_dim != in_dim {
             return Err(InferError::Dimension(format!(
-                "duo out_proj sort {out_dim}, attendu {in_dim}"
+                "duo out_proj outputs {out_dim}, expected {in_dim}"
             )));
         }
         Ok(())
     }
 
-    /// Encode le lm_head + argmax duo : logits `[2, vocab]` par UN qmm2 (poids
-    /// lm_head lus une fois) puis argmax PAR FLUX (mêmes kernels que le solo)
-    /// vers `index_buffer[0..2]` (u32 par flux).
+    /// Encodes the duo lm_head + argmax: logits `[2, vocab]` through ONE qmm2 (lm_head
+    /// weights read once) then argmax PER STREAM (same kernels as the solo)
+    /// into `index_buffer[0..2]` (one u32 per stream).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la projection sort une dimension inattendue ou si
-    /// un encodage Metal échoue.
+    /// Returns an error if the projection outputs an unexpected dimension or if
+    /// a Metal encoding fails.
     pub(crate) fn encode_lm_head_argmax_duo_buffers(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -459,7 +463,7 @@ impl MetalExecutor {
         )?;
         if projected != out_dim {
             return Err(InferError::Dimension(format!(
-                "duo lm_head sort {projected}, attendu {out_dim}"
+                "duo lm_head outputs {projected}, expected {out_dim}"
             )));
         }
         let partial_count = out_dim.div_ceil(256);
@@ -471,7 +475,7 @@ impl MetalExecutor {
             let logits_offset = byte_offset_f32(
                 stream
                     .checked_mul(out_dim)
-                    .ok_or_else(|| InferError::Dimension("duo logits row déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("duo logits row overflows".to_string()))?,
                 "duo logits row offset",
             )?;
             let index_offset = u64::try_from(stream * std::mem::size_of::<u32>())
@@ -496,17 +500,17 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode le lm_head + sampler duo (E2.4) : logits `[2, vocab]` par UN qmm2
-    /// (poids lm_head lus une fois) puis sampler on-device PAR FLUX (`top_k<=32`
-    /// ou Gumbel `top_k=0/top_p=1`) vers `index_buffer[0..2]`.
+    /// Encodes the duo lm_head + sampler (E2.4): logits `[2, vocab]` through ONE qmm2
+    /// (lm_head weights read once) then on-device sampler PER STREAM (`top_k<=32`
+    /// or Gumbel `top_k=0/top_p=1`) into `index_buffer[0..2]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la projection sort une dimension inattendue, si un
-    /// `top_k` est invalide ou si un encodage Metal échoue.
+    /// Returns an error if the projection outputs an unexpected dimension, if a
+    /// `top_k` is invalid or if a Metal encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage sampler duo : buffers + params par flux + slots"
+        reason = "duo sampler encoding: buffers + per-stream params + slots"
     )]
     pub(crate) fn encode_lm_head_sample_duo_buffers(
         &self,
@@ -532,7 +536,7 @@ impl MetalExecutor {
         )?;
         if projected != out_dim {
             return Err(InferError::Dimension(format!(
-                "duo lm_head sample sort {projected}, attendu {out_dim}"
+                "duo lm_head sample outputs {projected}, expected {out_dim}"
             )));
         }
         for (stream, slot) in slots.into_iter().enumerate() {
@@ -541,7 +545,7 @@ impl MetalExecutor {
             let logits_offset = byte_offset_f32(
                 stream
                     .checked_mul(out_dim)
-                    .ok_or_else(|| InferError::Dimension("duo logits row déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("duo logits row overflows".to_string()))?,
                 "duo sample logits offset",
             )?;
             let index_offset = u64::try_from(stream * std::mem::size_of::<u32>())
@@ -563,10 +567,10 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Renvoie `true` si le tail MoE duo s'applique : router batchable
-    /// (dense ou qmm2 quantifié) et shared expert (gate/up/down) routable qmm2
-    /// (E2.3). Les gathers routés restent par flux quoi qu'il arrive (experts
-    /// disjoints → trafic incompressible).
+    /// Returns `true` if the duo MoE tail applies: batchable router
+    /// (dense or quantized qmm2) and shared expert (gate/up/down) routable to qmm2
+    /// (E2.3). The routed gathers stay per stream regardless (disjoint
+    /// experts → incompressible traffic).
     pub(crate) fn moe_shared_duo_eligible(&self, weights: &MetalMoeSharedWeights) -> bool {
         let eligible = self.moe_router_duo_eligible(&weights.router)
             && self.qmm2_eligible_weight(&weights.shared_gate_proj)
@@ -584,21 +588,21 @@ impl MetalExecutor {
         eligible
     }
 
-    /// Encode le tail MoE shared duo (E2.3) : router + shared expert batchés en
-    /// qmm2 (poids lus UNE fois pour les 2 flux), topk/gathers routés/sommes PAR
-    /// FLUX (kernels du solo, scratch namespacé par slot). `input2`/`residual2`/
+    /// Encodes the duo MoE shared tail (E2.3): router + shared expert batched in
+    /// qmm2 (weights read ONCE for the 2 streams), topk/routed gathers/sums PER
+    /// STREAM (solo kernels, scratch namespaced per slot). `input2`/`residual2`/
     /// `output2` = `[2, in_dim]`.
     ///
-    /// Byte-identité : router/shared via qmm2 ≡ qmv par ligne (oracles E2.2a) ;
-    /// le shared dé-fusionné (qmm2 gate + qmm2 up + swiglu élémentaire) ≡ le
-    /// fusé `gate_up_swiglu_fast` du solo (oracle E2.3) ; topk, gathers,
-    /// weighted_sum et add_sigmoid sont les kernels du solo sur des copies
-    /// bit-exactes de la ligne du flux.
+    /// Byte identity: router/shared via qmm2 ≡ qmv per row (oracles E2.2a);
+    /// the unfused shared (qmm2 gate + qmm2 up + elementwise swiglu) ≡ the
+    /// solo's fused `gate_up_swiglu_fast` (oracle E2.3); topk, gathers,
+    /// weighted_sum and add_sigmoid are the solo kernels on bit-exact
+    /// copies of the stream's row.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incohérente ou si un encodage
-    /// Metal échoue.
+    /// Returns an error if a dimension is inconsistent or if a Metal encoding
+    /// fails.
     #[expect(
         clippy::too_many_arguments,
         reason = "tail MoE duo : duo buffers + poids + top_k + slots"
@@ -622,11 +626,11 @@ impl MetalExecutor {
         let shared_inter_dim = shape.shared_inter_dim;
         if out_dim != in_dim {
             return Err(InferError::Dimension(format!(
-                "MoE duo attend out_dim == in_dim, reçu {out_dim} != {in_dim}"
+                "MoE duo expects out_dim == in_dim, got {out_dim} != {in_dim}"
             )));
         }
 
-        // Parties batchées : router + shared expert, poids lus UNE fois.
+        // Batched parts: router + shared expert, weights read ONCE.
         let router2 = self.private_f32_buffer(2 * expert_count, "lightbatch_moe_router2")?;
         let sgate2 = self.private_f32_buffer(2 * shared_inter_dim, "lightbatch_moe_sgate2")?;
         let sup2 = self.private_f32_buffer(2 * shared_inter_dim, "lightbatch_moe_sup2")?;
@@ -643,7 +647,7 @@ impl MetalExecutor {
         )?;
         if router_out != expert_count {
             return Err(InferError::Dimension(format!(
-                "MoE duo router sort {router_out}, attendu {expert_count}"
+                "MoE duo router outputs {router_out}, expected {expert_count}"
             )));
         }
         let sgate_out = self.encode_matmul_weight_buffers(
@@ -666,7 +670,7 @@ impl MetalExecutor {
         )?;
         if sgate_out != shared_inter_dim || sup_out != shared_inter_dim {
             return Err(InferError::Dimension(format!(
-                "MoE duo shared gate={sgate_out} up={sup_out}, attendu {shared_inter_dim}"
+                "MoE duo shared gate={sgate_out} up={sup_out}, expected {shared_inter_dim}"
             )));
         }
         self.encode_swiglu(
@@ -688,15 +692,15 @@ impl MetalExecutor {
         )?;
         if sdown_out != out_dim {
             return Err(InferError::Dimension(format!(
-                "MoE duo shared down sort {sdown_out}, attendu {out_dim}"
+                "MoE duo shared down outputs {sdown_out}, expected {out_dim}"
             )));
         }
 
-        // Parties par flux : topk + shared gate scalaire + gathers routés +
-        // sommes — composition du solo sur des copies de la ligne du flux.
-        // Stats disjonction (diagnostic) : les indices label-keyed sont RÉUTILISÉS
-        // entre couches → un buffer DÉDIÉ par couche/flux quand la collecte est
-        // armée, même usage dans topk/gathers (valeurs identiques).
+        // Per-stream parts: topk + scalar shared gate + routed gathers +
+        // sums, the solo composition on copies of the stream's row.
+        // Disjointness stats (diagnostic): the label-keyed indices are REUSED
+        // across layers → a DEDICATED buffer per layer/stream when the collection is
+        // armed, same use in topk/gathers (identical values).
         let stats_active = expert_indices_collection_active();
         let mut collected: [Option<Buffer>; 2] = [None, None];
         for (stream, slot) in slots.into_iter().enumerate() {
@@ -722,12 +726,12 @@ impl MetalExecutor {
             let in_offset = byte_offset_f32(
                 stream
                     .checked_mul(in_dim)
-                    .ok_or_else(|| InferError::Dimension("MoE duo row déborde".to_string()))?,
+                    .ok_or_else(|| InferError::Dimension("MoE duo row overflows".to_string()))?,
                 "MoE duo in offset",
             )?;
             let router_offset = byte_offset_f32(
                 stream.checked_mul(expert_count).ok_or_else(|| {
-                    InferError::Dimension("MoE duo router row déborde".to_string())
+                    InferError::Dimension("MoE duo router row overflows".to_string())
                 })?,
                 "MoE duo router offset",
             )?;
@@ -762,7 +766,7 @@ impl MetalExecutor {
             )?;
             if shared_gate_out != 1 {
                 return Err(InferError::Dimension(format!(
-                    "MoE duo shared gate scalaire sort {shared_gate_out}, attendu 1"
+                    "MoE duo scalar shared gate outputs {shared_gate_out}, expected 1"
                 )));
             }
             if !self.encode_gather_gate_up_swiglu(

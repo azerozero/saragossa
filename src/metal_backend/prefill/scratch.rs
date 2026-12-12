@@ -1,11 +1,11 @@
-//! Validation et allocation du scratch des prefills résidents.
+//! Validation and allocation of the scratch of the resident prefills.
 
 use super::*;
 use crate::metal_backend::moe::MoeStackTraceContext;
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "validation prefill: poids, dimensions et paramètres restent explicites"
+    reason = "prefill validation: weights, dimensions and parameters stay explicit"
 )]
 impl MetalExecutor {
     pub(super) fn allocate_prefill_tail_moe_scratch(
@@ -93,7 +93,7 @@ impl MetalExecutor {
         kv_dim: usize,
         top_k: usize,
     ) -> Result<PrefillResidentLayerScratch> {
-        let hidden_len = checked_len(spec.seq, hidden_dim, "prefill résident hidden")?;
+        let hidden_len = checked_len(spec.seq, hidden_dim, "resident prefill hidden")?;
         let attention = match &shape.attention {
             PrefillResidentAttentionShape::Full {
                 q_norm_weight,
@@ -101,9 +101,9 @@ impl MetalExecutor {
                 gated,
                 sinks,
             } => {
-                let q_len = checked_len(spec.seq, q_dim, "prefill résident q")?;
-                let kv_len = checked_len(spec.seq, kv_dim, "prefill résident kv")?;
-                let q2_len = checked_len(q_len, 2, "prefill résident q2")?;
+                let q_len = checked_len(spec.seq, q_dim, "resident prefill q")?;
+                let kv_len = checked_len(spec.seq, kv_dim, "resident prefill kv")?;
+                let q2_len = checked_len(q_len, 2, "resident prefill q2")?;
                 PrefillResidentAttentionScratch::Full(PrefillResidentFullAttentionScratch {
                     q_norm: self.cached_buffer_from_f32(q_norm_weight, "resident_q_norm")?,
                     k_norm: self.cached_buffer_from_f32(k_norm_weight, "resident_k_norm")?,
@@ -118,9 +118,9 @@ impl MetalExecutor {
                         None
                     },
                     q: self.private_f32_buffer(q_len, PHASE_Q_CONTEXT)?,
-                    // NOTE: k, v et k_rope sont dimensionnés sur le morceau et partagés
-                    // entre couches ; le KV de chaque couche est recopié dans son
-                    // cache pleine longueur (`allocate_prefill_resident_layer_cache`).
+                    // NOTE: k, v and k_rope are sized on the chunk and shared
+                    // across layers; the KV of each layer is copied into its
+                    // full-length cache (`allocate_prefill_resident_layer_cache`).
                     k: self.private_f32_buffer(kv_len, "resident_k")?,
                     v: self.private_f32_buffer(kv_len, "resident_v_chunk")?,
                     q_rope: self.private_f32_buffer(q_len, PHASE_ROPE_GATED)?,
@@ -208,8 +208,8 @@ impl MetalExecutor {
         })
     }
 
-    /// Alloue le scratch d'un MLP dense sur `seq` lignes. Le choix fusionné
-    /// ou non est pris ici une seule fois : l'encodage suit le scratch.
+    /// Allocates the scratch of a dense MLP over `seq` rows. The fused
+    /// or unfused choice is made here once: encoding follows the scratch.
     fn allocate_prefill_dense_mlp_scratch(
         &self,
         mlp: &PrefillResidentDenseMlp,
@@ -243,7 +243,7 @@ impl MetalExecutor {
         })
     }
 
-    /// Résout et valide les poids d'un MLP SwiGLU dense sans biais.
+    /// Resolves and validates the weights of a dense SwiGLU MLP without biases.
     fn resolve_prefill_dense_mlp(
         &self,
         hidden_dim: usize,
@@ -268,11 +268,11 @@ impl MetalExecutor {
         })
     }
 
-    /// Alloue ce qui survit aux morceaux d'une couche : le KV pleine longueur
-    /// (`kv_rows` lignes) d'une attention complète, en bf16 si `bf16_store`,
-    /// sinon f32 avec son miroir bf16 si `bf16_mirror`, ou l'état conv/SSM
-    /// d'une attention linéaire, initialisé à zéro. `kv_buffers` remplace le
-    /// KV neuf (prolongement en place), du même élément.
+    /// Allocates what survives the chunks of a layer: the full-length KV
+    /// (`kv_rows` rows) of a full attention, in bf16 if `bf16_store`,
+    /// otherwise f32 with its bf16 mirror if `bf16_mirror`, or the conv/SSM state
+    /// of a linear attention, zero-initialized. `kv_buffers` replaces the
+    /// fresh KV (in-place extension), of the same element type.
     pub(super) fn allocate_prefill_resident_layer_cache(
         &self,
         shape: &PrefillResidentLayerShape<'_>,
@@ -284,7 +284,7 @@ impl MetalExecutor {
     ) -> Result<PrefillResidentLayerCacheBuffer> {
         match &shape.attention {
             PrefillResidentAttentionShape::Full { .. } => {
-                let kv_len = checked_len(kv_rows, kv_dim, "prefill résident kv")?;
+                let kv_len = checked_len(kv_rows, kv_dim, "resident prefill kv")?;
                 let bf16_mirror = if bf16_mirror && !bf16_store {
                     let bytes = byte_len::<u16>(kv_len)?;
                     Some(PrefillKvBf16Mirror {
@@ -342,7 +342,7 @@ impl MetalExecutor {
                     *spec,
                 )?;
                 let state = state.ok_or_else(|| {
-                    InferError::Metal("état prefill linear-attn absent".to_string())
+                    InferError::Metal("linear-attn prefill state missing".to_string())
                 })?;
                 Ok(PrefillResidentLayerCacheBuffer::Linear { state })
             }
@@ -373,12 +373,9 @@ impl MetalExecutor {
         hidden_dim: usize,
         dense_inter_dim: usize,
     ) -> Result<PrefillResidentTailScratch> {
-        let hidden_len = checked_len(rows, hidden_dim, "resident Gemma parallèle hidden")?;
-        let dense_inter_len = checked_len(
-            rows,
-            dense_inter_dim,
-            "resident Gemma parallèle dense inter",
-        )?;
+        let hidden_len = checked_len(rows, hidden_dim, "resident parallel Gemma hidden")?;
+        let dense_inter_len =
+            checked_len(rows, dense_inter_dim, "resident parallel Gemma dense inter")?;
         Ok(PrefillResidentTailScratch::GemmaParallel {
             dense_input: self
                 .private_f32_buffer(hidden_len, "resident_gemma_parallel_dense_input")?,
@@ -422,7 +419,7 @@ impl MetalExecutor {
         ensure_biasless(router, "router")?;
         if spec.seq == 0 || spec.seq > 256 {
             return Err(InferError::Dimension(format!(
-                "prefill Metal seq={} non supporté",
+                "Metal prefill seq={} not supported",
                 spec.seq
             )));
         }
@@ -505,9 +502,9 @@ impl MetalExecutor {
                 gated,
                 sinks,
             } => {
-                // NOTE: `rope_dims = 0` (NoPE flint) n'est admis qu'avec des
-                // sinks : le kernel fusionné garde alors la QK-RMSNorm et saute
-                // la rotation ; ailleurs ce serait une config RoPE cassée.
+                // NOTE: `rope_dims = 0` (NoPE flint) is only allowed with
+                // sinks: the fused kernel then keeps the QK-RMSNorm and skips
+                // the rotation; elsewhere it would be a broken RoPE config.
                 if spec.q_heads == 0
                     || spec.kv_heads == 0
                     || spec.head_dim == 0
@@ -519,7 +516,7 @@ impl MetalExecutor {
                     || !spec.rope_frequency_dim.is_multiple_of(2)
                 {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident spec attention invalide couche {layer_index}: {spec:?}"
+                        "resident prefill invalid attention spec layer {layer_index}: {spec:?}"
                     )));
                 }
                 ensure_biasless(q_proj, "q_proj")?;
@@ -527,7 +524,7 @@ impl MetalExecutor {
                 ensure_biasless(v_proj, "v_proj")?;
                 ensure_biasless(o_proj, "o_proj")?;
                 let expected_q_proj_dim = if gated {
-                    checked_len(q_dim, 2, "prefill résident q_proj gated")?
+                    checked_len(q_dim, 2, "resident prefill gated q_proj")?
                 } else {
                     q_dim
                 };
@@ -537,12 +534,12 @@ impl MetalExecutor {
                     || linear_out_dim(o_proj.weight())? != hidden_dim
                 {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident projections incompatibles couche {layer_index}"
+                        "resident prefill incompatible projections layer {layer_index}"
                     )));
                 }
                 if sinks.is_some() && gated {
                     return Err(InferError::Config(format!(
-                        "prefill résident: sinks et porte de sortie couche {layer_index}"
+                        "resident prefill: sinks and output gate layer {layer_index}"
                     )));
                 }
                 PrefillResidentAttentionShape::Full {
@@ -566,7 +563,7 @@ impl MetalExecutor {
                 ensure_biasless(weights.out_proj, "linear_attn.out_proj")?;
                 if dims.in_dim != hidden_dim {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident linear in_dim={} hidden={} couche {layer_index}",
+                        "resident prefill linear in_dim={} hidden={} layer {layer_index}",
                         dims.in_dim, hidden_dim
                     )));
                 }
@@ -578,7 +575,7 @@ impl MetalExecutor {
                     || linear_spec.num_value_heads % linear_spec.num_key_heads != 0
                 {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident linear dims invalides couche {layer_index}: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
+                        "resident prefill invalid linear dims layer {layer_index}: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
                         linear_spec.num_key_heads,
                         linear_spec.num_value_heads,
                         linear_spec.key_head_dim,
@@ -600,14 +597,14 @@ impl MetalExecutor {
                     .checked_mul(2)
                     .and_then(|twice| twice.checked_add(expected_value_dim))
                     .ok_or_else(|| {
-                        InferError::Shape("resident linear conv_dim trop grand".to_string())
+                        InferError::Shape("resident linear conv_dim too large".to_string())
                     })?;
                 if dims.key_dim != expected_key_dim
                     || dims.value_dim != expected_value_dim
                     || dims.conv_dim != expected_conv_dim
                 {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident linear dims incohérentes couche {layer_index}: key_dim={}/{}, value_dim={}/{}, conv_dim={}/{}",
+                        "resident prefill inconsistent linear dims layer {layer_index}: key_dim={}/{}, value_dim={}/{}, conv_dim={}/{}",
                         dims.key_dim,
                         expected_key_dim,
                         dims.value_dim,
@@ -647,7 +644,7 @@ impl MetalExecutor {
                 )?;
                 if linear_out_dim(weights.out_proj.weight())? != hidden_dim {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident linear out_dim incompatible couche {layer_index}"
+                        "resident prefill linear out_dim incompatible layer {layer_index}"
                     )));
                 }
                 match weights.conv_weight.shape() {
@@ -661,7 +658,7 @@ impl MetalExecutor {
                             && *kernel == linear_spec.conv_kernel_dim => {}
                     shape => {
                         return Err(InferError::Dimension(format!(
-                            "linear_attn.conv1d.weight résident couche {layer_index} attendu [{}, {}, 1] ou [{}, 1, {}], reçu {shape:?}",
+                            "resident linear_attn.conv1d.weight layer {layer_index} expected [{}, {}, 1] or [{}, 1, {}], got {shape:?}",
                             dims.conv_dim,
                             linear_spec.conv_kernel_dim,
                             dims.conv_dim,
@@ -674,7 +671,7 @@ impl MetalExecutor {
                     || weights.norm_weight.len() != linear_spec.value_head_dim
                 {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident linear paramètres invalides couche {layer_index}: A_log={}, dt_bias={}, norm={}, attendu heads={} norm={}",
+                        "resident prefill invalid linear parameters layer {layer_index}: A_log={}, dt_bias={}, norm={}, expected heads={} norm={}",
                         weights.a_log.len(),
                         weights.dt_bias.len(),
                         weights.norm_weight.len(),
@@ -768,7 +765,7 @@ impl MetalExecutor {
                 ensure_valid_top_k(top_k, expert_count)?;
                 if expert_count != experts.len() {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident router experts={expert_count}, poids experts={} couche {layer_index}",
+                        "resident prefill router experts={expert_count}, weight experts={} layer {layer_index}",
                         experts.len()
                     )));
                 }
@@ -778,7 +775,7 @@ impl MetalExecutor {
                 )?;
                 if hidden_dim != stacked.gate.in_dim || hidden_dim != stacked.up.in_dim {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident hidden={hidden_dim}, gate_in={}, up_in={} couche {layer_index}",
+                        "resident prefill hidden={hidden_dim}, gate_in={}, up_in={} layer {layer_index}",
                         stacked.gate.in_dim, stacked.up.in_dim
                     )));
                 }
@@ -786,7 +783,7 @@ impl MetalExecutor {
                     || stacked.down.in_dim != stacked.gate.out_dim
                 {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident inter dims gate={} up={} down_in={} couche {layer_index}",
+                        "resident prefill inter dims gate={} up={} down_in={} layer {layer_index}",
                         stacked.gate.out_dim, stacked.up.out_dim, stacked.down.in_dim
                     )));
                 }
@@ -819,7 +816,7 @@ impl MetalExecutor {
                 let shape = self.check_moe_shared_buffer_shapes(hidden_dim, &weights, top_k)?;
                 if shape.out_dim != hidden_dim {
                     return Err(InferError::Dimension(format!(
-                        "prefill résident MoE shared out_dim={} hidden={} couche {layer_index}",
+                        "resident prefill MoE shared out_dim={} hidden={} layer {layer_index}",
                         shape.out_dim, hidden_dim
                     )));
                 }
@@ -880,7 +877,7 @@ impl MetalExecutor {
             .map(|scalar| {
                 dense_vector(scalar, 1, "gemma_dense.layer_scalar").and_then(|values| {
                     values.first().copied().ok_or_else(|| {
-                        InferError::Dimension("layer_scalar Gemma4 vide".to_string())
+                        InferError::Dimension("empty Gemma4 layer_scalar".to_string())
                     })
                 })
             })
@@ -944,7 +941,7 @@ impl MetalExecutor {
         } = dense
         else {
             return Err(InferError::Config(
-                "validation Gemma parallèle dense incohérente".to_string(),
+                "inconsistent parallel dense Gemma validation".to_string(),
             ));
         };
 
@@ -952,7 +949,7 @@ impl MetalExecutor {
         let moe_shape = self.check_moe_routed_buffer_shapes(hidden_dim, &moe, top_k)?;
         if moe_shape.out_dim != hidden_dim {
             return Err(InferError::Dimension(format!(
-                "prefill Gemma parallèle MoE sort {}, attendu {hidden_dim}",
+                "prefill parallel Gemma MoE outputs {}, expected {hidden_dim}",
                 moe_shape.out_dim
             )));
         }
@@ -960,7 +957,7 @@ impl MetalExecutor {
             .map(|(weight, eps)| {
                 if !eps.is_finite() || eps <= 0.0 {
                     return Err(InferError::Dimension(
-                        "prefill Gemma parallèle router eps invalide".to_string(),
+                        "prefill parallel Gemma invalid router eps".to_string(),
                     ));
                 }
                 let weight = dense_vector(weight, hidden_dim, "gemma_parallel.router_norm")?;
@@ -999,7 +996,7 @@ impl MetalExecutor {
             .map(|scalar| {
                 dense_vector(scalar, 1, "gemma_parallel.layer_scalar").and_then(|values| {
                     values.first().copied().ok_or_else(|| {
-                        InferError::Dimension("layer_scalar Gemma4 vide".to_string())
+                        InferError::Dimension("empty Gemma4 layer_scalar".to_string())
                     })
                 })
             })

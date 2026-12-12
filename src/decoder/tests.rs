@@ -450,7 +450,7 @@ fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() {
         CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybrid");
     let model = match model.with_metal_runtime() {
         Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return,
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return,
         Err(error) => panic!("Metal runtime unavailable: {error:?}"),
     };
     let prompt = [0_usize, 1, 2, 1, 0, 2];
@@ -2419,7 +2419,7 @@ fn resident_test_model() -> Option<CausalDecoder> {
         CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: valid GQA model");
     match model.with_metal_runtime() {
         Ok(model) => Some(model),
-        Err(InferError::Metal(message)) if message.contains("aucun device") => None,
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => None,
         Err(error) => panic!("Metal runtime unavailable: {error:?}"),
     }
 }
@@ -4701,7 +4701,7 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
     .with_metal_runtime()
     {
         Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     if model.prefix_resume_align().map(|(align, _)| align) != Some(64) {
@@ -4893,7 +4893,7 @@ fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
     }
     let model = match CausalDecoder::from_decoder_tensors(tensors, config)?.with_metal_runtime() {
         Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let Some((align, tail)) = model.prefix_resume_align() else {

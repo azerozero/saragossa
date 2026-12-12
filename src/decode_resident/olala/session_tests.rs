@@ -1,166 +1,166 @@
-//! Session résidente Olala contre la référence CPU et le fork llama.cpp.
+//! Resident Olala session against the CPU reference and the llama.cpp fork.
 //!
-//! Tolérances pré-enregistrées le 30 nov. 2026, avant toute comparaison. La
-//! session encode les mêmes kernels que les blocs tout GPU déjà validés
-//! (`tests.rs`), plus l'embedding normalisé (somme séquentielle, `sqrt` et
-//! divisions correctement arrondis : exact au bit attendu), lm_head bf16
-//! (matmul GPU f32 sur poids bf16 exacts) et, en mode amont, les arrondis du
-//! cache (bf16 au plus proche pair et `fmod` exacts, comme la référence).
-//! Seuils de la passe tout GPU, inchangés :
+//! Tolerances pre-registered on 30 Nov 2026, before any comparison. The
+//! session encodes the same kernels as the all-GPU blocks already validated
+//! (`tests.rs`), plus the normalized embedding (sequential sum, correctly
+//! rounded `sqrt` and divisions: bit-exact expected), bf16 lm_head
+//! (f32 GPU matmul on exact bf16 weights) and, in upstream mode, the cache
+//! roundings (bf16 round-to-nearest-even and exact `fmod`, like the reference).
+//! Thresholds of the all-GPU pass, unchanged:
 //!
-//! - logits de chaque appel contre la référence au même mode d'état
-//!   (`OlalaCache::exact` pour `Exact`, `OlalaCache::new` pour `Upstream`),
-//!   entrées imposées par la référence : KL < 1e-4, argmax identique, erreur
-//!   relative des logits < 5e-2 ;
-//! - synthétique (`olala_mini`, fenêtre 8) : 300 positions, l'anneau KV de 9
-//!   lignes fait plus de 30 tours, prefills de 5 et 7 tokens puis decode, et
-//!   remise à zéro reproduite au bit ;
-//! - réel, mode amont : greedy 32 tokens identique au fork OVH llama.cpp BF16
-//!   (`llamacpp_greedy4/greedy.json`) sur les 4 prompts, aucun écart toléré.
+//! - logits of each call against the reference in the same state mode
+//!   (`OlalaCache::exact` for `Exact`, `OlalaCache::new` for `Upstream`),
+//!   inputs forced by the reference: KL < 1e-4, identical argmax, relative
+//!   logits error < 5e-2;
+//! - synthetic (`olala_mini`, window 8): 300 positions, the 9-row KV ring
+//!   wraps more than 30 times, prefills of 5 and 7 tokens then decode, and
+//!   the reset is reproduced bit for bit;
+//! - real, upstream mode: 32-token greedy identical to the OVH llama.cpp BF16 fork
+//!   (`llamacpp_greedy4/greedy.json`) on the 4 prompts, no gap tolerated.
 //!
-//! Prefill par morceaux (étape 9), tolérances pré-enregistrées le 30 nov. 2026
-//! avant toute comparaison. Chaque ligne d'un morceau refait le calcul du
-//! decode d'un token avec les mêmes kernels : les matmuls f32 (qmv par ligne)
-//! réduisent chaque ligne indépendamment du nombre de lignes, l'attention et
-//! la récurrence Mamba parcourent les tokens dans l'ordre, sommes et arrondis
-//! inchangés. Bruit attendu entre morceaux et token par token : nul, aucun
-//! écart de sommation possible. Seuils :
+//! Chunked prefill (step 9), tolerances pre-registered on 30 Nov 2026
+//! before any comparison. Each row of a chunk redoes the computation of the
+//! one-token decode with the same kernels: the f32 matmuls (per-row qmv)
+//! reduce each row independently of the number of rows, attention and
+//! the Mamba recurrence walk the tokens in order, sums and roundings
+//! unchanged. Expected noise between chunked and token by token: zero, no
+//! summation gap possible. Thresholds:
 //!
-//! - contre la même session jouée token par token (`chunk = 1`, oracle) :
-//!   logits de chaque appel et états (SSM, angle, dernier `k`/`x`, K/V bruts,
-//!   lignes K/V visibles) identiques au bit, aucun écart toléré ; un écart
-//!   est un défaut, jamais un seuil à élargir. Synthétique : longueurs 1, 15,
-//!   16, 17 et 300 en un appel, puis appels de 7, 9, 1, 33 et 250 tokens,
-//!   morceaux de 4, 16 et 64 (fenêtre 8 franchie dans et entre morceaux),
-//!   decode de 3 tokens ensuite. Réel : longueurs 1, 15, 16, 17 et 300,
-//!   morceaux de 16 et 256 ;
-//! - contre la référence CPU, appels de 17, 133, 1 et 149 tokens en morceaux
-//!   de 16 : seuils de la session ci-dessus (KL < 1e-4, argmax, logits
-//!   < 5e-2) ;
-//! - réel : greedy 32 identique au fork llama.cpp sur les 4 prompts, prefill
-//!   par morceaux par défaut (test existant, inchangé).
+//! - against the same session played token by token (`chunk = 1`, oracle):
+//!   logits of each call and states (SSM, angle, last `k`/`x`, raw K/V,
+//!   visible K/V rows) bit-identical, no gap tolerated; a gap
+//!   is a defect, never a threshold to widen. Synthetic: lengths 1, 15,
+//!   16, 17 and 300 in one call, then calls of 7, 9, 1, 33 and 250 tokens,
+//!   chunks of 4, 16 and 64 (window 8 crossed within and between chunks),
+//!   then 3 decode tokens. Real: lengths 1, 15, 16, 17 and 300,
+//!   chunks of 16 and 256;
+//! - against the CPU reference, calls of 17, 133, 1 and 149 tokens in chunks
+//!   of 16: the session thresholds above (KL < 1e-4, argmax, logits
+//!   < 5e-2);
+//! - real: 32-token greedy identical to the llama.cpp fork on the 4 prompts, chunked
+//!   prefill by default (existing test, unchanged).
 //!
-//! Mesures du 30 nov. 2026, seuils tenus : synthétique et réel identiques au
-//! bit dans tous les scénarios et morceaux, référence CPU synthétique logits
-//! ≤ 7,6e-5 et KL ≤ 5,2e-11, greedy 32 identique au fork sur les 4 prompts.
-//! Débit prefill réel (loadavg < 2, secteur) : 512 tokens 22,7 → 281,9 tok/s,
-//! 4096 tokens 20,3 → 242,7 tok/s (201,9 → 16,9 s) en morceaux de 256 contre
-//! token par token ; 64 et 1024 un peu en dessous ; decode inchangé.
+//! Measurements of 30 Nov 2026, thresholds met: synthetic and real identical
+//! bit for bit in all scenarios and chunks, synthetic CPU reference logits
+//! <= 7.6e-5 and KL <= 5.2e-11, 32-token greedy identical to the fork on the 4 prompts.
+//! Real prefill throughput (loadavg < 2, sector): 512 tokens 22.7 → 281.9 tok/s,
+//! 4096 tokens 20.3 → 242.7 tok/s (201.9 → 16.9 s) in chunks of 256 against
+//! token by token; 64 and 1024 slightly lower; decode unchanged.
 //!
-//! Historique v1/v2 (30 nov. 2026), remplacé par le verdict v3 de
-//! `corpus_tests.rs`, qui fixe le défaut actuel.
+//! v1/v2 history (30 Nov 2026), superseded by the v3 verdict of
+//! `corpus_tests.rs`, which sets the current default.
 //!
-//! Kernels rapides (défaut, `SARAGOSSA_OLALA_EXACT=1` rend les kernels exacts
-//! ci-dessus, oracle), tolérances pré-enregistrées le 30 nov. 2026 avant toute
-//! comparaison. Les kernels rapides cassent l'identité au bit : poids denses
-//! bf16 (exacts sur le checkpoint réel, `exact_bf16`) en GEMM NAX hi + lo au
-//! prefill et qmv bf16 au decode, attention en softmax en ligne (tranches
-//! fusionnées au decode), sommes en arbre (géodésiques, routeur, experts). Les
-//! valeurs restent f32 ; seuls l'ordre des sommes, `exp`/`tanh` Metal et le
-//! lo bf16 de l'activation changent, d'où quelques ulp par opération, qui
-//! basculent des arrondis bf16 (`q`/`k`/`v`, sortie d'attention) et, sur une
-//! marge d'un ulp, un expert du top-k. Bruit de référence déjà mesuré :
-//! PyTorch f32 contre la référence CPU KL 1,15e-5 (jalon 1) ; kernels exacts
-//! contre la référence CPU, réel, KL max 5,2e-5 et logits 3,9e-3
-//! (`tests.rs`) ; PyTorch bf16 contre f32 bien au-dessus (logits jusqu'à 1,38,
-//! greedy 29/32 sur `fr`, `compare_llamacpp.log`). Le bruit des kernels
-//! rapides doit rester de l'ordre du premier. Seuils (pas d'élargissement des
-//! seuils existants, qui restent tous en vigueur) :
+//! Fast kernels (default, `SARAGOSSA_OLALA_EXACT=1` restores the exact kernels
+//! above, oracle), tolerances pre-registered on 30 Nov 2026 before any
+//! comparison. The fast kernels break bit identity: dense bf16 weights
+//! (exact on the real checkpoint, `exact_bf16`) in NAX hi + lo GEMM at
+//! prefill and bf16 qmv at decode, online-softmax attention (slices
+//! fused at decode), tree sums (geodesics, router, experts). Values
+//! stay f32; only the sum order, Metal `exp`/`tanh` and the bf16
+//! lo of the activation change, hence a few ulp per operation, which
+//! flip bf16 roundings (`q`/`k`/`v`, attention output) and, on a
+//! one-ulp margin, a top-k expert. Reference noise already measured:
+//! PyTorch f32 against the CPU reference KL 1.15e-5 (milestone 1); exact kernels
+//! against the CPU reference, real, max KL 5.2e-5 and logits 3.9e-3
+//! (`tests.rs`); PyTorch bf16 against f32 well above (logits up to 1.38,
+//! greedy 29/32 on `fr`, `compare_llamacpp.log`). The fast kernels' noise
+//! must stay of the order of the first. Thresholds (no widening of the
+//! existing thresholds, which all remain in force):
 //!
-//! - rapide contre exact (même mode d'état amont, réel) : à chaque appel KL <
-//!   1e-4, erreur relative des logits < 5e-2 et argmax identique ; un argmax
-//!   différent est un échec, rapporté avec la marge top-2 des logits exacts
-//!   (near-tie), jamais absorbé. Scénarios : prefill de 17, 300 et 4096
-//!   tokens puis 16 tokens de decode, en morceaux de 256 et token par token ;
-//!   synthétique : longueurs 1, 15, 17 et 300 puis 3 tokens, morceaux 16 ;
-//! - rapide contre la référence CPU : seuils existants de la session (KL <
-//!   1e-4, argmax, logits < 5e-2), tests existants joués par défaut en rapide ;
-//! - réel : greedy 32 identique au fork llama.cpp sur les 4 prompts (test
-//!   existant, rapide par défaut) ; une divergence est diagnostiquée par marge.
-//! - plancher de bruit mesuré à part (sans seuil) : kernels exacts, états f32
-//!   exacts contre états amont arrondis bf16, mêmes scénarios.
+//! - fast against exact (same upstream state mode, real): at each call KL <
+//!   1e-4, relative logits error < 5e-2 and identical argmax; a different
+//!   argmax is a failure, reported with the top-2 margin of the exact logits
+//!   (near-tie), never absorbed. Scenarios: prefill of 17, 300 and 4096
+//!   tokens then 16 decode tokens, in chunks of 256 and token by token;
+//!   synthetic: lengths 1, 15, 17 and 300 then 3 tokens, chunks of 16;
+//! - fast against the CPU reference: existing session thresholds (KL <
+//!   1e-4, argmax, logits < 5e-2), existing tests played by default in fast mode;
+//! - real: 32-token greedy identical to the llama.cpp fork on the 4 prompts (existing
+//!   test, fast by default); a divergence is diagnosed by margin.
+//! - noise floor measured separately (no threshold): exact kernels, exact f32
+//!   states against bf16-rounded upstream states, same scenarios.
 //!
-//! Résultat du 30 nov. 2026 : synthétique, références CPU et greedy 32 du
-//! fork tenus (rapide contre exact synthétique KL 9,9e-12 ; réel contre CPU KL
-//! 3,0e-5 ; greedy identique sur les 4 prompts). **Seuil v1 réel non tenu**
-//! : un seul appel dépasse, le prefill de 300 tokens (KL 1,75e-3, logits 0,44,
-//! argmax identique) ; 4096 et 17 tokens et tous les appels de decode sous
-//! 1,5e-5. Attribution (`olala_session_fast_levers_real`) : chaque levier seul
-//! donne le même écart à cet appel (poids 2,8e-4, attention 1,64e-3,
-//! réductions 1,65e-3) et le plancher amont (états bf16 du modèle amont,
-//! kernels exacts) y atteint déjà 4,3e-4 (logits 6,9e-2) : un point sensible,
-//! pas un levier fautif. `olala_session_fast_route_flips_real` montre le
-//! mécanisme : à chaque appel de decode, une couche bascule un expert du
-//! top-k sur une marge σ de 0 à 3e-4 (quasi-égalités d'un ulp), sans effet
-//! notable sur le token (KL ≤ 1,4e-5) ; au prefill de 300 la bascule tombe
-//! sur la dernière ligne. Tout calcul non identique au bit bascule ces
-//! quasi-égalités, comme l'arrondi bf16 des états du modèle amont.
+//! Result of 30 Nov 2026: synthetic, CPU references and the fork's 32-token greedy
+//! met (fast against exact synthetic KL 9.9e-12; real against CPU KL
+//! 3.0e-5; identical greedy on the 4 prompts). **Real v1 threshold not met**:
+//! a single call exceeds it, the 300-token prefill (KL 1.75e-3, logits 0.44,
+//! identical argmax); 4096 and 17 tokens and all decode calls under
+//! 1.5e-5. Attribution (`olala_session_fast_levers_real`): each lever alone
+//! gives the same gap at that call (weights 2.8e-4, attention 1.64e-3,
+//! reductions 1.65e-3) and the upstream floor (bf16 states of the upstream model,
+//! exact kernels) already reaches 4.3e-4 there (logits 6.9e-2): a sensitive point,
+//! not a faulty lever. `olala_session_fast_route_flips_real` shows the
+//! mechanism: at each decode call, a layer flips a top-k expert
+//! on a σ margin of 0 to 3e-4 (one-ulp near-ties), with no notable
+//! effect on the token (KL <= 1.4e-5); at the 300 prefill the flip lands
+//! on the last row. Any computation not bit-identical flips these
+//! near-ties, like the bf16 rounding of the upstream model's states.
 //!
-//! Tolérances v2, pré-enregistrées le 30 nov. 2026 après ce constat et avant
-//! toute comparaison sur les scénarios neufs ; elles s'ajoutent à v1 (inchangé
-//! pour le synthétique) et ne touchent aucun seuil existant. Bruit de
-//! justification : plancher amont 4,3e-4 par appel sur ce scénario, PyTorch
-//! bf16 contre f32 plus large encore (greedy 29/32). Rapide contre exact,
-//! réel, mode amont :
+//! v2 tolerances, pre-registered on 30 Nov 2026 after this finding and before
+//! any comparison on the new scenarios; they add to v1 (unchanged
+//! for the synthetic) and touch no existing threshold. Justifying noise:
+//! upstream floor 4.3e-4 per call on this scenario, PyTorch
+//! bf16 against f32 wider still (greedy 29/32). Fast against exact,
+//! real, upstream mode:
 //!
-//! - à chaque appel KL < 5e-3 (une décade au-dessus du plancher amont mesuré,
-//!   bascules d'experts en quasi-égalité incluses) ;
-//! - KL moyenne de chaque scénario < 1e-4 (la dérive hors bascule reste au
-//!   niveau du seuil v1) ;
-//! - argmax identique, sauf quasi-égalité des logits exacts (marge top-2 <
-//!   1e-2), rapportée ; plus de seuil sur l'erreur relative des logits (le
-//!   plancher amont la dépasse déjà, 6,9e-2) ;
-//! - scénarios : ceux de v1 (dont le prefill de 300 en échec) et des
-//!   scénarios neufs, même texte décalé de 1000 tokens, prefill de 17, 300,
-//!   1000 et 4096 puis 16 tokens, morceaux de 256 et token par token ;
-//! - inchangés : références CPU et greedy 32 du fork, synthétique v1.
+//! - at each call KL < 5e-3 (one decade above the measured upstream floor,
+//!   expert flips on near-ties included);
+//! - mean KL of each scenario < 1e-4 (the drift outside flips stays at
+//!   the v1 threshold level);
+//! - identical argmax, except near-tie of the exact logits (top-2 margin <
+//!   1e-2), reported; no more threshold on the relative logits error (the
+//!   upstream floor already exceeds it, 6.9e-2);
+//! - scenarios: those of v1 (including the failing 300 prefill) and new
+//!   scenarios, same text shifted by 1000 tokens, prefill of 17, 300,
+//!   1000 and 4096 then 16 tokens, chunks of 256 and token by token;
+//! - unchanged: CPU references and the fork's 32-token greedy, synthetic v1.
 //!
-//! Résultat v2 du 30 nov. 2026 (tous les leviers) : **non tenu**, au seul
-//! scénario v1 du prefill de 300 (KL moyenne 1,07e-4, portée par l'appel à
-//! 1,75e-3) ; les sept autres scénarios et le token par token passent (KL
-//! max 2,4e-5, moyenne ≤ 8,4e-6, argmax identiques). Décision fixée avant la
-//! suite : chaque levier seul est jugé aux seuils v2 inchangés, mêmes
-//! scénarios ; seuls les leviers qui passent forment [`OlalaFast::DEFAULT`],
-//! les autres restent disponibles mais hors défaut.
+//! v2 result of 30 Nov 2026 (all levers): **not met**, at the single
+//! v1 scenario of the 300 prefill (mean KL 1.07e-4, carried by the call at
+//! 1.75e-3); the other seven scenarios and token by token pass (max
+//! KL 2.4e-5, mean <= 8.4e-6, identical argmax). Decision fixed before
+//! going on: each lever alone is judged against the unchanged v2 thresholds, same
+//! scenarios; only the levers that pass form [`OlalaFast::DEFAULT`],
+//! the others stay available but off by default.
 //!
-//! Verdict v2 par levier (30 nov. 2026, sept scénarios, morceaux et token par
-//! token) : poids bf16 **tenu** (prefill de 300 : KL max 2,8e-4, moyenne
-//! 2,7e-5) ; attention (moyenne 1,006e-4) et réductions (1,027e-4) **non
-//! tenus**, au seul prefill de 300 ; tous les autres scénarios passent.
-//! Défaut : poids bf16, attention et réductions hors défaut.
+//! v2 verdict per lever (30 Nov 2026, seven scenarios, chunks and token by
+//! token): bf16 weights **met** (300 prefill: max KL 2.8e-4, mean
+//! 2.7e-5); attention (mean 1.006e-4) and reductions (1.027e-4) **not
+//! met**, at the 300 prefill only; all other scenarios pass.
+//! Default: bf16 weights, attention and reductions off by default.
 //!
-//! Réorganisations (`reorg`), tolérance pré-enregistrée le 30 nov. 2026 avant
-//! toute comparaison : identité au bit, aucun écart toléré. Logits du routeur
-//! en somme séquentielle répartis sur plusieurs threadgroups puis sélection
-//! top-k par `simd_max`/`simd_min` (mêmes choix, mêmes égalités au plus petit
-//! indice, mêmes sommes et divisions que le thread 0), sortie des experts
-//! d'abord par `(t, j, c)` en somme séquentielle puis somme pondérée dans
-//! l'ordre des rangs, préparation Mamba en deux dispatchs (mêmes opérations
-//! par élément). Ajout du 30 nov. 2026, même tolérance (identité au bit),
-//! fixé avant comparaison : opérandes des sommes séquentielles des
-//! géodésiques et du softmax d'attention copiés d'abord en mémoire de
-//! threadgroup, maximum et `exp` de l'attention en parallèle, poids `e/Σe`
-//! calculés une fois ; sommes des géodésiques et `s·q_r` Mamba lus par
-//! float4, toujours dans l'ordre. Contre la même configuration sans
-//! réorganisation (exacte, et poids bf16) : logits de chaque appel et états identiques au bit, en
-//! morceaux et token par token ; synthétique longueurs 1, 15, 17, 300, réel
-//! 1, 17, 300 et 1000 puis 4 tokens.
+//! Reorganizations (`reorg`), tolerance pre-registered on 30 Nov 2026 before
+//! any comparison: bit identity, no gap tolerated. Router logits
+//! as a sequential sum spread over several threadgroups then top-k
+//! selection by `simd_max`/`simd_min` (same choices, same ties at the lowest
+//! index, same sums and divisions as thread 0), expert output
+//! first by `(t, j, c)` as a sequential sum then a weighted sum in
+//! rank order, Mamba preparation in two dispatches (same operations
+//! per element). Addition of 30 Nov 2026, same tolerance (bit identity),
+//! fixed before comparison: operands of the sequential sums of the
+//! geodesics and of the attention softmax first copied into
+//! threadgroup memory, attention maximum and `exp` in parallel, `e/Σe` weights
+//! computed once; geodesic sums and Mamba `s·q_r` read as
+//! float4, still in order. Against the same configuration without
+//! reorganization (exact, and bf16 weights): logits of each call and states bit-identical, in
+//! chunks and token by token; synthetic lengths 1, 15, 17, 300, real
+//! 1, 17, 300 and 1000 then 4 tokens.
 //!
-//! Mesures du 30 nov. 2026 : réorganisations identiques au bit (synthétique
-//! et réel, exactes et poids bf16, morceaux et token par token). Débit,
-//! ABBA exact contre défaut, 3 blocs (6 passes par bras), loadavg < 2,
-//! secteur : prefill 512 de 227-284 à 638-646 tok/s, prefill 4096 de 199-210
-//! à 426-516 tok/s, decode à 512 de 21,7-22,0 à 57,8-60,6 tok/s, decode à
-//! 4096 de 17,5-17,7 à 38,4-38,5 tok/s.
+//! Measurements of 30 Nov 2026: reorganizations bit-identical (synthetic
+//! and real, exact and bf16 weights, chunks and token by token). Throughput,
+//! ABBA exact against default, 3 blocks (6 passes per arm), loadavg < 2,
+//! sector: prefill 512 from 227-284 to 638-646 tok/s, prefill 4096 from 199-210
+//! to 426-516 tok/s, decode at 512 from 21.7-22.0 to 57.8-60.6 tok/s, decode at
+//! 4096 from 17.5-17.7 to 38.4-38.5 tok/s.
 //!
-//! Verdict v2 (30 nov. 2026, même test, remplacé par v3) : défaut tenu (prefill de 300 :
-//! KL max 2,8e-4, moyenne 2,7e-5 ; token par token identique au bit à
-//! l'exact), greedy 32 du fork identique sur les 4 prompts, référence CPU
-//! réelle KL 1,3e-5. Avec les noyaux hors défaut réécrits depuis (attention
-//! par blocs, état Mamba par simdgroup, experts regroupés), réductions et
-//! tous les leviers passent cette fois et l'attention seule échoue encore :
-//! la frontière tient à une bascule d'expert en quasi-égalité, le défaut
-//! n'est pas changé sur ce tirage.
+//! v2 verdict (30 Nov 2026, same test, superseded by v3): default met (300 prefill:
+//! max KL 2.8e-4, mean 2.7e-5; token by token bit-identical to the
+//! exact), 32-token greedy of the fork identical on the 4 prompts, real CPU reference
+//! KL 1.3e-5. With the non-default kernels rewritten since (blocked
+//! attention, per-simdgroup Mamba state, grouped experts), reductions and
+//! all levers pass this time and attention alone still fails:
+//! the boundary hinges on an expert flip on a near-tie, the default
+//! is not changed on this draw.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
@@ -169,28 +169,28 @@ use crate::qwen4_exp::math::relative_error;
 use crate::qwen_loader::olala::OlalaCheckpoint;
 use crate::{MemoryGuard, Tensor};
 
-/// KL(référence‖session) des logits à chaque appel.
+/// KL(reference‖session) of the logits at each call.
 const KL_TOL: f64 = 1.0e-4;
-/// Erreur relative des logits à chaque appel.
+/// Relative error of the logits at each call.
 const LOGITS_TOL: f64 = 5.0e-2;
 
 fn session(reference: &OlalaReference, mode: OlalaStateMode) -> OlalaSession {
-    OlalaSession::new(reference, mode, &MemoryGuard::disabled()).expect("invariant: session Olala")
+    OlalaSession::new(reference, mode, &MemoryGuard::disabled()).expect("invariant: Olala session")
 }
 
 fn cpu_logits(reference: &OlalaReference, cache: &mut OlalaCache, ids: &[usize]) -> Vec<f32> {
     let hidden = reference
         .forward_cached(cache, ids)
         .expect("invariant: forward CPU");
-    let last = hidden.last_row().expect("invariant: ligne").to_vec();
+    let last = hidden.last_row().expect("invariant: row").to_vec();
     reference
         .logits(&Tensor::from_vec(vec![1, last.len()], last).expect("invariant: forme"))
         .expect("invariant: logits")
         .into_data()
 }
 
-/// Joue `chunks` dans la session et la référence ; renvoie les échecs et les
-/// logits de la session (tout imprimé).
+/// Plays `chunks` in the session and the reference; returns the failures and the
+/// session logits (everything printed).
 fn compare(
     reference: &OlalaReference,
     gpu: &mut OlalaSession,
@@ -207,7 +207,7 @@ fn compare(
     let mut all = Vec::new();
     for (call, ids) in chunks.iter().enumerate() {
         let want = cpu_logits(reference, &mut cache, ids);
-        let got = gpu.logits(ids).expect("invariant: logits session");
+        let got = gpu.logits(ids).expect("invariant: session logits");
         worst_rel = worst_rel.max(relative_error(&got, &want).0);
         worst_kl = worst_kl.max(kl(&want, &got));
         if argmax(&want) != argmax(&got) {
@@ -216,20 +216,20 @@ fn compare(
         all.push(got);
     }
     eprintln!(
-        "session {mode:?} : {} appels, logits rel={worst_rel:.3e}, KL max={worst_kl:.3e}, \
+        "session {mode:?}: {} calls, logits rel={worst_rel:.3e}, max KL={worst_kl:.3e}, \
          argmax ≠ {flips:?}",
         chunks.len()
     );
     let mut failures = Vec::new();
     if worst_rel >= LOGITS_TOL || worst_kl >= KL_TOL || !flips.is_empty() {
         failures.push(format!(
-            "{mode:?} : rel {worst_rel:.3e}, KL {worst_kl:.3e}, {flips:?}"
+            "{mode:?}: rel {worst_rel:.3e}, KL {worst_kl:.3e}, {flips:?}"
         ));
     }
     (failures, all)
 }
 
-/// Prefill de 5, decode, second prefill de 7, puis decode jusqu'à `len`.
+/// Prefill of 5, decode, second prefill of 7, then decode up to `len`.
 fn synthetic_chunks(len: usize, vocab: usize) -> Vec<Vec<usize>> {
     let ids: Vec<usize> = (0..len).map(|i| (i * 37 + 11) % vocab).collect();
     let mut chunks = vec![ids[..5].to_vec()];
@@ -243,67 +243,67 @@ fn check_synthetic(mode: OlalaStateMode) {
     let (reference, _) = mini();
     let c = reference.checkpoint().config.clone();
     let chunks = synthetic_chunks(300, c.vocab);
-    assert!(c.window + 1 < 300 / 30, "anneau KV trop grand pour le test");
+    assert!(c.window + 1 < 300 / 30, "KV ring too large for the test");
     let mut gpu = session(&reference, mode);
     let (failures, first) = compare(&reference, &mut gpu, mode, &chunks);
     assert_eq!(gpu.position(), 300);
-    gpu.reset().expect("invariant: remise à zéro");
+    gpu.reset().expect("invariant: reset");
     let again: Vec<Vec<f32>> = chunks
         .iter()
         .take(60)
-        .map(|ids| gpu.logits(ids).expect("invariant: logits session"))
+        .map(|ids| gpu.logits(ids).expect("invariant: session logits"))
         .collect();
     assert!(
         again
             .iter()
             .zip(&first)
             .all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())),
-        "remise à zéro non reproduite au bit"
+        "reset not reproduced bit for bit"
     );
     assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_exact_matches_cpu_reference_synthetic() {
     check_synthetic(OlalaStateMode::Exact);
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_upstream_matches_cpu_reference_synthetic() {
     check_synthetic(OlalaStateMode::Upstream);
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_generate_reuses_prefix_synthetic() {
     let (reference, golden) = mini();
     let ids = golden.ids("ids");
     let mut gpu = session(&reference, OlalaStateMode::Upstream);
     let first = gpu
         .generate(&ids[..8], 6, &[], None, |_| true)
-        .expect("invariant: génération");
-    // Prefill 8 puis 5 pas de decode ; le 6e token n'est pas encore ajouté.
+        .expect("invariant: generation");
+    // Prefill 8 then 5 decode steps; the 6th token is not yet appended.
     assert_eq!(gpu.position(), 13);
     let mut turn = ids[..8].to_vec();
     turn.extend_from_slice(&first[..5]);
     turn.extend_from_slice(&ids[8..12]);
     gpu.generate(&turn, 3, &[], None, |_| true)
-        .expect("invariant: génération");
-    assert_eq!(gpu.position(), turn.len() + 2, "préfixe non réutilisé");
-    // Prompt qui ne prolonge pas la session : remise à zéro, comme à froid.
+        .expect("invariant: generation");
+    assert_eq!(gpu.position(), turn.len() + 2, "prefix not reused");
+    // Prompt that does not extend the session: reset, like a cold start.
     let other = gpu
         .generate(&ids[3..9], 4, &[], None, |_| true)
-        .expect("invariant: génération");
+        .expect("invariant: generation");
     let cold = session(&reference, OlalaStateMode::Upstream)
         .generate(&ids[3..9], 4, &[], None, |_| true)
-        .expect("invariant: génération");
+        .expect("invariant: generation");
     assert_eq!(other, cold);
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic() {
     use super::session::OlalaSampling;
     let (reference, golden) = mini();
@@ -314,8 +314,8 @@ fn olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic() {
     gpu.next_token(&ids[..6], None).expect("invariant: prefill");
     cold.next_token(&ids[..6], None)
         .expect("invariant: prefill");
-    // Token hors vocabulaire en fin d'appel, puis top_k hors sampler GPU :
-    // refus avant tout dispatch, état et position intacts.
+    // Out-of-vocabulary token at the end of the call, then top_k outside the GPU sampler:
+    // refusal before any dispatch, state and position intact.
     let mut bad = ids[6..9].to_vec();
     bad.push(vocab);
     assert!(gpu.next_token(&bad, None).is_err());
@@ -333,48 +333,48 @@ fn olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic() {
         got.iter()
             .zip(&want)
             .all(|(a, b)| a.to_bits() == b.to_bits()),
-        "état modifié par un appel refusé"
+        "state modified by a refused call"
     );
-    // Erreur en cours d'appel : session sale, appel suivant refusé, puis
-    // `generate` repart de zéro au lieu de réutiliser le préfixe.
+    // Error during a call: dirty session, next call refused, then
+    // `generate` restarts from zero instead of reusing the prefix.
     gpu.poison();
     assert!(gpu.next_token(&ids[9..10], None).is_err());
     let warm = gpu
         .generate(&ids[..12], 4, &[], None, |_| true)
-        .expect("invariant: génération");
+        .expect("invariant: generation");
     let fresh = session(&reference, OlalaStateMode::Upstream)
         .generate(&ids[..12], 4, &[], None, |_| true)
-        .expect("invariant: génération");
+        .expect("invariant: generation");
     assert_eq!(warm, fresh);
 }
 
-/// Logits (bits) de chaque appel puis états de la session.
+/// Logits (bits) of each call then the session states.
 type Played = (Vec<Vec<u32>>, Vec<(String, Vec<u32>)>);
 
 fn play_bits(gpu: &mut OlalaSession, calls: &[Vec<usize>], chunk: usize) -> Played {
-    gpu.reset().expect("invariant: remise à zéro");
+    gpu.reset().expect("invariant: reset");
     gpu.set_chunk(chunk);
     let logits = calls
         .iter()
         .map(|ids| {
             gpu.logits(ids)
-                .expect("invariant: logits session")
+                .expect("invariant: session logits")
                 .iter()
                 .map(|v| v.to_bits())
                 .collect()
         })
         .collect();
-    (logits, gpu.snapshot().expect("invariant: états"))
+    (logits, gpu.snapshot().expect("invariant: states"))
 }
 
-/// Écarts au bit entre `got` et `want`, un par appel ou état divergent.
+/// Bit gaps between `got` and `want`, one per diverging call or state.
 fn bit_diffs(label: &str, got: &Played, want: &Played) -> Vec<String> {
     let mut out = Vec::new();
     let mut check = |name: &str, a: &[u32], b: &[u32]| {
         let n = a.iter().zip(b).filter(|(x, y)| x != y).count();
         if n > 0 || a.len() != b.len() {
             out.push(format!(
-                "{label} {name} : {n} écarts / {} ({} contre {})",
+                "{label} {name}: {n} gaps / {} ({} against {})",
                 b.len(),
                 a.len(),
                 b.len()
@@ -382,7 +382,7 @@ fn bit_diffs(label: &str, got: &Played, want: &Played) -> Vec<String> {
         }
     };
     for (call, (a, b)) in got.0.iter().zip(&want.0).enumerate() {
-        check(&format!("logits appel {call}"), a, b);
+        check(&format!("logits call {call}"), a, b);
     }
     for ((name, a), (_, b)) in got.1.iter().zip(&want.1) {
         check(name, a, b);
@@ -390,8 +390,8 @@ fn bit_diffs(label: &str, got: &Played, want: &Played) -> Vec<String> {
     out
 }
 
-/// Chaque scénario d'appels, joué par morceaux de `chunks`, contre le même
-/// scénario token par token ; renvoie les écarts.
+/// Each call scenario, played in chunks of `chunks`, against the same
+/// scenario token by token; returns the gaps.
 fn chunked_vs_token(
     gpu: &mut OlalaSession,
     scenarios: &[Vec<Vec<usize>>],
@@ -402,9 +402,9 @@ fn chunked_vs_token(
         let want = play_bits(gpu, calls, 1);
         for &chunk in chunks {
             let got = play_bits(gpu, calls, chunk);
-            let diffs = bit_diffs(&format!("scénario {index}, morceaux {chunk}"), &got, &want);
+            let diffs = bit_diffs(&format!("scenario {index}, chunks {chunk}"), &got, &want);
             eprintln!(
-                "scénario {index} ({} appels), morceaux {chunk} : {} écarts",
+                "scenario {index} ({} calls), chunks {chunk}: {} gaps",
                 calls.len(),
                 diffs.len()
             );
@@ -414,7 +414,7 @@ fn chunked_vs_token(
     failures
 }
 
-/// Prefill d'un appel par longueur, puis decode de `decode` tokens.
+/// Prefill of one call per length, then decode of `decode` tokens.
 fn length_scenarios(ids: &[usize], lengths: &[usize], decode: usize) -> Vec<Vec<Vec<usize>>> {
     lengths
         .iter()
@@ -427,7 +427,7 @@ fn length_scenarios(ids: &[usize], lengths: &[usize], decode: usize) -> Vec<Vec<
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_chunked_prefill_matches_token_by_token_synthetic() {
     let (reference, _) = mini();
     let c = reference.checkpoint().config.clone();
@@ -449,14 +449,14 @@ fn olala_session_chunked_prefill_matches_token_by_token_synthetic() {
             64,
             OlalaFast::EXACT,
         )
-        .expect("invariant: session Olala");
+        .expect("invariant: Olala session");
         failures.extend(chunked_vs_token(&mut gpu, &scenarios, &[4, 16, 64]));
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_chunked_prefill_matches_cpu_reference_synthetic() {
     let (reference, _) = mini();
     let c = reference.checkpoint().config.clone();
@@ -476,14 +476,14 @@ fn olala_session_chunked_prefill_matches_cpu_reference_synthetic() {
             16,
             OlalaFast::EXACT,
         )
-        .expect("invariant: session Olala");
+        .expect("invariant: Olala session");
         failures.extend(compare(&reference, &mut gpu, mode, &chunks).0);
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
 
 fn real_reference() -> OlalaReference {
-    let ckpt = OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: poids");
+    let ckpt = OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR")).expect("invariant: weights");
     // Measurement tests follow SARAGOSSA_OLALA_QUANT like the chat loader.
     OlalaReference::new(match crate::runtime_flags::olala_quant_bits() {
         Some(bits) => ckpt.with_quant_bits(bits).expect("invariant: quant width"),
@@ -492,7 +492,7 @@ fn real_reference() -> OlalaReference {
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GOLDEN"]
 fn olala_session_upstream_matches_cpu_reference_real() {
     let reference = real_reference();
     let ids = crate::olala_ref::tests::Golden::open(
@@ -506,15 +506,15 @@ fn olala_session_upstream_matches_cpu_reference_real() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// Prompts et greedy 32 du fork llama.cpp OVH BF16.
+/// Prompts and 32-token greedy of the OVH BF16 llama.cpp fork.
 fn llamacpp_cases() -> Vec<(String, Vec<usize>, Vec<usize>)> {
     let path = env_dir("SARAGOSSA_OLALA_GREEDY");
     let json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("invariant: greedy.json lisible"))
+        serde_json::from_slice(&std::fs::read(&path).expect("invariant: readable greedy.json"))
             .expect("invariant: greedy.json");
     let ids = |v: &serde_json::Value| -> Vec<usize> {
         v.as_array()
-            .expect("invariant: liste")
+            .expect("invariant: list")
             .iter()
             .map(|x| x.as_u64().expect("invariant: id") as usize)
             .collect()
@@ -528,18 +528,18 @@ fn llamacpp_cases() -> Vec<(String, Vec<usize>, Vec<usize>)> {
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_session_greedy_matches_llamacpp_real() {
     let reference = real_reference();
     let mut gpu = session(&reference, OlalaStateMode::Upstream);
     let mut failures = Vec::new();
     for (name, prompt, want) in llamacpp_cases() {
-        gpu.reset().expect("invariant: remise à zéro");
+        gpu.reset().expect("invariant: reset");
         let got = gpu
             .generate(&prompt, want.len(), &[], None, |_| true)
-            .expect("invariant: génération");
+            .expect("invariant: generation");
         let first = got.iter().zip(&want).position(|(a, b)| a != b);
-        eprintln!("{name} : premier écart {first:?}\n  session {got:?}\n  llama.cpp {want:?}");
+        eprintln!("{name}: first gap {first:?}\n  session {got:?}\n  llama.cpp {want:?}");
         if got != want {
             failures.push(name);
         }
@@ -547,7 +547,7 @@ fn olala_session_greedy_matches_llamacpp_real() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// Texte réel : prompts et greedy du fork llama.cpp mis bout à bout.
+/// Real text: prompts and greedy of the llama.cpp fork laid end to end.
 pub(super) fn real_text() -> Vec<usize> {
     llamacpp_cases()
         .into_iter()
@@ -556,7 +556,7 @@ pub(super) fn real_text() -> Vec<usize> {
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_session_chunked_prefill_matches_token_by_token_real() {
     let reference = real_reference();
     let text: Vec<usize> = real_text().into_iter().cycle().take(310).collect();
@@ -568,13 +568,13 @@ fn olala_session_chunked_prefill_matches_token_by_token_real() {
         256,
         OlalaFast::EXACT,
     )
-    .expect("invariant: session Olala");
+    .expect("invariant: Olala session");
     let failures = chunked_vs_token(&mut gpu, &scenarios, &[16, 256]);
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Logits de chaque appel de chaque scénario (session remise à zéro avant
-/// chaque scénario, morceaux de `chunk`).
+/// Logits of each call of each scenario (session reset before
+/// each scenario, chunks of `chunk`).
 fn scenario_logits(
     gpu: &mut OlalaSession,
     scenarios: &[Vec<Vec<usize>>],
@@ -584,38 +584,38 @@ fn scenario_logits(
     scenarios
         .iter()
         .map(|calls| {
-            gpu.reset().expect("invariant: remise à zéro");
+            gpu.reset().expect("invariant: reset");
             calls
                 .iter()
-                .map(|ids| gpu.logits(ids).expect("invariant: logits session"))
+                .map(|ids| gpu.logits(ids).expect("invariant: session logits"))
                 .collect()
         })
         .collect()
 }
 
-/// Seuils de l'écart rapide contre exact.
+/// Thresholds of the fast-against-exact gap.
 #[derive(Clone, Copy, PartialEq)]
 enum Tol {
-    /// Mesure seule.
+    /// Measurement only.
     None,
-    /// v1 : à chaque appel KL < 1e-4, logits < 5e-2, argmax identique.
+    /// v1: at each call KL < 1e-4, logits < 5e-2, identical argmax.
     PerCall,
-    /// v2 : à chaque appel KL < 5e-3, moyenne par scénario < 1e-4, argmax
-    /// identique hors quasi-égalité (marge top-2 exacte < 1e-2, rapportée).
+    /// v2: at each call KL < 5e-3, per-scenario mean < 1e-4, identical argmax
+    /// outside near-ties (exact top-2 margin < 1e-2, reported).
     Routing,
 }
 
-/// KL par appel au plus (v2).
+/// Maximum KL per call (v2).
 const KL_CALL_TOL_V2: f64 = 5.0e-3;
-/// KL moyenne d'un scénario au plus (v2).
+/// Maximum mean KL of a scenario (v2).
 const KL_MEAN_TOL_V2: f64 = 1.0e-4;
-/// Marge top-2 des logits exacts sous laquelle un argmax différent est une
-/// quasi-égalité (v2).
+/// Top-2 margin of the exact logits below which a different argmax is a
+/// near-tie (v2).
 const NEAR_TIE: f32 = 1.0e-2;
 
-/// Écart de `got` à `want` (logits par scénario et appel) : imprime KL max et
-/// moyenne, erreur relative max et chaque argmax différent avec la marge
-/// top-2 de `want` ; renvoie les échecs aux seuils `tol`.
+/// Gap of `got` to `want` (logits per scenario and call): prints max and mean KL,
+/// max relative error and each different argmax with the top-2 margin
+/// of `want`; returns the failures against the thresholds `tol`.
 fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -> Vec<String> {
     let mut failures = Vec::new();
     for (index, (w, g)) in want.iter().zip(got).enumerate() {
@@ -634,8 +634,8 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
         }
         let mean = sum / w.len().max(1) as f64;
         eprintln!(
-            "  {label}, scénario {index} : logits rel={rel:.3e}, KL max={worst:.3e}, \
-             moyenne={mean:.3e}, argmax ≠ (appel, exact, rapide, marge) {flips:?}"
+            "  {label}, scenario {index}: logits rel={rel:.3e}, max KL={worst:.3e}, \
+             mean={mean:.3e}, argmax ≠ (call, exact, fast, margin) {flips:?}"
         );
         let failed = match tol {
             Tol::None => false,
@@ -648,7 +648,7 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
         };
         if failed {
             failures.push(format!(
-                "{label}, scénario {index} : rel {rel:.3e}, KL {worst:.3e}, moyenne \
+                "{label}, scenario {index}: rel {rel:.3e}, KL {worst:.3e}, mean \
                  {mean:.3e}, {flips:?}"
             ));
         }
@@ -656,10 +656,10 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
     failures
 }
 
-/// Leviers `configs` contre kernels exacts sur `scenarios` (mode amont),
-/// morceaux de `chunk` puis token par token, et plancher de bruit des états
-/// amont ; imprime le verdict de chaque configuration et exige que
-/// [`OlalaFast::DEFAULT`] passe (il doit figurer dans `configs`).
+/// Levers `configs` against exact kernels over `scenarios` (upstream mode),
+/// in chunks of `chunk` then token by token, and noise floor of the upstream
+/// states; prints the verdict of each configuration and requires
+/// [`OlalaFast::DEFAULT`] to pass (it must be in `configs`).
 fn fast_vs_exact(
     reference: &OlalaReference,
     scenarios: &[Vec<Vec<usize>>],
@@ -670,7 +670,7 @@ fn fast_vs_exact(
     let guard = MemoryGuard::disabled();
     let open = |mode, fast| {
         OlalaSession::with_chunk(reference, mode, &guard, chunk, fast)
-            .expect("invariant: session Olala")
+            .expect("invariant: Olala session")
     };
     let mut exact = open(OlalaStateMode::Upstream, OlalaFast::EXACT);
     let want = scenario_logits(&mut exact, scenarios, chunk);
@@ -679,7 +679,7 @@ fn fast_vs_exact(
     let exact_states = scenario_logits(&mut floor, scenarios, chunk);
     drop(floor);
     drift(
-        "plancher : états exacts contre amont",
+        "floor: exact states against upstream",
         &want,
         &exact_states,
         Tol::None,
@@ -688,18 +688,18 @@ fn fast_vs_exact(
     for &(name, config) in configs {
         let mut fast = open(OlalaStateMode::Upstream, config);
         let mut failures = drift(
-            &format!("{name} contre exact, morceaux {chunk}"),
+            &format!("{name} against exact, chunks {chunk}"),
             &want,
             &scenario_logits(&mut fast, scenarios, chunk),
             tol,
         );
         failures.extend(drift(
-            &format!("{name} token par token contre exact"),
+            &format!("{name} token by token against exact"),
             &want,
             &scenario_logits(&mut fast, scenarios, 1),
             tol,
         ));
-        eprintln!("verdict {name} : {} échecs", failures.len());
+        eprintln!("verdict {name}: {} failures", failures.len());
         verdicts.push((config, failures));
     }
     let failures: Vec<&String> = verdicts
@@ -707,11 +707,11 @@ fn fast_vs_exact(
         .filter(|(config, _)| *config == OlalaFast::DEFAULT)
         .flat_map(|(_, f)| f)
         .collect();
-    assert!(failures.is_empty(), "défaut : {failures:#?}");
+    assert!(failures.is_empty(), "default: {failures:#?}");
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_fast_matches_exact_synthetic() {
     let (reference, _) = mini();
     let c = reference.checkpoint().config.clone();
@@ -721,17 +721,17 @@ fn olala_session_fast_matches_exact_synthetic() {
         &length_scenarios(&ids, &[1, 15, 17, 300], 3),
         16,
         Tol::PerCall,
-        &[("tous", OlalaFast::ALL), ("défaut", OlalaFast::DEFAULT)],
+        &[("all", OlalaFast::ALL), ("default", OlalaFast::DEFAULT)],
     );
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_session_fast_matches_exact_real() {
     let reference = real_reference();
     let text: Vec<usize> = real_text().into_iter().cycle().take(5200).collect();
     let mut scenarios = length_scenarios(&text, &[17, 300, 4096], 16);
-    // Scénarios neufs (v2) : même texte décalé de 1000 tokens.
+    // New scenarios (v2): same text shifted by 1000 tokens.
     scenarios.extend(length_scenarios(&text[1000..], &[17, 300, 1000, 4096], 16));
     let only = |weights, attention, reductions| OlalaFast {
         weights,
@@ -745,18 +745,18 @@ fn olala_session_fast_matches_exact_real() {
         256,
         Tol::Routing,
         &[
-            ("poids", only(true, false, false)),
+            ("weights", only(true, false, false)),
             ("attention", only(false, true, false)),
-            ("réductions", only(false, false, true)),
-            ("tous", OlalaFast::ALL),
-            ("défaut", OlalaFast::DEFAULT),
+            ("reductions", only(false, false, true)),
+            ("all", OlalaFast::ALL),
+            ("default", OlalaFast::DEFAULT),
         ],
     );
 }
 
-/// Réorganisations (`reorg`) contre la même configuration sans elles, au bit :
-/// logits de chaque appel et états, chaque scénario en morceaux de `chunk`
-/// puis token par token.
+/// Reorganizations (`reorg`) against the same configuration without them, bit for bit:
+/// logits of each call and states, each scenario in chunks of `chunk`
+/// then token by token.
 fn reorg_bits(reference: &OlalaReference, scenarios: &[Vec<Vec<usize>>], chunk: usize) {
     let guard = MemoryGuard::disabled();
     let mut failures = Vec::new();
@@ -769,7 +769,7 @@ fn reorg_bits(reference: &OlalaReference, scenarios: &[Vec<Vec<usize>>], chunk: 
     ] {
         let open = |fast| {
             OlalaSession::with_chunk(reference, OlalaStateMode::Upstream, &guard, chunk, fast)
-                .expect("invariant: session Olala")
+                .expect("invariant: Olala session")
         };
         let mut want_gpu = open(base);
         let mut got_gpu = open(OlalaFast {
@@ -781,12 +781,12 @@ fn reorg_bits(reference: &OlalaReference, scenarios: &[Vec<Vec<usize>>], chunk: 
                 let want = play_bits(&mut want_gpu, calls, c);
                 let got = play_bits(&mut got_gpu, calls, c);
                 let diffs = bit_diffs(
-                    &format!("poids {}, scénario {index}, morceaux {c}", base.weights),
+                    &format!("weights {}, scenario {index}, chunks {c}", base.weights),
                     &got,
                     &want,
                 );
                 eprintln!(
-                    "réorganisations, poids {}, scénario {index}, morceaux {c} : {} écarts",
+                    "reorganizations, weights {}, scenario {index}, chunks {c}: {} gaps",
                     base.weights,
                     diffs.len()
                 );
@@ -798,7 +798,7 @@ fn reorg_bits(reference: &OlalaReference, scenarios: &[Vec<Vec<usize>>], chunk: 
 }
 
 #[test]
-#[ignore = "GPU Metal, poids synthétiques"]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_reorg_matches_bits_synthetic() {
     let (reference, _) = mini();
     let c = reference.checkpoint().config.clone();
@@ -811,7 +811,7 @@ fn olala_session_reorg_matches_bits_synthetic() {
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_session_reorg_matches_bits_real() {
     let reference = real_reference();
     let text: Vec<usize> = real_text().into_iter().cycle().take(1400).collect();
@@ -820,11 +820,11 @@ fn olala_session_reorg_matches_bits_real() {
     reorg_bits(&reference, &scenarios, 256);
 }
 
-/// Mesure sans seuil : écart de chaque levier rapide seul aux kernels exacts
-/// (mode amont, prefill de 300 et 4096 tokens puis 16 tokens), pour
-/// attribuer la dérive.
+/// Measurement without threshold: gap of each fast lever alone to the exact kernels
+/// (upstream mode, prefill of 300 and 4096 tokens then 16 tokens), to
+/// attribute the drift.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; mesure"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_fast_levers_real() {
     let reference = real_reference();
     let text: Vec<usize> = real_text().into_iter().cycle().take(4112).collect();
@@ -832,14 +832,14 @@ fn olala_session_fast_levers_real() {
     let guard = MemoryGuard::disabled();
     let open = |fast| {
         OlalaSession::with_chunk(&reference, OlalaStateMode::Upstream, &guard, 256, fast)
-            .expect("invariant: session Olala")
+            .expect("invariant: Olala session")
     };
     let want = scenario_logits(&mut open(OlalaFast::EXACT), &scenarios, 256);
     let again = scenario_logits(&mut open(OlalaFast::EXACT), &scenarios, 256);
-    drift("exact rejoué", &want, &again, Tol::None);
+    drift("exact replayed", &want, &again, Tol::None);
     for (name, fast) in [
         (
-            "poids bf16",
+            "bf16 weights",
             OlalaFast {
                 weights: true,
                 ..OlalaFast::EXACT
@@ -853,25 +853,25 @@ fn olala_session_fast_levers_real() {
             },
         ),
         (
-            "réductions",
+            "reductions",
             OlalaFast {
                 reductions: true,
                 ..OlalaFast::EXACT
             },
         ),
-        ("tous", OlalaFast::ALL),
+        ("all", OlalaFast::ALL),
     ] {
         let got = scenario_logits(&mut open(fast), &scenarios, 256);
         drift(name, &want, &got, Tol::None);
     }
 }
 
-/// Mesure sans seuil : appel le plus écarté entre kernels exacts et rapides
-/// (prefill de 300 tokens puis 16 de decode), KL de chaque appel et, aux
-/// appels de decode, première couche dont le routage diffère avec les marges
-/// du routeur des deux côtés.
+/// Measurement without threshold: call most apart between exact and fast kernels
+/// (prefill of 300 tokens then 16 of decode), KL of each call and, at
+/// decode calls, first layer whose routing differs with the router
+/// margins on both sides.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; mesure"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_fast_route_flips_real() {
     let reference = real_reference();
     let text: Vec<usize> = real_text().into_iter().cycle().take(316).collect();
@@ -879,13 +879,13 @@ fn olala_session_fast_route_flips_real() {
     let guard = MemoryGuard::disabled();
     let open = |fast| {
         OlalaSession::with_chunk(&reference, OlalaStateMode::Upstream, &guard, 256, fast)
-            .expect("invariant: session Olala")
+            .expect("invariant: Olala session")
     };
     let scenarios = vec![calls.clone()];
     let want = scenario_logits(&mut open(OlalaFast::EXACT), &scenarios, 256);
     let got = scenario_logits(&mut open(OlalaFast::ALL), &scenarios, 256);
     for (call, (a, b)) in want[0].iter().zip(&got[0]).enumerate() {
-        eprintln!("appel {call} : KL {:.3e}", kl(a, b));
+        eprintln!("call {call}: KL {:.3e}", kl(a, b));
     }
     let routes = |fast| {
         let mut gpu = open(fast);
@@ -894,7 +894,7 @@ fn olala_session_fast_route_flips_real() {
             .iter()
             .map(|ids| {
                 gpu.blocks.trace_routes = Some(Vec::new());
-                gpu.profile(ids, &mut acc).expect("invariant: appel");
+                gpu.profile(ids, &mut acc).expect("invariant: call");
                 gpu.blocks.trace_routes.take().expect("invariant: routes")
             })
             .collect::<Vec<_>>()
@@ -903,19 +903,19 @@ fn olala_session_fast_route_flips_real() {
     for (call, (e, f)) in exact.iter().zip(&fast).enumerate().skip(1) {
         if let Some(layer) = e.iter().zip(f).position(|(x, y)| x.0 != y.0) {
             eprintln!(
-                "appel {call} : couche {layer}, exact {:?} marge {:.3e}, rapide {:?} marge {:.3e}",
+                "call {call}: layer {layer}, exact {:?} margin {:.3e}, fast {:?} margin {:.3e}",
                 e[layer].0, e[layer].1, f[layer].0, f[layer].1
             );
         }
     }
 }
 
-/// Mesure sans seuil : budget GPU par poste (embed, V, M, MoE, lm_head), un
-/// command buffer par poste, du prefill puis de 32 tokens de decode après un
-/// contexte de 512 puis 4096 tokens, kernels exacts, défaut puis tous les
-/// leviers.
+/// Measurement without threshold: GPU budget per stage (embed, V, M, MoE, lm_head), one
+/// command buffer per stage, of the prefill then of 32 decode tokens after a
+/// context of 512 then 4096 tokens, exact kernels, default then all
+/// levers.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; mesure"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_segment_profile_real() {
     let reference = real_reference();
     let text = real_text();
@@ -937,15 +937,15 @@ fn olala_session_segment_profile_real() {
             })
             .collect();
         eprintln!(
-            "{what} : total {:.3} ms ; {}",
+            "{what}: total {:.3} ms; {}",
             total as f64 / 1e6 / per,
             parts.join(", ")
         );
     };
     for (name, fast) in [
         ("exact", OlalaFast::EXACT),
-        ("défaut", OlalaFast::DEFAULT),
-        ("tous", OlalaFast::ALL),
+        ("default", OlalaFast::DEFAULT),
+        ("all", OlalaFast::ALL),
     ] {
         let mut gpu = OlalaSession::with_chunk(
             &reference,
@@ -954,9 +954,9 @@ fn olala_session_segment_profile_real() {
             crate::runtime_flags::olala_prefill_chunk_tokens(),
             fast,
         )
-        .expect("invariant: session Olala");
+        .expect("invariant: Olala session");
         for context in [512_usize, 4096] {
-            gpu.reset().expect("invariant: remise à zéro");
+            gpu.reset().expect("invariant: reset");
             let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
             let mut acc = std::collections::BTreeMap::new();
             let mut next = gpu.profile(&prompt, &mut acc).expect("invariant: prefill");
@@ -966,7 +966,7 @@ fn olala_session_segment_profile_real() {
                 next = gpu.profile(&[next], &mut acc).expect("invariant: decode");
             }
             show(
-                &format!("{name}, decode à {context} (par token)"),
+                &format!("{name}, decode at {context} (per token)"),
                 &acc,
                 decode as f64,
             );
@@ -974,12 +974,12 @@ fn olala_session_segment_profile_real() {
     }
 }
 
-/// Empreinte des bits des logits et états de chaque configuration (exacte,
-/// défaut, poids bf16, tous les leviers) sur un scénario réel, morceaux de
-/// 256 puis token par token : comparée avant et après un refactor, elle
-/// doit rester identique au bit ; exact, défaut et poids bf16 égaux.
+/// Fingerprint of the bits of the logits and states of each configuration (exact,
+/// default, bf16 weights, all levers) on a real scenario, chunks of
+/// 256 then token by token: compared before and after a refactor, it
+/// must stay bit-identical; exact, default and bf16 weights equal.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; empreinte"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; fingerprint"]
 fn olala_session_bits_digest_real() {
     use std::hash::{Hash, Hasher};
     let reference = real_reference();
@@ -989,15 +989,15 @@ fn olala_session_bits_digest_real() {
     let mut digests = Vec::new();
     for (name, fast) in [
         ("exact", OlalaFast::EXACT),
-        ("défaut", OlalaFast::DEFAULT),
+        ("default", OlalaFast::DEFAULT),
         (
-            "poids",
+            "weights",
             OlalaFast {
                 weights: true,
                 ..OlalaFast::EXACT
             },
         ),
-        ("tous", OlalaFast::ALL),
+        ("all", OlalaFast::ALL),
     ] {
         let mut gpu = OlalaSession::with_chunk(
             &reference,
@@ -1006,38 +1006,38 @@ fn olala_session_bits_digest_real() {
             256,
             fast,
         )
-        .expect("invariant: session Olala");
+        .expect("invariant: Olala session");
         for chunk in [256, 1] {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             play_bits(&mut gpu, &calls, chunk).hash(&mut hasher);
             let digest = hasher.finish();
-            eprintln!("empreinte {name}, morceaux {chunk} : {digest:016x}");
+            eprintln!("fingerprint {name}, chunks {chunk}: {digest:016x}");
             digests.push((name, digest));
         }
     }
-    // Le défaut et le levier poids doivent rester identiques au bit à l'exact
-    // (morceaux de 256 et token par token). NOTE: le qmv bf16 accumule en
-    // continu et le qmv f32 rapide par sous-sommes de blocs de 512 : l'ordre
-    // source diffère, l'identité observée vient vraisemblablement de la
-    // réassociation du compilateur Metal. Cette assertion la garde.
+    // The default and the weights lever must stay bit-identical to exact
+    // (chunks of 256 and token by token). NOTE: the bf16 qmv accumulates
+    // continuously and the fast f32 qmv by sub-sums of 512 blocks: the source
+    // order differs, the observed identity likely comes from the
+    // Metal compiler's reassociation. This assertion guards it.
     let exact = digests[0].1;
     for (name, digest) in &digests[..6] {
-        assert_eq!(*digest, exact, "{name} : empreinte différente de l'exact");
+        assert_eq!(*digest, exact, "{name}: fingerprint differs from exact");
     }
 }
 
-/// Mesure sans seuil : prefill puis decode greedy après un contexte de 512
-/// puis 4096 tokens (`SARAGOSSA_OLALA_PREFILL_CHUNK` : 1 rejoue le prefill
-/// token par token).
+/// Measurement without threshold: prefill then greedy decode after a context of 512
+/// then 4096 tokens (`SARAGOSSA_OLALA_PREFILL_CHUNK`: 1 replays the prefill
+/// token by token).
 #[test]
-#[ignore = "poids réels : SARAGOSSA_OLALA_DIR et SARAGOSSA_OLALA_GREEDY ; mesure"]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_decode_throughput_real() {
     let reference = real_reference();
     let mut gpu = session(&reference, OlalaStateMode::Upstream);
     let text = real_text();
     let decode = 128;
     for context in [512_usize, 4096] {
-        gpu.reset().expect("invariant: remise à zéro");
+        gpu.reset().expect("invariant: reset");
         let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
         let started = std::time::Instant::now();
         let mut next = gpu.next_token(&prompt, None).expect("invariant: prefill");
@@ -1053,7 +1053,7 @@ fn olala_session_decode_throughput_real() {
             crate::qwen_loader::olala::resident_bytes(reference.checkpoint()),
         );
         eprintln!(
-            "contexte {context} : prefill {:.1} tok/s ({:.2} s), decode {:.2} tok/s \
+            "context {context}: prefill {:.1} tok/s ({:.2} s), decode {:.2} tok/s \
              ({:.2} ms/token, {decode} tokens)",
             context as f64 / prefill.as_secs_f64(),
             prefill.as_secs_f64(),

@@ -1,4 +1,4 @@
-//! Arène Metal résidente et pool scratch à bail.
+//! Resident Metal arena and leased scratch pool.
 
 use super::kernels::{
     compile_kernel, compile_kernels, ATTENTION_DECODE_KERNEL, GATE_KERNELS,
@@ -23,18 +23,18 @@ pub(crate) fn install_pipeline_scratch_slot(slot: usize) -> PipelineScratchGuard
     PIPELINE_SCRATCH_SLOT.with(|current| PipelineScratchGuard(current.replace(Some(slot))))
 }
 
-/// Type d'élément d'un buffer résident.
+/// Element type of a resident buffer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GpuElement {
     Bf16,
     F32,
     U32,
-    /// Octet brut : charge utile du KV quantifié (Q8, ou deux codes Q4 par octet).
+    /// Raw byte: payload of the quantized KV (Q8, or two Q4 codes per byte).
     U8,
 }
 
 impl GpuElement {
-    /// Renvoie la taille d'un élément en octets.
+    /// Returns the size of one element in bytes.
     pub(crate) const fn byte_size(self) -> usize {
         match self {
             GpuElement::U8 => 1,
@@ -44,12 +44,12 @@ impl GpuElement {
     }
 }
 
-/// Poignée vers un buffer GPU résident : porte la longueur logique et le type.
+/// Handle to a resident GPU buffer: carries the logical length and the type.
 ///
-/// Le clone est bon marché (`metal::Buffer` est compté par référence côté
-/// Objective-C) **et partage le même `MTLBuffer`**. C'est précisément ce partage
-/// qui impose la discipline de liveness de ce module : un scratch n'est exposé
-/// que via un emprunt au [`ScratchLease`] vivant (cf. réserve B).
+/// The clone is cheap (`metal::Buffer` is reference counted on the
+/// Objective-C side) **and shares the same `MTLBuffer`**. This sharing is
+/// exactly what imposes the liveness discipline of this module: a scratch is only exposed
+/// through a borrow of the live [`ScratchLease`] (see reserve B).
 #[derive(Clone, Debug)]
 pub(crate) struct GpuTensor {
     buffer: Buffer,
@@ -58,26 +58,26 @@ pub(crate) struct GpuTensor {
 }
 
 impl GpuTensor {
-    /// Renvoie le `MTLBuffer` sous-jacent (pour l'encodage des kernels).
+    /// Returns the underlying `MTLBuffer` (for kernel encoding).
     pub(crate) fn buffer(&self) -> &Buffer {
         &self.buffer
     }
 
-    /// Renvoie la longueur logique en éléments.
+    /// Returns the logical length in elements.
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    /// Renvoie le type d'élément.
+    /// Returns the element type.
     pub(crate) fn element(&self) -> GpuElement {
         self.element
     }
 
-    /// Enveloppe un buffer existant (K/V d'un prefill adopté par l'arène).
+    /// Wraps an existing buffer (K/V of a prefill adopted by the arena).
     pub(crate) fn adopt(buffer: Buffer, len: usize, element: GpuElement) -> Result<Self> {
-        if checked_bytes(len, element, "tenseur adopté")? > buffer.length() {
+        if checked_bytes(len, element, "adopted tensor")? > buffer.length() {
             return Err(InferError::Metal(format!(
-                "tenseur adopté de {len} éléments hors d'un buffer de {} octets",
+                "adopted tensor of {len} elements exceeds a buffer of {} bytes",
                 buffer.length()
             )));
         }
@@ -88,35 +88,35 @@ impl GpuTensor {
         })
     }
 
-    /// Renvoie la taille logique en octets.
+    /// Returns the logical size in bytes.
     #[cfg(test)]
     pub(crate) fn byte_len(&self) -> usize {
         self.len * self.element.byte_size()
     }
 }
 
-/// Convertit une longueur en octets, en signalant tout débordement.
+/// Converts a length to bytes, reporting any overflow.
 fn checked_bytes(len: usize, element: GpuElement, label: &'static str) -> Result<u64> {
     if len == 0 {
         return Err(InferError::Metal(format!(
-            "buffer résident {label} de longueur nulle"
+            "resident buffer {label} has zero length"
         )));
     }
     let bytes = len
         .checked_mul(element.byte_size())
-        .ok_or_else(|| InferError::Metal(format!("débordement taille buffer résident {label}")))?;
+        .ok_or_else(|| InferError::Metal(format!("resident buffer size overflow {label}")))?;
     u64::try_from(bytes)
-        .map_err(|_| InferError::Metal(format!("taille buffer résident {label} hors u64")))
+        .map_err(|_| InferError::Metal(format!("resident buffer size {label} exceeds u64")))
 }
 
-/// Alloue un buffer Metal et l'enveloppe dans un [`GpuTensor`] (sans le suivre).
+/// Allocates a Metal buffer and wraps it in a [`GpuTensor`] (without tracking it).
 pub(super) fn alloc_tensor(
     device: &Device,
     options: MTLResourceOptions,
     len: usize,
     element: GpuElement,
 ) -> Result<GpuTensor> {
-    let bytes = checked_bytes(len, element, "tenseur résident")?;
+    let bytes = checked_bytes(len, element, "resident tensor")?;
     Ok(GpuTensor {
         buffer: crate::metal_backend::checked_buffer(device, bytes, options)?,
         len,
@@ -124,7 +124,7 @@ pub(super) fn alloc_tensor(
     })
 }
 
-/// Emplacement réutilisable du pool de scratch.
+/// Reusable slot of the scratch pool.
 #[derive(Debug)]
 struct ScratchSlot {
     buffer: Buffer,
@@ -133,8 +133,8 @@ struct ScratchSlot {
     busy: bool,
 }
 
-/// État interne du pool, protégé par `Mutex` (idiome du repo : Send+Sync, le
-/// decode étant mono-thread, le verrou n'est jamais contendu).
+/// Internal state of the pool, protected by a `Mutex` (repo idiom: Send+Sync, and
+/// since decode is single-threaded the lock is never contended).
 #[derive(Debug)]
 struct ScratchPoolInner {
     device: Device,
@@ -142,11 +142,11 @@ struct ScratchPoolInner {
     slots: Vec<ScratchSlot>,
 }
 
-/// Pool de buffers scratch **à bail** (réserve B).
+/// **Leased** scratch buffer pool (reserve B).
 ///
-/// Interdit l'aliasing de deux scratch simultanément vivants (chaque bail
-/// occupe un slot distinct), tout en réutilisant les buffers entre usages dont
-/// la liveness est disjointe. Clonable (poignée partagée) et Send+Sync.
+/// Forbids aliasing of two simultaneously live scratch buffers (each lease
+/// takes a distinct slot), while reusing buffers between uses whose
+/// liveness is disjoint. Clonable (shared handle) and Send+Sync.
 #[derive(Clone, Debug)]
 pub(crate) struct ScratchPool {
     inner: Arc<Mutex<ScratchPoolInner>>,
@@ -163,25 +163,25 @@ impl ScratchPool {
         }
     }
 
-    /// Réserve un buffer scratch de `len` éléments du type donné.
+    /// Reserves a scratch buffer of `len` elements of the given type.
     ///
-    /// Tant que le [`ScratchLease`] retourné est vivant, ce buffer n'est attribué
-    /// à aucun autre bail (anti-aliasing). À sa libération, le slot redevient
-    /// réutilisable. La réutilisation exige une correspondance **exacte** de la
-    /// taille en octets et du type, pour des sémantiques de réemploi prévisibles
-    /// sur les tailles fixes du decode.
+    /// While the returned [`ScratchLease`] is live, this buffer is assigned
+    /// to no other lease (anti-aliasing). When it is released, the slot becomes
+    /// reusable again. Reuse requires an **exact** match of the
+    /// size in bytes and of the type, for predictable reuse semantics
+    /// on the fixed sizes of decode.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `len == 0` (un scratch vide n'a pas de pointeur CPU)
-    /// ou si la taille en octets déborde.
+    /// Returns an error if `len == 0` (an empty scratch has no CPU pointer)
+    /// or if the size in bytes overflows.
     pub(crate) fn lease(&self, len: usize, element: GpuElement) -> Result<ScratchLease> {
         let bytes = usize::try_from(checked_bytes(len, element, "scratch")?)
-            .map_err(|_| InferError::Metal("taille scratch hors usize".to_string()))?;
+            .map_err(|_| InferError::Metal("scratch size exceeds usize".to_string()))?;
         let mut inner = self
             .inner
             .lock()
-            .map_err(|_| InferError::Metal("pool scratch résident empoisonné".to_string()))?;
+            .map_err(|_| InferError::Metal("resident scratch pool poisoned".to_string()))?;
         let free = inner
             .slots
             .iter()
@@ -217,7 +217,7 @@ impl ScratchPool {
         })
     }
 
-    /// Renvoie le nombre de slots physiques alloués (tests : prouve le réemploi).
+    /// Returns the number of physical slots allocated (tests: proves reuse).
     #[cfg(test)]
     pub(super) fn slot_count(&self) -> usize {
         self.inner
@@ -227,12 +227,12 @@ impl ScratchPool {
     }
 }
 
-/// Bail RAII sur un buffer scratch.
+/// RAII lease on a scratch buffer.
 ///
-/// `tensor()` ne rend qu'une référence empruntée : impossible d'encoder une op
-/// sur le scratch après le drop du bail (le buffer pourrait être réattribué à un
-/// autre bail alors que le GPU le référence encore — réserve B). Le drop rend le
-/// slot au pool.
+/// `tensor()` only returns a borrowed reference: it is impossible to encode an op
+/// on the scratch after the lease is dropped (the buffer could be reassigned to
+/// another lease while the GPU still references it, reserve B). Dropping returns the
+/// slot to the pool.
 #[derive(Debug)]
 pub(crate) struct ScratchLease {
     pool: Arc<Mutex<ScratchPoolInner>>,
@@ -241,7 +241,7 @@ pub(crate) struct ScratchLease {
 }
 
 impl ScratchLease {
-    /// Renvoie le tenseur scratch, emprunté pour la durée du bail.
+    /// Returns the scratch tensor, borrowed for the duration of the lease.
     pub(crate) fn tensor(&self) -> &GpuTensor {
         &self.tensor
     }
@@ -257,10 +257,10 @@ impl Drop for ScratchLease {
     }
 }
 
-/// Kernel d'attention **decode single-query** GPU (remplace `cached_attention_one`).
+/// **Single-query decode** GPU attention kernel (replaces `cached_attention_one`).
 ///
-/// Un threadgroup par tête de requête (`q_heads` groupes, 256 threads chacun).
-/// Trois phases (port direct de la version CPU, correct pour tout `len`,
+/// One threadgroup per query head (`q_heads` groups, 256 threads each).
+/// Three phases (direct port of the CPU version, correct for any `len`,
 impl DecodeResidentState {
     #[cfg(feature = "tts")]
     pub(crate) fn tts_memory_stats(&self) -> Vec<(&'static str, usize)> {
@@ -286,12 +286,12 @@ impl DecodeResidentState {
             .sum();
         vec![("arena_persistent", persistent), ("arena_scratch", scratch)]
     }
-    /// Crée un état résident sur le device donné (buffers en `StorageModeShared`)
-    /// et compile les kernels du chemin résident.
+    /// Creates a resident state on the given device (buffers in `StorageModeShared`)
+    /// and compiles the kernels of the resident path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la compilation d'un kernel Metal échoue.
+    /// Returns an error if compiling a Metal kernel fails.
     pub(crate) fn new(device: Device) -> Result<Self> {
         let options = MTLResourceOptions::StorageModeShared;
         let queue = device.new_command_queue();
@@ -422,43 +422,43 @@ impl DecodeResidentState {
         })
     }
 
-    /// Renvoie le timer per-section GPU s'il est actif (`SARAGOSSA_RUST_GPU_COUNTERS`).
+    /// Returns the per-section GPU timer if active (`SARAGOSSA_RUST_GPU_COUNTERS`).
     pub(crate) fn gpu_timer(&self) -> Option<&GpuSectionTimer> {
         self.timer.as_ref()
     }
 
-    /// Affecte le slot de flux (light-batch) : namespace du scratch label-keyed
-    /// de l'exécuteur partagé. `0` (défaut) = comportement mono-flux historique.
+    /// Sets the stream slot (light-batch): namespace of the label-keyed scratch
+    /// of the shared executor. `0` (default) = historical single-stream behavior.
     pub(crate) fn set_scratch_namespace(&mut self, namespace: u64) {
         self.scratch_namespace = namespace;
     }
 
-    /// Renvoie le namespace scratch de ce decode (slot de flux light-batch).
+    /// Returns the scratch namespace of this decode (light-batch stream slot).
     pub(crate) fn scratch_namespace(&self) -> u64 {
         self.scratch_namespace
     }
 
-    /// Alloue un buffer **persistant** distinct, gardé vivant jusqu'au drop de
-    /// l'état (KV-cache, conv/ssm, ping-pong). Jamais réutilisé par label →
-    /// aucun aliasing possible (contrairement au scratch de `metal_backend`).
+    /// Allocates a distinct **persistent** buffer, kept alive until the state
+    /// is dropped (KV cache, conv/ssm, ping-pong). Never reused by label →
+    /// no aliasing possible (unlike the `metal_backend` scratch).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `len == 0` ou si la taille en octets déborde.
+    /// Returns an error if `len == 0` or if the size in bytes overflows.
     pub(crate) fn persistent(&mut self, len: usize, element: GpuElement) -> Result<GpuTensor> {
         let tensor = alloc_tensor(&self.device, self.options, len, element)?;
         self.persistent.push(tensor.buffer().clone());
         Ok(tensor)
     }
 
-    /// Renvoie le pool de scratch à bail des intermédiaires transitoires.
+    /// Returns the leased scratch pool of the transient intermediates.
     pub(crate) fn scratch(&self) -> &ScratchPool {
         let slot = PIPELINE_SCRATCH_SLOT.with(Cell::get);
         slot.and_then(|slot| self.pipeline_scratch.get(slot))
             .unwrap_or(&self.scratch)
     }
 
-    /// Prépare un pool scratch indépendant pour chaque command buffer en vol.
+    /// Prepares an independent scratch pool for each in-flight command buffer.
     pub(crate) fn prepare_pipeline_scratch(&mut self, slots: usize) {
         if self.pipeline_scratch.len() >= slots {
             return;
@@ -471,32 +471,32 @@ impl DecodeResidentState {
         }
     }
 
-    /// Renvoie le device Metal (pour la création du command buffer / des kernels).
+    /// Returns the Metal device (for creating the command buffer / kernels).
     pub(crate) fn device(&self) -> &Device {
         &self.device
     }
 
-    /// Renvoie la command-queue de l'arène (création du command buffer unique 1c).
+    /// Returns the arena command queue (creation of the single command buffer 1c).
     pub(crate) fn queue(&self) -> &CommandQueue {
         &self.queue
     }
 
-    /// Téléverse `data` dans le buffer résident `dst` (`StorageModeShared`), avant
-    /// commit. Sert au gather d'embedding du token courant vers le ping-pong hidden
-    /// (input upload, PAS un readback). Borné par `dst.len()`.
+    /// Uploads `data` into the resident buffer `dst` (`StorageModeShared`), before
+    /// commit. Used by the embedding gather of the current token into the hidden ping-pong
+    /// (input upload, NOT a readback). Bounded by `dst.len()`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `dst` n'est pas f32 ou si `data` dépasse sa longueur.
+    /// Returns an error if `dst` is not f32 or if `data` exceeds its length.
     pub(crate) fn upload(&self, dst: &GpuTensor, data: &[f32]) -> Result<()> {
         write_f32_at(dst, 0, data)
     }
 
-    /// Téléverse `data` dans le buffer résident u32 `dst`.
+    /// Uploads `data` into the resident u32 buffer `dst`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `dst` n'est pas u32 ou si `data` dépasse sa longueur.
+    /// Returns an error if `dst` is not u32 or if `data` exceeds its length.
     pub(crate) fn upload_u32(&self, dst: &GpuTensor, data: &[u32]) -> Result<()> {
         write_u32_at(dst, 0, data)
     }

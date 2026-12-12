@@ -1,12 +1,12 @@
-//! Semis batché de l'historique MTP : normes, FC, projections K/V, norme et
-//! RoPE de K de la tête, sans relecture intermédiaire. Les blocs s'encodent
-//! dans le prefill ou dans leur propre command buffer sur le chemin de repli.
-//! Le chemin CPU de `seed_mtp_history_chunk` reste l'oracle.
+//! Batched seeding of the MTP history: norms, FC, K/V projections, norm and
+//! RoPE of the head's K, with no intermediate read-back. The blocks are encoded
+//! in the prefill or in their own command buffer on the fallback path.
+//! The CPU path of `seed_mtp_history_chunk` stays the oracle.
 
 use super::buffers::embedding_indices;
 use super::*;
 
-/// Poids de la tête MTP lus par le semis.
+/// MTP head weights read by the seeding.
 #[derive(Clone, Copy)]
 pub(crate) struct MtpSeedWeights<'a> {
     pub embed_tokens: &'a EmbeddingWeight,
@@ -21,19 +21,19 @@ pub(crate) struct MtpSeedWeights<'a> {
     pub k_norm: &'a Tensor,
 }
 
-/// États finaux d'un bloc du semis.
+/// Final states of a seeding block.
 #[derive(Clone, Copy)]
 pub(crate) enum MtpSeedStates<'a> {
-    /// `[seq, hidden]` déjà normés, téléversés.
+    /// `[seq, hidden]` already normed, uploaded.
     Normed(&'a [f32]),
-    /// Scratch du prefill, consommé avant sa prochaine écriture GPU.
+    /// Prefill scratch, consumed before its next GPU write.
     Buffer {
         buffer: &'a BufferRef,
         final_norm: &'a Tensor,
     },
-    /// Lignes `first_row..first_row + seq` du hidden final non normé, lues en
-    /// place dans le buffer du prefill ; la norme finale passe sur le GPU au
-    /// lieu d'une relecture et d'une norme CPU de tout le prompt.
+    /// Rows `first_row..first_row + seq` of the un-normed final hidden, read in
+    /// place in the prefill buffer; the final norm runs on the GPU
+    /// instead of a read-back and a CPU norm of the whole prompt.
     Raw {
         rows: &'a SharedF32Rows,
         first_row: usize,
@@ -41,8 +41,8 @@ pub(crate) enum MtpSeedStates<'a> {
     },
 }
 
-/// Semis en blocs identiques à l'ancien chemin, indépendants du découpage du
-/// prefill. Seul un bloc de hidden reste vivant entre deux morceaux.
+/// Seeding in blocks identical to the old path, independent of the
+/// prefill chunking. Only one hidden block stays alive between two chunks.
 pub(crate) struct MtpPrefillSeed<'a> {
     weights: MtpSeedWeights<'a>,
     spec: PrefillAttentionSpec,
@@ -70,16 +70,16 @@ impl<'a> MtpPrefillSeed<'a> {
         bf16_capacity: Option<usize>,
     ) -> Result<Self> {
         if tokens.is_empty() || block_rows == 0 {
-            return Err(InferError::Dimension("semis MTP vide".to_string()));
+            return Err(InferError::Dimension("MTP seeding empty".to_string()));
         }
-        let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "semis MTP kv_dim")?;
+        let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "MTP seeding kv_dim")?;
         let capacity = bf16_capacity.unwrap_or(tokens.len());
         if capacity < tokens.len() {
             return Err(InferError::Dimension(
-                "capacité du semis MTP insuffisante".into(),
+                "MTP seeding capacity insufficient".into(),
             ));
         }
-        let len = checked_len(capacity, kv_dim, "semis MTP historique")?;
+        let len = checked_len(capacity, kv_dim, "MTP seeding history")?;
         let allocate = |label| {
             if bf16_capacity.is_some() {
                 metal.uncached_bf16_buffer(len, label)
@@ -96,7 +96,7 @@ impl<'a> MtpPrefillSeed<'a> {
             #[cfg(test)]
             reuse_scratch_capacity: true,
             pending: metal.private_f32_buffer(
-                checked_len(block_rows, spec.hidden_dim, "semis MTP bloc")?,
+                checked_len(block_rows, spec.hidden_dim, "MTP seeding block")?,
                 "mtp_seed_pending",
             )?,
             filled: 0,
@@ -117,12 +117,14 @@ impl<'a> MtpPrefillSeed<'a> {
     ) -> Result<()> {
         self.completed = false;
         if start != self.seeded + self.filled {
-            return Err(InferError::Dimension("semis MTP non contigu".to_string()));
+            return Err(InferError::Dimension(
+                "MTP seeding not contiguous".to_string(),
+            ));
         }
         let mut from = 0;
         let rows = rows.min(self.tokens.len().saturating_sub(start));
         let dim = self.spec.hidden_dim;
-        let kv_dim = checked_len(self.spec.kv_heads, self.spec.head_dim, "semis MTP kv_dim")?;
+        let kv_dim = checked_len(self.spec.kv_heads, self.spec.head_dim, "MTP seeding kv_dim")?;
         while from < rows {
             let count = (self.block_rows - self.filled).min(rows - from);
             metal.encode_copy_with_offsets(
@@ -136,9 +138,9 @@ impl<'a> MtpPrefillSeed<'a> {
             from += count;
             self.filled += count;
             if self.filled == self.block_rows || self.seeded + self.filled == self.tokens.len() {
-                // Le semis a son propre découpage, indépendant du prefill.
-                // Reprendre les capacités du bloc plein jusque dans les
-                // scratch internes des GEMM, sans changer leurs dimensions.
+                // The seeding has its own chunking, independent of the prefill.
+                // Reuse the capacities of the full block down to the
+                // internal GEMM scratch, without changing their dimensions.
                 #[cfg(test)]
                 let capacity = if self.reuse_scratch_capacity {
                     self.block_rows
@@ -163,8 +165,8 @@ impl<'a> MtpPrefillSeed<'a> {
                     self.seeded,
                 )?;
                 for (source, target) in [(&k, &self.output[0]), (&v, &self.output[1])] {
-                    // Même f32 calculé, même arrondi RNE que le semis du KV
-                    // résident ; aucune projection ni taille de bloc ne change.
+                    // Same f32 computed, same RNE rounding as the seeding of the resident
+                    // KV; no projection or block size changes.
                     if self.bf16 {
                         metal.encode_f32_to_bf16_offsets(
                             encoder,
@@ -192,25 +194,25 @@ impl<'a> MtpPrefillSeed<'a> {
         Ok(())
     }
 
-    /// Le prefill publie cette barrière après l'attente du command buffer.
+    /// The prefill publishes this barrier after waiting on the command buffer.
     pub(super) fn complete(&mut self) {
         self.completed = true;
     }
 
-    /// Refuse de publier une vue tant que le GPU peut encore l'écrire.
+    /// Refuses to publish a view while the GPU may still write it.
     pub(crate) fn into_rows(self) -> Result<(PrefillKvRows, PrefillKvRows)> {
         if !self.completed || self.seeded != self.tokens.len() || self.filled != 0 {
-            return Err(InferError::Dimension("semis MTP incomplet".to_string()));
+            return Err(InferError::Dimension("MTP seeding incomplete".to_string()));
         }
         let len = checked_len(
             self.seeded,
             self.spec.kv_heads * self.spec.head_dim,
-            "semis MTP historique",
+            "MTP seeding history",
         )?;
         let [k, v] = self.output;
-        // SAFETY: buffers partagés propres au semis, dtype et taille validés à
-        // l'allocation, GPU terminé par le prefill ; plus aucun écrivain.
-        #[expect(unsafe_code, reason = "publication de l'historique MTP figé")]
+        // SAFETY: shared buffers owned by the seeding, dtype and size validated at
+        // allocation, GPU finished by the prefill; no writer remains.
+        #[expect(unsafe_code, reason = "publication of the frozen MTP history")]
         unsafe {
             if self.bf16 {
                 Ok((
@@ -228,14 +230,14 @@ impl<'a> MtpPrefillSeed<'a> {
 }
 
 impl MetalExecutor {
-    /// K (normé, tourné à partir de `position_offset`) et V de la tête MTP pour
-    /// `spec.seq` paires (embedding du token suivant, état final normé),
-    /// chacun `[seq, kv_heads * head_dim]`.
+    /// K (normed, rotated from `position_offset`) and V of the MTP head for
+    /// `spec.seq` pairs (next-token embedding, normed final state),
+    /// each `[seq, kv_heads * head_dim]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une projection porte un biais, si les dimensions
-    /// divergent de `spec` ou si l'exécution Metal échoue.
+    /// Returns an error if a projection carries a bias, if the dimensions
+    /// diverge from `spec` or if the Metal execution fails.
     pub(crate) fn mtp_seed_kv_rows(
         &self,
         tokens: &[usize],
@@ -251,16 +253,16 @@ impl MetalExecutor {
             self.encode_mtp_seed_kv_rows(encoder, tokens, states, weights, spec, position_offset)?;
         guard.end();
         commit_and_wait(command_buffer)?;
-        let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "semis MTP kv_dim")?;
-        let len = checked_len(spec.seq, kv_dim, "semis MTP kv")?;
+        let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "MTP seeding kv_dim")?;
+        let len = checked_len(spec.seq, kv_dim, "MTP seeding kv")?;
         Ok((
             Tensor::from_vec(vec![spec.seq, kv_dim], read_f32_buffer(&k, len)?)?,
             Tensor::from_vec(vec![spec.seq, kv_dim], read_f32_buffer(&v, len)?)?,
         ))
     }
 
-    /// Variante compacte du même semis f32 pour un suffixe : conversion après
-    /// les projections, avant publication, sans historique f32 de taille prompt.
+    /// Compact variant of the same f32 seeding for a suffix: conversion after
+    /// the projections, before publication, with no prompt-sized f32 history.
     pub(crate) fn mtp_seed_bf16_rows(
         &self,
         tokens: &[usize],
@@ -269,8 +271,8 @@ impl MetalExecutor {
         spec: PrefillAttentionSpec,
         position_offset: usize,
     ) -> Result<(PrefillKvRows, PrefillKvRows)> {
-        let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "semis MTP kv_dim")?;
-        let len = checked_len(spec.seq, kv_dim, "semis MTP bf16")?;
+        let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "MTP seeding kv_dim")?;
+        let len = checked_len(spec.seq, kv_dim, "MTP seeding bf16")?;
         let output = [
             self.uncached_bf16_buffer(len, "mtp_suffix_k")?,
             self.uncached_bf16_buffer(len, "mtp_suffix_v")?,
@@ -286,9 +288,9 @@ impl MetalExecutor {
         guard.end();
         commit_and_wait(command_buffer)?;
         let [k, v] = output;
-        // SAFETY: buffers bf16 neufs de `len` éléments, command buffer terminé,
-        // aucune écriture ultérieure ; les vues conservent les allocations.
-        #[expect(unsafe_code, reason = "publication du suffixe MTP figé")]
+        // SAFETY: new bf16 buffers of `len` elements, command buffer finished,
+        // no later write; the views keep the allocations.
+        #[expect(unsafe_code, reason = "publication of the frozen MTP suffix")]
         unsafe {
             Ok((
                 PrefillKvRows::SharedBf16(SharedBf16Rows::new(k, 0, len)?),
@@ -308,7 +310,7 @@ impl MetalExecutor {
     ) -> Result<(Buffer, Buffer)> {
         let rows = spec.seq;
         let hidden = spec.hidden_dim;
-        let rows_hidden = checked_len(rows, hidden, "semis MTP états")?;
+        let rows_hidden = checked_len(rows, hidden, "MTP seeding states")?;
         let states_len = match states {
             MtpSeedStates::Normed(states) => states.len(),
             MtpSeedStates::Buffer { buffer, .. } => {
@@ -320,20 +322,20 @@ impl MetalExecutor {
                 ..
             } => raw
                 .len()
-                .saturating_sub(checked_len(first_row, hidden, "semis MTP états")?)
+                .saturating_sub(checked_len(first_row, hidden, "MTP seeding states")?)
                 .min(rows_hidden),
         };
         if rows == 0 || tokens.len() != rows || states_len != rows_hidden {
             return Err(InferError::Dimension(format!(
-                "semis MTP : {} tokens et {states_len} états pour {rows}×{hidden}",
+                "MTP seeding: {} tokens and {states_len} states for {rows}×{hidden}",
                 tokens.len(),
             )));
         }
-        let concat_dim = checked_len(hidden, 2, "semis MTP concat")?;
-        let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "semis MTP kv_dim")?;
-        // Les kernels lisent `dim` coefficients par norme et découpent K|V à
-        // `kv_dim` : une forme divergente lirait hors du buffer ou mélangerait
-        // K et V, là où l'oracle CPU refuse le sidecar.
+        let concat_dim = checked_len(hidden, 2, "MTP seeding concat")?;
+        let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "MTP seeding kv_dim")?;
+        // The kernels read `dim` coefficients per norm and split K|V at
+        // `kv_dim`: a diverging shape would read outside the buffer or mix
+        // K and V, where the CPU oracle refuses the sidecar.
         let final_norm = match states {
             MtpSeedStates::Raw { final_norm, .. } | MtpSeedStates::Buffer { final_norm, .. } => {
                 Some(final_norm)
@@ -356,7 +358,7 @@ impl MetalExecutor {
         {
             if !matches!(norm.shape(), [n] | [1, n] if *n == dim) {
                 return Err(InferError::Dimension(format!(
-                    "semis MTP : {label} {:?}, attendu [{dim}]",
+                    "MTP seeding: {label} {:?}, expected [{dim}]",
                     norm.shape()
                 )));
             }
@@ -369,22 +371,22 @@ impl MetalExecutor {
             if !matches!(linear.weight().shape(), [out, input] if *out == out_dim && *input == in_dim)
             {
                 return Err(InferError::Dimension(format!(
-                    "semis MTP : {label} {:?}, attendu [{out_dim}, {in_dim}]",
+                    "MTP seeding: {label} {:?}, expected [{out_dim}, {in_dim}]",
                     linear.weight().shape()
                 )));
             }
-            ensure_biasless(linear, "semis MTP")?;
+            ensure_biasless(linear, "MTP seeding")?;
         }
         if spec.rope_dims == 0
             || spec.rope_dims > spec.head_dim
             || !spec.rope_dims.is_multiple_of(2)
         {
             return Err(InferError::Dimension(format!(
-                "semis MTP : rope_dims {} pour head_dim {}",
+                "MTP seeding: rope_dims {} for head_dim {}",
                 spec.rope_dims, spec.head_dim
             )));
         }
-        let kv_len = checked_len(rows, kv_dim, "semis MTP kv")?;
+        let kv_len = checked_len(rows, kv_dim, "MTP seeding kv")?;
         let state_input = match states {
             MtpSeedStates::Buffer { buffer, final_norm } => (
                 buffer.to_owned(),
@@ -399,12 +401,12 @@ impl MetalExecutor {
                 first_row,
                 final_norm,
             } => {
-                let offset = checked_len(first_row, hidden, "semis MTP états")?
+                let offset = checked_len(first_row, hidden, "MTP seeding states")?
                     .checked_mul(std::mem::size_of::<f32>())
                     .and_then(|bytes| u64::try_from(bytes).ok())
                     .and_then(|bytes| bytes.checked_add(raw.byte_offset()))
                     .ok_or_else(|| {
-                        InferError::Dimension("semis MTP : offset états déborde".to_string())
+                        InferError::Dimension("MTP seeding: states offset overflows".to_string())
                     })?;
                 let norm = self.cached_buffer_from_f32(final_norm.data(), "mtp_seed_final_norm")?;
                 (raw.buffer().to_owned(), offset, Some(norm))
@@ -415,7 +417,7 @@ impl MetalExecutor {
             (buffer, _, None) => buffer.clone(),
         };
         let concat = self.new_f32_buffer(
-            checked_len(rows, concat_dim, "semis MTP concat")?,
+            checked_len(rows, concat_dim, "MTP seeding concat")?,
             "mtp_seed_concat",
         )?;
         let fc_out = self.new_f32_buffer(rows_hidden, "mtp_seed_fc")?;
@@ -436,8 +438,8 @@ impl MetalExecutor {
         let k_norm = self.cached_buffer_from_f32(weights.k_norm.data(), "mtp_seed_k_norm")?;
 
         let mut owned_buffers = Vec::new();
-        // Les indices restent propres au bloc : un upload dans le scratch
-        // réécrirait les tokens des dispatchs précédents avant le commit.
+        // The indices stay local to the block: an upload into the scratch
+        // would rewrite the tokens of the previous dispatches before the commit.
         let indices = self.buffer_from_slice(
             &embedding_indices(weights.embed_tokens, tokens)?,
             "mtp_seed_indices",
@@ -445,13 +447,13 @@ impl MetalExecutor {
         let embed_weights = self.resolve_embedding_weight_buffers(weights.embed_tokens)?;
         let [_, embed_dim] = weights.embed_tokens.shape() else {
             return Err(InferError::Dimension(
-                "semis MTP : embedding attendu rang 2".to_string(),
+                "MTP seeding: embedding expected rank 2".to_string(),
             ));
         };
         let embed_dim = *embed_dim;
         if embed_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "semis MTP : embedding {embed_dim}, attendu {hidden}"
+                "MTP seeding: embedding {embed_dim}, expected {hidden}"
             )));
         }
         let embed_buffer = self.new_f32_buffer(rows_hidden, "mtp_seed_embedding")?;
@@ -479,7 +481,7 @@ impl MetalExecutor {
                 spec.eps,
             )?;
         }
-        // Ligne de concat = [norme(embedding) | norme(état)], comme `concat_rows`.
+        // Concat row = [norm(embedding) | norm(state)], like `concat_rows`.
         for (input, weight, half) in [
             (&embed_buffer, &embedding_norm, 0),
             (&state_buffer, &hidden_norm, 1),
@@ -491,7 +493,7 @@ impl MetalExecutor {
                 weight,
                 &concat,
                 u64::try_from(half * hidden * std::mem::size_of::<f32>()).map_err(|_| {
-                    InferError::Dimension("semis MTP : offset concat déborde".to_string())
+                    InferError::Dimension("MTP seeding: concat offset overflows".to_string())
                 })?,
                 rows,
                 hidden,
@@ -510,7 +512,7 @@ impl MetalExecutor {
         )?;
         if fc_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "semis MTP : fc sort {fc_dim}, attendu {hidden}"
+                "MTP seeding: fc outputs {fc_dim}, expected {hidden}"
             )));
         }
         self.encode_rms_norm_rows(
@@ -522,9 +524,9 @@ impl MetalExecutor {
             hidden,
             spec.eps,
         )?;
-        // K|V concaténés : la sortie de 2·kv_dim passe le seuil du GEMM tuilé,
-        // que chaque projection seule manque. Deux matmuls si les poids ne se
-        // concatènent pas.
+        // Concatenated K|V: the 2·kv_dim output passes the tiled GEMM threshold,
+        // which each projection alone misses. Two matmuls if the weights do not
+        // concatenate.
         let kv_sources = [weights.k_proj.weight(), weights.v_proj.weight()];
         let kv_concat = if self.concat_reusable(&kv_sources) {
             match self.resolve_concat_linear_weight_buffers(&kv_sources, "mtp_seed_kv_proj") {
@@ -537,9 +539,9 @@ impl MetalExecutor {
         };
         match kv_concat {
             Some(kv_weights) => {
-                let kv_concat_dim = checked_len(kv_dim, 2, "semis MTP kv concat")?;
+                let kv_concat_dim = checked_len(kv_dim, 2, "MTP seeding kv concat")?;
                 let kv =
-                    self.new_f32_buffer(checked_len(kv_len, 2, "semis MTP kv")?, "mtp_seed_kv")?;
+                    self.new_f32_buffer(checked_len(kv_len, 2, "MTP seeding kv")?, "mtp_seed_kv")?;
                 let out_dim = self.encode_matmul_weight_buffers(
                     encoder,
                     &normed,
@@ -551,7 +553,7 @@ impl MetalExecutor {
                 )?;
                 if out_dim != kv_concat_dim {
                     return Err(InferError::Dimension(format!(
-                        "semis MTP : projection K|V sort {out_dim}, attendu {kv_concat_dim}"
+                        "MTP seeding: K|V projection outputs {out_dim}, expected {kv_concat_dim}"
                     )));
                 }
                 for (column, output) in [(0, &k), (kv_dim, &v)] {
@@ -559,7 +561,7 @@ impl MetalExecutor {
                         encoder,
                         &kv,
                         u64::try_from(column * std::mem::size_of::<f32>()).map_err(|_| {
-                            InferError::Dimension("semis MTP : offset K|V déborde".to_string())
+                            InferError::Dimension("MTP seeding: K|V offset overflows".to_string())
                         })?,
                         output,
                         kv_dim,
@@ -581,7 +583,7 @@ impl MetalExecutor {
                     )?;
                     if out_dim != kv_dim {
                         return Err(InferError::Dimension(format!(
-                            "semis MTP : projection K/V sort {out_dim}, attendu {kv_dim}"
+                            "MTP seeding: K/V projection outputs {out_dim}, expected {kv_dim}"
                         )));
                     }
                 }
@@ -612,7 +614,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "copie de colonnes: buffers, offset et dimensions explicites"
+        reason = "column copy: buffers, offset and dimensions explicit"
     )]
     pub(super) fn encode_copy_cols(
         &self,

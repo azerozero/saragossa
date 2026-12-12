@@ -1,8 +1,8 @@
-// Sonde courte sans modèle : A/B scalaire/aligné, ordre alterné, deux warmups
-// et sept mesures. Les temps incluent commit/wait, amortis sur 32 dispatches.
-// Ce contrôle local ne remplace pas une distribution sur GPU au repos.
+// Short probe without a model: scalar/aligned A/B, alternating order, two
+// warmups and seven measurements. Times include commit/wait, amortized over 32
+// dispatches. This local check does not replace a distribution on an idle GPU.
 #[test]
-#[ignore = "sonde bande passante qmv u5/u6, GPU au repos"]
+#[ignore = "qmv u5/u6 bandwidth probe, idle GPU"]
 fn qmv_aligned_bandwidth_probe() -> Result<()> {
     let metal = MetalExecutor::new()?;
     eprintln!("device={}", metal.device.name());
@@ -67,8 +67,8 @@ fn qmv_aligned_bandwidth_probe() -> Result<()> {
     Ok(())
 }
 
-/// Médiane (s) de `reps` dispatches identiques par command buffer, deux
-/// warmups puis sept mesures.
+/// Median (s) of `reps` identical dispatches per command buffer, two
+/// warmups then seven measurements.
 fn u4_probe_median(
     metal: &MetalExecutor,
     pipeline: &ComputePipelineState,
@@ -104,10 +104,10 @@ fn u4_probe_median(
     Ok(samples[3])
 }
 
-// Débit des qmv u4 gs64 du decode M=1 (27B-4bit dense, 35B-A3B MoE), octets
-// packed + scales + biases. Même protocole que la sonde u5/u6.
+// Throughput of the u4 gs64 qmv in M=1 decode (27B-4bit dense, 35B-A3B MoE),
+// counting packed + scales + biases bytes. Same protocol as the u5/u6 probe.
 #[test]
-#[ignore = "sonde bande passante qmv u4 dense et MoE, GPU au repos"]
+#[ignore = "qmv u4 dense and MoE bandwidth probe, idle GPU"]
 fn qmv_u4_bandwidth_probe() -> Result<()> {
     let metal = MetalExecutor::new()?;
     eprintln!("device={}", metal.device.name());
@@ -118,7 +118,7 @@ fn qmv_u4_bandwidth_probe() -> Result<()> {
             metal.buffer_from_slice(&vec![0xbc80_u16; n * k / 64], "probe_biases")?,
         ])
     };
-    // Dense : formes du 27B puis du 35B (tête, attention, expert partagé).
+    // Dense: 27B shapes then 35B shapes (head, attention, shared expert).
     for (n, k) in [
         (5120, 17408),
         (17408, 5120),
@@ -151,7 +151,7 @@ fn qmv_u4_bandwidth_probe() -> Result<()> {
             (n * k * 9 / 16) as f64 / t / 1e9
         );
     }
-    // MoE 35B-A3B : 256 experts, top-8, gate/up 512×2048 puis down 2048×512.
+    // MoE 35B-A3B: 256 experts, top-8, gate/up 512x2048 then down 2048x512.
     let (experts, topk) = (256usize, 8usize);
     let indices: Vec<u32> = (0..topk as u32).map(|i| i * 31 % 256).collect();
     let indices = metal.buffer_from_slice(&indices, "probe_indices")?;
@@ -199,12 +199,12 @@ fn qmv_u4_bandwidth_probe() -> Result<()> {
     Ok(())
 }
 
-// NOTE: la sonde précédente garde une seule copie des poids (servie par le SLC
-// sous ~48 Mo) et mesure 8 dispatches par command buffer pour les grosses
-// formes (latence commit/wait non amortie). Ici, des copies tournantes
-// dépassent 1 Go et chaque command buffer dure ≥ 20 ms : débit DRAM du decode.
+// NOTE: the previous probe keeps a single copy of the weights (served by the
+// SLC under ~48 MB) and measures 8 dispatches per command buffer for the large
+// shapes (commit/wait latency not amortized). Here, rotating copies exceed
+// 1 GB and each command buffer lasts >= 20 ms: DRAM throughput of decode.
 #[test]
-#[ignore = "sonde bande passante qmv u4 en DRAM, GPU au repos"]
+#[ignore = "qmv u4 DRAM bandwidth probe, idle GPU"]
 fn qmv_u4_dram_bandwidth_probe() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for (n, k) in [
@@ -263,7 +263,7 @@ fn qmv_u4_dram_bandwidth_probe() -> Result<()> {
             bytes as f64 / t / 1e9
         );
     }
-    // gate+up+SwiGLU fusionné du 27B (17408×5120, deux matrices).
+    // Fused gate+up+SwiGLU of the 27B (17408x5120, two matrices).
     let (n, k) = (17408usize, 5120usize);
     let bytes = 2 * n * k * 9 / 16;
     let copies = (1usize << 30).div_ceil(bytes);

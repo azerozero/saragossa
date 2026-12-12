@@ -1,9 +1,9 @@
-//! Encodage Metal des couches full-attention en decode.
+//! Metal encoding of the full-attention layers in decode.
 
 use super::attention_checks::TailMoeSharedShape;
 use super::*;
 
-// Trace locale au thread qui encode : aucun faux positif d'un oracle parallèle.
+// Local to the encoding thread: no false positive from a parallel oracle.
 #[cfg(test)]
 thread_local! {
     static LONG_D512_DISPATCHES: std::cell::RefCell<Vec<(usize, usize)>> = const {
@@ -29,19 +29,19 @@ const STEEL_SINK_ATTN_D128_BQ: usize = 32;
 const STEEL_SINK_ATTN_D128_BK: usize = 16;
 const STEEL_SINK_ATTN_D128_BD: usize = 128;
 
-/// Instanciation du NAX causal : nom Metal, tuiles Q/K, simdgroups
-/// (WM lignes × WN = 2 tranches de D) et ordre de la grille.
+/// Instantiation of the causal NAX: Metal name, Q/K tiles, simdgroups
+/// (WM rows x WN = 2 slices of D) and grid order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct NaxCausalAttnShape {
     pub(super) host_name: &'static str,
     pub(super) block_q: usize,
     pub(super) block_k: usize,
     pub(super) simdgroups: NSUInteger,
-    /// Grille `(H, NQ)` plutôt que `(NQ, H)` (constante de fonction 304).
+    /// Grid `(H, NQ)` rather than `(NQ, H)` (function constant 304).
     pub(super) head_major: bool,
 }
 
-/// Instanciation historique (MLX) : BQ=64, BK=32, WM=4.
+/// Legacy (MLX) instantiation: BQ=64, BK=32, WM=4.
 pub(super) const NAX_CAUSAL_ATTN_BQ64: NaxCausalAttnShape = NaxCausalAttnShape {
     host_name: "steel_attention_nax_dsplit_bf16_f32out_bq64_bk32_bd256_wm4_wn2",
     block_q: 64,
@@ -50,7 +50,7 @@ pub(super) const NAX_CAUSAL_ATTN_BQ64: NaxCausalAttnShape = NaxCausalAttnShape {
     head_major: false,
 };
 
-/// Variante BK=64 : deux fois moins de tours KV et de barrières.
+/// BK=64 variant: half as many KV rounds and barriers.
 pub(super) const NAX_CAUSAL_ATTN_BK64: NaxCausalAttnShape = NaxCausalAttnShape {
     host_name: "steel_attention_nax_dsplit_bf16_f32out_bq64_bk64_bd256_wm4_wn2",
     block_q: 64,
@@ -59,7 +59,7 @@ pub(super) const NAX_CAUSAL_ATTN_BK64: NaxCausalAttnShape = NaxCausalAttnShape {
     head_major: false,
 };
 
-/// Variante BQ=128 (WM=8) : chaque tuile K/V sert deux fois plus de requêtes.
+/// BQ=128 variant (WM=8): each K/V tile serves twice as many queries.
 pub(super) const NAX_CAUSAL_ATTN_BQ128: NaxCausalAttnShape = NaxCausalAttnShape {
     host_name: "steel_attention_nax_dsplit_bf16_f32out_bq128_bk32_bd256_wm8_wn2",
     block_q: 128,
@@ -68,7 +68,7 @@ pub(super) const NAX_CAUSAL_ATTN_BQ128: NaxCausalAttnShape = NaxCausalAttnShape 
     head_major: false,
 };
 
-/// NAX d128 (BQ=64, BK=32, WM=4), spécialisé avec ou sans sinks.
+/// NAX d128 (BQ=64, BK=32, WM=4), specialized with or without sinks.
 pub(super) const NAX_CAUSAL_ATTN_D128: NaxCausalAttnShape = NaxCausalAttnShape {
     host_name: "steel_attention_nax_bf16_f32out_bq64_bk32_bd128_wm4_wn1",
     block_q: 64,
@@ -80,7 +80,7 @@ pub(super) const NAX_CAUSAL_ATTN_D128: NaxCausalAttnShape = NaxCausalAttnShape {
 pub(super) const NAX_SINK_ATTN_D128: NaxCausalAttnShape = NAX_CAUSAL_ATTN_D128;
 
 impl NaxCausalAttnShape {
-    /// Instanciation retenue par les flags `SARAGOSSA_RUST_PREFILL_ATTN_NAX_*`.
+    /// Instantiation selected by the `SARAGOSSA_RUST_PREFILL_ATTN_NAX_*` flags.
     pub(super) fn from_flags() -> Self {
         let base = match crate::runtime_flags::prefill_attn_nax_variant() {
             Some("bk64") => NAX_CAUSAL_ATTN_BK64,
@@ -94,7 +94,7 @@ impl NaxCausalAttnShape {
     }
 }
 
-/// Pipeline NAX causal et la géométrie avec laquelle il doit être dispatché.
+/// Causal NAX pipeline and the geometry it must be dispatched with.
 #[derive(Debug)]
 pub(super) struct NaxCausalAttention {
     pub(super) pipeline: ComputePipelineState,
@@ -147,8 +147,8 @@ struct TailMoeSharedScratch {
 }
 
 impl PrefillAttentionSpec {
-    /// Retire seulement un masque qui ne cache aucune clé. `kv_rows` vaut
-    /// position max + 1, préfixe inclus, jamais la seule taille du morceau.
+    /// Drops only a mask that hides no key. `kv_rows` is the max position + 1,
+    /// prefix included, never just the chunk size.
     pub(super) fn with_effective_window(mut self, kv_rows: usize) -> Self {
         self.window = self
             .window
@@ -183,7 +183,7 @@ pub(super) fn prefill_attn_steel_supported(spec: PrefillAttentionSpec) -> bool {
     spec.seq > 256 && prefill_attn_steel_shape_supported(spec)
 }
 
-/// Formes causales sans fenêtre couvertes par le Steel/NAX, quel que soit `seq`.
+/// Causal shapes without a window covered by the Steel/NAX, whatever `seq`.
 fn prefill_attn_steel_shape_supported(spec: PrefillAttentionSpec) -> bool {
     spec.window.is_none()
         && matches!(spec.head_dim, 128 | 256)
@@ -194,17 +194,17 @@ fn prefill_attn_steel_shape_supported(spec: PrefillAttentionSpec) -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "wrappers d'encodage Metal: buffers, dimensions et offsets restent explicites"
+    reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
-    /// Calcule une attention prefill non causale `softmax(QK^T)V`.
+    /// Computes a non-causal prefill attention `softmax(QK^T)V`.
     ///
-    /// Les tenseurs sont au format aplati par ligne:
+    /// The tensors use the row-flattened format:
     /// `q=[seq, q_heads*head_dim]`, `k/v=[seq, kv_heads*head_dim]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes sont incompatibles ou si Metal échoue.
+    /// Returns an error if the shapes are incompatible or if Metal fails.
     pub fn noncausal_attention_prefill(
         &self,
         q: &Tensor,
@@ -218,12 +218,12 @@ impl MetalExecutor {
         let (v_seq, v_dim) = v.as_matrix()?;
         if seq == 0 || seq > 2048 {
             return Err(InferError::Dimension(format!(
-                "attention non causale Metal seq={seq}, attendu 1..=2048"
+                "non-causal Metal attention seq={seq}, expected 1..=2048"
             )));
         }
         if k_seq != seq || v_seq != seq || k_dim != v_dim {
             return Err(InferError::Dimension(format!(
-                "attention non causale q={:?}, k={:?}, v={:?}",
+                "non-causal attention q={:?}, k={:?}, v={:?}",
                 q.shape(),
                 k.shape(),
                 v.shape()
@@ -231,18 +231,18 @@ impl MetalExecutor {
         }
         if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
             return Err(InferError::Dimension(format!(
-                "attention non causale heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
+                "non-causal attention invalid heads q_heads={q_heads}, kv_heads={kv_heads}"
             )));
         }
         if q_dim % q_heads != 0 || k_dim % kv_heads != 0 {
             return Err(InferError::Dimension(format!(
-                "attention non causale dims incompatibles q_dim={q_dim}, k_dim={k_dim}, q_heads={q_heads}, kv_heads={kv_heads}"
+                "non-causal attention incompatible dims q_dim={q_dim}, k_dim={k_dim}, q_heads={q_heads}, kv_heads={kv_heads}"
             )));
         }
         let head_dim = q_dim / q_heads;
         if k_dim / kv_heads != head_dim {
             return Err(InferError::Dimension(format!(
-                "attention non causale head_dim q={}, kv={}",
+                "non-causal attention head_dim q={}, kv={}",
                 head_dim,
                 k_dim / kv_heads
             )));
@@ -251,7 +251,7 @@ impl MetalExecutor {
         let q_buffer = self.upload_f32_buffer(q.data(), "noncausal_q")?;
         let k_buffer = self.upload_f32_buffer(k.data(), "noncausal_k")?;
         let v_buffer = self.upload_f32_buffer(v.data(), "noncausal_v")?;
-        let output_len = checked_len(seq, q_dim, "sortie attention non causale")?;
+        let output_len = checked_len(seq, q_dim, "non-causal attention output")?;
         let output_buffer = self.device.new_buffer(
             byte_len::<f32>(output_len)?,
             MTLResourceOptions::StorageModeShared,
@@ -290,16 +290,16 @@ impl MetalExecutor {
         Tensor::from_vec(vec![seq, q_dim], output)
     }
 
-    /// Calcule une attention prefill causale `softmax(QK^T + masque)V` (tests).
+    /// Computes a causal prefill attention `softmax(QK^T + mask)V` (tests).
     ///
-    /// Sert à verrouiller la byte-identité des DEUX kernels causaux (court seq <=
-    /// 256, long seq > 256) contre une référence CPU. Format aplati par ligne comme
-    /// [`Self::noncausal_attention_prefill`]. Conservé comme API symétrique,
-    /// exercé par `tests/attention.rs`.
+    /// Used to lock the byte-identity of BOTH causal kernels (short seq <= 256,
+    /// long seq > 256) against a CPU reference. Row-flattened format like
+    /// [`Self::noncausal_attention_prefill`]. Kept as a symmetric API,
+    /// exercised by `tests/attention.rs`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les formes sont incompatibles ou si Metal échoue.
+    /// Returns an error if the shapes are incompatible or if Metal fails.
     #[cfg(test)]
     pub(crate) fn causal_attention_prefill(
         &self,
@@ -314,12 +314,12 @@ impl MetalExecutor {
         let (v_seq, v_dim) = v.as_matrix()?;
         if seq == 0 || seq > 8192 {
             return Err(InferError::Dimension(format!(
-                "attention causale Metal seq={seq}, attendu 1..=8192"
+                "causal Metal attention seq={seq}, expected 1..=8192"
             )));
         }
         if k_seq != seq || v_seq != seq || k_dim != v_dim {
             return Err(InferError::Dimension(format!(
-                "attention causale q={:?}, k={:?}, v={:?}",
+                "causal attention q={:?}, k={:?}, v={:?}",
                 q.shape(),
                 k.shape(),
                 v.shape()
@@ -327,18 +327,18 @@ impl MetalExecutor {
         }
         if q_heads == 0 || kv_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
             return Err(InferError::Dimension(format!(
-                "attention causale heads invalides q_heads={q_heads}, kv_heads={kv_heads}"
+                "causal attention invalid heads q_heads={q_heads}, kv_heads={kv_heads}"
             )));
         }
         if q_dim % q_heads != 0 || k_dim % kv_heads != 0 {
             return Err(InferError::Dimension(format!(
-                "attention causale dims incompatibles q_dim={q_dim}, k_dim={k_dim}, q_heads={q_heads}, kv_heads={kv_heads}"
+                "causal attention incompatible dims q_dim={q_dim}, k_dim={k_dim}, q_heads={q_heads}, kv_heads={kv_heads}"
             )));
         }
         let head_dim = q_dim / q_heads;
         if k_dim / kv_heads != head_dim {
             return Err(InferError::Dimension(format!(
-                "attention causale head_dim q={}, kv={}",
+                "causal attention head_dim q={}, kv={}",
                 head_dim,
                 k_dim / kv_heads
             )));
@@ -347,7 +347,7 @@ impl MetalExecutor {
         let q_buffer = self.upload_f32_buffer(q.data(), "causal_q")?;
         let k_buffer = self.upload_f32_buffer(k.data(), "causal_k")?;
         let v_buffer = self.upload_f32_buffer(v.data(), "causal_v")?;
-        let output_len = checked_len(seq, q_dim, "sortie attention causale")?;
+        let output_len = checked_len(seq, q_dim, "causal attention output")?;
         let output_buffer = self.device.new_buffer(
             byte_len::<f32>(output_len)?,
             MTLResourceOptions::StorageModeShared,
@@ -431,12 +431,12 @@ impl MetalExecutor {
         })
     }
 
-    /// Fusionne la fin d'une couche Qwen MoE après le contexte d'attention.
+    /// Fuses the end of a Qwen MoE layer after the attention context.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les projections ne sont pas biasless ou si les
-    /// formes ne correspondent pas au chemin MoE empilé.
+    /// Returns an error if the projections are not biasless or if the
+    /// shapes do not match the stacked MoE path.
     pub(crate) fn full_attention_tail_moe(
         &self,
         residual: &Tensor,
@@ -491,7 +491,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != hidden_dim {
             return Err(InferError::Dimension(format!(
-                "tail MoE o_proj sort {projected_dim}, attendu {hidden_dim}"
+                "MoE tail o_proj outputs {projected_dim}, expected {hidden_dim}"
             )));
         }
         self.encode_add_rms_norm(
@@ -516,7 +516,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != expert_count {
             return Err(InferError::Dimension(format!(
-                "tail MoE routeur sort {router_out_dim}, attendu {expert_count}"
+                "MoE tail router outputs {router_out_dim}, expected {expert_count}"
             )));
         }
         self.encode_topk_softmax(
@@ -595,12 +595,12 @@ impl MetalExecutor {
         Tensor::from_vec(vec![1, hidden_dim], output)
     }
 
-    /// Fusionne la fin d'une couche Qwen MoE avec shared expert.
+    /// Fuses the end of a Qwen MoE layer with a shared expert.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si les poids shared ou MoE ne correspondent pas aux
-    /// formes attendues par le chemin Metal.
+    /// Returns an error if the shared or MoE weights do not match the shapes
+    /// the Metal path expects.
     pub(crate) fn full_attention_tail_moe_shared(
         &self,
         residual: &Tensor,
@@ -673,7 +673,7 @@ impl MetalExecutor {
         )?;
         if projected_dim != hidden_dim {
             return Err(InferError::Dimension(format!(
-                "tail MoE shared o_proj sort {projected_dim}, attendu {hidden_dim}"
+                "MoE shared tail o_proj outputs {projected_dim}, expected {hidden_dim}"
             )));
         }
         self.encode_add_rms_norm(
@@ -698,7 +698,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != expert_count {
             return Err(InferError::Dimension(format!(
-                "tail MoE shared routeur sort {router_out_dim}, attendu {expert_count}"
+                "MoE shared tail router outputs {router_out_dim}, expected {expert_count}"
             )));
         }
         self.encode_topk_softmax(
@@ -781,7 +781,7 @@ impl MetalExecutor {
         )?;
         if projected_gate_dim != 1 {
             return Err(InferError::Dimension(format!(
-                "tail shared gate Metal sort {projected_gate_dim}, attendu 1"
+                "shared tail gate Metal outputs {projected_gate_dim}, expected 1"
             )));
         }
         let projected_shared_gate_dim = self.encode_matmul_weight(
@@ -806,7 +806,7 @@ impl MetalExecutor {
             || projected_shared_up_dim != shared_inter_dim
         {
             return Err(InferError::Dimension(format!(
-                "tail shared expert Metal proj gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, attendu {shared_inter_dim}"
+                "shared expert tail Metal proj gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, expected {shared_inter_dim}"
             )));
         }
         self.encode_swiglu(
@@ -828,7 +828,7 @@ impl MetalExecutor {
         )?;
         if projected_shared_down_dim != hidden_dim {
             return Err(InferError::Dimension(format!(
-                "tail shared expert Metal down sort {projected_shared_down_dim}, attendu {hidden_dim}"
+                "shared expert tail Metal down outputs {projected_shared_down_dim}, expected {hidden_dim}"
             )));
         }
         self.encode_add_sigmoid_scaled(
@@ -847,7 +847,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "kernel spécialisé full-attn: QKV concat + split q/gate"
+        reason = "specialized full-attn kernel: QKV concat + q/gate split"
     )]
     pub(crate) fn encode_full_attn_qkv_split_buffers(
         &self,
@@ -900,10 +900,10 @@ impl MetalExecutor {
         }
         let q_dim = q_heads
             .checked_mul(head_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn q_dim overflows".to_string()))?;
         let q_gate_dim = q_dim
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("full-attn q_gate_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn q_gate_dim overflows".to_string()))?;
         if *out_dim < q_gate_dim {
             return Err(InferError::Dimension(format!(
                 "full-attn qkv split out_dim={out_dim}, q_gate_dim={q_gate_dim}"
@@ -949,10 +949,11 @@ impl MetalExecutor {
         Ok(Some(*out_dim))
     }
 
-    /// Variante du kernel QKV fusionné à la norme d'entrée
-    /// (`affine_qkv_split_rms_qmv_*`) pour ce poids, `None` si le mono ne
-    /// fusionne pas. Prédicat unique : l'encodeur et la vérification en lignes
-    /// (qui doit normaliser comme le mono pour garder ses bits) le partagent.
+    /// Variant of the QKV kernel fused with the input norm
+    /// (`affine_qkv_split_rms_qmv_*`) for this weight, `None` if the single-row
+    /// path does not fuse. Single predicate: the encoder and the row-wise
+    /// verification (which must normalize like the single-row path to keep its
+    /// bits) share it.
     fn qkv_split_rms_bits(
         &self,
         weight: &MetalLinearWeightBuffers,
@@ -992,8 +993,8 @@ impl MetalExecutor {
         }
     }
 
-    /// Vrai si [`Self::encode_full_attn_qkv_split_rms_buffers`] fusionne la norme
-    /// d'entrée pour ce poids.
+    /// True if [`Self::encode_full_attn_qkv_split_rms_buffers`] fuses the input
+    /// norm for this weight.
     pub(crate) fn full_attn_qkv_split_rms_applies(
         &self,
         weight: &MetalLinearWeightBuffers,
@@ -1004,7 +1005,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "kernel spécialisé full-attn: rms_norm prologue + QKV concat + split q/gate"
+        reason = "specialized full-attn kernel: rms_norm prologue + QKV concat + q/gate split"
     )]
     pub(crate) fn encode_full_attn_qkv_split_rms_buffers(
         &self,
@@ -1049,10 +1050,10 @@ impl MetalExecutor {
         };
         let q_dim = q_heads
             .checked_mul(head_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn q_dim overflows".to_string()))?;
         let q_gate_dim = q_dim
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("full-attn q_gate_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn q_gate_dim overflows".to_string()))?;
         if *out_dim < q_gate_dim {
             return Err(InferError::Dimension(format!(
                 "full-attn qkv split rms out_dim={out_dim}, q_gate_dim={q_gate_dim}"
@@ -1253,7 +1254,7 @@ impl MetalExecutor {
             || spec.rope_theta != 10_000_000.0
         {
             return Err(InferError::Config(
-                "prefill M-RoPE hors contrat Qwen".into(),
+                "prefill M-RoPE outside the Qwen contract".into(),
             ));
         }
         encoder.set_buffer(6, Some(positions), (position_offset * 3 * 4) as u64);
@@ -1306,7 +1307,7 @@ impl MetalExecutor {
         if crate::runtime_flags::decision_noncausal() {
             if spec.seq > 2048 || spec.window.is_some() {
                 return Err(InferError::Config(
-                    "prefill décision hors contrat non causal".into(),
+                    "prefill decision outside the non-causal contract".into(),
                 ));
             }
             return self.encode_noncausal_attention_prefill(
@@ -1321,7 +1322,7 @@ impl MetalExecutor {
         let spec = spec.with_effective_window(spec.seq);
         if spec.window.is_some() {
             return Err(InferError::Config(
-                "prefill résident fenêtré réservé à la phase 4".to_string(),
+                "resident windowed prefill reserved for phase 4".to_string(),
             ));
         }
         let dims = [
@@ -1344,11 +1345,11 @@ impl MetalExecutor {
         )? {
             return Ok(());
         }
-        // Le kernel court `causal_attention_prefill_f32` reste figé pour seq <=
-        // 256. La variante mid garde les scores en threadgroup jusqu'à 2048 pour
-        // éviter les trois passes de recalcul du long sur les prompts usuels.
-        // Au-delà, le long reste le fallback non borné ; il accepte head_dim <= 512
-        // (deux colonnes indépendantes par thread).
+        // The short kernel `causal_attention_prefill_f32` stays frozen for seq <=
+        // 256. The mid variant keeps the scores in threadgroup memory up to 2048 to
+        // avoid the three recompute passes of the long one on usual prompts.
+        // Beyond that, the long kernel stays the unbounded fallback; it accepts
+        // head_dim <= 512 (two independent columns per thread).
         let (pipeline, tg_width, grid_heads, grid_rows) = if spec.seq <= 256 {
             (
                 &self.causal_attention_prefill_f32,
@@ -1413,7 +1414,7 @@ impl MetalExecutor {
                 _ => {
                     if spec.head_dim > 512 {
                         return Err(InferError::Dimension(format!(
-                            "prefill causal résident seq={} head_dim={} non supporté (head_dim > 512)",
+                            "resident causal prefill seq={} head_dim={} unsupported (head_dim > 512)",
                             spec.seq, spec.head_dim
                         )));
                     }
@@ -1428,7 +1429,7 @@ impl MetalExecutor {
         } else {
             if spec.head_dim > 512 {
                 return Err(InferError::Dimension(format!(
-                    "prefill causal résident seq={} head_dim={} non supporté (head_dim > 512)",
+                    "resident causal prefill seq={} head_dim={} unsupported (head_dim > 512)",
                     spec.seq, spec.head_dim
                 )));
             }
@@ -1477,11 +1478,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode l'attention prefill causale bornée par une fenêtre glissante.
+    /// Encodes the causal prefill attention bounded by a sliding window.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la fenêtre ou les dimensions dépassent les kernels.
+    /// Returns an error if the window or the dimensions exceed the kernels.
     pub(super) fn encode_windowed_attention_prefill(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1492,11 +1493,11 @@ impl MetalExecutor {
         spec: PrefillAttentionSpec,
     ) -> Result<()> {
         let window = spec.window.ok_or_else(|| {
-            InferError::Config("prefill fenêtré sans taille de fenêtre".to_string())
+            InferError::Config("windowed prefill without a window size".to_string())
         })?;
         if window == 0 {
             return Err(InferError::Dimension(
-                "prefill fenêtré avec fenêtre vide".to_string(),
+                "windowed prefill with an empty window".to_string(),
             ));
         }
         let spec = spec.with_effective_window(spec.seq);
@@ -1511,11 +1512,11 @@ impl MetalExecutor {
             );
         }
         let dims = [
-            checked_u32(spec.seq, "attention fenêtrée seq")?,
-            checked_u32(spec.q_heads, "attention fenêtrée q_heads")?,
-            checked_u32(spec.kv_heads, "attention fenêtrée kv_heads")?,
-            checked_u32(spec.head_dim, "attention fenêtrée head_dim")?,
-            checked_u32(window, "attention fenêtrée window")?,
+            checked_u32(spec.seq, "windowed attention seq")?,
+            checked_u32(spec.q_heads, "windowed attention q_heads")?,
+            checked_u32(spec.kv_heads, "windowed attention kv_heads")?,
+            checked_u32(spec.head_dim, "windowed attention head_dim")?,
+            checked_u32(window, "windowed attention window")?,
         ];
         let pipeline = if spec.seq <= 256 {
             &self.windowed_attention_prefill_f32
@@ -1524,7 +1525,7 @@ impl MetalExecutor {
         } else {
             if spec.head_dim > 256 {
                 return Err(InferError::Dimension(format!(
-                    "prefill fenêtré résident seq={} head_dim={} non supporté (head_dim > 256)",
+                    "resident windowed prefill seq={} head_dim={} unsupported (head_dim > 256)",
                     spec.seq, spec.head_dim
                 )));
             }
@@ -1545,8 +1546,8 @@ impl MetalExecutor {
         profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
-                checked_nsuint(spec.q_heads, "attention fenêtrée grid_heads")?,
-                checked_nsuint(spec.seq, "attention fenêtrée grid_rows")?,
+                checked_nsuint(spec.q_heads, "windowed attention grid_heads")?,
+                checked_nsuint(spec.seq, "windowed attention grid_rows")?,
                 1,
             ),
             MTLSize::new(FULL_ATTN_PREFILL_TG_WIDTH, 1, 1),
@@ -1555,27 +1556,27 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode l'attention prefill causale avec sinks appris `[q_heads]` (flint),
-    /// fenêtrée si `spec.window`. Les `spec.seq` requêtes sont les dernières
-    /// des `kv_rows` clés déjà écrites dans `k_buffer`/`v_buffer` (morceau ou
-    /// préfixe prolongé ; `kv_rows == spec.seq` en un seul morceau) : Q et la
-    /// sortie sont locaux, K/V, causalité et fenêtre absolus.
+    /// Encodes the causal prefill attention with learned sinks `[q_heads]` (flint),
+    /// windowed if `spec.window`. The `spec.seq` queries are the last of the
+    /// `kv_rows` keys already written into `k_buffer`/`v_buffer` (chunk or
+    /// extended prefix; `kv_rows == spec.seq` in a single chunk): Q and the
+    /// output are local, K/V, causality and window are absolute.
     ///
-    /// En d128 sur K/V bf16, le NAX avec sinks s'il est compilé (Q converti
-    /// en bf16) : sans fenêtre `SARAGOSSA_RUST_PREFILL_ATTN_NAX_SINKS`, avec
-    /// fenêtre `SARAGOSSA_RUST_PREFILL_ATTN_NAX_WINDOW`.
-    /// Sinon, sans fenêtre en d128, le Steel tuilé avec sinks
-    /// (`SARAGOSSA_RUST_FLINT_PREFILL_STEEL`) ; sinon
-    /// `attention_prefill_sink_f32`, une simdgroup par (tête Q, position).
-    /// `kv_bf16` : K/V stockés en bf16, lus par les jumeaux bf16 de ces deux
-    /// kernels (Q, sortie et sinks restent f32) ; le naïf bf16 remplace le
-    /// Steel bf16 s'il n'a pas compilé.
+    /// In d128 on bf16 K/V, the NAX with sinks if compiled (Q converted to
+    /// bf16): without a window `SARAGOSSA_RUST_PREFILL_ATTN_NAX_SINKS`, with a
+    /// window `SARAGOSSA_RUST_PREFILL_ATTN_NAX_WINDOW`.
+    /// Otherwise, without a window in d128, the tiled Steel with sinks
+    /// (`SARAGOSSA_RUST_FLINT_PREFILL_STEEL`); otherwise
+    /// `attention_prefill_sink_f32`, one simdgroup per (Q head, position).
+    /// `kv_bf16`: K/V stored in bf16, read by the bf16 twins of these two
+    /// kernels (Q, output and sinks stay f32); the bf16 naive kernel replaces the
+    /// bf16 Steel if it did not compile.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `head_dim` sort du kernel (32, 64, 128 ou 256),
-    /// si la GQA est invalide, si `kv_rows < spec.seq` ou si une dimension
-    /// déborde.
+    /// Returns an error if `head_dim` is outside the kernel (32, 64, 128 or 256),
+    /// if the GQA is invalid, if `kv_rows < spec.seq` or if a dimension
+    /// overflows.
     pub(super) fn encode_attention_prefill_sink(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1594,7 +1595,7 @@ impl MetalExecutor {
             || kv_rows < spec.seq
         {
             return Err(InferError::Dimension(format!(
-                "prefill avec sinks: head_dim={} q_heads={} kv_heads={} q={} kv={kv_rows} hors kernel",
+                "prefill with sinks: head_dim={} q_heads={} kv_heads={} q={} kv={kv_rows} outside the kernel",
                 spec.head_dim, spec.q_heads, spec.kv_heads, spec.seq
             )));
         }
@@ -1604,8 +1605,8 @@ impl MetalExecutor {
             self.attention_prefill_nax_sink_d128.as_ref()
         };
         if let Some(nax) = nax.filter(|_| kv_bf16 && spec.head_dim == STEEL_SINK_ATTN_D128_BD) {
-            // Le NAX lit Q, K et V dans le même type : Q est converti en bf16
-            // comme pour le d256 ; un K/V f32 garde le Steel (pas de TF32).
+            // The NAX reads Q, K and V in the same type: Q is converted to bf16
+            // as for d256; an f32 K/V keeps the Steel (no TF32).
             let q_len = checked_len(spec.seq, spec.q_heads * spec.head_dim, "nax sinks q")?;
             let q_bf16 = self.private_bf16_buffer(q_len, "prefill_attn_nax_q_bf16")?;
             self.encode_f32_to_bf16(encoder, q_buffer, &q_bf16, q_len)?;
@@ -1630,9 +1631,9 @@ impl MetalExecutor {
             );
             encoder.set_buffer(7, Some(sinks_buffer), 0);
             if let Some(window) = spec.window {
-                // Le pipeline fenêtré est compilé avec la constante 305 :
-                // fenêtre relative au buffer K/V, comme `qL_off` (F6).
-                let window = checked_i32(window, "nax sinks fenêtre")?;
+                // The windowed pipeline is compiled with constant 305:
+                // window relative to the K/V buffer, like `qL_off` (F6).
+                let window = checked_i32(window, "nax sinks window")?;
                 encoder.set_bytes(
                     9,
                     std::mem::size_of::<i32>() as NSUInteger,
@@ -1640,8 +1641,8 @@ impl MetalExecutor {
                 );
             }
             profile_dispatch();
-            // Grille `(NQ, H)` seulement : `attention_nax` ignore la constante
-            // 304, `NAX_SINK_ATTN_D128.head_major` reste faux.
+            // `(NQ, H)` grid only: `attention_nax` ignores constant 304,
+            // `NAX_SINK_ATTN_D128.head_major` stays false.
             encoder.dispatch_thread_groups(
                 MTLSize::new(grid_rows, grid_heads, 1),
                 MTLSize::new(32, nax.shape.simdgroups, 1),
@@ -1676,8 +1677,8 @@ impl MetalExecutor {
                 std::mem::size_of::<SteelAttnParams>() as NSUInteger,
                 (&params as *const SteelAttnParams).cast::<c_void>(),
             );
-            // Le template amorce chaque ligne à `max = log2(e)·sink`, `somme = 1`
-            // (softmax en base 2) : le sink compte une fois, sans valeur.
+            // The template seeds each row at `max = log2(e)*sink`, `sum = 1`
+            // (base-2 softmax): the sink counts once, with no value.
             encoder.set_buffer(7, Some(sinks_buffer), 0);
             profile_dispatch();
             encoder.dispatch_thread_groups(
@@ -1732,17 +1733,17 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Attention causale d'un morceau de prefill : les `spec.seq` requêtes sont
-    /// les dernières des `kv_rows` clés déjà écrites dans `k_buffer`/`v_buffer`.
-    /// Le scratch bf16 du NAX est dimensionné sur `kv_capacity` pour rester une
-    /// seule entrée du cache de scratch d'un morceau à l'autre. Sans `bf16_kv`,
-    /// tout le préfixe y est reconverti à chaque morceau (O(morceaux²) octets) ;
-    /// avec, le NAX lit ce miroir bf16 que l'appelant tient à jour sur
-    /// `kv_rows` lignes (`SARAGOSSA_RUST_PREFILL_KV_BF16_MIRROR`).
+    /// Causal attention of a prefill chunk: the `spec.seq` queries are the last of
+    /// the `kv_rows` keys already written into `k_buffer`/`v_buffer`.
+    /// The NAX bf16 scratch is sized on `kv_capacity` to stay a single entry of
+    /// the scratch cache from one chunk to the next. Without `bf16_kv`, the whole
+    /// prefix is reconverted there at each chunk (O(chunks^2) bytes); with it,
+    /// the NAX reads this bf16 mirror, which the caller keeps up to date over
+    /// `kv_rows` rows (`SARAGOSSA_RUST_PREFILL_KV_BF16_MIRROR`).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la forme sort du périmètre Steel/NAX d128/d256.
+    /// Returns an error if the shape is outside the Steel/NAX d128/d256 scope.
     pub(super) fn encode_causal_attention_prefill_chunk(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1772,14 +1773,14 @@ impl MetalExecutor {
             )?
         {
             return Err(InferError::Config(format!(
-                "prefill par morceaux hors périmètre Steel/NAX d128/d256 (q={} kv={kv_rows}/{kv_capacity})",
+                "chunked prefill outside the Steel/NAX d128/d256 scope (q={} kv={kv_rows}/{kv_capacity})",
                 spec.seq
             )));
         }
         Ok(())
     }
 
-    /// Indique si l'attention par morceaux est disponible pour cette forme.
+    /// Tells whether chunked attention is available for this shape.
     pub(super) fn causal_attention_prefill_chunk_supported(
         &self,
         spec: PrefillAttentionSpec,
@@ -1792,7 +1793,7 @@ impl MetalExecutor {
                 || (spec.head_dim == 256 && self.causal_attention_prefill_steel_d256_f32.is_some()))
     }
 
-    /// Le lecteur bf16 doit correspondre à la dimension de la couche.
+    /// The bf16 reader must match the layer dimension.
     pub(super) fn causal_attention_prefill_nax(
         &self,
         spec: PrefillAttentionSpec,
@@ -1830,9 +1831,9 @@ impl MetalExecutor {
         bf16_kv: Option<[&BufferRef; 2]>,
         allow_nax: bool,
     ) -> Result<bool> {
-        // NOTE: le seuil seq > 256 est un choix de perf du prefill en un bloc ;
-        // Un morceau passe toujours par le Steel/NAX, y compris le premier
-        // (kv_rows == seq) : sa capacité couvre aussi les morceaux suivants.
+        // NOTE: the seq > 256 threshold is a perf choice of the single-block
+        // prefill; a chunk always goes through the Steel/NAX, including the first
+        // (kv_rows == seq): its capacity also covers the following chunks.
         let in_scope = if kv_rows > spec.seq || kv_capacity > spec.seq {
             prefill_attn_steel_shape_supported(spec)
         } else {
@@ -1841,8 +1842,8 @@ impl MetalExecutor {
         if !crate::runtime_flags::prefill_attn_steel_d256_enabled() || !in_scope {
             return Ok(false);
         }
-        // NAX (accélérateurs neuronaux) d'abord : Q/K/V convertis en bf16 comme
-        // chez MLX ; lire du f32 (TF32) est plus lent que le Steel f32.
+        // NAX (neural accelerators) first: Q/K/V converted to bf16 as in
+        // MLX; reading f32 (TF32) is slower than the f32 Steel.
         let nax_q;
         let nax_kv;
         let (pipeline, block_q, block_k, threads_y, q_in, k_in, v_in, head_major) = match self
@@ -1853,13 +1854,13 @@ impl MetalExecutor {
                 let q_len = checked_len(spec.seq, spec.q_heads * spec.head_dim, "nax q")?;
                 let q_bf16 = self.private_bf16_buffer(q_len, "prefill_attn_nax_q_bf16")?;
                 self.encode_f32_to_bf16(encoder, q_buffer, &q_bf16, q_len)?;
-                // Miroir bf16 tenu à jour par l'appelant : seul Q est converti.
+                // bf16 mirror kept up to date by the caller: only Q is converted.
                 let [k_bf16, v_bf16] = match bf16_kv {
                     Some(mirror) => mirror,
                     None => {
                         let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "nax kv_dim")?;
                         let kv_len = checked_len(kv_rows, kv_dim, "nax kv")?;
-                        let kv_capacity_len = checked_len(kv_capacity, kv_dim, "nax kv capacité")?;
+                        let kv_capacity_len = checked_len(kv_capacity, kv_dim, "nax kv capacity")?;
                         nax_kv = [
                             self.private_bf16_buffer(kv_capacity_len, "prefill_attn_nax_k_bf16")?,
                             self.private_bf16_buffer(kv_capacity_len, "prefill_attn_nax_v_bf16")?,
@@ -1882,7 +1883,7 @@ impl MetalExecutor {
                 )
             }
             None => {
-                // Le Steel f32 existant est spécialisé d256 ; d128 reprend le naïf.
+                // The existing f32 Steel is specialized for d256; d128 falls back to the naive kernel.
                 if crate::runtime_flags::decision_noncausal() {
                     return Ok(false);
                 }
@@ -1964,11 +1965,11 @@ impl MetalExecutor {
         )? {
             return Ok(());
         }
-        // Limites du repli f32 uniquement : le Steel d64 accepte aussi les
-        // séquences longues des autres utilisateurs de l'attention non causale.
+        // Limits of the f32 fallback only: the d64 Steel also accepts the long
+        // sequences of the other users of the non-causal attention.
         if spec.seq == 0 || spec.seq > 2048 || spec.head_dim == 0 || spec.head_dim > 256 {
             return Err(InferError::Dimension(
-                "attention non causale f32 : seq 1..=2048 et head_dim 1..=256 requis".into(),
+                "non-causal f32 attention: seq 1..=2048 and head_dim 1..=256 required".into(),
             ));
         }
         let dims = [
@@ -1996,9 +1997,9 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Attention non causale où seules les `key_rows` premières clés comptent :
-    /// les clés de queue sont masquées, toutes les requêtes restent calculées
-    /// (trame de remplissage finale de la diarisation). Exige le Steel d64.
+    /// Non-causal attention where only the first `key_rows` keys count: the
+    /// trailing keys are masked, all queries are still computed (final padding
+    /// frame of the diarization). Requires the d64 Steel.
     #[cfg(any(feature = "stt", feature = "diar"))]
     #[expect(clippy::too_many_arguments, reason = "buffers d'attention + spec")]
     pub(super) fn encode_noncausal_attention_prefill_keys(
@@ -2034,7 +2035,7 @@ impl MetalExecutor {
             )?
         {
             return Err(InferError::Config(format!(
-                "attention à clés masquées : Steel d64 et 1..={} clés requis, reçu {key_rows}",
+                "masked-key attention: Steel d64 and 1..={} keys required, got {key_rows}",
                 spec.seq
             )));
         }
@@ -2067,8 +2068,8 @@ impl MetalExecutor {
             "steel attention",
         )?;
         if key_rows < spec.seq {
-            // Sans masque causal, `qL_off` est ignoré : réduire kL borne la
-            // boucle des clés et masque le reste du dernier bloc (`kL_rem`).
+            // Without a causal mask, `qL_off` is ignored: reducing kL bounds the
+            // key loop and masks the rest of the last block (`kL_rem`).
             params.k_l = checked_i32(key_rows, "steel attention kL")?;
             params.n_k = checked_i32(key_rows.div_ceil(STEEL_ATTN_BK), "steel attention")?;
             params.n_k_aligned = checked_i32(key_rows / STEEL_ATTN_BK, "steel attention")?;
@@ -2100,12 +2101,12 @@ impl MetalExecutor {
 
 pub(super) fn checked_i32(value: usize, label: &'static str) -> Result<i32> {
     i32::try_from(value)
-        .map_err(|_| InferError::Dimension(format!("{label}={value} depasse la capacite i32")))
+        .map_err(|_| InferError::Dimension(format!("{label}={value} exceeds the i32 capacity")))
 }
 
 pub(super) fn checked_i64(value: usize) -> Result<i64> {
     i64::try_from(value)
-        .map_err(|_| InferError::Dimension(format!("{value} depasse la capacite i64")))
+        .map_err(|_| InferError::Dimension(format!("{value} exceeds the i64 capacity")))
 }
 
 pub(super) fn steel_attn_params(
@@ -2123,7 +2124,7 @@ pub(super) fn steel_attn_params(
     }
     if spec.kv_heads == 0 || spec.q_heads == 0 || !spec.q_heads.is_multiple_of(spec.kv_heads) {
         return Err(InferError::Dimension(format!(
-            "{label} heads invalides q_heads={} kv_heads={}",
+            "{label} invalid heads q_heads={} kv_heads={}",
             spec.q_heads, spec.kv_heads
         )));
     }
@@ -2148,7 +2149,7 @@ pub(super) fn steel_attn_params(
         n_k_aligned: checked_i32(n_k_aligned, label)?,
         q_l_rem: checked_i32(spec.seq - n_q_aligned * block_q, label)?,
         k_l_rem: checked_i32(kv_rows - n_k_aligned * block_k, label)?,
-        // Convention MLX : les requêtes sont alignées sur la fin des clés.
+        // MLX convention: the queries are aligned to the end of the keys.
         q_l_off: checked_i32(kv_rows - spec.seq, label)?,
         q_strides: [
             checked_i64(checked_len(
@@ -2192,7 +2193,7 @@ pub(super) fn steel_attn_params(
 pub(super) fn causal_prefill_scale_params(spec: PrefillAttentionSpec) -> Result<[f32; 2]> {
     if !spec.attn_scalar.is_finite() || spec.attn_scalar <= 0.0 {
         return Err(InferError::Dimension(format!(
-            "attention attn_scalar={} invalide",
+            "attention attn_scalar={} invalid",
             spec.attn_scalar
         )));
     }

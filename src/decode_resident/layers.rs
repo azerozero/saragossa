@@ -1,4 +1,4 @@
-//! Encodage des couches full-attn, linear-attn et MoE résidentes.
+//! Encoding of the resident full-attn, linear-attn and MoE layers.
 
 use super::gpu_position::{rope_dims_param, GpuPosition, GpuPositionRows};
 use super::utils::{byte_offset_f32, full_rows_fused_enabled};
@@ -6,8 +6,8 @@ use super::*;
 
 #[cfg(test)]
 thread_local! {
-    /// Couches decode passées par le QKV concaténé sans porte de sortie :
-    /// prouve aux tests flint que le chemin est emprunté.
+    /// Decode layers that went through the concatenated QKV without an output gate:
+    /// proves to the flint tests that the path is taken.
     pub(crate) static QKV_CONCAT_NO_GATE_HITS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -24,7 +24,7 @@ impl DecodeResidentState {
     ) -> Result<()> {
         if !attn_scalar.is_finite() || attn_scalar <= 0.0 {
             return Err(InferError::Config(format!(
-                "scalaire d'attention résident invalide: {attn_scalar}"
+                "invalid resident attention scalar: {attn_scalar}"
             )));
         }
         let scale = ((head_dim as f32) / attn_scalar).sqrt();
@@ -41,31 +41,31 @@ impl DecodeResidentState {
         Ok(())
     }
 
-    /// Encode UNE couche full-attn (decode résident 1c) à la position
-    /// `dims.position` dans l'encoder PARTAGÉ : `layer_in [hidden]` → `layer_out
-    /// [hidden]`, sans commit ni readback. Reproduit entièrement sur GPU le couple
-    /// `full_attention_context_cached` puis `full_attention_tail_moe_shared`
+    /// Encodes ONE full-attn layer (resident decode 1c) at position
+    /// `dims.position` in the SHARED encoder: `layer_in [hidden]` → `layer_out
+    /// [hidden]`, with no commit or readback. Reproduces entirely on the GPU the pair
+    /// `full_attention_context_cached` then `full_attention_tail_moe_shared`
     /// (modules `decoder` / `metal_backend`).
     ///
-    /// Data flow (gotchas 1c) : (a) `attn_output_gate=true` → q_proj sort `2·q_dim`,
-    /// split_q_gate AVANT le RoPE ; (b) norm+RoPE À LA POSITION du token
-    /// ([`Self::encode_rms_norm_rope_decode`]), pas le prefill ; (c) append KV
-    /// device puis attention dans le même encoder (R3, hazard-tracked) ; (d) gate
-    /// de sortie APRÈS l'attention ; (e) le tail fusionne résiduel + post-norm +
-    /// MoE + shared-expert vers `layer_out`. AUCUN chemin CPU au milieu (MAJEUR 6,
-    /// garde-fou `supports_resident_full_decode` en amont).
+    /// Data flow (1c gotchas): (a) `attn_output_gate=true` → q_proj outputs `2·q_dim`,
+    /// split_q_gate BEFORE the RoPE; (b) norm+RoPE AT THE token's POSITION
+    /// ([`Self::encode_rms_norm_rope_decode`]), not the prefill one; (c) device KV append
+    /// then attention in the same encoder (R3, hazard-tracked); (d) output gate
+    /// AFTER the attention; (e) the tail fuses residual + post-norm +
+    /// MoE + shared-expert into `layer_out`. NO CPU path in the middle (MAJOR 6,
+    /// `supports_resident_full_decode` guard upstream).
     ///
-    /// Liveness (R1) : les bails scratch sont loués au pool de l'arène et droppés
-    /// en fin de couche ; le pool POSSÈDE les buffers (vivants jusqu'au wait), la
-    /// couche suivante réutilise les slots, le hazard-tracking ordonne la
-    /// réutilisation (prouvé micro-jalon `resident_scratch_drop_reuse_within_one_encoder`).
+    /// Liveness (R1): the scratch leases are rented from the arena pool and dropped
+    /// at the end of the layer; the pool OWNS the buffers (alive until the wait), the
+    /// next layer reuses the slots, hazard tracking orders the
+    /// reuse (proven by micro-milestone `resident_scratch_drop_reuse_within_one_encoder`).
     ///
     /// # Errors
     ///
-    /// Propage toute erreur d'encodage (dimension, overflow KV, Metal).
+    /// Propagates any encoding error (dimension, KV overflow, Metal).
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow d'une couche : exécuteur + KV + poids + dims + ping-pong"
+        reason = "layer data flow: executor + KV + weights + dims + ping-pong"
     )]
     pub(crate) fn encode_full_attn_layer(
         &self,
@@ -82,25 +82,25 @@ impl DecodeResidentState {
         let q_dim = dims
             .q_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn q_dim overflows".to_string()))?;
         let kv_dim = dims
             .kv_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn kv_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn kv_dim overflows".to_string()))?;
         let q_gate_dim = q_dim
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("full-attn q_gate_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn q_gate_dim overflows".to_string()))?;
         let score_cells = dims
             .q_heads
             .checked_mul(kv.capacity())
-            .ok_or_else(|| InferError::Dimension("full-attn scores débordent".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn scores overflow".to_string()))?;
 
-        // Scratch d'UNE couche (loué, réutilisé sur toutes les couches — R1).
+        // Scratch of ONE layer (leased, reused across all layers — R1).
         let normed = self.scratch().lease(hidden, GpuElement::F32)?;
         let qkv_proj_dim = q_gate_dim
             .checked_add(kv_dim)
             .and_then(|value| value.checked_add(kv_dim))
-            .ok_or_else(|| InferError::Dimension("full-attn qkv concat déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn qkv concat overflows".to_string()))?;
         let qkv_proj_out = self.scratch().lease(qkv_proj_dim, GpuElement::F32)?;
         let q_proj_out = self.scratch().lease(q_gate_dim, GpuElement::F32)?;
         let k_raw = self.scratch().lease(kv_dim, GpuElement::F32)?;
@@ -116,7 +116,7 @@ impl DecodeResidentState {
         let summed = self.scratch().lease(hidden, GpuElement::F32)?;
         let post_normed = self.scratch().lease(hidden, GpuElement::F32)?;
 
-        // Projections concaténées Q (gated → 2·q_dim), K, V.
+        // Concatenated Q (gated → 2·q_dim), K, V projections.
         let mut qkv_concat_used = false;
         if let Some(qkv_proj) = weights.qkv_proj {
             qkv_concat_used = executor
@@ -219,7 +219,7 @@ impl DecodeResidentState {
                 )?;
             }
         }
-        // norm + RoPE à la POSITION du token (single-query)
+        // norm + RoPE AT the token's POSITION (single-query)
         self.encode_rms_norm_rope_decode_with_offset(
             encoder,
             q_raw.tensor().buffer(),
@@ -246,7 +246,7 @@ impl DecodeResidentState {
             let k_offset = byte_offset_f32(q_gate_dim, "full-attn k offset")?;
             let v_offset = byte_offset_f32(
                 q_gate_dim.checked_add(kv_dim).ok_or_else(|| {
-                    InferError::Dimension("full-attn v offset déborde".to_string())
+                    InferError::Dimension("full-attn v offset overflows".to_string())
                 })?,
                 "full-attn v offset",
             )?;
@@ -303,7 +303,7 @@ impl DecodeResidentState {
             )?
             .is_some();
         if !o_proj_fused {
-            // gate de sortie APRÈS l'attention
+            // output gate AFTER the attention
             self.encode_attn_gate(
                 encoder,
                 ctx.tensor().buffer(),
@@ -311,7 +311,7 @@ impl DecodeResidentState {
                 gated_ctx.tensor().buffer(),
                 q_dim,
             )?;
-            // tail : o_proj + résiduel+post_norm fusionnés + MoE+shared, vers layer_out
+            // tail: o_proj + fused residual+post_norm + MoE+shared, into layer_out
             executor.encode_matmul_weight_buffers(
                 encoder,
                 gated_ctx.tensor().buffer(),
@@ -375,23 +375,23 @@ impl DecodeResidentState {
                 weights.top_k,
             )?;
         }
-        // Bails droppés ICI (fin de couche) ; pool propriétaire → buffers vivants
-        // jusqu'au wait, slots réutilisés par la couche suivante (R1).
+        // Leases dropped HERE (end of layer); owning pool → buffers alive
+        // until the wait, slots reused by the next layer (R1).
         Ok(())
     }
 
-    /// Encode UNE couche full-attn MoE routed-only dans l'encoder partagé.
+    /// Encodes ONE full-attn MoE routed-only layer in the shared encoder.
     ///
-    /// Le préfixe attention/KV est identique au chemin shared+routed ; seul le
-    /// tail MoE appelle le sous-ensemble routed sans shared-expert.
+    /// The attention/KV prefix is identical to the shared+routed path; only the
+    /// MoE tail calls the routed subset without the shared expert.
     ///
-    /// Contrairement aux variantes shared et dense, ce chemin ne porte pas les
-    /// poids Q/K/V séparés : le setup routed-only échoue avant l'encodage si le
-    /// QKV concaténé n'est pas disponible, puis le decode retombe sur le chemin
+    /// Unlike the shared and dense variants, this path does not carry the
+    /// separate Q/K/V weights: the routed-only setup fails before encoding if the
+    /// concatenated QKV is not available, then decode falls back to the
     /// per-op global.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow d'une couche : exécuteur + KV + poids + dims + ping-pong"
+        reason = "layer data flow: executor + KV + weights + dims + ping-pong"
     )]
     pub(crate) fn encode_full_attn_routed_layer(
         &self,
@@ -408,28 +408,28 @@ impl DecodeResidentState {
         let q_dim = dims
             .q_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn routed q_dim déborde".to_string()))?;
-        let kv_dim = dims
-            .kv_heads
-            .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn routed kv_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn routed q_dim overflows".to_string()))?;
+        let kv_dim = dims.kv_heads.checked_mul(dims.head_dim).ok_or_else(|| {
+            InferError::Dimension("full-attn routed kv_dim overflows".to_string())
+        })?;
         let q_proj_dim = if dims.attn_output_gate {
             q_dim.checked_mul(2).ok_or_else(|| {
-                InferError::Dimension("full-attn routed q_gate_dim déborde".to_string())
+                InferError::Dimension("full-attn routed q_gate_dim overflows".to_string())
             })?
         } else {
             q_dim
         };
-        let score_cells = dims.q_heads.checked_mul(kv.capacity()).ok_or_else(|| {
-            InferError::Dimension("full-attn routed scores débordent".to_string())
-        })?;
+        let score_cells = dims
+            .q_heads
+            .checked_mul(kv.capacity())
+            .ok_or_else(|| InferError::Dimension("full-attn routed scores overflow".to_string()))?;
 
         let normed = self.scratch().lease(hidden, GpuElement::F32)?;
         let qkv_proj_dim = q_proj_dim
             .checked_add(kv_dim)
             .and_then(|value| value.checked_add(kv_dim))
             .ok_or_else(|| {
-                InferError::Dimension("full-attn routed qkv concat déborde".to_string())
+                InferError::Dimension("full-attn routed qkv concat overflows".to_string())
             })?;
         let qkv_proj_out = self.scratch().lease(qkv_proj_dim, GpuElement::F32)?;
         let q_raw = self.scratch().lease(q_dim, GpuElement::F32)?;
@@ -526,7 +526,7 @@ impl DecodeResidentState {
         let k_offset = byte_offset_f32(q_proj_dim, "full-attn routed k offset")?;
         let v_offset = byte_offset_f32(
             q_proj_dim.checked_add(kv_dim).ok_or_else(|| {
-                InferError::Dimension("full-attn routed v offset déborde".to_string())
+                InferError::Dimension("full-attn routed v offset overflows".to_string())
             })?,
             "full-attn routed v offset",
         )?;
@@ -685,17 +685,17 @@ impl DecodeResidentState {
                 weights.top_k,
             ),
             _ => Err(InferError::Config(
-                "normes feed-forward Gemma résidentes partielles".to_string(),
+                "resident Gemma feed-forward norms are partial".to_string(),
             )),
         }
     }
 
-    /// Encode UNE couche full-attn DENSE (decode résident 1c) dans l'encoder
-    /// partagé. Le préfixe attention/KV est identique au chemin MoE, mais le tail
-    /// exécute un MLP dense `gate/up/down` puis ajoute le résiduel `summed`.
+    /// Encodes ONE DENSE full-attn layer (resident decode 1c) in the
+    /// shared encoder. The attention/KV prefix is identical to the MoE path, but the tail
+    /// runs a dense `gate/up/down` MLP then adds the `summed` residual.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow d'une couche : exécuteur + KV + poids + dims + ping-pong"
+        reason = "layer data flow: executor + KV + weights + dims + ping-pong"
     )]
     pub(crate) fn encode_full_attn_dense_layer(
         &self,
@@ -712,14 +712,14 @@ impl DecodeResidentState {
         let q_dim = dims
             .q_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn dense q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn dense q_dim overflows".to_string()))?;
         let kv_dim = dims
             .kv_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn dense kv_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn dense kv_dim overflows".to_string()))?;
         let q_proj_dim = if dims.attn_output_gate {
             q_dim.checked_mul(2).ok_or_else(|| {
-                InferError::Dimension("full-attn dense q_gate_dim déborde".to_string())
+                InferError::Dimension("full-attn dense q_gate_dim overflows".to_string())
             })?
         } else {
             q_dim
@@ -728,12 +728,12 @@ impl DecodeResidentState {
             .checked_add(kv_dim)
             .and_then(|value| value.checked_add(kv_dim))
             .ok_or_else(|| {
-                InferError::Dimension("full-attn dense qkv concat déborde".to_string())
+                InferError::Dimension("full-attn dense qkv concat overflows".to_string())
             })?;
         let score_cells = dims
             .q_heads
             .checked_mul(kv.capacity())
-            .ok_or_else(|| InferError::Dimension("full-attn dense scores débordent".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn dense scores overflow".to_string()))?;
 
         let normed = self.scratch().lease(hidden, GpuElement::F32)?;
         let qkv_proj_out = self.scratch().lease(qkv_proj_dim, GpuElement::F32)?;
@@ -832,7 +832,7 @@ impl DecodeResidentState {
                     )?;
                     if projected != qkv_proj_dim {
                         return Err(InferError::Dimension(format!(
-                            "full-attn dense qkv sort {projected}, attendu {qkv_proj_dim}"
+                            "full-attn dense qkv yields {projected}, expected {qkv_proj_dim}"
                         )));
                     }
                     #[cfg(test)]
@@ -909,15 +909,15 @@ impl DecodeResidentState {
             dims.head_dim,
             dims.attn_scalar,
         )?;
-        // Sources K/V du token : sous-vues du QKV concaténé ou projections
-        // séparées ; V normé d'abord (indépendant de la rotation de K).
+        // K/V sources of the token: sub-views of the concatenated QKV or separate
+        // projections; V normed first (independent of the K rotation).
         let (k_source, k_offset, v_offset) = if qkv_concat_used {
             (
                 qkv_proj_out.tensor().buffer(),
                 byte_offset_f32(q_proj_dim, "full-attn dense k offset")?,
                 byte_offset_f32(
                     q_proj_dim.checked_add(kv_dim).ok_or_else(|| {
-                        InferError::Dimension("full-attn dense v offset déborde".to_string())
+                        InferError::Dimension("full-attn dense v offset overflows".to_string())
                     })?,
                     "full-attn dense v offset",
                 )?,
@@ -951,9 +951,9 @@ impl DecodeResidentState {
         } else {
             (v_raw.tensor().buffer(), 0)
         };
-        // TODO: élargir l'append fusionné à Qwen et Gemma (value_norm, V séparé,
-        // K=V) après un A/B intégré aux dimensions réelles ; seul flint (sinks)
-        // est prouvé sur poids réels.
+        // TODO: widen the fused append to Qwen and Gemma (value_norm, separate V,
+        // K=V) after an integrated A/B at the real dimensions; only flint (sinks)
+        // is proven on real weights.
         let fused = if kv.has_sinks() {
             kv.encode_rope_append_kv(
                 encoder,
@@ -1103,9 +1103,9 @@ impl DecodeResidentState {
                     },
                 ),
             (None, None) => {
-                // flint : résiduel + routé sigmoïde, puis l'expert partagé sans
-                // gate ajouté par le tail dense (score 1,0) — même somme que
-                // l'oracle CPU, à l'ordre d'accumulation f32 près.
+                // flint: residual + sigmoid-routed, then the shared expert without
+                // gate added by the dense tail (score 1.0), the same sum as
+                // the CPU oracle, up to the f32 accumulation order.
                 let routed = match weights.sigmoid_moe {
                     Some((moe, top_k)) => {
                         let routed = self.scratch().lease(hidden, GpuElement::F32)?;
@@ -1141,19 +1141,19 @@ impl DecodeResidentState {
                 )
             }
             _ => Err(InferError::Config(
-                "normes feed-forward Gemma résidentes partielles".to_string(),
+                "resident Gemma feed-forward norms are partial".to_string(),
             )),
         }
     }
 
-    /// Encode une couche full-attn DENSE sur `rows` positions contiguës.
+    /// Encodes a DENSE full-attn layer over `rows` contiguous positions.
     ///
-    /// Les projections QKV/O et le MLP dense sont batchés. Le RoPE, l'append KV
-    /// et l'attention restent strictement ordonnés par position pour préserver le
-    /// masque causal et l'état KV résident.
+    /// The QKV/O projections and the dense MLP are batched. The RoPE, the KV append
+    /// and the attention stay strictly ordered by position to preserve the
+    /// causal mask and the resident KV state.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow batché d'une couche full-attn dense"
+        reason = "batched data flow of a dense full-attn layer"
     )]
     pub(crate) fn encode_full_attn_dense_layer_rows(
         &self,
@@ -1177,18 +1177,18 @@ impl DecodeResidentState {
         )
     }
 
-    /// Encode une couche full-attn MoE shared (Qwen3.5/3.6 MoE) sur `rows`
-    /// positions contiguës : attention en lignes du chemin dense (porte de
-    /// sortie), puis queue MoE shared en lignes. `rows == 1` délègue au
-    /// mono-ligne [`Self::encode_full_attn_layer`], comme le chemin dense.
+    /// Encodes a shared full-attn MoE layer (Qwen3.5/3.6 MoE) over `rows`
+    /// contiguous positions: row-wise attention of the dense path (output
+    /// gate), then row-wise shared MoE tail. `rows == 1` delegates to the
+    /// single-row [`Self::encode_full_attn_layer`], like the dense path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur des normes feed-forward Gemma (hors périmètre) ou
-    /// si l'encodage échoue.
+    /// Returns an error on Gemma feed-forward norms (out of scope) or
+    /// if encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow batché d'une couche full-attn MoE"
+        reason = "batched data flow of a full-attn MoE layer"
     )]
     pub(crate) fn encode_full_attn_moe_layer_rows(
         &self,
@@ -1209,12 +1209,12 @@ impl DecodeResidentState {
         }
         if weights.pre_feedforward_norm.is_some() || weights.post_feedforward_norm.is_some() {
             return Err(InferError::Config(
-                "full-attn MoE batché sans normes feed-forward Gemma".to_string(),
+                "batched full-attn MoE without Gemma feed-forward norms".to_string(),
             ));
         }
-        // NOTE: poids de remplissage. gate/up/down et `tail_score` ne servent qu'à
-        // la queue dense, que `shared_moe` remplace : `o_proj` et `input_norm`
-        // tiennent leur place sans jamais être lus à ce titre.
+        // NOTE: filler weights. gate/up/down and `tail_score` only serve the
+        // dense tail, which `shared_moe` replaces: `o_proj` and `input_norm`
+        // hold their place without ever being read as such.
         let attention = FullAttnDenseLayerWeights {
             rope_frequencies: weights.rope_frequencies,
             input_norm: weights.input_norm,
@@ -1253,20 +1253,20 @@ impl DecodeResidentState {
         )
     }
 
-    /// Variante de [`Self::encode_full_attn_dense_layer_rows`] dont la position est
-    /// lue sur GPU : ligne `row` rotée et écrite à `ctrl[slot] + row`, attention sur
-    /// `ctrl[slot] + row + 1` lignes. `dims.position` et `kv.len()` sont ignorés ;
-    /// `kv.len()` n'est pas modifié (resync `kv.truncate(...)` après le bloc).
-    /// Préconditions (sinon `Err` avant tout dispatch, repli appelant) : KV f32,
+    /// Variant of [`Self::encode_full_attn_dense_layer_rows`] whose position is
+    /// read on the GPU: row `row` rotated and written at `ctrl[slot] + row`, attention over
+    /// `ctrl[slot] + row + 1` rows. `dims.position` and `kv.len()` are ignored;
+    /// `kv.len()` is not modified (resync `kv.truncate(...)` after the block).
+    /// Preconditions (otherwise `Err` before any dispatch, caller falls back): f32 KV,
     /// `dims.window_start == 0`, `max_position + rows <= kv.capacity()`,
-    /// `rows <= GPU_POSITION_MAX_ROWS`, `attn_output_gate`. Ni commit ni wait.
+    /// `rows <= GPU_POSITION_MAX_ROWS`, `attn_output_gate`. No commit or wait.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une précondition échoue ou si l'encodage échoue.
+    /// Returns an error if a precondition fails or if encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow batché d'une couche full-attn dense + position GPU"
+        reason = "batched data flow of a dense full-attn layer + GPU position"
     )]
     pub(crate) fn encode_full_attn_dense_layer_rows_gpu_position(
         &self,
@@ -1296,7 +1296,7 @@ impl DecodeResidentState {
         )
     }
 
-    /// Append K/V d'une ligne : position GPU si `gpu_rows`, sinon `len` hôte.
+    /// K/V append of one row: GPU position if `gpu_rows`, otherwise host `len`.
     fn encode_append_kv_row(
         encoder: &ComputeCommandEncoderRef,
         kv: &mut FullAttentionMetalState,
@@ -1316,7 +1316,7 @@ impl DecodeResidentState {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow batché d'une couche full-attn dense"
+        reason = "batched data flow of a dense full-attn layer"
     )]
     fn encode_full_attn_dense_layer_rows_impl(
         &self,
@@ -1334,53 +1334,53 @@ impl DecodeResidentState {
     ) -> Result<()> {
         let hidden = dims.hidden;
         let q_dim = dims.q_heads.checked_mul(dims.head_dim).ok_or_else(|| {
-            InferError::Dimension("full-attn dense rows q_dim déborde".to_string())
+            InferError::Dimension("full-attn dense rows q_dim overflows".to_string())
         })?;
         let kv_dim = dims.kv_heads.checked_mul(dims.head_dim).ok_or_else(|| {
-            InferError::Dimension("full-attn dense rows kv_dim déborde".to_string())
+            InferError::Dimension("full-attn dense rows kv_dim overflows".to_string())
         })?;
         let q_proj_dim = if dims.attn_output_gate {
             q_dim.checked_mul(2).ok_or_else(|| {
-                InferError::Dimension("full-attn dense rows q_gate_dim déborde".to_string())
+                InferError::Dimension("full-attn dense rows q_gate_dim overflows".to_string())
             })?
         } else {
             q_dim
         };
         if !dims.attn_output_gate {
             return Err(InferError::Config(
-                "full-attn dense batché attend attn_output_gate=true".to_string(),
+                "batched dense full-attn expects attn_output_gate=true".to_string(),
             ));
         }
         if weights.sigmoid_moe.is_some() {
             return Err(InferError::Config(
-                "full-attn dense batché sans MoE sigmoïde (flint)".to_string(),
+                "batched dense full-attn without sigmoid MoE (flint)".to_string(),
             ));
         }
         let qkv_proj_dim = q_proj_dim
             .checked_add(kv_dim)
             .and_then(|value| value.checked_add(kv_dim))
             .ok_or_else(|| {
-                InferError::Dimension("full-attn dense rows qkv concat déborde".to_string())
+                InferError::Dimension("full-attn dense rows qkv concat overflows".to_string())
             })?;
         let batch_hidden = rows.checked_mul(hidden).ok_or_else(|| {
-            InferError::Dimension("full-attn dense rows hidden déborde".to_string())
+            InferError::Dimension("full-attn dense rows hidden overflows".to_string())
         })?;
-        let batch_qkv = rows
-            .checked_mul(qkv_proj_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn dense rows qkv déborde".to_string()))?;
+        let batch_qkv = rows.checked_mul(qkv_proj_dim).ok_or_else(|| {
+            InferError::Dimension("full-attn dense rows qkv overflows".to_string())
+        })?;
         let batch_q_proj = rows.checked_mul(q_proj_dim).ok_or_else(|| {
-            InferError::Dimension("full-attn dense rows q_proj déborde".to_string())
+            InferError::Dimension("full-attn dense rows q_proj overflows".to_string())
         })?;
-        let batch_kv = rows
-            .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn dense rows kv déborde".to_string()))?;
+        let batch_kv = rows.checked_mul(kv_dim).ok_or_else(|| {
+            InferError::Dimension("full-attn dense rows kv overflows".to_string())
+        })?;
         let batch_q = rows
             .checked_mul(q_dim)
-            .ok_or_else(|| InferError::Dimension("full-attn dense rows q déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("full-attn dense rows q overflows".to_string()))?;
         let score_cells = dims.q_heads.checked_mul(kv.capacity()).ok_or_else(|| {
-            InferError::Dimension("full-attn dense rows scores débordent".to_string())
+            InferError::Dimension("full-attn dense rows scores overflow".to_string())
         })?;
-        // Préconditions position GPU vérifiées ici, avant tout dispatch.
+        // GPU position preconditions checked here, before any dispatch.
         let gpu_rows = match gpu_position {
             Some(position) => Some(self.encode_gpu_position_rows(
                 encoder,
@@ -1414,9 +1414,9 @@ impl DecodeResidentState {
         let summed = self.scratch().lease(batch_hidden, GpuElement::F32)?;
         let post_normed = self.scratch().lease(batch_hidden, GpuElement::F32)?;
 
-        // Le mono fusionne la norme d'entrée au QKV concaténé (`qkv_split_rms`,
-        // réduction de `rms_norm_simd`) : toujours en MoE, avec gate de sortie en
-        // dense. On normalise comme lui pour garder ses bits.
+        // The mono path fuses the input norm into the concatenated QKV (`qkv_split_rms`,
+        // reduction of `rms_norm_simd`): always in MoE, with output gate in
+        // dense. We normalize like it does to keep its bits.
         let mono_tries_fused = shared_moe.is_some() || dims.attn_output_gate;
         let mono_fused_norm = weights
             .qkv_proj
@@ -1456,7 +1456,7 @@ impl DecodeResidentState {
             )?;
             if out_dim != qkv_proj_dim {
                 return Err(InferError::Dimension(format!(
-                    "full-attn dense rows qkv sort {out_dim}, attendu {qkv_proj_dim}"
+                    "full-attn dense rows qkv yields {out_dim}, expected {qkv_proj_dim}"
                 )));
             }
         } else {
@@ -1471,7 +1471,7 @@ impl DecodeResidentState {
             )?;
             if q_out_dim != q_proj_dim {
                 return Err(InferError::Dimension(format!(
-                    "full-attn dense rows q_proj sort {q_out_dim}, attendu {q_proj_dim}"
+                    "full-attn dense rows q_proj yields {q_out_dim}, expected {q_proj_dim}"
                 )));
             }
             let k_out_dim = executor.encode_matmul_weight_buffers(
@@ -1485,7 +1485,7 @@ impl DecodeResidentState {
             )?;
             if k_out_dim != kv_dim {
                 return Err(InferError::Dimension(format!(
-                    "full-attn dense rows k_proj sort {k_out_dim}, attendu {kv_dim}"
+                    "full-attn dense rows k_proj yields {k_out_dim}, expected {kv_dim}"
                 )));
             }
             let v_out_dim = executor.encode_matmul_weight_buffers(
@@ -1499,7 +1499,7 @@ impl DecodeResidentState {
             )?;
             if v_out_dim != kv_dim {
                 return Err(InferError::Dimension(format!(
-                    "full-attn dense rows v_proj sort {v_out_dim}, attendu {kv_dim}"
+                    "full-attn dense rows v_proj yields {v_out_dim}, expected {kv_dim}"
                 )));
             }
         }
@@ -1525,22 +1525,21 @@ impl DecodeResidentState {
 
         let k_base = q_proj_dim;
         let v_base = q_proj_dim.checked_add(kv_dim).ok_or_else(|| {
-            InferError::Dimension("full-attn dense rows v base déborde".to_string())
+            InferError::Dimension("full-attn dense rows v base overflows".to_string())
         })?;
-        // Chemin en lignes fusionné (position hôte, fenêtre pleine, sans norme V) :
-        // RoPE Q, RoPE K, append K, append V, attention → un dispatch chacun, écriture
-        // directe de `ctx[row]`. Sinon, boucle historique par ligne.
+        // Fused row-wise path (host position, full window, no V norm):
+        // RoPE Q, RoPE K, append K, append V, attention → one dispatch each, direct
+        // write of `ctx[row]`. Otherwise, historical per-row loop.
         let fused_rows = gpu_rows.is_none()
             && dims.window_start == 0
             && !weights.value_norm
             && full_rows_fused_enabled()
             && kv.rows_fused_supported();
-        // La boucle par ligne suppose une chaîne (position + ligne, causale) :
-        // refus plutôt qu'une attention fausse sous un arbre de vérification.
+        // The per-row loop assumes a chain (position + row, causal):
+        // reject rather than a wrong attention under a verification tree.
         if !fused_rows && crate::metal_backend::verify_tree().is_some() {
             return Err(InferError::Config(
-                "vérification en arbre: chemin full-attn en lignes fusionné indisponible"
-                    .to_string(),
+                "tree verification: fused row-wise full-attn path unavailable".to_string(),
             ));
         }
         if fused_rows {
@@ -1629,7 +1628,7 @@ impl DecodeResidentState {
         for row in 0..loop_rows {
             let q_row_offset = row
                 .checked_mul(q_dim)
-                .ok_or_else(|| InferError::Dimension("full-attn dense q row déborde".to_string()))
+                .ok_or_else(|| InferError::Dimension("full-attn dense q row overflows".to_string()))
                 .and_then(|offset| byte_offset_f32(offset, "full-attn dense q row offset"))?;
             let rope_q = match &gpu_rows {
                 Some(gpu_rows) => gpu_rows.rope_q(row),
@@ -1662,17 +1661,19 @@ impl DecodeResidentState {
             )?;
             let k_offset = if weights.qkv_proj.is_some() {
                 let qkv_row = row.checked_mul(qkv_proj_dim).ok_or_else(|| {
-                    InferError::Dimension("full-attn dense rows offset déborde".to_string())
+                    InferError::Dimension("full-attn dense rows offset overflows".to_string())
                 })?;
                 byte_offset_f32(
                     qkv_row.checked_add(k_base).ok_or_else(|| {
-                        InferError::Dimension("full-attn dense rows k offset déborde".to_string())
+                        InferError::Dimension("full-attn dense rows k offset overflows".to_string())
                     })?,
                     "full-attn dense rows k offset",
                 )?
             } else {
                 let k_row = row.checked_mul(kv_dim).ok_or_else(|| {
-                    InferError::Dimension("full-attn dense rows split k offset déborde".to_string())
+                    InferError::Dimension(
+                        "full-attn dense rows split k offset overflows".to_string(),
+                    )
                 })?;
                 byte_offset_f32(k_row, "full-attn dense rows split k offset")?
             };
@@ -1702,17 +1703,19 @@ impl DecodeResidentState {
             )?;
             let v_offset = if weights.qkv_proj.is_some() {
                 let qkv_row = row.checked_mul(qkv_proj_dim).ok_or_else(|| {
-                    InferError::Dimension("full-attn dense rows offset déborde".to_string())
+                    InferError::Dimension("full-attn dense rows offset overflows".to_string())
                 })?;
                 byte_offset_f32(
                     qkv_row.checked_add(v_base).ok_or_else(|| {
-                        InferError::Dimension("full-attn dense rows v offset déborde".to_string())
+                        InferError::Dimension("full-attn dense rows v offset overflows".to_string())
                     })?,
                     "full-attn dense rows v offset",
                 )?
             } else {
                 let v_row = row.checked_mul(kv_dim).ok_or_else(|| {
-                    InferError::Dimension("full-attn dense rows split v offset déborde".to_string())
+                    InferError::Dimension(
+                        "full-attn dense rows split v offset overflows".to_string(),
+                    )
                 })?;
                 byte_offset_f32(v_row, "full-attn dense rows split v offset")?
             };
@@ -1779,7 +1782,7 @@ impl DecodeResidentState {
             let gated_offset = row
                 .checked_mul(q_dim)
                 .ok_or_else(|| {
-                    InferError::Dimension("full-attn dense rows gated ctx déborde".to_string())
+                    InferError::Dimension("full-attn dense rows gated ctx overflows".to_string())
                 })
                 .and_then(|offset| {
                     byte_offset_f32(offset, "full-attn dense rows gated ctx offset")
@@ -1811,7 +1814,7 @@ impl DecodeResidentState {
         )?;
         if o_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "full-attn dense rows o_proj sort {o_dim}, attendu {hidden}"
+                "full-attn dense rows o_proj yields {o_dim}, expected {hidden}"
             )));
         }
         if weights.pre_feedforward_norm.is_some() {
@@ -1909,30 +1912,30 @@ impl DecodeResidentState {
                 weights.tail_score,
             ),
             _ => Err(InferError::Config(
-                "normes feed-forward Gemma résidentes partielles".to_string(),
+                "resident Gemma feed-forward norms are partial".to_string(),
             )),
         }
     }
 
-    /// Encode UNE couche linear-attn (decode résident 1c) dans l'encoder PARTAGÉ :
-    /// `layer_in [hidden]` → `layer_out [hidden]`, sans commit ni readback.
-    /// Reproduit `linear.forward_cached_with_runtime` + le tail MoE/shared
-    /// (decoder.rs) sur GPU : `rms_norm` → [`MetalExecutor::encode_linear_attn_resident`]
-    /// (conv/ssm résidents) → résiduel+post_norm fusionnés → MoE+shared vers
+    /// Encodes ONE linear-attn layer (resident decode 1c) in the SHARED encoder:
+    /// `layer_in [hidden]` → `layer_out [hidden]`, with no commit or readback.
+    /// Reproduces `linear.forward_cached_with_runtime` + the MoE/shared tail
+    /// (decoder.rs) on the GPU: `rms_norm` → [`MetalExecutor::encode_linear_attn_resident`]
+    /// (resident conv/ssm) → fused residual+post_norm → MoE+shared into
     /// `layer_out`.
     ///
-    /// MAJEUR 5 (race SSM) : le kernel `linear_attn_gated_delta_f32` partitionne
-    /// l'état SSM par cellule (un bloc disjoint par `value_index`, une cellule par
-    /// lane) → aucun read-after-write inter-thread ; le RAW phase1→phase2 est
-    /// intra-lane (ordre-programme). Même discipline disjointe que le conv. Pas de
-    /// barrière nécessaire ; l'état n'est relu qu'au token suivant (CB séparé).
+    /// MAJOR 5 (SSM race): the `linear_attn_gated_delta_f32` kernel partitions
+    /// the SSM state per cell (a disjoint block per `value_index`, one cell per
+    /// lane) → no inter-thread read-after-write; the phase1→phase2 RAW is
+    /// intra-lane (program order). Same disjoint discipline as the conv. No
+    /// barrier needed; the state is only read again at the next token (separate CB).
     ///
     /// # Errors
     ///
-    /// Propage toute erreur d'encodage (dimension, Metal).
+    /// Propagates any encoding error (dimension, Metal).
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow d'une couche : exécuteur + état conv/ssm + poids + spec + ping-pong"
+        reason = "layer data flow: executor + conv/ssm state + weights + spec + ping-pong"
     )]
     pub(crate) fn encode_linear_attn_layer(
         &self,
@@ -1948,7 +1951,7 @@ impl DecodeResidentState {
         layer_in: &BufferRef,
         layer_out: &BufferRef,
     ) -> Result<()> {
-        // Scratch d'UNE couche (réutilise les slots `hidden` des couches full-attn).
+        // Scratch of ONE layer (reuses the `hidden` slots of the full-attn layers).
         let attn_out = self.scratch().lease(hidden, GpuElement::F32)?;
         let summed = self.scratch().lease(hidden, GpuElement::F32)?;
         let post_normed = self.scratch().lease(hidden, GpuElement::F32)?;
@@ -2009,14 +2012,14 @@ impl DecodeResidentState {
         Ok(())
     }
 
-    /// Encode une couche linear-attn MoE sur `rows` positions contiguës.
+    /// Encodes a linear-attn MoE layer over `rows` contiguous positions.
     ///
-    /// Les projections linear-attn sont batchées et le scan conv/SSM conserve
-    /// l'ordre temporel. Le tail MoE shared utilise un routeur/top-k par ligne
-    /// puis des gather sur `rows * top_k` slots.
+    /// The linear-attn projections are batched and the conv/SSM scan keeps
+    /// the temporal order. The shared MoE tail uses a router/top-k per row
+    /// then gathers over `rows * top_k` slots.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow batché d'une couche linear-attn MoE résidente"
+        reason = "batched data flow of a resident linear-attn MoE layer"
     )]
     pub(crate) fn encode_linear_attn_layer_rows(
         &self,
@@ -2041,7 +2044,7 @@ impl DecodeResidentState {
             );
         }
         let elements = rows.checked_mul(hidden).ok_or_else(|| {
-            InferError::Dimension("linear-attn MoE rows hidden déborde".to_string())
+            InferError::Dimension("linear-attn MoE rows hidden overflows".to_string())
         })?;
         let attn_out = self.scratch().lease(elements, GpuElement::F32)?;
         let summed = self.scratch().lease(elements, GpuElement::F32)?;
@@ -2096,14 +2099,14 @@ impl DecodeResidentState {
         )
     }
 
-    /// Queue MoE shared en lignes de la vérification : `input` post-normé,
-    /// `residual` ajouté à la sortie, structure du mono-ligne en 8 dispatches
-    /// ([`MetalExecutor::encode_moe_shared_buffers_verify_rows`]). Le coop
-    /// sur tensor-cores, plus lent et hors tolérance ici, a été écarté
+    /// Row-wise shared MoE tail of verification: post-normed `input`,
+    /// `residual` added to the output, single-row structure in 8 dispatches
+    /// ([`MetalExecutor::encode_moe_shared_buffers_verify_rows`]). The coop
+    /// on tensor cores, slower and out of tolerance here, was dropped
     /// (docs/perf/mtp-pairwise.md).
     #[expect(
         clippy::too_many_arguments,
-        reason = "queue MoE en lignes: buffers d'entrée, résiduel et sortie + poids"
+        reason = "row-wise MoE tail: input, residual and output buffers + weights"
     )]
     fn encode_moe_shared_tail_rows(
         skip_part: &str,
@@ -2126,7 +2129,7 @@ impl DecodeResidentState {
                 layer_out,
                 0,
                 rows.checked_mul(hidden).ok_or_else(|| {
-                    InferError::Dimension("ablation MoE en lignes: taille déborde".to_string())
+                    InferError::Dimension("row-wise MoE ablation: size overflows".to_string())
                 })?,
             );
         }
@@ -2135,11 +2138,11 @@ impl DecodeResidentState {
         )
     }
 
-    /// Encode UNE couche linear-attn DENSE (decode résident 1c) dans l'encoder
-    /// partagé.
+    /// Encodes ONE DENSE linear-attn layer (resident decode 1c) in the
+    /// shared encoder.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow d'une couche : exécuteur + état conv/ssm + poids + spec + ping-pong"
+        reason = "layer data flow: executor + conv/ssm state + weights + spec + ping-pong"
     )]
     pub(crate) fn encode_linear_attn_dense_layer(
         &self,
@@ -2195,14 +2198,14 @@ impl DecodeResidentState {
         )
     }
 
-    /// Encode une couche linear-attn DENSE sur `rows` positions contiguës.
+    /// Encodes a DENSE linear-attn layer over `rows` contiguous positions.
     ///
-    /// Les projections linear-attn et le MLP dense sont batchés; le scan
-    /// conv/SSM reste séquentiel dans [`MetalExecutor`] pour conserver l'ordre
-    /// temporel exact des états résidents.
+    /// The linear-attn projections and the dense MLP are batched; the conv/SSM
+    /// scan stays sequential in [`MetalExecutor`] to keep the exact
+    /// temporal order of the resident states.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow batché d'une couche dense résidente"
+        reason = "batched data flow of a resident dense layer"
     )]
     pub(crate) fn encode_linear_attn_dense_layer_rows(
         &self,
@@ -2228,7 +2231,7 @@ impl DecodeResidentState {
                 );
             }
             let elements = rows.checked_mul(hidden).ok_or_else(|| {
-                InferError::Dimension("linear-attn dense rows hidden déborde".to_string())
+                InferError::Dimension("linear-attn dense rows hidden overflows".to_string())
             })?;
             let attn_out = self.scratch().lease(elements, GpuElement::F32)?;
             let summed = self.scratch().lease(elements, GpuElement::F32)?;
@@ -2272,7 +2275,7 @@ impl DecodeResidentState {
             );
         }
         let elements = rows.checked_mul(hidden).ok_or_else(|| {
-            InferError::Dimension("linear-attn dense rows hidden déborde".to_string())
+            InferError::Dimension("linear-attn dense rows hidden overflows".to_string())
         })?;
         let attn_out = self.scratch().lease(elements, GpuElement::F32)?;
         let summed = self.scratch().lease(elements, GpuElement::F32)?;

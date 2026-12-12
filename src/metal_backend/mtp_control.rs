@@ -1,63 +1,63 @@
-//! Décision MTP profondeur 1 (D1) encodable dans un command buffer existant.
+//! MTP depth-1 (D1) decision encodable in an existing command buffer.
 //!
-//! Après le verify cible sur `[primary, draft]`, le GPU décide seul du token
-//! émis, de l'acceptation du bonus et de l'état du cycle suivant, sans aucun
-//! readback CPU. Ce module ne branche aucune boucle : il fournit le kernel,
-//! son encodage validé et l'oracle CPU qui fixe le contrat.
+//! After the target verify on `[primary, draft]`, the GPU alone decides the emitted
+//! token, the bonus acceptance and the state of the next cycle, with no
+//! CPU readback. This module wires no loop: it provides the kernel,
+//! its validated encoding and the CPU oracle that fixes the contract.
 //!
-//! Contrat d'un cycle (`ctrl` est un tableau `u32` de [`MTP_CTRL_LEN`]) :
+//! Contract of a cycle (`ctrl` is a `u32` array of [`MTP_CTRL_LEN`]):
 //!
-//! 1. `stopped != 0` : rien ne change (`keep_bonus = 0`, sélection gelée).
-//! 2. `out_count >= min(budget, capacité)` : `stopped = STOP_BUDGET`, rien
-//!    n'est émis, l'état est gelé.
-//! 3. `primary` est un stop id : `stopped = STOP_EOS`, rien n'est émis.
-//! 4. Sinon `primary` est émis. `keep = draft == target0 && target0 n'est pas
-//!    un stop id && il reste du budget`. Si `keep`, `target0` est émis aussi.
+//! 1. `stopped != 0`: nothing changes (`keep_bonus = 0`, selection frozen).
+//! 2. `out_count >= min(budget, capacity)`: `stopped = STOP_BUDGET`, nothing
+//!    is emitted, the state is frozen.
+//! 3. `primary` is a stop id: `stopped = STOP_EOS`, nothing is emitted.
+//! 4. Otherwise `primary` is emitted. `keep = draft == target0 && target0 is not
+//!    a stop id && budget remains`. If `keep`, `target0` is emitted too.
 //!    `next = keep ? target1 : target0`, `next_hidden = keep ? row1 : row0`,
-//!    `position += 1 + keep`. Les stats suivent `generate_greedy_mtp_inner` :
-//!    le verify n'est compté que s'il reste du budget après `primary`
-//!    (`verified = out_count < budget`), alors `accepted += draft == target0`,
-//!    `rejected += draft != target0` (indépendant de l'émission EOS) et
-//!    `verifications += 1`, plus 1 si le bonus est gardé avec du budget restant.
-//!    Si `target0` est un stop id, `stopped = STOP_EOS` sans l'émettre ; si le
-//!    budget est atteint, `stopped = STOP_BUDGET`. Un bonus `target1` stop id
-//!    devient le `primary` du cycle suivant, qui s'arrête sans l'émettre.
+//!    `position += 1 + keep`. The stats follow `generate_greedy_mtp_inner`:
+//!    the verify is only counted if budget remains after `primary`
+//!    (`verified = out_count < budget`), then `accepted += draft == target0`,
+//!    `rejected += draft != target0` (independent of EOS emission) and
+//!    `verifications += 1`, plus 1 if the bonus is kept with budget remaining.
+//!    If `target0` is a stop id, `stopped = STOP_EOS` without emitting it; if the
+//!    budget is reached, `stopped = STOP_BUDGET`. A stop-id `target1` bonus
+//!    becomes the `primary` of the next cycle, which stops without emitting it.
 //!
-//! `budget` est le reste réel de `max_new_tokens` ; l'émission est en plus
-//! bornée par la capacité de sortie (fin de bloc, pas fin de génération).
+//! `budget` is the real remainder of `max_new_tokens`; emission is also
+//! bounded by the output capacity (end of block, not end of generation).
 //!
-//! Invariant : `position - position_initiale == out_count <= min(budget,
-//! capacité)`, ce que [`mtp_d1_control_init`] vérifie en `u32` côté hôte.
+//! Invariant: `position - initial_position == out_count <= min(budget,
+//! capacity)`, which [`mtp_d1_control_init`] checks in `u32` on the host side.
 //!
-//! [`MtpD1Kernels::encode_select_copy`] recopie un buffer seulement si
-//! `ctrl[MTP_CTRL_HIDDEN_SELECT]` vaut une valeur donnée : c'est le rollback
-//! GPU de l'état linear-attn (`0` → capture après la ligne 0, `NONE` → capture
-//! pré-cycle, `1` → état courant conservé), sans readback ni command buffer
-//! supplémentaire.
+//! [`MtpD1Kernels::encode_select_copy`] copies a buffer only if
+//! `ctrl[MTP_CTRL_HIDDEN_SELECT]` holds a given value: this is the GPU
+//! rollback of the linear-attn state (`0` -> capture after row 0, `NONE` -> pre-cycle
+//! capture, `1` -> current state kept), with no readback or extra
+//! command buffer.
 
 use super::*;
 
-/// Position de la prochaine écriture KV (incrémentée de `1 + keep_bonus`).
+/// Position of the next KV write (incremented by `1 + keep_bonus`).
 pub(crate) const MTP_CTRL_POSITION: usize = 0;
-/// Token décidé mais pas encore émis, entrée du verify du cycle.
+/// Token decided but not yet emitted, input of the cycle verify.
 pub(crate) const MTP_CTRL_PRIMARY: usize = 1;
-/// Nombre de tokens déjà écrits dans `output_tokens`.
+/// Number of tokens already written to `output_tokens`.
 pub(crate) const MTP_CTRL_OUT_COUNT: usize = 2;
-/// Raison d'arrêt : [`MTP_STOP_NONE`], [`MTP_STOP_EOS`] ou [`MTP_STOP_BUDGET`].
+/// Stop reason: [`MTP_STOP_NONE`], [`MTP_STOP_EOS`] or [`MTP_STOP_BUDGET`].
 pub(crate) const MTP_CTRL_STOPPED: usize = 3;
-/// 1 si le draft du dernier cycle a été accepté et le bonus émis.
+/// 1 if the draft of the last cycle was accepted and the bonus emitted.
 pub(crate) const MTP_CTRL_KEEP_BONUS: usize = 4;
-/// Cumul des drafts acceptés.
+/// Cumulative accepted drafts.
 pub(crate) const MTP_CTRL_ACCEPTED: usize = 5;
-/// Cumul des drafts différents de `target0`.
+/// Cumulative drafts different from `target0`.
 pub(crate) const MTP_CTRL_REJECTED: usize = 6;
-/// Nombre total maximal de tokens émis (borné par la capacité de sortie).
+/// Maximum total number of emitted tokens (bounded by the output capacity).
 pub(crate) const MTP_CTRL_BUDGET: usize = 7;
-/// Ligne hidden à recopier : 0, 1 ou [`MTP_HIDDEN_SELECT_NONE`] (gel).
+/// Hidden row to copy: 0, 1 or [`MTP_HIDDEN_SELECT_NONE`] (frozen).
 pub(crate) const MTP_CTRL_HIDDEN_SELECT: usize = 8;
-/// Cumul des verifies comptés comme dans `generate_greedy_mtp_inner`.
+/// Cumulative verifies counted as in `generate_greedy_mtp_inner`.
 pub(crate) const MTP_CTRL_VERIFICATIONS: usize = 9;
-/// Taille du buffer de contrôle en `u32`.
+/// Size of the control buffer in `u32`.
 pub(crate) const MTP_CTRL_LEN: usize = 10;
 
 pub(crate) const MTP_STOP_NONE: u32 = 0;
@@ -161,7 +161,7 @@ kernel void mtp_select_copy_u32(
     device const uint* ctrl [[buffer(0)]],
     device const uint* src [[buffer(1)]],
     device uint* dst [[buffer(2)]],
-    constant uint2& cfg [[buffer(3)]], // x = mots, y = sélection attendue
+    constant uint2& cfg [[buffer(3)]], // x = words, y = expected selection
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= cfg.x || ctrl[MTP_CTRL_HIDDEN_SELECT] != cfg.y) {
@@ -184,7 +184,7 @@ kernel void mtp_select_copy_u16(
 }
 "#;
 
-/// Source MSL : les constantes de layout viennent de Rust (source unique).
+/// MSL source: the layout constants come from Rust (single source).
 fn kernel_source() -> String {
     format!(
         "#include <metal_stdlib>\nusing namespace metal;\n\
@@ -206,9 +206,9 @@ fn kernel_source() -> String {
     )
 }
 
-/// Construit l'état de contrôle initial et vérifie qu'aucun compteur `u32` ne
-/// peut déborder pendant le bloc. `budget` (reste de `max_new_tokens`) est
-/// saturé à `u32::MAX` : l'émission reste bornée par `output_capacity`.
+/// Builds the initial control state and checks that no `u32` counter
+/// can overflow during the block. `budget` (remainder of `max_new_tokens`) is
+/// saturated to `u32::MAX`: emission stays bounded by `output_capacity`.
 pub(crate) fn mtp_d1_control_init(
     position: usize,
     primary: u32,
@@ -217,9 +217,9 @@ pub(crate) fn mtp_d1_control_init(
 ) -> Result<[u32; MTP_CTRL_LEN]> {
     let end = position
         .checked_add(budget.min(output_capacity))
-        .ok_or_else(|| InferError::Config("MTP D1 position+budget déborde".to_string()))?;
+        .ok_or_else(|| InferError::Config("MTP D1 position+budget overflows".to_string()))?;
     checked_u32(end, "MTP D1 position finale")?;
-    checked_u32(output_capacity, "MTP D1 capacité de sortie")?;
+    checked_u32(output_capacity, "MTP D1 output capacity")?;
     let mut ctrl = [0_u32; MTP_CTRL_LEN];
     ctrl[MTP_CTRL_POSITION] = checked_u32(position, "MTP D1 position")?;
     ctrl[MTP_CTRL_PRIMARY] = primary;
@@ -228,7 +228,7 @@ pub(crate) fn mtp_d1_control_init(
     Ok(ctrl)
 }
 
-/// Oracle CPU du kernel `mtp_d1_decide` (même layout, même arithmétique).
+/// CPU oracle of the `mtp_d1_decide` kernel (same layout, same arithmetic).
 #[cfg(test)]
 pub(crate) fn mtp_d1_decide_cpu(
     ctrl: &mut [u32; MTP_CTRL_LEN],
@@ -287,7 +287,7 @@ pub(crate) fn mtp_d1_decide_cpu(
     }
 }
 
-/// Oracle CPU du kernel `mtp_d1_select_hidden` (`rows` = deux lignes contiguës).
+/// CPU oracle of the `mtp_d1_select_hidden` kernel (`rows` = two contiguous rows).
 #[cfg(test)]
 pub(crate) fn mtp_d1_select_hidden_cpu(
     ctrl: &[u32; MTP_CTRL_LEN],
@@ -304,7 +304,7 @@ pub(crate) fn mtp_d1_select_hidden_cpu(
     }
 }
 
-/// Oracle CPU de [`MtpD1Kernels::encode_select_copy`].
+/// CPU oracle of [`MtpD1Kernels::encode_select_copy`].
 #[cfg(test)]
 pub(crate) fn mtp_select_copy_cpu<T: Copy>(
     ctrl: &[u32; MTP_CTRL_LEN],
@@ -317,22 +317,22 @@ pub(crate) fn mtp_select_copy_cpu<T: Copy>(
     }
 }
 
-/// Buffers d'un cycle D1. Les offsets sont en octets.
+/// Buffers of a D1 cycle. Offsets are in bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MtpD1Buffers<'a> {
-    /// `u32[MTP_CTRL_LEN]`, lu et écrit par le GPU.
+    /// `u32[MTP_CTRL_LEN]`, read and written by the GPU.
     pub ctrl: &'a BufferRef,
-    /// `u32[1]` : draft MTP proposé après `primary`.
+    /// `u32[1]`: MTP draft proposed after `primary`.
     pub draft_index: &'a BufferRef,
-    /// `u32[2]` : argmax cible après `primary` puis après `draft`.
+    /// `u32[2]`: target argmax after `primary` then after `draft`.
     pub target_indices: &'a BufferRef,
     pub target_indices_offset: u64,
-    /// `f32[2 * hidden_dim]` : hidden cible des lignes 0 et 1.
+    /// `f32[2 * hidden_dim]`: target hidden of rows 0 and 1.
     pub target_hidden: &'a BufferRef,
     pub target_hidden_offset: u64,
-    /// `f32[hidden_dim]` : hidden d'entrée du draft suivant.
+    /// `f32[hidden_dim]`: input hidden of the next draft.
     pub next_hidden: &'a BufferRef,
-    /// `u32[1]` : token d'entrée du cycle suivant.
+    /// `u32[1]`: input token of the next cycle.
     pub next_index: &'a BufferRef,
     /// `u32[stop_count]`.
     pub stop_ids: &'a BufferRef,
@@ -340,7 +340,7 @@ pub(crate) struct MtpD1Buffers<'a> {
     pub output_tokens: &'a BufferRef,
 }
 
-/// Dimensions validées avant encodage.
+/// Dimensions validated before encoding.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MtpD1Dims {
     pub hidden_dim: usize,
@@ -348,7 +348,7 @@ pub(crate) struct MtpD1Dims {
     pub output_capacity: usize,
 }
 
-/// Pipelines de la décision D1, compilés une fois par device.
+/// Pipelines of the D1 decision, compiled once per device.
 #[derive(Debug)]
 pub(crate) struct MtpD1Kernels {
     decide: ComputePipelineState,
@@ -360,17 +360,17 @@ pub(crate) struct MtpD1Kernels {
 fn ensure_room(buffer: &BufferRef, offset: u64, bytes: usize, label: &'static str) -> Result<()> {
     if !offset.is_multiple_of(4) {
         return Err(InferError::Metal(format!(
-            "MTP D1 {label}: offset {offset} non aligné sur 4 octets"
+            "MTP D1 {label}: offset {offset} not aligned to 4 bytes"
         )));
     }
     let bytes = u64::try_from(bytes)
-        .map_err(|_| InferError::Metal(format!("MTP D1 {label}: taille hors plage")))?;
+        .map_err(|_| InferError::Metal(format!("MTP D1 {label}: size out of range")))?;
     let end = offset
         .checked_add(bytes)
-        .ok_or_else(|| InferError::Metal(format!("MTP D1 {label}: fin déborde")))?;
+        .ok_or_else(|| InferError::Metal(format!("MTP D1 {label}: end overflows")))?;
     if end > buffer.length() {
         return Err(InferError::Metal(format!(
-            "MTP D1 {label}: {end} octets requis, buffer de {}",
+            "MTP D1 {label}: {end} bytes required, buffer of {}",
             buffer.length()
         )));
     }
@@ -401,10 +401,10 @@ impl MtpD1Kernels {
         })
     }
 
-    /// Encode décision puis sélection hidden dans `encoder`, sans commit ni
-    /// lecture CPU. Deux dispatchs : la décision (1 thread) écrit
-    /// `MTP_CTRL_HIDDEN_SELECT`, la copie parallèle le lit après la barrière,
-    /// ce qui évite toute course inter-threadgroups.
+    /// Encodes decision then hidden selection in `encoder`, without commit or
+    /// CPU read. Two dispatches: the decision (1 thread) writes
+    /// `MTP_CTRL_HIDDEN_SELECT`, the parallel copy reads it after the barrier,
+    /// which avoids any inter-threadgroup race.
     pub(crate) fn encode_mtp_d1_decision(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -422,7 +422,7 @@ impl MtpD1Kernels {
             )));
         }
         let u32_bytes = |len: usize| byte_len_usize::<u32>(len);
-        let rows = checked_len(hidden_dim, 2, "MTP D1 lignes hidden")?;
+        let rows = checked_len(hidden_dim, 2, "MTP D1 hidden rows")?;
         ensure_room(buffers.ctrl, 0, u32_bytes(MTP_CTRL_LEN)?, "ctrl")?;
         ensure_room(buffers.draft_index, 0, u32_bytes(1)?, "draft_index")?;
         ensure_room(
@@ -487,9 +487,9 @@ impl MtpD1Kernels {
         Ok(())
     }
 
-    /// Copie `bytes` octets de `src` vers `dst` seulement si
-    /// `ctrl[MTP_CTRL_HIDDEN_SELECT] == select` (lu sur GPU, à encoder après la
-    /// décision). Mots `u32` si `bytes % 4 == 0`, sinon `u16`.
+    /// Copies `bytes` bytes from `src` to `dst` only if
+    /// `ctrl[MTP_CTRL_HIDDEN_SELECT] == select` (read on the GPU, to encode after the
+    /// decision). `u32` words if `bytes % 4 == 0`, otherwise `u16`.
     pub(crate) fn encode_select_copy(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -501,12 +501,12 @@ impl MtpD1Kernels {
     ) -> Result<()> {
         if select > MTP_HIDDEN_SELECT_NONE {
             return Err(InferError::Metal(format!(
-                "MTP select copy: sélection {select} invalide"
+                "MTP select copy: invalid selection {select}"
             )));
         }
         if bytes == 0 || !bytes.is_multiple_of(2) {
             return Err(InferError::Metal(format!(
-                "MTP select copy: {bytes} octets non multiples de 2"
+                "MTP select copy: {bytes} bytes not a multiple of 2"
             )));
         }
         ensure_room(ctrl, 0, byte_len_usize::<u32>(MTP_CTRL_LEN)?, "ctrl")?;
@@ -517,7 +517,7 @@ impl MtpD1Kernels {
         } else {
             (&self.select_copy_u16, bytes / 2)
         };
-        let cfg = [checked_u32(units, "MTP select copy unités")?, select];
+        let cfg = [checked_u32(units, "MTP select copy units")?, select];
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(ctrl), 0);
         encoder.set_buffer(1, Some(src), 0);
@@ -533,9 +533,9 @@ impl MtpD1Kernels {
         Ok(())
     }
 
-    /// Rollback GPU d'un état linear-attn après la décision D1 :
-    /// sélection `0` → `row0` (capture après la ligne 0), `NONE` → `pre`
-    /// (capture pré-cycle), `1` → état courant (ligne 1) conservé.
+    /// GPU rollback of a linear-attn state after the D1 decision:
+    /// selection `0` -> `row0` (capture after row 0), `NONE` -> `pre`
+    /// (pre-cycle capture), `1` -> current state (row 1) kept.
     pub(crate) fn encode_linear_state_rollback(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -545,11 +545,11 @@ impl MtpD1Kernels {
         pre: &LinearAttentionMetalState,
     ) -> Result<()> {
         for capture in [row0, pre] {
-            // Une capture en journal ne contient pas l'état de sa ligne : seule
-            // `restore_linear_attn_captures` sait la relire.
+            // A journal-mode capture does not contain the state of its row: only
+            // `restore_linear_attn_captures` can read it back.
             if capture.ssm_journal || capture.tree {
                 return Err(InferError::Config(
-                    "rollback MTP linear-attn: capture en mode journal".to_string(),
+                    "MTP linear-attn rollback: journal-mode capture".to_string(),
                 ));
             }
             if capture.conv_len != state.conv_len
@@ -557,7 +557,7 @@ impl MtpD1Kernels {
                 || capture.ssm_bf16 != state.ssm_bf16
             {
                 return Err(InferError::Shape(format!(
-                    "rollback MTP linear-attn: capture conv={}/ssm={}/bf16={} ≠ état conv={}/ssm={}/bf16={}",
+                    "MTP linear-attn rollback: capture conv={}/ssm={}/bf16={} != state conv={}/ssm={}/bf16={}",
                     capture.conv_len,
                     capture.ssm_len,
                     capture.ssm_bf16,
@@ -594,7 +594,7 @@ mod tests {
 
     const STOP: u32 = 99;
 
-    /// Un cycle CPU complet ; renvoie (ctrl, sortie émise, next_index).
+    /// One full CPU cycle; returns (ctrl, emitted output, next_index).
     fn run(
         primary: u32,
         budget: usize,
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn target0_eos_stops_without_emitting_it() -> Result<()> {
-        // Draft égal à l'EOS cible : accepté pour les stats, mais pas émis.
+        // Draft equal to the target EOS: accepted for the stats, but not emitted.
         let (ctrl, out, _) = run(1, 8, &[(STOP, [STOP, 3]), (3, [3, 3])])?;
         assert_eq!(out, [1]);
         assert_eq!(ctrl[MTP_CTRL_STOPPED], MTP_STOP_EOS);
@@ -710,8 +710,8 @@ mod tests {
     fn init_rejects_overflow_and_saturates_budget() -> Result<()> {
         assert!(mtp_d1_control_init(u32::MAX as usize, 1, 1, 8).is_err());
         assert!(mtp_d1_control_init(u32::MAX as usize - 1, 1, 1, 8).is_ok());
-        // Le budget au-delà de la capacité est permis : seule la capacité borne
-        // la position atteignable dans le bloc.
+        // A budget beyond the capacity is allowed: only the capacity bounds
+        // the reachable position in the block.
         assert!(mtp_d1_control_init(u32::MAX as usize - 8, 1, 9, 8).is_ok());
         assert!(mtp_d1_control_init(u32::MAX as usize - 7, 1, 9, 8).is_err());
         let ctrl = mtp_d1_control_init(0, 1, usize::MAX, 4)?;
@@ -721,17 +721,17 @@ mod tests {
 
     #[test]
     fn stats_follow_generation_budget_rules() -> Result<()> {
-        // Accepté avec reste : verify + bonus vérifié.
+        // Accepted with remainder: verify + verified bonus.
         let (ctrl, _, _) = run(1, 8, &[(2, [2, 3])])?;
         assert_eq!(ctrl[MTP_CTRL_VERIFICATIONS], 2);
-        // Accepté, bonus émis mais budget atteint : pas de verify bonus.
+        // Accepted, bonus emitted but budget reached: no bonus verify.
         let (ctrl, out, _) = run(1, 2, &[(2, [2, 3])])?;
         assert_eq!(out, [1, 2]);
         assert_eq!(
             (ctrl[MTP_CTRL_ACCEPTED], ctrl[MTP_CTRL_VERIFICATIONS]),
             (1, 1)
         );
-        // Budget 1 : `primary` seul, generation n'exécute aucun verify.
+        // Budget 1: `primary` alone, generation runs no verify.
         let (ctrl, _, _) = run(1, 1, &[(2, [2, 3])])?;
         assert_eq!(ctrl[MTP_CTRL_ACCEPTED], 0);
         assert_eq!(ctrl[MTP_CTRL_REJECTED], 0);
@@ -739,7 +739,7 @@ mod tests {
         // Rejet : un verify.
         let (ctrl, _, _) = run(1, 8, &[(5, [2, 3])])?;
         assert_eq!(ctrl[MTP_CTRL_VERIFICATIONS], 1);
-        // Budget au-delà de la capacité : la capacité borne l'émission, pas les stats.
+        // Budget beyond the capacity: the capacity bounds emission, not the stats.
         let mut ctrl = mtp_d1_control_init(0, 1, 100, 4)?;
         let mut out = vec![0; 4];
         let mut next = 0;
@@ -791,7 +791,7 @@ mod tests {
         Ok(())
     }
 
-    /// Exhaustif sur un petit univers : invariants de sortie et de position.
+    /// Exhaustive over a small universe: output and position invariants.
     #[test]
     fn exhaustive_invariants() -> Result<()> {
         let tokens = [1_u32, 2, STOP];
@@ -809,7 +809,7 @@ mod tests {
                     for b in &steps {
                         let (ctrl, out, _) = run(primary, budget, &[*a, *b])?;
                         let count = ctrl[MTP_CTRL_OUT_COUNT];
-                        assert!(!out.contains(&STOP), "EOS émis: {out:?}");
+                        assert!(!out.contains(&STOP), "EOS emitted: {out:?}");
                         assert!(count as usize <= budget);
                         assert_eq!(ctrl[MTP_CTRL_POSITION] - 10, count);
                         assert!(ctrl[MTP_CTRL_ACCEPTED] + ctrl[MTP_CTRL_REJECTED] <= 2);
@@ -866,8 +866,8 @@ mod tests {
         )
     }
 
-    /// État linear-attn factice : conv f32 (chemin u32), SSM bf16 de longueur
-    /// impaire (chemin u16).
+    /// Fake linear-attn state: f32 conv (u32 path), bf16 SSM of odd
+    /// length (u16 path).
     fn fake_linear_state(device: &Device, seed: u16) -> LinearAttentionMetalState {
         let conv = (0..CONV_LEN as u32)
             .map(|i| u32::from(seed) * 1000 + i)
@@ -920,10 +920,10 @@ mod tests {
         kernels.encode_select_copy(encoder, ctrl, select, &src.ssm, &dst.ssm, SSM_LEN * 2)
     }
 
-    /// Deux décisions dans un seul command buffer, un seul commit, lecture
-    /// unique après complétion, comparées bit à bit à l'oracle CPU. Chaque
-    /// cycle simule aussi le verify linear-attn (capture pré-cycle, capture
-    /// ligne 0, état ligne 1) puis le rollback GPU conditionnel.
+    /// Two decisions in a single command buffer, a single commit, a single read
+    /// after completion, compared bit by bit to the CPU oracle. Each
+    /// cycle also simulates the linear-attn verify (pre-cycle capture, row 0
+    /// capture, row 1 state) then the conditional GPU rollback.
     fn gpu_case(
         device: &Device,
         queue: &CommandQueue,
@@ -937,7 +937,7 @@ mod tests {
         let next_index = shared_u32(device, &[u32::MAX]);
         let next_hidden = shared_f32(device, &[-1.0; HIDDEN]);
         let stop_ids = shared_u32(device, &stops);
-        // `always` : contrôle figé à la sélection 0 → copie inconditionnelle.
+        // `always`: control frozen at selection 0 -> unconditional copy.
         let mut always_ctrl = init;
         always_ctrl[MTP_CTRL_HIDDEN_SELECT] = 0;
         let always = shared_u32(device, &always_ctrl);
@@ -1042,26 +1042,26 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "oracle Metal: exige un device GPU, échoue explicitement sinon"]
+    #[ignore = "Metal oracle: requires a GPU device, fails explicitly otherwise"]
     fn gpu_matches_cpu_oracle_two_decisions_one_command_buffer() -> Result<()> {
         let device = Device::system_default()
-            .ok_or_else(|| InferError::Metal("aucun device Metal pour l'oracle MTP D1".into()))?;
+            .ok_or_else(|| InferError::Metal("no Metal device for the MTP D1 oracle".into()))?;
         let queue = device.new_command_queue();
         let kernels = MtpD1Kernels::new(&device)?;
         let cases = [
-            // accepté puis rejeté
+            // accepted then rejected
             GpuCase {
                 primary: 1,
                 budget: 4,
                 cycles: [(2, [2, 3]), (5, [4, 6])],
             },
-            // rejeté puis target0 EOS
+            // rejected then target0 EOS
             GpuCase {
                 primary: 1,
                 budget: 4,
                 cycles: [(5, [2, 3]), (2, [STOP, 3])],
             },
-            // draft égal à target0 EOS : accepté dans les stats, sans émission
+            // draft equal to target0 EOS: accepted in the stats, without emission
             GpuCase {
                 primary: 1,
                 budget: 4,
@@ -1073,25 +1073,25 @@ mod tests {
                 budget: 4,
                 cycles: [(2, [2, 3]), (3, [3, 4])],
             },
-            // bonus EOS (second stop id) : arrêt au cycle suivant sans émission
+            // EOS bonus (second stop id): stop at the next cycle without emission
             GpuCase {
                 primary: 1,
                 budget: 4,
                 cycles: [(2, [2, 7]), (3, [3, 4])],
             },
-            // budget 1 : pas de bonus puis gel
+            // budget 1: no bonus then frozen
             GpuCase {
                 primary: 1,
                 budget: 1,
                 cycles: [(2, [2, 3]), (3, [3, 4])],
             },
-            // budget 2 : bonus puis gel
+            // budget 2: bonus then frozen
             GpuCase {
                 primary: 1,
                 budget: 2,
                 cycles: [(2, [2, 3]), (3, [3, 4])],
             },
-            // budget = capacité : deux bonus remplissent la sortie
+            // budget = capacity: two bonuses fill the output
             GpuCase {
                 primary: 1,
                 budget: 4,

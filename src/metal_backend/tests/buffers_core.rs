@@ -28,13 +28,13 @@ fn scratch_namespace_isolates_label_keyed_buffers() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    // Namespace 0 (défaut) : même label+taille → même buffer mémoïsé.
+    // Namespace 0 (default): same label+size gives the same memoized buffer.
     let base_a = executor.scratch_buffer(64, MetalBufferElement::F32, "ns_test_scratch")?;
     let base_b = executor.scratch_buffer(64, MetalBufferElement::F32, "ns_test_scratch")?;
     assert_eq!(base_a.contents(), base_b.contents());
 
-    // Slot 1 : buffer DISJOINT du slot 0 (anti-aliasing inter-flux), mémoïsé
-    // dans son propre namespace.
+    // Slot 1: buffer DISJOINT from slot 0 (inter-stream anti-aliasing), memoized
+    // in its own namespace.
     let slot_1 = {
         let _guard = install_scratch_namespace(1);
         let first = executor.scratch_buffer(64, MetalBufferElement::F32, "ns_test_scratch")?;
@@ -44,7 +44,7 @@ fn scratch_namespace_isolates_label_keyed_buffers() -> Result<()> {
     };
     assert_ne!(base_a.contents(), slot_1.contents());
 
-    // La garde RAII restaure le namespace précédent → on retombe sur le slot 0.
+    // The RAII guard restores the previous namespace, so we fall back to slot 0.
     let restored = executor.scratch_buffer(64, MetalBufferElement::F32, "ns_test_scratch")?;
     assert_eq!(base_a.contents(), restored.contents());
     Ok(())
@@ -56,8 +56,8 @@ fn scratch_engine_isolates_buffers_between_threads() -> Result<()> {
         return Ok(());
     };
     let engine_0 = executor.scratch_buffer(64, MetalBufferElement::F32, "engine_test_scratch")?;
-    // Un moteur serve sur un autre thread, même executor : buffer disjoint et
-    // mémoïsé chez lui ; sa purge de fin de portée laisse celui du moteur 0.
+    // A serve engine on another thread, same executor: disjoint buffer memoized
+    // on its side; its end-of-scope purge leaves engine 0's buffer alone.
     let engine_1 = std::thread::scope(|scope| {
         scope
             .spawn(|| -> Result<_> {
@@ -71,7 +71,7 @@ fn scratch_engine_isolates_buffers_between_threads() -> Result<()> {
                 Ok(first.contents() as usize)
             })
             .join()
-            .expect("invariant: thread moteur sans panique")
+            .expect("invariant: engine thread did not panic")
     })?;
     assert_ne!(engine_0.contents() as usize, engine_1);
     let again = executor.scratch_buffer(64, MetalBufferElement::F32, "engine_test_scratch")?;
@@ -212,7 +212,7 @@ fn full_attention_tail_moe_rejects_non_single_batch() -> Result<()> {
             1,
             1.0e-6,
         )
-        .expect_err("invariant: batch attention invalide rejeté");
+        .expect_err("invariant: invalid attention batch rejected");
 
     assert!(matches!(err, InferError::Dimension(_)));
     Ok(())
@@ -241,7 +241,7 @@ fn full_attention_tail_moe_rejects_bad_norm_shape() -> Result<()> {
             1,
             1.0e-6,
         )
-        .expect_err("invariant: norm attention invalide rejetée");
+        .expect_err("invariant: invalid attention norm rejected");
 
     assert!(matches!(err, InferError::Dimension(_)));
     Ok(())
@@ -264,7 +264,7 @@ fn moe_shared_rejects_input_dim_mismatch() -> Result<()> {
 
     let err = executor
         .moe_gated_router_topk_shared(&input, &router, &experts, 1, &shared_expert, &shared_gate)
-        .expect_err("invariant: in_dim MoE shared invalide rejeté");
+        .expect_err("invariant: invalid MoE shared in_dim rejected");
 
     assert!(matches!(err, InferError::Dimension(_)));
     Ok(())
@@ -277,9 +277,9 @@ fn dense_matmul_matches_cpu() -> Result<()> {
         None => return Ok(()),
     };
     let x = Tensor::from_vec(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-        .expect("invariant: shape valide");
+        .expect("invariant: valid shape");
     let w = Tensor::from_vec(vec![2, 3], vec![1.0, 0.0, 1.0, 0.0, 1.0, 1.0])
-        .expect("invariant: shape valide");
+        .expect("invariant: valid shape");
 
     let cpu = x
         .matmul_rhs_t(&w)
@@ -389,7 +389,7 @@ fn native_bf16_expert_view_keeps_all_three_offsets() -> Result<()> {
     } = resolved
     else {
         return Err(InferError::Config(
-            "résolution affine attendue dans le test bf16".to_string(),
+            "affine resolution expected in the bf16 test".to_string(),
         ));
     };
     assert_eq!(resolved_packed.as_ptr(), packed.as_ptr());
@@ -441,7 +441,7 @@ fn native_bf16_pair_resolves_as_storage_backed_split() -> Result<()> {
     )?;
     let MetalLinearAttnResidentPairWeights::Split { first, second } = resolved else {
         return Err(InferError::Config(
-            "une paire bf16 native ne doit pas créer de concat affine".to_string(),
+            "a native bf16 pair must not create an affine concat".to_string(),
         ));
     };
     let MetalLinearWeightBuffers::AffineQuantized {
@@ -450,7 +450,7 @@ fn native_bf16_pair_resolves_as_storage_backed_split() -> Result<()> {
     } = first
     else {
         return Err(InferError::Config(
-            "premier poids affine attendu".to_string(),
+            "first affine weight expected".to_string(),
         ));
     };
     let MetalLinearWeightBuffers::AffineQuantized {
@@ -459,7 +459,7 @@ fn native_bf16_pair_resolves_as_storage_backed_split() -> Result<()> {
     } = second
     else {
         return Err(InferError::Config(
-            "second poids affine attendu".to_string(),
+            "second affine weight expected".to_string(),
         ));
     };
     assert_eq!(resolved_first.as_ptr(), first_scales.as_ptr());
@@ -468,7 +468,7 @@ fn native_bf16_pair_resolves_as_storage_backed_split() -> Result<()> {
 }
 
 #[test]
-#[ignore = "nécessite un device Metal"]
+#[ignore = "requires a Metal device"]
 fn native_bf16_file_load_writes_directly_into_storage() -> Result<()> {
     use std::io::Write;
 
@@ -487,14 +487,20 @@ fn native_bf16_file_load_writes_directly_into_storage() -> Result<()> {
     let buffer = executor.weight_buffer_from_bf16_file(file.path(), 2, 4)?;
 
     assert_eq!(read_u16_buffer(&buffer, 2)?, vec![0x3f00, 0x3f80]);
-    assert!(executor.weight_buffer_from_bf16_file(file.path(), 0, 0).is_err());
-    assert!(executor.weight_buffer_from_bf16_file(file.path(), 0, 3).is_err());
-    assert!(executor.weight_buffer_from_bf16_file(file.path(), 4, 4).is_err());
+    assert!(executor
+        .weight_buffer_from_bf16_file(file.path(), 0, 0)
+        .is_err());
+    assert!(executor
+        .weight_buffer_from_bf16_file(file.path(), 0, 3)
+        .is_err());
+    assert!(executor
+        .weight_buffer_from_bf16_file(file.path(), 4, 4)
+        .is_err());
     Ok(())
 }
 
 #[test]
-#[ignore = "nécessite un device Metal"]
+#[ignore = "requires a Metal device"]
 fn shared_rows_affine_fill_preserves_values_and_errors() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -509,13 +515,17 @@ fn shared_rows_affine_fill_preserves_values_and_errors() -> Result<()> {
     assert_eq!(read_u16_buffer(&scales, 2)?, [0x3f80, 0x7fc1]);
     assert_eq!(read_u16_buffer(&biases, 2)?, [0x8000, 0xffff]);
     for (packed_len, affine_len) in [(0, 2), (3, 0), (usize::MAX, 2), (3, usize::MAX)] {
-        assert!(executor.weight_buffers_affine_with(packed_len, affine_len, |_, _, _| {
-            unreachable!("tailles invalides refusées avant fill")
-        }).is_err());
+        assert!(executor
+            .weight_buffers_affine_with(packed_len, affine_len, |_, _, _| {
+                unreachable!("invalid sizes rejected before fill")
+            })
+            .is_err());
     }
     let error = executor.weight_buffers_affine_with(3, 2, |_, _, _| {
-        Err(InferError::Dimension("échec fill attendu".to_string()))
+        Err(InferError::Dimension("expected fill failure".to_string()))
     });
-    assert!(matches!(error, Err(InferError::Dimension(message)) if message == "échec fill attendu"));
+    assert!(
+        matches!(error, Err(InferError::Dimension(message)) if message == "expected fill failure")
+    );
     Ok(())
 }

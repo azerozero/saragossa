@@ -1,10 +1,10 @@
-//! Allocation, cache et résolution des buffers Metal.
+//! Allocation, cache and resolution of Metal buffers.
 
 use super::moe::MoeStackTraceContext;
 use super::*;
 
 impl MetalExecutor {
-    /// Force la conservation des buffers dérivés nécessaires après libération CPU.
+    /// Forces retention of the derived buffers needed after the CPU copy is freed.
     pub(crate) fn prepare_cpu_weight_release(&self) {
         self.preserve_weight_caches
             .store(true, std::sync::atomic::Ordering::Release);
@@ -39,23 +39,23 @@ impl MetalExecutor {
             EmbeddingWeight::AffineQuantized(weight) => {
                 let [vocab, dim] = weight.shape() else {
                     return Err(InferError::Dimension(format!(
-                        "embedding quantifié attendu rang 2, reçu {:?}",
+                        "quantized embedding expected rank 2, got {:?}",
                         weight.shape()
                     )));
                 };
                 let [packed_rows, packed_cols] = weight.packed_shape() else {
                     return Err(InferError::Dimension(format!(
-                        "embedding packed_shape attendu rang 2, reçu {:?}",
+                        "embedding packed_shape expected rank 2, got {:?}",
                         weight.packed_shape()
                     )));
                 };
                 if *packed_rows != *vocab {
                     return Err(InferError::Dimension(format!(
-                        "embedding packed_rows={packed_rows} incompatible avec vocab={vocab}"
+                        "embedding packed_rows={packed_rows} incompatible with vocab={vocab}"
                     )));
                 }
                 let groups = dim.checked_div(weight.group_size()).ok_or_else(|| {
-                    InferError::Metal("group_size embedding quantifié nul".to_string())
+                    InferError::Metal("quantized embedding group_size is zero".to_string())
                 })?;
                 Ok(MetalEmbeddingWeightBuffers::AffineQuantized {
                     packed: self.cached_affine_packed(weight, "resident_embed_packed")?,
@@ -102,8 +102,8 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode le gather `[tokens, dim]` de `embedding` (mis à l'échelle, recast
-    /// bf16 éventuel) et rend le buffer de sortie avec `dim`, sans commit.
+    /// Encodes the `[tokens, dim]` gather of `embedding` (scaled, with an optional
+    /// bf16 recast) and returns the output buffer with `dim`, without commit.
     pub(crate) fn encode_embed_weight_tokens(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -114,13 +114,13 @@ impl MetalExecutor {
     ) -> Result<(metal::Buffer, usize)> {
         let Some(&dim) = embedding.shape().get(1) else {
             return Err(InferError::Dimension(format!(
-                "embedding attendu rang 2, reçu {:?}",
+                "embedding expected rank 2, got {:?}",
                 embedding.shape()
             )));
         };
         if embedding.shape().len() != 2 || token_ids.is_empty() {
             return Err(InferError::Dimension(format!(
-                "embedding ou tokens invalides: shape={:?}, tokens={}",
+                "invalid embedding or tokens: shape={:?}, tokens={}",
                 embedding.shape(),
                 token_ids.len()
             )));
@@ -191,8 +191,8 @@ impl MetalExecutor {
                 Err(error) => return Err(error),
             }
         };
-        // Le chemin complet précède tous les replis ; seul le kill-switch
-        // rend z+beta+gate utile lorsqu'il a pu être construit.
+        // The full path comes before all fallbacks; only the kill-switch
+        // makes z+beta+gate useful when it could be built.
         let needs_z_beta_gate = full.is_none() || !linear_full_concat_enabled();
         Ok(MetalLinearAttnResidentDenseWeights {
             full,
@@ -431,17 +431,17 @@ impl MetalExecutor {
         self.buffer_from_slice(data, label)
     }
 
-    /// Alloue le stockage partagé définitif d'un payload de poids quantifié.
+    /// Allocates the final shared storage of a quantized weight payload.
     pub(crate) fn weight_buffer_from_u32(&self, data: &[u32]) -> Result<metal::Buffer> {
         self.buffer_from_u32(data, "single_copy_weight_packed")
     }
 
-    /// Alloue le stockage partagé définitif d'échelles U8 compactes.
+    /// Allocates the final shared storage of compact U8 scales.
     pub(crate) fn weight_buffer_from_u8(&self, data: &[u8]) -> Result<metal::Buffer> {
         self.buffer_from_slice(data, "single_copy_weight_scales")
     }
 
-    /// Lit des octets bruts (échelles U8) dans leur stockage partagé définitif.
+    /// Reads raw bytes (U8 scales) into their final shared storage.
     pub(crate) fn weight_buffer_from_u8_file(
         &self,
         path: &std::path::Path,
@@ -451,19 +451,19 @@ impl MetalExecutor {
         self.weight_buffer_from_file(path, offset, len_bytes)
     }
 
-    /// Alloue le stockage partagé définitif d'un payload bf16 natif.
+    /// Allocates the final shared storage of a native bf16 payload.
     #[cfg(test)]
     pub(crate) fn weight_buffer_from_bf16_bytes(&self, data: &[u8]) -> Result<metal::Buffer> {
         if !data.len().is_multiple_of(std::mem::size_of::<u16>()) {
             return Err(InferError::Shape(format!(
-                "payload bf16 single-copy de {} octets",
+                "single-copy bf16 payload of {} bytes",
                 data.len()
             )));
         }
         self.buffer_from_slice(data, "single_copy_weight_affine")
     }
 
-    /// Lit un payload bf16 directement dans son stockage partagé définitif.
+    /// Reads a bf16 payload directly into its final shared storage.
     pub(crate) fn weight_buffer_from_bf16_file(
         &self,
         path: &std::path::Path,
@@ -472,43 +472,43 @@ impl MetalExecutor {
     ) -> Result<metal::Buffer> {
         if !len_bytes.is_multiple_of(std::mem::size_of::<u16>()) {
             return Err(InferError::Shape(format!(
-                "payload bf16 single-copy de {len_bytes} octets"
+                "single-copy bf16 payload of {len_bytes} bytes"
             )));
         }
         self.weight_buffer_from_file(path, offset, len_bytes)
     }
 
-    /// Lit des codes `u32` little-endian directement dans leur stockage
-    /// partagé définitif. Évite le `Vec<u8>` puis le `Vec<u32>` transitoires
-    /// que l'allocateur système garde mappés (MALLOC_LARGE) après leur `free`.
+    /// Reads little-endian `u32` codes directly into their final
+    /// shared storage. Avoids the transient `Vec<u8>` then `Vec<u32>`
+    /// that the system allocator keeps mapped (MALLOC_LARGE) after their `free`.
     pub(crate) fn weight_buffer_from_u32_file(
         &self,
         path: &std::path::Path,
         offset: u64,
         len_bytes: usize,
     ) -> Result<metal::Buffer> {
-        // NOTE: le fichier stocke des u32 little-endian ; la copie brute vaut
-        // `u32::from_le_bytes` sur les cibles Metal, toutes little-endian.
+        // NOTE: the file stores little-endian u32; the raw copy equals
+        // `u32::from_le_bytes` on Metal targets, all little-endian.
         const _: () = assert!(cfg!(target_endian = "little"));
         if !len_bytes.is_multiple_of(std::mem::size_of::<u32>()) {
             return Err(InferError::Shape(format!(
-                "payload u32 single-copy de {len_bytes} octets"
+                "single-copy u32 payload of {len_bytes} bytes"
             )));
         }
         self.weight_buffer_from_file(path, offset, len_bytes)
     }
 
-    /// Vue `(buffer, offset en octets)` sur un payload de poids de `element`
-    /// octets par valeur.
+    /// View `(buffer, byte offset)` over a weight payload of `element`
+    /// bytes per value.
     ///
-    /// Avec [`crate::runtime_flags::mmap_weights_enabled`] et un offset
-    /// fichier aligné sur 16 octets (exigence des kernels tuilés), le buffer
-    /// enveloppe sans copie les pages du fichier : deux processus partagent
-    /// alors le cache de fichiers. Sinon, copie dans un buffer neuf, offset 0.
+    /// With [`crate::runtime_flags::mmap_weights_enabled`] and a file offset
+    /// aligned to 16 bytes (a requirement of the tiled kernels), the buffer
+    /// wraps the file pages without a copy: two processes then share
+    /// the file cache. Otherwise, it copies into a fresh buffer at offset 0.
     ///
-    /// NOTE: le shard ne doit pas être réécrit ni tronqué tant qu'il est
-    /// mappé : une page devenue hors fichier lève SIGBUS au premier accès, et
-    /// une réécriture en place change les poids sous le modèle chargé.
+    /// NOTE: the shard must not be rewritten or truncated while it is
+    /// mapped: a page that falls outside the file raises SIGBUS on first access, and
+    /// an in-place rewrite changes the weights under the loaded model.
     pub(crate) fn weight_view_from_file(
         &self,
         path: &std::path::Path,
@@ -519,7 +519,7 @@ impl MetalExecutor {
         const _: () = assert!(cfg!(target_endian = "little"));
         if element == 0 || !len_bytes.is_multiple_of(element) {
             return Err(InferError::Shape(format!(
-                "payload single-copy de {len_bytes} octets pour des éléments de {element}"
+                "single-copy payload of {len_bytes} bytes for elements of {element}"
             )));
         }
         if crate::runtime_flags::mmap_weights_enabled() && offset.is_multiple_of(16) {
@@ -530,7 +530,7 @@ impl MetalExecutor {
 
     #[expect(
         unsafe_code,
-        reason = "mmap lecture seule d'un shard enveloppé par newBufferWithBytesNoCopy"
+        reason = "read-only mmap of a shard wrapped by newBufferWithBytesNoCopy"
     )]
     pub(super) fn weight_view_mmap(
         &self,
@@ -548,28 +548,28 @@ impl MetalExecutor {
             source,
         };
         if len_bytes == 0 {
-            return Err(InferError::Shape("payload single-copy vide".to_string()));
+            return Err(InferError::Shape("empty single-copy payload".to_string()));
         }
         let file = std::fs::File::open(path).map_err(io)?;
         crate::safetensor::check_file_range(&file, offset, len_bytes, "poids Metal")?;
-        // SAFETY: sysconf sans effet de bord.
+        // SAFETY: sysconf has no side effects.
         let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
             .ok()
             .filter(|page| page.is_power_of_two())
-            .ok_or_else(|| InferError::Metal("taille de page invalide".to_string()))?;
+            .ok_or_else(|| InferError::Metal("invalid page size".to_string()))?;
         let start = offset - offset % page;
         let delta = usize::try_from(offset - start)
-            .map_err(|_| InferError::Shape("offset mmap trop grand".to_string()))?;
+            .map_err(|_| InferError::Shape("mmap offset too large".to_string()))?;
         let map_len = delta
             .checked_add(len_bytes)
             .and_then(|len| len.checked_next_multiple_of(page as usize))
-            .ok_or_else(|| InferError::Shape("fenêtre mmap trop grande".to_string()))?;
+            .ok_or_else(|| InferError::Shape("mmap window too large".to_string()))?;
         let file_offset = libc::off_t::try_from(start)
-            .map_err(|_| InferError::Shape("offset mmap trop grand".to_string()))?;
+            .map_err(|_| InferError::Shape("mmap offset too large".to_string()))?;
         let map_len_ns = checked_nsuint(map_len, "weight_mmap")?;
-        // SAFETY: fenêtre bornée par check_file_range (la dernière page
-        // partielle est complétée de zéros), fd valide pendant l'appel ; le
-        // mapping survit à la fermeture du fichier.
+        // SAFETY: window bounded by check_file_range (the last partial
+        // page is zero-filled), fd valid during the call; the
+        // mapping survives closing the file.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -583,20 +583,20 @@ impl MetalExecutor {
         if ptr == libc::MAP_FAILED {
             return Err(io(std::io::Error::last_os_error()));
         }
-        // Metal copie le bloc et l'appelle à la libération du buffer : le
-        // mapping vit exactement autant que le MTLBuffer et ses clones.
+        // Metal copies the block and calls it when the buffer is released: the
+        // mapping lives exactly as long as the MTLBuffer and its clones.
         let unmap = block::ConcreteBlock::new(|ptr: *const std::ffi::c_void, len: NSUInteger| {
-            // SAFETY: (ptr, len) est le mapping créé ci-dessus, rendu une seule
-            // fois par Metal quand plus aucun buffer ne le référence.
+            // SAFETY: (ptr, len) is the mapping created above, released only once
+            // by Metal when no buffer references it anymore.
             unsafe { libc::munmap(ptr.cast_mut(), len as usize) };
         })
         .copy();
         let device = self.device.as_ptr().cast::<Object>();
         let options = MTLResourceOptions::StorageModeShared;
         let deallocator: *const block::Block<(*const std::ffi::c_void, NSUInteger), ()> = &*unmap;
-        // SAFETY: device vivant ; arguments et retour exactement ceux de
-        // `newBufferWithBytesNoCopy:length:options:deallocator:`. Le retour
-        // brut est testé contre nil avant d'en faire un Buffer (non nul).
+        // SAFETY: live device; arguments and return value exactly those of
+        // `newBufferWithBytesNoCopy:length:options:deallocator:`. The raw
+        // return value is checked against nil before making a Buffer of it (non-null).
         let raw = unsafe {
             (*device).send_message::<_, *mut metal::MTLBuffer>(
                 Sel::register("newBufferWithBytesNoCopy:length:options:deallocator:"),
@@ -607,20 +607,20 @@ impl MetalExecutor {
         let raw = match raw {
             Ok(raw) => raw,
             Err(error) => {
-                // SAFETY: l'envoi a échoué, Metal ne détient pas le mapping.
+                // SAFETY: the call failed, Metal does not hold the mapping.
                 unsafe { libc::munmap(ptr, map_len) };
                 return Err(error);
             }
         };
         if raw.is_null() {
-            // SAFETY: Metal a refusé le pointeur et n'appellera pas le bloc.
+            // SAFETY: Metal refused the pointer and will not call the block.
             unsafe { libc::munmap(ptr, map_len) };
             return Err(InferError::Metal(format!(
-                "newBufferWithBytesNoCopy refusé pour {}",
+                "newBufferWithBytesNoCopy refused for {}",
                 path.display()
             )));
         }
-        // SAFETY: `raw` est un MTLBuffer non nul retenu (+1) par `new…`.
+        // SAFETY: `raw` is a non-null MTLBuffer retained (+1) by `new…`.
         let buffer = unsafe { metal::Buffer::from_ptr(raw) };
         #[cfg(test)]
         super::flags::MMAP_WEIGHT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -629,7 +629,7 @@ impl MetalExecutor {
 
     #[expect(
         unsafe_code,
-        reason = "écriture initiale d'un MTLBuffer StorageModeShared depuis le fichier de poids"
+        reason = "initial write of a StorageModeShared MTLBuffer from the weight file"
     )]
     fn weight_buffer_from_file(
         &self,
@@ -640,7 +640,7 @@ impl MetalExecutor {
         use std::os::unix::fs::FileExt;
 
         if len_bytes == 0 {
-            return Err(InferError::Shape("payload single-copy vide".to_string()));
+            return Err(InferError::Shape("empty single-copy payload".to_string()));
         }
         let file = std::fs::File::open(path).map_err(|source| InferError::Io {
             path: path.to_path_buf(),
@@ -652,8 +652,8 @@ impl MetalExecutor {
             checked_nsuint(len_bytes, "single_copy_weight_affine_file")?,
             MTLResourceOptions::StorageModeShared,
         )?;
-        // SAFETY: buffer partagé neuf, initialisé par Metal, exclusivement
-        // détenu ici et sans commande GPU ; SharedRows borne la vue u8 Pod.
+        // SAFETY: fresh shared buffer, initialized by Metal, exclusively
+        // owned here and without a GPU command; SharedRows bounds the u8 Pod view.
         unsafe {
             SharedRows::<u8>::with_mut_slice(&buffer, 0, len_bytes, |destination| {
                 file.read_exact_at(destination, offset)
@@ -666,7 +666,7 @@ impl MetalExecutor {
         Ok(buffer)
     }
 
-    /// Convertit par blocs vers le stockage f32 final sans miroir CPU complet.
+    /// Converts block by block into the final f32 storage without a full CPU mirror.
     pub(crate) fn weight_buffer_dense_f32_file(
         &self,
         file: &std::fs::File,
@@ -685,7 +685,7 @@ impl MetalExecutor {
         let width = dtype.bitsize() / 8;
         if width == 0 || len_bytes == 0 || !len_bytes.is_multiple_of(width) {
             return Err(InferError::Shape(format!(
-                "payload dense invalide pour {name}"
+                "invalid dense payload for {name}"
             )));
         }
         let len = len_bytes / width;
@@ -700,35 +700,38 @@ impl MetalExecutor {
         })
     }
 
-    /// Initialise exclusivement le stockage f32 final d'un poids ou d'une concat.
-    #[expect(unsafe_code, reason = "initialisation exclusive du buffer f32 partagé")]
+    /// Exclusively initializes the final f32 storage of a weight or a concat.
+    #[expect(
+        unsafe_code,
+        reason = "exclusive initialization of the shared f32 buffer"
+    )]
     pub(crate) fn weight_buffer_f32_with(
         &self,
         len: usize,
         fill: impl FnOnce(&mut [f32]) -> Result<()>,
     ) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Shape("poids f32 partagé vide".into()));
+            return Err(InferError::Shape("empty shared f32 weight".into()));
         }
         let buffer = checked_buffer(
             &self.device,
             byte_len::<f32>(len)?,
             MTLResourceOptions::StorageModeShared,
         )?;
-        // SAFETY: buffer neuf partagé, sans alias ni accès GPU ; SharedRows
-        // vérifie la taille et l'alignement f32 avant l'initialisation exclusive.
+        // SAFETY: fresh shared buffer, without alias or GPU access; SharedRows
+        // checks the size and f32 alignment before the exclusive initialization.
         unsafe {
             SharedRows::<f32>::with_mut_slice(&buffer, 0, len, fill)??;
         }
         Ok(buffer)
     }
 
-    /// Alloue le stockage partagé définitif d'un poids affine (codes `u32`,
-    /// scales et minimums bf16) et le fait remplir par `fill` en place, sans
-    /// copie CPU intermédiaire. Metal rend des buffers neufs à zéro.
+    /// Allocates the final shared storage of an affine weight (`u32` codes,
+    /// bf16 scales and minimums) and has `fill` fill it in place, without
+    /// an intermediate CPU copy. Metal returns fresh buffers zeroed.
     #[expect(
         unsafe_code,
-        reason = "écriture initiale de MTLBuffer StorageModeShared neufs"
+        reason = "initial write of fresh StorageModeShared MTLBuffers"
     )]
     pub(crate) fn weight_buffers_affine_with(
         &self,
@@ -738,7 +741,7 @@ impl MetalExecutor {
     ) -> Result<(metal::Buffer, metal::Buffer, metal::Buffer)> {
         if packed_len == 0 || affine_len == 0 {
             return Err(InferError::Metal(
-                "poids affine single-copy vide".to_string(),
+                "empty single-copy affine weight".to_string(),
             ));
         }
         let new = |bytes: usize| -> Result<metal::Buffer> {
@@ -748,7 +751,7 @@ impl MetalExecutor {
             );
             if buffer.contents().is_null() {
                 return Err(InferError::Metal(
-                    "MTLBuffer affine StorageModeShared sans pointeur CPU".to_string(),
+                    "affine StorageModeShared MTLBuffer without a CPU pointer".to_string(),
                 ));
             }
             Ok(buffer)
@@ -756,9 +759,9 @@ impl MetalExecutor {
         let packed = new(byte_len_usize::<u32>(packed_len)?)?;
         let scales = new(byte_len_usize::<u16>(affine_len)?)?;
         let biases = new(byte_len_usize::<u16>(affine_len)?)?;
-        // SAFETY: trois buffers partagés neufs, initialisés par Metal et
-        // distincts, sans accès GPU ni alias CPU. SharedRows vérifie les
-        // tailles et alignements Pod ; les vues expirent avant le retour.
+        // SAFETY: three fresh shared buffers, initialized by Metal and
+        // distinct, without GPU access or CPU alias. SharedRows checks the
+        // Pod sizes and alignments; the views expire before the return.
         unsafe {
             SharedRows::<u32>::with_mut_slice(&packed, 0, packed_len, |packed_slice| {
                 SharedRows::<u16>::with_mut_slice(&scales, 0, affine_len, |scales_slice| {
@@ -771,7 +774,7 @@ impl MetalExecutor {
         Ok((packed, scales, biases))
     }
 
-    /// Alloue le stockage bf16 partagé définitif depuis une source f32 générique.
+    /// Allocates the final shared bf16 storage from a generic f32 source.
     pub(crate) fn weight_buffer_from_f32_as_bf16(&self, data: &[f32]) -> Result<metal::Buffer> {
         self.buffer_from_f32_as_bf16(data, "single_copy_weight_affine")
     }
@@ -796,10 +799,10 @@ impl MetalExecutor {
         Ok(buffer)
     }
 
-    /// Renvoie un buffer Metal résident pour `data`, mémoïsé par adresse du
-    /// pointeur (les poids/normes ont une adresse stable entre tokens → un seul
-    /// upload). Exposé `pub(crate)` pour bufferiser les tenseurs de norme du
-    /// decode résident (1c).
+    /// Returns a resident Metal buffer for `data`, memoized by pointer
+    /// address (weights/norms have a stable address across tokens → a single
+    /// upload). Exposed as `pub(crate)` to buffer the norm tensors of the
+    /// resident decode (1c).
     pub(crate) fn cached_buffer_from_f32(
         &self,
         data: &[f32],
@@ -829,12 +832,12 @@ impl MetalExecutor {
         )
     }
 
-    /// Renvoie un buffer Metal résident bf16 (arrondi RNE depuis f32), mémoïsé par
-    /// l'adresse du pointeur f32 source → un seul upload (au chargement, pas par token).
+    /// Returns a resident bf16 Metal buffer (RNE rounding from f32), memoized by
+    /// the address of the source f32 pointer → a single upload (at load, not per token).
     ///
-    /// Utilisé pour les scales/biases quantifiés : les kernels qmv/swiglu/gather/argmax
-    /// les lisent en `bfloat` (accumulation `float` inchangée), divisant par deux leur
-    /// trafic mémoire (≈ 8 % du trafic poids decode) et alignant les numériques sur mlx.
+    /// Used for the quantized scales/biases: the qmv/swiglu/gather/argmax kernels
+    /// read them as `bfloat` (`float` accumulation unchanged), halving their
+    /// memory traffic (about 8% of the decode weight traffic) and aligning the numerics with mlx.
     #[cfg(any(feature = "stt", feature = "tts", test))]
     pub(crate) fn cached_buffer_from_f32_as_bf16(
         &self,
@@ -850,8 +853,8 @@ impl MetalExecutor {
         )
     }
 
-    /// Upload bf16 (arrondi RNE) non mémoïsé — pour les buffers concaténés
-    /// (qkv_split, experts MoE empilés) construits à la volée.
+    /// Non-memoized bf16 upload (RNE rounding), for concatenated buffers
+    /// (qkv_split, stacked MoE experts) built on the fly.
     pub(super) fn buffer_from_f32_as_bf16(
         &self,
         data: &[f32],
@@ -942,7 +945,7 @@ impl MetalExecutor {
         let mut buffers = self
             .weight_buffers
             .lock()
-            .map_err(|_| InferError::Metal(format!("cache buffer Metal empoisonné: {label}")))?;
+            .map_err(|_| InferError::Metal(format!("Metal buffer cache poisoned: {label}")))?;
         if let Some(buffer) = buffers.get(&key) {
             return Ok(buffer.clone());
         }
@@ -957,7 +960,7 @@ impl MetalExecutor {
         label: &'static str,
     ) -> Result<metal::Buffer> {
         if data.is_empty() {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         let bytes = byte_len_usize::<T>(data.len())?;
         Ok(self.device.new_buffer_with_data(
@@ -969,21 +972,21 @@ impl MetalExecutor {
 
     pub(super) fn new_f32_buffer(&self, len: usize, label: &'static str) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         self.scratch_buffer(len, MetalBufferElement::F32, label)
     }
 
     pub(super) fn new_u32_buffer(&self, len: usize, label: &'static str) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         self.scratch_buffer(len, MetalBufferElement::U32, label)
     }
 
     pub(super) fn new_bf16_buffer(&self, len: usize, label: &'static str) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         self.scratch_buffer(len, MetalBufferElement::Bf16, label)
     }
@@ -994,7 +997,7 @@ impl MetalExecutor {
         label: &'static str,
     ) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         let buffer = checked_buffer(
             &self.device,
@@ -1010,15 +1013,15 @@ impl MetalExecutor {
         Ok(buffer)
     }
 
-    /// Buffer bf16 frais NON mémoïsé (StorageModeShared, lisible CPU) : K/V
-    /// d'un prefill stocké en bf16, cédé ensuite au cache CPU.
+    /// Fresh NON-memoized bf16 buffer (StorageModeShared, CPU-readable): K/V
+    /// of a prefill stored in bf16, then handed over to the CPU cache.
     pub(super) fn uncached_bf16_buffer(
         &self,
         len: usize,
         label: &'static str,
     ) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         let buffer = checked_buffer(
             &self.device,
@@ -1034,16 +1037,16 @@ impl MetalExecutor {
         Ok(buffer)
     }
 
-    /// Buffer u32 frais NON mémoïsé (StorageModeShared, lisible CPU) — pour les
-    /// readbacks diagnostiques où la mémoïsation par label aliaserait les
-    /// occurrences (indices d'experts par couche, stats light-batch).
+    /// Fresh NON-memoized u32 buffer (StorageModeShared, CPU-readable), for
+    /// diagnostic readbacks where memoization by label would alias the
+    /// occurrences (expert indices per layer, light-batch stats).
     pub(super) fn uncached_u32_buffer(
         &self,
         len: usize,
         label: &'static str,
     ) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         let buffer = checked_buffer(
             &self.device,
@@ -1065,7 +1068,7 @@ impl MetalExecutor {
         label: &'static str,
     ) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         #[cfg(test)]
         if let Some(result) = super::prefill::allocate_phase_scratch_for_test(self, len, label) {
@@ -1085,7 +1088,7 @@ impl MetalExecutor {
         label: &'static str,
     ) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         self.scratch_buffer_with_options(
             len,
@@ -1101,7 +1104,7 @@ impl MetalExecutor {
         label: &'static str,
     ) -> Result<metal::Buffer> {
         if len == 0 {
-            return Err(InferError::Metal(format!("buffer {label} vide")));
+            return Err(InferError::Metal(format!("buffer {label} is empty")));
         }
         self.scratch_buffer_with_options(
             len,
@@ -1132,7 +1135,7 @@ impl MetalExecutor {
         let mut buffers = self
             .scratch_buffers
             .lock()
-            .map_err(|_| InferError::Metal(format!("cache scratch Metal empoisonné: {label}")))?;
+            .map_err(|_| InferError::Metal(format!("Metal scratch cache poisoned: {label}")))?;
         let key_for = |len| ScratchBufferKey {
             label,
             len,
@@ -1147,9 +1150,9 @@ impl MetalExecutor {
         let last_used = buffers.next_use();
         if let Some(entry) = buffers.entries.get_mut(&key) {
             entry.last_used = last_used;
-            // Un cache miss fournit déjà un buffer au contenu indéfini : tous
-            // les appelants scratch l'écrasent avant lecture. Un état précédent
-            // `Empty` après pression mémoire respecte donc le même contrat.
+            // A cache miss already yields a buffer with undefined contents: all
+            // scratch callers overwrite it before reading. A previous `Empty`
+            // state after memory pressure therefore honors the same contract.
             let _ = entry
                 .buffer
                 .set_purgeable_state(MTLPurgeableState::NonVolatile);
@@ -1164,8 +1167,8 @@ impl MetalExecutor {
         let buffer = checked_buffer(&self.device, bytes, options)?;
         buffers.total_bytes = buffers.total_bytes.saturating_add(buffer.length());
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
-            // Une ligne par allocation neuve (jamais par hit) : c'est ce qui
-            // permet de ventiler l'empreinte d'un prefill long par buffer.
+            // One line per fresh allocation (never per hit): this is what
+            // lets us break down the footprint of a long prefill per buffer.
             eprintln!(
                 "scratch_alloc label={label} len={len} element={element:?} bytes={} total_bytes={} entries={}",
                 buffer.length(),
@@ -1187,11 +1190,11 @@ impl MetalExecutor {
         let buffers = self
             .scratch_buffers
             .lock()
-            .map_err(|_| InferError::Metal("cache scratch Metal empoisonné".to_string()))?;
+            .map_err(|_| InferError::Metal("Metal scratch cache poisoned".to_string()))?;
         Ok((buffers.entries.len(), buffers.total_bytes))
     }
 
-    /// Nombre de passages du scope de purge du scratch (tests).
+    /// Number of times the scratch purge scope ran (tests).
     #[cfg(test)]
     pub(crate) fn scratch_releases_for_test(&self) -> usize {
         self.scratch_releases
@@ -1211,7 +1214,7 @@ impl MetalExecutor {
         let mut buffers = self
             .scratch_buffers
             .lock()
-            .map_err(|_| InferError::Metal("cache scratch Metal empoisonné".to_string()))?;
+            .map_err(|_| InferError::Metal("Metal scratch cache poisoned".to_string()))?;
         #[cfg(test)]
         self.scratch_releases
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1220,9 +1223,9 @@ impl MetalExecutor {
         let mut volatile_entries = 0_usize;
         for (key, entry) in &mut buffers.entries {
             if key.namespace == namespace && key.engine == engine {
-                // Le scope tombe après le prefill/decode complet. Marquer plus
-                // tôt exposerait au purge un buffer encore référencé par une
-                // command buffer Metal en vol.
+                // The scope ends after the full prefill/decode. Marking earlier
+                // would expose to the purge a buffer still referenced by an
+                // in-flight Metal command buffer.
                 let _ = entry
                     .buffer
                     .set_purgeable_state(MTLPurgeableState::Volatile);
@@ -1233,8 +1236,8 @@ impl MetalExecutor {
         let mut evicted_entries = 0_usize;
         let mut evicted_bytes = 0_u64;
         while buffers.total_bytes > cap_bytes {
-            // Seulement les entrées de ce moteur : un autre peut être en pleine
-            // génération sur les siennes. À un seul moteur, toutes sont à lui.
+            // Only this engine's entries: another one may be in the middle of
+            // generating on its own. With a single engine, all of them are its own.
             let Some(lru_key) = buffers
                 .entries
                 .iter()
@@ -1273,7 +1276,7 @@ impl MetalExecutor {
             .max(1)
     }
 
-    /// Renvoie le device Metal (pour bâtir l'arène résidente du decode full-attn).
+    /// Returns the Metal device (to build the resident arena of the full-attn decode).
     pub(crate) fn device(&self) -> &Device {
         &self.device
     }
@@ -1387,20 +1390,20 @@ fn describe_linear_weight_buffers(weight: &MetalLinearWeightBuffers) -> String {
     }
 }
 
-/// Convertit un slice f32 en bf16 (`u16`) par arrondi au plus proche pair (RNE),
-/// identique à la troncature-haute de mantisse de mlx pour les scales/biases.
+/// Converts an f32 slice to bf16 (`u16`) with round-to-nearest-even (RNE),
+/// identical to mlx's high-mantissa truncation for scales/biases.
 pub(super) fn f32_slice_to_bf16(data: &[f32]) -> Vec<u16> {
     data.iter()
         .map(|&v| {
             let bits = v.to_bits();
-            // RNE : ajoute 0x7fff + bit de poids faible conservé avant de tronquer.
+            // RNE: add 0x7fff plus the kept low bit before truncating.
             let rounding = 0x7fff + ((bits >> 16) & 1);
             (bits.wrapping_add(rounding) >> 16) as u16
         })
         .collect()
 }
 
-/// Indices `u32` du gather d'embedding, chacun vérifié contre le vocabulaire.
+/// `u32` indices of the embedding gather, each checked against the vocabulary.
 pub(crate) fn embedding_indices(
     embedding: &EmbeddingWeight,
     token_ids: &[usize],

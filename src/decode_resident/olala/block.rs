@@ -1,8 +1,8 @@
-//! Blocs Olala complets sur Metal : mélangeur (V ou M), géodésiques et MoE
-//! dans un même command buffer, sans relecture CPU entre mélangeur et MoE.
+//! Complete Olala blocks on Metal: mixer (V or M), geodesics and MoE
+//! in a single command buffer, with no CPU readback between mixer and MoE.
 //!
-//! [`OlalaBlocksMetal::encode_layers`] enchaîne toutes les couches d'un token dans
-//! un command buffer ; [`super::OlalaSession`] y ajoute embeddings et lm_head.
+//! [`OlalaBlocksMetal::encode_layers`] chains all the layers of a token in
+//! one command buffer; [`super::OlalaSession`] adds embeddings and lm_head on top.
 
 use metal::{Buffer, CommandQueue};
 
@@ -13,11 +13,11 @@ use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard};
 use crate::olala_ref::OlalaReference;
 use crate::{InferError, Result, Tensor};
 
-/// Sortie d'un bloc par token : résiduel `[T, hidden]`, experts choisis et
-/// marge du routeur par token.
+/// Output of a block per token: residual `[T, hidden]`, chosen experts and
+/// router margin per token.
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "chemin couche par couche des tests")
+    allow(dead_code, reason = "layer-by-layer path of the tests")
 )]
 pub(crate) struct BlockOutput {
     pub(crate) hidden: Tensor,
@@ -25,7 +25,7 @@ pub(crate) struct BlockOutput {
     pub(crate) margins: Vec<f32>,
 }
 
-/// Couches V, M et fins de bloc d'Olala sur Metal.
+/// V, M and block-end layers of Olala on Metal.
 pub(crate) struct OlalaBlocksMetal {
     pub(super) v: OlalaAttnMetal,
     pub(super) m: OlalaMambaMetal,
@@ -33,33 +33,33 @@ pub(crate) struct OlalaBlocksMetal {
     pub(super) queue: CommandQueue,
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     hidden: usize,
     layers: usize,
-    /// Résiduels alternés entre couches, puis sortie du mélangeur.
+    /// Residuals alternated between layers, then the mixer output.
     io: [Buffer; 2],
     y: Buffer,
-    /// Mesure : experts choisis (ligne 0) et marge du routeur de chaque
-    /// couche, ajoutés par [`Self::profile_layers`] si présent.
+    /// Measurement: chosen experts (row 0) and router margin of each
+    /// layer, appended by [`Self::profile_layers`] if present.
     #[cfg(test)]
     pub(super) trace_routes: Option<Vec<(Vec<usize>, f32)>>,
 }
 
 impl OlalaBlocksMetal {
-    /// Charge toutes les couches de `reference` pour des passes d'au plus
-    /// `rows` tokens (anneau KV de `W + rows` lignes) ; `fast` choisit les
-    /// leviers des kernels rapides ([`OlalaFast::EXACT`] : oracle).
+    /// Loads all the layers of `reference` for passes of at most
+    /// `rows` tokens (KV ring of `W + rows` rows); `fast` chooses the
+    /// fast-kernel levers ([`OlalaFast::EXACT`]: oracle).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur de config, de lecture ou de compilation Metal.
+    /// Returns an error on a config, read or Metal compilation failure.
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
-        // Garde unique : `ln(min(pos + 1, W))` de chaque ligne part en
-        // `set_bytes` (4 Kio, `MAX_ROWS` lignes) ; les couches s'y fient.
+        // Single guard: `ln(min(pos + 1, W))` of each row goes out as
+        // `set_bytes` (4 KiB, `MAX_ROWS` rows); the layers rely on it.
         if rows == 0 || rows > super::MAX_ROWS {
             return Err(InferError::Config(format!(
-                "olala Metal : morceau de {rows} tokens hors [1, {}]",
+                "olala Metal: chunk of {rows} tokens outside [1, {}]",
                 super::MAX_ROWS
             )));
         }
@@ -87,20 +87,20 @@ impl OlalaBlocksMetal {
 
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     fn rows<'a>(&self, x: &'a Tensor) -> Result<std::slice::ChunksExact<'a, f32>> {
         let (_, width) = x.as_matrix()?;
         if width != self.hidden {
-            return Err(InferError::Shape(format!("olala Metal : largeur {width}")));
+            return Err(InferError::Shape(format!("olala Metal: width {width}")));
         }
         Ok(x.data().chunks_exact(width))
     }
 
-    /// Exécute `encode` dans un command buffer puis lit `out` et la route.
+    /// Runs `encode` in a command buffer, then reads `out` and the route.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     fn run(
         &mut self,
@@ -119,7 +119,7 @@ impl OlalaBlocksMetal {
 
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     fn collect(
         rows: usize,
@@ -141,15 +141,15 @@ impl OlalaBlocksMetal {
         })
     }
 
-    /// Bloc complet `layer` sur `x` `[T, hidden]`, un command buffer par token
-    /// (prefill joué token par token).
+    /// Complete block `layer` on `x` `[T, hidden]`, one command buffer per token
+    /// (prefill played token by token).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur forme, couche absente ou échec Metal.
+    /// Returns an error on shape, missing layer or Metal failure.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     pub(crate) fn block(&mut self, layer: usize, x: &Tensor) -> Result<BlockOutput> {
         let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
@@ -166,19 +166,19 @@ impl OlalaBlocksMetal {
         Self::collect(rows.len(), self.hidden, parts)
     }
 
-    /// Fin de bloc seule (géodésiques et MoE) sur `x` et la sortie `y` du
-    /// mélangeur, `[T, hidden]` chacune ; l'état des mélangeurs est intact.
+    /// Block end alone (geodesics and MoE) on `x` and the mixer output `y`,
+    /// `[T, hidden]` each; the mixer state is untouched.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur forme, couche absente ou échec Metal.
+    /// Returns an error on shape, missing layer or Metal failure.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "chemin couche par couche des tests")
+        allow(dead_code, reason = "layer-by-layer path of the tests")
     )]
     pub(crate) fn finish(&mut self, layer: usize, x: &Tensor, y: &Tensor) -> Result<BlockOutput> {
         if x.shape() != y.shape() {
-            return Err(InferError::Shape("olala Metal : formes divergentes".into()));
+            return Err(InferError::Shape("olala Metal: shapes diverge".into()));
         }
         let pairs: Vec<(Vec<f32>, Vec<f32>)> = self
             .rows(x)?
@@ -197,18 +197,18 @@ impl OlalaBlocksMetal {
         Self::collect(pairs.len(), self.hidden, parts)
     }
 
-    /// Entrée, logits et σ du routeur du dernier token exécuté.
+    /// Input, logits and router σ of the last token run.
     #[cfg(test)]
     pub(crate) fn router_trace(&self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         self.moe.router_trace()
     }
 
-    /// Toutes les couches sur les embeddings `x` `[T, hidden]`, un command
-    /// buffer par token → résiduel final `[T, hidden]`.
+    /// All layers on the embeddings `x` `[T, hidden]`, one command
+    /// buffer per token → final residual `[T, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur forme ou échec Metal.
+    /// Returns an error on shape or Metal failure.
     #[cfg(test)]
     pub(crate) fn forward(&mut self, x: &Tensor) -> Result<Tensor> {
         let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
@@ -224,12 +224,12 @@ impl OlalaBlocksMetal {
         Tensor::from_vec(vec![rows.len(), self.hidden], hidden)
     }
 
-    /// Encode toutes les couches de `rows` tokens sur `input` `[rows, hidden]`
-    /// et renvoie le buffer du résiduel final `[rows, hidden]`.
+    /// Encodes all layers of `rows` tokens on `input` `[rows, hidden]`
+    /// and returns the final residual buffer `[rows, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur encodage ou si `rows` dépasse la capacité.
+    /// Returns an error on encoding failure or if `rows` exceeds the capacity.
     pub(super) fn encode_layers(
         &mut self,
         encoder: &metal::ComputeCommandEncoderRef,
@@ -250,9 +250,9 @@ impl OlalaBlocksMetal {
         Ok(self.io[self.layers % 2].clone())
     }
 
-    /// [`Self::encode_layers`] en un command buffer par mélangeur et par fin
-    /// de bloc, durées GPU (ns) ajoutées à `acc` par poste (`V`, `M`, `MoE`) ;
-    /// `steps` mesure aussi chaque étape du MoE seule (`MoE.k`, hors total).
+    /// [`Self::encode_layers`] in one command buffer per mixer and per block
+    /// end, GPU durations (ns) added to `acc` per stage (`V`, `M`, `MoE`);
+    /// `steps` also measures each MoE step alone (`MoE.k`, outside the total).
     #[cfg(test)]
     pub(super) fn profile_layers(
         &mut self,
@@ -273,14 +273,14 @@ impl OlalaBlocksMetal {
             *acc.entry(label).or_default() +=
                 self.timed(|s, e| s.encode_mixer(e, layer, &src, &y, rows))?;
             const STEPS: [&str; 8] = [
-                "MoE.0 géodésique",
-                "MoE.1 routeur",
+                "MoE.0 geodesic",
+                "MoE.1 router",
                 "MoE.2 down",
                 "MoE.3 experts in",
                 "MoE.4 experts out",
                 "MoE.5 up",
-                "MoE.6 partagé",
-                "MoE.7 géodésique",
+                "MoE.6 shared",
+                "MoE.7 geodesic",
             ];
             if steps {
                 for (k, name) in STEPS.iter().enumerate() {
@@ -300,7 +300,7 @@ impl OlalaBlocksMetal {
         Ok(self.io[self.layers % 2].clone())
     }
 
-    /// Durée GPU (ns) d'un command buffer encodé par `encode`.
+    /// GPU duration (ns) of a command buffer encoded by `encode`.
     #[cfg(test)]
     pub(super) fn timed(
         &mut self,

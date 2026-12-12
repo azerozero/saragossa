@@ -1,4 +1,4 @@
-//! Entrée de validation Qwen4 sur identifiants, indépendante du template chat.
+//! Qwen4 validation entry point on token ids, independent of the chat template.
 
 use std::path::PathBuf;
 

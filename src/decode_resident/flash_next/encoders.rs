@@ -1,13 +1,13 @@
-//! Encodeurs d'un pas Flash-Next : un seul encodeur en production ; en profil
-//! (`devtools`), un encodeur par brique échantillonné aux frontières d'étape
-//! (seul mode de compteurs des GPU Apple), pour attribuer le temps GPU.
+//! Encoders for one Flash-Next step: a single encoder in production. With the
+//! `devtools` profile, one encoder per brick, sampled at stage boundaries
+//! (the only counter mode on Apple GPUs), to attribute GPU time.
 
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 
 use crate::metal_backend::EncoderEndGuard;
 use crate::Result;
 
-/// Brique d'un pas, unité d'attribution du profil.
+/// One brick of a step, the unit the profile attributes time to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Brick {
     Ple,
@@ -33,7 +33,7 @@ impl Brick {
 
     #[cfg_attr(
         not(all(test, feature = "devtools")),
-        expect(dead_code, reason = "relevé par le test de profil (devtools)")
+        expect(dead_code, reason = "read by the profile test (devtools)")
     )]
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -41,20 +41,17 @@ impl Brick {
             Brick::Hc => "hyper-connections",
             Brick::DeltaNet => "DeltaNet",
             Brick::Qsa => "QSA",
-            Brick::Moe => "MoE (routeur compris)",
-            Brick::Mixer => "mixer final",
+            Brick::Moe => "MoE (router included)",
+            Brick::Mixer => "final mixer",
             Brick::LmHead => "lm_head",
         }
     }
 }
 
-/// Fournit l'encodeur de chaque brique d'un pas.
+/// Provides the encoder of each brick of a step.
 #[cfg_attr(
     not(feature = "devtools"),
-    allow(
-        dead_code,
-        reason = "Le profilage devtools utilise les frontières des encodeurs"
-    )
+    allow(dead_code, reason = "devtools profiling uses the encoder boundaries")
 )]
 pub(crate) struct Encoders<'a> {
     command_buffer: &'a CommandBufferRef,
@@ -65,7 +62,7 @@ pub(crate) struct Encoders<'a> {
 }
 
 impl<'a> Encoders<'a> {
-    /// Un seul encodeur pour tout le pas.
+    /// A single encoder for the whole step.
     pub(crate) fn single(command_buffer: &'a CommandBufferRef) -> Self {
         Self {
             command_buffer,
@@ -78,7 +75,7 @@ impl<'a> Encoders<'a> {
         }
     }
 
-    /// Un encodeur par brique, échantillonné par `profiler`.
+    /// One encoder per brick, sampled by `profiler`.
     #[cfg(feature = "devtools")]
     pub(crate) fn profiled(
         command_buffer: &'a CommandBufferRef,
@@ -92,12 +89,12 @@ impl<'a> Encoders<'a> {
         }
     }
 
-    /// Encodeur de `brick` : l'encodeur unique, ou en profil celui de la
-    /// brique (un nouvel encodeur à chaque changement de brique).
+    /// Encoder for `brick`: the single encoder, or in profile mode the one
+    /// for that brick (a new encoder at each brick change).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le tampon d'échantillons du profil est plein.
+    /// Returns an error if the profile sample buffer is full.
     pub(crate) fn at(&mut self, brick: Brick) -> Result<&'a ComputeCommandEncoderRef> {
         #[cfg(feature = "devtools")]
         if let Some(profiler) = self.profiler.as_deref_mut() {
@@ -117,10 +114,10 @@ impl<'a> Encoders<'a> {
         self.guard
             .as_ref()
             .map(EncoderEndGuard::encoder)
-            .ok_or_else(|| crate::InferError::Metal("encodeur Flash-Next absent".to_string()))
+            .ok_or_else(|| crate::InferError::Metal("Flash-Next encoder missing".to_string()))
     }
 
-    /// Ferme l'encodeur courant.
+    /// Ends the current encoder.
     pub(crate) fn end(mut self) {
         if let Some(guard) = self.guard.take() {
             guard.end();

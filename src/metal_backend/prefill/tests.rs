@@ -25,7 +25,7 @@ fn prefill_kv_reserve_bounds_growth_without_trimming_hint() {
 pub(super) fn test_executor() -> Result<Option<MetalExecutor>> {
     match MetalExecutor::new() {
         Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("aucun device") => Ok(None),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -78,7 +78,7 @@ fn deterministic_affine_weight(
     const VALUES_PER_WORD: usize = 32 / BITS;
     if !cols.is_multiple_of(VALUES_PER_WORD) {
         return Err(InferError::Dimension(format!(
-            "fixture affine cols={cols} non multiple de {VALUES_PER_WORD}"
+            "affine fixture cols={cols} not a multiple of {VALUES_PER_WORD}"
         )));
     }
     let packed_cols = cols / VALUES_PER_WORD;
@@ -156,15 +156,15 @@ fn zero_linear(rows: usize, cols: usize) -> Result<Linear> {
     Linear::new(Tensor::zeros(vec![rows, cols])?, None)
 }
 
-/// K ou V d'un cache de prefill en tenseur `[rows, kv_dim]`, vue partagée ou
-/// copie relue.
+/// K or V of a prefill cache as a `[rows, kv_dim]` tensor, shared view or
+/// re-read copy.
 fn kv_tensor(rows: &PrefillKvRows, kv_dim: usize) -> Result<Tensor> {
-    // K/V stocké en bf16 : élargi, valeurs exactes de l'arrondi.
+    // K/V stored in bf16: widened, values exact to the rounding.
     let data = rows.segment().as_f32().into_owned();
     Tensor::from_vec(vec![data.len() / kv_dim.max(1), kv_dim], data)
 }
 
-/// Caches de prefill avec K/V en tenseurs, pour les comparaisons d'oracle.
+/// Prefill caches with K/V as tensors, for the oracle comparisons.
 enum TestCache<'a> {
     Full {
         key: Tensor,
@@ -196,7 +196,7 @@ fn full_cache(caches: &[PrefillResidentLayerCache]) -> Result<(Tensor, Tensor)> 
             key, value, kv_dim, ..
         }] => Ok((kv_tensor(key, *kv_dim)?, kv_tensor(value, *kv_dim)?)),
         _ => Err(InferError::Dimension(format!(
-            "oracle prefill attend un cache full unique, reçu {}",
+            "prefill oracle expects a single full cache, got {}",
             caches.len()
         ))),
     }
@@ -206,7 +206,7 @@ pub(super) fn assert_bit_exact(actual: &Tensor, expected: &Tensor, label: &str) 
     assert_eq!(
         actual.shape(),
         expected.shape(),
-        "{label}: formes différentes"
+        "{label}: different shapes"
     );
     for (index, (&actual, &expected)) in actual.data().iter().zip(expected.data()).enumerate() {
         assert_eq!(
@@ -224,13 +224,13 @@ fn legacy_prefill_comparison_diagnostics() -> Result<()> {
     for value in [2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let actual = Tensor::from_vec(vec![2], vec![0.0, value])?;
         assert_panics_with(
-            &format!("prefill[1] actual={value} expected=0 tolérance=0.1"),
+            &format!("prefill[1] actual={value} expected=0 tolerance=0.1"),
             || {
                 assert_close(&actual, &expected, 0.1, "prefill");
             },
         );
         assert_panics_with(
-            &format!("prefill[1] actual=0 expected={value} tolérance=0.1"),
+            &format!("prefill[1] actual=0 expected={value} tolerance=0.1"),
             || {
                 assert_close(&expected, &actual, 0.1, "prefill");
             },
@@ -238,7 +238,7 @@ fn legacy_prefill_comparison_diagnostics() -> Result<()> {
     }
     let actual = Tensor::from_vec(vec![1, 2], vec![f32::NAN, 0.0])?;
     assert_panics_with(
-        "assertion `left == right` failed: prefill: formes différentes\n  left: [1, 2]\n right: [2]",
+        "assertion `left == right` failed: prefill: different shapes\n  left: [1, 2]\n right: [2]",
         || assert_close(&actual, &expected, 0.1, "prefill"),
     );
     let actual = Tensor::from_vec(vec![2], vec![0.0, f32::INFINITY])?;
@@ -250,17 +250,17 @@ fn assert_close(actual: &Tensor, expected: &Tensor, tolerance: f32, label: &str)
     assert_eq!(
         actual.shape(),
         expected.shape(),
-        "{label}: formes différentes"
+        "{label}: different shapes"
     );
     for (index, (&actual, &expected)) in actual.data().iter().zip(expected.data()).enumerate() {
         assert!(
             (actual - expected).abs() <= tolerance,
-            "{label}[{index}] actual={actual} expected={expected} tolérance={tolerance}"
+            "{label}[{index}] actual={actual} expected={expected} tolerance={tolerance}"
         );
     }
 }
 
-/// Le tail dense Gemma batché résident reproduit sa référence CPU ligne par ligne.
+/// The resident batched Gemma dense tail reproduces its CPU reference row by row.
 #[test]
 fn gemma_dense_tail_prefill_resident_matches_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -302,9 +302,9 @@ fn gemma_dense_tail_prefill_resident_matches_cpu() -> Result<()> {
         EPS,
     )?;
 
-    // Near-tie documenté : l'oracle per-op garde RMSNorm et gelu_tanh côté CPU,
-    // alors que cette brique résidente les évalue dans Metal (réductions par
-    // threadgroup + fast-math `tanh`). Les écarts attendus restent au niveau ULP.
+    // Documented near-tie: the per-op oracle keeps RMSNorm and gelu_tanh on the CPU,
+    // while this resident brick evaluates them in Metal (per-threadgroup reductions
+    // + fast-math `tanh`). The expected gaps stay at the ULP level.
     let tolerance = 2.0e-5;
     for row in 0..SEQ {
         let actual = gpu.row_slice(row)?;
@@ -312,14 +312,14 @@ fn gemma_dense_tail_prefill_resident_matches_cpu() -> Result<()> {
         for (column, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
             assert!(
                 (actual - expected).abs() <= tolerance,
-                "ligne={row} colonne={column} GPU={actual} CPU={expected} tolérance={tolerance}"
+                "row={row} column={column} GPU={actual} CPU={expected} tolerance={tolerance}"
             );
         }
     }
     Ok(())
 }
 
-/// Le tail parallèle Gemma batché reproduit les cinq normes et le résidu CPU.
+/// The batched Gemma parallel tail reproduces the five norms and the CPU residual.
 #[test]
 fn gemma_parallel_tail_prefill_resident_matches_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -395,14 +395,14 @@ fn gemma_parallel_tail_prefill_resident_matches_cpu() -> Result<()> {
         for (column, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
             assert!(
                 (actual - expected).abs() <= tolerance,
-                "ligne={row} colonne={column} GPU={actual} CPU={expected} tolérance={tolerance}"
+                "row={row} column={column} GPU={actual} CPU={expected} tolerance={tolerance}"
             );
         }
     }
     Ok(())
 }
 
-/// L'attention globale Gemma 4 batchée reproduit le chemin CPU complet.
+/// The batched Gemma 4 global attention reproduces the full CPU path.
 #[test]
 fn gemma_global_attention_prefill_matches_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -489,8 +489,8 @@ fn gemma_global_attention_prefill_matches_cpu() -> Result<()> {
 
     let (actual, caches) = executor.qwen_moe_prefill_resident(&input, &[layer], spec)?;
     let (ref actual_key, ref actual_value) = full_cache(&caches)?;
-    // Near-tie RoPE f32 : la réduction Metal peut décaler K de quelques ULP
-    // (écart mesuré 1,035e-4), sans modifier V ni la sortie d'attention.
+    // f32 RoPE near-tie: the Metal reduction can shift K by a few ULP
+    // (measured gap 1.035e-4), without changing V or the attention output.
     let key_tolerance = 2.0e-4;
     let tolerance = 1.0e-4;
     assert_close(actual_key, &expected_key, key_tolerance, "gemma global key");
@@ -504,7 +504,7 @@ fn gemma_global_attention_prefill_matches_cpu() -> Result<()> {
     Ok(())
 }
 
-/// L'attention locale Gemma 4 applique une fenêtre propre à chaque requête.
+/// The Gemma 4 local attention applies a window specific to each query.
 #[test]
 fn gemma_windowed_attention_prefill_matches_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -610,7 +610,7 @@ fn gemma_windowed_attention_prefill_matches_cpu() -> Result<()> {
         .fold(0.0_f32, f32::max);
     assert!(
         masked_delta > 1.0e-5,
-        "ligne pos={pos}: la fenêtre [{row_start}, {pos}] doit exclure [0, {row_start})"
+        "row pos={pos}: the window [{row_start}, {pos}] must exclude [0, {row_start})"
     );
     let attention_output = o_proj.forward(&context)?;
     let expected = input.add(&crate::rms_norm(&attention_output, &post_norm, EPS)?)?;
@@ -625,16 +625,16 @@ fn gemma_windowed_attention_prefill_matches_cpu() -> Result<()> {
         .fold(0.0_f32, f32::max);
     assert!(
         observable_delta > 1.0e-4,
-        "ligne pos={pos}: le préfixe masqué doit rester observable face à l'oracle causal"
+        "row pos={pos}: the masked prefix must stay observable against the causal oracle"
     );
 
     let (actual, caches) = executor.qwen_moe_prefill_resident(&input, &[layer], spec)?;
     let (ref actual_key, ref actual_value) = full_cache(&caches)?;
     let tolerance = 1.0e-4;
-    // NOTE: near-tie sur la clé — le RoPE des couches sliding applique une base
-    // locale (theta=1e4) dont la rotation accumule un peu plus d'erreur f32 que
-    // les couches globales (theta=1e6). Mesuré : 3/139264 éléments à ≤1,21e-4,
-    // valeur et sortie restant sous 1e-4. Tolérance clé élargie en conséquence.
+    // NOTE: near-tie on the key. The RoPE of the sliding layers applies a local
+    // base (theta=1e4) whose rotation accumulates a bit more f32 error than
+    // the global layers (theta=1e6). Measured: 3/139264 elements at <=1.21e-4,
+    // value and output staying under 1e-4. Key tolerance widened accordingly.
     let key_tolerance = 2.0e-4;
     assert_close(
         actual_key,
@@ -652,7 +652,7 @@ fn gemma_windowed_attention_prefill_matches_cpu() -> Result<()> {
     Ok(())
 }
 
-/// Une fenêtre couvrant la séquence reproduit exactement le causal historique.
+/// A window covering the sequence reproduces the historical causal exactly.
 #[test]
 fn gemma_windowed_attention_prefill_full_window_is_causal_bit_exact() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -731,8 +731,8 @@ fn gemma_windowed_attention_prefill_full_window_is_causal_bit_exact() -> Result<
     Ok(())
 }
 
-/// Le routage et le format KV restent identiques avec une fenêtre sans effet,
-/// en un bloc ou par morceaux ; une fenêtre plus courte garde son repli.
+/// Routing and KV format stay identical with a window that has no effect,
+/// in one block or in chunks; a shorter window keeps its fallback.
 #[test]
 fn gemma_windowed_attention_prefill_nax_chunked_routing() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -770,7 +770,7 @@ fn gemma_windowed_attention_prefill_nax_chunked_routing() -> Result<()> {
         eps: 1.0e-6,
     };
     if executor.causal_attention_prefill_nax(causal_spec).is_none() {
-        eprintln!("NAX d128 absent : oracle résident fenêtré sauté");
+        eprintln!("NAX d128 absent: windowed resident oracle skipped");
         return Ok(());
     }
     let run = |executor: &MetalExecutor, attention_spec: PrefillAttentionSpec, chunk, min_rows| {
@@ -832,7 +832,7 @@ fn gemma_windowed_attention_prefill_nax_chunked_routing() -> Result<()> {
             ..causal_spec
         };
         let (actual, caches) = run(&executor, truncated, chunk, min_rows)?;
-        // Une vraie fenêtre reste monobloc, même si le découpage est demandé.
+        // A real window stays single-block, even if chunking is requested.
         let (expected, expected_caches) = run(&executor, truncated, 0, usize::MAX)?;
         let (key, value) = full_cache(&caches)?;
         let (expected_key, expected_value) = full_cache(&expected_caches)?;
@@ -848,7 +848,7 @@ fn gemma_windowed_attention_prefill_nax_chunked_routing() -> Result<()> {
     Ok(())
 }
 
-/// L'alias Gemma K=V ignore toute projection V distincte avant le cache.
+/// The Gemma K=V alias ignores any distinct V projection before the cache.
 #[test]
 fn gemma_global_attention_aliases_raw_k_as_v() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -927,7 +927,7 @@ fn gemma_global_attention_aliases_raw_k_as_v() -> Result<()> {
     Ok(())
 }
 
-/// Le scratch et le readback suivent les dimensions effectives de chaque couche.
+/// The scratch and the readback follow the effective dimensions of each layer.
 #[test]
 fn prefill_resident_uses_layer_specific_attention_dimensions() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1031,8 +1031,8 @@ fn prefill_resident_uses_layer_specific_attention_dimensions() -> Result<()> {
         &sequential_output,
         "prefill multi-layout final output",
     );
-    // Captures : la sortie de la couche 0 est l'entrée de la couche 1 (= sortie
-    // du run à une couche), celle de la couche 1 est la sortie finale.
+    // Captures: the output of layer 0 is the input of layer 1 (= output
+    // of the one-layer run), that of layer 1 is the final output.
     let (_, _, captures) = executor.qwen_moe_prefill_resident_with_captures(
         PrefillInput::Hidden(&input),
         &layers,
@@ -1054,12 +1054,12 @@ fn prefill_resident_uses_layer_specific_attention_dimensions() -> Result<()> {
         assert_eq!(
             &line[..HIDDEN],
             first_output.row_slice(row)?,
-            "capture couche 0 ligne {row}"
+            "layer 0 capture row {row}"
         );
         assert_eq!(
             &line[HIDDEN..],
             resident_output.row_slice(row)?,
-            "capture couche 1 ligne {row}"
+            "layer 1 capture row {row}"
         );
     }
     match test_caches(&caches)?.as_slice() {
@@ -1074,29 +1074,29 @@ fn prefill_resident_uses_layer_specific_attention_dimensions() -> Result<()> {
             assert_eq!(second.shape(), &[SEQ, 2]);
             let (ref expected_first, ref expected_first_value) = full_cache(&first_cache)?;
             let (ref expected_second, ref expected_second_value) = full_cache(&second_cache)?;
-            assert_bit_exact(first, expected_first, "prefill multi-layout K couche 0");
+            assert_bit_exact(first, expected_first, "prefill multi-layout K layer 0");
             assert_bit_exact(
                 first_value,
                 expected_first_value,
-                "prefill multi-layout V couche 0",
+                "prefill multi-layout V layer 0",
             );
-            assert_bit_exact(second, expected_second, "prefill multi-layout K couche 1");
+            assert_bit_exact(second, expected_second, "prefill multi-layout K layer 1");
             assert_bit_exact(
                 second_value,
                 expected_second_value,
-                "prefill multi-layout V couche 1",
+                "prefill multi-layout V layer 1",
             );
         }
         _ => {
             return Err(InferError::Dimension(
-                "caches par couche absents".to_string(),
+                "per-layer caches missing".to_string(),
             ))
         }
     }
     Ok(())
 }
 
-/// Le spine par couche conserve le prefill Qwen historique bit pour bit.
+/// The per-layer spine keeps the historical Qwen prefill bit for bit.
 #[test]
 fn qwen3_moe_prefill_resident_matches_legacy_bit_exact() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1185,7 +1185,7 @@ fn qwen3_moe_prefill_resident_matches_legacy_bit_exact() -> Result<()> {
     Ok(())
 }
 
-/// K/V full-attention identiques à l'octet entre deux prefills.
+/// Full-attention K/V byte-identical between two prefills.
 fn assert_full_kv_bit_exact(
     actual: &[PrefillResidentLayerCache],
     expected: &[PrefillResidentLayerCache],
@@ -1207,8 +1207,8 @@ fn assert_full_kv_bit_exact(
     Ok(())
 }
 
-/// Le K/V stocké en bf16 de `stored` vaut, bit à bit, l'arrondi au plus
-/// proche pair du K/V f32 de `expected`, et arrive bien en bits bf16.
+/// The bf16-stored K/V of `stored` equals, bit for bit, the round to nearest
+/// even of the f32 K/V of `expected`, and does arrive as bf16 bits.
 fn assert_full_kv_bf16_of(
     stored: &[PrefillResidentLayerCache],
     expected: &[PrefillResidentLayerCache],
@@ -1246,9 +1246,9 @@ fn assert_full_kv_bf16_of(
                     rows,
                     PrefillKvRows::SharedBf16(_) | PrefillKvRows::OwnedBf16(_)
                 ),
-                "{label}: K/V non stocké en bf16"
+                "{label}: K/V not stored in bf16"
             );
-            // Préfixe recopié rendu en entier : on compare les lignes nouvelles.
+            // Copied prefix returned in full: compare the new rows.
             let tail = |tensor: &Tensor, rows: usize| -> Result<Tensor> {
                 let cols = tensor.shape()[1];
                 let data = tensor.data();
@@ -1260,17 +1260,17 @@ fn assert_full_kv_bf16_of(
             checked += 1;
         }
     }
-    assert!(checked > 0, "{label}: aucune couche full-attention");
+    assert!(checked > 0, "{label}: no full-attention layer");
     Ok(())
 }
 
-/// Le prefill par morceaux (KV recopié, état linéaire reporté, RoPE et
-/// attention décalées) reproduit le prefill en un seul morceau. Le miroir bf16
-/// du K/V (`SARAGOSSA_RUST_PREFILL_KV_BF16_MIRROR`) est bit-identique à la
-/// reconversion complète : morceaux de 367 lignes (non alignés), dernière
-/// ligne seule (K/V des morceaux `kv_only` rattrapé) et prolongements. Le K/V
-/// stocké en bf16 (`SARAGOSSA_RUST_PREFILL_KV_BF16_STORE`) laisse les sorties
-/// bit-identiques et vaut l'arrondi du K/V f32.
+/// The chunked prefill (copied KV, carried linear state, shifted RoPE and
+/// attention) reproduces the single-chunk prefill. The bf16 mirror of the K/V
+/// (`SARAGOSSA_RUST_PREFILL_KV_BF16_MIRROR`) is bit-identical to the
+/// full reconversion: chunks of 367 rows (unaligned), last row alone (K/V of
+/// the `kv_only` chunks caught up) and extensions. The bf16-stored K/V
+/// (`SARAGOSSA_RUST_PREFILL_KV_BF16_STORE`) leaves the outputs bit-identical
+/// and equals the rounding of the f32 K/V.
 #[test]
 fn prefill_resident_chunked_matches_single_chunk() -> Result<()> {
     check_prefill_resident_chunks::<16, 2, 256>()
@@ -1290,10 +1290,10 @@ fn check_prefill_resident_chunks<
         return Ok(());
     };
     executor.prefill_kv_bf16_mirror = false;
-    // Le miroir n'est alloué qu'avec le NAX : on l'impose dès le départ,
-    // quel que soit `SARAGOSSA_RUST_PREFILL_ATTN_NAX`, pour que les
-    // assertions miroir comparent bien le chemin incrémental au chemin
-    // courant, tous deux en NAX. Sans accélérateur, elles sont sautées.
+    // The mirror is only allocated with the NAX: it is forced from the start,
+    // whatever `SARAGOSSA_RUST_PREFILL_ATTN_NAX`, so that the mirror
+    // assertions really compare the incremental path to the current path,
+    // both in NAX. Without an accelerator, they are skipped.
     if executor.causal_attention_prefill_steel_nax_d256.is_none() {
         executor.causal_attention_prefill_steel_nax_d256 =
             super::super::pipelines::compile_steel_causal_nax_attention(
@@ -1310,7 +1310,7 @@ fn check_prefill_resident_chunks<
                 super::super::attention::NAX_CAUSAL_ATTN_D128,
             );
         if executor.causal_attention_prefill_nax_d128.is_none() {
-            eprintln!("oracle résident d128 sauté : NAX indisponible");
+            eprintln!("resident d128 oracle skipped: NAX unavailable");
             return Ok(());
         }
     }
@@ -1320,12 +1320,12 @@ fn check_prefill_resident_chunks<
         executor.causal_attention_prefill_steel_nax_d256.is_some()
     };
     if !nax {
-        eprintln!("assertions miroir bf16 sautées : NAX indisponible sur ce GPU");
+        eprintln!("bf16 mirror assertions skipped: NAX unavailable on this GPU");
     }
     const SEQ: usize = 1100;
     const HIDDEN: usize = 64;
     const INTER: usize = 32;
-    // Chemin de production 27B : dk128/dv128, noyau conv 4.
+    // 27B production path: dk128/dv128, conv kernel 4.
     let linear_spec = LinearAttentionStepSpec {
         num_key_heads: 1,
         num_value_heads: 2,
@@ -1443,10 +1443,10 @@ fn check_prefill_resident_chunks<
     };
     let layers = make_layers(spec);
 
-    // Entrée par jetons (gather GPU morceau par morceau, décalé après un
-    // préfixe) : octet près l'entrée plongée d'avance par le même gather sur
-    // toute la séquence, table dense ou quantifiée. L'égalité de ce gather
-    // avec le CPU est vérifiée au warmup avant de libérer la table
+    // Token input (GPU gather chunk by chunk, shifted after a
+    // prefix): byte for byte the input embedded in advance by the same gather over
+    // the whole sequence, dense or quantized table. The equality of this gather
+    // with the CPU is checked at warmup before releasing the table
     // (`warmup_and_release_cpu_weights`).
     let ids: Vec<usize> = (0..SEQ).map(|index| (index * 31 + 7) % 97).collect();
     for table in [
@@ -1486,18 +1486,14 @@ fn check_prefill_resident_chunks<
             assert_bit_exact(
                 &actual.into_tensor(HIDDEN)?,
                 &expected.into_tensor(HIDDEN)?,
-                "entrée par jetons",
+                "token input",
             );
-            assert_full_kv_bit_exact(&actual_caches, &expected_caches, "entrée par jetons K/V")?;
+            assert_full_kv_bit_exact(&actual_caches, &expected_caches, "token input K/V")?;
             let (Some(actual), Some(expected)) = (actual_captures, expected_captures) else {
-                panic!("captures manquantes en entrée par jetons");
+                panic!("captures missing in token input");
             };
             assert_eq!(actual.from, expected.from);
-            assert_bit_exact(
-                &actual.hidden,
-                &expected.hidden,
-                "entrée par jetons captures",
-            );
+            assert_bit_exact(&actual.hidden, &expected.hidden, "token input captures");
         }
         const PREFIX_ROWS: usize = 700;
         let prefix_spec = PrefillAttentionSpec {
@@ -1510,7 +1506,7 @@ fn check_prefill_resident_chunks<
         )?;
         let mut extended = Vec::with_capacity(2);
         for input in [PrefillInput::Hidden(&suffix), tokens(&ids[PREFIX_ROWS..])] {
-            // L'état linéaire du préfixe avance en place : un préfixe frais par run.
+            // The prefix linear state advances in place: a fresh prefix per run.
             let (_, prefix_caches) = executor.qwen_moe_prefill_resident(
                 &Tensor::from_vec(
                     vec![PREFIX_ROWS, HIDDEN],
@@ -1545,21 +1541,17 @@ fn check_prefill_resident_chunks<
                 None,
                 &[],
                 usize::MAX,
-                // Suffixe de 400 lignes en quatre morceaux décalés.
+                // 400-row suffix in four shifted chunks.
                 128,
                 Some(&prefix),
                 false,
             )?;
             extended.push((output.into_tensor(HIDDEN)?, caches));
         }
-        let (actual, actual_caches) = extended.pop().expect("invariant: deux runs");
-        let (expected, expected_caches) = extended.pop().expect("invariant: deux runs");
-        assert_bit_exact(&actual, &expected, "entrée par jetons prolongée");
-        assert_full_kv_bit_exact(
-            &actual_caches,
-            &expected_caches,
-            "entrée par jetons K/V prolongée",
-        )?;
+        let (actual, actual_caches) = extended.pop().expect("invariant: two runs");
+        let (expected, expected_caches) = extended.pop().expect("invariant: two runs");
+        assert_bit_exact(&actual, &expected, "token input extended");
+        assert_full_kv_bit_exact(&actual_caches, &expected_caches, "token input extended K/V")?;
     }
 
     let (single, single_caches, single_captures) = executor
@@ -1573,7 +1565,7 @@ fn check_prefill_resident_chunks<
             0,
             false,
         )?;
-    // 512 → trois morceaux de 367/367/366 lignes.
+    // 512 -> three chunks of 367/367/366 rows.
     let (chunked, chunked_caches, chunked_captures) = executor
         .qwen_moe_prefill_resident_with_captures(
             PrefillInput::Hidden(&input),
@@ -1585,8 +1577,8 @@ fn check_prefill_resident_chunks<
             512,
             false,
         )?;
-    // Dernière ligne seule : la couche finale (attention complète) ne calcule
-    // que son K/V sur les morceaux non finaux ; ligne et KV restent identiques.
+    // Last row alone: the final layer (full attention) only computes
+    // its K/V on the non-final chunks; row and KV stay identical.
     let (last, last_caches, _) = executor.qwen_moe_prefill_resident_with_captures(
         PrefillInput::Hidden(&input),
         &layers,
@@ -1630,22 +1622,22 @@ fn check_prefill_resident_chunks<
         assert_bit_exact(
             &mirrored.into_tensor(spec.hidden_dim)?,
             &chunked,
-            "miroir bf16 sortie",
+            "bf16 mirror output",
         );
         assert_bit_exact(
             &mirrored_last.into_tensor(spec.hidden_dim)?,
             &last,
-            "miroir bf16 dernière ligne",
+            "bf16 mirror last row",
         );
         if let (Some(a), Some(b)) = (mirrored_captures.as_ref(), chunked_captures.as_ref()) {
             assert_eq!(a.from, b.from);
-            assert_bit_exact(&a.hidden, &b.hidden, "miroir bf16 capture");
+            assert_bit_exact(&a.hidden, &b.hidden, "bf16 mirror capture");
         }
-        assert_full_kv_bit_exact(&mirrored_caches, &chunked_caches, "miroir bf16 K/V")?;
+        assert_full_kv_bit_exact(&mirrored_caches, &chunked_caches, "bf16 mirror K/V")?;
         assert_full_kv_bit_exact(
             &mirrored_last_caches,
             &last_caches,
-            "miroir bf16 K/V dernière ligne",
+            "bf16 mirror last row K/V",
         )?;
         executor.prefill_kv_bf16_store_min_rows = Some(0);
         for (last_row_only, expected, expected_caches) in [
@@ -1666,16 +1658,16 @@ fn check_prefill_resident_chunks<
             assert_bit_exact(
                 &stored.into_tensor(spec.hidden_dim)?,
                 expected,
-                "K/V bf16 stocké sortie",
+                "stored bf16 K/V output",
             );
             if let (Some(a), Some(b)) = (stored_captures.as_ref(), chunked_captures.as_ref()) {
                 assert_eq!(a.from, b.from);
-                assert_bit_exact(&a.hidden, &b.hidden, "K/V bf16 stocké capture");
+                assert_bit_exact(&a.hidden, &b.hidden, "stored bf16 K/V capture");
             }
-            assert_full_kv_bf16_of(&stored_caches, expected_caches, "K/V bf16 stocké")?;
+            assert_full_kv_bf16_of(&stored_caches, expected_caches, "stored bf16 K/V")?;
         }
-        // Réserve demandée (decode à venir) : seul un K/V bf16 la prend, un
-        // scope imbriqué plus petit ne la réduit pas.
+        // Requested reserve (upcoming decode): only a bf16 K/V takes it, a
+        // smaller nested scope does not reduce it.
         let reserve_len = |caches: &[PrefillResidentLayerCache]| {
             caches.iter().find_map(|cache| match cache {
                 PrefillResidentLayerCache::Full {
@@ -1708,13 +1700,13 @@ fn check_prefill_resident_chunks<
         };
         let (_, reserved, _) = prefill(&executor)?;
         if crate::runtime_flags::prefill_kv_shared_enabled() {
-            // Réserve de l'appelant plus un huitième du prompt.
+            // Caller's reserve plus one eighth of the prompt.
             assert_eq!(
                 reserve_len(&reserved),
                 Some((SEQ + 1000 + SEQ / 8) * kv_dim)
             );
         }
-        // Prompt sous le seuil : K/V f32 inchangé.
+        // Prompt under the threshold: f32 K/V unchanged.
         executor.prefill_kv_bf16_store_min_rows = Some(SEQ + 1);
         let (_, short_caches, _) = executor.qwen_moe_prefill_resident_with_captures(
             PrefillInput::Hidden(&input),
@@ -1726,7 +1718,11 @@ fn check_prefill_resident_chunks<
             512,
             false,
         )?;
-        assert_full_kv_bit_exact(&short_caches, &chunked_caches, "K/V f32 sous le seuil")?;
+        assert_full_kv_bit_exact(
+            &short_caches,
+            &chunked_caches,
+            "f32 K/V under the threshold",
+        )?;
         let (_, reserved, _) = prefill(&executor)?;
         if crate::runtime_flags::prefill_kv_shared_enabled() {
             assert_eq!(reserve_len(&reserved), Some((SEQ + 256) * kv_dim));
@@ -1762,8 +1758,8 @@ fn check_prefill_resident_chunks<
             .fold(0.0_f32, f32::max)
     };
     let output_diff = max_diff(chunked.data(), single.data());
-    eprintln!("prefill par morceaux: écart sortie {output_diff:e}");
-    assert_close(&chunked, &single, 1.0e-4, "prefill par morceaux sortie");
+    eprintln!("chunked prefill: output gap {output_diff:e}");
+    assert_close(&chunked, &single, 1.0e-4, "chunked prefill output");
     let (Some(single_captures), Some(chunked_captures)) = (single_captures, chunked_captures)
     else {
         return Err(InferError::Config("captures absentes".to_string()));
@@ -1772,7 +1768,7 @@ fn check_prefill_resident_chunks<
         &chunked_captures.hidden,
         &single_captures.hidden,
         1.0e-4,
-        "prefill par morceaux capture",
+        "chunked prefill capture",
     );
     match (
         test_caches(&single_caches)?.as_slice(),
@@ -1792,33 +1788,31 @@ fn check_prefill_resident_chunks<
                 value: chunked_value,
             }],
         ) => {
-            assert_close(chunked_key, single_key, 1.0e-4, "prefill par morceaux K");
-            assert_close(
-                chunked_value,
-                single_value,
-                1.0e-4,
-                "prefill par morceaux V",
-            );
+            assert_close(chunked_key, single_key, 1.0e-4, "chunked prefill K");
+            assert_close(chunked_value, single_value, 1.0e-4, "chunked prefill V");
             let conv_single = read_f32_buffer(&single_state.conv, single_state.conv_len)?;
             let conv_chunked = read_f32_buffer(&chunked_state.conv, chunked_state.conv_len)?;
-            assert!(max_diff(&conv_chunked, &conv_single) <= 1.0e-4, "état conv");
+            assert!(
+                max_diff(&conv_chunked, &conv_single) <= 1.0e-4,
+                "conv state"
+            );
             if !single_state.ssm_bf16 {
                 let ssm_single = read_f32_buffer(&single_state.ssm, single_state.ssm_len)?;
                 let ssm_chunked = read_f32_buffer(&chunked_state.ssm, chunked_state.ssm_len)?;
                 let ssm_diff = max_diff(&ssm_chunked, &ssm_single);
-                eprintln!("prefill par morceaux: écart SSM {ssm_diff:e}");
-                assert!(ssm_diff <= 1.0e-4, "état SSM écart {ssm_diff}");
+                eprintln!("chunked prefill: SSM gap {ssm_diff:e}");
+                assert!(ssm_diff <= 1.0e-4, "SSM state gap {ssm_diff}");
             }
         }
         _ => {
             return Err(InferError::Dimension(
-                "caches linéaire + full attendus".to_string(),
+                "linear + full caches expected".to_string(),
             ))
         }
     }
 
-    // Prolongement d'un préfixe calculé à froid (KV recopié, état linéaire avancé
-    // en place) : suffixe de 400 lignes, puis de 5 lignes, plus court qu'un bloc Steel.
+    // Extension of a cold-computed prefix (copied KV, linear state advanced
+    // in place): 400-row suffix, then 5 rows, shorter than a Steel block.
     for prefix_rows in [700, SEQ - 5] {
         let rows_of = |tensor: &Tensor, from: usize, to: usize, dim: usize| {
             Tensor::from_vec(
@@ -1830,12 +1824,12 @@ fn check_prefill_resident_chunks<
             seq: prefix_rows,
             ..spec
         };
-        // L'état linéaire du préfixe avance en place : un préfixe frais par run.
-        // Troisième run : prolongement dans les buffers du préfixe (réserve de
-        // 256 lignes), suffixe de 5 lignes seulement ; 400 lignes retombent
-        // sur la copie. Trois derniers : K/V stocké en bf16, préfixe f32
-        // (seuil franchi au prolongement, recopie arrondie sur le CPU), puis
-        // préfixe bf16 compris (morceaux de 512), recopié et prolongé en place.
+        // The prefix linear state advances in place: a fresh prefix per run.
+        // Third run: extension into the prefix buffers (reserve of
+        // 256 rows), 5-row suffix only; 400 rows fall back
+        // to the copy. Last three: bf16-stored K/V, f32 prefix
+        // (threshold crossed at the extension, rounded copy on the CPU), then
+        // bf16 prefix included (512 chunks), copied and extended in place.
         let mut runs = Vec::with_capacity(6);
         for (mirror, in_place, store_prefix, store) in [
             (false, false, false, false),
@@ -1850,8 +1844,8 @@ fn check_prefill_resident_chunks<
             }
             executor.prefill_kv_bf16_mirror = mirror;
             executor.prefill_kv_bf16_store_min_rows = store_prefix.then_some(0);
-            // Morceaux de 512 : le préfixe de 700 lignes passe par le chemin
-            // par morceaux, seul à stocker en bf16.
+            // 512 chunks: the 700-row prefix goes through the chunked
+            // path, the only one that stores in bf16.
             let (_, prefix_caches, _) = executor.qwen_moe_prefill_resident_from(
                 PrefillInput::Hidden(&rows_of(&input, 0, prefix_rows, HIDDEN)?),
                 &make_layers(prefix_spec),
@@ -1915,8 +1909,8 @@ fn check_prefill_resident_chunks<
                 Some(&prefix),
                 false,
             )?;
-            // Préfixe recopié rendu en entier : longueur exacte, préfixe K et V
-            // identiques au snapshot d'origine.
+            // Copied prefix returned in full: exact length, K and V prefix
+            // identical to the original snapshot.
             for (prefix_cache, extended_cache) in prefix_caches.iter().zip(&extended_caches) {
                 if let (
                     PrefillResidentLayerCache::Full {
@@ -1936,13 +1930,13 @@ fn check_prefill_resident_chunks<
                     for (rows, prefix) in [(key, prefix_key), (value, prefix_value)] {
                         let rows = rows.segment().as_f32().into_owned();
                         let prefix = prefix.segment().as_f32().into_owned();
-                        assert_eq!(rows.len(), SEQ * kv_dim, "préfixe recopié : longueur");
+                        assert_eq!(rows.len(), SEQ * kv_dim, "copied prefix: length");
                         assert!(
                             rows[..prefix.len()]
                                 .iter()
                                 .zip(&prefix)
                                 .all(|(a, b)| a.to_bits() == b.to_bits()),
-                            "préfixe recopié : contenu"
+                            "copied prefix: content"
                         );
                     }
                 }
@@ -1951,7 +1945,7 @@ fn check_prefill_resident_chunks<
                 && prefix_rows + 256 >= SEQ
                 && crate::runtime_flags::prefill_kv_shared_enabled()
             {
-                // Les lignes nouvelles sont bien écrites à la suite du préfixe.
+                // The new rows are indeed written after the prefix.
                 let mut checked = 0;
                 for (prefix_cache, extended_cache) in prefix_caches.iter().zip(&extended_caches) {
                     if let (
@@ -1968,10 +1962,10 @@ fn check_prefill_resident_chunks<
                         },
                     ) = (prefix_cache, extended_cache)
                     {
-                        // f32 : lignes nouvelles possédées. bf16 : vue entière
-                        // dérivée de celle du préfixe, dans la même allocation,
-                        // qui interdit ensuite tout prolongement en place du
-                        // préfixe (vue plus longue vivante).
+                        // f32: owned new rows. bf16: full view
+                        // derived from the prefix's, in the same allocation,
+                        // which then forbids any in-place extension of the
+                        // prefix (longer view alive).
                         let extended_rows = extended_key.segment().as_f32().into_owned();
                         let new_rows = match (prefix_key, extended_key) {
                             (
@@ -1988,7 +1982,7 @@ fn check_prefill_resident_chunks<
                                 assert_eq!(*placement, PrefillKvPlacement::Appended);
                                 &extended_rows[..]
                             }
-                            _ => panic!("prolongement en place : K/V rendu inattendu"),
+                            _ => panic!("in-place extension: unexpected K/V returned"),
                         };
                         let written: Vec<f32> = match prefix_key {
                             PrefillKvRows::SharedBf16(key) => {
@@ -2000,22 +1994,22 @@ fn check_prefill_resident_chunks<
                             PrefillKvRows::Shared(key) => {
                                 crate::metal_backend::read_f32_buffer(key.buffer(), SEQ * kv_dim)?
                             }
-                            _ => unreachable!("vue partagée filtrée par le motif"),
+                            _ => unreachable!("shared view filtered by the pattern"),
                         };
                         assert_eq!(
                             &written[prefix_rows * kv_dim..],
                             new_rows,
-                            "prolongement en place"
+                            "in-place extension"
                         );
                         assert_eq!(
                             &written[..prefix_rows * kv_dim],
                             prefix_key_before.as_slice(),
-                            "préfixe intact après prolongement en place"
+                            "prefix intact after in-place extension"
                         );
                         checked += 1;
                     }
                 }
-                assert_eq!(checked, 1, "prolongement en place non emprunté");
+                assert_eq!(checked, 1, "in-place extension not taken");
             }
             runs.push((extended.into_tensor(HIDDEN)?, extended_caches));
         }
@@ -2025,8 +2019,8 @@ fn check_prefill_resident_chunks<
             let (stored_in_place, stored_in_place_caches) =
                 runs.pop().expect("invariant: six runs");
             let (stored, stored_caches) = runs.pop().expect("invariant: six runs");
-            // Préfixe bf16 recopié : vue entière d'un buffer neuf qui remplace le
-            // préfixe, avec la réserve d'un prefill à froid.
+            // Copied bf16 prefix: full view of a new buffer that replaces the
+            // prefix, with the reserve of a cold prefill.
             if crate::runtime_flags::prefill_kv_shared_enabled() {
                 assert!(stored_caches.iter().any(|cache| matches!(
                     cache,
@@ -2043,39 +2037,35 @@ fn check_prefill_resident_chunks<
                 (
                     &crossed,
                     &crossed_caches,
-                    "K/V bf16 prolongement d'un préfixe f32",
+                    "bf16 K/V extension of an f32 prefix",
                 ),
-                (&stored, &stored_caches, "K/V bf16 prolongement"),
+                (&stored, &stored_caches, "bf16 K/V extension"),
                 (
                     &stored_in_place,
                     &stored_in_place_caches,
-                    "K/V bf16 prolongement en place",
+                    "bf16 K/V in-place extension",
                 ),
             ] {
                 assert_bit_exact(output, &reference.0, label);
                 assert_full_kv_bf16_of(caches, &reference.1, label)?;
             }
         }
-        let (in_place, in_place_caches) = runs.pop().expect("invariant: trois runs");
-        let (mirrored, mirrored_caches) = runs.pop().expect("invariant: trois runs");
-        let (extended, extended_caches) = runs.pop().expect("invariant: trois runs");
-        assert_bit_exact(&in_place, &extended, "prolongement en place");
-        assert_full_kv_bit_exact(
-            &in_place_caches,
-            &extended_caches,
-            "prolongement en place K/V",
-        )?;
-        assert_bit_exact(&mirrored, &extended, "miroir bf16 prolongement");
+        let (in_place, in_place_caches) = runs.pop().expect("invariant: three runs");
+        let (mirrored, mirrored_caches) = runs.pop().expect("invariant: three runs");
+        let (extended, extended_caches) = runs.pop().expect("invariant: three runs");
+        assert_bit_exact(&in_place, &extended, "in-place extension");
+        assert_full_kv_bit_exact(&in_place_caches, &extended_caches, "in-place extension K/V")?;
+        assert_bit_exact(&mirrored, &extended, "bf16 mirror extension");
         assert_full_kv_bit_exact(
             &mirrored_caches,
             &extended_caches,
-            "miroir bf16 K/V prolongement",
+            "bf16 mirror K/V extension",
         )?;
         assert_close(
             &extended,
             &rows_of(&single, prefix_rows, SEQ, HIDDEN)?,
             1.0e-4,
-            "prolongement sortie",
+            "extension output",
         );
         match (
             test_caches(&single_caches)?.as_slice(),
@@ -2100,31 +2090,31 @@ fn check_prefill_resident_chunks<
                     extended_key,
                     &rows_of(single_key, prefix_rows, SEQ, kv_dim)?,
                     1.0e-4,
-                    "prolongement K",
+                    "extension K",
                 );
                 assert_close(
                     extended_value,
                     &rows_of(single_value, prefix_rows, SEQ, kv_dim)?,
                     1.0e-4,
-                    "prolongement V",
+                    "extension V",
                 );
                 let conv_single = read_f32_buffer(&single_state.conv, single_state.conv_len)?;
                 let conv_extended = read_f32_buffer(&extended_state.conv, extended_state.conv_len)?;
                 assert!(
                     max_diff(&conv_extended, &conv_single) <= 1.0e-4,
-                    "prolongement conv"
+                    "extension conv"
                 );
-                // L'état SSM après la dernière ligne est celui que reprend le decode.
+                // The SSM state after the last row is the one decode resumes from.
                 let ssm_single = read_f32_buffer(&single_state.ssm, single_state.ssm_len)?;
                 let ssm_extended = read_f32_buffer(&extended_state.ssm, extended_state.ssm_len)?;
                 assert!(
                     max_diff(&ssm_extended, &ssm_single) <= 1.0e-4,
-                    "prolongement ssm"
+                    "extension ssm"
                 );
             }
             _ => {
                 return Err(InferError::Dimension(
-                    "caches prolongés linéaire + full attendus".to_string(),
+                    "extended linear + full caches expected".to_string(),
                 ))
             }
         }
@@ -2132,16 +2122,16 @@ fn check_prefill_resident_chunks<
     Ok(())
 }
 
-/// K et V `[rows, kv_dim]` d'un état de cache simulé (une couche full).
+/// K and V `[rows, kv_dim]` of a simulated cache state (one full layer).
 type KvPair = (PrefillKvRows, PrefillKvRows);
 
-/// Parcours serve multi-tours sur une seule couche full-attention (K/V
-/// indépendant du découpage en morceaux, donc comparable à l'octet au
-/// prefill à froid) : frontière mémorisée puis queue prolongée en place,
-/// état du tour relâché, tour suivant depuis le bloc. Les prolongements
-/// restent dans l'allocation du prefill à froid tant qu'aucune vue plus
-/// longue ne vit ; sinon (vue vivante, réserve épuisée, préfixe f32) ils
-/// recopient, sans toucher aux lignes publiées.
+/// Multi-turn serve flow on a single full-attention layer (K/V
+/// independent of the chunking, so byte-comparable to the
+/// cold prefill): memorized boundary then tail extended in place,
+/// turn state released, next turn from the block. The extensions
+/// stay in the cold prefill allocation as long as no longer
+/// view lives; otherwise (live view, exhausted reserve, f32 prefix) they
+/// copy, without touching the published rows.
 #[test]
 fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -2155,11 +2145,11 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
                 super::super::attention::NAX_CAUSAL_ATTN_BQ64,
             );
     }
-    // Le stockage bf16 exige le NAX ; les vues, le K/V partagé.
+    // bf16 storage requires the NAX; the views, the shared K/V.
     if executor.causal_attention_prefill_steel_nax_d256.is_none()
         || !crate::runtime_flags::prefill_kv_shared_enabled()
     {
-        eprintln!("prolongement en place multi-tours sauté : NAX ou K/V partagé absent");
+        eprintln!("multi-turn in-place extension skipped: NAX or shared K/V absent");
         return Ok(());
     }
     executor.prefill_kv_bf16_mirror = false;
@@ -2169,20 +2159,20 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
     const HEAD_DIM: usize = 256;
     const INTER: usize = 32;
     const KV_DIM: usize = KV_HEADS * HEAD_DIM;
-    // Blocs de 256 lignes : frontière 1024 (tour 1), 1280 (tour 2) ; réserve
-    // de 1000 lignes derrière le prefill à froid, épuisée au-delà de 2024.
+    // Blocks of 256 rows: boundary 1024 (turn 1), 1280 (turn 2); reserve
+    // of 1000 rows behind the cold prefill, exhausted beyond 2024.
     const BLOCK_1: usize = 1024;
     const TURN_1: usize = 1100;
     const BLOCK_2: usize = 1280;
     const TURN_2: usize = 1350;
     const RESERVE: usize = 1000;
-    // Au-delà de la réserve du tour 1 : celle de l'appelant plus un huitième
-    // du prompt (`PREFILL_KV_RESERVE_GROWTH_DIVISOR`).
+    // Beyond the turn 1 reserve: the caller's plus one eighth
+    // of the prompt (`PREFILL_KV_RESERVE_GROWTH_DIVISOR`).
     const TOTAL: usize = BLOCK_1 + RESERVE + BLOCK_1 / 8 + 30;
 
     let input = deterministic_tensor(TOTAL, HIDDEN, 811, 0.5)?;
-    // Autre conversation sur le même bloc : ses lignes nouvelles diffèrent,
-    // une réécriture des lignes publiées se verrait.
+    // Another conversation on the same block: its new rows differ,
+    // a rewrite of the published rows would show.
     let branch = deterministic_tensor(TOTAL, HIDDEN, 911, 0.5)?;
     let input_norm = deterministic_norm(HIDDEN, 821)?;
     let post_norm = deterministic_norm(HIDDEN, 823)?;
@@ -2254,10 +2244,10 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
                     placement,
                     ..
                 }) => Ok(((key, value), placement)),
-                _ => Err(InferError::Dimension("cache full attendu".to_string())),
+                _ => Err(InferError::Dimension("full cache expected".to_string())),
             }
         };
-    // Prefill à froid de `[0, seq)` en morceaux de 512 (stockage bf16).
+    // Cold prefill of `[0, seq)` in chunks of 512 (bf16 storage).
     let cold = |executor: &MetalExecutor, seq: usize| -> Result<KvPair> {
         let (_, caches, _) = super::super::with_prefill_kv_reserve(RESERVE, || {
             executor.qwen_moe_prefill_resident_from(
@@ -2274,8 +2264,8 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
         })?;
         Ok(only_full(caches)?.0)
     };
-    // Prolongement de `state` (`from` lignes) jusqu'à `to`, comme
-    // `prefill_extend_resident` : buffers en place si l'état n'a qu'une vue.
+    // Extension of `state` (`from` rows) up to `to`, like
+    // `prefill_extend_resident`: in-place buffers if the state has a single view.
     let extend = |executor: &MetalExecutor,
                   source: &Tensor,
                   state: &KvPair,
@@ -2328,16 +2318,16 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
         for rows in [&state.0, &state.1] {
             assert!(
                 matches!(rows, PrefillKvRows::SharedBf16(_)),
-                "{label}: vue bf16 attendue"
+                "{label}: bf16 view expected"
             );
-            assert_eq!(rows.len(), seq * KV_DIM, "{label}: longueur");
+            assert_eq!(rows.len(), seq * KV_DIM, "{label}: length");
         }
     };
 
     executor.prefill_kv_bf16_store_min_rows = Some(0);
-    // Tour 1 : bloc à froid mémorisé (clone de l'état), queue en place.
+    // Turn 1: memorized cold block (clone of the state), tail in place.
     let mut live = cold(&executor, BLOCK_1)?;
-    let home = allocation(&live.0).expect("invariant: prefill à froid bf16 partagé");
+    let home = allocation(&live.0).expect("invariant: shared bf16 cold prefill");
     let block_1 = live.clone();
     let (tail, placement) = extend(&executor, &input, &live, BLOCK_1, TURN_1)?;
     assert_eq!(
@@ -2345,47 +2335,43 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
         PrefillKvPlacement::ExtendedInPlace,
         "tour 1 : queue"
     );
-    assert_eq!(allocation(&tail.0), Some(home), "tour 1 : même allocation");
+    assert_eq!(allocation(&tail.0), Some(home), "turn 1: same allocation");
     assert_whole_of(&tail, TURN_1, "tour 1");
-    // Le cache remplace ses segments : l'ancienne vue du tour meurt.
+    // The cache replaces its segments: the turn's old view dies.
     live = tail;
 
-    // Course : le bloc était entier quand l'état vivant l'a prolongé ; une
-    // vue plus longue vit désormais, son prolongement recopie, et les lignes
-    // que l'état vivant expose ne bougent pas.
+    // Race: the block was whole when the live state extended it; a
+    // longer view now lives, its extension copies, and the rows
+    // that the live state exposes do not move.
     let published: &[u16] = match &live.0 {
         PrefillKvRows::SharedBf16(rows) => rows.as_slice(),
-        _ => unreachable!("invariant: vue vérifiée ci-dessus"),
+        _ => unreachable!("invariant: view checked above"),
     };
     let published_before = published.to_vec();
     let (copied, placement) = extend(&executor, &branch, &block_1, BLOCK_1, BLOCK_2)?;
     assert_eq!(
         published,
         published_before.as_slice(),
-        "slices publiées intactes"
+        "published slices intact"
     );
     assert_eq!(
         placement,
         PrefillKvPlacement::CopiedPrefix,
-        "bloc sous une vue vivante"
+        "block under a live view"
     );
-    assert_ne!(
-        allocation(&copied.0),
-        Some(home),
-        "copie dans un buffer neuf"
-    );
+    assert_ne!(allocation(&copied.0), Some(home), "copy into a new buffer");
     drop(copied);
 
-    // Fin du tour 1 : l'état vivant est relâché, le bloc reste.
+    // End of turn 1: the live state is released, the block stays.
     drop(live);
-    // Tour 2 depuis le bloc : frontière suivante, puis queue, en place.
+    // Turn 2 from the block: next boundary, then tail, in place.
     let (mut live, placement) = extend(&executor, &input, &block_1, BLOCK_1, BLOCK_2)?;
     assert_eq!(
         placement,
         PrefillKvPlacement::ExtendedInPlace,
         "tour 2 : bloc"
     );
-    assert_eq!(allocation(&live.0), Some(home), "tour 2 : même allocation");
+    assert_eq!(allocation(&live.0), Some(home), "turn 2: same allocation");
     let block_2 = live.clone();
     let (tail, placement) = extend(&executor, &input, &live, BLOCK_2, TURN_2)?;
     assert_eq!(
@@ -2396,16 +2382,16 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
     assert_eq!(
         allocation(&tail.0),
         Some(home),
-        "tour 2 : queue même allocation"
+        "turn 2: tail same allocation"
     );
     live = tail;
     assert_whole_of(&live, TURN_2, "tour 2");
-    // Mêmes octets qu'un prefill à froid du prompt entier.
+    // Same bytes as a cold prefill of the whole prompt.
     let reference = cold(&executor, TURN_2)?;
-    assert_eq!(bits(&live.0), bits(&reference.0), "tour 2 : K vs froid");
-    assert_eq!(bits(&live.1), bits(&reference.1), "tour 2 : V vs froid");
+    assert_eq!(bits(&live.0), bits(&reference.0), "turn 2: K vs cold");
+    assert_eq!(bits(&live.1), bits(&reference.1), "turn 2: V vs cold");
     drop(reference);
-    // Les blocs mémorisés gardent leurs lignes.
+    // The memorized blocks keep their rows.
     assert_eq!(
         bits(&block_1.0),
         bits(&live.0)[..BLOCK_1 * KV_DIM],
@@ -2417,52 +2403,48 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
         "bloc 2 intact"
     );
 
-    // Cache décodeur : une entrée plus ancienne prolongée de nouveau recopie
-    // tant qu'une vue plus longue vit.
+    // Decoder cache: an older entry extended again copies
+    // as long as a longer view lives.
     let (copied, placement) = extend(&executor, &input, &block_2, BLOCK_2, TURN_2)?;
-    assert_eq!(
-        placement,
-        PrefillKvPlacement::CopiedPrefix,
-        "entrée ancienne"
-    );
-    assert_eq!(bits(&copied.0), bits(&live.0), "copie identique");
+    assert_eq!(placement, PrefillKvPlacement::CopiedPrefix, "old entry");
+    assert_eq!(bits(&copied.0), bits(&live.0), "identical copy");
     drop(copied);
 
-    // Réserve épuisée : recopie, correcte.
+    // Reserve exhausted: copy, correct.
     let (beyond, placement) = extend(&executor, &input, &live, TURN_2, TOTAL)?;
     assert_eq!(
         placement,
         PrefillKvPlacement::CopiedPrefix,
-        "réserve épuisée"
+        "reserve exhausted"
     );
     assert_ne!(allocation(&beyond.0), Some(home));
     assert_eq!(
         bits(&beyond.0)[..TURN_2 * KV_DIM],
         bits(&live.0),
-        "préfixe recopié"
+        "copied prefix"
     );
     drop((beyond, live, block_1, block_2));
 
-    // Préfixe f32 (sous le seuil bf16) : jamais prolongé en place en bf16,
-    // seules les lignes nouvelles repartent, possédées.
+    // f32 prefix (under the bf16 threshold): never extended in place in bf16,
+    // only the new rows start over, owned.
     executor.prefill_kv_bf16_store_min_rows = Some(TURN_1);
     let f32_block = cold(&executor, BLOCK_1)?;
     assert!(matches!(f32_block.0, PrefillKvRows::Shared(_)));
     executor.prefill_kv_bf16_store_min_rows = Some(0);
     let (crossed, placement) = extend(&executor, &input, &f32_block, BLOCK_1, TURN_1)?;
-    assert_eq!(placement, PrefillKvPlacement::Appended, "préfixe f32");
+    assert_eq!(placement, PrefillKvPlacement::Appended, "f32 prefix");
     assert!(matches!(crossed.0, PrefillKvRows::OwnedBf16(_)));
     executor.prefill_kv_bf16_store_min_rows = None;
     Ok(())
 }
 
-/// Même trajectoire GPU et mêmes morceaux : seule la plage des copies change.
+/// Same GPU trajectory and same chunks: only the range of the copies changes.
 #[test]
-#[ignore = "GPU Metal requis"]
+#[ignore = "Metal GPU required"]
 fn prefill_resident_capture_tail_matches_full() -> Result<()> {
-    // Les timestamps forcent un seul morceau, ce qui invaliderait cet oracle.
+    // The timestamps force a single chunk, which would invalidate this oracle.
     if crate::runtime_flags::gpu_timestamps_enabled() {
-        eprintln!("prefill_resident_capture_tail_matches_full ignoré : timestamps GPU actifs");
+        eprintln!("prefill_resident_capture_tail_matches_full skipped: GPU timestamps active");
         return Ok(());
     }
     let executor = MetalExecutor::new()?;
@@ -2498,7 +2480,7 @@ fn prefill_resident_capture_tail_matches_full() -> Result<()> {
         value_norm: false,
         eps: 1.0e-6,
     };
-    // Les sinks garantissent une attention décalée même sans Steel/NAX.
+    // The sinks guarantee a shifted attention even without Steel/NAX.
     let sinks = Tensor::from_vec(vec![2], vec![0.0_f32, 0.5])?;
     let make_layers = |spec| {
         std::array::from_fn::<_, 2, _>(|_| PrefillMoeLayer {
@@ -2525,8 +2507,8 @@ fn prefill_resident_capture_tail_matches_full() -> Result<()> {
     };
     let layers = make_layers(spec);
     assert!(executor.prefill_resident_extend_supported(&layers));
-    // À froid : 7/7/5 lignes, queue [11, 19), premier morceau hors plage.
-    // Après préfixe de 3 : 8/8 lignes, queue [11, 19) ; KEEP=9 chevauche les deux.
+    // Cold: 7/7/5 rows, tail [11, 19), first chunk outside the range.
+    // After a prefix of 3: 8/8 rows, tail [11, 19); KEEP=9 straddles both.
     for start in [0, 3] {
         let prefix_input =
             Tensor::from_vec(vec![start, HIDDEN], input.data()[..start * HIDDEN].to_vec())?;
@@ -2601,14 +2583,14 @@ fn prefill_resident_capture_tail_matches_full() -> Result<()> {
                 vec![kept, 2 * HIDDEN],
                 full.data()[(from - full_from) * 2 * HIDDEN..].to_vec(),
             )?;
-            assert_bit_exact(&bounded, &expected, "queue des captures résidentes");
+            assert_bit_exact(&bounded, &expected, "tail of the resident captures");
         }
     }
     Ok(())
 }
 
-/// Le hidden complet de l'ancien chemin est l'oracle ; le semis intégré doit
-/// garder ses bits, les états du tronc et les allocations des snapshots.
+/// The full hidden of the old path is the oracle; the integrated seed must
+/// keep its bits, the trunk states and the snapshot allocations.
 fn check_mtp_seed_streamed(
     executor: &MetalExecutor,
     seq: usize,
@@ -2624,12 +2606,12 @@ fn check_mtp_seed_streamed(
         );
     }
     const HIDDEN: usize = 64;
-    // Attention globale du 27B : d256, GQA 6, porte de sortie sans sinks.
+    // 27B global attention: d256, GQA 6, output gate without sinks.
     const Q_HEADS: usize = 24;
     const KV_HEADS: usize = 4;
     const HEAD_DIM: usize = 256;
     const INTER: usize = 32;
-    // Chemin de production 27B : dk128/dv128, noyau conv 4.
+    // 27B production path: dk128/dv128, conv kernel 4.
     let linear_spec = LinearAttentionStepSpec {
         num_key_heads: 1,
         num_value_heads: 2,
@@ -2782,8 +2764,8 @@ fn check_mtp_seed_streamed(
     let mut expected_k = Vec::new();
     let mut expected_v = Vec::new();
     {
-        // L'ancien chemin alloue la forme exacte du dernier bloc. Isoler
-        // son scratch pour ne pas masquer une allocation du chemin intégré.
+        // The old path allocates the exact shape of the last block. Isolate
+        // its scratch so as not to mask an allocation of the integrated path.
         let _reference_namespace = install_scratch_namespace(u64::MAX);
         for (index, tokens) in tokens[1..].chunks(1024).enumerate() {
             let (k, v) = executor.mtp_seed_kv_rows(
@@ -2817,7 +2799,7 @@ fn check_mtp_seed_streamed(
                 )?;
                 for (compact, reference) in [(compact_k, &k), (compact_v, &v)] {
                     let PrefillKvRows::SharedBf16(compact) = compact else {
-                        return Err(InferError::Config("suffixe bf16 partagé attendu".into()));
+                        return Err(InferError::Config("shared bf16 suffix expected".into()));
                     };
                     assert!(reference.data().iter().all(|value| value.is_finite()));
                     let rounded: Vec<u16> = reference
@@ -2831,7 +2813,7 @@ fn check_mtp_seed_streamed(
                     assert_eq!(
                         compact.as_slice(),
                         rounded,
-                        "suffixe bf16 identique au semis f32"
+                        "bf16 suffix identical to the f32 seed"
                     );
                 }
             }
@@ -2861,7 +2843,7 @@ fn check_mtp_seed_streamed(
         Some(&mut seed),
     )?;
     if seq - 1 > 1024 {
-        let scratch = executor.scratch_buffers.lock().expect("scratch de test");
+        let scratch = executor.scratch_buffers.lock().expect("test scratch");
         for (label, width) in [
             ("mtp_seed_states_normed", HIDDEN),
             ("mtp_seed_concat", 2 * HIDDEN),
@@ -2878,10 +2860,10 @@ fn check_mtp_seed_streamed(
                 .filter(|key| key.namespace == 0 && key.label == label)
                 .map(|key| key.len)
                 .collect();
-            assert_eq!(lengths, [1024 * width], "capacité réutilisée : {label}");
+            assert_eq!(lengths, [1024 * width], "reused capacity: {label}");
         }
     }
-    // Même avec scratch privé, seule une ligne de sortie peut être allouée.
+    // Even with a private scratch, only one output row can be allocated.
     let output_floats = super::resident::FINAL_OUTPUT_FLOATS.with(Cell::get);
     if private_scratch_enabled() {
         assert_eq!(output_floats, HIDDEN);
@@ -2892,9 +2874,9 @@ fn check_mtp_seed_streamed(
     assert_bit_exact(
         &actual.into_tensor(HIDDEN)?,
         &Tensor::row(expected.last_row()?.to_vec())?,
-        "dernier hidden MTP",
+        "last MTP hidden",
     );
-    assert_full_kv_bit_exact(&actual_caches, &expected_caches, "K/V du tronc MTP")?;
+    assert_full_kv_bit_exact(&actual_caches, &expected_caches, "MTP trunk K/V")?;
     for (actual, expected) in actual_caches.iter().zip(&expected_caches) {
         if let (
             PrefillResidentLayerCache::Linear { state: a },
@@ -2934,9 +2916,7 @@ fn check_mtp_seed_streamed(
         );
     }
     let (PrefillKvRows::Shared(k), PrefillKvRows::Shared(v)) = (k, v) else {
-        return Err(InferError::Dimension(
-            "historique MTP non partagé".to_string(),
-        ));
+        return Err(InferError::Dimension("MTP history not shared".to_string()));
     };
     for (rows, expected) in [(&k, &expected_k), (&v, &expected_v)] {
         assert_eq!(rows.len(), (seq - 1) * KV_HEADS * HEAD_DIM);
@@ -2951,7 +2931,7 @@ fn check_mtp_seed_streamed(
         assert_eq!(snapshot.allocation_id(), rows.allocation_id());
         assert_eq!(snapshot.as_slice().as_ptr(), rows.as_slice().as_ptr());
     }
-    // L'arène reçoit les segments GPU par son chemin existant, sans Vec CPU.
+    // The arena receives the GPU segments through its existing path, with no CPU Vec.
     let state = crate::decode_resident::DecodeResidentState::new(executor.device().to_owned())?;
     for create in [
         crate::decode_resident::DecodeResidentState::full_attention_f32_for_test,
@@ -2967,7 +2947,7 @@ fn check_mtp_seed_streamed(
             seq - 1,
         )?;
         if actual.format() == crate::decode_resident::KvFormat::Bf16 {
-            // Comparer les octets stockés, pas seulement des floats élargis.
+            // Compare the stored bytes, not just widened floats.
             for (a, b) in [
                 (actual.keys(), expected.keys()),
                 (actual.values(), expected.values()),
@@ -2975,7 +2955,7 @@ fn check_mtp_seed_streamed(
                 assert_eq!(
                     read_u16_buffer(a.buffer(), (seq - 1) * KV_HEADS * HEAD_DIM)?,
                     read_u16_buffer(b.buffer(), (seq - 1) * KV_HEADS * HEAD_DIM)?,
-                    "KV bf16 du semis avec capacités réutilisées",
+                    "seed bf16 KV with reused capacities",
                 );
             }
         }
@@ -2993,47 +2973,47 @@ fn check_mtp_seed_streamed(
 
 #[test]
 fn mtp_seed_partial_903_reuses_capacity_and_preserves_bf16_bytes() -> Result<()> {
-    // Même queue que T=261000 : 261000 - 1 = 254 * 1024 + 903.
-    // Petites matrices synthétiques, aucun fichier de poids.
+    // Same tail as T=261000: 261000 - 1 = 254 * 1024 + 903.
+    // Small synthetic matrices, no weight file.
     let Some(executor) = test_executor()? else {
-        eprintln!("semis MTP synthétique non exécuté : aucun device Metal");
+        eprintln!("synthetic MTP seed not run: no Metal device");
         return Ok(());
     };
     check_mtp_seed_streamed(&executor, 1024 + 903 + 1, 1500, false)
 }
 
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_seed_streamed_4097_bit_exact() -> Result<()> {
     check_mtp_seed_streamed(&MetalExecutor::new()?, 4097, 4096, false)
 }
 
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_seed_streamed_8297_bit_exact() -> Result<()> {
-    // Découpage non aligné sur les blocs du semis, avec une queue de 104 lignes.
+    // Split not aligned to the seed blocks, with a 104-row tail.
     check_mtp_seed_streamed(&MetalExecutor::new()?, 8297, 1500, false)
 }
 
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_seed_streamed_32768_bit_exact() -> Result<()> {
     check_mtp_seed_streamed(&MetalExecutor::new()?, 32768, 4096, false)
 }
 
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_seed_streamed_private_scratch_bit_exact() -> Result<()> {
     crate::metal_backend::flags::with_private_scratch_override(true, || {
         assert!(private_scratch_enabled());
-        // Le blit final doit rester borné, avec et sans frontière de morceau.
+        // The final blit must stay bounded, with and without a chunk boundary.
         check_mtp_seed_streamed(&MetalExecutor::new()?, 129, 4096, false)?;
         check_mtp_seed_streamed(&MetalExecutor::new()?, 4097, 4096, false)
     })
 }
 
-/// Les mêmes phases résidentes, avec ou sans alias, doivent conserver les bits
-/// à travers GDN -> attention gatée -> MLP, y compris le morceau court.
+/// The same resident phases, with or without alias, must keep the bits
+/// through GDN -> gated attention -> MLP, including the short chunk.
 #[test]
 fn prefill_mixed_phase_aliases_match_distinct_storage_bit_exact() -> Result<()> {
     for private in [false, true] {
@@ -3048,7 +3028,7 @@ fn check_mixed_phase_aliases() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    // Morceaux alignés (`runtime_flags::prefix_align`) : 320 puis 319.
+    // Aligned chunks (`runtime_flags::prefix_align`): 320 then 319.
     const SEQ: usize = 639;
     const CHUNK: usize = 320;
     const HIDDEN: usize = 64;
@@ -3059,8 +3039,8 @@ fn check_mixed_phase_aliases() -> Result<()> {
     const VALUE_DIM: usize = Q_HEADS * HEAD_DIM;
     const VALUE_HEADS: usize = VALUE_DIM / 128;
     const CONV_DIM: usize = 2 * 128 + VALUE_DIM;
-    // Les formes Steel/NAX autorisent le découpage dès 257 lignes.
-    // Chemin de production 27B : dk128/dv128, noyau conv 4.
+    // The Steel/NAX shapes allow chunking from 257 rows.
+    // 27B production path: dk128/dv128, conv kernel 4.
     let linear_spec = LinearAttentionStepSpec {
         num_key_heads: 1,
         num_value_heads: VALUE_HEADS,
@@ -3194,20 +3174,18 @@ fn check_mixed_phase_aliases() -> Result<()> {
     };
     let (expected, distinct) = with_phase_allocations(true, run);
     let (expected, expected_caches, expected_captures) = expected?;
-    // Matérialiser avant le second run : aucun résultat ne sert d'oracle
-    // en restant une vue sur un scratch que ce run pourrait écraser.
+    // Materialize before the second run: no result serving as an oracle
+    // may remain a view on a scratch that this run could overwrite.
     let expected = expected.into_tensor(HIDDEN)?;
     let (actual, shared) = with_phase_allocations(false, run);
     let (actual, actual_caches, actual_captures) = actual?;
     let actual = actual.into_tensor(HIDDEN)?;
     assert!(actual.data().iter().all(|x| x.is_finite()));
     assert!(actual.data().iter().any(|&x| x != 0.0));
-    assert_bit_exact(&actual, &expected, "phases mixtes sortie");
+    assert_bit_exact(&actual, &expected, "mixed phases output");
     let (Some(actual_captures), Some(expected_captures)) = (actual_captures, expected_captures)
     else {
-        return Err(InferError::Config(
-            "captures des deux couches absentes".into(),
-        ));
+        return Err(InferError::Config("captures of both layers missing".into()));
     };
     assert_eq!(actual_captures.from, 0);
     assert_eq!(expected_captures.from, 0);
@@ -3215,14 +3193,14 @@ fn check_mixed_phase_aliases() -> Result<()> {
     assert_bit_exact(
         &actual_captures.hidden,
         &expected_captures.hidden,
-        "phases mixtes captures",
+        "mixed phases captures",
     );
     match (actual_caches.as_slice(), expected_caches.as_slice()) {
         (
             [PrefillResidentLayerCache::Linear { state: a }, PrefillResidentLayerCache::Full { .. }],
             [PrefillResidentLayerCache::Linear { state: b }, PrefillResidentLayerCache::Full { .. }],
         ) => {
-            assert_full_kv_bit_exact(&actual_caches, &expected_caches, "phases mixtes K/V")?;
+            assert_full_kv_bit_exact(&actual_caches, &expected_caches, "mixed phases K/V")?;
             assert_eq!(a.conv_len, b.conv_len);
             assert_eq!(a.ssm_len, b.ssm_len);
             assert_eq!(a.ssm_bf16, b.ssm_bf16);
@@ -3239,11 +3217,11 @@ fn check_mixed_phase_aliases() -> Result<()> {
                             .map(f32::to_bits)
                             .collect())
                     };
-                    assert_eq!(bits(a)?, bits(b)?, "phases mixtes état GDN");
+                    assert_eq!(bits(a)?, bits(b)?, "mixed phases GDN state");
                 }
             }
         }
-        _ => return Err(InferError::Config("caches GDN + full attendus".into())),
+        _ => return Err(InferError::Config("GDN + full caches expected".into())),
     }
     let mode = if private_scratch_enabled() {
         metal::MTLStorageMode::Private
@@ -3258,12 +3236,12 @@ fn check_mixed_phase_aliases() -> Result<()> {
         assert_eq!(b.buffer.storage_mode(), mode);
         assert!(
             distinct_addresses.insert(b.buffer.as_ptr() as usize),
-            "oracle sans alias"
+            "oracle without alias"
         );
     }
-    // Chaque chunk alloue les deux couches réelles : Q/contexte/Z, RoPE/
-    // gated, gate/Y, O/down, input/postnorm. Le dernier GDN demande 319 lignes
-    // et reprend le stockage de 320 lignes de l'attention complète.
+    // Each chunk allocates the two real layers: Q/context/Z, RoPE/
+    // gated, gate/Y, O/down, input/postnorm. The last GDN asks for 319 rows
+    // and takes over the 320-row storage of the full attention.
     let mut shared_addresses = std::collections::HashSet::new();
     for (label, width, per_chunk) in [
         (PHASE_Q_CONTEXT, dims.value_dim, 3),
@@ -3279,15 +3257,15 @@ fn check_mixed_phase_aliases() -> Result<()> {
         assert_eq!(
             allocations.len(),
             2 * per_chunk,
-            "{label}: deux morceaux et deux couches"
+            "{label}: two chunks and two layers"
         );
         let address = allocations[0].buffer.as_ptr();
         assert!(
             shared_addresses.insert(address as usize),
-            "phases indépendantes"
+            "independent phases"
         );
         for a in &allocations {
-            assert_eq!(a.buffer.as_ptr(), address, "{label}: partage effectif");
+            assert_eq!(a.buffer.as_ptr(), address, "{label}: sharing effective");
             assert_eq!(a.buffer.length(), (CHUNK * width * 4) as u64);
         }
         if width == dims.value_dim {
@@ -3297,12 +3275,12 @@ fn check_mixed_phase_aliases() -> Result<()> {
                     .filter(|a| a.requested == (CHUNK - 1) * width)
                     .count(),
                 1,
-                "{label}: dernier GDN court réellement exécuté"
+                "{label}: short last GDN really executed"
             );
         }
     }
     eprintln!(
-        "phases mixtes {mode:?}: 257+256 lignes, {} demandes, {} buffers partagés, {} distincts; bits identiques",
+        "mixed phases {mode:?}: 257+256 rows, {} requests, {} shared buffers, {} distinct; identical bits",
         shared.len(), shared_addresses.len(), distinct_addresses.len(),
     );
     Ok(())
@@ -3314,16 +3292,16 @@ fn mtp_seed_quantized_nax_partial_903_bit_exact() -> Result<()> {
     use super::super::profiling::OFFSET_TEST_DISPATCHES;
 
     let Some(executor) = test_executor()? else {
-        eprintln!("semis MTP NAX non exécuté : aucun device Metal");
+        eprintln!("MTP NAX seed not run: no Metal device");
         return Ok(());
     };
     if executor.na_gemm_coop_qb_tiled.is_none() || executor.na_gemm_coop_qb_tiled_gs128.is_none() {
-        eprintln!("semis MTP NAX non exécuté : pipelines NAX indisponibles");
+        eprintln!("MTP NAX seed not run: NAX pipelines unavailable");
         return Ok(());
     }
-    // Forcer seulement le sélecteur de test permet de couvrir les scratchs
-    // de conversion NAX avec des matrices minuscules. Les encodeurs et les
-    // kernels sont ceux de production, identiques pour les deux exécutions.
+    // Forcing only the test selector makes it possible to cover the NAX
+    // conversion scratches with tiny matrices. The encoders and
+    // kernels are the production ones, identical for both runs.
     struct RestoreDispatch;
     impl Drop for RestoreDispatch {
         fn drop(&mut self) {
@@ -3386,8 +3364,8 @@ fn mtp_seed_quantized_nax_partial_903_bit_exact() -> Result<()> {
                 let _namespace = install_scratch_namespace(namespace);
                 let mut seed =
                     MtpPrefillSeed::new(&executor, weights, spec, &norm, &tokens, 1024, None)?;
-                // Rejouer le semis intégré précédent : seule la garde de
-                // capacité est neutralisée, ni kernels ni découpage changés.
+                // Replay the previous integrated seed: only the capacity
+                // guard is neutralized, no kernel or chunking changed.
                 seed.reuse_scratch_capacity = reuse;
                 OFFSET_TEST_DISPATCHES.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
                 let cb = executor.queue.new_command_buffer();
@@ -3399,12 +3377,12 @@ fn mtp_seed_quantized_nax_partial_903_bit_exact() -> Result<()> {
                 seed.complete();
                 let trace = OFFSET_TEST_DISPATCHES
                     .with(|slot| slot.borrow_mut().take())
-                    .expect("invariant: capture des dispatchs active");
+                    .expect("invariant: dispatch capture active");
                 let nax: Vec<_> = trace
                     .into_iter()
                     .filter(|line| line.starts_with("gemm_nax_"))
                     .collect();
-                // FC (gs128), puis K|V concaténés (gs64), pour chaque bloc.
+                // FC (gs128), then K|V concatenated (gs64), for each block.
                 assert_eq!(
                     nax,
                     [
@@ -3417,7 +3395,7 @@ fn mtp_seed_quantized_nax_partial_903_bit_exact() -> Result<()> {
                 let scratch = executor
                     .scratch_buffers
                     .lock()
-                    .expect("invariant: scratch de test");
+                    .expect("invariant: test scratch");
                 let mut lengths: Vec<_> = scratch
                     .entries
                     .keys()
@@ -3432,7 +3410,7 @@ fn mtp_seed_quantized_nax_partial_903_bit_exact() -> Result<()> {
                     expected.extend([903 * HIDDEN, 903 * 2 * HIDDEN]);
                 }
                 expected.sort_unstable();
-                assert_eq!(lengths, expected, "scratch NAX, réutilisation={reuse}");
+                assert_eq!(lengths, expected, "NAX scratch, reuse={reuse}");
                 drop(scratch);
                 let (k, v) = seed.into_rows()?;
                 let bits = [k, v]
@@ -3447,19 +3425,19 @@ fn mtp_seed_quantized_nax_partial_903_bit_exact() -> Result<()> {
                     .collect();
                 Ok((bits, nax))
             };
-            // Namespaces distincts : le nouveau chemin ne peut emprunter
-            // aucun buffer, plein ou partiel, à l'ancien.
+            // Distinct namespaces: the new path cannot borrow
+            // any buffer, full or partial, from the old one.
             let base = if private { 104 } else { 102 };
             let old = run(false, base)?;
             let new = run(true, base + 1)?;
-            assert_eq!(old, new, "semis intégré NAX, scratch privé={private}");
+            assert_eq!(old, new, "integrated NAX seed, private scratch={private}");
             Ok(())
         })?;
     }
     Ok(())
 }
 
-/// Oracle ancien semis f32 → KV bf16, identité brute et propriété des buffers.
+/// Old f32 seed -> bf16 KV oracle, raw identity and buffer ownership.
 fn check_mtp_bf16_adoption(
     executor: &MetalExecutor,
     rows: [PrefillKvRows; 2],
@@ -3469,7 +3447,7 @@ fn check_mtp_bf16_adoption(
 ) -> Result<()> {
     use crate::decode_resident::{DecodeResidentState, KvSegment};
     let [PrefillKvRows::SharedBf16(k), PrefillKvRows::SharedBf16(v)] = rows else {
-        return Err(InferError::Config("semis MTP bf16 partagé attendu".into()));
+        return Err(InferError::Config("shared bf16 MTP seed expected".into()));
     };
     let state = DecodeResidentState::new(executor.device().to_owned())?;
     let cells = len * kv_heads * head_dim;
@@ -3489,11 +3467,11 @@ fn check_mtp_bf16_adoption(
             let adopt = |capacity| {
                 state.full_attention_adopting(capacity, q_heads, kv_heads, head_dim, true, [&k, &v])
             };
-            let mut adopted = adopt(capacity)?.expect("invariant: réserve suffisante et libre");
+            let mut adopted = adopt(capacity)?.expect("invariant: reserve sufficient and free");
             assert_eq!(adopted.keys().buffer().contents(), k.buffer().contents());
             assert_eq!(adopted.values().buffer().contents(), v.buffer().contents());
-            assert!(adopt(capacity)?.is_none(), "écrivain concurrent refusé");
-            // Le repli copie les bits, sans seconde conversion et sans toucher au préfixe.
+            assert!(adopt(capacity)?.is_none(), "concurrent writer refused");
+            // The fallback copies the bits, with no second conversion and without touching the prefix.
             let mut copied =
                 state.full_attention_bf16_for_test(capacity, q_heads, kv_heads, head_dim)?;
             copied.seed_segments(
@@ -3511,29 +3489,26 @@ fn check_mtp_bf16_adoption(
             assert!(adopted.truncate(len - 1).is_err());
             assert_eq!(snapshots[0].as_slice(), k.as_slice());
             drop(adopted);
-            assert!(
-                adopt(capacity + 1)?.is_none(),
-                "copie si réserve trop courte"
-            );
-            assert!(adopt(capacity)?.is_some(), "claim libéré au drop");
+            assert!(adopt(capacity + 1)?.is_none(), "copy if reserve too short");
+            assert!(adopt(capacity)?.is_some(), "claim released on drop");
             Ok(())
         },
     )
 }
 
 #[test]
-#[ignore = "device Metal requis, données synthétiques"]
+#[ignore = "Metal device required, synthetic data"]
 fn mtp_seed_bf16_streamed_bit_exact_and_adopted() -> Result<()> {
     for private in [false, true] {
         crate::metal_backend::flags::with_private_scratch_override(private, || -> Result<()> {
             let executor = MetalExecutor::new()?;
-            // En scratch partagé, le semis intégré exige plusieurs morceaux.
-            // 1025/512 donne trois morceaux (342, 342, 341), tous > 256
-            // pour ouvrir Steel/NAX dès le premier, et un seul bloc MTP.
+            // With a shared scratch, the integrated seed requires several chunks.
+            // 1025/512 gives three chunks (342, 342, 341), all > 256
+            // to open Steel/NAX from the first, and a single MTP block.
             for (seq, chunk) in [(1025, 512), (1928, 1500), (4097, 4096), (8297, 1500)] {
                 check_mtp_seed_streamed(&executor, seq, chunk, true)?;
             }
-            // Le monobloc n'a une norme finale GPU qu'en scratch privé.
+            // The single block only has a GPU final norm with a private scratch.
             if private {
                 check_mtp_seed_streamed(&executor, 129, 4096, true)?;
             }
@@ -3544,17 +3519,17 @@ fn mtp_seed_bf16_streamed_bit_exact_and_adopted() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis, données synthétiques, contexte long"]
+#[ignore = "Metal device required, synthetic data, long context"]
 fn mtp_seed_bf16_streamed_32768_bit_exact() -> Result<()> {
     check_mtp_seed_streamed(&MetalExecutor::new()?, 32768, 4096, true)
 }
 
-/// Reprise d'un préfixe par le prefill résident avec le gated delta NAX du
-/// 27B (16/32 têtes, dk = dv = 128, blocs de 16 depuis le début de l'appel) :
-/// un préfixe aligné ([`crate::runtime_flags::prefix_align`]) reproduit
-/// au bit le prefill à froid, sorties et K/V ; un préfixe non aligné non. Les
-/// morceaux alignés d'un prefill à froid long donnent aussi les bits d'un seul
-/// morceau.
+/// Resume of a prefix by the resident prefill with the NAX gated delta of the
+/// 27B (16/32 heads, dk = dv = 128, blocks of 16 from the start of the call):
+/// an aligned prefix ([`crate::runtime_flags::prefix_align`]) reproduces
+/// the cold prefill bit for bit, outputs and K/V; an unaligned prefix does not. The
+/// aligned chunks of a long cold prefill also give the bits of a single
+/// chunk.
 #[test]
 fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -3563,7 +3538,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
     if executor.gated_delta_nax_hk16_hv32.is_none()
         || crate::runtime_flags::prefix_align().is_none()
     {
-        eprintln!("gated delta NAX ou alignement indisponible : test sauté");
+        eprintln!("NAX gated delta or alignment unavailable: test skipped");
         return Ok(());
     }
     const SEQ: usize = 1100;
@@ -3660,7 +3635,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
     )?;
     assert!(
         super::super::linear_attention_encode::linear_nax_hv32_calls() > calls_before,
-        "le prefill doit passer par le gated delta NAX hv32"
+        "the prefill must go through the NAX gated delta hv32"
     );
     let cold = cold.into_tensor(HIDDEN)?;
     let rows = |tensor: &Tensor, from: usize| -> Result<Tensor> {
@@ -3669,7 +3644,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
             tensor.data()[from * HIDDEN..].to_vec(),
         )
     };
-    // 512 → morceaux alignés (384, 384, 332) au lieu de 367/367/366.
+    // 512 -> aligned chunks (384, 384, 332) instead of 367/367/366.
     let (chunked, _, _) = executor.qwen_moe_prefill_resident_with_captures(
         PrefillInput::Hidden(&input),
         &layers,
@@ -3680,7 +3655,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
         512,
         false,
     )?;
-    assert_bit_exact(&chunked.into_tensor(HIDDEN)?, &cold, "morceaux alignés");
+    assert_bit_exact(&chunked.into_tensor(HIDDEN)?, &cold, "aligned chunks");
     let mut unaligned_gap = 0.0_f32;
     for prefix_rows in [640, 1024, 1000] {
         let prefix_spec = PrefillAttentionSpec {
@@ -3704,7 +3679,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
                         PrefillResidentPrefixLayer::Linear { state }
                     }
                     PrefillResidentLayerCache::Full { .. } => {
-                        unreachable!("invariant: couche linéaire seule")
+                        unreachable!("invariant: linear layer alone")
                     }
                 })
                 .collect(),
@@ -3727,7 +3702,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
             assert_bit_exact(
                 &extended,
                 &expected,
-                &format!("préfixe aligné {prefix_rows}"),
+                &format!("aligned prefix {prefix_rows}"),
             );
         } else {
             unaligned_gap = extended
@@ -3738,10 +3713,10 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
                 .fold(0.0, f32::max);
         }
     }
-    // Témoin : le bloc de 16 décalé change les bits, l'alignement est requis.
+    // Control: the shifted 16-block changes the bits, the alignment is required.
     assert!(
         unaligned_gap > 0.0,
-        "préfixe non aligné attendu différent du prefill à froid"
+        "unaligned prefix expected to differ from the cold prefill"
     );
     Ok(())
 }

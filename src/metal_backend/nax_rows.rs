@@ -1,24 +1,24 @@
-//! Préfixe de l'attention en lignes de la vérification sur le NAX du prefill.
+//! Prefix of the row-wise verify attention on the prefill NAX.
 //!
-//! Les `gqa × lignes` requêtes d'une tête KV forment une tuile Q packée
-//! (`[kv_head][ligne·gqa + tête][d]`, bf16) : le NAX tourne avec `H = kv_heads`
-//! et `gqa_factor = 1`, sans causalité (le préfixe précède toutes les lignes).
-//! La dimension batch sert de split-K : le batch `z` lit le bloc de clés
-//! `[z·kL, (z+1)·kL)` et écrit sa sortie normalisée et son LSE (log naturel)
-//! dans la tranche `z` des partiels, que l'appelant fusionne.
+//! The `gqa × rows` queries of a KV head form one packed Q tile
+//! (`[kv_head][row·gqa + head][d]`, bf16): the NAX runs with `H = kv_heads`
+//! and `gqa_factor = 1`, without causality (the prefix precedes all rows).
+//! The batch dimension acts as split-K: batch `z` reads the key block
+//! `[z·kL, (z+1)·kL)` and writes its normalized output and its LSE (natural log)
+//! into slice `z` of the partials, which the caller merges.
 
 use super::attention::{checked_i32, checked_i64, SteelAttnParams, NAX_CAUSAL_ATTN_BQ64};
 use super::byte_helpers::checked_len;
 use super::pipelines::{compile_nax_function, steel_attention_nax_source};
 use super::*;
 
-/// Instanciation d128 (noyau plein, WM=4, WN=1), la seule compilée par MLX.
+/// d128 instantiation (full kernel, WM=4, WN=1), the only one compiled by MLX.
 const NAX_ROWS_D128: &str = "steel_attention_nax_bf16_f32out_bq64_bk32_bd128_wm4_wn1";
-/// Tuile Q et tuile K des deux instanciations retenues.
+/// Q tile and K tile of the two retained instantiations.
 const NAX_ROWS_BQ: usize = 64;
 const NAX_ROWS_BK: usize = 32;
 
-/// Pipeline NAX non causal avec LSE, pour une `head_dim` (128 ou 256).
+/// Non-causal NAX pipeline with LSE, for one `head_dim` (128 or 256).
 #[derive(Debug)]
 pub(crate) struct NaxRowsAttention {
     pipeline: ComputePipelineState,
@@ -26,8 +26,8 @@ pub(crate) struct NaxRowsAttention {
     simdgroups: NSUInteger,
 }
 
-/// Géométrie d'un dispatch : `batches` blocs de `block_len` clés consécutives
-/// à partir de la liaison de K/V, `q_rows = gqa × lignes` requêtes par tête KV.
+/// Geometry of a dispatch: `batches` blocks of `block_len` consecutive keys
+/// starting at the K/V binding, `q_rows = gqa × rows` queries per KV head.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NaxRowsDispatch {
     pub(crate) kv_heads: usize,
@@ -36,7 +36,7 @@ pub(crate) struct NaxRowsDispatch {
     pub(crate) batches: usize,
 }
 
-/// Buffers liés d'un dispatch : `(buffer, offset en octets)`.
+/// Buffers bound by a dispatch: `(buffer, byte offset)`.
 pub(crate) struct NaxRowsBuffers<'a> {
     pub(crate) q: &'a BufferRef,
     pub(crate) keys: (&'a BufferRef, u64),
@@ -46,9 +46,9 @@ pub(crate) struct NaxRowsBuffers<'a> {
 }
 
 impl NaxRowsAttention {
-    /// Compile le NAX non causal avec LSE (constante 303) pour `head_dim`.
-    /// `None` si la forme n'est pas couverte, si MetalPerformancePrimitives
-    /// manque (macOS < 26) ou sans accélérateur : l'appelant garde son repli.
+    /// Compiles the non-causal NAX with LSE (constant 303) for `head_dim`.
+    /// `None` if the shape is not covered, if MetalPerformancePrimitives
+    /// is missing (macOS < 26) or without an accelerator: the caller keeps its fallback.
     pub(crate) fn compile(device: &Device, head_dim: usize) -> Option<Self> {
         let (name, simdgroups) = match head_dim {
             256 => (
@@ -80,13 +80,13 @@ impl NaxRowsAttention {
         })
     }
 
-    /// Encode un dispatch : sortie `[batch][kv_head][q_row][d]` (f32, normalisée)
-    /// et LSE `[batch][kv_head][q_row]`, relatifs aux offsets de `out` et `lse`.
-    /// K/V bf16 `[position][kv_head][d]` ; Q bf16 packé `[kv_head][q_row][d]`.
+    /// Encodes a dispatch: output `[batch][kv_head][q_row][d]` (f32, normalized)
+    /// and LSE `[batch][kv_head][q_row]`, relative to the offsets of `out` and `lse`.
+    /// K/V bf16 `[position][kv_head][d]`; Q bf16 packed `[kv_head][q_row][d]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est nulle ou déborde `i32`/`i64`.
+    /// Returns an error if a dimension is zero or overflows `i32`/`i64`.
     pub(crate) fn encode(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -132,7 +132,7 @@ impl NaxRowsAttention {
             q_l_rem: checked_i32(q_rows - n_q_aligned * NAX_ROWS_BQ, label)?,
             k_l_rem: checked_i32(block_len - n_k_aligned * NAX_ROWS_BK, label)?,
             q_l_off: 0,
-            // Batch = bloc split-K : toutes les tranches lisent le même Q.
+            // Batch = split-K block: all slices read the same Q.
             q_strides: [0, checked_i64(q_head_stride)?, checked_i64(d)?],
             k_strides: kv_strides,
             v_strides: kv_strides,

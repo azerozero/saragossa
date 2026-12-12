@@ -5,19 +5,19 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp;
-// Déroulement complet des pas de 16 sur K dans les GEMM tuilés NAX : le
-// compilateur ne le fait pas seul, et le GEMM u4 [1024, 5120] × [17408]ᵀ passe
-// de 50 à 57 TFLOP/s (de 43 à 55 sur le down_proj). Même suite d'opérations,
-// résultats égaux au bit. Kill-switch `SARAGOSSA_RUST_NAX_KK_UNROLL=0`, qui
-// définit la macro vide avant cette source. NOTE: seuls les GEMM à une tuile B
-// la portent (`gemm_nax_coop_qb_tiled_u4`, `micro_gemm_*`). Elle ralentit de
-// 20 à 28 % le gate+up fusionné et le bf16×3 (pression de registres, sonde
-// `nax_kk_unroll_probe`) ; u8, gs128, align64 et MoE groupés ne sont pas mesurés.
+// Full unrolling of the steps of 16 over K in the tiled NAX GEMMs: the
+// compiler does not do it on its own, and the u4 GEMM [1024, 5120] × [17408]ᵀ goes
+// from 50 to 57 TFLOP/s (from 43 to 55 on the down_proj). Same sequence of operations,
+// bit-identical results. Kill-switch `SARAGOSSA_RUST_NAX_KK_UNROLL=0`, which
+// defines the macro empty before this source. NOTE: only the single-B-tile GEMMs
+// use it (`gemm_nax_coop_qb_tiled_u4`, `micro_gemm_*`). It slows the fused gate+up
+// and the bf16×3 by 20 to 28 % (register pressure, probe
+// `nax_kk_unroll_probe`); u8, gs128, align64 and grouped MoE are not measured.
 #ifndef NAX_KK_UNROLL
 #define NAX_KK_UNROLL _Pragma("clang loop unroll(full)")
 #endif
-// Déroulement du gate+up fusionné, vide par défaut (le déroulement complet le
-// ralentit) ; la sonde `nax_kk_unroll_probe` essaie un déroulement partiel.
+// Unrolling of the fused gate+up, empty by default (the full unrolling
+// slows it down); the `nax_kk_unroll_probe` probe tries a partial unrolling.
 #ifndef NAX_KK_UNROLL_GU
 #define NAX_KK_UNROLL_GU
 #endif
@@ -57,13 +57,13 @@ kernel void gemm_nax_bf16_bn128(device const bfloat* Ap [[buffer(0)]],
   auto mC = C.slice(n0, m0);
   op.run(mA, mB, mC);
 }
-// C[M,N] = A[M,K]·B[N,K]^T, A et B bf16 (poids dense non transposé), accum f32.
-// matmul2d MPP tuiles 64×128 sur 8 simdgroups ; exige N%128=0. Sert aux
-// modèles de décision et au prefill des LLM Qwen dense bf16 (portée
-// `DenseBf16X1Scope`) : l'activation y est arrondie en bf16, écart mesuré par
-// KL dans docs/perf/prefill-bf16.md.
-// Grille N en x : les groupes voisins partagent la même tuile A (64×K) ; à
-// M=2048, N=12288, K=4096, 64 TFLOP/s contre 26 avec M en x, à l'identique.
+// C[M,N] = A[M,K]·B[N,K]^T, A and B bf16 (dense non-transposed weight), f32 accumulation.
+// matmul2d MPP 64×128 tiles on 8 simdgroups; requires N%128=0. Serves the
+// decision models and the prefill of the dense bf16 Qwen LLMs (scope
+// `DenseBf16X1Scope`): the activation is rounded to bf16 there, gap measured
+// by KL in docs/perf/prefill-bf16.md.
+// N grid in x: neighboring groups share the same A tile (64×K); at
+// M=2048, N=12288, K=4096, 64 TFLOP/s against 26 with M in x, with identical results.
 kernel void gemm_nax_bf16_nt_bn128(device const bfloat* Ap [[buffer(0)]],
                                    device const bfloat* Bp [[buffer(1)]],
                                    device float* Cp         [[buffer(2)]],
@@ -82,11 +82,11 @@ kernel void gemm_nax_bf16_nt_bn128(device const bfloat* Ap [[buffer(0)]],
   auto mC = C.slice(n0, m0);
   op.run(mA, mB, mC);
 }
-// MLP bf16 dense fusionné du prefill : la tuile 64×128 de gate et celle de up
-// passent par le même matmul2d que `gemm_nax_bf16_nt_bn128`, en tenseurs
-// coopératifs, puis H = bf16(silu(g)·u) est écrit directement. Même expression
-// que `swiglu_f32` suivi de `f32_to_bf16` : égal au bit au chemin en trois
-// passes, sans les tampons f32 gate, up et hidden. Exige N%128=0.
+// Fused dense bf16 MLP of the prefill: the 64×128 tile of gate and that of up
+// go through the same matmul2d as `gemm_nax_bf16_nt_bn128`, in cooperative
+// tensors, then H = bf16(silu(g)·u) is written directly. Same expression
+// as `swiglu_f32` followed by `f32_to_bf16`: bit-identical to the three-pass
+// path, without the f32 gate, up and hidden buffers. Requires N%128=0.
 kernel void gemm_nax_bf16_nt_gate_up_swiglu(device const bfloat* Ap [[buffer(0)]],
                                             device const bfloat* Gp [[buffer(1)]],
                                             device const bfloat* Up [[buffer(2)]],
@@ -120,10 +120,10 @@ kernel void gemm_nax_bf16_nt_gate_up_swiglu(device const bfloat* Ap [[buffer(0)]
   }
   cH.store(mH);
 }
-// ===== Port qmm_t_nax brique 1 : primitive cooperative_tensor à fragments registres.
-// Transcription de BaseNAXFrag (mlx steel/gemm/nax.h:27) : fragment 16x16, 8 élts/thread
-// (2 lignes x 4 cols, lignes espacées de 8), mapping lane->coord par bit-twiddling, MMA
-// 16x32x16 via mpp cooperative_tensor en registres. Probe = GEMM C[M,N]=A[M,K]·B[N,K]^T.
+// ===== Port of qmm_t_nax brick 1: cooperative_tensor primitive with register fragments.
+// Transcription of BaseNAXFrag (mlx steel/gemm/nax.h:27): 16x16 fragment, 8 elts/thread
+// (2 rows x 4 cols, rows 8 apart), lane->coord mapping by bit-twiddling, 16x32x16
+// MMA through mpp cooperative_tensor in registers. Probe = GEMM C[M,N]=A[M,K]·B[N,K]^T.
 struct NaxFrag {
   static short2 get_coord() {
     ushort lane = __metal_get_thread_index_in_simdgroup(ushort());
@@ -194,9 +194,9 @@ struct NaxFrag {
       }
     }
   }
-  // SwiGLU f32 sur les accumulateurs gate/up puis sortie bf16, lignes >= M ignorées.
-  // Même expression que `swiglu_f32` puis `f32_to_bf16` (arrondi bfloat()) :
-  // la fusion dense gate+up+SwiGLU reste bit-identique aux trois passes séparées.
+  // f32 SwiGLU on the gate/up accumulators then bf16 output, rows >= M ignored.
+  // Same expression as `swiglu_f32` then `f32_to_bf16` (bfloat() rounding):
+  // the dense gate+up+SwiGLU fusion stays bit-identical to the three separate passes.
   static void store_swiglu_bf16_masked(const thread metal::vec<float,8>& gate,
                                        const thread metal::vec<float,8>& up,
                                        device bfloat* dst, uint m_base, uint n_base, uint N, uint M) {
@@ -219,8 +219,8 @@ struct NaxFrag {
       for (short j = 0; j < 4; j++)
         dst[i * 4 + j] = src[(i * 8) * str_x + j];
   }
-  // Charge un fragment 16×16 de poids B[N,K] quantifié u8 gs64 en le dé-quantifiant
-  // (packed u32 4-par-mot, scales/biases bf16 par groupe de 64). n_base=ligne N, k_base=col K.
+  // Loads a 16×16 fragment of quantized u8 gs64 weights B[N,K] while dequantizing it
+  // (packed u32 4-per-word, bf16 scales/biases per group of 64). n_base=row N, k_base=col K.
   static void load_b_quant(thread metal::vec<bfloat,8>& dst,
                            const device uint* packed, const device bfloat* scales,
                            const device bfloat* biases, uint n_base, uint k_base, uint K) {
@@ -240,7 +240,7 @@ struct NaxFrag {
       }
     }
   }
-  // Variante u4 gs64 : 8 poids par mot u32.
+  // u4 gs64 variant: 8 weights per u32 word.
   static void load_b_quant_u4(thread metal::vec<bfloat,8>& dst,
                               const device uint* packed, const device bfloat* scales,
                               const device bfloat* biases, uint n_base, uint k_base, uint K) {
@@ -260,7 +260,7 @@ struct NaxFrag {
       }
     }
   }
-  // Variante dense gs128 : même layout packed, mais un scale/bias couvre 128 colonnes K.
+  // Dense gs128 variant: same packed layout, but one scale/bias covers 128 K columns.
   static void load_b_quant_gs128(thread metal::vec<bfloat,8>& dst,
                                  const device uint* packed, const device bfloat* scales,
                                  const device bfloat* biases, uint n_base, uint k_base, uint K) {
@@ -280,8 +280,8 @@ struct NaxFrag {
       }
     }
   }
-  // Fragment A 16×16 depuis un lhs f32 (vérification spéculative), lignes ≥ M à zéro.
-  // SPLIT : hi = bf16(x), lo = bf16(x - hi) pour un produit « bf16×3 » proche du f32.
+  // A 16×16 fragment from an f32 lhs (speculative verification), rows ≥ M zeroed.
+  // SPLIT: hi = bf16(x), lo = bf16(x - hi) for a "bf16×3" product close to f32.
   template <bool SPLIT>
   static void load_a_f32_masked(thread metal::vec<bfloat,8>& hi, thread metal::vec<bfloat,8>& lo,
                                 const device float* src, uint m_base, uint k_base, uint K, uint M) {
@@ -297,7 +297,7 @@ struct NaxFrag {
       }
     }
   }
-  // Fragment B 16×16 u4 gs64 : un mot u32 (8 poids) et un scale/bias par ligne.
+  // u4 gs64 B 16×16 fragment: one u32 word (8 weights) and one scale/bias per row.
   template <bool SPLIT>
   static void load_b_u4_split(thread metal::vec<bfloat,8>& hi, thread metal::vec<bfloat,8>& lo,
                               const device uint* packed, const device bfloat* scales,
@@ -327,8 +327,8 @@ struct NaxFrag {
       for (short j = 0; j < 4; j++)
         dst[(i * 8) * str_x + j] = src[i * 4 + j];
   }
-  // Charge un fragment A 16×16 en GATHERANT depuis input[token] (token=perm[row]/top_k),
-  // f32→bf16. Padding (perm sentinel) → 0. Fusionne le gather DANS le GEMM (zéro buffer).
+  // Loads a 16×16 A fragment by GATHERING from input[token] (token=perm[row]/top_k),
+  // f32→bf16. Padding (perm sentinel) → 0. Fuses the gather INTO the GEMM (zero buffer).
   static void load_a_gathered(thread metal::vec<bfloat,8>& dst, const device float* input,
                               const device uint* perm, uint m0, uint k_base, uint K, uint top_k) {
     short2 sc = get_coord();
@@ -343,7 +343,7 @@ struct NaxFrag {
       }
     }
   }
-  // Écrit le fragment C 16×32 en SCATTERANT vers C[slot] (slot=perm[row]). Padding ignoré.
+  // Writes the 16×32 C fragment by SCATTERING to C[slot] (slot=perm[row]). Padding ignored.
   static void store_c_scattered(const thread metal::vec<float,8>& src, device float* C,
                                 const device uint* perm, uint m0, uint n0, uint N) {
     short2 sc = get_coord();
@@ -386,9 +386,9 @@ struct NaxFrag {
     for (short i = 0; i < 8; i++) { Cn0[i] = ct_c[i]; Cn1[i] = ct_c[8 + i]; }
   }
 };
-// Port qmm_t_nax brique 3 : GEMM naïf (le plus rapide mesuré) + dé-quant B EN kernel.
-// A bf16 [M,K], B poids u8 gs64 (packed/scales/biases) [N,K], C f32 [M,N]. C=A·deq(B)^T.
-// Zéro matérialisation bf16 (le poids reste packed, dé-quant par fragment). Grid (M/16,N/32).
+// Port of qmm_t_nax brick 3: naive GEMM (fastest measured) + B dequantization IN the kernel.
+// A bf16 [M,K], B u8 gs64 weights (packed/scales/biases) [N,K], C f32 [M,N]. C=A·deq(B)^T.
+// Zero bf16 materialization (the weight stays packed, dequantized per fragment). Grid (M/16,N/32).
 kernel void gemm_nax_coop_qb(device const bfloat* A [[buffer(0)]],
                              device const uint* Bp   [[buffer(1)]],
                              device const bfloat* Bs [[buffer(2)]],
@@ -409,7 +409,7 @@ kernel void gemm_nax_coop_qb(device const bfloat* A [[buffer(0)]],
   NaxFrag::store_c_masked(Cn0, C, m0, n0, N, M);
   NaxFrag::store_c_masked(Cn1, C, m0, n0 + 16u, N, M);
 }
-// Variante dense gs128. M et N doivent être alignés 16×32 côté gate Rust.
+// Dense gs128 variant. M and N must be aligned to 16×32 on the Rust gate side.
 kernel void gemm_nax_coop_qb_gs128(device const bfloat* A [[buffer(0)]],
                                    device const uint* Bp   [[buffer(1)]],
                                    device const bfloat* Bs [[buffer(2)]],
@@ -458,14 +458,14 @@ static void load_b_tile_quant_gs64(threadgroup bfloat* Ws,
     Ws[idx] = w;
   }
 }
-// Variante vectorisée du chargeur u4 gs64 pour BK = 64 = group_size : chaque thread
-// (128 par threadgroup) dé-quantifie une demi-ligne de la tuile (32 poids = 4 mots
-// u32) avec UN scale et UN bias lus une seule fois, contre un mot + scale + bias
-// relus par poids dans la version scalaire (16 fois moins de lectures device).
-// Ws est paddé à BKP = BK + 8 colonnes pour étaler les fragments sur les banques.
-// Précondition : K % 64 == 0 et k0 + 64 <= K (pas de masque sur K).
-// SPLIT : Wl reçoit en plus lo = bf16(w - hi), le poids déquantifié f32 étant
-// w = q·s + b ; hi + lo porte ~16 bits de mantisse au lieu de 8.
+// Vectorized variant of the u4 gs64 loader for BK = 64 = group_size: each thread
+// (128 per threadgroup) dequantizes half a row of the tile (32 weights = 4 u32
+// words) with ONE scale and ONE bias read once, against one word + scale + bias
+// re-read per weight in the scalar version (16 times fewer device reads).
+// Ws is padded to BKP = BK + 8 columns to spread the fragments over the banks.
+// Precondition: K % 64 == 0 and k0 + 64 <= K (no mask on K).
+// SPLIT: Wl additionally receives lo = bf16(w - hi), the dequantized f32 weight being
+// w = q·s + b; hi + lo carries ~16 mantissa bits instead of 8.
 template <bool SPLIT>
 static void load_b_tile_quant_u4_gs64_split(threadgroup bfloat* Ws,
                                             threadgroup bfloat* Wl,
@@ -481,8 +481,8 @@ static void load_b_tile_quant_u4_gs64_split(threadgroup bfloat* Ws,
   uint nl = lid >> 1u;
   uint kl0 = (lid & 1u) * 32u;
   uint nn = n0 + nl;
-  // Ws est déclaré en vec<bfloat,8> par les appelants : les stores de 8 poids
-  // sont alignés sur 16 octets (stride de ligne 144 octets, offsets multiples de 16).
+  // Ws is declared as vec<bfloat,8> by the callers: the stores of 8 weights
+  // are 16-byte aligned (row stride 144 bytes, offsets multiples of 16).
   threadgroup metal::vec<bfloat,8>* dst =
       (threadgroup metal::vec<bfloat,8>*)(Ws + nl * BKP + kl0);
   threadgroup metal::vec<bfloat,8>* dst_lo =
@@ -525,9 +525,9 @@ static void load_b_tile_quant_u4_gs64_vec(threadgroup bfloat* Ws,
                                           uint lid) {
   load_b_tile_quant_u4_gs64_split<false>(Ws, Ws, Bp, Bs, Bb, n0, k0, N, K, lid);
 }
-// Chargeur u3/u5/u6 gs64 de même géométrie : la demi-ligne de 32 poids occupe
-// 32·BITS bits, soit BITS mots u32 alignés (k0 % 64 == 0, kl0 ∈ {0, 32}).
-// Codes extraits LSB-first comme le qmv, un code pouvant franchir un mot.
+// u3/u5/u6 gs64 loader of the same geometry: the half row of 32 weights occupies
+// 32·BITS bits, i.e. BITS aligned u32 words (k0 % 64 == 0, kl0 ∈ {0, 32}).
+// Codes extracted LSB-first like the qmv, a code possibly crossing a word.
 template <uint BITS>
 static void load_b_tile_quant_ub_gs64_vec(threadgroup bfloat* Ws,
                                           const device uint* Bp,
@@ -603,9 +603,9 @@ static void load_b_tile_quant_gs128(threadgroup bfloat* Ws,
     Ws[idx] = w;
   }
 }
-// GEMM NA quantifié tuilé : BM=BN=BK=64, WM=WN=2. Chaque threadgroup dé-quantifie
-// une tuile B u8→bf16 en mémoire threadgroup, puis 4 simdgroups calculent chacun
-// 32x32 de C avec deux fragments M. Zéro matérialisation du poids bf16 global.
+// Tiled quantized NA GEMM: BM=BN=BK=64, WM=WN=2. Each threadgroup dequantizes
+// a B u8→bf16 tile into threadgroup memory, then 4 simdgroups each compute
+// 32x32 of C with two M fragments. Zero materialization of the global bf16 weight.
 kernel void gemm_nax_coop_qb_tiled(device const bfloat* A [[buffer(0)]],
                                    device const uint* Bp   [[buffer(1)]],
                                    device const bfloat* Bs [[buffer(2)]],
@@ -643,7 +643,7 @@ kernel void gemm_nax_coop_qb_tiled(device const bfloat* A [[buffer(0)]],
   NaxFrag::store_c_masked(c1a, C, m0 + 16u, n0 + ns, N, M);
   NaxFrag::store_c_masked(c1b, C, m0 + 16u, n0 + ns + 16u, N, M);
 }
-// BITS = 3, 4, 5 ou 6 : seul le chargeur de la tuile B change.
+// BITS = 3, 4, 5 or 6: only the B tile loader changes.
 template <uint BITS>
 kernel void gemm_nax_coop_qb_tiled_ub(device const bfloat* A [[buffer(0)]],
                                       device const uint* Bp   [[buffer(1)]],
@@ -700,16 +700,16 @@ QB_TILED_UB(gemm_nax_coop_qb_tiled_u4, 4u)
 QB_TILED_UB(gemm_nax_coop_qb_tiled_u3, 3u)
 QB_TILED_UB(gemm_nax_coop_qb_tiled_u5, 5u)
 QB_TILED_UB(gemm_nax_coop_qb_tiled_u6, 6u)
-// Variante « bf16×3 » de `gemm_nax_coop_qb_tiled_u4` pour les petites
-// projections de flint : A est lu en f32 et scindé en hi + lo, la tuile B
-// déquantifiée aussi, et chaque pas fait hi·hi + hi·lo + lo·hi (lo·lo, d'ordre
-// 2⁻¹⁶, est abandonné). Les deux arrondis bf16 du GEMM tuilé (activations et
-// poids déquantifiés, unité 2⁻⁸ chacun) faisaient diverger le greedy de flint ;
-// ici l'erreur relative descend vers 2⁻¹⁶ pour 3× les MMA. Deux tuiles B
-// (hi, lo) : 18 Ko de threadgroup, ce qui exclut une variante gate+up fusionnée
-// (quatre tuiles, au-delà des 32 Ko).
-// X4 ajoute lo·lo (SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM=x4) : l'erreur ne tient
-// plus qu'au résidu de la scission hi + lo, pour 4× les MMA au lieu de 3×.
+// "bf16×3" variant of `gemm_nax_coop_qb_tiled_u4` for the small
+// flint projections: A is read in f32 and split into hi + lo, the dequantized
+// B tile too, and each step does hi·hi + hi·lo + lo·hi (lo·lo, of order
+// 2⁻¹⁶, is dropped). The two bf16 roundings of the tiled GEMM (activations and
+// dequantized weights, unit 2⁻⁸ each) made flint's greedy diverge;
+// here the relative error drops towards 2⁻¹⁶ for 3× the MMAs. Two B tiles
+// (hi, lo): 18 KB of threadgroup memory, which rules out a fused gate+up variant
+// (four tiles, beyond 32 KB).
+// X4 adds lo·lo (SARAGOSSA_RUST_QWEN_SMALL_NAX_GEMM=x4): the error is then only
+// the residual of the hi + lo split, for 4× the MMAs instead of 3×.
 template <bool X4>
 static void qb_tiled_u4_split(const device float* A,
                               const device uint* Bp,
@@ -776,14 +776,14 @@ kernel void NAME(device const float* A [[buffer(0)]],                           
 }
 QB_TILED_U4_SPLIT_KERNEL(gemm_nax_coop_qb_tiled_u4_x3, false)
 QB_TILED_U4_SPLIT_KERNEL(gemm_nax_coop_qb_tiled_u4_x4, true)
-// GEMM NA à poids bf16 denses B[N,K] (modèles BF16 non quantifiés), même
-// tuilage 64×64×64 que `gemm_nax_coop_qb_tiled_u4_x3`. A f32 est scindé en
-// hi + lo bf16 et chaque pas fait hi·B + lo·B : le poids est exact en bf16,
-// seule l'activation perd sa mantisse, ramenée vers 2⁻¹⁶ comme le qmv f32
-// qu'il remplace en prefill. Exige K%64=0 et N%64=0.
-// MASK_N : lignes de B au-delà de N lues comme zéro et colonnes de C au-delà
-// de N jamais écrites, pour les petites projections (N%64≠0) ; les tuiles
-// pleines font exactement les mêmes opérations.
+// NA GEMM with dense bf16 weights B[N,K] (unquantized BF16 models), same
+// 64×64×64 tiling as `gemm_nax_coop_qb_tiled_u4_x3`. The f32 A is split into
+// bf16 hi + lo and each step does hi·B + lo·B: the weight is exact in bf16,
+// only the activation loses its mantissa, brought back towards 2⁻¹⁶ like the f32 qmv
+// it replaces in the prefill. Requires K%64=0 and N%64=0.
+// MASK_N: rows of B beyond N read as zero and columns of C beyond N
+// never written, for the small projections (N%64≠0); the full
+// tiles do exactly the same operations.
 template <bool MASK_N>
 inline void gemm_nax_bf16_nt_tiled_x2_body(device const float* A, device const bfloat* B,
                                            device float* C, uint3 mnk, uint2 tgid,
@@ -799,7 +799,7 @@ inline void gemm_nax_bf16_nt_tiled_x2_body(device const float* A, device const b
   uint ns = sg_n * 32u;
   metal::vec<float,8> c0a = float(0), c0b = float(0), c1a = float(0), c1b = float(0);
   for (uint k = 0; k < K; k += BK) {
-    // 64 lignes × 8 vecteurs de 8 bf16 = 512 vecteurs pour 128 threads.
+    // 64 rows × 8 vectors of 8 bf16 = 512 vectors for 128 threads.
     for (uint idx = lid; idx < BN * (BK / 8u); idx += 128u) {
       uint nl = idx >> 3u, kv = idx & 7u;
       Ws8[nl * (BKP / 8u) + kv] = (!MASK_N || n0 + nl < mnk.y)
@@ -843,8 +843,8 @@ kernel void gemm_nax_bf16_nt_tiled_x2(device const float* A  [[buffer(0)]],
   threadgroup metal::vec<bfloat,8> Ws8[64 * 72 / 8];
   gemm_nax_bf16_nt_tiled_x2_body<false>(A, B, C, mnk, tgid, lid, sgid, Ws8);
 }
-// Même GEMM hi + lo pour N quelconque (projections b/a de la linear attention,
-// N = 2·48) : remplace le qmv par ligne au prefill, opt-in.
+// Same hi + lo GEMM for any N (b/a projections of the linear attention,
+// N = 2·48): replaces the per-row qmv in the prefill, opt-in.
 kernel void gemm_nax_bf16_nt_tiled_x2_maskn(device const float* A  [[buffer(0)]],
                                             device const bfloat* B [[buffer(1)]],
                                             device float* C        [[buffer(2)]],
@@ -855,11 +855,11 @@ kernel void gemm_nax_bf16_nt_tiled_x2_maskn(device const float* A  [[buffer(0)]]
   threadgroup metal::vec<bfloat,8> Ws8[64 * 72 / 8];
   gemm_nax_bf16_nt_tiled_x2_body<true>(A, B, C, mnk, tgid, lid, sgid, Ws8);
 }
-// MLP dense fusionné gate+up+SwiGLU (prefill) : mêmes tuiles 64×64×64 et
-// fragments que `gemm_nax_coop_qb_tiled_u4`, deux tuiles B (gate, up) par pas
-// de K, SwiGLU en f32 sur les accumulateurs et sortie H bf16 [M, N] prête pour
-// le down_proj. Évite deux sorties f32 [M, N], la passe swiglu et la conversion
-// bf16 de H ; bit-identique aux passes séparées (oracle dans les tests).
+// Fused dense gate+up+SwiGLU MLP (prefill): same 64×64×64 tiles and
+// fragments as `gemm_nax_coop_qb_tiled_u4`, two B tiles (gate, up) per step
+// of K, f32 SwiGLU on the accumulators and bf16 output H [M, N] ready for
+// the down_proj. Avoids two f32 outputs [M, N], the swiglu pass and the bf16
+// conversion of H; bit-identical to the separate passes (oracle in the tests).
 kernel void gemm_nax_coop_qb_tiled_u4_gate_up_swiglu(
     device const bfloat* A [[buffer(0)]],
     device const uint* Gp   [[buffer(1)]],
@@ -916,9 +916,9 @@ kernel void gemm_nax_coop_qb_tiled_u4_gate_up_swiglu(
   NaxFrag::store_swiglu_bf16_masked(g1a, u1a, H, m0 + 16u, n0 + ns, N, M);
   NaxFrag::store_swiglu_bf16_masked(g1b, u1b, H, m0 + 16u, n0 + ns + 16u, N, M);
 }
-// Variante gs64 pour K aligné sur 64 mais non sur 512. La réduction garde des
-// fenêtres de 512 pour préserver le chemin nominal ; la dernière fenêtre est
-// bornée et les chargeurs injectent zéro pour toute lane au-delà de K.
+// gs64 variant for K aligned to 64 but not to 512. The reduction keeps
+// windows of 512 to preserve the nominal path; the last window is
+// bounded and the loaders inject zero for any lane beyond K.
 kernel void gemm_nax_coop_qb_tiled_u4_align64(
     device const bfloat* A [[buffer(0)]],
     device const uint* Bp   [[buffer(1)]],
@@ -961,12 +961,12 @@ kernel void gemm_nax_coop_qb_tiled_u4_align64(
   NaxFrag::store_c_masked(c1a, C, m0 + 16u, n0 + ns, N, M);
   NaxFrag::store_c_masked(c1b, C, m0 + 16u, n0 + ns + 16u, N, M);
 }
-// GEMM « skinny » u4 gs64 pour la vérification spéculative (M ≤ 16 par tuile) :
-// C[M,N] = A[M,K]·deq(B[N,K])ᵀ avec A f32 lu directement. Grille (N/32, ceil(M/16)),
-// threadgroup = 4 simdgroups qui se partagent K (split-K, K % 512 == 0), chacun
-// accumulant un fragment 16×32 ; réduction en mémoire threadgroup, écriture des
-// seules lignes < M. X3 : A et B scindés en bf16 hi + lo et trois MMA
-// (hi·hi + hi·lo + lo·hi), précision proche du f32 pour le tri greedy.
+// u4 gs64 "skinny" GEMM for the speculative verification (M ≤ 16 per tile):
+// C[M,N] = A[M,K]·deq(B[N,K])ᵀ with f32 A read directly. Grid (N/32, ceil(M/16)),
+// threadgroup = 4 simdgroups that share K (split-K, K % 512 == 0), each
+// accumulating one 16×32 fragment; reduction in threadgroup memory, write of the
+// rows < M only. X3: A and B split into bf16 hi + lo and three MMAs
+// (hi·hi + hi·lo + lo·hi), precision close to f32 for the greedy sort.
 template <bool X3>
 static inline void gemm_nax_skinny_u4_body(device const float* A, device const uint* Bp,
                                            device const bfloat* Bs, device const bfloat* Bb,
@@ -1027,19 +1027,19 @@ kernel void gemm_nax_skinny_u4_x3(device const float* A [[buffer(0)]],
   threadgroup float red[4u * 512u];
   gemm_nax_skinny_u4_body<true>(A, Bp, Bs, Bb, C, batch, dims.x, dims.y, tgid, sgid, lid, red);
 }
-// Variante « ×2 » du skinny u4 gs64 : l'entier q ∈ [0, 15] est exact en bf16, donc
-// le MMA porte sur q brut et seule l'activation est scindée (hi + lo, deux MMA au
-// lieu de trois, sans déquantification ni scission de B). L'échelle et le biais
-// changent tous les 64 de K : chaque groupe accumule P = Σ Â·q (Â = A_hi + A_lo)
-// dans ses propres fragments, puis l'épilogue f32 ajoute s·P + b·Σ_g Â, soit
-// Σ (s·q + b)·Â. Σ_g Â se réduit par shuffles : les lanes d'une même ligne de
-// fragment ne diffèrent que par les bits 0 et 3 (cf. `get_coord`). Les produits
-// A_hi·q et A_lo·q sont exacts en f32 ; l'erreur vient de Â − A (2⁻¹⁶ relatif) et
-// des sommes f32, contre 2⁻¹⁶ sur A **et** sur B pour le ×3.
-// Split-K : span = K/4 multiple de 128 (K % 512 == 0), aucun groupe n'est coupé.
-// BITS ∈ {2, 3, 4} : q reste un entier exact en bf16. Les 4 codes d'une lane
-// commencent au bit 4·BITS·(kk/4) ; en u3 (12 bits) ils peuvent chevaucher deux
-// mots, lus seulement dans ce cas. En u4 l'extraction est celle d'origine.
+// "×2" variant of the u4 gs64 skinny: the integer q ∈ [0, 15] is exact in bf16, so
+// the MMA works on raw q and only the activation is split (hi + lo, two MMAs
+// instead of three, no dequantization or split of B). The scale and bias
+// change every 64 of K: each group accumulates P = Σ Â·q (Â = A_hi + A_lo)
+// in its own fragments, then the f32 epilogue adds s·P + b·Σ_g Â, i.e.
+// Σ (s·q + b)·Â. Σ_g Â is reduced by shuffles: the lanes of the same fragment row
+// differ only in bits 0 and 3 (see `get_coord`). The products
+// A_hi·q and A_lo·q are exact in f32; the error comes from Â − A (2⁻¹⁶ relative) and
+// from the f32 sums, against 2⁻¹⁶ on A **and** on B for the ×3.
+// Split-K: span = K/4 multiple of 128 (K % 512 == 0), no group is cut.
+// BITS ∈ {2, 3, 4}: q stays an exact integer in bf16. The 4 codes of a lane
+// start at bit 4·BITS·(kk/4); in u3 (12 bits) they may straddle two
+// words, read only in that case. In u4 the extraction is the original one.
 template <uint BITS>
 static inline void gemm_nax_skinny_x2_body(device const float* A, device const uint* Bp,
                                               device const bfloat* Bs, device const bfloat* Bb,
@@ -1053,11 +1053,11 @@ static inline void gemm_nax_skinny_x2_body(device const float* A, device const u
   uint groups = K / 64u;
   uint packed_cols = K * BITS / 32u;
   short2 sc = NaxFrag::get_coord();
-  // Lignes A de ce thread (fragment A et fragment C partagent le mapping lane→ligne).
+  // A rows of this thread (A fragment and C fragment share the lane→row mapping).
   uint row0 = m0 + uint(sc.y), row1 = row0 + 8u;
-  // Colonnes C de ce thread : n0 + sc.x + j (Cn0) et + 16 (Cn1).
+  // C columns of this thread: n0 + sc.x + j (Cn0) and + 16 (Cn1).
   uint nc = n0 + uint(sc.x);
-  // Lignes B (poids) chargées par ce thread : n + sc.y + i·8, fragments 0 et 1.
+  // B rows (weights) loaded by this thread: n + sc.y + i·8, fragments 0 and 1.
   uint nb = n0 + uint(sc.y);
   metal::vec<float,8> Cn0 = float(0), Cn1 = float(0);
   for (uint g0 = kb; g0 < ke; g0 += 64u) {
@@ -1076,9 +1076,9 @@ static inline void gemm_nax_skinny_x2_body(device const float* A, device const u
           Ah[i * 4 + j] = h;
           bfloat l = bfloat(x - float(h));
           Al[i * 4 + j] = l;
-          // Σ_g Â et non Σ_g A : le biais doit porter sur la même activation que
-          // le MMA, sinon s·Σ q(Â − A) ne s'annule plus avec b (3 % d'erreur
-          // quand s·q + b ≈ 0). h + l est exact en f32 (deux mantisses de 8 bits).
+          // Σ_g Â and not Σ_g A: the bias must apply to the same activation as
+          // the MMA, otherwise s·Σ q(Â − A) no longer cancels with b (3 % error
+          // when s·q + b ≈ 0). h + l is exact in f32 (two 8-bit mantissas).
           rs += float(h) + float(l);
         }
         if (i == 0) { sa0 += rs; } else { sa1 += rs; }
@@ -1194,8 +1194,8 @@ kernel void gemm_nax_coop_qb_tiled_gs128(device const bfloat* A [[buffer(0)]],
   NaxFrag::store_c_masked(c1a, C, m0 + 16u, n0 + ns, N, M);
   NaxFrag::store_c_masked(c1b, C, m0 + 16u, n0 + ns + 16u, N, M);
 }
-// Port qmm_t_nax brique 7 : GEMM groupé + GATHER FUSÉ (gate/up). Lit A directement
-// depuis input[token] f32 via perm (zéro buffer a_padded). mnkt=(max_m,N,K,top_k).
+// Port of qmm_t_nax brick 7: grouped GEMM + FUSED GATHER (gate/up). Reads A directly
+// from input[token] f32 through perm (zero a_padded buffer). mnkt=(max_m,N,K,top_k).
 kernel void gemm_nax_coop_qb_grouped_gather(device const float* input [[buffer(0)]],
                                             device const uint* Bp    [[buffer(1)]],
                                             device const bfloat* Bs  [[buffer(2)]],
@@ -1222,8 +1222,8 @@ kernel void gemm_nax_coop_qb_grouped_gather(device const float* input [[buffer(0
   NaxFrag::store_c(Cn0, C + m0 * N + n0, int(N));
   NaxFrag::store_c(Cn1, C + m0 * N + n0 + 16u, int(N));
 }
-// F2 : GEMM gate + GEMM up dans le même dispatch, puis SwiGLU f32 -> bf16
-// directement dans l'épilogue. mnkt=(max_m,N,K,top_k).
+// F2: gate GEMM + up GEMM in the same dispatch, then f32 -> bf16 SwiGLU
+// directly in the epilogue. mnkt=(max_m,N,K,top_k).
 kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu(
                                             device const float* input [[buffer(0)]],
                                             device const uint* Gp    [[buffer(1)]],
@@ -1292,8 +1292,8 @@ kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu_u4(
   NaxFrag::store_swiglu_bf16(Gn0, Un0, H + m0 * N + n0, int(N));
   NaxFrag::store_swiglu_bf16(Gn1, Un1, H + m0 * N + n0 + 16u, int(N));
 }
-// Port qmm_t_nax brique 7 : GEMM groupé + SCATTER FUSÉ (down). A=hidden2 padé contigu,
-// écrit C[slot] via perm (zéro buffer down_res, zéro passe scatter). C=scratch.down par slot.
+// Port of qmm_t_nax brick 7: grouped GEMM + FUSED SCATTER (down). A=contiguous padded hidden2,
+// writes C[slot] through perm (zero down_res buffer, zero scatter pass). C=scratch.down per slot.
 kernel void gemm_nax_coop_qb_grouped_scatter(device const bfloat* A   [[buffer(0)]],
                                              device const uint* Bp    [[buffer(1)]],
                                              device const bfloat* Bs  [[buffer(2)]],
@@ -1346,18 +1346,18 @@ kernel void gemm_nax_coop_qb_grouped_scatter_u4(device const bfloat* A   [[buffe
   NaxFrag::store_c_scattered(Cn0, C, perm, m0, n0, N);
   NaxFrag::store_c_scattered(Cn1, C, perm, m0, n0 + 16u, N);
 }
-// MoE groupé u4 TUILÉ (flint) : les kernels ci-dessus font un simdgroup par
-// tuile 16×32 et re-déquantifient le poids de l'expert toutes les 16 lignes,
-// relisant aussi A pour chaque tuile N : borné mémoire/L2. Ici une tuile de BM
-// lignes (un seul expert, `moe_g_offsets` padde chaque expert à BM) × 64
-// colonnes par threadgroup de 4 simdgroups (2×2) : le poids est déquantifié
-// une fois par BM lignes en mémoire threadgroup (chargeur u4 vectorisé), A une
-// fois par tuile. Même arithmétique que les kernels 16×32 (bfloat(x),
-// bfloat(q·s+b), MMA 16×32×16 dans le même ordre de K) : sorties identiques.
-// Préconditions côté Rust : N % 64 == 0, K % 64 == 0.
+// TILED u4 grouped MoE (flint): the kernels above use one simdgroup per
+// 16×32 tile and re-dequantize the expert weight every 16 rows,
+// also re-reading A for each N tile: memory/L2 bound. Here a tile of BM
+// rows (a single expert, `moe_g_offsets` pads each expert to BM) × 64
+// columns per threadgroup of 4 simdgroups (2×2): the weight is dequantized
+// once per BM rows into threadgroup memory (vectorized u4 loader), A once
+// per tile. Same arithmetic as the 16×32 kernels (bfloat(x),
+// bfloat(q·s+b), 16×32×16 MMA in the same K order): identical outputs.
+// Preconditions on the Rust side: N % 64 == 0, K % 64 == 0.
 constexpr constant uint MOE_TILED_BN = 64u, MOE_TILED_BK = 64u, MOE_TILED_BKP = 72u;
-// gate+up fusionnés + SwiGLU. A est gathéré (perm/top_k) f32→bf16 en mémoire
-// threadgroup : BM×72 bf16 + deux tuiles poids 64×72 (22,5 Ko pour BM = 32).
+// fused gate+up + SwiGLU. A is gathered (perm/top_k) f32→bf16 into threadgroup
+// memory: BM×72 bf16 + two 64×72 weight tiles (22.5 KB for BM = 32).
 template <uint BM>
 static void moe_grouped_gate_up_swiglu_u4_tiled(
     device const float* input, device const uint* Gp, device const bfloat* Gs,
@@ -1366,19 +1366,19 @@ static void moe_grouped_gate_up_swiglu_u4_tiled(
     device const uint* perm, uint4 mnkt, uint2 tgid, uint lid, uint sgid,
     threadgroup bfloat* As, threadgroup bfloat* Wg, threadgroup bfloat* Wu) {
   constexpr uint BN = MOE_TILED_BN, BK = MOE_TILED_BK, BKP = MOE_TILED_BKP;
-  constexpr uint FM = BM / 32u;          // fragments M par simdgroup
-  constexpr uint TPR = 128u / BM;        // threads par ligne de A
-  constexpr uint CPT = BK / TPR;         // colonnes A par thread (16 ou 32)
+  constexpr uint FM = BM / 32u;          // M fragments per simdgroup
+  constexpr uint TPR = 128u / BM;        // threads per row of A
+  constexpr uint CPT = BK / TPR;         // A columns per thread (16 or 32)
   uint N = mnkt.y, K = mnkt.z, top_k = mnkt.w;
   uint e = tile_expert[tgid.x];
-  // Tuile sentinelle : tout le threadgroup sort avant la moindre barrière.
+  // Sentinel tile: the whole threadgroup exits before any barrier.
   if (e == 0xFFFFFFFFu) { return; }
   uint m0 = tgid.x * BM, n0 = tgid.y * BN;
   uint pe = e * N * (K / 8u);
   uint ge = e * N * (K / 64u);
   uint sg_m = sgid >> 1u, sg_n = sgid & 1u;
   uint ms = sg_m * 16u * FM, ns = sg_n * 32u;
-  // Ligne de A chargée par ce thread : perm lu une fois, padding → zéros.
+  // A row loaded by this thread: perm read once, padding → zeros.
   uint arow = lid / TPR, acol = (lid % TPR) * CPT;
   uint slot = perm[m0 + arow];
   bool avalid = slot != 0xFFFFFFFFu;
@@ -1423,8 +1423,8 @@ static void moe_grouped_gate_up_swiglu_u4_tiled(
     NaxFrag::store_swiglu_bf16(g[f][1], u[f][1], dst + 16u, int(N));
   }
 }
-// down + scatter par slot : A = hidden2 bf16 contigu [max_m, K], lu en
-// fragments directement (pas de gather), une tuile poids 64×72 partagée.
+// down + scatter per slot: A = contiguous bf16 hidden2 [max_m, K], read in
+// fragments directly (no gather), one shared 64×72 weight tile.
 template <uint BM>
 static void moe_grouped_scatter_u4_tiled(
     device const bfloat* A, device const uint* Bp, device const bfloat* Bs,
@@ -1490,12 +1490,12 @@ kernel void gemm_nax_coop_qb_grouped_scatter_u4_bm##BM(                         
   moe_grouped_scatter_u4_tiled<BM>(A, Bp, Bs, Bb, C, tile_expert, perm, mnk, tgid, lid,    \
       sgid, (threadgroup bfloat*)Ws8);                                                     \
 }
-// NOTE: BM = 64 mesuré 3,4× plus lent que BM = 32 sur flint-int4 (MoE routé à
-// 32k 4,5 s en 16×32, 3,2 s en BM 32, 15 s en BM 64) : seul BM = 32 est instancié.
+// NOTE: BM = 64 measured 3.4× slower than BM = 32 on flint-int4 (routed MoE at
+// 32k 4.5 s in 16×32, 3.2 s in BM 32, 15 s in BM 64): only BM = 32 is instantiated.
 MOE_TILED_KERNELS(32)
-// Port qmm_t_nax brique 6 : GROUPING SUR GPU (zéro readback). histogram atomique →
-// scan offsets 16-alignés + remplit tile_expert (sentinel 0xFFFFFFFF) → build perm
-// atomique. Tout en 1 command buffer, comme adjust_matrix_offsets de MLX.
+// Port of qmm_t_nax brick 6: GROUPING ON GPU (zero readback). atomic histogram →
+// scan of 16-aligned offsets + fills tile_expert (sentinel 0xFFFFFFFF) → build atomic
+// perm. All in 1 command buffer, like MLX's adjust_matrix_offsets.
 kernel void moe_g_fill_u32(device uint* buf [[buffer(0)]],
                            constant uint2& nv [[buffer(1)]], // (n, value)
                            uint gid [[thread_position_in_grid]]) {
@@ -1509,10 +1509,10 @@ kernel void moe_g_histogram(device const uint* indices [[buffer(0)]],
   if (gid >= total) { return; }
   atomic_fetch_add_explicit(&counts[indices[gid]], 1u, memory_order_relaxed);
 }
-// 1 threadgroup, 1 thread : scan exclusif des counts padés à `tile_m` lignes
-// (16 pour les kernels 16×32, BM pour les tuilés : une tuile ne traverse
-// jamais deux experts) → padded_offset + remplit tile_expert + cursor=
-// padded_offset. experts petit (256).
+// 1 threadgroup, 1 thread: exclusive scan of the counts padded to `tile_m` rows
+// (16 for the 16×32 kernels, BM for the tiled ones: a tile never crosses
+// two experts) → padded_offset + fills tile_expert + cursor=
+// padded_offset. Few experts (256).
 kernel void moe_g_offsets(device const uint* counts [[buffer(0)]],
                           device uint* padded_offset [[buffer(1)]],
                           device uint* tile_expert [[buffer(2)]],
@@ -1540,8 +1540,8 @@ kernel void moe_g_perm(device const uint* indices [[buffer(0)]],
   uint pos = atomic_fetch_add_explicit(&cursor[indices[gid]], 1u, memory_order_relaxed);
   perm[pos] = gid;
 }
-// Port qmm_t_nax brique 5 : gather/scatter padés (orchestration MoE). perm[p]=slot
-// (token*top_k+k) valide, 0xFFFFFFFF = padding. Chaque expert padé à 16 lignes.
+// Port of qmm_t_nax brick 5: padded gather/scatter (MoE orchestration). perm[p]=valid
+// slot (token*top_k+k), 0xFFFFFFFF = padding. Each expert padded to 16 rows.
 kernel void moe_coop_gather_padded(device const float* input [[buffer(0)]],
                                    device const uint* perm   [[buffer(1)]],
                                    device bfloat* out        [[buffer(2)]],
@@ -1567,10 +1567,10 @@ kernel void moe_coop_scatter_padded(device const float* result [[buffer(0)]],
   if (slot == 0xFFFFFFFFu) { return; }
   scratch[slot * out_dim + o] = result[gid];
 }
-// Port qmm_t_nax brique 4 : GEMM quantifié GROUPÉ (MoE). UN dispatch tous experts.
-// A bf16 [M_padded,K] = activations triées+paddées par expert (16-aligné). Bp/Bs/Bb
-// = poids empilés [experts,N,K]. tile_expert[tuile M] → expert (offsets packed/scales/
-// biases). C=A·deq(B_e)^T. Grid (M_padded/16, N/32). C'est la technique mlx gather_qmm.
+// Port of qmm_t_nax brick 4: GROUPED quantized GEMM (MoE). ONE dispatch for all experts.
+// A bf16 [M_padded,K] = activations sorted+padded by expert (16-aligned). Bp/Bs/Bb
+// = stacked weights [experts,N,K]. tile_expert[M tile] → expert (packed/scales/
+// biases offsets). C=A·deq(B_e)^T. Grid (M_padded/16, N/32). This is the mlx gather_qmm technique.
 kernel void gemm_nax_coop_qb_grouped(device const bfloat* A [[buffer(0)]],
                                      device const uint* Bp   [[buffer(1)]],
                                      device const bfloat* Bs [[buffer(2)]],
@@ -1581,7 +1581,7 @@ kernel void gemm_nax_coop_qb_grouped(device const bfloat* A [[buffer(0)]],
                                      uint2 tgid [[threadgroup_position_in_grid]]) {
   uint N = mnk.y, K = mnk.z;
   uint e = tile_expert[tgid.x];
-  if (e == 0xFFFFFFFFu) { return; } // tuile padding inutilisée (grouping GPU)
+  if (e == 0xFFFFFFFFu) { return; } // unused padding tile (GPU grouping)
   uint m0 = tgid.x * 16u, n0 = tgid.y * 32u;
   uint pe = e * N * (K / 4u);
   uint ge = e * N * (K / 64u);

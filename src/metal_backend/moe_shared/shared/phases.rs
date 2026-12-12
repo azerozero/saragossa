@@ -1,16 +1,16 @@
-//! Phases internes des encodeurs MoE avec expert partagé.
+//! Internal phases of the MoE encoders with a shared expert.
 
 use super::*;
 
 impl MetalExecutor {
-    /// Encode le shared expert à partir des poids linéaires non résolus.
+    /// Encodes the shared expert from the unresolved linear weights.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension diverge ou si un dispatch échoue.
+    /// Returns an error if a dimension disagrees or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "phase shared: poids linéaires, buffers et dimensions restent explicites"
+        reason = "shared phase: linear weights, buffers and dimensions stay explicit"
     )]
     pub(super) fn encode_moe_shared_linear_expert_phase(
         &self,
@@ -34,13 +34,13 @@ impl MetalExecutor {
         )?;
         if projected_gate_dim != 1 {
             return Err(InferError::Dimension(format!(
-                "shared gate Metal sort {projected_gate_dim}, attendu 1"
+                "shared gate Metal outputs {projected_gate_dim}, expected 1"
             )));
         }
-        // Shared-expert : gate_proj + up_proj + swiglu fondus en 1 dispatch (tranche
-        // 3, kill-switch `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0`) — attaque le poste dispatch-bound
-        // du MoE (6 micro-QMV série du shared-expert). Sinon le chemin 2 QMV + swiglu
-        // (résultat identique ; le fusé est ==CPU/tolérance, cf. test colocalisé).
+        // Shared expert: gate_proj + up_proj + swiglu fused into 1 dispatch (slice
+        // 3, kill-switch `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0`), which targets the dispatch-bound
+        // part of the MoE (6 serial micro-QMVs of the shared expert). Otherwise the 2 QMV + swiglu path
+        // (identical result; the fused one is ==CPU/tolerance, see the colocated test).
         let fused_shared = self
             .can_fuse_shared_gate_up_weights(shape.shared_gate_proj, shape.shared_up_proj)
             && self.encode_gate_up_swiglu_fast(
@@ -74,7 +74,7 @@ impl MetalExecutor {
                 || projected_shared_up_dim != shape.shared_inter_dim
             {
                 return Err(InferError::Dimension(format!(
-                    "shared expert Metal proj gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, attendu {}",
+                    "shared expert Metal proj gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, expected {}",
                     shape.shared_inter_dim
                 )));
             }
@@ -98,7 +98,7 @@ impl MetalExecutor {
         )?;
         if projected_shared_down_dim != shape.out_dim {
             return Err(InferError::Dimension(format!(
-                "shared expert Metal down sort {projected_shared_down_dim}, attendu {}",
+                "shared expert Metal down outputs {projected_shared_down_dim}, expected {}",
                 shape.out_dim
             )));
         }
@@ -112,11 +112,11 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode le routeur et le top-k du chemin shared résident.
+    /// Encodes the router and top-k of the resident shared path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le routeur ou le top-k échoue.
+    /// Returns an error if the router or the top-k fails.
     pub(super) fn encode_moe_shared_route_phase(
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_>,
@@ -132,7 +132,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != context.shape.expert_count {
             return Err(InferError::Dimension(format!(
-                "routeur MoE shared sort {router_out_dim}, attendu {}",
+                "MoE router shared outputs {router_out_dim}, expected {}",
                 context.shape.expert_count
             )));
         }
@@ -147,22 +147,22 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode les phases recouvertes routed et shared.
+    /// Encodes the overlapped routed and shared phases.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une phase ou une fusion échoue.
+    /// Returns an error if a phase or a fusion fails.
     pub(super) fn encode_moe_shared_overlap_phases(
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_>,
     ) -> Result<()> {
-        // L'overlap routed‖shared suspend les barrières par-dispatch pour laisser
-        // les deux experts se recouvrir. C'est un no-op en SÉRIE (l'encodeur série
-        // sérialise déjà), mais sous l'encodeur CONCURRENT le recouvrement corrompt
-        // le MoE (sortie charabia) malgré des buffers disjoints et des barrières de
-        // phase explicites — sémantique subtile du concurrent. On NE suspend donc
-        // qu'en série ; sous concurrent on garde les barrières ACTIVES (routed/shared
-        // sérialisés mais corrects). Le chemin série prod reste byte-identique.
+        // The routed‖shared overlap suspends the per-dispatch barriers to let
+        // the two experts overlap. It is a no-op in SERIAL (the serial encoder
+        // already serializes), but under the CONCURRENT encoder the overlap corrupts
+        // the MoE (garbage output) despite disjoint buffers and explicit phase
+        // barriers: subtle concurrent semantics. So we ONLY suspend
+        // in serial; under concurrent we keep the barriers ACTIVE (routed/shared
+        // serialized but correct). The production serial path stays byte-identical.
         let barrier_guard = if resident_concurrent_enabled() {
             install_dispatch_barrier_scope()
         } else {
@@ -202,11 +202,11 @@ impl MetalExecutor {
         self.encode_moe_shared_combine_phase(context)
     }
 
-    /// Encode les phases séquentielles routed puis shared.
+    /// Encodes the sequential routed then shared phases.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une projection ou une activation échoue.
+    /// Returns an error if a projection or an activation fails.
     pub(super) fn encode_moe_shared_sequential_phases(
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_>,
@@ -227,19 +227,19 @@ impl MetalExecutor {
         self.encode_moe_shared_combine_phase(context)
     }
 
-    /// Encode les projections gate/up du shared expert résident.
+    /// Encodes the gate/up projections of the resident shared expert.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une projection ou une fusion échoue.
+    /// Returns an error if a projection or a fusion fails.
     pub(super) fn encode_moe_shared_gate_up_phase(
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_>,
     ) -> Result<bool> {
-        // Échelle de fusions shared (du plus au moins fusionné) : qmv+gate
-        // scalaire, puis gate+up+SwiGLU+gate, puis gate+up+SwiGLU seul —
-        // chaque étage supprime des micro-dispatches série du shared-expert ;
-        // à défaut, dépliage exact en QMV séparés.
+        // Ladder of shared fusions (from most to least fused): scalar
+        // qmv+gate, then gate+up+SwiGLU+gate, then gate+up+SwiGLU alone;
+        // each stage removes serial micro-dispatches of the shared expert;
+        // failing that, exact unfolding into separate QMVs.
         let shared_gate_qmv_fused = self.kernel_profile.fused_shared_gate_qmv_u8
             && self.encode_qmv_plus_shared_gate_fast_buffers(
                 context.encoder,
@@ -274,7 +274,7 @@ impl MetalExecutor {
             )?;
             if projected_gate_dim != 1 {
                 return Err(InferError::Dimension(format!(
-                    "shared gate Metal sort {projected_gate_dim}, attendu 1"
+                    "shared gate Metal outputs {projected_gate_dim}, expected 1"
                 )));
             }
         }
@@ -292,9 +292,9 @@ impl MetalExecutor {
                     context.in_dim,
                 )?));
         if !fused_shared {
-            // La fusion qmv+gate a déjà écrit gate_proj : on reprend la
-            // dimension validée par check_moe_shared_buffer_shapes au lieu
-            // de ré-encoder la projection.
+            // The qmv+gate fusion already wrote gate_proj: we reuse the
+            // dimension validated by check_moe_shared_buffer_shapes instead
+            // of re-encoding the projection.
             let projected_shared_gate_dim = if shared_gate_qmv_fused {
                 context.shape.shared_inter_dim
             } else {
@@ -321,7 +321,7 @@ impl MetalExecutor {
                 || projected_shared_up_dim != context.shape.shared_inter_dim
             {
                 return Err(InferError::Dimension(format!(
-                    "shared expert Metal proj gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, attendu {}",
+                    "shared expert Metal proj gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, expected {}",
                     context.shape.shared_inter_dim
                 )));
             }
@@ -329,19 +329,19 @@ impl MetalExecutor {
         Ok(fused_shared)
     }
 
-    /// Encode les projections down du chemin recouvert.
+    /// Encodes the down projections of the overlapped path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une projection ou la fusion finale échoue.
+    /// Returns an error if a projection or the final fusion fails.
     pub(super) fn encode_moe_shared_overlap_down_phase(
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_>,
     ) -> Result<bool> {
-        // Tail fusé : gather-down pondéré + résiduel + shared en UN dispatch.
-        // Le kernel lit shared_down et le gate scalaire, donc le down du
-        // shared DOIT être encodé (et barré) avant — d'où l'inversion
-        // shared-down-avant-routed-down et le early-return si le kernel accepte.
+        // Fused tail: weighted gather-down + residual + shared in ONE dispatch.
+        // The kernel reads shared_down and the scalar gate, so the shared
+        // down MUST be encoded (and barriered) before: hence the
+        // shared-down-before-routed-down inversion and the early return if the kernel accepts.
         let mut shared_down_done = false;
         if context.residual.is_some() && self.kernel_profile.fused_moe_down_weighted_u8 {
             self.encode_moe_shared_down_phase(context)?;
@@ -371,11 +371,11 @@ impl MetalExecutor {
         Ok(false)
     }
 
-    /// Encode la projection down du shared expert résident.
+    /// Encodes the down projection of the resident shared expert.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la projection échoue ou si sa dimension diverge.
+    /// Returns an error if the projection fails or if its dimension disagrees.
     pub(super) fn encode_moe_shared_down_phase(
         &self,
         context: &MoeSharedBufferEncodeContext<'_>,
@@ -391,18 +391,18 @@ impl MetalExecutor {
         )?;
         if projected_shared_down_dim != context.shape.out_dim {
             return Err(InferError::Dimension(format!(
-                "shared expert Metal down sort {projected_shared_down_dim}, attendu {}",
+                "shared expert Metal down outputs {projected_shared_down_dim}, expected {}",
                 context.shape.out_dim
             )));
         }
         Ok(())
     }
 
-    /// Combine les experts routés, le résiduel et le shared expert.
+    /// Combines the routed experts, the residual and the shared expert.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la réduction ou l'ajout shared échoue.
+    /// Returns an error if the reduction or the shared add fails.
     pub(super) fn encode_moe_shared_combine_phase(
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_>,
@@ -440,14 +440,14 @@ impl MetalExecutor {
         }
     }
 
-    /// Encode le shared expert batché.
+    /// Encodes the batched shared expert.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une projection ou une activation échoue.
+    /// Returns an error if a projection or an activation fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "phase shared batchée: poids, buffers et dimensions restent explicites"
+        reason = "batched shared phase: weights, buffers and dimensions stay explicit"
     )]
     pub(super) fn encode_moe_shared_rows_expert_phase(
         &self,
@@ -472,7 +472,7 @@ impl MetalExecutor {
         )?;
         if projected_gate_dim != 1 {
             return Err(InferError::Dimension(format!(
-                "shared gate rows Metal sort {projected_gate_dim}, attendu 1"
+                "shared gate rows Metal outputs {projected_gate_dim}, expected 1"
             )));
         }
         self.encode_moe_shared_rows_gate_up(
@@ -496,21 +496,21 @@ impl MetalExecutor {
         )?;
         if projected_shared_down_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "shared expert rows Metal down sort {projected_shared_down_dim}, attendu {out_dim}"
+                "shared expert rows Metal down outputs {projected_shared_down_dim}, expected {out_dim}"
             )));
         }
         Ok(())
     }
 
-    /// Encode gate_proj et up_proj du shared expert batché (deux matmuls en
-    /// lignes) puis le SwiGLU vers `scratch.shared_hidden`.
+    /// Encodes gate_proj and up_proj of the batched shared expert (two row-wise
+    /// matmuls) then the SwiGLU into `scratch.shared_hidden`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une projection diverge ou si un dispatch échoue.
+    /// Returns an error if a projection disagrees or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "phase shared batchée: poids, buffers et dimensions restent explicites"
+        reason = "batched shared phase: weights, buffers and dimensions stay explicit"
     )]
     pub(super) fn encode_moe_shared_rows_gate_up(
         &self,
@@ -545,7 +545,7 @@ impl MetalExecutor {
             || projected_shared_up_dim != shared_inter_dim
         {
             return Err(InferError::Dimension(format!(
-                "shared expert rows Metal proj gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, attendu {shared_inter_dim}"
+                "shared expert rows Metal proj gate={projected_shared_gate_dim}, up={projected_shared_up_dim}, expected {shared_inter_dim}"
             )));
         }
         self.encode_swiglu(
@@ -559,14 +559,14 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Combine les experts routés et shared du batch.
+    /// Combines the routed and shared experts of the batch.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la réduction ou l'ajout shared échoue.
+    /// Returns an error if the reduction or the shared add fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "combine batché: résiduel, scores et dimensions restent explicites"
+        reason = "batched combine: residual, scores and dimensions stay explicit"
     )]
     pub(super) fn encode_moe_shared_rows_combine_phase(
         &self,

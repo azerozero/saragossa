@@ -1,17 +1,17 @@
-//! Tests de la référence CPU `qwen4_exp`.
+//! Tests of the `qwen4_exp` CPU reference.
 //!
-//! N1 : modèle synthétique (`tests/fixtures/qwen4exp_mini`), converti par
-//! `convert-qwen4exp` puis comparé aux sorties officielles transformers 5.20.2
-//! (f32, sdpa). Les poids sont exactement représentables en q4e8 : la
-//! conversion est sans perte, l'écart mesuré est celui du forward.
-//! Régénération : `tools/flashnext/make_mini_fixture.py` (voir `RECIPE.json`).
+//! N1: synthetic model (`tests/fixtures/qwen4exp_mini`), converted by
+//! `convert-qwen4exp` then compared with the official transformers 5.20.2 outputs
+//! (f32, sdpa). The weights are exactly representable in q4e8: the
+//! conversion is lossless, the measured gap is that of the forward.
+//! Regeneration: `tools/flashnext/make_mini_fixture.py` (see `RECIPE.json`).
 //!
-//! N2 (ignoré) : vrais poids q4e8 contre les couches officielles
+//! N2 (ignored): real q4e8 weights against the official layers
 //! (`tools/flashnext/oracle_dump.py`).
 //!
-//! Quasi-égalités : un échange d'expert ou de bloc QSA n'est admis que s'il est
-//! justifié par les scores **de l'oracle** (écart au seuil ≤ 1e-5) ; les scores
-//! Rust de l'indexeur doivent en outre égaler ceux de torch.
+//! Near-ties: a swap of expert or QSA block is only admitted if it is
+//! justified by the scores **of the oracle** (gap to threshold ≤ 1e-5); the Rust
+//! indexer scores must also equal those of torch.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use crate::qwen_loader::qwen4_exp::{ngram_table_path, Qwen4ExpCheckpoint};
 use crate::qwen_loader::read_shard_header;
 use crate::Tensor;
 
-/// Empreintes figées de la fixture N1.
+/// Frozen fingerprints of the N1 fixture.
 const FIXTURE_SHA256: &[(&str, &str)] = &[
     (
         "golden.safetensors",
@@ -45,15 +45,15 @@ const FIXTURE_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// Tolérance par couche (norme relative), sur l'entrée torch de la couche précédente.
+/// Per-layer tolerance (relative norm), on the torch input of the previous layer.
 const LAYER_TOL: f64 = 1.0e-4;
-/// Garde-fou des passes chaînées natives (dérive mesurée, non gatée).
+/// Guard for the native chained passes (measured drift, not gated).
 const CHAINED_GUARD: f64 = 1.0e-2;
-/// Porte KL(oracle‖rust) sur les logits, moyenne et maximum par token.
+/// KL(oracle‖rust) gate on the logits, mean and maximum per token.
 const KL_TOL: f64 = 1.0e-3;
-/// Écart au seuil de l'oracle sous lequel un échange est une quasi-égalité.
+/// Gap to the oracle threshold below which a swap is a near-tie.
 const TIE_TOL: f32 = 1.0e-5;
-/// Accord des scores Rust de l'indexeur avec ceux de torch.
+/// Agreement of the Rust indexer scores with those of torch.
 const SCORE_TOL: f32 = 1.0e-4;
 
 fn fixture() -> PathBuf {
@@ -66,12 +66,12 @@ struct Golden {
 
 impl Golden {
     fn raw(&self, name: &str) -> (Vec<usize>, Vec<u8>) {
-        let header = read_shard_header(&self.path).expect("invariant: golden lisible");
+        let header = read_shard_header(&self.path).expect("invariant: readable golden");
         let entry = header
             .tensors
             .get(name)
-            .unwrap_or_else(|| panic!("golden sans {name}"));
-        // Lecture de la seule plage du tenseur (goldens N2 de plusieurs Go).
+            .unwrap_or_else(|| panic!("golden without {name}"));
+        // Read only the tensor's range (N2 goldens of several GB).
         let file = std::fs::File::open(&self.path).expect("invariant: golden");
         let mut bytes = vec![0_u8; entry.data_offsets[1] - entry.data_offsets[0]];
         crate::safetensor::pread_exact(
@@ -79,13 +79,13 @@ impl Golden {
             &mut bytes,
             header.data_start + entry.data_offsets[0] as u64,
         )
-        .expect("invariant: lecture golden");
+        .expect("invariant: golden read");
         (entry.shape.clone(), bytes)
     }
 
     fn has(&self, name: &str) -> bool {
         read_shard_header(&self.path)
-            .expect("invariant: golden lisible")
+            .expect("invariant: readable golden")
             .tensors
             .contains_key(name)
     }
@@ -96,14 +96,14 @@ impl Golden {
             .chunks_exact(4)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        Tensor::from_vec(shape, data).expect("invariant: forme golden")
+        Tensor::from_vec(shape, data).expect("invariant: golden shape")
     }
 
     fn i64(&self, name: &str) -> Vec<i64> {
         let (_, bytes) = self.raw(name);
         bytes
             .chunks_exact(8)
-            .map(|c| i64::from_le_bytes(c.try_into().expect("invariant: 8 octets")))
+            .map(|c| i64::from_le_bytes(c.try_into().expect("invariant: 8 bytes")))
             .collect()
     }
 
@@ -115,7 +115,7 @@ impl Golden {
             .collect()
     }
 
-    /// Scores torch de l'indexeur par requête (aplatis + offsets).
+    /// Torch indexer scores per query (flattened + offsets).
     fn qsa_scores(&self, layer: usize) -> Vec<Vec<f32>> {
         let flat = self.f32(&format!("qsa_scores.{layer}"));
         let offsets = self.i64(&format!("qsa_offsets.{layer}"));
@@ -125,7 +125,7 @@ impl Golden {
             .collect()
     }
 
-    /// Sorties du routeur torch : (experts retenus triés, probabilités) par token.
+    /// Torch router outputs: (sorted selected experts, probabilities) per token.
     fn routing(&self, layer: usize, k: usize) -> (Vec<Vec<usize>>, Vec<Vec<f32>>) {
         let ids = self.i64(&format!("routing.{layer}"));
         let logits = self.f32(&format!("router_logits.{layer}"));
@@ -169,7 +169,7 @@ fn assert_close(label: &str, rust: &Tensor, oracle: &Tensor, tol: f64) {
     crate::oracle::assert_close_l2(label, rust.data(), oracle.data(), tol);
 }
 
-/// KL(oracle‖rust) par token via log-softmax stable : (moyenne, maximum).
+/// KL(oracle‖rust) per token via stable log-softmax: (mean, maximum).
 fn kl_per_token(oracle: &Tensor, rust: &Tensor) -> (f64, f64) {
     let (tokens, vocab) = oracle.as_matrix().expect("invariant: logits 2D");
     let log_softmax = |row: &[f32]| -> Vec<f64> {
@@ -197,7 +197,7 @@ fn argmax(row: &[f32]) -> usize {
         .unwrap_or(0)
 }
 
-/// k-ième plus grande valeur, `None` s'il y en a au plus `k` (pas de seuil).
+/// k-th largest value, `None` if there are at most `k` (no threshold).
 fn kth_largest(values: &[f32], k: usize) -> Option<f32> {
     if values.len() <= k || k == 0 {
         return None;
@@ -207,12 +207,12 @@ fn kth_largest(values: &[f32], k: usize) -> Option<f32> {
     Some(sorted[k - 1])
 }
 
-/// Justifie la sélection QSA Rust contre l'oracle :
-/// 1. scores Rust de l'indexeur ≈ scores torch (`SCORE_TOL`) pour toute requête ;
-/// 2. une sélection différente n'échange que des blocs dont le score **torch**
-///    est au seuil torch du top-k (`TIE_TOL`).
+/// Justifies the Rust QSA selection against the oracle:
+/// 1. Rust indexer scores ≈ torch scores (`SCORE_TOL`) for every query;
+/// 2. a different selection only swaps blocks whose **torch** score
+///    is at the torch top-k threshold (`TIE_TOL`).
 ///
-/// Renvoie le nombre de requêtes à ex æquo, ou la première violation.
+/// Returns the number of tied queries, or the first violation.
 fn justify_qsa(
     rust: &QsaTrace,
     torch_selection: &[Vec<usize>],
@@ -228,7 +228,7 @@ fn justify_qsa(
         torch_scores.len(),
     ];
     if lengths.iter().any(|&n| n != lengths[0]) {
-        return Err(format!("traces de longueurs différentes {lengths:?}"));
+        return Err(format!("traces of different lengths {lengths:?}"));
     }
     let mut ties = 0;
     for (i, ((ours, theirs), (rs, ts))) in rust
@@ -240,7 +240,7 @@ fn justify_qsa(
     {
         if rs.len() != ts.len() {
             return Err(format!(
-                "requête {i}: {} scores Rust, {} torch",
+                "query {i}: {} Rust scores, {} torch",
                 rs.len(),
                 ts.len()
             ));
@@ -248,7 +248,7 @@ fn justify_qsa(
         for (b, (r, t)) in rs.iter().zip(ts).enumerate() {
             let within = (r - t).abs() <= SCORE_TOL * (1.0 + t.abs());
             if !within || !r.is_finite() || !t.is_finite() {
-                return Err(format!("requête {i} bloc {b}: score Rust {r} ≠ torch {t}"));
+                return Err(format!("query {i} block {b}: Rust score {r} ≠ torch {t}"));
             }
         }
         if ours == theirs {
@@ -256,7 +256,7 @@ fn justify_qsa(
         }
         let threshold = kth_largest(ts, keep).ok_or_else(|| {
             format!(
-                "requête {i}: sélection différente sans top-k ({} blocs)",
+                "query {i}: different selection without top-k ({} blocks)",
                 ts.len()
             )
         })?;
@@ -264,11 +264,11 @@ fn justify_qsa(
         for block in a.symmetric_difference(&b) {
             let score = ts
                 .get(*block)
-                .ok_or_else(|| format!("requête {i}: bloc {block} hors blocs complets"))?;
-            // Même règle que le N2 résident : écart au seuil relatif à max(|seuil|, 1).
+                .ok_or_else(|| format!("query {i}: block {block} outside complete blocks"))?;
+            // Same rule as the resident N2: gap to threshold relative to max(|threshold|, 1).
             if (score - threshold).abs() > TIE_TOL * threshold.abs().max(1.0) {
                 return Err(format!(
-                    "requête {i}: bloc {block} échangé, score torch {score} ≠ seuil {threshold}"
+                    "query {i}: block {block} swapped, torch score {score} ≠ threshold {threshold}"
                 ));
             }
         }
@@ -277,9 +277,9 @@ fn justify_qsa(
     Ok(ties)
 }
 
-/// Justifie le routage Rust contre l'oracle : un expert échangé doit avoir une
-/// probabilité **torch** au seuil torch du top-k. Renvoie les échanges
-/// `(token, experts de la différence symétrique)`.
+/// Justifies the Rust routing against the oracle: a swapped expert must have a
+/// **torch** probability at the torch top-k threshold. Returns the swaps
+/// `(token, experts of the symmetric difference)`.
 fn justify_routing(
     rust: &[Vec<usize>],
     torch_sets: &[Vec<usize>],
@@ -293,7 +293,7 @@ fn justify_routing(
         }
         let probs = &torch_probs[t];
         let threshold = kth_largest(probs, k)
-            .ok_or_else(|| format!("token {t}: routage différent sans seuil"))?;
+            .ok_or_else(|| format!("token {t}: different routing without threshold"))?;
         let a: BTreeSet<usize> = ours.iter().copied().collect();
         let b: BTreeSet<usize> = theirs.iter().copied().collect();
         let swapped: Vec<usize> = a.symmetric_difference(&b).copied().collect();
@@ -301,7 +301,7 @@ fn justify_routing(
             let near = (probs[*e] - threshold).abs() <= TIE_TOL;
             if !near || !probs[*e].is_finite() {
                 return Err(format!(
-                    "token {t}: expert {e} échangé, probabilité torch {} ≠ seuil {threshold}",
+                    "token {t}: expert {e} swapped, torch probability {} ≠ threshold {threshold}",
                     probs[*e]
                 ));
             }
@@ -314,7 +314,7 @@ fn justify_routing(
 #[test]
 fn fixture_hashes_are_pinned() {
     for (file, expected) in FIXTURE_SHA256 {
-        let bytes = std::fs::read(fixture().join(file)).expect("invariant: fichier de fixture");
+        let bytes = std::fs::read(fixture().join(file)).expect("invariant: fixture file");
         let got: String = Sha256::digest(&bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -323,7 +323,7 @@ fn fixture_hashes_are_pinned() {
     }
 }
 
-/// Convertit la source de la fixture et ouvre la référence.
+/// Converts the fixture source and opens the reference.
 #[cfg(feature = "devtools")]
 fn mini_reference(dst: &Path) -> Qwen4ExpReference {
     use crate::devtools::convert::{convert_qwen4exp, ConvertOptions};
@@ -337,14 +337,14 @@ fn mini_reference(dst: &Path) -> Qwen4ExpReference {
         verify: false,
         plan_only: false,
     })
-    .expect("invariant: conversion de la fixture");
+    .expect("invariant: fixture conversion");
     Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(dst).expect("invariant: checkpoint q4e8"))
 }
 
 #[cfg(feature = "devtools")]
 #[test]
 fn n1_mini_model_matches_transformers_layer_by_layer() {
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     let reference = mini_reference(dst.path());
     let golden = Golden {
         path: fixture().join("golden.safetensors"),
@@ -358,7 +358,7 @@ fn n1_mini_model_matches_transformers_layer_by_layer() {
     let k = reference.checkpoint().config.top_k;
     let (keep, compress) = (reference.budget_blocks(), reference.compress());
 
-    // Embedding u8 exact : identique bit à bit à celui de torch.
+    // Exact u8 embedding: bit-identical to torch's.
     let embed = reference.embed(&ids).expect("invariant: embedding");
     let mut torch_input = embed.clone();
     let mut forced_chain = embed.clone();
@@ -366,49 +366,46 @@ fn n1_mini_model_matches_transformers_layer_by_layer() {
     for layer in 0..layers {
         let own = reference
             .layer(layer, &torch_input, &ids)
-            .expect("invariant: couche");
+            .expect("invariant: layer");
         let (torch_sets, torch_probs) = golden.routing(layer, k);
         let swaps = justify_routing(&own.routing, &torch_sets, &torch_probs, k)
-            .unwrap_or_else(|e| panic!("routage couche {layer}: {e}"));
-        assert!(
-            swaps.is_empty(),
-            "N1 sans quasi-égalité de routage: {swaps:?}"
-        );
+            .unwrap_or_else(|e| panic!("routing layer {layer}: {e}"));
+        assert!(swaps.is_empty(), "N1 without routing near-tie: {swaps:?}");
         let forced = own.qsa.as_ref().map(|trace| {
             let torch = golden.mask_selection(&format!("qsa_mask.{layer}"));
             let ties = justify_qsa(trace, &torch, &golden.qsa_scores(layer), keep, compress)
-                .unwrap_or_else(|e| panic!("QSA couche {layer}: {e}"));
-            eprintln!("couche {layer}: {ties} requêtes QSA à ex æquo justifiées par l'oracle");
+                .unwrap_or_else(|e| panic!("QSA layer {layer}: {e}"));
+            eprintln!("layer {layer}: {ties} tied QSA queries justified by the oracle");
             torch
         });
-        // Ablation : sorties comparées avec la sélection torch imposée.
+        // Ablation: outputs compared with the torch selection forced.
         let local = match &forced {
             Some(sel) => reference
                 .layer_with_selection(layer, &torch_input, &ids, Some(sel))
-                .expect("invariant: couche imposée"),
+                .expect("invariant: forced layer"),
             None => own,
         };
         let oracle = golden.f32(&format!("layer.{layer}"));
         assert_close(
-            &format!("couche {layer} (locale)"),
+            &format!("layer {layer} (local)"),
             &local.hidden,
             &oracle,
             LAYER_TOL,
         );
         forced_chain = reference
             .layer_with_selection(layer, &forced_chain, &ids, forced.as_deref())
-            .expect("invariant: couche chaînée imposée")
+            .expect("invariant: forced chained layer")
             .hidden;
         assert_close(
-            &format!("couche {layer} (chaînée, sélection imposée)"),
+            &format!("layer {layer} (chained, forced selection)"),
             &forced_chain,
             &oracle,
             LAYER_TOL,
         );
-        // Passe chaînée native : sélection propre de l'indexeur, mesurée.
+        // Native chained pass: own indexer selection, measured.
         let native = reference
             .layer(layer, &native_chain, &ids)
-            .expect("invariant: couche chaînée native");
+            .expect("invariant: native chained layer");
         if let (Some(trace), Some(torch)) = (&native.qsa, &forced) {
             let differing = trace
                 .selected
@@ -416,22 +413,19 @@ fn n1_mini_model_matches_transformers_layer_by_layer() {
                 .zip(torch)
                 .filter(|(a, b)| a != b)
                 .count();
-            eprintln!("couche {layer}: passe native, {differing} sélections QSA ≠ torch");
+            eprintln!("layer {layer}: native pass, {differing} QSA selections ≠ torch");
         }
         native_chain = native.hidden;
         let (rel, _) = relative_error(native_chain.data(), oracle.data());
-        eprintln!("couche {layer} (chaînée native): rel={rel:.3e}");
-        assert!(
-            rel <= CHAINED_GUARD,
-            "passe native couche {layer}: {rel:.3e}"
-        );
+        eprintln!("layer {layer} (native chained): rel={rel:.3e}");
+        assert!(rel <= CHAINED_GUARD, "native pass layer {layer}: {rel:.3e}");
         torch_input = oracle;
     }
     let final_hidden = reference
         .final_mixer(&forced_chain)
         .expect("invariant: mixer");
     assert_close(
-        "mixer final",
+        "final mixer",
         &final_hidden,
         &golden.f32("final_mixer"),
         LAYER_TOL,
@@ -458,7 +452,7 @@ fn n1_mini_model_matches_transformers_layer_by_layer() {
                 .final_mixer(&native_chain)
                 .expect("invariant: mixer"),
         )
-        .expect("invariant: logits natifs");
+        .expect("invariant: native logits");
     let (mean, worst) = kl_per_token(&oracle, &native_logits);
     eprintln!("logits (passe native): KL moyen {mean:.3e}, max {worst:.3e}");
 }
@@ -466,7 +460,7 @@ fn n1_mini_model_matches_transformers_layer_by_layer() {
 #[cfg(feature = "devtools")]
 #[test]
 fn n1_qsa_with_clear_margin_matches_exactly() {
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     let reference = mini_reference(dst.path());
     let golden = Golden {
         path: fixture().join("golden.safetensors"),
@@ -476,11 +470,11 @@ fn n1_qsa_with_clear_margin_matches_exactly() {
     let (out, trace) = reference
         .attention_layer(last, &x, None)
         .expect("invariant: attention");
-    // Marge nette (> 1e-3) au seuil : la sélection doit être identique, sans
-    // recours aux quasi-égalités.
+    // Clear margin (> 1e-3) at the threshold: the selection must be identical, without
+    // resorting to near-ties.
     assert_eq!(trace.selected, golden.mask_selection("qsa_clear.mask"));
     assert_close(
-        "QSA à marge nette",
+        "QSA with clear margin",
         &out,
         &golden.f32("qsa_clear.out"),
         LAYER_TOL,
@@ -490,7 +484,7 @@ fn n1_qsa_with_clear_margin_matches_exactly() {
 #[cfg(feature = "devtools")]
 #[test]
 fn qsa_justification_rejects_all_zero_rust_scores() {
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     let reference = mini_reference(dst.path());
     let golden = Golden {
         path: fixture().join("golden.safetensors"),
@@ -499,7 +493,7 @@ fn qsa_justification_rejects_all_zero_rust_scores() {
     let torch = golden.mask_selection(&format!("qsa_mask.{last}"));
     let scores = golden.qsa_scores(last);
     let (keep, compress) = (reference.budget_blocks(), reference.compress());
-    // Indexeur défaillant simulé : scores nuls, sélection « par indice ».
+    // Simulated faulty indexer: zero scores, selection "by index".
     let zeros: Vec<Vec<f32>> = scores.iter().map(|row| vec![0.0; row.len()]).collect();
     let selected = super::attention::select_from_scores(&zeros, selection_dims(keep, compress));
     let broken = QsaTrace {
@@ -508,11 +502,11 @@ fn qsa_justification_rejects_all_zero_rust_scores() {
     };
     assert!(
         justify_qsa(&broken, &torch, &scores, keep, compress).is_err(),
-        "des scores Rust tous nuls doivent être rejetés"
+        "all-zero Rust scores must be rejected"
     );
 }
 
-/// Dimensions QSA minimales pour `select_from_scores` (seuls budget et compress servent).
+/// Minimal QSA dimensions for `select_from_scores` (only budget and compress are used).
 #[cfg(feature = "devtools")]
 fn selection_dims(keep: usize, compress: usize) -> QsaDims {
     QsaDims {
@@ -538,7 +532,7 @@ fn qsa_fixture(tokens: usize, budget: usize) -> (Tensor, QsaWeights, QsaDims) {
             vec![rows, cols],
             (0..rows * cols).map(|i| value(i + seed)).collect(),
         )
-        .expect("invariant: forme")
+        .expect("invariant: shape")
     };
     let w = QsaWeights {
         q_proj: mat(2 * 2 * 4, hidden, 1),
@@ -572,16 +566,16 @@ fn qsa_selection_size_tail_and_excludable_current_block() {
     let tokens = 40;
     let (x, w, d) = qsa_fixture(tokens, budget);
     let freqs = crate::rope::inv_freq(d.rotary_dim, d.rope_theta as f32);
-    let selected = select_tokens(&x, &w, d, &freqs).expect("invariant: sélection");
+    let selected = select_tokens(&x, &w, d, &freqs).expect("invariant: selection");
     let c = d.compress;
     let mut excluded_current = false;
     for (i, sel) in selected.iter().enumerate() {
         let visible = i + 1;
         let expected = c * (visible / c).min(budget / c) + visible % c;
-        assert_eq!(sel.len(), expected, "taille requête {i}");
-        // Queue incomplète toujours présente, tokens causaux et sans doublon.
+        assert_eq!(sel.len(), expected, "query size {i}");
+        // Incomplete tail always present, causal tokens and no duplicates.
         for j in (visible / c) * c..visible {
-            assert!(sel.contains(&j), "queue {j} absente pour {i}");
+            assert!(sel.contains(&j), "tail {j} missing for {i}");
         }
         assert!(sel.iter().all(|&j| j <= i));
         assert_eq!(sel.iter().collect::<BTreeSet<_>>().len(), sel.len());
@@ -591,11 +585,11 @@ fn qsa_selection_size_tail_and_excludable_current_block() {
     }
     assert!(
         excluded_current,
-        "le bloc complet courant doit pouvoir être exclu sur cette fixture"
+        "the current complete block must be excludable on this fixture"
     );
 }
 
-/// N2 : chemins des poids convertis et des goldens d'`oracle_dump.py`.
+/// N2: paths of the converted weights and the goldens of `oracle_dump.py`.
 fn n2_paths() -> Option<(PathBuf, PathBuf)> {
     Some((
         crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")?,
@@ -605,11 +599,11 @@ fn n2_paths() -> Option<(PathBuf, PathBuf)> {
 
 fn sha256_file(path: &Path) -> String {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).expect("invariant: fichier");
+    let mut file = std::fs::File::open(path).expect("invariant: file");
     let mut sha = Sha256::new();
     let mut buf = vec![0_u8; 1 << 24];
     loop {
-        let n = file.read(&mut buf).expect("invariant: lecture");
+        let n = file.read(&mut buf).expect("invariant: read");
         if n == 0 {
             break;
         }
@@ -618,8 +612,8 @@ fn sha256_file(path: &Path) -> String {
     sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Fichiers de poids réellement ouverts : shards indexés, MTP, `ngram/meta.json`
-/// et la table qu'il désigne (celle qu'ouvre le loader, pas un nom supposé).
+/// Weight files actually opened: indexed shards, MTP, `ngram/meta.json`
+/// and the table it points to (the one the loader opens, not an assumed name).
 fn opened_weight_files(dir: &Path) -> Result<Vec<String>, String> {
     let index: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dir.join("model.safetensors.index.json")).expect("invariant: index"),
@@ -640,18 +634,18 @@ fn opened_weight_files(dir: &Path) -> Result<Vec<String>, String> {
     .expect("invariant: json");
     let file = meta["file"]
         .as_str()
-        .ok_or_else(|| "ngram/meta.json sans file".to_string())?;
-    // Même règle que le loader : la table hachée est celle réellement ouverte.
+        .ok_or_else(|| "ngram/meta.json without file".to_string())?;
+    // Same rule as the loader: the hashed table is the one actually opened.
     ngram_table_path(dir, file).map_err(|e| e.to_string())?;
     names.insert("ngram/meta.json".to_string());
     names.insert(format!("ngram/{file}"));
     Ok(names.into_iter().collect())
 }
 
-/// Provenance N2 vérifiée avant l'inférence, **sur les fichiers réels** :
-/// empreinte du golden, empreintes recalculées de la config et de chaque
-/// fichier de poids ouvert, comparées à l'entrée propre au golden ; versions
-/// et backend.
+/// N2 provenance checked before inference, **on the real files**:
+/// golden fingerprint, fingerprints recomputed from the config and each
+/// opened weight file, compared with the golden's own entry; versions
+/// and backend.
 fn check_provenance(dir: &Path, golden_dir: &Path, file: &str) -> Result<(), String> {
     let provenance: serde_json::Value = serde_json::from_slice(
         &std::fs::read(golden_dir.join("provenance.json")).map_err(|e| e.to_string())?,
@@ -659,23 +653,23 @@ fn check_provenance(dir: &Path, golden_dir: &Path, file: &str) -> Result<(), Str
     .map_err(|e| e.to_string())?;
     let entry = &provenance["goldens"][file];
     if entry.is_null() {
-        return Err(format!("provenance sans entrée pour {file}"));
+        return Err(format!("provenance without entry for {file}"));
     }
     let golden_sha = sha256_file(&golden_dir.join(file));
     if entry["sha256"].as_str() != Some(golden_sha.as_str()) {
-        return Err(format!("{file}: empreinte {golden_sha} ≠ provenance"));
+        return Err(format!("{file}: fingerprint {golden_sha} ≠ provenance"));
     }
     let config_sha = sha256_file(&dir.join("config.json"));
     if entry["config_sha256"].as_str() != Some(config_sha.as_str()) {
-        return Err(format!("config.json {config_sha} ≠ config du golden"));
+        return Err(format!("config.json {config_sha} ≠ golden config"));
     }
     let names = opened_weight_files(dir)?;
     let recorded = entry["weights"]
         .as_object()
-        .ok_or_else(|| "provenance sans poids".to_string())?;
+        .ok_or_else(|| "provenance without weights".to_string())?;
     if recorded.len() != names.len() {
         return Err(format!(
-            "{} fichiers de poids ouverts, {} dans la provenance",
+            "{} weight files opened, {} in the provenance",
             names.len(),
             recorded.len()
         ));
@@ -683,7 +677,7 @@ fn check_provenance(dir: &Path, golden_dir: &Path, file: &str) -> Result<(), Str
     for name in &names {
         let actual = sha256_file(&dir.join(name));
         if recorded.get(name).and_then(|v| v.as_str()) != Some(actual.as_str()) {
-            return Err(format!("{name}: {actual} ≠ poids du golden"));
+            return Err(format!("{name}: {actual} ≠ golden weights"));
         }
     }
     for (key, expected) in [
@@ -692,7 +686,7 @@ fn check_provenance(dir: &Path, golden_dir: &Path, file: &str) -> Result<(), Str
         ("dtype", "float32"),
     ] {
         if entry[key] != expected {
-            return Err(format!("{key} = {}, attendu {expected}", entry[key]));
+            return Err(format!("{key} = {}, expected {expected}", entry[key]));
         }
     }
     Ok(())
@@ -701,12 +695,12 @@ fn check_provenance(dir: &Path, golden_dir: &Path, file: &str) -> Result<(), Str
 #[cfg(feature = "devtools")]
 #[test]
 fn provenance_check_rejects_modified_weights_config_or_golden() {
-    let dst = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
     let _ = mini_reference(dst.path());
-    let golden = tempfile::tempdir().expect("invariant: dossier temporaire");
+    let golden = tempfile::tempdir().expect("invariant: temporary directory");
     std::fs::write(golden.path().join("layers.safetensors"), b"golden").expect("invariant: golden");
     let weights: serde_json::Map<String, serde_json::Value> = opened_weight_files(dst.path())
-        .expect("invariant: fichiers ouverts")
+        .expect("invariant: opened files")
         .into_iter()
         .map(|name| {
             let sha = sha256_file(&dst.path().join(&name));
@@ -727,15 +721,15 @@ fn provenance_check_rejects_modified_weights_config_or_golden() {
     )
     .expect("invariant: provenance");
     check_provenance(dst.path(), golden.path(), "layers.safetensors")
-        .expect("invariant: provenance cohérente acceptée");
+        .expect("invariant: consistent provenance accepted");
     assert!(check_provenance(dst.path(), golden.path(), "full.safetensors").is_err());
 
-    // Désaccords volontaires, un à la fois, à taille de fichier égale.
+    // Deliberate disagreements, one at a time, at equal file size.
     let flip = |path: &Path| {
-        let mut bytes = std::fs::read(path).expect("invariant: lecture");
+        let mut bytes = std::fs::read(path).expect("invariant: read");
         let last = bytes.len() - 1;
         bytes[last] ^= 0x01;
-        std::fs::write(path, bytes).expect("invariant: écriture");
+        std::fs::write(path, bytes).expect("invariant: write");
     };
     for target in [
         dst.path().join("model-00001-of-00002.safetensors"),
@@ -745,37 +739,41 @@ fn provenance_check_rejects_modified_weights_config_or_golden() {
     ] {
         flip(&target);
         let result = check_provenance(dst.path(), golden.path(), "layers.safetensors");
-        assert!(result.is_err(), "{} modifié accepté", target.display());
+        assert!(
+            result.is_err(),
+            "{} modified but accepted",
+            target.display()
+        );
         flip(&target);
     }
     check_provenance(dst.path(), golden.path(), "layers.safetensors")
-        .expect("invariant: état restauré accepté");
+        .expect("invariant: restored state accepted");
 
-    // meta.json redirigé vers une autre table (copie altérée) : refusé.
+    // meta.json redirected to another table (altered copy): rejected.
     let other = dst.path().join("ngram/other_e4m3.bin");
-    std::fs::copy(dst.path().join("ngram/ngram_e4m3.bin"), &other).expect("invariant: copie");
+    std::fs::copy(dst.path().join("ngram/ngram_e4m3.bin"), &other).expect("invariant: copy");
     flip(&other);
     let meta_path = dst.path().join("ngram/meta.json");
     let mut meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&meta_path).expect("invariant: meta"))
             .expect("invariant: json");
     meta["file"] = "other_e4m3.bin".into();
-    std::fs::write(&meta_path, meta.to_string()).expect("invariant: meta redirigé");
+    std::fs::write(&meta_path, meta.to_string()).expect("invariant: redirected meta");
     assert!(
         check_provenance(dst.path(), golden.path(), "layers.safetensors").is_err(),
-        "meta.json redirigé accepté"
+        "redirected meta.json accepted"
     );
 
-    // Chemin absolu vers la même table : refusé avant tout hachage.
-    meta["file"] = other.to_str().expect("invariant: chemin utf-8").into();
-    std::fs::write(&meta_path, meta.to_string()).expect("invariant: meta absolu");
+    // Absolute path to the same table: rejected before any hashing.
+    meta["file"] = other.to_str().expect("invariant: utf-8 path").into();
+    std::fs::write(&meta_path, meta.to_string()).expect("invariant: absolute meta");
     let error = check_provenance(dst.path(), golden.path(), "layers.safetensors")
-        .expect_err("meta.json absolu accepté");
-    assert!(error.contains("hors de ngram/"), "{error}");
+        .expect_err("absolute meta.json accepted");
+    assert!(error.contains("outside ngram/"), "{error}");
 }
 
-/// Erreur relative sur les `rows` premières lignes (préfixe causal), hors
-/// lignes `skip` (quasi-égalités justifiées par l'oracle).
+/// Relative error over the first `rows` rows (causal prefix), excluding
+/// rows `skip` (near-ties justified by the oracle).
 fn prefix_error(a: &Tensor, b: &Tensor, rows: usize, skip: &[usize]) -> f64 {
     let width = a.as_matrix().expect("invariant: 2D").1;
     let keep = |data: &[f32]| -> Vec<f32> {
@@ -788,7 +786,7 @@ fn prefix_error(a: &Tensor, b: &Tensor, rows: usize, skip: &[usize]) -> f64 {
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn n2_layers_0_to_3_match_transformers_on_8k_tokens() {
     let Some((dir, golden_dir)) = n2_paths() else {
         return;
@@ -818,42 +816,42 @@ fn n2_layers_0_to_3_match_transformers_on_8k_tokens() {
         let started = std::time::Instant::now();
         let own = reference
             .layer(layer, &torch_input, &ids)
-            .expect("invariant: couche");
+            .expect("invariant: layer");
         let (torch_sets, torch_probs) = golden.routing(layer, k);
         let swaps = justify_routing(&own.routing, &torch_sets, &torch_probs, k)
-            .unwrap_or_else(|e| panic!("routage couche {layer}: {e}"));
+            .unwrap_or_else(|e| panic!("routing layer {layer}: {e}"));
         let near_ties: Vec<usize> = swaps.iter().map(|(t, _)| *t).collect();
-        eprintln!("couche {layer}: échanges de routage justifiés {swaps:?}");
+        eprintln!("layer {layer}: justified routing swaps {swaps:?}");
         let forced = own.qsa.as_ref().map(|trace| {
             let torch = golden.mask_selection(&format!("qsa_mask.{layer}"));
             let ties = justify_qsa(trace, &torch, &golden.qsa_scores(layer), keep, compress)
-                .unwrap_or_else(|e| panic!("QSA couche {layer}: {e}"));
+                .unwrap_or_else(|e| panic!("QSA layer {layer}: {e}"));
             for (i, sel) in trace.selected.iter().enumerate() {
                 let visible = i + 1;
                 let expected = compress * (visible / compress).min(keep) + visible % compress;
-                assert_eq!(sel.len(), expected, "taille QSA requête {i}");
+                assert_eq!(sel.len(), expected, "QSA query size {i}");
             }
             for v in 2047..=2052 {
                 eprintln!(
-                    "frontière V={v}: {} tokens retenus, identique à torch: {}",
+                    "boundary V={v}: {} tokens kept, identical to torch: {}",
                     trace.selected[v - 1].len(),
                     trace.selected[v - 1] == torch[v - 1]
                 );
             }
-            eprintln!("couche {layer}: {ties} requêtes QSA à ex æquo justifiées par l'oracle");
+            eprintln!("layer {layer}: {ties} tied QSA queries justified by the oracle");
             torch
         });
-        // Ablation : sélection torch imposée (identique à la sélection propre hors ex æquo).
+        // Ablation: forced torch selection (identical to the own selection outside ties).
         let local = match &forced {
             Some(sel) => reference
                 .layer_with_selection(layer, &torch_input, &ids, Some(sel))
-                .expect("invariant: couche imposée"),
+                .expect("invariant: forced layer"),
             None => own,
         };
-        // Passe chaînée native : sélection propre de l'indexeur, mesurée.
+        // Native chained pass: own indexer selection, measured.
         let native = reference
             .layer(layer, &native_chain, &ids)
-            .expect("invariant: couche chaînée native");
+            .expect("invariant: native chained layer");
         let native_flips = native
             .routing
             .iter()
@@ -874,31 +872,28 @@ fn n2_layers_0_to_3_match_transformers_on_8k_tokens() {
         for &rows in &prefixes {
             let local_err = prefix_error(&local.hidden, &oracle, rows, &near_ties);
             eprintln!(
-                "couche {layer} préfixe {rows}: locale {local_err:.3e} (hors quasi-égalités), \
-                 brute {:.3e}, chaînée native {:.3e}",
+                "layer {layer} prefix {rows}: local {local_err:.3e} (outside near-ties), \
+                 raw {:.3e}, native chained {:.3e}",
                 prefix_error(&local.hidden, &oracle, rows, &[]),
                 prefix_error(&native_chain, &oracle, rows, &[])
             );
             assert!(
                 local_err <= LAYER_TOL,
-                "couche {layer} préfixe {rows}: {local_err:.3e} > {LAYER_TOL:.0e}"
+                "layer {layer} prefix {rows}: {local_err:.3e} > {LAYER_TOL:.0e}"
             );
         }
         eprintln!(
-            "couche {layer}: passe native, {native_flips} routages et {native_qsa} sélections QSA ≠ torch, {:.0} s",
+            "layer {layer}: native pass, {native_flips} routings and {native_qsa} QSA selections ≠ torch, {:.0} s",
             started.elapsed().as_secs_f64()
         );
         let (rel, _) = relative_error(native_chain.data(), oracle.data());
-        assert!(
-            rel <= CHAINED_GUARD,
-            "passe native couche {layer}: {rel:.3e}"
-        );
+        assert!(rel <= CHAINED_GUARD, "native pass layer {layer}: {rel:.3e}");
         torch_input = oracle;
     }
 }
 
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn n2_full_model_logits_match_transformers() {
     let Some((dir, golden_dir)) = n2_paths() else {
         return;
@@ -939,8 +934,8 @@ fn n2_full_model_logits_match_transformers() {
     }
 }
 
-/// Experts torch imposés aux tokens dont la marge de probabilité torch au
-/// seuil du top-k est ≤ `TIE_TOL`.
+/// Torch experts forced on the tokens whose torch probability margin at the
+/// top-k threshold is ≤ `TIE_TOL`.
 fn forced_torch_routing(
     sets: &[Vec<usize>],
     probs: &[Vec<f32>],
@@ -958,21 +953,21 @@ fn forced_torch_routing(
         .collect()
 }
 
-/// N2 long ré-ancré : chaque couche QSA Rust repart du résiduel d'entrée torch
-/// (`qsa_input.{couche}`, 4096 tokens), sans dérive accumulée. Experts torch
-/// imposés aux quasi-égalités torch, sélection QSA torch imposée. Portes par
-/// couche : routage propre égal à torch ou justifié (`justify_routing`), scores
-/// de l'indexeur à `SCORE_TOL` de torch et sélection propre justifiée à
-/// `TIE_TOL` (`justify_qsa`), sortie à `LAYER_TOL` aux positions figées
-/// (`qsa_output.{couche}`).
+/// Long N2 re-anchored: each Rust QSA layer restarts from the torch input residual
+/// (`qsa_input.{layer}`, 4096 tokens), with no accumulated drift. Torch experts
+/// forced on the torch near-ties, torch QSA selection forced. Gates per
+/// layer: own routing equal to torch or justified (`justify_routing`), indexer
+/// scores within `SCORE_TOL` of torch and own selection justified within
+/// `TIE_TOL` (`justify_qsa`), output within `LAYER_TOL` at the frozen positions
+/// (`qsa_output.{layer}`).
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn n2_long_qsa_layers_anchored_on_transformers() {
     let Some((dir, golden_dir)) = n2_paths() else {
         return;
     };
     check_provenance(&dir, &golden_dir, "long.safetensors")
-        .unwrap_or_else(|e| panic!("provenance N2 long : {e}"));
+        .unwrap_or_else(|e| panic!("long N2 provenance: {e}"));
     let reference =
         Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir).expect("invariant: checkpoint"));
     let golden = Golden {
@@ -994,7 +989,7 @@ fn n2_long_qsa_layers_anchored_on_transformers() {
     let full_layers: Vec<usize> = (0..config.layer_kinds.len())
         .filter(|&l| golden.has(&format!("qsa_mask.{l}")))
         .collect();
-    assert!(!full_layers.is_empty(), "golden long sans couche QSA");
+    assert!(!full_layers.is_empty(), "long golden without QSA layer");
     for &layer in &full_layers {
         let input = golden.f32(&format!("qsa_input.{layer}"));
         let (torch_sets, torch_probs) = golden.routing(layer, k);
@@ -1008,9 +1003,9 @@ fn n2_long_qsa_layers_anchored_on_transformers() {
                 Some(&torch_selection),
                 Some(&forced_routing),
             )
-            .expect("invariant: couche ré-ancrée");
+            .expect("invariant: re-anchored layer");
         let swaps = justify_routing(&out.routing, &torch_sets, &torch_probs, k)
-            .unwrap_or_else(|e| panic!("routage couche {layer} : {e}"));
+            .unwrap_or_else(|e| panic!("routing layer {layer}: {e}"));
         let trace = out.qsa.as_ref().expect("invariant: trace QSA");
         let ties = justify_qsa(
             trace,
@@ -1019,7 +1014,7 @@ fn n2_long_qsa_layers_anchored_on_transformers() {
             keep,
             compress,
         )
-        .unwrap_or_else(|e| panic!("QSA couche {layer} : {e}"));
+        .unwrap_or_else(|e| panic!("QSA layer {layer}: {e}"));
         let width = out.hidden.as_matrix().expect("invariant: 2D").1;
         let rows: Vec<f32> = positions
             .iter()
@@ -1029,14 +1024,13 @@ fn n2_long_qsa_layers_anchored_on_transformers() {
                     .copied()
             })
             .collect();
-        let picked =
-            Tensor::from_vec(vec![positions.len(), width], rows).expect("invariant: lignes");
+        let picked = Tensor::from_vec(vec![positions.len(), width], rows).expect("invariant: rows");
         eprintln!(
-            "couche {layer} ré-ancrée : {} échanges de routage justifiés, {ties} ex æquo QSA justifiés",
+            "layer {layer} re-anchored: {} justified routing swaps, {ties} justified QSA ties",
             swaps.len()
         );
         assert_close(
-            &format!("couche {layer} ré-ancrée"),
+            &format!("layer {layer} re-anchored"),
             &picked,
             &golden.f32(&format!("qsa_output.{layer}")),
             LAYER_TOL,
@@ -1044,25 +1038,25 @@ fn n2_long_qsa_layers_anchored_on_transformers() {
     }
 }
 
-/// N2 long : référence CPU sur 4096 tokens (QSA creuse au-delà de 2051) contre
-/// le golden `long.safetensors` de transformers, chaîne complète des 48 couches.
+/// Long N2: CPU reference on 4096 tokens (sparse QSA beyond 2051) against
+/// the transformers golden `long.safetensors`, full chain of the 48 layers.
 ///
-/// Contrôle de dérive : la chaîne Rust n'est jamais ré-ancrée, l'écart s'y
-/// accumule sur 48 couches × 4096 tokens. Experts torch imposés aux
-/// quasi-égalités torch (`TIE_TOL`), sélection QSA torch imposée (ablation de
-/// l'étape 1). Le routage propre doit égaler torch ou être justifié
-/// (`justify_routing`). Les scores et sélections QSA sont relevés sans porte :
-/// la porte stricte est l'oracle ré-ancré
-/// ([`n2_long_qsa_layers_anchored_on_transformers`]). Portes : KL ≤ 1e-3 et
-/// top-1 identique aux positions figées.
+/// Drift check: the Rust chain is never re-anchored, the gap accumulates
+/// over 48 layers × 4096 tokens. Torch experts forced on the
+/// torch near-ties (`TIE_TOL`), torch QSA selection forced (ablation of
+/// step 1). Own routing must equal torch or be justified
+/// (`justify_routing`). QSA scores and selections are recorded without a gate:
+/// the strict gate is the re-anchored oracle
+/// ([`n2_long_qsa_layers_anchored_on_transformers`]). Gates: KL ≤ 1e-3 and
+/// identical top-1 at the frozen positions.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn n2_long_cpu_chain_matches_transformers_on_4k_tokens() {
     let Some((dir, golden_dir)) = n2_paths() else {
         return;
     };
     check_provenance(&dir, &golden_dir, "long.safetensors")
-        .unwrap_or_else(|e| panic!("provenance N2 long : {e}"));
+        .unwrap_or_else(|e| panic!("long N2 provenance: {e}"));
     let reference =
         Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir).expect("invariant: checkpoint"));
     let golden = Golden {
@@ -1078,7 +1072,7 @@ fn n2_long_cpu_chain_matches_transformers_on_4k_tokens() {
     let started = std::time::Instant::now();
     let mut h = reference.embed(&ids).expect("invariant: embedding");
     let (mut forced_total, mut swaps_total, mut ties_total) = (0, 0, 0);
-    // Couches QSA sorties des tolérances par dérive (relevé, sans porte).
+    // QSA layers out of tolerance by drift (recorded, no gate).
     let mut drifted = Vec::new();
     for layer in 0..reference.checkpoint().config.layer_kinds.len() {
         let (torch_sets, torch_probs) = golden.routing(layer, k);
@@ -1095,13 +1089,13 @@ fn n2_long_cpu_chain_matches_transformers_on_4k_tokens() {
                 torch_selection.as_deref(),
                 Some(&forced_routing),
             )
-            .expect("invariant: couche CPU");
+            .expect("invariant: CPU layer");
         let swaps = justify_routing(&out.routing, &torch_sets, &torch_probs, k)
-            .unwrap_or_else(|e| panic!("routage couche {layer} : {e}"));
+            .unwrap_or_else(|e| panic!("routing layer {layer}: {e}"));
         swaps_total += swaps.len();
         if let (Some(trace), Some(torch)) = (out.qsa.as_ref(), torch_selection.as_ref()) {
             let torch_scores = golden.qsa_scores(layer);
-            // Dérive des scores Rust/torch, relative à 1 + |torch| comme SCORE_TOL.
+            // Drift of the Rust/torch scores, relative to 1 + |torch| like SCORE_TOL.
             let drift = trace
                 .scores
                 .iter()
@@ -1113,17 +1107,17 @@ fn n2_long_cpu_chain_matches_transformers_on_4k_tokens() {
                 })
                 .fold(0.0_f32, f32::max);
             let sparse = trace.scores.iter().filter(|row| row.len() > keep).count();
-            // Toutes les couches sont relevées avant l'échec, pour situer la dérive.
+            // All layers are recorded before the failure, to locate the drift.
             match justify_qsa(trace, torch, &torch_scores, keep, compress) {
                 Ok(ties) => {
                     ties_total += ties;
                     eprintln!(
-                        "couche {layer} : {sparse} requêtes en régime creux, {ties} ex æquo \
-                         justifiés, dérive des scores {drift:.2e}"
+                        "layer {layer}: {sparse} queries in sparse regime, {ties} ties \
+                         justified, score drift {drift:.2e}"
                     );
                 }
                 Err(e) => {
-                    eprintln!("couche {layer} : dérive des scores {drift:.2e}, {e}");
+                    eprintln!("layer {layer}: score drift {drift:.2e}, {e}");
                     drifted.push(layer);
                 }
             }
@@ -1140,7 +1134,7 @@ fn n2_long_cpu_chain_matches_transformers_on_4k_tokens() {
         .iter()
         .flat_map(|&p| h.data()[p * width..(p + 1) * width].iter().copied())
         .collect();
-    let picked = Tensor::from_vec(vec![positions.len(), width], rows).expect("invariant: lignes");
+    let picked = Tensor::from_vec(vec![positions.len(), width], rows).expect("invariant: rows");
     let logits = reference
         .logits(&reference.final_mixer(&picked).expect("invariant: mixer"))
         .expect("invariant: logits");
@@ -1154,9 +1148,9 @@ fn n2_long_cpu_chain_matches_transformers_on_4k_tokens() {
         })
         .count();
     eprintln!(
-        "N2 long : {} tokens en {:.0} s ; experts imposés {forced_total}, échanges justifiés \
-         {swaps_total}, ex æquo QSA {ties_total} ; KL moyen {mean:.2e}, max {worst:.2e}, \
-         top-1 différents {top1} sur {}",
+        "N2 long: {} tokens in {:.0} s; forced experts {forced_total}, justified swaps \
+         {swaps_total}, QSA ties {ties_total}; mean KL {mean:.2e}, max {worst:.2e}, \
+         top-1 differing {top1} out of {}",
         ids.len(),
         started.elapsed().as_secs_f64(),
         positions.len()
@@ -1165,33 +1159,33 @@ fn n2_long_cpu_chain_matches_transformers_on_4k_tokens() {
         mean <= KL_TOL && worst <= KL_TOL,
         "KL {mean:.2e} / {worst:.2e}"
     );
-    eprintln!("couches QSA hors tolérance par dérive : {drifted:?}");
-    assert_eq!(top1, 0, "top-1 différent");
+    eprintln!("QSA layers out of tolerance by drift: {drifted:?}");
+    assert_eq!(top1, 0, "top-1 differs");
 }
 
-/// Tête MTP CPU (transcription de `graph_mtp`) contre `mtp_golden.safetensors`
-/// (`oracle_dump.py --mtp`) : couche QSA + MoE et mixer de tête officiels de
-/// transformers sur les poids `mtp.*`, entrée fc transcrite ; paires
-/// `(h_t, tok_{t+1})` des 4096 tokens du golden long, `h_t` partagé.
+/// CPU MTP head (transcription of `graph_mtp`) against `mtp_golden.safetensors`
+/// (`oracle_dump.py --mtp`): QSA + MoE layer and head mixer official from
+/// transformers on the `mtp.*` weights, transcribed fc input; pairs
+/// `(h_t, tok_{t+1})` of the 4096 tokens of the long golden, `h_t` shared.
 ///
-/// Portes : entrée fc et sortie de couche à `LAYER_TOL` aux positions figées ;
-/// routage justifié et experts torch imposés aux quasi-égalités torch ;
-/// scores de l'indexeur à `SCORE_TOL`, sélection justifiée à `TIE_TOL`
-/// (sélection torch imposée pour la sortie) ; logits de tête KL ≤ 1e-3 et
-/// top-1 identique. L'accord du brouillon avec l'argmax du tronc (golden long)
-/// est publié : seul contrôle indépendant de l'entrée et de la tête, la
-/// couche venant de transformers.
+/// Gates: fc input and layer output within `LAYER_TOL` at the frozen positions;
+/// justified routing and torch experts forced on the torch near-ties;
+/// indexer scores within `SCORE_TOL`, selection justified within `TIE_TOL`
+/// (torch selection forced for the output); head logits KL ≤ 1e-3 and
+/// identical top-1. The draft's agreement with the trunk argmax (long golden)
+/// is published: the only independent check of the input and the head, the
+/// layer coming from transformers.
 #[test]
-#[ignore = "poids réels : SARAGOSSA_QWEN4EXP_DIR et SARAGOSSA_QWEN4EXP_GOLDEN"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn n2_mtp_head_matches_transformers_blocks() {
     let Some((dir, golden_dir)) = n2_paths() else {
         return;
     };
     check_provenance(&dir, &golden_dir, "mtp_golden.safetensors")
-        .unwrap_or_else(|e| panic!("provenance MTP : {e}"));
+        .unwrap_or_else(|e| panic!("MTP provenance: {e}"));
     check_provenance(&dir, &golden_dir, "long.safetensors")
-        .unwrap_or_else(|e| panic!("provenance N2 long : {e}"));
-    // Le golden MTP dérive du golden long : même empreinte que celle consommée.
+        .unwrap_or_else(|e| panic!("long N2 provenance: {e}"));
+    // The MTP golden derives from the long golden: same fingerprint as the one consumed.
     let provenance: serde_json::Value = serde_json::from_slice(
         &std::fs::read(golden_dir.join("provenance.json")).expect("invariant: provenance"),
     )
@@ -1199,7 +1193,7 @@ fn n2_mtp_head_matches_transformers_blocks() {
     assert_eq!(
         provenance["goldens"]["mtp_golden.safetensors"]["run"]["long_sha256"].as_str(),
         Some(sha256_file(&golden_dir.join("long.safetensors")).as_str()),
-        "golden MTP calculé sur un autre golden long"
+        "MTP golden computed on a different long golden"
     );
     let reference =
         Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(&dir).expect("invariant: checkpoint"));
@@ -1226,15 +1220,15 @@ fn n2_mtp_head_matches_transformers_blocks() {
             .iter()
             .flat_map(|&p| t.data()[p * width..(p + 1) * width].iter().copied())
             .collect();
-        Tensor::from_vec(vec![positions.len(), width], rows).expect("invariant: lignes")
+        Tensor::from_vec(vec![positions.len(), width], rows).expect("invariant: rows")
     };
     let started = std::time::Instant::now();
     let x = reference
         .mtp_input(&h, &next)
-        .expect("invariant: entrée MTP");
-    assert_close("entrée MTP", &pick(&x), &golden.f32("mtp_input"), LAYER_TOL);
-    // Mutations de l'entrée : paires décalées `(h_{t−1}, tok_{t+1})` et flux
-    // permutés doivent sortir de la tolérance.
+        .expect("invariant: MTP input");
+    assert_close("MTP input", &pick(&x), &golden.f32("mtp_input"), LAYER_TOL);
+    // Input mutations: shifted pairs `(h_{t−1}, tok_{t+1})` and permuted
+    // streams must fall outside the tolerance.
     let hidden = width / reference.checkpoint().config.hc_count;
     let mut shifted = h.data().to_vec();
     shifted.copy_within(..(next.len() - 1) * width, width);
@@ -1242,16 +1236,16 @@ fn n2_mtp_head_matches_transformers_blocks() {
     for row in permuted.chunks_exact_mut(width) {
         row.rotate_left(hidden);
     }
-    for (label, data) in [("paires décalées", shifted), ("flux permutés", permuted)] {
+    for (label, data) in [("shifted pairs", shifted), ("permuted streams", permuted)] {
         let mutated = reference
             .mtp_input(
-                &Tensor::from_vec(vec![next.len(), width], data).expect("invariant: forme"),
+                &Tensor::from_vec(vec![next.len(), width], data).expect("invariant: shape"),
                 &next,
             )
-            .expect("invariant: entrée mutée");
+            .expect("invariant: mutated input");
         let (rel, _) = relative_error(pick(&mutated).data(), golden.f32("mtp_input").data());
-        eprintln!("mutation {label} : écart de l'entrée {rel:.2e}");
-        assert!(rel > LAYER_TOL, "mutation {label} non détectée ({rel:.2e})");
+        eprintln!("mutation {label}: input gap {rel:.2e}");
+        assert!(rel > LAYER_TOL, "mutation {label} not detected ({rel:.2e})");
     }
     let k = reference.checkpoint().config.top_k;
     let (keep, compress) = (reference.budget_blocks(), reference.compress());
@@ -1260,9 +1254,9 @@ fn n2_mtp_head_matches_transformers_blocks() {
     let torch_selection = golden.mask_selection("qsa_mask.0");
     let out = reference
         .mtp_layer(&x, Some(&torch_selection), Some(&forced_routing))
-        .expect("invariant: couche MTP");
+        .expect("invariant: MTP layer");
     let swaps = justify_routing(&out.routing, &torch_sets, &torch_probs, k)
-        .unwrap_or_else(|e| panic!("routage MTP : {e}"));
+        .unwrap_or_else(|e| panic!("MTP routing: {e}"));
     let trace = out.qsa.as_ref().expect("invariant: trace QSA");
     let ties = justify_qsa(
         trace,
@@ -1271,9 +1265,9 @@ fn n2_mtp_head_matches_transformers_blocks() {
         keep,
         compress,
     )
-    .unwrap_or_else(|e| panic!("QSA MTP : {e}"));
+    .unwrap_or_else(|e| panic!("MTP QSA: {e}"));
     let picked = pick(&out.hidden);
-    assert_close("sortie MTP", &picked, &golden.f32("mtp_output"), LAYER_TOL);
+    assert_close("MTP output", &picked, &golden.f32("mtp_output"), LAYER_TOL);
     let logits = reference
         .logits(&reference.mtp_head(&picked).expect("invariant: mixer MTP"))
         .expect("invariant: logits MTP");
@@ -1284,8 +1278,8 @@ fn n2_mtp_head_matches_transformers_blocks() {
     let top1 = (0..positions.len())
         .filter(|&i| row(&logits, i) != row(&oracle, i))
         .count();
-    // Accord du brouillon (ligne t, prédit tok_{t+2}) avec le tronc : argmax du
-    // golden long à la position t+1, et texte réel tok_{t+2}.
+    // Draft agreement (row t, predicts tok_{t+2}) with the trunk: long
+    // golden argmax at position t+1, and real text tok_{t+2}.
     let trunk_positions: Vec<usize> = long
         .i64("logit_positions")
         .iter()
@@ -1305,9 +1299,9 @@ fn n2_mtp_head_matches_transformers_blocks() {
         }
     }
     eprintln!(
-        "MTP : {} paires en {:.0} s ; {} échanges de routage justifiés, {ties} ex æquo QSA ; \
-         KL moyen {mean:.2e}, max {worst:.2e}, top-1 différents {top1} sur {} ; accord du \
-         brouillon avec l'argmax du tronc {with_trunk}/{trunk_rows}, avec le texte \
+        "MTP: {} pairs in {:.0} s; {} justified routing swaps, {ties} QSA ties; \
+         mean KL {mean:.2e}, max {worst:.2e}, top-1 differing {top1} out of {}; draft \
+         agreement with the trunk argmax {with_trunk}/{trunk_rows}, with the text \
          {with_text}/{text_rows}",
         next.len(),
         started.elapsed().as_secs_f64(),
@@ -1318,11 +1312,11 @@ fn n2_mtp_head_matches_transformers_blocks() {
         mean <= KL_TOL && worst <= KL_TOL,
         "KL {mean:.2e} / {worst:.2e}"
     );
-    assert_eq!(top1, 0, "top-1 MTP différent de transformers");
-    // Seul contrôle hors transcription partagée (entrée, appariement, mixer) :
-    // un brouillon mal assemblé effondre l'accord avec le tronc (mesuré 49/64).
+    assert_eq!(top1, 0, "MTP top-1 differs from transformers");
+    // Only check outside the shared transcription (input, pairing, mixer):
+    // a badly assembled draft collapses the agreement with the trunk (measured 49/64).
     assert!(
         2 * with_trunk >= trunk_rows,
-        "accord du brouillon avec le tronc {with_trunk}/{trunk_rows} sous 1/2"
+        "draft agreement with the trunk {with_trunk}/{trunk_rows} below 1/2"
     );
 }

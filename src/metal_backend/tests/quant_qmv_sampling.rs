@@ -4,7 +4,7 @@ fn dense_gemm_tiled_matches_cpu() -> Result<()> {
         Some(executor) => executor,
         None => return Ok(()),
     };
-    // Dimensions non-multiples de la tuile 16 → exerce les bords (batch=20,
+    // Dimensions that are not multiples of the 16 tile → exercises the edges (batch=20,
     // out=18, in=40).
     let (batch, out_dim, in_dim) = (20usize, 18usize, 40usize);
     let lhs: Vec<f32> = (0..batch * in_dim)
@@ -32,7 +32,7 @@ fn dense_gemm_tiled_matches_cpu() -> Result<()> {
 fn affine_matmul_matches_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let packed = vec![
@@ -60,7 +60,7 @@ fn affine_matmul_matches_cpu() -> Result<()> {
 fn moe_gather_fast_matches_cpu_for_short_k() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let experts = vec![
@@ -96,7 +96,7 @@ fn moe_gather_fast_matches_cpu_for_short_k() -> Result<()> {
 fn affine_argmax_matches_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let weight = test_affine(16, 512, 0.0009)?;
@@ -127,7 +127,7 @@ fn affine_argmax_matches_cpu() -> Result<()> {
 fn sample_topk_topp_matches_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let out_dim = 64_usize;
@@ -148,7 +148,8 @@ fn sample_topk_topp_matches_cpu() -> Result<()> {
     let logits = linear.forward(&input)?;
     let mut sampler = crate::DeterministicSampler::new(1234);
     let cpu = crate::sample_token_top_k_top_p(logits.as_row()?, 0.7, 0.95, 20, &mut sampler)?;
-    let gpu = executor.sample_linear_biasless_topk_topp(&input, &linear, 0.7, 0.95, 20, 1234, None)?;
+    let gpu =
+        executor.sample_linear_biasless_topk_topp(&input, &linear, 0.7, 0.95, 20, 1234, None)?;
 
     assert_eq!(gpu, cpu);
     Ok(())
@@ -158,7 +159,7 @@ fn sample_topk_topp_matches_cpu() -> Result<()> {
 fn sample_topk32_topp_multiblock_matches_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let out_dim = 769_usize;
@@ -183,7 +184,8 @@ fn sample_topk32_topp_multiblock_matches_cpu() -> Result<()> {
     let logits = linear.forward(&input)?;
     let mut sampler = crate::DeterministicSampler::new(0x5eed);
     let cpu = crate::sample_token_top_k_top_p(logits.as_row()?, 0.7, 0.95, 32, &mut sampler)?;
-    let gpu = executor.sample_linear_biasless_topk_topp(&input, &linear, 0.7, 0.95, 32, 0x5eed, None)?;
+    let gpu =
+        executor.sample_linear_biasless_topk_topp(&input, &linear, 0.7, 0.95, 32, 0x5eed, None)?;
 
     assert_eq!(gpu, cpu);
     Ok(())
@@ -220,7 +222,7 @@ fn cpu_gumbel_argmax_for_test(logits: &[f32], temperature: f32, seed: u64) -> us
 fn sample_gumbel_matches_cpu_and_distribution() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let logits = vec![1.1_f32, 0.4, -0.2, -0.8];
@@ -231,8 +233,10 @@ fn sample_gumbel_matches_cpu_and_distribution() -> Result<()> {
     let mut counts = vec![0_usize; logits.len()];
 
     for seed in 0..1024_u64 {
-        let gpu = executor.sample_linear_biasless_gumbel(&input, &linear, temperature, seed, None)?;
-        let repeat = executor.sample_linear_biasless_gumbel(&input, &linear, temperature, seed, None)?;
+        let gpu =
+            executor.sample_linear_biasless_gumbel(&input, &linear, temperature, seed, None)?;
+        let repeat =
+            executor.sample_linear_biasless_gumbel(&input, &linear, temperature, seed, None)?;
         let cpu = cpu_gumbel_argmax_for_test(&logits, temperature, seed);
         assert_eq!(gpu, repeat, "seed {seed}");
         assert_eq!(gpu, cpu, "seed {seed}");
@@ -253,7 +257,7 @@ fn sample_gumbel_matches_cpu_and_distribution() -> Result<()> {
     eprintln!("gumbel_stats counts={counts:?} chi2={chi2:.3}");
     assert!(
         chi2 < 24.0,
-        "distribution Gumbel hors tolérance: counts={counts:?} chi2={chi2:.3}"
+        "Gumbel distribution out of tolerance: counts={counts:?} chi2={chi2:.3}"
     );
     Ok(())
 }
@@ -262,10 +266,10 @@ fn sample_gumbel_matches_cpu_and_distribution() -> Result<()> {
 fn shared_gate_up_swiglu_fast_matches_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
-    // Dims du shared-expert : in_dim % 512 == 0, out_dim multiple de 8, 4-bit gs64.
+    // Shared-expert dims: in_dim % 512 == 0, out_dim a multiple of 8, 4-bit gs64.
     let in_dim = 512_usize;
     let out_dim = 16_usize;
     let gate_affine = test_affine(out_dim, in_dim, 0.006)?;
@@ -277,7 +281,7 @@ fn shared_gate_up_swiglu_fast_matches_cpu() -> Result<()> {
             .collect::<Vec<_>>(),
     )
     .expect("invariant: input valide");
-    // Référence CPU : silu(gate·x) * (up·x) via la déquantification exacte.
+    // CPU reference: silu(gate·x) * (up·x) through the exact dequantization.
     let gate_cpu = gate_affine.matmul_rhs_t(&input)?;
     let up_cpu = up_affine.matmul_rhs_t(&input)?;
     let reference: Vec<f32> = gate_cpu
@@ -308,7 +312,12 @@ fn shared_gate_up_swiglu_fast_u8_matches_cpu() -> Result<()> {
         let gate_affine = test_affine_varied_u8_group(out_dim, in_dim, group_size)?;
         let up_affine = {
             let affine = test_affine_varied_u8_group(out_dim, in_dim, group_size)?;
-            let scales = affine.scales_f32().as_ref().iter().map(|s| s * 1.25).collect();
+            let scales = affine
+                .scales_f32()
+                .as_ref()
+                .iter()
+                .map(|s| s * 1.25)
+                .collect();
             AffineQuantizedTensor::new(
                 &[out_dim, in_dim / 4],
                 affine.packed_data().to_vec(),
@@ -352,10 +361,7 @@ fn shared_gate_up_swiglu_fast_u8_matches_cpu() -> Result<()> {
             &output_buffer,
             in_dim,
         )?;
-        assert!(
-            used_fast,
-            "u8 gs{group_size} gate/up fusion doit s'appliquer"
-        );
+        assert!(used_fast, "u8 gs{group_size} gate/up fusion must apply");
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
         let buffered = read_f32_buffer(&output_buffer, out_dim)?;
@@ -383,7 +389,7 @@ fn shared_gate_up_swiglu_fast_u8_matches_cpu() -> Result<()> {
         )?;
         assert!(
             used_fast,
-            "u8 gs{group_size} gate/up+scalar fusion doit s'appliquer"
+            "u8 gs{group_size} gate/up+scalar fusion must apply"
         );
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
@@ -406,7 +412,7 @@ fn shared_gate_up_swiglu_fast_u8_matches_cpu() -> Result<()> {
                 &qmv_scalar,
                 in_dim,
             )?;
-            assert!(used_fast, "u8 gs64 qmv+shared gate fusion doit s'appliquer");
+            assert!(used_fast, "u8 gs64 qmv+shared gate fusion must apply");
             encoder.end_encoding();
             commit_and_wait(command_buffer)?;
             let qmv_projected = read_f32_buffer(&qmv_output, out_dim)?;
@@ -420,7 +426,7 @@ fn shared_gate_up_swiglu_fast_u8_matches_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "oracle CPU f32 trop strict pour gather u8 stacké; refaire avec référence GPU qmv"]
+#[ignore = "f32 CPU oracle too strict for stacked u8 gather; redo with a GPU qmv reference"]
 fn moe_gather_u8_fast_paths_match_cpu() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -457,7 +463,7 @@ fn moe_gather_u8_fast_paths_match_cpu() -> Result<()> {
         )?;
         assert!(
             used_gate_up,
-            "gather gate/up u8 gs{group_size} doit utiliser le fast path"
+            "gather gate/up u8 gs{group_size} must use the fast path"
         );
         encoder.end_encoding();
         commit_and_wait(command_buffer)?;
@@ -586,7 +592,7 @@ fn moe_gather_u4_geglu_fused_matches_split_at_gemma4_shape() -> Result<()> {
         topk,
         &fused_buffer,
     )?;
-    assert!(engaged, "le fusé GeGLU u4 doit accepter K=2816");
+    assert!(engaged, "the fused u4 GeGLU must accept K=2816");
     fused_encoder.end_encoding();
     commit_and_wait(fused_command)?;
 
@@ -763,13 +769,13 @@ fn moe_down_weighted_shared_fused_matches_two_step() -> Result<()> {
 fn dense_resident_tail_affine_matches_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
 
-    // Dimensions multiples de 64 mais pas de 512 pour forcer
-    // `affine_matmul_rhs_t_u32_f32` via `encode_matmul_weight`, pas le fast
-    // path 4bit-only.
+    // Dimensions that are multiples of 64 but not of 512, to force
+    // `affine_matmul_rhs_t_u32_f32` through `encode_matmul_weight`, not the 4bit-only
+    // fast path.
     let hidden = 448_usize;
     let inter = 192_usize;
     let eps = 1.0e-6_f32;
@@ -779,7 +785,7 @@ fn dense_resident_tail_affine_matches_cpu() -> Result<()> {
             .map(|idx| ((idx % 53) as f32 - 26.0) / 32.0)
             .collect::<Vec<_>>(),
     )
-    .expect("invariant: résiduel dense valide");
+    .expect("invariant: valid dense residual");
     let attn = Tensor::from_vec(
         vec![1, hidden],
         (0..hidden)
@@ -884,7 +890,7 @@ fn dense_resident_tail_affine_matches_cpu() -> Result<()> {
 fn dense_resident_tail_fast_gate_up_matches_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
 
@@ -897,7 +903,7 @@ fn dense_resident_tail_fast_gate_up_matches_cpu() -> Result<()> {
             .map(|idx| ((idx % 59) as f32 - 29.0) / 40.0)
             .collect::<Vec<_>>(),
     )
-    .expect("invariant: résiduel dense fast valide");
+    .expect("invariant: valid dense fast residual");
     let attn = Tensor::from_vec(
         vec![1, hidden],
         (0..hidden)
@@ -964,7 +970,7 @@ fn dense_resident_tail_fast_gate_up_matches_cpu() -> Result<()> {
         &swiglu_buf,
         hidden,
     )?;
-    assert!(used_fast, "gate/up dense fast doit être éligible");
+    assert!(used_fast, "dense fast gate/up must be eligible");
     let down_dim = executor.encode_matmul_weight(
         encoder,
         &mut owned,
@@ -988,7 +994,7 @@ fn dense_resident_tail_fast_gate_up_matches_cpu() -> Result<()> {
 fn resident_dense_large_qmv_matches_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
 
@@ -1000,7 +1006,7 @@ fn resident_dense_large_qmv_matches_cpu() -> Result<()> {
             .map(|idx| ((idx % 43) as f32 - 21.0) / 64.0)
             .collect::<Vec<_>>(),
     )
-    .expect("invariant: entrée qmv résident dense valide");
+    .expect("invariant: valid resident dense qmv input");
     let linear = Linear::from_weight(
         LinearWeight::AffineQuantized(test_affine(out_dim, in_dim, 0.0025)?),
         None,
@@ -1036,10 +1042,10 @@ fn qmm2_aligned_matches_cpu_both_rows() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    // Shape éligible : 4-bit gs64, in_dim%512==0, out_dim%8==0.
+    // Eligible shape: 4-bit gs64, in_dim%512==0, out_dim%8==0.
     let in_dim = 512_usize;
     let out_dim = 64_usize;
-    // test_affine est déterministe → mêmes poids côté CPU (Linear) et GPU (buffers).
+    // test_affine is deterministic → same weights on the CPU (Linear) and GPU (buffers) sides.
     let cpu = Linear::from_weight(
         LinearWeight::AffineQuantized(test_affine(out_dim, in_dim, 0.0025)?),
         None,
@@ -1061,8 +1067,10 @@ fn qmm2_aligned_matches_cpu_both_rows() -> Result<()> {
     lhs2.extend_from_slice(&x1);
     let lhs_buf = executor.upload_f32_buffer(&lhs2, "qmm2_lhs")?;
     let packed = executor.cached_buffer_from_u32(gpu_w.packed_data(), "qmm2_packed")?;
-    let scales = executor.cached_buffer_from_f32_as_bf16(gpu_w.scales_f32().as_ref(), "qmm2_scales")?;
-    let biases = executor.cached_buffer_from_f32_as_bf16(gpu_w.biases_f32().as_ref(), "qmm2_biases")?;
+    let scales =
+        executor.cached_buffer_from_f32_as_bf16(gpu_w.scales_f32().as_ref(), "qmm2_scales")?;
+    let biases =
+        executor.cached_buffer_from_f32_as_bf16(gpu_w.biases_f32().as_ref(), "qmm2_biases")?;
     let out_buf = executor.uncached_f32_buffer(2 * out_dim, "qmm2_out")?;
     let packed_cols = in_dim / 8;
     let groups = in_dim / 64;
@@ -1138,17 +1146,16 @@ fn qmm2_route_matches_cpu_both_rows() -> Result<()> {
 }
 
 #[test]
-#[ignore = "exige un device Metal ; poids synthétiques sans modèle"]
+#[ignore = "requires a Metal device; synthetic weights, no model"]
 fn kernel_profiles_per_model_metal_parity() -> Result<()> {
-    let a = crate::KernelProfile::without_overrides(std::path::Path::new(
-        "models/Qwen3.6-35B-A3B-oQ8",
-    ));
+    let a =
+        crate::KernelProfile::without_overrides(std::path::Path::new("models/Qwen3.6-35B-A3B-oQ8"));
     let b = crate::KernelProfile::without_overrides(std::path::Path::new(
         "models/Qwen3.6-35B-A3B-4bit",
     ));
     assert_ne!(a, b);
-    // Les deux executors restent vivants pour exercer l'alternance réelle des
-    // dispatches et du format SSM, sans recharger de poids ni modifier l'env.
+    // Both executors stay alive to exercise the real alternation of
+    // dispatches and of the SSM format, without reloading weights or changing the env.
     for profiles in [[a, b], [b, a]] {
         let executors = [
             MetalExecutor::new_with_kernel_profile(profiles[0])?,
@@ -1171,19 +1178,29 @@ fn kernel_profiles_per_model_metal_parity() -> Result<()> {
             let conv_seed = vec![0.0; 3 * conv_dim];
             let ssm_seed = vec![0.5; 128 * 128];
             executor.ensure_linear_attention_metal_state(
-                &mut state, &conv_seed, &ssm_seed, conv_dim,
-                conv_seed.len(), ssm_seed.len(), spec,
+                &mut state,
+                &conv_seed,
+                &ssm_seed,
+                conv_dim,
+                conv_seed.len(),
+                ssm_seed.len(),
+                spec,
             )?;
-            let state = state.expect("invariant: état SSM créé");
-            assert_eq!(state.ssm_bf16, profiles[index].linear_ssm_bf16 && linear_delta_dk128_enabled());
+            let state = state.expect("invariant: SSM state created");
+            assert_eq!(
+                state.ssm_bf16,
+                profiles[index].linear_ssm_bf16 && linear_delta_dk128_enabled()
+            );
             let bytes_per_value = if state.ssm_bf16 { 2 } else { 4 };
-            assert_eq!(state.ssm.length() as usize, ssm_seed.len() * bytes_per_value);
+            assert_eq!(
+                state.ssm.length() as usize,
+                ssm_seed.len() * bytes_per_value
+            );
             for group_size in [64, 128] {
                 let weight = test_affine_varied_u8_group(64, 512, group_size)?;
                 let input = Tensor::from_vec(vec![1, 512], varied_row(512, 41))?;
-                let reference = fast_qmv_u8_reference(
-                    executor, &weight, input.data(), 1, "profile_parity",
-                )?;
+                let reference =
+                    fast_qmv_u8_reference(executor, &weight, input.data(), 1, "profile_parity")?;
                 assert!(matches!(
                     executor.select_owned_affine_matmul_kernel(1, 512, &weight, false),
                     AffineMatmulKernel::FastQmvU8
@@ -1194,13 +1211,18 @@ fn kernel_profiles_per_model_metal_parity() -> Result<()> {
                 let encoder = command_buffer.new_compute_command_encoder();
                 let mut owned = Vec::new();
                 executor.encode_matmul_weight(
-                    encoder, &mut owned, &lhs, 1, 512,
-                    &LinearWeight::AffineQuantized(weight), &output,
+                    encoder,
+                    &mut owned,
+                    &lhs,
+                    1,
+                    512,
+                    &LinearWeight::AffineQuantized(weight),
+                    &output,
                 )?;
                 encoder.end_encoding();
                 commit_and_wait(command_buffer)?;
                 let actual = read_f32_buffer(&output, 64)?;
-                assert_bits_equal(&actual, &reference, "profil modèle contre qmv tg64");
+                assert_bits_equal(&actual, &reference, "model profile against qmv tg64");
             }
         }
     }
@@ -1426,7 +1448,7 @@ fn gather_qmv_u8_tg256_matches_tg64_route() -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code, reason = "harnais garde en reserve pour le routage u8")]
+#[allow(dead_code, reason = "harness kept in reserve for u8 routing")]
 fn encode_matmul_weight_u8_matches_fast_qmv_route() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -1552,7 +1574,7 @@ fn affine_qmv_u2_gs64_dequantizes_like_cpu_bit_exact() -> Result<()> {
                 assert_eq!(
                     gpu_value.to_bits(),
                     cpu_value.to_bits(),
-                    "déquant u2 CPU/GPU différente in_dim={in_dim} row={row} col={col}: \
+                    "u2 dequant CPU/GPU mismatch in_dim={in_dim} row={row} col={col}: \
                      {gpu_value} vs {cpu_value}"
                 );
             }
@@ -1566,8 +1588,8 @@ fn affine_qmv_u3_gs64_dequantizes_like_cpu_bit_exact() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    // 1536 et 1792 : nombre impair de blocs de 512 (dernière paire incomplète) et
-    // demi-bloc final, pour la boucle à deux blocs.
+    // 1536 and 1792: odd number of 512 blocks (last pair incomplete) and
+    // a final half block, for the two-block loop.
     for in_dim in [256_usize, 512, 1024, 1536, 1792] {
         let out_dim = 8_usize;
         let weight = test_affine_mlx_u3(out_dim, in_dim)?;
@@ -1591,7 +1613,7 @@ fn affine_qmv_u3_gs64_dequantizes_like_cpu_bit_exact() -> Result<()> {
                 assert_eq!(
                     gpu_value.to_bits(),
                     cpu_value.to_bits(),
-                    "déquant u3 CPU/GPU différente in_dim={in_dim} row={row} col={col}: \
+                    "u3 dequant CPU/GPU mismatch in_dim={in_dim} row={row} col={col}: \
                      {gpu_value} vs {cpu_value}"
                 );
             }
@@ -1600,9 +1622,9 @@ fn affine_qmv_u3_gs64_dequantizes_like_cpu_bit_exact() -> Result<()> {
     Ok(())
 }
 
-/// Produit `lhs[batch, in_dim] · Wᵀ` par le vrai sélecteur de kernel
-/// (`encode_matmul_weight_buffers`), contrairement à `matmul_rhs_t_affine` qui a
-/// sa propre chaîne qmv.
+/// Computes `lhs[batch, in_dim] · Wᵀ` through the real kernel selector
+/// (`encode_matmul_weight_buffers`), unlike `matmul_rhs_t_affine`, which has
+/// its own qmv chain.
 fn matmul_via_selected_kernel(
     executor: &MetalExecutor,
     weight: &AffineQuantizedTensor,
@@ -1619,8 +1641,9 @@ fn matmul_via_selected_kernel(
     let out_buf = executor.uncached_f32_buffer(batch * out_dim, "selected_kernel_out")?;
     let command_buffer = executor.queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
-    let actual_out = executor
-        .encode_matmul_weight_buffers(encoder, &lhs_buf, batch, in_dim, &buffers, &out_buf, false)?;
+    let actual_out = executor.encode_matmul_weight_buffers(
+        encoder, &lhs_buf, batch, in_dim, &buffers, &out_buf, false,
+    )?;
     assert_eq!(actual_out, out_dim);
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
@@ -1649,15 +1672,17 @@ fn affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows() -> Result<()> {
         let mut expected = Vec::with_capacity(batch * out_dim);
         for row in 0..batch {
             let values = varied_row(in_dim, 101 + row);
-            let reference = executor
-                .matmul_rhs_t_affine(&Tensor::from_vec(vec![1, in_dim], values.clone())?, &weight)?;
+            let reference = executor.matmul_rhs_t_affine(
+                &Tensor::from_vec(vec![1, in_dim], values.clone())?,
+                &weight,
+            )?;
             expected.extend_from_slice(reference.data());
             lhs.extend_from_slice(&values);
         }
         let actual = matmul_via_selected_kernel(&executor, &weight, &lhs, batch, in_dim, out_dim)?;
-        // Même ordre d'accumulation que le qmv mais fusion FMA différente : à
-        // quelques ULP, pas bit à bit (constaté une fois le test routé par le
-        // sélecteur réel ; `matmul_rhs_t_affine` ne dispatche jamais qmm8).
+        // Same accumulation order as qmv but a different FMA fusion: within
+        // a few ULP, not bit for bit (observed once the test was routed through the
+        // real selector; `matmul_rhs_t_affine` never dispatches qmm8).
         assert_all_close_scaled(&actual, &expected, &format!("qmm8 u4 batch={batch}"));
     }
     Ok(())
@@ -1688,8 +1713,10 @@ fn qmm_skinny_u4_gs64_matches_qmv_for_5_to_31_rows() -> Result<()> {
         let mut expected = Vec::with_capacity(batch * out_dim);
         for row in 0..batch {
             let values = varied_row(in_dim, 101 + row);
-            let reference = executor
-                .matmul_rhs_t_affine(&Tensor::from_vec(vec![1, in_dim], values.clone())?, &weight)?;
+            let reference = executor.matmul_rhs_t_affine(
+                &Tensor::from_vec(vec![1, in_dim], values.clone())?,
+                &weight,
+            )?;
             expected.extend_from_slice(reference.data());
             lhs.extend_from_slice(&values);
         }
@@ -1702,16 +1729,23 @@ fn qmm_skinny_u4_gs64_matches_qmv_for_5_to_31_rows() -> Result<()> {
             .zip(&expected)
             .map(|(a, e)| (a - e).abs() / scale)
             .fold(0.0f32, f32::max);
-        // Variante par défaut (x2, A en bf16 hi+lo) : ~5e-6 de l'échelle (x3 1e-5, le qmv
-        // f32 réordonné est à 8e-7) ; 5e-5 laisse la marge d'une autre génération de GPU.
-        eprintln!("qmm skinny batch={batch}: écart max {worst:.2e} de l'échelle");
-        assert!(worst <= 5.0e-5, "qmm skinny u4 batch={batch}: écart {worst:e}");
+        // Default variant (x2, A in bf16 hi+lo): ~5e-6 of the scale (x3 1e-5, the reordered
+        // f32 qmv is at 8e-7); 5e-5 leaves headroom for another GPU generation.
+        eprintln!("qmm skinny batch={batch}: max error {worst:.2e} of the scale");
+        assert!(
+            worst <= 5.0e-5,
+            "qmm skinny u4 batch={batch}: error {worst:e}"
+        );
     }
     Ok(())
 }
 
-/// Poids u4 gs64 pseudo-aléatoire au profil MLX (`b ≈ −7,5·s`, échelles variées).
-fn test_affine_random_u4(out_dim: usize, in_dim: usize, seed: u64) -> Result<AffineQuantizedTensor> {
+/// Pseudo-random u4 gs64 weight with the MLX profile (`b ≈ −7.5·s`, varied scales).
+fn test_affine_random_u4(
+    out_dim: usize,
+    in_dim: usize,
+    seed: u64,
+) -> Result<AffineQuantizedTensor> {
     let mut state = seed;
     let mut next = move || {
         state ^= state << 13;
@@ -1743,8 +1777,8 @@ fn test_affine_random_u4(out_dim: usize, in_dim: usize, seed: u64) -> Result<Aff
     )
 }
 
-/// Matmul par la variante skinny `kernel`, en vérifiant que le sélecteur a bien
-/// dispatché le kernel skinny (et non un repli qmv).
+/// Matmul through the skinny variant `kernel`, checking that the selector did
+/// dispatch the skinny kernel (and not a qmv fallback).
 fn skinny_matmul(
     executor: &MetalExecutor,
     kernel: SkinnyKernel,
@@ -1763,9 +1797,9 @@ fn skinny_matmul(
     assert_eq!(
         crate::metal_backend::matmul_encode::SKINNY_DISPATCHES.with(Cell::get),
         before + 1,
-        "{kernel:?} M={batch} {in_dim}→{out_dim} : kernel skinny non dispatché"
+        "{kernel:?} M={batch} {in_dim}→{out_dim}: skinny kernel not dispatched"
     );
-    // `f32::max` ignore les NaN dans les réductions d'écart des appelants.
+    // `f32::max` ignores NaNs in the callers' error reductions.
     assert!(
         out.iter().all(|value| value.is_finite()),
         "{kernel:?} M={batch} {in_dim}→{out_dim} : sortie non finie"
@@ -1774,17 +1808,18 @@ fn skinny_matmul(
 }
 
 fn skinny_pipelines_available(executor: &MetalExecutor) -> bool {
-    let available = executor.na_gemm_skinny_u4_x2.is_some() && executor.na_gemm_skinny_u4_x3.is_some();
+    let available =
+        executor.na_gemm_skinny_u4_x2.is_some() && executor.na_gemm_skinny_u4_x3.is_some();
     if !available {
         eprintln!("skip: GEMM NA skinny indisponible (macOS < 26 ?)");
     }
     available
 }
 
-/// Contre-exemple d'annulation (relecture Astra) : s = 1, b = −8, q = 8 partout
-/// sauf un 9 par ligne, activation constante non représentable en bf16. Le
-/// résultat exact vaut x ; un terme de biais calculé sur A au lieu de A_hi + A_lo
-/// laisse b·Σ(A − Â) ≈ 3 % d'erreur.
+/// Cancellation counterexample (Astra review): s = 1, b = −8, q = 8 everywhere
+/// except one 9 per row, constant activation not representable in bf16. The
+/// exact result is x; a bias term computed on A instead of A_hi + A_lo
+/// leaves b·Σ(A − Â) ≈ 3% error.
 #[test]
 fn qmm_skinny_u4_x2_cancels_bias_on_split_activation() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1817,16 +1852,22 @@ fn qmm_skinny_u4_x2_cancels_bias_on_split_activation() -> Result<()> {
     let lhs = vec![x; batch * in_dim];
     for kernel in [SkinnyKernel::X3, SkinnyKernel::X2] {
         let actual = skinny_matmul(&executor, kernel, &weight, &lhs, batch, in_dim, out_dim)?;
-        let worst = actual.iter().map(|v| (v - x).abs() / x).fold(0.0f32, f32::max);
-        eprintln!("skinny {kernel:?} annulation : écart relatif {worst:.2e}");
-        assert!(worst <= 1.0e-5, "{kernel:?} annulation : écart relatif {worst:e}");
+        let worst = actual
+            .iter()
+            .map(|v| (v - x).abs() / x)
+            .fold(0.0f32, f32::max);
+        eprintln!("skinny {kernel:?} cancellation: relative error {worst:.2e}");
+        assert!(
+            worst <= 1.0e-5,
+            "{kernel:?} cancellation: relative error {worst:e}"
+        );
     }
     Ok(())
 }
 
-/// Oracle f64 en régime d'annulation : `s·q + b` nul sur 90 % des poids
-/// (q = 8, b = −8·s), activations aléatoires. L'écart est rapporté à la somme
-/// des |w·x| d'une sortie, pas au résultat, quasi nul par construction.
+/// f64 oracle in the cancellation regime: `s·q + b` is zero on 90% of the weights
+/// (q = 8, b = −8·s), random activations. The error is reported against the sum
+/// of |w·x| of an output, not the result, which is near zero by construction.
 #[test]
 fn qmm_skinny_u4_x2_matches_f64_under_cancellation() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1847,7 +1888,13 @@ fn qmm_skinny_u4_x2_matches_f64_under_cancellation() -> Result<()> {
     let packed = (0..out_dim * in_dim / 8)
         .map(|_| {
             let lanes: Vec<u32> = (0..8)
-                .map(|_| if next() < 0.9 { 8 } else { (next() * 16.0) as u32 & 15 })
+                .map(|_| {
+                    if next() < 0.9 {
+                        8
+                    } else {
+                        (next() * 16.0) as u32 & 15
+                    }
+                })
                 .collect();
             pack_lanes(&lanes, 4)
         })
@@ -1856,7 +1903,9 @@ fn qmm_skinny_u4_x2_matches_f64_under_cancellation() -> Result<()> {
         .map(|_| bf16_round((0.002 + 0.018 * next()) as f32))
         .collect();
     let biases: Vec<f32> = scales.iter().map(|s| -8.0 * s).collect();
-    let lhs: Vec<f32> = (0..batch * in_dim).map(|_| (next() * 8.0 - 4.0) as f32).collect();
+    let lhs: Vec<f32> = (0..batch * in_dim)
+        .map(|_| (next() * 8.0 - 4.0) as f32)
+        .collect();
     let weight = AffineQuantizedTensor::new(
         &[out_dim, in_dim / 8],
         packed.clone(),
@@ -1890,16 +1939,19 @@ fn qmm_skinny_u4_x2_matches_f64_under_cancellation() -> Result<()> {
             .zip(reference.iter().zip(&magnitude))
             .map(|(&a, (&r, &m))| (f64::from(a) - r).abs() / m)
             .fold(0.0f64, f64::max);
-        eprintln!("skinny {kernel:?} annulation f64 : écart {worst:.2e} de Σ|w·x|");
+        eprintln!("skinny {kernel:?} f64 cancellation: error {worst:.2e} of Σ|w·x|");
         errors.push(worst);
     }
     assert!(errors[0] <= 5.0e-5, "x3 annulation : {:e}", errors[0]);
     assert!(errors[1] <= 5.0e-5, "x2 annulation : {:e}", errors[1]);
-    assert!(errors[1] <= errors[0] * 1.5, "x2 moins précis que x3 : {errors:?}");
+    assert!(
+        errors[1] <= errors[0] * 1.5,
+        "x2 less accurate than x3: {errors:?}"
+    );
     Ok(())
 }
 
-/// Les portées de variante skinny s'imbriquent et restaurent le choix précédent.
+/// Skinny variant scopes nest and restore the previous choice.
 #[test]
 fn qmm_skinny_kernel_scopes_restore_nested_choice() {
     let initial = qmm_skinny_kernel();
@@ -1920,10 +1972,10 @@ fn qmm_skinny_kernel_scopes_restore_nested_choice() {
     assert_eq!(qmm_skinny_kernel(), initial);
 }
 
-/// Oracle f64 des variantes skinny x2 et x3 sur les formes du Qwen 27B (MLP
-/// 5120↔17408, projections linéaires 5120→10240 et 6144→5120), de 5 à 17 lignes.
-/// Activations avec quelques valeurs aberrantes, comme les états cachés réels. Le
-/// x2 doit rester dans la classe f32 et ne pas faire pire que le x3.
+/// f64 oracle of the skinny x2 and x3 variants on the Qwen 27B shapes (MLP
+/// 5120↔17408, linear projections 5120→10240 and 6144→5120), from 5 to 17 rows.
+/// Activations with a few outliers, like real hidden states. The
+/// x2 must stay in the f32 class and do no worse than the x3.
 #[test]
 fn qmm_skinny_u4_x2_and_x3_match_f64_on_qwen_shapes() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -1932,9 +1984,14 @@ fn qmm_skinny_u4_x2_and_x3_match_f64_on_qwen_shapes() -> Result<()> {
     if !skinny_pipelines_available(&executor) {
         return Ok(());
     }
-    for (index, (in_dim, out_dim)) in [(5120_usize, 17408_usize), (17408, 5120), (5120, 10240), (6144, 5120)]
-        .into_iter()
-        .enumerate()
+    for (index, (in_dim, out_dim)) in [
+        (5120_usize, 17408_usize),
+        (17408, 5120),
+        (5120, 10240),
+        (6144, 5120),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let weight = test_affine_random_u4(out_dim, in_dim, 0x9E37_79B9 + index as u64)?;
         let packed = weight.packed_data();
@@ -1952,8 +2009,8 @@ fn qmm_skinny_u4_x2_and_x3_match_f64_on_qwen_shapes() -> Result<()> {
                     }
                 })
                 .collect();
-            // Sous-ensemble de colonnes : la référence f64 complète coûterait des
-            // milliards d'opérations en profil test.
+            // Column subset: the full f64 reference would cost billions
+            // of operations in the test profile.
             let cols: Vec<usize> = (0..out_dim).step_by(37).collect();
             let mut reference = Vec::with_capacity(batch * cols.len());
             for row in 0..batch {
@@ -1963,7 +2020,8 @@ fn qmm_skinny_u4_x2_and_x3_match_f64_on_qwen_shapes() -> Result<()> {
                     for (k, &xk) in x.iter().enumerate() {
                         let q = (packed[n * in_dim / 8 + k / 8] >> (4 * (k % 8))) & 15;
                         let g = n * groups + k / 64;
-                        acc += f64::from(xk) * (f64::from(q) * f64::from(scales[g]) + f64::from(biases[g]));
+                        acc += f64::from(xk)
+                            * (f64::from(q) * f64::from(scales[g]) + f64::from(biases[g]));
                     }
                     reference.push(acc);
                 }
@@ -1971,7 +2029,8 @@ fn qmm_skinny_u4_x2_and_x3_match_f64_on_qwen_shapes() -> Result<()> {
             let scale = reference.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
             let mut errors = Vec::new();
             for kernel in [SkinnyKernel::X3, SkinnyKernel::X2] {
-                let actual = skinny_matmul(&executor, kernel, &weight, &lhs, batch, in_dim, out_dim)?;
+                let actual =
+                    skinny_matmul(&executor, kernel, &weight, &lhs, batch, in_dim, out_dim)?;
                 let mut worst = 0.0f64;
                 for row in 0..batch {
                     for (c, &n) in cols.iter().enumerate() {
@@ -1980,23 +2039,31 @@ fn qmm_skinny_u4_x2_and_x3_match_f64_on_qwen_shapes() -> Result<()> {
                         worst = worst.max((value - reference[row * cols.len() + c]).abs() / scale);
                     }
                 }
-                eprintln!("skinny {kernel:?} {in_dim}→{out_dim} M={batch}: écart max {worst:.2e} de l'échelle");
+                eprintln!("skinny {kernel:?} {in_dim}→{out_dim} M={batch}: max error {worst:.2e} of the scale");
                 errors.push(worst);
             }
-            assert!(errors[0] <= 5.0e-5, "x3 {in_dim}→{out_dim} M={batch}: {:e}", errors[0]);
-            assert!(errors[1] <= 5.0e-5, "x2 {in_dim}→{out_dim} M={batch}: {:e}", errors[1]);
+            assert!(
+                errors[0] <= 5.0e-5,
+                "x3 {in_dim}→{out_dim} M={batch}: {:e}",
+                errors[0]
+            );
+            assert!(
+                errors[1] <= 5.0e-5,
+                "x2 {in_dim}→{out_dim} M={batch}: {:e}",
+                errors[1]
+            );
             assert!(
                 errors[1] <= errors[0] * 1.5,
-                "x2 moins précis que x3 {in_dim}→{out_dim} M={batch}: {errors:?}"
+                "x2 less accurate than x3 {in_dim}→{out_dim} M={batch}: {errors:?}"
             );
         }
     }
     Ok(())
 }
 
-/// Poids u2/u3 gs64 pseudo-aléatoire, codes conservés pour l'oracle f64. En
-/// mode `cancel`, 90 % des codes valent le milieu de la plage et le biais
-/// l'annule (`s·q + b ≈ 0`), comme l'oracle d'annulation du skinny u4.
+/// Pseudo-random u2/u3 gs64 weight, codes kept for the f64 oracle. In
+/// `cancel` mode, 90% of the codes equal the middle of the range and the bias
+/// cancels it (`s·q + b ≈ 0`), like the skinny u4 cancellation oracle.
 fn test_affine_random_low_bits(
     out_dim: usize,
     in_dim: usize,
@@ -2055,10 +2122,10 @@ fn test_affine_random_low_bits(
     Ok((weight, codes))
 }
 
-/// Oracle f64 du skinny x2 u2/u3 (même borne que le u4 x2) : formes du 27B,
-/// tailles impaires (N = 96, K = 1536, lots 5 à 31), régime d'annulation. Le
-/// qmv répliqué (f32, ~1e-7) est imprimé comme témoin ; le x2 porte l'erreur
-/// 2⁻¹⁶ de l'activation scindée (~4e-6). En u3, les codes chevauchent deux mots.
+/// f64 oracle of the skinny x2 u2/u3 (same bound as the u4 x2): 27B shapes,
+/// odd sizes (N = 96, K = 1536, batches 5 to 31), cancellation regime. The
+/// replicated qmv (f32, ~1e-7) is printed as a witness; the x2 carries the
+/// 2⁻¹⁶ error of the split activation (~4e-6). In u3, the codes straddle two words.
 #[test]
 fn qmm_skinny_u2_u3_x2_match_f64() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -2149,9 +2216,12 @@ fn qmm_skinny_u2_u3_x2_match_f64() -> Result<()> {
                 let (worst, witness) = (error(&skinny), error(&replicated));
                 eprintln!(
                     "skinny x2 u{bits} {in_dim}→{out_dim} M={batch} cancel={cancel}: \
-                     écart {worst:.2e} (qmv {witness:.2e})"
+                     error {worst:.2e} (qmv {witness:.2e})"
                 );
-                assert!(worst <= 5.0e-5, "u{bits} {in_dim}→{out_dim} M={batch}: {worst:e}");
+                assert!(
+                    worst <= 5.0e-5,
+                    "u{bits} {in_dim}→{out_dim} M={batch}: {worst:e}"
+                );
             }
         }
     }
@@ -2163,7 +2233,7 @@ fn affine_qmm2_u3_gs64_matches_two_qmv_bit_exact() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    // 1792 : trois blocs et demi, la boucle qmv à deux blocs finit sur un bloc seul.
+    // 1792: three and a half blocks, the two-block qmv loop ends on a single block.
     for in_dim in [256_usize, 1792] {
         let out_dim = 40_usize;
         let weight = test_affine_mlx_u3(out_dim, in_dim)?;
@@ -2173,23 +2243,24 @@ fn affine_qmm2_u3_gs64_matches_two_qmv_bit_exact() -> Result<()> {
         ));
         let row0 = varied_row(in_dim, 71);
         let row1 = varied_row(in_dim, 73);
-        let reference0 =
-            executor.matmul_rhs_t_affine(&Tensor::from_vec(vec![1, in_dim], row0.clone())?, &weight)?;
-        let reference1 =
-            executor.matmul_rhs_t_affine(&Tensor::from_vec(vec![1, in_dim], row1.clone())?, &weight)?;
+        let reference0 = executor
+            .matmul_rhs_t_affine(&Tensor::from_vec(vec![1, in_dim], row0.clone())?, &weight)?;
+        let reference1 = executor
+            .matmul_rhs_t_affine(&Tensor::from_vec(vec![1, in_dim], row1.clone())?, &weight)?;
         let mut lhs = row0;
         lhs.extend_from_slice(&row1);
-        let actual = executor.matmul_rhs_t_affine(&Tensor::from_vec(vec![2, in_dim], lhs)?, &weight)?;
+        let actual =
+            executor.matmul_rhs_t_affine(&Tensor::from_vec(vec![2, in_dim], lhs)?, &weight)?;
 
         assert_bits_equal(
             &actual.data()[..out_dim],
             reference0.data(),
-            "qmm2 u3 ligne 0",
+            "qmm2 u3 row 0",
         );
         assert_bits_equal(
             &actual.data()[out_dim..],
             reference1.data(),
-            "qmm2 u3 ligne 1",
+            "qmm2 u3 row 1",
         );
     }
     Ok(())
@@ -2205,8 +2276,10 @@ fn affine_qkv_split_u3_matches_qmv_bit_exact() -> Result<()> {
     let q_gate_dim = q_dim * 2;
     let (out_dim, in_dim) = (40_usize, 256_usize);
     let affine = test_affine_mlx_u3(out_dim, in_dim)?;
-    let reference =
-        executor.matmul_rhs_t_affine(&Tensor::from_vec(vec![1, in_dim], varied_row(in_dim, 79))?, &affine)?;
+    let reference = executor.matmul_rhs_t_affine(
+        &Tensor::from_vec(vec![1, in_dim], varied_row(in_dim, 79))?,
+        &affine,
+    )?;
     let weight = executor.resolve_linear_weight_buffers(
         &LinearWeight::AffineQuantized(affine),
         "qkv_split_u3_weight",
@@ -2296,9 +2369,8 @@ fn affine_qkv_split_rms_u3_matches_split_route_bit_exact() -> Result<()> {
         in_dim,
         eps,
     )?;
-    executor.encode_matmul_weight_buffers(
-        encoder, &normed, 1, in_dim, &weight, &reference, false,
-    )?;
+    executor
+        .encode_matmul_weight_buffers(encoder, &normed, 1, in_dim, &weight, &reference, false)?;
     let fused = executor.encode_full_attn_qkv_split_rms_buffers(
         encoder,
         &lhs_buffer,
@@ -2351,7 +2423,7 @@ fn affine_gather_u3_prefill_fallback_dequantizes_like_cpu_bit_exact() -> Result<
     let dense = weight.dequantize()?;
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(
-            "poids gather u3 attendu rang 2".to_string(),
+            "gather u3 weight expected rank 2".to_string(),
         ));
     };
     let groups = in_dim / weight.group_size();
@@ -2386,14 +2458,7 @@ fn affine_gather_u3_prefill_fallback_dequantizes_like_cpu_bit_exact() -> Result<
     let encoder = command_buffer.new_compute_command_encoder();
     let mut owned = Vec::new();
     executor.encode_gather_matmul(
-        encoder,
-        &mut owned,
-        &lhs,
-        in_dim,
-        &stacked,
-        &indices,
-        in_dim,
-        &output,
+        encoder, &mut owned, &lhs, in_dim, &stacked, &indices, in_dim, &output,
     )?;
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
@@ -2449,7 +2514,7 @@ fn affine_gather_qmv_fast_u3_gs64_matches_cpu_bit_exact() -> Result<()> {
             assert_eq!(
                 gpu.to_bits(),
                 cpu.to_bits(),
-                "gather qmv u3 plein CPU/GPU différent slot={slot} row={row}: \
+                "gather qmv u3 full CPU/GPU mismatch slot={slot} row={row}: \
                  {gpu} vs {cpu}"
             );
         }
@@ -2475,7 +2540,7 @@ fn affine_gather_qmv_fast_u3_gs64_matches_cpu_bit_exact() -> Result<()> {
         &indices,
         "gather_qmv_u3_generic_full",
     )?;
-    assert_all_close_scaled(&actual, &generic, "gather qmv u3 plein/générique");
+    assert_all_close_scaled(&actual, &generic, "gather qmv u3 full/generic");
     Ok(())
 }
 
@@ -2517,7 +2582,7 @@ fn affine_gather_qmv_tail_u3_gs64_matches_cpu_bit_exact() -> Result<()> {
             assert_eq!(
                 gpu.to_bits(),
                 cpu.to_bits(),
-                "gather qmv u3 tail CPU/GPU différent slot={slot} row={row}: \
+                "gather qmv u3 tail CPU/GPU mismatch slot={slot} row={row}: \
                  {gpu} vs {cpu}"
             );
         }
@@ -2543,7 +2608,7 @@ fn affine_gather_qmv_tail_u3_gs64_matches_cpu_bit_exact() -> Result<()> {
         &indices,
         "gather_qmv_u3_generic_tail",
     )?;
-    assert_all_close_scaled(&actual, &generic, "gather qmv u3 tail/générique");
+    assert_all_close_scaled(&actual, &generic, "gather qmv u3 tail/generic");
     Ok(())
 }
 
@@ -2558,14 +2623,12 @@ fn affine_gather_gate_up_swiglu_fast_u3_gs64_matches_split_bit_exact() -> Result
     for in_dim in [512_usize, 768_usize] {
         let (gate, _) =
             test_stacked_affine_varied_u3_group(&executor, experts, out_dim, in_dim, 17)?;
-        let (up, _) =
-            test_stacked_affine_varied_u3_group(&executor, experts, out_dim, in_dim, 29)?;
+        let (up, _) = test_stacked_affine_varied_u3_group(&executor, experts, out_dim, in_dim, 29)?;
         assert!(executor.can_use_fast_gather_pair_qmv(topk, &gate, &up));
         let mut lhs = varied_row(in_dim, 31);
         lhs.extend_from_slice(&varied_row(in_dim, 37));
         let lhs_buffer = executor.upload_f32_buffer(&lhs, "gather_gate_up_u3_lhs")?;
-        let indices_buffer =
-            executor.upload_u32_buffer(&indices, "gather_gate_up_u3_indices")?;
+        let indices_buffer = executor.upload_u32_buffer(&indices, "gather_gate_up_u3_indices")?;
         let gate_generic = generic_gather_qmv_u3_values(
             &executor,
             &gate,
@@ -2618,7 +2681,7 @@ fn affine_gather_gate_up_swiglu_fast_u3_gs64_matches_split_bit_exact() -> Result
             topk,
             &fused_buffer,
         )?;
-        assert!(engaged, "le fusé gather u3 doit accepter in_dim={in_dim}");
+        assert!(engaged, "the fused gather u3 must accept in_dim={in_dim}");
         fused_encoder.end_encoding();
         commit_and_wait(fused_command)?;
 
@@ -2633,12 +2696,12 @@ fn affine_gather_gate_up_swiglu_fast_u3_gs64_matches_split_bit_exact() -> Result
     Ok(())
 }
 
-/// Routage PROD : `encode_gather_matmul` doit sélectionner les kernels u3
-/// rapides (plein à in_dim%512==0, tail au reliquat 256) et produire les mêmes
-/// valeurs que le chemin générique — y compris la forme chaude du decode MoE
-/// (`lhs_rows == 1`, broadcast sur topk). Ferme les deux angles morts de
-/// l'audit : une régression de l'échelle else-if du dispatcher (u3 tombant
-/// dans une branche u4/u8) ou du bloc `lhs_row` recopié serait attrapée ici.
+/// PROD routing: `encode_gather_matmul` must select the fast u3
+/// kernels (full at in_dim%512==0, tail at the 256 remainder) and produce the same
+/// values as the generic path, including the hot shape of the MoE decode
+/// (`lhs_rows == 1`, broadcast over topk). Closes the two blind spots of
+/// the audit: a regression of the dispatcher's else-if ladder (u3 falling
+/// into a u4/u8 branch) or of the copied `lhs_row` block would be caught here.
 #[test]
 fn encode_gather_matmul_routes_u3_full_and_tail_shapes() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -2708,9 +2771,7 @@ fn affine_embedding_u3_fallback_dequantizes_like_cpu_bit_exact() -> Result<()> {
     let output = executor.uncached_f32_buffer(dim, "embedding_u3_output")?;
     let command_buffer = executor.queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
-    executor.encode_embedding_from_index_buffers(
-        encoder, &embedding, &index, &output, dim,
-    )?;
+    executor.encode_embedding_from_index_buffers(encoder, &embedding, &index, &output, dim)?;
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
 
@@ -2724,21 +2785,21 @@ fn affine_embedding_u3_fallback_dequantizes_like_cpu_bit_exact() -> Result<()> {
 }
 
 #[test]
-#[ignore = "GPU Metal : qmm u6 scalaire bit à bit, qmv aligné epsilon u4"]
+#[ignore = "Metal GPU: scalar qmm u6 bit for bit, aligned qmv u4 epsilon"]
 fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
     use super::flags::with_qmm_u6_override;
     use super::profiling::take_dispatch_shapes_for_test;
 
-    // Un lancement explicite doit échouer sans device, pas réussir sans calcul.
+    // An explicit run must fail without a device, not succeed without computing.
     let mut executor = MetalExecutor::new()?;
     executor.na_gemm_bf16 = None;
-    // NOTE: 2048×2048 passerait sinon par le GEMM NA tuilé u6, couvert par
-    // `qmm_ub_tiled_prefill_matches_bf16_cpu_and_routes` ; ici le qmm scalaire.
+    // NOTE: 2048×2048 would otherwise go through the tiled u6 NA GEMM, covered by
+    // `qmm_ub_tiled_prefill_matches_bf16_cpu_and_routes`; here it is the scalar qmm.
     executor.na_gemm_coop_qb_tiled_u6 = None;
     let assert_exact = |actual: &[f32], expected: &[f32], context: &str| {
         assert_eq!(actual.len(), expected.len(), "{context}");
         for (index, (a, e)) in actual.iter().zip(expected).enumerate() {
-            // Pas d'assert_bits_equal : son repli hors M5 autorise une tolérance.
+            // No assert_bits_equal: its fallback outside M5 allows a tolerance.
             assert_eq!(a.to_bits(), e.to_bits(), "{context}, index={index}");
         }
     };
@@ -2758,14 +2819,16 @@ fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
         let biases =
             executor.buffer_from_f32_as_bf16(weight.biases_f32().as_ref(), "qmm_u6_biases")?;
         let buffers = executor.resolve_linear_weight_buffers(&owned_weight, "qmm_u6_weight")?;
-        // Les batchs ci-dessous sont des préfixes des mêmes 33 lignes : cet
-        // oracle CPU couvre chaque forme, pas seulement les batchs du test QMV.
+        // The batches below are prefixes of the same 33 rows: this
+        // CPU oracle covers each shape, not only the batches of the QMV test.
         let cpu = Tensor::from_vec(
             vec![33, in_dim],
-            (0..33).flat_map(|row| varied_row(in_dim, 53 + row)).collect(),
+            (0..33)
+                .flat_map(|row| varied_row(in_dim, 53 + row))
+                .collect(),
         )?
         .matmul_rhs_t(&weight.dequantize()?)?;
-        // Toutes les queues de tuile, plusieurs tuiles et des sorties impaires.
+        // All tile tails, several tiles and odd outputs.
         for batch in [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 31, 32, 33] {
             let cpu_expected = &cpu.data()[..batch * out_dim];
             assert!(can_use_fast_affine_qmv_u6_buffers(
@@ -2776,7 +2839,7 @@ fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
                 .collect();
             let expected =
                 generic_affine_reference(&executor, &weight, &lhs, batch, "qmm_u6_qmv_ref")?;
-            // Chaque ligne doit détecter un encodeur qui laisse sa sortie à zéro.
+            // Each row must detect an encoder that leaves its output at zero.
             assert!(expected
                 .chunks_exact(out_dim)
                 .all(|row| row.iter().any(|&value| value != 0.0)));
@@ -2787,7 +2850,7 @@ fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
             take_dispatch_shapes_for_test();
             let command_buffer = executor.queue.new_command_buffer();
             let encoder = command_buffer.new_compute_command_encoder();
-            // Dispatch direct même avec le kill-switch : l'oracle ne dépend pas du routage.
+            // Direct dispatch even with the kill-switch: the oracle does not depend on routing.
             executor.encode_affine_qmm_batched_u6_buffers(
                 encoder,
                 &lhs_buf,
@@ -2815,7 +2878,12 @@ fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
             assert_eq!(
                 take_dispatch_shapes_for_test(),
                 [DispatchProfileShape::matmul(
-                    "affine_qmm_batched_u6_gs64", batch, in_dim, out_dim, 64, 6,
+                    "affine_qmm_batched_u6_gs64",
+                    batch,
+                    in_dim,
+                    out_dim,
+                    64,
+                    6,
                 )],
                 "{context}, kernel direct"
             );
@@ -2831,10 +2899,11 @@ fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
                     } else {
                         "affine_qmv_u6_tail_gs64"
                     };
-                    let dispatch = DispatchProfileShape::matmul(kind, batch, in_dim, out_dim, 64, 6);
+                    let dispatch =
+                        DispatchProfileShape::matmul(kind, batch, in_dim, out_dim, 64, 6);
                     for resident in [false, true] {
                         let context = format!("{context}, flag={enabled}, resident={resident}");
-                        // Le chemin précédent masquerait sinon une absence d'écriture.
+                        // The previous path would otherwise mask a missing write.
                         write_f32_buffer(&output, &zeros)?;
                         take_dispatch_shapes_for_test();
                         let mut owned_buffers = Vec::new();
@@ -2861,11 +2930,11 @@ fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
                         assert_eq!(take_dispatch_shapes_for_test(), [dispatch], "{context}");
                         let actual = read_f32_buffer(&output, batch * out_dim)?;
                         if kind == "affine_qmv_u6_aligned_gs64" {
-                            // Le kernel vectorisé somme 16/32 produits par lane
-                            // avant scale/bias et la réduction SIMD : l'ordre de
-                            // sommation f32 diffère du générique scalaire. Seule
-                            // cette comparaison utilise 1e-3 (comme u4 align64) ;
-                            // l'oracle CPU ci-dessous garde 1e-5 de l'échelle.
+                            // The vectorized kernel sums 16/32 products per lane
+                            // before scale/bias and the SIMD reduction: the f32
+                            // summation order differs from the scalar generic. Only
+                            // this comparison uses 1e-3 (like u4 align64);
+                            // the CPU oracle below keeps 1e-5 of the scale.
                             assert_close_eps(&actual, &expected, 1.0e-3);
                         } else {
                             assert_exact(&actual, &expected, &context);
@@ -2873,7 +2942,7 @@ fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
                         assert_all_close_scaled(&actual, cpu_expected, &context);
                     }
 
-                    // L'API Tensor alloue sa propre sortie neuve à chaque appel.
+                    // The Tensor API allocates its own fresh output on each call.
                     take_dispatch_shapes_for_test();
                     let direct = executor.matmul_rhs_t_affine(&input, &weight)?;
                     assert_eq!(
@@ -2882,8 +2951,8 @@ fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
                         "{context}, API Tensor, flag={enabled}"
                     );
                     if kind == "affine_qmv_u6_aligned_gs64" {
-                        // Même ordre vectorisé que les routes owned/résidente ;
-                        // la comparaison CPU stricte couvre aussi cette API.
+                        // Same vectorized order as the owned/resident routes;
+                        // the strict CPU comparison also covers this API.
                         assert_close_eps(direct.data(), &expected, 1.0e-3);
                     } else {
                         assert_exact(direct.data(), &expected, &context);
@@ -2919,14 +2988,14 @@ fn affine_qmv_u6_gs64_matches_generic_and_routes() -> Result<()> {
         let generic =
             generic_affine_reference(&executor, &weight, &lhs, batch, "qmv_u6_generic_ref")?;
         let fast = fast_qmv_u6_reference(&executor, &weight, &lhs, batch, "qmv_u6_fast_ref")?;
-        // Le kernel aligné vectorisé somme 16/32 produits par lane avant
-        // scale/bias puis réduit les lanes SIMD : cet ordre de sommation f32
-        // diffère du générique scalaire. Epsilon absolu 1e-3 comme u4 align64 ;
-        // le CPU juste après garde 1e-5 de l'échelle sur les mêmes N/K/batch.
+        // The aligned vectorized kernel sums 16/32 products per lane before
+        // scale/bias then reduces the SIMD lanes: this f32 summation order
+        // differs from the scalar generic. Absolute epsilon 1e-3 like u4 align64;
+        // the CPU right after keeps 1e-5 of the scale on the same N/K/batch.
         if out_dim % 8 == 0 && in_dim % 512 == 0 {
             assert_close_eps(&fast, &generic, 1.0e-3);
         } else {
-            assert_bits_equal(&fast, &generic, "qmv u6 tail/générique");
+            assert_bits_equal(&fast, &generic, "qmv u6 tail/generic");
         }
         let cpu = Tensor::from_vec(vec![batch, in_dim], lhs.clone())?
             .matmul_rhs_t(&weight.dequantize()?)?;
@@ -2971,7 +3040,7 @@ fn encode_matmul_weight_buffers_na_gs128_matches_cpu_when_enabled() -> Result<()
         crate::runtime_flags::env_var("SARAGOSSA_RUST_QMM_NA_GS128").as_deref(),
         Some("1" | "true" | "on" | "yes")
     ) {
-        eprintln!("skip: SARAGOSSA_RUST_QMM_NA_GS128 désactivé");
+        eprintln!("skip: SARAGOSSA_RUST_QMM_NA_GS128 disabled");
         return Ok(());
     }
     let Some(executor) = test_executor()? else {
@@ -3017,7 +3086,7 @@ fn encode_matmul_weight_buffers_na_fused_tiled_matches_cpu_when_enabled() -> Res
         crate::runtime_flags::env_var("SARAGOSSA_RUST_QMM_NA_FUSED_TILED").as_deref(),
         Some("1" | "true" | "on" | "yes")
     ) {
-        eprintln!("skip: SARAGOSSA_RUST_QMM_NA_FUSED_TILED désactivé");
+        eprintln!("skip: SARAGOSSA_RUST_QMM_NA_FUSED_TILED disabled");
         return Ok(());
     }
     let Some(executor) = test_executor()? else {
@@ -3090,8 +3159,8 @@ fn encode_matmul_weight_buffers_na_fused_tiled_matches_cpu_when_enabled() -> Res
         commit_and_wait(command_buffer)?;
 
         let actual = read_f32_buffer(&out_buf, batch * out_dim)?;
-        // Le u4 NA passe l'oracle greedy byte-identique ; ce test reste un smoke
-        // numérique du dispatch tensor-core, dont l'ordre bf16 diverge du CPU.
+        // The u4 NA passes the byte-identical greedy oracle; this test stays a numerical
+        // smoke test of the tensor-core dispatch, whose bf16 order diverges from the CPU.
         let eps = if bits == 4 { 3.0e-1 } else { 5.0e-2 };
         assert_close_eps(&actual, &reference, eps);
         if matches!(
@@ -3107,7 +3176,7 @@ fn encode_matmul_weight_buffers_na_fused_tiled_matches_cpu_when_enabled() -> Res
                 .unwrap_or_default();
             assert!(
                 after_profile > before_profile,
-                "dispatch fused-tiled absent pour u{bits} gs{group_size}: {profile_kind}"
+                "fused-tiled dispatch missing for u{bits} gs{group_size}: {profile_kind}"
             );
         }
     }
@@ -3127,16 +3196,16 @@ fn qmm_na_fused_tiled_u4_accepts_dense_and_rejects_shared_shapes() {
         )
     };
     let default = QMM_NA_U4_DEFAULT_MIN_DIM;
-    // Seuil de largeur mesuré (qmm_na_min_batch, défaut 32) : 33 lignes passent, 31 non.
+    // Measured width threshold (qmm_na_min_batch, default 32): 33 rows pass, 31 do not.
     assert!(eligible(33, 2048, 2048, default));
     assert!(!eligible(31, 2048, 2048, default));
-    // Plancher par défaut (Qwen, Gemma) : les petites projections restent au qmv.
+    // Default floor (Qwen, Gemma): small projections stay on qmv.
     assert!(!eligible(33, 2048, 512, default));
     assert!(!eligible(33, 512, 2048, default));
     assert!(!eligible(33, 2048, 1024, default));
     assert!(!eligible(33, 1024, 2048, default));
-    // Plancher flint : expert partagé 2048↔1024 et k/v 2048→512 passent au NA,
-    // la largeur minimale et le plancher lui-même restent appliqués.
+    // Flint floor: shared expert 2048↔1024 and k/v 2048→512 go to NA,
+    // the minimum width and the floor itself still apply.
     let flint = QMM_NA_U4_FLINT_MIN_DIM;
     assert!(eligible(33, 2048, 512, flint));
     assert!(eligible(33, 2048, 1024, flint));
@@ -3145,9 +3214,9 @@ fn qmm_na_fused_tiled_u4_accepts_dense_and_rejects_shared_shapes() {
     assert!(!eligible(33, 2048, 448, flint));
 }
 
-/// Unité d'arrondi du bf16 au plus proche : 8 bits de mantisse, donc
-/// u = 2⁻⁸. Cas limite : 1 + 2⁻⁸ tombe à égalité et s'arrondit à 1, avec une
-/// erreur relative 1/257, au-delà de 2⁻⁹ mais sous 2⁻⁸.
+/// Round-to-nearest unit of bf16: 8 mantissa bits, so
+/// u = 2⁻⁸. Edge case: 1 + 2⁻⁸ falls on a tie and rounds to 1, with a
+/// relative error of 1/257, above 2⁻⁹ but below 2⁻⁸.
 const BF16_UNIT_ROUNDOFF: f32 = 1.0 / 256.0;
 
 #[test]
@@ -3158,12 +3227,12 @@ fn bf16_unit_roundoff_covers_halfway_case() {
     let rel = (x - rounded).abs() / x;
     assert!(
         rel > 2.0_f32.powi(-9) && rel <= BF16_UNIT_ROUNDOFF,
-        "erreur {rel}"
+        "error {rel}"
     );
 }
 
-/// Produit `lhs · deq(W)ᵀ` sans arrondi bf16, accumulé en f64, et `Σ|x·w|`
-/// par sortie : référence f32 pure des bornes du GEMM NA u4.
+/// Computes `lhs · deq(W)ᵀ` without bf16 rounding, accumulated in f64, and `Σ|x·w|`
+/// per output: pure f32 reference of the u4 NA GEMM bounds.
 fn qmm_u4_f64_reference(
     weight: &AffineQuantizedTensor,
     lhs: &[f32],
@@ -3191,13 +3260,13 @@ fn qmm_u4_f64_reference(
     (dot, abs_dot)
 }
 
-/// Formes flint (expert partagé 2048↔1024, k/v 2048→512) sous plancher
-/// flint : le GEMM tuilé bf16×3 contre la référence f32 pure. Garde-fou
-/// empirique, pas borne analytique : hi·hi + hi·lo + lo·hi laisse ~3u² de
-/// représentation (u = 2⁻⁸) et l'accumulation f32 tensor-core ajoute son jeu.
-/// La forme 2048→2048, au-dessus du plancher, garde le GEMM bf16 : collé à son
-/// oracle qui arrondit en bf16, et à moins de `(2u + u²)·Σ|x·w|` de la
-/// référence f32.
+/// Flint shapes (shared expert 2048↔1024, k/v 2048→512) under the
+/// flint floor: the tiled bf16×3 GEMM against the pure f32 reference. An
+/// empirical guard, not an analytic bound: hi·hi + hi·lo + lo·hi leaves ~3u² of
+/// representation error (u = 2⁻⁸) and the tensor-core f32 accumulation adds its own slack.
+/// The 2048→2048 shape, above the floor, keeps the bf16 GEMM: stuck to its
+/// oracle that rounds in bf16, and within `(2u + u²)·Σ|x·w|` of the
+/// f32 reference.
 #[test]
 fn qmm_na_fused_tiled_u4_flint_shapes_x3_match_f32_reference() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -3210,7 +3279,7 @@ fn qmm_na_fused_tiled_u4_flint_shapes_x3_match_f32_reference() -> Result<()> {
         eprintln!("skip: GEMM NA u4 indisponible (macOS < 26 ?)");
         return Ok(());
     }
-    // 65 lignes : une tuile de 64 et une queue partielle.
+    // 65 rows: one 64 tile and a partial tail.
     let batch = 65;
     let u = f64::from(BF16_UNIT_ROUNDOFF);
     let encode = |executor: &MetalExecutor,
@@ -3252,7 +3321,7 @@ fn qmm_na_fused_tiled_u4_flint_shapes_x3_match_f32_reference() -> Result<()> {
                 select(&executor, in_dim, out_dim),
                 AffineMatmulKernel::FastQmvU4
             ),
-            "plancher par défaut : {in_dim}→{out_dim} doit rester au qmv"
+            "default floor: {in_dim}→{out_dim} must stay on qmv"
         );
     }
     executor.enable_flint_small_nax_gemm();
@@ -3272,7 +3341,7 @@ fn qmm_na_fused_tiled_u4_flint_shapes_x3_match_f32_reference() -> Result<()> {
                 select(&executor, in_dim, out_dim),
                 AffineMatmulKernel::QmmNaFusedTiledU4
             ),
-            "{in_dim}→{out_dim} doit passer au GEMM NA"
+            "{in_dim}→{out_dim} must go to the NA GEMM"
         );
         let nax = encode(&executor, in_dim, out_dim, &buffers, &lhs)?;
         let (exact, abs_dot) = qmm_u4_f64_reference(&weight, &lhs, batch);
@@ -3283,7 +3352,7 @@ fn qmm_na_fused_tiled_u4_flint_shapes_x3_match_f32_reference() -> Result<()> {
         };
         let mut worst = 0.0_f64;
         for idx in 0..batch * out_dim {
-            // `f64::max` ignore un NaN : une sortie non finie passerait sinon.
+            // `f64::max` ignores a NaN: a non-finite output would otherwise pass.
             assert!(
                 nax[idx].is_finite(),
                 "{in_dim}→{out_dim} [{idx}] : sortie non finie {}",
@@ -3292,34 +3361,30 @@ fn qmm_na_fused_tiled_u4_flint_shapes_x3_match_f32_reference() -> Result<()> {
             let rel = (f64::from(nax[idx]) - exact[idx]).abs() / abs_dot[idx].max(1e-30);
             worst = worst.max(rel);
             if let Some(qb) = &qb {
-                // Jeu f32 : `in_dim · ε` sur Σ|x·w| (borne de sommation naïve).
+                // f32 slack: `in_dim · ε` on Σ|x·w| (naive summation bound).
                 let accum = in_dim as f64 * f64::from(f32::EPSILON) * abs_dot[idx];
                 assert!(
                     f64::from((nax[idx] - qb[idx]).abs()) <= accum,
-                    "{in_dim}→{out_dim} [{idx}] : écart à l'oracle bf16 > {accum}"
+                    "{in_dim}→{out_dim} [{idx}]: error against the bf16 oracle > {accum}"
                 );
             }
         }
-        let budget = if small {
-            1e-5
-        } else {
-            2.0 * u + u * u + 1e-6
-        };
+        let budget = if small { 1e-5 } else { 2.0 * u + u * u + 1e-6 };
         eprintln!(
-            "flint NAX {in_dim}→{out_dim} ({}) : écart relatif max {worst:.3e}, budget {budget:.3e}",
+            "flint NAX {in_dim}→{out_dim} ({}): max relative error {worst:.3e}, budget {budget:.3e}",
             if small { "x3" } else { "bf16" }
         );
         assert!(
             worst <= budget,
-            "{in_dim}→{out_dim} : écart relatif {worst:.3e} > {budget:.3e}"
+            "{in_dim}→{out_dim}: relative error {worst:.3e} > {budget:.3e}"
         );
     }
     Ok(())
 }
 
-/// Noyaux bf16×3 et bf16×4 (lo·lo en plus) dispatchés directement sur les
-/// petites formes du 35B-A3B et de flint, contre la référence f32 pure (f64).
-/// Même budget empirique que le x3 ; le x4 doit s'y tenir aussi.
+/// bf16×3 and bf16×4 kernels (lo·lo added) dispatched directly on the
+/// small shapes of the 35B-A3B and of flint, against the pure f32 reference (f64).
+/// Same empirical budget as the x3; the x4 must stay within it too.
 #[test]
 fn qmm_na_fused_tiled_u4_x4_matches_f32_reference() -> Result<()> {
     let Some(executor) = test_executor()? else {
@@ -3348,7 +3413,7 @@ fn qmm_na_fused_tiled_u4_x4_matches_f32_reference() -> Result<()> {
             "x4_weight",
         )?
         else {
-            panic!("poids affine attendu");
+            panic!("affine weight expected");
         };
         let mut lhs = Vec::with_capacity(batch * in_dim);
         for row in 0..batch {
@@ -3383,22 +3448,28 @@ fn qmm_na_fused_tiled_u4_x4_matches_f32_reference() -> Result<()> {
             let out = read_f32_buffer(&out_buf, batch * out_dim)?;
             let mut worst = 0.0_f64;
             for idx in 0..batch * out_dim {
-                assert!(out[idx].is_finite(), "{name} {in_dim}→{out_dim} [{idx}] non fini");
+                assert!(
+                    out[idx].is_finite(),
+                    "{name} {in_dim}→{out_dim} [{idx}] non fini"
+                );
                 let rel = (f64::from(out[idx]) - exact[idx]).abs() / abs_dot[idx].max(1e-30);
                 worst = worst.max(rel);
             }
-            eprintln!("{name} {in_dim}→{out_dim} : écart relatif max {worst:.3e}");
-            assert!(worst <= 1e-5, "{name} {in_dim}→{out_dim} : {worst:.3e} > 1e-5");
+            eprintln!("{name} {in_dim}→{out_dim}: max relative error {worst:.3e}");
+            assert!(
+                worst <= 1e-5,
+                "{name} {in_dim}→{out_dim} : {worst:.3e} > 1e-5"
+            );
         }
     }
     Ok(())
 }
 
-/// k/v d'un Qwen dense 5120→1024 ouverts par identité de poids : seul le
-/// poids enregistré passe au GEMM NA bf16×3 par le sélecteur owned (chemin du
-/// prefill cible), et sa sortie colle à la référence f32 pure (f64), finie
-/// partout. Un poids de même forme non enregistré (tête MTP) et les mêmes
-/// buffers par le chemin résident (drafter DFlash) gardent le qmv.
+/// k/v of a dense Qwen 5120→1024 opened by weight identity: only the
+/// registered weight goes to the bf16×3 NA GEMM through the owned selector (path of the
+/// target prefill), and its output sticks to the pure f32 reference (f64), finite
+/// everywhere. An unregistered weight of the same shape (MTP head) and the same
+/// buffers through the resident path (DFlash drafter) keep the qmv.
 #[test]
 fn qmm_na_fused_tiled_u4_qwen_kv_x3_matches_f32_reference() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -3408,7 +3479,7 @@ fn qmm_na_fused_tiled_u4_qwen_kv_x3_matches_f32_reference() -> Result<()> {
         eprintln!("skip: GEMM NA u4 x3 indisponible (macOS < 26 ?)");
         return Ok(());
     }
-    // 65 lignes : une tuile de 64 et une queue partielle.
+    // 65 rows: one 64 tile and a partial tail.
     let (batch, in_dim, out_dim) = (65_usize, 5120_usize, 1024_usize);
     let target = test_affine_varied(out_dim, in_dim)?;
     let other = test_affine_varied(out_dim, in_dim)?;
@@ -3426,8 +3497,8 @@ fn qmm_na_fused_tiled_u4_qwen_kv_x3_matches_f32_reference() -> Result<()> {
     }
     let lhs_buf = executor.upload_f32_buffer(&lhs, "qwen_kv_x3_lhs")?;
     let out_buf = executor.uncached_f32_buffer(batch * out_dim, "qwen_kv_x3_out")?;
-    // Encode puis rend (sortie, dispatches x3) ; `resident` force le chemin
-    // par buffers, celui du drafter DFlash.
+    // Encodes then returns (output, x3 dispatches); `resident` forces the
+    // buffer path, the one used by the DFlash drafter.
     let run = |weight: &AffineQuantizedTensor, resident: bool| -> Result<(Vec<f32>, usize)> {
         let linear = LinearWeight::AffineQuantized(weight.clone());
         let before = crate::metal_backend::qmm_na_u4_x3_dispatches_for_test();
@@ -3449,14 +3520,14 @@ fn qmm_na_fused_tiled_u4_qwen_kv_x3_matches_f32_reference() -> Result<()> {
         let dispatched = crate::metal_backend::qmm_na_u4_x3_dispatches_for_test() - before;
         Ok((read_f32_buffer(&out_buf, batch * out_dim)?, dispatched))
     };
-    assert_eq!(run(&other, false)?.1, 0, "poids non enregistré (MTP) au x3");
-    assert_eq!(run(&target, true)?.1, 0, "chemin résident (DFlash) au x3");
+    assert_eq!(run(&other, false)?.1, 0, "unregistered weight (MTP) at x3");
+    assert_eq!(run(&target, true)?.1, 0, "resident path (DFlash) at x3");
     let (nax, dispatched) = run(&target, false)?;
-    assert_eq!(dispatched, 1, "le bf16×3 doit servir le poids enregistré");
+    assert_eq!(dispatched, 1, "the bf16×3 must serve the registered weight");
     let (exact, abs_dot) = qmm_u4_f64_reference(&target, &lhs, batch);
     let mut worst = 0.0_f64;
     for idx in 0..batch * out_dim {
-        // `f64::max` ignore un NaN : une sortie non finie passerait sinon.
+        // `f64::max` ignores a NaN: a non-finite output would otherwise pass.
         assert!(
             nax[idx].is_finite(),
             "[{idx}] : sortie non finie {}",
@@ -3465,20 +3536,20 @@ fn qmm_na_fused_tiled_u4_qwen_kv_x3_matches_f32_reference() -> Result<()> {
         let rel = (f64::from(nax[idx]) - exact[idx]).abs() / abs_dot[idx].max(1e-30);
         worst = worst.max(rel);
     }
-    // Même garde-fou empirique que les formes flint (≈3u² de représentation,
-    // plus le jeu de l'accumulation f32 sur K = 5120).
+    // Same empirical guard as the flint shapes (≈3u² of representation,
+    // plus the f32 accumulation slack at K = 5120).
     let budget = 1e-5;
     eprintln!(
-        "Qwen k/v NAX x3 {in_dim}→{out_dim} : écart relatif max {worst:.3e}, budget {budget:.3e}"
+        "Qwen k/v NAX x3 {in_dim}→{out_dim}: max relative error {worst:.3e}, budget {budget:.3e}"
     );
-    assert!(worst <= budget, "écart relatif {worst:.3e} > {budget:.3e}");
+    assert!(worst <= budget, "relative error {worst:.3e} > {budget:.3e}");
     Ok(())
 }
 
-/// Matrice négative de l'autorisation par poids, sur les deux sélecteurs :
-/// u6, u4 gs128, petit batch, forme au-dessus du plancher et poids non
-/// enregistré ne prennent jamais le GEMM NA ; le résident ignore
-/// l'autorisation.
+/// Negative matrix of the per-weight authorization, on both selectors:
+/// u6, u4 gs128, small batch, shape above the floor and unregistered weight
+/// never take the NA GEMM; the resident path ignores
+/// the authorization.
 #[test]
 fn qmm_na_u4_x3_weight_allowance_rejects_other_cases() -> Result<()> {
     let Some(mut executor) = test_executor()? else {
@@ -3498,8 +3569,8 @@ fn qmm_na_u4_x3_weight_allowance_rejects_other_cases() -> Result<()> {
     let kv = test_affine_varied(out_dim, in_dim)?;
     let u6 = test_affine_varied_u6(out_dim, in_dim)?;
     let gs128 = test_affine_varied_group(out_dim, in_dim, 128)?;
-    // Forme au-dessus du plancher : refusée à l'enregistrement, son
-    // éligibilité reste celle du GEMM bf16 par défaut.
+    // Shape above the floor: refused at registration, its
+    // eligibility stays that of the default bf16 GEMM.
     let large = test_affine_varied(2048, 2048)?;
     let unregistered = test_affine_varied(out_dim, in_dim)?;
     for weight in [&kv, &u6, &gs128, &large] {
@@ -3509,26 +3580,26 @@ fn qmm_na_u4_x3_weight_allowance_rejects_other_cases() -> Result<()> {
     for (label, weight) in [
         ("u6", &u6),
         ("gs128", &gs128),
-        ("non enregistré", &unregistered),
+        ("unregistered", &unregistered),
     ] {
         assert!(
             !is_na(executor.select_owned_affine_matmul_kernel(65, in_dim, weight, false)),
-            "owned {label} au GEMM NA"
+            "owned {label} on the NA GEMM"
         );
     }
-    // Petit batch, sous le seuil de largeur du NA.
-    assert!(!is_na(executor.select_owned_affine_matmul_kernel(
-        31, in_dim, &kv, false
-    )));
-    assert!(is_na(executor.select_owned_affine_matmul_kernel(
-        33, in_dim, &kv, false
-    )));
+    // Small batch, under the NA width threshold.
+    assert!(!is_na(
+        executor.select_owned_affine_matmul_kernel(31, in_dim, &kv, false)
+    ));
+    assert!(is_na(
+        executor.select_owned_affine_matmul_kernel(33, in_dim, &kv, false)
+    ));
     for (batch, bits, group_size) in [(65, 4, 64), (65, 6, 64), (65, 4, 128), (31, 4, 64)] {
         assert!(
             !is_na(executor.select_resident_affine_matmul_kernel(
                 batch, in_dim, out_dim, group_size, bits, false,
             )),
-            "résident {batch}×{in_dim}→{out_dim} u{bits} gs{group_size} au GEMM NA"
+            "resident {batch}×{in_dim}→{out_dim} u{bits} gs{group_size} on the NA GEMM"
         );
     }
     Ok(())
@@ -3549,12 +3620,14 @@ fn affine_qmv_one_u8_gs64_matches_cpu_on_shared_gate_shape() -> Result<()> {
     let cpu = weight.matmul_rhs_t(&input)?;
     let lhs_buf = executor.upload_f32_buffer(&lhs, "qmv_one_u8_lhs")?;
     let packed = executor.buffer_from_slice(weight.packed_data(), "qmv_one_u8_packed")?;
-    let scales = executor.buffer_from_f32_as_bf16(weight.scales_f32().as_ref(), "qmv_one_u8_scales")?;
-    let biases = executor.buffer_from_f32_as_bf16(weight.biases_f32().as_ref(), "qmv_one_u8_biases")?;
+    let scales =
+        executor.buffer_from_f32_as_bf16(weight.scales_f32().as_ref(), "qmv_one_u8_scales")?;
+    let biases =
+        executor.buffer_from_f32_as_bf16(weight.biases_f32().as_ref(), "qmv_one_u8_biases")?;
     let out_buf = executor.uncached_f32_buffer(batch * out_dim, "qmv_one_u8_out")?;
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "packed_shape qmv_one attendu rang 2, reçu {:?}",
+            "qmv_one packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
@@ -3583,14 +3656,14 @@ fn affine_qmv_one_u8_gs64_matches_cpu_on_shared_gate_shape() -> Result<()> {
     Ok(())
 }
 
-/// Affine 4-bit gs64 déterministe à scales/biases VARIÉS (bf16-arrondis comme
-/// les buffers GPU) — `test_affine` (scale constant, bias nul) annulerait le
-/// terme `sum * bias` et masquerait une divergence d'accumulation.
+/// Deterministic affine 4-bit gs64 with VARIED scales/biases (bf16-rounded like
+/// the GPU buffers); `test_affine` (constant scale, zero bias) would cancel the
+/// `sum * bias` term and hide an accumulation divergence.
 fn test_affine_varied(out_dim: usize, in_dim: usize) -> Result<AffineQuantizedTensor> {
     test_affine_varied_group(out_dim, in_dim, 64)
 }
 
-/// Affine 4-bit déterministe à scales/biases variés, groupes de `group_size`.
+/// Deterministic affine 4-bit with varied scales/biases, groups of `group_size`.
 fn test_affine_varied_group(
     out_dim: usize,
     in_dim: usize,
@@ -3622,11 +3695,18 @@ fn test_affine_varied_group(
             .map(|i| bf16_round(-0.01 + 0.000_5 * ((i % 11) as f32)))
             .collect(),
     )?;
-    AffineQuantizedTensor::new(&[out_dim, packed_cols], packed, scales, biases, group_size, bits)
+    AffineQuantizedTensor::new(
+        &[out_dim, packed_cols],
+        packed,
+        scales,
+        biases,
+        group_size,
+        bits,
+    )
 }
 
-/// Affine 8-bit gs64 déterministe à scales/biases variés (poids DWQ :
-/// attention/LA/lm_head du 35B prod sont en 8-bit).
+/// Deterministic affine 8-bit gs64 with varied scales/biases (DWQ weights:
+/// attention/LA/lm_head of the prod 35B are 8-bit).
 fn test_affine_varied_u8(out_dim: usize, in_dim: usize) -> Result<AffineQuantizedTensor> {
     test_affine_varied_u8_group(out_dim, in_dim, 64)
 }
@@ -3750,18 +3830,18 @@ fn test_affine_varied_u6(out_dim: usize, in_dim: usize) -> Result<AffineQuantize
     AffineQuantizedTensor::new(&[out_dim, packed_cols], packed, scales, biases, 64, bits)
 }
 
-/// Ligne d'activation déterministe variée (valeurs signées non triviales).
-/// Égalité numérique à tolérance SERRÉE, relative à l'ÉCHELLE DU VECTEUR, pour
-/// comparer le chemin fast au chemin générique/split : leurs ordres
-/// d'accumulation flottante diffèrent (`scale·Σ(x·c)` par groupe gs64 vs
-/// `Σ(scale·x·c)` séquentiel) → l'égalité bit-à-bit est structurellement
-/// inatteignable, comme pour les gathers u4 prod. La tolérance par élément
-/// serait piégée par l'annulation catastrophique (un dot-product proche de 0 a
-/// une erreur RELATIVE non bornée alors que l'erreur absolue reste ~1 ulp de
-/// l'échelle des sommes partielles). Le déballage/indexation u3, lui, reste
-/// testé bit-exact (`…dequantizes_like_cpu_bit_exact`) : une erreur de code u3
-/// décalerait d'un facteur ≥ 1/7 ≈ 0,14 — invisible à 1e-5 d'échelle, criante
-/// au bit-exact du déballage.
+/// Deterministic varied activation row (non-trivial signed values).
+/// Numerical equality with a TIGHT tolerance, relative to the VECTOR SCALE, to
+/// compare the fast path with the generic/split path: their floating-point
+/// accumulation orders differ (`scale·Σ(x·c)` per gs64 group vs
+/// sequential `Σ(scale·x·c)`) → bit-for-bit equality is structurally
+/// unreachable, as for the prod u4 gathers. A per-element tolerance
+/// would be trapped by catastrophic cancellation (a dot product near 0 has
+/// an unbounded RELATIVE error while the absolute error stays ~1 ulp of
+/// the scale of the partial sums). The u3 unpacking/indexing, however, stays
+/// tested bit-exact (`…dequantizes_like_cpu_bit_exact`): a u3 code error
+/// would shift by a factor ≥ 1/7 ≈ 0.14, invisible at 1e-5 of scale, glaring
+/// in the bit-exact unpacking test.
 fn assert_all_close_scaled(actual: &[f32], expected: &[f32], context: &str) {
     let scale = expected
         .iter()
@@ -3771,7 +3851,7 @@ fn assert_all_close_scaled(actual: &[f32], expected: &[f32], context: &str) {
         let diff = (a - e).abs();
         assert!(
             diff <= 1e-5 * scale,
-            "{context} index={index}: {a} vs {e} (diff {diff:e}, échelle {scale:e})"
+            "{context} index={index}: {a} vs {e} (diff {diff:e}, scale {scale:e})"
         );
     }
 }
@@ -3791,13 +3871,13 @@ fn generic_affine_reference(
 ) -> Result<Vec<f32>> {
     let [out_dim, weight_in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: packed_shape attendu rang 2, reçu {:?}",
+            "{label}: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
@@ -3860,13 +3940,13 @@ fn fast_qmv_u6_reference(
 ) -> Result<Vec<f32>> {
     let [out_dim, weight_in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: packed_shape attendu rang 2, reçu {:?}",
+            "{label}: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
@@ -3906,7 +3986,11 @@ fn fast_qmv_u6_reference(
     encoder.set_buffer(4, Some(&out_buf), 0);
     encoder.set_bytes(5, 16, dims.as_ptr().cast());
     encoder.dispatch_thread_groups(
-        MTLSize::new(batch as u64, (*out_dim as u64).div_ceil(if aligned { 8 } else { 2 }), 1),
+        MTLSize::new(
+            batch as u64,
+            (*out_dim as u64).div_ceil(if aligned { 8 } else { 2 }),
+            1,
+        ),
         MTLSize::new(64, 1, 1),
     );
     encoder.end_encoding();
@@ -3924,13 +4008,13 @@ fn fast_qmv_u8_reference(
 ) -> Result<Vec<f32>> {
     let [out_dim, weight_in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: packed_shape attendu rang 2, reçu {:?}",
+            "{label}: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
@@ -3961,7 +4045,7 @@ fn fast_qmv_u8_reference(
         128 => &executor.affine_qmv_fast_aligned_u8_gs128_f32,
         group_size => {
             return Err(InferError::Dimension(format!(
-                "{label}: group_size u8 rapide non supporté {group_size}"
+                "{label}: unsupported fast u8 group_size {group_size}"
             )));
         }
     };
@@ -3989,25 +4073,25 @@ fn qmm_na_qb_reference(
 ) -> Result<Vec<f32>> {
     let [out_dim, in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "qmm na qb référence: poids attendu rang 2, reçu {:?}",
+            "qmm na qb reference: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "qmm na qb référence: packed_shape attendu rang 2, reçu {:?}",
+            "qmm na qb reference: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
     if !matches!(weight.bits(), 4 | 8) {
         return Err(InferError::Dimension(format!(
-            "qmm na qb référence attend bits=4 ou bits=8, reçu {}",
+            "qmm na qb reference expects bits=4 or bits=8, got {}",
             weight.bits()
         )));
     }
     if lhs.len() != batch * *in_dim {
         return Err(InferError::Dimension(format!(
-            "qmm na qb référence: lhs len={} incompatible batch={batch} in_dim={in_dim}",
+            "qmm na qb reference: lhs len={} incompatible with batch={batch} in_dim={in_dim}",
             lhs.len()
         )));
     }
@@ -4034,7 +4118,7 @@ fn qmm_na_qb_reference(
     Ok(out)
 }
 
-#[allow(dead_code, reason = "oracle brut conserve pour diagnostics qmm u8")]
+#[allow(dead_code, reason = "raw oracle kept for qmm u8 diagnostics")]
 struct RawAffineU8 {
     out_dim: usize,
     in_dim: usize,
@@ -4045,7 +4129,7 @@ struct RawAffineU8 {
     biases: Vec<f32>,
 }
 
-#[allow(dead_code, reason = "oracle brut conserve pour diagnostics qmm u8")]
+#[allow(dead_code, reason = "raw oracle kept for qmm u8 diagnostics")]
 fn raw_affine_varied_u8(out_dim: usize, in_dim: usize) -> Result<RawAffineU8> {
     let values_per_word = 4_usize;
     let packed_cols = in_dim.div_ceil(values_per_word);
@@ -4077,7 +4161,7 @@ fn raw_affine_varied_u8(out_dim: usize, in_dim: usize) -> Result<RawAffineU8> {
     })
 }
 
-#[allow(dead_code, reason = "oracle brut conserve pour diagnostics qmm u8")]
+#[allow(dead_code, reason = "raw oracle kept for qmm u8 diagnostics")]
 fn raw_qmm_u8_cpu(weight: &RawAffineU8, lhs: &[f32], batch: usize) -> Vec<f32> {
     let mut out = vec![0.0_f32; batch * weight.out_dim];
     for row in 0..batch {
@@ -4106,13 +4190,13 @@ fn fast_qmv_u8_tg128(
 ) -> Result<Vec<f32>> {
     let [out_dim, weight_in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: packed_shape attendu rang 2, reçu {:?}",
+            "{label}: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
@@ -4143,7 +4227,7 @@ fn fast_qmv_u8_tg128(
         128 => &executor.affine_qmv_fast_aligned_u8_gs128_tg128_f32,
         group_size => {
             return Err(InferError::Dimension(format!(
-                "{label}: group_size u8 tg128 non supporté {group_size}"
+                "{label}: unsupported u8 tg128 group_size {group_size}"
             )));
         }
     };
@@ -4173,13 +4257,13 @@ fn fast_qmv_u8_tg256(
 ) -> Result<Vec<f32>> {
     let [out_dim, weight_in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: packed_shape attendu rang 2, reçu {:?}",
+            "{label}: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
@@ -4210,7 +4294,7 @@ fn fast_qmv_u8_tg256(
         128 => &executor.affine_qmv_fast_aligned_u8_gs128_tg256_f32,
         group_size => {
             return Err(InferError::Dimension(format!(
-                "{label}: group_size u8 tg256 non supporté {group_size}"
+                "{label}: unsupported u8 tg256 group_size {group_size}"
             )));
         }
     };
@@ -4240,13 +4324,13 @@ fn fast_qmv_u8_dot4(
 ) -> Result<Vec<f32>> {
     let [out_dim, weight_in_dim] = weight.shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: poids attendu rang 2, reçu {:?}",
+            "{label}: weight expected rank 2, got {:?}",
             weight.shape()
         )));
     };
     let [_, packed_cols] = weight.packed_shape() else {
         return Err(InferError::Dimension(format!(
-            "{label}: packed_shape attendu rang 2, reçu {:?}",
+            "{label}: packed_shape expected rank 2, got {:?}",
             weight.packed_shape()
         )));
     };
@@ -4277,7 +4361,7 @@ fn fast_qmv_u8_dot4(
         128 => &executor.affine_qmv_fast_aligned_u8_gs128_dot4_f32,
         group_size => {
             return Err(InferError::Dimension(format!(
-                "{label}: group_size u8 dot4 non supporté {group_size}"
+                "{label}: unsupported u8 dot4 group_size {group_size}"
             )));
         }
     };
@@ -4314,7 +4398,7 @@ fn test_stacked_affine_varied_u8_group(
         let affine = test_affine_varied_u8_group(out_dim, in_dim, group_size)?;
         let [_, affine_packed_cols] = affine.packed_shape() else {
             return Err(InferError::Dimension(format!(
-                "stacked packed_shape attendu rang 2, reçu {:?}",
+                "stacked packed_shape expected rank 2, got {:?}",
                 affine.packed_shape()
             )));
         };
@@ -4384,17 +4468,11 @@ fn test_stacked_affine_varied_u3_group(
             }
         }
         let scales = (0..out_dim * groups)
-            .map(|index| {
-                bf16_round(
-                    0.0018 + 0.000_04 * ((expert + index + variant) % 17) as f32,
-                )
-            })
+            .map(|index| bf16_round(0.0018 + 0.000_04 * ((expert + index + variant) % 17) as f32))
             .collect::<Vec<_>>();
         let biases = (0..out_dim * groups)
             .map(|index| {
-                bf16_round(
-                    -0.018 + 0.000_5 * ((expert * 3 + index + variant) % 23) as f32,
-                )
+                bf16_round(-0.018 + 0.000_5 * ((expert * 3 + index + variant) % 23) as f32)
             })
             .collect::<Vec<_>>();
         stacked_packed.extend_from_slice(&packed);
@@ -4653,7 +4731,7 @@ fn gather_qmv_u8_values(
         (128, GatherQmvU8Route::Tg256) => &executor.affine_gather_qmv_fast_u8_gs128_tg256_f32,
         (group_size, _) => {
             return Err(InferError::Dimension(format!(
-                "{label}: group_size gather u8 non supporté {group_size}"
+                "{label}: unsupported gather u8 group_size {group_size}"
             )));
         }
     };
@@ -4691,21 +4769,21 @@ fn gather_qmv_u8_values(
 fn assert_bits_equal(left: &[f32], right: &[f32], label: &str) {
     assert_eq!(left.len(), right.len(), "{label}: longueurs");
     for (idx, (a, b)) in left.iter().zip(right.iter()).enumerate() {
-        assert_bits_portable(*a, *b, &|| {
-            format!("{label}: bits divergents à l'index {idx}")
-        });
+        assert_bits_portable(*a, *b, &|| format!("{label}: bits differ at index {idx}"));
     }
 }
 
-/// Pairwise p2 : `out = residual + W·x` doit égaler bit à bit qmv u4 aligné +
-/// `weighted_sum_add_topk(score=1.0)`, et rester proche de la référence CPU.
+/// Pairwise p2: `out = residual + W·x` must equal, bit for bit, aligned qmv u4 +
+/// `weighted_sum_add_topk(score=1.0)`, and stay close to the CPU reference.
 #[cfg(feature = "devtools")]
 #[test]
-#[ignore = "GPU Metal strict : lancer explicitement avec --ignored"]
+#[ignore = "strict Metal GPU: run explicitly with --ignored"]
 fn qmv_u4_residual_matches_two_step_and_cpu() -> Result<()> {
     use crate::runtime_flags::pairwise::{Case, Guard};
     let Some(executor) = test_executor()? else {
-        return Err(InferError::Metal("aucun device Metal pour test strict p2".into()));
+        return Err(InferError::Metal(
+            "no Metal device for strict p2 test".into(),
+        ));
     };
     let _p2 = Guard::set(
         Case {
@@ -4764,15 +4842,17 @@ fn qmv_u4_residual_matches_two_step_and_cpu() -> Result<()> {
     Ok(())
 }
 
-/// Pairwise p2 : dimensions/buffers non éligibles → `Ok(false)` sans encoder
-/// (sortie intacte), et p2 OFF hors harnais même sur une forme éligible.
+/// Pairwise p2: ineligible dimensions/buffers → `Ok(false)` without encoding
+/// (output untouched), and p2 OFF outside the harness even on an eligible shape.
 #[cfg(feature = "devtools")]
 #[test]
-#[ignore = "GPU Metal strict : lancer explicitement avec --ignored"]
+#[ignore = "strict Metal GPU: run explicitly with --ignored"]
 fn qmv_u4_residual_falls_back_without_mutation() -> Result<()> {
     use crate::runtime_flags::pairwise::{Case, Guard};
     let Some(executor) = test_executor()? else {
-        return Err(InferError::Metal("aucun device Metal pour test strict p2".into()));
+        return Err(InferError::Metal(
+            "no Metal device for strict p2 test".into(),
+        ));
     };
     let resolve = |out_dim: usize, in_dim: usize| {
         executor.resolve_linear_weight_buffers(
@@ -4791,8 +4871,9 @@ fn qmv_u4_residual_falls_back_without_mutation() -> Result<()> {
 
     let command_buffer = executor.queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
-    assert!(!executor
-        .encode_qmv_u4_residual_buffers(encoder, &lhs, &eligible, &res, &out, 512, 64)?);
+    assert!(
+        !executor.encode_qmv_u4_residual_buffers(encoder, &lhs, &eligible, &res, &out, 512, 64)?
+    );
     {
         let _p2 = Guard::set(
             Case {
@@ -4819,18 +4900,18 @@ fn qmv_u4_residual_falls_back_without_mutation() -> Result<()> {
     Ok(())
 }
 
-/// Sampler en lignes (tête de la vérification DFlash échantillonnée) : chaque
-/// ligne, à son offset et avec son état (profondeurs répétées comme des sœurs
-/// d'arbre), rend le token du même sampler appelé seul sur la même ligne, et
-/// celui de la référence CPU ; les cases sentinelles autour restent intactes.
-/// Rejoué en encodeur sériel et en encodeur concurrent sous le scope de
-/// barrières de production : les buffers partiels réutilisés entre lignes
-/// n'y tiennent que par les barrières.
+/// Row-wise sampler (head of the sampled DFlash verification): each
+/// row, at its offset and with its state (repeated depths like tree
+/// siblings), returns the token of the same sampler called alone on the same row, and
+/// that of the CPU reference; the sentinel cells around stay untouched.
+/// Replayed in a serial encoder and in a concurrent encoder under the
+/// production barrier scope: the partial buffers reused between rows
+/// hold only thanks to the barriers.
 #[test]
 fn sample_rows_with_states_match_isolated_and_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let vocab = 300_usize;
@@ -4931,8 +5012,8 @@ fn sample_rows_with_states_match_isolated_and_cpu() -> Result<()> {
                             "T={temperature} top_p={top_p} top_k={top_k} seed={seed} \
                              concurrent={concurrent} softcap={softcap:?}"
                         );
-                        assert_eq!(out[row + 1], isolated, "ligne {row} {params}");
-                        assert_eq!(out[row + 1] as usize, cpu, "ligne {row} {params}");
+                        assert_eq!(out[row + 1], isolated, "row {row} {params}");
+                        assert_eq!(out[row + 1] as usize, cpu, "row {row} {params}");
                     }
                 }
             }
@@ -4942,14 +5023,14 @@ fn sample_rows_with_states_match_isolated_and_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "exige un device Metal ; sans poids de modèle"]
+#[ignore = "requires a Metal device; no model weights"]
 #[allow(deprecated)]
 fn legacy_public_preset_api_applies_to_executor(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "SARAGOSSA_TEST_LEGACY_PRESET_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        // Chaque cas démarre avec un état de processus vierge, sans modifier
-        // l'environnement du processus de test ni les autres tests Metal.
+        // Each case starts with a clean process state, without modifying
+        // the test process environment or the other Metal tests.
         for override_name in [
             None,
             Some("SARAGOSSA_RUST_OPT_PROFILE"),
@@ -4983,7 +5064,7 @@ fn legacy_public_preset_api_applies_to_executor(
     let other = std::path::Path::new("models/Qwen3.6-35B-A3B-4bit");
     let before: Vec<_> = std::env::vars_os().collect();
     let initial = MetalExecutor::new()?;
-    // L'application doit aussi être visible depuis un autre thread.
+    // The application must also be visible from another thread.
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let _ = crate::apply_runtime_preset_for_model_dir(model);

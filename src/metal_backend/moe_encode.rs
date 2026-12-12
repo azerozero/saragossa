@@ -1,13 +1,13 @@
-//! Kernels élémentaires Metal du MoE.
+//! Elementary Metal kernels of the MoE.
 
 use super::*;
 
 const TOPK_SOFTMAX_TG_WIDTH: u64 = 32;
-/// Experts maximaux du top-k large (un thread par logit).
+/// Maximum experts of the wide top-k (one thread per logit).
 const TOPK_WIDE_MAX_COUNT: usize = 1024;
 
-/// Kernel de top-k imposé, compilé seulement pour les tests (absent de la
-/// bibliothèque Metal de production).
+/// Forced top-k kernel, compiled only for the tests (absent from the
+/// production Metal library).
 #[cfg(test)]
 pub(super) const TOPK_FORCED_SOURCE: &str = r#"
 #include <metal_stdlib>
@@ -17,8 +17,8 @@ static inline bool topk_better(float value, uint index, float best_value, uint b
     return (value > best_value) || ((value == best_value) && (index < best_index));
 }
 
-// Top-k IMPOSÉ des oracles. Les `topk` experts donnés sont triés comme `topk_softmax_f32` (logit décroissant, indice
-// croissant) puis pondérés par le même softmax restreint.
+// FORCED top-k of the oracles. The given `topk` experts are sorted like `topk_softmax_f32` (logit descending, index
+// ascending) then weighted by the same restricted softmax.
 kernel void topk_softmax_forced_f32(
     device const float* logits [[buffer(0)]],
     device const uint* forced [[buffer(1)]],
@@ -59,12 +59,12 @@ kernel void topk_softmax_forced_f32(
 
 #[cfg(test)]
 thread_local! {
-    /// Experts imposés au PROCHAIN `encode_topk_softmax` de ce thread (oracles :
-    /// routage CPU aux quasi-égalités). Consommés une seule fois.
+    /// Experts forced on the NEXT `encode_topk_softmax` of this thread (oracles:
+    /// CPU routing at near-ties). Consumed only once.
     static FORCED_TOPK: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Impose les experts du prochain top-k softmax encodé sur ce thread.
+/// Forces the experts of the next top-k softmax encoded on this thread.
 #[cfg(test)]
 pub(crate) fn force_next_topk(experts: Vec<u32>) {
     FORCED_TOPK.with(|slot| *slot.borrow_mut() = Some(experts));
@@ -72,18 +72,18 @@ pub(crate) fn force_next_topk(experts: Vec<u32>) {
 
 #[cfg(test)]
 thread_local! {
-    /// Buffer d'indices du dernier top-k encodé sur ce thread (oracles : relecture
-    /// du routage GPU par couche).
+    /// Index buffer of the last top-k encoded on this thread (oracles: read-back
+    /// of the GPU routing per layer).
     static LAST_TOPK_INDICES: std::cell::RefCell<Option<metal::Buffer>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Prend le buffer d'indices du dernier top-k encodé sur ce thread.
+/// Takes the index buffer of the last top-k encoded on this thread.
 #[cfg(test)]
 pub(crate) fn take_last_topk_indices() -> Option<metal::Buffer> {
     LAST_TOPK_INDICES.with(|slot| slot.borrow_mut().take())
 }
 
-/// Vrai si une imposition attend encore d'être consommée.
+/// True if a forcing is still waiting to be consumed.
 #[cfg(test)]
 pub(crate) fn forced_topk_pending() -> bool {
     FORCED_TOPK.with(|slot| slot.borrow().is_some())
@@ -91,7 +91,7 @@ pub(crate) fn forced_topk_pending() -> bool {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "wrappers d'encodage Metal: buffers, dimensions et offsets restent explicites"
+    reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
     pub(super) fn encode_gather_gate_up_swiglu(
@@ -243,20 +243,20 @@ impl MetalExecutor {
         Ok(true)
     }
 
-    /// Fond les deux QMV (gate_proj, up_proj) + le swiglu du **shared-expert**
-    /// (single-row, batch=1) en UN dispatch via
-    /// `affine_gate_up_swiglu_fast_*`. Remplace 2 QMV série + 1 swiglu par un seul
-    /// micro-kernel (tranche 3 : le shared-expert est le poste latence-bound du
-    /// MoE). Écrit `silu(gate·x)·(up·x)` dans `output_buffer [out_dim]`.
+    /// Fuses the two QMVs (gate_proj, up_proj) + the swiglu of the **shared-expert**
+    /// (single-row, batch=1) into ONE dispatch through
+    /// `affine_gate_up_swiglu_fast_*`. Replaces 2 serial QMVs + 1 swiglu with a single
+    /// micro-kernel (slice 3: the shared-expert is the latency-bound item of the
+    /// MoE). Writes `silu(gate·x)·(up·x)` into `output_buffer [out_dim]`.
     ///
-    /// Renvoie `Ok(false)` (l'appelant garde le chemin 3-dispatch, résultat
-    /// inchangé) si `gate`/`up` ne sont pas tous deux `AffineQuantized` fast
-    /// (u4/gs64 ou u8/gs64|gs128) avec `in_dim % 512 == 0` et des dimensions
-    /// identiques.
+    /// Returns `Ok(false)` (the caller keeps the 3-dispatch path, result
+    /// unchanged) if `gate`/`up` are not both fast `AffineQuantized`
+    /// (u4/gs64 or u8/gs64|gs128) with `in_dim % 512 == 0` and identical
+    /// dimensions.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si l'encodage échoue.
+    /// Returns an error if a dimension overflows or if the encoding fails.
     pub(crate) fn encode_gate_up_swiglu_fast(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -299,7 +299,7 @@ impl MetalExecutor {
         let out_dim = *gate_out;
         let groups = in_dim
             .checked_div(gate_group_size)
-            .ok_or_else(|| InferError::Metal("shared gate/up group_size nul".to_string()))?;
+            .ok_or_else(|| InferError::Metal("shared gate/up group_size is zero".to_string()))?;
         let dims = [
             checked_u32(out_dim, "shared gate/up out_dim")?,
             checked_u32(in_dim, "shared gate/up in_dim")?,
@@ -378,11 +378,11 @@ impl MetalExecutor {
         )
     }
 
-    /// Variante en lignes du gate+up+SwiGLU fusionné de l'expert partagé : les
-    /// kernels `affine_gate_up_swiglu_fast_*` indexent déjà la ligne par
-    /// `tile.x` (entrée `[rows, in_dim]`, sortie `[rows, out_dim]`), seule la
-    /// grille change. Un threadgroup par ligne relit les poids : la rentabilité
-    /// face au qmm2/skinny dépend de `rows` (mesuré par l'appelant).
+    /// Row-wise variant of the fused gate+up+SwiGLU of the shared expert: the
+    /// `affine_gate_up_swiglu_fast_*` kernels already index the row by
+    /// `tile.x` (input `[rows, in_dim]`, output `[rows, out_dim]`), only the
+    /// grid changes. One threadgroup per row re-reads the weights: the benefit
+    /// against qmm2/skinny depends on `rows` (measured by the caller).
     pub(crate) fn encode_gate_up_swiglu_fast_buffers_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -395,7 +395,7 @@ impl MetalExecutor {
     ) -> Result<bool> {
         if rows == 0 {
             return Err(InferError::Dimension(
-                "gate/up partagé en lignes: batch vide".to_string(),
+                "row-wise shared gate/up: empty batch".to_string(),
             ));
         }
         let (
@@ -494,7 +494,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "fusion QMV shared gate_proj + gate scalaire"
+        reason = "QMV fusion of shared gate_proj + scalar gate"
     )]
     pub(crate) fn encode_qmv_plus_shared_gate_fast_buffers(
         &self,
@@ -594,7 +594,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "fusion shared-expert: deux projections + gate scalaire"
+        reason = "shared-expert fusion: two projections + scalar gate"
     )]
     pub(crate) fn encode_gate_up_swiglu_shared_gate_fast_buffers(
         &self,
@@ -721,13 +721,13 @@ impl MetalExecutor {
         Ok(true)
     }
 
-    /// Wrapper per-op (commit + readback) du fusé gate+up+swiglu shared-expert, pour
-    /// la validation différentielle isolée (==CPU). Renvoie `silu(gate·x)·(up·x)`.
+    /// Per-op wrapper (commit + readback) of the fused gate+up+swiglu shared-expert, for
+    /// the isolated differential validation (==CPU). Returns `silu(gate·x)·(up·x)`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'entrée n'est pas batch=1, si gate/up ne sont pas
-    /// fast-éligibles, ou si l'encodage/lecture échoue.
+    /// Returns an error if the input is not batch=1, if gate/up are not
+    /// fast-eligible, or if the encoding/read fails.
     #[cfg(test)]
     pub(crate) fn gate_up_swiglu_fast(
         &self,
@@ -738,7 +738,7 @@ impl MetalExecutor {
         let (batch, in_dim) = input.as_matrix()?;
         if batch != 1 {
             return Err(InferError::Dimension(format!(
-                "gate_up_swiglu_fast attend batch=1, reçu {batch}"
+                "gate_up_swiglu_fast expects batch=1, got {batch}"
             )));
         }
         let out_dim = linear_out_dim(gate.weight())?;
@@ -756,7 +756,7 @@ impl MetalExecutor {
         )? {
             encoder.end_encoding();
             return Err(InferError::Config(
-                "gate_up_swiglu_fast: gate/up non fast-éligibles".to_string(),
+                "gate_up_swiglu_fast: gate/up not fast-eligible".to_string(),
             ));
         }
         encoder.end_encoding();
@@ -788,11 +788,11 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, &self.weighted_sum_topk_f32, out_dim)
     }
 
-    /// Applique l'échelle de l'expert sélectionné à chaque score top-k.
+    /// Applies the scale of the selected expert to each top-k score.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le nombre de scores dépasse les dimensions Metal.
+    /// Returns an error if the number of scores exceeds the Metal dimensions.
     pub(super) fn encode_scale_topk_scores(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -867,10 +867,10 @@ impl MetalExecutor {
         )
     }
 
-    /// Combine groupé par ligne : résiduel + somme pondérée des `topk_per_row`
-    /// slots de la ligne, plus, si `shared = Some((shared_down, shared_gate))`,
-    /// l'expert partagé `shared_down[row] * sigmoid(shared_gate[row])` dans le
-    /// même dispatch (expression du combine mono-ligne).
+    /// Row-grouped combine: residual + weighted sum of the `topk_per_row`
+    /// slots of the row, plus, if `shared = Some((shared_down, shared_gate))`,
+    /// the shared expert `shared_down[row] * sigmoid(shared_gate[row])` in the
+    /// same dispatch (expression of the single-row combine).
     pub(super) fn encode_weighted_sum_add_grouped_topk_shared(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -890,8 +890,8 @@ impl MetalExecutor {
             checked_u32(out_dim, "weighted grouped add out_dim")?,
             u32::from(shared.is_some()),
         ];
-        // NOTE: sans partagé, le kernel ne lit pas les buffers 5 et 6 ; le
-        // résiduel y est lié pour que tous les arguments restent liés.
+        // NOTE: without a shared expert, the kernel does not read buffers 5 and 6; the
+        // residual is bound there so that all arguments stay bound.
         let (shared_buffer, shared_gate_buffer) =
             shared.unwrap_or((residual_buffer, residual_buffer));
         encoder.set_compute_pipeline_state(&self.weighted_sum_add_grouped_topk_f32);
@@ -974,7 +974,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "fusion MoE down_proj + somme top-k + shared expert"
+        reason = "MoE fusion of down_proj + top-k sum + shared expert"
     )]
     pub(crate) fn encode_gather_down_weighted_shared_u8_gs64(
         &self,
@@ -1078,7 +1078,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if rows == 0 || row_dim == 0 {
             return Err(InferError::Dimension(format!(
-                "sigmoid scaled rows invalide rows={rows}, row_dim={row_dim}"
+                "sigmoid scaled rows invalid rows={rows}, row_dim={row_dim}"
             )));
         }
         let len = checked_len(rows, row_dim, "sigmoid scaled rows len")?;
@@ -1112,7 +1112,7 @@ impl MetalExecutor {
         if let Some(forced) = FORCED_TOPK.with(|slot| slot.borrow_mut().take()) {
             if forced.len() != topk || forced.iter().any(|&e| e as usize >= count) {
                 return Err(InferError::Dimension(format!(
-                    "top-k imposé {forced:?} incompatible (k={topk}, experts={count})"
+                    "forced top-k {forced:?} incompatible (k={topk}, experts={count})"
                 )));
             }
             let forced_buffer = self.buffer_from_slice(&forced, "topk_forced")?;
@@ -1133,8 +1133,8 @@ impl MetalExecutor {
         ];
         let parallel = topk_parallel_enabled();
         let fast_topk8 = topk8_fast_enabled() && count == 256 && topk == 8;
-        // Au-delà de 256 experts, un thread par logit : le kernel parallèle à 32
-        // threads balaie les logits en série (47 µs à 512 / top-10).
+        // Beyond 256 experts, one thread per logit: the 32-thread parallel kernel
+        // sweeps the logits serially (47 µs at 512 / top-10).
         let wide = topk_wide_enabled()
             && count > 256
             && count <= TOPK_WIDE_MAX_COUNT
@@ -1185,13 +1185,13 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encode le top-k du routeur sigmoïde flint (kernel jumeau de
-    /// `topk_softmax_f32`) : sélection sur `sigmoid(logit)`, poids renormalisés
-    /// par la somme des scores retenus. Le softmax n'est pas touché.
+    /// Encodes the top-k of the flint sigmoid router (twin kernel of
+    /// `topk_softmax_f32`): selection on `sigmoid(logit)`, weights renormalized
+    /// by the sum of the retained scores. The softmax is untouched.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `topk` est invalide ou si une dimension déborde.
+    /// Returns an error if `topk` is invalid or if a dimension overflows.
     pub(crate) fn encode_topk_sigmoid(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1221,10 +1221,10 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Microbench isolé du kernel top-k decode (router 256 -> top-8).
+    /// Isolated microbench of the decode top-k kernel (router 256 -> top-8).
     ///
-    /// Encode plusieurs dispatchs dans un seul command buffer : le temps mesuré
-    /// est le wait GPU du paquet, pas l'encode CPU par dispatch.
+    /// Encodes several dispatches in a single command buffer: the measured time
+    /// is the GPU wait of the batch, not the per-dispatch CPU encode.
     pub(crate) fn profile_topk_softmax_kernel(
         &self,
         count: usize,
@@ -1232,7 +1232,9 @@ impl MetalExecutor {
         iters: usize,
     ) -> Result<String> {
         if iters == 0 {
-            return Err(InferError::Dimension("topk bench iters nul".to_string()));
+            return Err(InferError::Dimension(
+                "topk bench iters is zero".to_string(),
+            ));
         }
         let logits: Vec<f32> = (0..count)
             .map(|idx| {
@@ -1299,7 +1301,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(format!(
-                "topk rows invalide rows={rows}, count={count}, topk={topk}"
+                "topk rows invalid rows={rows}, count={count}, topk={topk}"
             )));
         }
         ensure_valid_top_k(topk, count)?;
@@ -1317,16 +1319,16 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, &self.topk_softmax_rows_f32, rows)
     }
 
-    /// Top-k softmax en lignes de la vérification MoE : une ligne par
-    /// threadgroup avec le kernel parallèle du mono (`topk8_softmax_256`) quand
-    /// 256 experts / top-8 et `SARAGOSSA_RUST_TOPK8_FAST` actif, sinon le kernel
-    /// générique un thread par ligne. Le prefill garde
+    /// Row-wise top-k softmax of the MoE verification: one row per
+    /// threadgroup with the parallel kernel of the single-row path (`topk8_softmax_256`) when
+    /// 256 experts / top-8 and `SARAGOSSA_RUST_TOPK8_FAST` is active, otherwise the
+    /// generic one-thread-per-row kernel. The prefill keeps
     /// [`Self::encode_topk_softmax_rows`].
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde, ou, via le repli
-    /// [`Self::encode_topk_softmax_rows`], si `rows` est nul ou `topk` invalide.
+    /// Returns an error if a dimension overflows, or, through the fallback
+    /// [`Self::encode_topk_softmax_rows`], if `rows` is zero or `topk` invalid.
     pub(super) fn encode_topk_softmax_verify_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1367,13 +1369,13 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Top-k du routeur sigmoïde flint sur `rows` lignes (prefill), jumeau de
+    /// Top-k of the flint sigmoid router over `rows` rows (prefill), twin of
     /// [`Self::encode_topk_softmax_rows`].
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `rows` est nul, si `topk` est invalide ou si une
-    /// dimension déborde.
+    /// Returns an error if `rows` is zero, if `topk` is invalid or if a
+    /// dimension overflows.
     pub(super) fn encode_topk_sigmoid_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1386,7 +1388,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(
-                "topk sigmoïde sans ligne".to_string(),
+                "sigmoid topk without rows".to_string(),
             ));
         }
         ensure_valid_top_k(topk, count)?;

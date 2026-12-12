@@ -201,7 +201,7 @@ fn linear_attention_rejects_incompatible_heads() {
 fn linear_attention_resident_metal_matches_cpu_cached_sequence() -> Result<()> {
     let executor = match crate::MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let config = test_config();
@@ -244,7 +244,7 @@ fn linear_attention_resident_metal_matches_cpu_cached_sequence() -> Result<()> {
 fn linear_attention_batch_resident_dk128_matches_cpu_cached_sequence() -> Result<()> {
     let executor = match crate::MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let config = test_config_dk128();

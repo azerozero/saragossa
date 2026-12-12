@@ -2589,7 +2589,9 @@ mod tests {
                 ));
                 match model.with_metal_runtime() {
                     Ok(model) => Ok(Some(model)),
-                    Err(InferError::Metal(message)) if message.contains("aucun device") => Ok(None),
+                    Err(InferError::Metal(message)) if message.contains("no Metal device") => {
+                        Ok(None)
+                    }
                     Err(error) => Err(error),
                 }
             }

@@ -1,4 +1,4 @@
-//! Gardes de formes des kernels full-attn Metal.
+//! Shape guards for the Metal full-attn kernels.
 
 use super::*;
 
@@ -29,7 +29,7 @@ pub(super) struct TailMoeSharedShape<'a> {
 impl MetalExecutor {
     #[expect(
         clippy::too_many_arguments,
-        reason = "validation tail MoE: tenseurs, poids et top-k restent explicites"
+        reason = "MoE tail validation: tensors, weights and top-k stay explicit"
     )]
     pub(super) fn check_tail_moe_shapes<'a>(
         &self,
@@ -47,7 +47,7 @@ impl MetalExecutor {
         let (context_batch, context_dim) = context.as_matrix()?;
         if batch != 1 || context_batch != 1 {
             return Err(InferError::Dimension(format!(
-                "tail MoE Metal attend batch=1, reçu residual={batch}, context={context_batch}"
+                "MoE tail Metal expects batch=1, got residual={batch}, context={context_batch}"
             )));
         }
         let o_out_dim = linear_out_dim(o_proj.weight())?;
@@ -61,7 +61,7 @@ impl MetalExecutor {
             [1, dim] if *dim == hidden_dim => post_norm,
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "tail MoE norm attendu [{hidden_dim}], reçu {shape:?}"
+                    "MoE tail norm expected [{hidden_dim}], got {shape:?}"
                 )))
             }
         };
@@ -100,7 +100,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "validation tail MoE shared: tenseurs, poids et top-k restent explicites"
+        reason = "MoE shared tail validation: tensors, weights and top-k stay explicit"
     )]
     pub(super) fn check_tail_moe_shared_shapes<'a>(
         &self,
@@ -121,7 +121,7 @@ impl MetalExecutor {
         let (context_batch, context_dim) = context.as_matrix()?;
         if batch != 1 || context_batch != 1 {
             return Err(InferError::Dimension(format!(
-                "tail MoE shared Metal attend batch=1, reçu residual={batch}, context={context_batch}"
+                "MoE shared tail Metal expects batch=1, got residual={batch}, context={context_batch}"
             )));
         }
         let o_out_dim = linear_out_dim(o_proj.weight())?;
@@ -135,7 +135,7 @@ impl MetalExecutor {
             [1, dim] if *dim == hidden_dim => post_norm,
             shape => {
                 return Err(InferError::Dimension(format!(
-                    "tail MoE shared norm attendu [{hidden_dim}], reçu {shape:?}"
+                    "MoE shared tail norm expected [{hidden_dim}], got {shape:?}"
                 )))
             }
         };
@@ -168,7 +168,7 @@ impl MetalExecutor {
         let shared_gate_out_dim = linear_out_dim(shared_gate.weight())?;
         if shared_gate_out_dim != 1 {
             return Err(InferError::Dimension(format!(
-                "tail shared gate sort {shared_gate_out_dim}, attendu 1"
+                "shared tail gate outputs {shared_gate_out_dim}, expected 1"
             )));
         }
         let shared_inter_dim = linear_out_dim(shared_gate_proj.weight())?;
@@ -201,8 +201,8 @@ impl MetalExecutor {
     }
 }
 
-/// Les réductions d'attention supposent un nombre fixe de simdgroups.
-/// Refuser un pipeline trop petit, sans réduire silencieusement la grille.
+/// Attention reductions assume a fixed number of simdgroups.
+/// Reject a pipeline that is too small instead of silently shrinking the grid.
 pub(crate) fn check_threadgroup_size(
     pipeline: &metal::ComputePipelineStateRef,
     threads: u64,
@@ -211,7 +211,7 @@ pub(crate) fn check_threadgroup_size(
     let limit = pipeline.max_total_threads_per_threadgroup();
     if threads > limit {
         return Err(InferError::Metal(format!(
-            "{label}: {threads} threads requis, limite du pipeline {limit}"
+            "{label}: {threads} threads required, pipeline limit {limit}"
         )));
     }
     Ok(())

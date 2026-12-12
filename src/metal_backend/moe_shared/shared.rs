@@ -1,4 +1,4 @@
-//! Encodage Metal du MoE routed avec expert partagé.
+//! Metal encoding of the routed MoE with a shared expert.
 
 use super::*;
 
@@ -41,20 +41,20 @@ impl MoeSharedBufferEncodeContext<'_> {
 const MOE_SLOT_ORDER_MIN_ROWS: usize = 256;
 
 impl MetalExecutor {
-    /// Encode le MoE routé + shared-expert dans un encoder PARTAGÉ, résultat dans
-    /// `output_buffer` (RÉSIDENT, pas de commit/readback). `residual = Some(buf)`
-    /// fusionne `buf + MoE` via `weighted_sum_add` (résiduel `attention_state` de
-    /// l'orchestration 1c) ; `None` reproduit le per-op (`weighted_sum`).
+    /// Encodes the routed MoE + shared expert into a SHARED encoder, result in
+    /// `output_buffer` (RESIDENT, no commit/readback). `residual = Some(buf)`
+    /// fuses `buf + MoE` via `weighted_sum_add` (the `attention_state` residual of
+    /// the 1c orchestration); `None` reproduces the per-op path (`weighted_sum`).
     ///
-    /// Cœur extrait de [`Self::moe_gated_router_topk_shared`] (désormais wrapper,
-    /// per-op bit-identique). Réutilisé pour chaîner une couche sans commit.
+    /// Core extracted from [`Self::moe_gated_router_topk_shared`] (now a wrapper,
+    /// bit-identical per-op). Reused to chain a layer without a commit.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incompatible ou si un dispatch échoue.
+    /// Returns an error if a dimension is incompatible or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des poids MoE (routeur + experts + shared-expert)"
+        reason = "mirror of the MoE weights (router + experts + shared expert)"
     )]
     pub(crate) fn encode_moe_shared(
         &self,
@@ -98,7 +98,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != shape.expert_count {
             return Err(InferError::Dimension(format!(
-                "routeur MoE shared sort {router_out_dim}, attendu {}",
+                "MoE shared router outputs {router_out_dim}, expected {}",
                 shape.expert_count
             )));
         }
@@ -127,7 +127,7 @@ impl MetalExecutor {
             swiglu_label: "moe shared swiglu",
         };
         self.encode_moe_shared_routed_phase(&mut routed_phase)?;
-        // Résiduel optionnel : Some → attention_state + MoE (fusion 1c), None → MoE seul (per-op).
+        // Optional residual: Some -> attention_state + MoE (1c fusion), None -> MoE alone (per-op).
         match residual {
             Some(residual_buffer) => self.encode_weighted_sum_add_topk(
                 encoder,
@@ -161,21 +161,21 @@ impl MetalExecutor {
         )
     }
 
-    /// Encode le MoE routed + shared complet (poids résolus) dans un encoder partagé.
+    /// Encodes the full routed + shared MoE (resolved weights) into a shared encoder.
     ///
-    /// Chemin chaud du decode résident. Par défaut le réordonnancement
-    /// routed‖shared s'applique (voir doc de module) ; sinon déroulé
-    /// séquentiel routed puis shared, même résultat. `residual = Some(buf)`
-    /// fusionne `buf + MoE` dans le combine (résiduel attention de
-    /// l'orchestration 1c) ; `None` reproduit le per-op (`weighted_sum` puis
-    /// ajout shared).
+    /// Hot path of resident decode. By default the routed||shared reordering
+    /// applies (see module doc); otherwise routed then shared run
+    /// sequentially, with the same result. `residual = Some(buf)` fuses
+    /// `buf + MoE` into the combine (attention residual of the 1c
+    /// orchestration); `None` reproduces the per-op path (`weighted_sum` then
+    /// shared add).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est incompatible ou si un dispatch échoue.
+    /// Returns an error if a dimension is incompatible or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des poids MoE résolus (routeur + experts + shared-expert)"
+        reason = "mirror of the resolved MoE weights (router + experts + shared expert)"
     )]
     pub(crate) fn encode_moe_shared_buffers(
         &self,
@@ -217,20 +217,20 @@ impl MetalExecutor {
         }
     }
 
-    /// Encode le MoE shared pour `rows` tokens (prefill, light-batch).
+    /// Encodes the shared MoE for `rows` tokens (prefill, light-batch).
     ///
-    /// Variante batchée sans recouvrement ni fusions mono-token : gating par
-    /// ligne (`topk_softmax_rows`), gathers sur `rows × top_k` slots, combine
-    /// groupé par ligne puis ajout shared par ligne. `rows == 1` délègue au
-    /// chemin mono-token.
+    /// Batched variant without the overlap or the single-token fusions: per-row
+    /// gating (`topk_softmax_rows`), gathers over `rows x top_k` slots, combine
+    /// grouped per row then a per-row shared add. `rows == 1` delegates to the
+    /// single-token path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `rows == 0`, si une dimension est incompatible
-    /// ou si un dispatch échoue.
+    /// Returns an error if `rows == 0`, if a dimension is incompatible
+    /// or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror batché des poids MoE (routeur + experts + shared-expert)"
+        reason = "batched mirror of the MoE weights (router + experts + shared expert)"
     )]
     pub(crate) fn encode_moe_shared_buffers_rows(
         &self,
@@ -246,12 +246,12 @@ impl MetalExecutor {
     ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(
-                "MoE shared rows: batch vide".to_string(),
+                "MoE shared rows: empty batch".to_string(),
             ));
         }
         if rows == 1 {
-            // Le chemin mono-token porte les fusions et le recouvrement
-            // routed‖shared : y déléguer garde rows=1 identique au decode résident.
+            // The single-token path carries the fusions and the routed||shared
+            // overlap: delegating to it keeps rows=1 identical to resident decode.
             return self.encode_moe_shared_buffers(
                 encoder,
                 owned_buffers,
@@ -291,7 +291,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != expert_count {
             return Err(InferError::Dimension(format!(
-                "routeur MoE shared rows sort {router_out_dim}, attendu {expert_count}"
+                "MoE shared rows router outputs {router_out_dim}, expected {expert_count}"
             )));
         }
         self.encode_topk_softmax_rows(
@@ -344,24 +344,24 @@ impl MetalExecutor {
         )
     }
 
-    /// Queue MoE shared de la vérification résidente en lignes (`rows` petits).
+    /// Shared MoE tail of the resident row verification (small `rows`).
     ///
-    /// Reprend la structure du mono-ligne au lieu du chemin batché générique
-    /// du prefill : top-k parallèle par ligne, gate+up+SwiGLU partagé fusionné
-    /// (jusqu'à [`crate::runtime_flags::moe_verify_shared_fused_max_rows`]
-    /// lignes) et combine résiduel + routé + partagé en un dispatch, soit
-    /// 8 dispatches par couche au lieu de 11. Niveaux de
-    /// [`crate::runtime_flags::moe_verify_tail_level`] : 0 délègue à
-    /// [`Self::encode_moe_shared_buffers_rows`]. `rows == 1` délègue au
-    /// mono-ligne.
+    /// Reuses the single-row structure instead of the generic batched prefill
+    /// path: per-row parallel top-k, fused shared gate+up+SwiGLU (up to
+    /// [`crate::runtime_flags::moe_verify_shared_fused_max_rows`] rows) and a
+    /// one-dispatch combine of residual + routed + shared, so 8 dispatches per
+    /// layer instead of 11. Levels of
+    /// [`crate::runtime_flags::moe_verify_tail_level`]: 0 delegates to
+    /// [`Self::encode_moe_shared_buffers_rows`]. `rows == 1` delegates to the
+    /// single-row path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `rows == 0`, si une dimension est incompatible
-    /// ou si un dispatch échoue.
+    /// Returns an error if `rows == 0`, if a dimension is incompatible
+    /// or if a dispatch fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror batché des poids MoE (routeur + experts + shared-expert)"
+        reason = "batched mirror of the MoE weights (router + experts + shared expert)"
     )]
     pub(crate) fn encode_moe_shared_buffers_verify_rows(
         &self,
@@ -416,7 +416,7 @@ impl MetalExecutor {
         )?;
         if router_out_dim != expert_count {
             return Err(InferError::Dimension(format!(
-                "routeur MoE shared verify rows sort {router_out_dim}, attendu {expert_count}"
+                "MoE shared verify rows router outputs {router_out_dim}, expected {expert_count}"
             )));
         }
         self.encode_topk_softmax_verify_rows(
@@ -429,7 +429,7 @@ impl MetalExecutor {
             top_k,
         )?;
         if level == 1 {
-            // Ablation : top-k seul, le reste suit le chemin batché générique.
+            // Ablation: top-k only, the rest follows the generic batched path.
             let mut routed_phase = MoeRoutedSharedPhase {
                 encoder,
                 owned_buffers,
@@ -469,8 +469,8 @@ impl MetalExecutor {
             );
         }
 
-        // Ordre du mono : gate/up routé, gate scalaire et gate/up partagés,
-        // puis down routé, down partagé, combine.
+        // Single-row order: routed gate/up, scalar gate and shared gate/up,
+        // then routed down, shared down, combine.
         let mut routed_phase = MoeRoutedSharedPhase {
             encoder,
             owned_buffers,
@@ -533,7 +533,7 @@ impl MetalExecutor {
         )?;
         if projected_gate_dim != 1 {
             return Err(InferError::Dimension(format!(
-                "shared gate verify rows Metal sort {projected_gate_dim}, attendu 1"
+                "shared gate verify rows Metal outputs {projected_gate_dim}, expected 1"
             )));
         }
         let shared_fused = rows <= crate::runtime_flags::moe_verify_shared_fused_max_rows()
@@ -604,7 +604,7 @@ impl MetalExecutor {
         )?;
         if projected_shared_down_dim != out_dim {
             return Err(InferError::Dimension(format!(
-                "shared expert verify rows down sort {projected_shared_down_dim}, attendu {out_dim}"
+                "shared expert verify rows down outputs {projected_shared_down_dim}, expected {out_dim}"
             )));
         }
         self.encode_weighted_sum_add_grouped_topk_shared(

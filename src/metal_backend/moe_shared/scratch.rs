@@ -1,13 +1,13 @@
-//! Allocation des scratch GPU des chemins MoE shared et routed.
+//! Allocation of the GPU scratch for the shared and routed MoE paths.
 
 use super::*;
 
 impl MetalExecutor {
-    /// Alloue (ou récupère mémoïsés) les scratch du MoE routed-only.
+    /// Allocates (or fetches, memoized) the scratch of the routed-only MoE.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une taille déborde ou si l'allocation Metal échoue.
+    /// Returns an error if a size overflows or if the Metal allocation fails.
     pub(super) fn allocate_moe_routed_scratch(
         &self,
         top_k: usize,
@@ -38,11 +38,11 @@ impl MetalExecutor {
         })
     }
 
-    /// Alloue les scratch du MoE routed-only batché.
+    /// Allocates the scratch of the batched routed-only MoE.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une taille déborde ou si l'allocation Metal échoue.
+    /// Returns an error if a size overflows or if the Metal allocation fails.
     pub(super) fn allocate_moe_routed_rows_scratch(
         &self,
         rows: usize,
@@ -78,11 +78,11 @@ impl MetalExecutor {
         })
     }
 
-    /// Alloue (ou récupère mémoïsés) les scratch du MoE shared mono-token.
+    /// Allocates (or fetches, memoized) the scratch of the single-token shared MoE.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une taille déborde ou si l'allocation Metal échoue.
+    /// Returns an error if a size overflows or if the Metal allocation fails.
     pub(in super::super) fn allocate_moe_shared_scratch(
         &self,
         top_k: usize,
@@ -119,11 +119,11 @@ impl MetalExecutor {
         })
     }
 
-    /// Alloue (ou récupère mémoïsés) les scratch du MoE shared batché.
+    /// Allocates (or fetches, memoized) the scratch of the batched shared MoE.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une taille déborde ou si l'allocation Metal échoue.
+    /// Returns an error if a size overflows or if the Metal allocation fails.
     pub(in super::super) fn allocate_moe_shared_rows_scratch(
         &self,
         rows: usize,

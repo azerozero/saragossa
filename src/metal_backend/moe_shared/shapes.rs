@@ -1,13 +1,13 @@
-//! Validation des formes des poids MoE shared et routed.
+//! Shape validation of the shared and routed MoE weights.
 
 use super::*;
 
 impl MetalExecutor {
-    /// Valide les poids linéaires d'un MoE shared non résolu.
+    /// Validates the linear weights of an unresolved shared MoE.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension diverge ou si un poids porte un biais.
+    /// Returns an error if a dimension diverges or if a weight carries a bias.
     pub(super) fn check_moe_shared_linear_shapes<'a>(
         &self,
         in_dim: usize,
@@ -23,7 +23,7 @@ impl MetalExecutor {
         ensure_valid_top_k(top_k, expert_count)?;
         if expert_count != experts.len() {
             return Err(InferError::Dimension(format!(
-                "routeur MoE shared experts={expert_count}, poids experts={}",
+                "MoE shared router experts={expert_count}, expert weights={}",
                 experts.len()
             )));
         }
@@ -48,7 +48,7 @@ impl MetalExecutor {
         let shared_gate_out_dim = linear_out_dim(shared_gate.weight())?;
         if shared_gate_out_dim != 1 {
             return Err(InferError::Dimension(format!(
-                "shared gate sort {shared_gate_out_dim}, attendu 1"
+                "shared gate outputs {shared_gate_out_dim}, expected 1"
             )));
         }
         let shared_inter_dim = linear_out_dim(shared_gate_proj.weight())?;
@@ -78,11 +78,11 @@ impl MetalExecutor {
         })
     }
 
-    /// Valide la cohérence dimensionnelle routeur/experts d'un MoE routed-only.
+    /// Validates the dimensional consistency of router and experts of a routed-only MoE.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `top_k` est invalide ou si une dimension diverge.
+    /// Returns an error if `top_k` is invalid or if a dimension diverges.
     pub(in super::super) fn check_moe_routed_buffer_shapes(
         &self,
         in_dim: usize,
@@ -93,7 +93,7 @@ impl MetalExecutor {
         ensure_valid_top_k(top_k, expert_count)?;
         if expert_count != weights.stacked.gate.experts {
             return Err(InferError::Dimension(format!(
-                "routeur MoE routed experts={expert_count}, poids experts={}",
+                "MoE routed router experts={expert_count}, expert weights={}",
                 weights.stacked.gate.experts
             )));
         }
@@ -120,14 +120,14 @@ impl MetalExecutor {
         })
     }
 
-    /// Valide routeur, experts empilés et shared expert ; renvoie les dimensions.
+    /// Validates router, stacked experts and shared expert; returns the dimensions.
     ///
-    /// Le gate shared doit sortir un scalaire (out_dim = 1) et le down du
-    /// shared expert doit rejoindre `out_dim` des experts routés.
+    /// The shared gate must output a scalar (out_dim = 1) and the down of the
+    /// shared expert must match `out_dim` of the routed experts.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `top_k` est invalide ou si une dimension diverge.
+    /// Returns an error if `top_k` is invalid or if a dimension diverges.
     pub(in super::super) fn check_moe_shared_buffer_shapes(
         &self,
         in_dim: usize,
@@ -138,7 +138,7 @@ impl MetalExecutor {
         ensure_valid_top_k(top_k, expert_count)?;
         if expert_count != weights.stacked.gate.experts {
             return Err(InferError::Dimension(format!(
-                "routeur MoE shared experts={expert_count}, poids experts={}",
+                "MoE shared router experts={expert_count}, expert weights={}",
                 weights.stacked.gate.experts
             )));
         }
@@ -161,7 +161,7 @@ impl MetalExecutor {
         let shared_gate_out_dim = self.linear_weight_out_dim(&weights.shared_gate);
         if shared_gate_out_dim != 1 {
             return Err(InferError::Dimension(format!(
-                "shared gate sort {shared_gate_out_dim}, attendu 1"
+                "shared gate outputs {shared_gate_out_dim}, expected 1"
             )));
         }
         let shared_inter_dim = self.linear_weight_out_dim(&weights.shared_gate_proj);

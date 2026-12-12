@@ -1,33 +1,33 @@
-//! État GPU résident pour le decode « 1 token = 1 command buffer ».
+//! Resident GPU state for "1 token = 1 command buffer" decode.
 //!
-//! Fondation de la tranche 1b/1c du decode résident. Le decode actuel fait un
-//! `commit`+`wait`+readback par opération (~80-120 syncs/token,
-//! `wait_us` ≈ 91 % du temps/token mesuré) : le CPU et le GPU ne se recouvrent
-//! jamais. Le chemin résident vise un seul command buffer par token, les
-//! tenseurs intermédiaires restant **GPU-résidents**, avec une unique lecture
-//! CPU à la fin (l'id du token).
+//! Foundation of slice 1b/1c of resident decode. The current decode does one
+//! `commit`+`wait`+readback per operation (~80-120 syncs/token,
+//! `wait_us` ≈ 91 % of the measured time/token): the CPU and the GPU never
+//! overlap. The resident path aims for a single command buffer per token, with
+//! intermediate tensors staying **GPU-resident** and a single CPU read
+//! at the end (the token id).
 //!
-//! Ce module isole la **discipline d'ownership/liveness des buffers Metal** hors
-//! du module `metal_backend` et la verrouille par des tests différentiels.
-//! Il répond à trois réserves de la revue Codex :
-//!  - **(B) aliasing scratch.** `MetalExecutor::scratch_buffer` renvoie le MÊME
-//!    `MTLBuffer` par label (`metal_backend`) → aliasing silencieux si deux
-//!    tenseurs vivants partagent un label. Ici le scratch est **à bail**
-//!    ([`ScratchLease`]) : deux bails vivants ne partagent JAMAIS de buffer ;
-//!    seuls des bails à liveness disjointe réutilisent. La poignée scratch est
-//!    `&GpuTensor` empruntée au bail → le borrow-checker interdit d'encoder une
-//!    op après la libération du scratch (pas de clobber d'un buffer rendu au
-//!    pool alors que le GPU le référence encore).
-//!  - **(C) concurrence.** Un [`DecodeResidentState`] = UN decode ; jamais
-//!    partagé entre deux decodes simultanés. La sérialisation des decodes est
-//!    garantie côté reti (un seul decode LLM actif à la fois) ; ici l'état est
-//!    volontairement conçu pour vivre comme local de la session de génération.
-//!  - **(D) état résident clonable sans aliasing.** Pas d'impl `Clone` : comme
-//!    `LinearAttentionCache` (qui met son état Metal à `None` au clone), un état
-//!    résident GPU est lié à une session et ne doit jamais être aliasé par copie.
+//! This module isolates the **ownership/liveness discipline of Metal buffers** out of
+//! the `metal_backend` module and locks it down with differential tests.
+//! It answers three reservations from the Codex review:
+//!  - **(B) scratch aliasing.** `MetalExecutor::scratch_buffer` returns the SAME
+//!    `MTLBuffer` per label (`metal_backend`), so two live
+//!    tensors sharing a label alias silently. Here the scratch is **leased**
+//!    ([`ScratchLease`]): two live leases NEVER share a buffer;
+//!    only leases with disjoint liveness reuse one. The scratch handle is
+//!    a `&GpuTensor` borrowed from the lease, so the borrow checker forbids encoding an
+//!    op after the scratch is released (no clobbering of a buffer returned to the
+//!    pool while the GPU still references it).
+//!  - **(C) concurrency.** A [`DecodeResidentState`] = ONE decode; never
+//!    shared between two simultaneous decodes. Serialization of decodes is
+//!    guaranteed on the reti side (one active LLM decode at a time); here the state is
+//!    deliberately designed to live as a local of the generation session.
+//!  - **(D) resident state cloneable without aliasing.** No `Clone` impl: like
+//!    `LinearAttentionCache` (which sets its Metal state to `None` on clone), a
+//!    resident GPU state is bound to a session and must never be aliased by copy.
 //!
-//! Réserve **(E)** : ce module EST le jalon 1a.5 (briques minimales + test de
-//! liveness sur des couches synthétiques) à dérisquer avant 1b.
+//! Reservation **(E)**: this module IS milestone 1a.5 (minimal building blocks + liveness test
+//! on synthetic layers) to de-risk before 1b.
 
 use crate::metal_backend::{
     commit_and_wait, read_f32_buffer, LinearAttentionMetalState, LinearAttentionStepSpec,
@@ -104,12 +104,12 @@ pub(crate) use self::utils::{
     kv_bf16_dense, kv_bf16_dense_by_default, kv_element_bytes, resident_kv_bytes,
 };
 
-/// État résident d'UN decode (réserves C/D).
+/// Resident state of ONE decode (reservations C/D).
 ///
-/// Détient le `Device`, les buffers **persistants** (futurs KV-cache full-attn,
-/// conv/ssm linear-attn, ping-pong des résiduels — vivants jusqu'au drop) et le
-/// [`ScratchPool`] des intermédiaires transitoires. Volontairement **non
-/// clonable** : un état résident GPU est lié à une session.
+/// Holds the `Device`, the **persistent** buffers (future full-attn KV cache,
+/// conv/ssm linear-attn, residual ping-pong, alive until drop) and the
+/// [`ScratchPool`] of transient intermediates. Deliberately **not
+/// cloneable**: a resident GPU state is bound to a session.
 #[derive(Debug)]
 pub(crate) struct DecodeResidentState {
     device: Device,
@@ -137,22 +137,22 @@ pub(crate) struct DecodeResidentState {
     copy_at_f32_to_bf16_kernel: ComputePipelineState,
     copy_at_bf16_kernel: ComputePipelineState,
     copy_at_bf16_to_f32_kernel: ComputePipelineState,
-    /// Rotation de K et append K/V fusionnés, KV f32 puis bf16.
+    /// Rotation of K and fused K/V append, f32 then bf16 KV.
     rope_append_kv_kernels: [ComputePipelineState; 4],
-    /// Kernels position GPU (bloc MTP), compilés au premier usage seulement.
+    /// GPU position kernels (MTP block), compiled on first use only.
     gpu_position_kernels: OnceLock<gpu_position::GpuPositionKernels>,
-    /// Kernels du chemin full-attn en lignes fusionné, compilés au premier usage.
+    /// Kernels of the fused row-wise full-attn path, compiled on first use.
     rows_kernels: OnceLock<rows::RowsKernels>,
-    /// Kernels du KV quantifié, compilés au premier KV quantifié construit.
+    /// Quantized KV kernels, compiled when the first quantized KV is built.
     kv_quant_kernels: OnceLock<kv_quant::KvQuantKernels>,
-    /// Kernels d'attention avec sinks appris (flint), compilés au premier usage.
+    /// Attention kernels with learned sinks (flint), compiled on first use.
     sink_kernels: OnceLock<attention::SinkKernels>,
-    /// Tirage des codebooks TTS sur GPU, compilé au premier usage.
+    /// TTS codebook sampling on GPU, compiled on first use.
     #[cfg(feature = "tts")]
     tts_sampler_kernel: OnceLock<tts_sampler::TtsSamplerKernel>,
-    /// Instrumentation per-section (tranche 3), active si `SARAGOSSA_RUST_GPU_COUNTERS`.
+    /// Per-section instrumentation (slice 3), active if `SARAGOSSA_RUST_GPU_COUNTERS`.
     timer: Option<GpuSectionTimer>,
-    /// Slot de flux (light-batch) : namespace du scratch label-keyed de
-    /// l'exécuteur partagé. `0` = mono-flux historique.
+    /// Stream slot (light-batch): namespace of the label-keyed scratch of
+    /// the shared executor. `0` = historical single stream.
     scratch_namespace: u64,
 }

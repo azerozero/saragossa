@@ -1,8 +1,8 @@
-//! Kernels Metal propres à Flash-Next (`qwen4_exp`) : hyper-connections et PLE.
+//! Metal kernels specific to Flash-Next (`qwen4_exp`): hyper-connections and PLE.
 //!
-//! Chaque kernel transcrit l'ordre des opérations f32 de la référence CPU
-//! (`src/qwen4_exp/residual.rs`, `src/qwen4_exp/ple.rs`) pour que l'écart reste au niveau de
-//! l'accumulation.
+//! Each kernel transcribes the f32 operation order of the CPU reference
+//! (`src/qwen4_exp/residual.rs`, `src/qwen4_exp/ple.rs`) so that the gap stays at the level of
+//! accumulation.
 
 use metal::{ComputePipelineState, Device};
 
@@ -14,8 +14,8 @@ const SOURCE: &str = r#"
 #include <metal_simdgroup>
 using namespace metal;
 
-// Norme RMS par groupe de `group` valeurs, gain `1 + w` (w de la largeur
-// totale) : un threadgroup de 1024 par groupe, réduction simd.
+// RMS norm per group of `group` values, gain `1 + w` (w of the full
+// width): one 1024-thread threadgroup per group, simd reduction.
 // The kernels below with a `_rows` twin share one inline body: the twin only
 // offsets its pointers by the row (grid z or y), so each row of a contiguous
 // `[rows, ...]` buffer gets the bits of the single-row kernel.
@@ -75,15 +75,15 @@ kernel void flash_next_rms_norm_1p_groups_rows_f32(
     rms_norm_1p_group(x + offset, w, out + offset, group, eps, tid, lane, simd, tg.x, partial);
 }
 
-// Injection, sommes partielles : `partial[s, c] = Σ_{d ∈ tranche c} W[s, d]·n[d]`,
-// une tranche contiguë d'environ `width / chunks` valeurs par threadgroup (256).
+// Injection, partial sums: `partial[s, c] = Σ_{d ∈ slice c} W[s, d]·n[d]`,
+// one contiguous slice of about `width / chunks` values per threadgroup (256).
 static inline void hc_inject_partial(
     device const float* normed, device const float* w, device float* partial, uint2 dims,
     uint tid, uint lane, uint simd, uint2 tg, threadgroup float* shared
 ) {
     const uint width = dims.x;
     const uint chunks = dims.y;
-    // Tranches [c·width/chunks, (c+1)·width/chunks) : couvrent toute la ligne.
+    // Slices [c·width/chunks, (c+1)·width/chunks) cover the whole row.
     const uint start = tg.x * width / chunks;
     const uint end = (tg.x + 1u) * width / chunks;
     const uint row = tg.y * width;
@@ -137,8 +137,8 @@ kernel void flash_next_hc_inject_partial_rows_f32(
                       tid, lane, simd, tg.xy, shared);
 }
 
-// `low[i] = SiLU((Σ_c partial[i, c]) / hc)` : réduit les `chunks` sommes
-// partielles du Down (1 tranche : `partial` peut être `low`, en place).
+// `low[i] = SiLU((Σ_c partial[i, c]) / hc)`: reduces the `chunks` partial
+// sums of the Down (1 slice: `partial` can be `low`, in place).
 static inline void hc_silu_scale(
     device const float* partial, device float* low, float hc, uint chunks, uint i
 ) {
@@ -179,11 +179,11 @@ kernel void flash_next_hc_silu_scale_rows_f32(
     hc_silu_scale(partial + gid.y * n * chunks, low + gid.y * n, hc, chunks, gid.x);
 }
 
-// qmv u8 gs64 en split-K (Down des hyper-connections, peu de lignes, entrée
-// longue) : un simdgroup par (ligne, tranche de mots), 8 lignes par
-// threadgroup ; `partial[row, c]`. Déquantification de
-// `affine_qmv_fast_aligned_u8_gs64_f32` : `float(q)·scale + bias`.
-// dims = (out_dim, in_dim, packed_cols, groups), `chunks` divise `packed_cols`.
+// Split-K qmv u8 gs64 (Down of the hyper-connections, few rows, long
+// input): one simdgroup per (row, word slice), 8 rows per
+// threadgroup; `partial[row, c]`. Dequantization of
+// `affine_qmv_fast_aligned_u8_gs64_f32`: `float(q)·scale + bias`.
+// dims = (out_dim, in_dim, packed_cols, groups), `chunks` divides `packed_cols`.
 kernel void flash_next_qmv_u8_gs64_splitk_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -284,7 +284,7 @@ flash_next_qmv_u8_gs64_splitk_rows_f32<8u>(
     device const float*, device const uint*, device const bfloat*, device const bfloat*,
     device float*, constant uint4&, constant uint&, constant uint&, uint, uint, uint3);
 
-// Entrée de branche `x[d] = (Σ_s σ(up[s,d])·n[s,d]) / hc`.
+// Branch input `x[d] = (Σ_s σ(up[s,d])·n[s,d]) / hc`.
 static inline void hc_mix(
     device const float* normed, device const float* up, device float* x, uint hidden,
     uint hc, uint d
@@ -325,8 +325,8 @@ kernel void flash_next_hc_mix_rows_f32(
     hc_mix(normed + gid.y * width, up + gid.y * width, x + gid.y * dims.x, dims.x, dims.y, gid.x);
 }
 
-// `out[s,d] = h[s,d] + 2σ(inj[s]/hc)·f[d]`, `inj[s]` réduit ici des
-// `chunks` sommes partielles de l'injection. dims = (hidden, hc, chunks, 0).
+// `out[s,d] = h[s,d] + 2σ(inj[s]/hc)·f[d]`, `inj[s]` reduced here from the
+// `chunks` partial sums of the injection. dims = (hidden, hc, chunks, 0).
 static inline void hc_combine(
     device const float* h, device const float* partial, device const float* f,
     device float* out, uint hidden, uint hc, uint chunks, uint i
@@ -373,8 +373,8 @@ kernel void flash_next_hc_combine_rows_f32(
                dims.x, dims.y, dims.z, gid.x);
 }
 
-// PLE : `emb[i] = lut[octet[i]]`, avec `lut` = E4M3 × échelle per-tensor
-// (les NaN sont refusés côté CPU à la lecture).
+// PLE: `emb[i] = lut[byte[i]]`, with `lut` = E4M3 × per-tensor scale
+// (NaNs are rejected on the CPU side at read time).
 kernel void flash_next_ple_gather_f32(
     device const uchar* bytes [[buffer(0)]],
     device const float* lut [[buffer(1)]],
@@ -387,7 +387,7 @@ kernel void flash_next_ple_gather_f32(
     }
 }
 
-// PLE : par flux `s`, `d = ⟨k̂_s, q̂_s⟩/√hidden`,
+// PLE: per stream `s`, `d = ⟨k̂_s, q̂_s⟩/√hidden`,
 // `g = σ(sign(d)·√max(|d|, 1e-6))`, `gated_s = g·value`.
 kernel void flash_next_ple_gate_f32(
     device const float* key [[buffer(0)]],
@@ -420,10 +420,10 @@ kernel void flash_next_ple_gate_f32(
     }
 }
 
-// PLE : conv depthwise dilatée sur l'historique de `normed`, puis
-// `out = h + (gated + SiLU(acc))`. `ring` garde les `span = (k−1)·dilation`
-// dernières colonnes ; le slot du pas courant est relu (t − span) avant
-// d'être réécrit. dims = (largeur, noyau, dilation, pas).
+// PLE: dilated depthwise conv over the `normed` history, then
+// `out = h + (gated + SiLU(acc))`. `ring` keeps the last `span = (k−1)·dilation`
+// columns; the slot of the current step is read back (t − span) before
+// being overwritten. dims = (width, kernel, dilation, step).
 kernel void flash_next_ple_conv_add_f32(
     device const float* h [[buffer(0)]],
     device const float* gated [[buffer(1)]],
@@ -458,10 +458,10 @@ kernel void flash_next_ple_conv_add_f32(
     }
 }
 
-// QSA creuse — pooling d'un bloc de l'indexeur : moyenne des 4 clés brutes
-// (`raw[k, d]`), `k_layernorm` à gain `1 + w`, RoPE (`freqs`, 2·|freqs|
-// premières dimensions, `rotate_half`) à la position `start` du bloc ; écrit
-// `pooled[block, :]`. Un threadgroup de `d` threads (d = 128).
+// Sparse QSA, pooling of an indexer block: mean of the 4 raw keys
+// (`raw[k, d]`), `k_layernorm` with gain `1 + w`, RoPE (`freqs`, first
+// 2·|freqs| dimensions, `rotate_half`) at the block start position `start`;
+// writes `pooled[block, :]`. One threadgroup of `d` threads (d = 128).
 // The row twin sums the same keys in the same order, read from the ring or
 // from the chunk rows, then shares this tail.
 static inline void index_pool_finish(
@@ -549,13 +549,13 @@ kernel void flash_next_index_pool_rows_f32(
                       simd, values, partial);
 }
 
-// Norme RMS par tête (gains `1 + w`) puis RoPE partielle rotate-half à la
-// position du token, pour q/k de l'attention et les requêtes de l'indexeur.
-// L'angle suit la référence CPU (`rope_in_place`, comme transformers) :
-// `position·inv_freq` en f32, puis sin/cos précis. Le kernel générique de
-// l'arène calcule `position / pow(θ, e)` en fast-math, et son erreur croît
-// avec la position (1e-4 relatif à 32k). Un threadgroup de d threads par tête
-// (d ≤ 256, multiple de 32). dims = (d, rotary/2, position, 0).
+// RMS norm per head (gains `1 + w`) then partial rotate-half RoPE at the
+// token position, for the attention q/k and the indexer queries.
+// The angle follows the CPU reference (`rope_in_place`, like transformers):
+// `position·inv_freq` in f32, then accurate sin/cos. The arena generic
+// kernel computes `position / pow(θ, e)` in fast-math, and its error grows
+// with the position (1e-4 relative at 32k). One threadgroup of d threads per head
+// (d ≤ 256, multiple of 32). dims = (d, rotary/2, position, 0).
 static inline void rms_norm_rope_head(
     device const float* input, device const float* norm, device const float* freqs,
     device float* out, uint d, uint half_rot, float position, float eps, uint tid,
@@ -627,8 +627,8 @@ kernel void flash_next_rms_norm_rope_rows_f32(
 }
 
 
-// Entrée MTP : `out[s, d] = fh[s, d] + fe[d]`, `fc_embedding·e` diffusé sur
-// les flux. dims = (largeur hc, hidden).
+// MTP input: `out[s, d] = fh[s, d] + fe[d]`, `fc_embedding·e` broadcast over
+// the streams. dims = (width hc, hidden).
 kernel void flash_next_mtp_add_streams_f32(
     device const float* fh [[buffer(0)]],
     device const float* fe [[buffer(1)]],
@@ -641,9 +641,9 @@ kernel void flash_next_mtp_add_streams_f32(
     }
 }
 
-// QSA creuse — scores des blocs complets : `s_b = Σ_h ReLU(q_h·k̄_b)/√d + 0`
-// (zéros signés normalisés). Un simdgroup par bloc, 8 blocs par threadgroup.
-// dims = (têtes, d, blocs complets, 0).
+// Sparse QSA, scores of the full blocks: `s_b = Σ_h ReLU(q_h·k̄_b)/√d + 0`
+// (normalized signed zeros). One simdgroup per block, 8 blocks per threadgroup.
+// dims = (heads, d, full blocks, 0).
 static inline void index_scores_block(
     device const float* q, device const float* pooled, device float* scores, uint heads,
     uint d, uint blocks, uint lane, uint simd, uint tg
@@ -696,12 +696,12 @@ kernel void flash_next_index_scores_rows_f32(
                        (dims.z + tg.y) / dims.w, lane, simd, tg.x);
 }
 
-// QSA creuse — top-`keep` blocs par radix exact sur les bits f32 (scores ≥ 0,
-// ordre des bits = ordre des valeurs) : 4 passes de 8 bits du poids fort au
-// poids faible donnent la valeur seuil T et le nombre `r` d'ex æquo à T à
-// retenir ; la compaction en ordre d'indice garde les scores > T et les `r`
-// premiers égaux à T (plus petits indices, comme `select_for_query`), triés.
-// Un threadgroup de 1024 threads.
+// Sparse QSA, top-`keep` blocks by exact radix on the f32 bits (scores ≥ 0,
+// bit order = value order): 4 passes of 8 bits from most to least
+// significant give the threshold value T and the number `r` of ties at T to
+// keep; the index-ordered compaction keeps the scores > T and the first `r`
+// equal to T (smallest indices, like `select_for_query`), sorted.
+// One threadgroup of 1024 threads.
 static inline void index_topk_body(
     device const float* scores, device uint* selected, uint count, uint keep, uint tid,
     uint lane, uint simd, threadgroup atomic_uint* hist, threadgroup uint* shared_state,
@@ -748,7 +748,7 @@ static inline void index_topk_body(
         const uint bits = i < count ? as_type<uint>(scores[i] + 0.0f) : 0u;
         const uint gt = (i < count && bits > threshold) ? 1u : 0u;
         const uint eq = (i < count && bits == threshold) ? 1u : 0u;
-        // Rang des égaux dans le morceau (préfixe exclusif simd puis threadgroup).
+        // Rank of the equal values in the chunk (simd exclusive prefix then threadgroup).
         const uint eq_simd = simd_prefix_exclusive_sum(eq);
         const uint eq_total_simd = simd_sum(eq);
         if (lane == 0u) {
@@ -819,9 +819,9 @@ kernel void flash_next_index_topk_rows_f32(
     index_topk_body(scores + row * dims.w, selected + row * keep, (dims.x + row) / dims.z, keep,
                     tid, lane, simd, hist, shared_state, scan_a, scan_b);
 }
-// QSA creuse — copie des lignes K/V retenues (blocs × compress, puis la queue
-// `[compress·complets, visible)`) dans un KV compact, dans l'ordre du CPU.
-// dims = (kv_dim, keep, complets, visible) ; `compress` en buffer 6.
+// Sparse QSA, copy of the retained K/V rows (blocks × compress, then the tail
+// `[compress·full, visible)`) into a compact KV, in CPU order.
+// dims = (kv_dim, keep, full, visible); `compress` in buffer 6.
 kernel void flash_next_gather_kv_f32(
     device const float* keys [[buffer(0)]],
     device const float* values [[buffer(1)]],
@@ -851,13 +851,13 @@ kernel void flash_next_gather_kv_f32(
 }
 "#;
 
-/// Kernels des oracles seulement.
+/// Oracle-only kernels.
 #[cfg(test)]
 const TEST_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// `dst[offset + i] = src[i]`, bit à bit (indices d'experts).
+// `dst[offset + i] = src[i]`, bit for bit (expert indices).
 kernel void flash_next_copy_u32(
     device const uint* src [[buffer(0)]],
     device uint* dst [[buffer(1)]],
@@ -870,7 +870,7 @@ kernel void flash_next_copy_u32(
 }
 "#;
 
-/// Pipelines des kernels Flash-Next.
+/// Pipelines of the Flash-Next kernels.
 pub(crate) struct FlashNextKernels {
     pub(super) rms_norm_1p_groups: ComputePipelineState,
     pub(super) hc_silu_scale: ComputePipelineState,
@@ -901,17 +901,17 @@ pub(crate) struct FlashNextKernels {
     pub(super) ple_gate: ComputePipelineState,
     pub(super) ple_conv_add: ComputePipelineState,
     pub(super) mtp_add_streams: ComputePipelineState,
-    /// Oracles : copie d'indices u32 (routage GPU par couche).
+    /// Oracles: copy of u32 indices (per-layer GPU routing).
     #[cfg(test)]
     pub(super) copy_u32: ComputePipelineState,
 }
 
 impl FlashNextKernels {
-    /// Compile les kernels (sans fast-math : `exp` et divisions suivent l'oracle).
+    /// Compiles the kernels (without fast-math: `exp` and divisions follow the oracle).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la compilation Metal échoue.
+    /// Returns an error if the Metal compilation fails.
     pub(crate) fn new(device: &Device) -> Result<Self> {
         let mut pipelines = compile_kernels(
             device,
@@ -952,10 +952,10 @@ impl FlashNextKernels {
                 .ok_or_else(|| crate::InferError::Metal("pipeline Flash-Next absent".to_string()))
         };
         let rms_norm_1p_groups = next()?;
-        // La norme groupée suppose 1024 threads (32 simdgroups, `partial[32]`).
+        // The grouped norm assumes 1024 threads (32 simdgroups, `partial[32]`).
         if rms_norm_1p_groups.max_total_threads_per_threadgroup() < 1024 {
             return Err(crate::InferError::Metal(format!(
-                "norme groupée Flash-Next : {} threads par threadgroup, 1024 requis",
+                "Flash-Next grouped norm: {} threads per threadgroup, 1024 required",
                 rms_norm_1p_groups.max_total_threads_per_threadgroup()
             )));
         }
@@ -1001,12 +1001,12 @@ impl FlashNextKernels {
                 .pop()
                 .ok_or_else(|| crate::InferError::Metal("pipeline copy_u32 absent".to_string()))?,
         };
-        // Le top-k de l'indexeur suppose 1024 threads (32 simdgroups, pas de 1024).
+        // The indexer top-k assumes 1024 threads (32 simdgroups, stride 1024).
         if kernels.index_topk.max_total_threads_per_threadgroup() < 1024
             || kernels.index_topk_rows.max_total_threads_per_threadgroup() < 1024
         {
             return Err(crate::InferError::Metal(format!(
-                "top-k de l'indexeur Flash-Next : {} threads par threadgroup, 1024 requis",
+                "Flash-Next indexer top-k: {} threads per threadgroup, 1024 required",
                 kernels.index_topk.max_total_threads_per_threadgroup()
             )));
         }

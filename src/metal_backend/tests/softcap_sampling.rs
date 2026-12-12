@@ -4,7 +4,7 @@
 fn softcap_sampling_matches_cpu_and_distribution() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let mut raw = vec![-100.0_f32; 300];
@@ -93,7 +93,7 @@ fn softcap_sampling_matches_cpu_and_distribution() -> Result<()> {
 fn softcap_sampling_buffer_heads_match_cpu() -> Result<()> {
     let executor = match MetalExecutor::new() {
         Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("aucun device") => return Ok(()),
+        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
         Err(error) => return Err(error),
     };
     let raw = vec![45.0_f32, 38.0, 31.0, 25.0, -30.0, -60.0];

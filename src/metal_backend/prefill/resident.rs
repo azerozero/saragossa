@@ -1,4 +1,4 @@
-//! Orchestration du prefill résident Qwen MoE.
+//! Orchestration of the resident Qwen MoE prefill.
 
 use super::buffers::embedding_indices;
 use super::*;
@@ -13,7 +13,7 @@ pub(super) struct ResidentPrefillEncodeContext<'a> {
     owned_buffers: &'a mut Vec<Buffer>,
 }
 
-/// Morceau de lignes `[start, start + rows)` d'un prefill de `total` lignes.
+/// Chunk of rows `[start, start + rows)` of a prefill of `total` rows.
 #[derive(Clone, Copy)]
 pub(super) struct ResidentPrefillChunk {
     pub(super) start: usize,
@@ -21,15 +21,15 @@ pub(super) struct ResidentPrefillChunk {
     pub(super) total: usize,
 }
 
-/// Lignes K/V réservées au-delà d'un prefill à froid : la queue d'un prompt
-/// servi (moins d'un bloc du cache de préfixe serve, 256 par défaut) s'y
-/// prolonge en place. Sans elle, le prolongement recopiait tout le KV f32 du
-/// préfixe dans un buffer neuf : +30 Go transitoires à 256k sur le 27B.
-// ponytail: réserve minimale, ~34 Mo sur le 27B ; une queue plus longue
-// (bloc serve agrandi, prolongement sur plusieurs blocs) retombe sur la copie.
+/// K/V rows reserved beyond a cold prefill: the tail of a served
+/// prompt (less than one block of the serve prefix cache, 256 by default) extends
+/// in place there. Without it, the extension copied the whole f32 KV of the
+/// prefix into a new buffer: +30 GB transient at 256k on the 27B.
+// ponytail: minimal reserve, ~34 MB on the 27B; a longer tail
+// (enlarged serve block, extension over several blocks) falls back to the copy.
 const PREFILL_KV_RESERVE_ROWS: usize = 256;
-/// Part du prompt ajoutée à la réserve d'un K/V bf16 adoptable : une recopie
-/// tous les `seq / 8` tokens prolongés au plus (≈14k à 115k).
+/// Share of the prompt added to the reserve of an adoptable bf16 K/V: one copy
+/// at most every `seq / 8` extended tokens (≈14k at 115k).
 const PREFILL_KV_RESERVE_GROWTH_DIVISOR: usize = 8;
 
 pub(super) fn prefill_kv_fresh_reserve(
@@ -39,8 +39,8 @@ pub(super) fn prefill_kv_fresh_reserve(
 ) -> usize {
     let reserve = hint.max(PREFILL_KV_RESERVE_ROWS);
     let growth = seq / PREFILL_KV_RESERVE_GROWTH_DIVISOR;
-    // NOTE: Seule la marge de conversation devient inutile au-delà du contexte ;
-    // le decode et la spéculation doivent garder toute la réserve de l'appelant.
+    // NOTE: Only the conversation margin becomes useless beyond the context;
+    // the decode and the speculation must keep the whole reserve of the caller.
     let growth = max_position_embeddings.map_or(growth, |ctx| {
         growth.min(ctx.saturating_sub(seq.saturating_add(reserve)))
     });
@@ -48,54 +48,54 @@ pub(super) fn prefill_kv_fresh_reserve(
 }
 
 thread_local! {
-    /// Réserve demandée par l'appelant du prefill en cours sur ce thread, cf.
+    /// Reserve requested by the caller of the current prefill on this thread, see
     /// [`with_prefill_kv_reserve`].
     static PREFILL_KV_RESERVE_HINT: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Exécute `run` avec une réserve K/V d'au moins `rows` lignes derrière tout
-/// prefill à froid stocké en bf16 de ce thread (un K/V f32 n'est jamais
-/// adopté : sa réserve reste minimale) : la queue servie et le decode qui suivent
-/// (`max_tokens` + marge spéculative) y tiennent, et l'arène de decode peut
-/// adopter les buffers au lieu de les recopier
-/// (`FullAttentionMetalState`). Hors de `run`, la réserve revient à 256.
-// ponytail: réglage par thread plutôt qu'un paramètre traversant serve,
-// décodeur et prefill ; un prefill lancé ailleurs garde la réserve minimale.
+/// Runs `run` with a K/V reserve of at least `rows` rows behind every
+/// cold prefill stored in bf16 on this thread (an f32 K/V is never
+/// adopted: its reserve stays minimal): the served tail and the decode that follow
+/// (`max_tokens` + speculative margin) fit in it, and the decode arena can
+/// adopt the buffers instead of copying them
+/// (`FullAttentionMetalState`). Outside `run`, the reserve goes back to 256.
+// ponytail: per-thread setting rather than a parameter threaded through serve,
+// decoder and prefill; a prefill started elsewhere keeps the minimal reserve.
 pub(crate) fn with_prefill_kv_reserve<R>(rows: usize, run: impl FnOnce() -> R) -> R {
-    /// Rétablit la réserve précédente, panique comprise.
+    /// Restores the previous reserve, panic included.
     struct Restore(usize);
     impl Drop for Restore {
         fn drop(&mut self) {
             PREFILL_KV_RESERVE_HINT.with(|hint| hint.set(self.0));
         }
     }
-    // Scopes imbriqués : la plus grande réserve demandée l'emporte.
+    // Nested scopes: the largest requested reserve wins.
     let _restore = Restore(PREFILL_KV_RESERVE_HINT.with(|hint| hint.replace(hint.get().max(rows))));
     run()
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Prouve que le semis MTP ne réserve pas un hidden pleine longueur.
+    /// Proves that the MTP seeding does not reserve a full-length hidden.
     pub(super) static FINAL_OUTPUT_FLOATS: Cell<usize> = const { Cell::new(0) };
-    /// Morceaux et seuil du stockage bf16 imposés par un test du décodeur,
-    /// cf. [`with_prefill_kv_layout_override`].
+    /// Chunks and threshold of the bf16 storage imposed by a decoder test,
+    /// see [`with_prefill_kv_layout_override`].
     static PREFILL_KV_LAYOUT_OVERRIDE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
 }
 
-/// Exécute `run` avec, sur ce thread, des morceaux de prefill d'au plus
-/// `chunk_tokens` et le K/V stocké en bf16 dès `bf16_min_rows` lignes (si le
-/// NAX existe) : un modèle synthétique de quelques centaines de tokens
-/// emprunte alors, via le décodeur, les chemins que la production ne prend
-/// qu'au-delà de 4096 tokens et du seuil bf16 (`OnceLock` de
-/// `runtime_flags`, non réglables dans le processus de test).
+/// Runs `run` with, on this thread, prefill chunks of at most
+/// `chunk_tokens` and the K/V stored in bf16 from `bf16_min_rows` rows (if
+/// NAX exists): a synthetic model of a few hundred tokens
+/// then takes, through the decoder, the paths that production only takes
+/// beyond 4096 tokens and the bf16 threshold (`OnceLock` of
+/// `runtime_flags`, not settable in the test process).
 #[cfg(test)]
 pub(crate) fn with_prefill_kv_layout_override<R>(
     chunk_tokens: usize,
     bf16_min_rows: usize,
     run: impl FnOnce() -> R,
 ) -> R {
-    /// Rétablit le réglage précédent, panique comprise.
+    /// Restores the previous setting, panic included.
     struct Restore(Option<(usize, usize)>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -111,16 +111,16 @@ pub(crate) fn with_prefill_kv_layout_override<R>(
 
 #[cfg(test)]
 thread_local! {
-    /// Couches MoE routées éligibles au coop sur ce thread : (coop exécuté,
-    /// repli qmv faute de pipelines MPP).
+    /// Routed MoE layers eligible for coop on this thread: (coop executed,
+    /// qmv fallback for lack of MPP pipelines).
     static ROUTED_COOP_TRACE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Copies, par couche MoE routée, des logits de routeur `[rows, experts]`
-    /// et des indices top-k `[rows, top_k]` choisis par le kernel, actives
-    /// seulement sous [`with_router_capture`].
+    /// Copies, per routed MoE layer, of the router logits `[rows, experts]`
+    /// and of the top-k indices `[rows, top_k]` chosen by the kernel, active
+    /// only under [`with_router_capture`].
     static ROUTER_CAPTURE: std::cell::RefCell<Option<Vec<RouterCaptureBuffers>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -133,17 +133,17 @@ struct RouterCaptureBuffers {
     indices_len: usize,
 }
 
-/// Routeur d'une couche MoE capturé : logits `[rows, experts]` et indices
-/// top-k réellement sélectionnés `[rows, top_k]`.
+/// Router of a captured MoE layer: logits `[rows, experts]` and top-k
+/// indices actually selected `[rows, top_k]`.
 #[cfg(test)]
 pub(crate) struct RouterCapture {
     pub logits: Vec<f32>,
     pub indices: Vec<u32>,
 }
 
-/// Exécute `run` en capturant, sur ce thread, le routeur de chaque couche MoE
-/// routée du prefill résident (un morceau : lignes locales), dans l'ordre des
-/// couches. Sert à tracer les experts choisis par coop et qmv.
+/// Runs `run` capturing, on this thread, the router of each routed MoE layer
+/// of the resident prefill (one chunk: local rows), in layer
+/// order. Used to trace the experts chosen by coop and qmv.
 #[cfg(test)]
 pub(crate) fn with_router_capture<R>(run: impl FnOnce() -> R) -> Result<(R, Vec<RouterCapture>)> {
     ROUTER_CAPTURE.with(|capture| capture.replace(Some(Vec::new())));
@@ -163,32 +163,32 @@ pub(crate) fn with_router_capture<R>(run: impl FnOnce() -> R) -> Result<(R, Vec<
     Ok((result, layers))
 }
 
-/// Compteurs (coop exécuté, repli qmv faute de pipelines) des couches MoE
-/// routées éligibles du prefill résident sur ce thread : prouve le chemin pris.
+/// Counters (coop executed, qmv fallback for lack of pipelines) of the eligible
+/// routed MoE layers of the resident prefill on this thread: proves the path taken.
 #[cfg(test)]
 pub(crate) fn routed_coop_trace_for_test() -> (usize, usize) {
     ROUTED_COOP_TRACE.with(Cell::get)
 }
 
-/// Réserve des buffers K/V d'un préfixe pour un prolongement en place
-/// jusqu'à `seq` lignes : `in_place` désigne ces buffers, le préfixe en est
-/// la vue unique depuis leur début, ils ont la place des lignes nouvelles et,
-/// **sous le claim**, aucune vue vivante de leur allocation (snapshot plus
-/// long, prolongement concurrent déjà publié) ne couvre la réserve
-/// ([`InPlaceClaim::try_after`]). Sinon `None` : l'appelant recopie.
+/// Reserve of the K/V buffers of a prefix for an in-place extension
+/// up to `seq` rows: `in_place` designates these buffers, the prefix is
+/// the single view from their start, they have room for the new rows and,
+/// **under the claim**, no live view of their allocation (longer
+/// snapshot, concurrent extension already published) covers the reserve
+/// ([`InPlaceClaim::try_after`]). Otherwise `None`: the caller copies.
 ///
-/// Seul un préfixe bf16 rend une vue entière `[0, seq)` du même buffer
-/// (`PrefillKvPlacement::ExtendedInPlace`), prolongeable en place au tour
-/// suivant.
-// NOTE: restent hors du prolongement multi-tours en place, chacun correct :
-// - un préfixe f32 relit ses lignes nouvelles en `Vec` sous le claim (deux
-//   segments, le tour suivant recopie) ;
-// - l'état après decode (`release_suffix_arena`) ajoute un segment f32
-//   possédé : il n'a plus de vue unique et recopie ;
-// - les couches glissantes à sinks bornées à leur fenêtre recopient toujours
-//   leur queue dans un buffer neuf (`PrefillWindowKv`) ;
-// - une réserve épuisée (queue ou decode plus longs que la réserve) recopie
-//   dans un buffer neuf.
+/// Only a bf16 prefix returns a whole view `[0, seq)` of the same buffer
+/// (`PrefillKvPlacement::ExtendedInPlace`), extensible in place on the next
+/// turn.
+// NOTE: these stay out of the in-place multi-turn extension, each one correct:
+// - an f32 prefix re-reads its new rows into a `Vec` under the claim (two
+//   segments, the next turn copies);
+// - the state after decode (`release_suffix_arena`) adds an owned
+//   f32 segment: it no longer has a single view and copies;
+// - sliding sink layers bounded to their window always copy
+//   their tail into a new buffer (`PrefillWindowKv`);
+// - an exhausted reserve (tail or decode longer than the reserve) copies
+//   into a new buffer.
 fn prefix_kv_in_place(
     in_place: Option<&[Buffer; 2]>,
     key: &[KvSegment<'_>],
@@ -199,7 +199,7 @@ fn prefix_kv_in_place(
     let Some(buffers @ [key_buffer, value_buffer]) = in_place else {
         return Ok(None);
     };
-    let needed_len = checked_len(seq, kv_dim, "prolongement en place")?;
+    let needed_len = checked_len(seq, kv_dim, "in-place extension")?;
     let needed = if bf16 {
         byte_len::<u16>(needed_len)?
     } else {
@@ -208,7 +208,7 @@ fn prefix_kv_in_place(
     if key_buffer.length() < needed || value_buffer.length() < needed {
         return Ok(None);
     }
-    // Identité de l'objet, valable aussi sans pointeur CPU (stockage privé).
+    // Identity of the object, also valid without a CPU pointer (private storage).
     let same = |view: &BufferRef, buffer: &Buffer| {
         allocation_identity(view) == allocation_identity(buffer)
     };
@@ -234,8 +234,8 @@ fn prefix_kv_in_place(
     Ok(reuse.map(|reuse| (buffers.clone(), reuse)))
 }
 
-/// Copie GPU d'un segment partagé du préfixe vers le K/V d'un prolongement
-/// recopié (offsets en octets pour les copies, en éléments pour la
+/// GPU copy of a shared segment of the prefix into the K/V of a copied
+/// extension (offsets in bytes for the copies, in elements for the
 /// conversion).
 enum PrefixCopy {
     Bf16 {
@@ -261,8 +261,8 @@ enum PrefixCopy {
     },
 }
 
-/// Entrée du prefill une fois sur le GPU : flux plongé complet, ou ids et
-/// table pour plonger chaque morceau.
+/// Prefill input once on the GPU: complete embedded stream, or ids and
+/// table to embed each chunk.
 enum ResidentPrefillSource {
     Hidden(Buffer),
     Tokens {
@@ -273,8 +273,8 @@ enum ResidentPrefillSource {
     },
 }
 
-/// Queue absolue conservée et intersection avec un morceau, en lignes.
-/// Les offsets sont relatifs au morceau source et au buffer de captures.
+/// Absolute tail kept and its intersection with a chunk, in rows.
+/// The offsets are relative to the source chunk and to the captures buffer.
 fn resident_capture_range(
     start: usize,
     seq: usize,
@@ -291,12 +291,12 @@ fn resident_capture_range(
 pub(super) fn f32_byte_offset(len: usize) -> Result<u64> {
     len.checked_mul(std::mem::size_of::<f32>())
         .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or_else(|| InferError::Shape(format!("offset f32 {len} déborde")))
+        .ok_or_else(|| InferError::Shape(format!("f32 offset {len} overflows")))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "orchestration prefill: couches, dimensions et caches restent explicites"
+    reason = "prefill orchestration: layers, dimensions and caches stay explicit"
 )]
 impl MetalExecutor {
     #[cfg(test)]
@@ -348,14 +348,14 @@ impl MetalExecutor {
         )
     }
 
-    /// Indique si un prefill peut prolonger un préfixe : toutes les attentions
-    /// complètes doivent passer par une attention à décalage (Steel/NAX, ou
-    /// kernels à sinks de flint).
+    /// Tells whether a prefill can extend a prefix: all the full attentions
+    /// must go through an offset attention (Steel/NAX, or
+    /// flint sink kernels).
     pub(crate) fn prefill_resident_extend_supported(&self, layers: &[PrefillMoeLayer<'_>]) -> bool {
         layers.iter().all(|layer| match layer.attention {
-            // Les deux kernels à sinks (Steel d128, `attention_prefill_sink_f32`)
-            // prennent le décalage des requêtes ; la forme est vérifiée à
-            // l'encodage.
+            // The two sink kernels (Steel d128, `attention_prefill_sink_f32`)
+            // take the query offset; the shape is checked at
+            // encoding.
             PrefillAttentionLayer::Full { sinks: Some(_), .. } => true,
             PrefillAttentionLayer::Full { .. } => {
                 self.causal_attention_prefill_chunk_supported(layer.attention_spec)
@@ -364,19 +364,19 @@ impl MetalExecutor {
         })
     }
 
-    /// Prefill résident avec capture du flux résiduel en sortie des couches
-    /// `capture_layer_ids`, bornée aux `keep_rows` dernières positions. Les
-    /// captures sont copiées sur le GPU pendant l'encodage, relues à la fin en
-    /// `(from, [kept, n * hidden])`, avec `from` absolu pour le drafter DFlash.
-    /// `None` quand aucune couche n'est demandée. `chunk_tokens` borne la
-    /// taille d'un morceau (0 : un seul morceau), cf.
-    /// `prefill_resident_chunk_tokens`. Avec `prefix`, `input` ne porte que les
-    /// `spec.seq - prefix.rows` positions nouvelles ; sorties, captures et KV
-    /// rendus ne couvrent que celles-ci, l'état linéaire du préfixe avance en
-    /// place. `last_row_only` rend la seule dernière ligne `[1, hidden]` : la
-    /// dernière couche, si elle est en attention complète et non capturée, ne
-    /// calcule alors que son K/V sur les morceaux non finaux (ses autres sorties
-    /// n'alimentent rien), et seule cette ligne est relue.
+    /// Resident prefill with capture of the residual stream at the output of the layers
+    /// `capture_layer_ids`, bounded to the last `keep_rows` positions. The
+    /// captures are copied on the GPU during encoding, read back at the end as
+    /// `(from, [kept, n * hidden])`, with an absolute `from` for the DFlash drafter.
+    /// `None` when no layer is requested. `chunk_tokens` bounds the
+    /// size of a chunk (0: a single chunk), see
+    /// `prefill_resident_chunk_tokens`. With `prefix`, `input` only carries the
+    /// `spec.seq - prefix.rows` new positions; returned outputs, captures and KV
+    /// only cover those, the linear state of the prefix advances in
+    /// place. `last_row_only` returns only the last row `[1, hidden]`: the
+    /// last layer, if it is full attention and not captured, then
+    /// only computes its K/V on the non-final chunks (its other outputs
+    /// feed nothing), and only that row is read back.
     pub(crate) fn qwen_moe_prefill_resident_from(
         &self,
         input: PrefillInput<'_>,
@@ -439,20 +439,20 @@ impl MetalExecutor {
         };
         if rows.checked_add(start) != Some(spec.seq) || hidden_dim != spec.hidden_dim {
             return Err(InferError::Dimension(format!(
-                "prefill résident input=[{rows},{hidden_dim}] après {start}, spec seq={} hidden={}",
+                "resident prefill input=[{rows},{hidden_dim}] after {start}, spec seq={} hidden={}",
                 spec.seq, spec.hidden_dim
             )));
         }
         if layers.is_empty() || rows == 0 {
             return Err(InferError::Config(
-                "prefill résident sans couche ou sans token".to_string(),
+                "resident prefill without layer or without token".to_string(),
             ));
         }
         if prefix.is_some_and(|prefix| prefix.layers.len() != layers.len())
             || (start > 0 && !self.prefill_resident_extend_supported(layers))
         {
             return Err(InferError::Config(
-                "prefill résident prolongé hors périmètre".to_string(),
+                "resident prefill extended out of scope".to_string(),
             ));
         }
         #[cfg(test)]
@@ -465,11 +465,11 @@ impl MetalExecutor {
             && (chunk_count != 1 || start != 0 || last_row_only || mtp_seed.is_some())
         {
             return Err(InferError::Config(
-                "décision non causale : prefill entier sans cache requis".into(),
+                "non-causal decision: whole prefill without required cache".into(),
             ));
         }
-        // Séquences de décision empaquetées : un seul morceau, sans préfixe ni
-        // capture, chaque séquence avec son propre état (cf. `segments`).
+        // Packed decision sequences: a single chunk, with no prefix or
+        // capture, each sequence with its own state (see `segments`).
         let segments = super::segments::decision_segments();
         if !segments.is_empty()
             && (!crate::runtime_flags::decision_noncausal()
@@ -480,14 +480,14 @@ impl MetalExecutor {
                 || !capture_layer_ids.is_empty())
         {
             return Err(InferError::Config(
-                "décision empaquetée : séquences non vides couvrant un prefill entier".into(),
+                "packed decision: non-empty sequences covering a whole prefill".into(),
             ));
         }
-        // Sans sortie partagée dans l'ancien chemin, la norme finale était
-        // CPU. Garder ce repli évite de changer ses bits sur un prefill monobloc.
+        // With no shared output in the old path, the final norm was
+        // on the CPU. Keeping this fallback avoids changing its bits on a single-chunk prefill.
         if mtp_seed.is_some() && chunk_count == 1 && !private_scratch_enabled() {
             return Err(InferError::Config(
-                "semis MTP monobloc avec norme CPU".to_string(),
+                "single-chunk MTP seeding with CPU norm".to_string(),
             ));
         }
         let mut kernel_timing = if profile_sections {
@@ -499,9 +499,9 @@ impl MetalExecutor {
         let mut section_profile = PrefillSectionProfile::default();
         let trace = !profile_sections && trace_prefill_enabled();
         let total_started = trace.then(std::time::Instant::now);
-        let hidden_len = checked_len(rows, hidden_dim, "prefill résident hidden")?;
+        let hidden_len = checked_len(rows, hidden_dim, "resident prefill hidden")?;
         let chunk_hidden_capacity =
-            checked_len(chunk_rows, hidden_dim, "prefill résident hidden morceau")?;
+            checked_len(chunk_rows, hidden_dim, "resident prefill hidden chunk")?;
         let rope_positions = match input {
             PrefillInput::PositionedHidden(_, positions) => {
                 if positions.len() != spec.seq
@@ -510,7 +510,7 @@ impl MetalExecutor {
                     || crate::runtime_flags::decision_noncausal()
                 {
                     return Err(InferError::Config(
-                        "positions M-RoPE incompatibles avec ce prefill".into(),
+                        "M-RoPE positions incompatible with this prefill".into(),
                     ));
                 }
                 let ids = positions
@@ -551,7 +551,7 @@ impl MetalExecutor {
             };
         if let Some(bad) = capture_layer_ids.iter().find(|&&id| id >= layers.len()) {
             return Err(InferError::Config(format!(
-                "prefill résident capture couche {bad} hors des {} couches",
+                "resident prefill capture layer {bad} outside the {} layers",
                 layers.len()
             )));
         }
@@ -559,7 +559,7 @@ impl MetalExecutor {
         let capture_hidden_len = checked_len(
             capture_range.len(),
             hidden_dim,
-            "prefill résident queue capturée",
+            "resident prefill captured tail",
         )?;
         let capture_buffer = if capture_layer_ids.is_empty() || capture_range.is_empty() {
             None
@@ -567,7 +567,7 @@ impl MetalExecutor {
             let len = checked_len(
                 capture_layer_ids.len(),
                 capture_hidden_len,
-                "prefill résident captures",
+                "resident prefill captures",
             )?;
             Some(self.uncached_f32_buffer(len, "resident_captures")?)
         };
@@ -587,10 +587,10 @@ impl MetalExecutor {
                 buffer.length() as usize / std::mem::size_of::<f32>()
             }))
         });
-        // NOTE: seuls le KV pleine longueur et l'état linéaire survivent aux
-        // morceaux ; tout le reste est un scratch dimensionné sur un morceau.
-        // Le miroir ne sert qu'à l'attention par morceaux (plusieurs morceaux
-        // ou préfixe), et seulement si elle passe par le NAX bf16.
+        // NOTE: only the full-length KV and the linear state survive the
+        // chunks; everything else is scratch sized for one chunk.
+        // The mirror only serves the chunked attention (several chunks
+        // or prefix), and only if it goes through the bf16 NAX.
         let chunked = chunk_count > 1 || start > 0;
         let has_sinks = layers.iter().any(|layer| {
             matches!(
@@ -598,9 +598,9 @@ impl MetalExecutor {
                 PrefillAttentionLayer::Full { sinks: Some(_), .. }
             )
         });
-        // Le miroir ne sert qu'au NAX d128/d256 sans sinks : les couches à sinks
-        // (flint) lisent leur K/V dans son format de stockage, le NAX d128
-        // avec sinks seulement sur un stockage bf16.
+        // The mirror only serves the NAX d128/d256 without sinks: the sink layers
+        // (flint) read their K/V in its storage format, the NAX d128
+        // with sinks only on bf16 storage.
         let bf16_mirror = self.prefill_kv_bf16_mirror
             && rope_positions.is_none()
             && chunked
@@ -613,13 +613,13 @@ impl MetalExecutor {
                     .is_some(),
                 PrefillAttentionLayer::Linear { .. } => true,
             });
-        // Le stockage bf16 vaut pour toutes les couches : il faut un lecteur
-        // bf16 à chacune, le NAX d128/d256 sans sinks ; avec sinks, le flag flint (actif par défaut)
-        // puis le Steel d128 bf16 pour une couche pleine, le naïf bf16
-        // (toujours compilé) suffisant à une fenêtrée. L'arène d'un prompt de
-        // cette longueur sera bf16 : sans sinks, le NAX lisait déjà ces
-        // octets ; avec, l'arrondi change les K/V lus (dérive mesurée par
-        // `synthetic_flint_prefill_kv_bf16_store_drift` et
+        // The bf16 storage applies to all layers: each needs a bf16
+        // reader, the NAX d128/d256 without sinks; with sinks, the flint flag (active by default)
+        // then the bf16 Steel d128 for a full layer, the naive bf16
+        // (always compiled) being enough for a windowed one. The arena of a prompt of
+        // this length will be bf16: without sinks, the NAX already read these
+        // bytes; with sinks, the rounding changes the K/V read (drift measured by
+        // `synthetic_flint_prefill_kv_bf16_store_drift` and
         // `flint_int4_prefill_kv_bf16_store_drift`).
         let kv_bf16_readable = layers.iter().all(|layer| match layer.attention {
             PrefillAttentionLayer::Full { sinks: Some(_), .. } => {
@@ -645,18 +645,18 @@ impl MetalExecutor {
                 "prefill layout rows={rows} chunk_rows={chunk_rows} chunks={chunk_count} kv_bf16_store={bf16_store}"
             );
         }
-        // Réserve d'un K/V écrit dans un buffer neuf (prefill à froid, préfixe
-        // recopié) : la demande de l'appelant pour un K/V bf16, adoptable par
-        // l'arène, plus un huitième du prompt dans la limite du contexte.
-        // Un tour de conversation ajoute
-        // des milliers de lignes, bien au-delà de `max_tokens` : sans cette
-        // marge géométrique (comme un `Vec`), chaque tour recopiait tout le
-        // K/V, la conversation existant deux fois au pic (+8 Go à 115k sur le
-        // 27B). Mesuré : les lignes jamais écrites n'entrent pas dans
-        // `phys_footprint` (pic des tours 2-3 de 35 à 29 Go à 115k), mais elles
-        // comptent dans les plafonds d'octets des caches de préfixe, qui
-        // lisent `buffer.length()`. Jamais adopté en f32, il garde la réserve
-        // minimale.
+        // Reserve of a K/V written into a new buffer (cold prefill, copied
+        // prefix): the caller's request for a bf16 K/V, adoptable by the
+        // arena, plus an eighth of the prompt within the context limit.
+        // A conversation turn adds
+        // thousands of rows, well beyond `max_tokens`: without this
+        // geometric margin (like a `Vec`), each turn copied the whole
+        // K/V, the conversation existing twice at the peak (+8 GB at 115k on the
+        // 27B). Measured: rows never written do not enter
+        // `phys_footprint` (peak of turns 2-3 from 35 to 29 GB at 115k), but they
+        // count in the byte caps of the prefix caches, which
+        // read `buffer.length()`. Never adopted in f32, it keeps the minimal
+        // reserve.
         let fresh_reserve = if bf16_store {
             prefill_kv_fresh_reserve(
                 spec.seq,
@@ -666,17 +666,17 @@ impl MetalExecutor {
         } else {
             PREFILL_KV_RESERVE_ROWS
         };
-        // Copies GPU des segments partagés du préfixe, encodées avant le
-        // premier morceau : une écriture CPU dans le buffer neuf payait une
-        // faute de page par 16 Kio.
+        // GPU copies of the shared segments of the prefix, encoded before the
+        // first chunk: a CPU write into the new buffer paid one
+        // page fault per 16 KiB.
         let mut prefix_copies = Vec::new();
         let mut layer_cache_buffers = Vec::with_capacity(layers.len());
         for (layer_index, layer) in layers.iter().enumerate() {
             let (_, kv_dim, layer_shape) =
                 self.resident_prefill_layer_shape(layer, layer_index, spec, hidden_dim)?;
             let prefix_layer = prefix.map(|prefix| &prefix.layers[layer_index]);
-            // Couche glissante à sinks : K/V borné à la fenêtre, sans réserve
-            // ni prolongement en place ; le préfixe n'apporte que sa queue.
+            // Sliding sink layer: K/V bounded to the window, with no reserve
+            // or in-place extension; the prefix only contributes its tail.
             let window_keep = match layer.attention {
                 PrefillAttentionLayer::Full { sinks: Some(_), .. } if self.prefill_window_kv => {
                     layer.attention_spec.window.filter(|window| *window > 0)
@@ -693,7 +693,7 @@ impl MetalExecutor {
                     let capacity = keep
                         .checked_mul(2)
                         .and_then(|rows| rows.checked_add(chunk_rows))
-                        .ok_or_else(|| InferError::Shape("K/V fenêtré déborde".to_string()))?
+                        .ok_or_else(|| InferError::Shape("windowed K/V overflows".to_string()))?
                         .min(prefix_rows + rows);
                     let mut cache = self.allocate_prefill_resident_layer_cache(
                         &layer_shape,
@@ -721,8 +721,8 @@ impl MetalExecutor {
                     },
                     (None, _) => self.allocate_prefill_resident_layer_cache(
                         &layer_shape,
-                        // Réserve pour la queue d'un prompt servi, prolongée en
-                        // place (cf. `prefix_kv_in_place`).
+                        // Reserve for the tail of a served prompt, extended in
+                        // place (see `prefix_kv_in_place`).
                         spec.seq.saturating_add(fresh_reserve),
                         kv_dim,
                         bf16_mirror,
@@ -738,8 +738,8 @@ impl MetalExecutor {
                         }),
                         PrefillResidentAttentionShape::Full { .. },
                     ) => {
-                        // Réserve tenue (claim) jusqu'à la relecture ou la
-                        // publication des lignes nouvelles, en fin de fonction.
+                        // Reserve held (claim) until the new rows are read back or
+                        // published, at the end of the function.
                         let (in_place, reuse) = prefix_kv_in_place(
                             in_place.as_ref(),
                             key,
@@ -748,11 +748,11 @@ impl MetalExecutor {
                             (kv_dim, bf16_store),
                         )?
                         .unzip();
-                        // Préfixe recopié dans un buffer neuf : s'il est déjà tout en
-                        // bf16, le buffer prend la réserve d'un prefill à froid et
-                        // remplace le préfixe du cache (vue entière, adoptable et
-                        // prolongeable en place au tour suivant). Un préfixe avec du
-                        // f32 garde ses valeurs : seules les lignes nouvelles repartent.
+                        // Prefix copied into a new buffer: if it is already entirely
+                        // bf16, the buffer takes the reserve of a cold prefill and
+                        // replaces the cache prefix (whole view, adoptable and
+                        // extensible in place on the next turn). A prefix with
+                        // f32 keeps its values: only the new rows start over.
                         let replaces_prefix = in_place.is_none()
                             && bf16_store
                             && crate::runtime_flags::prefill_kv_shared_enabled()
@@ -789,7 +789,7 @@ impl MetalExecutor {
                     }
                     _ => {
                         return Err(InferError::Config(format!(
-                            "préfixe résident incohérent couche {layer_index}"
+                            "resident prefix inconsistent layer {layer_index}"
                         )))
                     }
                 },
@@ -811,34 +811,34 @@ impl MetalExecutor {
                 },
             ) = (prefix_layer, &cache)
             {
-                // Le préfixe stocke les lignes `[prefix_base, start)` ; une
-                // couche bornée n'en recopie que la queue `[window.base, start)`.
+                // The prefix stores rows `[prefix_base, start)`; a
+                // bounded layer only copies the tail `[window.base, start)`.
                 let stored = start.checked_sub(*prefix_base).ok_or_else(|| {
                     InferError::Dimension(format!(
-                        "préfixe résident couche {layer_index}: base {prefix_base} > {start}"
+                        "resident prefix layer {layer_index}: base {prefix_base} > {start}"
                     ))
                 })?;
                 let first = window
                     .as_ref()
                     .map_or(*prefix_base, |window| window.base.get());
-                let prefix_len = checked_len(stored, kv_dim, "préfixe résident kv")?;
+                let prefix_len = checked_len(stored, kv_dim, "resident prefix kv")?;
                 let key_len: usize = key.iter().map(|segment| segment.len()).sum();
                 let value_len: usize = value.iter().map(|segment| segment.len()).sum();
                 if key_len != prefix_len || value_len != prefix_len || first < *prefix_base {
                     return Err(InferError::Dimension(format!(
-                        "préfixe résident KV couche {layer_index}: {key_len}/{value_len} attendu {prefix_len}, lignes {first}.. sous la base {prefix_base}"
+                        "resident prefix KV layer {layer_index}: {key_len}/{value_len} expected {prefix_len}, rows {first}.. below the base {prefix_base}"
                     )));
                 }
-                let skip = checked_len(first - *prefix_base, kv_dim, "préfixe résident kv")?;
+                let skip = checked_len(first - *prefix_base, kv_dim, "resident prefix kv")?;
                 for (buffer, segments) in [(key_cache, key), (value_cache, value)] {
-                    // Prolongement en place : le préfixe est déjà au début.
+                    // In-place extension: the prefix is already at the start.
                     if in_place.is_some() {
                         continue;
                     }
                     let mut offset = 0;
                     let mut skip = skip;
                     for segment in segments {
-                        // Segment entièrement sorti de la fenêtre gardée.
+                        // Segment entirely outside the kept window.
                         if skip >= segment.len() {
                             skip -= segment.len();
                             continue;
@@ -859,7 +859,7 @@ impl MetalExecutor {
                                 prefix_copies.push(PrefixCopy::F32ToBf16 {
                                     source: rows.buffer().to_owned(),
                                     source_start: usize::try_from(rows.byte_offset())
-                                        .map_err(|_| InferError::Shape("offset préfixe".into()))?
+                                        .map_err(|_| InferError::Shape("prefix offset".into()))?
                                         / std::mem::size_of::<f32>()
                                         + from,
                                     target: buffer.clone(),
@@ -879,7 +879,7 @@ impl MetalExecutor {
                             (true, KvSegment::CpuBf16(data)) => {
                                 write_u16_buffer_at(buffer, offset, &data[from..])?;
                             }
-                            // Arrondi RNE, comme `bfloat(x)` sur le GPU.
+                            // RNE rounding, like `bfloat(x)` on the GPU.
                             (true, _) => write_u16_buffer_at(
                                 buffer,
                                 offset,
@@ -895,8 +895,8 @@ impl MetalExecutor {
             }
             layer_cache_buffers.push(cache);
         }
-        // États neufs des séquences empaquetées suivant la première, qui
-        // garde `layer_cache_buffers` (rendu à l'appelant, inutilisé).
+        // Fresh states of the packed sequences after the first, which
+        // keeps `layer_cache_buffers` (returned to the caller, unused).
         let mut segment_caches = Vec::with_capacity(segments.len().saturating_sub(1));
         for &len in segments.iter().skip(1) {
             let mut caches = Vec::with_capacity(layers.len());
@@ -910,8 +910,8 @@ impl MetalExecutor {
             segment_caches.push(caches);
         }
         let mut owned_buffers = Vec::new();
-        // Queue publiée de chaque couche bornée : buffers K/V et première
-        // ligne absolue.
+        // Published tail of each bounded layer: K/V buffers and first
+        // absolute row.
         let mut window_tails: Vec<Option<([Buffer; 2], usize)>> =
             layer_cache_buffers.iter().map(|_| None).collect();
 
@@ -929,7 +929,7 @@ impl MetalExecutor {
         if profile_sections {
             let guard = encoder_guard
                 .take()
-                .expect("invariant: garde encodeur initialisée");
+                .expect("invariant: encoder guard initialized");
             guard.end();
             crate::thermal_guard::commit(command_buffer)?;
             command_buffer.wait_until_completed();
@@ -940,7 +940,7 @@ impl MetalExecutor {
             ResidentPrefillSource::Hidden(buffer) => buffer.clone(),
             ResidentPrefillSource::Tokens { .. } => chunk_input
                 .clone()
-                .expect("invariant: chunk_input alloué en entrée par jetons"),
+                .expect("invariant: chunk_input allocated for token-id input"),
         };
         {
             let mut encode_context = ResidentPrefillEncodeContext {
@@ -1012,18 +1012,18 @@ impl MetalExecutor {
                     rows: chunk_rows.min(spec.seq - chunk_start),
                     total: spec.seq,
                 };
-                // Dernier morceau plus court : ses scratch internes reprennent
-                // ceux des morceaux pleins au lieu d'un second jeu. La garde
-                // couvre aussi la scratch de couche, déjà demandée à
-                // `chunk_rows` ci-dessous : c'est pourquoi la longueur arrondie
-                // n'est que sondée dans le cache, jamais allouée.
+                // Shorter last chunk: its internal scratch reuses
+                // that of the full chunks instead of a second set. The guard
+                // also covers the layer scratch, already requested at
+                // `chunk_rows` below: this is why the rounded length
+                // is only probed in the cache, never allocated.
                 let _scratch_rows = enter_scratch_row_capacity(chunk.rows, chunk_rows);
                 let chunk_hidden_len =
-                    checked_len(chunk.rows, hidden_dim, "prefill résident hidden morceau")?;
+                    checked_len(chunk.rows, hidden_dim, "resident prefill hidden chunk")?;
                 let chunk_offset_bytes = f32_byte_offset(checked_len(
                     chunk.start - start,
                     hidden_dim,
-                    "morceau offset",
+                    "chunk offset",
                 )?)?;
                 if let Some(chunk_input) = chunk_input.as_ref() {
                     self.run_resident_prefill_section(
@@ -1059,8 +1059,8 @@ impl MetalExecutor {
                     )?;
                     current_buffer = chunk_input.clone();
                 }
-                // Portée par défaut du GEMM bf16 à un produit : couches d'un LLM
-                // Qwen dense entièrement bf16, hors tête MTP (encodée après).
+                // Default scope of the single-product bf16 GEMM: layers of a fully bf16
+                // dense Qwen LLM, excluding the MTP head (encoded afterwards).
                 let x1_scope = crate::runtime_flags::DenseBf16X1Scope::enter(
                     all_dense_bf16_qwen_tails(layers),
                 );
@@ -1077,8 +1077,8 @@ impl MetalExecutor {
                         && chunk.start + chunk.rows < spec.seq
                         && matches!(layer.attention, PrefillAttentionLayer::Full { .. })
                         && !capture_layer_ids.contains(&layer_index);
-                    // Scratch dimensionné sur `chunk_rows` : le dernier morceau, plus
-                    // court, réutilise les mêmes buffers du cache de scratch.
+                    // Scratch sized on `chunk_rows`: the last, shorter
+                    // chunk reuses the same buffers of the scratch cache.
                     let scratch = self.allocate_prefill_resident_layer_scratch(
                         &layer_shape,
                         PrefillAttentionSpec {
@@ -1188,8 +1188,8 @@ impl MetalExecutor {
                             .enumerate()
                             .filter_map(|(slot, &id)| (id == layer_index).then_some(slot))
                         {
-                            // Ces produits tiennent dans la taille validée du buffer ;
-                            // aucune copie n'est encodée pour un morceau hors fenêtre.
+                            // These products fit in the validated size of the buffer;
+                            // no copy is encoded for a chunk outside the window.
                             let offset =
                                 f32_byte_offset(slot * capture_hidden_len + dst_row * hidden_dim)?;
                             let source_offset = f32_byte_offset(src_row * hidden_dim)?;
@@ -1254,9 +1254,9 @@ impl MetalExecutor {
                     )?;
                 }
             }
-            // Couches bornées : la fenêtre finale part dans un buffer à sa
-            // taille, que le cache et ses snapshots tiennent seul ; le buffer
-            // de travail (2 × fenêtre + morceau) meurt avec ce prefill.
+            // Bounded layers: the final window goes into a buffer of its
+            // own size, which the cache and its snapshots hold alone; the
+            // working buffer (2 × window + chunk) dies with this prefill.
             for (cache, tail) in layer_cache_buffers.iter().zip(window_tails.iter_mut()) {
                 let PrefillResidentLayerCacheBuffer::Full {
                     key,
@@ -1273,8 +1273,8 @@ impl MetalExecutor {
                 if stored <= window.keep {
                     continue;
                 }
-                let from = checked_len(stored - window.keep, *kv_dim, "K/V fenêtré queue")?;
-                let len = checked_len(window.keep, *kv_dim, "K/V fenêtré queue")?;
+                let from = checked_len(stored - window.keep, *kv_dim, "windowed K/V tail")?;
+                let len = checked_len(window.keep, *kv_dim, "windowed K/V tail")?;
                 let buffers = if *bf16_store {
                     [
                         self.uncached_bf16_buffer(len, "resident_window_k_bf16")?,
@@ -1342,15 +1342,15 @@ impl MetalExecutor {
             && final_output_used
             && crate::runtime_flags::prefill_kv_shared_enabled()
         {
-            // SAFETY: `final_output` est un `uncached_f32_buffer` propre à ce
-            // prefill, hors scratch ; son command buffer est terminé et plus
-            // rien ne l'écrit.
-            #[expect(unsafe_code, reason = "vue en place du hidden final figé")]
+            // SAFETY: `final_output` is an `uncached_f32_buffer` owned by this
+            // prefill, outside the scratch; its command buffer is finished and nothing
+            // writes it anymore.
+            #[expect(unsafe_code, reason = "frozen in-place view of the final hidden")]
             let rows = unsafe { SharedF32Rows::new(final_read_buffer, 0, hidden_len)? };
             PrefillKvRows::Shared(rows)
         } else if last_row_only {
-            // Le scratch privé publie seulement la dernière ligne ; le semis
-            // MTP éventuel a déjà consommé les autres lignes.
+            // The private scratch only publishes the last row; the possible MTP
+            // seeding has already consumed the other rows.
             let last_row = if final_output_used {
                 0
             } else {
@@ -1358,7 +1358,7 @@ impl MetalExecutor {
             };
             PrefillKvRows::Owned(read_f32_buffer_at(
                 &final_read_buffer,
-                checked_len(last_row, hidden_dim, "prefill résident dernière ligne")?,
+                checked_len(last_row, hidden_dim, "resident prefill last row")?,
                 hidden_dim,
             )?)
         } else {
@@ -1368,17 +1368,17 @@ impl MetalExecutor {
             None
         } else {
             let count = capture_layer_ids.len();
-            let cols = checked_len(count, hidden_dim, "prefill résident colonnes capturées")?;
+            let cols = checked_len(count, hidden_dim, "resident prefill captured columns")?;
             let len = checked_len(
                 count,
                 capture_hidden_len,
-                "prefill résident captures rendues",
+                "resident prefill returned captures",
             )?;
             let mut out = vec![0.0_f32; len];
             if let Some(buffer) = capture_buffer {
-                // Une seule couche relue à la fois : le réordonnancement
-                // [n, kept, hidden] -> [kept, n * hidden] évite la copie complète
-                // intermédiaire et une allocation par ligne.
+                // One layer re-read at a time: the reordering
+                // [n, kept, hidden] -> [kept, n * hidden] avoids the full intermediate
+                // copy and one allocation per row.
                 for slot in 0..count {
                     let slot_rows =
                         read_f32_buffer_at(&buffer, slot * capture_hidden_len, capture_hidden_len)?;
@@ -1406,10 +1406,10 @@ impl MetalExecutor {
                     window: Some(window),
                     ..
                 } => {
-                    // Couche bornée : seule la fenêtre `[base, seq)` est
-                    // rendue, et remplace les segments d'un préfixe.
+                    // Bounded layer: only the window `[base, seq)` is
+                    // returned, and replaces the segments of a prefix.
                     let ([key, value], base) = tail.unwrap_or(([key, value], window.base.get()));
-                    let kv_len = checked_len(spec.seq - base, kv_dim, "K/V fenêtré rendu")?;
+                    let kv_len = checked_len(spec.seq - base, kv_dim, "returned windowed K/V")?;
                     let (key, value) = if crate::runtime_flags::prefill_kv_shared_enabled() {
                         shared_kv_rows(key, value, kv_len, bf16_store)?
                     } else if bf16_store {
@@ -1444,13 +1444,13 @@ impl MetalExecutor {
                     in_place,
                     ..
                 } => {
-                    // Seules les positions nouvelles repartent au CPU : le préfixe
-                    // y est déjà.
-                    let kv_len = checked_len(rows, kv_dim, "prefill résident readback kv")?;
-                    let kv_offset = checked_len(start, kv_dim, "prefill résident readback kv")?;
-                    // Prefill complet : le buffer, que plus rien n'écrit, devient
-                    // le stockage CPU du K/V. Extension : il porte aussi le
-                    // préfixe, seules les lignes nouvelles sont relues.
+                    // Only the new positions go back to the CPU: the prefix
+                    // is already there.
+                    let kv_len = checked_len(rows, kv_dim, "resident prefill readback kv")?;
+                    let kv_offset = checked_len(start, kv_dim, "resident prefill readback kv")?;
+                    // Full prefill: the buffer, which nothing writes anymore, becomes
+                    // the CPU storage of the K/V. Extension: it also carries the
+                    // prefix, only the new rows are read back.
                     let mut placement = PrefillKvPlacement::Appended;
                     let (key, value) = if let Some(InPlaceReuse {
                         claim,
@@ -1459,30 +1459,30 @@ impl MetalExecutor {
                         .as_ref()
                         .filter(|_| crate::runtime_flags::prefill_kv_shared_enabled())
                     {
-                        // Prolongement bf16 en place : vue entière `[0, seq)`
-                        // dérivée de celle du préfixe (même registre), qui
-                        // remplace les segments du cache. Tant qu'elle vit,
-                        // aucun autre prolongement du même préfixe n'écrit
-                        // plus en place.
-                        let whole = checked_len(spec.seq, kv_dim, "prefill résident kv en place")?;
+                        // In-place bf16 extension: whole view `[0, seq)`
+                        // derived from that of the prefix (same registry), which
+                        // replaces the segments of the cache. While it lives,
+                        // no other extension of the same prefix writes
+                        // in place anymore.
+                        let whole = checked_len(spec.seq, kv_dim, "resident prefill in-place kv")?;
                         placement = PrefillKvPlacement::ExtendedInPlace;
                         extended_kv_rows([key_prefix, value_prefix], claim, whole)?
                     } else if replaces_prefix {
-                        // Buffer neuf, préfixe recopié : vue entière de tout le K/V.
+                        // New buffer, copied prefix: whole view of the entire K/V.
                         placement = PrefillKvPlacement::CopiedPrefix;
                         shared_kv_rows(
                             key,
                             value,
-                            checked_len(spec.seq, kv_dim, "prefill résident readback kv")?,
+                            checked_len(spec.seq, kv_dim, "resident prefill readback kv")?,
                             true,
                         )?
                     } else if start == 0 && crate::runtime_flags::prefill_kv_shared_enabled() {
                         shared_kv_rows(key, value, kv_len, bf16_store)?
                     } else if bf16_store {
-                        // Lignes possédées, hors de toute vue : relues sous le
-                        // claim d'un prolongement en place f32 ou sans vues
-                        // partagées ; un prolongement ultérieur du même préfixe
-                        // peut réécrire la réserve.
+                        // Owned rows, outside any view: re-read under the
+                        // claim of an f32 in-place extension or one without
+                        // shared views; a later extension of the same prefix
+                        // may rewrite the reserve.
                         (
                             PrefillKvRows::OwnedBf16(read_u16_buffer_at(&key, kv_offset, kv_len)?),
                             PrefillKvRows::OwnedBf16(read_u16_buffer_at(
@@ -1495,14 +1495,14 @@ impl MetalExecutor {
                             PrefillKvRows::Owned(read_f32_buffer_at(&value, kv_offset, kv_len)?),
                         )
                     };
-                    // Fin de la relecture ou de la publication : la réserve
-                    // est rendue.
-                    // NOTE: le claim (ici, ou au drop sur une sortie d'erreur)
-                    // ne survit à aucune écriture GPU parce que rien ne sépare
-                    // `commit` de `wait_until_completed` : aucune sortie `?`
-                    // entre les deux. Déplacer l'attente (soumission
-                    // asynchrone) exigerait d'attendre avant tout drop du claim,
-                    // comme `AdoptedKv`.
+                    // End of the read-back or publication: the reserve
+                    // is returned.
+                    // NOTE: the claim (here, or at drop on an error exit)
+                    // does not outlive any GPU write because nothing separates
+                    // `commit` from `wait_until_completed`: no `?` exit
+                    // between the two. Moving the wait (asynchronous
+                    // submission) would require waiting before any drop of the claim,
+                    // like `AdoptedKv`.
                     drop(in_place);
                     layer_caches.push(PrefillResidentLayerCache::Full {
                         key,
@@ -1544,18 +1544,18 @@ impl MetalExecutor {
         Ok((output, layer_caches, captures))
     }
 
-    /// Lignes par morceau : les `rows` positions à calculer sont coupées en
-    /// morceaux égaux d'au plus `target` lignes, si toutes les attentions
-    /// complètes passent par le chemin Steel/NAX à décalage ; sinon un seul
-    /// morceau.
+    /// Rows per chunk: the `rows` positions to compute are cut into
+    /// equal chunks of at most `target` rows, if all the full attentions
+    /// go through the offset Steel/NAX path; otherwise a single
+    /// chunk.
     fn resident_prefill_chunk_rows(
         &self,
         layers: &[PrefillMoeLayer<'_>],
         rows: usize,
         target: usize,
     ) -> usize {
-        // NOTE: les timestamps GPU plafonnent à 8192 échantillons ; un seul
-        // morceau garde le profil par couche lisible.
+        // NOTE: the GPU timestamps cap at 8192 samples; a single
+        // chunk keeps the per-layer profile readable.
         if target == 0
             || rows <= target
             || crate::runtime_flags::gpu_timestamps_enabled()
@@ -1564,21 +1564,21 @@ impl MetalExecutor {
             return rows;
         }
         let balanced = rows.div_ceil(rows.div_ceil(target));
-        // Un découpage imposé par un test garde ses morceaux tels quels.
+        // A split imposed by a test keeps its chunks as they are.
         #[cfg(test)]
         if PREFILL_KV_LAYOUT_OVERRIDE.with(Cell::get).is_some() {
             return balanced;
         }
-        // Des morceaux plus petits que l'alignement (tests de découpage) restent
-        // équilibrés : la production en vise au moins 512.
+        // Chunks smaller than the alignment (split tests) stay
+        // balanced: production aims for at least 512.
         let Some((align, tail)) =
             crate::runtime_flags::prefix_align().filter(|&(align, _)| target >= align)
         else {
             return balanced;
         };
-        // Morceaux multiples de l'alignement et dernier morceau d'au moins
-        // `tail` lignes : un préfixe aligné repris du cache retrouve les
-        // frontières et les noyaux du prefill à froid.
+        // Chunks that are multiples of the alignment and a last chunk of at least
+        // `tail` rows: an aligned prefix taken back from the cache gets back the
+        // boundaries and the kernels of the cold prefill.
         let mut chunk = balanced.next_multiple_of(align);
         while chunk < rows && !rows.is_multiple_of(chunk) && rows % chunk < tail {
             chunk += align;
@@ -1600,18 +1600,18 @@ impl MetalExecutor {
             || layer_spec.eps != spec.eps
         {
             return Err(InferError::Dimension(format!(
-                "prefill résident spec incohérent couche {layer_index}: {layer_spec:?}"
+                "resident prefill layer spec inconsistent {layer_index}: {layer_spec:?}"
             )));
         }
         let q_dim = checked_len(
             layer_spec.q_heads,
             layer_spec.head_dim,
-            "prefill résident q_dim couche",
+            "resident prefill q_dim layer",
         )?;
         let kv_dim = checked_len(
             layer_spec.kv_heads,
             layer_spec.head_dim,
-            "prefill résident kv_dim couche",
+            "resident prefill kv_dim layer",
         )?;
         let shape = self.check_prefill_resident_layer_shapes(
             *layer,
@@ -1893,16 +1893,16 @@ impl MetalExecutor {
             ) => {
                 let total_topk = checked_len(spec.seq, top_k, "resident topk total")?;
                 let inter_dim = stacked.gate.out_dim;
-                // flint (expert partagé sans gate) route en sigmoïde ; Qwen en softmax.
+                // flint (shared expert without gate) routes with sigmoid; Qwen with softmax.
                 let router_score = if sigmoid_shared.is_some() {
                     crate::RouterScore::Sigmoid
                 } else {
                     crate::RouterScore::Softmax
                 };
-                // Bascule routed coop, défaut ON (cf. `moe_routed_coop_prefill_enabled`,
-                // politique near-tie bf16) ; flint a son kill-switch dédié. Repli
-                // gather qmv si la quantification ou les pipelines MPP manquent. Le
-                // routeur n'est résolu que dans la branche coop.
+                // Routed coop switch, default ON (see `moe_routed_coop_prefill_enabled`,
+                // bf16 near-tie policy); flint has its own dedicated kill-switch. Falls back to
+                // qmv gather if quantization or the MPP pipelines are missing. The
+                // router is only resolved in the coop branch.
                 let eligible = moe_routed_coop_prefill_enabled()
                     && (sigmoid_shared.is_none() || flint_moe_coop_enabled())
                     && MetalMoeRoutedWeights::stacked_coop_compatible(&stacked);
@@ -2055,13 +2055,13 @@ impl MetalExecutor {
                 }
                 #[cfg(test)]
                 if ROUTER_CAPTURE.with(|capture| capture.borrow().is_some()) {
-                    let logits_len = checked_len(spec.seq, expert_count, "capture routeur")?;
+                    let logits_len = checked_len(spec.seq, expert_count, "router capture")?;
                     let logits = self.uncached_f32_buffer(logits_len, "router_logits_capture")?;
                     let indices = self.uncached_u32_buffer(total_topk, "router_indices_capture")?;
                     self.run_resident_prefill_section(context, "router_capture", |encoder, _| {
                         self.encode_copy(encoder, &router_buffer, &logits, logits_len)?;
-                        // Copie par demi-mots : les petits u32 seraient des
-                        // f32 dénormaux, qu'une copie f32 pourrait aplatir.
+                        // Half-word copy: small u32 values would be
+                        // denormal f32, which an f32 copy might flatten.
                         self.encode_copy_u16(encoder, &indices_buffer, &indices, 2 * total_topk)
                     })?;
                     ROUTER_CAPTURE.with(|capture| {
@@ -2077,9 +2077,9 @@ impl MetalExecutor {
                 }
                 match (sigmoid_shared, sigmoid_shared_scratch) {
                     (None, None) => Ok(()),
-                    // Expert partagé flint, sans gate : ajouté tel quel au flux
-                    // qui porte déjà résiduel et experts routés (les deux chemins
-                    // écrivent `output = residual + Σ scores·down`).
+                    // Flint shared expert, without gate: added as is to the stream
+                    // that already carries residual and routed experts (both paths
+                    // write `output = residual + Σ scores·down`).
                     (Some(mlp), Some(scratch)) => self.run_resident_prefill_section(
                         context,
                         "moe_shared_ungated",
@@ -2104,7 +2104,7 @@ impl MetalExecutor {
                         },
                     ),
                     _ => Err(InferError::Dimension(format!(
-                        "prefill résident expert partagé sigmoïde incohérent couche {layer_index}"
+                        "resident prefill shared sigmoid expert inconsistent layer {layer_index}"
                     ))),
                 }
             }
@@ -2152,18 +2152,18 @@ impl MetalExecutor {
                 }
             }
             _ => Err(InferError::Dimension(format!(
-                "prefill résident tail MoE incohérent couche {layer_index}"
+                "resident prefill MoE tail inconsistent layer {layer_index}"
             ))),
         }
     }
 }
 
 impl MetalExecutor {
-    /// MLP SwiGLU dense de `seq` lignes `input` vers `scratch.down`, fusionné
-    /// ou non selon le scratch alloué.
+    /// Dense SwiGLU MLP of `seq` rows `input` into `scratch.down`, fused
+    /// or not depending on the allocated scratch.
     #[expect(
         clippy::too_many_arguments,
-        reason = "MLP dense résident: buffers, poids et dimensions restent explicites"
+        reason = "resident dense MLP: buffers, weights and dimensions stay explicit"
     )]
     fn encode_resident_dense_mlp(
         &self,
@@ -2209,7 +2209,7 @@ impl MetalExecutor {
         )?;
         if gate_dim != inter_dim || up_dim != inter_dim {
             return Err(InferError::Dimension(format!(
-                "prefill résident dense gate/up sortent gate={gate_dim} up={up_dim}, attendu {inter_dim}"
+                "resident prefill dense gate/up output gate={gate_dim} up={up_dim}, expected {inter_dim}"
             )));
         }
         let inter_len = checked_len(seq, inter_dim, "resident dense inter")?;
@@ -2225,24 +2225,24 @@ impl MetalExecutor {
         )?;
         if down_dim != hidden_dim {
             return Err(InferError::Dimension(format!(
-                "prefill résident dense down sort {down_dim}, attendu {hidden_dim}"
+                "resident prefill dense down outputs {down_dim}, expected {hidden_dim}"
             )));
         }
         Ok(())
     }
 }
 
-/// Vues entières `[0, whole)` dérivées des vues K et V `prefix` d'un
-/// prolongement bf16 en place, sous le `claim` revalidé après elles.
-#[expect(unsafe_code, reason = "publication du prolongement en place")]
+/// Whole views `[0, whole)` derived from the K and V `prefix` views of an
+/// in-place bf16 extension, under the `claim` revalidated after them.
+#[expect(unsafe_code, reason = "publication of the in-place extension")]
 fn extended_kv_rows(
     [key, value]: [&SharedBf16Rows; 2],
     claim: &InPlaceClaim,
     whole: usize,
 ) -> Result<(PrefillKvRows, PrefillKvRows)> {
-    // SAFETY: les lignes `[start, whole)` ont été écrites par ce prefill sous
-    // `claim`, pris puis revalidé après `key` et `value` (`prefix_kv_in_place`),
-    // et son command buffer est terminé ; plus rien ne les écrit.
+    // SAFETY: rows `[start, whole)` were written by this prefill under
+    // `claim`, taken then revalidated after `key` and `value` (`prefix_kv_in_place`),
+    // and its command buffer is finished; nothing writes them anymore.
     unsafe {
         Ok((
             PrefillKvRows::SharedBf16(key.extended(claim, whole)?),
@@ -2252,12 +2252,12 @@ fn extended_kv_rows(
 }
 
 impl MetalExecutor {
-    /// Copie GPU de `len` éléments K/V (f32, ou bf16 si `bf16`) de `source`
-    /// à partir de l'élément `from` vers `target` à partir de `to` : queue
-    /// d'une fenêtre bornée (compaction entre morceaux, publication).
+    /// GPU copy of `len` K/V elements (f32, or bf16 if `bf16`) from `source`
+    /// starting at element `from` to `target` starting at `to`: tail
+    /// of a bounded window (compaction between chunks, publication).
     #[expect(
         clippy::too_many_arguments,
-        reason = "copie Metal: buffers, offsets, longueur et format explicites"
+        reason = "Metal copy: buffers, offsets, length and format explicit"
     )]
     pub(super) fn encode_kv_copy(
         &self,
@@ -2291,10 +2291,10 @@ impl MetalExecutor {
     }
 }
 
-/// Remet les buffers K/V d'un prefill terminé comme vues partagées.
+/// Hands the K/V buffers of a finished prefill back as shared views.
 #[expect(
     unsafe_code,
-    reason = "les buffers K/V du prefill passent au cache CPU en lecture seule"
+    reason = "the K/V buffers of the prefill go to the CPU cache read-only"
 )]
 fn shared_kv_rows(
     key: metal::Buffer,
@@ -2302,12 +2302,12 @@ fn shared_kv_rows(
     kv_len: usize,
     bf16: bool,
 ) -> Result<(PrefillKvRows, PrefillKvRows)> {
-    // SAFETY: buffers `uncached_f32_buffer` ou `uncached_bf16_buffer` neufs,
-    // propres à ce prefill et hors scratch : aucune autre vue n'en existe
-    // (première vue, registre créé ici), son command buffer est terminé et
-    // l'appelant les cède. Seules les lignes au-delà de toute vue vivante
-    // seront encore écrites, sous claim revalidé (`prefix_kv_in_place`,
-    // adoption par l'arène).
+    // SAFETY: new `uncached_f32_buffer` or `uncached_bf16_buffer` buffers,
+    // owned by this prefill and outside scratch: no other view exists
+    // (first view, registry created here), its command buffer is finished and
+    // the caller yields them. Only the rows beyond any live view
+    // will still be written, under a revalidated claim (`prefix_kv_in_place`,
+    // adoption by the arena).
     unsafe {
         Ok(if bf16 {
             (
@@ -2323,8 +2323,8 @@ fn shared_kv_rows(
     }
 }
 
-/// Vrai si chaque couche porte la queue dense Qwen à poids bf16 : un modèle
-/// quantifié (tenseurs bf16 résiduels), Gemma ou MoE garde le GEMM hi + lo.
+/// True if every layer carries the dense Qwen tail with bf16 weights: a
+/// quantized model (residual bf16 tensors), Gemma or MoE keeps the hi + lo GEMM.
 fn all_dense_bf16_qwen_tails(layers: &[PrefillMoeLayer<'_>]) -> bool {
     !layers.is_empty()
         && layers.iter().all(|layer| {
@@ -2344,7 +2344,7 @@ mod capture_tests {
 
     #[test]
     fn resident_capture_tail_ranges_cpu() {
-        // Le dernier morceau peut être court ; tous les offsets restent locaux.
+        // The last chunk may be short; all offsets stay local.
         for (start, seq, keep, chunk, kept, copy) in [
             (0, 19, 30, 0..7, 0..19, Some((0, 0, 7))),
             (0, 19, 19, 14..19, 0..19, Some((0, 14, 5))),

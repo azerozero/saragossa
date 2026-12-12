@@ -1,13 +1,13 @@
-//! Drafter DFlash 2 résident : proposition du bloc spéculatif sur GPU.
+//! Resident DFlash 2 drafter: speculative block proposal on the GPU.
 //!
-//! Le mini-décodeur (5 couches sur le 27B) tourne sur `block` lignes (ancre +
-//! masques) dans l'encoder partagé : projections par les matmuls du tronc
-//! (quantifiées ou denses), convolution causale dynamique en un kernel, attention
-//! en lignes sur un KV de contexte par couche (K/V projetés des hidden states
-//! cibles, positions absolues), top-k des logits sur GPU. Le parcours des
-//! codebooks du sélecteur reste sur CPU (`DFlashSelector::select_projected`).
+//! The mini-decoder (5 layers on the 27B) runs on `block` rows (anchor +
+//! masks) in the shared encoder: projections through the trunk matmuls
+//! (quantized or dense), dynamic causal convolution in one kernel, row-wise
+//! attention over a per-layer context KV (K/V projected from the target
+//! hidden states, absolute positions), top-k of the logits on the GPU. The
+//! walk over the selector codebooks stays on the CPU (`DFlashSelector::select_projected`).
 //!
-//! Sémantique identique à `DFlashDraft::forward_projected_context` (oracle CPU,
+//! Same semantics as `DFlashDraft::forward_projected_context` (CPU oracle,
 //! test `dflash_resident_block_matches_cpu`).
 
 use super::attention::FullAttentionMetalState;
@@ -21,8 +21,8 @@ const DFLASH_KERNELS: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// Convolution causale groupée à noyau dynamique (DFlash 2), zéro-remplie au début
-// du bloc : out[t,c] = Σ_off (base[which,off,c] + dyn[t,which,off,g(c)]) · x[t-off,c].
+// Grouped causal convolution with a dynamic kernel (DFlash 2), zero-padded at the start
+// of the block: out[t,c] = Σ_off (base[which,off,c] + dyn[t,which,off,g(c)]) · x[t-off,c].
 kernel void dflash_conv_rows_f32(
     device const float* input [[buffer(0)]],
     device const float* base_kernel [[buffer(1)]],
@@ -53,8 +53,8 @@ kernel void dflash_conv_rows_f32(
     out[t * width + c] = acc;
 }
 
-// Top-k par ligne : k tours d'argmax (plus petit index à égalité) ; la valeur
-// retenue est neutralisée dans `logits` (scratch consommé). Ligne = tg + dims.z.
+// Per-row top-k: k rounds of argmax (lowest index on ties); the kept value
+// is neutralized in `logits` (consumed scratch). Row = tg + dims.z.
 kernel void dflash_topk_rows_f32(
     device float* logits [[buffer(0)]],
     device uint* out_index [[buffer(1)]],
@@ -101,7 +101,7 @@ kernel void dflash_topk_rows_f32(
 "#;
 
 const TOPK_THREADS: usize = 1024;
-/// Lignes par matmul lors de l'append de contexte (prefill du drafter).
+/// Rows per matmul during the context append (drafter prefill).
 const CONTEXT_CHUNK_ROWS: usize = 64;
 
 struct DFlashResidentConv {
@@ -109,7 +109,7 @@ struct DFlashResidentConv {
     kernel_projection: MetalLinearWeightBuffers,
     kernel_size: usize,
     group_size: usize,
-    /// `2 · kernel_size · groups` : colonnes du noyau dynamique par token.
+    /// `2 · kernel_size · groups`: dynamic kernel columns per token.
     dynamic_cols: usize,
 }
 
@@ -139,13 +139,13 @@ pub(crate) struct DFlashResidentDims {
     pub q_heads: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
-    /// `target_layers · hidden` : colonnes des hidden states cibles concaténés.
+    /// `target_layers · hidden`: columns of the concatenated target hidden states.
     pub context_cols: usize,
     pub eps: f32,
     pub theta: f32,
 }
 
-/// Drafter DFlash résident : poids Metal, KV de contexte par couche et kernels.
+/// Resident DFlash drafter: Metal weights, per-layer context KV and kernels.
 pub(crate) struct DFlashResident {
     dims: DFlashResidentDims,
     hidden_norm: Buffer,
@@ -159,14 +159,14 @@ pub(crate) struct DFlashResident {
 }
 
 impl DFlashResident {
-    /// Résout les poids du draft en buffers Metal et alloue un KV de contexte de
-    /// `capacity` positions par couche (contexte + bloc transitoire).
+    /// Resolves the draft weights into Metal buffers and allocates a context KV of
+    /// `capacity` positions per layer (context + transient block).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une forme est incompatible avec les kernels en
-    /// lignes (`head_dim` multiple de 32, ≤ 256), si les kernels ne compilent pas
-    /// ou si une allocation échoue.
+    /// Returns an error if a shape is incompatible with the row kernels
+    /// (`head_dim` a multiple of 32, <= 256), if the kernels do not compile
+    /// or if an allocation fails.
     pub(crate) fn new(
         state: &DecodeResidentState,
         executor: &MetalExecutor,
@@ -176,13 +176,13 @@ impl DFlashResident {
         let info = &draft.info;
         if info.head_dim == 0 || !info.head_dim.is_multiple_of(32) || info.head_dim > 256 {
             return Err(InferError::Config(format!(
-                "drafter résident: head_dim={} hors des kernels en lignes (multiple de 32, ≤ 256)",
+                "resident drafter: head_dim={} outside the row kernels (multiple of 32, <= 256)",
                 info.head_dim
             )));
         }
         if info.conv_kernel_size > 0 && !info.hidden_size.is_multiple_of(info.conv_group_size) {
             return Err(InferError::Config(format!(
-                "drafter résident: conv_group_size={} ne divise pas hidden={}",
+                "resident drafter: conv_group_size={} does not divide hidden={}",
                 info.conv_group_size, info.hidden_size
             )));
         }
@@ -190,7 +190,7 @@ impl DFlashResident {
             .target_layer_ids
             .len()
             .checked_mul(info.hidden_size)
-            .ok_or_else(|| InferError::Shape("drafter résident: contexte déborde".to_string()))?;
+            .ok_or_else(|| InferError::Shape("resident drafter: context overflows".to_string()))?;
         let dims = DFlashResidentDims {
             hidden: info.hidden_size,
             inter: info.intermediate_size,
@@ -205,7 +205,7 @@ impl DFlashResident {
         let topk_kernel = compile_kernel(state.device(), DFLASH_KERNELS, "dflash_topk_rows_f32")?;
         if (topk_kernel.max_total_threads_per_threadgroup() as usize) < TOPK_THREADS {
             return Err(InferError::Metal(format!(
-                "drafter résident: top-k exige {TOPK_THREADS} threads par threadgroup"
+                "resident drafter: top-k requires {TOPK_THREADS} threads per threadgroup"
             )));
         }
         let resolve_conv = |conv: &DFlashConv| -> Result<DFlashResidentConv> {
@@ -291,7 +291,7 @@ impl DFlashResident {
         })
     }
 
-    /// Positions de contexte déjà projetées dans le KV de chaque couche.
+    /// Context positions already projected into each layer's KV.
     #[cfg(test)]
     pub(crate) fn context_len(&self) -> usize {
         self.context_len
@@ -302,8 +302,8 @@ impl DFlashResident {
         self.layers.iter().map(|layer| &layer.kv)
     }
 
-    /// Fixe l'origine du suffixe avant tout append. Prévalide toutes les couches
-    /// pour respecter le contrat d'arène vide de `FullAttentionMetalState::rebase`.
+    /// Sets the suffix origin before any append. Pre-validates all layers
+    /// to honor the empty-arena contract of `FullAttentionMetalState::rebase`.
     pub(crate) fn rebase(&mut self, base: usize) -> Result<()> {
         if self.context_len != 0
             || self.layers.iter().any(|layer| {
@@ -313,7 +313,7 @@ impl DFlashResident {
             })
         {
             return Err(InferError::Dimension(
-                "DFlash rebase exige des arènes denses vides et fenêtrées".to_string(),
+                "DFlash rebase requires empty, dense, windowed arenas".to_string(),
             ));
         }
         for layer in &mut self.layers {
@@ -323,13 +323,13 @@ impl DFlashResident {
         Ok(())
     }
 
-    /// Déclare `rows` positions de contexte jamais projetées (début du prompt hors
-    /// fenêtre) : le KV avance sans écriture, les positions restent absolues.
+    /// Declares `rows` context positions that are never projected (prompt start outside
+    /// the window): the KV advances without writing, positions stay absolute.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une couche n'est pas fenêtrée (elle lirait ces
-    /// positions) ou si le KV déborde.
+    /// Returns an error if a layer is not windowed (it would read these
+    /// positions) or if the KV overflows.
     pub(crate) fn skip_context(&mut self, rows: usize) -> Result<()> {
         if rows == 0 {
             return Ok(());
@@ -340,7 +340,7 @@ impl DFlashResident {
             .any(|layer| layer.sliding_window.is_none())
         {
             return Err(InferError::Config(
-                "drafter résident: skip_context exige des couches fenêtrées".to_string(),
+                "resident drafter: skip_context requires windowed layers".to_string(),
             ));
         }
         let next = self.context_len + rows;
@@ -351,13 +351,13 @@ impl DFlashResident {
         Ok(())
     }
 
-    /// Projette `rows` hidden states cibles `[rows, context_cols]` (f32, contigus)
-    /// en contexte compact (fc + norm) et appose K/V dans le KV de chaque couche
-    /// aux positions `context_len..`.
+    /// Projects `rows` target hidden states `[rows, context_cols]` (f32, contiguous)
+    /// into a compact context (fc + norm) and appends K/V into each layer's KV
+    /// at positions `context_len..`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le contexte déborde la capacité ou si un encodage échoue.
+    /// Returns an error if the context exceeds the capacity or if an encoding fails.
     pub(crate) fn encode_context_append(
         &mut self,
         state: &DecodeResidentState,
@@ -382,11 +382,11 @@ impl DFlashResident {
             let context = state
                 .scratch()
                 .lease(chunk * dims.hidden, GpuElement::F32)?;
-            let input_offset = byte_offset_f32(start * dims.context_cols, "drafter contexte")?;
+            let input_offset = byte_offset_f32(start * dims.context_cols, "drafter context")?;
             let input = if input_offset == 0 {
                 None
             } else {
-                // Les matmuls lisent à l'offset 0 : copie du chunk dans un bail.
+                // The matmuls read at offset 0: copy the chunk into a lease.
                 let chunk_in = state
                     .scratch()
                     .lease(chunk * dims.context_cols, GpuElement::F32)?;
@@ -499,17 +499,17 @@ impl DFlashResident {
         Ok(())
     }
 
-    /// Mini-décodeur sur `block` lignes : `noise` `[block, hidden]` (embeddings
-    /// ancre + masques) → `out_states` `[block, hidden]` (sortie normée, prête
-    /// pour la tête). Le KV de contexte est inchangé en sortie.
+    /// Mini-decoder over `block` rows: `noise` `[block, hidden]` (anchor +
+    /// mask embeddings) → `out_states` `[block, hidden]` (normed output, ready
+    /// for the head). The context KV is unchanged on output.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `block` est nul, si le bloc déborde la capacité du
-    /// KV ou si un encodage échoue.
+    /// Returns an error if `block` is zero, if the block exceeds the KV
+    /// capacity or if an encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "bloc du mini-décodeur : état, exécuteur, encoder, entrée et sortie"
+        reason = "mini-decoder block: state, executor, encoder, input and output"
     )]
     pub(crate) fn encode_block(
         &mut self,
@@ -523,7 +523,7 @@ impl DFlashResident {
     ) -> Result<()> {
         if block == 0 {
             return Err(InferError::Dimension(
-                "drafter résident: bloc vide".to_string(),
+                "resident drafter: empty block".to_string(),
             ));
         }
         for layer in &self.layers {
@@ -537,7 +537,7 @@ impl DFlashResident {
                 .is_none_or(|len| len > layer.kv.capacity())
             {
                 return Err(InferError::Dimension(
-                    "DFlash bloc dépasse la capacité KV".to_string(),
+                    "DFlash block exceeds the KV capacity".to_string(),
                 ));
             }
         }
@@ -588,17 +588,17 @@ impl DFlashResident {
         Ok(())
     }
 
-    /// Tête sur les lignes `1..block` des états du bloc : logits par `lm_head`,
-    /// top-`k` par ligne (`out_index`/`out_value` : `[(block − 1) · k]`), et
-    /// projection du sélecteur `[block, rank]` dans `out_projected` si le draft en a
-    /// un (la ligne 0, l'ancre, est calculée puis ignorée par l'appelant).
+    /// Head over rows `1..block` of the block states: logits through `lm_head`,
+    /// per-row top-`k` (`out_index`/`out_value`: `[(block − 1) · k]`), and
+    /// selector projection `[block, rank]` into `out_projected` if the draft has
+    /// one (row 0, the anchor, is computed then ignored by the caller).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `block < 2`, si `k` est nul ou si un encodage échoue.
+    /// Returns an error if `block < 2`, if `k` is zero or if an encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "tête du bloc : états, poids de la tête, sorties top-k et projection"
+        reason = "block head: states, head weights, top-k outputs and projection"
     )]
     pub(crate) fn encode_block_candidates(
         &self,
@@ -616,14 +616,14 @@ impl DFlashResident {
     ) -> Result<()> {
         if block < 2 || top_k == 0 {
             return Err(InferError::Dimension(format!(
-                "drafter résident: candidats sur block={block}, top_k={top_k}"
+                "resident drafter: candidates on block={block}, top_k={top_k}"
             )));
         }
         let dims = self.dims;
         let vocab = executor.linear_weight_out_dim(lm_head);
         if top_k > vocab {
             return Err(InferError::Dimension(format!(
-                "drafter résident: top_k={top_k} > vocabulaire {vocab}"
+                "resident drafter: top_k={top_k} > vocabulary {vocab}"
             )));
         }
         let logits = state.scratch().lease(block * vocab, GpuElement::F32)?;
@@ -675,10 +675,10 @@ impl DFlashResident {
     }
 }
 
-/// Une couche du mini-décodeur sur `block` lignes : `layer_in` → `layer_out`.
+/// One mini-decoder layer over `block` rows: `layer_in` → `layer_out`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "data flow d'une couche : état, exécuteur, kernels, ping-pong"
+    reason = "layer data flow: state, executor, kernels, ping-pong"
 )]
 fn encode_block_layer(
     layer: &mut DFlashResidentLayer,
@@ -872,7 +872,7 @@ fn encode_block_layer(
         1.0,
         elements,
     )?;
-    // Les bails vivent jusqu'au wait : le pool possède les buffers (R1).
+    // The leases live until the wait: the pool owns the buffers (R1).
     for lease in [
         attn_in,
         q_raw,
@@ -898,14 +898,14 @@ fn encode_block_layer(
     Ok(())
 }
 
-/// Attention du bloc : RoPE Q/K aux positions `context_len + ligne`, K/V du bloc
-/// apposés transitoirement après le contexte, attention causale en lignes (la
-/// fenêtre glissante bornant chaque ligne à ses `window` dernières positions),
-/// puis KV ramené à `context_len`. Repli ligne par ligne sur le kernel naïf
-/// fenêtré hors chemin en lignes ou sous `SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=0`.
+/// Block attention: RoPE Q/K at positions `context_len + row`, block K/V
+/// appended transiently after the context, row-wise causal attention (the
+/// sliding window bounding each row to its last `window` positions),
+/// then the KV is rolled back to `context_len`. Falls back row by row to the naive
+/// windowed kernel outside the row path or under `SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=0`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Q/K/V bruts, contexte de sortie et dimensions d'une couche"
+    reason = "raw Q/K/V, output context and dimensions of a layer"
 )]
 fn encode_block_attention(
     layer: &mut DFlashResidentLayer,
@@ -972,15 +972,15 @@ fn encode_block_attention(
             window.filter(|_| windowed),
         )?;
     } else {
-        // Ligne par ligne : chaque ligne n'attend que le contexte et les lignes ≤ elle.
+        // Row by row: each row only waits on the context and the rows <= itself.
         let q_row = state.scratch().lease(q_dim, GpuElement::F32)?;
         let ctx_row = state.scratch().lease(q_dim, GpuElement::F32)?;
         let scores = state
             .scratch()
             .lease(dims.q_heads * layer.kv.capacity(), GpuElement::F32)?;
         for row in 0..block {
-            let q_offset = byte_offset_f32(row * q_dim, "drafter q ligne")?;
-            let kv_offset = byte_offset_f32(row * kv_dim, "drafter kv ligne")?;
+            let q_offset = byte_offset_f32(row * q_dim, "drafter q row")?;
+            let kv_offset = byte_offset_f32(row * kv_dim, "drafter kv row")?;
             layer.kv.encode_append_kv_rows(
                 encoder,
                 kernels,
@@ -1022,11 +1022,11 @@ fn encode_block_attention(
     layer.kv.truncate(context_len)
 }
 
-/// `prepare` de la convolution : noyau dynamique (projection) puis entrée convolée
-/// (noyau 0). Sans convolution, renvoie l'entrée telle quelle.
+/// `prepare` of the convolution: dynamic kernel (projection), then convolved input
+/// (kernel 0). Without convolution, returns the input unchanged.
 #[expect(
     clippy::too_many_arguments,
-    reason = "convolution d'une sous-couche : état, exécuteur, entrée et dimensions"
+    reason = "sublayer convolution: state, executor, input and dimensions"
 )]
 fn encode_conv_prepare(
     conv: Option<&DFlashResidentConv>,
@@ -1072,11 +1072,11 @@ fn encode_conv_prepare(
     Ok((output, Some(dynamic)))
 }
 
-/// `finish` de la convolution : sortie de la sous-couche convolée (noyau 1) avec le
-/// noyau dynamique de `prepare`. Sans convolution, renvoie l'entrée telle quelle.
+/// `finish` of the convolution: output of the convolved sublayer (kernel 1) with the
+/// dynamic kernel from `prepare`. Without convolution, returns the input unchanged.
 #[expect(
     clippy::too_many_arguments,
-    reason = "convolution d'une sous-couche : état, entrée, noyau dynamique et dimensions"
+    reason = "sublayer convolution: state, input, dynamic kernel and dimensions"
 )]
 fn encode_conv_finish(
     conv: Option<&DFlashResidentConv>,
@@ -1108,7 +1108,7 @@ fn encode_conv_finish(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "kernel de convolution : trois buffers, dimensions et noyau choisi"
+    reason = "convolution kernel: three buffers, dimensions and chosen kernel"
 )]
 fn encode_conv(
     conv: &DFlashResidentConv,
@@ -1149,7 +1149,7 @@ fn encode_conv(
         MTLSize::new(width as u64, rows as u64, 1),
         MTLSize::new(threads as u64, 1, 1),
     );
-    // Sortie consommée par le matmul suivant : barrière en mode concurrent.
+    // Output consumed by the next matmul: barrier in concurrent mode.
     crate::metal_backend::post_dispatch_barrier(encoder);
     Ok(())
 }
@@ -1159,13 +1159,13 @@ fn expect_out_dim(actual: usize, expected: usize, label: &str) -> Result<()> {
         Ok(())
     } else {
         Err(InferError::Dimension(format!(
-            "drafter résident: {label} sort {actual}, attendu {expected}"
+            "resident drafter: {label} yields {actual}, expected {expected}"
         )))
     }
 }
 
 fn to_u32(value: usize, label: &str) -> Result<u32> {
-    u32::try_from(value).map_err(|_| InferError::Dimension(format!("{label} hors u32")))
+    u32::try_from(value).map_err(|_| InferError::Dimension(format!("{label} outside u32")))
 }
 
 fn set_bytes<T: Copy>(encoder: &ComputeCommandEncoderRef, index: u64, values: &[T]) {

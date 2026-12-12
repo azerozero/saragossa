@@ -1,12 +1,12 @@
-//! MoE `qwen4_exp` : softmax f32 sur tous les experts, top-k, renormalisation
-//! (`norm_topk_prob`), expert partagé pondéré par `σ(shared_expert_gate)`
-//! hors renormalisation (modeling l. 912-992). Les experts sont déquantifiés un
-//! par un, seulement s'ils sont routés.
+//! `qwen4_exp` MoE: f32 softmax over all experts, top-k, renormalization
+//! (`norm_topk_prob`), shared expert weighted by `σ(shared_expert_gate)`
+//! outside the renormalization (modeling l. 912-992). Experts are dequantized
+//! one by one, only when routed.
 
 use super::math::{linear, sigmoid, silu};
 use crate::{Result, Tensor};
 
-/// Poids du MoE hors experts routés.
+/// MoE weights excluding the routed experts.
 pub(crate) struct MoeWeights {
     pub(crate) router: Tensor,
     pub(crate) shared_gate: Tensor,
@@ -17,16 +17,16 @@ pub(crate) struct MoeWeights {
     pub(crate) norm_topk_prob: bool,
 }
 
-/// Sortie du MoE et experts routés par token (ensembles triés).
+/// MoE output and routed experts per token (sorted sets).
 pub(crate) struct MoeOutput {
     pub(crate) output: Tensor,
     pub(crate) routing: Vec<Vec<usize>>,
-    /// Écart de probabilité entre le k-ième et le (k+1)-ième expert, par token.
+    /// Probability gap between the k-th and (k+1)-th expert, per token.
     pub(crate) margins: Vec<f32>,
     /// Logit gap between the k-th and (k+1)-th expert, per token, in the
     /// space the Metal top-k ranks.
     pub(crate) logit_margins: Vec<f32>,
-    /// `(k-ième, (k+1)-ième)` experts au seuil du top-k, par token.
+    /// `(k-th, (k+1)-th)` experts at the top-k cutoff, per token.
     pub(crate) boundary: Vec<(usize, usize)>,
 }
 
@@ -61,7 +61,7 @@ fn rank_logits(row: &[f32]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
-/// MoE sur `x` `[T, hidden]` ; `expert(e)` renvoie `(gate, up, down)` déquantifiés.
+/// MoE over `x` `[T, hidden]`; `expert(e)` returns the dequantized `(gate, up, down)`.
 pub(crate) fn moe(
     x: &Tensor,
     w: &MoeWeights,
@@ -75,7 +75,7 @@ pub(crate) fn moe(
     let mut margins = Vec::with_capacity(tokens);
     let mut logit_margins = Vec::with_capacity(tokens);
     let mut boundary = Vec::with_capacity(tokens);
-    // Sélection propre du routeur, conservée même quand une sélection est imposée.
+    // The router's own selection, kept even when a selection is forced.
     let mut natural: Vec<Vec<usize>> = Vec::with_capacity(tokens);
     for row in logits.data().chunks_exact(experts) {
         let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -92,8 +92,8 @@ pub(crate) fn moe(
         let mut own: Vec<usize> = probs.iter().map(|p| p.0).collect();
         own.sort_unstable();
         natural.push(own);
-        // Oracles : experts imposés (quasi-égalité de l'oracle), poids des
-        // probabilités propres renormalisées sur l'ensemble imposé.
+        // Oracles: forced experts (near-tie in the oracle), weights from the
+        // router's own probabilities renormalized over the forced set.
         if let Some(set) = forced
             .and_then(|f| f.get(chosen.len()))
             .and_then(Option::as_ref)
@@ -102,7 +102,7 @@ pub(crate) fn moe(
                 .iter()
                 .map(|&e| {
                     all.get(e).map(|&p| (e, p)).ok_or_else(|| {
-                        crate::InferError::Shape(format!("expert imposé {e} hors des {experts}"))
+                        crate::InferError::Shape(format!("forced expert {e} outside {experts}"))
                     })
                 })
                 .collect::<Result<_>>()?;
@@ -154,8 +154,8 @@ pub(crate) fn moe(
             *o += g * s;
         }
     }
-    // Routage propre (avant imposition) : les oracles comparent le choix du
-    // routeur, pas l'ensemble imposé.
+    // Own routing (before forcing): oracles compare the router's choice,
+    // not the forced set.
     let routing = natural;
     Ok(MoeOutput {
         output: Tensor::from_vec(vec![tokens, hidden], out)?,

@@ -1,46 +1,45 @@
-//! Couches denses multi-flux (light-batch à N flux) : un pas encode N tokens de
-//! N séquences différentes dans le même encoder.
+//! Multi-stream dense layers (light batch of N streams): one step encodes N
+//! tokens of N different sequences in the same encoder.
 //!
-//! Les sections sans état (normes, projections q/k/v/o, tail dense) sont
-//! batchées sur N lignes ; RoPE, append K/V et attention suivent la position et
-//! le KV PROPRES à chaque flux, avec les kernels du decode solo. La ligne `r`
-//! du batch est un rang compact : l'identité du flux est portée par son KV et
-//! son slot de scratch.
+//! Stateless sections (norms, q/k/v/o projections, dense tail) are batched
+//! over N rows. RoPE, K/V append and attention follow each stream's OWN
+//! position and KV, with the solo decode kernels. Batch row `r` is a compact
+//! rank: the stream identity is carried by its KV and its scratch slot.
 
 use super::utils::byte_offset_f32;
 use super::*;
 
-/// État d'UN flux pour une couche full-attn multi-flux.
+/// State of ONE stream for a multi-stream full-attn layer.
 pub(crate) struct MultiFullAttnStream<'a> {
     pub kv: &'a mut FullAttentionMetalState,
-    /// Dimensions de la couche à la position DU flux.
+    /// Layer dimensions at the stream's position.
     pub dims: FullAttnLayerDims,
-    /// Namespace scratch du flux (slot de son arène).
+    /// Scratch namespace of the stream (slot of its arena).
     pub slot: u64,
 }
 
-/// Décalage en octets de la ligne `row` d'un buffer f32 `[rows, stride]`, plus
-/// `base` éléments.
+/// Byte offset of row `row` of an f32 buffer `[rows, stride]`, plus `base`
+/// elements.
 fn row_offset(row: usize, stride: usize, base: usize, label: &'static str) -> Result<u64> {
     let element = row
         .checked_mul(stride)
         .and_then(|value| value.checked_add(base))
-        .ok_or_else(|| InferError::Dimension(format!("{label} déborde")))?;
+        .ok_or_else(|| InferError::Dimension(format!("{label} overflows")))?;
     byte_offset_f32(element, label)
 }
 
 impl DecodeResidentState {
-    /// Encode UNE couche full-attn DENSE pour `streams.len()` flux :
+    /// Encodes ONE DENSE full-attn layer for `streams.len()` streams:
     /// `layer_in [N, hidden]` → `layer_out [N, hidden]`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si moins de deux flux sont fournis, si la couche sort
-    /// du périmètre multi-flux (fenêtre glissante, sinks, Gemma, MoE flint), si
-    /// une dimension est incohérente ou si un encodage Metal échoue.
+    /// Returns an error if fewer than two streams are given, if the layer is
+    /// outside the multi-stream scope (sliding window, sinks, Gemma, flint MoE),
+    /// if a dimension is inconsistent or if a Metal encoding fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow multi-flux d'une couche : exécuteur + N KV + poids + ping-pong"
+        reason = "multi-stream data flow of one layer: executor + N KV + weights + ping-pong"
     )]
     pub(crate) fn encode_full_attn_dense_layer_multi(
         &self,
@@ -58,7 +57,7 @@ impl DecodeResidentState {
             .map(|stream| stream.dims)
             .filter(|_| rows >= 2)
             .ok_or_else(|| {
-                InferError::Dimension(format!("multi full-attn: {rows} flux (au moins 2)"))
+                InferError::Dimension(format!("multi full-attn: {rows} streams (at least 2)"))
             })?;
         if !dims.attn_output_gate
             || weights.sigmoid_moe.is_some()
@@ -67,39 +66,38 @@ impl DecodeResidentState {
             || weights.post_feedforward_norm.is_some()
         {
             return Err(InferError::Config(
-                "multi full-attn: couche hors périmètre (porte, Gemma ou MoE)".to_string(),
+                "multi full-attn: layer out of scope (gate, Gemma or MoE)".to_string(),
             ));
         }
-        // Le KV d'un flux est lu en entier : une fenêtre ou des sinks
-        // changeraient le masque que seul le solo sait appliquer ici.
+        // A stream's KV is read in full: a window or sinks would change the mask,
+        // which only the solo path knows how to apply here.
         if streams
             .iter()
             .any(|stream| stream.dims.window_start != 0 || stream.kv.has_sinks())
         {
             return Err(InferError::Config(
-                "multi full-attn: fenêtre glissante ou sinks non supportés".to_string(),
+                "multi full-attn: sliding window or sinks not supported".to_string(),
             ));
         }
         let hidden = dims.hidden;
         let q_dim = dims
             .q_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("multi q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("multi q_dim overflows".to_string()))?;
         let kv_dim = dims
             .kv_heads
             .checked_mul(dims.head_dim)
-            .ok_or_else(|| InferError::Dimension("multi kv_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("multi kv_dim overflows".to_string()))?;
         let q_proj_dim = q_dim
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("multi q_gate_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("multi q_gate_dim overflows".to_string()))?;
         let qkv_proj_dim = q_proj_dim
             .checked_add(kv_dim)
             .and_then(|value| value.checked_add(kv_dim))
-            .ok_or_else(|| InferError::Dimension("multi qkv concat déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("multi qkv concat overflows".to_string()))?;
         let elements = |width: usize| {
-            rows.checked_mul(width).ok_or_else(|| {
-                InferError::Dimension("multi full-attn lignes débordent".to_string())
-            })
+            rows.checked_mul(width)
+                .ok_or_else(|| InferError::Dimension("multi full-attn rows overflow".to_string()))
         };
 
         let normed = self.scratch().lease(elements(hidden)?, GpuElement::F32)?;
@@ -124,16 +122,16 @@ impl DecodeResidentState {
             )?;
             if projected != out_dim {
                 return Err(InferError::Dimension(format!(
-                    "multi projection sort {projected}, attendu {out_dim}"
+                    "multi projection outputs {projected}, expected {out_dim}"
                 )));
             }
             Ok(output)
         };
-        // Sources en lignes : (index de projection, stride, base) de q+gate, K, V.
+        // Row sources: (projection index, stride, base) of q+gate, K, V.
         let mut projections: Vec<ScratchLease> = Vec::with_capacity(3);
         let (q_source, k_source, v_source) = if let Some(qkv_proj) = weights.qkv_proj {
-            // Le solo fusionne la norme dans la projection qkv quand il le peut :
-            // la norme en lignes reprend alors la même réduction.
+            // The solo path fuses the norm into the qkv projection when it can:
+            // the row norm then reuses the same reduction.
             executor.encode_rms_norm_rows_matching_solo(
                 encoder,
                 layer_in,
@@ -171,7 +169,7 @@ impl DecodeResidentState {
             projections
                 .get(index)
                 .map(|lease| lease.tensor().buffer())
-                .ok_or_else(|| InferError::Dimension("multi projection absente".to_string()))
+                .ok_or_else(|| InferError::Dimension("multi projection missing".to_string()))
         };
         let (q_buffer, k_buffer, v_buffer) = (
             source(q_source.0)?,
@@ -189,8 +187,8 @@ impl DecodeResidentState {
             q_source.1,
         )?;
 
-        // Les scratch par flux restent loués jusqu'à la fin de la couche : aucun
-        // flux ne réutilise ceux d'un autre dans le même command buffer.
+        // Per-stream scratch stays leased until the end of the layer: no stream
+        // reuses another's within the same command buffer.
         let mut stream_leases: Vec<ScratchLease> = Vec::with_capacity(rows * 6);
         for (row, stream) in streams.iter_mut().enumerate() {
             let _namespace = crate::metal_backend::install_scratch_namespace(stream.slot);
@@ -199,7 +197,7 @@ impl DecodeResidentState {
             let score_cells = dims
                 .q_heads
                 .checked_mul(kv.capacity())
-                .ok_or_else(|| InferError::Dimension("multi scores débordent".to_string()))?;
+                .ok_or_else(|| InferError::Dimension("multi scores overflow".to_string()))?;
             let q_roped = self.scratch().lease(q_dim, GpuElement::F32)?;
             let k_roped = self.scratch().lease(kv_dim, GpuElement::F32)?;
             let scores = self.scratch().lease(score_cells, GpuElement::F32)?;
@@ -315,7 +313,7 @@ impl DecodeResidentState {
         )?;
         if o_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "multi o_proj sort {o_dim}, attendu {hidden}"
+                "multi o_proj outputs {o_dim}, expected {hidden}"
             )));
         }
         executor.encode_add_rms_norm_rows(
@@ -345,17 +343,17 @@ impl DecodeResidentState {
         )
     }
 
-    /// Encode UNE couche linear-attn DENSE pour `states.len()` flux : cœur
-    /// conv/SSM par flux via
+    /// Encodes ONE DENSE linear-attn layer for `states.len()` streams: per-stream
+    /// conv/SSM core via
     /// [`MetalExecutor::encode_linear_attn_resident_multi_buffers`], tail dense
-    /// batché.
+    /// batched.
     ///
     /// # Errors
     ///
-    /// Propage toute erreur d'encodage (dimension, Metal).
+    /// Propagates any encoding error (dimension, Metal).
     #[expect(
         clippy::too_many_arguments,
-        reason = "data flow multi-flux d'une couche : exécuteur + N états + poids + spec + ping-pong"
+        reason = "multi-stream data flow of one layer: executor + N states + weights + spec + ping-pong"
     )]
     pub(crate) fn encode_linear_attn_dense_layer_multi(
         &self,
@@ -373,9 +371,9 @@ impl DecodeResidentState {
         layer_out: &BufferRef,
     ) -> Result<()> {
         let rows = states.len();
-        let elements = rows
-            .checked_mul(hidden)
-            .ok_or_else(|| InferError::Dimension("multi linear-attn hidden déborde".to_string()))?;
+        let elements = rows.checked_mul(hidden).ok_or_else(|| {
+            InferError::Dimension("multi linear-attn hidden overflows".to_string())
+        })?;
         let attn_out = self.scratch().lease(elements, GpuElement::F32)?;
         let summed = self.scratch().lease(elements, GpuElement::F32)?;
         let post_normed = self.scratch().lease(elements, GpuElement::F32)?;

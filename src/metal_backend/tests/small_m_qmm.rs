@@ -1,10 +1,10 @@
-// Microbench des matmuls u4 gs64 à petite largeur M (vérification spéculative
-// de 2 à 16 drafts) : kernel choisi, temps du dispatch isolé, et coût d'un
-// rembourrage à 16 lignes vers le GEMM NA. Formes du Qwen3.8-27B 4 bits.
+// Microbench of the u4 gs64 matmuls at small width M (speculative verification
+// of 2 to 16 drafts): chosen kernel, time of the isolated dispatch, and cost of
+// padding to 16 rows for the NA GEMM. Shapes of Qwen3.8-27B 4-bit.
 //
 //   cargo test --release --features metal small_m_qmm_microbench -- --ignored --nocapture
 #[test]
-#[ignore = "microbench qmm u4 gs64 à petite largeur M (GPU idle)"]
+#[ignore = "microbench of qmm u4 gs64 at small width M (idle GPU)"]
 fn small_m_qmm_microbench() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -23,8 +23,8 @@ fn small_m_qmm_microbench() -> Result<()> {
             let cb = executor.queue.new_command_buffer();
             let enc = cb.new_compute_command_encoder();
             let g = EncoderEndGuard::new(enc);
-            // Dix dispatches par command buffer : la latence de soumission
-            // (~0,2 ms) ne compte qu'une fois.
+            // Ten dispatches per command buffer: the submission latency
+            // (~0.2 ms) is only paid once.
             for _ in 0..10 {
                 encode(enc)?;
             }
@@ -33,7 +33,7 @@ fn small_m_qmm_microbench() -> Result<()> {
             commit_and_wait(cb)?;
             ms.push(t.elapsed().as_secs_f64() * 100.0);
         }
-        ms.sort_by(|a, b| a.partial_cmp(b).expect("invariant: temps fini"));
+        ms.sort_by(|a, b| a.partial_cmp(b).expect("invariant: finite time"));
         Ok(ms[3])
     };
     for (label, out_dim, in_dim) in shapes {
@@ -54,8 +54,8 @@ fn small_m_qmm_microbench() -> Result<()> {
                 .map(|_| ())
         })?;
         eprintln!("{label} ({:.0} MB u4)", bytes / 1e6);
-        // Hors portée puis sous portée de vérification greedy (choix des
-        // vérifications MTP et DFlash greedy ; strict selon l'environnement).
+        // Outside, then inside the greedy verification range (choice of the
+        // greedy MTP and DFlash verifications; strict depending on the environment).
         for (strict, m) in [false, true]
             .into_iter()
             .flat_map(|strict| widths.into_iter().map(move |m| (strict, m)))
@@ -70,7 +70,7 @@ fn small_m_qmm_microbench() -> Result<()> {
                     .map(|_| ())
             })?;
             eprintln!(
-                "  greedy={} M={m:>2} {kernel:<22?} {ms:>7.3} ms  {:>6.0} GB/s  | rembourré à 16 : {m16:.3} ms ({:.2}x)",
+                "  greedy={} M={m:>2} {kernel:<22?} {ms:>7.3} ms  {:>6.0} GB/s  | padded to 16: {m16:.3} ms ({:.2}x)",
                 u8::from(strict),
                 bytes / (ms / 1000.0) / 1e9,
                 ms / m16,

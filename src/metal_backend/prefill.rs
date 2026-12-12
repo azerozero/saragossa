@@ -1,4 +1,4 @@
-//! Préfill full-attention et MoE résident.
+//! Full-attention and resident MoE prefill.
 
 use crate::runtime_flags::trace_prefill_enabled;
 
@@ -34,8 +34,8 @@ mod sink_tests;
 mod tests;
 
 impl MetalExecutor {
-    /// Le prefill borne-t-il le K/V des couches glissantes à sinks à leur
-    /// fenêtre (`SARAGOSSA_RUST_FLINT_WINDOW_KV`, forcé en test) ?
+    /// Does the prefill bound the K/V of the sliding sinks layers to their
+    /// window (`SARAGOSSA_RUST_FLINT_WINDOW_KV`, forced in tests)?
     pub(crate) fn prefill_window_kv(&self) -> bool {
         self.prefill_window_kv
     }
@@ -43,24 +43,24 @@ impl MetalExecutor {
 
 #[cfg(test)]
 impl MetalExecutor {
-    /// Seuil du stockage bf16 du K/V de prefill, pour les tests hors de ce
-    /// module (flint synthétique) ; `None` garde le K/V en f32.
+    /// Threshold for bf16 storage of the prefill K/V, for tests outside this
+    /// module (synthetic flint); `None` keeps the K/V in f32.
     pub(crate) fn set_prefill_kv_bf16_store_min_rows_for_test(&mut self, min_rows: Option<usize>) {
         self.prefill_kv_bf16_store_min_rows = min_rows;
     }
 
-    /// Opt-in du stockage bf16 pour les couches à sinks (flint), hors env.
+    /// Opt-in of bf16 storage for the sinks layers (flint), outside the env.
     pub(crate) fn set_prefill_kv_bf16_store_sinks_for_test(&mut self, enabled: bool) {
         self.prefill_kv_bf16_store_sinks = enabled;
     }
 
-    /// K/V borné à la fenêtre des couches glissantes à sinks, hors env.
+    /// K/V bounded to the window of the sliding sinks layers, outside the env.
     pub(crate) fn set_prefill_window_kv_for_test(&mut self, enabled: bool) {
         self.prefill_window_kv = enabled;
     }
 
-    /// Garde (`keep`) ou retire le NAX fenêtré avec sinks ; rend sa présence
-    /// effective, pour que le test journalise le chemin réellement pris.
+    /// Keeps (`keep`) or removes the windowed NAX with sinks; makes its presence
+    /// effective, so the test logs the path actually taken.
     pub(crate) fn keep_prefill_attn_nax_window_for_test(&mut self, keep: bool) -> bool {
         if !keep {
             self.attention_prefill_nax_sink_d128_window = None;
@@ -153,7 +153,7 @@ struct PrefillResidentFullAttentionScratch {
     context: Buffer,
     gated_context: Option<Buffer>,
     o: Buffer,
-    /// Sinks `[q_heads]` f32 de la couche (flint).
+    /// Sinks `[q_heads]` f32 of the layer (flint).
     sinks: Option<Buffer>,
 }
 
@@ -197,7 +197,7 @@ enum PrefillResidentTailShape {
     Routed {
         expert_count: usize,
         stacked: StackedMoeBuffers,
-        /// Expert partagé sans gate du MoE sigmoïde flint.
+        /// Shared expert without gate of the flint sigmoid MoE.
         sigmoid_shared: Option<PrefillResidentDenseMlp>,
     },
     Shared {
@@ -205,7 +205,7 @@ enum PrefillResidentTailShape {
     },
 }
 
-/// Poids résolus d'un MLP SwiGLU dense `[hidden] -> [inter] -> [hidden]`.
+/// Resolved weights of a dense SwiGLU MLP `[hidden] -> [inter] -> [hidden]`.
 struct PrefillResidentDenseMlp {
     gate_proj: MetalLinearWeightBuffers,
     up_proj: MetalLinearWeightBuffers,
@@ -213,9 +213,9 @@ struct PrefillResidentDenseMlp {
     inter_dim: usize,
 }
 
-/// Scratch d'un MLP dense : `(gate, up, hidden)` f32 `[seq, inter]`, absents
-/// quand le MLP fusionné prend la couche (il n'écrit que `down`, via un scratch
-/// bf16 interne), et `down` `[seq, hidden]`.
+/// Scratch of a dense MLP: `(gate, up, hidden)` f32 `[seq, inter]`, absent
+/// when the fused MLP takes the layer (it only writes `down`, through an internal
+/// bf16 scratch), and `down` `[seq, hidden]`.
 struct PrefillResidentDenseScratch {
     unfused: Option<(Buffer, Buffer, Buffer)>,
     down: Buffer,
@@ -256,10 +256,10 @@ enum PrefillResidentTailScratch {
     Shared,
 }
 
-/// Réserve du préfixe réutilisée par un prolongement en place. Le claim,
-/// revalidé après les vues du préfixe, vit jusqu'à la relecture ou la
-/// publication des lignes nouvelles ; en bf16, les vues du préfixe donnent
-/// la vue entière rendue (`SharedRows::extended`).
+/// Prefix reserve reused by an in-place extension. The claim,
+/// revalidated after the prefix views, lives until the new rows are read back
+/// or published; in bf16, the prefix views give
+/// the whole returned view (`SharedRows::extended`).
 struct InPlaceReuse {
     claim: InPlaceClaim,
     bf16_prefix: Option<[SharedBf16Rows; 2]>,
@@ -271,16 +271,16 @@ enum PrefillResidentLayerCacheBuffer {
         value: Buffer,
         kv_dim: usize,
         bf16_mirror: Option<PrefillKvBf16Mirror>,
-        /// `key`/`value` stockent le K/V en bf16 (buffers partagés) : le NAX
-        /// les lit directement, sans miroir ni conversion.
+        /// `key`/`value` store the K/V in bf16 (shared buffers): the NAX
+        /// reads them directly, with no mirror or conversion.
         bf16_store: bool,
-        /// Buffer neuf où le préfixe bf16 est recopié : rendu en vue entière
-        /// qui remplace le préfixe du cache (cf. `PrefillKvPlacement`).
+        /// Fresh buffer where the bf16 prefix is copied: returned as a whole view
+        /// that replaces the cache prefix (see `PrefillKvPlacement`).
         replaces_prefix: bool,
-        /// `key`/`value` sont les buffers du préfixe, prolongés en place.
+        /// `key`/`value` are the prefix buffers, extended in place.
         in_place: Option<InPlaceReuse>,
-        /// Couche glissante à sinks bornée à sa fenêtre : `key`/`value` ne
-        /// portent que les lignes `[base, ...)`, cf. [`PrefillWindowKv`].
+        /// Sliding sinks layer bounded to its window: `key`/`value` only
+        /// hold the rows `[base, ...)`, see [`PrefillWindowKv`].
         window: Option<PrefillWindowKv>,
     },
     Linear {
@@ -288,28 +288,28 @@ enum PrefillResidentLayerCacheBuffer {
     },
 }
 
-/// K/V borné d'une couche glissante à sinks : le buffer de `capacity`
-/// lignes porte les lignes absolues `[base, base + capacity)`. Avant un
-/// morceau qui déborderait, les `keep` dernières lignes (la fenêtre) sont
-/// recopiées au début et `base` avance. `capacity` vaut au plus
-/// `2 × keep + morceau` : une compaction ne part que d'au-delà de `2 × keep`
-/// lignes, source et destination sont disjointes.
+/// Bounded K/V of a sliding sinks layer: the buffer of `capacity`
+/// rows holds the absolute rows `[base, base + capacity)`. Before a
+/// chunk that would overflow, the last `keep` rows (the window) are
+/// copied to the start and `base` advances. `capacity` is at most
+/// `2 × keep + chunk`: a compaction only starts from beyond `2 × keep`
+/// rows, source and destination are disjoint.
 struct PrefillWindowKv {
     keep: usize,
     capacity: usize,
-    /// Ligne absolue du début du buffer, dans l'ordre d'encodage.
+    /// Absolute row of the buffer start, in encoding order.
     base: Cell<usize>,
 }
 
-/// Copie bf16 persistante du K/V (après RoPE) d'une couche full-attention,
-/// lue par le NAX des morceaux : seules les lignes pas encore converties le
-/// sont, au lieu de tout le préfixe à chaque morceau (O(n²/morceau) octets).
-/// Coût : `kv_rows × kv_dim × 2 octets × 2`, soit 1 Gio par couche à 256k sur
-/// le 27B (kv_dim 1 024), 16 Gio pour ses 16 couches full-attention.
+/// Persistent bf16 copy of the K/V (after RoPE) of a full-attention layer,
+/// read by the NAX of the chunks: only the rows not yet converted are
+/// converted, instead of the whole prefix at each chunk (O(n²/chunk) bytes).
+/// Cost: `kv_rows × kv_dim × 2 bytes × 2`, i.e. 1 GiB per layer at 256k on
+/// the 27B (kv_dim 1,024), 16 GiB for its 16 full-attention layers.
 struct PrefillKvBf16Mirror {
     key: Buffer,
     value: Buffer,
-    /// Lignes déjà converties, dans l'ordre d'encodage du command buffer.
+    /// Rows already converted, in command buffer encoding order.
     rows: Cell<usize>,
 }
 
@@ -365,7 +365,7 @@ impl PrefillSectionProfile {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "wrappers d'encodage Metal: buffers, dimensions et offsets restent explicites"
+    reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
     pub(crate) fn full_attention_prefill_tail_moe(
@@ -621,7 +621,7 @@ impl MetalExecutor {
             head_dim,
             q_dim
                 .checked_mul(2)
-                .ok_or_else(|| InferError::Dimension("split rows stride déborde".to_string()))?,
+                .ok_or_else(|| InferError::Dimension("split rows stride overflows".to_string()))?,
         )
     }
 
@@ -639,7 +639,7 @@ impl MetalExecutor {
         let q_dim = checked_len(q_heads, head_dim, "split rows q_dim")?;
         let min_stride = q_dim
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("split rows min stride déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("split rows min stride overflows".to_string()))?;
         if row_stride < min_stride {
             return Err(InferError::Dimension(format!(
                 "split rows stride {row_stride} < 2*q_dim {min_stride}",
@@ -677,18 +677,18 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, &self.attn_gate_rows_f32, n)
     }
 
-    /// Variante GATED + SHARED-EXPERT du prefill batché full-attn (Qwen3.5/3.6 :
-    /// `attn_output_gate=true`, MoE à expert partagé). UN command buffer : input_norm +
-    /// GEMM q(2·q_dim)/k/v + split q/gate + norm+RoPE q/k + attention causale batchée
-    /// GPU + `ctx·σ(gate)` + o_proj + résiduel+post_norm + tail MoE shared (rows).
-    /// Renvoie `(sortie [seq,hidden], k_roped [seq,kv_dim], v [seq,kv_dim])` pour le KV.
+    /// GATED + SHARED-EXPERT variant of the batched full-attn prefill (Qwen3.5/3.6:
+    /// `attn_output_gate=true`, shared-expert MoE). ONE command buffer: input_norm +
+    /// q(2·q_dim)/k/v GEMM + q/gate split + q/k norm+RoPE + batched causal GPU
+    /// attention + `ctx·σ(gate)` + o_proj + residual+post_norm + shared MoE tail (rows).
+    /// Returns `(output [seq,hidden], k_roped [seq,kv_dim], v [seq,kv_dim])` for the KV.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde / l'exécution Metal échoue.
+    /// Returns an error if a dimension overflows or Metal execution fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "couche prefill gated+shared : poids attention + MoE shared + spec"
+        reason = "gated+shared prefill layer: attention weights + shared MoE + spec"
     )]
     pub(crate) fn full_attention_prefill_tail_moe_shared_gated(
         &self,
@@ -713,7 +713,7 @@ impl MetalExecutor {
         let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "gated prefill kv_dim")?;
         let q2_dim = q_dim
             .checked_mul(2)
-            .ok_or_else(|| InferError::Dimension("gated prefill q2_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("gated prefill q2_dim overflows".to_string()))?;
         let (rseq, rhidden) = residual.as_matrix()?;
         if rseq != spec.seq || rhidden != hidden_dim {
             return Err(InferError::Dimension(format!(
@@ -841,8 +841,8 @@ impl MetalExecutor {
             spec.eps,
         )?;
         if moe_coop_enabled() && moe_shared.coop_compatible() {
-            // MoE routé via le kernel gather_qmm porté : commit le CB d'attention
-            // (post_normed/attention_state commités) puis MoE dans ses command buffers.
+            // Routed MoE via the ported gather_qmm kernel: commits the attention CB
+            // (post_normed/attention_state committed) then MoE in its own command buffers.
             encoder_guard.end();
             set_commit_label("fa_attn");
             commit_and_wait(command_buffer)?;

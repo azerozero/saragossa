@@ -1,4 +1,4 @@
-//! Primitives propres à l'attention globale Gemma 4.
+//! Primitives specific to Gemma 4 global attention.
 
 use super::resident::{ResidentPrefillChunk, ResidentPrefillEncodeContext};
 use super::*;
@@ -9,7 +9,7 @@ impl MetalExecutor {
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "phase attention résidente: buffers, dimensions et index restent explicites"
+        reason = "resident attention phase: buffers, dimensions and indices stay explicit"
     )]
     pub(super) fn encode_resident_attention_phase(
         &self,
@@ -48,9 +48,9 @@ impl MetalExecutor {
                 },
             ) => {
                 let kv_chunk_len = checked_len(spec.seq, *kv_dim, "resident kv morceau")?;
-                // Ligne du buffer où écrire le morceau : la position absolue
-                // (RoPE, causalité) reste `chunk.start`. Couche bornée qui
-                // déborderait : la fenêtre est d'abord recopiée au début.
+                // Buffer row where the chunk is written: the absolute position
+                // (RoPE, causality) stays `chunk.start`. A bounded layer that
+                // would overflow: the window is first copied to the start.
                 let (kv_row, compaction) = match window {
                     Some(window) => window_kv_row(window, chunk)?,
                     None => (chunk.start, None),
@@ -58,7 +58,7 @@ impl MetalExecutor {
                 let kv_cache_offset = checked_len(kv_row, *kv_dim, "resident kv offset")?
                     .checked_mul(std::mem::size_of::<f32>())
                     .and_then(|bytes| u64::try_from(bytes).ok())
-                    .ok_or_else(|| InferError::Shape("resident kv offset déborde".to_string()))?;
+                    .ok_or_else(|| InferError::Shape("resident kv offset overflows".to_string()))?;
                 let PrefillResidentFullAttentionScratch {
                     q_norm: q_norm_buffer,
                     k_norm: k_norm_buffer,
@@ -80,22 +80,22 @@ impl MetalExecutor {
                             self.encode_kv_copy(
                                 encoder,
                                 cache,
-                                checked_len(from, *kv_dim, "K/V fenêtré compaction")?,
+                                checked_len(from, *kv_dim, "windowed K/V compaction")?,
                                 cache,
                                 0,
-                                checked_len(keep, *kv_dim, "K/V fenêtré compaction")?,
+                                checked_len(keep, *kv_dim, "windowed K/V compaction")?,
                                 *bf16_store,
                             )?;
                         }
                     }
                     if kv_only {
-                        // Seul le K/V de ces positions sert : Q et la suite sont sautés.
+                        // Only the K/V of these positions is used: Q and the rest are skipped.
                     } else if gated {
                         let (Some(q2_buffer), Some(attn_gate_buffer)) =
                             (q2_buffer.as_ref(), attn_gate_buffer.as_ref())
                         else {
                             return Err(InferError::Dimension(format!(
-                                "prefill résident full gated scratch incomplet couche {layer_index}"
+                                "resident full gated prefill scratch incomplete, layer {layer_index}"
                             )));
                         };
                         self.encode_matmul_weight(
@@ -184,8 +184,8 @@ impl MetalExecutor {
                         rope_positions,
                     )?;
                     if *bf16_store {
-                        // Même `bfloat(x)` que la conversion du NAX ou du
-                        // miroir : K/V lus à l'identique.
+                        // Same `bfloat(x)` as the NAX or mirror conversion:
+                        // K/V read identically.
                         let kv_start = checked_len(kv_row, *kv_dim, "resident kv bf16")?;
                         for (chunk_kv, cache) in
                             [(&k_rope_buffer, key_cache), (&v_buffer, value_cache)]
@@ -221,8 +221,8 @@ impl MetalExecutor {
                 if kv_only {
                     return Ok(o_buffer);
                 }
-                // Sans sinks, une fenêtre couvrant le préfixe suit exactement
-                // le même dispatch causal, y compris le NAX par morceaux.
+                // Without sinks, a window covering the prefix follows exactly
+                // the same causal dispatch, including the chunked NAX.
                 let spec = if sinks_buffer.is_none() {
                     spec.with_effective_window(chunk.start + chunk.rows)
                 } else {
@@ -237,9 +237,9 @@ impl MetalExecutor {
                     },
                     |encoder, _owned| {
                         if let Some(sinks_buffer) = sinks_buffer.as_ref() {
-                            // Sinks (flint) : K/V lu dans son format de
-                            // stockage, f32 ou bf16. Morceau ou préfixe : les
-                            // requêtes finissent à `chunk.start + chunk.rows`.
+                            // Sinks (flint): K/V read in its storage format,
+                            // f32 or bf16. Chunk or prefix: the queries
+                            // end at `chunk.start + chunk.rows`.
                             return self.encode_attention_prefill_sink(
                                 encoder,
                                 &q_rope_buffer,
@@ -254,8 +254,8 @@ impl MetalExecutor {
                         }
                         if rope_positions.is_some() && (chunk.rows < chunk.total || spec.seq > 256)
                         {
-                            // Le contrat vision compare au f32 : conserver
-                            // Q/K/V en f32, sans l'arrondi BF16 du NAX.
+                            // The vision contract compares against f32: keep
+                            // Q/K/V in f32, without the BF16 rounding of the NAX.
                             return self.encode_causal_attention_prefill_chunk(
                                 encoder,
                                 &q_rope_buffer,
@@ -276,8 +276,8 @@ impl MetalExecutor {
                                     Some([key_cache.as_ref(), value_cache.as_ref()])
                                 }
                                 Some(mirror) => {
-                                    // Préfixe et lignes des morceaux `kv_only`
-                                    // compris : tout ce qui n'est pas encore converti.
+                                    // Prefix and rows of the `kv_only` chunks
+                                    // included: everything not yet converted.
                                     let from =
                                         checked_len(mirror.rows.get(), *kv_dim, "miroir kv")?;
                                     let to = checked_len(kv_rows, *kv_dim, "miroir kv")?;
@@ -310,10 +310,10 @@ impl MetalExecutor {
                                 true,
                             )
                         } else if *bf16_store {
-                            // Exclu par l'éligibilité : seul le NAX par
-                            // morceaux lit un K/V bf16.
+                            // Excluded by eligibility: only the chunked NAX
+                            // reads a bf16 K/V.
                             Err(InferError::Config(
-                                "K/V bf16 hors attention par morceaux".to_string(),
+                                "bf16 K/V outside chunked attention".to_string(),
                             ))
                         } else if spec.window.is_some() {
                             self.encode_windowed_attention_prefill(
@@ -341,7 +341,7 @@ impl MetalExecutor {
                         (attn_gate_buffer.as_ref(), gated_context_buffer.as_ref())
                     else {
                         return Err(InferError::Dimension(format!(
-                            "prefill résident full gated output scratch incomplet couche {layer_index}"
+                            "resident full gated prefill output scratch incomplete, layer {layer_index}"
                         )));
                     };
                     self.run_resident_prefill_section(context, "attn_gate", |encoder, _owned| {
@@ -396,9 +396,9 @@ impl MetalExecutor {
                             state,
                             linear_spec,
                             dims,
-                            // Les embeddings fournis gardent la récurrence
-                            // f32 séquentielle du chemin per-op. Le NAX reste
-                            // inchangé pour les entrées texte.
+                            // Provided embeddings keep the sequential f32
+                            // recurrence of the per-op path. The NAX stays
+                            // unchanged for text inputs.
                             rope_positions.is_none(),
                         )
                     },
@@ -406,7 +406,7 @@ impl MetalExecutor {
                 Ok(output)
             }
             _ => Err(InferError::Dimension(format!(
-                "prefill résident scratch attention incohérent couche {layer_index}"
+                "resident prefill attention scratch inconsistent, layer {layer_index}"
             ))),
         }
     }
@@ -431,7 +431,7 @@ impl MetalExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "normalisation V par tête: encoder, buffers et dimensions explicites"
+        reason = "per-head V normalization: encoder, buffers and dimensions explicit"
     )]
     pub(crate) fn encode_rms_norm_heads_no_scale_rows(
         &self,
@@ -467,12 +467,12 @@ impl MetalExecutor {
     }
 }
 
-/// Ligne du buffer borné où écrire `chunk`, et la compaction à encoder avant
-/// (`(première ligne de la fenêtre dans le buffer, lignes gardées)`) si le
-/// morceau déborderait. Le kernel à sinks relit alors exactement les mêmes
-/// lignes : sa fenêtre `[abs + 1 - keep, abs]`, ramenée au buffer, commence
-/// à `rel + 1 - keep ≥ 0` dès que `rel ≥ keep - 1` lignes précèdent la
-/// requête, ce que garantit la queue de `keep` lignes.
+/// Row of the bounded buffer where to write `chunk`, and the compaction to encode before
+/// (`(first row of the window in the buffer, rows kept)`) if the
+/// chunk would overflow. The sinks kernel then reads back exactly the same
+/// rows: its window `[abs + 1 - keep, abs]`, brought back to the buffer, starts
+/// at `rel + 1 - keep ≥ 0` as soon as `rel ≥ keep - 1` rows precede the
+/// query, which the tail of `keep` rows guarantees.
 fn window_kv_row(
     window: &PrefillWindowKv,
     chunk: ResidentPrefillChunk,
@@ -480,19 +480,19 @@ fn window_kv_row(
     let base = window.base.get();
     let row = chunk.start.checked_sub(base).ok_or_else(|| {
         InferError::Shape(format!(
-            "K/V fenêtré: morceau {} avant la base {base}",
+            "windowed K/V: chunk {} before base {base}",
             chunk.start
         ))
     })?;
     if row + chunk.rows <= window.capacity {
         return Ok((row, None));
     }
-    // Débordement : `row > capacity - rows ≥ 2 × keep`, la source
-    // `[row - keep, row)` ne recouvre pas la destination `[0, keep)`.
+    // Overflow: `row > capacity - rows ≥ 2 × keep`, the source
+    // `[row - keep, row)` does not overlap the destination `[0, keep)`.
     let from = row - window.keep.min(row);
     if from < window.keep || window.keep + chunk.rows > window.capacity {
         return Err(InferError::Shape(format!(
-            "K/V fenêtré: compaction {from}..{row} sur {} lignes gardées, capacité {}",
+            "windowed K/V: compaction {from}..{row} over {} kept rows, capacity {}",
             window.keep, window.capacity
         )));
     }
@@ -520,9 +520,9 @@ mod tests {
         }
     }
 
-    /// Fenêtre flint (513) : lignes d'écriture, compactions disjointes et
-    /// base absolue, en morceaux de 4096 (dernier plus court), de 100 (plus
-    /// courts que la fenêtre) et après la queue d'un préfixe.
+    /// Flint window (513): write rows, disjoint compactions and
+    /// absolute base, in chunks of 4096 (last one shorter), of 100 (shorter
+    /// than the window) and after the tail of a prefix.
     #[test]
     fn window_kv_row_compacts_disjoint_tail_at_window_513() -> Result<()> {
         let big = window(2 * 513 + 4096, 0);
@@ -541,16 +541,16 @@ mod tests {
         let mut compactions = Vec::new();
         for start in (0..3000).step_by(100) {
             let (row, compaction) = window_kv_row(&small, chunk(start, 100))?;
-            assert_eq!(start - small.base.get(), row, "début {start}");
+            assert_eq!(start - small.base.get(), row, "start {start}");
             assert!(row + 100 <= small.capacity);
             if let Some((from, keep)) = compaction {
-                assert!(from >= keep, "compaction chevauchante à {start}");
+                assert!(from >= keep, "overlapping compaction at {start}");
                 compactions.push(start);
             }
         }
         assert_eq!(compactions.first(), Some(&1100));
         assert!(compactions.len() > 3);
-        // Tour 2 : queue de 513 lignes du préfixe, morceau qui tient.
+        // Round 2: tail of 513 prefix rows, chunk that fits.
         let tail = window(513 + 300, 10_000 - 513);
         assert_eq!(window_kv_row(&tail, chunk(10_000, 300))?, (513, None));
         assert!(window_kv_row(&tail, chunk(9_000, 1)).is_err());

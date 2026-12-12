@@ -1,21 +1,20 @@
 #[test]
-#[ignore = "device Metal NAX requis : sélection TTS u5/u6/u8, sans modèle"]
+#[ignore = "requires a Metal NAX device: TTS u5/u6/u8 selection, no model"]
 fn tts_qmm_na_dequant_scope_controls_selection() -> Result<()> {
     use crate::runtime_flags::install_tts_qmm_na_dequant_scope;
 
     let metal = MetalExecutor::new()?;
     assert!(metal.na_gemm_bf16.is_some());
     super::flags::with_qmm_u6_override(false, || -> Result<()> {
-        // N impair exclut les GEMM fusionnés u8 ; les deux branches du
-        // sélecteur owned doivent respecter la portée TTS.
+        // Odd N excludes the fused u8 GEMMs; the two branches of the
+        // owned selector must respect the TTS scope.
         for weight in [
             test_affine_varied_u5(13, 512)?,
             test_affine_varied_u6(13, 512)?,
             test_affine_varied_u8(13, 512)?,
         ] {
-            let select = || {
-                metal.select_owned_affine_matmul_kernel(qmm_na_min_batch(), 512, &weight, false)
-            };
+            let select =
+                || metal.select_owned_affine_matmul_kernel(qmm_na_min_batch(), 512, &weight, false);
             assert_eq!(select(), AffineMatmulKernel::QmmNaDequant);
             {
                 let _tts = install_tts_qmm_na_dequant_scope(false);
@@ -33,7 +32,7 @@ fn tts_qmm_na_dequant_scope_controls_selection() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis : déquant u5/u6 bf16 transposée, sans modèle"]
+#[ignore = "requires a Metal device: transposed bf16 u5/u6 dequant, no model"]
 fn dequant_u56_bf16_transpose_matches_cpu() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for bits in [5, 6] {
@@ -84,7 +83,7 @@ fn dequant_u56_bf16_transpose_matches_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal NAX requis : prefill u5/u6, sans modèle"]
+#[ignore = "requires a Metal NAX device: u5/u6 prefill, no model"]
 fn qmm_u56_prefill_matches_bf16_cpu_and_routes() -> Result<()> {
     let metal = MetalExecutor::new()?;
     assert!(
@@ -117,8 +116,8 @@ fn qmm_u56_prefill_matches_bf16_cpu_and_routes() -> Result<()> {
                 let lhs: Vec<f32> = (0..m * k)
                     .map(|i| ((i * 37 % 31) as f32 - 15.0) / 64.0)
                     .collect();
-                // Contrat u8 : les deux opérandes sont arrondis en bf16 avant
-                // MMA. L'oracle teste cet arrondi séparément de la réduction f32.
+                // u8 contract: both operands are rounded to bf16 before
+                // MMA. The oracle tests this rounding separately from the f32 reduction.
                 let cpu_weight = weight.dequantize()?.map(bf16_round);
                 let cpu = Tensor::from_vec(vec![m, k], lhs.clone())?.matmul_rhs_t(&cpu_weight)?;
                 let lhs = metal.upload_f32_buffer(&lhs, "prefill_u56_lhs")?;
@@ -143,7 +142,7 @@ fn qmm_u56_prefill_matches_bf16_cpu_and_routes() -> Result<()> {
                 assert!(!trace.iter().any(|v| v.contains("qmv")));
                 let actual = read_f32_buffer(&out, m * n + 32)?;
                 assert!(actual[m * n..].iter().all(|&v| v == -12345.0));
-                // Epsilon de l'oracle GEMM u4 align64, aucune tolérance élargie.
+                // Epsilon of the u4 align64 GEMM oracle, no widened tolerance.
                 assert_close_eps(&actual[..m * n], cpu.data(), 1.0e-3);
             }
         }
@@ -152,9 +151,9 @@ fn qmm_u56_prefill_matches_bf16_cpu_and_routes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal NAX requis : prefill u3/u5/u6 tuilé, sans modèle"]
+#[ignore = "requires a Metal NAX device: tiled u3/u5/u6 prefill, no model"]
 fn qmm_ub_tiled_prefill_matches_bf16_cpu_and_routes() -> Result<()> {
-    // L'oracle numérique suppose les défauts NA=1, U6=0, quel que soit l'env.
+    // The numeric oracle assumes the defaults NA=1, U6=0, whatever the env.
     super::flags::with_qmm_na_override(true, || {
         super::flags::with_qmm_u6_override(false, qmm_ub_tiled_prefill_oracle)
     })
@@ -170,8 +169,8 @@ fn qmm_ub_tiled_prefill_oracle() -> Result<()> {
             "oracle NAX explicite : pipeline u{bits} requise"
         );
     }
-    // Sous le plancher, owned et résident gardent tous deux le qmv u3 f32 :
-    // aucun bf16 n'entre dans un chemin que le résident sert en f32.
+    // Below the floor, owned and resident both keep the f32 u3 qmv:
+    // no bf16 enters a path that the resident serves in f32.
     for (m, n, k) in [(32, 8, 512), (40, 1024, 2048), (524, 2048, 1536)] {
         let weight = test_affine_varied_u356(3, n, k)?;
         assert_eq!(
@@ -182,11 +181,11 @@ fn qmm_ub_tiled_prefill_oracle() -> Result<()> {
         assert_eq!(
             metal.select_resident_affine_matmul_kernel(m, k, n, 64, 3, false),
             AffineMatmulKernel::FastQmvU3,
-            "résident u3 {m}x{n}x{k}"
+            "resident u3 {m}x{n}x{k}"
         );
     }
-    // M couvre une tuile partielle (40) et plusieurs tuiles (130) ; N et K
-    // atteignent le plancher 2048 du GEMM tuilé.
+    // M covers a partial tile (40) and several tiles (130); N and K
+    // reach the 2048 floor of the tiled GEMM.
     for (bits, (m, n, k)) in [3, 5, 6]
         .into_iter()
         .flat_map(|bits| [(40, 2048, 2048), (130, 2112, 2560)].map(|shape| (bits, shape)))
@@ -201,7 +200,7 @@ fn qmm_ub_tiled_prefill_oracle() -> Result<()> {
             AffineMatmulKernel::QmmNaFusedTiledUb
         );
         if bits != 3 {
-            // La portée TTS sans bf16 rend le qmv aux u5/u6.
+            // The TTS scope without bf16 gives the qmv back to u5/u6.
             let _tts = install_tts_qmm_na_dequant_scope(false);
             assert_ne!(
                 metal.select_resident_affine_matmul_kernel(m, k, n, 64, bits, false),
@@ -224,7 +223,7 @@ fn qmm_ub_tiled_prefill_oracle() -> Result<()> {
         let lhs = metal.upload_f32_buffer(&lhs, "prefill_ub_lhs")?;
         let weight = LinearWeight::AffineQuantized(weight);
         let buffers = metal.resolve_linear_weight_buffers(&weight, "prefill_ub_resident")?;
-        // Les deux encodeurs (owned, résident) servent le même GEMM tuilé.
+        // Both encoders (owned, resident) serve the same tiled GEMM.
         for resident in [false, true] {
             let out = metal.upload_f32_buffer(&vec![-12345.0; m * n + 32], "prefill_ub_out")?;
             let mut scratch = Vec::new();
@@ -248,23 +247,27 @@ fn qmm_ub_tiled_prefill_oracle() -> Result<()> {
                     .any(|v| v.starts_with(&format!("gemm_nax_coop_qb_tiled_u{bits}"))),
                 "u{bits} resident={resident} {trace:?}"
             );
-            assert!(!trace.iter().any(|v| v.contains("qmv") || v.contains("dequant")));
-            // Le profilage porte la largeur réelle, pas celle du dispatch u4 partagé.
+            assert!(!trace
+                .iter()
+                .any(|v| v.contains("qmv") || v.contains("dequant")));
+            // The profiling carries the real width, not that of the shared u4 dispatch.
             assert!(super::profiling::take_dispatch_shapes_for_test()
                 .iter()
-                .any(|shape| shape.kind == format!("qmm_na_fused_tiled_u{bits}_gs64")
-                    && shape.bits == bits
-                    && (shape.batch, shape.in_dim, shape.out_dim) == (m, k, n)));
+                .any(
+                    |shape| shape.kind == format!("qmm_na_fused_tiled_u{bits}_gs64")
+                        && shape.bits == bits
+                        && (shape.batch, shape.in_dim, shape.out_dim) == (m, k, n)
+                ));
             let actual = read_f32_buffer(&out, m * n + 32)?;
             assert!(actual[m * n..].iter().all(|&v| v == -12345.0));
-            // Même epsilon que l'oracle u5/u6 ci-dessus.
+            // Same epsilon as the u5/u6 oracle above.
             assert_close_eps(&actual[..m * n], cpu.data(), 1.0e-3);
         }
     }
-    // Contrôles documentés (docs/perf/qmv-u56.md) sur une forme éligible au
-    // tuilé : `SARAGOSSA_RUST_QMM_NA=0` rend le qmv aux u5/u6 et
-    // `SARAGOSSA_RUST_QMM_U6=1` garde la priorité du qmm scalaire u6. Le u3
-    // reste gouverné par `SARAGOSSA_RUST_QMM_NA_FUSED_TILED` seul.
+    // Documented controls (docs/perf/qmv-u56.md) on a shape eligible for the
+    // tiled path: `SARAGOSSA_RUST_QMM_NA=0` gives the qmv back to u5/u6 and
+    // `SARAGOSSA_RUST_QMM_U6=1` keeps the priority of the scalar u6 qmm. The u3
+    // stays governed by `SARAGOSSA_RUST_QMM_NA_FUSED_TILED` alone.
     let (m, n, k) = (32, 2048, 2048);
     assert!(m >= qmm_na_min_batch());
     for bits in [3, 5, 6] {
@@ -286,7 +289,7 @@ fn qmm_ub_tiled_prefill_oracle() -> Result<()> {
                     assert_eq!(
                         metal.select_resident_affine_matmul_kernel(m, k, n, 64, bits, false),
                         expected,
-                        "résident u{bits} NA={na} U6={u6}"
+                        "resident u{bits} NA={na} U6={u6}"
                     );
                 });
             });
@@ -296,7 +299,7 @@ fn qmm_ub_tiled_prefill_oracle() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis : identité mono/lot stricte u5/u6"]
+#[ignore = "requires a Metal device: strict single/batch identity u5/u6"]
 fn qmv_u56_strict_rows_are_bit_exact() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let _greedy = install_verify_greedy_scope(true);
@@ -333,11 +336,11 @@ fn qmv_u56_strict_rows_are_bit_exact() -> Result<()> {
 }
 
 #[test]
-#[ignore = "device Metal requis : qmv u3/u5/u6 en lignes contre qmv mono, au bit"]
+#[ignore = "requires a Metal device: u3/u5/u6 rows qmv against single-row qmv, bit-exact"]
 fn qmv_rows_match_mono_bitwise() -> Result<()> {
     let metal = MetalExecutor::new()?;
-    // u3 : 1536 et 1792 couvrent un bloc de 512 incomplet et le demi-bloc
-    // final ; u5/u6 : 1024 prend la branche à 32 codes par lane, 1536 celle à 16.
+    // u3: 1536 and 1792 cover an incomplete 512 block and the half
+    // final block; u5/u6: 1024 takes the 32-codes-per-lane branch, 1536 the 16 one.
     let cases: [(usize, &[(usize, usize)]); 3] = [
         (3, &[(16, 512), (8, 1536), (24, 1792)]),
         (5, &[(16, 512), (8, 1536), (24, 1024)]),
@@ -353,7 +356,7 @@ fn qmv_rows_match_mono_bitwise() -> Result<()> {
                     mono.extend(routed_affine_outputs(&metal, &linear, row, 1, "rows_mono")?.0);
                 }
                 let mono: Vec<_> = mono.iter().map(|v| v.to_bits()).collect();
-                // Hors strict, le skinny u3 prend la main dès qmm_skinny_min_batch().
+                // Outside strict mode, the u3 skinny takes over from qmm_skinny_min_batch().
                 let _greedy = install_verify_greedy_scope(true);
                 super::profiling::OFFSET_TEST_DISPATCHES
                     .with(|v| *v.borrow_mut() = Some(Vec::new()));
@@ -363,8 +366,8 @@ fn qmv_rows_match_mono_bitwise() -> Result<()> {
                 let trace = super::profiling::OFFSET_TEST_DISPATCHES
                     .with(|v| v.borrow_mut().take())
                     .expect("invariant: capture active");
-                // Owned puis résident : deux dispatchs de la variante attendue,
-                // sinon le test comparerait le mono à lui-même.
+                // Owned then resident: two dispatches of the expected variant,
+                // otherwise the test would compare the single-row path to itself.
                 let rows = if batch <= 4 { 4 } else { 8 };
                 let kernel = format!("affine_qmv_fast_rows_u{bits}_gs64_f32_r{rows}");
                 assert_eq!(
@@ -385,14 +388,14 @@ fn qmv_rows_match_mono_bitwise() -> Result<()> {
     Ok(())
 }
 
-/// Poids u3/u5/u6 gs64 au bitstream MLX, échelles et biais bf16 variés.
+/// u3/u5/u6 gs64 weights in the MLX bitstream, with varied bf16 scales and biases.
 fn test_affine_varied_u356(bits: usize, n: usize, k: usize) -> Result<AffineQuantizedTensor> {
     match bits {
         5 => test_affine_varied_u5(n, k),
         6 => test_affine_varied_u6(n, k),
         _ => {
-            // Codes pseudo-aléatoires sur tout le groupe : une demi-tuile ou un
-            // pack de huit mal indexé change le résultat.
+            // Pseudo-random codes over the whole group: a half tile or a
+            // badly indexed pack of eight changes the result.
             let packed_cols = k * 3 / 32;
             let mut packed = vec![0_u32; n * packed_cols];
             for row in 0..n {

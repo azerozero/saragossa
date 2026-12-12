@@ -1,5 +1,5 @@
-//! Même petit tronc dans les deux formats : vérifie la lecture physique,
-//! les logits et la génération au-delà du premier pas.
+//! Same small trunk in both formats: checks the physical read, the logits
+//! and generation beyond the first step.
 
 use super::{read_json, tests::converted_fixture, Qwen4ExpCheckpoint};
 use crate::qwen4_exp::Qwen4ExpReference;
@@ -32,8 +32,8 @@ fn write_json(path: &Path, data: &Value) -> TestResult<()> {
     Ok(fs::write(path, serde_json::to_vec(data)?)?)
 }
 
-// Quatre valeurs exactement représentables dans les deux formats. La ligne,
-// la colonne et le groupe changent la valeur, y compris au raccord des fragments.
+// Four values exactly representable in both formats. The row, the column
+// and the group change the value, including at the fragment seam.
 fn code(row: usize, col: usize) -> usize {
     (row + col + col / 8) % 4
 }
@@ -48,8 +48,8 @@ fn fixture() -> TestResult<(TempDir, TempDir)> {
     config["text_config"]["model_type"] = json!("qwen4_moe_text");
     config["text_config"]["split_ngram_parts"] = json!(PARTS);
     let meta = read_json(&dir.join("ngram/meta.json"))?;
-    let rows = meta["shape"][0].as_u64().ok_or("lignes")? as usize;
-    let width = meta["shape"][1].as_u64().ok_or("largeur")? as usize;
+    let rows = meta["shape"][0].as_u64().ok_or("rows")? as usize;
+    let width = meta["shape"][1].as_u64().ok_or("width")? as usize;
     assert_eq!(width, 16);
     let mut raw = Vec::new();
     let mut tensors = Tensors::new();
@@ -141,7 +141,7 @@ fn sharded_mlx_matches_rows_logits_and_autoregressive_tokens() -> TestResult<()>
     assert_eq!(baseline.ngram_rows(&ids)?, expect);
     let actual = candidate.ngram_rows(&ids)?;
     assert_eq!(actual, expect);
-    // MLX 0.31.2 CPU, dequantize affine u4/BF16 puis application de weight_scale.
+    // MLX 0.31.2 CPU, affine u4/BF16 dequantize, then weight_scale applied.
     use sha2::{Digest, Sha256};
     let mut sha = Sha256::new();
     for value in &actual {
@@ -211,15 +211,15 @@ fn missing_fragment_and_mismatched_quantization_are_rejected() -> TestResult<()>
     write_json(&path, &broken)?;
     assert!(Qwen4ExpCheckpoint::open(mlx.path())
         .err()
-        .ok_or("fragment accepté")?
+        .ok_or("fragment accepted")?
         .to_string()
-        .contains("fragment n-gram absent"));
+        .contains("n-gram fragment missing"));
     let mut broken = config;
     broken["quantization"][format!("{TABLE}.0")]["group_size"] = json!(16);
     write_json(&path, &broken)?;
     assert!(Qwen4ExpCheckpoint::open(mlx.path())
         .err()
-        .ok_or("groupe accepté")?
+        .ok_or("group accepted")?
         .to_string()
         .contains("scales"));
     Ok(())

@@ -1,20 +1,20 @@
-//! Attention QSA résidente de Flash-Next.
+//! Resident QSA attention of Flash-Next.
 //!
-//! Jusqu'à `budget + compress − 1 = 2051` tokens visibles, l'indexeur retient
-//! tous les blocs complets plus la queue : la sélection est l'attention causale
-//! dense sur le KV. Au-delà (régime creux), l'indexeur score les blocs complets,
-//! retient les `budget / compress` meilleurs (top-512, radix exact) et les lignes
-//! K/V retenues sont copiées dans un KV compact (≤ 2051 lignes, 8 Mo) sur lequel
-//! tourne l'attention existante : en decode, une seule requête, la copie est
-//! bornée (la matérialisation par requête n'explose qu'au prefill).
+//! Up to `budget + compress − 1 = 2051` visible tokens, the indexer keeps
+//! all complete blocks plus the tail: the selection is dense causal attention
+//! over the KV. Beyond that (sparse regime), the indexer scores the complete blocks,
+//! keeps the best `budget / compress` (top-512, exact radix) and the retained K/V
+//! rows are copied into a compact KV (≤ 2051 rows, 8 MB) on which
+//! the existing attention runs: in decode there is a single query, so the copy is
+//! bounded (per-query materialization only blows up at prefill).
 //!
-//! Le cache de clés poolées de l'indexeur est alimenté dès le régime dense : un
-//! bloc est poolé au token qui le complète, avant les scores de ce token.
+//! The indexer's pooled-key cache is fed from the dense regime on: a
+//! block is pooled at the token that completes it, before that token's scores.
 //!
-//! Primitives réutilisées sans l'orchestrateur Qwen : pas d'`input_norm`
-//! (l'entrée sort déjà de l'hyper-connection), normes q/k chargées avec leur
-//! gain `1 + w` appliqué une seule fois, `q_proj` entrelacé (query | gate) par
-//! tête, RoPE partielle, KV f32, gate `σ` avant `o_proj`.
+//! Primitives reused without the Qwen orchestrator: no `input_norm`
+//! (the input already comes out of the hyper-connection), q/k norms loaded with their
+//! `1 + w` gain applied only once, `q_proj` interleaved (query | gate) per
+//! head, partial RoPE, f32 KV, `σ` gate before `o_proj`.
 
 use metal::{Buffer, BufferRef, ComputeCommandEncoderRef};
 
@@ -26,77 +26,77 @@ use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers};
 use crate::{InferError, Result};
 
-/// Visibilité maximale du régime dense : `budget + compress − 1` (2051 pour
-/// Flash-Next). Au-delà, l'indexeur écarte des blocs.
+/// Maximum visibility of the dense regime: `budget + compress − 1` (2051 for
+/// Flash-Next). Beyond it, the indexer discards blocks.
 pub(crate) fn dense_max_visible(budget: usize, compress: usize) -> usize {
     budget + compress.saturating_sub(1)
 }
 
-/// Poids GPU d'une couche QSA (indexeur hors régime dense).
+/// GPU weights of a QSA layer (indexer outside the dense regime).
 pub(crate) struct QsaLayerWeights {
-    /// `[2·heads·head_dim, hidden]`, query et gate entrelacés par tête.
+    /// `[2·heads·head_dim, hidden]`, query and gate interleaved per head.
     pub(crate) q_proj: MetalLinearWeightBuffers,
     pub(crate) k_proj: MetalLinearWeightBuffers,
     pub(crate) v_proj: MetalLinearWeightBuffers,
     pub(crate) o_proj: MetalLinearWeightBuffers,
-    /// Gains `1 + w` de `q_norm` / `k_norm` (`[head_dim]`).
+    /// Gains `1 + w` of `q_norm` / `k_norm` (`[head_dim]`).
     pub(crate) q_norm: Buffer,
     pub(crate) k_norm: Buffer,
-    /// Fréquences inverses de la RoPE partielle (`[rotary_dim / 2]`), calculées
-    /// comme la référence CPU ; partagées par l'attention et l'indexeur.
+    /// Inverse frequencies of the partial RoPE (`[rotary_dim / 2]`), computed
+    /// like the CPU reference; shared by the attention and the indexer.
     pub(crate) freqs: Buffer,
-    /// Indexeur (absent des oracles du seul régime dense).
+    /// Indexer (absent from the dense-regime-only oracles).
     pub(crate) indexer: Option<IndexerWeights>,
 }
 
-/// Poids GPU de l'indexeur d'une couche QSA.
+/// GPU weights of the indexer of a QSA layer.
 pub(crate) struct IndexerWeights {
-    /// `[(têtes + 1)·d_idx, hidden]` : requêtes puis clé brute.
+    /// `[(heads + 1)·d_idx, hidden]`: queries then raw key.
     pub(crate) qk_proj: MetalLinearWeightBuffers,
-    /// Gains `1 + w` de `q_layernorm` / `k_layernorm` (`[d_idx]`).
+    /// Gains `1 + w` of `q_layernorm` / `k_layernorm` (`[d_idx]`).
     pub(crate) q_norm: Buffer,
     pub(crate) k_norm: Buffer,
 }
 
-/// Dimensions de l'indexeur.
+/// Dimensions of the indexer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IndexerDims {
     pub(crate) heads: usize,
     pub(crate) head_dim: usize,
     pub(crate) compress: usize,
-    /// Blocs retenus en régime creux (`budget / compress` = 512).
+    /// Blocks kept in the sparse regime (`budget / compress` = 512).
     pub(crate) keep: usize,
 }
 
-/// État de l'indexeur d'une couche : clés poolées des blocs complets et clés
-/// brutes du bloc en cours (ligne `position mod compress`).
+/// State of a layer's indexer: pooled keys of the complete blocks and raw
+/// keys of the block in progress (row `position mod compress`).
 pub(crate) struct IndexerState {
     pub(crate) pooled: Buffer,
     pub(crate) raw: Buffer,
 }
 
-/// Intermédiaires de l'indexeur, partagés entre couches.
+/// Indexer intermediates, shared across layers.
 pub(crate) struct IndexerScratch {
     pub(crate) qk: Buffer,
     pub(crate) q: Buffer,
     pub(crate) scores: Buffer,
-    /// `[keep]` u32, blocs retenus triés.
+    /// `[keep]` u32, kept blocks sorted.
     pub(crate) selected: Buffer,
 }
 
-/// Régime creux d'une couche : indexeur et KV compact du gather.
+/// Sparse regime of a layer: indexer and compact gather KV.
 pub(crate) struct QsaSparse<'a> {
     pub(crate) weights: &'a IndexerWeights,
     pub(crate) state: &'a IndexerState,
     pub(crate) scratch: &'a IndexerScratch,
     pub(crate) gathered: &'a mut FullAttentionMetalState,
     pub(crate) dims: IndexerDims,
-    /// Oracles : blocs imposés à la place du top-k (quasi-égalités CPU).
+    /// Oracles: forced blocks instead of the top-k (CPU near-ties).
     #[cfg(test)]
     pub(crate) forced: Option<Vec<u32>>,
 }
 
-/// Dimensions de l'attention.
+/// Dimensions of the attention.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QsaDecodeDims {
     pub(crate) hidden: usize,
@@ -105,13 +105,13 @@ pub(crate) struct QsaDecodeDims {
     pub(crate) head_dim: usize,
     pub(crate) rotary_dim: usize,
     pub(crate) eps: f32,
-    /// Visibilité maximale du régime dense ([`dense_max_visible`]).
+    /// Maximum visibility of the dense regime ([`dense_max_visible`]).
     pub(crate) dense_max: usize,
-    /// Oracles : décalage de position des seules requêtes de l'attention
-    /// (mutation, les clés gardent la position du token).
+    /// Oracles: position offset of the attention queries only
+    /// (mutation, the keys keep the token's position).
     #[cfg(test)]
     pub(crate) query_offset: usize,
-    /// Oracles : décalage des seules requêtes de l'indexeur (mutation).
+    /// Oracles: offset of the indexer queries only (mutation).
     #[cfg(test)]
     pub(crate) index_query_offset: usize,
 }
@@ -122,7 +122,7 @@ impl QsaDecodeDims {
     }
 }
 
-/// Intermédiaires de l'attention.
+/// Attention intermediates.
 pub(crate) struct QsaScratch {
     pub(crate) q_gate: Buffer,
     pub(crate) q_raw: Buffer,
@@ -131,17 +131,17 @@ pub(crate) struct QsaScratch {
     pub(crate) k_raw: Buffer,
     pub(crate) k_roped: Buffer,
     pub(crate) v: Buffer,
-    /// `[heads, capacité]`.
+    /// `[heads, capacity]`.
     pub(crate) scores: Buffer,
     pub(crate) ctx: Buffer,
     pub(crate) gated: Buffer,
 }
 
-/// Encode l'attention du token à `position` : `x [hidden]` → `out [hidden]`,
-/// en ajoutant son K/V au cache. Sans `sparse`, seul le régime dense est admis.
+/// Encodes the attention of the token at `position`: `x [hidden]` → `out [hidden]`,
+/// appending its K/V to the cache. Without `sparse`, only the dense regime is allowed.
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : arène, exécuteur, cache, poids, scratch et buffers explicites"
+    reason = "Metal encoding: explicit arena, executor, cache, weights, scratch and buffers"
 )]
 pub(crate) fn encode_qsa(
     arena: &DecodeResidentState,
@@ -176,12 +176,12 @@ pub(crate) fn encode_qsa(
     encode_qsa_output(executor, encoder, weights, dims, &scratch.gated, 1, out)
 }
 
-/// Projections q (entrelacée avec la gate), k, v et, en régime creux, qk de
-/// l'indexeur, sur `rows` lignes `x [rows, hidden]` : les poids sont lus une
-/// fois pour toutes les lignes. Termine par une barrière.
+/// Projections q (interleaved with the gate), k, v and, in the sparse regime, the indexer's
+/// qk, over `rows` rows `x [rows, hidden]`: the weights are read once
+/// for all rows. Ends with a barrier.
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : exécuteur, poids et buffers explicites"
+    reason = "Metal encoding: explicit executor, weights and buffers"
 )]
 pub(crate) fn encode_qsa_projections(
     executor: &MetalExecutor,
@@ -215,12 +215,12 @@ pub(crate) fn encode_qsa_projections(
     Ok(())
 }
 
-/// Cœur de l'attention du token à `position`, projections déjà dans
-/// `scratch` (et `sparse.scratch.qk`) : normes, RoPE, ajout K/V, indexeur,
-/// attention et gate. Le résultat gaté reste dans `scratch.gated`.
+/// Core of the attention of the token at `position`, projections already in
+/// `scratch` (and `sparse.scratch.qk`): norms, RoPE, K/V append, indexer,
+/// attention and gate. The gated result stays in `scratch.gated`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : arène, exécuteur, cache, poids et scratch explicites"
+    reason = "Metal encoding: explicit arena, executor, cache, weights and scratch"
 )]
 pub(crate) fn encode_qsa_core(
     arena: &DecodeResidentState,
@@ -236,8 +236,8 @@ pub(crate) fn encode_qsa_core(
 ) -> Result<()> {
     if sparse.is_none() && position >= dims.dense_max {
         return Err(InferError::Config(format!(
-            "Flash-Next résident : position {position}, sélection QSA creuse au-delà de \
-             {} tokens visibles sans indexeur",
+            "Flash-Next resident: position {position}, sparse QSA selection beyond \
+             {} visible tokens without an indexer",
             dims.dense_max
         )));
     }
@@ -323,8 +323,8 @@ pub(crate) fn encode_qsa_core(
     Ok(())
 }
 
-/// `o_proj` sur `rows` lignes gatées `[rows, heads·head_dim]` → `out
-/// [rows, hidden]`. Termine par une barrière.
+/// `o_proj` over `rows` gated rows `[rows, heads·head_dim]` → `out
+/// [rows, hidden]`. Ends with a barrier.
 pub(crate) fn encode_qsa_output(
     executor: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,
@@ -347,11 +347,11 @@ pub(crate) fn encode_qsa_output(
     Ok(())
 }
 
-/// Norme RMS par tête (gains `1 + w`) puis RoPE partielle à `position`, angle
-/// `position·inv_freq` comme la référence CPU (`flash_next_rms_norm_rope_f32`).
+/// RMS norm per head (gains `1 + w`) then partial RoPE at `position`, angle
+/// `position·inv_freq` like the CPU reference (`flash_next_rms_norm_rope_f32`).
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : buffers et dimensions explicites"
+    reason = "Metal encoding: explicit buffers and dimensions"
 )]
 pub(crate) fn encode_norm_rope(
     kernels: &FlashNextKernels,
@@ -367,7 +367,7 @@ pub(crate) fn encode_norm_rope(
     eps: f32,
 ) -> Result<()> {
     let position = u32::try_from(position)
-        .map_err(|_| InferError::Dimension("position RoPE hors u32".to_string()))?;
+        .map_err(|_| InferError::Dimension("RoPE position outside u32".to_string()))?;
     encoder.set_compute_pipeline_state(&kernels.norm_rope);
     encoder.set_buffer(0, Some(input), 0);
     encoder.set_buffer(1, Some(gains), 0);
@@ -388,13 +388,13 @@ pub(crate) fn encode_norm_rope(
     Ok(())
 }
 
-/// Indexeur du token à `position` : range sa clé brute, poole le bloc qu'il
-/// complète, puis, en régime creux, score les blocs complets, retient les
-/// `keep` meilleurs et copie les lignes K/V retenues dans le KV compact, qu'il
-/// renvoie. `None` en régime dense (attention sur tout le KV).
+/// Indexer of the token at `position`: stores its raw key, pools the block it
+/// completes, then, in the sparse regime, scores the complete blocks, keeps the
+/// best `keep` and copies the retained K/V rows into the compact KV, which it
+/// returns. `None` in the dense regime (attention over the whole KV).
 #[expect(
     clippy::too_many_arguments,
-    reason = "encodage Metal : kernels, exécuteur, caches et fréquences explicites"
+    reason = "Metal encoding: explicit kernels, executor, caches and frequencies"
 )]
 fn encode_indexer<'a>(
     kernels: &FlashNextKernels,
@@ -417,7 +417,7 @@ fn encode_indexer<'a>(
     } = sparse;
     let d = idx.head_dim;
     let f32_size = std::mem::size_of::<f32>() as u64;
-    // Clé brute → ligne `position mod compress` du bloc en cours.
+    // Raw key → row `position mod compress` of the block in progress.
     executor.encode_copy_with_offsets(
         encoder,
         &scratch.qk,
@@ -454,7 +454,7 @@ fn encode_indexer<'a>(
     if complete <= idx.keep {
         return Ok(None);
     }
-    // Requêtes de l'indexeur : `q_layernorm` puis RoPE à la position du token.
+    // Indexer queries: `q_layernorm` then RoPE at the token's position.
     #[cfg(test)]
     let index_q_position = position + dims.index_query_offset;
     #[cfg(not(test))]
@@ -494,18 +494,18 @@ fn encode_indexer<'a>(
     crate::metal_backend::profile_dispatch();
     encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(1024, 1, 1));
     post_dispatch_barrier(encoder);
-    // Oracles : sélection imposée à la place du top-k (mutation).
+    // Oracles: forced selection instead of the top-k (mutation).
     #[cfg(test)]
     {
         if let Some(blocks) = forced {
             if blocks.len() != idx.keep || blocks.iter().any(|&b| b as usize >= complete) {
                 return Err(InferError::Dimension(format!(
-                    "sélection QSA imposée invalide ({} blocs sur {complete})",
+                    "invalid forced QSA selection ({} blocks out of {complete})",
                     blocks.len()
                 )));
             }
-            // NOTE: le command buffer retient les buffers liés à l'encodeur
-            // (références retenues par défaut) jusqu'à la fin de son exécution.
+            // NOTE: the command buffer retains the buffers bound to the encoder
+            // (retained references by default) until its execution ends.
             let forced_buffer = executor.device().new_buffer_with_data(
                 blocks.as_ptr().cast(),
                 (blocks.len() * std::mem::size_of::<u32>()) as u64,

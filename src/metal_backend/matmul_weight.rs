@@ -1,11 +1,11 @@
-//! Dispatch des matmuls à partir des poids hôtes.
+//! Matmul dispatch from host weights.
 
 use super::matmul_select::AffineMatmulKernel;
 use super::*;
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatch Metal: buffers, dimensions et paramètres quantifiés restent explicites"
+    reason = "Metal dispatch: buffers, dimensions and quantized parameters stay explicit"
 )]
 impl MetalExecutor {
     #[inline]
@@ -83,7 +83,7 @@ impl MetalExecutor {
         let (out_dim, rhs_in_dim) = weight.as_matrix()?;
         if in_dim != rhs_in_dim {
             return Err(InferError::Dimension(format!(
-                "matmul Metal encodé x=[{batch},{in_dim}] rhs=[{out_dim},{rhs_in_dim}]"
+                "Metal matmul encoded x=[{batch},{in_dim}] rhs=[{out_dim},{rhs_in_dim}]"
             )));
         }
         let rhs_buffer = self.cached_buffer_from_f32(weight.data(), "rhs")?;
@@ -113,7 +113,7 @@ impl MetalExecutor {
     ) -> Result<usize> {
         if in_dim != rhs_in_dim {
             return Err(InferError::Dimension(format!(
-                "matmul Metal encodé x=[{batch},{in_dim}] rhs=[{out_dim},{rhs_in_dim}]"
+                "Metal matmul encoded x=[{batch},{in_dim}] rhs=[{out_dim},{rhs_in_dim}]"
             )));
         }
         if can_use_dense_qmv_fast(batch, in_dim, out_dim) {
@@ -214,29 +214,29 @@ impl MetalExecutor {
     ) -> Result<usize> {
         let [out_dim, weight_in_dim] = weight.shape() else {
             return Err(InferError::Dimension(format!(
-                "poids Metal quantifié attendu rang 2, reçu {:?}",
+                "quantized Metal weight expected rank 2, got {:?}",
                 weight.shape()
             )));
         };
         if in_dim != *weight_in_dim {
             return Err(InferError::Dimension(format!(
-                "matmul Metal encodé quantifié x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}]"
+                "quantized Metal matmul encoded x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}]"
             )));
         }
         let [packed_rows, packed_cols] = weight.packed_shape() else {
             return Err(InferError::Dimension(format!(
-                "packed_shape Metal attendu rang 2, reçu {:?}",
+                "Metal packed_shape expected rank 2, got {:?}",
                 weight.packed_shape()
             )));
         };
         if *packed_rows != *out_dim {
             return Err(InferError::Dimension(format!(
-                "packed_rows={packed_rows} incompatible avec out_dim={out_dim}"
+                "packed_rows={packed_rows} incompatible with out_dim={out_dim}"
             )));
         }
         let groups = in_dim
             .checked_div(weight.group_size())
-            .ok_or_else(|| InferError::Metal("group_size quantifié nul".to_string()))?;
+            .ok_or_else(|| InferError::Metal("quantized group_size is zero".to_string()))?;
         let packed_buffer = self.cached_affine_packed(weight, "packed")?;
         let packed_offset = affine_packed_offset(weight)?;
         let scales_buffer = self.cached_affine_scales(weight, "scales")?;
@@ -828,16 +828,16 @@ impl MetalExecutor {
         packed_cols: usize,
         bits: usize,
     ) -> Result<()> {
-        // PREFILL : GEMM bf16 sur Neural Accelerators (matmul2d). Dé-quant
-        // u5/u6/u8→bf16 transposée du poids + activations bf16 → tensor-cores.
-        // Le sélecteur replie sur qmv. Refuser aussi un appel forcé avant allocation.
+        // PREFILL: bf16 GEMM on Neural Accelerators (matmul2d). Dequantizes
+        // u5/u6/u8 to a transposed bf16 weight + bf16 activations → tensor cores.
+        // The selector falls back to qmv. Also refuse a forced call before allocation.
         if !qmm_na_dequant_fits(
             in_dim,
             out_dim,
             crate::runtime_flags::qmm_na_dequant_max_bytes(),
         ) {
             return Err(InferError::Config(
-                "qmm na: plafond de déquantification bf16 dépassé".into(),
+                "qmm na: bf16 dequantization cap exceeded".into(),
             ));
         }
         trace_dispatch_path("qmm_na", batch, out_dim, in_dim);

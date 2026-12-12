@@ -1,28 +1,28 @@
-//! Tirage top-k/top-p sur GPU des codebooks du code predictor Qwen3-TTS.
+//! GPU top-k/top-p sampling of the Qwen3-TTS code predictor codebooks.
 //!
-//! Un threadgroup reproduit `token_distribution_top_k_top_p` puis
-//! `sample_from_token_distribution` (`crate::sampling`) sur un vocabulaire d'au
-//! plus [`TTS_SAMPLER_MAX_VOCAB`] logits : softmax avec température sur tout le
-//! vocabulaire, tri complet par (probabilité décroissante, indice croissant),
-//! troncature top-k, noyau top-p, renormalisation puis tirage cumulatif.
-//! L'uniforme est `splitmix_unit_f32` sur l'état SplitMix64 du tirage, le
-//! même que `DeterministicSampler::next_unit_f32`.
+//! One threadgroup reproduces `token_distribution_top_k_top_p` then
+//! `sample_from_token_distribution` (`crate::sampling`) on a vocabulary of at
+//! most [`TTS_SAMPLER_MAX_VOCAB`] logits: softmax with temperature over the
+//! whole vocabulary, full sort by (probability descending, index ascending),
+//! top-k truncation, top-p nucleus, renormalization, then cumulative draw.
+//! The uniform is `splitmix_unit_f32` on the draw's SplitMix64 state, the
+//! same as `DeterministicSampler::next_unit_f32`.
 //!
-//! Seuls diffèrent les arrondis : le maximum et la somme de la softmax sont
-//! réduits en arbre au lieu d'un cumul séquentiel, et `exp` vient de Metal.
-//! Les tirages peuvent donc basculer sur une quasi-égalité ; l'oracle
-//! `fused_codebooks_match_cpu_oracle` mesure l'écart sur les probabilités et
-//! les tirages. Le kernel est compilé sans fast-math.
+//! Only rounding differs: the softmax maximum and sum are tree-reduced
+//! instead of accumulated sequentially, and `exp` comes from Metal. Draws can
+//! therefore flip on a near-tie. The oracle `fused_codebooks_match_cpu_oracle`
+//! measures the gap on probabilities and draws. The kernel is compiled
+//! without fast-math.
 //!
-//! La pénalité de répétition n'existe pas ici : la référence ne l'applique
-//! qu'à cb0 (historique talker), jamais aux codebooks du code predictor.
+//! There is no repetition penalty here: the reference applies it only to
+//! cb0 (talker history), never to the code predictor codebooks.
 
 use super::kernels::compile_kernels;
 use super::*;
 
-/// Vocabulaire maximal trié dans un threadgroup (2 éléments par thread).
+/// Maximum vocabulary sorted in one threadgroup (2 elements per thread).
 pub(crate) const TTS_SAMPLER_MAX_VOCAB: usize = 2048;
-/// Couples (probabilité, indice) écrits par tirage dans la trace d'oracle.
+/// (probability, index) pairs written per draw in the oracle trace.
 pub(crate) const TTS_SAMPLER_TRACE_K: usize = 64;
 const THREADS: usize = TTS_SAMPLER_MAX_VOCAB / 2;
 
@@ -45,14 +45,14 @@ static inline float tts_splitmix_unit_f32(ulong state) {
     return float(mantissa) / 16777216.0f;
 }
 
-// Ordre `by_rank` du CPU : probabilité décroissante, puis indice croissant.
+// CPU `by_rank` order: probability descending, then index ascending.
 static inline bool tts_ranks_before(float pa, uint ia, float pb, uint ib) {
     return pa > pb || (pa == pb && ia < ib);
 }
 
-// dims = (count, top_k, slot, drapeaux : bit 0 trace, bit 1 sélection
-// partielle), params = (temperature, top_p).
-// `rng_state` est l'état AVANT le tirage (DeterministicSampler::state()).
+// dims = (count, top_k, slot, flags: bit 0 trace, bit 1 partial
+// selection), params = (temperature, top_p).
+// `rng_state` is the state BEFORE the draw (DeterministicSampler::state()).
 kernel void tts_sample_codebook_f32(
     device const float* logits [[buffer(0)]],
     device uint* codes [[buffer(1)]],
@@ -110,10 +110,10 @@ kernel void tts_sample_codebook_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if ((dims.w & 2u) != 0u && dims.y <= PARTIAL_K) {
-        // Sélection partielle exacte des PARTIAL_K premiers rangs : chaque
-        // simdgroup trie son bloc de 64, puis cinq niveaux fusionnent deux blocs
-        // en gardant les 64 meilleurs. L'ordre (probabilité, indice) est strict :
-        // ces rangs sont ceux du tri complet, au bit près.
+        // Exact partial selection of the first PARTIAL_K ranks: each simdgroup
+        // sorts its block of 64, then five levels merge two blocks keeping the
+        // best 64. The (probability, index) order is strict: these ranks are
+        // those of the full sort, bit for bit.
         const uint lane = tid % 32u;
         const uint simd = tid / 32u;
         for (uint k = 2u; k <= PARTIAL_K; k <<= 1u) {
@@ -140,8 +140,8 @@ kernel void tts_sample_codebook_f32(
             if (block < SORT_N / PARTIAL_K) {
                 const uint base_a = block * PARTIAL_K;
                 const uint base_b = (block + span) * PARTIAL_K;
-                // Bloc A décroissant contre B renversé : le meilleur de chaque
-                // couple forme une suite bitonique des 64 premiers de A ∪ B.
+                // Block A descending against reversed B: the better of each pair
+                // forms a bitonic sequence of the top 64 of A ∪ B.
                 for (uint r = lane; r < PARTIAL_K; r += 32u) {
                     const float pa = probs[base_a + r];
                     const uint ia = ids[base_a + r];
@@ -172,7 +172,7 @@ kernel void tts_sample_codebook_f32(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
-    // Tri bitonique complet, décroissant par rang ; le bourrage (-1) finit en queue.
+    // Full bitonic sort, descending by rank. The padding (-1) ends up last.
     for (uint k = 2u; k <= SORT_N; k <<= 1u) {
         for (uint j = k >> 1u; j > 0u; j >>= 1u) {
             const uint a = (tid / j) * 2u * j + (tid % j);
@@ -217,7 +217,7 @@ kernel void tts_sample_codebook_f32(
     for (uint r = 0u; r < kept; ++r) {
         kept_sum += probs[r];
     }
-    // Repli CPU sur une masse dégénérée : argmax, ici le premier rang.
+    // CPU fallback on a degenerate mass: argmax, here the first rank.
     const bool degenerate = top_sum <= FLT_EPSILON || kept_sum <= FLT_EPSILON;
     if (degenerate) {
         kept = 1u;
@@ -253,7 +253,7 @@ kernel void tts_sample_codebook_f32(
 }
 "#;
 
-/// Paramètres d'un tirage de codebook ; `top_k` dans `1..count`.
+/// Parameters of one codebook draw; `top_k` in `1..count`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TtsCodebookSample {
     pub(crate) temperature: f32,
@@ -283,10 +283,10 @@ impl DecodeResidentState {
             false,
         )?
         .pop()
-        .ok_or_else(|| InferError::Metal("pipeline tts_sample_codebook_f32 absent".into()))?;
+        .ok_or_else(|| InferError::Metal("pipeline tts_sample_codebook_f32 missing".into()))?;
         if (pipeline.max_total_threads_per_threadgroup() as usize) < THREADS {
             return Err(InferError::Metal(format!(
-                "tirage TTS: {THREADS} threads par threadgroup requis"
+                "TTS sampling: {THREADS} threads per threadgroup required"
             )));
         }
         Ok(self
@@ -294,17 +294,17 @@ impl DecodeResidentState {
             .get_or_init(|| TtsSamplerKernel { pipeline }))
     }
 
-    /// Encode le tirage d'un codebook : lit `count` logits, écrit l'indice tiré
-    /// dans `codes[slot]` et, si `trace`, la distribution retenue dans
-    /// `trace_buffer[slot]` (64 probabilités puis 64 indices en bits f32).
+    /// Encodes one codebook draw: reads `count` logits, writes the drawn index
+    /// into `codes[slot]` and, if `trace`, the kept distribution into
+    /// `trace_buffer[slot]` (64 probabilities then 64 indices as f32 bits).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `count` dépasse [`TTS_SAMPLER_MAX_VOCAB`], si
-    /// `top_k` sort de `1..count` ou si le kernel ne compile pas.
+    /// Returns an error if `count` exceeds [`TTS_SAMPLER_MAX_VOCAB`], if
+    /// `top_k` is outside `1..count` or if the kernel does not compile.
     #[expect(
         clippy::too_many_arguments,
-        reason = "buffers d'entrée, de sortie et de trace, slot et paramètres de tirage"
+        reason = "input, output and trace buffers, slot and draw parameters"
     )]
     pub(crate) fn encode_tts_codebook_sample(
         &self,
@@ -320,17 +320,18 @@ impl DecodeResidentState {
         if count == 0 || count > TTS_SAMPLER_MAX_VOCAB || sample.top_k == 0 || sample.top_k >= count
         {
             return Err(InferError::Config(format!(
-                "tirage TTS GPU: vocab={count}, top_k={} hors domaine",
+                "GPU TTS sampling: vocab={count}, top_k={} out of range",
                 sample.top_k
             )));
         }
         let to_u32 = |value: usize, label: &str| {
-            u32::try_from(value).map_err(|_| InferError::Dimension(format!("{label} hors u32")))
+            u32::try_from(value)
+                .map_err(|_| InferError::Dimension(format!("{label} out of u32 range")))
         };
         let dims = [
-            to_u32(count, "tirage TTS vocab")?,
-            to_u32(sample.top_k, "tirage TTS top_k")?,
-            to_u32(slot, "tirage TTS slot")?,
+            to_u32(count, "TTS sampling vocab")?,
+            to_u32(sample.top_k, "TTS sampling top_k")?,
+            to_u32(slot, "TTS sampling slot")?,
             u32::from(trace.is_some())
                 | (u32::from(crate::runtime_flags::tts_sampler_partial_topk_enabled()) << 1),
         ];
@@ -339,7 +340,7 @@ impl DecodeResidentState {
         encoder.set_compute_pipeline_state(&kernel.pipeline);
         encoder.set_buffer(0, Some(logits), 0);
         encoder.set_buffer(1, Some(codes), 0);
-        // Sans trace, le kernel n'écrit jamais l'argument 2 ; il reste lié.
+        // Without a trace, the kernel never writes argument 2. It stays bound.
         encoder.set_buffer(2, Some(trace.unwrap_or(codes)), 0);
         set_bytes(encoder, 3, &dims);
         set_bytes(encoder, 4, &params);
@@ -363,8 +364,8 @@ fn set_bytes<T: Copy>(encoder: &ComputeCommandEncoderRef, index: u64, values: &[
 mod tests {
     use super::*;
 
-    /// Sélection partielle contre tri complet : mêmes codes et mêmes traces au
-    /// bit près, logits aléatoires avec ex aequo et vocabulaires partiels.
+    /// Partial selection against full sort: same codes and same traces bit for
+    /// bit, with random logits including ties and partial vocabularies.
     #[test]
     fn partial_topk_matches_full_sort() -> Result<()> {
         let Some(state) = super::super::tests::try_state()? else {
@@ -380,7 +381,7 @@ mod tests {
         for case in 0..48_usize {
             let count = [2048, 2048, 1931, 777][case % 4];
             let top_k = [50, 64, 1, 17][case / 4 % 4];
-            // Valeurs entières répétées : nombreux ex aequo exacts.
+            // Repeated integer values: many exact ties.
             let logits = (0..count)
                 .map(|_| {
                     let raw = next();
@@ -426,15 +427,15 @@ mod tests {
                     Ok((codes, trace.iter().map(|value| value.to_bits()).collect()))
                 })
             };
-            assert_eq!(run(true)?, run(false)?, "cas {case}");
+            assert_eq!(run(true)?, run(false)?, "case {case}");
         }
         Ok(())
     }
-    /// Mesure GPU du tirage : 150 tirages (10 trames de 15 têtes) dans un
-    /// command buffer, top-64 partiel contre tri complet.
+    /// GPU measurement of the draw: 150 draws (10 frames of 15 heads) in one
+    /// command buffer, partial top-64 against full sort.
     /// `cargo test --release --all-features tts_sampler_bench -- --ignored --nocapture`
     #[test]
-    #[ignore = "bench GPU, à lancer sous verrou"]
+    #[ignore = "GPU bench, run under the lock"]
     fn tts_sampler_bench() -> Result<()> {
         let Some(state) = super::super::tests::try_state()? else {
             return Ok(());
@@ -475,7 +476,7 @@ mod tests {
                 best = best.min(elapsed);
             }
             println!(
-                "tts_sampler partial={partial} us_par_tirage={:.2} us_par_trame={:.1}",
+                "tts_sampler partial={partial} us_per_draw={:.2} us_per_frame={:.1}",
                 best * 1e6 / 150.0,
                 best * 1e6 / 10.0
             );

@@ -1,15 +1,15 @@
-//! Oracles de copie sur de petits buffers partagés, sans calcul GPU.
+//! Copy oracles on small shared buffers, with no GPU compute.
 
 use crate::Result;
 
 #[expect(
     unsafe_code,
-    reason = "lecture des buffers partagés immuables des fixtures"
+    reason = "reads the immutable shared buffers of the fixtures"
 )]
 pub(crate) fn buffer_bytes(buffer: &metal::Buffer) -> Vec<u8> {
     assert_eq!(buffer.storage_mode(), metal::MTLStorageMode::Shared);
-    // SAFETY: buffer partagé vivant, initialisé, sans commande GPU ni écrivain ;
-    // la tranche u8 est alignée et bornée par la longueur allouée par Metal.
+    // SAFETY: the shared buffer is alive and initialized, with no GPU command or
+    // writer; the u8 slice is aligned and bounded by the length Metal allocated.
     unsafe { std::slice::from_raw_parts(buffer.contents().cast(), buffer.length() as usize) }
         .to_vec()
 }
@@ -21,10 +21,10 @@ fn direct_file_buffers_match_copies_and_reject_short_reads() -> Result<()> {
     };
     let codes = [0x7654_3210_u32, 0xfedc_ba98, 0, u32::MAX];
     let bytes: Vec<_> = codes.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let file = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let file = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     let mut payload = vec![0xaa; 13];
     payload.extend_from_slice(&bytes);
-    std::fs::write(file.path(), payload).expect("invariant: fixture écrite");
+    std::fs::write(file.path(), payload).expect("invariant: fixture written");
     let direct = metal.weight_buffer_from_u32_file(file.path(), 13, bytes.len())?;
     let copied = metal.weight_buffer_from_u32(&codes)?;
     assert_eq!(buffer_bytes(&direct), buffer_bytes(&copied));
@@ -71,8 +71,8 @@ fn direct_file_shared_f32_preserves_dense_dispatch_bits() -> Result<()> {
             .map(|i| ((i % 23) as f32 - 11.0) / 7.0)
             .collect();
         let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let file = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
-        std::fs::write(file.path(), &bytes).expect("invariant: fixture écrite");
+        let file = tempfile::NamedTempFile::new().expect("invariant: temporary file");
+        std::fs::write(file.path(), &bytes).expect("invariant: fixture written");
         let buffer = metal.weight_buffer_dense_f32_file(
             file.as_file(),
             0,
@@ -92,7 +92,7 @@ fn direct_file_shared_f32_preserves_dense_dispatch_bits() -> Result<()> {
             .map(|w| metal.resolve_linear_weight_buffers(w, "fixture"))
             .collect::<Result<Vec<_>>>()?;
         let MetalLinearWeightBuffers::Dense { rhs, .. } = &resolved[1] else {
-            panic!("dispatch f32 attendu");
+            panic!("f32 dispatch expected");
         };
         assert_eq!(rhs.contents(), shared.buffer().contents());
         let bits = |data: &[f32]| data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
@@ -164,7 +164,7 @@ fn direct_file_shared_f32_preserves_dense_dispatch_bits() -> Result<()> {
         let concat =
             metal.resolve_concat_linear_weight_buffers(&[&weights[1], &weights[0]], "fixture")?;
         let MetalLinearWeightBuffers::Dense { rhs, .. } = concat else {
-            panic!("concat f32 attendue");
+            panic!("f32 concat expected");
         };
         assert_eq!(buffer_bytes(&rhs), bytes.repeat(2));
     }
@@ -176,9 +176,9 @@ fn mmap_views_match_file_bytes_across_page_boundaries() -> Result<()> {
     let Some(metal) = crate::test_support::metal_executor()? else {
         return Ok(());
     };
-    let file = tempfile::NamedTempFile::new().expect("invariant: fichier temporaire");
+    let file = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     let payload: Vec<u8> = (0..40_000_u32).map(|i| (i * 37 % 251) as u8).collect();
-    std::fs::write(file.path(), &payload).expect("invariant: fixture écrite");
+    std::fs::write(file.path(), &payload).expect("invariant: fixture written");
     for (offset, len) in [(0_usize, 16), (16_384, 64), (16_368, 32), (39_984, 16)] {
         let (buffer, base) = metal.weight_view_mmap(file.path(), offset as u64, len)?;
         let bytes = buffer_bytes(&buffer);

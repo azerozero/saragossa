@@ -1,4 +1,4 @@
-//! Encodage des tails FFN denses résidents.
+//! Encoding of the resident dense FFN tails.
 
 use super::*;
 
@@ -17,21 +17,21 @@ fn validate_dense_tail_dims(
     let inter = executor.linear_weight_out_dim(gate_proj);
     if gate_in != hidden {
         return Err(InferError::Dimension(format!(
-            "dense gate_proj attendu [inter,{hidden}], reçu [{inter},{gate_in}]"
+            "dense gate_proj expected [inter,{hidden}], got [{inter},{gate_in}]"
         )));
     }
     let up_out = executor.linear_weight_out_dim(up_proj);
     let up_in = executor.linear_weight_in_dim(up_proj);
     if up_out != inter || up_in != hidden {
         return Err(InferError::Dimension(format!(
-            "dense up_proj attendu [{inter},{hidden}], reçu [{up_out},{up_in}]"
+            "dense up_proj expected [{inter},{hidden}], got [{up_out},{up_in}]"
         )));
     }
     let down_out = executor.linear_weight_out_dim(down_proj);
     let down_in = executor.linear_weight_in_dim(down_proj);
     if down_out != hidden || down_in != inter {
         return Err(InferError::Dimension(format!(
-            "dense down_proj attendu [{hidden},{inter}], reçu [{down_out},{down_in}]"
+            "dense down_proj expected [{hidden},{inter}], got [{down_out},{down_in}]"
         )));
     }
     Ok(DenseTailDims { inter })
@@ -40,7 +40,7 @@ fn validate_dense_tail_dims(
 impl DecodeResidentState {
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail dense résident: buffers + poids nécessaires à l'encodage"
+        reason = "resident dense tail: buffers and weights are needed for encoding"
     )]
     pub(super) fn encode_dense_tail(
         &self,
@@ -91,7 +91,7 @@ impl DecodeResidentState {
             )?;
             if gate_dim != inter || up_dim != inter {
                 return Err(InferError::Dimension(format!(
-                    "dense gate/up sortent gate={gate_dim} up={up_dim}, attendu {inter}"
+                    "dense gate/up output gate={gate_dim} up={up_dim}, expected {inter}"
                 )));
             }
             executor.encode_swiglu(
@@ -103,8 +103,8 @@ impl DecodeResidentState {
                 inter,
             )?;
         }
-        // Pairwise p2 (OFF par défaut) : `tail_score` vaut 1.0 (`dense_tail_score`),
-        // down + résiduel fusionnés ; sinon qmv puis `weighted_sum_add_topk`.
+        // Pairwise p2 (OFF by default): `tail_score` is 1.0 (`dense_tail_score`),
+        // down + residual fused; otherwise qmv then `weighted_sum_add_topk`.
         if executor.encode_qmv_u4_residual_buffers(
             encoder,
             swiglu.tensor().buffer(),
@@ -127,7 +127,7 @@ impl DecodeResidentState {
         )?;
         if down_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "dense down sort {down_dim}, attendu {hidden}"
+                "dense down outputs {down_dim}, expected {hidden}"
             )));
         }
         executor.encode_weighted_sum_add_topk(
@@ -144,7 +144,7 @@ impl DecodeResidentState {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail dense résident batché: buffers + poids nécessaires à l'encodage"
+        reason = "batched resident dense tail: buffers and weights are needed for encoding"
     )]
     pub(super) fn encode_dense_tail_rows(
         &self,
@@ -181,10 +181,10 @@ impl DecodeResidentState {
 
         let inter_elements = rows
             .checked_mul(inter)
-            .ok_or_else(|| InferError::Dimension("dense rows inter déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("dense rows inter overflows".to_string()))?;
         let hidden_elements = rows
             .checked_mul(hidden)
-            .ok_or_else(|| InferError::Dimension("dense rows hidden déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("dense rows hidden overflows".to_string()))?;
         let gate = self.scratch().lease(inter_elements, GpuElement::F32)?;
         let up = self.scratch().lease(inter_elements, GpuElement::F32)?;
         let swiglu = self.scratch().lease(inter_elements, GpuElement::F32)?;
@@ -210,7 +210,7 @@ impl DecodeResidentState {
         )?;
         if gate_dim != inter || up_dim != inter {
             return Err(InferError::Dimension(format!(
-                "dense rows gate/up sortent gate={gate_dim} up={up_dim}, attendu {inter}"
+                "dense rows gate/up output gate={gate_dim} up={up_dim}, expected {inter}"
             )));
         }
         executor.encode_swiglu(
@@ -232,7 +232,7 @@ impl DecodeResidentState {
         )?;
         if down_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "dense rows down sort {down_dim}, attendu {hidden}"
+                "dense rows down outputs {down_dim}, expected {hidden}"
             )));
         }
         executor.encode_add_scaled(
@@ -246,10 +246,10 @@ impl DecodeResidentState {
         )
     }
 
-    /// Encode le tail dense Gemma 4 : pré-RMSNorm FFN, GeGLU tanh, post-RMSNorm.
+    /// Encodes the Gemma 4 dense tail: pre-RMSNorm FFN, GeGLU tanh, post-RMSNorm.
     #[expect(
         clippy::too_many_arguments,
-        reason = "tail Gemma dense: buffers + poids nécessaires à l'encodage"
+        reason = "dense Gemma tail: buffers and weights are needed for encoding"
     )]
     pub(super) fn encode_gemma_dense_tail(
         &self,
@@ -270,10 +270,10 @@ impl DecodeResidentState {
             validate_dense_tail_dims(executor, hidden, gate_proj, up_proj, down_proj)?;
         let inter_elements = rows
             .checked_mul(inter)
-            .ok_or_else(|| InferError::Dimension("gemma dense inter déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("gemma dense inter overflows".to_string()))?;
         let hidden_elements = rows
             .checked_mul(hidden)
-            .ok_or_else(|| InferError::Dimension("gemma dense hidden déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("gemma dense hidden overflows".to_string()))?;
         let ffn_input = self.scratch().lease(hidden_elements, GpuElement::F32)?;
         let gate = self.scratch().lease(inter_elements, GpuElement::F32)?;
         let up = self.scratch().lease(inter_elements, GpuElement::F32)?;
@@ -310,7 +310,7 @@ impl DecodeResidentState {
         )?;
         if gate_dim != inter || up_dim != inter {
             return Err(InferError::Dimension(format!(
-                "gemma dense gate/up sortent gate={gate_dim} up={up_dim}, attendu {inter}"
+                "gemma dense gate/up output gate={gate_dim} up={up_dim}, expected {inter}"
             )));
         }
         executor.encode_geglu_tanh(
@@ -332,7 +332,7 @@ impl DecodeResidentState {
         )?;
         if down_dim != hidden {
             return Err(InferError::Dimension(format!(
-                "gemma dense down sort {down_dim}, attendu {hidden}"
+                "gemma dense down outputs {down_dim}, expected {hidden}"
             )));
         }
         executor.encode_rms_norm_rows(

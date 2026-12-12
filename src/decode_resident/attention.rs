@@ -1,4 +1,4 @@
-//! Attention full-attn GPU-résidente et helpers RoPE/gating.
+//! GPU-resident full-attn attention and RoPE/gating helpers.
 
 use super::arena::alloc_tensor;
 use super::gpu_position::{
@@ -15,24 +15,24 @@ use crate::metal_backend::EncoderEndGuard;
 
 #[cfg(test)]
 thread_local! {
-    /// Appends K/V passés par la rotation fusionnée : prouve aux tests que le
-    /// chemin est emprunté.
+    /// K/V appends that went through the fused rotation: proves to the tests that the
+    /// path is taken.
     pub(crate) static ROPE_APPEND_KV_HITS: Cell<usize> = const { Cell::new(0) };
 }
 
 impl DecodeResidentState {
-    /// Crée le KV-cache full-attn résident d'UNE couche (factory). L'état renvoyé
-    /// est **auto-suffisant** : il embarque des clones bon marché de la queue, du
-    /// pool scratch (partagé entre couches) et du pipeline d'attention → le decode
-    /// résident des 10 couches n'a plus besoin de l'arène ensuite.
+    /// Creates the resident full-attn KV cache of ONE layer (factory). The returned state
+    /// is **self-sufficient**: it carries cheap clones of the tail, the
+    /// scratch pool (shared across layers) and the attention pipeline, so the resident
+    /// decode of the 10 layers no longer needs the arena afterwards.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension est nulle, si `q_heads` n'est pas un
-    /// multiple de `kv_heads` (GQA, réserve R4), ou si la taille déborde.
+    /// Returns an error if a dimension is zero, if `q_heads` is not a
+    /// multiple of `kv_heads` (GQA, reservation R4), or if the size overflows.
     ///
-    /// `kv_bf16` = dtype KV par défaut choisi par l'appelant (bf16 si vrai),
-    /// sauf override explicite `SARAGOSSA_RUST_KV_BF16` (cf. [`kv_format_for`]).
+    /// `kv_bf16` = default KV dtype chosen by the caller (bf16 if true),
+    /// unless explicitly overridden by `SARAGOSSA_RUST_KV_BF16` (see [`kv_format_for`]).
     pub(crate) fn full_attention(
         &self,
         capacity: usize,
@@ -42,8 +42,8 @@ impl DecodeResidentState {
         kv_bf16: bool,
     ) -> Result<FullAttentionMetalState> {
         let requested = kv_format_for(kv_bf16);
-        // Repli bf16 décidé AVANT allocation pour une couche sans attention
-        // quantifiée (les fenêtres glissantes passent par `full_attention_dense`).
+        // bf16 fallback decided BEFORE allocation for a layer without quantized
+        // attention (sliding windows go through `full_attention_dense`).
         let refusal = requested
             .is_quantized()
             .then(|| {
@@ -62,30 +62,30 @@ impl DecodeResidentState {
             requested
         };
         if let Some(reason) = refusal {
-            // Signalé une fois : un KV_QUANT demandé mais ignoré passerait
-            // sinon inaperçu hors trace.
+            // Reported once: a requested but ignored KV_QUANT would otherwise
+            // go unnoticed outside the trace.
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                eprintln!("SARAGOSSA_RUST_KV_QUANT ignoré ({reason}) : KV résident en bf16");
+                eprintln!("SARAGOSSA_RUST_KV_QUANT ignored ({reason}): resident KV in bf16");
             });
         }
         if crate::runtime_flags::trace_resident_enabled() {
             eprintln!(
-                "kv résident full-attn format={format:?} (kv_bf16={kv_bf16}, demandé {requested:?}{})",
-                refusal.map_or(String::new(), |reason| format!(", repli: {reason}"))
+                "resident full-attn kv format={format:?} (kv_bf16={kv_bf16}, requested {requested:?}{})",
+                refusal.map_or(String::new(), |reason| format!(", fallback: {reason}"))
             );
         }
         self.full_attention_with_format(capacity, q_heads, kv_heads, head_dim, format, None)
     }
 
-    /// Comme [`Self::full_attention`], mais jamais quantifié : f32 ou bf16
-    /// seulement. Sert aux arènes dont l'attention n'a pas de variante
-    /// quantifiée (fenêtre glissante, tête MTP, DFlash) ou dont les octets sont
-    /// comparés tels quels (oracles).
+    /// Like [`Self::full_attention`], but never quantized: f32 or bf16
+    /// only. Used by arenas whose attention has no quantized variant
+    /// (sliding window, MTP head, DFlash) or whose bytes are
+    /// compared as is (oracles).
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::full_attention`].
+    /// Same errors as [`Self::full_attention`].
     pub(crate) fn full_attention_dense(
         &self,
         capacity: usize,
@@ -135,19 +135,19 @@ impl DecodeResidentState {
         self.full_attention_with_format(capacity, q_heads, kv_heads, head_dim, KvFormat::F32, None)
     }
 
-    /// Comme [`Self::full_attention`], sur les buffers K/V bf16 d'un prefill
-    /// au lieu d'une allocation neuve : les lignes de `prefix` (vues K et V
-    /// du préfixe, depuis leur début) sont déjà en place et l'arène écrit à
-    /// la suite. Renvoie `None` (l'appelant alloue et sème) si le format
-    /// résolu n'est pas bf16 dense, si les vues ne sont pas de même longueur
-    /// en lignes entières, si les buffers n'ont pas la place de `capacity`
-    /// lignes, si un autre écrivain tient déjà leur réserve ou si, une fois
-    /// la réserve prise, une vue vivante la couvre
+    /// Like [`Self::full_attention`], on the bf16 K/V buffers of a prefill
+    /// instead of a fresh allocation: the `prefix` rows (K and V views
+    /// of the prefix, from their start) are already in place and the arena writes
+    /// after them. Returns `None` (the caller allocates and seeds) if the resolved
+    /// format is not dense bf16, if the views do not have the same length
+    /// in whole rows, if the buffers lack room for `capacity`
+    /// rows, if another writer already holds their reservation or if, once
+    /// the reservation is taken, a live view covers it
     /// ([`crate::metal_backend::InPlaceClaim::try_after`]).
     ///
     /// # Errors
     ///
-    /// Mêmes erreurs que [`Self::full_attention`].
+    /// Same errors as [`Self::full_attention`].
     pub(crate) fn full_attention_adopting(
         &self,
         capacity: usize,
@@ -167,8 +167,8 @@ impl DecodeResidentState {
         )
     }
 
-    /// Adoption de la variante dense (MTP/sinks), qui ignore la quantification
-    /// comme `full_attention_dense`, tout en respectant le f32 forcé.
+    /// Adoption of the dense variant (MTP/sinks), which ignores quantization
+    /// like `full_attention_dense`, while honoring the forced f32.
     pub(crate) fn full_attention_dense_adopting(
         &self,
         capacity: usize,
@@ -212,13 +212,13 @@ impl DecodeResidentState {
             .and_then(|kv_dim| kv_dim.checked_mul(capacity))
             .and_then(|cells| cells.checked_mul(GpuElement::Bf16.byte_size()))
             .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| InferError::Config("capacité KV adoptée déborde".to_string()))?;
+            .ok_or_else(|| InferError::Config("adopted KV capacity overflows".to_string()))?;
         if buffers.iter().any(|buffer| buffer.length() < bytes) {
             return Ok(None);
         }
-        // Claim pris puis revalidé : aucune vue vivante (snapshot plus long,
-        // prolongement en place publié) ne couvre les lignes que l'arène
-        // écrira.
+        // Claim taken then revalidated: no live view (longer snapshot,
+        // published in-place extension) covers the rows that the arena
+        // will write.
         let Some(claim) = crate::metal_backend::InPlaceClaim::try_after(prefix) else {
             return Ok(None);
         };
@@ -250,22 +250,22 @@ impl DecodeResidentState {
     ) -> Result<FullAttentionMetalState> {
         if capacity == 0 || q_heads == 0 || kv_heads == 0 || head_dim == 0 {
             return Err(InferError::Config(
-                "FullAttentionMetalState: dimension nulle".to_string(),
+                "FullAttentionMetalState: zero dimension".to_string(),
             ));
         }
-        // R4 : la GQA exige q_heads multiple de kv_heads (kv_group = q_heads/kv_heads).
+        // R4: GQA requires q_heads to be a multiple of kv_heads (kv_group = q_heads/kv_heads).
         if !q_heads.is_multiple_of(kv_heads) {
             return Err(InferError::Config(format!(
-                "GQA invalide: q_heads={q_heads} non multiple de kv_heads={kv_heads}"
+                "invalid GQA: q_heads={q_heads} not a multiple of kv_heads={kv_heads}"
             )));
         }
         let kv_dim = kv_heads
             .checked_mul(head_dim)
-            .ok_or_else(|| InferError::Config("kv_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Config("kv_dim overflows".to_string()))?;
         let cells = capacity
             .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Config("capacité KV déborde".to_string()))?;
-        // Seule l'attention 2-passes d128/d256 lit le KV quantifié.
+            .ok_or_else(|| InferError::Config("KV capacity overflows".to_string()))?;
+        // Only the d128/d256 2-pass attention reads the quantized KV.
         let quant = if format.is_quantized() {
             Some(self.kv_quant(format, head_dim, cells)?)
         } else {
@@ -273,7 +273,7 @@ impl DecodeResidentState {
         };
         let payload = |encoding: KvEncoding| {
             let len = encoding.payload_len(cells).ok_or_else(|| {
-                InferError::Config(format!("KV {format:?}: {cells} cellules non groupées"))
+                InferError::Config(format!("KV {format:?}: {cells} cells not grouped"))
             })?;
             alloc_tensor(&self.device, self.options, len, encoding.element())
         };
@@ -284,7 +284,7 @@ impl DecodeResidentState {
             ),
             Some(_) => {
                 return Err(InferError::Config(format!(
-                    "KV adopté en {format:?} : seul le bf16 dense l'est"
+                    "KV adopted as {format:?}: only dense bf16 can be"
                 )))
             }
             None => (payload(format.keys())?, payload(format.values())?),
@@ -325,7 +325,7 @@ impl DecodeResidentState {
         })
     }
 
-    /// Compile (une fois) les kernels d'attention avec sinks.
+    /// Compiles (once) the attention kernels with sinks.
     fn sink_kernels(&self) -> Result<&SinkKernels> {
         if let Some(kernels) = self.sink_kernels.get() {
             return Ok(kernels);
@@ -344,7 +344,7 @@ impl DecodeResidentState {
         let mut next = || {
             pipelines
                 .next()
-                .ok_or_else(|| InferError::Metal("pipeline sink absent".to_string()))
+                .ok_or_else(|| InferError::Metal("sink pipeline missing".to_string()))
         };
         let kernels = SinkKernels {
             naive_f32: next()?,
@@ -354,12 +354,12 @@ impl DecodeResidentState {
         Ok(self.sink_kernels.get_or_init(|| kernels))
     }
 
-    /// Encode le désinterleaving q/gate dans un encoder PARTAGÉ : `proj [2·q_dim]`
-    /// résident → `q_out [q_dim]` + `gate_out [q_dim]` résidents, sans commit/readback.
+    /// Encodes the q/gate de-interleaving in a SHARED encoder: resident `proj [2·q_dim]`
+    /// → resident `q_out [q_dim]` + `gate_out [q_dim]`, with no commit/readback.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde.
+    /// Returns an error if a dimension overflows.
     pub(crate) fn encode_split_q_gate(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -374,7 +374,7 @@ impl DecodeResidentState {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "signature d'encodage Metal: buffers + offset + dimensions"
+        reason = "Metal encoding signature: buffers + offset + dimensions"
     )]
     pub(super) fn encode_split_q_gate_with_offset(
         &self,
@@ -388,12 +388,12 @@ impl DecodeResidentState {
     ) -> Result<()> {
         let q_dim = num_heads
             .checked_mul(head_dim)
-            .ok_or_else(|| InferError::Dimension("split q/gate q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("split q/gate q_dim overflows".to_string()))?;
         let dims: [u32; 2] = [
             u32::try_from(num_heads)
-                .map_err(|_| InferError::Dimension("num_heads hors u32".to_string()))?,
+                .map_err(|_| InferError::Dimension("num_heads outside u32".to_string()))?,
             u32::try_from(head_dim)
-                .map_err(|_| InferError::Dimension("head_dim hors u32".to_string()))?,
+                .map_err(|_| InferError::Dimension("head_dim outside u32".to_string()))?,
         ];
         encoder.set_compute_pipeline_state(&self.split_q_gate_kernel);
         encoder.set_buffer(0, Some(proj), proj_offset);
@@ -411,12 +411,12 @@ impl DecodeResidentState {
         Ok(())
     }
 
-    /// Encode le gate de sortie `out = ctx · σ(gate)` dans un encoder PARTAGÉ
-    /// (buffers résidents `[n]`), sans commit/readback.
+    /// Encodes the output gate `out = ctx · σ(gate)` in a SHARED encoder
+    /// (resident buffers `[n]`), with no commit/readback.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `n` déborde `u32`.
+    /// Returns an error if `n` overflows `u32`.
     pub(crate) fn encode_attn_gate(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -426,7 +426,7 @@ impl DecodeResidentState {
         n: usize,
     ) -> Result<()> {
         let len = u32::try_from(n)
-            .map_err(|_| InferError::Dimension("attn_gate n hors u32".to_string()))?;
+            .map_err(|_| InferError::Dimension("attn_gate n outside u32".to_string()))?;
         encoder.set_compute_pipeline_state(&self.attn_gate_kernel);
         encoder.set_buffer(0, Some(ctx), 0);
         encoder.set_buffer(1, Some(gate), 0);
@@ -443,18 +443,18 @@ impl DecodeResidentState {
         Ok(())
     }
 
-    /// Encode rms_norm par tête + RoPE à la `position` du token courant (single-query)
-    /// dans un encoder PARTAGÉ : `input [heads·head_dim]` → `output [heads·head_dim]`.
-    /// `weight` = norme par tête `[head_dim]`, `None` sans QK-norm (Llama,
-    /// Mistral : rotation seule). Reproduit `rms_norm_rope_heads_at`
-    /// (decoder.rs) — rote à `position`, PAS à l'index de ligne.
+    /// Encodes per-head rms_norm + RoPE at the `position` of the current token (single-query)
+    /// in a SHARED encoder: `input [heads·head_dim]` → `output [heads·head_dim]`.
+    /// `weight` = per-head norm `[head_dim]`, `None` without QK-norm (Llama,
+    /// Mistral: rotation only). Reproduces `rms_norm_rope_heads_at`
+    /// (decoder.rs): rotates at `position`, NOT at the row index.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde `u32`.
+    /// Returns an error if a dimension overflows `u32`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des paramètres rms_norm+RoPE (dims + position + fréquences)"
+        reason = "mirror of the rms_norm+RoPE parameters (dims + position + frequencies)"
     )]
     pub(crate) fn encode_rms_norm_rope_decode(
         &self,
@@ -486,7 +486,7 @@ impl DecodeResidentState {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des paramètres rms_norm+RoPE (dims + position + fréquences)"
+        reason = "mirror of the rms_norm+RoPE parameters (dims + position + frequencies)"
     )]
     pub(super) fn encode_rms_norm_rope_decode_with_offset(
         &self,
@@ -516,11 +516,11 @@ impl DecodeResidentState {
         )
     }
 
-    /// Cœur RoPE decode : `dims = [heads, head_dim, rope_dims, position]` lié par
-    /// octets hôte (chemin historique) ou par buffer GPU (position GPU).
+    /// RoPE core of decode: `dims = [heads, head_dim, rope_dims, position]` bound by
+    /// host bytes (historical path) or by GPU buffer (GPU position).
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirror des paramètres rms_norm+RoPE (dims liés + fréquences)"
+        reason = "mirror of the rms_norm+RoPE parameters (bound dims + frequencies)"
     )]
     pub(super) fn encode_rms_norm_rope_decode_param(
         &self,
@@ -537,7 +537,7 @@ impl DecodeResidentState {
         let params = rope_params(eps, frequencies, weight.is_none());
         encoder.set_compute_pipeline_state(&self.rope_decode_kernel);
         encoder.set_buffer(0, Some(input), input_offset);
-        // Sans norme, le noyau ne lit aucun gain : l'entrée sert de liaison valide.
+        // Without a norm, the kernel reads no gain: the input serves as a valid binding.
         encoder.set_buffer(1, Some(weight.unwrap_or(input)), 0);
         encoder.set_buffer(2, Some(output), 0);
         dims.bind(encoder, 3);
@@ -557,8 +557,8 @@ impl DecodeResidentState {
     }
 }
 
-/// Bloc de lignes K ou V (semis de l'arène, préfixe d'un prolongement) :
-/// tranche CPU, ou vue d'un buffer GPU partagé copiée sur le GPU, en f32 ou en
+/// Block of K or V rows (arena seed, prefix of an extension):
+/// CPU slice, or view of a shared GPU buffer copied on the GPU, in f32 or in
 /// bits bf16.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum KvSegment<'a> {
@@ -569,7 +569,7 @@ pub(crate) enum KvSegment<'a> {
 }
 
 impl<'a> KvSegment<'a> {
-    /// Valeurs en f32 : empruntées, ou élargies (exact) depuis le bf16.
+    /// Values in f32: borrowed, or widened (exact) from bf16.
     pub(crate) fn as_f32(&self) -> std::borrow::Cow<'a, [f32]> {
         let bf16 = match *self {
             Self::Cpu(data) => return std::borrow::Cow::Borrowed(data),
@@ -584,7 +584,7 @@ impl<'a> KvSegment<'a> {
         )
     }
 
-    /// Nombre d'éléments, sans lecture des données.
+    /// Number of elements, without reading the data.
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Cpu(data) => data.len(),
@@ -594,7 +594,7 @@ impl<'a> KvSegment<'a> {
         }
     }
 
-    /// Buffer partagé source, octet de départ et élément, pour une copie GPU.
+    /// Source shared buffer, start byte and element, for a GPU copy.
     pub(crate) fn shared(&self) -> Option<(&'a metal::BufferRef, u64, GpuElement)> {
         match *self {
             Self::Shared(rows) => Some((rows.buffer(), rows.byte_offset(), GpuElement::F32)),
@@ -604,10 +604,10 @@ impl<'a> KvSegment<'a> {
     }
 }
 
-/// Réserve d'un buffer de prefill adopté par une arène. Le drop attend la
-/// fin des commandes déjà soumises sur la file du decode (exécutées dans
-/// l'ordre de soumission) avant de rendre le droit d'écrire : une sortie sur
-/// erreur peut laisser des pas de decode en vol.
+/// Reservation of a prefill buffer adopted by an arena. The drop waits for the
+/// end of the commands already submitted on the decode queue (executed in
+/// submission order) before giving back the right to write: an exit on
+/// error can leave decode steps in flight.
 #[derive(Debug)]
 struct AdoptedKv {
     queue: CommandQueue,
@@ -624,44 +624,44 @@ impl Drop for AdoptedKv {
     }
 }
 
-/// KV-cache full-attn **résident GPU** d'UNE couche (10 couches sur Qwen3.6).
+/// **GPU-resident** full-attn KV cache of ONE layer (10 layers on Qwen3.6).
 ///
-/// Remplace, derrière le flag du decode résident, le `Vec<f32>` CPU append-only
-/// (`decoder.rs` `LayerKvCache.keys/values`) et l'attention CPU
-/// (`cached_attention_one`). Les buffers `keys`/`values` sont **persistants**
-/// (alloués une fois via [`DecodeResidentState::persistent`], capacité bornée par
-/// `prefill_len + max_new_tokens`) et restent GPU-résidents entre tokens.
+/// Replaces, behind the resident decode flag, the append-only CPU `Vec<f32>`
+/// (`decoder.rs` `LayerKvCache.keys/values`) and the CPU attention
+/// (`cached_attention_one`). The `keys`/`values` buffers are **persistent**
+/// (allocated once via [`DecodeResidentState::persistent`], capacity bounded by
+/// `prefill_len + max_new_tokens`) and stay GPU-resident between tokens.
 ///
-/// **Non clonable** (réserve Codex D) : un état résident GPU est lié à une
-/// session ; le `Clone` du cache englobant doit le remettre à `None` (drop des
-/// buffers), jamais le partager — câblé en 1b.3.
+/// **Not cloneable** (Codex reservation D): a resident GPU state is bound to a
+/// session; the `Clone` of the enclosing cache must reset it to `None` (drop of the
+/// buffers), never share it. Wired in 1b.3.
 #[derive(Debug)]
 pub(crate) struct FullAttentionMetalState {
-    /// Charge utile : f32, bf16, ou codes u8 d'un format quantifié.
+    /// Payload: f32, bf16, or u8 codes of a quantized format.
     keys: GpuTensor,
     values: GpuTensor,
     format: KvFormat,
-    /// Échelles et kernels d'écriture, présents si et seulement si `format`
-    /// est quantifié.
+    /// Scales and write kernels, present if and only if `format`
+    /// is quantized.
     quant: Option<KvQuant>,
-    /// Buffers K/V d'un prefill adoptés : droit exclusif sur leur réserve,
-    /// rendu après la fin des commandes de la file.
+    /// K/V buffers of an adopted prefill: exclusive right on their reservation,
+    /// given back after the end of the queue's commands.
     adopted: Option<AdoptedKv>,
-    /// Lignes du préfixe adopté, vues par le cache CPU : jamais réécrites,
-    /// `len` ne descend pas en dessous.
+    /// Rows of the adopted prefix, seen by the CPU cache: never rewritten,
+    /// `len` does not go below them.
     floor: usize,
-    /// Lignes absolues absentes devant la ligne 0 du buffer (couche
-    /// glissante bornée à sa fenêtre, cf. [`Self::rebase`]). `capacity`,
-    /// `len` et `floor` comptent les lignes du buffer ; l'API publique
-    /// (`len()`, `truncate`, `read_rows`, `seed_segments`, fenêtre) parle en
-    /// lignes absolues.
+    /// Absolute rows absent before row 0 of the buffer (sliding
+    /// layer bounded to its window, see [`Self::rebase`]). `capacity`,
+    /// `len` and `floor` count the buffer's rows; the public API
+    /// (`len()`, `truncate`, `read_rows`, `seed_segments`, window) speaks in
+    /// absolute rows.
     base: usize,
     capacity: usize,
     len: usize,
     q_heads: usize,
     kv_heads: usize,
     head_dim: usize,
-    // Ressources partagées (clones bon marché de l'arène) → état auto-suffisant.
+    // Shared resources (cheap clones of the arena) → self-sufficient state.
     queue: CommandQueue,
     scratch: ScratchPool,
     attention_naive: ComputePipelineState,
@@ -680,15 +680,15 @@ pub(crate) struct FullAttentionMetalState {
     copy_at_f32_to_bf16: ComputePipelineState,
     copy_at_bf16: ComputePipelineState,
     copy_at_bf16_to_f32: ComputePipelineState,
-    /// Rotation de K et append K/V fusionnés, KV f32 puis bf16 ; puis la même
-    /// chose précédée de la rotation de Q (trame TTS).
+    /// Fused K rotation and K/V append, f32 then bf16 KV; then the same
+    /// preceded by the Q rotation (TTS frame).
     rope_append_kv: [ComputePipelineState; 4],
-    /// Sinks appris par tête (flint) et leurs kernels ; `None` = attention
-    /// historique, kernels sans sink inchangés.
+    /// Learned sinks per head (flint) and their kernels; `None` = historical
+    /// attention, no-sink kernels unchanged.
     sinks: Option<AttentionSinks>,
 }
 
-/// Pipelines de l'attention decode avec sinks (source distincte, cf.
+/// Pipelines of the decode attention with sinks (distinct source, see
 /// `ATTENTION_SINK_KERNELS`).
 #[derive(Clone, Debug)]
 pub(crate) struct SinkKernels {
@@ -697,7 +697,7 @@ pub(crate) struct SinkKernels {
     two_pass_2_d128: ComputePipelineState,
 }
 
-/// Buffer `[q_heads]` f32 des sinks d'une couche et kernels associés.
+/// `[q_heads]` f32 buffer of the sinks of a layer and associated kernels.
 #[derive(Clone, Debug)]
 struct AttentionSinks {
     buffer: Buffer,
@@ -705,24 +705,24 @@ struct AttentionSinks {
 }
 
 impl FullAttentionMetalState {
-    /// Octets physiques des charges utiles K/V (hors échelles quantifiées).
+    /// Physical bytes of the K/V payloads (excluding quantized scales).
     #[cfg(feature = "tts")]
     pub(crate) fn payload_allocated_bytes(&self) -> usize {
         (self.keys.buffer().allocated_size() + self.values.buffer().allocated_size()) as usize
     }
-    /// Attache les sinks appris `[q_heads]` (f32) de la couche : l'attention
-    /// decode passe alors par les kernels avec sink (naïf fenêtré ou 2-passes
-    /// d128), jamais par le flash. Refusé sur un KV quantifié, dont le 2-passes
-    /// n'a pas de variante avec sink.
+    /// Attaches the learned sinks `[q_heads]` (f32) of the layer: decode
+    /// attention then goes through the sink kernels (windowed naive or d128
+    /// 2-pass), never through flash. Rejected on a quantized KV, whose 2-pass
+    /// has no sink variant.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le KV est quantifié, si le buffer est trop court ou
-    /// si la compilation des kernels échoue.
+    /// Returns an error if the KV is quantized, if the buffer is too short or
+    /// if kernel compilation fails.
     pub(crate) fn set_sinks(&mut self, arena: &DecodeResidentState, buffer: Buffer) -> Result<()> {
         if self.quant.is_some() {
             return Err(InferError::Config(format!(
-                "sinks d'attention sur KV {:?} non supportés",
+                "attention sinks on KV {:?} unsupported",
                 self.format
             )));
         }
@@ -730,19 +730,19 @@ impl FullAttentionMetalState {
             .q_heads
             .checked_mul(std::mem::size_of::<f32>())
             .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| InferError::Dimension("sinks: taille déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("sinks: size overflows".to_string()))?;
         if buffer.length() < needed {
             return Err(InferError::Dimension(format!(
-                "sinks: buffer de {} octets, attendu {needed}",
+                "sinks: buffer of {} bytes, expected {needed}",
                 buffer.length()
             )));
         }
-        // Le setup a déjà replié ce KV en dense : signalé une fois, comme le
-        // repli `KV_QUANT` des couches sans attention quantifiée.
+        // The setup already folded this KV back to dense: reported once, like the
+        // `KV_QUANT` fallback of layers without quantized attention.
         if crate::runtime_flags::kv_quant_format().is_quantized() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                eprintln!("SARAGOSSA_RUST_KV_QUANT ignoré (couches à sinks) : KV résident dense");
+                eprintln!("SARAGOSSA_RUST_KV_QUANT ignored (sink layers): resident KV dense");
             });
         }
         self.sinks = Some(AttentionSinks {
@@ -752,63 +752,63 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Indique si la couche porte des sinks (chemins en lignes refusés).
+    /// Tells whether the layer carries sinks (row-wise paths rejected).
     pub(super) fn has_sinks(&self) -> bool {
         self.sinks.is_some()
     }
 
-    /// Indique si norm+RoPE+append K/V fusionnés acceptent ce cache (f32 ou
-    /// bf16) : sinon [`Self::encode_rope_qk_append_kv`] renvoie `false`.
+    /// Tells whether fused norm+RoPE+append K/V accept this cache (f32 or
+    /// bf16): otherwise [`Self::encode_rope_qk_append_kv`] returns `false`.
     #[cfg(feature = "tts")]
     pub(super) fn supports_fused_rope_append(&self) -> bool {
         !self.format.is_quantized()
     }
 
-    /// Renvoie la dimension d'une ligne KV (`kv_heads * head_dim`).
+    /// Returns the dimension of a KV row (`kv_heads * head_dim`).
     pub(crate) fn kv_dim(&self) -> usize {
         self.kv_heads * self.head_dim
     }
 
-    /// Renvoie le nombre de lignes valides (= position courante), lignes
-    /// absentes devant le buffer comprises.
+    /// Returns the number of valid rows (= current position), including
+    /// the rows absent before the buffer.
     pub(crate) fn len(&self) -> usize {
         self.base + self.len
     }
 
-    /// Lignes écrites dans le buffer, depuis sa ligne 0.
+    /// Rows written in the buffer, from its row 0.
     pub(super) fn stored_len(&self) -> usize {
         self.len
     }
 
-    /// Périmètre dense propre au drafter, sans préfixe partagé ni sinks.
+    /// Dense scope specific to the drafter, with no shared prefix or sinks.
     pub(super) fn dflash_dense_unadopted(&self) -> bool {
         self.quant.is_none() && self.sinks.is_none() && self.adopted.is_none() && self.floor == 0
     }
 
-    /// La prochaine proposition doit encore voir toute sa fenêtre commise.
+    /// The next proposal must still see its whole committed window.
     pub(super) fn check_dflash_window(&self, context: usize, window: Option<usize>) -> Result<()> {
         let earliest = window.map_or(0, |w| context.saturating_sub(w));
         if self.base > earliest {
             return Err(InferError::Dimension(format!(
-                "DFlash base {} > début de fenêtre {earliest} (contexte {context})",
+                "DFlash base {} > window start {earliest} (context {context})",
                 self.base
             )));
         }
         Ok(())
     }
 
-    /// Déclare `base` lignes absolues absentes devant la ligne 0 d'une arène
-    /// encore vide : le semis suivant porte les lignes `[base, n)` (couche
-    /// glissante bornée à sa fenêtre). Les kernels lisent le buffer comme
-    /// avant ; seule la traduction des positions absolues change.
+    /// Declares `base` absolute rows absent before row 0 of a still
+    /// empty arena: the next seed carries the rows `[base, n)` (sliding
+    /// layer bounded to its window). The kernels read the buffer as
+    /// before; only the translation of absolute positions changes.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si l'arène porte déjà des lignes ou un préfixe adopté.
+    /// Returns an error if the arena already holds rows or an adopted prefix.
     pub(crate) fn rebase(&mut self, base: usize) -> Result<()> {
         if self.len != 0 || self.floor != 0 || self.adopted.is_some() {
             return Err(InferError::Dimension(format!(
-                "base KV {base} sur une arène de {} lignes (plancher {})",
+                "KV base {base} on an arena of {} rows (floor {})",
                 self.len, self.floor
             )));
         }
@@ -816,47 +816,47 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Ligne du buffer de la ligne absolue `row`.
+    /// Buffer row of the absolute row `row`.
     fn stored_row(&self, row: usize, label: &str) -> Result<usize> {
         row.checked_sub(self.base).ok_or_else(|| {
             InferError::Dimension(format!(
-                "{label}: ligne {row} sortie du K/V borné (base {})",
+                "{label}: row {row} outside the bounded K/V (base {})",
                 self.base
             ))
         })
     }
 
-    /// Tronque le nombre de lignes K/V valides sans recopier les buffers.
+    /// Truncates the number of valid K/V rows without copying the buffers.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `len` dépasse la capacité allouée ou descend
-    /// sous le préfixe adopté ou la base.
-    /// Buffers K/V f32 dense sans base (gather de la QSA creuse Flash-Next) :
-    /// la ligne `r` commence à l'élément `r · kv_heads · head_dim`.
+    /// Returns an error if `len` exceeds the allocated capacity or goes below
+    /// the adopted prefix or the base.
+    /// Dense f32 K/V buffers without base (gather of the sparse Flash-Next QSA):
+    /// row `r` starts at element `r · kv_heads · head_dim`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le KV n'est pas f32, a une base, ou est segmenté.
+    /// Returns an error if the KV is not f32, has a base, or is segmented.
     pub(super) fn dense_f32_buffers(&self) -> Result<(&BufferRef, &BufferRef)> {
         if self.format != KvFormat::F32 || self.base != 0 || self.adopted.is_some() {
             return Err(InferError::Config(
-                "KV attendu f32 dense sans base pour le gather".to_string(),
+                "f32 dense KV without base expected for the gather".to_string(),
             ));
         }
         Ok((self.keys.buffer(), self.values.buffer()))
     }
 
-    /// Fixe la longueur valide d'un KV f32 rempli hors `append` (lignes copiées
-    /// par un gather dans le même command buffer).
+    /// Sets the valid length of an f32 KV filled outside `append` (rows copied
+    /// by a gather in the same command buffer).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `len` dépasse la capacité ou si le KV n'est pas f32.
+    /// Returns an error if `len` exceeds the capacity or if the KV is not f32.
     pub(super) fn set_gathered_len(&mut self, len: usize) -> Result<()> {
         if self.format != KvFormat::F32 || self.base != 0 || len > self.capacity {
             return Err(InferError::Dimension(format!(
-                "KV de gather : longueur {len} sur {} lignes",
+                "gather KV: length {len} on {} rows",
                 self.capacity
             )));
         }
@@ -868,7 +868,7 @@ impl FullAttentionMetalState {
         let stored = self.stored_row(len, "truncate KV")?;
         if stored > self.capacity || stored < self.floor {
             return Err(InferError::Dimension(format!(
-                "truncate KV {len} hors [{}, {}] (base, préfixe adopté, capacité)",
+                "truncate KV {len} outside [{}, {}] (base, adopted prefix, capacity)",
                 self.base + self.floor,
                 self.base + self.capacity
             )));
@@ -877,31 +877,31 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Après une vérification en arbre ajoutée à partir de la ligne absolue
-    /// `first`, ramène les lignes du chemin accepté au bout du préfixe : la ligne
-    /// `first + path[j]` passe en `first + j`, puis le KV est tronqué à
-    /// `first + path.len()`. Copies dans l'ordre `j` croissant : `path` étant
-    /// strictement croissant depuis 0, chaque source est lue avant qu'une
-    /// destination ne l'écrase (`[0, 2, 3]` : 2 → 1 puis 3 → 2). Copie CPU des
-    /// buffers partagés : aucun command buffer ne doit être en vol.
+    /// After a tree verification appended from absolute row
+    /// `first`, brings the rows of the accepted path back to the end of the prefix: row
+    /// `first + path[j]` moves to `first + j`, then the KV is truncated to
+    /// `first + path.len()`. Copies in increasing `j` order: `path` being
+    /// strictly increasing from 0, each source is read before a
+    /// destination overwrites it (`[0, 2, 3]`: 2 → 1 then 3 → 2). CPU copy of the
+    /// shared buffers: no command buffer may be in flight.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur sur un KV quantifié, un chemin invalide ou des lignes
-    /// hors des lignes valides ou sous le préfixe adopté.
+    /// Returns an error on a quantized KV, an invalid path or rows
+    /// outside the valid rows or below the adopted prefix.
     #[expect(
         unsafe_code,
-        reason = "copie CPU de lignes d'un MTLBuffer StorageModeShared hors command buffer"
+        reason = "CPU copy of rows of a StorageModeShared MTLBuffer outside a command buffer"
     )]
     #[cfg(any(feature = "devtools", test))]
     pub(crate) fn compact_tree_rows(&mut self, first: usize, path: &[usize]) -> Result<()> {
         let valid = path.first() == Some(&0) && path.windows(2).all(|pair| pair[0] < pair[1]);
-        let stored = self.stored_row(first, "compaction KV arbre")?;
+        let stored = self.stored_row(first, "tree KV compaction")?;
         let last = path.last().map_or(stored, |&row| stored + row);
         if self.quant.is_some() || !valid || stored < self.floor || last >= self.len {
             return Err(InferError::Dimension(format!(
-                "compaction KV arbre: chemin {path:?} depuis {first} hors des {} lignes \
-                 (plancher {}, quantifié={})",
+                "tree KV compaction: path {path:?} from {first} outside the {} rows \
+                 (floor {}, quantized={})",
                 self.len(),
                 self.base + self.floor,
                 self.quant.is_some()
@@ -914,27 +914,27 @@ impl FullAttentionMetalState {
                 GpuElement::Bf16 => std::mem::size_of::<u16>(),
                 element => {
                     return Err(InferError::Metal(format!(
-                        "compaction KV arbre sur un buffer {element:?}"
+                        "tree KV compaction on a {element:?} buffer"
                     )));
                 }
             };
             let row_bytes = kv_dim * element_bytes;
             if (last + 1) * kv_dim > tensor.len() {
                 return Err(InferError::Dimension(
-                    "compaction KV arbre hors du buffer".to_string(),
+                    "tree KV compaction outside the buffer".to_string(),
                 ));
             }
             let contents = tensor.buffer().contents().cast::<u8>();
             if contents.is_null() {
                 return Err(InferError::Metal(
-                    "MTLBuffer StorageModeShared sans pointeur CPU".to_string(),
+                    "StorageModeShared MTLBuffer without CPU pointer".to_string(),
                 ));
             }
             for (j, &row) in path.iter().enumerate().filter(|&(j, &row)| j != row) {
-                // SAFETY: buffer StorageModeShared sans command buffer en vol ;
-                // lignes `stored + row` et `stored + j` (j < row) dans les
-                // `last + 1 ≤ len` lignes vérifiées ; source et destination
-                // distinctes d'une ligne entière, `copy` tolère tout recouvrement.
+                // SAFETY: StorageModeShared buffer with no command buffer in flight;
+                // rows `stored + row` and `stored + j` (j < row) within the
+                // `last + 1 ≤ len` verified rows; source and destination
+                // are distinct whole rows, `copy` tolerates any overlap.
                 unsafe {
                     std::ptr::copy(
                         contents.add((stored + row) * row_bytes),
@@ -948,13 +948,13 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Simule un préfixe adopté de `floor` lignes (immuable) pour les tests.
+    /// Simulates an adopted prefix of `floor` rows (immutable) for the tests.
     #[cfg(test)]
     pub(super) fn set_floor_for_test(&mut self, floor: usize) {
         self.floor = floor;
     }
 
-    /// Renvoie la capacité en lignes.
+    /// Returns the capacity in rows.
     pub(super) fn scratch(&self) -> &ScratchPool {
         &self.scratch
     }
@@ -967,11 +967,11 @@ impl FullAttentionMetalState {
         &self.attention_2pass_2
     }
 
-    /// Avance `len` de `rows` lignes appendues par un kernel en lignes.
+    /// Advances `len` by `rows` rows appended by a row-wise kernel.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la capacité serait dépassée.
+    /// Returns an error if the capacity would be exceeded.
     pub(super) fn advance_len(&mut self, rows: usize) -> Result<()> {
         let next = self
             .len
@@ -983,7 +983,7 @@ impl FullAttentionMetalState {
                 Ok(())
             }
             None => Err(InferError::Dimension(format!(
-                "append KV résident: {} + {rows} lignes dépasse la capacité {}",
+                "resident KV append: {} + {rows} rows exceeds the capacity {}",
                 self.len, self.capacity
             ))),
         }
@@ -993,14 +993,14 @@ impl FullAttentionMetalState {
         self.capacity
     }
 
-    /// Relit `rows` lignes K/V (rope'd, f32) à partir de la ligne `from`, pour
-    /// rapatrier vers le cache CPU les lignes ajoutées par un kernel en lignes.
-    /// Un KV quantifié rend ses valeurs déquantifiées ; un ré-semis les
-    /// requantifie avec les mêmes codes, l'échelle pouvant varier d'un ulp.
+    /// Reads back `rows` K/V rows (rope'd, f32) from row `from`, to
+    /// bring back to the CPU cache the rows added by a row-wise kernel.
+    /// A quantized KV returns its dequantized values; a re-seed
+    /// requantizes them with the same codes, the scale possibly varying by one ulp.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `from + rows` dépasse les lignes valides.
+    /// Returns an error if `from + rows` exceeds the valid rows.
     pub(crate) fn read_rows(&self, from: usize, rows: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         let from = self.stored_row(from, "read KV rows")?;
         let end = from
@@ -1008,17 +1008,17 @@ impl FullAttentionMetalState {
             .filter(|end| *end <= self.len)
             .ok_or_else(|| {
                 InferError::Dimension(format!(
-                    "read KV rows: {from} + {rows} hors des {} lignes valides",
+                    "read KV rows: {from} + {rows} outside the {} valid rows",
                     self.len
                 ))
             })?;
         let kv_dim = self.kv_dim();
         let offset = from
             .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Dimension("read KV rows: offset déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("read KV rows: offset overflows".to_string()))?;
         let count = (end - from)
             .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Dimension("read KV rows: longueur déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("read KV rows: length overflows".to_string()))?;
         if let Some(quant) = &self.quant {
             return Ok((
                 quant.keys.read_rows(&self.keys, from, end - from, kv_dim)?,
@@ -1033,51 +1033,51 @@ impl FullAttentionMetalState {
         ))
     }
 
-    /// Renvoie le format du KV (dense ou quantifié) : seule source pour
-    /// choisir un chemin selon le stockage, `keys().element()` ne distinguant
-    /// pas Q8 de Q4.
+    /// Returns the KV format (dense or quantized): the only source for
+    /// choosing a path according to the storage, `keys().element()` not telling
+    /// Q8 from Q4.
     pub(crate) fn format(&self) -> KvFormat {
         self.format
     }
 
-    /// Métadonnées du KV quantifié, `None` pour un KV dense.
+    /// Metadata of the quantized KV, `None` for a dense KV.
     pub(super) fn quant(&self) -> Option<&KvQuant> {
         self.quant.as_ref()
     }
 
-    /// Renvoie le buffer résident des clés (`capacity * kv_dim`).
+    /// Returns the resident buffer of the keys (`capacity * kv_dim`).
     pub(crate) fn keys(&self) -> &GpuTensor {
         &self.keys
     }
 
-    /// Renvoie le buffer résident des valeurs (`capacity * kv_dim`).
+    /// Returns the resident buffer of the values (`capacity * kv_dim`).
     pub(crate) fn values(&self) -> &GpuTensor {
         &self.values
     }
 
-    /// Renvoie le nombre de têtes de requête.
+    /// Returns the number of query heads.
     pub(crate) fn q_heads(&self) -> usize {
         self.q_heads
     }
 
-    /// Renvoie le nombre de têtes clé/valeur.
+    /// Returns the number of key/value heads.
     pub(crate) fn kv_heads(&self) -> usize {
         self.kv_heads
     }
 
-    /// Renvoie la dimension d'une tête.
+    /// Returns the dimension of a head.
     pub(crate) fn head_dim(&self) -> usize {
         self.head_dim
     }
 
-    /// Réinjecte `n_rows` lignes K/V (rope'd) issues du prefill, à l'offset 0, et
-    /// pose `len = n_rows`. `keys_rows`/`values_rows` sont les `Vec` CPU du prefill
-    /// (`[n_rows, kv_dim]`, ligne-major).
+    /// Re-injects `n_rows` K/V rows (rope'd) from the prefill, at offset 0, and
+    /// sets `len = n_rows`. `keys_rows`/`values_rows` are the prefill's CPU `Vec`s
+    /// (`[n_rows, kv_dim]`, row-major).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `n_rows > capacity` ou si les longueurs ne valent
-    /// pas `n_rows * kv_dim`.
+    /// Returns an error if `n_rows > capacity` or if the lengths do not equal
+    /// `n_rows * kv_dim`.
     #[cfg(test)]
     pub(crate) fn seed(
         &mut self,
@@ -1092,58 +1092,58 @@ impl FullAttentionMetalState {
         )
     }
 
-    /// Réinjecte le préfixe K/V depuis des segments de lignes contiguës mis bout
-    /// à bout : aucun tampon intermédiaire de la taille du KV.
+    /// Re-injects the K/V prefix from segments of contiguous rows laid end
+    /// to end: no intermediate buffer of the size of the KV.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `n_rows > capacity` ou si les segments ne totalisent
-    /// pas `n_rows * kv_dim`.
+    /// Returns an error if `n_rows > capacity` or if the segments do not add up to
+    /// `n_rows * kv_dim`.
     pub(crate) fn seed_segments(
         &mut self,
         keys_segments: &[KvSegment<'_>],
         values_segments: &[KvSegment<'_>],
         n_rows: usize,
     ) -> Result<()> {
-        // Arène adoptée : les segments suivent le préfixe déjà en place, à
-        // partir du plancher, jamais réécrit. Arène bornée : ils commencent
-        // à la base.
+        // Adopted arena: the segments follow the prefix already in place, starting
+        // from the floor, never rewritten. Bounded arena: they start
+        // at the base.
         let first = self.floor;
         let n_rows = self.stored_row(n_rows, "seed KV")?;
         if n_rows > self.capacity || first > n_rows {
             return Err(InferError::Dimension(format!(
-                "seed KV {first}..{n_rows} hors [{}, {}]",
+                "seed KV {first}..{n_rows} outside [{}, {}]",
                 self.floor, self.capacity
             )));
         }
         let kv_dim = self.kv_dim();
         let expected = (n_rows - first)
             .checked_mul(kv_dim)
-            .ok_or_else(|| InferError::Dimension("seed KV déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("seed KV overflows".to_string()))?;
         let keys_len: usize = keys_segments.iter().map(KvSegment::len).sum();
         let values_len: usize = values_segments.iter().map(KvSegment::len).sum();
         if keys_len != expected || values_len != expected {
             return Err(InferError::Dimension(format!(
-                "seed KV: attendu {expected} (={n_rows}×{kv_dim}), reçu keys={keys_len} values={values_len}"
+                "seed KV: expected {expected} (={n_rows}×{kv_dim}), got keys={keys_len} values={values_len}"
             )));
         }
         if let Some(quant) = &self.quant {
             if first > 0 {
                 return Err(InferError::Dimension(
-                    "seed KV quantifié après un préfixe adopté".to_string(),
+                    "quantized seed KV after an adopted prefix".to_string(),
                 ));
             }
             self.seed_quantized(quant, keys_segments, values_segments)?;
             self.len = n_rows;
             return Ok(());
         }
-        // Diagnostic C1B : arrondi bf16 du seed sur K seul ou V seul, buffers f32.
+        // C1B diagnostic: bf16 rounding of the seed on K alone or V alone, f32 buffers.
         let (round_keys, round_values) = match self.keys.element() {
             GpuElement::F32 => (kv_bf16_sim_konly(), kv_bf16_sim_vonly()),
             _ => (false, false),
         };
-        // Les vues GPU se copient sur le GPU : une écriture CPU dans l'arène
-        // neuve payait une faute de page par 16 Kio (2,2 s à 256k).
+        // GPU views are copied on the GPU: a CPU write into the fresh
+        // arena paid a page fault per 16 KiB (2.2 s at 256k).
         let mut gpu_copies = Vec::new();
         for (tensor, segments, round) in [
             (&self.keys, keys_segments, round_keys),
@@ -1151,8 +1151,8 @@ impl FullAttentionMetalState {
         ] {
             let mut offset = first * kv_dim;
             for segment in segments {
-                // Un segment bf16 sème une arène bf16 à l'identique ; une arène
-                // f32 (queue courte, DFlash court) le reçoit élargi : valeurs arrondies.
+                // A bf16 segment seeds a bf16 arena identically; an f32
+                // arena (short tail, short DFlash) receives it widened: rounded values.
                 match (segment.shared(), tensor.element()) {
                     (Some((buffer, byte_offset, input)), GpuElement::F32 | GpuElement::Bf16)
                         if !round =>
@@ -1190,16 +1190,16 @@ impl FullAttentionMetalState {
                     }
                     (_, element @ (GpuElement::U32 | GpuElement::U8)) => {
                         return Err(InferError::Metal(format!(
-                            "seed KV sur un buffer {element:?} invalide"
+                            "seed KV on an invalid {element:?} buffer"
                         )));
                     }
                 }
                 offset += segment.len();
             }
         }
-        // Command buffer créé seulement s'il sera commité (cf. `seed_quantized`) :
-        // segments tous CPU (queue d'une arène adoptée, repli, diagnostic
-        // d'arrondi), rien à soumettre.
+        // Command buffer created only if it will be committed (see `seed_quantized`):
+        // segments all on CPU (tail of an adopted arena, fallback, rounding
+        // diagnostic), nothing to submit.
         if !gpu_copies.is_empty() {
             let command_buffer = self.queue.new_command_buffer();
             let encoder = command_buffer.new_compute_command_encoder();
@@ -1223,9 +1223,9 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Semis d'un KV quantifié : segments GPU quantifiés par le kernel,
-    /// segments CPU par l'oracle CPU (mêmes octets). Chaque segment doit couvrir
-    /// des lignes entières, la quantification groupant le long d'une ligne.
+    /// Seeding of a quantized KV: GPU segments quantized by the kernel,
+    /// CPU segments by the CPU oracle (same bytes). Each segment must cover
+    /// whole rows, the quantization grouping along a row.
     fn seed_quantized(
         &self,
         quant: &KvQuant,
@@ -1242,13 +1242,13 @@ impl FullAttentionMetalState {
             for segment in segments {
                 if segment.len() % kv_dim != 0 {
                     return Err(InferError::Dimension(format!(
-                        "seed KV quantifié: segment de {} valeurs hors lignes de {kv_dim}",
+                        "quantized seed KV: segment of {} values outside rows of {kv_dim}",
                         segment.len()
                     )));
                 }
                 let rows = segment.len() / kv_dim;
-                // Le kernel de quantification lit du f32 : un segment bf16 passe
-                // par l'oracle CPU, élargi.
+                // The quantization kernel reads f32: a bf16 segment goes
+                // through the CPU oracle, widened.
                 match segment {
                     KvSegment::Shared(shared) if rows > 0 => {
                         gpu_segments.push((payload, tensor, *shared, row, rows));
@@ -1261,10 +1261,10 @@ impl FullAttentionMetalState {
                 row += rows;
             }
         }
-        // Command buffer créé seulement s'il sera commité : un buffer jamais
-        // commité reste compté par la file (64 au plus) faute de pool
-        // d'autorelease, et bloque `new_command_buffer` après quelques dizaines
-        // de semis.
+        // Command buffer created only if it will be committed: a buffer never
+        // committed stays counted by the queue (64 at most) for lack of an
+        // autorelease pool, and blocks `new_command_buffer` after a few dozen
+        // seedings.
         if gpu_segments.is_empty() {
             return Ok(());
         }
@@ -1288,25 +1288,25 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Append la K/V (rope'd) du token courant à la ligne `len`, sans readback
-    /// (écriture résidente). Incrémente `len`.
+    /// Appends the K/V (rope'd) of the current token at row `len`, with no readback
+    /// (resident write). Increments `len`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `key`/`value` ne valent pas `kv_dim` ou si la
-    /// capacité est atteinte (réserve R5 : pas de corruption silencieuse).
+    /// Returns an error if `key`/`value` are not `kv_dim` long or if the
+    /// capacity is reached (reservation R5: no silent corruption).
     pub(crate) fn append_row(&mut self, key: &[f32], value: &[f32]) -> Result<()> {
         let kv_dim = self.kv_dim();
         if key.len() != kv_dim || value.len() != kv_dim {
             return Err(InferError::Dimension(format!(
-                "append KV: attendu {kv_dim}, reçu key={} value={}",
+                "append KV: expected {kv_dim}, got key={} value={}",
                 key.len(),
                 value.len()
             )));
         }
         if self.len >= self.capacity {
             return Err(InferError::Dimension(format!(
-                "append KV: capacité {} atteinte (overflow)",
+                "append KV: capacity {} reached (overflow)",
                 self.capacity
             )));
         }
@@ -1330,7 +1330,7 @@ impl FullAttentionMetalState {
             }
             element @ (GpuElement::U32 | GpuElement::U8) => {
                 return Err(InferError::Metal(format!(
-                    "append KV sur un buffer {element:?} invalide"
+                    "append KV on an invalid {element:?} buffer"
                 )));
             }
         }
@@ -1338,31 +1338,31 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Attention decode single-query sur le KV résident (lignes `0..len`), en UN
-    /// command buffer. `q` est la requête CPU rope'd du token courant (`[q_dim]`).
-    /// Renvoie le **contexte brut** `[q_dim]` (le gate de sortie full-attn reste
-    /// appliqué par l'appelant, hors kernel).
+    /// Single-query decode attention over the resident KV (rows `0..len`), in ONE
+    /// command buffer. `q` is the rope'd CPU query of the current token (`[q_dim]`).
+    /// Returns the **raw context** `[q_dim]` (the full-attn output gate stays
+    /// applied by the caller, outside the kernel).
     ///
-    /// Réserve **R1** (liveness) rendue structurelle : `q_buf`, `scores` et `out`
-    /// sont des bails ([`ScratchLease`]) **locaux à ce scope**, vivants jusqu'APRÈS
-    /// le `wait` ; la fonction ne renvoie qu'un `Vec<f32>`, jamais un `GpuTensor`
-    /// ni un bail → aucun buffer scratch ne survit à son bail (pas de réutilisation
-    /// du pool pendant que le GPU le référence encore).
+    /// Reservation **R1** (liveness) made structural: `q_buf`, `scores` and `out`
+    /// are leases ([`ScratchLease`]) **local to this scope**, alive until AFTER
+    /// the `wait`; the function only returns a `Vec<f32>`, never a `GpuTensor`
+    /// or a lease, so no scratch buffer outlives its lease (no pool reuse
+    /// while the GPU still references it).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si `q` n'a pas la longueur `q_dim`, si le KV est vide, ou
-    /// si une dimension déborde / l'exécution Metal échoue.
+    /// Returns an error if `q` does not have length `q_dim`, if the KV is empty, or
+    /// if a dimension overflows / Metal execution fails.
     pub(crate) fn attention_decode(&self, q: &[f32]) -> Result<Vec<f32>> {
         self.attention_decode_windowed(q, 0)
     }
 
-    /// Calcule l'attention decode sur les lignes KV `window_start..len`.
+    /// Computes the decode attention over the KV rows `window_start..len`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si la fenêtre est vide, une dimension déborde ou
-    /// l'exécution Metal échoue.
+    /// Returns an error if the window is empty, a dimension overflows or
+    /// Metal execution fails.
     pub(crate) fn attention_decode_windowed(
         &self,
         q: &[f32],
@@ -1373,8 +1373,8 @@ impl FullAttentionMetalState {
         })
     }
 
-    /// Oracle GPU du 2-passes fenêtré avec sink : force le naïf avec sink sur
-    /// les lignes `window_start..len`, quel que soit le choix de production.
+    /// GPU oracle of the windowed 2-pass with sink: forces the naive with sink on
+    /// the rows `window_start..len`, whatever the production choice.
     #[cfg(test)]
     pub(crate) fn attention_decode_sink_naive(
         &self,
@@ -1384,8 +1384,8 @@ impl FullAttentionMetalState {
         let sinks = self
             .sinks
             .as_ref()
-            .ok_or_else(|| InferError::Config("naïf avec sink sans sinks".to_string()))?;
-        let window_start = self.stored_row(window_start, "naïf avec sink")?;
+            .ok_or_else(|| InferError::Config("naive with sink without sinks".to_string()))?;
+        let window_start = self.stored_row(window_start, "naive with sink")?;
         let dims = U32x4Param::Bytes([
             to_u32(self.q_heads, "q_heads")?,
             to_u32(self.kv_heads, "kv_heads")?,
@@ -1405,8 +1405,8 @@ impl FullAttentionMetalState {
         })
     }
 
-    /// Force le 2-passes fenêtré avec sink, indépendamment des flags runtime
-    /// (`SARAGOSSA_RUST_SDPA_2PASS=0` ferait retomber la production sur le naïf).
+    /// Forces the windowed 2-pass with sink, independently of the runtime flags
+    /// (`SARAGOSSA_RUST_SDPA_2PASS=0` would make production fall back to the naive).
     #[cfg(test)]
     pub(crate) fn attention_decode_sink_two_pass(
         &self,
@@ -1416,8 +1416,8 @@ impl FullAttentionMetalState {
         let sinks = self
             .sinks
             .as_ref()
-            .ok_or_else(|| InferError::Config("2-passes avec sink sans sinks".to_string()))?;
-        let window_start = self.stored_row(window_start, "2-passes avec sink")?;
+            .ok_or_else(|| InferError::Config("2-pass with sink without sinks".to_string()))?;
+        let window_start = self.stored_row(window_start, "2-pass with sink")?;
         self.attention_decode_with(q, |encoder, q_buf, _scores, out_buf| {
             self.encode_attention_decode_sink_windowed_2pass(
                 encoder,
@@ -1430,7 +1430,7 @@ impl FullAttentionMetalState {
         })
     }
 
-    /// Exécute un encodage d'attention decode sur `q` uploadé et relit la sortie.
+    /// Runs a decode attention encoding on the uploaded `q` and reads the output back.
     fn attention_decode_with(
         &self,
         q: &[f32],
@@ -1438,25 +1438,26 @@ impl FullAttentionMetalState {
     ) -> Result<Vec<f32>> {
         if self.len == 0 {
             return Err(InferError::Dimension(
-                "attention_decode sur KV vide".to_string(),
+                "attention_decode on an empty KV".to_string(),
             ));
         }
         let q_dim = self
             .q_heads
             .checked_mul(self.head_dim)
-            .ok_or_else(|| InferError::Dimension("attention_decode q_dim déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("attention_decode q_dim overflows".to_string()))?;
         if q.len() != q_dim {
             return Err(InferError::Dimension(format!(
-                "attention_decode: q attendu [{q_dim}], reçu {}",
+                "attention_decode: q expected [{q_dim}], got {}",
                 q.len()
             )));
         }
-        // R1 : bails LOCAUX (q uploadé, scores, out), vivants jusqu'après le wait ;
-        // rien ne s'échappe. Scores dimensionnés à la CAPACITÉ (stride = len passé
-        // au kernel) → buffer de taille fixe réutilisé par le pool à chaque token.
-        let score_cells = self.q_heads.checked_mul(self.capacity).ok_or_else(|| {
-            InferError::Dimension("attention_decode scores débordent".to_string())
-        })?;
+        // R1: LOCAL leases (uploaded q, scores, out), alive until after the wait;
+        // nothing escapes. Scores sized to the CAPACITY (stride = len passed
+        // to the kernel) → fixed-size buffer reused by the pool at each token.
+        let score_cells = self
+            .q_heads
+            .checked_mul(self.capacity)
+            .ok_or_else(|| InferError::Dimension("attention_decode scores overflow".to_string()))?;
         let q_buf = self.scratch.lease(q_dim, GpuElement::F32)?;
         write_f32_at(q_buf.tensor(), 0, q)?;
         let scores = self.scratch.lease(score_cells, GpuElement::F32)?;
@@ -1474,19 +1475,19 @@ impl FullAttentionMetalState {
         encoder_guard.end();
         commit_and_wait(command_buffer)?;
         let context = read_f32_buffer(out.tensor().buffer(), q_dim)?;
-        // `q_buf`, `scores`, `out` (bails) droppés ICI, après le readback.
+        // `q_buf`, `scores`, `out` (leases) dropped HERE, after the readback.
         Ok(context)
     }
 
-    /// Encode l'attention decode single-query dans un encoder PARTAGÉ : lit `q_buf`
-    /// résident + le KV résident (`0..len`), écrit le contexte brut dans `out_buf`
-    /// (`scores_buf` = scratch device, taille `q_heads·capacity`). Aucun commit ni
-    /// readback → réutilisé par l'orchestration full-attn 1c. Cœur extrait de
-    /// [`Self::attention_decode`] (désormais wrapper).
+    /// Encodes the single-query decode attention in a SHARED encoder: reads resident `q_buf`
+    /// and the resident KV (`0..len`), writes the raw context into `out_buf`
+    /// (`scores_buf` = device scratch, size `q_heads·capacity`). No commit or
+    /// readback → reused by the full-attn 1c orchestration. Core extracted from
+    /// [`Self::attention_decode`] (now a wrapper).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le KV est vide ou si une dimension déborde.
+    /// Returns an error if the KV is empty or if a dimension overflows.
     pub(crate) fn encode_attention_decode(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1507,15 +1508,15 @@ impl FullAttentionMetalState {
     ) -> Result<()> {
         if self.len == 0 {
             return Err(InferError::Dimension(
-                "attention_decode sur KV vide".to_string(),
+                "attention_decode on an empty KV".to_string(),
             ));
         }
-        // Fenêtre absolue → ligne du buffer : une arène bornée relit les
-        // mêmes lignes, dans le même ordre, depuis un pointeur décalé.
-        let window_start = self.stored_row(window_start, "attention_decode fenêtre")?;
+        // Absolute window → buffer row: a bounded arena rereads the
+        // same rows, in the same order, from an offset pointer.
+        let window_start = self.stored_row(window_start, "attention_decode window")?;
         if window_start >= self.len {
             return Err(InferError::Dimension(format!(
-                "attention_decode fenêtre vide: début={window_start}, len={}",
+                "attention_decode empty window: start={window_start}, len={}",
                 self.len
             )));
         }
@@ -1544,13 +1545,13 @@ impl FullAttentionMetalState {
         )
     }
 
-    /// Attention decode dont la longueur est lue par le GPU dans `ctrl` :
-    /// ligne `row` sur `ctrl[slot] + row + 1` lignes. Mêmes kernels et même choix
-    /// flash/2-passes, fixé par la borne hôte `max_position + row + 1`.
+    /// Decode attention whose length is read by the GPU in `ctrl`:
+    /// row `row` over `ctrl[slot] + row + 1` rows. Same kernels and same
+    /// flash/2-pass choice, fixed by the host bound `max_position + row + 1`.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si l'allocation 2-passes échoue.
+    /// Returns an error if a dimension overflows or if the 2-pass allocation fails.
     pub(crate) fn encode_attention_decode_gpu_position(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1560,19 +1561,19 @@ impl FullAttentionMetalState {
         rows: &GpuPositionRows<'_>,
         row: usize,
     ) -> Result<()> {
-        // Ce chemin (bloc MTP) suppose une fenêtre nulle et n'a pas de variante
-        // avec sink : refus explicite plutôt qu'une attention fausse. La
-        // position GPU est absolue : une arène bornée est refusée aussi.
+        // This path (MTP block) assumes a null window and has no sink
+        // variant: explicit rejection rather than a wrong attention. The
+        // GPU position is absolute: a bounded arena is rejected too.
         if self.sinks.is_some() || self.base != 0 {
             return Err(InferError::Config(
-                "attention en position GPU avec sinks ou fenêtre non supportée".to_string(),
+                "attention at GPU position with sinks or window unsupported".to_string(),
             ));
         }
         let len_bound = rows
             .position()
             .max_position
             .checked_add(row + 1)
-            .ok_or_else(|| InferError::Dimension("position GPU len déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("GPU position len overflows".to_string()))?;
         self.encode_attention_decode_dims(
             encoder,
             q_buf,
@@ -1585,12 +1586,12 @@ impl FullAttentionMetalState {
         )
     }
 
-    /// Cœur SDPA decode. `len_bound` (= len hôte, ou borne en position GPU) choisit
-    /// le kernel et la grille 2-passes ; `sdpa_dims`/`two_pass_dims` portent la
-    /// longueur effective lue par le kernel.
+    /// SDPA decode core. `len_bound` (= host len, or bound in GPU position) chooses
+    /// the kernel and the 2-pass grid; `sdpa_dims`/`two_pass_dims` carry the
+    /// effective length read by the kernel.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: buffers + fenêtre + borne + deux jeux de dims"
+        reason = "Metal encoding: buffers + window + bound + two sets of dims"
     )]
     fn encode_attention_decode_dims(
         &self,
@@ -1615,13 +1616,13 @@ impl FullAttentionMetalState {
                 sinks,
             );
         }
-        // KV quantifié : 2-passes quelle que soit la longueur, seul kernel qui
-        // le lit (aucune variante flash ni naïve). Les fenêtres glissantes sont
-        // exclues dès la construction (`full_attention_dense`).
+        // Quantized KV: 2-pass whatever the length, the only kernel that
+        // reads it (no flash or naive variant). Sliding windows are
+        // excluded from construction (`full_attention_dense`).
         if self.quant.is_some() {
             if window_start != 0 {
                 return Err(InferError::Config(format!(
-                    "attention_decode KV {:?}: fenêtre glissante non supportée",
+                    "attention_decode KV {:?}: sliding window unsupported",
                     self.format
                 )));
             }
@@ -1635,16 +1636,16 @@ impl FullAttentionMetalState {
                 0,
             );
         }
-        // NOTE: hors DFlash, le prefill ne produit une base non nulle que
-        // pour les couches fenêtrées à sinks (`window_keep` dans
+        // NOTE: outside DFlash, the prefill only produces a non-zero base
+        // for windowed layers with sinks (`window_keep` in
         // metal_backend/prefill/resident.rs). `resident_full_attention_state`
-        // reprend cette base et le setup installe les sinks : ces couches
-        // sortent plus haut par encode_attention_decode_sink. Le decode per-op
-        // exclut aussi les sinks de son chemin résident (attention_ops.rs).
-        // Aucun chemin de production hors DFlash n'atteint donc ici un KV
-        // rebasé sans sinks.
-        // Bascule 2-passes split-K pour les longs KV (dédup GQA + tuiles L1) :
-        // head_dim 128/256, GQA réel (>1 q/kv), len ≥ seuil. Cf. encode_attention_decode_2pass.
+        // takes over this base and the setup installs the sinks: these layers
+        // exit earlier through encode_attention_decode_sink. Per-op decode
+        // also excludes sinks from its resident path (attention_ops.rs).
+        // No production path outside DFlash therefore reaches a rebased KV
+        // without sinks here.
+        // Split-K 2-pass switch for long KVs (GQA dedup + L1 tiles):
+        // head_dim 128/256, real GQA (>1 q/kv), len ≥ threshold. See encode_attention_decode_2pass.
         let gqa = self.q_heads / self.kv_heads.max(1);
         if window_start == 0
             && self.base == 0
@@ -1665,11 +1666,11 @@ impl FullAttentionMetalState {
                 0,
             );
         }
-        // Le chemin fenêtré privilégie d'abord la correction : le kernel naïf
-        // exclut réellement les lignes antérieures. Les variantes flash/2-pass
-        // historiques restent strictement inchangées pour `window_start == 0`.
-        // NOTE: un début absolu non nul traduit en zéro local doit conserver
-        // le naïf de l'oracle KV plein, et donc son ordre de réduction.
+        // The windowed path favors correctness first: the naive kernel
+        // really excludes the earlier rows. The historical flash/2-pass
+        // variants stay strictly unchanged for `window_start == 0`.
+        // NOTE: a non-zero absolute start translated to a local zero must keep
+        // the naive of the full-KV oracle, and hence its reduction order.
         let use_flash = window_start == 0
             && self.base == 0
             && flash_sdpa_enabled()
@@ -1684,7 +1685,7 @@ impl FullAttentionMetalState {
             (GpuElement::Bf16, false, _) => &self.attention_naive_bf16,
             (element @ (GpuElement::U32 | GpuElement::U8), _, _) => {
                 return Err(InferError::Metal(format!(
-                    "attention_decode sur KV {element:?} invalide"
+                    "attention_decode on an invalid {element:?} KV"
                 )));
             }
         };
@@ -1702,7 +1703,7 @@ impl FullAttentionMetalState {
             encoder.set_buffer(4, Some(out_buf), 0);
             sdpa_dims.bind(encoder, 5);
             let window_start = u32::try_from(window_start)
-                .map_err(|_| InferError::Dimension("window_start hors u32".to_string()))?;
+                .map_err(|_| InferError::Dimension("window_start outside u32".to_string()))?;
             encoder.set_bytes(
                 6,
                 std::mem::size_of::<u32>() as u64,
@@ -1718,13 +1719,13 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Attention decode d'une couche à sinks. d128 et GQA réelle : 2-passes avec
-    /// le sink en passe 2 (quelle que soit la longueur, les blocs vides étant
-    /// neutralisés par la passe 2). Une fenêtre glissante devient une vue du KV
-    /// décalée de `window_start` lignes. Sinon naïf fenêtré avec sink.
+    /// Decode attention of a layer with sinks. d128 and real GQA: 2-pass with
+    /// the sink in pass 2 (whatever the length, empty blocks being
+    /// neutralized by pass 2). A sliding window becomes a view of the KV
+    /// shifted by `window_start` rows. Otherwise windowed naive with sink.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: buffers + fenêtre + borne + dims + sinks"
+        reason = "Metal encoding: buffers + window + bound + dims + sinks"
     )]
     fn encode_attention_decode_sink(
         &self,
@@ -1737,8 +1738,8 @@ impl FullAttentionMetalState {
         (sdpa_dims, two_pass_dims): (U32x4Param<'_>, U32x4Param<'_>),
         sinks: &AttentionSinks,
     ) -> Result<()> {
-        // La passe 1 lance `32 × gqa` threads par threadgroup : borne par le
-        // pipeline, sinon naïf (comme une GQA non divisible).
+        // Pass 1 launches `32 × gqa` threads per threadgroup: bounded by the
+        // pipeline, otherwise naive (like a non-divisible GQA).
         let gqa = self.q_heads / self.kv_heads.max(1);
         let pass1_threads = match self.keys.element() {
             GpuElement::Bf16 => &self.attention_2pass_1_d128_bf16,
@@ -1782,12 +1783,12 @@ impl FullAttentionMetalState {
         )
     }
 
-    /// 2-passes avec sink sur la vue du KV commençant à `window_start`, sur la
-    /// seule longueur de la fenêtre. Les blocs sont dimensionnés sur cette
-    /// longueur (32 pour 513 lignes) : les dimensionner sur le contexte complet
-    /// gaspillerait des partitions vides. Une fenêtre non nulle ne vient que de
-    /// `encode_attention_decode_windowed`, dont la borne est la longueur hôte :
-    /// les dims peuvent être reconstruites ici.
+    /// 2-pass with sink on the KV view starting at `window_start`, over the
+    /// window length only. The blocks are sized on this
+    /// length (32 for 513 rows): sizing them on the full context
+    /// would waste empty partitions. A non-zero window only comes from
+    /// `encode_attention_decode_windowed`, whose bound is the host length:
+    /// the dims can be rebuilt here.
     fn encode_attention_decode_sink_windowed_2pass(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1799,19 +1800,19 @@ impl FullAttentionMetalState {
     ) -> Result<()> {
         if len_bound != self.len {
             return Err(InferError::Config(format!(
-                "attention_decode 2pass fenêtré: borne {len_bound} ≠ len hôte {}",
+                "attention_decode windowed 2pass: bound {len_bound} ≠ host len {}",
                 self.len
             )));
         }
         let window_len = len_bound.checked_sub(window_start).ok_or_else(|| {
             InferError::Dimension(format!(
-                "attention_decode fenêtre vide: début={window_start}, borne={len_bound}"
+                "attention_decode empty window: start={window_start}, bound={len_bound}"
             ))
         })?;
         let window_dims = U32x4Param::Bytes([
             to_u32(self.q_heads, "2pass q_heads")?,
             to_u32(self.kv_heads, "2pass kv_heads")?,
-            to_u32(window_len, "2pass fenêtre")?,
+            to_u32(window_len, "2pass window")?,
             to_u32(sdpa_2pass_blocks(window_len), "2pass blocks")?,
         ]);
         self.encode_attention_decode_2pass(
@@ -1825,11 +1826,11 @@ impl FullAttentionMetalState {
         )
     }
 
-    /// Naïf avec sink sur les lignes `window_start..len` : un threadgroup par
-    /// tête Q, softmax sériel. Repli hors d128/GQA et oracle du 2-passes.
+    /// Naive with sink on the rows `window_start..len`: one threadgroup per
+    /// Q head, serial softmax. Fallback outside d128/GQA and oracle of the 2-pass.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: buffers + fenêtre + dims + sinks"
+        reason = "Metal encoding: buffers + window + dims + sinks"
     )]
     fn encode_attention_decode_sink_naive(
         &self,
@@ -1846,12 +1847,12 @@ impl FullAttentionMetalState {
             GpuElement::Bf16 => &sinks.kernels.naive_bf16,
             element @ (GpuElement::U32 | GpuElement::U8) => {
                 return Err(InferError::Metal(format!(
-                    "attention_decode sink sur KV {element:?} invalide"
+                    "attention_decode sink on an invalid {element:?} KV"
                 )));
             }
         };
         let window_start = u32::try_from(window_start)
-            .map_err(|_| InferError::Dimension("window_start hors u32".to_string()))?;
+            .map_err(|_| InferError::Dimension("window_start outside u32".to_string()))?;
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(q_buf), 0);
         encoder.set_buffer(1, Some(self.keys.buffer()), 0);
@@ -1874,22 +1875,22 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// SDPA decode 2-passes split-K (head_dim 128/256) dans l'encoder partagé. Passe 1 :
-    /// un threadgroup par `(kv_head, bloc)`, `gqa` simdgroups (un q_head chacun) → les
-    /// lectures KV redondantes du groupe GQA touchent le L1, pas la DRAM ; la longueur
-    /// est tuilée en `blocks`. Passe 2 : réduit les `blocks` partiels par q_head vers
-    /// `out_buf`. Partials/sums/maxs = scratch loué (vivant jusqu'au wait, hazard-ordonné).
+    /// Split-K 2-pass SDPA decode (head_dim 128/256) in the shared encoder. Pass 1:
+    /// one threadgroup per `(kv_head, block)`, `gqa` simdgroups (one q_head each) → the
+    /// redundant KV reads of the GQA group hit L1, not DRAM; the length
+    /// is tiled into `blocks`. Pass 2: reduces the partial `blocks` per q_head into
+    /// `out_buf`. Partials/sums/maxs = leased scratch (alive until the wait, hazard-ordered).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si une dimension déborde ou si l'allocation scratch échoue.
+    /// Returns an error if a dimension overflows or if the scratch allocation fails.
     ///
-    /// `sinks = Some` remplace la passe 2 d128 par sa variante avec sink (passe 1
-    /// inchangée : le sink ne touche aucune partition). `first_row` décale la vue
-    /// K/V lue par la passe 1 (début de fenêtre glissante, 0 sinon).
+    /// `sinks = Some` replaces the d128 pass 2 with its sink variant (pass 1
+    /// unchanged: the sink touches no partition). `first_row` shifts the K/V
+    /// view read by pass 1 (start of sliding window, 0 otherwise).
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: buffers + borne + dims + sinks + début de vue KV"
+        reason = "Metal encoding: buffers + bound + dims + sinks + KV view start"
     )]
     fn encode_attention_decode_2pass(
         &self,
@@ -1901,25 +1902,25 @@ impl FullAttentionMetalState {
         sinks: Option<&AttentionSinks>,
         first_row: usize,
     ) -> Result<()> {
-        // Grille dimensionnée par la borne : en position GPU, les blocs au-delà de
-        // la longueur effective restent vides (max=-inf, somme 0) et la passe 2
-        // les neutralise (facteur exp(-inf)=0), comme les simdgroups vides du flash.
+        // Grid sized by the bound: at GPU position, the blocks beyond the
+        // effective length stay empty (max=-inf, sum 0) and pass 2
+        // neutralizes them (factor exp(-inf)=0), like the empty simdgroups of flash.
         let blocks = sdpa_2pass_blocks(len_bound);
         let gqa = self.q_heads / self.kv_heads;
         let reduce_cells = self
             .q_heads
             .checked_mul(blocks)
-            .ok_or_else(|| InferError::Dimension("2pass reduce cells déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("2pass reduce cells overflows".to_string()))?;
         let partial_cells = reduce_cells
             .checked_mul(self.head_dim)
-            .ok_or_else(|| InferError::Dimension("2pass partials cells déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("2pass partials cells overflows".to_string()))?;
         let partials = self.scratch.lease(partial_cells, GpuElement::F32)?;
         let sums = self.scratch.lease(reduce_cells, GpuElement::F32)?;
         let maxs = self.scratch.lease(reduce_cells, GpuElement::F32)?;
 
         let kv_heads = to_u32(self.kv_heads, "2pass kv_heads")?;
         let blocks_u32 = to_u32(blocks, "2pass blocks")?;
-        // Passe 1 : partiels par (kv_head, bloc).
+        // Pass 1: partials per (kv_head, block).
         let pass1 = match &self.quant {
             Some(quant) => &quant.attention,
             None => match (self.keys.element(), self.head_dim) {
@@ -1929,24 +1930,24 @@ impl FullAttentionMetalState {
                 (GpuElement::Bf16, 128) => &self.attention_2pass_1_d128_bf16,
                 (GpuElement::F32 | GpuElement::Bf16, other) => {
                     return Err(InferError::Metal(format!(
-                        "attention_decode 2pass head_dim={other} non supporté"
+                        "attention_decode 2pass head_dim={other} unsupported"
                     )));
                 }
                 (element @ (GpuElement::U32 | GpuElement::U8), _) => {
                     return Err(InferError::Metal(format!(
-                        "attention_decode 2pass sur KV {element:?} invalide"
+                        "attention_decode 2pass on an invalid {element:?} KV"
                     )));
                 }
             },
         };
-        // NOTE: Le KV quantifié porte des échelles indexées par ligne absolue et
-        // ne peut pas être décalé. `first_row != 0` ne vient que d'une couche à
-        // sinks, que `set_sinks` refuse dès la construction sur KV quantifié.
+        // NOTE: The quantized KV carries scales indexed by absolute row and
+        // cannot be shifted. `first_row != 0` only comes from a layer with
+        // sinks, which `set_sinks` rejects at construction on a quantized KV.
         let kv_offset = first_row
             .checked_mul(self.kv_dim())
             .and_then(|cells| cells.checked_mul(self.keys.element().byte_size()))
             .and_then(|bytes| u64::try_from(bytes).ok())
-            .ok_or_else(|| InferError::Dimension("2pass offset fenêtre déborde".to_string()))?;
+            .ok_or_else(|| InferError::Dimension("2pass window offset overflows".to_string()))?;
         encoder.set_compute_pipeline_state(pass1);
         encoder.set_buffer(0, Some(q_buf), 0);
         encoder.set_buffer(1, Some(self.keys.buffer()), kv_offset);
@@ -1966,19 +1967,19 @@ impl FullAttentionMetalState {
         );
         crate::metal_backend::post_dispatch_barrier(encoder);
 
-        // Passe 2 : réduction des blocs par q_head.
+        // Pass 2: reduction of the blocks per q_head.
         let pass2 = match (self.head_dim, sinks) {
             (128, Some(sinks)) => &sinks.kernels.two_pass_2_d128,
             (other, Some(_)) => {
                 return Err(InferError::Metal(format!(
-                    "attention_decode 2pass avec sink head_dim={other} non supporté"
+                    "attention_decode 2pass with sink head_dim={other} unsupported"
                 )));
             }
             (256, None) => &self.attention_2pass_2,
             (128, None) => &self.attention_2pass_2_d128,
             (other, None) => {
                 return Err(InferError::Metal(format!(
-                    "attention_decode 2pass pass2 head_dim={other} non supporté"
+                    "attention_decode 2pass pass2 head_dim={other} unsupported"
                 )));
             }
         };
@@ -2004,15 +2005,15 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Append device-side de la K/V (rope'd) du token courant : copie `k_buf`/`v_buf`
-    /// résidents dans `keys`/`values` à l'offset `len·kv_dim` (écriture device, hazard
-    /// read-after-write prouvé en R3), puis incrémente `len`. À encoder AVANT
-    /// `encode_attention_decode` (qui lit `0..len`). Les longueurs de `k_buf`/`v_buf`
-    /// (= `kv_dim`) sont garanties par l'appelant (buffers résidents).
+    /// Device-side append of the K/V (rope'd) of the current token: copies the resident `k_buf`/`v_buf`
+    /// into `keys`/`values` at offset `len·kv_dim` (device write, read-after-write
+    /// hazard proven in R3), then increments `len`. To be encoded BEFORE
+    /// `encode_attention_decode` (which reads `0..len`). The lengths of `k_buf`/`v_buf`
+    /// (= `kv_dim`) are guaranteed by the caller (resident buffers).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur (overflow) si la capacité KV est atteinte.
+    /// Returns an error (overflow) if the KV capacity is reached.
     pub(crate) fn encode_append_kv(
         &mut self,
         encoder: &ComputeCommandEncoderRef,
@@ -2032,7 +2033,7 @@ impl FullAttentionMetalState {
     ) -> Result<()> {
         if self.len >= self.capacity {
             return Err(InferError::Dimension(format!(
-                "append KV résident: capacité {} atteinte (overflow)",
+                "resident KV append: capacity {} reached (overflow)",
                 self.capacity
             )));
         }
@@ -2072,22 +2073,22 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Rotation de K (rms_norm par tête + RoPE à `position`) et append K/V du
-    /// token courant en UN dispatch, au lieu de rotation puis deux copies.
-    /// Mêmes bits que [`Self::encode_append_kv_with_offsets`] après la
-    /// rotation seule (corps de kernel partagé, même conversion bf16), même
-    /// contrôle de capacité, même ligne stockée et même incrément de `len`.
+    /// Rotation of K (per-head rms_norm + RoPE at `position`) and K/V append of the
+    /// current token in ONE dispatch, instead of rotation then two copies.
+    /// Same bits as [`Self::encode_append_kv_with_offsets`] after the
+    /// rotation alone (shared kernel body, same bf16 conversion), same
+    /// capacity check, same stored row and same increment of `len`.
     ///
-    /// Renvoie `Ok(false)` sans rien encoder si le KV est quantifié ou si le
-    /// kill-switch est actif : l'appelant replie sur le chemin en trois
-    /// dispatches.
+    /// Returns `Ok(false)` without encoding anything if the KV is quantized or if the
+    /// kill-switch is active: the caller falls back to the three-dispatch
+    /// path.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur (overflow) si la capacité KV est atteinte.
+    /// Returns an error (overflow) if the KV capacity is reached.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: sources K/V + offsets + paramètres rms_norm+RoPE"
+        reason = "Metal encoding: K/V sources + offsets + rms_norm+RoPE parameters"
     )]
     pub(crate) fn encode_rope_append_kv(
         &mut self,
@@ -2116,17 +2117,17 @@ impl FullAttentionMetalState {
         )
     }
 
-    /// Variante de [`Self::encode_rope_append_kv`] qui normalise et tourne
-    /// aussi Q (`q_heads` têtes de `q_in` vers `q_out`) dans le même dispatch :
-    /// chaque tête suit le corps de `rms_norm_rope_heads_decode_f32`, au bit
-    /// près. Renvoie `Ok(false)` sans rien encoder si le KV est quantifié.
+    /// Variant of [`Self::encode_rope_append_kv`] that also normalizes and rotates
+    /// Q (`q_heads` heads from `q_in` to `q_out`) in the same dispatch:
+    /// each head follows the body of `rms_norm_rope_heads_decode_f32`, bit
+    /// for bit. Returns `Ok(false)` without encoding anything if the KV is quantized.
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur (overflow) si la capacité KV est atteinte.
+    /// Returns an error (overflow) if the KV capacity is reached.
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: sources Q/K/V + offsets + paramètres rms_norm+RoPE"
+        reason = "Metal encoding: Q/K/V sources + offsets + rms_norm+RoPE parameters"
     )]
     #[cfg(feature = "tts")]
     pub(crate) fn encode_rope_qk_append_kv(
@@ -2156,7 +2157,7 @@ impl FullAttentionMetalState {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: sources Q/K/V + offsets + paramètres rms_norm+RoPE"
+        reason = "Metal encoding: Q/K/V sources + offsets + rms_norm+RoPE parameters"
     )]
     fn encode_rope_append_kv_inner(
         &mut self,
@@ -2178,14 +2179,14 @@ impl FullAttentionMetalState {
         };
         if self.len >= self.capacity {
             return Err(InferError::Dimension(format!(
-                "append KV résident: capacité {} atteinte (overflow)",
+                "resident KV append: capacity {} reached (overflow)",
                 self.capacity
             )));
         }
         let element = self.keys.element();
         let offset = byte_offset(self.len * self.kv_dim(), element, "rope append KV offset")?;
         let dims = rope_dims_param(self.kv_heads, self.head_dim, rope.rope_dims, rope.position)?;
-        // Q fusionné (TTS) garde toujours sa norme : un seul drapeau pour Q et K.
+        // Fused Q (TTS) always keeps its norm: a single flag for Q and K.
         let params = rope_params(rope.eps, frequencies, k_norm.is_none());
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(k_raw), k_offset);
@@ -2212,7 +2213,7 @@ impl FullAttentionMetalState {
                 std::ptr::from_ref(&q_heads).cast::<c_void>(),
             );
             heads = heads.checked_add(q_heads).ok_or_else(|| {
-                InferError::Dimension("rope append q+kv heads déborde".to_string())
+                InferError::Dimension("rope append q+kv heads overflows".to_string())
             })?;
         }
         crate::metal_backend::profile_dispatch();
@@ -2227,16 +2228,16 @@ impl FullAttentionMetalState {
         Ok(true)
     }
 
-    /// Append K/V à la position GPU `min(ctrl[slot], max_position) + row`, sans
-    /// lire ni modifier `len` hôte (resync par l'appelant après le bloc).
+    /// Appends K/V at GPU position `min(ctrl[slot], max_position) + row`, without
+    /// reading or modifying the host `len` (resynced by the caller after the block).
     ///
     /// # Errors
     ///
-    /// Renvoie une erreur si le KV n'est pas f32 ou si `max_position + row`
-    /// dépasse la capacité (vérifié avant dispatch).
+    /// Returns an error if the KV is not f32 or if `max_position + row`
+    /// exceeds the capacity (checked before dispatch).
     #[expect(
         clippy::too_many_arguments,
-        reason = "encodage Metal: buffers K/V + offsets + position GPU + ligne"
+        reason = "Metal encoding: K/V buffers + offsets + GPU position + row"
     )]
     pub(crate) fn encode_append_kv_gpu_position(
         &self,
@@ -2250,7 +2251,7 @@ impl FullAttentionMetalState {
     ) -> Result<()> {
         if self.base != 0 {
             return Err(InferError::Config(
-                "append KV en position GPU sur une arène bornée".to_string(),
+                "KV append at GPU position on a bounded arena".to_string(),
             ));
         }
         let position = rows.position();
@@ -2293,11 +2294,11 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
-    /// Copie `input[0..n]` → `output[offset..offset+n]` (device, `output` lié à un
-    /// offset en octets). Brique de l'append KV résident.
+    /// Copies `input[0..n]` → `output[offset..offset+n]` (device, `output` bound to a
+    /// byte offset). Building block of the resident KV append.
     #[allow(
         clippy::too_many_arguments,
-        reason = "primitive Metal chaude: buffers, formats et offsets reflètent les bindings du kernel"
+        reason = "hot Metal primitive: buffers, formats and offsets mirror the kernel bindings"
     )]
     fn encode_copy_at(
         &self,
@@ -2311,7 +2312,7 @@ impl FullAttentionMetalState {
         n: usize,
     ) -> Result<()> {
         let len = u32::try_from(n)
-            .map_err(|_| InferError::Dimension("copy_at n hors u32".to_string()))?;
+            .map_err(|_| InferError::Dimension("copy_at n outside u32".to_string()))?;
         let offset_bytes = byte_offset(output_offset, output_element, "copy_at offset")?;
         let pipeline = match (input_element, output_element) {
             (GpuElement::F32, GpuElement::F32) => &self.copy_at,
@@ -2320,7 +2321,7 @@ impl FullAttentionMetalState {
             (GpuElement::Bf16, GpuElement::F32) => &self.copy_at_bf16_to_f32,
             (input, output) => {
                 return Err(InferError::Metal(format!(
-                    "copy_at KV {input:?} vers un buffer {output:?} invalide"
+                    "copy_at KV {input:?} to an invalid {output:?} buffer"
                 )));
             }
         };
@@ -2369,8 +2370,8 @@ fn flash_decode_rejects_insufficient_threadgroup_limit() -> Result<()> {
     Ok(())
 }
 
-/// Paramètres des noyaux RoPE résidents : epsilon, écart rotate-half des
-/// partenaires, puis `1` pour une tête sans QK-norm (rotation seule).
+/// Parameters of the resident RoPE kernels: epsilon, rotate-half offset of the
+/// partners, then `1` for a head without QK-norm (rotation only).
 pub(super) fn rope_params(eps: f32, frequencies: &BufferRef, rope_only: bool) -> [f32; 4] {
     [
         eps,

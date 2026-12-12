@@ -1,29 +1,29 @@
-//! Couche PLE (embedding n-gram) de `qwen4_exp`, référence sans cache.
+//! PLE layer (n-gram embedding) of `qwen4_exp`, uncached reference.
 //!
-//! Transcription de `Qwen4ExpTextPLELayer` (modeling l. 1174-1247), pour chaque
-//! flux `s` : `s = ⟨norm_key(K), norm_query(H)⟩/√hidden`,
+//! Transcription of `Qwen4ExpTextPLELayer` (modeling l. 1174-1247), for each
+//! stream `s`: `s = ⟨norm_key(K), norm_query(H)⟩/√hidden`,
 //! `g = σ(sign(s)·√max(|s|, 1e-6))`, `u = g·V`,
-//! `PLE = u + SiLU(conv(norm_conv(u)))` ; conv depthwise sans biais, noyau
-//! `k`, dilation `ngram_size`, historique nul de `(k−1)·dilation` tokens.
+//! `PLE = u + SiLU(conv(norm_conv(u)))`; bias-free depthwise conv, kernel
+//! `k`, dilation `ngram_size`, zero history of `(k−1)·dilation` tokens.
 
 use super::math::{linear, rms_norm_1p, sigmoid, silu};
 use crate::{Result, Tensor};
 
-/// Poids PLE (projections déquantifiées, normes et conv copiées).
+/// PLE weights (dequantized projections, copied norms and conv).
 pub(crate) struct PleWeights {
     pub(crate) key_proj: Tensor,
     pub(crate) value_proj: Tensor,
     pub(crate) norm_key: Vec<f32>,
     pub(crate) norm_query: Vec<f32>,
     pub(crate) norm_conv: Vec<f32>,
-    /// `[hc·hidden, 1, k]` aplati.
+    /// `[hc·hidden, 1, k]` flattened.
     pub(crate) conv: Vec<f32>,
     pub(crate) kernel: usize,
     pub(crate) dilation: usize,
 }
 
-/// Contribution PLE `[T, hc·hidden]`, à ajouter aux flux avant l'hyper-connection
-/// d'attention. `embeddings` est `[T, ple_dim]` (lignes n-gram concaténées).
+/// PLE contribution `[T, hc·hidden]`, to be added to the streams before the attention
+/// hyper-connection. `embeddings` is `[T, ple_dim]` (concatenated n-gram rows).
 pub(crate) fn ple(
     h: &Tensor,
     embeddings: &Tensor,
@@ -63,7 +63,7 @@ pub(crate) fn ple(
             let taps = &w.conv[c * w.kernel..(c + 1) * w.kernel];
             let mut acc = 0.0_f32;
             for (j, tap) in taps.iter().enumerate() {
-                // y[t] = Σ_j w_j · x[t − span + j·dilation] (historique nul).
+                // y[t] = Σ_j w_j · x[t − span + j·dilation] (zero history).
                 let source = t + j * w.dilation;
                 if source >= span {
                     acc += tap * normed[(source - span) * width + c];
@@ -80,7 +80,7 @@ trait SignumOrZero {
 }
 
 impl SignumOrZero for f32 {
-    /// `torch.sign` : 0 pour 0 (f32::signum renvoie ±1).
+    /// `torch.sign`: 0 for 0 (f32::signum returns ±1).
     fn signum_or_zero(self) -> f32 {
         if self > 0.0 {
             1.0

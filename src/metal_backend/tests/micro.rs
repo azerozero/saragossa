@@ -1,4 +1,4 @@
-//! Oracles synthétiques et mesures des formats à micro-échelles.
+//! Synthetic oracles and measurements of the micro-scale formats.
 use super::*;
 use crate::{MicroMode, MicroQuantizedTensor};
 
@@ -29,13 +29,13 @@ fn weight(mode: MicroMode, n: usize, k: usize) -> Result<MicroQuantizedTensor> {
 }
 
 #[test]
-#[ignore = "oracle micro-échelles : nécessite Metal, lancer sous verrou GPU"]
+#[ignore = "micro-scale oracle: needs Metal, run under the GPU lock"]
 fn micro_dequant_and_matmul_bit_exact() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for mode in [MicroMode::Mxfp4, MicroMode::Nvfp4, MicroMode::Mxfp8] {
         let w = weight(mode, 67, 256)?;
-        // Le setup résident replie les concats incompatibles uniquement sur
-        // Dimension ; des overrides MLX par projection doivent rester valides.
+        // The resident setup falls back on incompatible concats only on
+        // Dimension; per-projection MLX overrides must stay valid.
         let source = LinearWeight::MicroScaled(w.clone());
         let other_mode = if mode == MicroMode::Mxfp4 {
             MicroMode::Nvfp4
@@ -83,8 +83,8 @@ fn micro_dequant_and_matmul_bit_exact() -> Result<()> {
             "{} dequant",
             mode.name()
         );
-        // Entrées dyadiques et sommes petites : aucune dépendance à l'ordre
-        // d'accumulation. Les lots 1/3 exercent QMV, 16/65 le GEMM NAX et ses bords.
+        // Dyadic inputs and small sums: no dependence on the accumulation
+        // order. Batches 1/3 exercise QMV, 16/65 the NAX GEMM and its edges.
         for m in [1, 3, 16, 65] {
             let input = Tensor::from_vec(
                 vec![m, 256],
@@ -99,11 +99,11 @@ fn micro_dequant_and_matmul_bit_exact() -> Result<()> {
                 mode.name()
             );
         }
-        // Stockage partagé : même contenu CPU, buffers Metal réutilisés tels quels.
+        // Shared storage: same CPU content, Metal buffers reused as is.
         let mut shared = w.clone();
         shared.move_to_metal_shared(&metal)?;
         assert_eq!(shared, w);
-        let views = shared.metal_views().expect("invariant: poids déplacé");
+        let views = shared.metal_views().expect("invariant: weights moved");
         let resolved = metal.resolve_micro(&shared)?;
         assert_eq!(resolved.packed.gpu_address(), views.0.gpu_address());
         assert_eq!(resolved.scales.gpu_address(), views.1.gpu_address());
@@ -117,7 +117,7 @@ fn micro_dequant_and_matmul_bit_exact() -> Result<()> {
             metal.matmul_rhs_t_micro(&input, &shared)?.data(),
             w.matmul_rhs_t(&input)?.data()
         );
-        // K court non multiple de 64 : repli QMV sûr, même pour un lot long.
+        // Short K not a multiple of 64: safe QMV fallback, even for a long batch.
         let w = weight(mode, 5, mode.group_size())?;
         let x = Tensor::from_vec(
             vec![17, mode.group_size()],
@@ -131,11 +131,11 @@ fn micro_dequant_and_matmul_bit_exact() -> Result<()> {
     Ok(())
 }
 
-/// MLP micro fusionné (gate+up+SwiGLU, H bf16, down sur H bf16) égal au bit
-/// au chemin séparé du prefill : gate, up, `swiglu_f32`, conversion bf16, down.
-/// Entrées non dyadiques et lots 16/65/130 : bords M, exp et arrondis exercés.
+/// Fused micro MLP (gate+up+SwiGLU, bf16 H, down on bf16 H) bit-equal
+/// to the separate prefill path: gate, up, `swiglu_f32`, bf16 conversion, down.
+/// Non-dyadic inputs and batches 16/65/130: M edges, exp and rounding exercised.
 #[test]
-#[ignore = "oracle MLP micro : nécessite Metal, lancer sous verrou GPU"]
+#[ignore = "micro MLP oracle: needs Metal, run under the GPU lock"]
 fn micro_fused_mlp_bit_exact_vs_unfused() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let (hidden, inter) = (256_usize, 192_usize);
@@ -182,7 +182,7 @@ fn micro_fused_mlp_bit_exact_vs_unfused() -> Result<()> {
             let g_max = h_g.iter().fold(0f32, |a, v| a.max(v.abs()));
             assert!(
                 first.is_none(),
-                "{} M={m} premier écart {first:?} max|gate|={g_max} u0={}",
+                "{} M={m} first gap {first:?} max|gate|={g_max} u0={}",
                 mode.name(),
                 h_u[0]
             );
@@ -192,13 +192,13 @@ fn micro_fused_mlp_bit_exact_vs_unfused() -> Result<()> {
 }
 
 #[test]
-#[ignore = "oracle des échelles : nécessite Metal, lancer sous verrou GPU"]
+#[ignore = "scale oracle: needs Metal, run under the GPU lock"]
 fn micro_all_scale_bytes_bit_exact() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for mode in [MicroMode::Mxfp4, MicroMode::Nvfp4, MicroMode::Mxfp8] {
         let k = mode.group_size();
-        // Valeur 1, plus petit/grand code non nul et leurs opposés : couvre
-        // sous-normaux, signes et débordements, sans comparer des payloads NaN.
+        // Value 1, smallest/largest nonzero code and their opposites: covers
+        // subnormals, signs and overflows, without comparing NaN payloads.
         let codes = if mode.bits() == 4 {
             [2, 1, 7, 9, 15]
         } else {
@@ -253,7 +253,7 @@ fn micro_all_scale_bytes_bit_exact() -> Result<()> {
 }
 
 #[test]
-#[ignore = "mesure micro-échelles : GPU au repos, lancer sous verrou"]
+#[ignore = "micro-scale measurement: idle GPU, run under the lock"]
 fn micro_bandwidth_and_gemm_probe() -> Result<()> {
     let metal = MetalExecutor::new()?;
     eprintln!("micro_device={}", metal.device.name());
@@ -323,17 +323,17 @@ fn micro_bandwidth_and_gemm_probe() -> Result<()> {
     Ok(())
 }
 
-/// Bits égaux, ou NaN des deux côtés : les payloads NaN ne sont pas comparés.
+/// Equal bits, or NaN on both sides: NaN payloads are not compared.
 fn same_bits(a: &[f32], b: &[f32]) -> Option<usize> {
     a.iter()
         .zip(b)
         .position(|(x, y)| x.to_bits() != y.to_bits() && !(x.is_nan() && y.is_nan()))
 }
 
-/// MLP micro fusionné, compilé en fast-math, contre le chemin séparé sur les
-/// 256 octets d'échelle de gate et up (sous-normaux, débordements, NaN).
+/// Fused micro MLP, compiled in fast-math, against the separate path on the
+/// 256 scale bytes of gate and up (subnormals, overflows, NaN).
 #[test]
-#[ignore = "oracle MLP micro : nécessite Metal, lancer sous verrou GPU"]
+#[ignore = "micro MLP oracle: needs Metal, run under the GPU lock"]
 fn micro_fused_mlp_all_scale_bytes_bit_exact() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let (hidden, inter, m) = (256_usize, 128_usize, 16_usize);
@@ -378,17 +378,17 @@ fn micro_fused_mlp_all_scale_bytes_bit_exact() -> Result<()> {
         assert_eq!(
             same_bits(&fused, &split),
             None,
-            "{} échelles extrêmes",
+            "{} extreme scales",
             mode.name()
         );
     }
     Ok(())
 }
 
-/// QMV micro à quatre lignes égal au bit au QMV à une ligne : lots 1 et 3,
-/// N non multiple de 16, tous les octets d'échelle.
+/// Four-row micro QMV bit-equal to the one-row QMV: batches 1 and 3,
+/// N not a multiple of 16, all scale bytes.
 #[test]
-#[ignore = "oracle QMV micro : nécessite Metal, lancer sous verrou GPU"]
+#[ignore = "micro QMV oracle: needs Metal, run under the GPU lock"]
 fn micro_qmv_rows4_bit_exact_vs_rows1() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for mode in [MicroMode::Mxfp4, MicroMode::Nvfp4, MicroMode::Mxfp8] {
@@ -426,10 +426,10 @@ fn micro_qmv_rows4_bit_exact_vs_rows1() -> Result<()> {
     Ok(())
 }
 
-/// Sonde du déroulement `NAX_KK_UNROLL` kernel par kernel, aux formes du 27B :
-/// même source compilée avec et sans la macro.
+/// Probe of the `NAX_KK_UNROLL` unrolling kernel by kernel, at the 27B shapes:
+/// same source compiled with and without the macro.
 #[test]
-#[ignore = "sonde de performance : nécessite Metal, lancer sous verrou GPU"]
+#[ignore = "performance probe: needs Metal, run under the GPU lock"]
 fn nax_kk_unroll_probe() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let src = format!(
@@ -454,8 +454,8 @@ fn nax_kk_unroll_probe() -> Result<()> {
             compile("#define NAX_KK_UNROLL_GU _Pragma(\"clang loop unroll_count(2)\")\n")?,
         ),
     ];
-    // NOTE: M réglable (`SARAGOSSA_TEST_UNROLL_M`) pour sonder la forme du
-    // prefill (4096) où A ne tient plus dans le SLC.
+    // NOTE: M is tunable (`SARAGOSSA_TEST_UNROLL_M`) to probe the prefill
+    // shape (4096) where A no longer fits in the SLC.
     let m = std::env::var("SARAGOSSA_TEST_UNROLL_M")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -494,7 +494,7 @@ fn nax_kk_unroll_probe() -> Result<()> {
                     biases,
                     ..
                 } => Ok((packed, scales, biases)),
-                _ => Err(InferError::Config("u4 attendu".into())),
+                _ => Err(InferError::Config("u4 expected".into())),
             }
         };
         let (gp, gs, gb) = u4(0.125)?;
