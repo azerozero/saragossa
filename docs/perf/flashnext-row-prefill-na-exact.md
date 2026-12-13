@@ -257,3 +257,32 @@ Paired bench against the one-slot gather (main 6b0afd24, frozen ABBA protocol,
 Gate 2: the replay identity test shows 0 differing words at 16 and 1024 rows,
 and the teacher-forced logits of the four prompts at 1024 rows are byte-equal
 to the one-slot gather.
+
+## HC Down with four output rows per simdgroup
+
+On by default in the row prefill, the u8 gs64 split-K HC Down uses RB = 4
+input rows and OB = 4 output rows per simdgroup. Each weight word column's
+activations are loaded once and reused across the four output rows. The lanes,
+words, FMA sequence and `simd_sum` per (output row, input row) stay the same as
+rows8, so the result is bit-identical. The 4x4 layout measured fastest among
+4x2, 2x4, 8x2 and 4x4, with no spilling in any variant.
+
+`SARAGOSSA_QWEN4_HC_DOWN_OB=0` restores the existing rows8 kernel and its
+dispatch grid. The unit test `hc_down_output_rows_layouts_keep_the_rows8_bits`
+compares every partial sum bit for bit at 37 output rows, 2048 input columns
+and 13 input rows, including incomplete tiles in both row dimensions.
+
+Paired bench against rows8 (main 6b0afd24, frozen ABBA protocol, 1024 rows,
+6 blocks at 4096, 4 at 32768, M5 Max, 13 Dec 2026):
+
+| | 4096 | 32768 |
+|---|---|---|
+| prefill s, rows8 → 4x4 | 5.126 → 4.805 | 44.78 → 42.45 |
+| speed (median of blocks) | 1.067 | 1.056 |
+| block range | 1.065-1.068 | 1.051-1.081 |
+| peak footprint (GB) | 24.26 → 24.21 | 25.50 → 25.48 |
+| generated ids | identical | identical |
+
+Gate 2: the replay identity test shows 0 differing words at 16 and 1024 rows,
+and the teacher-forced logits of the four prompts at 1024 rows are byte-equal
+to rows8.

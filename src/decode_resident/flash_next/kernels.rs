@@ -284,6 +284,85 @@ flash_next_qmv_u8_gs64_splitk_rows_f32<8u>(
     device const float*, device const uint*, device const bfloat*, device const bfloat*,
     device float*, constant uint4&, constant uint&, constant uint&, uint, uint, uint3);
 
+// NOTE: OB = 4 output rows per simdgroup lets each weight word column's
+// RB x 4 activations be loaded once and reused for OB output rows. Each
+// (output row, input row) keeps the same lanes, words, FMA sequence
+// (`acc += x·((q·scale)+bias)`) and simd_sum as rows8, hence the same bits.
+// RB = 4, OB = 4 measured fastest among 4x2, 2x4, 8x2 and 4x4; none spilled.
+// Each threadgroup has 8 simdgroups and covers 8·OB output rows, with grid
+// (chunks, ⌈out/(8·OB)⌉, ⌈rows/RB⌉).
+template <uint RB, uint OB>
+kernel void flash_next_qmv_u8_gs64_splitk_rows_ob_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* biases [[buffer(3)]],
+    device float* partial [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    constant uint& chunks [[buffer(6)]],
+    constant uint& rows [[buffer(7)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tile [[threadgroup_position_in_grid]]
+) {
+    const uint out_dim = dims.x;
+    const uint in_dim = dims.y;
+    const uint packed_cols = dims.z;
+    const uint groups = dims.w;
+    const uint row0 = (tile.y * 8u + simd_gid) * OB;
+    if (row0 >= out_dim) {
+        return;
+    }
+    const uint r0 = tile.z * RB;
+    const uint words = packed_cols / chunks;
+    const uint first = tile.x * words;
+    float acc[OB][RB];
+    for (uint o = 0u; o < OB; ++o) {
+        for (uint r = 0u; r < RB; ++r) {
+            acc[o][r] = 0.0f;
+        }
+    }
+    for (uint w = first + lane; w < first + words; w += 32u) {
+        const uint col = w * 4u;
+        float x[RB][4];
+        for (uint r = 0u; r < RB; ++r) {
+            for (uint k = 0u; k < 4u; ++k) {
+                x[r][k] = r0 + r < rows ? lhs[(r0 + r) * in_dim + col + k] : 0.0f;
+            }
+        }
+        for (uint o = 0u; o < OB; ++o) {
+            const uint row = row0 + o;
+            if (row < out_dim) {
+                const uint word = packed[row * packed_cols + w];
+                const uint affine_index = row * groups + min(col / 64u, groups - 1u);
+                const float scale = scales[affine_index];
+                const float bias = biases[affine_index];
+                for (uint r = 0u; r < RB; ++r) {
+                    if (r0 + r < rows) {
+                        for (uint k = 0u; k < 4u; ++k) {
+                            const float q = float((word >> (8u * k)) & 0xffu);
+                            acc[o][r] += x[r][k] * ((q * scale) + bias);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (uint o = 0u; o < OB; ++o) {
+        const uint row = row0 + o;
+        for (uint r = 0u; r < RB; ++r) {
+            const float total = simd_sum(acc[o][r]);
+            if (lane == 0u && row < out_dim && r0 + r < rows) {
+                partial[(r0 + r) * out_dim * chunks + row * chunks + tile.x] = total;
+            }
+        }
+    }
+}
+template [[host_name("flash_next_qmv_u8_gs64_splitk_rb4ob4_f32")]] kernel void
+flash_next_qmv_u8_gs64_splitk_rows_ob_f32<4u, 4u>(
+    device const float*, device const uint*, device const bfloat*, device const bfloat*,
+    device float*, constant uint4&, constant uint&, constant uint&, uint, uint, uint3);
+
 // Branch input `x[d] = (Σ_s σ(up[s,d])·n[s,d]) / hc`.
 static inline void hc_mix(
     device const float* normed, device const float* up, device float* x, uint hidden,
@@ -883,6 +962,8 @@ pub(crate) struct FlashNextKernels {
     pub(super) hc_inject_partial_rows: ComputePipelineState,
     pub(super) hc_silu_scale_rows: ComputePipelineState,
     pub(super) qmv_u8_splitk_rows8: ComputePipelineState,
+    /// HC Down shares activations across 4 output rows for 4 input rows.
+    pub(super) qmv_u8_splitk_rows_ob: ComputePipelineState,
     pub(super) hc_mix_rows: ComputePipelineState,
     pub(super) hc_combine_rows: ComputePipelineState,
     /// Row twins of the QSA kernels, and the indexed split-K pass 1 that
@@ -942,6 +1023,7 @@ impl FlashNextKernels {
                 "flash_next_index_pool_rows_f32",
                 "flash_next_index_scores_rows_f32",
                 "flash_next_index_topk_rows_f32",
+                "flash_next_qmv_u8_gs64_splitk_rb4ob4_f32",
             ],
             false,
         )?
@@ -985,6 +1067,7 @@ impl FlashNextKernels {
             index_pool_rows: next()?,
             index_scores_rows: next()?,
             index_topk_rows: next()?,
+            qmv_u8_splitk_rows_ob: next()?,
             // Fast-math like the arena's decode attention, whose bits it keeps.
             attention_indexed: compile_kernels(
                 device,
