@@ -188,7 +188,6 @@ pub(crate) use self::matmul::whisper_bf16_gemm_enabled;
 #[cfg(any(feature = "stt", feature = "diar"))]
 pub(crate) use self::matmul::whisper_decode_attn_bf16_enabled;
 pub(crate) use self::matmul::whisper_decode_bf16_qmv_enabled;
-#[cfg(test)]
 pub(crate) use self::na_exact::NA_EXACT_MIN_BATCH;
 use self::na_gemm::NA_GEMM_SRC;
 #[cfg(test)]

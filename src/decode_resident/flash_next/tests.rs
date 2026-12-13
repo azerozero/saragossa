@@ -3188,6 +3188,15 @@ fn resident_session_allocates_max_capacity() {
                 false,
             )
             .expect("invariant: first MTP step");
+        // Account for the row trunk and head scratch retained by the executor
+        // at every batch length, as well as all seven rollback captures.
+        session.verify_batched = Some(true);
+        for rows in 2..=super::session::VERIFY_ROWS {
+            session
+                .verify(&[0; super::session::VERIFY_ROWS][..rows])
+                .expect("invariant: batched verification at each length");
+            session.accept(0).expect("invariant: rollback to first row");
+        }
     }
     let lazy = session.device_allocated_bytes().saturating_sub(before);
     let used = session.owned_state_bytes() + lazy;
@@ -4019,11 +4028,11 @@ fn n2_resident_mtp_head_matches_cpu() {
     assert!(green, "resident MTP N2 red");
 }
 
-/// Single-row verification against AR, bit for bit: after a context of
-/// `P` tokens of the N2 golden (`P` = 2046..2049, the four alignments modulo 4
-/// around the sparse regime entry), `verify(t_0..t_3)` must return for
+/// Batched and replay verification against AR, bit for bit: after a context of
+/// `P` tokens of the N2 golden (dense and `P` = 2046..2049, all alignments
+/// around the sparse regime entry), `verify` at R = 2..8 must return for
 /// each row the argmax and the hc residual before mixer of AR (same bits).
-/// Then, for each `k` from 0 to 3: `accept(k)` followed by a step on a
+/// Then, for each `k` from 0 to R - 1: `accept(k)` followed by a step on a
 /// divergent token must equal AR `t_0..t_k` then that token (argmax and residuals of
 /// all layers): the rollback (DeltaNet, KV, raw keys, PLE)
 /// is exact. A second verification, or a step, before `accept` is refused.
@@ -4039,10 +4048,17 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
     };
     let ids = n2_input_ids(std::path::Path::new(&golden));
     let rows = super::session::VERIFY_ROWS;
+    let mut contexts = vec![62, 63, 64, 65, 2046, 2047, 2048, 2049];
+    for context in [4099, 4100] {
+        if ids.len() > context + rows {
+            contexts.push(context);
+        }
+    }
+    let capacity = contexts.iter().max().expect("invariant: nonempty contexts") + rows + 2;
     let open = || {
         FlashNextSession::open(
             Qwen4ExpCheckpoint::open(&dir).expect("invariant: checkpoint"),
-            2049 + rows + 2,
+            capacity,
             Some(&crate::MemoryGuard::process()),
         )
         .expect("invariant: session")
@@ -4051,17 +4067,23 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
     // A single session (two copies of the weights would exceed the ceiling): the
     // AR references and the verifications restart from the same resume point.
     let mut session = open();
-    // Divergent token: different from all verified tokens.
-    let divergent = 13;
-    for context in 2046..2050 {
+    let state = |session: &FlashNextSession| {
+        (
+            session.state_digest().expect("invariant: state"),
+            session.raw_ring_bits().expect("invariant: full raw rings"),
+        )
+    };
+    for context in contexts {
         let tokens = &ids[context..context + rows];
-        assert!(!tokens.contains(&divergent));
+        let divergent = (0..=rows)
+            .find(|token| !tokens.contains(token))
+            .expect("invariant: eight tokens exclude at least one of nine ids");
         session.reset().expect("invariant: reset");
         for &token in &ids[..context] {
             session.replay(token).expect("invariant: replay");
         }
         let base = session.checkpoint(None).expect("invariant: resume point");
-        // AR references: steps t_0..t_3 (residual before mixer = output of the
+        // AR references: steps t_0..t_7 (residual before mixer = output of the
         // last layer), then for each k, t_0..t_k and the divergent token.
         let mut want = Vec::new();
         for &token in tokens {
@@ -4079,7 +4101,7 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
                     .step(token, false, false)
                     .expect("invariant: AR step");
             }
-            let digest = session.state_digest().expect("invariant: AR state");
+            let digest = state(&session);
             let step = session
                 .step(divergent, false, true)
                 .expect("invariant: continuation AR");
@@ -4089,44 +4111,67 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
                 digest,
             ));
         }
-        for (k, (argmax, reference, digest)) in continuations.iter().enumerate() {
-            session.restore(&base).expect("invariant: resume");
-            let got = session.verify(tokens).expect("invariant: verification");
-            assert!(
-                session.verify(tokens).is_err(),
-                "second verification accepted"
-            );
-            assert!(
-                session.step(tokens[0], false, false).is_err(),
-                "step accepted while pending"
-            );
-            for (r, (row, (want_argmax, residual))) in got.iter().zip(&want).enumerate() {
-                assert_eq!(row.argmax, *want_argmax, "P {context}, row {r}: argmax");
-                assert_eq!(
-                    bits(&row.residual),
-                    bits(residual),
-                    "P {context}, row {r}: residual"
-                );
-            }
-            assert!(session.accept(rows).is_err(), "acceptance out of bounds");
-            session.accept(k).expect("invariant: acceptation");
-            assert_eq!(session.position(), context + k + 1);
-            // Direct state oracle: DeltaNet, KV prefixes and valid pooled blocks,
-            // raw keys of the current block, ring, step and PLE context.
-            assert!(
-                session.state_digest().expect("invariant: state") == *digest,
-                "P {context}, k {k}: state after acceptance ≠ AR"
-            );
-            let after = session
-                .step(divergent, false, true)
-                .expect("invariant: continuation");
-            assert_eq!(after.argmax, *argmax, "P {context}, k {k} : argmax");
-            let layers = after.layers.expect("invariant: residuals");
-            for (layer, (x, y)) in layers.iter().zip(reference).enumerate() {
-                assert_eq!(bits(x), bits(y), "P {context}, k {k}, layer {layer}");
+        for count in 2..=rows {
+            for batched in [false, true] {
+                session.verify_batched = Some(batched);
+                for (k, (argmax, reference, digest)) in continuations[..count].iter().enumerate() {
+                    session.restore(&base).expect("invariant: resume");
+                    // A process default (or an outer scope) enabling dense Steel
+                    // must not leak into verification, and must be restored afterwards.
+                    let got = super::qsa_rows::with_qsa_dense_steel(true, || {
+                        let got = session.verify(&tokens[..count]);
+                        assert!(super::qsa_rows::qsa_dense_steel_enabled());
+                        got
+                    })
+                    .expect("invariant: verification");
+                    assert!(
+                        session.verify(tokens).is_err(),
+                        "second verification accepted"
+                    );
+                    assert!(
+                        session.step(tokens[0], false, false).is_err(),
+                        "step accepted while pending"
+                    );
+                    for (r, (row, (want_argmax, residual))) in got.iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            row.argmax, *want_argmax,
+                            "batched {batched}, R {count}, P {context}, row {r}: argmax"
+                        );
+                        assert_eq!(
+                            bits(&row.residual),
+                            bits(residual),
+                            "batched {batched}, R {count}, P {context}, row {r}: residual"
+                        );
+                    }
+                    assert!(session.accept(count).is_err(), "acceptance out of bounds");
+                    session.accept(k).expect("invariant: acceptation");
+                    assert_eq!(session.position(), context + k + 1);
+                    // Direct state oracle: DeltaNet, KV prefixes and valid pooled blocks,
+                    // the full raw ring, PLE ring, step and context.
+                    assert!(
+                        state(&session) == *digest,
+                        "R {count}, P {context}, k {k}: accepted state (batched {batched})"
+                    );
+                    let after = session
+                        .step(divergent, false, true)
+                        .expect("invariant: continuation");
+                    assert_eq!(
+                        after.argmax, *argmax,
+                        "batched {batched}, R {count}, P {context}, k {k} : argmax"
+                    );
+                    let layers = after.layers.expect("invariant: residuals");
+                    for (layer, (x, y)) in layers.iter().zip(reference).enumerate() {
+                        assert_eq!(
+                            bits(x),
+                            bits(y),
+                            "batched {batched}, R {count}, P {context}, k {k}, layer {layer}"
+                        );
+                    }
+                }
             }
         }
-        eprintln!("verification P {context}: 4 rows and k = 0..3 identical to AR");
+        session.verify_batched = Some(true);
+        eprintln!("verification P {context}: R = 2..8, every k, both paths identical to AR");
         if context != 2047 {
             continue;
         }
@@ -4151,8 +4196,7 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
             let rows_differ = got.iter().zip(&want).any(|(row, (argmax, residual))| {
                 row.argmax != *argmax || bits(&row.residual) != bits(residual)
             });
-            let state_differs =
-                session.state_digest().expect("invariant: state") != continuations[1].2;
+            let state_differs = state(&session) != continuations[1].2;
             eprintln!("mutation {mutation:?}: outputs ≠ {rows_differ}, state ≠ {state_differs}");
             assert!(
                 rows_differ || state_differs,
@@ -4161,12 +4205,12 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
         }
         // Encoding failure injected on the last row: nothing is committed.
         session.restore(&base).expect("invariant: resume");
-        let before = session.state_digest().expect("invariant: state");
+        let before = state(&session);
         session.fail_verify_row = Some(rows - 1);
         assert!(session.verify(tokens).is_err(), "injected failure ignored");
         session.fail_verify_row = None;
         assert!(
-            session.state_digest().expect("invariant: state") == before,
+            state(&session) == before,
             "state modified by an unsubmitted verification"
         );
         // Refusals: no acceptance without verification; during a transaction,
@@ -4207,18 +4251,20 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
         }
         session.accept(0).expect("invariant: acceptance of one row");
         assert!(
-            session.state_digest().expect("invariant: state") == continuations[0].2,
+            state(&session) == continuations[0].2,
             "two rows, k = 0: state ≠ AR"
         );
         // A single row: no capture or restore.
         session.restore(&base).expect("invariant: resume");
         let one = session.verify(&tokens[..1]).expect("invariant: one row");
         assert_eq!(one[0].argmax, want[0].0, "one row: argmax");
-        session.accept(0).expect("invariant: acceptation");
-        assert!(
-            session.state_digest().expect("invariant: state") == continuations[0].2,
-            "one row: state ≠ AR"
+        assert_eq!(
+            bits(&one[0].residual),
+            bits(&want[0].1),
+            "one row: residual"
         );
+        session.accept(0).expect("invariant: acceptation");
+        assert!(state(&session) == continuations[0].2, "one row: state ≠ AR");
         // `reset` during a transaction lifts it and makes the session usable again.
         session.verify(tokens).expect("invariant: verification");
         session.reset().expect("invariant: pending reset");
@@ -5227,6 +5273,70 @@ fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
         return Err("empty token sequence".into());
     }
     Ok(ids)
+}
+
+/// Wall-clock verification cost including staging and read-back, excluding
+/// checkpoint restore and accept. The last eight diagnostic ids are the
+/// verified tokens; all preceding ids form the checkpoint's prompt.
+#[test]
+#[cfg(feature = "devtools")]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
+fn profile_qwen4_batched_verify() -> DiagResult {
+    use super::session::VERIFY_ROWS;
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    use std::time::{Duration, Instant};
+
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or("SARAGOSSA_QWEN4EXP_DIR is not set")?;
+    let ids = diag_ids()?;
+    if ids.len() <= VERIFY_ROWS {
+        return Err("diagnostic ids need a prompt followed by eight verification tokens".into());
+    }
+    let (prompt, tokens) = ids.split_at(ids.len() - VERIFY_ROWS);
+    let mut session = FlashNextSession::open(
+        Qwen4ExpCheckpoint::open(&dir)?,
+        ids.len(),
+        Some(&crate::MemoryGuard::process()),
+    )?;
+    if session.mtp_rows().is_none() {
+        return Err("verification profile requires MTP weights".into());
+    }
+    session.verify_batched = Some(true);
+    session.prefill(prompt)?;
+    let checkpoint = session.checkpoint(None)?;
+    session.step(tokens[0], true, false)?;
+    let mut ar = Duration::MAX;
+    for _ in 0..7 {
+        session.restore(&checkpoint)?;
+        let started = Instant::now();
+        let _step = session.step(tokens[0], true, false)?;
+        ar = ar.min(started.elapsed());
+    }
+    eprintln!(
+        "batched verify: prompt {} tokens, min of 7, wall clock including read-back",
+        prompt.len()
+    );
+    eprintln!("R\tverify ms\tAR step ms\tverify / (R x step)");
+    for rows in 1..=VERIFY_ROWS {
+        session.restore(&checkpoint)?;
+        session.verify(&tokens[..rows])?;
+        session.accept(rows - 1)?;
+        let mut verify = Duration::MAX;
+        for _ in 0..7 {
+            session.restore(&checkpoint)?;
+            let started = Instant::now();
+            let _output = session.verify(&tokens[..rows])?;
+            verify = verify.min(started.elapsed());
+            session.accept(rows - 1)?;
+        }
+        eprintln!(
+            "{rows}\t{:.3}\t{:.3}\t{:.4}",
+            verify.as_secs_f64() * 1e3,
+            ar.as_secs_f64() * 1e3,
+            verify.as_secs_f64() / (rows as f64 * ar.as_secs_f64()),
+        );
+    }
+    Ok(())
 }
 
 fn diag_out() -> std::result::Result<std::path::PathBuf, Box<dyn std::error::Error>> {

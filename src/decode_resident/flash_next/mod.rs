@@ -60,6 +60,9 @@ pub struct Qwen4GreedyRun {
     pub decode: std::time::Duration,
     /// Metal device memory allocated at the end of the run, in bytes.
     pub device_bytes: u64,
+    /// Mean emitted tokens per completed speculative cycle (`1 + accepted
+    /// drafts`), excluding the final unconsumed token. `None` for AR.
+    pub tokens_per_cycle: Option<f64>,
 }
 
 /// Generates a fixed number of ids by argmax on the Metal trunk, without
@@ -117,5 +120,69 @@ pub fn greedy_qwen4_ids(
         first_step: first_step.unwrap_or_default(),
         decode: started.elapsed(),
         device_bytes: session.device_allocated_bytes(),
+        tokens_per_cycle: None,
+    })
+}
+
+/// Generates fixed-count greedy ids through the MTP head at `depth` drafts
+/// per cycle (0 to 7). Depth zero uses the trunk-only AR entry point.
+///
+/// # Errors
+///
+/// Returns an error for an empty prompt, invalid depth, capacity or token,
+/// missing MTP weights, or a memory guard or Metal failure.
+pub fn speculative_qwen4_ids(
+    checkpoint: crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
+    prompt: &[usize],
+    count: usize,
+    depth: usize,
+) -> crate::Result<Qwen4GreedyRun> {
+    if depth >= session::VERIFY_ROWS {
+        return Err(crate::InferError::Config(format!(
+            "Qwen4 MTP depth {depth} exceeds {}",
+            session::VERIFY_ROWS - 1
+        )));
+    }
+    if depth == 0 {
+        let mut run = greedy_qwen4_ids(checkpoint, prompt, count)?;
+        run.tokens_per_cycle = Some(if count == 0 { 0.0 } else { 1.0 });
+        return Ok(run);
+    }
+    if prompt.is_empty() || prompt.iter().any(|&id| id >= checkpoint.config.vocab) {
+        return Err(crate::InferError::Config("invalid Qwen4 prompt".into()));
+    }
+    let capacity = (prompt.len() - 1)
+        .checked_add(count)
+        .ok_or_else(|| crate::InferError::Config("Qwen4 capacity too large".into()))?;
+    let started = std::time::Instant::now();
+    let _prefetch = checkpoint.prefetch_ngrams();
+    let mut session = session::FlashNextSession::open(
+        checkpoint,
+        capacity.max(1),
+        Some(crate::memory_guard::process_memory_guard()),
+    )?;
+    let load = started.elapsed();
+    let generation = speculative::generate_speculative(
+        &mut session,
+        prompt,
+        count,
+        depth,
+        &[],
+        &speculative::SpecOptions::default(),
+    )?;
+    let tokens_per_cycle = if generation.accepted.is_empty() {
+        0.0
+    } else {
+        generation.accepted.iter().map(|k| k + 1).sum::<usize>() as f64
+            / generation.accepted.len() as f64
+    };
+    Ok(Qwen4GreedyRun {
+        tokens: generation.tokens,
+        load,
+        prefill: generation.prefill,
+        first_step: generation.first_step,
+        decode: generation.decode,
+        device_bytes: session.device_allocated_bytes(),
+        tokens_per_cycle: Some(tokens_per_cycle),
     })
 }

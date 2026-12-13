@@ -80,13 +80,20 @@ pub(crate) struct MtpOutput {
     pub(crate) routing: Option<Vec<u32>>,
 }
 
-/// Maximum rows of a verification: the pending token and 3 drafts.
-pub(crate) const VERIFY_ROWS: usize = 4;
+/// Maximum rows of a verification: the pending token and 7 drafts.
+pub(crate) const VERIFY_ROWS: usize = 8;
+const _: () = {
+    assert!(VERIFY_ROWS <= 8);
+    assert!(VERIFY_ROWS < crate::metal_backend::NA_EXACT_MIN_BATCH);
+};
 
 /// Preallocated buffers of a verification: inputs and outputs specific to each
 /// row (no host rewrite of an encoded buffer), and captures of the trunk
 /// state after each row `r < VERIFY_ROWS − 1`, for rollback.
 struct VerifyBuffers {
+    /// Shared prefill/verify row trunk buffers and contiguous row argmaxes.
+    batched: prefill::RowBuffers,
+    indices: Buffer,
     /// `[row]`: embedding repeated across the streams (`[hc·hidden]`).
     embed: Vec<Buffer>,
     /// `[row]`: PLE E4M3 bytes (`[ple_dim]`).
@@ -303,6 +310,9 @@ pub(crate) struct FlashNextSession {
     /// Oracles: active verification mutation.
     #[cfg(test)]
     pub(crate) verify_mutation: Option<VerifyMutation>,
+    /// Oracles force either implementation without changing process flags.
+    #[cfg(test)]
+    pub(crate) verify_batched: Option<bool>,
     /// Oracles: encoding failure injected at the given row of a verification.
     #[cfg(test)]
     pub(crate) fail_verify_row: Option<usize>,
@@ -394,7 +404,17 @@ pub(crate) fn session_state_bytes(c: &Qwen4ExpConfig, capacity: usize) -> u64 {
     } else {
         0
     };
+    let row_verify = if c.mtp_layers == 1 {
+        prefill::row_buffers_bytes(c, capacity, VERIFY_ROWS, c.ple_dim as u64)
+            // Scratch is cached by exact length: retain R = 2..=VERIFY_ROWS
+            // sets of lazy row executor scratch and logits (35 rows at R <= 8).
+            + (VERIFY_ROWS * (VERIFY_ROWS + 1) / 2 - 1) as u64
+                * (prefill::EXECUTOR_ROW_BYTES + ((c.vocab + 1) * f32_bytes) as u64)
+    } else {
+        0
+    };
     ((kv + deltanet + ple + session + executor + indexer + mtp + verify) * f32_bytes) as u64
+        + row_verify
 }
 
 /// Rejects, before any allocation, the variants the resident path does not
@@ -515,7 +535,8 @@ impl FlashNextSession {
             resident: session_state_bytes(c, capacity)
                 + (ple_bytes - c.ple_dim as u64)
                     * (1 + if c.mtp_layers == 1 {
-                        VERIFY_ROWS as u64
+                        // Solo PLE inputs plus the two row staging slots.
+                        (3 * VERIFY_ROWS) as u64
                     } else {
                         0
                     }),
@@ -689,6 +710,8 @@ impl FlashNextSession {
             #[cfg(test)]
             verify_mutation: None,
             #[cfg(test)]
+            verify_batched: None,
+            #[cfg(test)]
             fail_verify_row: None,
             #[cfg(test)]
             skip_mtp_raw_restore: false,
@@ -773,6 +796,8 @@ impl FlashNextSession {
                 .collect()
         };
         Ok(VerifyBuffers {
+            batched: self.row_buffers(VERIFY_ROWS),
+            indices: zeros(&self.executor, VERIFY_ROWS),
             embed: rows(width),
             ple_bytes: (0..VERIFY_ROWS)
                 .map(|_| {
@@ -816,8 +841,8 @@ impl FlashNextSession {
     }
 
     /// Verifies `tokens` (pending token then drafts) at the following positions:
-    /// a sequence of single trunk steps in **one** command buffer, same kernels
-    /// and same inputs as [`Self::step`] (same bits as AR). Each row has
+    /// one exact row trunk pass in **one** command buffer, with the replay
+    /// loop retained behind the kill switch. Each row has
     /// its own inputs and outputs; the state after each row `r < R − 1` is captured.
     /// The session then waits for [`Self::accept`].
     ///
@@ -844,11 +869,16 @@ impl FlashNextSession {
             )));
         }
         let width = self.hc_dims.width();
+        let batched = crate::runtime_flags::qwen4_verify_batched_enabled();
+        #[cfg(test)]
+        let batched = self.verify_batched.unwrap_or(batched);
+        // Row-exact matmuls do not cover dot4's reduction order, including presets.
+        let batched = batched && !crate::KernelProfile::for_legacy_executor().qmv_u8_dot4;
         let buffers = self
             .verify
             .take()
             .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))?;
-        let result = self.verify_with(&buffers, tokens);
+        let result = self.verify_with(&buffers, tokens, batched);
         self.verify = Some(buffers);
         let pending = result?;
         // The rows are committed on the GPU: a failed read-back invalidates the
@@ -858,15 +888,20 @@ impl FlashNextSession {
             .as_ref()
             .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))
             .and_then(|buffers| {
+                let indices = batched
+                    .then(|| read_u32_buffer(&buffers.indices, rows))
+                    .transpose()?;
                 (0..rows)
                     .map(|r| {
                         Ok(VerifyRow {
-                            argmax: read_u32_buffer(&buffers.index[r], 1)?
-                                .first()
-                                .copied()
-                                .ok_or_else(|| {
-                                    InferError::Metal("verification argmax missing".to_string())
-                                })?,
+                            argmax: if let Some(indices) = &indices {
+                                indices.get(r).copied()
+                            } else {
+                                read_u32_buffer(&buffers.index[r], 1)?.first().copied()
+                            }
+                            .ok_or_else(|| {
+                                InferError::Metal("verification argmax missing".to_string())
+                            })?,
                             residual: read_f32_buffer(&buffers.residual[r], width)?,
                         })
                     })
@@ -884,7 +919,12 @@ impl FlashNextSession {
         }
     }
 
-    fn verify_with(&mut self, buffers: &VerifyBuffers, tokens: &[usize]) -> Result<PendingVerify> {
+    fn verify_with(
+        &mut self,
+        buffers: &VerifyBuffers,
+        tokens: &[usize],
+        batched: bool,
+    ) -> Result<PendingVerify> {
         let c = &self.ckpt.config;
         let rows = tokens.len();
         let width = self.hc_dims.width();
@@ -892,7 +932,16 @@ impl FlashNextSession {
         let p = &self.ckpt.ngram_params;
         let mut context = self.ple_state.context.clone();
         let mut contexts = Vec::with_capacity(rows);
-        for (r, &token) in tokens.iter().enumerate() {
+        if batched {
+            self.stage_chunk(
+                &buffers.batched,
+                0,
+                tokens,
+                &mut context,
+                Some(&mut contexts),
+            )?;
+        }
+        for (r, &token) in tokens.iter().enumerate().filter(|_| !batched) {
             let row = self.ckpt.affine_rows(
                 &Qwen4ExpCheckpoint::trunk("embed_tokens"),
                 None,
@@ -925,14 +974,23 @@ impl FlashNextSession {
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         let mut encoders = Encoders::single(command_buffer);
-        let mut encoded = Ok(());
-        for r in 0..rows {
-            self.position = base.0 + r;
-            encoded = self.encode_verify_row(&mut encoders, buffers, r, r + 1 < rows);
-            if encoded.is_err() {
-                break;
+        let encoded = if batched {
+            crate::metal_backend::with_row_exact_matmuls(|| {
+                super::qsa_rows::with_qsa_dense_steel(false, || {
+                    self.encode_verify_rows(&mut encoders, buffers, rows, base.0)
+                })
+            })
+        } else {
+            let mut encoded = Ok(());
+            for r in 0..rows {
+                self.position = base.0 + r;
+                encoded = self.encode_verify_row(&mut encoders, buffers, r, r + 1 < rows);
+                if encoded.is_err() {
+                    break;
+                }
             }
-        }
+            encoded
+        };
         if let Err(error) = encoded {
             drop(encoders);
             self.position = base.0;
@@ -1048,7 +1106,9 @@ impl FlashNextSession {
     /// (pending token and `k` accepted drafts): restores the state captured after
     /// row `k` (in one command buffer), truncates the KVs, and resumes the
     /// context and PLE step of that row. The pooled blocks and the indexer keys
-    /// of the rejected rows are rewritten before being read.
+    /// of the rejected rows are rewritten before being read: selection uses
+    /// only `visible / compress` complete blocks, and the step completing a
+    /// block pools its restored raw ring before scoring that block.
     ///
     /// # Errors
     ///
@@ -1189,6 +1249,22 @@ impl FlashNextSession {
             bits,
             context: self.ple_state.context.clone(),
         })
+    }
+
+    /// Full trunk raw rings, including slots outside the current block's
+    /// valid prefix: verification must restore those bytes as well.
+    #[cfg(test)]
+    pub(crate) fn raw_ring_bits(&self) -> Result<Vec<u32>> {
+        let mut bits = Vec::new();
+        for state in &self.states[..self.weights.layers.len()] {
+            if let LayerState::Full(full) = state {
+                bits.extend(read_u32_buffer(
+                    &full.1.raw,
+                    (full.1.raw.length() / 4) as usize,
+                )?);
+            }
+        }
+        Ok(bits)
     }
 
     /// Oracles: fingerprint of the MTP history (KV, pooled keys of the
@@ -1346,6 +1422,8 @@ impl FlashNextSession {
                         .flatten()
                         .map(MetalExecutor::linear_attn_state_bytes)
                         .sum::<u64>()
+                    + v.batched.allocated_bytes()
+                    + v.indices.length()
             })
             + self.mtp.as_ref().map_or(0, |m| {
                 [

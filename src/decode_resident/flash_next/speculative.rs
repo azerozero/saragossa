@@ -1,9 +1,9 @@
-//! Flash-Next greedy speculative MTP decoding, in single-row steps (step 6 C).
+//! Flash-Next greedy speculative MTP decoding with row verification.
 //!
 //! Cycle, pending token `y` at position `p + 1`, trunk residual `h_p`:
 //! drafts `D_1 = MTP(h_p, y)` (history row `p`, verified) then
 //! `D_i = MTP(h'_{i−1}, D_{i−1})` (speculative rows); trunk verification
-//! on `[y, D_1, …, D_d]` in single-row steps in one command buffer (same bits as
+//! on `[y, D_1, …, D_d]` in one row pass in one command buffer (same bits as
 //! AR); acceptance of the longest prefix `D_i == a_{i−1}`; rollback;
 //! MTP history truncated to `p + 1` rows then completed with the verified pairs
 //! `(h_{p+1+i}, D_{i+1})`. The new pending token is `a_k`.
@@ -33,6 +33,10 @@ pub(crate) struct Generation {
     pub(crate) residuals: Vec<Vec<f32>>,
     /// Drafts accepted per cycle (empty in AR).
     pub(crate) accepted: Vec<usize>,
+    /// Prompt processing before its last trunk step, including MTP history.
+    pub(crate) prefill: std::time::Duration,
+    /// Last prompt token's trunk step, through host read-back.
+    pub(crate) first_step: std::time::Duration,
     /// Duration of the generation after the prompt (published throughput).
     pub(crate) decode: std::time::Duration,
 }
@@ -90,6 +94,7 @@ pub(crate) fn generate_ar(
         .split_last()
         .ok_or_else(|| InferError::Config("empty prompt".to_string()))?;
     session.reset()?;
+    let prefill_started = std::time::Instant::now();
     for &token in context {
         session.replay(token)?;
     }
@@ -97,6 +102,8 @@ pub(crate) fn generate_ar(
         tokens: Vec::new(),
         residuals: Vec::new(),
         accepted: Vec::new(),
+        prefill: prefill_started.elapsed(),
+        first_step: std::time::Duration::ZERO,
         decode: std::time::Duration::ZERO,
     };
     // The step of the last prompt token produces the first token: it counts
@@ -105,6 +112,9 @@ pub(crate) fn generate_ar(
     let mut current = *last;
     while out.tokens.len() < max_tokens {
         let step = session.step(current, false, true)?;
+        if out.tokens.is_empty() {
+            out.first_step = started.elapsed();
+        }
         let layers = step
             .layers
             .ok_or_else(|| InferError::Metal("AR residuals missing".to_string()))?;
@@ -125,17 +135,13 @@ pub(crate) fn generate_ar(
     Ok(out)
 }
 
-/// Greedy speculative decoding, depth `depth` (drafts per cycle, ≤ 3):
+/// Greedy speculative decoding, depth `depth` (drafts per cycle, ≤ 7):
 /// same tokens as [`generate_ar`], bit for bit.
 ///
 /// # Errors
 ///
 /// Returns an error on an empty prompt, depth out of bounds, missing MTP
 /// head or a session error.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "MTP speculation: serve to come")
-)]
 pub(crate) fn generate_speculative(
     session: &mut FlashNextSession,
     prompt: &[usize],
@@ -162,6 +168,7 @@ pub(crate) fn generate_speculative(
         return Err(InferError::Config("MTP head missing".to_string()));
     }
     session.reset()?;
+    let prefill_started = std::time::Instant::now();
     // Prompt: one step per token (one-row verification: residual read back),
     // MTP history of the pairs (h_{j−1}, x_j).
     let mut h_prev: Option<Vec<f32>> = None;
@@ -170,6 +177,8 @@ pub(crate) fn generate_speculative(
         tokens: Vec::new(),
         residuals: Vec::new(),
         accepted: Vec::new(),
+        prefill: std::time::Duration::ZERO,
+        first_step: std::time::Duration::ZERO,
         decode: std::time::Duration::ZERO,
     };
     let mut started = std::time::Instant::now();
@@ -179,10 +188,14 @@ pub(crate) fn generate_speculative(
         }
         // Timer starts at the trunk step of the last token, like AR.
         if j + 1 == prompt.len() {
+            out.prefill = prefill_started.elapsed();
             started = std::time::Instant::now();
         }
         let row = session.verify(&[token])?;
         session.accept(0)?;
+        if j + 1 == prompt.len() {
+            out.first_step = started.elapsed();
+        }
         let row = row
             .into_iter()
             .next()
