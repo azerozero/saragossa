@@ -24,6 +24,18 @@ use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 use crate::{InferError, Result};
 
+/// Selects a named stage only in devtools builds; production keeps the
+/// original brick access with no hook or label at runtime.
+macro_rules! row_stage {
+    ($encoders:expr, $brick:ident, $label:literal) => {{
+        #[cfg(feature = "devtools")]
+        let encoder = $encoders.at_stage(Brick::$brick, $label)?;
+        #[cfg(not(feature = "devtools"))]
+        let encoder = $encoders.at(Brick::$brick)?;
+        encoder
+    }};
+}
+
 /// Default chunk size; `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
 /// token by token).
 // NOTE: The row encode runs in a row-exact matmul scope, where the exact NA
@@ -325,7 +337,7 @@ impl FlashNextSession {
         let encoded = crate::metal_backend::with_row_exact_matmuls(|| {
             // The staged streams become the residual rows on the GPU, so the
             // host may restage `input[slot]` once this buffer completes.
-            let encoder = encoders.at(Brick::Hc)?;
+            let encoder = row_stage!(encoders, Hc, "input copy");
             self.executor.encode_copy_with_offsets(
                 encoder,
                 &buffers.input[slot],
@@ -404,7 +416,7 @@ impl FlashNextSession {
         let mut cur = 0_usize;
         for index in 0..self.weights.layers.len() {
             if index == ple_layer {
-                let encoder = encoders.at(Brick::Ple)?;
+                let encoder = row_stage!(encoders, Ple, "lookup/project/gate (merged)");
                 let row_bytes = (self.hc_dims.width() * std::mem::size_of::<f32>()) as u64;
                 for r in 0..rows {
                     encode_ple_at(
@@ -425,38 +437,53 @@ impl FlashNextSession {
             }
             let layer = &self.weights.layers[index];
             // Attention hyper-connection of all rows, into `x`.
-            let encoder = encoders.at(Brick::Hc)?;
-            encode_hc_mix_rows_contig(
-                &self.kernels,
-                &self.executor,
-                encoder,
-                &layer.attn_hc,
-                &buffers.hc,
-                self.hc_dims,
-                rows,
-                &buffers.h[cur],
-                &buffers.x,
-            )?;
+            let encoder = row_stage!(encoders, Hc, "norm");
+            {
+                #[cfg(feature = "devtools")]
+                let mut stages = encoders.stage_hook(Brick::Hc);
+                encode_hc_mix_rows_contig(
+                    &self.kernels,
+                    &self.executor,
+                    encoder,
+                    &layer.attn_hc,
+                    &buffers.hc,
+                    self.hc_dims,
+                    rows,
+                    &buffers.h[cur],
+                    &buffers.x,
+                    #[cfg(feature = "devtools")]
+                    stages.as_mut().map(|hook| hook as &mut _),
+                )?;
+            }
             match (&layer.mixer, &mut self.states[index]) {
                 (MixerWeights::Linear(w), LayerState::Linear(state)) => {
+                    let encoder = row_stage!(encoders, DeltaNet, "in_proj");
+                    {
+                        #[cfg(feature = "devtools")]
+                        let mut stages = encoders.stage_hook(Brick::DeltaNet);
+                        self.executor
+                            .encode_linear_attn_resident_dense_buffers_rows(
+                                encoder,
+                                &buffers.x,
+                                None,
+                                &buffers.branch,
+                                rows,
+                                w,
+                                state,
+                                None,
+                                self.linear_spec,
+                                self.linear_dims,
+                                #[cfg(feature = "devtools")]
+                                stages.as_mut().map(|hook| hook as &mut _),
+                            )?;
+                    }
+                    // A sub-step hook may have ended the original encoder.
+                    #[cfg(feature = "devtools")]
                     let encoder = encoders.at(Brick::DeltaNet)?;
-                    self.executor
-                        .encode_linear_attn_resident_dense_buffers_rows(
-                            encoder,
-                            &buffers.x,
-                            None,
-                            &buffers.branch,
-                            rows,
-                            w,
-                            state,
-                            None,
-                            self.linear_spec,
-                            self.linear_dims,
-                        )?;
                     post_dispatch_barrier(encoder);
                 }
                 (MixerWeights::Full(w), LayerState::Full(full)) => {
-                    let encoder = encoders.at(Brick::Qsa)?;
+                    let encoder = row_stage!(encoders, Qsa, "projections");
                     let (kv, indexer_state) = &mut **full;
                     let indexer = w.indexer.as_ref().ok_or_else(|| {
                         InferError::Config(format!("layer {index}: QSA indexer missing"))
@@ -488,6 +515,10 @@ impl FlashNextSession {
                     };
                     let batched = qsa_rows_enabled() && layer.supported(base, rows);
                     if batched {
+                        #[cfg(feature = "devtools")]
+                        let encoder = encoders.at_stage(Brick::Qsa, "split/norm/rope")?;
+                        #[cfg(feature = "devtools")]
+                        let mut stages = encoders.stage_hook(Brick::Qsa);
                         layer.encode(
                             encoder,
                             &buffers.qsa_rows,
@@ -495,10 +526,16 @@ impl FlashNextSession {
                             gated,
                             base,
                             rows,
+                            #[cfg(feature = "devtools")]
+                            stages.as_mut().map(|hook| hook as &mut _),
                         )?;
                     }
                     let kv = layer.kv;
                     for r in (0..rows).filter(|_| !batched) {
+                        // Keep the per-token fallback together to avoid a
+                        // sample count proportional to tokens times layers.
+                        #[cfg(feature = "devtools")]
+                        let encoder = encoders.at_stage(Brick::Qsa, "row core/copies (merged)")?;
                         for (rows_buffer, one) in [q_gate, k, v, qk].into_iter().zip(&row_scratch) {
                             let len = one.length() as usize / 4;
                             self.executor.encode_copy_with_offsets(
@@ -543,6 +580,8 @@ impl FlashNextSession {
                         )?;
                         post_dispatch_barrier(encoder);
                     }
+                    #[cfg(feature = "devtools")]
+                    let encoder = encoders.at_stage(Brick::Qsa, "out_proj")?;
                     encode_qsa_output(
                         &self.executor,
                         encoder,
@@ -563,20 +602,42 @@ impl FlashNextSession {
             cur = 1 - cur;
             // MLP hyper-connection of all rows, then the batched MoE.
             let layer = &self.weights.layers[index];
-            let encoder = encoders.at(Brick::Hc)?;
-            encode_hc_mix_rows_contig(
-                &self.kernels,
-                &self.executor,
-                encoder,
-                &layer.mlp_hc,
-                &buffers.hc,
-                self.hc_dims,
-                rows,
-                &buffers.h[cur],
-                &buffers.x,
-            )?;
+            let encoder = row_stage!(encoders, Hc, "norm");
+            {
+                #[cfg(feature = "devtools")]
+                let mut stages = encoders.stage_hook(Brick::Hc);
+                encode_hc_mix_rows_contig(
+                    &self.kernels,
+                    &self.executor,
+                    encoder,
+                    &layer.mlp_hc,
+                    &buffers.hc,
+                    self.hc_dims,
+                    rows,
+                    &buffers.h[cur],
+                    &buffers.x,
+                    #[cfg(feature = "devtools")]
+                    stages.as_mut().map(|hook| hook as &mut _),
+                )?;
+            }
+            let cooperative =
+                prefill_coop_enabled() && self.executor.shared_rows_coop_ready(&layer.moe);
+            #[cfg(feature = "devtools")]
+            let encoder = {
+                // Match the backend's first stage so merged paths do not
+                // sample an empty router stage.
+                let stage = if cooperative {
+                    "cooperative MoE (merged)"
+                } else if rows <= 1 || crate::runtime_flags::moe_verify_tail_level() == 0 {
+                    "generic MoE (merged)"
+                } else {
+                    "router/top-k"
+                };
+                encoders.at_stage(Brick::Moe, stage)?
+            };
+            #[cfg(not(feature = "devtools"))]
             let encoder = encoders.at(Brick::Moe)?;
-            if prefill_coop_enabled() && self.executor.shared_rows_coop_ready(&layer.moe) {
+            if cooperative {
                 // Opt-in fast mode: grouped bf16 MoE, not exact (fails K2).
                 self.executor.encode_moe_shared_rows_coop(
                     encoder,
@@ -590,6 +651,8 @@ impl FlashNextSession {
                     top_k,
                 )?;
             } else {
+                #[cfg(feature = "devtools")]
+                let mut stages = encoders.stage_hook(Brick::Moe);
                 self.executor.encode_moe_shared_buffers_verify_rows(
                     encoder,
                     &mut owned,
@@ -600,8 +663,12 @@ impl FlashNextSession {
                     hidden,
                     &layer.moe,
                     top_k,
+                    #[cfg(feature = "devtools")]
+                    stages.as_mut().map(|hook| hook as &mut _),
                 )?;
             }
+            #[cfg(feature = "devtools")]
+            let encoder = encoders.at(Brick::Moe)?;
             post_dispatch_barrier(encoder);
             self.combine_rows(encoders, buffers, rows, cur)?;
             cur = 1 - cur;
@@ -617,7 +684,7 @@ impl FlashNextSession {
         rows: usize,
         cur: usize,
     ) -> Result<()> {
-        let encoder = encoders.at(Brick::Hc)?;
+        let encoder = row_stage!(encoders, Hc, "combine");
         encode_hc_combine_rows_contig(
             &self.kernels,
             encoder,

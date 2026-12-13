@@ -16,6 +16,9 @@
 //! off, the state after a prefill is bit-identical to the token-by-token
 //! replay (`qwen4_prefill_rows_match_replay`).
 
+#[cfg(feature = "devtools")]
+use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
+
 use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLSize};
 
 use super::super::utils::{
@@ -282,14 +285,23 @@ impl QsaRowsLayer<'_> {
     /// Encodes the core of rows `[base, base + rows)`: projections are in
     /// `proj` (`q|gate`, k, v, indexer qk, each `[rows, ...]`), the gated
     /// attention goes to `gated [rows, heads·d]`.
-    pub(super) fn encode(
+    #[cfg_attr(
+        feature = "devtools",
+        expect(clippy::too_many_arguments, reason = "optional stage boundary hook")
+    )]
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
+    pub(super) fn encode<'encoder>(
         &mut self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'encoder ComputeCommandEncoderRef,
         scratch: &QsaRowsScratch,
         [q_gate, k, v, qk]: [&BufferRef; 4],
         gated: &BufferRef,
         base: usize,
         rows: usize,
+        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let dims = self.dims;
         let idx = self.idx;
@@ -297,6 +309,8 @@ impl QsaRowsLayer<'_> {
         let kv_dim = dims.kv_heads * dims.head_dim;
         let qk_stride = (idx.heads + 1) * idx.head_dim;
         let f32_size = std::mem::size_of::<f32>();
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "split/norm/rope")?;
         self.arena.encode_split_q_gate(
             encoder,
             q_gate,
@@ -329,12 +343,16 @@ impl QsaRowsLayer<'_> {
             base,
             rows,
         )?;
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "index pool")?;
         self.pool_rows(encoder, qk, qk_stride, base, rows)?;
         let rows_kernels = self.arena.rows_kernels()?;
         // Dense rows see every complete block: plain causal attention on the
         // KV, appended first so the row attention reads its own length.
         let dense = dims.dense_max.saturating_sub(base).min(rows);
         if dense > 0 {
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "kv append")?;
             self.kv.encode_append_kv_rows(
                 encoder,
                 rows_kernels,
@@ -346,11 +364,16 @@ impl QsaRowsLayer<'_> {
                 kv_dim,
                 dense,
             )?;
+            #[cfg(feature = "devtools")]
+            let encoder =
+                at_encoder_stage(encoder, &mut stages, "dense attention (passes merged)")?;
             self.encode_dense_attention(encoder, scratch, base, dense)?;
         }
         let sparse = rows - dense;
         if sparse > 0 {
             let offset = (dense * kv_dim * f32_size) as u64;
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "kv append")?;
             self.kv.encode_append_kv_rows(
                 encoder,
                 rows_kernels,
@@ -362,9 +385,29 @@ impl QsaRowsLayer<'_> {
                 kv_dim,
                 sparse,
             )?;
-            self.select_rows(encoder, scratch, qk, qk_stride, base + dense, dense, sparse)?;
-            self.attend_sparse_rows(encoder, scratch, base + dense, dense, sparse)?;
+            self.select_rows(
+                encoder,
+                scratch,
+                qk,
+                qk_stride,
+                base + dense,
+                dense,
+                sparse,
+                #[cfg(feature = "devtools")]
+                &mut stages,
+            )?;
+            self.attend_sparse_rows(
+                encoder,
+                scratch,
+                base + dense,
+                dense,
+                sparse,
+                #[cfg(feature = "devtools")]
+                &mut stages,
+            )?;
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "gate")?;
         self.arena
             .encode_attn_gate(encoder, &scratch.ctx, &scratch.gate, gated, rows * q_dim)
     }
@@ -537,15 +580,20 @@ impl QsaRowsLayer<'_> {
         clippy::too_many_arguments,
         reason = "Metal encoding: scratch, projections and row range"
     )]
-    fn select_rows(
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
+    fn select_rows<'encoder>(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'encoder ComputeCommandEncoderRef,
         scratch: &QsaRowsScratch,
         qk: &BufferRef,
         qk_stride: usize,
         position: usize,
         first: usize,
         rows: usize,
+        #[cfg(feature = "devtools")] stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let idx = self.idx;
         let (c, d) = (idx.compress, idx.head_dim);
@@ -553,6 +601,8 @@ impl QsaRowsLayer<'_> {
         let q_position = position + self.dims.index_query_offset;
         #[cfg(not(test))]
         let q_position = position;
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, stages, "index query norm/rope")?;
         self.norm_rope_rows(
             encoder,
             (
@@ -575,6 +625,8 @@ impl QsaRowsLayer<'_> {
                 scratch.score_stride
             )));
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, stages, "index scores")?;
         encoder.set_compute_pipeline_state(&self.kernels.index_scores_rows);
         encoder.set_buffer(0, Some(&scratch.index_q), 0);
         encoder.set_buffer(1, Some(&self.state.pooled), 0);
@@ -591,6 +643,8 @@ impl QsaRowsLayer<'_> {
             MTLSize::new(256, 1, 1),
         );
         post_dispatch_barrier(encoder);
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, stages, "top-k")?;
         encoder.set_compute_pipeline_state(&self.kernels.index_topk_rows);
         encoder.set_buffer(0, Some(&scratch.scores), 0);
         encoder.set_buffer(1, Some(&scratch.selected), 0);
@@ -614,13 +668,18 @@ impl QsaRowsLayer<'_> {
     /// Indexed split-K attention of the sparse rows, in runs of rows with the
     /// same block count (that of their gathered length), then the one-row
     /// pass 2 over `q_heads × rows`.
-    fn attend_sparse_rows(
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
+    fn attend_sparse_rows<'encoder>(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'encoder ComputeCommandEncoderRef,
         scratch: &QsaRowsScratch,
         position: usize,
         first: usize,
         rows: usize,
+        #[cfg(feature = "devtools")] stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let idx = self.idx;
         let (q_heads, kv_heads, d) = (self.dims.heads, self.dims.kv_heads, self.dims.head_dim);
@@ -648,6 +707,8 @@ impl QsaRowsLayer<'_> {
                 )));
             }
             let q_offset = ((first + start) * q_heads * d * f32_size) as u64;
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, stages, "sparse attention pass 1")?;
             encoder.set_compute_pipeline_state(&self.kernels.attention_indexed);
             encoder.set_buffer(0, Some(&scratch.q_roped), q_offset);
             encoder.set_buffer(1, Some(keys), 0);
@@ -677,6 +738,8 @@ impl QsaRowsLayer<'_> {
                 MTLSize::new(32, gqa as u64, 1),
             );
             post_dispatch_barrier(encoder);
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, stages, "sparse attention pass 2")?;
             encoder.set_compute_pipeline_state(self.kv.attention_2pass_2());
             encoder.set_buffer(0, Some(&scratch.partials), 0);
             encoder.set_buffer(1, Some(&scratch.sums), 0);

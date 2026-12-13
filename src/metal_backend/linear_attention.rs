@@ -1,5 +1,8 @@
 //! Metal orchestration of the linear-attention steps.
 
+#[cfg(feature = "devtools")]
+use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
+
 use super::*;
 
 /// Rows reserved in the SSM journal (`LINEAR_ATTN_JOURNAL_ROWS` in
@@ -2776,9 +2779,13 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "batched mirror of the resident dense linear-attn step"
     )]
-    pub(crate) fn encode_linear_attn_resident_dense_buffers_rows(
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
+    pub(crate) fn encode_linear_attn_resident_dense_buffers_rows<'encoder>(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'encoder ComputeCommandEncoderRef,
         input_buffer: &BufferRef,
         input_norm: Option<(&BufferRef, f32)>,
         output_buffer: &BufferRef,
@@ -2788,6 +2795,7 @@ impl MetalExecutor {
         captures: Option<&[LinearAttentionMetalState]>,
         spec: LinearAttentionStepSpec,
         dims: LinearAttnResidentDims,
+        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(
@@ -2870,6 +2878,8 @@ impl MetalExecutor {
             },
         }
 
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "in_proj")?;
         let normed_buffer = match input_norm {
             Some((norm_weight, eps)) => {
                 let normed_len = checked_len(rows, in_dim, "linear-attn rows normed")?;
@@ -3193,6 +3203,9 @@ impl MetalExecutor {
                 "linear_attn_rows_y_batch",
             )?;
             if let (Some((captures, data)), Some(tree)) = (&tree_captures, &tree) {
+                #[cfg(feature = "devtools")]
+                let encoder =
+                    at_encoder_stage(encoder, &mut stages, "tree core/out_proj (merged)")?;
                 // Tree: conv by ancestors, scan by parent (journal in the `ssm`
                 // of capture 0), conv window of each row; the input state
                 // (conv and SSM) stays intact, the rollback advances it along
@@ -3265,6 +3278,10 @@ impl MetalExecutor {
                     )
                     .map(|_| ());
             }
+            // The batched helper fuses the convolution with the input norms
+            // and gates; an encoder boundary cannot separate that arithmetic.
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "conv/norm/gates")?;
             self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
                 encoder,
                 qkv_buffer,
@@ -3285,6 +3302,8 @@ impl MetalExecutor {
                 false,
                 None,
             )?;
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "scan/captures")?;
             // Delta: one dispatch per sequence that also writes the SSM captures
             // (f32, at most 8 captures), otherwise the per-row loop with copies.
             let capture_rows = captures.map_or(0, |c| c.len().min(rows.saturating_sub(1)));
@@ -3355,6 +3374,8 @@ impl MetalExecutor {
                     }
                 }
             }
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "state update")?;
             self.encode_linear_attn_conv_state_shift(
                 encoder,
                 qkv_buffer,
@@ -3364,6 +3385,8 @@ impl MetalExecutor {
                 conv_dim,
                 rows,
             )?;
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "norm/gate")?;
             self.encode_linear_attn_rms_gate_batch(
                 encoder,
                 &y_rows,
@@ -3375,6 +3398,8 @@ impl MetalExecutor {
                 rows,
                 spec,
             )?;
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
             return self
                 .encode_matmul_weight_buffers(
                     encoder,
@@ -3387,6 +3412,10 @@ impl MetalExecutor {
                 )
                 .map(|_| ());
         }
+        // Keep the scalar fallback together: per-row boundaries would make
+        // the sample count grow with tokens times layers.
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "recurrent rows (merged)")?;
         for row in 0..rows {
             match &qkv_z {
                 PairOutput::Concat { buffer, stride, .. } => {
@@ -3530,6 +3559,8 @@ impl MetalExecutor {
                 value_dim,
             )?;
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
         self.encode_matmul_weight_buffers(
             encoder,
             &gated_batch_buffer,

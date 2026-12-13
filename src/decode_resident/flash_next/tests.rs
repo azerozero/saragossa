@@ -2233,6 +2233,8 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                         hidden,
                         weights,
                         parts.top_k,
+                        #[cfg(feature = "devtools")]
+                        None,
                     )?;
                 }
                 Ok(())
@@ -2258,6 +2260,8 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                     hidden,
                     weights,
                     parts.top_k,
+                    #[cfg(feature = "devtools")]
+                    None,
                 )?;
                 for (row, single) in x_rows.iter().zip(&singles) {
                     executor.encode_moe_shared_buffers(
@@ -5599,9 +5603,12 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
     }
 }
 
-/// GPU profile per brick of the row prefill (`SARAGOSSA_FLASH_NEXT_PROFILE=1`),
-/// on the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`, chunks of
-/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16); times are per chunk.
+/// GPU profile per brick of the row prefill (`SARAGOSSA_FLASH_NEXT_PROFILE=1`)
+/// on the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`, in chunks of
+/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16). Mode 2 adds stages with
+/// ms/token, encoders/step and dispatches/step (one step per chunk).
+/// Stages share their brick's timestamp pairs; dispatch counts need
+/// `SARAGOSSA_RUST_DECODE_PROFILE=1`.
 #[cfg(feature = "devtools")]
 #[test]
 #[ignore = "profile: real weights, idle machine"]
@@ -5620,13 +5627,20 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))?;
     session
         .profiler_mut()
-        .ok_or("SARAGOSSA_FLASH_NEXT_PROFILE=1 required")?
+        .ok_or("SARAGOSSA_FLASH_NEXT_PROFILE=1 or 2 required")?
         .clear();
     let started = std::time::Instant::now();
     session.prefill_with_rows(&ids, rows)?;
     let wall = started.elapsed().as_secs_f64();
-    let (report, _) = session.profiler_mut().ok_or("profile")?.report();
-    let chunks = ids.len().div_ceil(rows) as f64;
+    let profiler = session.profiler_mut().ok_or("profile")?;
+    let (report, _) = profiler.report();
+    // Mode 1 retains its original output; mode 2 also supports replay-sized
+    // chunks and weights a short tail using the number of completed steps.
+    let chunks = if profiler.stages_enabled() {
+        profiler.steps() as f64
+    } else {
+        ids.len().div_ceil(rows) as f64
+    };
     let gpu: f64 = report.iter().map(|r| r.ms_per_step).sum();
     println!(
         "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token",
@@ -5639,6 +5653,9 @@ fn profile_qwen4_row_prefill() -> DiagResult {
             row.brick.label(),
             row.ms_per_step * chunks / ids.len() as f64
         );
+        for stage in row.stages {
+            println!("{}", stage.per_token_line(chunks / ids.len() as f64));
+        }
     }
     Ok(())
 }

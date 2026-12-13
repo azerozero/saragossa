@@ -536,6 +536,8 @@ fn rows_exact_linear_block_body() -> Result<()> {
                     None,
                     layer.spec,
                     layer.dims,
+                    #[cfg(feature = "devtools")]
+                    None,
                 )
             })?;
             rows_exact_check(
@@ -1021,6 +1023,8 @@ fn rows_exact_moe_tail_body() -> Result<()> {
                 hidden,
                 &weights,
                 top_k,
+                #[cfg(feature = "devtools")]
+                None,
             )
         })?;
         rows_exact_check(

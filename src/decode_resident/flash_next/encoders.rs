@@ -1,6 +1,6 @@
 //! Encoders for one Flash-Next step: a single encoder in production. With the
-//! `devtools` profile, one encoder per brick, sampled at stage boundaries
-//! (the only counter mode on Apple GPUs), to attribute GPU time.
+//! `devtools` profile, one encoder per brick (mode 1) or sub-step (mode 2),
+//! sampled at stage boundaries (the only counter mode on Apple GPUs).
 
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 
@@ -59,6 +59,8 @@ pub(crate) struct Encoders<'a> {
     current: Option<Brick>,
     #[cfg(feature = "devtools")]
     profiler: Option<&'a mut super::profile::StepProfiler>,
+    #[cfg(feature = "devtools")]
+    stage: Option<&'static str>,
 }
 
 impl<'a> Encoders<'a> {
@@ -72,10 +74,12 @@ impl<'a> Encoders<'a> {
             current: None,
             #[cfg(feature = "devtools")]
             profiler: None,
+            #[cfg(feature = "devtools")]
+            stage: None,
         }
     }
 
-    /// One encoder per brick, sampled by `profiler`.
+    /// Sampled encoders, split by brick or by named stage as requested.
     #[cfg(feature = "devtools")]
     pub(crate) fn profiled(
         command_buffer: &'a CommandBufferRef,
@@ -86,6 +90,7 @@ impl<'a> Encoders<'a> {
             guard: None,
             current: None,
             profiler: Some(profiler),
+            stage: None,
         }
     }
 
@@ -95,22 +100,72 @@ impl<'a> Encoders<'a> {
     /// # Errors
     ///
     /// Returns an error if the profile sample buffer is full.
+    #[inline]
     pub(crate) fn at(&mut self, brick: Brick) -> Result<&'a ComputeCommandEncoderRef> {
         #[cfg(feature = "devtools")]
-        if let Some(profiler) = self.profiler.as_deref_mut() {
-            if self.current != Some(brick) || self.guard.is_none() {
-                if let Some(guard) = self.guard.take() {
-                    guard.end();
-                }
-                let descriptor = profiler.pass_descriptor(brick)?;
-                self.guard = Some(EncoderEndGuard::new(
-                    self.command_buffer
-                        .compute_command_encoder_with_descriptor(&descriptor),
-                ));
-                self.current = Some(brick);
-            }
+        if self.profiler.is_some() && (self.current != Some(brick) || self.guard.is_none()) {
+            self.open(brick, "whole brick")?;
         }
         let _ = brick;
+        self.encoder()
+    }
+
+    /// Encoder for a named sub-step; modes 0 and 1 retain `at`'s boundaries.
+    /// Repeated requests for the current label keep the current encoder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the profile sample buffer is full.
+    #[cfg(feature = "devtools")]
+    pub(crate) fn at_stage(
+        &mut self,
+        brick: Brick,
+        stage: &'static str,
+    ) -> Result<&'a ComputeCommandEncoderRef> {
+        if !self.profiler.as_ref().is_some_and(|p| p.stages_enabled()) {
+            return self.at(brick);
+        }
+        if self.current != Some(brick) || self.stage != Some(stage) || self.guard.is_none() {
+            self.open(brick, stage)?;
+        }
+        self.encoder()
+    }
+
+    /// Narrow hook for backend drivers that otherwise accept one encoder.
+    /// Only mode 2 supplies a hook, so other modes keep their dispatch order
+    /// and encoder boundaries. Callers must reacquire the encoder after a hook.
+    #[cfg(feature = "devtools")]
+    pub(crate) fn stage_hook(
+        &mut self,
+        brick: Brick,
+    ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
+        let enabled = self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
+        enabled.then_some(move |stage| self.at_stage(brick, stage))
+    }
+
+    /// Ends the previous pass before attaching the next timestamp pair.
+    #[cfg(feature = "devtools")]
+    fn open(&mut self, brick: Brick, stage: &'static str) -> Result<()> {
+        if let Some(guard) = self.guard.take() {
+            guard.end();
+        }
+        let profiler = self
+            .profiler
+            .as_deref_mut()
+            .ok_or_else(|| crate::InferError::Metal("Flash-Next profiler missing".to_string()))?;
+        let descriptor = profiler.pass_descriptor(brick, stage)?;
+        self.guard = Some(EncoderEndGuard::new(
+            self.command_buffer
+                .compute_command_encoder_with_descriptor(&descriptor),
+        ));
+        self.current = Some(brick);
+        self.stage = Some(stage);
+        Ok(())
+    }
+
+    /// Borrows the live encoder without changing its stage.
+    #[inline]
+    fn encoder(&self) -> Result<&'a ComputeCommandEncoderRef> {
         self.guard
             .as_ref()
             .map(EncoderEndGuard::encoder)

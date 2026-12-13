@@ -2071,6 +2071,8 @@ impl DecodeResidentState {
                 captures,
                 spec,
                 res_dims,
+                #[cfg(feature = "devtools")]
+                None,
             )?;
         }
         executor.encode_add_rms_norm_rows(
@@ -2134,7 +2136,17 @@ impl DecodeResidentState {
             );
         }
         executor.encode_moe_shared_buffers_verify_rows(
-            encoder, owned, input, residual, layer_out, rows, hidden, moe, top_k,
+            encoder,
+            owned,
+            input,
+            residual,
+            layer_out,
+            rows,
+            hidden,
+            moe,
+            top_k,
+            #[cfg(feature = "devtools")]
+            None,
         )
     }
 
@@ -2247,6 +2259,8 @@ impl DecodeResidentState {
                 captures,
                 spec,
                 res_dims,
+                #[cfg(feature = "devtools")]
+                None,
             )?;
             executor.encode_add_rms_norm_rows(
                 encoder,
@@ -2292,6 +2306,8 @@ impl DecodeResidentState {
             captures,
             spec,
             res_dims,
+            #[cfg(feature = "devtools")]
+            None,
         )?;
         executor.encode_add_rms_norm_rows(
             encoder,
