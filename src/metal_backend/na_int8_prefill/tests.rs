@@ -1263,11 +1263,18 @@ fn qwen4_int8_g64_real_weight_check() -> TestResult {
         .map(std::path::PathBuf::from)
         .ok_or("set SARAGOSSA_QWEN4EXP_DIR for the real-weight check")?;
     let ckpt = Qwen4ExpCheckpoint::open(&root)?;
-    for selected in [PrefillInt8::AllExactG64Dx, PrefillInt8::AllExactG64DxKeep] {
+    // -dx keeps only the original u8 copies of in_proj_a/b (30 DeltaNet layers,
+    // 32 x 2048 codes + 32 x 32 f32-accounted scales each) and shared_expert_gate
+    // (40 layers, 2048 codes + 32 scales): 30 * 2 * 69_632 + 40 * 2_176 bytes.
+    // -dx-keep keeps those kinds on the original path and copies nothing.
+    for (selected, small_copy) in [
+        (PrefillInt8::AllExactG64Dx, 30 * 2 * 69_632 + 40 * 2_176),
+        (PrefillInt8::AllExactG64DxKeep, 0),
+    ] {
         with_mode(selected, || {
             assert_eq!(
                 ckpt.prefill_int8_bytes("language_model.model.layers."),
-                (0, 0)
+                (0, small_copy)
             )
         });
     }
