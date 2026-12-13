@@ -289,6 +289,10 @@ impl QsaRowsLayer<'_> {
         feature = "devtools",
         expect(clippy::too_many_arguments, reason = "optional stage boundary hook")
     )]
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
     pub(super) fn encode<'encoder>(
         &mut self,
         encoder: &'encoder ComputeCommandEncoderRef,
@@ -576,6 +580,10 @@ impl QsaRowsLayer<'_> {
         clippy::too_many_arguments,
         reason = "Metal encoding: scratch, projections and row range"
     )]
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
     fn select_rows<'encoder>(
         &self,
         encoder: &'encoder ComputeCommandEncoderRef,
@@ -660,6 +668,10 @@ impl QsaRowsLayer<'_> {
     /// Indexed split-K attention of the sparse rows, in runs of rows with the
     /// same block count (that of their gathered length), then the one-row
     /// pass 2 over `q_heads × rows`.
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
     fn attend_sparse_rows<'encoder>(
         &self,
         encoder: &'encoder ComputeCommandEncoderRef,

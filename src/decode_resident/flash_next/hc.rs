@@ -346,6 +346,10 @@ pub(crate) struct HcRowsScratch {
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
+// NOTE: The named lifetime binds the devtools stage hook. Without devtools
+// clippy calls it needless, and only under some feature sets, so `expect`
+// would be unfulfilled elsewhere.
+#[allow(clippy::needless_lifetimes)]
 pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,

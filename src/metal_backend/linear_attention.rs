@@ -2779,6 +2779,10 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "batched mirror of the resident dense linear-attn step"
     )]
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_linear_attn_resident_dense_buffers_rows<'encoder>(
         &self,
         encoder: &'encoder ComputeCommandEncoderRef,

@@ -366,6 +366,10 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "batched mirror of the MoE weights (router + experts + shared expert)"
     )]
+    // NOTE: The named lifetime binds the devtools stage hook. Without devtools
+    // clippy calls it needless, and only under some feature sets, so `expect`
+    // would be unfulfilled elsewhere.
+    #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_moe_shared_buffers_verify_rows<'encoder>(
         &self,
         encoder: &'encoder ComputeCommandEncoderRef,
