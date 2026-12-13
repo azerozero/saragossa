@@ -1273,10 +1273,12 @@ impl Qwen4ExpCheckpoint {
                             "linear_attn.in_proj_a"
                                 | "linear_attn.in_proj_b"
                                 | "mlp.shared_expert_gate"
+                                | "mlp.gate"
                         ) =>
                 {
                     // Decode retains its expanded f32 tensors. Only these
-                    // small projections need original u8/bf16 prefill copies.
+                    // projections, including a u8 router, need original
+                    // u8/bf16 prefill copies.
                     let cells = (*n as u64).saturating_mul((*words as u64).saturating_mul(4));
                     dense = dense.saturating_add(
                         cells.saturating_add((cells / gs as u64).saturating_mul(4)),
@@ -1533,6 +1535,34 @@ impl Qwen4ExpCheckpoint {
     }
 }
 
+/// Matrix calls of the Flash-Next row prefill, excluding gathers, dedicated
+/// HC kernels, PLE's single-row calls, the final mixer and MTP.
+#[cfg(gpu_metal)]
+pub(crate) fn prefill_int8_dense_projection(projection: &str, gs: usize, words: usize) -> bool {
+    match projection {
+        "linear_attn.in_proj_qkv"
+        | "linear_attn.in_proj_z"
+        | "linear_attn.in_proj_a"
+        | "linear_attn.in_proj_b"
+        | "linear_attn.out_proj"
+        | "self_attn.q_proj"
+        | "self_attn.k_proj"
+        | "self_attn.v_proj"
+        | "self_attn.o_proj"
+        | "self_attn.indexer.index_qk_proj"
+        | "mlp.gate"
+        | "mlp.shared_expert_gate"
+        | "mlp.shared_expert.gate_proj"
+        | "mlp.shared_expert.up_proj"
+        | "mlp.shared_expert.down_proj"
+        | "attn_hyper_connection.input_mix_weight_up"
+        | "mlp_hyper_connection.input_mix_weight_up" => true,
+        "attn_hyper_connection.input_mix_weight_down"
+        | "mlp_hyper_connection.input_mix_weight_down" => !(gs == 64 && words.is_multiple_of(8)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1547,6 +1577,57 @@ mod tests {
         let mut config = mini_config();
         edit(&mut config["text_config"]);
         Qwen4ExpConfig::from_json(&config)
+    }
+
+    #[cfg(all(gpu_metal, feature = "devtools"))]
+    #[test]
+    fn qwen4_dense_exact_payload_counts_u8_router() -> Result<()> {
+        use crate::runtime_flags::qwen4_int8::{with_mode, PrefillInt8};
+        let dst = converted_fixture();
+        let mut ckpt = Qwen4ExpCheckpoint::open(dst.path())?;
+        let base = Qwen4ExpCheckpoint::layer_prefix(0) + "mlp.gate";
+        let name = format!("{base}.weight");
+        // Header-only estimate: isolate a 256x2048 gs64 router without
+        // allocating or uploading its payload.
+        ckpt.index.retain(|key, _| key == &name);
+        let (_, entry) = ckpt
+            .index
+            .get_mut(&name)
+            .ok_or_else(|| cfg_err("fixture router missing"))?;
+        entry.dtype = Dtype::U32;
+        entry.shape = vec![256, 2048 / 4];
+        ckpt.overrides.insert(base.clone(), (8, 64));
+        for mode in [
+            PrefillInt8::AllExactG64Dx,
+            PrefillInt8::AllExactG64DxKeep,
+            PrefillInt8::AllExactG64DxKeepSink,
+        ] {
+            with_mode(mode, || {
+                assert_eq!(
+                    ckpt.prefill_int8_bytes("language_model.model.layers."),
+                    (0, 544 * 1024)
+                );
+            });
+        }
+        with_mode(PrefillInt8::Off, || {
+            assert_eq!(
+                ckpt.prefill_int8_bytes("language_model.model.layers."),
+                (0, 0)
+            );
+        });
+        let (_, entry) = ckpt
+            .index
+            .get_mut(&name)
+            .ok_or_else(|| cfg_err("fixture router missing"))?;
+        entry.dtype = Dtype::BF16;
+        entry.shape = vec![256, 2048];
+        with_mode(PrefillInt8::AllExactG64Dx, || {
+            assert_eq!(
+                ckpt.prefill_int8_bytes("language_model.model.layers."),
+                (0, 0)
+            );
+        });
+        Ok(())
     }
 
     #[test]
@@ -1785,33 +1866,5 @@ mod tests {
             Qwen4ExpCheckpoint::open(dst.path()).is_err(),
             "truncated MTP accepted"
         );
-    }
-}
-
-/// Matrix calls of the Flash-Next row prefill, excluding gathers, dedicated
-/// HC kernels, PLE's single-row calls, the final mixer and MTP.
-#[cfg(gpu_metal)]
-pub(crate) fn prefill_int8_dense_projection(projection: &str, gs: usize, words: usize) -> bool {
-    match projection {
-        "linear_attn.in_proj_qkv"
-        | "linear_attn.in_proj_z"
-        | "linear_attn.in_proj_a"
-        | "linear_attn.in_proj_b"
-        | "linear_attn.out_proj"
-        | "self_attn.q_proj"
-        | "self_attn.k_proj"
-        | "self_attn.v_proj"
-        | "self_attn.o_proj"
-        | "self_attn.indexer.index_qk_proj"
-        | "mlp.gate"
-        | "mlp.shared_expert_gate"
-        | "mlp.shared_expert.gate_proj"
-        | "mlp.shared_expert.up_proj"
-        | "mlp.shared_expert.down_proj"
-        | "attn_hyper_connection.input_mix_weight_up"
-        | "mlp_hyper_connection.input_mix_weight_up" => true,
-        "attn_hyper_connection.input_mix_weight_down"
-        | "mlp_hyper_connection.input_mix_weight_down" => !(gs == 64 && words.is_multiple_of(8)),
-        _ => false,
     }
 }

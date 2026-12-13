@@ -323,6 +323,7 @@ pub struct MetalExecutor {
     embed_gather_bf16_from_u32_f32: ComputePipelineState,
     embed_gather_affine_from_u32_f32: ComputePipelineState,
     swiglu_f32: ComputePipelineState,
+    swiglu_routed_f32: ComputePipelineState,
     geglu_tanh_f32: ComputePipelineState,
     split_q_gate_rows_f32: ComputePipelineState,
     attn_gate_rows_f32: ComputePipelineState,

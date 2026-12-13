@@ -542,6 +542,7 @@ impl MetalExecutor {
         let embed_gather_affine_from_u32_f32 =
             pipeline(&library, &device, "embed_gather_affine_from_u32_f32")?;
         let swiglu_f32 = pipeline(&library, &device, "swiglu_f32")?;
+        let swiglu_routed_f32 = pipeline(&library, &device, "swiglu_routed_f32")?;
         let geglu_tanh_f32 = pipeline(&library, &device, "geglu_tanh_f32")?;
         let split_q_gate_rows_f32 = pipeline(&library, &device, "split_q_gate_rows_f32")?;
         let attn_gate_rows_f32 = pipeline(&library, &device, "attn_gate_rows_f32")?;
@@ -1060,6 +1061,7 @@ impl MetalExecutor {
             embed_gather_bf16_from_u32_f32,
             embed_gather_affine_from_u32_f32,
             swiglu_f32,
+            swiglu_routed_f32,
             geglu_tanh_f32,
             split_q_gate_rows_f32,
             attn_gate_rows_f32,

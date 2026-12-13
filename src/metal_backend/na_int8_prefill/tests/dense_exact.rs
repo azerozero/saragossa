@@ -579,3 +579,90 @@ fn qwen4_int8_dense_exact_small_copy_bytes() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "Metal registration and mixed-group dispatch; GPU/CPU lock required"]
+fn qwen4_int8_dense_exact_mixed_group_aliases() -> TestResult {
+    with_mode(PrefillInt8::AllExactG64Dx, || -> TestResult {
+        let executor = MetalExecutor::new()?;
+        let k = 256;
+        let sources = [(64, 128), (48, 128), (32, 64), (32, 64)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (n, gs))| weight(n, k, 8, gs, i as u32 + 1))
+            .collect::<Result<Vec<_>>>()?;
+        let qkv = resident(&executor, &sources[0])?;
+        let z = resident(&executor, &sources[1])?;
+        let b = expanded(&executor, &sources[2])?;
+        let a = expanded(&executor, &sources[3])?;
+        let mut floats = Vec::new();
+        for source in &sources {
+            floats.extend_from_slice(source.dequantize()?.data());
+        }
+        let full = MetalLinearWeightBuffers::Dense {
+            rhs: executor.int8_upload(&floats)?,
+            rhs_bf16: None,
+            out_dim: 176,
+            in_dim: k,
+        };
+        executor.prepare_qwen4_int8_dense(
+            &sources,
+            &[(&qkv, 0), (&z, 64), (&b, 112), (&a, 144), (&full, 0)],
+        )?;
+        let cache = executor
+            .na_int8_weights
+            .lock()
+            .map_err(|_| "poisoned int8 cache")?;
+        let view = cache
+            .dense_exact
+            .get(&linear_key(&full)?.0)
+            .ok_or("missing full alias")?;
+        let groups: Vec<_> = view
+            .segments
+            .iter()
+            .map(|w| match w {
+                MetalLinearWeightBuffers::AffineQuantized { group_size, .. } => *group_size,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(groups, [128, 128, 64, 64]);
+        assert_eq!(cache.dense_bytes, 64 * k * (64 + 4) / 64);
+        drop(cache);
+        // The full alias must dispatch each segment with its own group kernel.
+        let x: Vec<_> = (0..3 * k).map(|i| (i % 19) as f32 / 64.0).collect();
+        let input = executor.int8_upload(&x)?;
+        let output = executor.int8_upload(&vec![f32::NAN; 3 * 176])?;
+        with_prefill(|| {
+            run(&executor, |encoder| {
+                executor
+                    .encode_matmul_weight_buffers(encoder, &input, 3, k, &full, &output, false)?;
+                Ok(())
+            })
+        })?;
+        let actual = read_shared::<f32>(&output, 0, 3 * 176)?;
+        let activations = cpu::g64::quantize(&x, 3, k)?;
+        let mut column = 0;
+        for source in &sources {
+            let scales = bf16_metadata(&source.scales_f32())?;
+            let biases = bf16_metadata(&source.biases_f32())?;
+            let weights = cpu::dense_exact::Weights {
+                packed: source.packed_data(),
+                scales: &scales,
+                biases: &biases,
+                n: source.shape()[0],
+                k,
+                gs: source.group_size(),
+            };
+            let reference = cpu::dense_exact::reference(&weights, &activations, 3)?;
+            for row in 0..3 {
+                compare(
+                    "mixed-group alias",
+                    &actual[row * 176 + column..row * 176 + column + weights.n],
+                    &reference.output[row * weights.n..(row + 1) * weights.n],
+                );
+            }
+            column += weights.n;
+        }
+        Ok(())
+    })
+}

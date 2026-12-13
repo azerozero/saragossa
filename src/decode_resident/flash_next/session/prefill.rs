@@ -94,8 +94,8 @@ const EXECUTOR_ROW_BYTES: u64 = 1 << 20;
 
 impl FlashNextSession {
     /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
-    /// [`EXECUTOR_ROW_BYTES`] per row.
-    fn row_prefill_bytes(&self, rows: usize) -> u64 {
+    /// [`EXECUTOR_ROW_BYTES`] per row, plus padded int8 routed scratch.
+    fn row_prefill_bytes(&self, rows: usize) -> Result<u64> {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
         let qsa_row: u64 = self.qsa_row_scratch().iter().map(|b| b.length()).sum();
@@ -107,8 +107,23 @@ impl FlashNextSession {
             + qsa_row
             + 2 * self.ple_state.bytes.length()
             + EXECUTOR_ROW_BYTES;
-        rows as u64 * per_row
-            + QsaRowsScratch::bytes(rows, self.qsa_dims, self.indexer_dims, self.capacity)
+        let base = rows as u64 * per_row
+            + QsaRowsScratch::bytes(rows, self.qsa_dims, self.indexer_dims, self.capacity);
+        let mode = crate::runtime_flags::qwen4_int8::mode();
+        let mut routed = 0_u64;
+        if rows > 1 && mode.moe() {
+            // Trunk layers share the checkpoint's MoE dimensions and reuse
+            // the same scratch keys; reserve their largest padded workspace.
+            for layer in &self.weights.layers {
+                routed = routed.max(layer.moe.int8_routed_scratch_bytes(
+                    rows,
+                    c.top_k,
+                    mode.activation_g64(),
+                )?);
+            }
+        }
+        base.checked_add(routed)
+            .ok_or_else(|| InferError::Dimension("int8 prefill budget overflow".into()))
     }
 
     /// Largest chunk from `rows` down to 16 whose [`Self::row_prefill_bytes`]
@@ -121,13 +136,13 @@ impl FlashNextSession {
         let guard = crate::memory_guard::process_memory_guard();
         while rows > 16
             && guard
-                .check_allocation(self.row_prefill_bytes(rows))
+                .check_allocation(self.row_prefill_bytes(rows)?)
                 .is_err()
         {
             rows /= 2;
         }
         guard
-            .check_allocation(self.row_prefill_bytes(rows))
+            .check_allocation(self.row_prefill_bytes(rows)?)
             .map_err(InferError::MemoryGuard)?;
         Ok(rows)
     }

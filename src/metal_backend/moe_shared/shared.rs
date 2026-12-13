@@ -483,19 +483,21 @@ impl MetalExecutor {
                 out_dim,
             )?;
             if let Some(mask) = sink {
-                self.encode_qwen4_sink_routed_original(
-                    encoder,
-                    owned_buffers,
-                    input_buffer,
-                    residual,
-                    output_buffer,
-                    rows,
-                    top_k,
-                    weights,
-                    &scratch,
-                    level,
-                    &mask,
-                )?;
+                super::super::na_int8_prefill::sink::without_int8(|| {
+                    self.encode_qwen4_sink_routed_original(
+                        encoder,
+                        owned_buffers,
+                        input_buffer,
+                        residual,
+                        output_buffer,
+                        rows,
+                        top_k,
+                        weights,
+                        &scratch,
+                        level,
+                        &mask,
+                    )
+                })?;
             }
             return Ok(());
         }
@@ -599,46 +601,16 @@ impl MetalExecutor {
                 checked_len(total_topk, inter_dim, "moe shared verify rows swiglu")?,
             )?;
         }
-        let projected_gate_dim = self.encode_matmul_weight_buffers(
+        self.encode_moe_shared_verify_rows_gate_up(
             encoder,
+            owned_buffers,
             input_buffer,
             rows,
             in_dim,
-            &weights.shared_gate,
-            &scratch.shared_gate,
-            false,
+            weights,
+            &scratch,
+            shared_inter_dim,
         )?;
-        if projected_gate_dim != 1 {
-            return Err(InferError::Dimension(format!(
-                "shared gate verify rows Metal outputs {projected_gate_dim}, expected 1"
-            )));
-        }
-        let shared_fused = rows <= crate::runtime_flags::moe_verify_shared_fused_max_rows()
-            && self.can_fuse_shared_gate_up_buffers(
-                &weights.shared_gate_proj,
-                &weights.shared_up_proj,
-            )
-            && self.encode_gate_up_swiglu_fast_buffers_rows(
-                encoder,
-                input_buffer,
-                &weights.shared_gate_proj,
-                &weights.shared_up_proj,
-                &scratch.shared_hidden,
-                rows,
-                in_dim,
-            )?;
-        if !shared_fused {
-            self.encode_moe_shared_rows_gate_up(
-                encoder,
-                owned_buffers,
-                input_buffer,
-                rows,
-                in_dim,
-                weights,
-                &scratch,
-                shared_inter_dim,
-            )?;
-        }
         let mut routed_phase = MoeRoutedSharedPhase {
             encoder,
             owned_buffers,
@@ -670,20 +642,14 @@ impl MetalExecutor {
         if !ordered_down {
             self.encode_moe_shared_routed_down_phase(&mut routed_phase)?;
         }
-        let projected_shared_down_dim = self.encode_matmul_weight_buffers(
+        self.encode_moe_shared_verify_rows_down(
             encoder,
-            &scratch.shared_hidden,
             rows,
+            weights,
+            &scratch,
             shared_inter_dim,
-            &weights.shared_down_proj,
-            &scratch.shared_down,
-            false,
+            out_dim,
         )?;
-        if projected_shared_down_dim != out_dim {
-            return Err(InferError::Dimension(format!(
-                "shared expert verify rows down outputs {projected_shared_down_dim}, expected {out_dim}"
-            )));
-        }
         self.encode_weighted_sum_add_grouped_topk_shared(
             encoder,
             &scratch.down,

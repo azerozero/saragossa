@@ -61,9 +61,9 @@ fn qwen4_int8_sink_mask_and_row_select_gpu() -> TestResult {
         let mask = mask.ok_or("missing sink mask")?;
         assert_eq!(read_shared::<u32>(&mask, 0, m)?, expected);
         let got = read_shared::<u32>(&output, 0, other.len())?;
-        for row in 0..m {
+        for (row, &selected) in expected.iter().enumerate().take(m) {
             let range = row * n..(row + 1) * n;
-            let expected_row = if expected[row] != 0 {
+            let expected_row = if selected != 0 {
                 &original[range.clone()]
             } else {
                 &other[range.clone()]

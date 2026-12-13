@@ -4,10 +4,6 @@ use super::*;
 impl MetalExecutor {
     /// Verification and other small row batches deliberately loop over GEMV.
     /// Row prefill intercepts these weights with W8A8 before reaching here.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Resident GEMV buffers and dimensions"
-    )]
     pub(super) fn encode_w8a16_rows(
         &self,
         encoder: &ComputeCommandEncoderRef,

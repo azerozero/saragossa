@@ -1,4 +1,6 @@
-//! Opt-in Flash-Next int8 modes. DenseReplace also replaces decode weights.
+//! Opt-in `SARAGOSSA_QWEN4_PREFILL_INT8` modes. The superseded `dense-replace`
+//! mode is not decode-exact: it replaces decode weights as well as prefill.
+//! All other modes retain the original decode weights.
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -8,6 +10,7 @@ pub(crate) enum PrefillInt8 {
     Moe,
     MoeExact,
     Dense,
+    /// Superseded; not decode-exact because the original affine weights are replaced.
     DenseReplace,
     All,
     AllExact,

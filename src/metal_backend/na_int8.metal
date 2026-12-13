@@ -6,6 +6,11 @@ using namespace metal;
 using namespace mpp;
 using NaInt8Vec8 = metal::vec<int8_t, 8>;
 
+// Host allocations use usize; promote before multiplying any device row stride.
+inline ulong na_int8_row_offset(uint row, uint width) {
+  return ulong(row) * ulong(width);
+}
+
 // One 256-thread group per row. K%64==0, finite f32 input.
 // Xsum uses ORIGINAL f32 values, sequential ascending j=0..63 in one lane
 // per group, with fast math disabled. This fixed order matches the CPU oracle
@@ -20,7 +25,7 @@ kernel void na_int8_quant_act_gs64(
   const uint K = mk.y;
   threadgroup float maxima[8];
   float mx = 0.0f;
-  for (uint j = lid; j < K; j += 256u) { mx = max(mx, fabs(X[row * K + j])); }
+  for (uint j = lid; j < K; j += 256u) { mx = max(mx, fabs(X[na_int8_row_offset(row, K) + j])); }
   mx = simd_max(mx);
   if (lane == 0u) { maxima[sg] = mx; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -30,15 +35,15 @@ kernel void na_int8_quant_act_gs64(
   if (lid == 0u) { sa[row] = scale; }
   for (uint j = lid; j < K; j += 256u) {
     // rint is round-to-nearest-even; round() is not the required tie rule.
-    Q[row * K + j] = scale == 0.0f ? int8_t(0)
-        : int8_t(clamp(rint(X[row * K + j] / scale), -127.0f, 127.0f));
+    Q[na_int8_row_offset(row, K) + j] = scale == 0.0f ? int8_t(0)
+        : int8_t(clamp(rint(X[na_int8_row_offset(row, K) + j] / scale), -127.0f, 127.0f));
   }
   for (uint g = lid; g < K / 64u; g += 256u) {
     float sum = 0.0f;
     // Do not unroll/reassociate this reduction.
     _Pragma("clang loop unroll(disable)")
-    for (uint j = 0; j < 64u; ++j) { sum += X[row * K + g * 64u + j]; }
-    Xsum[row * (K / 64u) + g] = sum;
+    for (uint j = 0; j < 64u; ++j) { sum += X[na_int8_row_offset(row, K) + g * 64u + j]; }
+    Xsum[ulong(row) * (K / 64u) + g] = sum;
   }
 }
 
@@ -48,9 +53,9 @@ inline float na_int8_w4_bias(device const ushort* biases, device const int8_t* k
     device const float* Xsum, float scale, uint n, uint m, uint G) {
   float bias = 0.0f;
   for (uint g = 0; g < G; ++g) {
-    const float sum = Xsum[m * G + g];
-    const float b = as_type<float>(uint(biases[n * G + g]) << 16u);
-    const float c = kg[n * G + g] < 0 ? 127.0f : -128.0f;
+    const float sum = Xsum[ulong(m) * G + g];
+    const float b = as_type<float>(uint(biases[ulong(n) * G + g]) << 16u);
+    const float c = kg[ulong(n) * G + g] < 0 ? 127.0f : -128.0f;
     bias = fma(fma(-scale, c, b), sum, bias);
   }
   return bias;
@@ -61,7 +66,7 @@ kernel void na_int8_add_bias_gs64(
     device const float* Xsum [[buffer(2)]], device const float* S [[buffer(3)]],
     constant uint3& mnk [[buffer(4)]], device const int8_t* kg [[buffer(5)]],
     uint i [[thread_position_in_grid]]) {
-  if (i < mnk.x * mnk.y) {
+  if (ulong(i) < ulong(mnk.x) * mnk.y) {
     C[i] += na_int8_w4_bias(biases, kg, Xsum, S[i % mnk.y], i % mnk.y, i / mnk.y, mnk.z / 64u);
   }
 }
@@ -96,14 +101,14 @@ kernel void na_int8_w4(
   for (uint g = 0; g < G; ++g) {
     for (uint v = lid; v < BM * 8u; v += SG * 32u) {
       const uint m = m0 + v / 8u;
-      At8[v] = m < M ? *((device const NaInt8Vec8*)(X + m * K + g * 64u + (v % 8u) * 8u)) : NaInt8Vec8(0);
+      At8[v] = m < M ? *((device const NaInt8Vec8*)(X + ulong(m) * K + g * 64u + (v % 8u) * 8u)) : NaInt8Vec8(0);
     }
     for (uint v = lid; v < BN * 8u; v += SG * 32u) {
       const uint n = n0 + v / 8u;
       NaInt8Vec8 values(0);
       if (n < N) {
-        const uint word = packed[n * (K / 8u) + g * 8u + v % 8u];
-        const int mult = int(kg[n * G + g]);
+        const uint word = packed[ulong(n) * (K / 8u) + g * 8u + v % 8u];
+        const int mult = int(kg[ulong(n) * G + g]);
         _Pragma("clang loop unroll(full)")
         for (uint j = 0; j < 8u; ++j) {
           values[j] = int8_t(mult * int((word >> (4u * j)) & 15u) + (mult < 0 ? 127 : -128));
@@ -122,11 +127,11 @@ kernel void na_int8_w4(
     auto ij = acc.get_multidimensional_index(i);
     const uint n = n0 + uint(ij[0]), m = m0 + uint(ij[1]);
     if (m >= M || n >= N) { continue; }
-    if (DEBUG) { core[m * N + n] = acc[i]; }
+    if (DEBUG) { core[ulong(m) * N + n] = acc[i]; }
     else {
       float bias = 0.0f;
       if (BIAS) { bias = na_int8_w4_bias(biases, kg, Xsum, S[n], n, m, G); }
-      C[m * N + n] = fma(S[n] * sa[m], float(acc[i]), bias);
+      C[ulong(m) * N + n] = fma(S[n] * sa[m], float(acc[i]), bias);
     }
   }
 }
@@ -166,10 +171,10 @@ kernel void na_int8_w4_device_a(
   if constexpr (GROUPED) {
     const uint expert = tile_expert[tgid.y];
     if (expert == 0xffffffffu) { return; }
-    packed += expert * N * (K / 8u);
-    kg += expert * N * G;
-    S += expert * N;
-    biases += expert * N * G;
+    packed += ulong(expert) * N * (K / 8u);
+    kg += ulong(expert) * N * G;
+    S += ulong(expert) * N;
+    biases += ulong(expert) * N * G;
   }
   constexpr bool BIAS = true;
   static_assert(BK % 64 == 0 && (WORDS == 1 || WORDS == 4));
@@ -193,8 +198,8 @@ kernel void na_int8_w4_device_a(
         int mult = 0;
         if (n < N) {
           // K and k0 are multiples of 64, j0 of 32: uint4 loads are aligned.
-          words = *((device const uint4*)(packed + n * (K / 8u) + (k0 + j0) / 8u));
-          mult = int(kg[n * G + (k0 + j0) / 64u]);
+          words = *((device const uint4*)(packed + ulong(n) * (K / 8u) + (k0 + j0) / 8u));
+          mult = int(kg[ulong(n) * G + (k0 + j0) / 64u]);
         }
         _Pragma("clang loop unroll(full)")
         for (uint word = 0; word < 4u; ++word) {
@@ -208,8 +213,8 @@ kernel void na_int8_w4_device_a(
       } else {
         NaInt8Vec8 values(0);
         if (n < N) {
-          const uint word = packed[n * (K / 8u) + (k0 + j0) / 8u];
-          const int mult = int(kg[n * G + (k0 + j0) / 64u]);
+          const uint word = packed[ulong(n) * (K / 8u) + (k0 + j0) / 8u];
+          const int mult = int(kg[ulong(n) * G + (k0 + j0) / 64u]);
           _Pragma("clang loop unroll(full)")
           for (uint j = 0; j < 8u; ++j) {
             values[j] = int8_t(mult * int((word >> (4u * j)) & 15u) + (mult < 0 ? 127 : -128));
@@ -232,11 +237,11 @@ kernel void na_int8_w4_device_a(
     if (m >= M || n >= N) { continue; }
     const uint out_row = SCATTER ? perm[m] : m;
     if (out_row == 0xffffffffu) { continue; }
-    if (DEBUG) { core[out_row * N + n] = acc[i]; }
+    if (DEBUG) { core[ulong(out_row) * N + n] = acc[i]; }
     else {
       float bias = 0.0f;
       if (BIAS) { bias = na_int8_w4_bias(biases, kg, Xsum, S[n], n, m, G); }
-      C[out_row * N + n] = fma(S[n] * sa[m], float(acc[i]), bias);
+      C[ulong(out_row) * N + n] = fma(S[n] * sa[m], float(acc[i]), bias);
     }
   }
 }
@@ -296,9 +301,9 @@ kernel void na_int8_w4_exact_device_a(
   if constexpr (GROUPED) {
     const uint expert = tile_expert[tgid.y];
     if (expert == 0xffffffffu) { return; }
-    packed += expert * N * (K / 8u);
-    scales += expert * N * G;
-    biases += expert * N * G;
+    packed += ulong(expert) * N * (K / 8u);
+    scales += ulong(expert) * N * G;
+    biases += ulong(expert) * N * G;
   }
   threadgroup NaInt8Vec8 Bt8[BN * BK / 8];
   threadgroup float St[BN * GROUPS];
@@ -329,7 +334,7 @@ kernel void na_int8_w4_exact_device_a(
       const uint j0 = (first_word % (BK / 8u)) * 8u;
       uint4 words(0);
       if (n < N) {
-        words = *((device const uint4*)(packed + n * (K / 8u) + (k0 + j0) / 8u));
+        words = *((device const uint4*)(packed + ulong(n) * (K / 8u) + (k0 + j0) / 8u));
       }
       _Pragma("clang loop unroll(full)")
       for (uint word = 0; word < 4u; ++word) {
@@ -343,7 +348,7 @@ kernel void na_int8_w4_exact_device_a(
     }
     for (uint v = lid; v < BN * GROUPS; v += SG * 32u) {
       const uint n = n0 + v / GROUPS, g = k0 / 64u + v % GROUPS;
-      St[v] = n < N ? as_type<float>(uint(scales[n * G + g]) << 16u) : 0.0f;
+      St[v] = n < N ? as_type<float>(uint(scales[ulong(n) * G + g]) << 16u) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto a0 = A.slice(int32_t(k0), int32_t(m0));
@@ -361,16 +366,19 @@ kernel void na_int8_w4_exact_device_a(
           if (m < M && n < N) {
             const uint out_row = SCATTER ? perm[m] : m;
             if (out_row != 0xffffffffu) {
-              core[(out_row * N + n) * G + k0 / 64u] = p0[i];
+              core[(ulong(out_row) * N + n) * G + k0 / 64u] = p0[i];
               if constexpr (GROUPS == 2) {
-                core[(out_row * N + n) * G + k0 / 64u + 1u] = p1[i];
+                core[(ulong(out_row) * N + n) * G + k0 / 64u + 1u] = p1[i];
               }
             }
           }
-        } else {
-          float acc_f32 = fma(St[col * GROUPS], float(p0[i]), as_type<float>(acc_bits[i]));
+        } else if (m < M && n < N) {
+          // Apply the activation scale before the weight scale multiplies the
+          // integer dot. The unscaled intermediate can overflow for a finite dot.
+          const float activation_scale = sa[m];
+          float acc_f32 = fma(St[col * GROUPS] * activation_scale, float(p0[i]), as_type<float>(acc_bits[i]));
           if constexpr (GROUPS == 2) {
-            acc_f32 = fma(St[col * GROUPS + 1u], float(p1[i]), acc_f32);
+            acc_f32 = fma(St[col * GROUPS + 1u] * activation_scale, float(p1[i]), acc_f32);
           }
           acc_bits[i] = as_type<int32_t>(acc_f32);
         }
@@ -391,11 +399,11 @@ kernel void na_int8_w4_exact_device_a(
       if (out_row == 0xffffffffu) { continue; }
       float bias = 0.0f;
       for (uint g = 0; g < G; ++g) {
-        const float s = as_type<float>(uint(scales[n * G + g]) << 16u);
-        const float b = as_type<float>(uint(biases[n * G + g]) << 16u);
-        bias = fma(fma(8.0f, s, b), Xsum[m * G + g], bias);
+        const float s = as_type<float>(uint(scales[ulong(n) * G + g]) << 16u);
+        const float b = as_type<float>(uint(biases[ulong(n) * G + g]) << 16u);
+        bias = fma(fma(8.0f, s, b), Xsum[ulong(m) * G + g], bias);
       }
-      C[out_row * N + n] = fma(sa[m], as_type<float>(acc_bits[i]), bias);
+      C[ulong(out_row) * N + n] = as_type<float>(acc_bits[i]) + bias;
     }
   }
 }
@@ -434,8 +442,8 @@ kernel void na_int8_w8(
     auto ij = acc.get_multidimensional_index(i);
     const int n = n0 + int(ij[0]), m = m0 + int(ij[1]);
     if (m >= M || n >= N) { continue; }
-    if (DEBUG) { core[m * N + n] = acc[i]; }
-    else { C[m * N + n] = (S[n] * sa[m]) * float(acc[i]); }
+    if (DEBUG) { core[ulong(m) * N + n] = acc[i]; }
+    else { C[ulong(m) * N + n] = (S[n] * sa[m]) * float(acc[i]); }
   }
 }
 #define W8(NAME, BM, BN, SG, DEBUG) \
@@ -467,7 +475,7 @@ kernel void na_int8_quant_rows(
   threadgroup float sums[128]; // K <= 8192, checked by the host.
   float mx = 0.0f;
   for (uint j = lid; j < K; j += 256u) {
-    if (valid) { mx = max(mx, fabs(X[source * K + j])); }
+    if (valid) { mx = max(mx, fabs(X[na_int8_row_offset(source, K) + j])); }
   }
   mx = simd_max(mx);
   if (lane == 0u) { maxima[sg] = mx; }
@@ -477,17 +485,17 @@ kernel void na_int8_quant_rows(
   const float scale = mx / 127.0f;
   if (lid == 0u) { sa[row] = scale; }
   for (uint j = lid; j < K; j += 256u) {
-    Q[row * K + j] = !valid || scale == 0.0f ? int8_t(0)
-        : int8_t(clamp(rint(X[source * K + j] / scale), -127.0f, 127.0f));
+    Q[na_int8_row_offset(row, K) + j] = !valid || scale == 0.0f ? int8_t(0)
+        : int8_t(clamp(rint(X[na_int8_row_offset(source, K) + j] / scale), -127.0f, 127.0f));
   }
   for (uint g = lid; g < G; g += 256u) {
     float sum = 0.0f;
     if (valid) {
       _Pragma("clang loop unroll(disable)")
-      for (uint j = 0u; j < 64u; ++j) { sum += X[source * K + g * 64u + j]; }
+      for (uint j = 0u; j < 64u; ++j) { sum += X[na_int8_row_offset(source, K) + g * 64u + j]; }
     }
     sums[g] = sum;
-    Xsum[row * G + g] = sum;
+    Xsum[ulong(row) * G + g] = sum;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (lid == 0u) {
@@ -515,9 +523,9 @@ kernel void na_int8_w4_exact_g64_device_a(
   if constexpr (GROUPED) {
     const uint expert = tile_expert[tgid.y];
     if (expert == 0xffffffffu) { return; }
-    packed += expert * N * (K / 8u);
-    scales += expert * N * G;
-    biases += expert * N * G;
+    packed += ulong(expert) * N * (K / 8u);
+    scales += ulong(expert) * N * G;
+    biases += ulong(expert) * N * G;
   }
   threadgroup NaInt8Vec8 Bt8[BN * BK / 8];
   threadgroup float St[BN * GROUPS];
@@ -548,7 +556,7 @@ kernel void na_int8_w4_exact_g64_device_a(
       const uint j0 = (first_word % (BK / 8u)) * 8u;
       uint4 words(0);
       if (n < N) {
-        words = *((device const uint4*)(packed + n * (K / 8u) + (k0 + j0) / 8u));
+        words = *((device const uint4*)(packed + ulong(n) * (K / 8u) + (k0 + j0) / 8u));
       }
       _Pragma("clang loop unroll(full)")
       for (uint word = 0; word < 4u; ++word) {
@@ -562,7 +570,7 @@ kernel void na_int8_w4_exact_g64_device_a(
     }
     for (uint v = lid; v < BN * GROUPS; v += SG * 32u) {
       const uint n = n0 + v / GROUPS, g = k0 / 64u + v % GROUPS;
-      St[v] = n < N ? as_type<float>(uint(scales[n * G + g]) << 16u) : 0.0f;
+      St[v] = n < N ? as_type<float>(uint(scales[ulong(n) * G + g]) << 16u) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto a0 = A.slice(int32_t(k0), int32_t(m0));
@@ -580,9 +588,9 @@ kernel void na_int8_w4_exact_g64_device_a(
           if (m < M && n < N) {
             const uint out_row = SCATTER ? perm[m] : m;
             if (out_row != 0xffffffffu) {
-              core[(out_row * N + n) * G + k0 / 64u] = p0[i];
+              core[(ulong(out_row) * N + n) * G + k0 / 64u] = p0[i];
               if constexpr (GROUPS == 2) {
-                core[(out_row * N + n) * G + k0 / 64u + 1u] = p1[i];
+                core[(ulong(out_row) * N + n) * G + k0 / 64u + 1u] = p1[i];
               }
             }
           }
@@ -590,9 +598,9 @@ kernel void na_int8_w4_exact_g64_device_a(
           // Ragged fragments have no activation scale row to read.
           if (m < M && n < N) {
             const uint g = k0 / 64u;
-            float acc_f32 = fma(St[col * GROUPS] * sa[m * G + g], float(p0[i]), as_type<float>(acc_bits[i]));
+            float acc_f32 = fma(St[col * GROUPS] * sa[ulong(m) * G + g], float(p0[i]), as_type<float>(acc_bits[i]));
             if constexpr (GROUPS == 2) {
-              acc_f32 = fma(St[col * GROUPS + 1u] * sa[m * G + g + 1u], float(p1[i]), acc_f32);
+              acc_f32 = fma(St[col * GROUPS + 1u] * sa[ulong(m) * G + g + 1u], float(p1[i]), acc_f32);
             }
             acc_bits[i] = as_type<int32_t>(acc_f32);
           }
@@ -614,11 +622,11 @@ kernel void na_int8_w4_exact_g64_device_a(
       if (out_row == 0xffffffffu) { continue; }
       float bias = 0.0f;
       for (uint g = 0; g < G; ++g) {
-        const float s = as_type<float>(uint(scales[n * G + g]) << 16u);
-        const float b = as_type<float>(uint(biases[n * G + g]) << 16u);
-        bias = fma(fma(8.0f, s, b), Xsum[m * G + g], bias);
+        const float s = as_type<float>(uint(scales[ulong(n) * G + g]) << 16u);
+        const float b = as_type<float>(uint(biases[ulong(n) * G + g]) << 16u);
+        bias = fma(fma(8.0f, s, b), Xsum[ulong(m) * G + g], bias);
       }
-      C[out_row * N + n] = as_type<float>(acc_bits[i]) + bias;
+      C[ulong(out_row) * N + n] = as_type<float>(acc_bits[i]) + bias;
     }
   }
 }
@@ -669,8 +677,8 @@ kernel void na_int8_w8_g64(
         auto ij = p.get_multidimensional_index(i);
         const int n = n0 + int(ij[0]), m = m0 + int(ij[1]);
         if (m < M && n < N) {
-          if constexpr (DEBUG) { core[(m * N + n) * G + g] = p[i]; }
-          else { acc_bits[i] = as_type<int32_t>(fma(sa[m * G + g], float(p[i]), as_type<float>(acc_bits[i]))); }
+          if constexpr (DEBUG) { core[(ulong(m) * N + n) * G + g] = p[i]; }
+          else { acc_bits[i] = as_type<int32_t>(fma(sa[ulong(m) * G + g], float(p[i]), as_type<float>(acc_bits[i]))); }
         }
       }
       p[i] = 0;
@@ -681,7 +689,7 @@ kernel void na_int8_w8_g64(
       if (!p.is_valid_element(i)) { continue; }
       auto ij = p.get_multidimensional_index(i);
       const int n = n0 + int(ij[0]), m = m0 + int(ij[1]);
-      if (m < M && n < N) { C[m * N + n] = S[n] * as_type<float>(acc_bits[i]); }
+      if (m < M && n < N) { C[ulong(m) * N + n] = S[n] * as_type<float>(acc_bits[i]); }
     }
   }
 }
@@ -709,20 +717,20 @@ kernel void na_int8_quant_rows_gs64(
   threadgroup float sums[128];
   for (uint g = sg; g < G; g += 8u) {
     const uint j = g * 64u + lane;
-    const float x0 = valid ? X[source * K + j] : 0.0f;
-    const float x1 = valid ? X[source * K + j + 32u] : 0.0f;
+    const float x0 = valid ? X[na_int8_row_offset(source, K) + j] : 0.0f;
+    const float x1 = valid ? X[na_int8_row_offset(source, K) + j + 32u] : 0.0f;
     const float scale = simd_max(max(fabs(x0), fabs(x1))) / 127.0f;
-    Q[row * K + j] = scale == 0.0f ? int8_t(0) : int8_t(clamp(rint(x0 / scale), -127.0f, 127.0f));
-    Q[row * K + j + 32u] = scale == 0.0f ? int8_t(0) : int8_t(clamp(rint(x1 / scale), -127.0f, 127.0f));
+    Q[na_int8_row_offset(row, K) + j] = scale == 0.0f ? int8_t(0) : int8_t(clamp(rint(x0 / scale), -127.0f, 127.0f));
+    Q[na_int8_row_offset(row, K) + j + 32u] = scale == 0.0f ? int8_t(0) : int8_t(clamp(rint(x1 / scale), -127.0f, 127.0f));
     if (lane == 0u) {
-      sa[row * G + g] = scale;
+      sa[ulong(row) * G + g] = scale;
       float sum = 0.0f;
       if (valid) {
         _Pragma("clang loop unroll(disable)")
-        for (uint t = 0u; t < 64u; ++t) { sum += X[source * K + g * 64u + t]; }
+        for (uint t = 0u; t < 64u; ++t) { sum += X[na_int8_row_offset(source, K) + g * 64u + t]; }
       }
       sums[g] = sum;
-      Xsum[row * G + g] = sum;
+      Xsum[ulong(row) * G + g] = sum;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -781,7 +789,7 @@ kernel void na_int8_w8_exact_g64_device_a(
       const uint j0 = (first_word % (BK / 4u)) * 4u;
       uint4 words(0);
       if (n < N) {
-        words = *((device const uint4*)(packed + n * (K / 4u) + (k0 + j0) / 4u));
+        words = *((device const uint4*)(packed + ulong(n) * (K / 4u) + (k0 + j0) / 4u));
       }
       _Pragma("clang loop unroll(full)")
       for (uint pair = 0; pair < 2u; ++pair) {
@@ -795,7 +803,7 @@ kernel void na_int8_w8_exact_g64_device_a(
     }
     for (uint v = lid; v < BN * GROUPS; v += SG * 32u) {
       const uint n = n0 + v / GROUPS, g = k0 / 64u + v % GROUPS;
-      St[v] = n < N ? as_type<float>(uint(scales[n * WG + g * 64u / GS]) << 16u) : 0.0f;
+      St[v] = n < N ? as_type<float>(uint(scales[ulong(n) * WG + g * 64u / GS]) << 16u) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     auto a0 = A.slice(int32_t(k0), int32_t(m0));
@@ -811,18 +819,18 @@ kernel void na_int8_w8_exact_g64_device_a(
         const uint col = uint(ij[0]), n = n0 + col, m = m0 + uint(ij[1]);
         if constexpr (DEBUG) {
           if (m < M && n < N) {
-            core[(m * N + n) * G + k0 / 64u] = p0[i];
+            core[(ulong(m) * N + n) * G + k0 / 64u] = p0[i];
             if constexpr (GROUPS == 2) {
-              core[(m * N + n) * G + k0 / 64u + 1u] = p1[i];
+              core[(ulong(m) * N + n) * G + k0 / 64u + 1u] = p1[i];
             }
           }
         } else {
           // Ragged fragments have no activation scale row to read.
           if (m < M && n < N) {
             const uint g = k0 / 64u;
-            float acc_f32 = fma(St[col * GROUPS] * sa[m * G + g], float(p0[i]), as_type<float>(acc_bits[i]));
+            float acc_f32 = fma(St[col * GROUPS] * sa[ulong(m) * G + g], float(p0[i]), as_type<float>(acc_bits[i]));
             if constexpr (GROUPS == 2) {
-              acc_f32 = fma(St[col * GROUPS + 1u] * sa[m * G + g + 1u], float(p1[i]), acc_f32);
+              acc_f32 = fma(St[col * GROUPS + 1u] * sa[ulong(m) * G + g + 1u], float(p1[i]), acc_f32);
             }
             acc_bits[i] = as_type<int32_t>(acc_f32);
           }
@@ -842,11 +850,11 @@ kernel void na_int8_w8_exact_g64_device_a(
       if (m >= M || n >= N) { continue; }
       float bias = 0.0f;
       for (uint g = 0; g < G; ++g) {
-        const float s = as_type<float>(uint(scales[n * WG + g * 64u / GS]) << 16u);
-        const float b = as_type<float>(uint(biases[n * WG + g * 64u / GS]) << 16u);
-        bias = fma(fma(128.0f, s, b), Xsum[m * G + g], bias);
+        const float s = as_type<float>(uint(scales[ulong(n) * WG + g * 64u / GS]) << 16u);
+        const float b = as_type<float>(uint(biases[ulong(n) * WG + g * 64u / GS]) << 16u);
+        bias = fma(fma(128.0f, s, b), Xsum[ulong(m) * G + g], bias);
       }
-      C[m * ldc + n] = as_type<float>(acc_bits[i]) + bias;
+      C[ulong(m) * ldc + n] = as_type<float>(acc_bits[i]) + bias;
     }
   }
 }

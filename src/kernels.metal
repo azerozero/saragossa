@@ -3424,6 +3424,23 @@ kernel void swiglu_f32(
     out[gid] = (g / (1.0f + exp(-g))) * up[gid];
 }
 
+// Routed int8 scratch has unwritten tiles and padding inside active tiles.
+// Keep swiglu_f32's expression and library math options for every valid cell.
+kernel void swiglu_routed_f32(
+    device const float* gate [[buffer(0)]],
+    device const float* up [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]],
+    device const uint* perm [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= dims.x || perm[gid / dims.y] == 0xffffffffu) {
+        return;
+    }
+    const float g = gate[gid];
+    out[gid] = (g / (1.0f + exp(-g))) * up[gid];
+}
+
 kernel void geglu_tanh_f32(
     device const float* gate [[buffer(0)]],
     device const float* up [[buffer(1)]],

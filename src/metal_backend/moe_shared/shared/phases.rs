@@ -613,3 +613,90 @@ impl MetalExecutor {
         Ok(())
     }
 }
+
+impl MetalExecutor {
+    /// Keep the flag-off verification fusion decision shared with sink replay.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Shared expert buffers and dimensions"
+    )]
+    pub(super) fn encode_moe_shared_verify_rows_gate_up(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        owned_buffers: &mut Vec<Buffer>,
+        input_buffer: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        weights: &MetalMoeSharedWeights,
+        scratch: &MoeSharedRowsScratch,
+        shared_inter_dim: usize,
+    ) -> Result<()> {
+        let projected_gate_dim = self.encode_matmul_weight_buffers(
+            encoder,
+            input_buffer,
+            rows,
+            in_dim,
+            &weights.shared_gate,
+            &scratch.shared_gate,
+            false,
+        )?;
+        if projected_gate_dim != 1 {
+            return Err(InferError::Dimension(format!(
+                "shared gate verify rows Metal outputs {projected_gate_dim}, expected 1"
+            )));
+        }
+        let shared_fused = rows <= crate::runtime_flags::moe_verify_shared_fused_max_rows()
+            && self.can_fuse_shared_gate_up_buffers(
+                &weights.shared_gate_proj,
+                &weights.shared_up_proj,
+            )
+            && self.encode_gate_up_swiglu_fast_buffers_rows(
+                encoder,
+                input_buffer,
+                &weights.shared_gate_proj,
+                &weights.shared_up_proj,
+                &scratch.shared_hidden,
+                rows,
+                in_dim,
+            )?;
+        if !shared_fused {
+            self.encode_moe_shared_rows_gate_up(
+                encoder,
+                owned_buffers,
+                input_buffer,
+                rows,
+                in_dim,
+                weights,
+                scratch,
+                shared_inter_dim,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn encode_moe_shared_verify_rows_down(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        rows: usize,
+        weights: &MetalMoeSharedWeights,
+        scratch: &MoeSharedRowsScratch,
+        shared_inter_dim: usize,
+        out_dim: usize,
+    ) -> Result<()> {
+        let projected_shared_down_dim = self.encode_matmul_weight_buffers(
+            encoder,
+            &scratch.shared_hidden,
+            rows,
+            shared_inter_dim,
+            &weights.shared_down_proj,
+            &scratch.shared_down,
+            false,
+        )?;
+        if projected_shared_down_dim != out_dim {
+            return Err(InferError::Dimension(format!(
+                "shared expert verify rows down outputs {projected_shared_down_dim}, expected {out_dim}"
+            )));
+        }
+        Ok(())
+    }
+}

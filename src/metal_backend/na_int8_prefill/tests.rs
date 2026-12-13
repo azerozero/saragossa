@@ -4,6 +4,7 @@ use crate::metal_backend::na_int8 as cpu;
 use crate::runtime_flags::qwen4_int8::with_mode;
 
 mod dense_exact;
+mod routed_padding;
 mod sink;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -286,15 +287,21 @@ fn download<T: bytemuck::Pod + Default>(
     read_shared(&target, 0, len)
 }
 
-fn weight(n: usize, k: usize, bits: usize, gs: usize, seed: u32) -> Result<AffineQuantizedTensor> {
+pub(super) fn weight(
+    n: usize,
+    k: usize,
+    bits: usize,
+    gs: usize,
+    seed: u32,
+) -> Result<AffineQuantizedTensor> {
     let packed = (0..n * k / (32 / bits))
         .map(|i| (i as u32 + seed).wrapping_mul(0x9e3779b9))
         .collect();
     let scales = (0..n * k / gs)
         .map(|g| match (g + seed as usize) % 5 {
             0 => 0.0,
-            1 => -0.00006103515625,
-            _ => 0.0001220703125,
+            1 => -6.103_515_6e-5,
+            _ => 1.220_703_1e-4,
         })
         .collect();
     AffineQuantizedTensor::new(
@@ -1413,5 +1420,49 @@ fn qwen4_int8_g64_real_weight_check() -> TestResult {
         }
     }
     eprintln!("G64_REAL_DENSE_COUNT,{matrices}");
+    Ok(())
+}
+
+#[test]
+fn qwen4_int8_dense_width_registration_limit() -> TestResult {
+    assert!(dense_activation_widths_supported(&[weight(
+        1, 8192, 8, 128, 1
+    )?])?);
+    assert!(!dense_activation_widths_supported(&[weight(
+        1, 10_240, 8, 128, 1
+    )?])?);
+    assert!(!dense_activation_widths_supported(&[
+        weight(1, 128, 8, 64, 1)?,
+        weight(1, 10_240, 8, 128, 2)?,
+    ])?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal registration only; GPU/CPU lock required"]
+fn qwen4_int8_dense_wide_matrix_keeps_original() -> TestResult {
+    for selected in [
+        PrefillInt8::Dense,
+        PrefillInt8::AllExactG64,
+        PrefillInt8::AllExactG64Dx,
+    ] {
+        with_mode(selected, || -> TestResult {
+            let executor = MetalExecutor::new()?;
+            let source = weight(1, 10_240, 8, 128, 1)?;
+            let target = executor.resolve_linear_weight_buffers(
+                &LinearWeight::AffineQuantized(source.clone()),
+                "int8_wide_original",
+            )?;
+            executor.prepare_qwen4_int8_dense(&[source], &[(&target, 0)])?;
+            assert_eq!(executor.qwen4_int8_extra_bytes()?, (0, 0));
+            let cache = executor
+                .na_int8_weights
+                .lock()
+                .map_err(|_| "poisoned int8 cache")?;
+            assert!(cache.dense.is_empty());
+            assert!(cache.dense_exact.is_empty());
+            Ok(())
+        })?;
+    }
     Ok(())
 }

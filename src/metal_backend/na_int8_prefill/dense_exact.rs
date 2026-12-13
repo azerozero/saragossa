@@ -82,6 +82,43 @@ pub(super) fn kernel(gs: usize, k: usize, core: bool) -> Result<&'static str> {
     }
 }
 
+/// Each source chooses its own supported group kernel; aliases may span them.
+fn source_layout(sources: &[AffineQuantizedTensor]) -> Result<(usize, usize)> {
+    let first = sources
+        .first()
+        .ok_or_else(|| InferError::Dimension("dense-exact has no sources".into()))?;
+    let [_, width] = first.shape() else {
+        return Err(InferError::Dimension(
+            "dense-exact source must be a matrix".into(),
+        ));
+    };
+    let mut rows = 0_usize;
+    for source in sources {
+        let [n, k] = source.shape() else {
+            return Err(InferError::Dimension(
+                "dense-exact source must be a matrix".into(),
+            ));
+        };
+        if source.bits() != 8
+            || *n == 0
+            || *k == 0
+            || *k > 8192
+            || !matches!(source.group_size(), 64 | 128)
+            || !k.is_multiple_of(source.group_size())
+            || k != width
+        {
+            return Err(InferError::Dimension(
+                "dense-exact concatenation format mismatch".into(),
+            ));
+        }
+        kernel(source.group_size(), *k, false)?;
+        rows = rows
+            .checked_add(*n)
+            .ok_or_else(|| InferError::Dimension("dense-exact rows overflow".into()))?;
+    }
+    Ok((*width, rows))
+}
+
 impl MetalExecutor {
     pub(super) fn prepare_qwen4_dense_exact(
         &self,
@@ -91,51 +128,25 @@ impl MetalExecutor {
         if aliases.is_empty() {
             return Ok(());
         }
-        let first = sources
-            .first()
-            .ok_or_else(|| InferError::Dimension("dense-exact has no sources".into()))?;
-        let [_, width] = first.shape() else {
-            return Err(InferError::Dimension(
-                "dense-exact source must be a matrix".into(),
-            ));
-        };
-        let mut rows = 0_usize;
-        for source in sources {
-            let [n, k] = source.shape() else {
-                return Err(InferError::Dimension(
-                    "dense-exact source must be a matrix".into(),
-                ));
-            };
-            if source.bits() != 8
-                || *n == 0
-                || *k == 0
-                || *k > 8192
-                || !matches!(source.group_size(), 64 | 128)
-                || !k.is_multiple_of(source.group_size())
-                || k != width
-                || source.group_size() != first.group_size()
-            {
-                return Err(InferError::Dimension(
-                    "dense-exact concatenation format mismatch".into(),
-                ));
-            }
-            rows = rows
-                .checked_add(*n)
-                .ok_or_else(|| InferError::Dimension("dense-exact rows overflow".into()))?;
-        }
+        let (width, rows) = source_layout(sources)?;
         for &(target, row) in aliases {
             let (_, _, n, k) = linear_key(target)?;
-            if n == 0 || k != *width || row.checked_add(n).is_none_or(|end| end > rows) {
+            if n == 0 || k != width || row.checked_add(n).is_none_or(|end| end > rows) {
                 return Err(InferError::Dimension(
                     "dense-exact alias shape mismatch".into(),
                 ));
             }
             if let MetalLinearWeightBuffers::AffineQuantized { group_size, .. } = target {
                 validate(target)?;
-                if *group_size != first.group_size() {
-                    return Err(InferError::Dimension(
-                        "dense-exact alias group mismatch".into(),
-                    ));
+                let mut start = 0;
+                for source in sources {
+                    let end = start + source.shape()[0];
+                    if row < end && start < row + n && *group_size != source.group_size() {
+                        return Err(InferError::Dimension(
+                            "dense-exact alias group mismatch".into(),
+                        ));
+                    }
+                    start = end;
                 }
             }
         }
@@ -148,8 +159,16 @@ impl MetalExecutor {
             let n = source.shape()[0];
             let mut resident = None;
             for &(target, start) in aliases {
-                if let MetalLinearWeightBuffers::AffineQuantized { out_dim, .. } = target {
-                    if start <= row && row + n <= start + out_dim {
+                if let MetalLinearWeightBuffers::AffineQuantized {
+                    out_dim,
+                    group_size,
+                    ..
+                } = target
+                {
+                    if *group_size == source.group_size()
+                        && start <= row
+                        && row + n <= start + out_dim
+                    {
                         resident = Some(resident_rows(target, row - start, n)?);
                         break;
                     }
@@ -159,7 +178,7 @@ impl MetalExecutor {
                 Some(weight) => weight,
                 None => {
                     let weight = self.upload_dense_exact_source(source)?;
-                    let cells = checked_len(n, *width, "dense-exact copy cells")?;
+                    let cells = checked_len(n, width, "dense-exact copy cells")?;
                     let metadata =
                         checked_len(cells / source.group_size(), 4, "dense-exact copy metadata")?;
                     bytes = bytes
@@ -445,4 +464,21 @@ fn resident_rows(
         *rows = n;
     }
     Ok(alias)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_dense_exact_source_layout_accepts_mixed_groups() -> Result<()> {
+        let sources = [(64, 128), (48, 128), (32, 64), (32, 64)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (n, gs))| super::super::tests::weight(n, 256, 8, gs, i as u32))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(source_layout(&sources)?, (256, 176));
+        assert_ne!(kernel(64, 256, false)?, kernel(128, 256, false)?);
+        Ok(())
+    }
 }

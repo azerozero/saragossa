@@ -139,34 +139,58 @@ impl MetalExecutor {
             MTLSize::new(256, 1, 1),
         );
         post_dispatch_barrier_buffers(encoder, &[&pieces, &sums, &rscale]);
-        // `uint3` takes 16 bytes in MSL.
-        let mnk = [
-            checked_u32(batch, "na_exact batch")?,
-            checked_u32(out_dim, "na_exact out_dim")?,
-            checked_u32(in_dim, "na_exact in_dim")?,
-            0,
-        ];
-        encoder.set_compute_pipeline_state(&gemm);
-        encoder.set_buffer(0, Some(&pieces), 0);
-        encoder.set_buffer(1, Some(packed_buffer), packed_offset);
-        encoder.set_buffer(2, Some(scales_buffer), scales_offset);
-        encoder.set_buffer(3, Some(biases_buffer), biases_offset);
-        encoder.set_buffer(4, Some(output_buffer), 0);
-        encoder.set_bytes(5, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
-        encoder.set_buffer(6, Some(&sums), 0);
-        encoder.set_buffer(7, Some(&rscale), 0);
-        trace_dispatch_path("gemm_nax_qb_exact", batch, out_dim, in_dim);
-        profile_dispatch();
-        encoder.dispatch_thread_groups(
-            MTLSize::new(
-                checked_nsuint(batch.div_ceil(64), "na_exact batch tiles")?,
-                checked_nsuint(out_dim / 64, "na_exact out tiles")?,
-                1,
-            ),
-            MTLSize::new(256, 1, 1),
+        encode_na_exact_gemm(
+            encoder,
+            &gemm,
+            [
+                (&pieces, 0),
+                (packed_buffer, packed_offset),
+                (scales_buffer, scales_offset),
+                (biases_buffer, biases_offset),
+                (output_buffer, 0),
+                (&sums, 0),
+                (&rscale, 0),
+            ],
+            [
+                checked_u32(batch, "na_exact batch")?,
+                checked_u32(out_dim, "na_exact out_dim")?,
+                checked_u32(in_dim, "na_exact in_dim")?,
+            ],
         );
-        // The pooled pieces/sums/rscale are rewritten by the next exact matmul.
-        post_dispatch_barrier_buffers(encoder, &[output_buffer, &pieces, &sums, &rscale]);
         Ok(())
     }
+}
+
+/// Shared by production and the S1 control, including its GEMM-only cell.
+/// Shapes have already passed the exact kernel's dimension checks.
+pub(super) fn encode_na_exact_gemm(
+    encoder: &ComputeCommandEncoderRef,
+    gemm: &ComputePipelineState,
+    buffers: [(&BufferRef, NSUInteger); 7],
+    shape: [u32; 3],
+) {
+    let [batch, out_dim, in_dim] = shape;
+    // `uint3` takes 16 bytes in MSL. Sums/rscale follow the shape at slot 5.
+    let mnk = [batch, out_dim, in_dim, 0];
+    encoder.set_compute_pipeline_state(gemm);
+    for (slot, (buffer, offset)) in [0, 1, 2, 3, 4, 6, 7].into_iter().zip(buffers) {
+        encoder.set_buffer(slot, Some(buffer), offset);
+    }
+    encoder.set_bytes(5, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
+    trace_dispatch_path(
+        "gemm_nax_qb_exact",
+        batch as usize,
+        out_dim as usize,
+        in_dim as usize,
+    );
+    profile_dispatch();
+    encoder.dispatch_thread_groups(
+        MTLSize::new(u64::from(batch).div_ceil(64), u64::from(out_dim) / 64, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    // The pooled pieces/sums/rscale are rewritten by the next exact matmul.
+    post_dispatch_barrier_buffers(
+        encoder,
+        &[buffers[4].0, buffers[0].0, buffers[5].0, buffers[6].0],
+    );
 }

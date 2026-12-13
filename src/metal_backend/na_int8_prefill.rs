@@ -5,6 +5,7 @@ use super::*;
 use crate::runtime_flags::qwen4_int8::{mode, PrefillInt8};
 
 mod dense_exact;
+mod scratch;
 pub(crate) mod sink;
 
 thread_local! {
@@ -133,6 +134,21 @@ fn read_shared<T: bytemuck::Pod>(buffer: &BufferRef, offset: u64, len: usize) ->
     .to_vec())
 }
 
+/// Keep unsupported activation widths on the original matmul path at load.
+fn dense_activation_widths_supported(sources: &[AffineQuantizedTensor]) -> Result<bool> {
+    for source in sources {
+        let [_, k] = source.shape() else {
+            return Err(InferError::Dimension(
+                "int8 dense source must be a matrix".into(),
+            ));
+        };
+        if *k == 0 || !k.is_multiple_of(64) || *k > 8192 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl MetalExecutor {
     pub(crate) fn resolve_qwen4_replaced_moe(
         &self,
@@ -245,7 +261,10 @@ impl MetalExecutor {
         if !mode().dense() || mode().replaces_dense() {
             return Ok(());
         }
-        if sources.iter().any(|w| w.bits() != 8) {
+        if sources.iter().any(|w| w.bits() != 8)
+            || !dense_activation_widths_supported(sources)?
+            || aliases.is_empty()
+        {
             return Ok(());
         }
         if mode().dense_exact() {
@@ -429,15 +448,13 @@ impl MetalExecutor {
                 "int8 activations require M>0, K%64=0, K<=8192".into(),
             ));
         }
-        let cells = checked_len(m, k, "int8 activations")?;
-        // The u32 pool provides aligned bytes without introducing another
-        // scratch element type. Four int8 elements occupy one u32 element.
-        let q = self.private_u32_buffer(cells.div_ceil(4), "int8_activation_q")?;
         let g64 = PREFILL.with(|v| v.get().activation_g64());
-        let scales =
-            self.private_f32_buffer(if g64 { cells / 64 } else { m }, "int8_activation_scales")?;
-        let sums = self.private_f32_buffer(cells / 64, "int8_activation_sums")?;
-        let totals = self.private_f32_buffer(m, "int8_activation_totals")?;
+        let layout = scratch::ActivationScratch::new(m, k, g64)?;
+        // Four int8 elements occupy one aligned u32 scratch element.
+        let q = self.private_u32_buffer(layout.q_words, "int8_activation_q")?;
+        let scales = self.private_f32_buffer(layout.scales, "int8_activation_scales")?;
+        let sums = self.private_f32_buffer(layout.sums, "int8_activation_sums")?;
+        let totals = self.private_f32_buffer(layout.totals, "int8_activation_totals")?;
         let p = self.na_int8_pipeline(if g64 {
             "na_int8_quant_rows_gs64"
         } else {
@@ -660,6 +677,40 @@ impl MetalExecutor {
         Ok(())
     }
 
+    /// Padding is never read or written; valid cells use the original SwiGLU
+    /// expression compiled in the same library with the same math options.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Routed scratch buffers and shape"
+    )]
+    fn encode_int8_routed_swiglu(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        gate: &BufferRef,
+        up: &BufferRef,
+        hidden: &BufferRef,
+        perm: &BufferRef,
+        rows: usize,
+        width: usize,
+    ) -> Result<()> {
+        if width == 0 {
+            return Err(InferError::Dimension("int8 SwiGLU width is zero".into()));
+        }
+        let cells = checked_len(rows, width, "int8 SwiGLU cells")?;
+        let dims = [
+            checked_u32(cells, "int8 SwiGLU cells")?,
+            checked_u32(width, "int8 SwiGLU width")?,
+        ];
+        encoder.set_compute_pipeline_state(&self.swiglu_routed_f32);
+        encoder.set_buffer(0, Some(gate), 0);
+        encoder.set_buffer(1, Some(up), 0);
+        encoder.set_buffer(2, Some(hidden), 0);
+        set_u32_bytes(encoder, 3, &dims, "int8 SwiGLU dimensions")?;
+        encoder.set_buffer(4, Some(perm), 0);
+        trace_dispatch_path("swiglu_routed_f32", cells, 1, 0);
+        self.dispatch_1d(encoder, &self.swiglu_routed_f32, cells)
+    }
+
     /// Keep the route's slot numbering for the existing weighted reduction.
     /// Padding is per expert and grouping is GPU-only, with no route readback.
     #[expect(
@@ -669,7 +720,7 @@ impl MetalExecutor {
     pub(super) fn encode_qwen4_int8_routed(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        owned: &mut Vec<Buffer>,
+        _owned: &mut Vec<Buffer>,
         input: &BufferRef,
         indices: &BufferRef,
         output: &BufferRef,
@@ -680,13 +731,15 @@ impl MetalExecutor {
     ) -> Result<()> {
         let _barriers = install_dispatch_barrier_scope();
         let w = &weights.stacked;
-        let total = checked_len(rows, top_k, "int8 routed slots")?;
-        let experts = w.gate.experts;
-        let tiles = total
-            .div_ceil(64)
-            .checked_add(experts)
-            .ok_or_else(|| InferError::Dimension("int8 routing tiles overflow".into()))?;
-        let m = checked_len(tiles, 64, "int8 padded rows")?;
+        let layout = scratch::RoutedScratch::new(
+            rows,
+            top_k,
+            w.gate.experts,
+            w.gate.in_dim,
+            w.gate.out_dim,
+            PREFILL.with(|v| v.get().activation_g64()),
+        )?;
+        let (total, experts, tiles, m) = (layout.total, layout.experts, layout.tiles, layout.rows);
         let counts = self.private_u32_buffer(experts, "int8_route_counts")?;
         let offsets = self.private_u32_buffer(experts, "int8_route_offsets")?;
         let cursor = self.private_u32_buffer(experts, "int8_route_cursor")?;
@@ -713,7 +766,7 @@ impl MetalExecutor {
             w.gate.in_dim,
             Some((&perm, top_k, false)),
         )?;
-        let cells = checked_len(m, w.gate.out_dim, "int8 expert hidden")?;
+        let cells = layout.hidden_cells;
         let gate = self.private_f32_buffer(cells, "int8_expert_gate")?;
         let up = self.private_f32_buffer(cells, "int8_expert_up")?;
         let hidden = self.private_f32_buffer(cells, "int8_expert_hidden")?;
@@ -755,7 +808,7 @@ impl MetalExecutor {
                 scatter: false,
             },
         )?;
-        self.encode_swiglu(encoder, owned, &gate, &up, &hidden, cells)?;
+        self.encode_int8_routed_swiglu(encoder, &gate, &up, &hidden, &perm, m, w.gate.out_dim)?;
         let h = self.int8_activations(
             encoder,
             &hidden,
@@ -794,6 +847,18 @@ struct Int8Activations {
 }
 
 impl MetalMoeSharedWeights {
+    /// Additional padded scratch that the row-prefill guard must reserve.
+    pub(crate) fn int8_routed_scratch_bytes(
+        &self,
+        rows: usize,
+        top_k: usize,
+        g64: bool,
+    ) -> Result<u64> {
+        let gate = &self.stacked.gate;
+        scratch::RoutedScratch::new(rows, top_k, gate.experts, gate.in_dim, gate.out_dim, g64)?
+            .bytes()
+    }
+
     pub(crate) fn int8_dense_targets(&self) -> [&MetalLinearWeightBuffers; 5] {
         [
             &self.router,

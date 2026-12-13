@@ -1,5 +1,5 @@
-//! Reuse the already computed route and shared expert; replace only routed
-//! results, after the same weighted combine as the original row path.
+//! Reuse the route, but replay both routed and shared experts with int8
+//! disabled before applying the flag-off combine to selected sink rows.
 use super::*;
 
 impl MetalExecutor {
@@ -23,6 +23,9 @@ impl MetalExecutor {
     ) -> Result<()> {
         let _barriers = install_dispatch_barrier_scope();
         let w = &weights.stacked;
+        let shared_inter = self
+            .check_moe_shared_buffer_shapes(w.gate.in_dim, weights, top_k)?
+            .shared_inter_dim;
         let slots = checked_len(rows, top_k, "sink routed slots")?;
         let coop = crate::runtime_flags::qwen4_int8::prefill_coop_enabled()
             && self.shared_rows_coop_ready(weights);
@@ -107,6 +110,40 @@ impl MetalExecutor {
             if !ordered_down {
                 self.encode_moe_shared_routed_down_phase(&mut phase)?;
             }
+        }
+        // Shared activations from the int8 pass may use a different reduction
+        // order. Replay the original fusion decision as well as its projections.
+        if coop || level <= 1 {
+            self.encode_moe_shared_rows_expert_phase(
+                encoder,
+                owned,
+                input,
+                rows,
+                w.gate.in_dim,
+                weights,
+                scratch,
+                shared_inter,
+                w.down.out_dim,
+            )?;
+        } else {
+            self.encode_moe_shared_verify_rows_gate_up(
+                encoder,
+                owned,
+                input,
+                rows,
+                w.gate.in_dim,
+                weights,
+                scratch,
+                shared_inter,
+            )?;
+            self.encode_moe_shared_verify_rows_down(
+                encoder,
+                rows,
+                weights,
+                scratch,
+                shared_inter,
+                w.down.out_dim,
+            )?;
         }
         let original = self.private_f32_buffer(
             checked_len(rows, w.down.out_dim, "sink routed combined")?,

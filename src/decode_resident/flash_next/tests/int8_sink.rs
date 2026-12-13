@@ -82,3 +82,35 @@ fn qwen4_int8_sink_all_ratio_rows_byte_equal_off() -> DiagResult {
         PrefillInt8::Off,
     )
 }
+
+/// Run in a fresh test process with
+/// SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS=64,
+/// SARAGOSSA_RUST_FUSED_SHARED_GATE_UP_U8=1,
+/// SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=1,
+/// SARAGOSSA_RUST_MOE_VERIFY_TAIL=2 and SARAGOSSA_QWEN4_PREFILL_COOP=0.
+/// These dispatch flags are frozen by OnceLock; setting them after startup
+/// cannot make this regression exercise the fused flag-off shared expert.
+#[test]
+#[ignore = "real weights and prompt ids; fused shared env flags above; GPU/CPU lock required"]
+fn qwen4_int8_sink_all_ratio_rows_fused_shared_byte_equal_off() -> DiagResult {
+    assert!(
+        diag_ids()?.len() >= 35,
+        "regression needs a full 32-row chunk"
+    );
+    assert!(crate::runtime_flags::moe_verify_shared_fused_max_rows() >= 32);
+    assert_eq!(crate::runtime_flags::moe_verify_tail_level(), 2);
+    assert!(!crate::runtime_flags::qwen4_int8::prefill_coop_enabled());
+    for flag in [
+        "SARAGOSSA_RUST_FUSED_SHARED_GATE_UP_U8",
+        "SARAGOSSA_RUST_FUSED_SHARED_GATE_UP",
+    ] {
+        assert_eq!(crate::runtime_flags::env_var(flag).as_deref(), Some("1"));
+    }
+    compare_endpoint(
+        SinkSettings {
+            n0: 0,
+            theta: f32::MIN_POSITIVE,
+        },
+        PrefillInt8::Off,
+    )
+}

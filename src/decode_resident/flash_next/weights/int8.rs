@@ -70,25 +70,43 @@ fn dense_copy(
     Ok(())
 }
 
+/// A mixed alias stays on its original path if any segment is not u8.
+fn complete_alias_row(offsets: &[Option<usize>]) -> Option<usize> {
+    if offsets.iter().all(Option::is_some) {
+        offsets.first().copied().flatten()
+    } else {
+        None
+    }
+}
+
 fn pair_aliases<'a>(
     pair: &'a MetalLinearAttnResidentPairWeights,
-    first: usize,
-    second: usize,
+    offsets: &[Option<usize>; 2],
     aliases: &mut Vec<(&'a MetalLinearWeightBuffers, usize)>,
 ) {
     match pair {
-        MetalLinearAttnResidentPairWeights::Concat(w) => aliases.push((w, first)),
+        MetalLinearAttnResidentPairWeights::Concat(w) => {
+            if let Some(row) = complete_alias_row(offsets) {
+                aliases.push((w, row));
+            }
+        }
         MetalLinearAttnResidentPairWeights::Split {
             first: a,
             second: b,
         } => {
-            aliases.push((a, first));
-            aliases.push((b, second));
+            if let Some(first) = offsets[0] {
+                aliases.push((a, first));
+            }
+            if let Some(second) = offsets[1] {
+                aliases.push((b, second));
+            }
         }
     }
 }
 
 impl FlashNextWeights {
+    /// Superseded dense-replace is not decode-exact: replacing affine weights
+    /// changes decode as well as prefill. Its conversion numerics are retained.
     /// Only the established dense scope in trunk layers is replaced. Final
     /// mixer, PLE, dedicated HC-down and MTP-only matrices keep their formats.
     pub(super) fn resolve_dense(
@@ -121,6 +139,8 @@ impl FlashNextWeights {
         executor.resolve_linear_weight_buffers(&LinearWeight::AffineQuantized(source), label)
     }
 
+    /// Superseded, not decode-exact. Float DeltaNet projections are rejected
+    /// with a Config error; other modes retain their original float path.
     /// No affine/concat upload occurs on this branch. Split projections use
     /// the existing generic DeltaNet dispatch, including drafting/verify.
     pub(super) fn deltanet_replaced(
@@ -258,34 +278,36 @@ impl FlashNextWeights {
                 }
             }
             MixerWeights::Linear(w) => {
+                let names = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"];
                 let mut sources = Vec::new();
-                for name in ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"] {
+                let mut offsets = [None; 4];
+                let mut source_rows = 0_usize;
+                for (index, name) in names.iter().enumerate() {
                     if mode.keeps_dense_projection(&format!("linear_attn.{name}")) {
                         continue;
                     }
                     if let Some(source) =
                         ckpt.prefill_int8_dense_source(&format!("{prefix}linear_attn.{name}"))?
                     {
+                        offsets[index] = Some(source_rows);
+                        source_rows =
+                            source_rows.checked_add(source.shape()[0]).ok_or_else(|| {
+                                InferError::Dimension("int8 DeltaNet source rows overflow".into())
+                            })?;
                         sources.push(source);
                     }
                 }
                 if !sources.is_empty() {
-                    if sources.len() != 4 {
-                        return Err(InferError::Config(
-                            "int8 DeltaNet requires all four input projections in u8".into(),
-                        ));
-                    }
-                    let qkv = sources[0].shape()[0];
-                    let z = sources[1].shape()[0];
-                    let b = sources[2].shape()[0];
                     let mut aliases = Vec::new();
-                    pair_aliases(&w.qkv_z, 0, qkv, &mut aliases);
-                    pair_aliases(&w.beta_gate, qkv + z, qkv + z + b, &mut aliases);
-                    if let Some(full) = &w.full {
-                        aliases.push((&full.in_proj, 0));
+                    pair_aliases(&w.qkv_z, &[offsets[0], offsets[1]], &mut aliases);
+                    pair_aliases(&w.beta_gate, &[offsets[2], offsets[3]], &mut aliases);
+                    if let (Some(full), Some(row)) = (&w.full, complete_alias_row(&offsets)) {
+                        aliases.push((&full.in_proj, row));
                     }
-                    if let Some(zbg) = &w.z_beta_gate {
-                        aliases.push((zbg, qkv));
+                    if let (Some(zbg), Some(row)) =
+                        (&w.z_beta_gate, complete_alias_row(&offsets[1..]))
+                    {
+                        aliases.push((zbg, row));
                     }
                     executor.prepare_qwen4_int8_dense_projection(
                         "linear_attn.in_proj_qkv",
@@ -294,8 +316,12 @@ impl FlashNextWeights {
                     )?;
                     #[cfg(test)]
                     {
-                        let names = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"]
-                            .map(|name| format!("{prefix}linear_attn.{name}"));
+                        let names: Vec<_> = names
+                            .iter()
+                            .zip(offsets)
+                            .filter(|(_, row)| row.is_some())
+                            .map(|(name, _)| format!("{prefix}linear_attn.{name}"))
+                            .collect();
                         let named: Vec<_> = names
                             .iter()
                             .zip(&sources)
@@ -327,5 +353,24 @@ impl FlashNextWeights {
             dense_copy(executor, ckpt, &format!("{prefix}mlp.{name}"), target)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_int8_deltanet_float_segments_keep_original_aliases() {
+        // Converter layout: qkv/z are u8; b/a remain floats.
+        let mixed = [Some(0), Some(64), None, None];
+        assert_eq!(complete_alias_row(&mixed[..2]), Some(0));
+        assert_eq!(complete_alias_row(&mixed[2..]), None);
+        assert_eq!(complete_alias_row(&mixed[1..]), None);
+        assert_eq!(complete_alias_row(&mixed), None);
+        let quantized = [Some(0), Some(64), Some(112), Some(144)];
+        assert_eq!(complete_alias_row(&quantized), Some(0));
+        assert_eq!(complete_alias_row(&quantized[1..]), Some(64));
+        assert_eq!(complete_alias_row(&quantized[2..]), Some(112));
     }
 }

@@ -8,8 +8,9 @@
 //! sample (median), and >=20 shuffled paired rounds form one cell. Time is
 //! divided by 5*copies to report one quantize+GEMM(+bias). Small matrices cannot
 //! meet the byte floor with only five individual GEMM dispatches.
-//! Defaults: W4A8 + exact b u4, four gate shapes, M=1024,2048. Set
-//! SARAGOSSA_INT8_FULL=1 for u8 and information cells too. SHAPES (NxK comma
+//! Defaults: W4A8 + exact b u4, four gate shapes at M=1024,2048 and
+//! both routed shapes at M=32,64. Set
+//! SARAGOSSA_INT8_FULL=1 for u8 and M=256 dense cells too. SHAPES (NxK comma
 //! list) and M (comma list), both prefixed SARAGOSSA_INT8_, narrow a pass.
 //! C-a sibling na_int8_exact_error_and_cost defaults to both routed shapes at
 //! M=32,64 and all four dense shapes at M=1024,2048, with exact-b, the S1 winner
@@ -20,12 +21,14 @@ use crate::metal_backend::{barriers, flags, na_int8 as cpu, pipelines};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+mod control;
 mod dense_exact;
 mod exact;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const ROTATION_BYTES: usize = 128 * 1024 * 1024;
-const CANARY: i32 = 0x5a31_79cd;
+// A quiet NaN for float outputs and an unreachable dot value for core probes.
+const CANARY: i32 = 0x7fc0_5a31;
 
 struct Runtime {
     device: Device,
@@ -368,7 +371,18 @@ impl Variant {
         shape: [usize; 3],
         copy: usize,
     ) {
-        let [m, n, k] = shape;
+        self.prepare(enc, rt, s, shape);
+        self.encode_gemm(enc, rt, s, shape, copy);
+    }
+
+    fn prepare(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        rt: &Runtime,
+        s: &Scratch,
+        shape: [usize; 3],
+    ) {
+        let [m, _, k] = shape;
         let sa = if self.activation_g64 {
             &s.sa_g64
         } else {
@@ -399,6 +413,22 @@ impl Variant {
         } else {
             quantize(enc, rt, s, m, k);
         }
+    }
+
+    fn encode_gemm(
+        &self,
+        enc: &ComputeCommandEncoderRef,
+        rt: &Runtime,
+        s: &Scratch,
+        shape: [usize; 3],
+        copy: usize,
+    ) {
+        let [m, n, k] = shape;
+        let sa = if self.activation_g64 {
+            &s.sa_g64
+        } else {
+            &s.sa
+        };
         enc.set_compute_pipeline_state(&self.gemm);
         match &self.weights[copy] {
             WeightBuffers::Exact {
@@ -423,18 +453,19 @@ impl Variant {
                 scales,
                 biases,
             } => {
-                for (slot, b) in [&s.pieces, packed, scales, biases, &s.out]
-                    .into_iter()
-                    .enumerate()
-                {
-                    enc.set_buffer(slot as u64, Some(b), 0);
-                }
-                set_shape(enc, 5, m, n, k);
-                enc.set_buffer(6, Some(&s.sums), 0);
-                enc.set_buffer(7, Some(&s.sa), 0);
-                enc.dispatch_thread_groups(
-                    MTLSize::new(m.div_ceil(64) as u64, n.div_ceil(64) as u64, 1),
-                    MTLSize::new(128, 1, 1),
+                crate::metal_backend::na_exact::encode_na_exact_gemm(
+                    enc,
+                    &self.gemm,
+                    [
+                        (&s.pieces, 0),
+                        (packed, 0),
+                        (scales, 0),
+                        (biases, 0),
+                        (&s.out, 0),
+                        (&s.sums, 0),
+                        (&s.sa, 0),
+                    ],
+                    [m as u32, n as u32, k as u32],
                 );
             }
             WeightBuffers::U4 {
@@ -725,14 +756,29 @@ fn shuffle(order: &mut [usize], seed: &mut u64) {
     }
 }
 
-fn measure(rt: &Runtime, v: &Variant, s: &Scratch, shape: [usize; 3]) -> TestResult<f64> {
+fn measure(
+    rt: &Runtime,
+    v: &Variant,
+    s: &Scratch,
+    shape: [usize; 3],
+    gemm_only: bool,
+) -> TestResult<f64> {
     let mut samples = Vec::with_capacity(7);
     for _ in 0..7 {
+        // Reset and input preparation are outside the measured command buffer.
+        control::reset_output(rt, &s.out)?;
+        if gemm_only {
+            rt.once(|enc| v.prepare(enc, rt, s, shape))?;
+        }
         let cb = rt.queue.new_command_buffer();
         let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
         for _ in 0..5 {
             for copy in 0..v.weights.len() {
-                v.encode(guard.encoder(), rt, s, shape, copy);
+                if gemm_only {
+                    v.encode_gemm(guard.encoder(), rt, s, shape, copy);
+                } else {
+                    v.encode(guard.encoder(), rt, s, shape, copy);
+                }
             }
         }
         guard.end();
@@ -741,6 +787,7 @@ fn measure(rt: &Runtime, v: &Variant, s: &Scratch, shape: [usize; 3]) -> TestRes
         let start = std::time::Instant::now();
         commit_and_wait(cb)?;
         samples.push(start.elapsed().as_secs_f64() * 1e3 / (5 * v.weights.len()) as f64);
+        control::written_output(&s.out, shape[0] * shape[1], &v.name)?;
     }
     Ok(percentile(&samples, 0.5))
 }
@@ -834,7 +881,7 @@ fn print_memory(v: &Variant, f: &Fixture) {
 }
 
 const GATE_SHAPES: [(usize, usize); 4] = [(12288, 2048), (4096, 2048), (2048, 2048), (2048, 4096)];
-const INFO_SHAPES: [(usize, usize); 2] = [(1024, 2048), (2048, 512)];
+const ROUTED_SHAPES: [(usize, usize); 2] = [(512, 2048), (2048, 512)];
 
 #[derive(Debug, PartialEq)]
 struct BenchSelection {
@@ -850,9 +897,7 @@ impl BenchSelection {
             _ => return Err("SARAGOSSA_INT8_FULL must be 0 or 1".into()),
         };
         let mut selected = GATE_SHAPES.to_vec();
-        if full {
-            selected.extend(INFO_SHAPES);
-        }
+        selected.extend(ROUTED_SHAPES);
         if let Some(raw) = shapes {
             selected.clear();
             for entry in raw.split(',') {
@@ -861,7 +906,7 @@ impl BenchSelection {
                     .split_once('x')
                     .ok_or("SHAPES expects NxK,NxK")?;
                 let pair = (n.parse::<usize>()?, k.parse::<usize>()?);
-                if !(GATE_SHAPES.contains(&pair) || INFO_SHAPES.contains(&pair))
+                if !(GATE_SHAPES.contains(&pair) || ROUTED_SHAPES.contains(&pair))
                     || selected.contains(&pair)
                 {
                     return Err(format!("unsupported or duplicate S1 shape {entry}").into());
@@ -874,7 +919,7 @@ impl BenchSelection {
                 let mut rows = Vec::new();
                 for entry in raw.split(',') {
                     let m = entry.trim().parse::<usize>()?;
-                    if ![32, 64, 256, 1024, 2048].contains(&m) || rows.contains(&m) {
+                    if ![32, 64, 65, 128, 256, 1024, 2048].contains(&m) || rows.contains(&m) {
                         return Err(format!("unsupported or duplicate S1 M={entry}").into());
                     }
                     rows.push(m);
@@ -887,7 +932,7 @@ impl BenchSelection {
             .map(|(n, k)| {
                 let rows = match &selected_rows {
                     Some(rows) => rows.clone(),
-                    None if INFO_SHAPES.contains(&(n, k)) => vec![32, 64],
+                    None if ROUTED_SHAPES.contains(&(n, k)) => vec![32, 64],
                     None if full => vec![1024, 2048, 256],
                     None => vec![1024, 2048],
                 };
@@ -933,8 +978,19 @@ impl BenchSelection {
 fn na_int8_bench_selection() -> TestResult {
     let gate = BenchSelection::parse(None, None, None)?;
     assert_eq!(gate.bits, [4]);
-    assert_eq!(gate.cells.len(), 4);
-    assert!(gate.cells.iter().all(|(_, _, rows)| rows == &[1024, 2048]));
+    assert_eq!(gate.cells.len(), 6);
+    assert!(gate.cells[..4]
+        .iter()
+        .all(|(_, _, rows)| rows == &[1024, 2048]));
+    assert_eq!(
+        gate.cells[4..],
+        [(512, 2048, vec![32, 64]), (2048, 512, vec![32, 64])]
+    );
+    let routed = BenchSelection::parse(None, Some("512x2048,2048x512"), Some("32,64,65,128"))?;
+    assert!(routed
+        .cells
+        .iter()
+        .all(|(_, _, rows)| rows == &[32, 64, 65, 128]));
     let full = BenchSelection::parse(Some("1"), None, None)?;
     assert_eq!(full.bits, [4, 8]);
     assert_eq!(full.cells.len(), 6);
@@ -1009,22 +1065,28 @@ fn na_int8_synthetic_weight_error() -> TestResult {
 #[test]
 #[ignore = "S1 interleaved error/cost microbench, Metal; run under gpulock"]
 fn na_int8_error_and_cost() -> TestResult {
-    error_and_cost(false, false)
+    error_and_cost(false, false, false)
 }
 
 #[test]
 #[ignore = "C-a interleaved microbench, routed and dense information cells; run under gpulock"]
 fn na_int8_exact_error_and_cost() -> TestResult {
-    error_and_cost(true, false)
+    error_and_cost(true, false, false)
 }
 
 #[test]
 #[ignore = "Amendment 8 interleaved C-a/dense g64 cost, information only; run under gpulock"]
 fn na_int8_g64_error_and_cost() -> TestResult {
-    error_and_cost(true, true)
+    error_and_cost(true, true, false)
 }
 
-fn error_and_cost(exact_only: bool, g64: bool) -> TestResult {
+#[test]
+#[ignore = "S1 GEMM-only interleaved cost, includes routed shapes; run under gpulock"]
+fn na_int8_gemm_only_cost() -> TestResult {
+    error_and_cost(false, false, true)
+}
+
+fn error_and_cost(exact_only: bool, g64: bool, gemm_only: bool) -> TestResult {
     let start = std::time::Instant::now();
     let mut selection = BenchSelection::from_env(exact_only)?;
     if g64 {
@@ -1048,18 +1110,9 @@ fn error_and_cost(exact_only: bool, g64: bool) -> TestResult {
         exact::g64_integer_validity(&rt)?;
         dense_exact::integer_validity(&rt)?;
     }
-    let exact = pipelines::compile_library(
-        &rt.device,
-        &format!(
-            "{}{}\n{}",
-            flags::nax_source_prelude(),
-            include_str!("../na_gemm.metal"),
-            include_str!("../na_exact.metal")
-        ),
-        false,
-        "na_int8 exact b control",
-    )?;
-    let split = pipelines::pipeline(&exact, &rt.device, "na_exact_split_b_gs64")?;
+    let control = control::ExactControl::new(&rt)?;
+    control::validate(&rt, &control)?;
+    eprintln!("STAGE,{}", if gemm_only { "gemm" } else { "quantize+gemm" });
     let mut seed = 0x201a_8a64_2026_u64;
     for bits in selection.bits {
         for &(n, k, ref rows) in &selection.cells {
@@ -1072,28 +1125,7 @@ fn error_and_cost(exact_only: bool, g64: bool) -> TestResult {
             let min_bytes =
                 WeightBuffers::read_bytes(&f, true).min(WeightBuffers::read_bytes(&f, false));
             let copies = ROTATION_BYTES.div_ceil(min_bytes);
-            let name = format!("gemm_nax_qb_exact_b_u{bits}_gs64");
-            let mut variants = vec![Variant {
-                gemm: pipelines::pipeline(&exact, &rt.device, &name)?,
-                name,
-                tile: Tile {
-                    suffix: "",
-                    bm: 64,
-                    bn: 64,
-                    threads: 128,
-                    separate: false,
-                    bk: 64,
-                    device_a: false,
-                },
-                split: Some(split.clone()),
-                exact_scales: false,
-                activation_g64: false,
-                weights: (0..copies)
-                    .map(|_| WeightBuffers::new(&rt.device, &f, true))
-                    .collect(),
-                times: Vec::new(),
-                errors: [(0.0, 0.0); 2],
-            }];
+            let mut variants = vec![control.variant(&rt, &f, copies)?];
             let selected_tiles = if exact_only && bits == 4 {
                 &W4_TILES[6..7]
             } else if exact_only {
@@ -1143,8 +1175,9 @@ fn error_and_cost(exact_only: bool, g64: bool) -> TestResult {
                 let (reference, norms) = cpu::reference_f64_gemm(&x, &f.dense, 128, n, k)?;
                 let scratch = Scratch::new(&rt.device, &x, 128, n, k);
                 for v in &mut variants {
+                    control::reset_output(&rt, &scratch.out)?;
                     rt.once(|enc| v.encode(enc, &rt, &scratch, [128, n, k], 0))?;
-                    let got = read_shared::<f32>(&scratch.out, 128 * n)?;
+                    let got = control::written_output(&scratch.out, 128 * n, &v.name)?;
                     let raw = na_exact_error(&got, &reference);
                     v.errors[input] = normalized_error(&got, &reference, &norms)?;
                     eprintln!(
@@ -1161,17 +1194,24 @@ fn error_and_cost(exact_only: bool, g64: bool) -> TestResult {
                     v.times.clear();
                     // Warm every weight allocation and compile every pipeline
                     // before the randomized paired rounds, without recording it.
+                    control::reset_output(&rt, &scratch.out)?;
                     rt.once(|enc| {
+                        v.prepare(enc, &rt, &scratch, [m, n, k]);
                         for copy in 0..copies {
-                            v.encode(enc, &rt, &scratch, [m, n, k], copy);
+                            if gemm_only {
+                                v.encode_gemm(enc, &rt, &scratch, [m, n, k], copy);
+                            } else {
+                                v.encode(enc, &rt, &scratch, [m, n, k], copy);
+                            }
                         }
                     })?;
+                    control::written_output(&scratch.out, m * n, &v.name)?;
                 }
                 let mut order: Vec<_> = (0..variants.len()).collect();
                 for round in 0..rounds {
                     shuffle(&mut order, &mut seed);
                     for &index in &order {
-                        let ms = measure(&rt, &variants[index], &scratch, [m, n, k])?;
+                        let ms = measure(&rt, &variants[index], &scratch, [m, n, k], gemm_only)?;
                         if !ms.is_finite() || ms <= 0.0 {
                             return Err("invalid S1 timing".into());
                         }
@@ -1714,5 +1754,39 @@ fn na_int8_real_weight_error() -> TestResult {
             if expert { "[expert=0]" } else { "" }
         );
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal 64-bit row offset regression; GPU/CPU lock required"]
+fn na_int8_row_offsets_cross_u32_boundary() -> TestResult {
+    let rt = Runtime::new()?;
+    let library = pipelines::compile_library(
+        &rt.device,
+        &format!(
+            "{}{}\n{}",
+            flags::nax_source_prelude(),
+            include_str!("../na_int8.metal"),
+            r#"
+            kernel void int8_row_offset_probe(device ulong* out [[buffer(0)]],
+                uint i [[thread_position_in_grid]]) {
+              if (i < 3u) { out[i] = na_int8_row_offset(524287u + i, 8192u) + 8191ul; }
+            }
+        "#
+        ),
+        false,
+        "int8 row offset probe",
+    )?;
+    let pipeline = pipelines::pipeline(&library, &rt.device, "int8_row_offset_probe")?;
+    let output = na_exact_shared(&rt.device, &[0_u64; 3]);
+    rt.once(|encoder| {
+        encoder.set_compute_pipeline_state(&pipeline);
+        encoder.set_buffer(0, Some(&output), 0);
+        encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(3, 1, 1));
+    })?;
+    assert_eq!(
+        read_shared::<u64>(&output, 3)?,
+        [4_294_967_295, 4_294_975_487, 4_294_983_679]
+    );
     Ok(())
 }
