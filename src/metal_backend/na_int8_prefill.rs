@@ -7,6 +7,7 @@ use crate::runtime_flags::qwen4_int8::{mode, PrefillInt8};
 mod dense_exact;
 mod scratch;
 pub(crate) mod sink;
+pub(crate) use scratch::with_routed_capacity;
 
 thread_local! {
     static PREFILL: Cell<PrefillInt8> = const { Cell::new(PrefillInt8::Off) };
@@ -142,7 +143,7 @@ fn dense_activation_widths_supported(sources: &[AffineQuantizedTensor]) -> Resul
                 "int8 dense source must be a matrix".into(),
             ));
         };
-        if *k == 0 || !k.is_multiple_of(64) || *k > 8192 {
+        if !crate::qwen_loader::qwen4_exp::prefill_int8_dense_width_supported(*k) {
             return Ok(false);
         }
     }
@@ -443,13 +444,25 @@ impl MetalExecutor {
         k: usize,
         gather: Option<(&BufferRef, usize, bool)>,
     ) -> Result<Int8Activations> {
+        self.int8_activations_with_capacity(encoder, input, m, m, k, gather)
+    }
+
+    fn int8_activations_with_capacity(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        m: usize,
+        capacity: usize,
+        k: usize,
+        gather: Option<(&BufferRef, usize, bool)>,
+    ) -> Result<Int8Activations> {
         if m == 0 || k == 0 || !k.is_multiple_of(64) || k > 8192 {
             return Err(InferError::Dimension(
                 "int8 activations require M>0, K%64=0, K<=8192".into(),
             ));
         }
         let g64 = PREFILL.with(|v| v.get().activation_g64());
-        let layout = scratch::ActivationScratch::new(m, k, g64)?;
+        let layout = scratch::ActivationScratch::new(capacity.max(m), k, g64)?;
         // Four int8 elements occupy one aligned u32 scratch element.
         let q = self.private_u32_buffer(layout.q_words, "int8_activation_q")?;
         let scales = self.private_f32_buffer(layout.scales, "int8_activation_scales")?;
@@ -731,7 +744,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         let _barriers = install_dispatch_barrier_scope();
         let w = &weights.stacked;
-        let layout = scratch::RoutedScratch::new(
+        let (layout, capacity) = scratch::RoutedScratch::for_chunk(
             rows,
             top_k,
             w.gate.experts,
@@ -743,8 +756,8 @@ impl MetalExecutor {
         let counts = self.private_u32_buffer(experts, "int8_route_counts")?;
         let offsets = self.private_u32_buffer(experts, "int8_route_offsets")?;
         let cursor = self.private_u32_buffer(experts, "int8_route_cursor")?;
-        let tile_expert = self.private_u32_buffer(tiles, "int8_route_experts")?;
-        let perm = self.private_u32_buffer(m, "int8_route_perm")?;
+        let tile_expert = self.private_u32_buffer(capacity.tiles, "int8_route_experts")?;
+        let perm = self.private_u32_buffer(capacity.rows, "int8_route_perm")?;
         self.encode_moe_g_fill(encoder, &counts, experts, 0)?;
         self.encode_moe_g_fill(encoder, &tile_expert, tiles, u32::MAX)?;
         self.encode_moe_g_fill(encoder, &perm, m, u32::MAX)?;
@@ -759,14 +772,15 @@ impl MetalExecutor {
             64,
         )?;
         self.encode_moe_g_perm(encoder, indices, &cursor, &perm, total)?;
-        let a = self.int8_activations(
+        let a = self.int8_activations_with_capacity(
             encoder,
             input,
             m,
+            capacity.rows,
             w.gate.in_dim,
             Some((&perm, top_k, false)),
         )?;
-        let cells = layout.hidden_cells;
+        let cells = capacity.hidden_cells;
         let gate = self.private_f32_buffer(cells, "int8_expert_gate")?;
         let up = self.private_f32_buffer(cells, "int8_expert_up")?;
         let hidden = self.private_f32_buffer(cells, "int8_expert_hidden")?;
@@ -809,10 +823,11 @@ impl MetalExecutor {
             },
         )?;
         self.encode_int8_routed_swiglu(encoder, &gate, &up, &hidden, &perm, m, w.gate.out_dim)?;
-        let h = self.int8_activations(
+        let h = self.int8_activations_with_capacity(
             encoder,
             &hidden,
             m,
+            capacity.rows,
             w.down.in_dim,
             Some((&perm, top_k, true)),
         )?;

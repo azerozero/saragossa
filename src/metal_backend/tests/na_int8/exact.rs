@@ -206,26 +206,39 @@ fn na_int8_exact_per_token_scaled_dot_stays_finite() -> TestResult {
     let (m, n, k) = (3, 3, 128);
     let mut f = Fixture::synthetic(n, k, 4)?;
     let scale = 2.0_f32.powi(114);
-    f.packed.fill(u32::MAX);
     f.scales.fill((scale.to_bits() >> 16) as u16);
     f.biases.fill(((-8.0 * scale).to_bits() >> 16) as u16);
-    let x: Vec<_> = [127.0 * 2.0_f32.powi(-20), -127.0 * 2.0_f32.powi(-20), 0.0]
-        .into_iter()
-        .flat_map(|x| std::iter::repeat_n(x, k))
-        .collect();
-    let a = cpu::quantize_activations(&x, m, k)?;
-    let reference = weights(&f).reference(&a, m)?;
     assert!((scale * 56_896.0).is_infinite());
-    for tile in TILES {
-        let v = variant(&rt, &f, tile, false, 1)?;
-        let s = Scratch::new(&rt.device, &x, m, n, k);
-        rt.once(|enc| v.encode(enc, &rt, &s, [m, n, k], 0))?;
-        let actual = read_shared::<f32>(&s.out, (m + 128) * n)?;
-        for (&got, &expected) in actual.iter().zip(&reference.output) {
-            assert!(got.is_finite());
-            assert!((f64::from(got) - expected).abs() <= 1e-6 * expected.abs().max(1.0));
+    assert!((scale * 2.0_f32.powi(20)).is_infinite());
+    for (packed, activation_scale) in [
+        (u32::MAX, 2.0_f32.powi(-20)),
+        // Every W4 code is 8: affine weights and integer dots are exactly
+        // zero, but multiplying the weight and activation scales overflows.
+        (0x8888_8888, 2.0_f32.powi(20)),
+    ] {
+        f.packed.fill(packed);
+        let x: Vec<_> = [127.0 * activation_scale, -127.0 * activation_scale, 0.0]
+            .into_iter()
+            .flat_map(|x| std::iter::repeat_n(x, k))
+            .collect();
+        let a = cpu::quantize_activations(&x, m, k)?;
+        let reference = weights(&f).reference(&a, m)?;
+        for tile in TILES {
+            let v = variant(&rt, &f, tile, false, 1)?;
+            let s = Scratch::new(&rt.device, &x, m, n, k);
+            rt.once(|enc| v.encode(enc, &rt, &s, [m, n, k], 0))?;
+            let actual = read_shared::<f32>(&s.out, (m + 128) * n)?;
+            for (&got, &expected) in actual.iter().zip(&reference.output) {
+                assert!(got.is_finite());
+                if packed == 0x8888_8888 {
+                    assert_eq!(expected, 0.0);
+                    assert_eq!(got.to_bits(), 0.0_f32.to_bits());
+                } else {
+                    assert!((f64::from(got) - expected).abs() <= 1e-6 * expected.abs().max(1.0));
+                }
+            }
+            assert!(actual[m * n..].iter().all(|v| v.to_bits() == CANARY as u32));
         }
-        assert!(actual[m * n..].iter().all(|v| v.to_bits() == CANARY as u32));
     }
     Ok(())
 }

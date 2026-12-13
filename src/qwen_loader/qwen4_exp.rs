@@ -1289,6 +1289,10 @@ impl Qwen4ExpCheckpoint {
                         && !mode.dense_exact()
                         && !mode.keeps_dense_projection(projection)
                         && bits == 8
+                        && (mode.replaces_dense()
+                            || words
+                                .checked_mul(4)
+                                .is_some_and(prefill_int8_dense_width_supported))
                         && prefill_int8_dense_projection(projection, gs, *words) =>
                 {
                     dense = dense.saturating_add(
@@ -1535,6 +1539,12 @@ impl Qwen4ExpCheckpoint {
     }
 }
 
+/// Activation widths supported by dense-copy registration and its load budget.
+#[cfg(gpu_metal)]
+pub(crate) fn prefill_int8_dense_width_supported(k: usize) -> bool {
+    k != 0 && k.is_multiple_of(64) && k <= 8192
+}
+
 /// Matrix calls of the Flash-Next row prefill, excluding gathers, dedicated
 /// HC kernels, PLE's single-row calls, the final mixer and MTP.
 #[cfg(gpu_metal)]
@@ -1577,6 +1587,57 @@ mod tests {
         let mut config = mini_config();
         edit(&mut config["text_config"]);
         Qwen4ExpConfig::from_json(&config)
+    }
+
+    #[cfg(all(gpu_metal, feature = "devtools"))]
+    #[test]
+    fn qwen4_dense_copy_payload_skips_unsupported_widths() -> Result<()> {
+        use crate::runtime_flags::qwen4_int8::{with_mode, PrefillInt8};
+        let dst = converted_fixture();
+        let mut ckpt = Qwen4ExpCheckpoint::open(dst.path())?;
+        let base = Qwen4ExpCheckpoint::layer_prefix(0) + "mlp.gate";
+        let name = format!("{base}.weight");
+        ckpt.index.retain(|key, _| key == &name);
+        ckpt.overrides.insert(base, (8, 64));
+        for (k, eligible) in [
+            (0, false),
+            (64, true),
+            (8192, true),
+            (8256, false),
+            (10240, false),
+            (8196, false),
+        ] {
+            assert_eq!(prefill_int8_dense_width_supported(k), eligible);
+            let (_, entry) = ckpt
+                .index
+                .get_mut(&name)
+                .ok_or_else(|| cfg_err("fixture router missing"))?;
+            entry.dtype = Dtype::U32;
+            entry.shape = vec![256, k / 4];
+            for mode in [
+                PrefillInt8::Dense,
+                PrefillInt8::All,
+                PrefillInt8::AllExact,
+                PrefillInt8::AllExactG64,
+                PrefillInt8::AllExactG64Keep,
+            ] {
+                with_mode(mode, || {
+                    let expected = if eligible { 256 * (k as u64 + 4) } else { 0 };
+                    assert_eq!(
+                        ckpt.prefill_int8_bytes("language_model.model.layers."),
+                        (0, expected)
+                    );
+                });
+            }
+            // Dense-replace has its existing conversion and accounting rules.
+            with_mode(PrefillInt8::DenseReplace, || {
+                assert_eq!(
+                    ckpt.prefill_int8_bytes("language_model.model.layers."),
+                    (0, 256 * (k as u64 + 4))
+                );
+            });
+        }
+        Ok(())
     }
 
     #[cfg(all(gpu_metal, feature = "devtools"))]

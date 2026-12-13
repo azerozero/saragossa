@@ -95,7 +95,7 @@ const EXECUTOR_ROW_BYTES: u64 = 1 << 20;
 impl FlashNextSession {
     /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
     /// [`EXECUTOR_ROW_BYTES`] per row, plus padded int8 routed scratch.
-    fn row_prefill_bytes(&self, rows: usize) -> Result<u64> {
+    fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> Result<u64> {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
         let qsa_row: u64 = self.qsa_row_scratch().iter().map(|b| b.length()).sum();
@@ -111,7 +111,11 @@ impl FlashNextSession {
             + QsaRowsScratch::bytes(rows, self.qsa_dims, self.indexer_dims, self.capacity);
         let mode = crate::runtime_flags::qwen4_int8::mode();
         let mut routed = 0_u64;
-        if rows > 1 && mode.moe() {
+        if crate::metal_backend::na_int8_prefill::sink::needs_routed_scratch(
+            self.position,
+            tokens,
+            rows,
+        )? {
             // Trunk layers share the checkpoint's MoE dimensions and reuse
             // the same scratch keys; reserve their largest padded workspace.
             for layer in &self.weights.layers {
@@ -132,17 +136,17 @@ impl FlashNextSession {
     /// # Errors
     ///
     /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either.
-    fn guarded_prefill_rows(&self, mut rows: usize) -> Result<usize> {
+    fn guarded_prefill_rows(&self, mut rows: usize, tokens: usize) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
         while rows > 16
             && guard
-                .check_allocation(self.row_prefill_bytes(rows)?)
+                .check_allocation(self.row_prefill_bytes(rows, tokens)?)
                 .is_err()
         {
             rows /= 2;
         }
         guard
-            .check_allocation(self.row_prefill_bytes(rows)?)
+            .check_allocation(self.row_prefill_bytes(rows, tokens)?)
             .map_err(InferError::MemoryGuard)?;
         Ok(rows)
     }
@@ -238,7 +242,7 @@ impl FlashNextSession {
         }
         // A smaller chunk under memory pressure changes the bits only where the
         // exact NA applies (chunks of 32 rows or more), within K2.
-        let rows = self.guarded_prefill_rows(rows.min(tokens.len().max(1)))?;
+        let rows = self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len())?;
         let buffers = self.row_buffers(rows);
         let chunks: Vec<&[usize]> = tokens.chunks(rows).collect();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
@@ -247,18 +251,20 @@ impl FlashNextSession {
         if chunks.first().is_some_and(|chunk| chunk.len() > 1) {
             self.stage_chunk(&buffers, 0, chunks[0], &mut context)?;
         }
-        for (i, chunk) in chunks.iter().enumerate() {
-            if chunk.len() == 1 {
-                self.replay(chunk[0])?;
-                continue;
+        crate::metal_backend::na_int8_prefill::with_routed_capacity(rows, || {
+            for (i, chunk) in chunks.iter().enumerate() {
+                if chunk.len() == 1 {
+                    self.replay(chunk[0])?;
+                    continue;
+                }
+                let next = chunks
+                    .get(i + 1)
+                    .filter(|next| next.len() > 1)
+                    .map(|next| (*next, (i + 1) % 2));
+                self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next)?;
             }
-            let next = chunks
-                .get(i + 1)
-                .filter(|next| next.len() > 1)
-                .map(|next| (*next, (i + 1) % 2));
-            self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE

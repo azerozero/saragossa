@@ -375,10 +375,13 @@ kernel void na_int8_w4_exact_device_a(
         } else if (m < M && n < N) {
           // Apply the activation scale before the weight scale multiplies the
           // integer dot. The unscaled intermediate can overflow for a finite dot.
+          // A zero integer dot contributes exactly zero even if s * sa overflows.
           const float activation_scale = sa[m];
-          float acc_f32 = fma(St[col * GROUPS] * activation_scale, float(p0[i]), as_type<float>(acc_bits[i]));
+          const float scale0 = p0[i] == 0 ? 0.0f : St[col * GROUPS] * activation_scale;
+          float acc_f32 = fma(scale0, float(p0[i]), as_type<float>(acc_bits[i]));
           if constexpr (GROUPS == 2) {
-            acc_f32 = fma(St[col * GROUPS + 1u] * activation_scale, float(p1[i]), acc_f32);
+            const float scale1 = p1[i] == 0 ? 0.0f : St[col * GROUPS + 1u] * activation_scale;
+            acc_f32 = fma(scale1, float(p1[i]), acc_f32);
           }
           acc_bits[i] = as_type<int32_t>(acc_f32);
         }

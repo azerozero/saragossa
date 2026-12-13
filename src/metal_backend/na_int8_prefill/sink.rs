@@ -21,6 +21,24 @@ pub(crate) fn all_original() -> bool {
     ALL_ORIGINAL.with(Cell::get)
 }
 
+fn range_is_original(base: usize, rows: usize) -> Result<bool> {
+    if !mode().sink() {
+        return Ok(false);
+    }
+    let settings = sink_settings()?;
+    Ok(base.checked_add(rows).is_some_and(|end| end <= settings.n0))
+}
+
+/// Reserve routed scratch only if a batched chunk can execute int8. A final
+/// singleton uses decode replay, even when it lies beyond the positional sink.
+pub(crate) fn needs_routed_scratch(base: usize, tokens: usize, chunk_rows: usize) -> Result<bool> {
+    if !mode().moe() || chunk_rows <= 1 || tokens <= 1 {
+        return Ok(false);
+    }
+    let batched_tokens = tokens - usize::from(tokens % chunk_rows == 1);
+    Ok(!range_is_original(base, batched_tokens)?)
+}
+
 pub(crate) fn active() -> Result<bool> {
     if !PREFILL.with(|value| value.get().sink()) {
         return Ok(false);
@@ -48,12 +66,7 @@ pub(crate) fn with_chunk<R>(
     rows: usize,
     run: impl FnOnce() -> Result<R>,
 ) -> Result<R> {
-    let all = if mode().sink() {
-        let settings = sink_settings()?;
-        base.checked_add(rows).is_some_and(|end| end <= settings.n0)
-    } else {
-        false
-    };
+    let all = range_is_original(base, rows)?;
     struct Restore(usize, bool);
     impl Drop for Restore {
         fn drop(&mut self) {

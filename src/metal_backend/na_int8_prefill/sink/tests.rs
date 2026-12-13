@@ -3,6 +3,65 @@ use crate::runtime_flags::qwen4_int8::{with_mode, with_sink_settings, SinkSettin
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn qwen4_int8_sink_budget_only_reserves_executable_routed_scratch() -> Result<()> {
+    with_mode(PrefillInt8::AllExactG64DxKeepSink, || -> Result<()> {
+        for theta in [16.0, f32::INFINITY] {
+            with_sink_settings(
+                SinkSettings {
+                    n0: 37 + 2048,
+                    theta,
+                },
+                || -> Result<()> {
+                    assert!(!needs_routed_scratch(37, 2048, 1024)?);
+                    assert!(!needs_routed_scratch(37, 2049, 1024)?); // replay remainder
+                    assert!(needs_routed_scratch(37, 2050, 1024)?);
+                    with_chunk(37 + 1024, 1024, || {
+                        assert!(all_original());
+                        assert!(!moe_enabled());
+                        Ok(())
+                    })
+                },
+            )?;
+        }
+        with_sink_settings(
+            SinkSettings {
+                n0: 16,
+                theta: f32::INFINITY,
+            },
+            || {
+                assert!(!needs_routed_scratch(0, 16, 16)?);
+                assert!(!needs_routed_scratch(0, 17, 16)?);
+                assert!(needs_routed_scratch(0, 18, 16)?);
+                assert!(needs_routed_scratch(1, 16, 16)?);
+                assert!(!needs_routed_scratch(0, 18, 1)?);
+                assert!(!needs_routed_scratch(0, 0, 16)?);
+                Ok(())
+            },
+        )
+    })?;
+    for mode in [
+        PrefillInt8::Off,
+        PrefillInt8::Dense,
+        PrefillInt8::AllExactG64Dx,
+        PrefillInt8::AllExactG64DxKeep,
+    ] {
+        with_mode(mode, || -> Result<()> {
+            with_sink_settings(
+                SinkSettings {
+                    n0: usize::MAX,
+                    theta: f32::INFINITY,
+                },
+                || {
+                    assert_eq!(needs_routed_scratch(0, 1024, 1024)?, mode.moe());
+                    Ok(())
+                },
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn run(
     executor: &MetalExecutor,
     encode: impl FnOnce(&ComputeCommandEncoderRef) -> Result<()>,
