@@ -230,3 +230,18 @@ pub(crate) fn trace_dispatch_path(kernel: &str, batch: usize, out_dim: usize, in
         eprintln!("[dispatch_path] {kernel} M={batch} N={out_dim} K={in_dim}");
     }
 }
+
+/// Capture actual dispatch choices without enabling process-wide diagnostics.
+#[cfg(test)]
+pub(crate) fn capture_dispatch_trace<R>(run: impl FnOnce() -> R) -> (R, Vec<String>) {
+    struct Restore(Option<Vec<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OFFSET_TEST_DISPATCHES.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(OFFSET_TEST_DISPATCHES.with(|slot| slot.replace(Some(Vec::new()))));
+    let result = run();
+    let trace = OFFSET_TEST_DISPATCHES.with(|slot| slot.borrow_mut().take().unwrap_or_default());
+    (result, trace)
+}

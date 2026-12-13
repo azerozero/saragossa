@@ -242,3 +242,40 @@ fn na_int8_exact_per_token_scaled_dot_stays_finite() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "Exact g64 zero-dot overflow regression; GPU/CPU lock required"]
+fn na_int8_exact_g64_center_codes_stay_zero() -> TestResult {
+    let rt = Runtime::new()?;
+    let (m, n, k) = (3, 3, 128);
+    let mut f = Fixture::synthetic(n, k, 4)?;
+    f.packed.fill(0x8888_8888);
+    let activation_scale = 2.0_f32.powi(20);
+    let x: Vec<_> = [127.0 * activation_scale, -127.0 * activation_scale, 0.0]
+        .into_iter()
+        .flat_map(|x| std::iter::repeat_n(x, k))
+        .collect();
+    let a = cpu::g64::quantize(&x, m, k)?;
+    for sign in [1.0, -1.0] {
+        let scale = sign * 2.0_f32.powi(114);
+        assert!((scale * activation_scale).is_infinite());
+        f.scales.fill((scale.to_bits() >> 16) as u16);
+        f.biases.fill(((-8.0 * scale).to_bits() >> 16) as u16);
+        let reference = cpu::g64::moe_reference(&weights(&f), &a, m)?;
+        assert!(reference.core.iter().all(|&dot| dot == 0));
+        assert!(reference.output.iter().all(|&value| value == 0.0));
+        for tile in TILES {
+            let v = g64_variant(&rt, &f, tile, false, 1)?;
+            let scratch = Scratch::new(&rt.device, &x, m, n, k);
+            rt.once(|enc| v.encode(enc, &rt, &scratch, [m, n, k], 0))?;
+            let actual = read_shared::<f32>(&scratch.out, (m + 128) * n)?;
+            assert!(
+                actual[..m * n].iter().all(|v| v.to_bits() == 0),
+                "{}",
+                v.name
+            );
+            assert!(actual[m * n..].iter().all(|v| v.to_bits() == CANARY as u32));
+        }
+    }
+    Ok(())
+}

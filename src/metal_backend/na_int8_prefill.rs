@@ -5,6 +5,7 @@ use super::*;
 use crate::runtime_flags::qwen4_int8::{mode, PrefillInt8};
 
 mod dense_exact;
+mod preflight;
 mod scratch;
 pub(crate) mod sink;
 pub(crate) use scratch::with_routed_capacity;
@@ -195,10 +196,15 @@ impl MetalExecutor {
             source.group_size(),
         )
         .map_err(conversion)?;
-        // Resolve both kernels during load: unsupported devices fail here,
+        // Resolve decode, prefill and quantization during load: unsupported devices fail here,
         // without ever retaining a u8 fallback for the replacement weights.
-        self.qmvt_pipeline("qmv_w8a16_f32")?;
-        self.na_int8_pipeline("gemm_nax_w8a8")?;
+        self.preflight_qwen4_int8(
+            PrefillInt8::DenseReplace,
+            preflight::Target::Dense {
+                group_size: source.group_size(),
+                k: *k,
+            },
+        )?;
         let values = self.int8_upload(&converted.values)?;
         let scales = self.int8_upload(&converted.scales)?;
         let cells = converted.values.len();
@@ -271,6 +277,15 @@ impl MetalExecutor {
         if mode().dense_exact() {
             return self.prepare_qwen4_dense_exact(sources, aliases);
         }
+        // The converted layout has one scale per channel, independent of the
+        // original group size. Resolve its quantizer and GEMM before upload.
+        self.preflight_qwen4_int8(
+            mode(),
+            preflight::Target::Dense {
+                group_size: 0,
+                k: 0,
+            },
+        )?;
         let mut values = Vec::new();
         let mut scales = Vec::new();
         let mut width = None;
@@ -335,6 +350,7 @@ impl MetalExecutor {
         if !mode().moe() {
             return Ok(());
         }
+        self.preflight_qwen4_int8(mode(), preflight::Target::Routed)?;
         for w in [
             &weights.stacked.gate,
             &weights.stacked.up,
@@ -714,14 +730,17 @@ impl MetalExecutor {
             checked_u32(cells, "int8 SwiGLU cells")?,
             checked_u32(width, "int8 SwiGLU width")?,
         ];
-        encoder.set_compute_pipeline_state(&self.swiglu_routed_f32);
+        // Use the main library's unchanged math options, but create this
+        // int8-only pipeline only when routed weights are prepared or used.
+        let pipeline = self.qmvt_pipeline("swiglu_routed_f32")?;
+        encoder.set_compute_pipeline_state(&pipeline);
         encoder.set_buffer(0, Some(gate), 0);
         encoder.set_buffer(1, Some(up), 0);
         encoder.set_buffer(2, Some(hidden), 0);
         set_u32_bytes(encoder, 3, &dims, "int8 SwiGLU dimensions")?;
         encoder.set_buffer(4, Some(perm), 0);
         trace_dispatch_path("swiglu_routed_f32", cells, 1, 0);
-        self.dispatch_1d(encoder, &self.swiglu_routed_f32, cells)
+        self.dispatch_1d(encoder, &pipeline, cells)
     }
 
     /// Keep the route's slot numbering for the existing weighted reduction.

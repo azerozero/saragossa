@@ -601,9 +601,18 @@ kernel void na_int8_w4_exact_g64_device_a(
           // Ragged fragments have no activation scale row to read.
           if (m < M && n < N) {
             const uint g = k0 / 64u;
-            float acc_f32 = fma(St[col * GROUPS] * sa[ulong(m) * G + g], float(p0[i]), as_type<float>(acc_bits[i]));
+            float acc_f32 = as_type<float>(acc_bits[i]);
+            const float scale0 = St[col * GROUPS] * sa[ulong(m) * G + g];
+            // A zero dot contributes nothing when the scale product overflows.
+            // Retain every finite FMA, including its signed-zero behavior.
+            if (p0[i] != 0 || isfinite(scale0)) {
+              acc_f32 = fma(scale0, float(p0[i]), acc_f32);
+            }
             if constexpr (GROUPS == 2) {
-              acc_f32 = fma(St[col * GROUPS + 1u] * sa[ulong(m) * G + g + 1u], float(p1[i]), acc_f32);
+              const float scale1 = St[col * GROUPS + 1u] * sa[ulong(m) * G + g + 1u];
+              if (p1[i] != 0 || isfinite(scale1)) {
+                acc_f32 = fma(scale1, float(p1[i]), acc_f32);
+              }
             }
             acc_bits[i] = as_type<int32_t>(acc_f32);
           }
@@ -831,9 +840,18 @@ kernel void na_int8_w8_exact_g64_device_a(
           // Ragged fragments have no activation scale row to read.
           if (m < M && n < N) {
             const uint g = k0 / 64u;
-            float acc_f32 = fma(St[col * GROUPS] * sa[ulong(m) * G + g], float(p0[i]), as_type<float>(acc_bits[i]));
+            float acc_f32 = as_type<float>(acc_bits[i]);
+            const float scale0 = St[col * GROUPS] * sa[ulong(m) * G + g];
+            // A zero dot contributes nothing when the scale product overflows.
+            // Retain every finite FMA, including its signed-zero behavior.
+            if (p0[i] != 0 || isfinite(scale0)) {
+              acc_f32 = fma(scale0, float(p0[i]), acc_f32);
+            }
             if constexpr (GROUPS == 2) {
-              acc_f32 = fma(St[col * GROUPS + 1u] * sa[ulong(m) * G + g + 1u], float(p1[i]), acc_f32);
+              const float scale1 = St[col * GROUPS + 1u] * sa[ulong(m) * G + g + 1u];
+              if (p1[i] != 0 || isfinite(scale1)) {
+                acc_f32 = fma(scale1, float(p1[i]), acc_f32);
+              }
             }
             acc_bits[i] = as_type<int32_t>(acc_f32);
           }

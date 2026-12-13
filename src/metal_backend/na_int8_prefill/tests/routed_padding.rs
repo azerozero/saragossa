@@ -14,6 +14,62 @@ const ROUTED_MODES: [PrefillInt8; 9] = [
 ];
 const HIDDEN_CANARY: f32 = -12345.25;
 
+#[test]
+#[ignore = "Routed load preflight and missing grouping/SwiGLU pipelines; GPU lock required"]
+fn qwen4_int8_routed_missing_pipeline_fails_at_load() -> TestResult {
+    let mut executor = with_mode(PrefillInt8::Off, MetalExecutor::new)?;
+    let weights = routed_weights(&executor, 1, 128, 128)?;
+    for name in [
+        "moe_g_fill_u32",
+        "moe_g_histogram",
+        "moe_g_offsets",
+        "moe_g_perm",
+    ] {
+        let saved = match name {
+            "moe_g_fill_u32" => executor.moe_g_fill_u32.take(),
+            "moe_g_histogram" => executor.moe_g_histogram.take(),
+            "moe_g_offsets" => executor.moe_g_offsets.take(),
+            _ => executor.moe_g_perm.take(),
+        };
+        with_mode(PrefillInt8::Off, || {
+            executor.prepare_qwen4_int8_moe(&weights)
+        })?;
+        let result = with_mode(PrefillInt8::AllExactG64DxKeep, || {
+            executor.prepare_qwen4_int8_moe(&weights)
+        });
+        assert!(matches!(result, Err(InferError::Metal(message)) if message.contains(name)));
+        match name {
+            "moe_g_fill_u32" => executor.moe_g_fill_u32 = saved,
+            "moe_g_histogram" => executor.moe_g_histogram = saved,
+            "moe_g_offsets" => executor.moe_g_offsets = saved,
+            _ => executor.moe_g_perm = saved,
+        }
+    }
+    // An older external main library can lack routed SwiGLU. Off must still
+    // prepare successfully; the selected routed mode must reject it at load.
+    executor.library = pipelines::compile_library(
+        &executor.device,
+        "#include <metal_stdlib>\nusing namespace metal;\nkernel void preflight_stub() {}",
+        false,
+        "missing_routed_swiglu",
+    )?;
+    executor
+        .qmvt_pipelines
+        .lock()
+        .map_err(|_| "poisoned pipeline cache")?
+        .remove("swiglu_routed_f32");
+    with_mode(PrefillInt8::Off, || {
+        executor.prepare_qwen4_int8_moe(&weights)
+    })?;
+    let result = with_mode(PrefillInt8::AllExactG64DxKeep, || {
+        executor.prepare_qwen4_int8_moe(&weights)
+    });
+    assert!(
+        matches!(result, Err(InferError::Metal(message)) if message.contains("swiglu_routed_f32"))
+    );
+    Ok(())
+}
+
 fn routed_weights(
     executor: &MetalExecutor,
     experts: usize,

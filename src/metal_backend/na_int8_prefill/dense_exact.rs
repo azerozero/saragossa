@@ -210,6 +210,22 @@ impl MetalExecutor {
                 }
                 segments
             };
+            // Preflight the actual dispatched segments: a concatenation can
+            // contain both gs64 and gs128, with different BK requirements.
+            for segment in &segments {
+                if let MetalLinearWeightBuffers::AffineQuantized {
+                    group_size, in_dim, ..
+                } = segment
+                {
+                    self.preflight_qwen4_int8(
+                        mode(),
+                        preflight::Target::Dense {
+                            group_size: *group_size,
+                            k: *in_dim,
+                        },
+                    )?;
+                }
+            }
             entries.push((
                 id,
                 Resident {

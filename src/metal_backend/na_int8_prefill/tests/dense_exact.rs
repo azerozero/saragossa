@@ -1,5 +1,124 @@
 use super::*;
 
+#[test]
+#[ignore = "Dense-exact load preflight with missing kernels; GPU lock required"]
+fn qwen4_int8_dense_exact_missing_kernel_fails_at_load() -> TestResult {
+    let executor = with_mode(PrefillInt8::Off, MetalExecutor::new)?;
+    for missing in [
+        "na_int8_quant_rows_gs64",
+        "gemm_nax_w8a8_exact_g64_gs64_bk64",
+        "gemm_nax_w8a8_exact_g64_gs64_bk128",
+        "gemm_nax_w8a8_exact_g64_gs128_bk128",
+        "na_int8_sink_mask",
+        "na_int8_sink_select",
+    ] {
+        // Stub every other requirement to isolate the missing pipeline. This
+        // load-only test never dispatches these deliberately empty kernels.
+        let names = [
+            "na_int8_quant_rows_gs64",
+            "gemm_nax_w8a8_exact_g64_gs64_bk64",
+            "gemm_nax_w8a8_exact_g64_gs64_bk128",
+            "gemm_nax_w8a8_exact_g64_gs128_bk128",
+            "na_int8_sink_mask",
+            "na_int8_sink_select",
+        ];
+        let mut stub = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
+        for name in names.into_iter().filter(|name| *name != missing) {
+            stub.push_str(&format!(
+                "kernel void {name}(uint i [[thread_position_in_grid]]) {{}}\n"
+            ));
+        }
+        *executor
+            .na_int8_library
+            .lock()
+            .map_err(|_| "poisoned int8 library")? = Some(pipelines::compile_library(
+            &executor.device,
+            &stub,
+            false,
+            "int8_preflight_stub",
+        )?);
+        executor
+            .qmvt_pipelines
+            .lock()
+            .map_err(|_| "poisoned pipeline cache")?
+            .clear();
+        let (gs, k) = match missing {
+            "gemm_nax_w8a8_exact_g64_gs64_bk64" => (64, 64),
+            "gemm_nax_w8a8_exact_g64_gs128_bk128" => (128, 128),
+            _ => (64, 128),
+        };
+        let source = weight(3, k, 8, gs, 3)?;
+        let target = resident(&executor, &source)?;
+        with_mode(PrefillInt8::Off, || {
+            executor.prepare_qwen4_int8_dense(std::slice::from_ref(&source), &[(&target, 0)])
+        })?;
+        assert!(executor
+            .qmvt_pipelines
+            .lock()
+            .map_err(|_| "poisoned pipeline cache")?
+            .is_empty());
+        let result = with_mode(PrefillInt8::AllExactG64DxKeepSink, || {
+            executor.prepare_qwen4_int8_dense(&[source], &[(&target, 0)])
+        });
+        assert!(matches!(result, Err(InferError::Metal(message)) if message.contains(missing)));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Dense-exact g64 zero-dot overflow regression; GPU/CPU lock required"]
+fn qwen4_int8_dense_exact_center_codes_stay_zero() -> TestResult {
+    with_mode(PrefillInt8::AllExactG64DxKeep, || {
+        with_prefill(|| -> TestResult {
+            let executor = MetalExecutor::new()?;
+            let (m, n) = (3, 3);
+            let activation_scale = 2.0_f32.powi(20);
+            // Cover both BK variants and both registered weight group sizes.
+            for (gs, k) in [(64, 64), (64, 128), (128, 128)] {
+                for sign in [1.0, -1.0] {
+                    let scale = sign * 2.0_f32.powi(114);
+                    let bias = -128.0 * scale;
+                    assert!(scale.is_finite() && bias.is_finite());
+                    assert!((scale * activation_scale).is_infinite());
+                    assert_eq!(128.0 * scale + bias, 0.0);
+                    let source = AffineQuantizedTensor::new(
+                        &[n, k / 4],
+                        vec![0x8080_8080; n * k / 4],
+                        Tensor::from_vec(vec![n, k / gs], vec![scale; n * k / gs])?,
+                        Tensor::from_vec(vec![n, k / gs], vec![bias; n * k / gs])?,
+                        gs,
+                        8,
+                    )?;
+                    let target = resident(&executor, &source)?;
+                    executor.prepare_qwen4_int8_dense(&[source], &[(&target, 0)])?;
+                    let x: Vec<_> = [127.0 * activation_scale, -127.0 * activation_scale, 0.0]
+                        .into_iter()
+                        .flat_map(|x| std::iter::repeat_n(x, k))
+                        .collect();
+                    let input = executor.int8_upload(&x)?;
+                    let output = executor.int8_upload(&vec![f32::NAN; m * n + 8])?;
+                    run(&executor, |e| {
+                        assert_eq!(
+                            executor.encode_qwen4_int8_dense(
+                                e, &input, m, k, &target, &output, false,
+                            )?,
+                            Some(n)
+                        );
+                        Ok(())
+                    })?;
+                    let actual = read_shared::<f32>(&output, 0, m * n + 8)?;
+                    assert!(
+                        actual[..m * n].iter().all(|v| v.to_bits() == 0),
+                        "gs={gs}, K={k}"
+                    );
+                    assert!(actual[m * n..].iter().all(|v| v.is_nan()));
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
 pub(super) fn bf16_metadata(values: &[f32]) -> TestResult<Vec<u16>> {
     values
         .iter()

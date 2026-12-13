@@ -130,6 +130,8 @@ pub(crate) use self::prefill::with_prefill_kv_reserve;
 #[cfg(test)]
 pub(crate) use self::prefill::{with_router_capture, RouterCapture};
 mod profiling;
+#[cfg(test)]
+pub(crate) use profiling::capture_dispatch_trace;
 pub(crate) mod rope;
 mod scratch;
 // Foundation of the sparse K/V: only its tests use it before A2 (outside
@@ -323,7 +325,6 @@ pub struct MetalExecutor {
     embed_gather_bf16_from_u32_f32: ComputePipelineState,
     embed_gather_affine_from_u32_f32: ComputePipelineState,
     swiglu_f32: ComputePipelineState,
-    swiglu_routed_f32: ComputePipelineState,
     geglu_tanh_f32: ComputePipelineState,
     split_q_gate_rows_f32: ComputePipelineState,
     attn_gate_rows_f32: ComputePipelineState,

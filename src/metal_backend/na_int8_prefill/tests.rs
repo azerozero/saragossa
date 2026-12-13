@@ -993,6 +993,11 @@ fn qwen4_int8_scope_is_restored() {
 fn qwen4_int8_off_matches_original() -> TestResult {
     with_mode(PrefillInt8::Off, || {
         let executor = MetalExecutor::new()?;
+        assert!(!executor
+            .qmvt_pipelines
+            .lock()
+            .map_err(|_| "poisoned pipeline cache")?
+            .contains_key("swiglu_routed_f32"));
         let (m, k, n) = (35, 128, 128);
         let source = weight(n, k, 8, 64, 3)?;
         let target = executor.resolve_linear_weight_buffers(
@@ -1037,6 +1042,11 @@ fn qwen4_int8_off_matches_original() -> TestResult {
             .lock()
             .map_err(|_| "poisoned int8 library")?
             .is_none());
+        assert!(!executor
+            .qmvt_pipelines
+            .lock()
+            .map_err(|_| "poisoned pipeline cache")?
+            .contains_key("swiglu_routed_f32"));
         Ok(())
     })
 }
