@@ -3,6 +3,7 @@
 use super::*;
 
 mod phases;
+mod sink;
 
 struct MoeSharedBufferEncodeContext<'a> {
     encoder: &'a ComputeCommandEncoderRef,
@@ -419,16 +420,35 @@ impl MetalExecutor {
                 "MoE shared verify rows router outputs {router_out_dim}, expected {expert_count}"
             )));
         }
-        self.encode_topk_softmax_verify_rows(
-            encoder,
-            &scratch.router,
-            &scratch.indices,
-            &scratch.scores,
-            rows,
-            expert_count,
-            top_k,
-        )?;
+        if super::super::na_int8_prefill::sink::active()?
+            && (level == 0
+                || (crate::runtime_flags::qwen4_int8::prefill_coop_enabled()
+                    && self.shared_rows_coop_ready(weights)))
+        {
+            self.encode_topk_softmax_rows(
+                encoder,
+                &scratch.router,
+                &scratch.indices,
+                &scratch.scores,
+                rows,
+                expert_count,
+                top_k,
+            )?;
+        } else {
+            self.encode_topk_softmax_verify_rows(
+                encoder,
+                &scratch.router,
+                &scratch.indices,
+                &scratch.scores,
+                rows,
+                expert_count,
+                top_k,
+            )?;
+        }
         if super::super::na_int8_prefill::moe_enabled() {
+            let sink =
+                self.qwen4_sink_mask(encoder, input_buffer, rows, in_dim, "int8_routed_sink_mask")?;
+            super::super::na_int8_prefill::sink::record_routed(rows, sink.as_deref(), false);
             self.encode_qwen4_int8_routed(
                 encoder,
                 owned_buffers,
@@ -438,6 +458,7 @@ impl MetalExecutor {
                 rows,
                 top_k,
                 weights,
+                sink.as_deref(),
             )?;
             self.encode_moe_shared_rows_expert_phase(
                 encoder,
@@ -450,7 +471,7 @@ impl MetalExecutor {
                 shared_inter_dim,
                 out_dim,
             )?;
-            return self.encode_weighted_sum_add_grouped_topk_shared(
+            self.encode_weighted_sum_add_grouped_topk_shared(
                 encoder,
                 &scratch.down,
                 &scratch.scores,
@@ -460,7 +481,23 @@ impl MetalExecutor {
                 rows,
                 top_k,
                 out_dim,
-            );
+            )?;
+            if let Some(mask) = sink {
+                self.encode_qwen4_sink_routed_original(
+                    encoder,
+                    owned_buffers,
+                    input_buffer,
+                    residual,
+                    output_buffer,
+                    rows,
+                    top_k,
+                    weights,
+                    &scratch,
+                    level,
+                    &mask,
+                )?;
+            }
+            return Ok(());
         }
         if level == 1 {
             // Ablation: top-k only, the rest follows the generic batched path.

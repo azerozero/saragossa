@@ -12,15 +12,32 @@ kernel void int8_wiring_snapshot(
     device float* values [[buffer(5)]],
     device uint4* routes [[buffer(6)]],
     constant uint* dims [[buffer(7)]],
+    device const uint* sink [[buffer(8)]],
     uint sample [[threadgroup_position_in_grid]],
     uint lid [[thread_index_in_threadgroup]]) {
   const uint total = dims[0], padded = dims[1], K = dims[2], N = dims[3];
   const uint count = dims[4], top_k = dims[5], kind = dims[6];
-  const uint slot = count == 1 ? 0 : sample * (total - 1) / (count - 1);
-  threadgroup uint grouped;
+  threadgroup uint slot, grouped;
   if (lid == 0) {
+    uint eligible = 0;
+    for (uint row = 0; row < total; ++row) {
+      eligible += dims[7] == 0 || sink[row / top_k] == 0;
+    }
+    const uint samples = min(count, eligible);
+    slot = 0xffffffffu;
+    if (sample < samples) {
+      const uint ordinal = samples == 1 ? 0 : sample * (eligible - 1) / (samples - 1);
+      uint seen = 0;
+      for (uint row = 0; row < total; ++row) {
+        if (dims[7] == 0 || sink[row / top_k] == 0) {
+          if (seen++ == ordinal) { slot = row; break; }
+        }
+      }
+    }
     grouped = slot;
-    if (kind != 0) {
+    if (slot == 0xffffffffu) {
+      routes[sample] = uint4(0xffffffffu);
+    } else if (kind != 0) {
       // Sample logical slots, never padding. Check the actual GPU permutation
       // and the expert used by the grouped GEMM against the original route.
       uint matches = 0;

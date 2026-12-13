@@ -728,6 +728,66 @@ impl MetalExecutor {
         weights: &MetalMoeSharedWeights,
         top_k: usize,
     ) -> Result<()> {
+        self.encode_moe_shared_rows_coop_with_route(
+            encoder,
+            owned_buffers,
+            input_buffer,
+            residual,
+            output_buffer,
+            rows,
+            in_dim,
+            weights,
+            top_k,
+            None,
+        )
+    }
+
+    /// Original cooperative routed path, using the sink arm's existing route.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Cooperative routed buffers and dimensions"
+    )]
+    pub(super) fn encode_qwen4_sink_coop_routed(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        weights: &MetalMoeSharedWeights,
+        top_k: usize,
+        scratch: &super::moe_shared::MoeSharedRowsScratch,
+    ) -> Result<()> {
+        self.encode_moe_shared_rows_coop_with_route(
+            encoder,
+            &mut Vec::new(),
+            input,
+            None,
+            &scratch.down,
+            rows,
+            in_dim,
+            weights,
+            top_k,
+            Some(scratch),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Cooperative MoE with optional precomputed route"
+    )]
+    fn encode_moe_shared_rows_coop_with_route(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        owned_buffers: &mut Vec<Buffer>,
+        input_buffer: &BufferRef,
+        residual: Option<&BufferRef>,
+        output_buffer: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        weights: &MetalMoeSharedWeights,
+        top_k: usize,
+        precomputed: Option<&super::moe_shared::MoeSharedRowsScratch>,
+    ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
         let experts = shape.expert_count;
         let inter = shape.inter_dim;
@@ -736,14 +796,21 @@ impl MetalExecutor {
         let hidden = in_dim;
         trace_dispatch_path("moe_shared_rows_coop", rows, out_dim, in_dim);
         let total = checked_len(rows, top_k, "moe coop total")?;
-        let scratch = self.allocate_moe_shared_rows_scratch(
-            rows,
-            top_k,
-            experts,
-            inter,
-            out_dim,
-            shared_inter,
-        )?;
+        let allocated = if precomputed.is_none() {
+            Some(self.allocate_moe_shared_rows_scratch(
+                rows,
+                top_k,
+                experts,
+                inter,
+                out_dim,
+                shared_inter,
+            )?)
+        } else {
+            None
+        };
+        let scratch = precomputed
+            .or(allocated.as_ref())
+            .ok_or_else(|| InferError::Metal("missing cooperative MoE scratch".into()))?;
 
         let skip_gemm = crate::runtime_flags::moe_coop_skip_gemm();
         let tiled = !skip_gemm
@@ -778,30 +845,32 @@ impl MetalExecutor {
         let hidden2_bf16 =
             self.private_bf16_buffer(checked_len(max_m, inter, "moe coop h2b")?, "moe_coop_h2b")?;
 
-        // Routeur + top-k.
-        let router_out = self.encode_matmul_weight_buffers(
-            encoder,
-            input_buffer,
-            rows,
-            in_dim,
-            &weights.router,
-            &scratch.router,
-            false,
-        )?;
-        if router_out != experts {
-            return Err(InferError::Dimension(format!(
-                "coop MoE router outputs {router_out}, expected {experts}"
-            )));
+        if precomputed.is_none() {
+            // Routeur + top-k.
+            let router_out = self.encode_matmul_weight_buffers(
+                encoder,
+                input_buffer,
+                rows,
+                in_dim,
+                &weights.router,
+                &scratch.router,
+                false,
+            )?;
+            if router_out != experts {
+                return Err(InferError::Dimension(format!(
+                    "coop MoE router outputs {router_out}, expected {experts}"
+                )));
+            }
+            self.encode_topk_softmax_rows(
+                encoder,
+                &scratch.router,
+                &scratch.indices,
+                &scratch.scores,
+                rows,
+                experts,
+                top_k,
+            )?;
         }
-        self.encode_topk_softmax_rows(
-            encoder,
-            &scratch.router,
-            &scratch.indices,
-            &scratch.scores,
-            rows,
-            experts,
-            top_k,
-        )?;
         // Grouping GPU : zero/sentinel → histogram → scan offsets → build perm.
         self.encode_moe_g_fill(encoder, &counts, experts, 0)?;
         self.encode_moe_g_fill(encoder, &tile_expert, max_tiles, SENTINEL)?;
@@ -891,6 +960,9 @@ impl MetalExecutor {
                 inter,
                 tiled,
             )?;
+        }
+        if precomputed.is_some() {
+            return Ok(());
         }
         // Shared expert + combine (same encoder). DIAGNOSTIC: SKIP_SHARED skips
         // the 3 shared projections (per-token, qmv) → the delta = their cost.

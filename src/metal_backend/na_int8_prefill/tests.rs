@@ -4,6 +4,7 @@ use crate::metal_backend::na_int8 as cpu;
 use crate::runtime_flags::qwen4_int8::with_mode;
 
 mod dense_exact;
+mod sink;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -680,6 +681,7 @@ fn moe_layer_reference(selected: PrefillInt8) -> TestResult {
                     m,
                     top_k,
                     &weights,
+                    None,
                 )
             })?;
             let actual = read_shared::<f32>(&output, 0, m * top_k * k)?;
@@ -952,6 +954,7 @@ fn qwen4_int8_scope_is_restored() {
         PrefillInt8::AllExactG64Keep,
         PrefillInt8::AllExactG64Dx,
         PrefillInt8::AllExactG64DxKeep,
+        PrefillInt8::AllExactG64DxKeepSink,
     ] {
         with_mode(selected, || {
             assert!(!dense_enabled() && !moe_enabled());

@@ -28,9 +28,13 @@ impl MetalExecutor {
                 in_dim,
                 weight,
                 output_buffer,
+                prefer_fast_affine,
             )? {
                 return Ok(out);
             }
+        }
+        if super::na_int8_prefill::sink::all_original() {
+            self.record_qwen4_sink_original_dense(weight, batch)?;
         }
         match weight {
             MetalLinearWeightBuffers::Int8 { .. } => {

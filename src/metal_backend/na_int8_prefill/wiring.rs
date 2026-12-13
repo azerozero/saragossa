@@ -28,6 +28,7 @@ pub(crate) struct Call {
     pub k: usize,
     pub n: usize,
     pub rows: Vec<usize>,
+    pub sink_excluded: usize,
     pub experts: Option<Vec<usize>>,
     /// Interleaved [input K, output N], one record per sampled row.
     pub values: Vec<f32>,
@@ -40,6 +41,8 @@ struct Pending {
     n: usize,
     total: usize,
     samples: usize,
+    sink: Option<Buffer>,
+    top_k: usize,
     routed: bool,
     values: Buffer,
     routes: Buffer,
@@ -85,10 +88,27 @@ pub(crate) fn capture(run: impl FnOnce() -> Result<()>) -> Result<Vec<Call>> {
 impl Pending {
     fn read(self) -> Result<Call> {
         let routes = read_shared::<u32>(&self.routes, 0, self.samples * 4)?;
-        let mut rows = Vec::with_capacity(self.samples);
+        let sink = self
+            .sink
+            .as_ref()
+            .map(|mask| read_shared::<u32>(mask, 0, self.total / self.top_k))
+            .transpose()?;
+        let eligible: Vec<_> = (0..self.total)
+            .filter(|&row| sink.as_ref().is_none_or(|mask| mask[row / self.top_k] == 0))
+            .collect();
+        let samples = self.samples.min(eligible.len());
+        let mut rows = Vec::with_capacity(samples);
         let mut experts = self.routed.then(|| Vec::with_capacity(self.samples));
         for (i, route) in routes.chunks_exact(4).enumerate() {
-            let expected = sample_row(i, self.samples, self.total);
+            if i >= samples {
+                if route != [u32::MAX; 4] {
+                    return Err(InferError::Metal(
+                        "int8 wiring: invalid excluded sink sample".into(),
+                    ));
+                }
+                continue;
+            }
+            let expected = eligible[sample_row(i, samples, eligible.len())];
             if route[0] as usize != expected
                 || (self.routed && (route[1] == u32::MAX || route[2] != route[3]))
             {
@@ -108,8 +128,9 @@ impl Pending {
             k: self.k,
             n: self.n,
             rows,
+            sink_excluded: self.total - eligible.len(),
             experts,
-            values: read_shared::<f32>(&self.values, 0, self.samples * (self.k + self.n))?,
+            values: read_shared::<f32>(&self.values, 0, samples * (self.k + self.n))?,
         })
     }
 }
@@ -182,6 +203,10 @@ pub(crate) fn register_moe(prefix: &str, weights: &MetalMoeSharedWeights) -> Res
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Dense capture with optional sink mask"
+)]
 pub(super) fn dense(
     executor: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,
@@ -190,6 +215,7 @@ pub(super) fn dense(
     weight: &MetalLinearWeightBuffers,
     rows: usize,
     view: (usize, usize, usize),
+    sink: Option<&BufferRef>,
 ) -> Result<()> {
     CAPTURE.with(|state| {
         let mut state = state.borrow_mut();
@@ -206,12 +232,15 @@ pub(super) fn dense(
                 alias.segments, view.0, view.1, view.2, alias.row
             )));
         }
-        state.snapshot(executor, encoder, input, output, alias, rows, k, n, None)
+        state.snapshot(
+            executor, encoder, input, output, alias, rows, k, n, None, sink,
+        )
     })
 }
 
 pub(super) struct Routing<'a> {
     pub indices: &'a BufferRef,
+    pub sink: Option<&'a BufferRef>,
     pub perm: &'a BufferRef,
     pub tile_expert: &'a BufferRef,
     pub total: usize,
@@ -248,6 +277,7 @@ pub(super) fn routed(
                 concat_row: 0,
             }],
         };
+        let sink = routing.sink;
         state.snapshot(
             executor,
             encoder,
@@ -258,6 +288,7 @@ pub(super) fn routed(
             weight.in_dim,
             weight.out_dim,
             Some(routing),
+            sink,
         )
     })
 }
@@ -278,6 +309,7 @@ impl Capture {
         k: usize,
         n: usize,
         routing: Option<Routing<'_>>,
+        sink: Option<&BufferRef>,
     ) -> Result<()> {
         if total == 0 || k == 0 || n == 0 {
             return Err(InferError::Dimension("empty int8 wiring dispatch".into()));
@@ -362,10 +394,23 @@ impl Capture {
         {
             encoder.set_buffer(slot as u64, Some(buffer), 0);
         }
-        let dims = [total, padded, k, n, samples, top_k, kind]
-            .into_iter()
-            .map(|v| checked_u32(v, "int8 wiring dimension"))
-            .collect::<Result<Vec<_>>>()?;
+        if sink.is_some_and(|mask| mask.length() < (total / top_k * 4) as u64) {
+            return Err(InferError::Dimension("short wiring sink mask".into()));
+        }
+        encoder.set_buffer(8, Some(sink.unwrap_or(&routes)), 0);
+        let dims = [
+            total,
+            padded,
+            k,
+            n,
+            samples,
+            top_k,
+            kind,
+            usize::from(sink.is_some()),
+        ]
+        .into_iter()
+        .map(|v| checked_u32(v, "int8 wiring dimension"))
+        .collect::<Result<Vec<_>>>()?;
         set_u32_bytes(encoder, 7, &dims, "int8 wiring dimensions")?;
         memory_barrier_buffers(encoder);
         encoder.dispatch_thread_groups(MTLSize::new(samples as u64, 1, 1), MTLSize::new(256, 1, 1));
@@ -377,6 +422,8 @@ impl Capture {
             n,
             total,
             samples,
+            sink: sink.map(ToOwned::to_owned),
+            top_k,
             routed: routing.is_some(),
             values,
             routes,

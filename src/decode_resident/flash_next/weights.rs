@@ -177,6 +177,9 @@ impl FlashNextWeights {
         ckpt: &Qwen4ExpCheckpoint,
         guard: Option<&MemoryGuard>,
     ) -> Result<Self> {
+        if crate::runtime_flags::qwen4_int8::mode().sink() {
+            crate::runtime_flags::qwen4_int8::sink_settings()?;
+        }
         let c = &ckpt.config;
         super::session::validate_resident_config(c)?;
         let replacement_start = if crate::runtime_flags::qwen4_int8::mode().replaces_dense() {

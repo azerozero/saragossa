@@ -47,8 +47,7 @@ const DEFAULT_PREFILL_ROWS: usize = 1024;
 /// gather stays. Faster, not exact: it fails the K2 criterion
 /// (docs/perf/flashnext-row-prefill-na-exact.md), so it stays off by default.
 fn prefill_coop_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_PREFILL_COOP", false))
+    crate::runtime_flags::qwen4_int8::prefill_coop_enabled()
 }
 
 /// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
@@ -208,6 +207,14 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::prefill`].
     pub(crate) fn prefill_with_rows(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
+        crate::metal_backend::na_int8_prefill::sink::with_diagnostics(
+            self.position,
+            tokens.len(),
+            || self.prefill_rows_inner(tokens, rows),
+        )
+    }
+
+    fn prefill_rows_inner(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
         if rows <= 1 {
             for &token in tokens {
                 self.replay(token)?;
@@ -335,7 +342,7 @@ impl FlashNextSession {
                 rows * self.hc_dims.width(),
             )?;
             post_dispatch_barrier(encoder);
-            crate::metal_backend::na_int8_prefill::with_prefill(|| {
+            crate::metal_backend::na_int8_prefill::sink::with_chunk(base.0, rows, || {
                 self.encode_rows(&mut encoders, buffers, rows, base.0, slot)
             })
         });
@@ -578,6 +585,9 @@ impl FlashNextSession {
                 &buffers.x,
             )?;
             let encoder = encoders.at(Brick::Moe)?;
+            if crate::metal_backend::na_int8_prefill::sink::all_original() {
+                crate::metal_backend::na_int8_prefill::sink::record_routed(rows, None, true);
+            }
             if !crate::metal_backend::na_int8_prefill::moe_enabled()
                 && prefill_coop_enabled()
                 && self.executor.shared_rows_coop_ready(&layer.moe)

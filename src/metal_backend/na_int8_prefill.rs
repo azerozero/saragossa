@@ -5,6 +5,7 @@ use super::*;
 use crate::runtime_flags::qwen4_int8::{mode, PrefillInt8};
 
 mod dense_exact;
+pub(crate) mod sink;
 
 thread_local! {
     static PREFILL: Cell<PrefillInt8> = const { Cell::new(PrefillInt8::Off) };
@@ -85,6 +86,7 @@ pub(super) struct Int8Weights {
     dense: HashMap<DenseKey, DenseCopy>,
     moe: HashMap<Key, MoeCopy>,
     dense_exact: HashMap<DenseKey, dense_exact::Resident>,
+    sink_names: HashMap<DenseKey, String>,
     dense_bytes: usize,
     moe_bytes: usize,
     replaced_bytes: usize,
@@ -393,10 +395,11 @@ impl MetalExecutor {
             .map_err(|_| InferError::Metal("int8 library poisoned".into()))?;
         if library.is_none() {
             let source = format!(
-                "{}{}\n{}",
+                "{}{}\n{}\n{}",
                 flags::nax_source_prelude(),
                 include_str!("na_gemm.metal"),
-                include_str!("na_int8.metal")
+                include_str!("na_int8.metal"),
+                include_str!("na_int8_prefill/sink.metal")
             );
             *library = Some(pipelines::compile_library(
                 &self.device,
@@ -467,6 +470,10 @@ impl MetalExecutor {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Dense GEMM buffers, dimensions and original dispatch preference"
+    )]
     pub(super) fn encode_qwen4_int8_dense(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -475,9 +482,18 @@ impl MetalExecutor {
         k: usize,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
+        prefer_fast_affine: bool,
     ) -> Result<Option<usize>> {
         if PREFILL.with(|v| v.get().dense_exact()) {
-            return self.encode_qwen4_dense_exact(encoder, input, m, k, weight, output);
+            return self.encode_qwen4_dense_exact(
+                encoder,
+                input,
+                m,
+                k,
+                weight,
+                output,
+                prefer_fast_affine,
+            );
         }
         let copy = if let MetalLinearWeightBuffers::Int8 {
             values,
@@ -559,6 +575,7 @@ impl MetalExecutor {
             weight,
             m,
             (copy.row, copy.n, copy.k),
+            None,
         )?;
         Ok(Some(copy.n))
     }
@@ -659,6 +676,7 @@ impl MetalExecutor {
         rows: usize,
         top_k: usize,
         weights: &MetalMoeSharedWeights,
+        _sink: Option<&BufferRef>,
     ) -> Result<()> {
         let _barriers = install_dispatch_barrier_scope();
         let w = &weights.stacked;
@@ -709,6 +727,7 @@ impl MetalExecutor {
             &w.gate,
             wiring::Routing {
                 indices,
+                sink: _sink,
                 perm: &perm,
                 tile_expert: &tile_expert,
                 total,
@@ -727,6 +746,7 @@ impl MetalExecutor {
             &w.up,
             wiring::Routing {
                 indices,
+                sink: _sink,
                 perm: &perm,
                 tile_expert: &tile_expert,
                 total,
@@ -753,6 +773,7 @@ impl MetalExecutor {
             &w.down,
             wiring::Routing {
                 indices,
+                sink: _sink,
                 perm: &perm,
                 tile_expert: &tile_expert,
                 total,

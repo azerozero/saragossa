@@ -36,7 +36,11 @@ impl MetalExecutor {
         if mode().keeps_dense_projection(projection) {
             return Ok(());
         }
-        self.prepare_qwen4_int8_dense(sources, aliases)
+        self.prepare_qwen4_int8_dense(sources, aliases)?;
+        if mode().sink() {
+            self.register_qwen4_sink_dense(projection, aliases)?;
+        }
+        Ok(())
     }
 }
 

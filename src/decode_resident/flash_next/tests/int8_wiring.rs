@@ -28,10 +28,20 @@ pub(super) fn run() -> DiagResult {
         ("all-exact-g64-keep", PrefillInt8::AllExactG64Keep),
         ("all-exact-g64-dx", PrefillInt8::AllExactG64Dx),
         ("all-exact-g64-dx-keep", PrefillInt8::AllExactG64DxKeep),
+        (
+            "all-exact-g64-dx-keep-sink",
+            PrefillInt8::AllExactG64DxKeepSink,
+        ),
     ] {
         // Build scope from the checkpoint and an explicit inventory, not from
         // registered aliases or captured names: absent dispatches must fail.
-        let expected = expected_names(&checkpoint, mode)?;
+        let expected =
+            if mode.sink() && crate::runtime_flags::qwen4_int8::sink_settings()?.n0 >= ids.len() {
+                // Every chunk uses the original dispatcher, so no int8 call exists.
+                BTreeSet::new()
+            } else {
+                expected_names(&checkpoint, mode)?
+            };
         eprintln!(
             "WIRING_BEGIN,{label},prompt_rows={},prefill_rows=1024",
             ids.len()
@@ -107,11 +117,7 @@ fn expected_names(
             ],
         });
         for projection in projections {
-            if matches!(
-                mode,
-                PrefillInt8::AllExactG64Keep | PrefillInt8::AllExactG64DxKeep
-            ) && keep.contains(&projection)
-            {
+            if mode.keep_sensitive() && keep.contains(&projection) {
                 continue;
             }
             let name = format!("{prefix}{projection}");
@@ -197,6 +203,16 @@ fn check_mode(
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut stats = BTreeMap::<String, ErrorStats>::new();
     for call in calls {
+        if mode.sink() {
+            eprintln!(
+                "WIRING_SINK,{label},{:?},excluded_slots={},captured_rows={}",
+                call.segments,
+                call.sink_excluded,
+                call.rows.len()
+            );
+        } else if call.sink_excluded != 0 {
+            return Err("non-sink arm excluded rows".into());
+        }
         let activations = activations(&call, mode)?;
         for segment in &call.segments {
             if call.alias_row + segment.column != segment.concat_row + segment.tensor_row {
@@ -213,10 +229,7 @@ fn check_mode(
                 segment,
                 &activations,
                 entry,
-                matches!(
-                    mode,
-                    PrefillInt8::AllExactG64Dx | PrefillInt8::AllExactG64DxKeep
-                ),
+                mode.dense_exact(),
             )?;
         }
     }
@@ -270,10 +283,10 @@ fn activations(
 ) -> Result<Vec<Activation>, Box<dyn std::error::Error>> {
     if call.k == 0
         || !call.k.is_multiple_of(64)
-        || call.rows.is_empty()
+        || (!mode.sink() && call.rows.is_empty())
         || call.rows.len() > 64
         || call.values.len() != call.rows.len() * (call.k + call.n)
-        || call.rows.first() != Some(&0)
+        || (!mode.sink() && call.rows.first() != Some(&0))
         || call
             .experts
             .as_ref()
@@ -281,13 +294,7 @@ fn activations(
     {
         return Err("invalid int8 wiring snapshot shape or sampling".into());
     }
-    let g64 = matches!(
-        mode,
-        PrefillInt8::AllExactG64
-            | PrefillInt8::AllExactG64Keep
-            | PrefillInt8::AllExactG64Dx
-            | PrefillInt8::AllExactG64DxKeep
-    );
+    let g64 = mode.activation_g64();
     let mut result = Vec::with_capacity(call.rows.len());
     for record in call.values.chunks_exact(call.k + call.n) {
         let x = &record[..call.k];
@@ -550,7 +557,11 @@ fn qwen4_int8_dense_exact_decode_weights_unchanged() -> DiagResult {
         })
     };
     let baseline = load(PrefillInt8::Off)?;
-    for selected in [PrefillInt8::AllExactG64Dx, PrefillInt8::AllExactG64DxKeep] {
+    for selected in [
+        PrefillInt8::AllExactG64Dx,
+        PrefillInt8::AllExactG64DxKeep,
+        PrefillInt8::AllExactG64DxKeepSink,
+    ] {
         assert_eq!(
             load(selected)?,
             baseline,

@@ -1,5 +1,6 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
+mod int8_sink;
 mod int8_wiring;
 
 use metal::{Buffer, MTLResourceOptions};
@@ -5593,6 +5594,7 @@ fn qwen4_prefill_int8_off_byte_equal() -> DiagResult {
         PrefillInt8::All,
         PrefillInt8::AllExactG64Dx,
         PrefillInt8::AllExactG64DxKeep,
+        PrefillInt8::AllExactG64DxKeepSink,
     ] {
         let prepared = execute(selected)?;
         assert_eq!(

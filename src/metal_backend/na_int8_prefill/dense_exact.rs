@@ -251,6 +251,10 @@ impl MetalExecutor {
         Ok(weight)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Dense GEMM buffers, dimensions and original dispatch preference"
+    )]
     pub(super) fn encode_qwen4_dense_exact(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -259,6 +263,7 @@ impl MetalExecutor {
         k: usize,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
+        prefer_fast_affine: bool,
     ) -> Result<Option<usize>> {
         if !matches!(
             weight,
@@ -295,6 +300,8 @@ impl MetalExecutor {
                 ));
             }
         }
+        let sink = self.qwen4_sink_mask(encoder, input, m, k, "int8_dense_sink_mask")?;
+        self.record_qwen4_sink_dense(weight, m, sink.as_deref())?;
         let a = self.int8_activations(encoder, input, m, k, None)?;
         let mut column = 0;
         for segment in &view.segments {
@@ -356,7 +363,34 @@ impl MetalExecutor {
             column += count;
         }
         #[cfg(test)]
-        wiring::dense(self, encoder, input, output, weight, m, (view.row, n, k))?;
+        wiring::dense(
+            self,
+            encoder,
+            input,
+            output,
+            weight,
+            m,
+            (view.row, n, k),
+            sink.as_deref(),
+        )?;
+        if let Some(mask) = sink {
+            let original = self.private_f32_buffer(
+                checked_len(m, n, "sink dense output")?,
+                "int8_dense_sink_original",
+            )?;
+            sink::without_int8(|| {
+                self.encode_matmul_weight_buffers(
+                    encoder,
+                    input,
+                    m,
+                    k,
+                    weight,
+                    &original,
+                    prefer_fast_affine,
+                )
+            })?;
+            self.encode_qwen4_sink_select(encoder, &mask, &original, output, m, n)?;
+        }
         Ok(Some(n))
     }
 }

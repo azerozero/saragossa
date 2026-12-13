@@ -493,6 +493,10 @@ impl MetalExecutor {
             MTLSize::new(64, 1, 1),
         );
         post_dispatch_barrier(encoder);
+        if super::na_int8_prefill::sink::all_original() {
+            self.record_qwen4_sink_original_dense(gate, rows)?;
+            self.record_qwen4_sink_original_dense(up, rows)?;
+        }
         Ok(true)
     }
 
