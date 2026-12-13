@@ -30,6 +30,9 @@ static DECODE_PROFILE_DISPATCH_SHAPES: OnceLock<Mutex<HashMap<DispatchProfileSha
     OnceLock::new();
 
 thread_local! {
+    #[cfg(feature = "devtools")]
+    static DECODE_PROFILE_THREAD_DISPATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     static PREFILL_F32_TO_BF16_SHAPES: std::cell::RefCell<HashMap<usize, u64>> =
         std::cell::RefCell::new(HashMap::new());
 }
@@ -121,6 +124,13 @@ pub fn decode_profile_snapshot() -> (u64, u64, u64, u64) {
     )
 }
 
+/// Cumulative dispatches on this thread, zero without decode profiling.
+/// Encoding and snapshots for a profiled step must stay on the same thread.
+#[cfg(feature = "devtools")]
+pub(crate) fn decode_profile_thread_dispatches() -> u64 {
+    DECODE_PROFILE_THREAD_DISPATCHES.with(std::cell::Cell::get)
+}
+
 /// Cumulative GPU time (ns) of the command buffers that went through `commit_and_wait`
 /// under `SARAGOSSA_RUST_DECODE_PROFILE`; zero otherwise.
 #[doc(hidden)]
@@ -149,6 +159,8 @@ pub(crate) fn profile_dispatch() {
     use std::sync::atomic::Ordering::Relaxed;
     if decode_profile_enabled() {
         DECODE_PROFILE_DISPATCHES.fetch_add(1, Relaxed);
+        #[cfg(feature = "devtools")]
+        DECODE_PROFILE_THREAD_DISPATCHES.with(|count| count.set(count.get().wrapping_add(1)));
         if decode_profile_sites_enabled() {
             let location = std::panic::Location::caller();
             let site = DispatchProfileSite {

@@ -510,8 +510,18 @@ impl MetalExecutor {
         // small verify batches would pay the sort dispatches for little reuse.
         let order =
             if rows >= MOE_SLOT_ORDER_MIN_ROWS && crate::runtime_flags::moe_slot_order_enabled() {
+                // NOTE: Match encode_moe_slot_order's availability check so
+                // its None fallback does not create an empty profile encoder.
                 #[cfg(feature = "devtools")]
-                let encoder = at_encoder_stage(encoder, &mut stages, "slot order/sort")?;
+                let encoder = if self.moe_g_fill_u32.is_some()
+                    && self.moe_g_histogram.is_some()
+                    && self.moe_g_offsets.is_some()
+                    && self.moe_g_perm.is_some()
+                {
+                    at_encoder_stage(encoder, &mut stages, "slot order/sort")?
+                } else {
+                    encoder
+                };
                 self.encode_moe_slot_order(
                     encoder,
                     &scratch.indices,

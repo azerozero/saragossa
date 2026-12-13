@@ -5717,6 +5717,8 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
 /// on the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`, in chunks of
 /// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16). Mode 2 adds stages with
 /// ms/token, encoders/step and dispatches/step (one step per chunk).
+/// Named stages require batched row prefill (`SARAGOSSA_QWEN4_PREFILL_ROWS > 1`).
+/// Resident decode and single-token replay show one "whole brick" stage per brick.
 /// Stages share their brick's timestamp pairs; dispatch counts need
 /// `SARAGOSSA_RUST_DECODE_PROFILE=1`.
 #[cfg(feature = "devtools")]

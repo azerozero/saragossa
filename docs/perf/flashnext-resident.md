@@ -221,6 +221,9 @@ The devtools test `profile_qwen4_row_prefill` with
 `SARAGOSSA_FLASH_NEXT_PROFILE=2` splits each row-prefill brick into named
 stages: HC norm/down/inject/up/mix/combine, DeltaNet projections/scan/state
 update, QSA projections/indexing/attention, and MoE router/experts/combine.
+Stages are named only for batched row prefill
+(`SARAGOSSA_QWEN4_PREFILL_ROWS > 1`). Resident decode and single-token replay
+show one "whole brick" stage per brick.
 Fallback and cooperative paths keep their merged labels. Each stage reports
 GPU ms/token and encoders/step; dispatches/step additionally require
 `SARAGOSSA_RUST_DECODE_PROFILE=1`. More encoders add profiling overhead, so
