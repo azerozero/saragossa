@@ -17,6 +17,14 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+/// Flash-Next verification shares the exact row prefill trunk by default.
+/// `0` keeps the single-row replay and its full per-row captures.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_verify_batched_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_VERIFY_BATCHED", true))
+}
+
 // NOTE: set by `serve` (multi-model) to force resident linear-attn
 // regardless of the env frozen by OnceLock; ported from decoder/flags.rs
 // during the module extraction (rebase serve × tangle-quickwins).

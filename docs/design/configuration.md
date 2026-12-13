@@ -36,6 +36,27 @@ are chosen at load time: changing them requires at minimum draining,
 invalidating the caches and reloading the model. A profile never resets
 an already read `OnceLock` and never reinterprets a cache under another layout.
 
+`SARAGOSSA_QWEN4_VERIFY_BATCHED` defaults to `1`, read once through
+`runtime_flags`. Flash-Next / Qwen4 speculative verification uses the shared
+row prefill trunk for 1 to 8 tokens, with per-row rollback. `0` restores the
+single-row verification loop. Verification forces dense Steel QSA off only
+within its encode scope and skips the optional cooperative prefill MoE: both
+change the replay bits. Its row-exact matmuls stay below the 32-row minimum
+of exact NA GEMM. Prefill's configured policies remain unchanged.
+
+`saragossa qwen4-greedy MODEL --input-ids 1,2,... --backend metal --mtp-depth N`
+uses greedy MTP speculation with 1 to 7 drafts per cycle (`N=0`: AR).
+Without `--mtp-depth`, it keeps the trunk-only AR path and does not load the
+MTP head. Use `--mtp-depth 1`: on M5 Max with Qwen4-35B-A3B oQ4e, at 256
+greedy tokens after a 512-token prompt, it is the best or tied depth (code
+×1.33, prose ×1.41 vs AR; depth 2 ×1.32 and ×1.37; depth 3 ×1.12 and
+×1.19). With `--timings`, the usual JSON fields also include `mtp_depth`
+and `tokens_per_cycle`, the mean of `1 + accepted drafts` over completed
+cycles, excluding the final unconsumed token (0 when there are no cycles;
+1 for nonempty AR at depth zero). The speculative `prefill_s` includes MTP
+history preparation; `first_step_s` measures the last prompt token's trunk
+step, and `decode_s` includes that step and all subsequent draft/verify cycles.
+
 ## Early thermal protection (experimental)
 
 `serve --power guarded --power-temp-c 60` (or `serve.power = "guarded"` in a

@@ -3,12 +3,14 @@
 //! (weights read once per chunk); each hyper-connection phase is one dispatch
 //! over contiguous rows (row twins of the decode kernels), and so is each step
 //! of the causal QSA core ([`super::super::qsa_rows`]); PLE stays per row.
-//! No head is computed: the last prompt token goes through [`FlashNextSession::step`].
+//! Verification shares the trunk, capturing each row for rollback and adding
+//! the final mixer and head. Prefill leaves the last token to `step`.
 
 use metal::{Buffer, MTLResourceOptions};
 
 use super::super::attention::{
-    encode_qsa_core, encode_qsa_output, encode_qsa_projections, QsaSparse,
+    dense_max_visible, encode_qsa_core, encode_qsa_output, encode_qsa_projections, IndexerDims,
+    QsaDecodeDims, QsaSparse,
 };
 use super::super::encoders::{Brick, Encoders};
 use super::super::hc::{
@@ -18,10 +20,10 @@ use super::super::hc::{
 use super::super::ple::{encode_ple_at, stage_rows};
 use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
 use super::super::weights::MixerWeights;
-use super::{zeros, FlashNextSession, LayerState};
+use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
 use crate::metal_backend::{commit_and_wait_with, post_dispatch_barrier, write_f32_buffer};
 use crate::qwen4_exp::ngram::NgramContext;
-use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
 use crate::{InferError, Result};
 
 /// Selects a named stage only in devtools builds; production keeps the
@@ -73,8 +75,8 @@ fn prefill_rows() -> usize {
     })
 }
 
-/// Row buffers of a prefill, allocated once per [`FlashNextSession::prefill`].
-struct RowBuffers {
+/// Row trunk storage: temporary for prefill, resident for verification.
+pub(super) struct RowBuffers {
     /// Ping-pong hc residuals `[rows, width]`.
     h: [Buffer; 2],
     /// Hyper-connection scratch of all rows (the injection is read by the
@@ -103,25 +105,81 @@ struct RowBuffers {
 // ponytail: measured bound, not derived: the peak footprint grew by 0.9 MB per
 // row from 256 to 1024 rows (Qwen4-35B-A3B, 4096 and 32768 tokens), row
 // buffers included. Derive it from the executor if another model needs more.
-const EXECUTOR_ROW_BYTES: u64 = 1 << 20;
+pub(super) const EXECUTOR_ROW_BYTES: u64 = 1 << 20;
+
+/// Row storage shared by prefill's temporary budget and verify's resident
+/// budget; PLE input bytes may include more than one embedding table.
+pub(super) fn row_buffers_bytes(
+    c: &Qwen4ExpConfig,
+    capacity: usize,
+    rows: usize,
+    ple_bytes: u64,
+) -> u64 {
+    let q_dim = c.heads * c.head_dim;
+    let kv_dim = c.kv_heads * c.head_dim;
+    let qsa = 3 * q_dim + 2 * kv_dim + (c.indexer_heads + 1) * c.indexer_head_dim;
+    let floats = 6 * c.hc_width()
+        + c.hc_lowrank * (1 + DOWN_CHUNKS)
+        + c.hc_count * INJECT_CHUNKS
+        + 3 * c.hidden
+        + qsa;
+    let dims = QsaDecodeDims {
+        hidden: c.hidden,
+        heads: c.heads,
+        kv_heads: c.kv_heads,
+        head_dim: c.head_dim,
+        rotary_dim: c.rotary_dim,
+        eps: c.rms_eps,
+        dense_max: dense_max_visible(c.indexer_budget, c.indexer_compress),
+        #[cfg(test)]
+        query_offset: 0,
+        #[cfg(test)]
+        index_query_offset: 0,
+    };
+    let idx = IndexerDims {
+        heads: c.indexer_heads,
+        head_dim: c.indexer_head_dim,
+        compress: c.indexer_compress,
+        keep: c.indexer_budget / c.indexer_compress,
+    };
+    rows as u64 * ((floats * 4) as u64 + 2 * ple_bytes)
+        + QsaRowsScratch::bytes(rows, dims, idx, capacity)
+}
+
+#[cfg(test)]
+impl RowBuffers {
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        self.h
+            .iter()
+            .chain(&self.input)
+            .chain(self.ple_bytes.iter().flatten())
+            .chain(&self.qsa)
+            .chain([
+                &self.hc.normed,
+                &self.hc.low,
+                &self.hc.up,
+                &self.hc.inject,
+                &self.hc.down_partial,
+                &self.x,
+                &self.branch,
+                &self.zero,
+            ])
+            .map(|b| b.length())
+            .sum::<u64>()
+            + self.qsa_rows.allocated_bytes()
+    }
+}
 
 impl FlashNextSession {
     /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
     /// [`EXECUTOR_ROW_BYTES`] per row.
     fn row_prefill_bytes(&self, rows: usize) -> u64 {
-        let c = &self.ckpt.config;
-        let width = self.hc_dims.width();
-        let qsa_row: u64 = self.qsa_row_scratch().iter().map(|b| b.length()).sum();
-        let floats = 6 * width
-            + c.hc_lowrank * (1 + DOWN_CHUNKS)
-            + c.hc_count * INJECT_CHUNKS
-            + 3 * c.hidden;
-        let per_row = (floats * std::mem::size_of::<f32>()) as u64
-            + qsa_row
-            + 2 * self.ple_state.bytes.length()
-            + EXECUTOR_ROW_BYTES;
-        rows as u64 * per_row
-            + QsaRowsScratch::bytes(rows, self.qsa_dims, self.indexer_dims, self.capacity)
+        row_buffers_bytes(
+            &self.ckpt.config,
+            self.capacity,
+            rows,
+            self.ple_state.bytes.length(),
+        ) + rows as u64 * EXECUTOR_ROW_BYTES
     }
 
     /// Largest chunk from `rows` down to 16 whose [`Self::row_prefill_bytes`]
@@ -145,7 +203,7 @@ impl FlashNextSession {
         Ok(rows)
     }
 
-    fn row_buffers(&self, rows: usize) -> RowBuffers {
+    pub(super) fn row_buffers(&self, rows: usize) -> RowBuffers {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
         let ple_len = self.ple_state.bytes.length();
@@ -235,7 +293,7 @@ impl FlashNextSession {
         // (slot i % 2); a single-token chunk (only the last) is a replay.
         let mut context = self.ple_state.context.clone();
         if chunks.first().is_some_and(|chunk| chunk.len() > 1) {
-            self.stage_chunk(&buffers, 0, chunks[0], &mut context)?;
+            self.stage_chunk(&buffers, 0, chunks[0], &mut context, None)?;
         }
         for (i, chunk) in chunks.iter().enumerate() {
             if chunk.len() == 1 {
@@ -253,12 +311,13 @@ impl FlashNextSession {
 
     /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE
     /// bytes; `context` advances over the tokens.
-    fn stage_chunk(
+    pub(super) fn stage_chunk(
         &self,
         buffers: &RowBuffers,
         slot: usize,
         tokens: &[usize],
         context: &mut NgramContext,
+        mut contexts: Option<&mut Vec<NgramContext>>,
     ) -> Result<()> {
         let c = &self.ckpt.config;
         if tokens.iter().any(|&t| t >= c.vocab) {
@@ -285,6 +344,9 @@ impl FlashNextSession {
                 &p.offsets,
             );
             stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[slot][r])?;
+            if let Some(contexts) = contexts.as_mut() {
+                contexts.push(context.clone());
+            }
         }
         write_f32_buffer(&buffers.input[slot], &streams)
     }
@@ -347,7 +409,7 @@ impl FlashNextSession {
                 rows * self.hc_dims.width(),
             )?;
             post_dispatch_barrier(encoder);
-            self.encode_rows(&mut encoders, buffers, rows, base.0, slot)
+            self.encode_rows(&mut encoders, buffers, rows, base.0, slot, None)
         });
         if let Err(error) = encoded {
             drop(encoders);
@@ -378,7 +440,7 @@ impl FlashNextSession {
         let committed = {
             let mut stage_next = || {
                 if let Some((next, next_slot)) = next {
-                    staged = self.stage_chunk(buffers, next_slot, next, context);
+                    staged = self.stage_chunk(buffers, next_slot, next, context, None);
                 }
                 true
             };
@@ -400,7 +462,100 @@ impl FlashNextSession {
         staged
     }
 
-    /// Encodes the trunk layers of `rows` rows starting at `base`.
+    /// Encodes the shared row trunk, then every row's final mixer and argmax.
+    /// Full captures keep the existing acceptance path independent of the
+    /// DeltaNet journal layout and work for every prefix, including one row.
+    pub(super) fn encode_verify_rows(
+        &mut self,
+        encoders: &mut Encoders<'_>,
+        verify: &VerifyBuffers,
+        rows: usize,
+        base: usize,
+    ) -> Result<()> {
+        debug_assert!((1..=VERIFY_ROWS).contains(&rows));
+        let buffers = &verify.batched;
+        let width = self.hc_dims.width();
+        let encoder = encoders.at(Brick::Hc)?;
+        self.executor.encode_copy_with_offsets(
+            encoder,
+            &buffers.input[0],
+            0,
+            &buffers.h[0],
+            0,
+            rows * width,
+        )?;
+        #[cfg(test)]
+        if self.verify_mutation == Some(super::VerifyMutation::AliasFirstRow) {
+            for r in 1..rows {
+                self.executor.encode_copy_with_offsets(
+                    encoder,
+                    &buffers.input[0],
+                    0,
+                    &buffers.h[0],
+                    (r * width * 4) as u64,
+                    width,
+                )?;
+            }
+        }
+        post_dispatch_barrier(encoder);
+        let cur = self.encode_rows(encoders, buffers, rows, base, 0, Some(verify))?;
+        #[cfg(test)]
+        if let Some(r) = self.fail_verify_row.filter(|&r| r < rows) {
+            return Err(InferError::Metal(format!(
+                "verification: injected encoding failure at row {r}"
+            )));
+        }
+        #[cfg(test)]
+        let source = if self.verify_mutation == Some(super::VerifyMutation::WrongResidual) {
+            1 - cur
+        } else {
+            cur
+        };
+        #[cfg(not(test))]
+        let source = cur;
+        let encoder = encoders.at(Brick::Mixer)?;
+        for (r, residual) in verify.residual.iter().enumerate().take(rows) {
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                &buffers.h[source],
+                (r * width * 4) as u64,
+                residual,
+                0,
+                width,
+            )?;
+        }
+        encode_hc_mix_rows_contig(
+            &self.kernels,
+            &self.executor,
+            encoder,
+            &self.weights.mixer,
+            &buffers.hc,
+            self.hc_dims,
+            rows,
+            &buffers.h[cur],
+            &buffers.x,
+            #[cfg(feature = "devtools")]
+            None,
+        )?;
+        let encoder = encoders.at(Brick::LmHead)?;
+        // The row-exact scope selects the u6 qmv rows path. Reduction uses
+        // the solo argmax kernels, including their lowest-index tie-break.
+        self.executor.encode_lm_head_argmax_rows_buffers(
+            encoder,
+            &buffers.x,
+            &self.weights.lm_head,
+            &verify.indices,
+            0,
+            0,
+            rows,
+            self.ckpt.config.hidden,
+        )?;
+        post_dispatch_barrier(encoder);
+        Ok(())
+    }
+
+    /// Encodes the trunk layers of `rows` rows starting at `base`, returning
+    /// the residual's ping-pong slot before the final mixer.
     fn encode_rows(
         &mut self,
         encoders: &mut Encoders<'_>,
@@ -408,30 +563,53 @@ impl FlashNextSession {
         rows: usize,
         base: usize,
         slot: usize,
-    ) -> Result<()> {
+        verify: Option<&VerifyBuffers>,
+    ) -> Result<usize> {
         let c = &self.ckpt.config;
         let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
         let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
         let mut cur = 0_usize;
+        let (mut linear_index, mut full_index) = (0, 0);
         for index in 0..self.weights.layers.len() {
             if index == ple_layer {
                 let encoder = row_stage!(encoders, Ple, "lookup/project/gate (merged)");
                 let row_bytes = (self.hc_dims.width() * std::mem::size_of::<f32>()) as u64;
                 for r in 0..rows {
+                    #[cfg(test)]
+                    let input = if verify.is_some()
+                        && self.verify_mutation == Some(super::VerifyMutation::AliasFirstRow)
+                    {
+                        0
+                    } else {
+                        r
+                    };
+                    #[cfg(not(test))]
+                    let input = r;
                     encode_ple_at(
                         &self.kernels,
                         &self.executor,
                         encoder,
                         &self.weights.ple,
                         &mut self.ple_state,
-                        &buffers.ple_bytes[slot][r],
+                        &buffers.ple_bytes[slot][input],
                         &self.ple_scratch,
                         self.hc_dims,
                         &buffers.h[cur],
                         &buffers.h[1 - cur],
                         r as u64 * row_bytes,
                     )?;
+                    if let Some(verify) = verify.filter(|_| r + 1 < rows) {
+                        self.executor.encode_copy_with_offsets(
+                            encoder,
+                            &self.ple_state.ring,
+                            0,
+                            &verify.ring[r],
+                            0,
+                            (self.ple_state.ring.length() / 4) as usize,
+                        )?;
+                        post_dispatch_barrier(encoder);
+                    }
                 }
                 cur = 1 - cur;
             }
@@ -458,6 +636,15 @@ impl FlashNextSession {
             match (&layer.mixer, &mut self.states[index]) {
                 (MixerWeights::Linear(w), LayerState::Linear(state)) => {
                     let encoder = row_stage!(encoders, DeltaNet, "in_proj");
+                    // Clones retain buffer handles, not state data. The row
+                    // encoder captures SSM after each scan row and reconstructs
+                    // its conv window from the initial window and projected qkv.
+                    let captures: Option<Vec<_>> = verify.filter(|_| rows > 1).map(|v| {
+                        v.linear[..rows - 1]
+                            .iter()
+                            .map(|row| row[linear_index].clone())
+                            .collect()
+                    });
                     {
                         #[cfg(feature = "devtools")]
                         let mut stages = encoders.stage_hook(Brick::DeltaNet);
@@ -470,7 +657,7 @@ impl FlashNextSession {
                                 rows,
                                 w,
                                 state,
-                                None,
+                                captures.as_deref(),
                                 self.linear_spec,
                                 self.linear_dims,
                                 #[cfg(feature = "devtools")]
@@ -481,6 +668,7 @@ impl FlashNextSession {
                     #[cfg(feature = "devtools")]
                     let encoder = encoders.at(Brick::DeltaNet)?;
                     post_dispatch_barrier(encoder);
+                    linear_index += 1;
                 }
                 (MixerWeights::Full(w), LayerState::Full(full)) => {
                     let encoder = row_stage!(encoders, Qsa, "projections");
@@ -502,6 +690,39 @@ impl FlashNextSession {
                         [q_gate, k, v],
                         Some((&indexer.qk_proj, qk)),
                     )?;
+                    if let Some(verify) = verify {
+                        let d = self.indexer_dims.head_dim;
+                        let stride = (self.indexer_dims.heads + 1) * d;
+                        for r in 0..rows - 1 {
+                            let before = if r == 0 {
+                                &indexer_state.raw
+                            } else {
+                                &verify.raw[r - 1][full_index]
+                            };
+                            let capture = &verify.raw[r][full_index];
+                            // Copy before the core overwrites the ring. Each
+                            // capture applies one raw (not normed) qk key to the
+                            // preceding ring, even across compression boundaries.
+                            self.executor.encode_copy_with_offsets(
+                                encoder,
+                                before,
+                                0,
+                                capture,
+                                0,
+                                (indexer_state.raw.length() / 4) as usize,
+                            )?;
+                            post_dispatch_barrier(encoder);
+                            self.executor.encode_copy_with_offsets(
+                                encoder,
+                                qk,
+                                ((r * stride + self.indexer_dims.heads * d) * 4) as u64,
+                                capture,
+                                (((base + r) % self.indexer_dims.compress) * d * 4) as u64,
+                                d,
+                            )?;
+                            post_dispatch_barrier(encoder);
+                        }
+                    }
                     let mut layer = QsaRowsLayer {
                         arena: &self.arena,
                         kernels: &self.kernels,
@@ -591,6 +812,7 @@ impl FlashNextSession {
                         rows,
                         &buffers.branch,
                     )?;
+                    full_index += 1;
                 }
                 _ => {
                     return Err(InferError::Config(format!(
@@ -637,7 +859,7 @@ impl FlashNextSession {
             };
             #[cfg(not(feature = "devtools"))]
             let encoder = encoders.at(Brick::Moe)?;
-            if cooperative {
+            if verify.is_none() && cooperative {
                 // Opt-in fast mode: grouped bf16 MoE, not exact (fails K2).
                 self.executor.encode_moe_shared_rows_coop(
                     encoder,
@@ -673,7 +895,7 @@ impl FlashNextSession {
             self.combine_rows(encoders, buffers, rows, cur)?;
             cur = 1 - cur;
         }
-        Ok(())
+        Ok(cur)
     }
 
     /// `h[1 - cur] = combine(h[cur], branch)` for every row.

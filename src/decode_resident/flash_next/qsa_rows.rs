@@ -144,6 +144,26 @@ pub(super) struct QsaRowsScratch {
 }
 
 impl QsaRowsScratch {
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        [
+            &self.q_raw,
+            &self.gate,
+            &self.q_roped,
+            &self.k_roped,
+            &self.ctx,
+            &self.index_q,
+            &self.scores,
+            &self.selected,
+            &self.partials,
+            &self.sums,
+            &self.maxs,
+        ]
+        .iter()
+        .map(|b| b.length())
+        .sum()
+    }
+
     /// f32 lengths of the buffers, in field order (shared with [`Self::bytes`]).
     fn lengths(rows: usize, dims: QsaDecodeDims, idx: IndexerDims, capacity: usize) -> [usize; 11] {
         let q_dim = dims.heads * dims.head_dim;
@@ -229,8 +249,7 @@ pub(super) fn qsa_rows_enabled() -> bool {
 /// It is not bit-identical to the replay because of another f32 summation
 /// order, but it passed the K2 v2 tier-1 criterion against the shipped default.
 pub(super) fn qsa_dense_steel_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(forced) = QSA_DENSE_STEEL_TEST_OVERRIDE.with(std::cell::Cell::get) {
+    if let Some(forced) = QSA_DENSE_STEEL_OVERRIDE.with(std::cell::Cell::get) {
         return forced;
     }
     use std::sync::OnceLock;
@@ -238,24 +257,22 @@ pub(super) fn qsa_dense_steel_enabled() -> bool {
     *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_QSA_DENSE_STEEL", true))
 }
 
-#[cfg(test)]
 thread_local! {
-    // Isolates identity tests from the process-wide flag and parallel tests.
-    static QSA_DENSE_STEEL_TEST_OVERRIDE: std::cell::Cell<Option<bool>> =
+    // Verification must keep the replay bits without changing concurrent prefills.
+    static QSA_DENSE_STEEL_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
 }
 
 /// Runs `run` with dense Steel forced to `enabled` on this thread, restoring
-/// the previous value even on unwind so identity tests stay isolated.
-#[cfg(test)]
+/// the previous value even on unwind so other encodes keep their policy.
 pub(super) fn with_qsa_dense_steel<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            QSA_DENSE_STEEL_TEST_OVERRIDE.with(|cell| cell.set(self.0));
+            QSA_DENSE_STEEL_OVERRIDE.with(|cell| cell.set(self.0));
         }
     }
-    let _restore = Restore(QSA_DENSE_STEEL_TEST_OVERRIDE.with(|cell| cell.replace(Some(enabled))));
+    let _restore = Restore(QSA_DENSE_STEEL_OVERRIDE.with(|cell| cell.replace(Some(enabled))));
     run()
 }
 
@@ -560,7 +577,9 @@ impl QsaRowsLayer<'_> {
             post_dispatch_barrier(encoder);
         }
         let f32_size = std::mem::size_of::<f32>() as u64;
-        for p in (end / c * c).max(base)..end {
+        // Keep every ring slot identical to replay, including the suffix of
+        // the last completed block. A short accepted prefix may need it again.
+        for p in end.saturating_sub(c).max(base)..end {
             self.executor.encode_copy_with_offsets(
                 encoder,
                 qk,

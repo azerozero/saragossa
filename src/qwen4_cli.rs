@@ -7,7 +7,7 @@ use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
 use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
-const USAGE: &str = "saragossa qwen4-greedy <dossier> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--timings])";
+const USAGE: &str = "saragossa qwen4-greedy <dossier> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings])";
 
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let mut args = args.into_iter();
@@ -22,6 +22,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let mut timings = false;
     let mut ids = None;
     let mut count = 1;
+    let mut mtp_depth = None;
     let mut backend = RuntimeKind::default_backend();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -44,11 +45,22 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             }
             "--backend" => backend = RuntimeKind::parse(&next_value(&mut args, "--backend")?)?,
             "--max-tokens" => count = next_value(&mut args, "--max-tokens")?.parse::<usize>()?,
+            "--mtp-depth" => {
+                mtp_depth = Some(next_value(&mut args, "--mtp-depth")?.parse::<usize>()?)
+            }
             _ => return Err(cli_error(USAGE)),
         }
     }
     if check == ids.is_some() || count == 0 {
         return Err(cli_error(USAGE));
+    }
+    if mtp_depth.is_some() && (check || !matches!(backend, RuntimeKind::Metal)) {
+        return Err(cli_error(
+            "--mtp-depth requires --input-ids and --backend metal",
+        ));
+    }
+    if mtp_depth.is_some_and(|depth| depth > 7) {
+        return Err(cli_error("--mtp-depth must be between 0 and 7"));
     }
     let checkpoint = Qwen4ExpCheckpoint::open(&PathBuf::from(dir))?;
     if check {
@@ -63,20 +75,25 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         RuntimeKind::Cpu => Qwen4ExpReference::new(checkpoint).greedy_ids(&ids, count)?,
         #[cfg(gpu_metal)]
         RuntimeKind::Metal => {
-            let run = saragossa::greedy_qwen4_ids(checkpoint, &ids, count)?;
+            let run = match mtp_depth {
+                Some(depth) => saragossa::speculative_qwen4_ids(checkpoint, &ids, count, depth)?,
+                None => saragossa::greedy_qwen4_ids(checkpoint, &ids, count)?,
+            };
             if timings {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
-                        "prompt": ids.len(),
-                        "tokens": run.tokens.len(),
-                        "load_s": run.load.as_secs_f64(),
-                        "prefill_s": run.prefill.as_secs_f64(),
-                        "first_step_s": run.first_step.as_secs_f64(),
-                        "decode_s": run.decode.as_secs_f64(),
-                        "device_bytes": run.device_bytes,
-                    })
-                );
+                let mut report = serde_json::json!({
+                    "prompt": ids.len(),
+                    "tokens": run.tokens.len(),
+                    "load_s": run.load.as_secs_f64(),
+                    "prefill_s": run.prefill.as_secs_f64(),
+                    "first_step_s": run.first_step.as_secs_f64(),
+                    "decode_s": run.decode.as_secs_f64(),
+                    "device_bytes": run.device_bytes,
+                });
+                if let Some(depth) = mtp_depth {
+                    report["mtp_depth"] = serde_json::json!(depth);
+                    report["tokens_per_cycle"] = serde_json::json!(run.tokens_per_cycle);
+                }
+                eprintln!("{report}");
             }
             run.tokens
         }

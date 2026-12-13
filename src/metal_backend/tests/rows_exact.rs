@@ -1198,6 +1198,73 @@ fn rows_exact_argmax_ties() -> Result<()> {
     Ok(())
 }
 
+/// The Qwen4 u6 row head keeps the solo argmax's lowest-index tie-break,
+/// within a SIMD group and across the two-stage reduction's block boundary.
+#[test]
+fn qwen4_u6_rows_argmax_ties_match_solo() -> Result<()> {
+    let Some(executor) = test_executor()? else {
+        return Ok(());
+    };
+    let (vocab, hidden) = (1024, 512);
+    let groups = hidden / 64;
+    let packed_cols = hidden * 6 / 32;
+    let tied = [31, 32, 255, 256, 767];
+    // All-one words encode q=63 in the u6 bitstream; other rows encode zero.
+    let packed = (0..vocab)
+        .flat_map(|r| {
+            std::iter::repeat_n(if tied.contains(&r) { u32::MAX } else { 0 }, packed_cols)
+        })
+        .collect();
+    let weight = AffineQuantizedTensor::new(
+        &[vocab, packed_cols],
+        packed,
+        Tensor::from_vec(vec![vocab, groups], vec![0.015625; vocab * groups])?,
+        Tensor::from_vec(vec![vocab, groups], vec![0.0; vocab * groups])?,
+        64,
+        6,
+    )?;
+    let lm_head = executor
+        .resolve_linear_weight_buffers(&LinearWeight::AffineQuantized(weight), "u6_tied_head")?;
+    // Alternate positive and zero inputs to check a nonzero winning index
+    // as well as a vocabulary-wide tie on different rows of the same batch.
+    let x: Vec<f32> = (0..8)
+        .flat_map(|r| std::iter::repeat_n(if r % 2 == 0 { 1.0 } else { 0.0 }, hidden))
+        .collect();
+    let input = executor.buffer_from_slice(&x, "u6_tied_input")?;
+    for rows in 1..=8 {
+        let mono = executor.uncached_u32_buffer(rows, "u6_tied_solo")?;
+        let batch = executor.uncached_u32_buffer(rows, "u6_tied_rows")?;
+        rows_exact_cb(&executor, |encoder| {
+            for r in 0..rows {
+                executor.encode_lm_head_argmax_buffers_with_index_offset(
+                    encoder,
+                    &mut Vec::new(),
+                    &input,
+                    &lm_head,
+                    &mono,
+                    (r * hidden * 4) as u64,
+                    (r * 4) as u64,
+                    hidden,
+                )?;
+            }
+            with_row_exact_matmuls(|| {
+                executor.encode_lm_head_argmax_rows_buffers(
+                    encoder, &input, &lm_head, &batch, 0, 0, rows, hidden,
+                )
+            })
+        })?;
+        let solo = read_u32_buffer(&mono, rows)?;
+        let expected: Vec<u32> = (0..rows).map(|r| if r % 2 == 0 { 31 } else { 0 }).collect();
+        assert_eq!(solo, expected, "R={rows}: solo tie-break");
+        assert_eq!(
+            read_u32_buffer(&batch, rows)?,
+            solo,
+            "R={rows}: row tie-break"
+        );
+    }
+    Ok(())
+}
+
 /// Concatenated full-attn QKV: solo fuses the input norm into the matmul
 /// (`encode_full_attn_qkv_split_rms_buffers`, outputs q, gate and k|v); the
 /// rows normalize through the mirror (`encode_rms_norm_rows_matching_solo`,
