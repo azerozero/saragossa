@@ -4,6 +4,9 @@
 //! `x = mean_s(a ⊙ n)`, injection `2σ(W_inject·n/hc)` on the unnormalized
 //! residual: `H′_s = H_s + inj_s·F(x)`. The final mixer has no injection.
 
+#[cfg(feature = "devtools")]
+use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
+
 use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLSize};
 
 use super::kernels::FlashNextKernels;
@@ -343,19 +346,22 @@ pub(crate) struct HcRowsScratch {
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
-pub(crate) fn encode_hc_mix_rows_contig(
+pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: &'encoder ComputeCommandEncoderRef,
     weights: &HcWeights,
     scratch: &HcRowsScratch,
     dims: HcDims,
     rows: usize,
     h: &BufferRef,
     x: &BufferRef,
+    #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     let width = dims.width();
     let grid = |x: usize, y: usize, z: usize| MTLSize::new(x as u64, y as u64, z as u64);
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
     encoder.set_compute_pipeline_state(&kernels.rms_norm_1p_groups_rows);
     encoder.set_buffer(0, Some(h), 0);
     encoder.set_buffer(1, Some(&weights.norm), 0);
@@ -367,6 +373,10 @@ pub(crate) fn encode_hc_mix_rows_contig(
     encoder.dispatch_thread_groups(grid(dims.hc, rows, 1), MTLSize::new(1024, 1, 1));
     post_dispatch_barrier(encoder);
 
+    // Down and injection read the same normalized input and already share
+    // one barrier; keep that dispatch group intact when profiling.
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
     let down_chunks = match &weights.down {
         MetalLinearWeightBuffers::AffineQuantized {
             packed,
@@ -439,6 +449,8 @@ pub(crate) fn encode_hc_mix_rows_contig(
         encoder.dispatch_thread_groups(grid(INJECT_CHUNKS, dims.hc, rows), MTLSize::new(256, 1, 1));
     }
     post_dispatch_barrier(encoder);
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "silu/scale")?;
     encoder.set_compute_pipeline_state(&kernels.hc_silu_scale_rows);
     encoder.set_buffer(0, Some(&scratch.down_partial), 0);
     encoder.set_buffer(1, Some(&scratch.low), 0);
@@ -451,6 +463,8 @@ pub(crate) fn encode_hc_mix_rows_contig(
         MTLSize::new(256, 1, 1),
     );
     post_dispatch_barrier(encoder);
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "up")?;
     executor.encode_matmul_weight_buffers(
         encoder,
         &scratch.low,
@@ -461,6 +475,8 @@ pub(crate) fn encode_hc_mix_rows_contig(
         true,
     )?;
     post_dispatch_barrier(encoder);
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "mix")?;
     encoder.set_compute_pipeline_state(&kernels.hc_mix_rows);
     encoder.set_buffer(0, Some(&scratch.normed), 0);
     encoder.set_buffer(1, Some(&scratch.up), 0);

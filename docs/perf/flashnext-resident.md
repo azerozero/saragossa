@@ -217,6 +217,19 @@ prioritizing, wall time is read from the gate.
 | QSA | 1.93 ms | 1.95 ms |
 | GPU total | 32.9 ms | 20.6 ms |
 
+The devtools test `profile_qwen4_row_prefill` with
+`SARAGOSSA_FLASH_NEXT_PROFILE=2` splits each row-prefill brick into named
+stages: HC norm/down/inject/up/mix/combine, DeltaNet projections/scan/state
+update, QSA projections/indexing/attention, and MoE router/experts/combine.
+Fallback and cooperative paths keep their merged labels. Each stage reports
+GPU ms/token and encoders/step; dispatches/step additionally require
+`SARAGOSSA_RUST_DECODE_PROFILE=1`. More encoders add profiling overhead, so
+the stage split is useful for prioritizing, rather than the absolute total.
+Mode 2 allows 32,768 timestamp samples per chunk across eight counter buffers
+of 4,096 samples each, within Metal's 32 KiB limit per buffer (16,384 encoders
+at two samples each). Exceeding this capacity returns an error without
+dropping samples. Reduce the diagnostic chunk size if the buffer fills.
+
 ### Effect on the numerics
 
 The split-K of Down brings the GPU closer to the CPU. The native flip at

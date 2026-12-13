@@ -58,6 +58,10 @@ mod buffers;
 mod byte_helpers;
 mod core;
 mod eligibility;
+#[cfg(feature = "devtools")]
+mod encoder_stage;
+#[cfg(feature = "devtools")]
+pub(crate) use encoder_stage::{at_encoder_stage, EncoderStageHook};
 mod flags;
 mod kernel_timing;
 mod lightbatch_duo;

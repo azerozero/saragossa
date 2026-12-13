@@ -1,5 +1,8 @@
 //! Metal encoding of the routed MoE with a shared expert.
 
+#[cfg(feature = "devtools")]
+use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
+
 use super::*;
 
 mod phases;
@@ -363,9 +366,9 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "batched mirror of the MoE weights (router + experts + shared expert)"
     )]
-    pub(crate) fn encode_moe_shared_buffers_verify_rows(
+    pub(crate) fn encode_moe_shared_buffers_verify_rows<'encoder>(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'encoder ComputeCommandEncoderRef,
         owned_buffers: &mut Vec<Buffer>,
         input_buffer: &BufferRef,
         residual: &BufferRef,
@@ -374,9 +377,12 @@ impl MetalExecutor {
         in_dim: usize,
         weights: &MetalMoeSharedWeights,
         top_k: usize,
+        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let level = crate::runtime_flags::moe_verify_tail_level();
         if rows <= 1 || level == 0 {
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "generic MoE (merged)")?;
             return self.encode_moe_shared_buffers_rows(
                 encoder,
                 owned_buffers,
@@ -405,6 +411,8 @@ impl MetalExecutor {
             shared_inter_dim,
         )?;
 
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
         let router_out_dim = self.encode_matmul_weight_buffers(
             encoder,
             input_buffer,
@@ -429,6 +437,8 @@ impl MetalExecutor {
             top_k,
         )?;
         if level == 1 {
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "routed expert (merged)")?;
             // Ablation: top-k only, the rest follows the generic batched path.
             let mut routed_phase = MoeRoutedSharedPhase {
                 encoder,
@@ -446,6 +456,8 @@ impl MetalExecutor {
                 swiglu_label: "moe shared verify rows swiglu",
             };
             self.encode_moe_shared_routed_phase(&mut routed_phase)?;
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
             self.encode_moe_shared_rows_expert_phase(
                 encoder,
                 owned_buffers,
@@ -457,6 +469,8 @@ impl MetalExecutor {
                 shared_inter_dim,
                 out_dim,
             )?;
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
             return self.encode_moe_shared_rows_combine_phase(
                 encoder,
                 owned_buffers,
@@ -492,6 +506,8 @@ impl MetalExecutor {
         // small verify batches would pay the sort dispatches for little reuse.
         let order =
             if rows >= MOE_SLOT_ORDER_MIN_ROWS && crate::runtime_flags::moe_slot_order_enabled() {
+                #[cfg(feature = "devtools")]
+                let encoder = at_encoder_stage(encoder, &mut stages, "slot order/sort")?;
                 self.encode_moe_slot_order(
                     encoder,
                     &scratch.indices,
@@ -502,6 +518,12 @@ impl MetalExecutor {
             } else {
                 None
             };
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "routed gate/up (may fuse SwiGLU)")?;
+        #[cfg(feature = "devtools")]
+        {
+            routed_phase.encoder = encoder;
+        }
         let ordered_gate_up = match &order {
             Some(order) => self.encode_gather_gate_up_swiglu_ordered(
                 encoder,
@@ -519,6 +541,8 @@ impl MetalExecutor {
         let routed_fused =
             ordered_gate_up || self.encode_moe_shared_routed_gate_up_phase(&mut routed_phase)?;
         if !routed_fused {
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "activation")?;
             self.encode_swiglu(
                 encoder,
                 owned_buffers,
@@ -528,6 +552,8 @@ impl MetalExecutor {
                 checked_len(total_topk, inter_dim, "moe shared verify rows swiglu")?,
             )?;
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
         let projected_gate_dim = self.encode_matmul_weight_buffers(
             encoder,
             input_buffer,
@@ -568,6 +594,8 @@ impl MetalExecutor {
                 shared_inter_dim,
             )?;
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "routed down")?;
         let mut routed_phase = MoeRoutedSharedPhase {
             encoder,
             owned_buffers,
@@ -599,6 +627,8 @@ impl MetalExecutor {
         if !ordered_down {
             self.encode_moe_shared_routed_down_phase(&mut routed_phase)?;
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
         let projected_shared_down_dim = self.encode_matmul_weight_buffers(
             encoder,
             &scratch.shared_hidden,
@@ -613,6 +643,8 @@ impl MetalExecutor {
                 "shared expert verify rows down outputs {projected_shared_down_dim}, expected {out_dim}"
             )));
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
         self.encode_weighted_sum_add_grouped_topk_shared(
             encoder,
             &scratch.down,
