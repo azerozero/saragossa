@@ -130,6 +130,15 @@ pub(crate) fn commit(buffer: &metal::CommandBufferRef) -> Result<()> {
     })
 }
 
+/// A thermal pause must end the request before a fallback can wait again.
+#[cfg(any(gpu_metal, test))]
+pub(crate) fn check_fallback(error: &InferError) -> Result<()> {
+    match error {
+        InferError::ThermalPaused => Err(InferError::ThermalPaused),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_REMAINING: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -250,6 +259,23 @@ mod tests {
         ));
         assert!(started.elapsed() >= Duration::from_millis(5));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn thermal_pause_bypasses_generic_fallback() {
+        let calls = std::cell::Cell::new(0);
+        let fallback = |error| {
+            check_fallback(&error)?;
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let result = reject_after_for_test(0, || test_admission().or_else(fallback));
+        assert!(matches!(result, Err(InferError::ThermalPaused)));
+        assert_eq!(calls.get(), 0);
+        assert!(Err(InferError::Metal("unavailable".into()))
+            .or_else(fallback)
+            .is_ok());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

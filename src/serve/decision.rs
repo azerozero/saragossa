@@ -46,7 +46,10 @@ fn load<T: Send + Sync + 'static>(
             "saragossa serve loading {kind} model path={}",
             path.display()
         );
-        load(path).map_err(|e| decision_error(kind, e))
+        load(path).map_err(|e| match e {
+            saragossa::InferError::ThermalPaused => ServeError::Inference(e),
+            e => ServeError::args(format!("{kind}: {e}")),
+        })
     })
 }
 
