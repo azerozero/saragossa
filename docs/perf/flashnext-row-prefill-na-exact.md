@@ -244,4 +244,17 @@ dispatch grid. The unit test `hc_down_output_rows_layouts_keep_the_rows8_bits`
 compares every partial sum bit for bit at 37 output rows, 2048 input columns
 and 13 input rows, including incomplete tiles in both row dimensions.
 
-Speed: TODO: ABBA numbers.
+Paired bench against rows8 (main 6b0afd24, frozen ABBA protocol, 1024 rows,
+6 blocks at 4096, 4 at 32768, M5 Max, 13 Dec 2026):
+
+| | 4096 | 32768 |
+|---|---|---|
+| prefill s, rows8 → 4x4 | 5.126 → 4.805 | 44.78 → 42.45 |
+| speed (median of blocks) | 1.067 | 1.056 |
+| block range | 1.065-1.068 | 1.051-1.081 |
+| peak footprint (GB) | 24.26 → 24.21 | 25.50 → 25.48 |
+| generated ids | identical | identical |
+
+Gate 2: the replay identity test shows 0 differing words at 16 and 1024 rows,
+and the teacher-forced logits of the four prompts at 1024 rows are byte-equal
+to rows8.
