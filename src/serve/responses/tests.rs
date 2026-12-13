@@ -309,6 +309,35 @@ fn function_sse_buffers_fragmented_xml_and_preserves_call_identity() {
 }
 
 #[test]
+fn thermal_pause_is_retryable_before_and_after_stream_start() {
+    for started in [false, true] {
+        let mut bytes = Vec::new();
+        let mut sink = ResponsesSse::new(&mut bytes, Response::new(&request(json!({}))), None);
+        if started {
+            sink.event(CompletionStreamEvent::Start(&start()))
+                .expect("invariant: start");
+        }
+        let outcome = sink.finish(Err(saragossa::InferError::ThermalPaused.into()));
+        drop(sink);
+        if started {
+            outcome.expect("invariant: error reported in SSE");
+            let events = events(bytes);
+            let last = events.last().expect("invariant: terminal event");
+            assert_eq!(last["type"], "response.failed");
+            assert_eq!(last["response"]["error"]["code"], "thermal_paused");
+            assert_eq!(last["response"]["error"]["status"], 503);
+            assert_eq!(last["response"]["error"]["retry_after"], 30);
+        } else {
+            assert!(super::super::http::reply_on_error(&mut bytes, outcome).is_err());
+            let wire = String::from_utf8(bytes).expect("invariant: UTF-8");
+            assert!(wire.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+            assert!(wire.contains("\r\nRetry-After: 30\r\n"));
+            assert_eq!(wire.matches("HTTP/1.1").count(), 1);
+        }
+    }
+}
+
+#[test]
 fn terminal_failure_is_once_and_prestart_error_stays_http() {
     let mut bytes = Vec::new();
     let mut sink = ResponsesSse::new(&mut bytes, Response::new(&request(json!({}))), None);

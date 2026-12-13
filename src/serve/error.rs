@@ -127,6 +127,9 @@ impl ServeError {
             Self::UnknownModel(model) => Self::UnknownModel(model.clone()),
             Self::Memory(message) => Self::Memory(message.clone()),
             Self::Batch(message) => Self::Batch(message.clone()),
+            Self::Inference(saragossa::InferError::ThermalPaused) => {
+                Self::Inference(saragossa::InferError::ThermalPaused)
+            }
             Self::Io { .. } | Self::Inference(_) => Self::Batch(self.to_string()),
         }
     }

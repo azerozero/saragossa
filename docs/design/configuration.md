@@ -83,10 +83,13 @@ can strongly reduce tok/s.
 
 Before the first reading, when the temperature is missing, or when the last
 reading is more than three seconds old, no new compute submission is admitted.
-After ten seconds waiting at the same point, the request fails with an explicit
-cooling/sensor error, without silent fallback. A disconnect can therefore wait
-for this bound before releasing the engine. An SSE response that has already
-started can be interrupted; it must not be treated as a complete generation.
+After 120 seconds waiting at the same point, admission fails with
+`ThermalPaused`; serve returns HTTP 503 with `Retry-After: 30`. A disconnect can
+therefore wait for this bound before releasing the engine. An SSE response that
+has already started keeps its HTTP status and ends with a thermal pause error
+event carrying status 503 and a 30-second retry delay; it is not a complete
+generation. If decoder or MTP warmup reaches this bound, serve logs a warning
+and starts with the loaded model, skipping the remaining warmup.
 Empty drain commands stay admitted to release the resources of work already
 engaged.
 

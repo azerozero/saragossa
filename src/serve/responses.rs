@@ -442,12 +442,16 @@ impl<'a, S: Write> ResponsesSse<'a, S> {
     }
 
     fn fail(&mut self, message: &str) -> ServeResult<()> {
+        self.fail_with_error(json!({"code":"server_error","message":message}))
+    }
+
+    fn fail_with_error(&mut self, error: Value) -> ServeResult<()> {
         if self.terminal {
             return Ok(());
         }
         self.terminal = true;
         self.response.value["status"] = json!("failed");
-        self.response.value["error"] = json!({"code":"server_error","message":message});
+        self.response.value["error"] = error;
         self.response.value["output"] = json!(self.items);
         self.emit("response.failed", json!({"response":self.response.value}))
     }
@@ -497,7 +501,16 @@ impl<S: Write> CompletionSink for ResponsesSse<'_, S> {
         }
         let completion = match result {
             Ok(completion) => completion,
-            Err(error) if self.started => return self.fail(&error.to_string()),
+            Err(error) if self.started => {
+                return match super::http::thermal_pause_error(&error) {
+                    Some(error) => {
+                        // A failed SSE write cannot become another HTTP response.
+                        let _ = self.fail_with_error(error);
+                        Ok(())
+                    }
+                    None => self.fail(&error.to_string()),
+                };
+            }
             Err(error) => return Err(error),
         };
         if let Some(parser) = self.parser.as_mut() {

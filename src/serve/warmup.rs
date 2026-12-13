@@ -12,6 +12,23 @@ const DEFAULT_WARMUP_PASSES: usize = 2;
 const DEFAULT_WARMUP_PROMPT_TOKENS: usize = 32;
 const MTP_WARMUP_TOKENS: usize = 4;
 
+/// Keeps loaded weights available if cooling prevents the optional warmup.
+pub(super) fn best_effort(
+    model_id: &str,
+    warmup: impl FnOnce() -> ServeResult<()>,
+) -> ServeResult<()> {
+    match warmup() {
+        Err(ServeError::Inference(saragossa::InferError::ThermalPaused)) => {
+            eprintln!(
+                "saragossa serve warning: warmup model={model_id} skipped: {}; continuing without warmup",
+                saragossa::InferError::ThermalPaused
+            );
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WarmupConfig {
     passes: usize,
@@ -179,6 +196,18 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thermal_pause_skips_warmup_but_other_failures_propagate() {
+        let thermal = saragossa::InferError::ThermalPaused;
+        assert!(best_effort("fixture", || Err(thermal.into())).is_ok());
+        assert!(best_effort("fixture", || Ok(())).is_ok());
+        let config = saragossa::InferError::Config("fixture".into());
+        assert!(matches!(
+            best_effort("fixture", || Err(config.into())),
+            Err(ServeError::Inference(saragossa::InferError::Config(_)))
+        ));
+    }
 
     #[test]
     fn warmup_is_metal_only_and_honors_kill_switch() {

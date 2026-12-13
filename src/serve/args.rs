@@ -550,7 +550,7 @@ pub(super) fn help_text() -> String {
          Guarded mode: --power guarded anticipates heating using the maximum readable GPU sensor,\n\
          pauses new Metal submissions near --power-temp-c and resumes after cooling.\n\
          It applies no system power cap unless --power-watts is given.\n\
-         Missing/stale sensors close admission; a wait over 10 s fails the request. This is not a hardware temperature guarantee.\n\
+         Missing/stale sensors close admission; a wait over 120 s returns HTTP 503 with Retry-After: 30. This is not a hardware temperature guarantee.\n\
          Priorities: --background-model ID (repeatable, serve.background_models) marks a \
          chat model as background; while any other request runs (realtime: audio routes, \
          chat on other models), background generation drops to --background-share N \

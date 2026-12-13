@@ -1,13 +1,17 @@
 //! Admission of new Metal submissions while the GPU cools down.
 //!
 //! The mode stays opt-in. Already submitted commands are not cancelled.
-//! A stale reading closes the gate; after 10 s without permission the request
-//! fails explicitly instead of taking the GPU back or waiting forever.
+//! A reading older than 3 s closes the gate; after 120 s without permission,
+//! admission fails with `InferError::ThermalPaused` (HTTP 503 with Retry-After
+//! in serve), instead of taking the GPU back or waiting forever.
 
 use crate::{InferError, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Maximum admission wait at a single Metal submission point.
+pub(crate) const ADMISSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct State {
     paused: bool,
@@ -98,10 +102,7 @@ impl Gate {
 
 #[cfg_attr(not(gpu_metal), allow(dead_code))]
 fn paused_error() -> InferError {
-    InferError::Config(
-        "GPU submission paused: cooling down or thermal sensor unavailable (10 s maximum wait)"
-            .into(),
-    )
+    InferError::ThermalPaused
 }
 
 static GATE: Gate = Gate::new();
@@ -124,7 +125,7 @@ pub fn publish(paused: bool, sampled: Instant) {
 pub(crate) fn commit(buffer: &metal::CommandBufferRef) -> Result<()> {
     #[cfg(test)]
     test_admission()?;
-    GATE.submit(Duration::from_secs(10), Duration::from_secs(3), || {
+    GATE.submit(ADMISSION_TIMEOUT, Duration::from_secs(3), || {
         buffer.commit()
     })
 }
@@ -207,6 +208,7 @@ mod tests {
     fn cooling_wakes_waiters_without_changing_their_work() {
         let gate = Gate::new();
         gate.arm();
+        gate.publish(true, Instant::now());
         std::thread::scope(|scope| {
             let started = Instant::now();
             let work = scope.spawn(|| gate.submit(Duration::from_secs(5), AGE, || 42));
@@ -240,10 +242,13 @@ mod tests {
     fn pause_wait_is_bounded() {
         let gate = Gate::new();
         gate.arm();
+        gate.publish(true, Instant::now());
         let started = Instant::now();
-        assert!(gate
-            .submit(Duration::from_millis(5), AGE, || unreachable!())
-            .is_err());
+        assert!(matches!(
+            gate.submit(Duration::from_millis(5), AGE, || unreachable!()),
+            Err(InferError::ThermalPaused)
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(5));
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 

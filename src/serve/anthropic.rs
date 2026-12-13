@@ -725,6 +725,14 @@ impl<S: Write> CompletionSink for AnthropicSse<'_, S> {
             Ok(completion) => completion,
             Err(error) if self.started => {
                 eprintln!("saragossa serve stream Anthropic interrompu: {error}");
+                if let Some(error) = super::http::thermal_pause_error(&error) {
+                    let _ = write_anthropic_sse_event(
+                        self.stream,
+                        "error",
+                        &json!({"type": "error", "error": error}),
+                    )
+                    .and_then(|()| self.flush());
+                }
                 return Ok(());
             }
             Err(error) => return Err(error),
