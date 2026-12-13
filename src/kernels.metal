@@ -5737,6 +5737,153 @@ kernel void affine_gather_qmv_fast_u4_gs64_ordered_f32(
     affine_gather_qmv_fast_u4_gs64_f32_body<true>(lhs, packed, scales, biases, expert_indices, out, dims, quant, simd_gid, simd_lid, tile, slot_order);
 }
 
+// Multi-slot twin of the `_ordered` u4 gs64 gather: one threadgroup per (tile
+// of S padded positions of `slot_order`, 8 output rows). A tile never crosses
+// two experts (`moe_g_offsets` pads each expert to S positions), so each
+// weight word, scale and bias is read once for the S slots. Each slot keeps
+// its own `xt`, `sum`, accumulators, FMA order and `simd_sum`: the bits of the
+// one-slot kernel. Padding positions hold 0xFFFFFFFF and are skipped.
+static inline uint affine_gather_lhs_row(uint slot, uint topk, uint lhs_rows) {
+    if (lhs_rows == 1u) {
+        return 0u;
+    }
+    if (lhs_rows == topk) {
+        return slot;
+    }
+    const uint slots_per_row = (topk > lhs_rows) ? (topk / lhs_rows) : 1u;
+    return min(slot / slots_per_row, lhs_rows - 1u);
+}
+
+template <uint S>
+static inline void affine_gather_qmv_fast_u4_gs64_multi_f32_body(
+    device const float* lhs,
+    device const uint* packed,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device const uint* expert_indices,
+    device float* out,
+    constant uint4& dims,
+    constant uint4& quant,
+    uint simd_gid,
+    uint simd_lid,
+    uint2 tile,
+    device const uint* slot_order
+) {
+    #pragma METAL fp contract(off)
+    const uint topk = dims.x;
+    const uint out_dim = dims.y;
+    const uint in_dim = dims.z;
+    const uint packed_cols = dims.w;
+    const uint groups = quant.z;
+    const uint lhs_rows = quant.w;
+    const uint row_base = tile.y * 8u + simd_gid * 4u;
+    const uint first = tile.x * S;
+    const uint slot0 = slot_order[first];
+    if (slot0 == 0xFFFFFFFFu || row_base >= out_dim) {
+        return;
+    }
+    const uint expert = expert_indices[slot0];
+    uint slots[S];
+    const device float* xs[S];
+    for (uint s = 0u; s < S; ++s) {
+        slots[s] = slot_order[first + s];
+        const uint read_slot = slots[s] == 0xFFFFFFFFu ? slot0 : slots[s];
+        xs[s] = lhs + affine_gather_lhs_row(read_slot, topk, lhs_rows) * in_dim + simd_lid * 16u;
+    }
+    const uint row_bytes = packed_cols * 4u;
+    const device uchar* ws = ((const device uchar*)packed) +
+        ((expert * out_dim + row_base) * row_bytes) + simd_lid * 8u;
+    const device bfloat* scale_base = scales +
+        ((expert * out_dim + row_base) * groups) + simd_lid / 4u;
+    const device bfloat* bias_base = biases +
+        ((expert * out_dim + row_base) * groups) + simd_lid / 4u;
+
+    float result[S][4];
+    for (uint s = 0u; s < S; ++s) {
+        for (uint row = 0u; row < 4u; ++row) {
+            result[s][row] = 0.0f;
+        }
+    }
+    for (uint k = 0u; k < in_dim; k += 512u) {
+        float xt[S][16];
+        float sum[S];
+        for (uint s = 0u; s < S; ++s) {
+            sum[s] = 0.0f;
+            for (uint i = 0u; i < 16u; i += 4u) {
+                const float x0 = xs[s][i];
+                const float x1 = xs[s][i + 1u];
+                const float x2 = xs[s][i + 2u];
+                const float x3 = xs[s][i + 3u];
+                sum[s] += x0 + x1 + x2 + x3;
+                xt[s][i] = x0;
+                xt[s][i + 1u] = x1 * 0.0625f;
+                xt[s][i + 2u] = x2 * 0.00390625f;
+                xt[s][i + 3u] = x3 * 0.000244140625f;
+            }
+        }
+        for (uint row = 0u; row < 4u; ++row) {
+            if (row_base + row < out_dim) {
+                const device ushort* w16 = (const device ushort*)(ws + row * row_bytes);
+                const float scale = scale_base[row * groups];
+                const float bias = bias_base[row * groups];
+                uint words[4];
+                for (uint i = 0u; i < 4u; ++i) {
+                    words[i] = uint(w16[i]);
+                }
+                for (uint s = 0u; s < S; ++s) {
+                    float accum = 0.0f;
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint word = words[i];
+                        accum = fma(xt[s][4u * i], float(word & 0x000fu), accum);
+                        accum = fma(xt[s][4u * i + 1u], float(word & 0x00f0u), accum);
+                        accum = fma(xt[s][4u * i + 2u], float(word & 0x0f00u), accum);
+                        accum = fma(xt[s][4u * i + 3u], float(word & 0xf000u), accum);
+                    }
+                    result[s][row] = fma(scale, accum, fma(sum[s], bias, result[s][row]));
+                }
+            }
+        }
+        ws += 256u;
+        scale_base += 8u;
+        bias_base += 8u;
+        for (uint s = 0u; s < S; ++s) {
+            xs[s] += 512u;
+        }
+    }
+
+    for (uint s = 0u; s < S; ++s) {
+        if (slots[s] == 0xFFFFFFFFu) {
+            continue;
+        }
+        for (uint row = 0u; row < 4u; ++row) {
+            const float reduced = simd_sum(result[s][row]);
+            if (simd_lid == 0u && row_base + row < out_dim) {
+                out[(slots[s] * out_dim) + row_base + row] = reduced;
+            }
+        }
+    }
+}
+
+#define AFFINE_GATHER_QMV_U4_MULTI(S)                                                   \
+kernel void affine_gather_qmv_fast_u4_gs64_multi##S##_f32(                             \
+    device const float* lhs [[buffer(0)]],                                              \
+    device const uint* packed [[buffer(1)]],                                            \
+    device const bfloat* scales [[buffer(2)]],                                          \
+    device const bfloat* biases [[buffer(3)]],                                          \
+    device const uint* expert_indices [[buffer(4)]],                                    \
+    device float* out [[buffer(5)]],                                                    \
+    constant uint4& dims [[buffer(6)]],                                                 \
+    constant uint4& quant [[buffer(7)]],                                                \
+    device const uint* slot_order [[buffer(8)]],                                        \
+    uint simd_gid [[simdgroup_index_in_threadgroup]],                                   \
+    uint simd_lid [[thread_index_in_simdgroup]],                                        \
+    uint2 tile [[threadgroup_position_in_grid]]                                         \
+) {                                                                                     \
+    affine_gather_qmv_fast_u4_gs64_multi_f32_body<S>(lhs, packed, scales, biases,      \
+        expert_indices, out, dims, quant, simd_gid, simd_lid, tile, slot_order);        \
+}
+AFFINE_GATHER_QMV_U4_MULTI(2)
+
 kernel void affine_gather_qmv_fast_u8_gs64_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -6911,6 +7058,182 @@ kernel void affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32(
 ) {
     affine_gather_gate_up_swiglu_fast_u4_gs64_f32_body<true>(lhs, gate_packed, gate_scales, gate_biases, up_packed, up_scales, up_biases, expert_indices, out, dims, quant, activation, simd_gid, simd_lid, tile, slot_order);
 }
+
+// Multi-slot twin of the `_ordered` fused u4 gs64 gate/up + SwiGLU gather
+// (see `affine_gather_qmv_fast_u4_gs64_multi_f32_body`): gate and up words,
+// scales and biases read once per tile of S slots of one expert, each slot
+// with the one-slot kernel's operations and order.
+template <uint S>
+static inline void affine_gather_gate_up_swiglu_fast_u4_gs64_multi_f32_body(
+    device const float* lhs,
+    device const uint* gate_packed,
+    device const bfloat* gate_scales,
+    device const bfloat* gate_biases,
+    device const uint* up_packed,
+    device const bfloat* up_scales,
+    device const bfloat* up_biases,
+    device const uint* expert_indices,
+    device float* out,
+    constant uint4& dims,
+    constant uint4& quant,
+    constant uint& activation,
+    uint simd_gid,
+    uint simd_lid,
+    uint2 tile,
+    device const uint* slot_order
+) {
+    #pragma METAL fp contract(off)
+    const uint topk = dims.x;
+    const uint out_dim = dims.y;
+    const uint in_dim = dims.z;
+    const uint packed_cols = dims.w;
+    const uint groups = quant.z;
+    const uint lhs_rows = quant.w;
+    const uint row_base = tile.y * 8u + simd_gid * 4u;
+    const uint first = tile.x * S;
+    const uint slot0 = slot_order[first];
+    if (slot0 == 0xFFFFFFFFu || row_base >= out_dim) {
+        return;
+    }
+    const uint expert = expert_indices[slot0];
+    uint slots[S];
+    const device float* xs[S];
+    for (uint s = 0u; s < S; ++s) {
+        slots[s] = slot_order[first + s];
+        const uint read_slot = slots[s] == 0xFFFFFFFFu ? slot0 : slots[s];
+        xs[s] = lhs + affine_gather_lhs_row(read_slot, topk, lhs_rows) * in_dim + simd_lid * 16u;
+    }
+    const uint row_bytes = packed_cols * 4u;
+    const uint weight_offset = (expert * out_dim + row_base) * row_bytes + simd_lid * 8u;
+    const uint scale_offset = (expert * out_dim + row_base) * groups + simd_lid / 4u;
+    const device uchar* gate_ws = ((const device uchar*)gate_packed) + weight_offset;
+    const device uchar* up_ws = ((const device uchar*)up_packed) + weight_offset;
+    const device bfloat* gate_scale_base = gate_scales + scale_offset;
+    const device bfloat* gate_bias_base = gate_biases + scale_offset;
+    const device bfloat* up_scale_base = up_scales + scale_offset;
+    const device bfloat* up_bias_base = up_biases + scale_offset;
+
+    float gate_result[S][4];
+    float up_result[S][4];
+    for (uint s = 0u; s < S; ++s) {
+        for (uint row = 0u; row < 4u; ++row) {
+            gate_result[s][row] = 0.0f;
+            up_result[s][row] = 0.0f;
+        }
+    }
+    for (uint k = 0u; k < in_dim; k += 512u) {
+        const bool lane_active = k + simd_lid * 16u < in_dim;
+        float xt[S][16];
+        float sum[S];
+        for (uint s = 0u; s < S; ++s) {
+            sum[s] = 0.0f;
+            if (lane_active) {
+                for (uint i = 0u; i < 16u; i += 4u) {
+                    const float x0 = xs[s][i];
+                    const float x1 = xs[s][i + 1u];
+                    const float x2 = xs[s][i + 2u];
+                    const float x3 = xs[s][i + 3u];
+                    sum[s] += x0 + x1 + x2 + x3;
+                    xt[s][i] = x0;
+                    xt[s][i + 1u] = x1 * 0.0625f;
+                    xt[s][i + 2u] = x2 * 0.00390625f;
+                    xt[s][i + 3u] = x3 * 0.000244140625f;
+                }
+            }
+        }
+        for (uint row = 0u; row < 4u; ++row) {
+            if (lane_active && row_base + row < out_dim) {
+                const device ushort* gate_w16 = (const device ushort*)(gate_ws + row * row_bytes);
+                const device ushort* up_w16 = (const device ushort*)(up_ws + row * row_bytes);
+                const float gate_scale = gate_scale_base[row * groups];
+                const float gate_bias = gate_bias_base[row * groups];
+                const float up_scale = up_scale_base[row * groups];
+                const float up_bias = up_bias_base[row * groups];
+                uint gate_words[4];
+                uint up_words[4];
+                for (uint i = 0u; i < 4u; ++i) {
+                    gate_words[i] = uint(gate_w16[i]);
+                    up_words[i] = uint(up_w16[i]);
+                }
+                for (uint s = 0u; s < S; ++s) {
+                    float gate_accum = 0.0f;
+                    float up_accum = 0.0f;
+                    for (uint i = 0u; i < 4u; ++i) {
+                        const uint gate_word = gate_words[i];
+                        const uint up_word = up_words[i];
+                        gate_accum = fma(xt[s][4u * i], float(gate_word & 0x000fu), gate_accum);
+                        gate_accum = fma(xt[s][4u * i + 1u], float(gate_word & 0x00f0u), gate_accum);
+                        gate_accum = fma(xt[s][4u * i + 2u], float(gate_word & 0x0f00u), gate_accum);
+                        gate_accum = fma(xt[s][4u * i + 3u], float(gate_word & 0xf000u), gate_accum);
+                        up_accum = fma(xt[s][4u * i], float(up_word & 0x000fu), up_accum);
+                        up_accum = fma(xt[s][4u * i + 1u], float(up_word & 0x00f0u), up_accum);
+                        up_accum = fma(xt[s][4u * i + 2u], float(up_word & 0x0f00u), up_accum);
+                        up_accum = fma(xt[s][4u * i + 3u], float(up_word & 0xf000u), up_accum);
+                    }
+                    gate_result[s][row] =
+                        fma(gate_scale, gate_accum, fma(sum[s], gate_bias, gate_result[s][row]));
+                    up_result[s][row] =
+                        fma(up_scale, up_accum, fma(sum[s], up_bias, up_result[s][row]));
+                }
+            }
+        }
+        gate_ws += 256u;
+        up_ws += 256u;
+        gate_scale_base += 8u;
+        gate_bias_base += 8u;
+        up_scale_base += 8u;
+        up_bias_base += 8u;
+        for (uint s = 0u; s < S; ++s) {
+            xs[s] += 512u;
+        }
+    }
+
+    for (uint s = 0u; s < S; ++s) {
+        if (slots[s] == 0xFFFFFFFFu) {
+            continue;
+        }
+        for (uint row = 0u; row < 4u; ++row) {
+            const float gate = simd_sum(gate_result[s][row]);
+            const float up = simd_sum(up_result[s][row]);
+            if (simd_lid == 0u && row_base + row < out_dim) {
+                float activated;
+                if (activation == 1u) {
+                    const float inner = 0.7978846f * (gate + 0.044715f * gate * gate * gate);
+                    activated = 0.5f * gate *
+                        (1.0f + tanh(clamp(inner, -20.0f, 20.0f)));
+                } else {
+                    activated = gate / (1.0f + exp(-gate));
+                }
+                out[(slots[s] * out_dim) + row_base + row] = activated * up;
+            }
+        }
+    }
+}
+
+#define AFFINE_GATHER_GATE_UP_U4_MULTI(S)                                               \
+kernel void affine_gather_gate_up_swiglu_fast_u4_gs64_multi##S##_f32(                  \
+    device const float* lhs [[buffer(0)]],                                              \
+    device const uint* gate_packed [[buffer(1)]],                                       \
+    device const bfloat* gate_scales [[buffer(2)]],                                     \
+    device const bfloat* gate_biases [[buffer(3)]],                                     \
+    device const uint* up_packed [[buffer(4)]],                                         \
+    device const bfloat* up_scales [[buffer(5)]],                                       \
+    device const bfloat* up_biases [[buffer(6)]],                                       \
+    device const uint* expert_indices [[buffer(7)]],                                    \
+    device float* out [[buffer(8)]],                                                    \
+    constant uint4& dims [[buffer(9)]],                                                 \
+    constant uint4& quant [[buffer(10)]],                                               \
+    constant uint& activation [[buffer(11)]],                                           \
+    device const uint* slot_order [[buffer(12)]],                                       \
+    uint simd_gid [[simdgroup_index_in_threadgroup]],                                   \
+    uint simd_lid [[thread_index_in_simdgroup]],                                        \
+    uint2 tile [[threadgroup_position_in_grid]]                                         \
+) {                                                                                     \
+    affine_gather_gate_up_swiglu_fast_u4_gs64_multi_f32_body<S>(lhs, gate_packed,      \
+        gate_scales, gate_biases, up_packed, up_scales, up_biases, expert_indices, out, \
+        dims, quant, activation, simd_gid, simd_lid, tile, slot_order);                 \
+}
+AFFINE_GATHER_GATE_UP_U4_MULTI(2)
 
 kernel void affine_gather_gate_up_swiglu_fast_u8_gs64_f32(
     device const float* lhs [[buffer(0)]],

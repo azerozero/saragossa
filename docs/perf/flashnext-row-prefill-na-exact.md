@@ -226,9 +226,37 @@ blocks at 4096, 4 at 32768, M5 Max, 12 Dec 2026):
 | generated ids | identical | identical |
 
 At 256 rows it gave 1.028 / 1.040 (11 Dec). Below 256 rows (MTP and DFlash
-verify batches) the plain order stays: the sort costs four dispatches (fill,
-histogram, offsets, permutation), and small batches gain little reuse from it.
+verify batches) the plain order stays: the sort costs five dispatches by default
+with two slots per tile (count initialization, padding initialization, histogram,
+offsets, permutation), or four with `SARAGOSSA_RUST_MOE_GATHER_SLOTS=1`, and
+small batches gain little reuse from it.
 Without the grouping pipelines (no NA library), the plain order stays too.
+
+## Two slots per routed gather threadgroup
+
+The expert-ordered gather now runs two slots of one expert per threadgroup
+(S = 2) by default, reading each weight word, scale and bias once for both.
+It is bit-identical to the one-slot gather: each slot keeps its lanes and
+operation order. S = 4 and 8 spill registers and are excluded.
+`SARAGOSSA_RUST_MOE_GATHER_SLOTS=1` restores the one-slot gather in expert
+order; only 1 and 2 are accepted, and any invalid value warns once on stderr
+and falls back to 2. The unit test above covers both tile widths against the
+plain order.
+
+Paired bench against the one-slot gather (main 6b0afd24, frozen ABBA protocol,
+1024 rows, 6 blocks at 4096, 4 at 32768, M5 Max, 12 Dec 2026):
+
+| | 4096 | 32768 |
+|---|---|---|
+| prefill s, one slot → two slots | 5.114 → 4.925 | 44.35 → 42.77 |
+| speed (median of blocks) | 1.038 | 1.038 |
+| block range | 1.037-1.047 | 1.017-1.042 |
+| peak footprint (GB) | 24.26 → 24.24 | 25.50 → 25.46 |
+| generated ids | identical | identical |
+
+Gate 2: the replay identity test shows 0 differing words at 16 and 1024 rows,
+and the teacher-forced logits of the four prompts at 1024 rows are byte-equal
+to the one-slot gather.
 
 ## HC Down with four output rows per simdgroup
 

@@ -1,10 +1,11 @@
 // Routed u4 gather with the slots sorted by expert (`moe_slot_order.rs`):
 // every output must keep the bits of the plain slot order.
 
-/// Gate/up + SwiGLU then down over a row batch, plain or in expert order.
+/// Gate/up + SwiGLU then down over a row batch, plain (`None`) or in expert
+/// order with `per_tile` slots per threadgroup.
 fn moe_slot_order_run(
     executor: &MetalExecutor,
-    ordered: bool,
+    ordered: Option<usize>,
     rows: usize,
     topk: usize,
     experts: usize,
@@ -36,8 +37,9 @@ fn moe_slot_order_run(
     let command = executor.queue.new_command_buffer();
     let encoder = command.new_compute_command_encoder();
     let mut owned = Vec::new();
-    if ordered {
-        let Some(order) = executor.encode_moe_slot_order(encoder, &indices_buffer, slots, experts)?
+    if let Some(per_tile) = ordered {
+        let Some(order) =
+            executor.encode_moe_slot_order(encoder, &indices_buffer, slots, experts, per_tile)?
         else {
             encoder.end_encoding();
             return Ok(None);
@@ -103,18 +105,30 @@ fn moe_slot_order_gather_keeps_the_plain_bits() -> Result<()> {
     };
     // Balanced routing, then a skewed one with empty experts and an odd
     // slot count.
+    // Every tile width: experts with fewer slots than a tile, padding, and
+    // empty experts.
     for (rows, topk, experts, skewed) in [(32, 4, 16, false), (33, 3, 16, true)] {
-        let Some((hidden_ord, down_ord)) =
-            moe_slot_order_run(&executor, true, rows, topk, experts, skewed)?
-        else {
-            eprintln!("grouping kernels unavailable (no NA library): test skipped");
-            return Ok(());
-        };
-        let (hidden, down) = moe_slot_order_run(&executor, false, rows, topk, experts, skewed)?
+        let (hidden, down) = moe_slot_order_run(&executor, None, rows, topk, experts, skewed)?
             .ok_or_else(|| InferError::Config("plain gather returned nothing".into()))?;
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&hidden_ord), bits(&hidden), "gate/up+SwiGLU bits, skewed={skewed}");
-        assert_eq!(bits(&down_ord), bits(&down), "down bits, skewed={skewed}");
+        for per_tile in [1, 2] {
+            let Some((hidden_ord, down_ord)) =
+                moe_slot_order_run(&executor, Some(per_tile), rows, topk, experts, skewed)?
+            else {
+                eprintln!("grouping kernels unavailable (no NA library): test skipped");
+                return Ok(());
+            };
+            assert_eq!(
+                bits(&hidden_ord),
+                bits(&hidden),
+                "gate/up+SwiGLU bits, skewed={skewed}, per_tile={per_tile}"
+            );
+            assert_eq!(
+                bits(&down_ord),
+                bits(&down),
+                "down bits, skewed={skewed}, per_tile={per_tile}"
+            );
+        }
     }
     Ok(())
 }

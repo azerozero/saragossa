@@ -643,6 +643,16 @@ impl MetalExecutor {
             &device,
             "affine_gather_qmv_fast_u4_gs64_ordered_f32",
         )?;
+        let affine_gather_qmv_fast_u4_gs64_multi2_f32 = pipeline(
+            &library,
+            &device,
+            "affine_gather_qmv_fast_u4_gs64_multi2_f32",
+        )?;
+        let affine_gather_gate_up_swiglu_fast_u4_gs64_multi2_f32 = pipeline(
+            &library,
+            &device,
+            "affine_gather_gate_up_swiglu_fast_u4_gs64_multi2_f32",
+        )?;
         let affine_gather_qmv_fast_u8_gs64_f32 =
             pipeline(&library, &device, "affine_gather_qmv_fast_u8_gs64_f32")?;
         let affine_gather_qmv_fast_u8_gs128_f32 =
@@ -1085,6 +1095,7 @@ impl MetalExecutor {
             affine_gather_qmv_fast_u3_gs64_f32,
             affine_gather_qmv_fast_u4_gs64_f32,
             affine_gather_qmv_fast_u4_gs64_ordered_f32,
+            affine_gather_qmv_fast_u4_gs64_multi2_f32,
             affine_gather_qmv_fast_u8_gs64_f32,
             affine_gather_qmv_fast_u8_gs128_f32,
             affine_gather_qmv_fast_u8_gs64_tg128_f32,
@@ -1096,6 +1107,7 @@ impl MetalExecutor {
             affine_gather_gate_up_swiglu_fast_u3_gs64_f32,
             affine_gather_gate_up_swiglu_fast_u4_gs64_f32,
             affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32,
+            affine_gather_gate_up_swiglu_fast_u4_gs64_multi2_f32,
             affine_gather_gate_up_swiglu_fast_u8_gs64_f32,
             affine_gather_gate_up_swiglu_fast_u8_gs128_f32,
             affine_gate_up_swiglu_fast_u4_gs64_f32,

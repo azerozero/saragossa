@@ -1449,6 +1449,36 @@ pub(crate) fn moe_slot_order_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_SLOT_ORDER", true))
 }
 
+/// Slots of one expert per threadgroup in the expert-ordered routed gather
+/// (`SARAGOSSA_RUST_MOE_GATHER_SLOTS`, 1 or 2; default 2). Setting 1 restores
+/// the one-slot gather. An invalid value warns once on stderr and keeps 2.
+/// NOTE: S = 2 is bit-identical to the one-slot gather because each slot keeps
+/// its lanes and operation order. S = 4 and 8 exceed the register budget and
+/// spill, so only S = 2 is retained for weight reuse.
+#[cfg(gpu_metal)]
+pub(crate) fn moe_gather_slots() -> usize {
+    static SLOTS: OnceLock<usize> = OnceLock::new();
+    *SLOTS.get_or_init(|| {
+        match env_var("SARAGOSSA_RUST_MOE_GATHER_SLOTS")
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("2") => 2,
+            Some("1") => 1,
+            Some(value) => {
+                // Read only once (OnceLock): the warning is too.
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "saragossa: SARAGOSSA_RUST_MOE_GATHER_SLOTS={value:?} invalid \
+                     (1 or 2): using default 2"
+                );
+                2
+            }
+        }
+    })
+}
+
 /// Maximum rows for the fused shared gate+up+SwiGLU of the verification
 /// (`SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS`): one threadgroup per row
 /// rereads the shared weights, beyond that the qmm2/skinny (single read) takes over.

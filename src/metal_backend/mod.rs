@@ -362,6 +362,9 @@ pub struct MetalExecutor {
     affine_gather_qmv_fast_u4_gs64_f32: ComputePipelineState,
     /// Twin of the u4 gather visiting the slots in a given order (`moe_slot_order`).
     affine_gather_qmv_fast_u4_gs64_ordered_f32: ComputePipelineState,
+    /// Two-slot twin of the ordered u4 gather, with two slots of one
+    /// expert per threadgroup (`moe_slot_order`).
+    affine_gather_qmv_fast_u4_gs64_multi2_f32: ComputePipelineState,
     affine_gather_qmv_fast_u8_gs64_f32: ComputePipelineState,
     affine_gather_qmv_fast_u8_gs128_f32: ComputePipelineState,
     affine_gather_qmv_fast_u8_gs64_tg128_f32: ComputePipelineState,
@@ -374,6 +377,8 @@ pub struct MetalExecutor {
     affine_gather_gate_up_swiglu_fast_u4_gs64_f32: ComputePipelineState,
     /// Twin of the fused u4 gate/up gather visiting the slots in a given order.
     affine_gather_gate_up_swiglu_fast_u4_gs64_ordered_f32: ComputePipelineState,
+    /// Two-slot twin of the ordered fused u4 gate/up gather.
+    affine_gather_gate_up_swiglu_fast_u4_gs64_multi2_f32: ComputePipelineState,
     affine_gather_gate_up_swiglu_fast_u8_gs64_f32: ComputePipelineState,
     affine_gather_gate_up_swiglu_fast_u8_gs128_f32: ComputePipelineState,
     affine_gate_up_swiglu_fast_u4_gs64_f32: ComputePipelineState,
