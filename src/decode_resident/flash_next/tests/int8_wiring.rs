@@ -290,17 +290,29 @@ fn activations(
             } else {
                 token_max
             };
-            // Only the stored scale is rounded to f32. Division, RNE and the
-            // independent dot products below use f64 throughout.
+            // The stored scale and the activation division are f32, as in the
+            // recipe; the dot products and the weights below use f64.
             let scale = f64::from((maximum / 127.0) as f32);
             row.scales.push(scale);
             row.sums.push(group.iter().map(|&v| f64::from(v)).sum());
             row.q
-                .extend(group.iter().map(|&v| quantized(f64::from(v), scale)));
+                .extend(group.iter().map(|&v| quantized_activation(v, scale)));
         }
         result.push(row);
     }
     Ok(result)
+}
+
+/// The recipe divides activations in f32 (x / sa with sa an f32), then rounds
+/// half to even; an f64 division would move values that sit on a rounding
+/// boundary by one integer step and report it as a wiring error.
+fn quantized_activation(value: f32, scale: f64) -> f64 {
+    let scale = scale as f32;
+    if scale == 0.0 {
+        0.0
+    } else {
+        f64::from((value / scale).round_ties_even().clamp(-127.0, 127.0))
+    }
 }
 
 fn quantized(value: f64, scale: f64) -> f64 {
