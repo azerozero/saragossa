@@ -1266,6 +1266,7 @@ impl Qwen4ExpCheckpoint {
                 }
                 [n, words]
                     if mode.dense()
+                        && !mode.keeps_dense_projection(projection)
                         && bits == 8
                         && prefill_int8_dense_projection(projection, gs, *words) =>
                 {

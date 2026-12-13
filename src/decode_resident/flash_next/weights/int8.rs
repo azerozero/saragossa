@@ -1,7 +1,44 @@
 //! Optional prefill copies and owning replacements for the trunk dense scope.
 use super::*;
 use crate::metal_backend::MetalLinearAttnResidentPairWeights;
-use crate::runtime_flags::qwen4_int8::mode;
+use crate::runtime_flags::qwen4_int8::{mode, PrefillInt8};
+use crate::AffineQuantizedTensor;
+
+impl PrefillInt8 {
+    /// DeltaNet's full and z/b/a aliases cannot mix activation formats in one
+    /// GEMM. Keep all four input projections until a split dispatch is added.
+    pub(crate) fn keeps_dense_projection(self, projection: &str) -> bool {
+        self.keep_sensitive()
+            && matches!(
+                projection,
+                "mlp.shared_expert_gate"
+                    | "linear_attn.in_proj_qkv"
+                    | "linear_attn.in_proj_z"
+                    | "linear_attn.in_proj_a"
+                    | "linear_attn.in_proj_b"
+                    | "attn_hyper_connection.input_mix_weight_up"
+                    | "attn_hyper_connection.input_mix_weight_down"
+                    | "mlp_hyper_connection.input_mix_weight_up"
+                    | "mlp_hyper_connection.input_mix_weight_down"
+                    | "self_attn.indexer.index_qk_proj"
+            )
+    }
+}
+
+impl MetalExecutor {
+    /// Scope every alias together, before allocating a converted weight copy.
+    pub(crate) fn prepare_qwen4_int8_dense_projection(
+        &self,
+        projection: &str,
+        sources: &[AffineQuantizedTensor],
+        aliases: &[(&MetalLinearWeightBuffers, usize)],
+    ) -> Result<()> {
+        if mode().keeps_dense_projection(projection) {
+            return Ok(());
+        }
+        self.prepare_qwen4_int8_dense(sources, aliases)
+    }
+}
 
 fn dense_copy(
     executor: &MetalExecutor,
@@ -9,8 +46,15 @@ fn dense_copy(
     base: &str,
     target: &MetalLinearWeightBuffers,
 ) -> Result<()> {
+    let projection = base
+        .strip_prefix("language_model.model.layers.")
+        .and_then(|tail| tail.split_once('.').map(|(_, p)| p))
+        .ok_or_else(|| InferError::Config("int8 dense copy requires a trunk projection".into()))?;
+    if mode().keeps_dense_projection(projection) {
+        return Ok(());
+    }
     if let Some(source) = ckpt.prefill_int8_dense_source(base)? {
-        executor.prepare_qwen4_int8_dense(&[source], &[(target, 0)])?;
+        executor.prepare_qwen4_int8_dense_projection(projection, &[source], &[(target, 0)])?;
     }
     Ok(())
 }
@@ -203,6 +247,9 @@ impl FlashNextWeights {
             MixerWeights::Linear(w) => {
                 let mut sources = Vec::new();
                 for name in ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"] {
+                    if mode.keeps_dense_projection(&format!("linear_attn.{name}")) {
+                        continue;
+                    }
                     if let Some(source) =
                         ckpt.prefill_int8_dense_source(&format!("{prefix}linear_attn.{name}"))?
                     {
@@ -227,7 +274,11 @@ impl FlashNextWeights {
                     if let Some(zbg) = &w.z_beta_gate {
                         aliases.push((zbg, qkv));
                     }
-                    executor.prepare_qwen4_int8_dense(&sources, &aliases)?;
+                    executor.prepare_qwen4_int8_dense_projection(
+                        "linear_attn.in_proj_qkv",
+                        &sources,
+                        &aliases,
+                    )?;
                 }
                 dense_copy(
                     executor,

@@ -31,6 +31,7 @@ struct Runtime {
     queue: CommandQueue,
     int8: metal::Library,
     quant: ComputePipelineState,
+    quant_g64: ComputePipelineState,
     bias: ComputePipelineState,
 }
 
@@ -48,12 +49,14 @@ impl Runtime {
             "na_int8 S1",
         )?;
         let quant = pipelines::pipeline(&int8, &device, "na_int8_quant_act_gs64")?;
+        let quant_g64 = pipelines::pipeline(&int8, &device, "na_int8_quant_rows_gs64")?;
         let bias = pipelines::pipeline(&int8, &device, "na_int8_add_bias_gs64")?;
         Ok(Self {
             queue: device.new_command_queue(),
             device,
             int8,
             quant,
+            quant_g64,
             bias,
         })
     }
@@ -203,6 +206,7 @@ struct Scratch {
     x: Buffer,
     q: Buffer,
     sa: Buffer,
+    sa_g64: Buffer,
     sums: Buffer,
     pieces: Buffer,
     out: Buffer,
@@ -214,6 +218,7 @@ impl Scratch {
             x: na_exact_shared(device, x),
             q: na_exact_zeroed(device, m * k),
             sa: na_exact_zeroed(device, m * 4),
+            sa_g64: na_exact_zeroed(device, m * (k / 64) * 4),
             sums: na_exact_zeroed(device, m * (k / 64) * 4),
             pieces: na_exact_zeroed(device, 2 * m * k * 2),
             out: na_exact_shared(device, &vec![CANARY; (m + 128) * n]),
@@ -330,6 +335,7 @@ struct Variant {
     gemm: ComputePipelineState,
     split: Option<ComputePipelineState>,
     exact_scales: bool,
+    activation_g64: bool,
     weights: Vec<WeightBuffers>,
     times: Vec<f64>,
     errors: [(f64, f64); 2],
@@ -362,6 +368,11 @@ impl Variant {
         copy: usize,
     ) {
         let [m, n, k] = shape;
+        let sa = if self.activation_g64 {
+            &s.sa_g64
+        } else {
+            &s.sa
+        };
         if let Some(split) = &self.split {
             enc.set_compute_pipeline_state(split);
             for (slot, b) in [&s.x, &s.pieces, &s.sums, &s.sa].into_iter().enumerate() {
@@ -369,6 +380,19 @@ impl Variant {
             }
             let mk = [m as u32, k as u32];
             enc.set_bytes(4, 8, mk.as_ptr().cast::<std::ffi::c_void>());
+            enc.dispatch_thread_groups(MTLSize::new(m as u64, 1, 1), MTLSize::new(256, 1, 1));
+            barriers::memory_barrier_buffers(enc);
+        } else if self.activation_g64 {
+            enc.set_compute_pipeline_state(&rt.quant_g64);
+            // Xtot uses the idle per-token sa buffer; it is separate from sa_g64.
+            for (slot, b) in [&s.x, &s.q, sa, &s.sums, &s.sa, &s.q]
+                .into_iter()
+                .enumerate()
+            {
+                enc.set_buffer(slot as u64, Some(b), 0);
+            }
+            let dims = [m as u32, k as u32, 1, 0];
+            enc.set_bytes(6, 16, dims.as_ptr().cast::<std::ffi::c_void>());
             enc.dispatch_thread_groups(MTLSize::new(m as u64, 1, 1), MTLSize::new(256, 1, 1));
             barriers::memory_barrier_buffers(enc);
         } else {
@@ -381,7 +405,7 @@ impl Variant {
                 scales,
                 biases,
             } if self.exact_scales => {
-                for (slot, b) in [&s.q, packed, scales, scales, biases, &s.sa, &s.sums, &s.out]
+                for (slot, b) in [&s.q, packed, scales, scales, biases, sa, &s.sums, &s.out]
                     .into_iter()
                     .enumerate()
                 {
@@ -419,7 +443,7 @@ impl Variant {
                 biases,
                 ..
             } => {
-                for (slot, b) in [&s.q, packed, kg, scales, biases, &s.sa, &s.sums, &s.out]
+                for (slot, b) in [&s.q, packed, kg, scales, biases, sa, &s.sums, &s.out]
                     .into_iter()
                     .enumerate()
                 {
@@ -447,10 +471,7 @@ impl Variant {
                 }
             }
             WeightBuffers::U8 { values, scales } => {
-                for (slot, b) in [&s.q, values, scales, &s.sa, &s.out]
-                    .into_iter()
-                    .enumerate()
-                {
+                for (slot, b) in [&s.q, values, scales, sa, &s.out].into_iter().enumerate() {
                     enc.set_buffer(slot as u64, Some(b), 0);
                 }
                 set_shape(enc, 5, m, n, k);
@@ -547,12 +568,46 @@ fn int8_variant(
         gemm,
         split: None,
         exact_scales: false,
+        activation_g64: false,
         weights: (0..copies)
             .map(|_| WeightBuffers::new(&rt.device, f, false))
             .collect(),
         times: Vec::new(),
         errors: [(0.0, 0.0); 2],
     })
+}
+
+fn g64_variant(
+    rt: &Runtime,
+    f: &Fixture,
+    tile: Tile,
+    debug: bool,
+    copies: usize,
+) -> TestResult<Variant> {
+    let mut variant = if f.bits == 4 {
+        exact::variant(rt, f, tile, debug, copies)?
+    } else {
+        int8_variant(rt, f, tile, debug, copies)?
+    };
+    variant.name = if f.bits == 4 {
+        variant.name.replace("exact_gs64", "exact_g64")
+    } else {
+        format!("gemm_nax_w8a8_g64{}", if debug { "_core" } else { "" })
+    };
+    variant.gemm = pipelines::pipeline(&rt.int8, &rt.device, &variant.name)?;
+    if variant.gemm.max_total_threads_per_threadgroup() < tile.threads as u64
+        || variant.gemm.static_threadgroup_memory_length()
+            > rt.device.max_threadgroup_memory_length()
+    {
+        return Err(format!("{}: compiled resource limits exceeded", variant.name).into());
+    }
+    variant.activation_g64 = true;
+    eprintln!(
+        "KERNEL_G64,{},compiled_tg={}",
+        variant.name,
+        variant.gemm.static_threadgroup_memory_length()
+    );
+    Ok(variant)
 }
 
 #[test]
@@ -952,18 +1007,27 @@ fn na_int8_synthetic_weight_error() -> TestResult {
 #[test]
 #[ignore = "S1 interleaved error/cost microbench, Metal; run under gpulock"]
 fn na_int8_error_and_cost() -> TestResult {
-    error_and_cost(false)
+    error_and_cost(false, false)
 }
 
 #[test]
 #[ignore = "C-a interleaved microbench, routed and dense information cells; run under gpulock"]
 fn na_int8_exact_error_and_cost() -> TestResult {
-    error_and_cost(true)
+    error_and_cost(true, false)
 }
 
-fn error_and_cost(exact_only: bool) -> TestResult {
+#[test]
+#[ignore = "Amendment 8 interleaved C-a/dense g64 cost, information only; run under gpulock"]
+fn na_int8_g64_error_and_cost() -> TestResult {
+    error_and_cost(true, true)
+}
+
+fn error_and_cost(exact_only: bool, g64: bool) -> TestResult {
     let start = std::time::Instant::now();
-    let selection = BenchSelection::from_env(exact_only)?;
+    let mut selection = BenchSelection::from_env(exact_only)?;
+    if g64 {
+        selection.bits = vec![4, 8];
+    }
     let rounds = match crate::runtime_flags::qwen4_int8::test_env("SARAGOSSA_INT8_ROUNDS") {
         Ok(v) => v.parse::<usize>()?,
         Err(std::env::VarError::NotPresent) => 20,
@@ -978,6 +1042,9 @@ fn error_and_cost(exact_only: bool) -> TestResult {
         integer_validity(&rt)?;
     }
     exact::integer_validity(&rt)?;
+    if g64 {
+        exact::g64_integer_validity(&rt)?;
+    }
     let exact = pipelines::compile_library(
         &rt.device,
         &format!(
@@ -1017,14 +1084,17 @@ fn error_and_cost(exact_only: bool) -> TestResult {
                 },
                 split: Some(split.clone()),
                 exact_scales: false,
+                activation_g64: false,
                 weights: (0..copies)
                     .map(|_| WeightBuffers::new(&rt.device, &f, true))
                     .collect(),
                 times: Vec::new(),
                 errors: [(0.0, 0.0); 2],
             }];
-            let selected_tiles = if exact_only {
+            let selected_tiles = if exact_only && bits == 4 {
                 &W4_TILES[6..7]
+            } else if exact_only {
+                &W4_TILES[..1]
             } else {
                 tiles(bits)
             };
@@ -1037,6 +1107,15 @@ fn error_and_cost(exact_only: bool) -> TestResult {
                 eprintln!("WERR,moe-exact_{n}x{k},0,0,0");
                 for tile in exact::TILES {
                     variants.push(exact::variant(&rt, &f, tile, false, copies)?);
+                }
+            }
+            if g64 {
+                if bits == 4 {
+                    for tile in exact::TILES {
+                        variants.push(g64_variant(&rt, &f, tile, false, copies)?);
+                    }
+                } else {
+                    variants.push(g64_variant(&rt, &f, W4_TILES[0], false, copies)?);
                 }
             }
             for v in &variants {

@@ -424,10 +424,16 @@ impl MetalExecutor {
         // The u32 pool provides aligned bytes without introducing another
         // scratch element type. Four int8 elements occupy one u32 element.
         let q = self.private_u32_buffer(cells.div_ceil(4), "int8_activation_q")?;
-        let scales = self.private_f32_buffer(m, "int8_activation_scales")?;
+        let g64 = PREFILL.with(|v| v.get().activation_g64());
+        let scales =
+            self.private_f32_buffer(if g64 { cells / 64 } else { m }, "int8_activation_scales")?;
         let sums = self.private_f32_buffer(cells / 64, "int8_activation_sums")?;
         let totals = self.private_f32_buffer(m, "int8_activation_totals")?;
-        let p = self.na_int8_pipeline("na_int8_quant_rows")?;
+        let p = self.na_int8_pipeline(if g64 {
+            "na_int8_quant_rows_gs64"
+        } else {
+            "na_int8_quant_rows"
+        })?;
         encoder.set_compute_pipeline_state(&p);
         for (i, b) in [input, &q, &scales, &sums, &totals].into_iter().enumerate() {
             encoder.set_buffer(i as u64, Some(b), 0);
@@ -504,7 +510,12 @@ impl MetalExecutor {
             ));
         }
         let a = self.int8_activations(encoder, input, m, k, None)?;
-        let p = self.na_int8_pipeline("gemm_nax_w8a8")?;
+        let name = if PREFILL.with(|v| v.get().activation_g64()) {
+            "gemm_nax_w8a8_g64"
+        } else {
+            "gemm_nax_w8a8"
+        };
+        let p = self.na_int8_pipeline(name)?;
         encoder.set_compute_pipeline_state(&p);
         encoder.set_buffer(0, Some(&a.q), 0);
         encoder.set_buffer(1, Some(&copy.values), (copy.row * k) as u64);
@@ -523,7 +534,7 @@ impl MetalExecutor {
             "int8 gemm dimensions",
         )?;
         encoder.set_buffer(6, Some(output), 0);
-        trace_dispatch_path("gemm_nax_w8a8", m, copy.n, k);
+        trace_dispatch_path(name, m, copy.n, k);
         profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(copy.n.div_ceil(128) as u64, m.div_ceil(64) as u64, 1),
@@ -564,7 +575,10 @@ impl MetalExecutor {
                     })?,
             )
         };
+        let g64 = PREFILL.with(|v| v.get().activation_g64());
         let name = match (exact, scatter) {
+            (true, false) if g64 => "gemm_nax_w4a8_exact_g64_grouped",
+            (true, true) if g64 => "gemm_nax_w4a8_exact_g64_grouped_scatter",
             (true, false) => "gemm_nax_w4a8_exact_grouped",
             (true, true) => "gemm_nax_w4a8_exact_grouped_scatter",
             (false, false) => "gemm_nax_w4a8_grouped",

@@ -11,6 +11,8 @@ use thiserror::Error;
 
 #[cfg(test)]
 pub(crate) mod exact;
+#[cfg(test)]
+pub(crate) mod g64;
 
 #[derive(Debug, Error, PartialEq)]
 pub(crate) enum Int8Error {
@@ -455,6 +457,90 @@ pub(crate) fn reference_f64_gemm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn na_int8_g64_cpu_oracles() -> Result<()> {
+        let (m, n, k) = (4, 3, 256);
+        let mut x: Vec<_> = (0..m * k).map(|i| (i % 31) as f32 / 64.0 - 0.125).collect();
+        x[..64].fill(0.0);
+        x[64] = 127.0 * 1024.0;
+        x[k..k + 64].fill(0.0);
+        x[k..k + 7].copy_from_slice(&[127.0, -127.0, 0.5, 1.5, 2.5, -1.5, -2.5]);
+        let a = g64::quantize(&x, m, k)?;
+        assert_eq!(a.scales.len(), m * (k / 64));
+        assert_eq!(a.scales[0], 0.0);
+        assert!(a.values[..64].iter().all(|&v| v == 0));
+        assert_eq!(a.scales[1], 1024.0);
+        assert_eq!(a.values[64], 127);
+        assert!(a.values[65..128].iter().all(|&v| v == 0));
+        assert_eq!(&a.values[k..k + 7], &[127, -127, 0, 2, 2, -2, -2]);
+        assert_eq!(a.sums, quantize_activations(&x, m, k)?.sums);
+        let packed = [0x7654_3210, 0xfedc_ba98].repeat(n * k / 16);
+        let scales = [0xbc80, 0, 0x3d12, 0x8000].repeat(n);
+        let biases = [0x3e80, 0xbd21, 0xbc80, 0x3d80].repeat(n);
+        let w = exact::Weights {
+            packed: &packed,
+            scales: &scales,
+            biases: &biases,
+            n,
+            k,
+        };
+        let r = g64::moe_reference(&w, &a, m)?;
+        let dense = W8a8Weights {
+            values: (0..n * k)
+                .map(|i| (i % 255) as i16 - 127)
+                .map(|v| v as i8)
+                .collect(),
+            scales: vec![0.125, -0.25, 0.0],
+            n,
+            width: k,
+        };
+        let d = g64::dense_reference(&dense, &a, m)?;
+        let groups = k / 64;
+        for row in 0..m {
+            for col in 0..n {
+                let (mut moe_dot, mut dense_dot) = (0.0, 0.0);
+                for g in 0..groups {
+                    let sa = f64::from(a.scales[row * groups + g]);
+                    let s = f64::from(bf16(scales[col * groups + g]));
+                    let b = f64::from(bf16(biases[col * groups + g]));
+                    let (mut sum, mut pc, mut pd) = (0.0, 0_i64, 0_i64);
+                    for j in g * 64..(g + 1) * 64 {
+                        let xi = a.values[row * k + j];
+                        let xq = sa * f64::from(xi);
+                        let q = code(&packed, col * k + j, 4);
+                        moe_dot += (s * f64::from(q) + b) * xq;
+                        dense_dot += dense.represented(col, j) * xq;
+                        sum += xq;
+                        pc += (i64::from(q) - 8) * i64::from(xi);
+                        pd += i64::from(dense.values[col * k + j]) * i64::from(xi);
+                    }
+                    moe_dot += (b + 8.0 * s) * (f64::from(a.sums[row * groups + g]) - sum);
+                    let index = (row * n + col) * groups + g;
+                    assert_eq!(r.core[index], pc);
+                    assert_eq!(d.core[index], pd);
+                }
+                assert!(
+                    (r.output[row * n + col] - moe_dot).abs() <= 1e-12 * moe_dot.abs().max(1.0)
+                );
+                assert!(
+                    (d.output[row * n + col] - dense_dot).abs() <= 1e-12 * dense_dot.abs().max(1.0)
+                );
+            }
+        }
+        assert!(g64::quantize(&x[..7], m, k).is_err());
+        assert!(g64::quantize(&x, m, 65).is_err());
+        x[0] = f32::NAN;
+        assert!(g64::quantize(&x, m, k).is_err());
+        let invalid = QuantizedActivations {
+            values: vec![],
+            scales: vec![],
+            sums: vec![],
+        };
+        assert!(g64::moe_reference(&w, &invalid, m).is_err());
+        assert!(g64::dense_reference(&dense, &invalid, m).is_err());
+        Ok(())
+    }
 
     #[test]
     fn na_int8_u4_range_identity_and_error_bound() -> Result<()> {

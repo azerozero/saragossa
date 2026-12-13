@@ -354,13 +354,23 @@ fn dense_stage(
         k,
         gs,
     )?;
-    let q = cpu::quantize_activations(x, m, k)?;
-    let integer = cpu::reference_integer_gemm(&q.values, &converted.values, m, n, k)?;
-    let expected: Vec<_> = integer
-        .iter()
-        .enumerate()
-        .map(|(i, &a)| a as f64 * f64::from(q.scales[i / n]) * f64::from(converted.scales[i % n]))
-        .collect();
+    let g64 = mode().activation_g64();
+    let (integer, expected) = if g64 {
+        let a = cpu::g64::quantize(x, m, k)?;
+        let r = cpu::g64::dense_reference(&converted, &a, m)?;
+        (r.core, r.output)
+    } else {
+        let q = cpu::quantize_activations(x, m, k)?;
+        let integer = cpu::reference_integer_gemm(&q.values, &converted.values, m, n, k)?;
+        let expected = integer
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| {
+                a as f64 * f64::from(q.scales[i / n]) * f64::from(converted.scales[i % n])
+            })
+            .collect();
+        (integer, expected)
+    };
     let (reference, _) = cpu::reference_f64_gemm(x, &original(&source), m, n, k)?;
     let target = executor.resolve_linear_weight_buffers(
         &LinearWeight::AffineQuantized(source.clone()),
@@ -368,13 +378,17 @@ fn dense_stage(
     )?;
     executor.prepare_qwen4_int8_dense(&[source], &[(&target, 0)])?;
     let input = executor.int8_upload(x)?;
-    let output = executor.int8_upload(&vec![0.0_f32; m * n])?;
-    let core = executor.int8_upload(&vec![0_i32; m * n])?;
+    let output = executor.int8_upload(&vec![f32::NAN; m * n + 8])?;
+    let core = executor.int8_upload(&vec![i32::MIN; integer.len() + 8])?;
     run(executor, |e| {
         executor.encode_matmul_weight_buffers(e, &input, m, k, &target, &output, false)?;
         // Reuse the production quantized activations and bindings to inspect
         // the integer core, without replacing the float output or epilogue.
-        let pso = executor.na_int8_pipeline("gemm_nax_w8a8_core")?;
+        let pso = executor.na_int8_pipeline(if g64 {
+            "gemm_nax_w8a8_g64_core"
+        } else {
+            "gemm_nax_w8a8_core"
+        })?;
         e.set_compute_pipeline_state(&pso);
         e.set_buffer(6, Some(&core), 0);
         e.dispatch_thread_groups(
@@ -384,7 +398,8 @@ fn dense_stage(
         post_dispatch_barrier(e);
         Ok(())
     })?;
-    let got_core = read_shared::<i32>(&core, 0, m * n)?;
+    let got_core = read_shared::<i32>(&core, 0, integer.len() + 8)?;
+    assert!(got_core[integer.len()..].iter().all(|&v| v == i32::MIN));
     assert!(
         got_core
             .iter()
@@ -392,7 +407,9 @@ fn dense_stage(
             .all(|(&a, &b)| i64::from(a) == b),
         "{label}: integer core"
     );
-    let got = read_shared::<f32>(&output, 0, m * n)?;
+    let all = read_shared::<f32>(&output, 0, m * n + 8)?;
+    assert!(all[m * n..].iter().all(|v| v.is_nan()));
+    let got = all[..m * n].to_vec();
     compare(label, &got, &expected);
     report(label, &got, &reference);
     Ok(got)
@@ -522,6 +539,12 @@ fn moe_oracle(
         n: source.shape()[0],
         k: source.shape()[1],
     };
+    if mode().activation_g64() {
+        let a = cpu::g64::quantize(x, m, w.k)?;
+        let reference = cpu::g64::moe_reference(&w, &a, m)?;
+        assert_eq!(w.weight_error(), 0.0, "original MLX weight identity");
+        return Ok((reference.core, reference.output));
+    }
     let a = cpu::quantize_activations(x, m, w.k)?;
     let reference = w.reference(&a, m)?;
     let dequantized = w.dequantized_reference(&a, m)?;
@@ -634,7 +657,12 @@ fn moe_layer_reference(selected: PrefillInt8) -> TestResult {
                     .moe
                     .is_empty());
             }
-            let x: Vec<_> = (0..m * k).map(|i| 0.125 + (i % 17) as f32 / 64.0).collect();
+            let mut x: Vec<_> = (0..m * k).map(|i| 0.125 + (i % 17) as f32 / 64.0).collect();
+            if selected.activation_g64() {
+                x[..64].fill(0.0);
+                x[64] = 127.0 * 1024.0;
+                x[k..2 * k].fill(0.0);
+            }
             let input = executor.int8_upload(&x)?;
             // Experts 0 and 1 cross a 64-row tile boundary; expert 2 is empty.
             let indices: Vec<_> = (0..m * top_k).map(|i| (i % 2) as u32).collect();
@@ -824,6 +852,12 @@ fn moe_layer_reference(selected: PrefillInt8) -> TestResult {
                     )?;
                     executor.int8_grouped(e, &a, w, &result, &tb, &pb, padded, down)?;
                     let name = match (selected.moe_exact(), down) {
+                        (true, true) if selected.activation_g64() => {
+                            "gemm_nax_w4a8_exact_g64_grouped_scatter_core"
+                        }
+                        (true, false) if selected.activation_g64() => {
+                            "gemm_nax_w4a8_exact_g64_grouped_core"
+                        }
                         (true, true) => "gemm_nax_w4a8_exact_grouped_scatter_core",
                         (true, false) => "gemm_nax_w4a8_exact_grouped_core",
                         (false, true) => "gemm_nax_w4a8_grouped_scatter_core",
@@ -909,13 +943,22 @@ fn qwen4_int8_scope_is_restored() {
         });
         assert!(!dense_enabled() && !moe_enabled());
     });
-    for selected in [PrefillInt8::MoeExact, PrefillInt8::AllExact] {
+    for selected in [
+        PrefillInt8::MoeExact,
+        PrefillInt8::AllExact,
+        PrefillInt8::AllExactG64,
+        PrefillInt8::AllExactG64Keep,
+    ] {
         with_mode(selected, || {
             assert!(!dense_enabled() && !moe_enabled());
             with_prefill(|| {
                 assert!(moe_enabled());
-                assert_eq!(dense_enabled(), selected == PrefillInt8::AllExact);
+                assert_eq!(dense_enabled(), selected.dense());
                 assert!(PREFILL.with(|v| v.get().moe_exact()));
+                assert_eq!(
+                    PREFILL.with(|v| v.get().activation_g64()),
+                    selected.activation_g64()
+                );
                 // The scope snapshots the flag; nested scopes restore it.
                 with_mode(PrefillInt8::Off, || {
                     with_prefill(|| assert!(!moe_enabled() && !dense_enabled()));
@@ -978,4 +1021,343 @@ fn qwen4_int8_off_matches_original() -> TestResult {
             .is_none());
         Ok(())
     })
+}
+
+#[test]
+#[ignore = "Amendment 8 dense layer and per-group integer oracle; GPU lock required"]
+fn qwen4_int8_g64_dense_layer_reference() -> TestResult {
+    for selected in [PrefillInt8::AllExactG64, PrefillInt8::AllExactG64Keep] {
+        with_mode(selected, || {
+            with_prefill(|| -> TestResult {
+                let executor = MetalExecutor::new()?;
+                for (m, n, k, gs) in [
+                    (200, 136, 64, 64),
+                    (67, 17, 192, 64),
+                    (67, 136, 256, 128),
+                    (3, 17, 2048, 64),
+                ] {
+                    let mut x: Vec<_> =
+                        (0..m * k).map(|i| 0.125 + (i % 17) as f32 / 64.0).collect();
+                    x[..64].fill(0.0);
+                    x[k + 3] = 127.0 * 1024.0;
+                    dense_stage(&executor, &x, m, weight(n, k, 8, gs, 3)?, "dense-g64")?;
+                }
+                Ok(())
+            })
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Amendment 8 routed gather/scatter and per-group integer oracle; GPU lock required"]
+fn qwen4_int8_g64_moe_layer_reference() -> TestResult {
+    for selected in [PrefillInt8::AllExactG64, PrefillInt8::AllExactG64Keep] {
+        moe_layer_reference(selected)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Amendment 8 quantization, RNE, gather and padding; GPU lock required"]
+fn qwen4_int8_g64_quantization() -> TestResult {
+    with_mode(PrefillInt8::AllExactG64, || {
+        with_prefill(|| -> TestResult {
+            let executor = MetalExecutor::new()?;
+            for k in [64, 192, 8192] {
+                let m = 5;
+                let mut x: Vec<_> = (0..m * k).map(|i| (i % 37) as f32 / 64.0 - 0.25).collect();
+                x[..64].fill(0.0);
+                x[k..k + 64].fill(0.0);
+                x[k..k + 7].copy_from_slice(&[127.0, -127.0, 0.5, 1.5, 2.5, -1.5, -2.5]);
+                x[2 * k + 17] = 127.0 * 1024.0;
+                let perm = [4, u32::MAX, 0, 2, 8];
+                let pb = executor.int8_upload(&perm)?;
+                let input = executor.int8_upload(&x)?;
+                for kind in 0..3 {
+                    let mut expected = Vec::new();
+                    for (row, &slot) in perm.iter().enumerate() {
+                        if kind != 0 && slot == u32::MAX {
+                            expected.extend(std::iter::repeat_n(0.0, k));
+                        } else {
+                            let source = if kind == 1 { slot as usize / 2 } else { row };
+                            expected.extend_from_slice(&x[source * k..(source + 1) * k]);
+                        }
+                    }
+                    let reference = cpu::g64::quantize(&expected, m, k)?;
+                    let mut activation = None;
+                    run(&executor, |e| {
+                        activation = Some(executor.int8_activations(
+                            e,
+                            &input,
+                            m,
+                            k,
+                            if kind == 0 {
+                                None
+                            } else {
+                                Some((&pb, 2, kind == 2))
+                            },
+                        )?);
+                        Ok(())
+                    })?;
+                    let a = activation.ok_or("missing quantization outputs")?;
+                    assert_eq!(download::<i8>(&executor, &a.q, m * k)?, reference.values);
+                    assert_eq!(
+                        download::<f32>(&executor, &a.scales, m * (k / 64))?,
+                        reference.scales
+                    );
+                    assert_eq!(
+                        download::<f32>(&executor, &a.sums, m * (k / 64))?,
+                        reference.sums
+                    );
+                    let totals: Vec<_> = reference
+                        .sums
+                        .chunks_exact(k / 64)
+                        .map(|row| row.iter().fold(0.0_f32, |s, &v| s + v))
+                        .collect();
+                    assert_eq!(download::<f32>(&executor, &a._totals, m)?, totals);
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+#[test]
+#[ignore = "Amendment 8 keep scope and alias registration; GPU lock required"]
+fn qwen4_int8_g64_keep_scope() -> TestResult {
+    let kept = [
+        "mlp.shared_expert_gate",
+        "linear_attn.in_proj_a",
+        "linear_attn.in_proj_b",
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "attn_hyper_connection.input_mix_weight_up",
+        "attn_hyper_connection.input_mix_weight_down",
+        "mlp_hyper_connection.input_mix_weight_up",
+        "mlp_hyper_connection.input_mix_weight_down",
+        "self_attn.indexer.index_qk_proj",
+    ];
+    for selected in [
+        PrefillInt8::AllExactG64Keep,
+        PrefillInt8::AllExactG64,
+        PrefillInt8::AllExact,
+    ] {
+        with_mode(selected, || -> TestResult {
+            let executor = MetalExecutor::new()?;
+            for projection in kept.into_iter().chain([
+                "self_attn.q_proj",
+                "linear_attn.out_proj",
+                "mlp.shared_expert.gate_proj",
+            ]) {
+                let source = weight(32, 128, 8, 64, 7)?;
+                let target = executor.resolve_linear_weight_buffers(
+                    &LinearWeight::AffineQuantized(source.clone()),
+                    "g64_scope",
+                )?;
+                // Distinct resident views exercise both copy and alias exclusion.
+                let alias = MetalLinearWeightBuffers::Dense {
+                    rhs: executor.int8_upload(&vec![0.0_f32; 16 * 128])?,
+                    rhs_bf16: None,
+                    out_dim: 16,
+                    in_dim: 128,
+                };
+                let before = executor.qwen4_int8_extra_bytes()?;
+                executor.prepare_qwen4_int8_dense_projection(
+                    projection,
+                    &[source],
+                    &[(&target, 0), (&alias, 16)],
+                )?;
+                let excluded =
+                    selected == PrefillInt8::AllExactG64Keep && kept.contains(&projection);
+                let cache = executor
+                    .na_int8_weights
+                    .lock()
+                    .map_err(|_| "int8 cache poisoned")?;
+                for view in [&target, &alias] {
+                    assert_eq!(
+                        cache.dense.contains_key(&linear_key(view)?.0),
+                        !excluded,
+                        "{selected:?}: {projection}"
+                    );
+                }
+                drop(cache);
+                if excluded {
+                    assert_eq!(executor.qwen4_int8_extra_bytes()?, before);
+                }
+            }
+            // The full DeltaNet alias covers qkv/z/b/a; every split/concat
+            // view must be absent in -keep, including views starting at row 0.
+            let sources = (0..4)
+                .map(|i| weight(32, 128, 8, 64, i + 1))
+                .collect::<Result<Vec<_>>>()?;
+            let mut views = Vec::new();
+            for (n, row) in [
+                (128, 0),
+                (64, 0),
+                (64, 64),
+                (96, 32),
+                (32, 0),
+                (32, 32),
+                (32, 64),
+                (32, 96),
+            ] {
+                views.push((
+                    MetalLinearWeightBuffers::Dense {
+                        rhs: executor.int8_upload(&vec![0.0_f32; n * 128])?,
+                        rhs_bf16: None,
+                        out_dim: n,
+                        in_dim: 128,
+                    },
+                    row,
+                ));
+            }
+            let aliases: Vec<_> = views.iter().map(|(w, row)| (w, *row)).collect();
+            let before = executor.qwen4_int8_extra_bytes()?;
+            executor.prepare_qwen4_int8_dense_projection(
+                "linear_attn.in_proj_qkv",
+                &sources,
+                &aliases,
+            )?;
+            let excluded = selected == PrefillInt8::AllExactG64Keep;
+            {
+                let cache = executor
+                    .na_int8_weights
+                    .lock()
+                    .map_err(|_| "int8 cache poisoned")?;
+                for (view, _) in &views {
+                    assert_eq!(
+                        cache.dense.contains_key(&linear_key(view)?.0),
+                        !excluded,
+                        "DeltaNet alias {selected:?}"
+                    );
+                }
+            }
+            if excluded {
+                assert_eq!(executor.qwen4_int8_extra_bytes()?, before);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Amendment 8 non-blocking real-weight report; needs SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_int8_g64_real_weight_check() -> TestResult {
+    use crate::qwen_loader::qwen4_exp::{prefill_int8_dense_projection, Qwen4ExpCheckpoint};
+    let root = crate::runtime_flags::qwen4_int8::test_env_os("SARAGOSSA_QWEN4EXP_DIR")
+        .map(std::path::PathBuf::from)
+        .ok_or("set SARAGOSSA_QWEN4EXP_DIR for the real-weight check")?;
+    let ckpt = Qwen4ExpCheckpoint::open(&root)?;
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("model.safetensors.index.json"))?)?;
+    let map = index["weight_map"]
+        .as_object()
+        .ok_or("missing weight_map")?;
+    let mut names: Vec<_> = map.keys().collect();
+    names.sort();
+    let mut matrices = 0;
+    for name in names {
+        let Some(base) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        let Some((layer, projection)) = base
+            .strip_prefix("language_model.model.layers.")
+            .and_then(|tail| tail.split_once('.'))
+        else {
+            continue;
+        };
+        if layer.parse::<usize>()? >= ckpt.config.layer_kinds.len()
+            || !prefill_int8_dense_projection(projection, 0, 0)
+        {
+            continue;
+        }
+        let Some(source) = ckpt.prefill_int8_dense_source(base)? else {
+            continue;
+        };
+        let [n, k] = source.shape() else {
+            return Err(format!("{base}: expected a matrix").into());
+        };
+        if !prefill_int8_dense_projection(projection, source.group_size(), k / 4) {
+            continue;
+        }
+        let (ss, bb) = (source.scales_f32(), source.biases_f32());
+        let w = convert_u8_to_w8a8(source.packed_data(), &ss, &bb, *n, *k, source.group_size())?;
+        let (mut error2, mut norm2) = (0.0, 0.0);
+        for row in 0..*n {
+            let bound = f64::from(w.scales[row]) / 2.0 * (1.0 + 1e-6);
+            for j in 0..*k {
+                let i = row * k + j;
+                let g = i / source.group_size();
+                let original = f64::from(ss[g]) * f64::from(cpu::code(source.packed_data(), i, 8))
+                    + f64::from(bb[g]);
+                let error = (original - w.represented(row, j)).abs();
+                assert!(
+                    error <= bound,
+                    "{base}[{row},{j}]: |w-Wq|={error}, bound={bound}"
+                );
+                error2 += error * error;
+                norm2 += original * original;
+            }
+        }
+        let relative = if norm2 == 0.0 {
+            assert_eq!(error2, 0.0);
+            0.0
+        } else {
+            (error2 / norm2).sqrt()
+        };
+        eprintln!("G64_REAL_DENSE,{base},N={n},K={k},relative_frobenius={relative:.12e}");
+        matrices += 1;
+    }
+    assert!(matrices > 0, "no trunk u8 dense matrices were checked");
+    let last_layer = ckpt
+        .config
+        .layer_kinds
+        .len()
+        .checked_sub(1)
+        .ok_or("no trunk layers")?;
+    let last_expert = ckpt.config.experts.checked_sub(1).ok_or("no experts")?;
+    for layer in [0, last_layer] {
+        for expert in [0, last_expert] {
+            for projection in ["gate_proj", "up_proj", "down_proj"] {
+                let base =
+                    format!("language_model.model.layers.{layer}.mlp.switch_mlp.{projection}");
+                let source = ckpt.quantized(&base, Some(expert))?;
+                assert_eq!((source.bits(), source.group_size()), (4, 64));
+                let bf16 = |values: Vec<f32>| -> TestResult<Vec<u16>> {
+                    values
+                        .into_iter()
+                        .map(|v| {
+                            let bits = (v.to_bits() >> 16) as u16;
+                            if cpu::bf16(bits).to_bits() != v.to_bits() {
+                                return Err("non-bf16 expert metadata".into());
+                            }
+                            Ok(bits)
+                        })
+                        .collect()
+                };
+                let ss = bf16(source.scales_f32())?;
+                let bb = bf16(source.biases_f32())?;
+                let [n, k] = source.shape() else {
+                    return Err("expected an expert matrix".into());
+                };
+                let w = cpu::exact::Weights {
+                    packed: source.packed_data(),
+                    scales: &ss,
+                    biases: &bb,
+                    n: *n,
+                    k: *k,
+                };
+                assert_eq!(
+                    w.weight_error(),
+                    0.0,
+                    "{base}, expert {expert}: C-a weight identity"
+                );
+                eprintln!("G64_REAL_MOE,{base},expert={expert},weight_error=0");
+            }
+        }
+    }
+    eprintln!("G64_REAL_DENSE_COUNT,{matrices}");
+    Ok(())
 }

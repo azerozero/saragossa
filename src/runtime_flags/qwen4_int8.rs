@@ -11,23 +11,44 @@ pub(crate) enum PrefillInt8 {
     DenseReplace,
     All,
     AllExact,
+    AllExactG64,
+    AllExactG64Keep,
 }
 
 impl PrefillInt8 {
     pub(crate) fn moe(self) -> bool {
         matches!(
             self,
-            Self::Moe | Self::All | Self::MoeExact | Self::AllExact
+            Self::Moe
+                | Self::All
+                | Self::MoeExact
+                | Self::AllExact
+                | Self::AllExactG64
+                | Self::AllExactG64Keep
         )
     }
     pub(crate) fn moe_exact(self) -> bool {
-        matches!(self, Self::MoeExact | Self::AllExact)
+        matches!(
+            self,
+            Self::MoeExact | Self::AllExact | Self::AllExactG64 | Self::AllExactG64Keep
+        )
     }
     pub(crate) fn dense(self) -> bool {
         matches!(
             self,
-            Self::Dense | Self::DenseReplace | Self::All | Self::AllExact
+            Self::Dense
+                | Self::DenseReplace
+                | Self::All
+                | Self::AllExact
+                | Self::AllExactG64
+                | Self::AllExactG64Keep
         )
+    }
+    pub(crate) fn activation_g64(self) -> bool {
+        matches!(self, Self::AllExactG64 | Self::AllExactG64Keep)
+    }
+    pub(crate) fn keep_sensitive(self) -> bool {
+        self == Self::AllExactG64Keep
     }
     pub(crate) fn replaces_dense(self) -> bool {
         self == Self::DenseReplace
@@ -42,6 +63,8 @@ pub(crate) fn parse(value: Option<&str>) -> PrefillInt8 {
         Some("dense-replace") => PrefillInt8::DenseReplace,
         Some("all") => PrefillInt8::All,
         Some("all-exact") => PrefillInt8::AllExact,
+        Some("all-exact-g64") => PrefillInt8::AllExactG64,
+        Some("all-exact-g64-keep") => PrefillInt8::AllExactG64Keep,
         _ => PrefillInt8::Off,
     }
 }
@@ -84,21 +107,47 @@ mod tests {
             ("dense-replace", PrefillInt8::DenseReplace),
             ("all", PrefillInt8::All),
             ("all-exact", PrefillInt8::AllExact),
+            ("all-exact-g64", PrefillInt8::AllExactG64),
+            ("all-exact-g64-keep", PrefillInt8::AllExactG64Keep),
         ] {
             assert_eq!(parse(Some(text)), expected);
             assert_eq!(
                 expected.moe(),
-                matches!(text, "moe" | "all" | "moe-exact" | "all-exact")
+                matches!(
+                    text,
+                    "moe"
+                        | "all"
+                        | "moe-exact"
+                        | "all-exact"
+                        | "all-exact-g64"
+                        | "all-exact-g64-keep"
+                )
             );
             assert_eq!(
                 expected.moe_exact(),
-                matches!(text, "moe-exact" | "all-exact")
+                matches!(
+                    text,
+                    "moe-exact" | "all-exact" | "all-exact-g64" | "all-exact-g64-keep"
+                )
             );
             assert_eq!(
                 expected.dense(),
-                matches!(text, "dense" | "dense-replace" | "all" | "all-exact")
+                matches!(
+                    text,
+                    "dense"
+                        | "dense-replace"
+                        | "all"
+                        | "all-exact"
+                        | "all-exact-g64"
+                        | "all-exact-g64-keep"
+                )
             );
             assert_eq!(expected.replaces_dense(), text == "dense-replace");
+            assert_eq!(
+                expected.activation_g64(),
+                matches!(text, "all-exact-g64" | "all-exact-g64-keep")
+            );
+            assert_eq!(expected.keep_sensitive(), text == "all-exact-g64-keep");
             with_mode(expected, || assert_eq!(mode(), expected));
         }
         for text in [
@@ -116,6 +165,10 @@ mod tests {
             Some(" all-exact"),
             Some("ALL-EXACT"),
             Some("invalid"),
+            Some("ALL-EXACT-G64"),
+            Some("all-exact-g64 "),
+            Some(" all-exact-g64-keep"),
+            Some("all-exact-g64-keep-sink"),
         ] {
             assert_eq!(parse(text), PrefillInt8::Off);
         }

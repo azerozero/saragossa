@@ -65,6 +65,7 @@ pub(super) fn variant(
         gemm,
         split: None,
         exact_scales: true,
+        activation_g64: false,
         weights: (0..copies)
             .map(|_| WeightBuffers::new(&rt.device, f, true))
             .collect(),
@@ -136,5 +137,64 @@ pub(super) fn integer_validity(rt: &Runtime) -> TestResult {
         );
     }
     eprintln!("VALID,C-a,per_group_integer_core_and_ragged_stores,pass,weight_error=0");
+    Ok(())
+}
+
+/// Mandatory correctness pass for the information-only g64 microbench.
+pub(super) fn g64_integer_validity(rt: &Runtime) -> TestResult {
+    let (m, n, k) = (200, 136, 2048);
+    let mut x = na_exact_input(m, k);
+    x[..64].fill(0.0);
+    x[64] = 127.0 * 1024.0;
+    let a = cpu::g64::quantize(&x, m, k)?;
+    for bits in [4, 8] {
+        let f = Fixture::synthetic(n, k, bits)?;
+        let reference = if bits == 4 {
+            cpu::g64::moe_reference(&weights(&f), &a, m)?
+        } else {
+            let Converted::U8(w) = &f.converted else {
+                return Err("expected W8A8".into());
+            };
+            cpu::g64::dense_reference(w, &a, m)?
+        };
+        let selected_tiles = if bits == 4 {
+            &TILES[..]
+        } else {
+            &W4_TILES[..1]
+        };
+        for &tile in selected_tiles {
+            let v = g64_variant(rt, &f, tile, true, 1)?;
+            let mut s = Scratch::new(&rt.device, &x, m, n, k);
+            let core_len = (m + 128) * n * (k / 64);
+            s.out = na_exact_shared(&rt.device, &vec![CANARY; core_len]);
+            rt.once(|enc| v.encode(enc, rt, &s, [m, n, k], 0))?;
+            assert_eq!(read_shared::<i8>(&s.q, m * k)?, a.values);
+            assert_eq!(read_shared::<f32>(&s.sa_g64, m * (k / 64))?, a.scales);
+            assert_eq!(read_shared::<f32>(&s.sums, m * (k / 64))?, a.sums);
+            let core = read_shared::<i32>(&s.out, core_len)?;
+            for (i, (&gpu, &cpu)) in core.iter().zip(&reference.core).enumerate() {
+                assert_eq!(i64::from(gpu), cpu, "{} group {i}", v.name);
+            }
+            assert!(core[reference.core.len()..].iter().all(|&v| v == CANARY));
+            let v = g64_variant(rt, &f, tile, false, 1)?;
+            let s = Scratch::new(&rt.device, &x, m, n, k);
+            rt.once(|enc| v.encode(enc, rt, &s, [m, n, k], 0))?;
+            let got = read_shared::<f32>(&s.out, (m + 128) * n)?;
+            let norm = reference
+                .output
+                .iter()
+                .copied()
+                .map(f64::abs)
+                .fold(0.0, f64::max);
+            for (i, (&gpu, &cpu)) in got.iter().zip(&reference.output).enumerate() {
+                assert!(
+                    gpu.is_finite() && (f64::from(gpu) - cpu).abs() <= 1e-6 * norm,
+                    "{} output {i}: {gpu} vs {cpu}",
+                    v.name
+                );
+            }
+            assert!(got[m * n..].iter().all(|v| v.to_bits() == CANARY as u32));
+        }
+    }
     Ok(())
 }
