@@ -919,6 +919,77 @@ pub(crate) fn gpu_share_generation() -> u64 {
     GPU_SHARE_GENERATION.load(AtomicOrdering::Relaxed)
 }
 
+static DUTY_WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Interrupts all GPU duty sleeps for the SIGUSR2 relay drain.
+/// Request cancellation and disconnect checks belong in [`DutyInterruptGuard`].
+pub fn duty_wake() {
+    DUTY_WAKE_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+/// Snapshot before a duty sleep; a different epoch discards the remaining debt.
+#[doc(hidden)]
+pub fn duty_wake_epoch() -> u64 {
+    DUTY_WAKE_EPOCH.load(AtomicOrdering::Relaxed)
+}
+
+type DutyInterruptCheck = Box<dyn Fn() -> bool>;
+
+thread_local! {
+    static DUTY_INTERRUPT: std::cell::RefCell<Option<DutyInterruptCheck>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Request-local check for cancellation or disconnect during GPU duty sleeps.
+/// The guard must stay on the engine thread and restores any enclosing check.
+#[doc(hidden)]
+pub struct DutyInterruptGuard {
+    previous: Option<DutyInterruptCheck>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl DutyInterruptGuard {
+    /// Installs a nonblocking check polled between sleep slices of at most 20 ms.
+    pub fn new(check: impl Fn() -> bool + 'static) -> Self {
+        Self {
+            previous: DUTY_INTERRUPT.replace(Some(Box::new(check))),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for DutyInterruptGuard {
+    fn drop(&mut self) {
+        DUTY_INTERRUPT.set(self.previous.take());
+    }
+}
+
+/// Checks the current request without waiting for the next decode callback.
+#[doc(hidden)]
+pub fn duty_request_interrupted() -> bool {
+    DUTY_INTERRUPT.with_borrow(|check| check.as_ref().is_some_and(|check| check()))
+}
+
+/// Sleeps in bounded slices, returning whether the remaining debt must be cleared.
+/// Injected sleep and interrupt checks let CPU-only tests exercise the real loop.
+#[doc(hidden)]
+pub fn duty_sleep_with(
+    mut left_ns: u64,
+    mut sleep: impl FnMut(Duration),
+    mut interrupted: impl FnMut() -> bool,
+) -> bool {
+    while left_ns > 0 {
+        if interrupted() {
+            return true;
+        }
+        let slice = left_ns.min(20_000_000);
+        sleep(Duration::from_nanos(slice));
+        left_ns -= slice;
+    }
+    // A change during the final slice must also discard debt or oversleep credit.
+    interrupted()
+}
+
 /// Share imposed by quiet mode (`--power quiet|auto`), 100 outside the mode.
 static POWER_SHARE: AtomicU8 = AtomicU8::new(100);
 
@@ -1086,12 +1157,13 @@ pub(crate) fn duty_sleep_ns(busy_ns: u64, share: u8) -> u64 {
     u64::try_from(u128::from(busy_ns) * (100 - share) / share).unwrap_or(u64::MAX)
 }
 
-/// Bounds of the sleep carried over from one command buffer to the next: at most 1 s
-/// owed (the old per-command-buffer cap), at most 250 ms ahead.
-const DUTY_DEBT_MAX_NS: i64 = 1_000_000_000;
+/// A long prefill can owe many seconds (4 s at share 25 owes 12 s). Keep a
+/// 60 s sanity bound for extreme timings without truncating normal prefill debt.
+const DUTY_DEBT_MAX_NS: i64 = 60_000_000_000;
+/// Timer overshoot can still credit at most 250 ms to the next command buffer.
 const DUTY_CREDIT_MAX_NS: i64 = 250_000_000;
-/// Beyond this delay since the last throttled command buffer (end of request,
-/// inactivity), the debt is forgotten.
+/// Beyond this delay since the end of the last duty sleep, the debt is forgotten.
+/// `settle` timestamps the end, so a long sleep itself never counts as idleness.
 const DUTY_DEBT_TTL_NS: u64 = 1_000_000_000;
 
 /// Carry-over of the `--gpu-share` sleep from one command buffer to the next, for a
@@ -1109,7 +1181,7 @@ pub(crate) struct DutyDebt {
 impl DutyDebt {
     /// Sleep to do after `busy_ns` of GPU at share `share`. The debt
     /// restarts from zero if the generation changed or if the last throttled
-    /// command buffer is older than [`DUTY_DEBT_TTL_NS`].
+    /// sleep ended more than [`DUTY_DEBT_TTL_NS`] ago.
     pub(crate) fn plan(&mut self, now_ns: u64, generation: u64, busy_ns: u64, share: u8) -> u64 {
         let stale = self
             .last_ns
@@ -1127,7 +1199,7 @@ impl DutyDebt {
     }
 
     /// Records the effective sleep `slept_ns` ended at `now_ns`. A
-    /// sleep interrupted by a setting change clears the debt.
+    /// sleep interrupted by a setting change or serve wake clears the debt.
     pub(crate) fn settle(&mut self, now_ns: u64, slept_ns: u64, interrupted: bool) {
         self.debt_ns = if interrupted {
             0
@@ -1136,6 +1208,8 @@ impl DutyDebt {
                 .saturating_sub(i64::try_from(slept_ns).unwrap_or(i64::MAX))
                 .clamp(-DUTY_CREDIT_MAX_NS, DUTY_DEBT_MAX_NS)
         };
+        // NOTE: use the end of sleep, not its start: even a 12 s pause must
+        // leave its remaining debt or credit fresh for the next command buffer.
         self.last_ns = Some(now_ns);
     }
 }
@@ -3505,6 +3579,8 @@ fn hash_environment(
 
 #[cfg(test)]
 mod tests {
+    static PRIORITY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn duty_sleep_matches_share() {
         use super::duty_sleep_ns as sleep;
@@ -3560,6 +3636,9 @@ mod tests {
             REALTIME_ACTIVE,
         };
         use std::sync::atomic::Ordering::Relaxed;
+        let _serial = PRIORITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         // NOTE: other tests set the global share; here only the count
         // and the thread state matter, the global share is reread.
         let base = REALTIME_ACTIVE.load(Relaxed);
@@ -3616,11 +3695,137 @@ mod tests {
         fresh.settle(0, 10_000 * ms, false);
         assert_eq!(fresh.debt_ns, -250 * ms as i64);
         assert_eq!(fresh.plan(100 * ms, 1, 100 * ms, 25), 50 * ms);
-        // The debt caps at 1 s.
+        // Extreme timings remain bounded at 60 s.
         assert_eq!(
             super::DutyDebt::default().plan(0, 1, u64::MAX, 10),
-            1_000 * ms
+            60_000 * ms
         );
+    }
+
+    #[test]
+    fn duty_debt_pays_long_prefill_and_keeps_the_credit_bound() {
+        let second = 1_000_000_000;
+        let mut duty = super::DutyDebt::default();
+        assert_eq!(duty.plan(4 * second, 1, 4 * second, 25), 12 * second);
+        duty.settle(16 * second, 12 * second, false);
+        assert_eq!(duty.debt_ns, 0);
+        assert_eq!(duty.last_ns, Some(16 * second));
+        assert_eq!(duty.plan(17 * second, 1, 30 * second, 25), 60 * second);
+        duty.settle(78 * second, 61 * second, false);
+        assert_eq!(duty.debt_ns, -250_000_000);
+        assert_eq!(duty.plan(78 * second, 1, 100_000_000, 25), 50_000_000);
+    }
+
+    #[test]
+    fn duty_debt_ttl_starts_at_the_end_of_a_long_sleep() {
+        let second = 1_000_000_000;
+        let mut duty = super::DutyDebt::default();
+        assert_eq!(duty.plan(5 * second, 1, 5 * second, 25), 15 * second);
+        duty.settle(17 * second, 12 * second, false);
+        // A nonzero remainder proves the next plan did not silently expire it.
+        assert_eq!(duty.plan(18 * second, 1, 0, 25), 3 * second);
+        assert_eq!(duty.plan(18 * second + 1, 1, 0, 25), 0);
+    }
+
+    #[test]
+    fn duty_sleep_interrupts_on_generation_change_within_one_slice() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let generation = Cell::new(1);
+        let slept = Cell::new(Duration::ZERO);
+        let mut duty = super::DutyDebt::default();
+        let due = duty.plan(0, generation.get(), 4_000_000_000, 25);
+        let interrupted = super::duty_sleep_with(
+            due,
+            |slice| {
+                slept.set(slept.get() + slice);
+                generation.set(2);
+            },
+            || generation.get() != 1,
+        );
+        assert!(interrupted);
+        assert_eq!(slept.get(), Duration::from_millis(20));
+        duty.settle(20_000_000, 20_000_000, interrupted);
+        assert_eq!(duty.debt_ns, 0);
+    }
+
+    #[test]
+    fn realtime_hold_interrupts_duty_sleep_within_one_slice() {
+        use super::{gpu_share_generation, RealtimeGuard, REALTIME_ACTIVE};
+        use std::cell::Cell;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+
+        let _serial = PRIORITY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert_eq!(REALTIME_ACTIVE.load(Relaxed), 0);
+        let generation = Cell::new(gpu_share_generation());
+        let started = Cell::new(false);
+        let slept = Cell::new(Duration::ZERO);
+        let mut hold = None;
+        let mut duty = super::DutyDebt::default();
+        let due = duty.plan(0, generation.get(), 4_000_000_000, 25);
+        let interrupted = super::duty_sleep_with(
+            due,
+            |slice| {
+                slept.set(slept.get() + slice);
+                if hold.is_none() {
+                    // This is the guard acquired by priority::hold_realtime.
+                    // Snapshot here to ignore unrelated setting changes before the slice.
+                    generation.set(gpu_share_generation());
+                    hold = Some(RealtimeGuard::begin().expect("invariant: priority enabled"));
+                    started.set(true);
+                }
+            },
+            || started.get() && gpu_share_generation() != generation.get(),
+        );
+        assert!(
+            interrupted,
+            "realtime priority must change the share generation"
+        );
+        assert_eq!(REALTIME_ACTIVE.load(Relaxed), 1, "hold is still active");
+        assert_eq!(slept.get(), Duration::from_millis(20));
+        duty.settle(20_000_000, 20_000_000, interrupted);
+        assert_eq!(duty.debt_ns, 0);
+    }
+
+    #[test]
+    fn duty_sleep_preserves_slices_and_checks_the_final_slice() {
+        use std::time::Duration;
+        let mut slices = Vec::new();
+        assert!(!super::duty_sleep_with(
+            45_000_000,
+            |slice| slices.push(slice),
+            || false
+        ));
+        assert_eq!(slices, [20, 20, 5].map(Duration::from_millis));
+        let changed = std::cell::Cell::new(false);
+        assert!(super::duty_sleep_with(
+            1,
+            |_| changed.set(true),
+            || changed.get()
+        ));
+        assert!(super::duty_sleep_with(
+            12_000_000_000,
+            |_| unreachable!("already interrupted"),
+            || true
+        ));
+    }
+
+    #[test]
+    fn duty_request_check_is_scoped_to_the_engine_job() {
+        assert!(!super::duty_request_interrupted());
+        {
+            let _outer = super::DutyInterruptGuard::new(|| true);
+            assert!(super::duty_request_interrupted());
+            {
+                let _inner = super::DutyInterruptGuard::new(|| false);
+                assert!(!super::duty_request_interrupted());
+            }
+            assert!(super::duty_request_interrupted());
+        }
+        assert!(!super::duty_request_interrupted());
     }
 
     #[test]

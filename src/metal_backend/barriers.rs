@@ -196,48 +196,44 @@ impl Drop for EncoderEndGuard<'_> {
 }
 
 thread_local! {
-    /// Carry-over of the `--gpu-share` sleep of this thread (see `DutyDebt`).
+    /// Carry duty sleep debt and overshoot credit between this thread's buffers.
     static DUTY_DEBT: std::cell::Cell<crate::runtime_flags::DutyDebt> =
         std::cell::Cell::new(crate::runtime_flags::DutyDebt::default());
 }
 
-/// Monotonic clock of the carry-over, in ns since the first throttled command buffer.
+/// Monotonic debt clock, in ns since the first throttled command buffer.
 fn duty_clock_ns() -> u64 {
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
     let elapsed = ORIGIN.get_or_init(std::time::Instant::now).elapsed();
     u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// `--gpu-share` duty cycle: sleeps `busy * (100 / share - 1)` after a
-/// completed command buffer, carrying over the gap between the sleep owed and the
-/// sleep actually done (`DutyDebt`). A setting change interrupts the sleep and
-/// clears the carry-over. At 100 (default), one atomic load and dropping the
-/// thread-local carry-over.
+/// Sleeps `busy * (100 / share - 1)` after a completed command buffer, carrying
+/// debt and overshoot credit. Setting changes and serve wakes clear the debt
+/// so long prefill pauses do not delay cancellation, disconnect or relay drain.
 pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
-    use crate::runtime_flags::{effective_gpu_share, gpu_share_generation};
-    // Generation read before the share: a wall-clock end between the two
-    // reads cuts the sleep short instead of letting it run at the low share.
+    use crate::runtime_flags::{
+        duty_request_interrupted, duty_sleep_with, duty_wake_epoch, effective_gpu_share,
+        gpu_share_generation,
+    };
+    // NOTE: read the generation first so a realtime transition between reads
+    // interrupts the sleep instead of keeping the old, lower share.
     let generation = gpu_share_generation();
     let share = effective_gpu_share();
     if share >= 100 {
         DUTY_DEBT.set(crate::runtime_flags::DutyDebt::default());
         return;
     }
+    let wake = duty_wake_epoch();
     let busy = command_buffer_gpu_ns(command_buffer);
     let mut duty = DUTY_DEBT.get();
-    let mut left = duty.plan(duty_clock_ns(), generation, busy, share);
+    let due = duty.plan(duty_clock_ns(), generation, busy, share);
     let started = std::time::Instant::now();
-    let mut interrupted = false;
-    // 20 ms slices: a new setting (including back to 100) cuts it short.
-    while left > 0 {
-        if gpu_share_generation() != generation {
-            interrupted = true;
-            break;
-        }
-        let slice = left.min(20_000_000);
-        std::thread::sleep(std::time::Duration::from_nanos(slice));
-        left -= slice;
-    }
+    let interrupted = duty_sleep_with(due, std::thread::sleep, || {
+        gpu_share_generation() != generation
+            || duty_wake_epoch() != wake
+            || duty_request_interrupted()
+    });
     let slept = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     duty.settle(duty_clock_ns(), slept, interrupted);
     DUTY_DEBT.set(duty);

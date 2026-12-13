@@ -47,7 +47,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_decision_segment_attention(
         &self,
-        context: &mut ResidentPrefillEncodeContext<'_>,
+        context: &mut ResidentPrefillEncodeContext<'_, '_>,
         attention: PrefillAttentionLayer<'_>,
         scratch: &PrefillResidentAttentionScratch,
         normed: &BufferRef,

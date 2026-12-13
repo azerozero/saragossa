@@ -199,9 +199,14 @@ pub(super) fn await_predecessor() -> bool {
 }
 
 /// True once the child is ready: this process must accept nothing more.
-#[cfg(any(feature = "h2", feature = "webtransport"))]
 pub(super) fn draining() -> bool {
     DRAINING.load(Ordering::Relaxed)
+}
+
+/// Stops accepting work and wakes duty sleeps once the relay successor is ready.
+pub(super) fn begin_drain() {
+    DRAINING.store(true, Ordering::Relaxed);
+    saragossa::runtime_flags::duty_wake();
 }
 
 /// Registers an enhance listener to pass on to the next relay.
@@ -437,7 +442,7 @@ pub(super) fn watch(listener: RawFd) {
             Ok(pid) => {
                 // NOTE: before the log line, which announces that this process
                 // no longer accepts new connections.
-                DRAINING.store(true, Ordering::Relaxed);
+                begin_drain();
                 eprintln!(
                     "saragossa serve relay: child pid {pid} ready, draining (max {}s)",
                     config.drain.as_secs()
@@ -531,6 +536,30 @@ fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_drain_wakes() {
+        let _serial = lock(&super::super::duty::TEST_LOCK);
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                DRAINING.store(false, Ordering::Relaxed);
+            }
+        }
+        let _reset = Reset;
+        let epoch = saragossa::runtime_flags::duty_wake_epoch();
+        super::super::duty::assert_wakes(begin_drain, || {
+            saragossa::runtime_flags::duty_wake_epoch() != epoch
+        });
+        assert!(draining());
+        // A drain that began during a GPU buffer must also skip its later pause.
+        let _duty = super::super::duty::watch(|| false);
+        assert!(saragossa::runtime_flags::duty_request_interrupted());
+    }
+
+    #[test]
+    fn relay_ready_drain_wakes_duty_sleep() {
+        assert_drain_wakes();
+    }
 
     #[test]
     fn child_argv_drops_the_api_key() {

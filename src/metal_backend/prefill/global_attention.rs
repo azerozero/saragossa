@@ -13,7 +13,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_resident_attention_phase(
         &self,
-        context: &mut ResidentPrefillEncodeContext<'_>,
+        context: &mut ResidentPrefillEncodeContext<'_, '_>,
         attention: PrefillAttentionLayer<'_>,
         attention_scratch: PrefillResidentAttentionScratch,
         normed_buffer: &BufferRef,

@@ -4,13 +4,22 @@ use super::buffers::embedding_indices;
 use super::*;
 use crate::decode_resident::KvSegment;
 
-pub(super) struct ResidentPrefillEncodeContext<'a> {
+/// `'q` is the queue-owned command buffer and encoder, swapped at each chunk
+/// boundary under `--gpu-share` < 100; `'a` the borrowed profiling state.
+pub(super) struct ResidentPrefillEncodeContext<'a, 'q> {
     profile_sections: bool,
     section_profile: &'a mut PrefillSectionProfile,
     kernel_timing: &'a mut Option<PrefillKernelTiming>,
-    command_buffer: &'a metal::CommandBufferRef,
-    fallback_encoder: Option<&'a ComputeCommandEncoderRef>,
+    command_buffer: &'q metal::CommandBufferRef,
+    fallback_encoder: Option<&'q ComputeCommandEncoderRef>,
     owned_buffers: &'a mut Vec<Buffer>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Command buffers committed at a chunk boundary (share < 100) on this thread.
+    pub(crate) static PREFILL_CHUNK_SPLITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Chunk of rows `[start, start + rows)` of a prefill of `total` rows.
@@ -915,10 +924,14 @@ impl MetalExecutor {
         let mut window_tails: Vec<Option<([Buffer; 2], usize)>> =
             layer_cache_buffers.iter().map(|_| None).collect();
 
-        let command_buffer = self.queue.new_command_buffer();
+        let mut command_buffer = self.queue.new_command_buffer();
         let use_shared_encoder = kernel_timing
             .as_ref()
             .is_none_or(PrefillKernelTiming::uses_dispatch_boundary);
+        // Only the plain shared-encoder path can be cut between chunks: the
+        // section profile and the kernel timer own their command buffers.
+        let chunk_split_supported =
+            !profile_sections && kernel_timing.is_none() && use_shared_encoder;
         let encoder = if use_shared_encoder {
             Some(command_buffer.new_compute_command_encoder())
         } else {
@@ -1253,6 +1266,30 @@ impl MetalExecutor {
                         },
                     )?;
                 }
+                // NOTE: under `--gpu-share` < 100, commit at each chunk boundary so the
+                // duty cycle and other GPU clients get a preemption point every chunk
+                // instead of after the whole prompt. Kernels, order and buffers are
+                // unchanged; at share 100 this is one atomic load per chunk.
+                if chunk_split_supported
+                    && chunk.start + chunk.rows < spec.seq
+                    && crate::runtime_flags::effective_gpu_share() < 100
+                {
+                    if let Some(guard) = encoder_guard.take() {
+                        guard.end();
+                    }
+                    let done = encode_context.command_buffer;
+                    crate::thermal_guard::commit(done)?;
+                    done.wait_until_completed();
+                    crate::metal_backend::duty_pause(done);
+                    ensure_completed(done.status())?;
+                    let next = self.queue.new_command_buffer();
+                    let encoder = next.new_compute_command_encoder();
+                    encoder_guard = Some(EncoderEndGuard::new(encoder));
+                    encode_context.command_buffer = next;
+                    encode_context.fallback_encoder = Some(encoder);
+                    #[cfg(test)]
+                    PREFILL_CHUNK_SPLITS.with(|splits| splits.set(splits.get() + 1));
+                }
             }
             // Bounded layers: the final window goes into a buffer of its
             // own size, which the cache and its snapshots hold alone; the
@@ -1306,6 +1343,7 @@ impl MetalExecutor {
                 )?;
                 *tail = Some((buffers, spec.seq - window.keep));
             }
+            command_buffer = encode_context.command_buffer;
         }
         let final_output_used = final_output.is_some();
         let final_read_buffer = final_output.unwrap_or(current_buffer);
@@ -1627,7 +1665,7 @@ impl MetalExecutor {
     #[inline]
     pub(super) fn run_resident_prefill_section<F>(
         &self,
-        context: &mut ResidentPrefillEncodeContext<'_>,
+        context: &mut ResidentPrefillEncodeContext<'_, '_>,
         label: &'static str,
         encode: F,
     ) -> Result<()>
@@ -1650,7 +1688,7 @@ impl MetalExecutor {
     #[inline]
     fn encode_resident_input_norm_phase(
         &self,
-        context: &mut ResidentPrefillEncodeContext<'_>,
+        context: &mut ResidentPrefillEncodeContext<'_, '_>,
         current_buffer: &BufferRef,
         input_norm_buffer: &BufferRef,
         normed_buffer: &BufferRef,
@@ -1673,7 +1711,7 @@ impl MetalExecutor {
     #[inline]
     fn encode_resident_residual_phase(
         &self,
-        context: &mut ResidentPrefillEncodeContext<'_>,
+        context: &mut ResidentPrefillEncodeContext<'_, '_>,
         current_buffer: &BufferRef,
         attention_output_buffer: &BufferRef,
         post_norm_buffer: &BufferRef,
@@ -1721,7 +1759,7 @@ impl MetalExecutor {
     #[inline]
     fn encode_resident_moe_tail_phase(
         &self,
-        context: &mut ResidentPrefillEncodeContext<'_>,
+        context: &mut ResidentPrefillEncodeContext<'_, '_>,
         tail: PrefillMoeTail<'_>,
         tail_shape: PrefillResidentTailShape,
         tail_scratch: PrefillResidentTailScratch,

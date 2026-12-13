@@ -80,6 +80,8 @@ mod completions;
 mod decision;
 #[cfg(feature = "serve")]
 mod dispatch;
+#[cfg(feature = "serve")]
+mod duty;
 #[cfg(feature = "embed")]
 #[cfg(feature = "serve")]
 mod embeddings;
