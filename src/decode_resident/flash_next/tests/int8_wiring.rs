@@ -26,6 +26,8 @@ pub(super) fn run() -> DiagResult {
         ("all-exact", PrefillInt8::AllExact),
         ("all-exact-g64", PrefillInt8::AllExactG64),
         ("all-exact-g64-keep", PrefillInt8::AllExactG64Keep),
+        ("all-exact-g64-dx", PrefillInt8::AllExactG64Dx),
+        ("all-exact-g64-dx-keep", PrefillInt8::AllExactG64DxKeep),
     ] {
         // Build scope from the checkpoint and an explicit inventory, not from
         // registered aliases or captured names: absent dispatches must fail.
@@ -105,7 +107,11 @@ fn expected_names(
             ],
         });
         for projection in projections {
-            if mode == PrefillInt8::AllExactG64Keep && keep.contains(&projection) {
+            if matches!(
+                mode,
+                PrefillInt8::AllExactG64Keep | PrefillInt8::AllExactG64DxKeep
+            ) && keep.contains(&projection)
+            {
                 continue;
             }
             let name = format!("{prefix}{projection}");
@@ -201,7 +207,17 @@ fn check_mode(
             let entry = stats.entry(segment.name.clone()).or_default();
             entry.calls += 1;
             entry.rows += call.rows.len();
-            compare(ckpt, &call, segment, &activations, entry)?;
+            compare(
+                ckpt,
+                &call,
+                segment,
+                &activations,
+                entry,
+                matches!(
+                    mode,
+                    PrefillInt8::AllExactG64Dx | PrefillInt8::AllExactG64DxKeep
+                ),
+            )?;
         }
     }
     let captured: BTreeSet<_> = stats.keys().cloned().collect();
@@ -267,7 +283,10 @@ fn activations(
     }
     let g64 = matches!(
         mode,
-        PrefillInt8::AllExactG64 | PrefillInt8::AllExactG64Keep
+        PrefillInt8::AllExactG64
+            | PrefillInt8::AllExactG64Keep
+            | PrefillInt8::AllExactG64Dx
+            | PrefillInt8::AllExactG64DxKeep
     );
     let mut result = Vec::with_capacity(call.rows.len());
     for record in call.values.chunks_exact(call.k + call.n) {
@@ -329,6 +348,7 @@ fn compare(
     segment: &Segment,
     activations: &[Activation],
     stats: &mut ErrorStats,
+    dense_exact: bool,
 ) -> DiagResult {
     // Group sampled rows by expert so only one original expert is resident
     // on the host at a time, regardless of the checkpoint's expert count.
@@ -359,11 +379,13 @@ fn compare(
                 let g = channel * groups + j / weight.group_size();
                 codes.push(if routed {
                     f64::from(code) - 8.0
+                } else if dense_exact {
+                    f64::from(code) - 128.0
                 } else {
                     f64::from(scales[g]) * f64::from(code) + f64::from(biases[g])
                 });
             }
-            let channel_scale = if routed {
+            let channel_scale = if routed || dense_exact {
                 1.0
             } else {
                 let maximum = codes.iter().copied().map(f64::abs).fold(0.0, f64::max);
@@ -383,10 +405,14 @@ fn compare(
                         .zip(&a.q[start..start + 64])
                         .map(|(w, x)| w * x)
                         .sum();
-                    if routed {
-                        let s = f64::from(scales[channel * groups + g]);
-                        let b = f64::from(biases[channel * groups + g]);
-                        reference += s * dot * a.scales[g] + (b + 8.0 * s) * a.sums[g];
+                    if routed || dense_exact {
+                        // gs128 shares its original scale across two activation
+                        // blocks; tensor_row already accounts for alias offsets.
+                        let wg = channel * groups + g * 64 / weight.group_size();
+                        let s = f64::from(scales[wg]);
+                        let b = f64::from(biases[wg]);
+                        let zero = if routed { 8.0 } else { 128.0 };
+                        reference += s * dot * a.scales[g] + (b + zero * s) * a.sums[g];
                     } else {
                         reference += dot * a.scales[g];
                     }
@@ -426,6 +452,110 @@ fn validate_weight(
             segment.name
         )
         .into());
+    }
+    Ok(())
+}
+
+/// Compare the production loader, including the pair/concat choice used by
+/// decode. Separate loads have different allocations, so compare exact bytes
+/// and buffer variants rather than their addresses.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR; GPU/CPU lock required"]
+fn qwen4_int8_dense_exact_decode_weights_unchanged() -> DiagResult {
+    use crate::decode_resident::flash_next::weights::{FlashNextWeights, MixerWeights};
+    use crate::metal_backend::{
+        read_f32_buffer, MetalExecutor, MetalLinearAttnResidentPairWeights,
+        MetalLinearWeightBuffers,
+    };
+    let dir = crate::runtime_flags::env_var("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or("SARAGOSSA_QWEN4EXP_DIR is not set")?;
+    #[derive(Debug, PartialEq)]
+    struct DenseSnapshot {
+        name: String,
+        rows: usize,
+        cols: usize,
+        rhs: Vec<u32>,
+        rhs_bf16: Option<Vec<u32>>,
+    }
+    let snapshot = |name: String,
+                    weight: &MetalLinearWeightBuffers|
+     -> Result<DenseSnapshot, Box<dyn std::error::Error>> {
+        let MetalLinearWeightBuffers::Dense {
+            rhs,
+            rhs_bf16,
+            out_dim,
+            in_dim,
+        } = weight
+        else {
+            return Err(format!("{name}: decode must retain expanded f32 storage").into());
+        };
+        let bits = |buffer: &metal::Buffer| -> crate::Result<Vec<u32>> {
+            Ok(read_f32_buffer(buffer, buffer.length() as usize / 4)?
+                .into_iter()
+                .map(f32::to_bits)
+                .collect())
+        };
+        Ok(DenseSnapshot {
+            name,
+            rows: *out_dim,
+            cols: *in_dim,
+            rhs: bits(rhs)?,
+            rhs_bf16: rhs_bf16.as_ref().map(bits).transpose()?,
+        })
+    };
+    let load = |selected| -> Result<Vec<DenseSnapshot>, Box<dyn std::error::Error>> {
+        with_mode(selected, || {
+            let executor = MetalExecutor::new()?;
+            executor.prepare_cpu_weight_release();
+            let mut checkpoint = Qwen4ExpCheckpoint::open(std::path::Path::new(&dir))?;
+            checkpoint.config.mtp_layers = 0;
+            let weights = FlashNextWeights::load(
+                &executor,
+                &checkpoint,
+                Some(&crate::MemoryGuard::process()),
+            )?;
+            if selected.dense_exact() {
+                let expected = checkpoint.prefill_int8_bytes("language_model.model.layers.");
+                let actual = executor.qwen4_int8_extra_bytes()?;
+                assert_eq!((actual.0 as u64, actual.1 as u64), expected);
+            }
+            let mut result = Vec::new();
+            let mut linear_layers = 0;
+            for (index, layer) in weights.layers.iter().enumerate() {
+                result.push(snapshot(
+                    format!("{index}.shared_expert_gate"),
+                    layer.moe.int8_dense_targets()[1],
+                )?);
+                if let MixerWeights::Linear(w) = &layer.mixer {
+                    linear_layers += 1;
+                    match &w.beta_gate {
+                        MetalLinearAttnResidentPairWeights::Concat(weight) => {
+                            result.push(snapshot(format!("{index}.in_proj_b/a"), weight)?);
+                        }
+                        MetalLinearAttnResidentPairWeights::Split { first, second } => {
+                            result.push(snapshot(format!("{index}.in_proj_b"), first)?);
+                            result.push(snapshot(format!("{index}.in_proj_a"), second)?);
+                        }
+                    }
+                    if let Some(full) = &w.full {
+                        result.push(snapshot(format!("{index}.qkv/z/b/a"), &full.in_proj)?);
+                    }
+                    if let Some(zba) = &w.z_beta_gate {
+                        result.push(snapshot(format!("{index}.z/b/a"), zba)?);
+                    }
+                }
+            }
+            assert!(linear_layers > 0);
+            Ok(result)
+        })
+    };
+    let baseline = load(PrefillInt8::Off)?;
+    for selected in [PrefillInt8::AllExactG64Dx, PrefillInt8::AllExactG64DxKeep] {
+        assert_eq!(
+            load(selected)?,
+            baseline,
+            "decode storage changed under {selected:?}"
+        );
     }
     Ok(())
 }

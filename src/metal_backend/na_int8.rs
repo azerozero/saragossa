@@ -10,6 +10,8 @@
 use thiserror::Error;
 
 #[cfg(test)]
+pub(crate) mod dense_exact;
+#[cfg(test)]
 pub(crate) mod exact;
 #[cfg(test)]
 pub(crate) mod g64;

@@ -20,6 +20,7 @@ use crate::metal_backend::{barriers, flags, na_int8 as cpu, pipelines};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+mod dense_exact;
 mod exact;
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -818,14 +819,15 @@ fn print_memory(v: &Variant, f: &Fixture) {
     if let Converted::U8(w) = &f.converted {
         if v.split.is_none() {
             // Layer-local ratio is not the S2 <=8% amended full-model footprint gate.
+            let extra = if v.exact_scales { 0 } else { w.extra_bytes() };
             eprintln!(
                 "MEM_U8,{},{},{},{},{},{:.6}",
                 v.name,
                 f.n,
                 f.k,
-                w.extra_bytes(),
+                extra,
                 f.original_bytes(),
-                w.extra_bytes() as f64 / f.original_bytes() as f64
+                extra as f64 / f.original_bytes() as f64
             );
         }
     }
@@ -1044,6 +1046,7 @@ fn error_and_cost(exact_only: bool, g64: bool) -> TestResult {
     exact::integer_validity(&rt)?;
     if g64 {
         exact::g64_integer_validity(&rt)?;
+        dense_exact::integer_validity(&rt)?;
     }
     let exact = pipelines::compile_library(
         &rt.device,
@@ -1116,6 +1119,7 @@ fn error_and_cost(exact_only: bool, g64: bool) -> TestResult {
                     }
                 } else {
                     variants.push(g64_variant(&rt, &f, W4_TILES[0], false, copies)?);
+                    variants.push(dense_exact::variant(&rt, &f, false, copies)?);
                 }
             }
             for v in &variants {

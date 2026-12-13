@@ -5557,9 +5557,9 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
 }
 
 /// A short real prompt with today's exact-NA default. The control loads with
-/// int8 off; the second session prepares both copies, then runs with int8 off.
-/// This checks that the load-only additions cannot alter the original weights,
-/// row-prefill state or the following decode logits.
+/// int8 off; the other sessions prepare copies and prefill with int8 off.
+/// Decode keeps the selected flag enabled outside the prefill scope, including
+/// dense-exact. Loading copies must not change state or scored decode logits.
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS; GPU/CPU lock required"]
 fn qwen4_prefill_int8_off_byte_equal() -> DiagResult {
@@ -5578,9 +5578,9 @@ fn qwen4_prefill_int8_off_byte_equal() -> DiagResult {
             ckpt.config.mtp_layers = 0;
             FlashNextSession::open(ckpt, ids.len(), Some(&crate::MemoryGuard::process()))
         })?;
-        with_mode(PrefillInt8::Off, || -> CapturedBits {
-            session.prefill_with_rows(prefix, 32)?;
-            let state = session.state_digest()?.bits;
+        with_mode(PrefillInt8::Off, || session.prefill_with_rows(prefix, 32))?;
+        let state = session.state_digest()?.bits;
+        with_mode(load_mode, || -> CapturedBits {
             let logits = session
                 .step(last, true, false)?
                 .logits
@@ -5589,11 +5589,17 @@ fn qwen4_prefill_int8_off_byte_equal() -> DiagResult {
         })
     };
     let baseline = execute(PrefillInt8::Off)?;
-    let prepared = execute(PrefillInt8::All)?;
-    assert_eq!(
-        baseline, prepared,
-        "int8-off state and decode logits must be byte-equal"
-    );
+    for selected in [
+        PrefillInt8::All,
+        PrefillInt8::AllExactG64Dx,
+        PrefillInt8::AllExactG64DxKeep,
+    ] {
+        let prepared = execute(selected)?;
+        assert_eq!(
+            baseline, prepared,
+            "int8-off prefill and scored decode must be byte-equal under {selected:?}"
+        );
+    }
     Ok(())
 }
 

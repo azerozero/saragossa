@@ -4,6 +4,8 @@ use super::na_int8::{convert_u4_gs64_to_w4a8, convert_u8_to_w8a8};
 use super::*;
 use crate::runtime_flags::qwen4_int8::{mode, PrefillInt8};
 
+mod dense_exact;
+
 thread_local! {
     static PREFILL: Cell<PrefillInt8> = const { Cell::new(PrefillInt8::Off) };
 }
@@ -82,6 +84,7 @@ struct MoeCopy {
 pub(super) struct Int8Weights {
     dense: HashMap<DenseKey, DenseCopy>,
     moe: HashMap<Key, MoeCopy>,
+    dense_exact: HashMap<DenseKey, dense_exact::Resident>,
     dense_bytes: usize,
     moe_bytes: usize,
     replaced_bytes: usize,
@@ -242,6 +245,9 @@ impl MetalExecutor {
         }
         if sources.iter().any(|w| w.bits() != 8) {
             return Ok(());
+        }
+        if mode().dense_exact() {
+            return self.prepare_qwen4_dense_exact(sources, aliases);
         }
         let mut values = Vec::new();
         let mut scales = Vec::new();
@@ -470,6 +476,9 @@ impl MetalExecutor {
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
     ) -> Result<Option<usize>> {
+        if PREFILL.with(|v| v.get().dense_exact()) {
+            return self.encode_qwen4_dense_exact(encoder, input, m, k, weight, output);
+        }
         let copy = if let MetalLinearWeightBuffers::Int8 {
             values,
             scales,
@@ -542,7 +551,15 @@ impl MetalExecutor {
         );
         memory_barrier_buffers(encoder);
         #[cfg(test)]
-        wiring::dense(self, encoder, input, output, weight, m, &copy)?;
+        wiring::dense(
+            self,
+            encoder,
+            input,
+            output,
+            weight,
+            m,
+            (copy.row, copy.n, copy.k),
+        )?;
         Ok(Some(copy.n))
     }
 

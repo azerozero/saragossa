@@ -1265,7 +1265,26 @@ impl Qwen4ExpCheckpoint {
                     );
                 }
                 [n, words]
+                    if mode.dense_exact()
+                        && !mode.keeps_dense_projection(projection)
+                        && bits == 8
+                        && matches!(
+                            projection,
+                            "linear_attn.in_proj_a"
+                                | "linear_attn.in_proj_b"
+                                | "mlp.shared_expert_gate"
+                        ) =>
+                {
+                    // Decode retains its expanded f32 tensors. Only these
+                    // small projections need original u8/bf16 prefill copies.
+                    let cells = (*n as u64).saturating_mul((*words as u64).saturating_mul(4));
+                    dense = dense.saturating_add(
+                        cells.saturating_add((cells / gs as u64).saturating_mul(4)),
+                    );
+                }
+                [n, words]
                     if mode.dense()
+                        && !mode.dense_exact()
                         && !mode.keeps_dense_projection(projection)
                         && bits == 8
                         && prefill_int8_dense_projection(projection, gs, *words) =>

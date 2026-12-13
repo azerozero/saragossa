@@ -189,7 +189,7 @@ pub(super) fn dense(
     output: &BufferRef,
     weight: &MetalLinearWeightBuffers,
     rows: usize,
-    copy: &DenseCopy,
+    view: (usize, usize, usize),
 ) -> Result<()> {
     CAPTURE.with(|state| {
         let mut state = state.borrow_mut();
@@ -200,10 +200,10 @@ pub(super) fn dense(
         let alias = state.dense.get(&id).cloned().ok_or_else(|| {
             InferError::Config(format!("unnamed int8 dense dispatch: key={id:?}"))
         })?;
-        if alias.row != copy.row || n != copy.n || k != copy.k {
+        if (alias.row, n, k) != view {
             return Err(InferError::Dimension(format!(
                 "int8 wiring {:?}: cache row/shape ({},{},{}) != alias ({},{n},{k})",
-                alias.segments, copy.row, copy.n, copy.k, alias.row
+                alias.segments, view.0, view.1, view.2, alias.row
             )));
         }
         state.snapshot(executor, encoder, input, output, alias, rows, k, n, None)

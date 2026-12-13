@@ -11,7 +11,7 @@ pub(crate) fn quantize(x: &[f32], m: usize, k: usize) -> Result<QuantizedActivat
     quantize_activations(x, cells / 64, 64)
 }
 
-fn validate(a: &QuantizedActivations, m: usize, n: usize, k: usize) -> Result<usize> {
+pub(super) fn validate(a: &QuantizedActivations, m: usize, n: usize, k: usize) -> Result<usize> {
     let inputs = dimensions(m, k, 64)?;
     dimensions(n, k, 64)?;
     length("integer activations", a.values.len(), inputs)?;

@@ -3,6 +3,8 @@ use super::*;
 use crate::metal_backend::na_int8 as cpu;
 use crate::runtime_flags::qwen4_int8::with_mode;
 
+mod dense_exact;
+
 type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// A fixed signed int8 oracle with both bf16-representable and full-f32
@@ -948,6 +950,8 @@ fn qwen4_int8_scope_is_restored() {
         PrefillInt8::AllExact,
         PrefillInt8::AllExactG64,
         PrefillInt8::AllExactG64Keep,
+        PrefillInt8::AllExactG64Dx,
+        PrefillInt8::AllExactG64DxKeep,
     ] {
         with_mode(selected, || {
             assert!(!dense_enabled() && !moe_enabled());
@@ -958,6 +962,10 @@ fn qwen4_int8_scope_is_restored() {
                 assert_eq!(
                     PREFILL.with(|v| v.get().activation_g64()),
                     selected.activation_g64()
+                );
+                assert_eq!(
+                    PREFILL.with(|v| v.get().dense_exact()),
+                    selected.dense_exact()
                 );
                 // The scope snapshots the flag; nested scopes restore it.
                 with_mode(PrefillInt8::Off, || {
@@ -1052,7 +1060,12 @@ fn qwen4_int8_g64_dense_layer_reference() -> TestResult {
 #[test]
 #[ignore = "Amendment 8 routed gather/scatter and per-group integer oracle; GPU lock required"]
 fn qwen4_int8_g64_moe_layer_reference() -> TestResult {
-    for selected in [PrefillInt8::AllExactG64, PrefillInt8::AllExactG64Keep] {
+    for selected in [
+        PrefillInt8::AllExactG64,
+        PrefillInt8::AllExactG64Keep,
+        PrefillInt8::AllExactG64Dx,
+        PrefillInt8::AllExactG64DxKeep,
+    ] {
         moe_layer_reference(selected)?;
     }
     Ok(())
@@ -1243,13 +1256,21 @@ fn qwen4_int8_g64_keep_scope() -> TestResult {
 }
 
 #[test]
-#[ignore = "Amendment 8 non-blocking real-weight report; needs SARAGOSSA_QWEN4EXP_DIR"]
+#[ignore = "Amendments 8/9 real-weight report and exact identity; needs SARAGOSSA_QWEN4EXP_DIR"]
 fn qwen4_int8_g64_real_weight_check() -> TestResult {
     use crate::qwen_loader::qwen4_exp::{prefill_int8_dense_projection, Qwen4ExpCheckpoint};
     let root = crate::runtime_flags::qwen4_int8::test_env_os("SARAGOSSA_QWEN4EXP_DIR")
         .map(std::path::PathBuf::from)
         .ok_or("set SARAGOSSA_QWEN4EXP_DIR for the real-weight check")?;
     let ckpt = Qwen4ExpCheckpoint::open(&root)?;
+    for selected in [PrefillInt8::AllExactG64Dx, PrefillInt8::AllExactG64DxKeep] {
+        with_mode(selected, || {
+            assert_eq!(
+                ckpt.prefill_int8_bytes("language_model.model.layers."),
+                (0, 0)
+            )
+        });
+    }
     let index: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("model.safetensors.index.json"))?)?;
     let map = index["weight_map"]
@@ -1283,6 +1304,29 @@ fn qwen4_int8_g64_real_weight_check() -> TestResult {
             continue;
         }
         let (ss, bb) = (source.scales_f32(), source.biases_f32());
+        let scales = dense_exact::bf16_metadata(&ss)?;
+        let biases = dense_exact::bf16_metadata(&bb)?;
+        let exact = cpu::dense_exact::Weights {
+            packed: source.packed_data(),
+            scales: &scales,
+            biases: &biases,
+            n: *n,
+            k: *k,
+            gs: source.group_size(),
+        };
+        let samples = (*n).min(17);
+        let sampled: Vec<_> = (0..samples)
+            .map(|i| i * (n - 1) / samples.saturating_sub(1).max(1))
+            .collect();
+        assert_eq!(
+            exact.weight_error(&sampled)?,
+            0.0,
+            "{base}: dense-exact weight identity"
+        );
+        eprintln!(
+            "G64_REAL_DENSE_EXACT,{base},N={n},K={k},sample_rows={},weight_error=0",
+            sampled.len()
+        );
         let w = convert_u8_to_w8a8(source.packed_data(), &ss, &bb, *n, *k, source.group_size())?;
         let (mut error2, mut norm2) = (0.0, 0.0);
         for row in 0..*n {
