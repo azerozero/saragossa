@@ -1337,8 +1337,8 @@ fn qwen4_int8_g64_real_weight_check() -> TestResult {
                         })
                         .collect()
                 };
-                let ss = bf16(source.scales_f32())?;
-                let bb = bf16(source.biases_f32())?;
+                let ss = bf16(source.scales_f32().into_owned())?;
+                let bb = bf16(source.biases_f32().into_owned())?;
                 let [n, k] = source.shape() else {
                     return Err("expected an expert matrix".into());
                 };
