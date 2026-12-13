@@ -227,22 +227,39 @@ pub(super) fn resident_full_layer_unsupported_reason(layer: &DecoderLayer) -> Op
 mod tests {
     /// GPU-free timing model of the pipelined decode loop: a serial GPU runs
     /// command buffers of `busy` ns, the CPU refills up to `window(share)`,
-    /// waits for the oldest one, then sleeps `duty_sleep_ns` like
-    /// `duty_pause`. CPU encode time is taken as zero (worst case for the
-    /// throttle). Returns the achieved duty (GPU busy / wall).
-    fn achieved_duty(window: impl Fn(u8) -> usize, share: u8, steps: u64) -> f64 {
+    /// spending `encode_ns` per step, then waits for the oldest one and applies
+    /// `DutyDebt` with a simulated monotonic clock. `legacy_sleep` reproduces
+    /// the old busy-only pause as a regression control. Returns GPU busy / wall.
+    fn achieved_duty(
+        window: impl Fn(u8) -> usize,
+        share: u8,
+        steps: u64,
+        encode_ns: u64,
+        legacy_sleep: bool,
+    ) -> f64 {
         let busy = 10_000_000_u64;
+        let mut debt = crate::runtime_flags::DutyDebt::default();
         let (mut cpu, mut gpu_free, mut enqueued, mut done) = (0_u64, 0_u64, 0_u64, 0_u64);
         let mut inflight = std::collections::VecDeque::new();
         while done < steps {
             while enqueued < steps && inflight.len() < window(share) {
+                cpu += encode_ns;
                 let end = cpu.max(gpu_free) + busy;
                 gpu_free = end;
                 inflight.push_back(end);
                 enqueued += 1;
             }
             let end = inflight.pop_front().expect("invariant: window >= 1");
-            cpu = cpu.max(end) + crate::runtime_flags::duty_sleep_ns(busy, share);
+            cpu = cpu.max(end);
+            if share < 100 {
+                let sleep = if legacy_sleep {
+                    crate::runtime_flags::duty_sleep_ns(busy, share)
+                } else {
+                    debt.plan(cpu, 1, busy, share)
+                };
+                cpu += sleep;
+                debt.settle(cpu, sleep, false);
+            }
             done += 1;
         }
         (steps * busy) as f64 / cpu as f64
@@ -252,15 +269,40 @@ mod tests {
     fn pipelined_decode_achieves_the_target_duty() {
         for share in [10_u8, 25, 50, 75, 100] {
             let target = f64::from(share) / 100.0;
-            let duty = achieved_duty(super::resident_pipeline_window, share, 400);
+            let duty = achieved_duty(super::resident_pipeline_window, share, 400, 0, false);
             assert!(
                 (duty - target).abs() < 0.01,
                 "share {share}: achieved {duty:.3}, target {target:.2}"
             );
         }
-        // The fixed window of 4 overshoots (the bug fixed here).
+        // CPU encoding is idle time at window 1 and must reduce the pause.
+        // Use 0.5x busy so the natural duty (2/3) can reach both targets.
+        for share in [25_u8, 50] {
+            let target = f64::from(share) / 100.0;
+            let duty = achieved_duty(
+                super::resident_pipeline_window,
+                share,
+                400,
+                5_000_000,
+                false,
+            );
+            assert!(
+                (duty - target).abs() < 0.01,
+                "CPU encode, share {share}: achieved {duty:.3}, target {target:.2}"
+            );
+        }
+        // At 2x busy, natural duty is only 1/3: share 25 remains reachable.
+        let duty = achieved_duty(super::resident_pipeline_window, 25, 400, 20_000_000, false);
+        assert!((duty - 0.25).abs() < 0.01, "CPU-bound duty {duty:.3}");
+        // The old fixed window of 4 with busy-only pauses overshoots. Keep
+        // its original formula here: elapsed-time accounting also changes
+        // the pause when queued buffers complete during an earlier sleep.
         let fixed = |_| super::RESIDENT_PIPELINE_WINDOW;
-        assert!(achieved_duty(fixed, 25, 400) > 0.32);
-        assert!(achieved_duty(fixed, 50, 400) > 0.99);
+        assert!(achieved_duty(fixed, 25, 400, 0, true) > 0.32);
+        assert!(achieved_duty(fixed, 50, 400, 0, true) > 0.99);
+        for share in [25_u8, 50] {
+            let target = f64::from(share) / 100.0;
+            assert!(achieved_duty(fixed, share, 400, 5_000_000, true) > target + 0.03);
+        }
     }
 }

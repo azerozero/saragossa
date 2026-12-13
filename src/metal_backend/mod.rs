@@ -156,12 +156,12 @@ mod whisper_encode;
 pub(crate) use self::barriers::command_buffer_gpu_ns;
 #[doc(hidden)]
 pub use self::barriers::dump_commit_components;
-#[cfg(test)]
-pub(crate) use self::barriers::take_duty_trace;
 pub(crate) use self::barriers::{
     commit_and_wait, commit_and_wait_with, commit_nonblocking, duty_pause,
     install_dispatch_barrier_scope, post_dispatch_barrier, wait_for_completion, EncoderEndGuard,
 };
+#[cfg(test)]
+pub(crate) use self::barriers::{take_duty_trace, TRACE_UNTHROTTLED_DUTY};
 pub(crate) use self::byte_helpers::read_u16_buffer;
 #[cfg(any(feature = "tts", feature = "denoise"))]
 pub(crate) use self::byte_helpers::shared_f32_buffer;

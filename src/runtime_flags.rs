@@ -1167,7 +1167,7 @@ const DUTY_CREDIT_MAX_NS: i64 = 250_000_000;
 const DUTY_DEBT_TTL_NS: u64 = 1_000_000_000;
 
 /// Carry-over of the `--gpu-share` sleep from one command buffer to the next, for a
-/// thread: `debt_ns` > 0 is still owed, < 0 was already slept too much. Without this
+/// thread: `debt_ns` > 0 is still owed, < 0 was already idle too long. Without this
 /// carry-over, every sleep overshoot (timer granularity, coalescing
 /// under background QoS) accumulated and the real share fell below the target.
 /// Clock (`now_ns`, monotonic) and setting generation injected.
@@ -1179,18 +1179,24 @@ pub(crate) struct DutyDebt {
 }
 
 impl DutyDebt {
-    /// Sleep to do after `busy_ns` of GPU at share `share`. The debt
-    /// restarts from zero if the generation changed or if the last throttled
-    /// sleep ended more than [`DUTY_DEBT_TTL_NS`] ago.
+    /// Sleep after `busy_ns` of GPU at share `share`, crediting wall time since
+    /// the last settle (GPU busy plus CPU idle). Without a recent settle in the
+    /// same generation, restart the debt with the busy-only sleep.
     pub(crate) fn plan(&mut self, now_ns: u64, generation: u64, busy_ns: u64, share: u8) -> u64 {
-        let stale = self
+        let elapsed = self
             .last_ns
-            .is_none_or(|last| now_ns.saturating_sub(last) > DUTY_DEBT_TTL_NS);
-        if stale || generation != self.generation {
+            .filter(|_| generation == self.generation)
+            .map(|last| now_ns.saturating_sub(last))
+            .filter(|elapsed| *elapsed <= DUTY_DEBT_TTL_NS);
+        let due = if let Some(elapsed) = elapsed {
+            // Signed, wide arithmetic keeps CPU idle as credit without overflow.
+            i128::from(busy_ns) * 100 / i128::from(share.clamp(1, 100)) - i128::from(elapsed)
+        } else {
             self.debt_ns = 0;
             self.generation = generation;
-        }
-        let due = i64::try_from(duty_sleep_ns(busy_ns, share)).unwrap_or(i64::MAX);
+            i128::from(duty_sleep_ns(busy_ns, share))
+        };
+        let due = i64::try_from(due).unwrap_or(i64::MAX);
         self.debt_ns = self
             .debt_ns
             .saturating_add(due)
@@ -3683,7 +3689,8 @@ mod tests {
         duty.settle(now, 50 * ms, false);
         now += 10 * ms;
         assert_eq!(duty.plan(now, 1, 10 * ms, 25), 10 * ms);
-        duty.settle(now + 10 * ms, 10 * ms, false);
+        now += 10 * ms;
+        duty.settle(now, 10 * ms, false);
         // Over a long sequence, the total sleep equals the owed sleep despite
         // +70% overshoot, within the last advance.
         let (slept, owed) = simulate(&mut duty, &mut now, 1, 25, 1000, 70);
@@ -3713,7 +3720,13 @@ mod tests {
         assert_eq!(duty.plan(17 * second, 1, 30 * second, 25), 60 * second);
         duty.settle(78 * second, 61 * second, false);
         assert_eq!(duty.debt_ns, -250_000_000);
-        assert_eq!(duty.plan(78 * second, 1, 100_000_000, 25), 50_000_000);
+        // 100 ms of GPU owes 400 ms of wall at share 25; the 100 ms elapsed
+        // since the settle (that command buffer) are credited, then the
+        // 250 ms credit: 400 - 100 - 250 = 50 ms.
+        assert_eq!(
+            duty.plan(78 * second + 100_000_000, 1, 100_000_000, 25),
+            50_000_000
+        );
     }
 
     #[test]
@@ -3722,9 +3735,15 @@ mod tests {
         let mut duty = super::DutyDebt::default();
         assert_eq!(duty.plan(5 * second, 1, 5 * second, 25), 15 * second);
         duty.settle(17 * second, 12 * second, false);
-        // A nonzero remainder proves the next plan did not silently expire it.
-        assert_eq!(duty.plan(18 * second, 1, 0, 25), 3 * second);
-        assert_eq!(duty.plan(18 * second + 1, 1, 0, 25), 0);
+        let after_sleep = duty;
+        // A nonzero remainder proves the next plan did not silently expire
+        // it; the 1 s of idle wall since the end of the sleep counts as
+        // off-time, so 3 s owed become 2 s.
+        assert_eq!(duty.plan(18 * second, 1, 0, 25), 2 * second);
+        // One nanosecond past the TTL, measured from the end of the sleep,
+        // the debt expires.
+        let mut expired = after_sleep;
+        assert_eq!(expired.plan(18 * second + 1, 1, 0, 25), 0);
     }
 
     #[test]
@@ -3829,12 +3848,51 @@ mod tests {
     }
 
     #[test]
+    fn duty_debt_credits_cpu_gaps() {
+        let ms = 1_000_000_u64;
+        let (busy, cpu_gap, cycles) = (10 * ms, 20 * ms, 400);
+        let mut duty = super::DutyDebt::default();
+        let mut now = 0;
+        let mut slept_total = 0;
+        for step in 0..cycles {
+            now += cpu_gap + busy;
+            let sleep = duty.plan(now, 1, busy, 25);
+            // The first buffer has no settle reference; later buffers credit
+            // their 20 ms CPU gap against the 30 ms of required off-time.
+            assert_eq!(sleep, if step == 0 { 30 * ms } else { 10 * ms });
+            slept_total += sleep;
+            now += sleep;
+            duty.settle(now, sleep, false);
+        }
+        assert_eq!(slept_total, (cycles + 2) * 10 * ms);
+        let achieved = (cycles * busy) as f64 / now as f64;
+        assert!((achieved - 0.25).abs() <= 0.01, "duty {achieved:.3}");
+    }
+
+    #[test]
+    fn duty_debt_bounds_cpu_idle_credit() {
+        let ms = 1_000_000_u64;
+        let mut duty = super::DutyDebt::default();
+        assert_eq!(duty.plan(10 * ms, 1, 10 * ms, 25), 30 * ms);
+        duty.settle(40 * ms, 30 * ms, false);
+        // A recent 500 ms interval owes -460 ms: keep only 250 ms of credit,
+        // even after another long CPU gap without a sleep.
+        for now in [540 * ms, 1040 * ms] {
+            assert_eq!(duty.plan(now, 1, 10 * ms, 25), 0);
+            assert_eq!(duty.debt_ns, -super::DUTY_CREDIT_MAX_NS);
+            duty.settle(now, 0, false);
+        }
+        assert_eq!(duty.plan(1140 * ms, 1, 100 * ms, 25), 50 * ms);
+    }
+
+    #[test]
     fn duty_debt_resets_on_share_change_interruption_and_expiry() {
         let ms = 1_000_000_u64;
         let mut duty = super::DutyDebt::default();
         let mut now = 0;
         // Advance accumulated at share 25 (generation 1).
         simulate(&mut duty, &mut now, 1, 25, 10, 70);
+        now += 10 * ms;
         duty.plan(now, 1, 10 * ms, 25);
         duty.settle(now + 60 * ms, 60 * ms, false);
         now += 60 * ms;
@@ -3846,14 +3904,17 @@ mod tests {
         now += 11 * ms;
         // Interrupted sleep (setting changed during the sleep): the remaining
         // debt is erased, not repaid later.
+        // Advance through GPU execution before planning: elapsed time now
+        // contributes to the cycle budget, rather than only testing expiry.
+        now += 100 * ms;
         assert_eq!(duty.plan(now, 2, 100 * ms, 10), 900 * ms);
         duty.settle(now + 20 * ms, 20 * ms, true);
         now += 20 * ms;
         assert_eq!(duty.debt_ns, 0);
-        assert_eq!(duty.plan(now + ms, 2, 10 * ms, 50), 10 * ms);
+        assert_eq!(duty.plan(now + 10 * ms, 2, 10 * ms, 50), 10 * ms);
         // Advance, then more than 1 s with no throttled command buffer (new request):
         // expired.
-        duty.settle(now + 40 * ms, 39 * ms, false);
+        duty.settle(now + 40 * ms, 30 * ms, false);
         now += 40 * ms;
         assert!(duty.debt_ns < 0);
         now += 1_001 * ms;
