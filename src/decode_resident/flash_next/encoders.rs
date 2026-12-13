@@ -1,6 +1,9 @@
 //! Encoders for one Flash-Next step: a single encoder in production. With the
 //! `devtools` profile, one encoder per brick (mode 1) or sub-step (mode 2),
 //! sampled at stage boundaries (the only counter mode on Apple GPUs).
+//! Mode 2 names stages only for batched row prefill
+//! (`SARAGOSSA_QWEN4_PREFILL_ROWS > 1`); resident decode and single-token
+//! replay show one "whole brick" stage per brick.
 
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 

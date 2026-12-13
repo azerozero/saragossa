@@ -4,6 +4,10 @@
 //! its start and end: GPU time accumulated over the steps. Encoder boundaries
 //! add overhead: the profiled total exceeds the time of a normal step, and
 //! the split between bricks stays the useful information.
+//!
+//! Mode 2 names stages only for batched row prefill
+//! (`SARAGOSSA_QWEN4_PREFILL_ROWS > 1`). Resident decode and single-token
+//! replay show one "whole brick" stage per brick.
 
 use metal::{
     Buffer, CommandBufferRef, ComputePassDescriptor, CounterSampleBuffer,
@@ -63,6 +67,7 @@ struct ProfileTotals {
     encoders: [u64; 7],
     steps: u64,
     dispatches: u64,
+    invalid_pairs: u64,
     brick_dispatches: [u64; 7],
     stages: Vec<StageTotal>,
 }
@@ -121,18 +126,18 @@ impl StageRow {
 }
 
 impl ProfileTotals {
-    /// Credits exactly the same valid timestamp pair to a brick and its
-    /// stage. Invalid timestamps retain their dispatch counts, as in mode 1.
+    /// Counts every completed encoder for its brick and stage. Invalid
+    /// timestamps skip timing only, retaining encoder and dispatch counts.
     fn accumulate(&mut self, pair: &SamplePair, begin: u64, end: u64, stages: bool) {
         let slot = Brick::ALL
             .iter()
             .position(|b| *b == pair.brick)
             .unwrap_or(0);
-        let valid = begin != u64::MAX && end != u64::MAX && end > begin;
+        let valid = begin != 0 && end != 0 && begin != u64::MAX && end != u64::MAX && end > begin;
         let ns = if valid { u128::from(end - begin) } else { 0 };
-        let encoders = u64::from(valid);
+        self.invalid_pairs += u64::from(!valid);
         self.total_ns[slot] += ns;
-        self.encoders[slot] += encoders;
+        self.encoders[slot] += 1;
         self.brick_dispatches[slot] += pair.dispatches;
         if stages {
             let index = self
@@ -151,7 +156,7 @@ impl ProfileTotals {
                 });
             let stage = &mut self.stages[index];
             stage.ns += ns;
-            stage.encoders += encoders;
+            stage.encoders += 1;
             stage.dispatches += pair.dispatches;
         }
     }
@@ -274,7 +279,7 @@ impl StepProfiler {
         self.close_pair();
         self.open_pair = Some((
             self.pairs.len(),
-            crate::metal_backend::decode_profile_snapshot().3,
+            crate::metal_backend::decode_profile_thread_dispatches(),
         ));
         self.pairs.push(SamplePair {
             brick,
@@ -289,15 +294,14 @@ impl StepProfiler {
     /// Attributes dispatches to the same pair that supplies the GPU time.
     fn close_pair(&mut self) {
         if let Some((index, since)) = self.open_pair.take() {
-            self.pairs[index].dispatches += crate::metal_backend::decode_profile_snapshot()
-                .3
-                .saturating_sub(since);
+            self.pairs[index].dispatches +=
+                crate::metal_backend::decode_profile_thread_dispatches().saturating_sub(since);
         }
     }
 
     /// Start of a step: reads the dispatch counter.
     pub(crate) fn begin_step(&mut self) {
-        self.step_dispatch_start = crate::metal_backend::decode_profile_snapshot().3;
+        self.step_dispatch_start = crate::metal_backend::decode_profile_thread_dispatches();
     }
 
     /// Abandons an unsubmitted step.
@@ -342,8 +346,7 @@ impl StepProfiler {
             self.totals
                 .accumulate(pair, at(pair.start), at(pair.start + 1), self.stages);
         }
-        self.totals.dispatches += crate::metal_backend::decode_profile_snapshot()
-            .3
+        self.totals.dispatches += crate::metal_backend::decode_profile_thread_dispatches()
             .saturating_sub(self.step_dispatch_start);
         self.pairs.clear();
         self.next = 0;
@@ -358,6 +361,12 @@ impl StepProfiler {
         expect(dead_code, reason = "read by the profile test (devtools)")
     )]
     pub(crate) fn report(&self) -> (Vec<ProfileRow>, f64) {
+        if self.totals.invalid_pairs > 0 {
+            eprintln!(
+                "Flash-Next profile: {} invalid timestamp pairs skipped",
+                self.totals.invalid_pairs
+            );
+        }
         self.totals.report()
     }
 
@@ -374,6 +383,54 @@ impl StepProfiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_timestamps_skip_time_but_keep_encoders_and_dispatches() {
+        for stages in [false, true] {
+            let mut totals = ProfileTotals::default();
+            let pair = SamplePair {
+                brick: Brick::Moe,
+                stage: "combine",
+                start: 0,
+                dispatches: 2,
+            };
+            for (begin, end) in [
+                (0, 100),
+                (100, 0),
+                (0, 0),
+                (u64::MAX, 100),
+                (100, u64::MAX),
+                (u64::MAX, u64::MAX),
+                (100, 100),
+                (100, 99),
+            ] {
+                totals.accumulate(&pair, begin, end, stages);
+                assert_eq!(totals.total_ns.iter().sum::<u128>(), 0);
+            }
+            assert_eq!(totals.invalid_pairs, 8);
+            assert_eq!(totals.encoders.iter().sum::<u64>(), 8);
+            assert_eq!(totals.brick_dispatches.iter().sum::<u64>(), 16);
+            totals.accumulate(&pair, 10, 2_000_010, stages);
+            totals.steps = 2;
+            assert_eq!(totals.invalid_pairs, 8);
+            let (rows, _) = totals.report();
+            let moe = rows
+                .iter()
+                .find(|row| row.brick == Brick::Moe)
+                .expect("invariant: all bricks reported");
+            assert_eq!(moe.ms_per_step, 1.0);
+            assert_eq!(moe.encoders_per_step, 4.5);
+            assert_eq!(moe.dispatches_per_step, 9.0);
+            if stages {
+                assert_eq!(moe.stages.len(), 1);
+                assert_eq!(moe.stages[0].ms_per_step, 1.0);
+                assert_eq!(moe.stages[0].encoders_per_step, 4.5);
+                assert_eq!(moe.stages[0].dispatches_per_step, 9.0);
+            } else {
+                assert!(moe.stages.is_empty());
+            }
+        }
+    }
 
     /// Repeated labels, invalid timestamps and distinct bricks must use the
     /// same samples and denominator in the nested report, without a GPU.
