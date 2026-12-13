@@ -541,6 +541,8 @@ impl MetalExecutor {
             MTLSize::new(256, 1, 1),
         );
         memory_barrier_buffers(encoder);
+        #[cfg(test)]
+        wiring::dense(self, encoder, input, output, weight, m, &copy)?;
         Ok(Some(copy.n))
     }
 
@@ -681,7 +683,41 @@ impl MetalExecutor {
         let up = self.private_f32_buffer(cells, "int8_expert_up")?;
         let hidden = self.private_f32_buffer(cells, "int8_expert_hidden")?;
         self.int8_grouped(encoder, &a, &w.gate, &gate, &tile_expert, &perm, m, false)?;
+        #[cfg(test)]
+        wiring::routed(
+            self,
+            encoder,
+            input,
+            &gate,
+            &w.gate,
+            wiring::Routing {
+                indices,
+                perm: &perm,
+                tile_expert: &tile_expert,
+                total,
+                padded: m,
+                top_k,
+                scatter: false,
+            },
+        )?;
         self.int8_grouped(encoder, &a, &w.up, &up, &tile_expert, &perm, m, false)?;
+        #[cfg(test)]
+        wiring::routed(
+            self,
+            encoder,
+            input,
+            &up,
+            &w.up,
+            wiring::Routing {
+                indices,
+                perm: &perm,
+                tile_expert: &tile_expert,
+                total,
+                padded: m,
+                top_k,
+                scatter: false,
+            },
+        )?;
         self.encode_swiglu(encoder, owned, &gate, &up, &hidden, cells)?;
         let h = self.int8_activations(
             encoder,
@@ -690,7 +726,25 @@ impl MetalExecutor {
             w.down.in_dim,
             Some((&perm, top_k, true)),
         )?;
-        self.int8_grouped(encoder, &h, &w.down, output, &tile_expert, &perm, m, true)
+        self.int8_grouped(encoder, &h, &w.down, output, &tile_expert, &perm, m, true)?;
+        #[cfg(test)]
+        wiring::routed(
+            self,
+            encoder,
+            &hidden,
+            output,
+            &w.down,
+            wiring::Routing {
+                indices,
+                perm: &perm,
+                tile_expert: &tile_expert,
+                total,
+                padded: m,
+                top_k,
+                scatter: true,
+            },
+        )?;
+        Ok(())
     }
 }
 
@@ -715,6 +769,9 @@ impl MetalMoeSharedWeights {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) mod wiring;
 
 impl std::fmt::Debug for Int8Weights {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

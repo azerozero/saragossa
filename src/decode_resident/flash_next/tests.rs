@@ -1,5 +1,7 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
+mod int8_wiring;
+
 use metal::{Buffer, MTLResourceOptions};
 
 use super::attention::{dense_max_visible, encode_qsa, QsaDecodeDims, QsaLayerWeights, QsaScratch};
@@ -5209,6 +5211,13 @@ fn qwen4_layer_dump_last_position() -> DiagResult {
     let logits = reference.logits(&reference.final_mixer(&h)?)?;
     write_f32(&out.join("cpu-logits.f32"), logits.last_row()?, &ids)?;
     Ok(())
+}
+
+/// Check every int8 matrix on the real prefill path against checkpoint codes.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS"]
+fn qwen4_int8_insitu_wiring_check() -> DiagResult {
+    int8_wiring::run()
 }
 
 /// Teacher-forced logits for the Qwen4-35B MLX comparison: the sequence in

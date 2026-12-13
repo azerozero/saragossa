@@ -54,7 +54,14 @@ fn dense_copy(
         return Ok(());
     }
     if let Some(source) = ckpt.prefill_int8_dense_source(base)? {
+        #[cfg(test)]
+        let rows = source.shape()[0];
         executor.prepare_qwen4_int8_dense_projection(projection, &[source], &[(target, 0)])?;
+        #[cfg(test)]
+        crate::metal_backend::na_int8_prefill::wiring::register_dense(
+            &[(base, rows)],
+            &[(target, 0)],
+        )?;
     }
     Ok(())
 }
@@ -195,6 +202,8 @@ impl FlashNextWeights {
         let mode = mode();
         if mode.moe() {
             executor.prepare_qwen4_int8_moe(&layer.moe)?;
+            #[cfg(test)]
+            crate::metal_backend::na_int8_prefill::wiring::register_moe(prefix, &layer.moe)?;
         }
         if !mode.dense() || mode.replaces_dense() {
             return Ok(());
@@ -279,6 +288,19 @@ impl FlashNextWeights {
                         &sources,
                         &aliases,
                     )?;
+                    #[cfg(test)]
+                    {
+                        let names = ["in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"]
+                            .map(|name| format!("{prefix}linear_attn.{name}"));
+                        let named: Vec<_> = names
+                            .iter()
+                            .zip(&sources)
+                            .map(|(name, source)| (name.as_str(), source.shape()[0]))
+                            .collect();
+                        crate::metal_backend::na_int8_prefill::wiring::register_dense(
+                            &named, &aliases,
+                        )?;
+                    }
                 }
                 dense_copy(
                     executor,
