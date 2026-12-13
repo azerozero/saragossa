@@ -351,6 +351,17 @@ impl MetalExecutor {
             return Ok(());
         }
         self.preflight_qwen4_int8(mode(), preflight::Target::Routed)?;
+        // The routed sink replays shared projections even when the dense int8
+        // keep policy excludes them. Whole-original chunks also run the router.
+        for weight in [
+            &weights.router,
+            &weights.shared_gate,
+            &weights.shared_gate_proj,
+            &weights.shared_up_proj,
+            &weights.shared_down_proj,
+        ] {
+            self.preflight_qwen4_sink_replay(mode(), weight)?;
+        }
         for w in [
             &weights.stacked.gate,
             &weights.stacked.up,

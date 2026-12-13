@@ -226,6 +226,9 @@ impl MetalExecutor {
                     )?;
                 }
             }
+            // Sink replays the original alias, not the int8 segments. In
+            // particular, an expanded f32 concatenation has no exact-NA replay.
+            self.preflight_qwen4_sink_replay(mode(), target)?;
             entries.push((
                 id,
                 Resident {

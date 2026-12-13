@@ -11,6 +11,17 @@ use crate::runtime_flags::qwen4_int8::{with_mode, with_sink_settings, PrefillInt
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS; GPU/CPU lock required"]
 fn qwen4_int8_prefill_restores_decode_dispatch() -> DiagResult {
+    prefill_restores_decode_dispatch(false)
+}
+
+#[test]
+#[ignore = "real weights with MTP: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS; GPU/CPU lock required"]
+fn qwen4_int8_prefill_restores_mtp_prefill_and_decode_dispatch() -> DiagResult {
+    prefill_restores_decode_dispatch(true)
+}
+
+fn prefill_restores_decode_dispatch(mtp: bool) -> DiagResult {
+    use super::super::session::MtpInput;
     use crate::metal_backend::capture_dispatch_trace;
     use crate::metal_backend::na_int8_prefill::{dense_enabled, moe_enabled};
 
@@ -20,35 +31,101 @@ fn qwen4_int8_prefill_restores_decode_dispatch() -> DiagResult {
     if ids.len() < 35 {
         return Err("decode scope regression needs 32 prefill ids and three decode ids".into());
     }
-    let decode =
-        |session: &mut FlashNextSession| -> Result<Vec<Vec<u32>>, Box<dyn std::error::Error>> {
-            ids[32..35]
-                .iter()
-                .map(|&id| {
-                    assert!(
-                        !dense_enabled() && !moe_enabled(),
-                        "prefill scope leaked into decode"
-                    );
-                    Ok(session
-                        .step(id, true, false)?
-                        .logits
-                        .ok_or("missing logits")?
+    let decode = |session: &mut FlashNextSession,
+                  residuals: &[Vec<f32>]|
+     -> Result<Vec<Vec<u32>>, Box<dyn std::error::Error>> {
+        let mut outputs = Vec::new();
+        let mut previous = None;
+        if mtp {
+            assert_eq!(residuals.len(), 32, "missing actual trunk prefill rows");
+            assert_eq!(session.mtp_rows(), Some(0));
+            // Batched prefill is trunk-only. Seed the head token by token
+            // with its actual (h_t, token_{t+1}) pairs after the int8 scope
+            // has ended; MTP prefill rows do not go through that scope.
+            for (h, &id) in residuals.iter().zip(&ids[1..32]) {
+                assert!(
+                    !dense_enabled() && !moe_enabled(),
+                    "int8 scope reached MTP prefill"
+                );
+                session.mtp_step(MtpInput::Host(h), id, false, false)?;
+            }
+            assert_eq!(session.mtp_rows(), Some(31), "MTP prefill did not run");
+            outputs.push(session.mtp_state_digest()?);
+            previous = residuals.last().cloned();
+        }
+        for (step, &id) in ids[32..35].iter().enumerate() {
+            assert!(
+                !dense_enabled() && !moe_enabled(),
+                "prefill scope leaked into decode"
+            );
+            if mtp {
+                let h = previous.as_deref().ok_or("missing MTP input residual")?;
+                let head = session.mtp_step(MtpInput::Host(h), id, true, true)?;
+                assert_eq!(
+                    session.mtp_rows(),
+                    Some(32 + step),
+                    "MTP decode did not run"
+                );
+                outputs.push(
+                    head.logits
+                        .ok_or("missing MTP logits")?
                         .into_iter()
                         .map(f32::to_bits)
-                        .collect())
-                })
-                .collect()
-        };
+                        .collect(),
+                );
+                outputs.push(
+                    head.hidden
+                        .ok_or("missing MTP hidden")?
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect(),
+                );
+            }
+            let output = session.step(id, true, mtp)?;
+            if mtp {
+                previous = Some(
+                    output
+                        .layers
+                        .ok_or("missing trunk layers")?
+                        .pop()
+                        .ok_or("missing trunk residual")?,
+                );
+            }
+            outputs.push(
+                output
+                    .logits
+                    .ok_or("missing logits")?
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect(),
+            );
+        }
+        Ok(outputs)
+    };
     let mut baseline = None;
     for selected in [PrefillInt8::Off, PrefillInt8::AllExactG64DxKeep] {
         with_mode(selected, || -> DiagResult {
             let mut ckpt = Qwen4ExpCheckpoint::open(std::path::Path::new(&dir))?;
-            ckpt.config.mtp_layers = 0;
+            if mtp {
+                assert_eq!(
+                    ckpt.config.mtp_layers, 1,
+                    "checkpoint must have an MTP head"
+                );
+            } else {
+                ckpt.config.mtp_layers = 0;
+            }
             let mut session =
                 FlashNextSession::open(ckpt, 35, Some(&crate::MemoryGuard::process()))?;
-            let (prefill, prefill_trace) =
-                capture_dispatch_trace(|| session.prefill_with_rows(&ids[..32], 32));
-            prefill?;
+            let (prefill, prefill_trace) = capture_dispatch_trace(|| {
+                if mtp {
+                    session.prefill_residuals_for_test(&ids[..32], 32)
+                } else {
+                    session
+                        .prefill_with_rows(&ids[..32], 32)
+                        .map(|()| Vec::new())
+                }
+            });
+            let residuals = prefill?;
             if selected != PrefillInt8::Off {
                 assert!(
                     prefill_trace
@@ -68,32 +145,39 @@ fn qwen4_int8_prefill_restores_decode_dispatch() -> DiagResult {
             } else {
                 Some((
                     session.state_digest()?,
+                    mtp.then(|| session.mtp_state_digest()).transpose()?,
                     session.checkpoint(Some(&crate::MemoryGuard::process()))?,
                 ))
             };
             // Keep the selected flag enabled across the actual decode calls:
             // only the prefill scope, not the environment mode, may disable int8.
-            let (actual, trace) = capture_dispatch_trace(|| decode(&mut session));
+            let (actual, trace) = capture_dispatch_trace(|| decode(&mut session, &residuals));
             let actual = actual?;
             assert!(!trace.is_empty(), "empty decode dispatch trace");
             assert!(trace.iter().all(|name| !name.contains("w4a8")
                 && !name.contains("w8a8")
                 && !name.contains("int8")));
-            if let Some((before, checkpoint)) = checkpoint {
+            if let Some((before, mtp_before, checkpoint)) = checkpoint {
                 let expected = baseline.as_ref().ok_or("missing flag-off dispatch trace")?;
                 assert_eq!(
                     &trace, expected,
                     "decode dispatch changed after int8 prefill"
                 );
                 let after = session.state_digest()?;
+                let mtp_after = mtp.then(|| session.mtp_state_digest()).transpose()?;
                 session.restore(&checkpoint)?;
                 assert_eq!(
                     session.state_digest()?,
                     before,
                     "checkpoint restore changed incoming state"
                 );
+                assert_eq!(
+                    mtp.then(|| session.mtp_state_digest()).transpose()?,
+                    mtp_before,
+                    "checkpoint restore changed incoming MTP state"
+                );
                 let (off, off_trace) = with_mode(PrefillInt8::Off, || {
-                    capture_dispatch_trace(|| decode(&mut session))
+                    capture_dispatch_trace(|| decode(&mut session, &residuals))
                 });
                 assert_eq!(
                     trace, off_trace,
@@ -104,6 +188,11 @@ fn qwen4_int8_prefill_restores_decode_dispatch() -> DiagResult {
                     session.state_digest()?,
                     after,
                     "same-state decode state changed with Off"
+                );
+                assert_eq!(
+                    mtp.then(|| session.mtp_state_digest()).transpose()?,
+                    mtp_after,
+                    "same-state MTP prefill/decode state changed with Off"
                 );
             } else {
                 baseline = Some(trace);

@@ -1,5 +1,5 @@
-//! Load-time requirements for each registered int8 weight family. Ordinary
-//! decode/prefill pipelines retain their existing initialization and fallback.
+//! Load-time requirements for each registered int8 weight family, including
+//! the original projections replayed by sink mode.
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -75,6 +75,102 @@ fn required(selected: PrefillInt8, target: Target) -> Result<Vec<Required>> {
 }
 
 impl MetalExecutor {
+    /// Resolve lazy pipelines of the original resident aliases. The registered
+    /// Qwen4 projections are affine or expanded f32; the latter's pipelines,
+    /// like routed gather/fusion/combine, are already created at executor load.
+    /// Optional cooperative routed kernels are checked by shared_rows_coop_ready
+    /// before selection, and their grouping stages are required above.
+    pub(super) fn preflight_qwen4_sink_replay(
+        &self,
+        selected: PrefillInt8,
+        weight: &MetalLinearWeightBuffers,
+    ) -> Result<()> {
+        if !selected.sink() {
+            return Ok(());
+        }
+        let MetalLinearWeightBuffers::AffineQuantized {
+            packed_offset,
+            scales_offset,
+            biases_offset,
+            out_dim,
+            in_dim,
+            group_size,
+            bits,
+            ..
+        } = weight
+        else {
+            return Ok(());
+        };
+        // Loading normally has no row-exact scope. Replay does: when the NA
+        // flag is unset its selected variant is b here, not the load-time None.
+        // Cover short final chunks too. All lazy affine families have reached
+        // their last batch variant by 32 rows (exact NA starts there).
+        with_row_exact_matmuls(|| {
+            for rows in 2..=super::super::na_exact::NA_EXACT_MIN_BATCH {
+                for prefer_fast_affine in [false, true] {
+                    use super::super::matmul_select::AffineMatmulKernel;
+                    let kernel = self
+                        .select_resident_affine_matmul_kernel(
+                            rows,
+                            *in_dim,
+                            *out_dim,
+                            *group_size,
+                            *bits,
+                            prefer_fast_affine,
+                        )
+                        .with_offsets(*packed_offset, *scales_offset, *biases_offset);
+                    match kernel {
+                        AffineMatmulKernel::QmmNaExact => {
+                            let variant =
+                                super::super::flags::na_exact_variant().ok_or_else(|| {
+                                    InferError::Config(
+                                        "sink replay selected exact NA without a variant".into(),
+                                    )
+                                })?;
+                            self.na_exact_pipeline(&format!(
+                                "na_exact_split_{variant}_gs{group_size}"
+                            ))?;
+                            self.na_exact_pipeline(&format!(
+                                "gemm_nax_qb_exact_{variant}_u{bits}_gs{group_size}"
+                            ))?;
+                        }
+                        AffineMatmulKernel::QmvT => {
+                            // Same device/threadgroup choice as encode_affine_qmvt_buffers.
+                            if rows > 15 || (*in_dim <= 8192 && *out_dim < 65536) {
+                                self.qmvt_pipeline("affine_qmvt_prep_u4_gs64_f32")?;
+                                self.qmvt_pipeline(&format!(
+                                    "affine_qmvt_dev_u4_gs64_f32_r{rows}"
+                                ))?;
+                            } else {
+                                let simdgroups = if *out_dim >= 65536 { 16 } else { 8 };
+                                self.qmvt_pipeline(&format!(
+                                    "affine_qmvt_tg_u4_gs64_f32_r{rows}_s{simdgroups}"
+                                ))?;
+                            }
+                        }
+                        AffineMatmulKernel::FastQmvU3
+                        | AffineMatmulKernel::FastQmvU5
+                        | AffineMatmulKernel::FastQmvU6
+                            if rows >= 3
+                                && qmv_rows_enabled()
+                                && in_dim.is_multiple_of(512)
+                                && out_dim.is_multiple_of(8) =>
+                        {
+                            let r = if rows <= 4 { 4 } else { 8 };
+                            self.qmvt_pipeline(&format!(
+                                "affine_qmv_fast_rows_u{bits}_gs64_f32_r{r}"
+                            ))?;
+                        }
+                        // These paths only use pipelines resolved at executor load;
+                        // optional NA families are selected only when available.
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn preflight_qwen4_int8(&self, selected: PrefillInt8, target: Target) -> Result<()> {
         for requirement in required(selected, target)? {
             match requirement {

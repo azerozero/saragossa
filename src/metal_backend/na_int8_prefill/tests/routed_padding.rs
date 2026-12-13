@@ -70,6 +70,69 @@ fn qwen4_int8_routed_missing_pipeline_fails_at_load() -> TestResult {
     Ok(())
 }
 
+#[test]
+#[ignore = "Routed sink shared replay load preflight; GPU lock required"]
+fn qwen4_int8_sink_shared_missing_exact_kernel_fails_at_load() -> TestResult {
+    let executor = with_mode(PrefillInt8::Off, MetalExecutor::new)?;
+    assert!(
+        executor.na_gemm_coop_qb_tiled.is_some(),
+        "exact NA unavailable"
+    );
+    let names = super::dense_exact::exact_replay_names();
+    for gs in [64, 128] {
+        for missing in [
+            format!("na_exact_split_b_gs{gs}"),
+            format!("gemm_nax_qb_exact_b_u8_gs{gs}"),
+        ] {
+            *executor
+                .na_exact_library
+                .lock()
+                .map_err(|_| "poisoned exact library")? = Some(
+                super::dense_exact::missing_kernel_library(&executor, &names, &missing)?,
+            );
+            for projection in 0..3 {
+                executor
+                    .qmvt_pipelines
+                    .lock()
+                    .map_err(|_| "poisoned pipeline cache")?
+                    .clear();
+                let mut weights = routed_weights(&executor, 1, 128, 128)?;
+                let dense = MetalLinearWeightBuffers::Dense {
+                    rhs: executor.int8_upload(&vec![0.0_f32; 128 * 128])?,
+                    rhs_bf16: None,
+                    out_dim: 128,
+                    in_dim: 128,
+                };
+                weights.shared_gate_proj = dense.clone();
+                weights.shared_up_proj = dense.clone();
+                weights.shared_down_proj = dense;
+                let source = weight(128, 128, 8, gs, 3)?;
+                let affine = super::dense_exact::resident(&executor, &source)?;
+                match projection {
+                    0 => weights.shared_gate_proj = affine,
+                    1 => weights.shared_up_proj = affine,
+                    _ => weights.shared_down_proj = affine,
+                }
+                with_na_exact_variant(Some('b'), || -> TestResult {
+                    for selected in [PrefillInt8::Off, PrefillInt8::AllExactG64DxKeep] {
+                        with_mode(selected, || executor.prepare_qwen4_int8_moe(&weights))?;
+                    }
+                    // No dense registration: the routed replay must discover
+                    // each shared projection on its own, including kept ones.
+                    let result = with_mode(PrefillInt8::AllExactG64DxKeepSink, || {
+                        executor.prepare_qwen4_int8_moe(&weights)
+                    });
+                    assert!(
+                        matches!(result, Err(InferError::Metal(message)) if message.contains(missing.as_str()))
+                    );
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn routed_weights(
     executor: &MetalExecutor,
     experts: usize,

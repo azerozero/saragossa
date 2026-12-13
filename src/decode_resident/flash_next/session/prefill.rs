@@ -64,6 +64,8 @@ fn prefill_rows() -> usize {
 struct RowBuffers {
     /// Ping-pong hc residuals `[rows, width]`.
     h: [Buffer; 2],
+    #[cfg(test)]
+    output_index: std::cell::Cell<usize>,
     /// Hyper-connection scratch of all rows (the injection is read by the
     /// combine after the batched branch).
     hc: HcRowsScratch,
@@ -156,6 +158,8 @@ impl FlashNextSession {
         let width = self.hc_dims.width();
         let ple_len = self.ple_state.bytes.length();
         RowBuffers {
+            #[cfg(test)]
+            output_index: std::cell::Cell::new(0),
             h: [
                 zeros(&self.executor, rows * width),
                 zeros(&self.executor, rows * width),
@@ -231,6 +235,28 @@ impl FlashNextSession {
             tokens.len(),
             || self.prefill_rows_inner(tokens, rows),
         )
+    }
+
+    /// Capture the actual batched trunk outputs without adding a GPU dispatch.
+    /// MTP history seeding can then consume these rows outside the int8 scope.
+    #[cfg(test)]
+    pub(crate) fn prefill_residuals_for_test(
+        &mut self,
+        tokens: &[usize],
+        rows: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.prefill_residual_capture = Some(Vec::new());
+        let result = self.prefill_with_rows(tokens, rows);
+        let captured = self.prefill_residual_capture.take();
+        result?;
+        let captured = captured
+            .ok_or_else(|| InferError::Config("prefill residual capture missing".into()))?;
+        if captured.len() != tokens.len() {
+            return Err(InferError::Config(
+                "prefill residual capture requires batched chunks without singletons".into(),
+            ));
+        }
+        Ok(captured)
     }
 
     fn prefill_rows_inner(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
@@ -415,6 +441,15 @@ impl FlashNextSession {
         }
         self.ple_state.context = after_chunk;
         self.position = base.0 + rows;
+        #[cfg(test)]
+        if let Some(captured) = self.prefill_residual_capture.as_mut() {
+            let width = self.hc_dims.width();
+            let residuals = crate::metal_backend::read_f32_buffer(
+                &buffers.h[buffers.output_index.get()],
+                rows * width,
+            )?;
+            captured.extend(residuals.chunks_exact(width).map(<[f32]>::to_vec));
+        }
         staged
     }
 
@@ -642,6 +677,8 @@ impl FlashNextSession {
             self.combine_rows(encoders, buffers, rows, cur)?;
             cur = 1 - cur;
         }
+        #[cfg(test)]
+        buffers.output_index.set(cur);
         Ok(())
     }
 

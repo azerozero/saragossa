@@ -300,6 +300,9 @@ pub(crate) struct FlashNextSession {
     /// Oracles: fc input of the last MTP step.
     #[cfg(test)]
     mtp_input_capture: Buffer,
+    /// Oracles: committed trunk prefill residuals for seeding the MTP history.
+    #[cfg(test)]
+    prefill_residual_capture: Option<Vec<Vec<f32>>>,
     /// Oracles: active verification mutation.
     #[cfg(test)]
     pub(crate) verify_mutation: Option<VerifyMutation>,
@@ -686,6 +689,8 @@ impl FlashNextSession {
             mtp_forced_routing: None,
             #[cfg(test)]
             mtp_input_capture: zeros(&executor, width),
+            #[cfg(test)]
+            prefill_residual_capture: None,
             #[cfg(test)]
             verify_mutation: None,
             #[cfg(test)]

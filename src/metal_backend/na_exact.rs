@@ -43,7 +43,7 @@ pub(super) fn can_use_na_exact(
 impl MetalExecutor {
     /// Pipelines of `na_exact.metal`, compiled on first use (precise mode: the
     /// residual split must not be reassociated).
-    fn na_exact_pipeline(&self, name: &str) -> Result<ComputePipelineState> {
+    pub(super) fn na_exact_pipeline(&self, name: &str) -> Result<ComputePipelineState> {
         let mut cache = self
             .qmvt_pipelines
             .lock()

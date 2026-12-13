@@ -1,53 +1,80 @@
 use super::*;
 
+pub(super) fn missing_kernel_library(
+    executor: &MetalExecutor,
+    names: &[String],
+    missing: &str,
+) -> Result<metal::Library> {
+    // Load-only tests never dispatch these deliberately empty kernels.
+    let mut stub = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
+    for name in names.iter().filter(|name| name.as_str() != missing) {
+        stub.push_str(&format!(
+            "kernel void {name}(uint i [[thread_position_in_grid]]) {{}}\n"
+        ));
+    }
+    pipelines::compile_library(&executor.device, &stub, false, "int8_preflight_stub")
+}
+
+pub(super) fn exact_replay_names() -> Vec<String> {
+    ['a', 'b', 'c']
+        .into_iter()
+        .flat_map(|variant| {
+            [64, 128].into_iter().flat_map(move |gs| {
+                [
+                    format!("na_exact_split_{variant}_gs{gs}"),
+                    format!("gemm_nax_qb_exact_{variant}_u8_gs{gs}"),
+                ]
+            })
+        })
+        .collect()
+}
+
 #[test]
-#[ignore = "Dense-exact load preflight with missing kernels; GPU lock required"]
+#[ignore = "Dense-exact load preflight; unset SARAGOSSA_RUST_NA_EXACT; GPU lock required"]
 fn qwen4_int8_dense_exact_missing_kernel_fails_at_load() -> TestResult {
     let executor = with_mode(PrefillInt8::Off, MetalExecutor::new)?;
-    for missing in [
+    assert!(crate::runtime_flags::env_var("SARAGOSSA_RUST_NA_EXACT").is_none());
+    assert!(
+        executor.na_gemm_coop_qb_tiled.is_some(),
+        "exact NA unavailable"
+    );
+    let mut names: Vec<String> = [
         "na_int8_quant_rows_gs64",
         "gemm_nax_w8a8_exact_g64_gs64_bk64",
         "gemm_nax_w8a8_exact_g64_gs64_bk128",
         "gemm_nax_w8a8_exact_g64_gs128_bk128",
         "na_int8_sink_mask",
         "na_int8_sink_select",
-    ] {
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    names.extend(exact_replay_names());
+    for missing in &names {
         // Stub every other requirement to isolate the missing pipeline. This
         // load-only test never dispatches these deliberately empty kernels.
-        let names = [
-            "na_int8_quant_rows_gs64",
-            "gemm_nax_w8a8_exact_g64_gs64_bk64",
-            "gemm_nax_w8a8_exact_g64_gs64_bk128",
-            "gemm_nax_w8a8_exact_g64_gs128_bk128",
-            "na_int8_sink_mask",
-            "na_int8_sink_select",
-        ];
-        let mut stub = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
-        for name in names.into_iter().filter(|name| *name != missing) {
-            stub.push_str(&format!(
-                "kernel void {name}(uint i [[thread_position_in_grid]]) {{}}\n"
-            ));
-        }
+        let library = missing_kernel_library(&executor, &names, missing)?;
         *executor
             .na_int8_library
             .lock()
-            .map_err(|_| "poisoned int8 library")? = Some(pipelines::compile_library(
-            &executor.device,
-            &stub,
-            false,
-            "int8_preflight_stub",
-        )?);
+            .map_err(|_| "poisoned int8 library")? = Some(library.clone());
+        *executor
+            .na_exact_library
+            .lock()
+            .map_err(|_| "poisoned exact library")? = Some(library);
         executor
             .qmvt_pipelines
             .lock()
             .map_err(|_| "poisoned pipeline cache")?
             .clear();
-        let (gs, k) = match missing {
+        let replay = missing.starts_with("na_exact_") || missing.starts_with("gemm_nax_qb_exact_");
+        let (gs, k) = match missing.as_str() {
             "gemm_nax_w8a8_exact_g64_gs64_bk64" => (64, 64),
             "gemm_nax_w8a8_exact_g64_gs128_bk128" => (128, 128),
+            name if name.ends_with("_gs128") => (128, 128),
             _ => (64, 128),
         };
-        let source = weight(3, k, 8, gs, 3)?;
+        let source = weight(if replay { 64 } else { 3 }, k, 8, gs, 3)?;
         let target = resident(&executor, &source)?;
         with_mode(PrefillInt8::Off, || {
             executor.prepare_qwen4_int8_dense(std::slice::from_ref(&source), &[(&target, 0)])
@@ -57,10 +84,68 @@ fn qwen4_int8_dense_exact_missing_kernel_fails_at_load() -> TestResult {
             .lock()
             .map_err(|_| "poisoned pipeline cache")?
             .is_empty());
-        let result = with_mode(PrefillInt8::AllExactG64DxKeepSink, || {
-            executor.prepare_qwen4_int8_dense(&[source], &[(&target, 0)])
-        });
-        assert!(matches!(result, Err(InferError::Metal(message)) if message.contains(missing)));
+        let prepare = || {
+            with_mode(PrefillInt8::AllExactG64DxKeepSink, || {
+                executor.prepare_qwen4_int8_dense(std::slice::from_ref(&source), &[(&target, 0)])
+            })
+        };
+        let result = if missing.contains("_a_") {
+            with_na_exact_variant(Some('a'), prepare)
+        } else if missing.contains("_c_") {
+            with_na_exact_variant(Some('c'), prepare)
+        } else {
+            // No outer prefill scope or forced variant: b must be discovered
+            // by load preflight despite being off in this calling context.
+            assert!(!row_exact_scope());
+            prepare()
+        };
+        assert!(
+            matches!(result, Err(InferError::Metal(message)) if message.contains(missing.as_str()))
+        );
+        assert!(!row_exact_scope(), "preflight leaked its scope");
+        if replay {
+            // 2' never resolves sink replay kernels, even for an eligible alias.
+            with_mode(PrefillInt8::AllExactG64DxKeep, || {
+                executor.prepare_qwen4_int8_dense(std::slice::from_ref(&source), &[(&target, 0)])
+            })?;
+            // Explicitly disabled exact NA keeps its eager fallback in sink
+            // mode too; preflight must use the selector rather than require b.
+            with_na_exact_variant(None, || {
+                with_mode(PrefillInt8::AllExactG64DxKeepSink, || {
+                    executor
+                        .prepare_qwen4_int8_dense(std::slice::from_ref(&source), &[(&target, 0)])
+                })
+            })?;
+            // The same missing exact kernel must not reject an N%64 != 0
+            // original alias, whose replay uses an eagerly loaded row kernel.
+            let small = weight(3, k, 8, gs, 7)?;
+            let small_target = resident(&executor, &small)?;
+            with_na_exact_variant(
+                Some(if missing.contains("_a_") {
+                    'a'
+                } else if missing.contains("_c_") {
+                    'c'
+                } else {
+                    'b'
+                }),
+                || {
+                    with_mode(PrefillInt8::AllExactG64DxKeepSink, || {
+                        executor.prepare_qwen4_int8_dense(&[small], &[(&small_target, 0)])
+                    })
+                },
+            )?;
+            // A float alias may contain eligible u8 segments, but its original
+            // replay is still f32 and must not require their exact-NA kernels.
+            let expanded = MetalLinearWeightBuffers::Dense {
+                rhs: executor.int8_upload(&vec![0.0_f32; 64 * k])?,
+                rhs_bf16: None,
+                out_dim: 64,
+                in_dim: k,
+            };
+            with_mode(PrefillInt8::AllExactG64DxKeepSink, || {
+                executor.prepare_qwen4_int8_dense(&[source], &[(&expanded, 0)])
+            })?;
+        }
     }
     Ok(())
 }
@@ -132,7 +217,7 @@ pub(super) fn bf16_metadata(values: &[f32]) -> TestResult<Vec<u16>> {
         .collect()
 }
 
-fn resident(
+pub(super) fn resident(
     executor: &MetalExecutor,
     source: &AffineQuantizedTensor,
 ) -> TestResult<MetalLinearWeightBuffers> {
