@@ -17,6 +17,8 @@ pub(super) fn watch(check: impl Fn() -> bool + 'static) -> DutyInterruptGuard {
 }
 
 /// Keep owned socket handles so the engine can probe disconnects during sleep.
+/// Interrupt only when every watched stream confirms a disconnect; an empty
+/// watch never interrupts on disconnect.
 /// EOF is not abandonment: a write-half-closed HTTP client may still want its reply.
 pub(super) fn watch_http<'a, S: ServeStream>(
     streams: impl Iterator<Item = &'a S>,
@@ -30,7 +32,7 @@ pub(super) fn watch_http<'a, S: ServeStream>(
             }
         })
         .collect();
-    watch(move || streams.iter().any(|stream| stream.duty_disconnected()))
+    watch(move || !streams.is_empty() && streams.iter().all(|stream| stream.duty_disconnected()))
 }
 
 /// Peek without consuming request bytes or changing the socket's blocking mode.
@@ -158,6 +160,70 @@ mod tests {
         );
         assert_eq!(duty_wake_epoch(), epoch);
         Ok(())
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn http_batch_reset_interrupts_only_when_all_clients_reset() -> std::io::Result<()> {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        for reset_count in [1, 2] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let mut clients = Vec::new();
+            let mut servers = Vec::new();
+            for _ in 0..2 {
+                let client = TcpStream::connect(listener.local_addr()?)?;
+                let (server, _) = listener.accept()?;
+                let linger = libc::linger {
+                    l_onoff: 1,
+                    l_linger: 0,
+                };
+                // SAFETY: the connected socket stays open and `linger` has the
+                // size, alignment and lifetime required by SO_LINGER for this call.
+                let result = unsafe {
+                    libc::setsockopt(
+                        client.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_LINGER,
+                        (&linger as *const libc::linger).cast(),
+                        std::mem::size_of_val(&linger) as libc::socklen_t,
+                    )
+                };
+                if result != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                clients.push(client);
+                servers.push(server);
+            }
+            let _watch = watch_http(servers.iter());
+            let epoch = duty_wake_epoch();
+            let reset = || {
+                for (client, server) in clients.drain(..reset_count).zip(&servers) {
+                    drop(client);
+                    let mut socket = libc::pollfd {
+                        fd: server.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `socket` is a live, aligned pollfd and the server
+                    // stays open. Poll waits for the reset without consuming it.
+                    assert_eq!(unsafe { libc::poll(&mut socket, 1, 1000) }, 1);
+                }
+            };
+            if reset_count == 1 {
+                assert_pays_debt(reset);
+            } else {
+                assert_wakes(reset, duty_request_interrupted);
+            }
+            assert_eq!(duty_wake_epoch(), epoch);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn http_empty_watch_pays_the_full_debt() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let _watch = watch_http(std::iter::empty::<&TcpStream>());
+        assert_pays_debt(|| {});
     }
 
     #[test]
