@@ -61,10 +61,11 @@ const HYSTERESIS: u8 = 5;
 /// Averaged samples, one per [`POLL`].
 const WINDOW: usize = 5;
 /// External GPU use (%) from which another process counts as busy in
-/// adaptive mode.
-// ponytail: fixed threshold above WindowServer's compositor baseline while
-// typing; calibrate it with the foreground-smoothness harness.
-const BUSY: f64 = 5.0;
+/// adaptive mode. Measured on an M5 Max: the idle desktop reads 7.3 to
+/// 8.6 % (WindowServer alone, about 7.5 %), a light Metal window 19 to 22 %.
+// ponytail: one fixed threshold between those two; a per-display baseline
+// learned at idle would follow other refresh rates and resolutions.
+const BUSY: f64 = 15.0;
 
 struct State {
     /// Share from launch or the last SIGHUP.
@@ -669,9 +670,9 @@ mod tests {
     #[test]
     fn adaptive_yields_at_once_and_restores_after_an_idle_window() {
         let mut adaptive = Adaptive::new(25);
-        // Idle GPU (WindowServer baseline under the threshold): never yields.
+        // Idle GPU (WindowServer baseline, about 8 %): never yields.
         for _ in 0..2 * WINDOW {
-            assert_eq!(adaptive.push(Some(2.0)), None);
+            assert_eq!(adaptive.push(Some(8.6)), None);
         }
         // Rising edge: one busy sample is enough, capped like dynamic mode.
         assert_eq!(adaptive.push(Some(60.0)), Some(30), "100 - 60 - 10");
@@ -681,7 +682,7 @@ mod tests {
             assert!(adaptive.push(Some(0.0)).is_some(), "{left} to go");
         }
         assert_eq!(adaptive.push(Some(0.0)), None, "configured share");
-        // A light but busy client (5 %) still caps the share at 50.
+        // A light but busy client (at the threshold) still caps the share at 50.
         assert_eq!(adaptive.push(Some(BUSY)), Some(50));
         // While yielding, idle samples do not raise the share above the cap.
         assert_eq!(adaptive.push(Some(1.0)), Some(50));

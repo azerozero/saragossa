@@ -539,7 +539,7 @@ pub(super) fn help_text() -> String {
          serve.auto_yield_share (25), also the starting and fallback share. \
          --auto-yield-adaptive (serve.auto_yield_adaptive, SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE, \
          implies --auto-yield) ignores input and yields only while another process uses \
-         the GPU (>= 5 %, sampled every second): 10..=50 then, the configured share \
+         the GPU (>= 15 %, sampled every second): 10..=50 then, the configured share \
          after 5 idle seconds.\n\
          Quiet mode (macOS Metal, opt-in): --power quiet (serve.power) lowers the GPU share \
          (10..=90) to keep the mean GPU temperature (SMC Tg*) under --power-temp-c (55) and \
