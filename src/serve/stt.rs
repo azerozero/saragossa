@@ -362,7 +362,9 @@ fn write_transcription_sse<S: Write>(
     })();
     if let Err(error) = result {
         eprintln!("saragossa serve STT stream interrompu: {error}");
-        let frame = sse_event(&json!({"type": "error", "error": {"message": error.to_string()}}))?;
+        let error = super::http::thermal_pause_error(&error)
+            .unwrap_or_else(|| json!({"message": error.to_string()}));
+        let frame = sse_event(&json!({"type": "error", "error": error}))?;
         let _ = stream.write_all(&frame).and_then(|()| stream.flush());
     }
     Ok(())
@@ -786,6 +788,25 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn transcription_sse_reports_thermal_pause_without_a_second_response() {
+        let mut bytes = Vec::new();
+        write_transcription_sse(&mut bytes, |_| Err(saragossa::InferError::ThermalPaused))
+            .expect("invariant: terminal event written");
+        let wire = String::from_utf8(bytes).expect("invariant: UTF-8");
+        assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(wire.matches("HTTP/1.1").count(), 1);
+        assert!(!wire.contains("transcript.text.done"));
+        let data = wire
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("invariant: terminal event");
+        let event: serde_json::Value = serde_json::from_str(data).expect("invariant: JSON event");
+        assert_eq!(event["error"]["type"], "thermal_paused");
+        assert_eq!(event["error"]["status"], 503);
+        assert_eq!(event["error"]["retry_after"], 30);
     }
 
     #[test]

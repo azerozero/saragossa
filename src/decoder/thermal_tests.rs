@@ -20,9 +20,7 @@ fn thermal_rejection_drains_pipeline_and_next_request_matches() -> Result<()> {
     let failed = crate::thermal_guard::reject_after_for_test(0, || {
         model.generate_greedy_cached_with_options(&prompt, 12, &options)
     });
-    assert!(
-        matches!(failed, Err(InferError::Config(ref message)) if message.contains("GPU submission paused"))
-    );
+    assert!(matches!(failed, Err(InferError::ThermalPaused)));
     assert_eq!(
         model.generate_greedy_cached_with_options(&prompt, 12, &options)?,
         reference
@@ -37,9 +35,7 @@ fn thermal_rejection_drains_pipeline_and_next_request_matches() -> Result<()> {
     let failed = crate::thermal_guard::reject_after_for_test(1, || {
         model.decode_tokens_resident_pipelined(&mut cache, reference[0], 12, &options, &mut sampler)
     });
-    assert!(
-        matches!(failed, Err(InferError::Config(ref message)) if message.contains("GPU submission paused"))
-    );
+    assert!(matches!(failed, Err(InferError::ThermalPaused)));
     drop(cache);
     assert_eq!(
         model.generate_greedy_cached_with_options(&prompt, 12, &options)?,
@@ -105,9 +101,7 @@ fn shared_bf16_prefix_survives_rejected_pipeline() -> Result<()> {
             &mut sampler,
         )
     });
-    assert!(
-        matches!(failed, Err(InferError::Config(ref message)) if message.contains("GPU submission paused"))
-    );
+    assert!(matches!(failed, Err(InferError::ThermalPaused)));
     drop(request);
 
     assert!(

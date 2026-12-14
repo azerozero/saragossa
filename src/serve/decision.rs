@@ -46,7 +46,10 @@ fn load<T: Send + Sync + 'static>(
             "saragossa serve loading {kind} model path={}",
             path.display()
         );
-        load(path).map_err(|e| ServeError::args(format!("{kind}: {e}")))
+        load(path).map_err(|e| match e {
+            saragossa::InferError::ThermalPaused => ServeError::Inference(e),
+            e => ServeError::args(format!("{kind}: {e}")),
+        })
     })
 }
 
@@ -108,7 +111,7 @@ pub(super) fn handle_decide<S: Write>(
     send_json(stream, 200, &response, Vec::new())
 }
 
-/// Invalid request (`Config`) -> 400; memory guard -> 503; anything else -> 500.
+/// Invalid request (`Config`) -> 400; memory/thermal guards -> 503; otherwise 500.
 fn decision_error(context: &str, error: saragossa::InferError) -> ServeError {
     match error {
         saragossa::InferError::Config(message) => ServeError::Http(format!("{context}: {message}")),
@@ -166,6 +169,8 @@ mod tests {
         };
         let guard = saragossa::InferError::MemoryGuard(refusal);
         assert_eq!(error_status(&decision_error("systemone", guard)), 503);
+        let thermal = saragossa::InferError::ThermalPaused;
+        assert_eq!(error_status(&decision_error("decide", thermal)), 503);
         let other = saragossa::InferError::MissingWeight("w".into());
         assert_eq!(error_status(&decision_error("decide", other)), 500);
     }

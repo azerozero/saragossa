@@ -644,6 +644,7 @@ impl DecoderLayer {
                             return Ok(output);
                         }
                         Err(error) => {
+                            crate::thermal_guard::check_fallback(&error)?;
                             if trace_prefill_enabled() {
                                 eprintln!("prefill gpu fallback: {error}");
                             }
@@ -734,6 +735,7 @@ impl DecoderLayer {
                                 return Ok(output);
                             }
                             Err(error) => {
+                                crate::thermal_guard::check_fallback(&error)?;
                                 if trace_prefill_enabled() {
                                     eprintln!("prefill gpu gated fallback: {error}");
                                 }
@@ -811,7 +813,7 @@ impl DecoderLayer {
                 ) {
                     if let Some((router, experts, top_k)) = mlp.metal_parts() {
                         let tail_started = profile.then(Instant::now);
-                        if let Ok(output) = metal.full_attention_tail_moe(
+                        let output = metal.full_attention_tail_moe(
                             x,
                             &context,
                             &attention.o_proj,
@@ -820,7 +822,11 @@ impl DecoderLayer {
                             experts,
                             top_k,
                             config.rms_eps,
-                        ) {
+                        );
+                        if let Err(error) = &output {
+                            crate::thermal_guard::check_fallback(error)?;
+                        }
+                        if let Ok(output) = output {
                             print_layer_profile(
                                 total_started,
                                 norm_elapsed,
@@ -833,7 +839,7 @@ impl DecoderLayer {
                         mlp.shared_metal_parts()
                     {
                         let tail_started = profile.then(Instant::now);
-                        if let Ok(output) = metal.full_attention_tail_moe_shared(
+                        let output = metal.full_attention_tail_moe_shared(
                             x,
                             &context,
                             &attention.o_proj,
@@ -844,7 +850,11 @@ impl DecoderLayer {
                             shared_expert,
                             shared_gate,
                             config.rms_eps,
-                        ) {
+                        );
+                        if let Err(error) = &output {
+                            crate::thermal_guard::check_fallback(error)?;
+                        }
+                        if let Ok(output) = output {
                             print_layer_profile(
                                 total_started,
                                 norm_elapsed,

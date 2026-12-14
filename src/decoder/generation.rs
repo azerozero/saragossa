@@ -5531,6 +5531,7 @@ impl CausalDecoder {
                 Err(error)
             }
             Err(error) => {
+                crate::thermal_guard::check_fallback(&error)?;
                 if trace_prefill_enabled() {
                     eprintln!("resident prefill fallback: {error}");
                 }

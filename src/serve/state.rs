@@ -1122,10 +1122,13 @@ fn load_shared_llm(
             );
         }
     }
-    warmup::decoder(&mut decoder, &assets, backend, id)?;
-    if mtp_active {
-        warmup::mtp_decoder(&decoder, &assets, backend, id)?;
-    }
+    warmup::best_effort(id, || {
+        warmup::decoder(&mut decoder, &assets, backend, id)?;
+        if mtp_active {
+            warmup::mtp_decoder(&decoder, &assets, backend, id)?;
+        }
+        Ok(())
+    })?;
     Ok(SharedLlm {
         assets,
         decoder,
@@ -1725,7 +1728,7 @@ impl LoadedModel {
             }
             true
         };
-        let generated = generate(&mut on_token);
+        let generated = generate(&mut on_token).map_err(ServeError::from);
         let multi_steps = match &generated {
             Ok(steps) => *steps,
             Err(_) => 0,
@@ -1755,14 +1758,19 @@ impl LoadedModel {
                     Ok(_) => self.finish_flux(flux, sink, stream, started),
                     Err(error) => {
                         let message = error.to_string();
-                        if flux.started {
+                        if flux.started
+                            && !matches!(
+                                error,
+                                ServeError::Inference(saragossa::InferError::ThermalPaused)
+                            )
+                        {
                             let terminal = StreamTerminalError {
                                 message: &message,
                                 error_type: "server_error",
                             };
                             let _ = sink.event(CompletionStreamEvent::TerminalError(&terminal));
                         }
-                        sink.finish(Err(ServeError::Batch(message)))
+                        sink.finish(Err(error.replicate()))
                     }
                 }
             })

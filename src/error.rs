@@ -79,6 +79,13 @@ pub enum InferError {
     #[error(transparent)]
     MemoryGuard(MemoryGuardError),
 
+    /// Admission refused while the GPU cools down or its sensor is unavailable.
+    #[error(
+        "GPU cooling down: submission paused for {} s, retry later",
+        crate::thermal_guard::ADMISSION_TIMEOUT.as_secs()
+    )]
+    ThermalPaused,
+
     /// I/O error.
     #[error("I/O {path}: {source}")]
     Io {

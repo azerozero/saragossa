@@ -46,6 +46,7 @@ use super::tool_output::ToolOutputParser;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_HEADER: &str = "x-saragossa-session";
+const RETRY_AFTER_SECONDS: u64 = 30;
 
 type ParsedHeaders = (String, String, Vec<(String, String)>);
 
@@ -773,6 +774,12 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
             Ok(completion) => completion,
             Err(error) if self.started => {
                 eprintln!("saragossa serve stream interrompu: {error}");
+                if let Some(error) = thermal_pause_error(&error) {
+                    // Headers already went out: a disconnected client must not
+                    // make the caller append a second HTTP response.
+                    let _ = write_sse_event(self.stream, &serde_json::json!({"error": error}))
+                        .and_then(|()| self.flush());
+                }
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -900,6 +907,9 @@ pub(super) fn write_headers<S: Write>(
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nConnection: close\r\n"
     );
+    if status == 503 {
+        head.push_str(&format!("Retry-After: {RETRY_AFTER_SECONDS}\r\n"));
+    }
     if let Some(length) = content_length {
         head.push_str(&format!("Content-Length: {length}\r\n"));
     }
@@ -929,9 +939,29 @@ pub(in crate::serve) fn error_status(error: &ServeError) -> u16 {
         | ServeError::InvalidParameter { .. }
         | ServeError::IncompleteJson(_) => 400,
         ServeError::NotImplemented(_) | ServeError::NotImplementedParameter { .. } => 501,
-        ServeError::Memory(_) | ServeError::Inference(saragossa::InferError::MemoryGuard(_)) => 503,
+        ServeError::Memory(_)
+        | ServeError::Inference(
+            saragossa::InferError::MemoryGuard(_) | saragossa::InferError::ThermalPaused,
+        ) => 503,
         ServeError::Io { .. } | ServeError::Inference(_) | ServeError::Batch(_) => 500,
     }
+}
+
+/// Once SSE headers have gone out, report the retry in a terminal event.
+pub(super) fn thermal_pause_error(error: &ServeError) -> Option<serde_json::Value> {
+    matches!(
+        error,
+        ServeError::Inference(saragossa::InferError::ThermalPaused)
+    )
+    .then(|| {
+        serde_json::json!({
+            "message": error.to_string(),
+            "type": "thermal_paused",
+            "code": "thermal_paused",
+            "status": 503,
+            "retry_after": RETRY_AFTER_SECONDS
+        })
+    })
 }
 
 fn reason_phrase(status: u16) -> &'static str {
@@ -1354,6 +1384,65 @@ mod tests {
         let error = ServeError::Inference(saragossa::InferError::MemoryGuard(refusal));
         assert_eq!(error_status(&error), 503);
         assert!(error.to_string().contains("insufficient memory"));
+    }
+
+    #[test]
+    fn thermal_pause_survives_batch_replication_and_sse() {
+        for anthropic in [false, true] {
+            for started in [false, true] {
+                let error = ServeError::from(saragossa::InferError::ThermalPaused);
+                for error in [error.replicate(), error] {
+                    assert_eq!(error_status(&error), 503);
+                    let mut bytes = Vec::new();
+                    let mut sink: Box<dyn CompletionSink + '_> = if anthropic {
+                        Box::new(AnthropicSse::with_parser(&mut bytes, None))
+                    } else {
+                        Box::new(OpenAiSse::new(&mut bytes, None, false))
+                    };
+                    let start = super::super::streaming::StreamingCompletionStart {
+                        model: "fixture".into(),
+                        prompt_tokens: 1,
+                        reused_prefix_tokens: 0,
+                        prefill: Duration::ZERO,
+                    };
+                    if started {
+                        sink.event(CompletionStreamEvent::Start(&start))
+                            .expect("invariant: start");
+                    }
+                    let outcome = sink.finish(Err(error));
+                    drop(sink);
+                    if started {
+                        outcome.expect("invariant: error reported in SSE");
+                    } else {
+                        let error = outcome.expect_err("invariant: no headers sent");
+                        send_failure(&mut bytes, &error, anthropic)
+                            .expect("invariant: error response");
+                    }
+                    let wire = String::from_utf8(bytes).expect("invariant: UTF-8");
+                    assert_eq!(wire.matches("HTTP/1.1").count(), 1);
+                    assert!(!wire.contains("HTTP/1.1 500"));
+                    assert!(wire.contains("submission paused for 120 s, retry later"));
+                    if started {
+                        assert!(wire.starts_with("HTTP/1.1 200 "));
+                        assert!(!wire.contains("[DONE]"));
+                        assert!(!wire.contains("message_stop"));
+                        let data = wire
+                            .lines()
+                            .filter_map(|line| line.strip_prefix("data: "))
+                            .next_back()
+                            .expect("invariant: terminal event");
+                        let event: serde_json::Value =
+                            serde_json::from_str(data).expect("invariant: JSON event");
+                        assert_eq!(event["error"]["type"], "thermal_paused");
+                        assert_eq!(event["error"]["status"], 503);
+                        assert_eq!(event["error"]["retry_after"], 30);
+                    } else {
+                        assert!(wire.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+                        assert!(wire.contains("\r\nRetry-After: 30\r\n"));
+                    }
+                }
+            }
+        }
     }
 
     /// Full path of a connection without threads: front then engine.
