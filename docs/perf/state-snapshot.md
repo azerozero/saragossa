@@ -42,7 +42,9 @@ Diagnostics that remove computations disable all snapshot reads and
 writes, with the flag name in the diagnostic:
 
 - `SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM` and `SARAGOSSA_RUST_MOE_COOP_SKIP_SHARED`
-  are active by their mere presence, even with `0` or an empty value;
+  use `env_flag`. Only `1`, `true` and `on` activate a skip and trigger snapshot
+  refusal. Values are trimmed and matched case-insensitively. An unset flag,
+  `0`, `false`, `off`, an empty value or an invalid value leaves the skip off.
 - `SARAGOSSA_RUST_VERIFY_SKIP` is refused by presence, even outside the
   scope of the bench where it actually alters the computations;
 - `SARAGOSSA_RUST_KV_BF16_SIM_KONLY` and `SARAGOSSA_RUST_KV_BF16_SIM_VONLY`
@@ -137,10 +139,12 @@ captures/history, rejection of another build, corruption and interrupted
 publication. The regressions also cover replacement and in-place
 modification with identical size/mtime (shards, index, config, sidecars and
 drafter), deterministic hashing with several thread counts, metadata
-races, refusal of ablations (including aliases, empty values and `0`),
-refusal to write after a modification, the short-circuit without flag,
-frozen settings, oversized sparse blobs, fallback after misaligned KV
-segments, and generation in a non-writable snapshot directory.
+races and refusal of active ablations under both canonical and legacy names.
+MoE flag tests cover snapshot eligibility when the flags are unset, empty,
+`0` or `false`. Other regressions cover refusal to write after a modification,
+the short-circuit without flag, frozen settings, oversized sparse blobs,
+fallback after misaligned KV segments, and generation in a non-writable
+snapshot directory.
 
 ```sh
 cargo test --lib decoder::state_snapshot

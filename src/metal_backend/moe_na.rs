@@ -441,37 +441,40 @@ impl MetalExecutor {
         }
     }
 
-    /// Cache keys (label and bytes) beyond the regular shared MoE row buffers.
+    /// Cache keys beyond the regular shared MoE row buffers.
     pub(crate) fn shared_rows_coop_scratch_keys(
         &self,
         weights: &MetalMoeSharedWeights,
         rows: usize,
         top_k: usize,
-        keys: &mut std::collections::HashSet<(&'static str, u64)>,
+        keys: &mut std::collections::HashSet<ScratchBufferKey>,
     ) {
         if !self.shared_rows_coop_ready(weights) {
             return;
         }
         let skip_gemm = crate::runtime_flags::moe_coop_skip_gemm();
-        let tile = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm) as u64;
-        let experts = weights.stacked.gate.experts as u64;
-        let slots = (rows as u64).saturating_mul(top_k as u64);
+        let tile = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm);
+        let experts = weights.stacked.gate.experts;
+        let slots = rows.saturating_mul(top_k);
         let tiles = slots.div_ceil(tile).saturating_add(experts);
         let padded = tiles.saturating_mul(tile);
-        let activations = padded.saturating_mul(weights.stacked.gate.out_dim as u64);
+        let activations = padded.saturating_mul(weights.stacked.gate.out_dim);
+        let mut insert = |label, len, element| {
+            keys.insert(ScratchBufferKey::current(label, len, element));
+        };
         for label in [
             "moe_coop_counts",
             "moe_coop_padded_offset",
             "moe_coop_cursor",
         ] {
-            keys.insert((label, experts.saturating_mul(4)));
+            insert(label, experts, MetalBufferElement::U32);
         }
-        keys.insert(("moe_coop_tile_expert", tiles.saturating_mul(4)));
-        keys.insert(("moe_coop_perm", padded.saturating_mul(4)));
-        keys.insert(("moe_coop_h2b", activations.saturating_mul(2)));
+        insert("moe_coop_tile_expert", tiles, MetalBufferElement::U32);
+        insert("moe_coop_perm", padded, MetalBufferElement::U32);
+        insert("moe_coop_h2b", activations, MetalBufferElement::Bf16);
         if skip_gemm || !moe_coop_fused_swiglu_enabled() {
             for label in ["moe_coop_go", "moe_coop_uo", "moe_coop_h2"] {
-                keys.insert((label, activations.saturating_mul(4)));
+                insert(label, activations, MetalBufferElement::F32);
             }
         }
     }

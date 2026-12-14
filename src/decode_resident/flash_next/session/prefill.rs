@@ -175,8 +175,8 @@ impl RowBuffers {
 
 impl FlashNextSession {
     /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
-    /// [`EXECUTOR_ROW_BYTES`] per row, plus any fast-path scratch.
-    fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> u64 {
+    /// [`EXECUTOR_ROW_BYTES`] per row, plus fast-path scratch missing from the cache.
+    fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> Result<u64> {
         let base = row_buffers_bytes(
             &self.ckpt.config,
             self.capacity,
@@ -184,7 +184,7 @@ impl FlashNextSession {
             self.ple_state.bytes.length(),
         ) + rows as u64 * EXECUTOR_ROW_BYTES;
         if rows < 2 || !crate::runtime_flags::qwen4_prefill_fast() {
-            return base;
+            return Ok(base);
         }
         // The executor keeps one allocation per label and length across layers
         // and chunks. A one-row tail goes through replay.
@@ -232,9 +232,7 @@ impl FlashNextSession {
                 }
             }
         });
-        scratch
-            .into_iter()
-            .fold(base, |total, (_, bytes)| total.saturating_add(bytes))
+        Ok(base.saturating_add(self.executor.missing_scratch_bytes(&scratch)?))
     }
 
     /// Largest chunk from `rows` down to 16 whose [`Self::row_prefill_bytes`]
@@ -242,18 +240,19 @@ impl FlashNextSession {
     ///
     /// # Errors
     ///
-    /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either.
+    /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either,
+    /// or a Metal error if the FAST scratch cache is poisoned.
     fn guarded_prefill_rows(&self, mut rows: usize, tokens: usize) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
         while rows > 16
             && guard
-                .check_allocation(self.row_prefill_bytes(rows, tokens))
+                .check_allocation(self.row_prefill_bytes(rows, tokens)?)
                 .is_err()
         {
             rows /= 2;
         }
         guard
-            .check_allocation(self.row_prefill_bytes(rows, tokens))
+            .check_allocation(self.row_prefill_bytes(rows, tokens)?)
             .map_err(InferError::MemoryGuard)?;
         Ok(rows)
     }
@@ -342,6 +341,10 @@ impl FlashNextSession {
         // A smaller chunk under memory pressure changes the bits only where the
         // exact NA applies (chunks of 32 rows or more), within K2.
         let rows = self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len())?;
+        #[cfg(test)]
+        {
+            self.guarded_chunk_rows = rows;
+        }
         let buffers = self.row_buffers(rows);
         let chunks: Vec<&[usize]> = tokens.chunks(rows).collect();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i

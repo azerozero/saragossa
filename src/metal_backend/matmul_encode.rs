@@ -55,14 +55,14 @@ impl MetalExecutor {
         )
     }
 
-    /// Cache key (label and bytes) of the bf16 conversion a resident affine
+    /// Cache key of the bf16 conversion a resident affine
     /// projection would allocate under the current matmul selection.
     pub(crate) fn affine_lhs_scratch_key(
         &self,
         weight: &MetalLinearWeightBuffers,
         rows: usize,
         prefer_fast_affine: bool,
-    ) -> Option<(&'static str, u64)> {
+    ) -> Option<ScratchBufferKey> {
         let in_dim = self.linear_weight_in_dim(weight);
         let label = match self.affine_projection_kernel(weight, rows, prefer_fast_affine)? {
             AffineMatmulKernel::QmmNaFusedTiledU8 => TILED_U8_LHS,
@@ -76,11 +76,10 @@ impl MetalExecutor {
             AffineMatmulKernel::QmmNaU8Gs128 => QB_U8_LHS,
             _ => return None,
         };
-        Some((
+        Some(ScratchBufferKey::current(
             label,
-            (rows as u64)
-                .saturating_mul(in_dim as u64)
-                .saturating_mul(2),
+            rows.saturating_mul(in_dim),
+            MetalBufferElement::Bf16,
         ))
     }
 

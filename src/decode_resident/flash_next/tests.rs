@@ -5629,31 +5629,93 @@ fn prefill_diag_session(dir: &std::path::Path, capacity: usize) -> Result<FlashN
 }
 
 #[test]
-#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, FAST off"]
 fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
         return Ok(());
     };
-    const PREFIX: usize = 2048;
+    const ROWS: usize = 1024;
     const STEPS: usize = 8;
-    let prompt: Vec<_> = (0..256).cycle().take(PREFIX + 1).collect();
-    for fast in [false, true] {
-        crate::runtime_flags::with_qwen4_prefill_fast(fast, || -> DiagResult {
-            let mut session = prefill_diag_session(&dir, PREFIX + STEPS)?;
-            session.prefill_with_rows(&prompt[..PREFIX], 1024)?;
-            // The final prompt id seeds the first step, as in greedy_qwen4_ids.
-            let mut input = prompt[PREFIX];
+    assert!(
+        !crate::runtime_flags::qwen4_prefill_fast(),
+        "the reference run requires SARAGOSSA_QWEN4_PREFILL_FAST off"
+    );
+    for n in [2047, 1025] {
+        let prompt: Vec<_> = (0..256).cycle().take(n + 1).collect();
+        let (seed, prefix) = prompt.split_last().ok_or("missing prompt seed")?;
+        let prefill = |session: &mut FlashNextSession, arm: &str| -> DiagResult {
+            session.prefill_with_rows(prefix, ROWS)?;
+            if session.guarded_chunk_rows != ROWS {
+                let shape = |rows| {
+                    prefix
+                        .chunks(rows)
+                        .map(|chunk| chunk.len())
+                        .collect::<Vec<_>>()
+                };
+                let expected = shape(ROWS);
+                let observed = shape(session.guarded_chunk_rows);
+                return Err(format!(
+                    "{arm}, N={n}: memory guard changed prefill chunk shape from {expected:?} to {observed:?}"
+                )
+                .into());
+            }
+            Ok(())
+        };
+        let reference = {
+            let mut session = prefill_diag_session(&dir, n + STEPS)?;
+            prefill(&mut session, "flag-off reference")?;
+            let mut input = *seed;
+            let mut reference = Vec::with_capacity(STEPS);
             for step in 0..STEPS {
                 let output = session.step(input, true, false)?;
                 let logits = output.logits.ok_or("missing logits")?;
                 assert!(
                     !logits.is_empty() && logits.iter().all(|v| v.is_finite()),
-                    "fast={fast}, step={step}"
+                    "invalid flag-off logits, N={n}, step={step}"
                 );
+                reference.push((input, logits));
                 input = output.argmax as usize;
             }
-            Ok(())
-        })?;
+            reference
+        };
+        for fast in [false, true] {
+            crate::runtime_flags::with_qwen4_prefill_fast(fast, || -> DiagResult {
+                let mut session = prefill_diag_session(&dir, n + STEPS)?;
+                prefill(&mut session, if fast { "FAST" } else { "forced-off" })?;
+                // Feed the flag-off greedy continuation to keep both histories aligned.
+                for (step, (input, off)) in reference.iter().enumerate() {
+                    let logits = session
+                        .step(*input, true, false)?
+                        .logits
+                        .ok_or("missing logits")?;
+                    assert_eq!(logits.len(), off.len(), "fast={fast}, N={n}, step={step}");
+                    if fast {
+                        assert!(
+                            logits.iter().all(|v| v.is_finite()),
+                            "invalid FAST logits, N={n}, step={step}"
+                        );
+                        let max_abs = off
+                            .iter()
+                            .zip(&logits)
+                            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+                            .fold(0.0, f64::max);
+                        let kl = kl_logits(off, &logits);
+                        println!("N={n}, step={step}, max |diff|={max_abs:.6e}, KL(off || FAST)={kl:.6e} nat");
+                        assert!(kl < 0.05, "N={n}, step={step}, KL={kl} nat");
+                    } else {
+                        let mismatch = off
+                            .iter()
+                            .zip(&logits)
+                            .position(|(a, b)| a.to_bits() != b.to_bits());
+                        assert_eq!(
+                            mismatch, None,
+                            "flag-off vs forced-off logit index, N={n}, step={step}"
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+        }
     }
     Ok(())
 }

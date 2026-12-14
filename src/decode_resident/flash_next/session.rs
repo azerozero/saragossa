@@ -281,6 +281,9 @@ pub(crate) struct FlashNextSession {
     profiler: Option<super::profile::StepProfiler>,
     /// True after a GPU execution error: states uncertain, not refused.
     poisoned: bool,
+    /// Chunk size selected by the last row prefill's memory guard.
+    #[cfg(test)]
+    pub(crate) guarded_chunk_rows: usize,
     /// Oracles: experts routed per layer in the last step `[layers × top_k]`.
     #[cfg(test)]
     routing_capture: Buffer,
@@ -686,6 +689,8 @@ impl FlashNextSession {
                 None
             },
             poisoned: false,
+            #[cfg(test)]
+            guarded_chunk_rows: 0,
             #[cfg(test)]
             routing_capture: executor.device().new_buffer(
                 ((c.layer_kinds.len() + 1) * c.top_k * std::mem::size_of::<u32>()) as u64,

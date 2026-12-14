@@ -275,7 +275,7 @@ pub fn env_var(name: &str) -> Option<String> {
 // Memoize as soon as the flag is read, even with no snapshot request in progress.
 static SNAPSHOT_ABLATION: OnceLock<&'static str> = OnceLock::new();
 
-/// The first three flags act by presence, the following ones by boolean.
+/// Only VERIFY_SKIP takes a selector string. The other ablations are booleans.
 pub(crate) const SNAPSHOT_ABLATION_FLAGS: [&str; 5] = [
     "SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM",
     "SARAGOSSA_RUST_MOE_COOP_SKIP_SHARED",
@@ -289,7 +289,7 @@ fn record_snapshot_ablation(name: &str, value: &str) {
         .iter()
         .position(|&flag| flag == name)
     {
-        if index < 3 || env_flag_value(value) == Some(true) {
+        if name == "SARAGOSSA_RUST_VERIFY_SKIP" || env_flag_value(value) == Some(true) {
             let _ = SNAPSHOT_ABLATION.set(SNAPSHOT_ABLATION_FLAGS[index]);
         }
     }
@@ -1406,17 +1406,17 @@ pub(super) fn decode_pipeline_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_PIPELINE", true))
 }
 
-/// MoE diagnostics frozen at first access, active by presence even for "0".
+/// MoE diagnostic switches default off and freeze at first access.
 #[cfg(gpu_metal)]
 pub(crate) fn moe_coop_skip_gemm() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_var(SNAPSHOT_ABLATION_FLAGS[0]).is_some())
+    *ENABLED.get_or_init(|| env_flag(SNAPSHOT_ABLATION_FLAGS[0], false))
 }
 
 #[cfg(gpu_metal)]
 pub(crate) fn moe_coop_skip_shared() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_var(SNAPSHOT_ABLATION_FLAGS[1]).is_some())
+    *ENABLED.get_or_init(|| env_flag(SNAPSHOT_ABLATION_FLAGS[1], false))
 }
 
 /// C1B diagnostic (off the prod path): `SARAGOSSA_RUST_ORACLE_DUMP_LOGITS=k` dumps to
@@ -3478,9 +3478,7 @@ pub(crate) fn kv_bf16_sim_vonly() -> bool {
 }
 
 /// Conservative refusal of diagnostics that remove a computation or alter the seed.
-/// The MoE flags are active by presence, including "0" or an empty string,
-/// exactly as in moe_na. VERIFY_SKIP is refused even outside its bench
-/// scope, so as never to mix this experiment into a full snapshot.
+/// VERIFY_SKIP is refused by presence even outside its bench scope.
 pub(crate) fn state_snapshot_ablation() -> Option<&'static str> {
     if SNAPSHOT_ABLATION.get().is_none() {
         for flag in SNAPSHOT_ABLATION_FLAGS {
@@ -4169,41 +4167,61 @@ mod tests {
 
     #[cfg(gpu_metal)]
     #[test]
-    fn moe_ablation_flags_cache_presence_and_legacy_aliases() {
+    fn moe_ablation_flags_cache_booleans_and_legacy_aliases() -> std::io::Result<()> {
         const CHILD: &str = "MOE_ABLATION_CACHE_CHILD";
         if let Ok(expected) = std::env::var(CHILD) {
             let expected = expected == "true";
             assert_eq!(moe_coop_skip_gemm(), expected);
             assert_eq!(moe_coop_skip_shared(), expected);
+            assert_eq!(
+                state_snapshot_ablation(),
+                expected.then_some(SNAPSHOT_ABLATION_FLAGS[0])
+            );
             for flag in &SNAPSHOT_ABLATION_FLAGS[..2] {
-                std::env::set_var(flag, "changed");
+                std::env::set_var(flag, if expected { "0" } else { "1" });
             }
             assert_eq!(moe_coop_skip_gemm(), expected);
             assert_eq!(moe_coop_skip_shared(), expected);
-            return;
+            return Ok(());
         }
-        for value in [None, Some(""), Some("0"), Some("1")] {
+        let binary = std::env::current_exe()?;
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("1"), true),
+            (Some("on"), true),
+        ] {
             for legacy in [false, true] {
-                let mut command = std::process::Command::new(
-                    std::env::current_exe().expect("invariant: test binary"),
-                );
-                command.args(["--exact", "runtime_flags::tests::moe_ablation_flags_cache_presence_and_legacy_aliases"])
-                    .env(CHILD, value.is_some().to_string());
+                let mut command = std::process::Command::new(&binary);
+                command
+                    .args([
+                        "--exact",
+                        "runtime_flags::tests::moe_ablation_flags_cache_booleans_and_legacy_aliases",
+                    ])
+                    .env(CHILD, expected.to_string());
+                for flag in SNAPSHOT_ABLATION_FLAGS {
+                    command
+                        .env_remove(flag)
+                        .env_remove(flag.replacen("SARAGOSSA_", "RETI_", 1));
+                }
                 for flag in &SNAPSHOT_ABLATION_FLAGS[..2] {
                     let alias = flag.replacen("SARAGOSSA_", "RETI_", 1);
-                    command.env_remove(flag).env_remove(&alias);
                     if let Some(value) = value {
                         command.env(if legacy { alias.as_str() } else { *flag }, value);
                     }
                 }
-                let output = command.output().expect("invariant: test subprocess");
+                let output = command.output()?;
                 assert!(
                     output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stdout)
+                    "value={value:?}, legacy={legacy}\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
                 );
             }
         }
+        Ok(())
     }
 
     #[cfg(gpu_metal)]
