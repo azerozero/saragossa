@@ -5263,6 +5263,10 @@ fn write_f32(path: &std::path::Path, values: &[f32], ids: &[usize]) -> DiagResul
 fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
     let path = std::env::var_os("SARAGOSSA_QWEN4_DIAG_IDS")
         .ok_or("SARAGOSSA_QWEN4_DIAG_IDS is not set")?;
+    read_ids(std::path::Path::new(&path))
+}
+
+fn read_ids(path: &std::path::Path) -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
     let mut ids = Vec::new();
     for item in std::fs::read_to_string(path)?.split(',') {
         if !item.trim().is_empty() {
@@ -5335,6 +5339,161 @@ fn profile_qwen4_batched_verify() -> DiagResult {
             ar.as_secs_f64() * 1e3,
             verify.as_secs_f64() / (rows as f64 * ar.as_secs_f64()),
         );
+    }
+    Ok(())
+}
+
+/// Per-cycle MTP costs and acceptance, with greedy AR token identity required.
+#[test]
+#[cfg(feature = "devtools")]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_MTP_PROMPTS"]
+fn profile_qwen4_mtp_cycle() -> DiagResult {
+    use super::speculative::{generate_ar, generate_speculative, SpecOptions};
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+
+    fn mean_median(values: impl Iterator<Item = f64>) -> (f64, f64) {
+        let mut values: Vec<_> = values.collect();
+        if values.is_empty() {
+            return (f64::NAN, f64::NAN);
+        }
+        values.sort_by(f64::total_cmp);
+        let n = values.len();
+        (
+            values.iter().sum::<f64>() / n as f64,
+            (values[(n - 1) / 2] + values[n / 2]) / 2.0,
+        )
+    }
+
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or("SARAGOSSA_QWEN4EXP_DIR is not set")?;
+    let prompts = std::env::var("SARAGOSSA_QWEN4_MTP_PROMPTS")?;
+    let depths = std::env::var("SARAGOSSA_QWEN4_MTP_DEPTHS")
+        .unwrap_or_else(|_| "1,2,3".to_string())
+        .split(',')
+        .map(|s| s.trim().parse::<usize>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if depths.iter().any(|&d| d >= super::session::VERIFY_ROWS) {
+        return Err("MTP cycle depth exceeds verification capacity".into());
+    }
+    let tokens = std::env::var("SARAGOSSA_QWEN4_MTP_TOKENS")
+        .unwrap_or_else(|_| "256".to_string())
+        .trim()
+        .parse::<usize>()?;
+    for path in prompts.split(',').map(str::trim) {
+        let path = std::path::Path::new(path);
+        let label = path
+            .file_name()
+            .ok_or("prompt file name missing")?
+            .to_string_lossy();
+        let prompt = read_ids(path)?;
+        let capacity = prompt
+            .len()
+            .checked_add(tokens)
+            .and_then(|n| n.checked_add(8))
+            .ok_or("MTP cycle capacity too large")?;
+        let mut session = FlashNextSession::open(
+            Qwen4ExpCheckpoint::open(&dir)?,
+            capacity,
+            Some(&crate::MemoryGuard::process()),
+        )?;
+        if session.mtp_rows().is_none() {
+            return Err("MTP cycle profile requires MTP weights".into());
+        }
+        let ar = generate_ar(&mut session, &prompt, tokens, &[])?;
+        let ar_rate = ar.tokens.len() as f64 / ar.decode.as_secs_f64();
+        for &depth in &depths {
+            let spec = generate_speculative(
+                &mut session,
+                &prompt,
+                tokens,
+                depth,
+                &[],
+                &SpecOptions::default(),
+            )?;
+            if spec.tokens != ar.tokens {
+                return Err(format!("{label}, d{depth}: speculative tokens differ from AR").into());
+            }
+            let prefix = format!("mtpcycle\t{label}\td{depth}");
+            let cycles = &spec.cycles;
+            let rate = spec.tokens.len() as f64 / spec.decode.as_secs_f64();
+            let per_cycle = mean_median(cycles.iter().map(|c| (c.accepted + 1) as f64)).0;
+            eprintln!(
+                "{prefix}\trate\ttok_s={rate:.3}\tar_tok_s={ar_rate:.3}\tratio={:.4}\ttokens_per_cycle={per_cycle:.3}\tcycles={}",
+                rate / ar_rate,
+                cycles.len(),
+            );
+            let mut hist = vec![0usize; depth + 1];
+            let mut reduced = 0;
+            for c in cycles {
+                if c.depth == depth {
+                    hist[c.accepted] += 1;
+                } else {
+                    reduced += 1;
+                }
+            }
+            let counts = hist
+                .iter()
+                .enumerate()
+                .map(|(k, n)| format!("k{k}={n}"))
+                .collect::<Vec<_>>()
+                .join("\t");
+            eprintln!("{prefix}\thist\t{counts}\treduced={reduced}");
+            for i in 1..=depth {
+                let accepted = hist[i..].iter().sum::<usize>();
+                let reached = hist[i - 1..].iter().sum::<usize>();
+                eprintln!(
+                    "{prefix}\tcond\ti={i}\taccepted={accepted}\treached={reached}\tp={:.6}",
+                    accepted as f64 / reached as f64,
+                );
+            }
+            let phases: Vec<_> = cycles
+                .iter()
+                .map(|c| {
+                    let measured = c.draft + c.verify + c.accept + c.truncate + c.rebuild;
+                    [
+                        c.draft,
+                        c.verify,
+                        c.accept,
+                        c.truncate,
+                        c.rebuild,
+                        c.total,
+                        c.total.saturating_sub(measured),
+                    ]
+                })
+                .collect();
+            for (i, phase) in ["draft", "verify", "accept", "truncate", "rebuild", "total", "other"]
+                .iter()
+                .enumerate()
+            {
+                let (mean, median) = mean_median(phases.iter().map(|p| p[i].as_secs_f64() * 1e3));
+                eprintln!("{prefix}\tphase\t{phase}\tmean_ms={mean:.3}\tmedian_ms={median:.3}");
+            }
+            let draft_step = mean_median(
+                cycles
+                    .iter()
+                    .map(|c| c.draft.as_secs_f64() * 1e3 / c.depth.max(1) as f64),
+            )
+            .0;
+            let rebuild_step = mean_median(
+                cycles
+                    .iter()
+                    .filter(|c| c.accepted > 0)
+                    .map(|c| c.rebuild.as_secs_f64() * 1e3 / c.accepted as f64),
+            )
+            .0;
+            eprintln!(
+                "{prefix}\tmtp\tdraft_mean_ms_per_step={draft_step:.3}\trebuild_mean_ms_per_step={rebuild_step:.3}"
+            );
+            for k in 0..=depth {
+                let group: Vec<_> = cycles.iter().filter(|c| c.accepted == k).collect();
+                let verify = mean_median(group.iter().map(|c| c.verify.as_secs_f64() * 1e3)).0;
+                let accept = mean_median(group.iter().map(|c| c.accept.as_secs_f64() * 1e3)).0;
+                eprintln!(
+                    "{prefix}\tverify_by_k\tk={k}\tcycles={}\tverify_mean_ms={verify:.3}\taccept_mean_ms={accept:.3}",
+                    group.len(),
+                );
+            }
+        }
     }
     Ok(())
 }
