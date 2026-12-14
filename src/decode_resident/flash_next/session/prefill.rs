@@ -851,6 +851,8 @@ impl FlashNextSession {
                                 gathered: &mut self.gathered,
                                 dims: self.indexer_dims,
                                 #[cfg(test)]
+                                skip_index_topk: false,
+                                #[cfg(test)]
                                 forced: None,
                             }),
                             base + r,

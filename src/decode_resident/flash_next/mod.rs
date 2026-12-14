@@ -7,10 +7,13 @@
 mod attention;
 mod encoders;
 mod hc;
+mod index_topk;
 mod kernels;
 mod ple;
 #[cfg(feature = "devtools")]
 mod profile;
+#[cfg(all(test, feature = "devtools"))]
+mod profile_long;
 mod qsa_rows;
 mod session;
 mod speculative;

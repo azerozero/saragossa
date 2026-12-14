@@ -2701,6 +2701,301 @@ fn flash_next_index_topk_matches_cpu_selection() -> Result<()> {
     Ok(())
 }
 
+/// Check prefix/remaining directly: selection alone can hide a wrong threshold
+/// when every score is kept. Sparse bins cross local, SIMD and half-row edges.
+#[test]
+fn flash_next_index_topk_decode_merge_matches_serial_scan() -> Result<()> {
+    use crate::metal_backend::{read_u32_buffer, EncoderEndGuard};
+
+    let Some(executor) = executor()? else {
+        eprintln!("skipping decode top-k merge exactness: no Metal device");
+        return Ok(());
+    };
+    let device = executor.device();
+    let kernels = FlashNextKernels::new(device)?;
+    let queue = device.new_command_queue();
+    for (shift, prefix) in [(21_u32, 0), (10, 0x3f80_0000), (0, 0x3f80_4000)] {
+        let bins = if shift == 0 { 1024 } else { 2048 };
+        for groups in [1_usize, 29, 113, 256] {
+            let mut partials = vec![0_u32; groups * 2048];
+            let mut histogram = vec![0_u32; bins];
+            for group in 0..groups {
+                for bin in [
+                    0,
+                    1,
+                    2,
+                    31,
+                    32,
+                    63,
+                    64,
+                    bins / 2 - 1,
+                    bins / 2,
+                    bins - 65,
+                    bins - 64,
+                    bins - 33,
+                    bins - 32,
+                    bins - 3,
+                    bins - 2,
+                    bins - 1,
+                ] {
+                    let n = ((group + bin) % 4) as u32;
+                    partials[group * 2048 + bin] = n;
+                    histogram[bin] += n;
+                }
+                // The last digit must ignore the stale upper half of every row.
+                partials[group * 2048 + bins..(group + 1) * 2048].fill(u32::MAX);
+            }
+            let total: u32 = histogram.iter().sum();
+            let mut quotas = vec![1, total];
+            let mut above = 0;
+            for &n in histogram.iter().rev() {
+                above += n;
+                if n != 0 {
+                    quotas.push(above);
+                    if above < total {
+                        quotas.push(above + 1);
+                    }
+                }
+            }
+            quotas.sort_unstable();
+            quotas.dedup();
+            let partials = device.new_buffer_with_data(
+                partials.as_ptr().cast(),
+                std::mem::size_of_val(partials.as_slice()) as u64,
+                MTLResourceOptions::StorageModeShared,
+            );
+            let command_buffer = queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(command_buffer.new_compute_command_encoder());
+            let encoder = guard.encoder();
+            encoder.set_compute_pipeline_state(&kernels.index_topk_decode_merge);
+            encoder.set_buffer(2, Some(&partials), 0);
+            let mut outputs = Vec::new();
+            for remaining in quotas {
+                let mut above = 0;
+                let mut expected = [u32::MAX; 2];
+                for (bin, &n) in histogram.iter().enumerate().rev() {
+                    if above + n >= remaining {
+                        expected = [prefix | ((bin as u32) << shift), remaining - above];
+                        break;
+                    }
+                    above += n;
+                }
+                // Shift 21 must ignore stale state; later shifts must use the
+                // saved quota, even when dims.y still contains the original keep.
+                let initial = if shift == 21 {
+                    [u32::MAX; 2]
+                } else {
+                    [prefix, remaining]
+                };
+                let state = device.new_buffer_with_data(
+                    initial.as_ptr().cast(),
+                    std::mem::size_of_val(&initial) as u64,
+                    MTLResourceOptions::StorageModeShared,
+                );
+                encoder.set_buffer(3, Some(&state), 0);
+                super::set_value(
+                    encoder,
+                    4,
+                    &[
+                        (groups * 1024) as u32,
+                        if shift == 21 { remaining } else { total },
+                        groups as u32,
+                        shift,
+                    ],
+                );
+                encoder.dispatch_thread_groups(
+                    metal::MTLSize::new(1, 1, 1),
+                    metal::MTLSize::new(1024, 1, 1),
+                );
+                outputs.push((remaining, expected, state));
+            }
+            guard.end();
+            commit_and_wait(command_buffer)?;
+            for (remaining, expected, state) in outputs {
+                assert_eq!(
+                    read_u32_buffer(&state, 2)?,
+                    expected,
+                    "shift={shift}, groups={groups}, remaining={remaining}, total={total}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Decode selection must retain the oracle's exact threshold, earliest ties and
+/// index order, including partial SIMD/groups, tie quotas spanning slices and
+/// scratch reused at new lengths and keep values.
+#[test]
+fn flash_next_index_topk_decode_b_matches_oracle() -> Result<()> {
+    use super::index_topk::{encode_topk, DecodeTopk, TopkScratch};
+    use crate::metal_backend::{read_u32_buffer, EncoderEndGuard};
+
+    let Some(executor) = executor()? else {
+        eprintln!("skipping decode top-k exactness: no Metal device");
+        return Ok(());
+    };
+    let kernels = FlashNextKernels::new(executor.device())?;
+    let capacity = 262_144;
+    let scratch = TopkScratch::new(executor.device(), capacity);
+    let scratch_bytes = scratch.partials.length() + scratch.state.length();
+    assert_eq!(scratch_bytes, 2_097_160);
+    assert_eq!(
+        scratch_bytes,
+        (TopkScratch::words(capacity) * std::mem::size_of::<u32>()) as u64,
+        "allocation must match the session budget, including aliased slice counts"
+    );
+    let queue = executor.device().new_command_queue();
+    let check = |case: &str, scores: &[f32], keep: usize| -> Result<()> {
+        let count = scores.len();
+        let scores = buffer(&executor, scores);
+        // Fresh sentinels detect missing writes and writes beyond keep.
+        let sentinel = vec![u32::MAX; keep + 16];
+        let outputs: [Buffer; 2] = std::array::from_fn(|_| {
+            executor.device().new_buffer_with_data(
+                sentinel.as_ptr().cast(),
+                std::mem::size_of_val(sentinel.as_slice()) as u64,
+                MTLResourceOptions::StorageModeShared,
+            )
+        });
+        let variants = [DecodeTopk::Oracle, DecodeTopk::B];
+        let command_buffer = queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(command_buffer.new_compute_command_encoder());
+        for (variant, selected) in variants.into_iter().zip(&outputs) {
+            encode_topk(
+                &kernels,
+                guard.encoder(),
+                &scores,
+                selected,
+                &scratch,
+                count,
+                keep,
+                variant,
+            );
+        }
+        guard.end();
+        commit_and_wait(command_buffer)?;
+        let want = read_u32_buffer(&outputs[0], keep + 16)?;
+        assert!(want[..keep].windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(want[..keep].iter().all(|&i| (i as usize) < count));
+        assert_eq!(&want[keep..], &sentinel[keep..]);
+        for (variant, output) in variants.into_iter().zip(&outputs).skip(1) {
+            let got = read_u32_buffer(output, keep + 16)?;
+            assert_eq!(
+                &got[keep..],
+                &sentinel[keep..],
+                "{variant:?} wrote past keep, {case}, count={count}, keep={keep}"
+            );
+            assert_eq!(got, want, "{variant:?}, {case}, count={count}, keep={keep}");
+        }
+        Ok(())
+    };
+    let mut rng = DeterministicF32::new(0x70_aabb);
+    // Descending and ascending lengths expose stale histogram/count rows/state.
+    // At capacity, slice prefixes span 256 groups. Short tails exercise inactive
+    // SIMD lanes, while all-kept cases require a write from every valid lane.
+    // The oracle compacts directly into the output across 1024-score slices;
+    // it has no 512/1024 keep limit, so 3000/3000 is supported too.
+    for (count, keep) in [
+        (262_144, 512),
+        (262_143, 1025),
+        (65_536, 512),
+        (28_750, 512),
+        (8192, 512),
+        (2053, 512),
+        (513, 512),
+        (512, 512),
+        (33, 32),
+        (7, 3),
+        (1, 1),
+        (1025, 1),
+        (1024, 1024),
+        (1025, 1025),
+        (2048, 1024),
+        (2053, 100),
+        (4097, 1000),
+        (3000, 3000),
+        (1025, 512),
+        (28_750, 512),
+        (65_536, 512),
+        (262_144, 262_144),
+    ] {
+        let mut ties = vec![1.0; count];
+        if count > keep + 1 {
+            for i in (0..count).step_by(3) {
+                ties[i] = 0.25;
+            }
+        }
+        // Strictly greater scores span the whole input, even after the earliest
+        // threshold ties have been consumed. When above > 0, the last index
+        // must still be kept, including with a single strictly greater score.
+        let above = keep / 3;
+        for i in 0..above {
+            ties[count - 1 - i * (count - 1) / above] = 2.0;
+        }
+        let signed_zeros: Vec<f32> = (0..count)
+            .map(|i| if i % 3 == 0 { -0.0 } else { 0.0 })
+            .collect();
+        let mut zero_threshold = signed_zeros.clone();
+        if keep > 1 {
+            zero_threshold[count - 1] = 1.0;
+        }
+        if keep > 2 {
+            zero_threshold[count / 2] = 2.0;
+        }
+        // Cover all finite positive exponent/mantissa bits as well as the
+        // concentrated exponents produced by the real indexer.
+        let mut bits = 0x9137_421d_u32;
+        let random_bits = (0..count)
+            .map(|_| {
+                bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                f32::from_bits((bits & 0x7fff_ffff) % 0x7f80_0000)
+            })
+            .collect::<Vec<_>>();
+        for (case, scores) in [
+            ("random", rng.fill(count, 0.0, 3.0)),
+            ("random_bits", random_bits),
+            ("equal", vec![1.25; count]),
+            ("threshold_ties", ties),
+            ("zeros", vec![0.0; count]),
+            ("signed_zeros", signed_zeros),
+            ("zero_threshold", zero_threshold),
+        ] {
+            check(case, &scores, keep)?;
+        }
+    }
+    // T = 1, with 200 ties spread through each of four 1024-score slices.
+    // Five scores are > T, so keep=512 leaves r=507 of 800 ties: consume 200,
+    // then 200, then only 107 in the third slice and none in the fourth. Scores
+    // > T in the third/fourth slices and the final partial slice must survive.
+    let mut ties = vec![0.25; 4097];
+    for start in [0, 1024, 2048, 3072] {
+        for i in 0..200 {
+            ties[start + i * 5] = 1.0;
+        }
+        ties[start + 1023] = 2.0;
+    }
+    ties[4096] = 2.0;
+    // Also end the quota exactly at a slice boundary and consume every tie.
+    for keep in [6, 205, 405, 512, 805] {
+        check("threshold_ties_across_slices", &ties, keep)?;
+    }
+    // Empty slices must not advance either prefix. Nonzero counts cross SIMD
+    // lane/iteration boundaries in the scan of the preceding 256 slices.
+    let mut sparse_ties = vec![0.25; capacity];
+    for i in [
+        31, 32, 1023, 1024, 32_767, 32_768, 131_072, 261_120, 262_143,
+    ] {
+        sparse_ties[i] = 1.0;
+    }
+    sparse_ties[30_720] = 2.0;
+    sparse_ties[262_142] = 2.0;
+    for keep in [1, 2, 3, 7, 10, 11] {
+        check("sparse_threshold_ties_at_capacity", &sparse_ties, keep)?;
+    }
+    Ok(())
+}
+
 /// Resident QSA layer in the sparse regime, step by step against the CPU `qsa` over 200
 /// tokens with a reduced budget (16 blocks of 4: sparse from 68 visible tokens)
 /// and an indexer at real shapes (4 heads × 128, RoPE 64). Outputs within 1e-5;
@@ -2809,6 +3104,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
             (keep * 4) as u64,
             metal::MTLResourceOptions::StorageModeShared,
         ),
+        topk: super::index_topk::TopkScratch::new(executor.device(), tokens / compress + 1),
     };
     let mut kv = arena.full_attention_with_format(tokens, 4, 2, 128, KvFormat::F32, None)?;
     let mut gathered =
@@ -2840,6 +3136,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
                     compress,
                     keep,
                 },
+                skip_index_topk: false,
                 forced: None,
             }),
             t,
@@ -5228,7 +5525,7 @@ fn session_width(session: &FlashNextSession) -> usize {
     session.hc_width()
 }
 
-type DiagResult = std::result::Result<(), Box<dyn std::error::Error>>;
+pub(super) type DiagResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
 /// Expert sets `[layer][position]` and the logits of the evaluated rows.
 type RoutedRun = (Vec<Vec<Vec<usize>>>, Vec<f32>);
@@ -5260,8 +5557,8 @@ fn write_f32(path: &std::path::Path, values: &[f32], ids: &[usize]) -> DiagResul
 }
 
 /// Reads the comma-separated token ids named by `SARAGOSSA_QWEN4_DIAG_IDS`.
-fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
-    let path = std::env::var_os("SARAGOSSA_QWEN4_DIAG_IDS")
+pub(super) fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let path = crate::runtime_flags::env_var_os("SARAGOSSA_QWEN4_DIAG_IDS")
         .ok_or("SARAGOSSA_QWEN4_DIAG_IDS is not set")?;
     let mut ids = Vec::new();
     for item in std::fs::read_to_string(path)?.split(',') {
