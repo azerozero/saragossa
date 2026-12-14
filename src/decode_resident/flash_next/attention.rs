@@ -169,6 +169,7 @@ pub(crate) fn encode_qsa(
         1,
         [&scratch.q_gate, &scratch.k_raw, &scratch.v],
         qk,
+        false,
     )?;
     encode_qsa_core(
         arena, kernels, executor, encoder, kv, weights, scratch, dims, sparse, position,
@@ -192,24 +193,29 @@ pub(crate) fn encode_qsa_projections(
     rows: usize,
     [q_gate, k, v]: [&BufferRef; 3],
     qk: Option<(&MetalLinearWeightBuffers, &BufferRef)>,
+    share_bf16_input: bool,
 ) -> Result<()> {
-    for (weight, target) in [
+    let projections = [
         (&weights.q_proj, q_gate),
         (&weights.k_proj, k),
         (&weights.v_proj, v),
     ]
     .into_iter()
-    .chain(qk)
-    {
-        executor.encode_matmul_weight_buffers(
-            encoder,
-            x,
-            rows,
-            dims.hidden,
-            weight,
-            target,
-            true,
-        )?;
+    .chain(qk);
+    if share_bf16_input {
+        executor.encode_shared_input_projections(encoder, x, rows, dims.hidden, projections)?;
+    } else {
+        for (weight, target) in projections {
+            executor.encode_matmul_weight_buffers(
+                encoder,
+                x,
+                rows,
+                dims.hidden,
+                weight,
+                target,
+                true,
+            )?;
+        }
     }
     post_dispatch_barrier(encoder);
     Ok(())

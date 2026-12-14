@@ -303,6 +303,26 @@ fn na_exact_encode_matches_f64() -> Result<()> {
 }
 
 #[test]
+fn qwen4_in_proj_selects_tiled_na_in_fast_scope() -> Result<()> {
+    let Some(executor) = test_executor()? else {
+        return Ok(());
+    };
+    if executor.na_gemm_coop_qb_tiled.is_none() {
+        return Ok(());
+    }
+    let select = || executor.select_resident_affine_matmul_kernel(1024, 2048, 12288, 64, 8, false);
+    with_row_exact_matmuls(|| {
+        assert_eq!(select(), AffineMatmulKernel::QmmNaExact);
+        assert_eq!(
+            with_fast_matmuls(true, select),
+            AffineMatmulKernel::QmmNaFusedTiledU8
+        );
+        assert_eq!(select(), AffineMatmulKernel::QmmNaExact);
+    });
+    Ok(())
+}
+
+#[test]
 fn na_exact_flag_forces_or_leaves_the_row_prefill_default() {
     use super::flags::parse_na_exact;
     assert_eq!(parse_na_exact(Some("b")), Some(Some('b')));

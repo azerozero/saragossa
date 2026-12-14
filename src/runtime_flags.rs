@@ -25,6 +25,37 @@ pub(crate) fn qwen4_verify_batched_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_VERIFY_BATCHED", true))
 }
 
+/// Opt-in non-exact projections and grouped routed experts in Flash-Next row prefill.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_prefill_fast() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_PREFILL_FAST_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        qwen4_prefill_fast_value(env_var("SARAGOSSA_QWEN4_PREFILL_FAST").as_deref())
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_prefill_fast_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(false)
+}
+
+#[test]
+fn qwen4_prefill_fast_defaults_off() {
+    assert!(!qwen4_prefill_fast_value(None));
+    assert!(!qwen4_prefill_fast_value(Some("0")));
+    assert!(!qwen4_prefill_fast_value(Some("invalid")));
+    assert!(qwen4_prefill_fast_value(Some("1")));
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
+}
+
 // NOTE: set by `serve` (multi-model) to force resident linear-attn
 // regardless of the env frozen by OnceLock; ported from decoder/flags.rs
 // during the module extraction (rebase serve × tangle-quickwins).
@@ -1329,6 +1360,7 @@ thread_local! {
     // Per thread: the tests compare the fused and historical paths in
     // parallel (`OnceLock` cannot be set in the test process).
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static ROPE_APPEND_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static TTS_TALKER_FUSED_KERNELS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

@@ -423,6 +423,59 @@ impl MetalExecutor {
         weights.coop_compatible() && self.routed_coop_pipelines_ready(&weights.stacked)
     }
 
+    fn shared_rows_coop_tile_m(
+        &self,
+        weights: &MetalMoeSharedWeights,
+        rows: usize,
+        top_k: usize,
+        skip_gemm: bool,
+    ) -> usize {
+        let experts = weights.stacked.gate.experts;
+        if !skip_gemm
+            && coop_tiled_route_enabled(rows, top_k, experts, crate::RouterScore::Softmax)
+            && self.routed_coop_tiled_ready(&weights.stacked)
+        {
+            MOE_COOP_TILED_BM
+        } else {
+            MOE_COOP_TILE_M
+        }
+    }
+
+    /// Cache keys (label and bytes) beyond the regular shared MoE row buffers.
+    pub(crate) fn shared_rows_coop_scratch_keys(
+        &self,
+        weights: &MetalMoeSharedWeights,
+        rows: usize,
+        top_k: usize,
+        keys: &mut std::collections::HashSet<(&'static str, u64)>,
+    ) {
+        if !self.shared_rows_coop_ready(weights) {
+            return;
+        }
+        let skip_gemm = crate::runtime_flags::moe_coop_skip_gemm();
+        let tile = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm) as u64;
+        let experts = weights.stacked.gate.experts as u64;
+        let slots = (rows as u64).saturating_mul(top_k as u64);
+        let tiles = slots.div_ceil(tile).saturating_add(experts);
+        let padded = tiles.saturating_mul(tile);
+        let activations = padded.saturating_mul(weights.stacked.gate.out_dim as u64);
+        for label in [
+            "moe_coop_counts",
+            "moe_coop_padded_offset",
+            "moe_coop_cursor",
+        ] {
+            keys.insert((label, experts.saturating_mul(4)));
+        }
+        keys.insert(("moe_coop_tile_expert", tiles.saturating_mul(4)));
+        keys.insert(("moe_coop_perm", padded.saturating_mul(4)));
+        keys.insert(("moe_coop_h2b", activations.saturating_mul(2)));
+        if skip_gemm || !moe_coop_fused_swiglu_enabled() {
+            for label in ["moe_coop_go", "moe_coop_uo", "moe_coop_h2"] {
+                keys.insert((label, activations.saturating_mul(4)));
+            }
+        }
+    }
+
     /// Returns true if all the pipelines of the routed coop path exist for
     /// this quantization. The grouped kernels require MPP (macOS 26): without
     /// them, the caller keeps the gather qmv path instead of failing.
@@ -727,6 +780,7 @@ impl MetalExecutor {
         in_dim: usize,
         weights: &MetalMoeSharedWeights,
         top_k: usize,
+        use_verify_row_topk: bool,
     ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
         let experts = shape.expert_count;
@@ -746,18 +800,12 @@ impl MetalExecutor {
         )?;
 
         let skip_gemm = crate::runtime_flags::moe_coop_skip_gemm();
-        let tiled = !skip_gemm
-            && coop_tiled_route_enabled(rows, top_k, experts, crate::RouterScore::Softmax)
-            && self.routed_coop_tiled_ready(&weights.stacked);
+        let tile_m = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm);
+        let tiled = tile_m == MOE_COOP_TILED_BM;
         #[cfg(test)]
         if tiled {
             MOE_COOP_TILED_TRACE.with(|trace| trace.set(trace.get() + 1));
         }
-        let tile_m = if tiled {
-            MOE_COOP_TILED_BM
-        } else {
-            MOE_COOP_TILE_M
-        };
         // Worst case without readback: at most one partial tile per expert.
         let max_tiles = total.div_ceil(tile_m) + experts;
         let max_m = checked_len(max_tiles, tile_m, "moe coop max_m")?;
@@ -768,17 +816,10 @@ impl MetalExecutor {
         let cursor = self.private_u32_buffer(experts, "moe_coop_cursor")?;
         let tile_expert = self.private_u32_buffer(max_tiles, "moe_coop_tile_expert")?;
         let perm = self.private_u32_buffer(max_m, "moe_coop_perm")?;
-        // Padded scratch (worst-case size). FUSED gather/scatter → neither a_padded nor down_res.
-        let gate_out =
-            self.private_f32_buffer(checked_len(max_m, inter, "moe coop go")?, "moe_coop_go")?;
-        let up_out =
-            self.private_f32_buffer(checked_len(max_m, inter, "moe coop uo")?, "moe_coop_uo")?;
-        let hidden2 =
-            self.private_f32_buffer(checked_len(max_m, inter, "moe coop h2")?, "moe_coop_h2")?;
-        let hidden2_bf16 =
-            self.private_bf16_buffer(checked_len(max_m, inter, "moe coop h2b")?, "moe_coop_h2b")?;
+        let swn = checked_len(max_m, inter, "moe coop swiglu")?;
+        let hidden2_bf16 = self.private_bf16_buffer(swn, "moe_coop_h2b")?;
 
-        // Routeur + top-k.
+        // Router and row-major top-k.
         let router_out = self.encode_matmul_weight_buffers(
             encoder,
             input_buffer,
@@ -793,7 +834,13 @@ impl MetalExecutor {
                 "coop MoE router outputs {router_out}, expected {experts}"
             )));
         }
-        self.encode_topk_softmax_rows(
+        let select = if use_verify_row_topk {
+            Self::encode_topk_softmax_verify_rows
+        } else {
+            Self::encode_topk_softmax_rows
+        };
+        select(
+            self,
             encoder,
             &scratch.router,
             &scratch.indices,
@@ -822,11 +869,7 @@ impl MetalExecutor {
         // DIAGNOSTIC perf: SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM skips the 3 grouped GEMMs
         // (WRONG output) → the delta vs the full version = the cost of the routed GEMM.
         let fused_swiglu = !skip_gemm && moe_coop_fused_swiglu_enabled();
-        if skip_gemm {
-            // Zero gate/up (0.0f32 = 0u32) to avoid denormals that skew the timing.
-            self.encode_moe_g_fill(encoder, &gate_out, checked_len(max_m, inter, "skip go")?, 0)?;
-            self.encode_moe_g_fill(encoder, &up_out, checked_len(max_m, inter, "skip uo")?, 0)?;
-        } else if fused_swiglu {
+        if fused_swiglu {
             self.encode_coop_qb_grouped_gate_up_swiglu(
                 encoder,
                 input_buffer,
@@ -842,33 +885,31 @@ impl MetalExecutor {
                 tiled,
             )?;
         } else {
-            self.encode_coop_qb_grouped_gather(
-                encoder,
-                input_buffer,
-                &weights.stacked.gate,
-                &gate_out,
-                &tile_expert,
-                &perm,
-                max_m,
-                inter,
-                hidden,
-                top_k,
-            )?;
-            self.encode_coop_qb_grouped_gather(
-                encoder,
-                input_buffer,
-                &weights.stacked.up,
-                &up_out,
-                &tile_expert,
-                &perm,
-                max_m,
-                inter,
-                hidden,
-                top_k,
-            )?;
-        }
-        let swn = checked_len(max_m, inter, "moe coop swiglu")?;
-        if !fused_swiglu {
+            let gate_out = self.private_f32_buffer(swn, "moe_coop_go")?;
+            let up_out = self.private_f32_buffer(swn, "moe_coop_uo")?;
+            let hidden2 = self.private_f32_buffer(swn, "moe_coop_h2")?;
+            if skip_gemm {
+                self.encode_moe_g_fill(encoder, &gate_out, swn, 0)?;
+                self.encode_moe_g_fill(encoder, &up_out, swn, 0)?;
+            } else {
+                for (weight, out) in [
+                    (&weights.stacked.gate, &gate_out),
+                    (&weights.stacked.up, &up_out),
+                ] {
+                    self.encode_coop_qb_grouped_gather(
+                        encoder,
+                        input_buffer,
+                        weight,
+                        out,
+                        &tile_expert,
+                        &perm,
+                        max_m,
+                        inter,
+                        hidden,
+                        top_k,
+                    )?;
+                }
+            }
             encoder.set_compute_pipeline_state(&self.swiglu_f32);
             encoder.set_buffer(0, Some(&gate_out), 0);
             encoder.set_buffer(1, Some(&up_out), 0);
@@ -1024,6 +1065,7 @@ impl MetalExecutor {
             in_dim,
             weights,
             top_k,
+            false,
         )?;
         guard.end();
         set_commit_label("moe_coop");

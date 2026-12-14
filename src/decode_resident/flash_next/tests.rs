@@ -5622,23 +5622,59 @@ fn qwen4_routing_proof() -> DiagResult {
     Ok(())
 }
 
+fn prefill_diag_session(dir: &std::path::Path, capacity: usize) -> Result<FlashNextSession> {
+    let mut ckpt = crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint::open(dir)?;
+    ckpt.config.mtp_layers = 0;
+    FlashNextSession::open(ckpt, capacity, Some(&crate::MemoryGuard::process()))
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return Ok(());
+    };
+    const PREFIX: usize = 2048;
+    const STEPS: usize = 8;
+    let prompt: Vec<_> = (0..256).cycle().take(PREFIX + 1).collect();
+    for fast in [false, true] {
+        crate::runtime_flags::with_qwen4_prefill_fast(fast, || -> DiagResult {
+            let mut session = prefill_diag_session(&dir, PREFIX + STEPS)?;
+            session.prefill_with_rows(&prompt[..PREFIX], 1024)?;
+            // The final prompt id seeds the first step, as in greedy_qwen4_ids.
+            let mut input = prompt[PREFIX];
+            for step in 0..STEPS {
+                let output = session.step(input, true, false)?;
+                let logits = output.logits.ok_or("missing logits")?;
+                assert!(
+                    !logits.is_empty() && logits.iter().all(|v| v.is_finite()),
+                    "fast={fast}, step={step}"
+                );
+                input = output.argmax as usize;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Row prefill identity on real weights: for each chunk size in
 /// `SARAGOSSA_QWEN4_PREFILL_ROWS_LIST` (default 2,4,8,16,32,256), the state after
 /// `prefill_with_rows` on the sequence minus its last id is compared bit for
 /// bit with the token-by-token replay, then the logits of a step on the last
 /// id. Prints the result per chunk size and fails on any difference. The
-/// exact NA GEMM and dense Steel attention (row prefill defaults, gated by
-/// K2) are turned off here: identity holds for the row-exact kernels only.
+/// exact NA GEMM, dense Steel attention and FAST are disabled for this oracle.
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DIAG_IDS"]
 fn qwen4_prefill_rows_match_replay() -> DiagResult {
-    crate::metal_backend::with_na_exact_variant(None, || {
-        super::qsa_rows::with_qsa_dense_steel(false, qwen4_prefill_rows_match_replay_off)
+    crate::runtime_flags::with_qwen4_prefill_fast(false, || {
+        crate::metal_backend::with_na_exact_variant(None, || {
+            super::qsa_rows::with_qsa_dense_steel(false, qwen4_prefill_rows_match_replay_off)
+        })
     })
 }
 
 fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
-    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
         return Ok(());
     };
@@ -5649,15 +5685,7 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
         .map(|s| s.trim().parse())
         .collect::<std::result::Result<_, _>>()?;
     let (&last, prefix) = ids.split_last().ok_or("empty sequence")?;
-    let open = || -> std::result::Result<FlashNextSession, Box<dyn std::error::Error>> {
-        let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
-        ckpt.config.mtp_layers = 0;
-        Ok(FlashNextSession::open(
-            ckpt,
-            ids.len(),
-            Some(&crate::MemoryGuard::process()),
-        )?)
-    };
+    let open = || prefill_diag_session(&dir, ids.len());
     let mut reference = open()?;
     let started = std::time::Instant::now();
     reference.prefill_with_rows(prefix, 1)?;

@@ -147,6 +147,13 @@ rows, 3 ABBA blocks per size:
 The 128 greedy ids after the prompt were identical with the flag on and off,
 at both sizes.
 
+`SARAGOSSA_QWEN4_PREFILL_FAST=1` also enables grouped routed MoE where
+available. For prefill chunks of at least two rows it uses ordinary matmul
+selection for the DeltaNet input and output projections and the QSA q/gate,
+k, v, indexer qk and output projections. This non-exact mode defaults to
+off. Set it before the first row prefill. The measurements above cover
+`SARAGOSSA_QWEN4_PREFILL_COOP=1` alone.
+
 ## Default: dense QSA rows on the Steel kernel
 
 On by default; `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it. It is **not

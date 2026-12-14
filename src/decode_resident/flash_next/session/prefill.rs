@@ -21,7 +21,10 @@ use super::super::ple::{encode_ple_at, stage_rows};
 use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
-use crate::metal_backend::{commit_and_wait_with, post_dispatch_barrier, write_f32_buffer};
+use crate::metal_backend::{
+    commit_and_wait_with, post_dispatch_barrier, with_fast_matmuls, write_f32_buffer,
+    MetalLinearAttnResidentPairWeights, MetalLinearWeightBuffers,
+};
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
 use crate::{InferError, Result};
@@ -172,14 +175,66 @@ impl RowBuffers {
 
 impl FlashNextSession {
     /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
-    /// [`EXECUTOR_ROW_BYTES`] per row.
-    fn row_prefill_bytes(&self, rows: usize) -> u64 {
-        row_buffers_bytes(
+    /// [`EXECUTOR_ROW_BYTES`] per row, plus any fast-path scratch.
+    fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> u64 {
+        let base = row_buffers_bytes(
             &self.ckpt.config,
             self.capacity,
             rows,
             self.ple_state.bytes.length(),
-        ) + rows as u64 * EXECUTOR_ROW_BYTES
+        ) + rows as u64 * EXECUTOR_ROW_BYTES;
+        if rows < 2 || !crate::runtime_flags::qwen4_prefill_fast() {
+            return base;
+        }
+        // The executor keeps one allocation per label and length across layers
+        // and chunks. A one-row tail goes through replay.
+        let mut scratch = std::collections::HashSet::new();
+        with_fast_matmuls(true, || {
+            for batch in [rows, tokens % rows].into_iter().filter(|&n| n >= 2) {
+                for layer in &self.weights.layers {
+                    let mut projection = |weight: &MetalLinearWeightBuffers, prefer_fast| {
+                        if let Some(key) =
+                            self.executor
+                                .affine_lhs_scratch_key(weight, batch, prefer_fast)
+                        {
+                            scratch.insert(key);
+                        }
+                    };
+                    match &layer.mixer {
+                        MixerWeights::Linear(w) => {
+                            // Flash-Next loads the beta/gate weights as dense f32.
+                            match &w.qkv_z {
+                                MetalLinearAttnResidentPairWeights::Concat(weight) => {
+                                    projection(weight, false)
+                                }
+                                MetalLinearAttnResidentPairWeights::Split { first, second } => {
+                                    projection(first, false);
+                                    projection(second, false);
+                                }
+                            }
+                            projection(&w.out_proj, false);
+                        }
+                        MixerWeights::Full(w) => {
+                            for weight in [&w.q_proj, &w.k_proj, &w.v_proj, &w.o_proj] {
+                                projection(weight, true);
+                            }
+                            if let Some(indexer) = &w.indexer {
+                                projection(&indexer.qk_proj, true);
+                            }
+                        }
+                    }
+                    self.executor.shared_rows_coop_scratch_keys(
+                        &layer.moe,
+                        batch,
+                        self.ckpt.config.top_k,
+                        &mut scratch,
+                    );
+                }
+            }
+        });
+        scratch
+            .into_iter()
+            .fold(base, |total, (_, bytes)| total.saturating_add(bytes))
     }
 
     /// Largest chunk from `rows` down to 16 whose [`Self::row_prefill_bytes`]
@@ -188,17 +243,17 @@ impl FlashNextSession {
     /// # Errors
     ///
     /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either.
-    fn guarded_prefill_rows(&self, mut rows: usize) -> Result<usize> {
+    fn guarded_prefill_rows(&self, mut rows: usize, tokens: usize) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
         while rows > 16
             && guard
-                .check_allocation(self.row_prefill_bytes(rows))
+                .check_allocation(self.row_prefill_bytes(rows, tokens))
                 .is_err()
         {
             rows /= 2;
         }
         guard
-            .check_allocation(self.row_prefill_bytes(rows))
+            .check_allocation(self.row_prefill_bytes(rows, tokens))
             .map_err(InferError::MemoryGuard)?;
         Ok(rows)
     }
@@ -286,7 +341,7 @@ impl FlashNextSession {
         }
         // A smaller chunk under memory pressure changes the bits only where the
         // exact NA applies (chunks of 32 rows or more), within K2.
-        let rows = self.guarded_prefill_rows(rows.min(tokens.len().max(1)))?;
+        let rows = self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len())?;
         let buffers = self.row_buffers(rows);
         let chunks: Vec<&[usize]> = tokens.chunks(rows).collect();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
@@ -567,6 +622,7 @@ impl FlashNextSession {
     ) -> Result<usize> {
         let c = &self.ckpt.config;
         let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
+        let fast = verify.is_none() && rows >= 2 && crate::runtime_flags::qwen4_prefill_fast();
         let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
         let mut cur = 0_usize;
@@ -648,21 +704,25 @@ impl FlashNextSession {
                     {
                         #[cfg(feature = "devtools")]
                         let mut stages = encoders.stage_hook(Brick::DeltaNet);
-                        self.executor
-                            .encode_linear_attn_resident_dense_buffers_rows(
-                                encoder,
-                                &buffers.x,
-                                None,
-                                &buffers.branch,
-                                rows,
-                                w,
-                                state,
-                                captures.as_deref(),
-                                self.linear_spec,
-                                self.linear_dims,
-                                #[cfg(feature = "devtools")]
-                                stages.as_mut().map(|hook| hook as &mut _),
-                            )?;
+                        // Only the input and output projections select matmuls here.
+                        // The conv, scan and gates dispatch their own kernels.
+                        with_fast_matmuls(fast, || {
+                            self.executor
+                                .encode_linear_attn_resident_dense_buffers_rows(
+                                    encoder,
+                                    &buffers.x,
+                                    None,
+                                    &buffers.branch,
+                                    rows,
+                                    w,
+                                    state,
+                                    captures.as_deref(),
+                                    self.linear_spec,
+                                    self.linear_dims,
+                                    #[cfg(feature = "devtools")]
+                                    stages.as_mut().map(|hook| hook as &mut _),
+                                )
+                        })?;
                     }
                     // A sub-step hook may have ended the original encoder.
                     #[cfg(feature = "devtools")]
@@ -680,16 +740,19 @@ impl FlashNextSession {
                     // all rows; the causal core stays per row, at its own
                     // position, on the decode scratch (one copy in and out).
                     let [q_gate, k, v, qk, gated] = &buffers.qsa;
-                    encode_qsa_projections(
-                        &self.executor,
-                        encoder,
-                        w,
-                        self.qsa_dims,
-                        &buffers.x,
-                        rows,
-                        [q_gate, k, v],
-                        Some((&indexer.qk_proj, qk)),
-                    )?;
+                    with_fast_matmuls(fast, || {
+                        encode_qsa_projections(
+                            &self.executor,
+                            encoder,
+                            w,
+                            self.qsa_dims,
+                            &buffers.x,
+                            rows,
+                            [q_gate, k, v],
+                            Some((&indexer.qk_proj, qk)),
+                            fast,
+                        )
+                    })?;
                     if let Some(verify) = verify {
                         let d = self.indexer_dims.head_dim;
                         let stride = (self.indexer_dims.heads + 1) * d;
@@ -803,15 +866,17 @@ impl FlashNextSession {
                     }
                     #[cfg(feature = "devtools")]
                     let encoder = encoders.at_stage(Brick::Qsa, "out_proj")?;
-                    encode_qsa_output(
-                        &self.executor,
-                        encoder,
-                        w,
-                        self.qsa_dims,
-                        gated,
-                        rows,
-                        &buffers.branch,
-                    )?;
+                    with_fast_matmuls(fast, || {
+                        encode_qsa_output(
+                            &self.executor,
+                            encoder,
+                            w,
+                            self.qsa_dims,
+                            gated,
+                            rows,
+                            &buffers.branch,
+                        )
+                    })?;
                     full_index += 1;
                 }
                 _ => {
@@ -842,8 +907,8 @@ impl FlashNextSession {
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
             }
-            let cooperative =
-                prefill_coop_enabled() && self.executor.shared_rows_coop_ready(&layer.moe);
+            let cooperative = (fast || prefill_coop_enabled())
+                && self.executor.shared_rows_coop_ready(&layer.moe);
             #[cfg(feature = "devtools")]
             let encoder = {
                 // Match the backend's first stage so merged paths do not
@@ -871,6 +936,7 @@ impl FlashNextSession {
                     hidden,
                     &layer.moe,
                     top_k,
+                    fast && crate::runtime_flags::moe_verify_tail_level() != 0,
                 )?;
             } else {
                 #[cfg(feature = "devtools")]

@@ -3425,7 +3425,7 @@ fn qmm_na_fused_tiled_u4_x4_matches_f32_reference() -> Result<()> {
             let out_buf = executor.uncached_f32_buffer(batch * out_dim, "x4_out")?;
             let command_buffer = executor.queue.new_command_buffer();
             let encoder = command_buffer.new_compute_command_encoder();
-            executor.dispatch_affine_qmm_na_fused_tiled_u4(
+            executor.dispatch_affine_qmm_na_tiled_gs64(
                 encoder,
                 pso,
                 &lhs_buf,
