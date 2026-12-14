@@ -181,8 +181,23 @@ mod tests {
             Err(error) => return Err(error),
         };
         let (rows, capacity, width) = (2539, 2540, 8);
+        let missing = || {
+            let requests = [rows, capacity].map(|n| {
+                ScratchBufferKey::current("test_rows", n * width, MetalBufferElement::F32)
+            });
+            executor.missing_scratch_bytes(&requests.into())
+        };
+        let short_bytes = (rows * width * 4) as u64;
+        let cold_bytes = short_bytes + (capacity * width * 4) as u64;
+        assert_eq!(missing()?, cold_bytes);
         let full = executor.private_f32_buffer(capacity * width, "test_rows")?;
+        assert_eq!(missing()?, short_bytes, "short chunk needs its own entry");
         let _guard = enter_scratch_row_capacity(rows, capacity);
+        assert_eq!(missing()?, 0, "both requests can reuse the full entry");
+        {
+            let _slot = install_scratch_namespace(1);
+            assert_eq!(missing()?, cold_bytes, "another stream owns the entry");
+        }
         let (entries, _) = executor.scratch_buffer_stats()?;
         let short = executor.private_f32_buffer(rows * width, "test_rows")?;
         assert_eq!(short.as_ptr(), full.as_ptr(), "full chunk entry reused");

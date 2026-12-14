@@ -2166,6 +2166,7 @@ impl MetalExecutor {
                                 hidden_dim,
                                 &weights,
                                 top_k,
+                                false,
                             )
                         },
                     )

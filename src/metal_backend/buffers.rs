@@ -1130,23 +1130,13 @@ impl MetalExecutor {
         label: &'static str,
         options: MTLResourceOptions,
     ) -> Result<metal::Buffer> {
-        let namespace = current_scratch_namespace();
-        let engine = current_scratch_engine();
+        let requested = ScratchBufferKey::current(label, len, element);
         let mut buffers = self
             .scratch_buffers
             .lock()
             .map_err(|_| InferError::Metal(format!("Metal scratch cache poisoned: {label}")))?;
-        let key_for = |len| ScratchBufferKey {
-            label,
-            len,
-            element,
-            namespace,
-            engine,
-        };
-        let len = scratch_len_for_rows(len, |rounded| {
-            buffers.entries.contains_key(&key_for(rounded))
-        });
-        let key = key_for(len);
+        let key = buffers.resolved_key(requested);
+        let len = key.len;
         let last_used = buffers.next_use();
         if let Some(entry) = buffers.entries.get_mut(&key) {
             entry.last_used = last_used;
@@ -1184,6 +1174,24 @@ impl MetalExecutor {
             },
         );
         Ok(buffer)
+    }
+
+    /// Bytes the allocator would add for these requests. A larger entry covers
+    /// a request when the current row capacity allows reusing it.
+    pub(crate) fn missing_scratch_bytes(
+        &self,
+        requests: &std::collections::HashSet<ScratchBufferKey>,
+    ) -> Result<u64> {
+        let buffers = self
+            .scratch_buffers
+            .lock()
+            .map_err(|_| InferError::Metal("Metal scratch cache poisoned".to_string()))?;
+        Ok(requests
+            .iter()
+            .copied()
+            .filter(|&key| !buffers.entries.contains_key(&buffers.resolved_key(key)))
+            .map(ScratchBufferKey::bytes)
+            .fold(0, u64::saturating_add))
     }
 
     pub(crate) fn scratch_buffer_stats(&self) -> Result<(usize, u64)> {

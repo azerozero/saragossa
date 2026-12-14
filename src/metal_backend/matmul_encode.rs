@@ -4,6 +4,9 @@ use super::matmul_select::AffineMatmulKernel;
 use super::*;
 
 const MATMUL_ROW_TG_WIDTH: u64 = 256;
+const TILED_U8_LHS: &str = "qmm_na_fused_tiled_lhs_bf16";
+const TILED_LOW_BIT_LHS: &str = "qmm_na_fused_tiled_u4_lhs_bf16";
+const QB_U8_LHS: &str = "qmm_na_qb_lhs_bf16";
 
 #[cfg(test)]
 thread_local! {
@@ -20,6 +23,135 @@ thread_local! {
     reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
+    fn affine_projection_kernel(
+        &self,
+        weight: &MetalLinearWeightBuffers,
+        rows: usize,
+        prefer_fast_affine: bool,
+    ) -> Option<AffineMatmulKernel> {
+        let MetalLinearWeightBuffers::AffineQuantized {
+            in_dim,
+            out_dim,
+            bits,
+            group_size,
+            packed_offset,
+            scales_offset,
+            biases_offset,
+            ..
+        } = *weight
+        else {
+            return None;
+        };
+        Some(
+            self.select_resident_affine_matmul_kernel(
+                rows,
+                in_dim,
+                out_dim,
+                group_size,
+                bits,
+                prefer_fast_affine,
+            )
+            .with_offsets(packed_offset, scales_offset, biases_offset),
+        )
+    }
+
+    /// Cache key of the bf16 conversion a resident affine
+    /// projection would allocate under the current matmul selection.
+    pub(crate) fn affine_lhs_scratch_key(
+        &self,
+        weight: &MetalLinearWeightBuffers,
+        rows: usize,
+        prefer_fast_affine: bool,
+    ) -> Option<ScratchBufferKey> {
+        let in_dim = self.linear_weight_in_dim(weight);
+        let label = match self.affine_projection_kernel(weight, rows, prefer_fast_affine)? {
+            AffineMatmulKernel::QmmNaFusedTiledU8 => TILED_U8_LHS,
+            AffineMatmulKernel::QmmNaFusedTiledU4
+                if in_dim.min(self.linear_weight_out_dim(weight)) >= QMM_NA_U4_DEFAULT_MIN_DIM =>
+            {
+                TILED_LOW_BIT_LHS
+            }
+            AffineMatmulKernel::QmmNaFusedTiledU4Align64
+            | AffineMatmulKernel::QmmNaFusedTiledUb => TILED_LOW_BIT_LHS,
+            AffineMatmulKernel::QmmNaU8Gs128 => QB_U8_LHS,
+            _ => return None,
+        };
+        Some(ScratchBufferKey::current(
+            label,
+            rows.saturating_mul(in_dim),
+            MetalBufferElement::Bf16,
+        ))
+    }
+
+    /// All projections read the same unchanged f32 rows. The tiled u8 gs64
+    /// kernel accepts the prepared bf16 input with the common tiled bindings.
+    pub(crate) fn encode_shared_input_projections<'a>(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        projections: impl Iterator<Item = (&'a MetalLinearWeightBuffers, &'a BufferRef)>,
+    ) -> Result<()> {
+        let mut converted = None;
+        for (weight, output) in projections {
+            match (weight, self.na_gemm_coop_qb_tiled.as_ref()) {
+                (
+                    MetalLinearWeightBuffers::AffineQuantized {
+                        packed,
+                        packed_offset,
+                        scales,
+                        scales_offset,
+                        biases,
+                        biases_offset,
+                        in_dim: weight_in,
+                        out_dim,
+                        group_size: FAST_QMV_GROUP_SIZE,
+                        ..
+                    },
+                    Some(pso),
+                ) if *weight_in == in_dim
+                    && self.affine_projection_kernel(weight, rows, true)
+                        == Some(AffineMatmulKernel::QmmNaFusedTiledU8) =>
+                {
+                    let lhs = match &mut converted {
+                        Some(lhs) => lhs,
+                        slot @ None => {
+                            let len = checked_len(rows, in_dim, "shared projection lhs")?;
+                            let buffer = self.private_bf16_buffer(len, TILED_U8_LHS)?;
+                            self.encode_f32_to_bf16(encoder, input, &buffer, len)?;
+                            slot.insert(buffer)
+                        }
+                    };
+                    self.dispatch_affine_qmm_na_tiled_gs64(
+                        encoder,
+                        pso,
+                        lhs,
+                        packed,
+                        *packed_offset,
+                        scales,
+                        *scales_offset,
+                        biases,
+                        *biases_offset,
+                        output,
+                        rows,
+                        in_dim,
+                        *out_dim,
+                        "gemm_nax_coop_qb_tiled",
+                        "qmm_na_fused_tiled_u8_gs64",
+                        8,
+                    )?;
+                }
+                _ => {
+                    self.encode_matmul_weight_buffers(
+                        encoder, input, rows, in_dim, weight, output, true,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn qmm_na_fused_tiled_available(&self, group_size: usize) -> bool {
         match group_size {
             FAST_QMV_GROUP_SIZE => self.na_gemm_coop_qb_tiled.is_some(),
@@ -303,7 +435,7 @@ impl MetalExecutor {
         };
         let pso = pso.ok_or_else(|| InferError::Config(format!("{label}: NA indisponible")))?;
         let lhs_len = checked_len(batch, in_dim, "qmm na fused-tiled lhs")?;
-        let lhs_bf16 = self.private_bf16_buffer(lhs_len, "qmm_na_fused_tiled_lhs_bf16")?;
+        let lhs_bf16 = self.private_bf16_buffer(lhs_len, TILED_U8_LHS)?;
         self.encode_f32_to_bf16(encoder, lhs_buffer, &lhs_bf16, lhs_len)?;
         // `uint3` takes 16 bytes in MSL: Metal validation rejects 12.
         let mnk = [
@@ -380,7 +512,7 @@ impl MetalExecutor {
             let pso = pso.ok_or_else(|| InferError::Config(format!("{name}: NA indisponible")))?;
             #[cfg(test)]
             super::flags::count_qmm_na_u4_x3_dispatch();
-            return self.dispatch_affine_qmm_na_fused_tiled_u4(
+            return self.dispatch_affine_qmm_na_tiled_gs64(
                 encoder,
                 pso,
                 lhs_buffer,
@@ -778,7 +910,7 @@ impl MetalExecutor {
             MTLSize::new(width * 4, 1, 1),
         );
         post_dispatch_barrier_buffer(encoder, &hidden_bf16);
-        self.dispatch_affine_qmm_na_fused_tiled_u4(
+        self.dispatch_affine_qmm_na_tiled_gs64(
             encoder,
             down_pso,
             &hidden_bf16,
@@ -892,9 +1024,9 @@ impl MetalExecutor {
         let pso =
             pipeline.ok_or_else(|| InferError::Config(format!("{label}: NA indisponible")))?;
         let lhs_len = checked_len(batch, in_dim, "qmm na fused-tiled u4 lhs")?;
-        let lhs_bf16 = self.private_bf16_buffer(lhs_len, "qmm_na_fused_tiled_u4_lhs_bf16")?;
+        let lhs_bf16 = self.private_bf16_buffer(lhs_len, TILED_LOW_BIT_LHS)?;
         self.encode_f32_to_bf16(encoder, lhs_buffer, &lhs_bf16, lhs_len)?;
-        self.dispatch_affine_qmm_na_fused_tiled_u4(
+        self.dispatch_affine_qmm_na_tiled_gs64(
             encoder,
             pso,
             &lhs_bf16,
@@ -914,8 +1046,8 @@ impl MetalExecutor {
         )
     }
 
-    /// Dispatch of the tiled u4 GEMM: bf16 lhs, or f32 for the x3 variant.
-    pub(super) fn dispatch_affine_qmm_na_fused_tiled_u4(
+    /// Tiled gs64 GEMM with its prepared input (f32 for the u4 x3/x4 variants).
+    pub(super) fn dispatch_affine_qmm_na_tiled_gs64(
         &self,
         encoder: &ComputeCommandEncoderRef,
         pso: &ComputePipelineState,
@@ -1009,7 +1141,7 @@ impl MetalExecutor {
         };
         let pso = pso.ok_or_else(|| InferError::Config(format!("{label}: NA indisponible")))?;
         let lhs_len = checked_len(batch, in_dim, "qmm na qb lhs")?;
-        let lhs_bf16 = self.private_bf16_buffer(lhs_len, "qmm_na_qb_lhs_bf16")?;
+        let lhs_bf16 = self.private_bf16_buffer(lhs_len, QB_U8_LHS)?;
         self.encode_f32_to_bf16(encoder, lhs_buffer, &lhs_bf16, lhs_len)?;
         let mnk = [
             checked_u32(batch, "qmm na qb batch")?,

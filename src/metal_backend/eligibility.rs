@@ -1162,17 +1162,30 @@ thread_local! {
 /// `SARAGOSSA_RUST_NA_EXACT=off` restores the bit identity with the replay
 /// when dense Steel is also disabled (`SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0`).
 pub(crate) fn with_row_exact_matmuls<R>(encode: impl FnOnce() -> R) -> R {
+    with_row_exact_scope(true, encode)
+}
+
+/// Temporarily use ordinary matmul selection for opt-in prefill projections.
+pub(crate) fn with_fast_matmuls<R>(enabled: bool, encode: impl FnOnce() -> R) -> R {
+    if enabled {
+        with_row_exact_scope(false, encode)
+    } else {
+        encode()
+    }
+}
+
+fn with_row_exact_scope<R>(exact: bool, encode: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
             ROW_EXACT.with(|on| on.set(self.0));
         }
     }
-    let _restore = Restore(ROW_EXACT.with(|on| on.replace(true)));
+    let _restore = Restore(ROW_EXACT.with(|on| on.replace(exact)));
     encode()
 }
 
-/// True inside [`with_row_exact_matmuls`].
+/// True while row-exact matmul selection is active on this thread.
 pub(crate) fn row_exact_scope() -> bool {
     ROW_EXACT.with(Cell::get)
 }
@@ -1252,6 +1265,23 @@ fn row_exact_scope_drops_batch_dependent_kernels_and_restores() {
     // Restored on unwind too.
     let unwound = std::panic::catch_unwind(|| with_row_exact_matmuls(|| panic!("unwind")));
     assert!(unwound.is_err());
+    assert!(!row_exact_scope());
+}
+
+#[test]
+fn fast_matmul_scope_restores_row_exact_on_return_and_unwind() {
+    with_row_exact_matmuls(|| {
+        with_fast_matmuls(false, || assert!(row_exact_scope()));
+        with_fast_matmuls(true, || {
+            assert!(!row_exact_scope());
+            with_row_exact_matmuls(|| assert!(row_exact_scope()));
+            assert!(!row_exact_scope());
+        });
+        assert!(row_exact_scope());
+        let unwound = std::panic::catch_unwind(|| with_fast_matmuls(true, || panic!("unwind")));
+        assert!(unwound.is_err());
+        assert!(row_exact_scope());
+    });
     assert!(!row_exact_scope());
 }
 

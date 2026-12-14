@@ -172,7 +172,7 @@ use self::core::*;
 pub(crate) use self::eligibility::dflash_skinny_bf16;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use self::eligibility::install_qmm_skinny_bf16_scope;
-pub(crate) use self::eligibility::{row_exact_scope, with_row_exact_matmuls};
+pub(crate) use self::eligibility::{row_exact_scope, with_fast_matmuls, with_row_exact_matmuls};
 pub(crate) use self::flags::resident_concurrent_enabled;
 #[cfg(test)]
 pub(crate) use self::flags::with_na_exact_variant;
@@ -1136,7 +1136,7 @@ enum AffineWeightPart {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct ScratchBufferKey {
+pub(crate) struct ScratchBufferKey {
     label: &'static str,
     len: usize,
     element: MetalBufferElement,
@@ -1145,6 +1145,27 @@ struct ScratchBufferKey {
     namespace: u64,
     /// Serve engine (`--engines`): 0 outside multi-engine.
     engine: u32,
+}
+
+impl ScratchBufferKey {
+    fn current(label: &'static str, len: usize, element: MetalBufferElement) -> Self {
+        Self {
+            label,
+            len,
+            element,
+            namespace: current_scratch_namespace(),
+            engine: current_scratch_engine(),
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        let width = match self.element {
+            MetalBufferElement::U8 => 1,
+            MetalBufferElement::Bf16 => 2,
+            MetalBufferElement::F32 | MetalBufferElement::U32 => 4,
+        };
+        (self.len as u64).saturating_mul(width)
+    }
 }
 
 #[derive(Debug)]
@@ -1161,6 +1182,13 @@ struct ScratchBufferCache {
 }
 
 impl ScratchBufferCache {
+    fn resolved_key(&self, key: ScratchBufferKey) -> ScratchBufferKey {
+        let len = scratch_len_for_rows(key.len, |len| {
+            self.entries.contains_key(&ScratchBufferKey { len, ..key })
+        });
+        ScratchBufferKey { len, ..key }
+    }
+
     fn next_use(&mut self) -> u64 {
         self.clock = self.clock.saturating_add(1);
         self.clock

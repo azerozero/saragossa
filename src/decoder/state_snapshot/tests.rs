@@ -869,7 +869,7 @@ fn content_identity_covers_shards_auxiliaries_and_sidecars() {
 fn diagnostic_ablations_disable_reads_writes_and_hashing() {
     let flags: Vec<_> = SNAPSHOT_ABLATION_FLAGS
         .iter()
-        .zip(["0", "", "full_layer", "1", "true"])
+        .zip(["1", "true", "full_layer", "1", "true"])
         .flat_map(|(flag, value)| {
             [
                 (flag.to_string(), value),
