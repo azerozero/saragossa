@@ -201,6 +201,23 @@ thread_local! {
         std::cell::Cell::new(crate::runtime_flags::DutyDebt::default());
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Command buffers of this thread: (time `duty_pause` saw it complete,
+    /// GPU busy ns). Normally only throttled ones; the timing test also
+    /// measures an unthrottled baseline.
+    static DUTY_TRACE: std::cell::RefCell<Vec<(std::time::Instant, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static TRACE_UNTHROTTLED_DUTY: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Takes and clears this thread's command buffer trace.
+#[cfg(test)]
+pub(crate) fn take_duty_trace() -> Vec<(std::time::Instant, u64)> {
+    DUTY_TRACE.with(|trace| trace.take())
+}
+
 /// Monotonic debt clock, in ns since the first throttled command buffer.
 fn duty_clock_ns() -> u64 {
     static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
@@ -208,9 +225,11 @@ fn duty_clock_ns() -> u64 {
     u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Sleeps `busy * (100 / share - 1)` after a completed command buffer, carrying
-/// debt and overshoot credit. Setting changes and serve wakes clear the debt
-/// so long prefill pauses do not delay cancellation, disconnect or relay drain.
+/// Completes `busy * 100 / share` of wall time since the previous pause
+/// ended, or sleeps `busy * (100 / share - 1)` without a recent reference,
+/// carrying debt and overshoot credit. Setting changes and serve wakes clear
+/// the debt so long prefill pauses do not delay cancellation, disconnect or
+/// relay drain.
 pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
     use crate::runtime_flags::{
         duty_request_interrupted, duty_sleep_with, duty_wake_epoch, effective_gpu_share,
@@ -221,21 +240,32 @@ pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
     let generation = gpu_share_generation();
     let share = effective_gpu_share();
     if share >= 100 {
+        #[cfg(test)]
+        if TRACE_UNTHROTTLED_DUTY.get() {
+            let busy = command_buffer_gpu_ns(command_buffer);
+            DUTY_TRACE.with(|trace| {
+                trace.borrow_mut().push((std::time::Instant::now(), busy));
+            });
+        }
         DUTY_DEBT.set(crate::runtime_flags::DutyDebt::default());
         return;
     }
     let wake = duty_wake_epoch();
     let busy = command_buffer_gpu_ns(command_buffer);
+    #[cfg(test)]
+    DUTY_TRACE.with(|trace| trace.borrow_mut().push((std::time::Instant::now(), busy)));
     let mut duty = DUTY_DEBT.get();
-    let due = duty.plan(duty_clock_ns(), generation, busy, share);
-    let started = std::time::Instant::now();
+    let started = duty_clock_ns();
+    let due = duty.plan(started, generation, busy, share);
     let interrupted = duty_sleep_with(due, std::thread::sleep, || {
         gpu_share_generation() != generation
             || duty_wake_epoch() != wake
             || duty_request_interrupted()
     });
-    let slept = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    duty.settle(duty_clock_ns(), slept, interrupted);
+    // The same clock dates the end of the sleep: the next plan credits the
+    // wall time from here (GPU busy plus CPU idle).
+    let settled = duty_clock_ns();
+    duty.settle(settled, settled.saturating_sub(started), interrupted);
     DUTY_DEBT.set(duty);
 }
 

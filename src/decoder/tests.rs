@@ -6636,12 +6636,19 @@ fn mtp_fixed_depths_match_ar_synthetic() -> Result<()> {
     })
 }
 
+/// Serializes the tests that set the process-wide GPU share.
+#[cfg(gpu_metal)]
+static GPU_SHARE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// `--gpu-share` throttling: the greedy output (AR and MTP D2) is that of the
 /// unthrottled path, only the time changes.
 #[cfg(gpu_metal)]
 #[test]
 #[ignore = "Metal device required, synthetic data"]
 fn gpu_share_keeps_greedy_output_synthetic() -> Result<()> {
+    let _serial = GPU_SHARE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -6694,6 +6701,111 @@ fn gpu_share_keeps_greedy_output_synthetic() -> Result<()> {
         "the share must switch during the generation ({during})"
     );
     assert_eq!(toggled?, normal, "the hot switch must not change any token");
+    Ok(())
+}
+
+/// A throttle that starts after the pipelined decode is engaged (auto-yield,
+/// background class) holds: achieved duty (GPU busy / wall over the
+/// throttled command buffers) near the share, tokens unchanged.
+#[cfg(gpu_metal)]
+#[test]
+#[ignore = "Metal device required, synthetic data, timing"]
+fn gpu_share_drop_mid_pipeline_holds_duty_synthetic() -> Result<()> {
+    let _serial = GPU_SHARE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::set_gpu_duty_share(100);
+            crate::metal_backend::TRACE_UNTHROTTLED_DUTY.set(false);
+            super::resident::PIPELINE_SHARE_DROP.set(None);
+        }
+    }
+    let _reset = Reset;
+    crate::set_gpu_duty_share(100);
+    // The tiny MTP fixture is CPU-bound at window 1. Larger projections and
+    // a longer attention context make both duty targets reachable without
+    // adding layers (which would also add CPU encoding work).
+    let config = CausalDecoderConfig {
+        num_attention_heads: 16,
+        num_key_value_heads: 2,
+        head_dim: Some(256),
+        rope_theta: Some(10_000_000.0),
+        attn_output_gate: true,
+        ..CausalDecoderConfig::default()
+    };
+    let weights = resident_bf16_qwen_weights(97, 4096, true)?;
+    let model = CausalDecoder::from_tensors(weights, config)?.with_metal_runtime()?;
+    let prompt: Vec<usize> = (0..8193).map(|i| (i * 31 + 7) % 97).collect();
+    let options = GenerationOptions::default();
+    const TOKENS: usize = 256;
+    let achieved_duty = |trace: &[(Instant, u64)]| {
+        assert!(trace.len() >= 32, "only {} command buffers", trace.len());
+        let busy: u64 = trace.iter().skip(1).map(|(_, busy)| busy).sum();
+        let wall = trace[trace.len() - 1]
+            .0
+            .duration_since(trace[0].0)
+            .as_nanos() as f64;
+        busy as f64 / wall
+    };
+    model.clear_prefix_cache();
+    let reference = model.generate_greedy_cached_with_options(&prompt, TOKENS, &options)?;
+    // The callback path disables pipelining: measure the natural duty with
+    // exactly one command buffer in flight, at share 100, excluding setup.
+    let state = model.prefill_prompt_state_uncached(&prompt)?;
+    crate::metal_backend::take_duty_trace();
+    let natural = model.generate_greedy_timed_from_prompt_state_with_options_and_callback(
+        state,
+        Duration::ZERO,
+        TOKENS,
+        &options,
+        |_| {
+            crate::metal_backend::TRACE_UNTHROTTLED_DUTY.set(true);
+            true
+        },
+    );
+    crate::metal_backend::TRACE_UNTHROTTLED_DUTY.set(false);
+    let trace = crate::metal_backend::take_duty_trace();
+    assert_eq!(natural?.tokens, reference, "sequential tokens changed");
+    assert_eq!(
+        trace.len(),
+        TOKENS - 1,
+        "one command buffer per decode step"
+    );
+    let natural_duty = achieved_duty(&trace);
+    eprintln!("natural duty (one command buffer in flight): {natural_duty:.3}");
+    assert!(
+        natural_duty > 0.60,
+        "fixture must reach both targets: natural duty {natural_duty:.3}"
+    );
+    for share in [25_u8, 50] {
+        crate::set_gpu_duty_share(100);
+        model.clear_prefix_cache();
+        crate::metal_backend::take_duty_trace();
+        // The share drops once the pipeline is engaged (decided at 100) and
+        // its window is full.
+        super::resident::PIPELINE_SHARE_DROP.set(Some((8, share)));
+        let tokens = model.generate_greedy_cached_with_options(&prompt, TOKENS, &options);
+        super::resident::PIPELINE_SHARE_DROP.set(None);
+        let trace = crate::metal_backend::take_duty_trace();
+        assert_eq!(tokens?, reference, "share {share}: tokens changed");
+        assert!(
+            trace.len() >= 32,
+            "share {share}: {} throttled",
+            trace.len()
+        );
+        let duty = achieved_duty(&trace);
+        let target = f64::from(share) / 100.0;
+        eprintln!(
+            "share {share}: achieved duty {duty:.3} over {} command buffers",
+            trace.len()
+        );
+        assert!(
+            (duty - target).abs() <= 0.03,
+            "share {share}: achieved duty {duty:.3}, target {target:.2}"
+        );
+    }
     Ok(())
 }
 

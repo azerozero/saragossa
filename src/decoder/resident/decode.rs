@@ -6,6 +6,10 @@ use super::types::*;
 thread_local! {
     // Per thread: parallel tests do not count each other.
     static REFERENCE_PREFILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `(tokens, share)`: the pipelined decode sets the duty share once it has
+    /// produced `tokens` tokens (a throttle arriving mid-pipeline).
+    pub(crate) static PIPELINE_SHARE_DROP: std::cell::Cell<Option<(usize, u8)>> =
+        const { std::cell::Cell::new(None) };
     static REFERENCE_INITIAL_PROJECTIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
     /// Steps encoded by the full resident decode, without per-op fallback.
@@ -324,8 +328,8 @@ impl CausalDecoder {
         let mut stopped = false;
         let mut draining = false;
         while generated.len() < max_new_tokens && !stopped {
-            while !draining && enqueued < decode_limit && inflight.len() < RESIDENT_PIPELINE_WINDOW
-            {
+            let window = resident_pipeline_window(crate::runtime_flags::effective_gpu_share());
+            while !draining && enqueued < decode_limit && inflight.len() < window {
                 let slot = enqueued % RESIDENT_PIPELINE_WINDOW;
                 let output_index = cache
                     .resident
@@ -362,6 +366,12 @@ impl CausalDecoder {
                 break;
             };
             crate::metal_backend::wait_for_completion(&step.command_buffer)?;
+            #[cfg(test)]
+            if let Some((at, share)) = PIPELINE_SHARE_DROP.get() {
+                if generated.len() == at {
+                    crate::set_gpu_duty_share(share);
+                }
+            }
             let raw = crate::metal_backend::read_u32_buffer(&step.index, 1)?
                 .into_iter()
                 .next()
