@@ -447,6 +447,7 @@ impl MetalExecutor {
         weights: &MetalMoeSharedWeights,
         rows: usize,
         top_k: usize,
+        fast_router: bool,
         keys: &mut std::collections::HashSet<ScratchBufferKey>,
     ) {
         if !self.shared_rows_coop_ready(weights) {
@@ -477,6 +478,7 @@ impl MetalExecutor {
                 insert(label, activations, MetalBufferElement::F32);
             }
         }
+        self.linear_by_quant_shape_scratch_keys(&weights.router, rows, fast_router, keys);
     }
 
     /// Returns true if all the pipelines of the routed coop path exist for
@@ -764,6 +766,10 @@ impl MetalExecutor {
 
     /// Encodes shared-expert MoE prefill, routed experts on tensor cores (port of
     /// `gather_qmm`), into the caller's encoder.
+    /// With a devtools stage hook, split only at complete dispatch groups;
+    /// without it, retain the caller's encoder and command stream.
+    /// `fast_router` opts only Flash-Next FAST row prefill's router into the
+    /// shared GEMM. Shared-expert projections always keep the current matmuls.
     ///
     /// # Errors
     ///
@@ -772,9 +778,12 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "hot MoE encoder: buffers, dimensions and weights stay aligned with the Metal bindings"
     )]
-    pub(crate) fn encode_moe_shared_rows_coop(
+    // NOTE: The named lifetime binds the devtools stage hook; other feature
+    // sets keep the single-encoder signature.
+    #[allow(clippy::needless_lifetimes)]
+    pub(crate) fn encode_moe_shared_rows_coop<'encoder>(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'encoder ComputeCommandEncoderRef,
         owned_buffers: &mut Vec<Buffer>,
         input_buffer: &BufferRef,
         residual: Option<&BufferRef>,
@@ -784,6 +793,8 @@ impl MetalExecutor {
         weights: &MetalMoeSharedWeights,
         top_k: usize,
         use_verify_row_topk: bool,
+        fast_router: bool,
+        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
         let experts = shape.expert_count;
@@ -823,13 +834,19 @@ impl MetalExecutor {
         let hidden2_bf16 = self.private_bf16_buffer(swn, "moe_coop_h2b")?;
 
         // Router and row-major top-k.
-        let router_out = self.encode_matmul_weight_buffers(
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
+        // NOTE: B3 keeps card 27's GEMM for the router only: the gs128 shared
+        // expert regressed. Confine the opt-in to this projection so the
+        // shared expert retains its previous kernels and dispatch count.
+        let router_out = self.encode_linear_by_quant_shape_or_fallback(
             encoder,
             input_buffer,
             rows,
             in_dim,
             &weights.router,
             &scratch.router,
+            fast_router,
             false,
         )?;
         if router_out != experts {
@@ -853,6 +870,8 @@ impl MetalExecutor {
             top_k,
         )?;
         // Grouping GPU : zero/sentinel → histogram → scan offsets → build perm.
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "grouping/offsets")?;
         self.encode_moe_g_fill(encoder, &counts, experts, 0)?;
         self.encode_moe_g_fill(encoder, &tile_expert, max_tiles, SENTINEL)?;
         self.encode_moe_g_fill(encoder, &perm, max_m, SENTINEL)?;
@@ -871,6 +890,8 @@ impl MetalExecutor {
         // down: GEMM + fused SCATTER (writes scratch.down[slot] via perm).
         // DIAGNOSTIC perf: SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM skips the 3 grouped GEMMs
         // (WRONG output) → the delta vs the full version = the cost of the routed GEMM.
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "gate/up")?;
         let fused_swiglu = !skip_gemm && moe_coop_fused_swiglu_enabled();
         if fused_swiglu {
             self.encode_coop_qb_grouped_gate_up_swiglu(
@@ -923,6 +944,8 @@ impl MetalExecutor {
             self.encode_f32_to_bf16(encoder, &hidden2, &hidden2_bf16, swn)?;
         }
         if !skip_gemm {
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "down")?;
             self.encode_coop_qb_grouped_scatter(
                 encoder,
                 &hidden2_bf16,
@@ -936,8 +959,10 @@ impl MetalExecutor {
                 tiled,
             )?;
         }
-        // Shared expert + combine (same encoder). DIAGNOSTIC: SKIP_SHARED skips
+        // Shared expert. DIAGNOSTIC: SKIP_SHARED skips
         // the 3 shared projections (per-token, qmv) → the delta = their cost.
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
         let skip_shared = crate::runtime_flags::moe_coop_skip_shared();
         let gate_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -998,6 +1023,8 @@ impl MetalExecutor {
                 return Err(InferError::Dimension(format!("shared down coop sort {sd}")));
             }
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
         match residual {
             Some(r) => self.encode_weighted_sum_add_grouped_topk(
                 encoder,
@@ -1069,6 +1096,9 @@ impl MetalExecutor {
             weights,
             top_k,
             false,
+            false,
+            #[cfg(feature = "devtools")]
+            None,
         )?;
         guard.end();
         set_commit_label("moe_coop");

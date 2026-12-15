@@ -2167,6 +2167,9 @@ impl MetalExecutor {
                                 &weights,
                                 top_k,
                                 false,
+                                false,
+                                #[cfg(feature = "devtools")]
+                                None,
                             )
                         },
                     )

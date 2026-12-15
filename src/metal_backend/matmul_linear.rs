@@ -87,6 +87,35 @@ impl MetalExecutor {
         prefer_fast_affine: bool,
     ) -> Result<usize> {
         let approximate = super::eligibility::fast_prefill_matmuls_active();
+        self.encode_linear_by_quant_shape_or_fallback(
+            encoder,
+            input,
+            rows,
+            in_dim,
+            weight,
+            output,
+            approximate,
+            prefer_fast_affine,
+        )
+    }
+
+    /// Opts one projection into NAX while preserving the caller's resident
+    /// selector when its quantization, shape or strict policy declines it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resident projection buffers, dimensions and numerical policy"
+    )]
+    pub(crate) fn encode_linear_by_quant_shape_or_fallback(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        approximate: bool,
+        prefer_fast_affine: bool,
+    ) -> Result<usize> {
         if self.encode_linear_by_quant_shape(
             encoder,
             input,
