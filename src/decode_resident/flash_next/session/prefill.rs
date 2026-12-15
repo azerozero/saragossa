@@ -58,6 +58,14 @@ macro_rules! row_stage {
 // down to 16 rows (`guarded_prefill_rows`).
 const DEFAULT_PREFILL_ROWS: usize = 1024;
 
+/// A completed chunk's pre-mixer residuals, base index and row count. Called
+/// outside the row matmul scope; must finish before the GPU buffer is reused.
+type ResidualVisitor<'a> =
+    dyn FnMut(&mut FlashNextSession, usize, usize, &Buffer) -> Result<()> + 'a;
+
+#[cfg(test)]
+type SeedInputs = Vec<(usize, Vec<u32>)>;
+
 /// Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1`: the routed experts of the row
 /// prefill run on the grouped bf16 NAX kernels instead of the row-exact gather
 /// (the shared expert keeps its matmul); without those kernels (no MPP) the
@@ -268,23 +276,36 @@ impl FlashNextSession {
     }
 
     /// Largest chunk from `rows` down to 16 whose [`Self::row_prefill_bytes`]
-    /// fits under the process memory guard.
+    /// plus the consumer's staging fits under the process memory guard. The
+    /// row buffers already budget both GPU residuals, retained through MTP
+    /// seeding; only embeddings and buffer handles need additional storage.
     ///
     /// # Errors
     ///
     /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either,
     /// or a Metal error if the FAST scratch cache is poisoned.
-    fn guarded_prefill_rows(&self, mut rows: usize, tokens: usize) -> Result<usize> {
+    fn guarded_prefill_rows(
+        &self,
+        mut rows: usize,
+        tokens: usize,
+        extra_bytes: impl Fn(usize) -> u64,
+    ) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
         while rows > 16
             && guard
-                .check_allocation(self.row_prefill_bytes(rows, tokens)?)
+                .check_allocation(
+                    self.row_prefill_bytes(rows, tokens)?
+                        .saturating_add(extra_bytes(rows)),
+                )
                 .is_err()
         {
             rows /= 2;
         }
         guard
-            .check_allocation(self.row_prefill_bytes(rows, tokens)?)
+            .check_allocation(
+                self.row_prefill_bytes(rows, tokens)?
+                    .saturating_add(extra_bytes(rows)),
+            )
             .map_err(InferError::MemoryGuard)?;
         Ok(rows)
     }
@@ -364,15 +385,118 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::prefill`].
     pub(crate) fn prefill_with_rows(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
+        self.prefill_with_residuals(tokens, rows, None)
+    }
+
+    /// Prefills all but the last prompt token and seeds the MTP history with
+    /// `(h[j - 1], prompt[j])`. The last token is left to the existing verify
+    /// step, which produces the pending token and the cycle's trunk residual.
+    /// The guarded row buffers retain the chunk's pre-mixer residuals on the
+    /// GPU until one state-only MTP submission has consumed all its pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns prefill or MTP errors, an empty prompt or nonempty session error.
+    /// A partial seed invalidates the session; a new generation must reset it.
+    pub(crate) fn prefill_mtp(&mut self, prompt: &[usize]) -> Result<()> {
+        self.prefill_mtp_with_rows(
+            prompt,
+            prefill_rows(),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn prefill_mtp_with_rows(
+        &mut self,
+        prompt: &[usize],
+        rows: usize,
+        #[cfg(test)] mut seed_inputs: Option<&mut SeedInputs>,
+    ) -> Result<()> {
+        self.refuse_poisoned()?;
+        self.refuse_pending()?;
+        let (_, prefix) = prompt
+            .split_last()
+            .ok_or_else(|| InferError::Config("empty MTP prompt".to_string()))?;
+        if self.position != 0 || self.mtp_rows() != Some(0) {
+            return Err(InferError::Config(
+                "MTP prefill requires an empty trunk and MTP history".to_string(),
+            ));
+        }
+        if prompt.len() > self.capacity || prompt.iter().any(|&t| t >= self.ckpt.config.vocab) {
+            return Err(InferError::Config("invalid MTP prompt".to_string()));
+        }
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        let result = self.prefill_with_residuals(
+            prefix,
+            rows,
+            Some(&mut |session, base, count, residuals| {
+                let tokens = &prompt[base + 1..base + count + 1];
+                #[cfg(test)]
+                if let Some(inputs) = seed_inputs.as_mut() {
+                    let width = session.hc_dims.width();
+                    let h = crate::metal_backend::read_f32_buffer(residuals, count * width)?;
+                    inputs.extend(
+                        h.chunks_exact(width)
+                            .zip(tokens)
+                            .map(|(h, &token)| (token, h.iter().map(|x| x.to_bits()).collect())),
+                    );
+                }
+                // TODO: The card 31 review's alternative batches the input
+                // norms/FC and MTP HC, causal QSA/indexer and MoE across rows.
+                // Keep these per-step kernels until strict reductions, RoPE,
+                // causal visibility and pooling pass the state-bit oracles.
+                session.mtp_seed_chunk(residuals, tokens)
+            }),
+        );
+        if result.is_err() {
+            // The trunk may have committed a whole chunk while only a prefix
+            // of its MTP pairs committed. Do not expose that as resumable state.
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn prefill_with_residuals(
+        &mut self,
+        tokens: &[usize],
+        rows: usize,
+        mut visit: Option<&mut ResidualVisitor<'_>>,
+    ) -> Result<()> {
+        let seed = visit.is_some();
+        let embedding_bytes = (self.ckpt.config.hidden * std::mem::size_of::<f32>()) as u64;
+        let extra_bytes = |rows: usize| {
+            if seed {
+                // The GPU chunk residual is already in row_buffers_bytes (or
+                // self.h for replay), with no separate retained copy. Rebuild
+                // keeps one embedding slot and retained Buffer handle per row,
+                // plus one decoded host embedding while staging the chunk.
+                rows as u64 * (embedding_bytes + std::mem::size_of::<Buffer>() as u64)
+                    + embedding_bytes
+            } else {
+                0
+            }
+        };
         if rows <= 1 {
-            for &token in tokens {
+            if seed {
+                crate::memory_guard::process_memory_guard()
+                    .check_allocation(extra_bytes(1))
+                    .map_err(InferError::MemoryGuard)?;
+            }
+            for (j, &token) in tokens.iter().enumerate() {
                 self.replay(token)?;
+                if let Some(visit) = visit.as_deref_mut() {
+                    self.visit_replayed_residual(j, visit)?;
+                }
             }
             return Ok(());
         }
         // A smaller chunk under memory pressure changes the bits only where the
         // exact NA applies (chunks of 32 rows or more), within K2.
-        let rows = self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len())?;
+        let rows =
+            self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len(), extra_bytes)?;
         #[cfg(test)]
         {
             self.guarded_chunk_rows = rows;
@@ -388,15 +512,29 @@ impl FlashNextSession {
         for (i, chunk) in chunks.iter().enumerate() {
             if chunk.len() == 1 {
                 self.replay(chunk[0])?;
+                if let Some(visit) = visit.as_deref_mut() {
+                    self.visit_replayed_residual(i * rows, visit)?;
+                }
                 continue;
             }
             let next = chunks
                 .get(i + 1)
                 .filter(|next| next.len() > 1)
                 .map(|next| (*next, (i + 1) % 2));
-            self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next)?;
+            let cur = self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next)?;
+            if let Some(visit) = visit.as_deref_mut() {
+                visit(self, i * rows, chunk.len(), &buffers.h[cur])?;
+            }
         }
         Ok(())
+    }
+
+    fn visit_replayed_residual(&mut self, j: usize, visit: &mut ResidualVisitor<'_>) -> Result<()> {
+        // Each layer swaps twice (attention, MoE); PLE alone swaps once.
+        // replay leaves this pre-mixer residual intact, as does mtp_seed_chunk.
+        let cur = usize::from(self.ckpt.config.ple_layer < self.weights.layers.len());
+        let h = self.h[cur].clone();
+        visit(self, j, 1, &h)
     }
 
     /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE
@@ -443,7 +581,8 @@ impl FlashNextSession {
 
     /// Runs the chunk staged in `slot` (`tokens`, `context` already advanced
     /// over them) and stages `next` into its slot while the GPU runs; a
-    /// staging error is returned after this chunk completes.
+    /// staging error is returned after this chunk completes. Returns the
+    /// pre-mixer residual's ping-pong index, valid until the next chunk.
     fn prefill_chunk(
         &mut self,
         buffers: &RowBuffers,
@@ -451,7 +590,7 @@ impl FlashNextSession {
         tokens: &[usize],
         context: &mut NgramContext,
         next: Option<(&[usize], usize)>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let rows = tokens.len();
@@ -549,7 +688,8 @@ impl FlashNextSession {
         }
         self.ple_state.context = after_chunk;
         self.position = base.0 + rows;
-        staged
+        staged?;
+        encoded
     }
 
     /// Encodes the shared row trunk, then every row's final mixer and argmax.
@@ -1032,6 +1172,9 @@ impl FlashNextSession {
 fn fast_prefill_projections(rows: usize, verifying: bool) -> bool {
     !verifying && rows >= 2 && crate::runtime_flags::qwen4_prefill_fast()
 }
+
+#[cfg(test)]
+mod mtp_tests;
 
 #[cfg(test)]
 mod tests {

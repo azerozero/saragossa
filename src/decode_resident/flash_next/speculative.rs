@@ -153,8 +153,9 @@ pub(crate) fn generate_ar(
     Ok(out)
 }
 
-/// Greedy speculative decoding, depth `depth` (drafts per cycle, ≤ 7):
-/// same tokens as [`generate_ar`], bit for bit.
+/// Greedy speculative decoding, depth `depth` (drafts per cycle, ≤ 7).
+/// Flag-off matches [`generate_ar`] bit for bit; FAST uses the row trunk's
+/// prompt numerics before the same speculative cycles.
 ///
 /// # Errors
 ///
@@ -202,6 +203,15 @@ pub(crate) fn generate_speculative(
         decode: std::time::Duration::ZERO,
     };
     let mut started = std::time::Instant::now();
+    // FAST uses the ordinary row trunk on the prefix and seeds every MTP pair
+    // from its pre-mixer residuals. Keep the final prompt verify (and its timer)
+    // here; flag-off still executes the original one-token loop unchanged.
+    let prompt = if crate::runtime_flags::qwen4_prefill_fast() {
+        session.prefill_mtp(prompt)?;
+        &prompt[prompt.len() - 1..]
+    } else {
+        prompt
+    };
     for (j, &token) in prompt.iter().enumerate() {
         if let Some(h) = &h_prev {
             session.mtp_step(MtpInput::Host(h), token, false, false)?;

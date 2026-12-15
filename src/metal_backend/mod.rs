@@ -168,7 +168,9 @@ pub(crate) use self::byte_helpers::read_u16_buffer;
 #[cfg(any(feature = "tts", feature = "denoise"))]
 pub(crate) use self::byte_helpers::shared_f32_buffer;
 pub(crate) use self::byte_helpers::{read_f32_buffer, read_f32_buffer_at, read_u32_buffer};
-pub(crate) use self::byte_helpers::{write_f32_buffer, write_u16_buffer_at, write_u8_buffer};
+pub(crate) use self::byte_helpers::{
+    write_f32_buffer, write_f32_buffer_at, write_u16_buffer_at, write_u8_buffer,
+};
 use self::core::*;
 #[cfg(feature = "devtools")]
 pub(crate) use self::eligibility::dflash_skinny_bf16;
