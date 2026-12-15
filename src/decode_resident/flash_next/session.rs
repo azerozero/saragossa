@@ -319,6 +319,9 @@ pub(crate) struct FlashNextSession {
     /// Oracles: encoding failure injected at the given row of a verification.
     #[cfg(test)]
     pub(crate) fail_verify_row: Option<usize>,
+    /// Ceiling ablation: reuse stale QSA selection without encoding top-k.
+    #[cfg(test)]
+    pub(crate) skip_index_topk: bool,
     /// Oracles: MTP truncation without restoring the raw keys.
     #[cfg(test)]
     pub(crate) skip_mtp_raw_restore: bool,
@@ -383,7 +386,8 @@ pub(crate) fn session_state_bytes(c: &Qwen4ExpConfig, capacity: usize) -> u64 {
         + 2 * dense * kv_dim
         + (2 * c.indexer_heads + 1) * c.indexer_head_dim
         + blocks
-        + c.indexer_budget / c.indexer_compress;
+        + c.indexer_budget / c.indexer_compress
+        + super::index_topk::TopkScratch::words(capacity / c.indexer_compress);
     let executor = 4 * conv_dim + 6 * value_dim + 4 * c.linear_value_heads // DeltaNet
         + 2 * c.experts + 2 * c.top_k * (3 * c.moe_inter + c.hidden) // routed MoE
         + 3 * c.shared_inter + 2 * c.hidden // shared expert
@@ -665,6 +669,10 @@ impl FlashNextSession {
                     ((c.indexer_budget / c.indexer_compress) * std::mem::size_of::<u32>()) as u64,
                     MTLResourceOptions::StorageModeShared,
                 ),
+                topk: super::index_topk::TopkScratch::new(
+                    executor.device(),
+                    capacity / c.indexer_compress,
+                ),
             },
             indexer_dims: IndexerDims {
                 heads: c.indexer_heads,
@@ -718,6 +726,8 @@ impl FlashNextSession {
             verify_batched: None,
             #[cfg(test)]
             fail_verify_row: None,
+            #[cfg(test)]
+            skip_index_topk: false,
             #[cfg(test)]
             skip_mtp_raw_restore: false,
             #[cfg(test)]
@@ -1408,6 +1418,8 @@ impl FlashNextSession {
             &self.indexer_scratch.q,
             &self.indexer_scratch.scores,
             &self.indexer_scratch.selected,
+            &self.indexer_scratch.topk.partials,
+            &self.indexer_scratch.topk.state,
         ]
         .iter()
         .map(|b| b.length())
@@ -1527,6 +1539,25 @@ impl FlashNextSession {
     /// Position of the next token.
     pub(crate) fn position(&self) -> usize {
         self.position
+    }
+
+    /// Borrows the live trunk QSA caches and scratch for isolated kernel timings.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn qsa_profile_parts(&self) -> super::profile_long::QsaProfileParts<'_> {
+        super::profile_long::QsaProfileParts {
+            arena: &self.arena,
+            layers: self.states[..self.weights.layers.len()]
+                .iter()
+                .filter_map(|state| match state {
+                    LayerState::Full(full) => Some((&full.0, &full.1)),
+                    LayerState::Linear(_) => None,
+                })
+                .collect(),
+            scratch: &self.qsa_scratch,
+            indexer: &self.indexer_scratch,
+            dims: self.qsa_dims,
+            idx: self.indexer_dims,
+        }
     }
 
     /// Executor, kernels, lm_head and hidden width (row profile).
@@ -2302,6 +2333,7 @@ impl FlashNextSession {
         let mut owned = Vec::new();
         #[cfg(test)]
         let hooks = LayerHooks {
+            skip_index_topk: self.skip_index_topk,
             forced_selection: Some(&mut self.mtp_forced_selection),
             forced_routing: Some(&mut self.mtp_forced_routing),
             capture: Some(CaptureSlot {
@@ -2422,6 +2454,7 @@ impl FlashNextSession {
             }
             #[cfg(test)]
             let hooks = LayerHooks {
+                skip_index_topk: self.skip_index_topk,
                 forced_selection: self.forced_selection.get_mut(index),
                 forced_routing: self.forced_routing.get_mut(index),
                 capture: layers.then_some(CaptureSlot {
@@ -2572,6 +2605,7 @@ struct CaptureSlot<'s> {
 /// MoE) and captures.
 #[cfg(test)]
 struct LayerHooks<'s> {
+    skip_index_topk: bool,
     forced_selection: Option<&'s mut Option<Vec<u32>>>,
     forced_routing: Option<&'s mut Option<Vec<u32>>>,
     capture: Option<CaptureSlot<'s>>,
@@ -2600,6 +2634,7 @@ impl LayerEncoder<'_> {
     ) -> Result<()> {
         #[cfg(test)]
         let LayerHooks {
+            skip_index_topk,
             forced_selection,
             forced_routing,
             capture,
@@ -2650,6 +2685,8 @@ impl LayerEncoder<'_> {
                         scratch: self.indexer_scratch,
                         gathered,
                         dims: self.indexer_dims,
+                        #[cfg(test)]
+                        skip_index_topk,
                         #[cfg(test)]
                         forced: forced_selection.and_then(Option::take),
                     }),

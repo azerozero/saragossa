@@ -20,6 +20,7 @@ use metal::{Buffer, BufferRef, ComputeCommandEncoderRef};
 
 use metal::MTLSize;
 
+use super::index_topk::{encode_topk, DecodeTopk, TopkScratch};
 use super::kernels::FlashNextKernels;
 use super::set_value;
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
@@ -82,6 +83,8 @@ pub(crate) struct IndexerScratch {
     pub(crate) scores: Buffer,
     /// `[keep]` u32, kept blocks sorted.
     pub(crate) selected: Buffer,
+    /// Decode histogram rows and radix state, sized once for session capacity.
+    pub(super) topk: TopkScratch,
 }
 
 /// Sparse regime of a layer: indexer and compact gather KV.
@@ -91,6 +94,9 @@ pub(crate) struct QsaSparse<'a> {
     pub(crate) scratch: &'a IndexerScratch,
     pub(crate) gathered: &'a mut FullAttentionMetalState,
     pub(crate) dims: IndexerDims,
+    /// Ceiling ablation: leave `selected` untouched, including oracle overrides.
+    #[cfg(test)]
+    pub(crate) skip_index_topk: bool,
     /// Oracles: forced blocks instead of the top-k (CPU near-ties).
     #[cfg(test)]
     pub(crate) forced: Option<Vec<u32>>,
@@ -419,6 +425,8 @@ fn encode_indexer<'a>(
         gathered,
         dims: idx,
         #[cfg(test)]
+        skip_index_topk,
+        #[cfg(test)]
         forced,
     } = sparse;
     let d = idx.head_dim;
@@ -493,16 +501,25 @@ fn encode_indexer<'a>(
         MTLSize::new(256, 1, 1),
     );
     post_dispatch_barrier(encoder);
-    encoder.set_compute_pipeline_state(&kernels.index_topk);
-    encoder.set_buffer(0, Some(&scratch.scores), 0);
-    encoder.set_buffer(1, Some(&scratch.selected), 0);
-    set_value(encoder, 2, &[complete as u32, idx.keep as u32]);
-    crate::metal_backend::profile_dispatch();
-    encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(1024, 1, 1));
-    post_dispatch_barrier(encoder);
-    // Oracles: forced selection instead of the top-k (mutation).
-    #[cfg(test)]
-    {
+    #[cfg(not(test))]
+    let skip_index_topk = false;
+    if !skip_index_topk {
+        // Default after card 21 (exact, bit-identical selection to the oracle; decode
+        // 115k x1.058). The non-batched prefill fallback shares this core and this
+        // decode kernel; only batched QSA prefill keeps the rows twin.
+        let topk = DecodeTopk::B;
+        encode_topk(
+            kernels,
+            encoder,
+            &scratch.scores,
+            &scratch.selected,
+            &scratch.topk,
+            complete,
+            idx.keep,
+            topk,
+        );
+        // Oracles: forced selection instead of the top-k (mutation).
+        #[cfg(test)]
         if let Some(blocks) = forced {
             if blocks.len() != idx.keep || blocks.iter().any(|&b| b as usize >= complete) {
                 return Err(InferError::Dimension(format!(

@@ -898,6 +898,213 @@ kernel void flash_next_index_topk_rows_f32(
     index_topk_body(scores + row * dims.w, selected + row * keep, (dims.x + row) / dims.z, keep,
                     tid, lane, simd, hist, shared_state, scan_a, scan_b);
 }
+// Decode-only histogram update. Exponent skew (or all-equal inputs) must cost
+// one atomic per occupied SIMD bin, rather than one serialized atomic per lane.
+// Every lane participates, including inactive lanes in the last slice/prefix.
+static inline void decode_topk_hist_add(
+    threadgroup atomic_uint* hist, uint digit, bool active, uint lane
+) {
+    uint next = simd_min(active ? digit : 0xffffffffu);
+    while (next != 0xffffffffu) {
+        const uint n = simd_sum((active && digit == next) ? 1u : 0u);
+        if (lane == 0u) {
+            atomic_fetch_add_explicit(&hist[next], n, memory_order_relaxed);
+        }
+        active = active && digit != next;
+        next = simd_min(active ? digit : 0xffffffffu);
+    }
+}
+
+// Variant B: one 1024-score slice per group, 256 threads and 8 KiB of counters.
+// 11/11/10 bits need three histogram passes, without 65536-bin clears/partials.
+// Each SIMD contributes one atomic per occupied bin; each group then owns its
+// device row exclusively, so no device atomics or clearing dispatch are needed.
+// dims = (count, keep, groups, shift); partial rows always have stride 2048.
+kernel void flash_next_index_topk_decode_hist_f32(
+    device const float* scores [[buffer(0)]],
+    device uint* partials [[buffer(2)]],
+    device const uint* state [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[threadgroup_position_in_grid]]
+) {
+    threadgroup atomic_uint hist[2048];
+    const uint bins = dims.w == 0u ? 1024u : 2048u;
+    const uint prefix = dims.w == 21u ? 0u : state[0];
+    const uint mask = dims.w == 21u ? 0u : (dims.w == 10u ? 0xffe00000u : 0xfffffc00u);
+    for (uint bin = tid; bin < bins; bin += 256u) {
+        atomic_store_explicit(&hist[bin], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint offset = 0u; offset < 1024u; offset += 256u) {
+        const uint i = group * 1024u + offset + tid;
+        const uint bits = i < dims.x ? as_type<uint>(scores[i] + 0.0f) : 0u;
+        decode_topk_hist_add(hist, (bits >> dims.w) & (bins - 1u),
+                            i < dims.x && (bits & mask) == prefix, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint bin = tid; bin < bins; bin += 256u) {
+        partials[group * 2048u + bin] = atomic_load_explicit(&hist[bin], memory_order_relaxed);
+    }
+}
+
+// One 1024-thread group: each thread owns two adjacent bins (one for the last
+// digit). Threads and their local bins run highest first, so exclusive prefix
+// sums in this reversed order count values strictly above each bin.
+static inline uint2 decode_topk_merge(
+    device const uint* partials, device const uint* state, uint4 dims,
+    uint tid, uint lane, uint simd, threadgroup uint* sums, threadgroup uint* result
+) {
+    const uint bins = dims.w == 0u ? 1024u : 2048u;
+    const uint per_thread = bins / 1024u;
+    const uint first_bin = bins - (tid + 1u) * per_thread;
+    const uint prefix = dims.w == 21u ? 0u : state[0];
+    const uint remaining = dims.w == 21u ? dims.y : state[1];
+    uint2 counts = uint2(0u);
+    for (uint group = 0u; group < dims.z; ++group) {
+        device const uint* row = partials + group * 2048u;
+        if (per_thread == 2u) {
+            // Both the row stride and first_bin are even: adjacent uint2 loads
+            // are aligned and coalesced across lanes in each group row.
+            counts += reinterpret_cast<device const uint2*>(row)[first_bin / 2u];
+        } else {
+            // The final histogram leaves its upper 1024 counters untouched.
+            counts.x += row[first_bin];
+        }
+    }
+    const uint total = counts.x + counts.y;
+    const uint simd_above = simd_prefix_exclusive_sum(total);
+    const uint group_total = simd_sum(total);
+    if (lane == 0u) {
+        sums[simd] = group_total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        const uint value = sums[lane];
+        sums[lane] = simd_prefix_exclusive_sum(value);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint above = sums[simd] + simd_above;
+    for (uint j = per_thread; j > 0u; --j) {
+        const uint n = counts[j - 1u];
+        // The strict lower bound excludes empty bins and bins below an exact
+        // quota boundary, leaving precisely one writer for 0 < keep <= count.
+        if (above < remaining && above + n >= remaining) {
+            const uint bin = first_bin + j - 1u;
+            result[0] = prefix | (bin << dims.w);
+            result[1] = remaining - above;
+            break;
+        }
+        above += n;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return uint2(result[0], result[1]);
+}
+
+kernel void flash_next_index_topk_decode_merge_f32(
+    device const uint* partials [[buffer(2)]],
+    device uint* state [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup uint sums[32];
+    threadgroup uint result[2];
+    const uint2 next = decode_topk_merge(partials, state, dims, tid, lane, simd, sums, result);
+    if (tid == 0u) {
+        state[0] = next.x;
+        state[1] = next.y;
+    }
+}
+
+// Once the final merge fixes T/r, histogram storage is dead. Reuse its first
+// [groups][2] words for each slice's (gt, eq) counts; no extra scratch is needed.
+// A dispatch barrier separates the final merge, this pass and the write pass.
+kernel void flash_next_index_topk_decode_count_f32(
+    device const float* scores [[buffer(0)]],
+    device uint2* counts [[buffer(2)]],
+    device const uint* state [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]
+) {
+    threadgroup uint2 sums[8];
+    const uint threshold = state[0];
+    uint2 total = uint2(0u);
+    for (uint offset = 0u; offset < 1024u; offset += 256u) {
+        const uint i = group * 1024u + offset + tid;
+        const uint bits = i < dims.x ? as_type<uint>(scores[i] + 0.0f) : 0u;
+        total += uint2((i < dims.x && bits > threshold) ? 1u : 0u,
+                       (i < dims.x && bits == threshold) ? 1u : 0u);
+    }
+    const uint2 simd_total = uint2(simd_sum(total.x), simd_sum(total.y));
+    if (lane == 0u) {
+        sums[simd] = simd_total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        const uint2 value = lane < 8u ? sums[lane] : uint2(0u);
+        const uint2 slice_total = uint2(simd_sum(value.x), simd_sum(value.y));
+        if (lane == 0u) {
+            counts[group] = slice_total;
+        }
+    }
+}
+
+// One threadgroup per 1024-score slice, one score per thread. Only SIMD 0 reads
+// preceding slice counts (at most eight entries per lane at 262144 capacity).
+// For index i, gt_before + min(eq_before, r) is its exact index-ordered output
+// rank; ties are retained only while eq_before < r, even across slice boundaries.
+kernel void flash_next_index_topk_decode_write_f32(
+    device const float* scores [[buffer(0)]],
+    device uint* selected [[buffer(1)]],
+    device const uint2* counts [[buffer(2)]],
+    device const uint* state [[buffer(3)]],
+    constant uint4& dims [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]]
+) {
+    threadgroup uint2 scan[32];
+    threadgroup uint2 slice_before;
+    const uint threshold = state[0];
+    const uint remaining = state[1];
+    const uint i = group * 1024u + tid;
+    const uint bits = i < dims.x ? as_type<uint>(scores[i] + 0.0f) : 0u;
+    const uint gt = (i < dims.x && bits > threshold) ? 1u : 0u;
+    const uint eq = (i < dims.x && bits == threshold) ? 1u : 0u;
+    const uint2 local_before = uint2(simd_prefix_exclusive_sum(gt),
+                                     simd_prefix_exclusive_sum(eq));
+    const uint2 simd_total = uint2(simd_sum(gt), simd_sum(eq));
+    if (lane == 0u) {
+        scan[simd] = simd_total;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u) {
+        const uint2 value = scan[lane];
+        scan[lane] = uint2(simd_prefix_exclusive_sum(value.x),
+                           simd_prefix_exclusive_sum(value.y));
+        uint2 preceding = uint2(0u);
+        for (uint slice = lane; slice < group; slice += 32u) {
+            preceding += counts[slice];
+        }
+        const uint2 prefix = uint2(simd_sum(preceding.x), simd_sum(preceding.y));
+        if (lane == 0u) {
+            slice_before = prefix;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint2 before = slice_before + scan[simd] + local_before;
+    if (gt != 0u || (eq != 0u && before.y < remaining)) {
+        selected[before.x + min(before.y, remaining)] = i;
+    }
+}
+
 // Sparse QSA, copy of the retained K/V rows (blocks × compress, then the tail
 // `[compress·full, visible)`) into a compact KV, in CPU order.
 // dims = (kv_dim, keep, full, visible); `compress` in buffer 6.
@@ -977,6 +1184,10 @@ pub(crate) struct FlashNextKernels {
     pub(super) norm_rope: ComputePipelineState,
     pub(super) index_scores: ComputePipelineState,
     pub(super) index_topk: ComputePipelineState,
+    pub(super) index_topk_decode_hist: ComputePipelineState,
+    pub(super) index_topk_decode_merge: ComputePipelineState,
+    pub(super) index_topk_decode_count: ComputePipelineState,
+    pub(super) index_topk_decode_write: ComputePipelineState,
     pub(super) gather_kv: ComputePipelineState,
     pub(super) ple_gather: ComputePipelineState,
     pub(super) ple_gate: ComputePipelineState,
@@ -1024,6 +1235,10 @@ impl FlashNextKernels {
                 "flash_next_index_scores_rows_f32",
                 "flash_next_index_topk_rows_f32",
                 "flash_next_qmv_u8_gs64_splitk_rb4ob4_f32",
+                "flash_next_index_topk_decode_hist_f32",
+                "flash_next_index_topk_decode_merge_f32",
+                "flash_next_index_topk_decode_count_f32",
+                "flash_next_index_topk_decode_write_f32",
             ],
             false,
         )?
@@ -1068,6 +1283,10 @@ impl FlashNextKernels {
             index_scores_rows: next()?,
             index_topk_rows: next()?,
             qmv_u8_splitk_rows_ob: next()?,
+            index_topk_decode_hist: next()?,
+            index_topk_decode_merge: next()?,
+            index_topk_decode_count: next()?,
+            index_topk_decode_write: next()?,
             // Fast-math like the arena's decode attention, whose bits it keeps.
             attention_indexed: compile_kernels(
                 device,
@@ -1092,6 +1311,24 @@ impl FlashNextKernels {
                 "Flash-Next indexer top-k: {} threads per threadgroup, 1024 required",
                 kernels.index_topk.max_total_threads_per_threadgroup()
             )));
+        }
+        // The decode scans assume 32 lanes; reject unsupported pipelines before
+        // encoding rather than dispatching fewer threads and silently losing bins.
+        for (name, pipeline, threads) in [
+            ("B histogram", &kernels.index_topk_decode_hist, 256),
+            ("B merge", &kernels.index_topk_decode_merge, 1024),
+            ("B count", &kernels.index_topk_decode_count, 256),
+            ("B write", &kernels.index_topk_decode_write, 1024),
+        ] {
+            if pipeline.thread_execution_width() != 32
+                || pipeline.max_total_threads_per_threadgroup() < threads
+            {
+                return Err(crate::InferError::Metal(format!(
+                    "Flash-Next decode top-k {name}: {} lanes, {} threads per threadgroup; 32 lanes and {threads} threads required",
+                    pipeline.thread_execution_width(),
+                    pipeline.max_total_threads_per_threadgroup()
+                )));
+            }
         }
         Ok(kernels)
     }
