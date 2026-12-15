@@ -440,9 +440,13 @@ mod tests {
         let mut bricks_only = ProfileTotals::default();
         for (brick, stage, begin, end, dispatches) in [
             (Brick::Moe, "router/top-k", 10, 2_000_010, 2),
-            (Brick::Moe, "combine", 20, 1_000_020, 1),
+            (Brick::Moe, "grouping/offsets", 10, 1_000_010, 6),
+            (Brick::Moe, "gate/up", 10, 2_000_010, 1),
+            (Brick::Moe, "down", 10, 1_000_010, 1),
+            (Brick::Moe, "shared expert", 10, 2_000_010, 5),
+            (Brick::Moe, "combine", 20, 1_000_020, 2),
             (Brick::Moe, "router/top-k", 30, 4_000_030, 2),
-            (Brick::Moe, "combine", u64::MAX, u64::MAX, 1),
+            (Brick::Moe, "combine", u64::MAX, u64::MAX, 2),
             (Brick::Hc, "combine", 40, 2_000_040, 3),
         ] {
             let pair = SamplePair {
@@ -455,10 +459,10 @@ mod tests {
             bricks_only.accumulate(&pair, begin, end, false);
         }
         totals.steps = 2;
-        totals.dispatches = 9;
+        totals.dispatches = 24;
         bricks_only.steps = 2;
         let (rows, dispatches) = totals.report();
-        assert_eq!(dispatches, 4.5);
+        assert_eq!(dispatches, 12.0);
         for (row, old) in rows.iter().zip(bricks_only.report().0) {
             assert_eq!(row.ms_per_step, old.ms_per_step);
             assert_eq!(row.encoders_per_step, old.encoders_per_step);
@@ -484,7 +488,20 @@ mod tests {
             .iter()
             .find(|r| r.brick == Brick::Moe)
             .expect("invariant: all bricks reported");
-        assert_eq!(moe.stages.len(), 2);
+        assert_eq!(
+            moe.stages
+                .iter()
+                .map(|stage| stage.label)
+                .collect::<Vec<_>>(),
+            [
+                "router/top-k",
+                "grouping/offsets",
+                "gate/up",
+                "down",
+                "shared expert",
+                "combine",
+            ]
+        );
         assert_eq!(moe.stages[0].ms_per_step, 3.0);
         assert_eq!(
             moe.stages[0].per_token_line(0.25),

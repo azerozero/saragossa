@@ -285,6 +285,7 @@ impl FlashNextSession {
                         &layer.moe,
                         batch,
                         self.ckpt.config.top_k,
+                        true,
                         &mut scratch,
                     );
                 }
@@ -1148,8 +1149,8 @@ impl FlashNextSession {
             let encoder = {
                 // Match the backend's first stage so merged paths do not
                 // sample an empty router stage.
-                let stage = if cooperative {
-                    "cooperative MoE (merged)"
+                let stage = if verify.is_none() && cooperative {
+                    "router/top-k"
                 } else if rows <= 1 || crate::runtime_flags::moe_verify_tail_level() == 0 {
                     "generic MoE (merged)"
                 } else {
@@ -1161,6 +1162,8 @@ impl FlashNextSession {
             let encoder = encoders.at(Brick::Moe)?;
             if verify.is_none() && cooperative {
                 // Opt-in fast mode: grouped bf16 MoE, not exact (fails K2).
+                #[cfg(feature = "devtools")]
+                let mut stages = encoders.stage_hook(Brick::Moe);
                 self.executor.encode_moe_shared_rows_coop(
                     encoder,
                     &mut owned,
@@ -1172,6 +1175,9 @@ impl FlashNextSession {
                     &layer.moe,
                     top_k,
                     fast && crate::runtime_flags::moe_verify_tail_level() != 0,
+                    fast,
+                    #[cfg(feature = "devtools")]
+                    stages.as_mut().map(|hook| hook as &mut _),
                 )?;
             } else {
                 #[cfg(feature = "devtools")]
