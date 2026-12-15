@@ -1,0 +1,769 @@
+//! Opt-in resident linear dispatch by quantization and shape.
+//!
+//! The caller owns the numerical policy: declining a GEMM encodes nothing,
+//! so a specialized exact fallback can keep its kernels and reduction order.
+
+use super::matmul_encode::TILED_U8_LHS;
+use super::matmul_select::AffineMatmulKernel;
+use super::*;
+
+const DENSE_RHS: &str = "linear_nax_rhs_bf16";
+
+#[cfg(test)]
+thread_local! {
+    static LINEAR_NAX_DISPATCHES: Cell<usize> = const { Cell::new(0) };
+    static LINEAR_NAX_LHS_CONVERSIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One unchanged f32 input, prepared lazily for consecutive linear projections.
+/// Keep this local to an encoding site: the scratch allocation is shared with
+/// later matmuls and must not be reused after another input has overwritten it.
+pub(crate) struct LinearNaxInput<'a> {
+    input: &'a BufferRef,
+    rows: usize,
+    in_dim: usize,
+    bf16: Option<Buffer>,
+}
+
+impl<'a> LinearNaxInput<'a> {
+    pub(crate) fn new(input: &'a BufferRef, rows: usize, in_dim: usize) -> Self {
+        Self {
+            input,
+            rows,
+            in_dim,
+            bf16: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinearNaxKind {
+    U8Gs64,
+    Bf16,
+    F32,
+}
+
+fn linear_nax_shape(
+    approximate: bool,
+    strict: bool,
+    rows: usize,
+    input: usize,
+    output: usize,
+    kind: LinearNaxKind,
+) -> bool {
+    // NOTE: K=320 is legal: the u8 loader consumes complete 64-column groups,
+    // not 512-column qmv blocks. M tails are masked; keep N tiles whole for u8.
+    approximate
+        && !strict
+        && rows >= 32
+        && input > 0
+        && input.is_multiple_of(64)
+        && output > 0
+        && (kind != LinearNaxKind::U8Gs64 || output.is_multiple_of(64))
+        && [rows, input, output]
+            .into_iter()
+            .all(|n| n <= i32::MAX as usize)
+        && [(rows, input), (rows, output), (input, output)]
+            .into_iter()
+            .all(|(a, b)| a.checked_mul(b).is_some_and(|n| n <= u32::MAX as usize))
+}
+
+impl MetalExecutor {
+    /// DeltaNet's row input/output projections also serve exact verification.
+    /// Only the explicit prefill scope opens the shared quant/shape dispatcher;
+    /// a declined projection uses precisely the previous resident selector.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resident projection buffers and dimensions"
+    )]
+    pub(super) fn encode_prefill_projection_buffers(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        prefer_fast_affine: bool,
+    ) -> Result<usize> {
+        let approximate = super::eligibility::fast_prefill_matmuls_active();
+        if self.encode_linear_by_quant_shape(
+            encoder,
+            input,
+            rows,
+            in_dim,
+            weight,
+            output,
+            approximate,
+        )? {
+            Ok(self.linear_weight_out_dim(weight))
+        } else {
+            if approximate {
+                self.validate_linear_fallback_buffers(input, rows, in_dim, weight, output)?;
+            }
+            self.encode_matmul_weight_buffers(
+                encoder,
+                input,
+                rows,
+                in_dim,
+                weight,
+                output,
+                prefer_fast_affine,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn linear_by_quant_shape_dispatches(&self) -> usize {
+        LINEAR_NAX_DISPATCHES.with(Cell::get)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn linear_by_quant_shape_lhs_conversions(&self) -> usize {
+        LINEAR_NAX_LHS_CONVERSIONS.with(Cell::get)
+    }
+
+    /// Metal 4 devices must compile the NAX test pipelines. A compilation
+    /// failure on a capable device is a test failure, not a skipped oracle.
+    #[cfg(test)]
+    pub(crate) fn linear_nax_test_pipelines_available(&self) -> bool {
+        let available = self.na_gemm_bf16_nt.is_some() && self.na_gemm_coop_qb_tiled.is_some();
+        assert!(
+            available || !self.device.supports_family(metal::MTLGPUFamily::Metal4),
+            "NAX dense/u8 pipeline unavailable on a Metal 4 device"
+        );
+        available
+    }
+
+    fn linear_by_quant_shape_kind(
+        &self,
+        weight: &MetalLinearWeightBuffers,
+        rows: usize,
+        approximate: bool,
+    ) -> Option<LinearNaxKind> {
+        // NOTE: Exit before inspecting weights or allocating scratch when the
+        // caller keeps the exact policy (decode and verification never opt in).
+        if !approximate || verify_strict_active() {
+            return None;
+        }
+        let kind = match weight {
+            MetalLinearWeightBuffers::AffineQuantized {
+                bits: 8,
+                group_size: 64,
+                in_dim,
+                packed_cols,
+                groups,
+                packed_offset,
+                scales_offset,
+                biases_offset,
+                ..
+            } if self.na_gemm_coop_qb_tiled.is_some()
+                && qmm_na_fused_tiled_enabled()
+                && *packed_cols == *in_dim / 4
+                && *groups == *in_dim / 64
+                && AffineMatmulKernel::QmmNaFusedTiledU8.supports_offsets(
+                    *packed_offset,
+                    *scales_offset,
+                    *biases_offset,
+                ) =>
+            {
+                LinearNaxKind::U8Gs64
+            }
+            MetalLinearWeightBuffers::DenseBf16 { .. } if self.na_gemm_bf16_nt.is_some() => {
+                LinearNaxKind::Bf16
+            }
+            MetalLinearWeightBuffers::Dense { .. } if self.na_gemm_bf16_nt.is_some() => {
+                LinearNaxKind::F32
+            }
+            _ => return None,
+        };
+        if !linear_nax_shape(
+            approximate,
+            false,
+            rows,
+            self.linear_weight_in_dim(weight),
+            self.linear_weight_out_dim(weight),
+            kind,
+        ) {
+            return None;
+        }
+        self.linear_weight_span_fits(weight).then_some(kind)
+    }
+
+    fn linear_weight_span_fits(&self, weight: &MetalLinearWeightBuffers) -> bool {
+        let input = self.linear_weight_in_dim(weight);
+        let output = self.linear_weight_out_dim(weight);
+        let fits = |buffer: &BufferRef, offset: u64, elements: usize, bytes: usize| {
+            elements
+                .checked_mul(bytes)
+                .and_then(|len| offset.checked_add(len as u64))
+                .is_some_and(|end| end <= buffer.length())
+        };
+        // Validate views before requesting scratch or encoding a conversion.
+        match weight {
+            MetalLinearWeightBuffers::AffineQuantized {
+                packed,
+                packed_offset,
+                scales,
+                scales_offset,
+                biases,
+                biases_offset,
+                packed_cols,
+                groups,
+                ..
+            } => {
+                fits(
+                    packed,
+                    *packed_offset,
+                    output.saturating_mul(*packed_cols),
+                    4,
+                ) && fits(scales, *scales_offset, output.saturating_mul(*groups), 2)
+                    && fits(biases, *biases_offset, output.saturating_mul(*groups), 2)
+            }
+            MetalLinearWeightBuffers::DenseBf16 { rhs, .. } => {
+                fits(rhs, 0, output.saturating_mul(input), 2)
+            }
+            MetalLinearWeightBuffers::Dense { rhs, .. } => {
+                fits(rhs, 0, output.saturating_mul(input), 4)
+            }
+            // Micro-scaled weights have their own validation in the fallback.
+            MetalLinearWeightBuffers::MicroScaled(_) => true,
+        }
+    }
+
+    /// Declining NAX does not make an undersized source safe for an exact
+    /// kernel. FAST callers validate the original buffers before falling back.
+    pub(crate) fn validate_linear_fallback_buffers(
+        &self,
+        input: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+    ) -> Result<()> {
+        let out_dim = self.linear_weight_out_dim(weight);
+        if in_dim != self.linear_weight_in_dim(weight)
+            || input.length()
+                < byte_len::<f32>(checked_len(rows, in_dim, "linear fallback input")?)?
+            || output.length()
+                < byte_len::<f32>(checked_len(rows, out_dim, "linear fallback output")?)?
+            || !self.linear_weight_span_fits(weight)
+        {
+            return Err(InferError::Dimension(
+                "linear fallback buffer span mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Scratch requests use the very same eligibility as the encoder, including
+    /// missing pipelines and buffer-view alignment. Labels are shared across
+    /// layers and chunks. Persistent HC injection copies belong to the weights.
+    pub(crate) fn linear_by_quant_shape_scratch_keys(
+        &self,
+        weight: &MetalLinearWeightBuffers,
+        rows: usize,
+        approximate: bool,
+        keys: &mut std::collections::HashSet<ScratchBufferKey>,
+    ) {
+        let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, approximate) else {
+            return;
+        };
+        let input = self.linear_weight_in_dim(weight);
+        keys.insert(ScratchBufferKey::current(
+            TILED_U8_LHS,
+            rows * input,
+            MetalBufferElement::Bf16,
+        ));
+        if kind == LinearNaxKind::F32 {
+            keys.insert(ScratchBufferKey::current(
+                DENSE_RHS,
+                input * self.linear_weight_out_dim(weight),
+                MetalBufferElement::Bf16,
+            ));
+        }
+    }
+
+    /// `out[rows,N] = input[rows,K] * weight[N,K]^T`, with f32 activations
+    /// and output. Opt-in bf16 MMA for u8 gs64, bf16 or dense f32 weights.
+    /// Returns false without encoding anything when ineligible, preserving the
+    /// caller's exact fallback. The policy must be confined to target prefill.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "linear policy, shape and Metal buffers"
+    )]
+    pub(crate) fn encode_linear_by_quant_shape(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        approximate: bool,
+    ) -> Result<bool> {
+        self.encode_linear_by_quant_shape_prepared(
+            encoder,
+            &mut LinearNaxInput::new(input, rows, in_dim),
+            weight,
+            output,
+            approximate,
+        )
+    }
+
+    /// Reuses a site's bf16 input across eligible projections. A declined
+    /// projection leaves both the encoder and the prepared input untouched.
+    pub(crate) fn encode_linear_by_quant_shape_prepared(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &mut LinearNaxInput<'_>,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        approximate: bool,
+    ) -> Result<bool> {
+        let (rows, in_dim) = (input.rows, input.in_dim);
+        let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, approximate) else {
+            return Ok(false);
+        };
+        let out_dim = self.linear_weight_out_dim(weight);
+        if in_dim != self.linear_weight_in_dim(weight) {
+            return Err(InferError::Dimension(
+                "linear NAX input/output shape mismatch".into(),
+            ));
+        }
+        let lhs_len = checked_len(rows, in_dim, "linear NAX lhs")?;
+        if input.input.length() < byte_len::<f32>(lhs_len)?
+            || output.length() < byte_len::<f32>(checked_len(rows, out_dim, "linear NAX output")?)?
+        {
+            return Ok(false);
+        }
+        let lhs = match &mut input.bf16 {
+            Some(lhs) => lhs,
+            slot @ None => {
+                let lhs = self.private_bf16_buffer(lhs_len, TILED_U8_LHS)?;
+                self.encode_f32_to_bf16(encoder, input.input, &lhs, lhs_len)?;
+                #[cfg(test)]
+                LINEAR_NAX_LHS_CONVERSIONS.with(|count| count.set(count.get() + 1));
+                slot.insert(lhs)
+            }
+        };
+        match (kind, weight) {
+            (
+                LinearNaxKind::U8Gs64,
+                MetalLinearWeightBuffers::AffineQuantized {
+                    packed,
+                    packed_offset,
+                    scales,
+                    scales_offset,
+                    biases,
+                    biases_offset,
+                    ..
+                },
+            ) => {
+                let pipeline = self.na_gemm_coop_qb_tiled.as_ref().ok_or_else(|| {
+                    InferError::Config("linear NAX u8 pipeline unavailable".into())
+                })?;
+                self.dispatch_affine_qmm_na_tiled_gs64(
+                    encoder,
+                    pipeline,
+                    lhs,
+                    packed,
+                    *packed_offset,
+                    scales,
+                    *scales_offset,
+                    biases,
+                    *biases_offset,
+                    output,
+                    rows,
+                    in_dim,
+                    out_dim,
+                    "gemm_nax_coop_qb_tiled",
+                    "qmm_na_fused_tiled_u8_gs64",
+                    8,
+                )?;
+            }
+            (LinearNaxKind::Bf16 | LinearNaxKind::F32, _) => {
+                let rhs = match weight {
+                    MetalLinearWeightBuffers::DenseBf16 { rhs, .. }
+                    | MetalLinearWeightBuffers::Dense { rhs, .. } => rhs,
+                    _ => {
+                        return Err(InferError::Config(
+                            "linear NAX dense selection mismatch".into(),
+                        ))
+                    }
+                };
+                let converted;
+                let rhs = if kind == LinearNaxKind::F32 {
+                    let len = checked_len(out_dim, in_dim, "linear NAX rhs")?;
+                    converted = self.private_bf16_buffer(len, DENSE_RHS)?;
+                    self.encode_f32_to_bf16(encoder, rhs, &converted, len)?;
+                    &converted
+                } else {
+                    rhs
+                };
+                let pipeline = self.na_gemm_bf16_nt.as_ref().ok_or_else(|| {
+                    InferError::Config("linear NAX bf16 pipeline unavailable".into())
+                })?;
+                let mnk = [
+                    checked_u32(rows, "linear NAX rows")?,
+                    checked_u32(out_dim, "linear NAX N")?,
+                    checked_u32(in_dim, "linear NAX K")?,
+                    0,
+                ];
+                encoder.set_compute_pipeline_state(pipeline);
+                encoder.set_buffer(0, Some(lhs), 0);
+                encoder.set_buffer(1, Some(rhs), 0);
+                encoder.set_buffer(2, Some(output), 0);
+                set_u32_bytes(encoder, 3, &mnk, "linear NAX dimensions")?;
+                profile_dispatch_shape(DispatchProfileShape::matmul(
+                    "linear_nax_bf16_nt",
+                    rows,
+                    in_dim,
+                    out_dim,
+                    0,
+                    16,
+                ));
+                trace_dispatch_path("gemm_nax_bf16_nt", rows, out_dim, in_dim);
+                profile_dispatch();
+                encoder.dispatch_thread_groups(
+                    MTLSize::new(rows.div_ceil(64) as u64, out_dim.div_ceil(32) as u64, 1),
+                    MTLSize::new(128, 1, 1),
+                );
+                post_dispatch_barrier_buffer(encoder, output);
+            }
+            _ => {
+                return Err(InferError::Config(
+                    "linear NAX quantization mismatch".into(),
+                ))
+            }
+        }
+        #[cfg(test)]
+        LINEAR_NAX_DISPATCHES.with(|count| count.set(count.get() + 1));
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_projection_bridge_only_dispatches_inside_fast_prefill() -> Result<()> {
+        let executor = match MetalExecutor::new() {
+            Ok(executor) => executor,
+            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !executor.linear_nax_test_pipelines_available() {
+            return Ok(());
+        }
+        let (rows, k, n) = (33, 320, 64);
+        let weight = MetalLinearWeightBuffers::DenseBf16 {
+            rhs: executor.buffer_from_f32_as_bf16(&vec![0.01; k * n], "linear_scope_rhs")?,
+            out_dim: n,
+            in_dim: k,
+        };
+        let input = executor.buffer_from_slice(&vec![0.5_f32; rows * k], "linear_scope_input")?;
+        for (fast, strict, expected) in [
+            (false, false, 0),
+            (true, false, 1),
+            (true, true, 0),
+            (false, false, 0),
+        ] {
+            let output =
+                executor.buffer_from_slice(&vec![0.0_f32; rows * n], "linear_scope_output")?;
+            let cb = executor.queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            let before = executor.linear_by_quant_shape_dispatches();
+            with_verify_strict_override(strict, || {
+                let _greedy = install_verify_greedy_scope(true);
+                assert_eq!(verify_strict_active(), strict);
+                with_row_exact_matmuls(|| {
+                    with_fast_matmuls(fast, || {
+                        executor.encode_prefill_projection_buffers(
+                            guard.encoder(),
+                            &input,
+                            rows,
+                            k,
+                            &weight,
+                            &output,
+                            false,
+                        )
+                    })
+                })
+            })?;
+            assert_eq!(
+                executor.linear_by_quant_shape_dispatches() - before,
+                expected
+            );
+            guard.end();
+            commit_and_wait(cb)?;
+            assert!(read_f32_buffer(&output, rows * n)?
+                .iter()
+                .all(|v| v.is_finite()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_by_quant_shape_declines_misaligned_and_short_spans() -> Result<()> {
+        let executor = match MetalExecutor::new() {
+            Ok(executor) => executor,
+            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !executor.linear_nax_test_pipelines_available() {
+            return Ok(());
+        }
+        let (rows, k, n) = (33, 320, 64);
+        let input = executor.buffer_from_slice(&vec![0.5_f32; rows * k], "span_input")?;
+        let output = executor.buffer_from_slice(&vec![7.0_f32; rows * n], "span_output")?;
+        // Padding keeps misaligned views in bounds, so alignment and span
+        // rejection are independent checks. Aligned larger offsets overrun it.
+        let packed = executor.buffer_from_slice(&vec![0_u32; n * k / 4 + 1], "span_packed")?;
+        let scales =
+            executor.buffer_from_f32_as_bf16(&vec![0.01; n * k / 64 + 1], "span_scales")?;
+        let biases = executor.buffer_from_f32_as_bf16(&vec![0.0; n * k / 64 + 1], "span_biases")?;
+        let valid = MetalLinearWeightBuffers::AffineQuantized {
+            packed: packed.clone(),
+            packed_offset: 0,
+            scales: scales.clone(),
+            scales_offset: 0,
+            biases: biases.clone(),
+            biases_offset: 0,
+            out_dim: n,
+            in_dim: k,
+            packed_cols: k / 4,
+            group_size: 64,
+            bits: 8,
+            groups: k / 64,
+        };
+        assert_eq!(
+            executor.linear_by_quant_shape_kind(&valid, rows, true),
+            Some(LinearNaxKind::U8Gs64),
+            "the valid control must be eligible"
+        );
+        let cb = executor.queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        let before = executor.linear_by_quant_shape_dispatches();
+        let conversions = executor.linear_by_quant_shape_lhs_conversions();
+        let scratch = executor.scratch_buffer_stats()?;
+        let mut prepared = LinearNaxInput::new(&input, rows, k);
+        for (label, packed_offset, scales_offset, biases_offset) in [
+            ("misaligned packed", 1, 0, 0),
+            ("misaligned scales", 0, 1, 0),
+            ("misaligned biases", 0, 0, 1),
+            ("short packed span", 8, 0, 0),
+            ("short scales span", 0, 4, 0),
+            ("short biases span", 0, 0, 4),
+            ("overflowing packed span", u64::MAX - 3, 0, 0),
+        ] {
+            let mut weight = valid.clone();
+            if let MetalLinearWeightBuffers::AffineQuantized {
+                packed_offset: p,
+                scales_offset: s,
+                biases_offset: b,
+                ..
+            } = &mut weight
+            {
+                *p = packed_offset;
+                *s = scales_offset;
+                *b = biases_offset;
+            }
+            let mut keys = std::collections::HashSet::new();
+            executor.linear_by_quant_shape_scratch_keys(&weight, rows, true, &mut keys);
+            assert!(keys.is_empty(), "{label}: requested unused scratch");
+            assert!(
+                !executor.encode_linear_by_quant_shape_prepared(
+                    guard.encoder(),
+                    &mut prepared,
+                    &weight,
+                    &output,
+                    true,
+                )?,
+                "{label}: must return to the caller's fallback"
+            );
+        }
+        let dense = MetalLinearWeightBuffers::DenseBf16 {
+            rhs: executor.buffer_from_f32_as_bf16(&vec![0.01; n * k], "span_dense")?,
+            out_dim: n,
+            in_dim: k,
+        };
+        for weight in [
+            MetalLinearWeightBuffers::DenseBf16 {
+                rhs: executor.buffer_from_f32_as_bf16(&vec![0.01; n * k - 1], "short_bf16")?,
+                out_dim: n,
+                in_dim: k,
+            },
+            MetalLinearWeightBuffers::Dense {
+                rhs: executor.buffer_from_slice(&vec![0.01_f32; n * k - 1], "short_f32")?,
+                rhs_bf16: None,
+                out_dim: n,
+                in_dim: k,
+            },
+        ] {
+            let mut keys = std::collections::HashSet::new();
+            executor.linear_by_quant_shape_scratch_keys(&weight, rows, true, &mut keys);
+            assert!(keys.is_empty());
+            assert!(!executor.encode_linear_by_quant_shape_prepared(
+                guard.encoder(),
+                &mut prepared,
+                &weight,
+                &output,
+                true,
+            )?);
+        }
+        let short_input =
+            executor.buffer_from_slice(&vec![0.5_f32; rows * k - 1], "short_input")?;
+        let short_output =
+            executor.buffer_from_slice(&vec![7.0_f32; rows * n - 1], "short_output")?;
+        for (input, output) in [(&short_input, &output), (&input, &short_output)] {
+            assert!(!executor.encode_linear_by_quant_shape(
+                guard.encoder(),
+                input,
+                rows,
+                k,
+                &dense,
+                output,
+                true,
+            )?);
+            assert!(matches!(
+                with_fast_matmuls(true, || executor.encode_prefill_projection_buffers(
+                    guard.encoder(),
+                    input,
+                    rows,
+                    k,
+                    &dense,
+                    output,
+                    false,
+                )),
+                Err(InferError::Dimension(_))
+            ));
+        }
+        assert!(prepared.bf16.is_none());
+        assert_eq!(executor.linear_by_quant_shape_dispatches(), before);
+        assert_eq!(
+            executor.linear_by_quant_shape_lhs_conversions(),
+            conversions
+        );
+        assert_eq!(executor.scratch_buffer_stats()?, scratch);
+        // Invalid spans are never submitted to a GPU kernel, including a
+        // fallback: this oracle checks the dispatcher's decline contract.
+        guard.end();
+        assert!(read_f32_buffer(&output, rows * n)?
+            .iter()
+            .all(|&x| x == 7.0));
+        Ok(())
+    }
+
+    #[test]
+    fn short_rows_use_the_projection_fallback() -> Result<()> {
+        let executor = match MetalExecutor::new() {
+            Ok(executor) => executor,
+            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !executor.linear_nax_test_pipelines_available() {
+            return Ok(());
+        }
+        let (rows, k, n) = (17, 320, 4);
+        let input = executor.buffer_from_slice(&vec![0.5_f32; rows * k], "short_rows_input")?;
+        let output = executor.buffer_from_slice(&vec![f32::NAN; rows * n], "short_rows_output")?;
+        let weight = MetalLinearWeightBuffers::DenseBf16 {
+            rhs: executor.buffer_from_f32_as_bf16(&vec![0.125; k * n], "short_rows_weight")?,
+            out_dim: n,
+            in_dim: k,
+        };
+        let cb = executor.queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        let before = executor.linear_by_quant_shape_dispatches();
+        let conversions = executor.linear_by_quant_shape_lhs_conversions();
+        with_fast_matmuls(true, || {
+            executor.encode_prefill_projection_buffers(
+                guard.encoder(),
+                &input,
+                rows,
+                k,
+                &weight,
+                &output,
+                false,
+            )
+        })?;
+        guard.end();
+        commit_and_wait(cb)?;
+        assert_eq!(executor.linear_by_quant_shape_dispatches(), before);
+        assert_eq!(
+            executor.linear_by_quant_shape_lhs_conversions(),
+            conversions
+        );
+        assert!(read_f32_buffer(&output, rows * n)?
+            .iter()
+            .all(|&x| x == 20.0));
+        Ok(())
+    }
+
+    #[test]
+    fn linear_by_quant_shape_flag_off_and_strict_decline() {
+        for kind in [
+            LinearNaxKind::U8Gs64,
+            LinearNaxKind::Bf16,
+            LinearNaxKind::F32,
+        ] {
+            for rows in [1, 2, 31, 32, 63, 1023, 1024, 1025] {
+                for (input, output) in [(10240, 320), (320, 10240), (10240, 4)] {
+                    assert!(!linear_nax_shape(false, false, rows, input, output, kind));
+                    assert!(!linear_nax_shape(true, true, rows, input, output, kind));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linear_by_quant_shape_accepts_rank320_and_row_tails() {
+        for rows in [32, 63, 65, 1023, 1024, 1025] {
+            for (input, output) in [(10240, 320), (320, 10240), (2048, 12288), (4096, 2048)] {
+                assert!(linear_nax_shape(
+                    true,
+                    false,
+                    rows,
+                    input,
+                    output,
+                    LinearNaxKind::U8Gs64
+                ));
+            }
+            assert!(linear_nax_shape(
+                true,
+                false,
+                rows,
+                10240,
+                4,
+                LinearNaxKind::F32
+            ));
+        }
+        for (rows, input, output) in [
+            (1, 320, 10240),
+            (31, 320, 10240),
+            (1024, 321, 10240),
+            (1024, 320, 65),
+            (1024, 0, 64),
+            (1024, 64, 0),
+        ] {
+            assert!(!linear_nax_shape(
+                true,
+                false,
+                rows,
+                input,
+                output,
+                LinearNaxKind::U8Gs64
+            ));
+        }
+        assert!(!linear_nax_shape(
+            true,
+            false,
+            usize::MAX,
+            64,
+            64,
+            LinearNaxKind::Bf16
+        ));
+    }
+}

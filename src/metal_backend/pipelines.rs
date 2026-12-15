@@ -936,6 +936,7 @@ impl MetalExecutor {
         let na_library = compile_na_library(&device, na_source);
         let compile_na = |name: &str| na_pipeline(&device, na_library.as_ref(), name);
         let na_gemm_bf16 = compile_na("gemm_nax");
+        let na_gemm_bf16_nt = compile_na("gemm_nax_bf16_nt");
         let na_gemm_bf16_bn128 = compile_na("gemm_nax_bf16_bn128");
         let gated_delta_nax_hk16_hv48 = if crate::runtime_flags::prefill_linear_nax_enabled() {
             let pipeline = compile_gated_delta_nax(
@@ -1206,6 +1207,7 @@ impl MetalExecutor {
             dequant_u6_to_bf16_t_gs64,
             dequant_u8_to_bf16_t_gs64,
             na_gemm_bf16,
+            na_gemm_bf16_nt,
             na_gemm_bf16_bn128,
             gated_delta_nax_hk16_hv32,
             gated_delta_nax_hk16_hv48,

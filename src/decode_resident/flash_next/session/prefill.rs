@@ -192,34 +192,66 @@ impl FlashNextSession {
         with_fast_matmuls(true, || {
             for batch in [rows, tokens % rows].into_iter().filter(|&n| n >= 2) {
                 for layer in &self.weights.layers {
-                    let mut projection = |weight: &MetalLinearWeightBuffers, prefer_fast| {
-                        if let Some(key) =
-                            self.executor
-                                .affine_lhs_scratch_key(weight, batch, prefer_fast)
-                        {
-                            scratch.insert(key);
-                        }
-                    };
+                    let mut projection =
+                        |weight: &MetalLinearWeightBuffers, prefer_fast, linear| {
+                            if let Some(key) =
+                                self.executor
+                                    .affine_lhs_scratch_key(weight, batch, prefer_fast)
+                            {
+                                scratch.insert(key);
+                            }
+                            if linear {
+                                self.executor.linear_by_quant_shape_scratch_keys(
+                                    weight,
+                                    batch,
+                                    true,
+                                    &mut scratch,
+                                );
+                            }
+                        };
                     match &layer.mixer {
                         MixerWeights::Linear(w) => {
                             // Flash-Next loads the beta/gate weights as dense f32.
                             match &w.qkv_z {
                                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
-                                    projection(weight, false)
+                                    projection(weight, false, true)
                                 }
                                 MetalLinearAttnResidentPairWeights::Split { first, second } => {
-                                    projection(first, false);
-                                    projection(second, false);
+                                    projection(first, false, true);
+                                    projection(second, false, true);
                                 }
                             }
-                            projection(&w.out_proj, false);
+                            if let Some(full) = &w.full {
+                                projection(&full.in_proj, false, true);
+                            }
+                            projection(&w.out_proj, false, true);
                         }
                         MixerWeights::Full(w) => {
                             for weight in [&w.q_proj, &w.k_proj, &w.v_proj, &w.o_proj] {
-                                projection(weight, true);
+                                projection(weight, true, false);
                             }
                             if let Some(indexer) = &w.indexer {
-                                projection(&indexer.qk_proj, true);
+                                projection(&indexer.qk_proj, true, false);
+                            }
+                        }
+                    }
+                    for hc in [&layer.attn_hc, &layer.mlp_hc] {
+                        for weight in [&hc.down, &hc.up] {
+                            self.executor.linear_by_quant_shape_scratch_keys(
+                                weight,
+                                batch,
+                                true,
+                                &mut scratch,
+                            );
+                        }
+                        if self.hc_dims.lowrank >= self.hc_dims.hc {
+                            if let Some(inject) = hc.inject_linear(self.hc_dims) {
+                                self.executor.linear_by_quant_shape_scratch_keys(
+                                    &inject,
+                                    batch,
+                                    true,
+                                    &mut scratch,
+                                );
                             }
                         }
                     }
@@ -592,6 +624,7 @@ impl FlashNextSession {
             rows,
             &buffers.h[cur],
             &buffers.x,
+            false,
             #[cfg(feature = "devtools")]
             None,
         )?;
@@ -625,7 +658,7 @@ impl FlashNextSession {
     ) -> Result<usize> {
         let c = &self.ckpt.config;
         let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
-        let fast = verify.is_none() && rows >= 2 && crate::runtime_flags::qwen4_prefill_fast();
+        let fast = fast_prefill_projections(rows, verify.is_some());
         let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
         let mut cur = 0_usize;
@@ -688,6 +721,7 @@ impl FlashNextSession {
                     rows,
                     &buffers.h[cur],
                     &buffers.x,
+                    fast,
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
@@ -908,6 +942,7 @@ impl FlashNextSession {
                     rows,
                     &buffers.h[cur],
                     &buffers.x,
+                    fast,
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
@@ -992,8 +1027,29 @@ impl FlashNextSession {
     }
 }
 
+// NOTE: The same row encoder serves speculative verification. The flag alone
+// must never open approximate projections for that caller or a decode row.
+fn fast_prefill_projections(rows: usize, verifying: bool) -> bool {
+    !verifying && rows >= 2 && crate::runtime_flags::qwen4_prefill_fast()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fast_projection_policy_keeps_flag_off_decode_and_verify_exact() {
+        for enabled in [false, true] {
+            crate::runtime_flags::with_qwen4_prefill_fast(enabled, || {
+                for rows in [1, 2, 17, 33, 1024] {
+                    assert!(!super::fast_prefill_projections(rows, true));
+                    assert_eq!(
+                        super::fast_prefill_projections(rows, false),
+                        enabled && rows >= 2
+                    );
+                }
+            });
+        }
+    }
+
     /// The default chunk must reach the exact NA: at 16 rows (below its
     /// 32-row minimum) #451 made `b` the default without it ever running.
     #[test]

@@ -1148,6 +1148,8 @@ impl MetalExecutor {
 thread_local! {
     // Row-exact matmul scope (see `with_row_exact_matmuls`).
     static ROW_EXACT: Cell<bool> = const { Cell::new(false) };
+    // Permission is explicit; ordinary decode outside ROW_EXACT is not FAST.
+    static FAST_PREFILL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `encode` with the affine matmul kernels that change a row's bits with
@@ -1168,10 +1170,22 @@ pub(crate) fn with_row_exact_matmuls<R>(encode: impl FnOnce() -> R) -> R {
 /// Temporarily use ordinary matmul selection for opt-in prefill projections.
 pub(crate) fn with_fast_matmuls<R>(enabled: bool, encode: impl FnOnce() -> R) -> R {
     if enabled {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FAST_PREFILL.with(|on| on.set(self.0));
+            }
+        }
+        let _restore = Restore(FAST_PREFILL.with(|on| on.replace(true)));
         with_row_exact_scope(false, encode)
     } else {
         encode()
     }
+}
+
+/// Only projections explicitly encoded inside target FAST prefill opt in.
+pub(super) fn fast_prefill_matmuls_active() -> bool {
+    FAST_PREFILL.with(Cell::get) && !row_exact_scope()
 }
 
 fn with_row_exact_scope<R>(exact: bool, encode: impl FnOnce() -> R) -> R {
@@ -1270,19 +1284,31 @@ fn row_exact_scope_drops_batch_dependent_kernels_and_restores() {
 
 #[test]
 fn fast_matmul_scope_restores_row_exact_on_return_and_unwind() {
+    assert!(!fast_prefill_matmuls_active());
     with_row_exact_matmuls(|| {
-        with_fast_matmuls(false, || assert!(row_exact_scope()));
+        with_fast_matmuls(false, || {
+            assert!(row_exact_scope());
+            assert!(!fast_prefill_matmuls_active());
+        });
         with_fast_matmuls(true, || {
             assert!(!row_exact_scope());
-            with_row_exact_matmuls(|| assert!(row_exact_scope()));
+            assert!(fast_prefill_matmuls_active());
+            with_row_exact_matmuls(|| {
+                assert!(row_exact_scope());
+                assert!(!fast_prefill_matmuls_active());
+            });
             assert!(!row_exact_scope());
+            assert!(fast_prefill_matmuls_active());
         });
         assert!(row_exact_scope());
+        assert!(!fast_prefill_matmuls_active());
         let unwound = std::panic::catch_unwind(|| with_fast_matmuls(true, || panic!("unwind")));
         assert!(unwound.is_err());
         assert!(row_exact_scope());
+        assert!(!fast_prefill_matmuls_active());
     });
     assert!(!row_exact_scope());
+    assert!(!fast_prefill_matmuls_active());
 }
 
 /// The policy is a pure refactor: over every width, batch and flag combination

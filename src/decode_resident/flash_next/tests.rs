@@ -1,5 +1,7 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
+mod hc_fast;
+
 use metal::{Buffer, MTLResourceOptions};
 
 use super::attention::{dense_max_visible, encode_qsa, QsaDecodeDims, QsaLayerWeights, QsaScratch};
@@ -152,6 +154,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
             },
             up: up_gpu.clone(),
             inject: with_inject.then(|| inject_gpu.clone()),
+            inject_bf16: None,
         };
         let h_buf = buffer(&executor, &h_data);
         let f_buf = buffer(&executor, &f_data);
@@ -1930,6 +1933,21 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
     let ckpt = Qwen4ExpCheckpoint::open(dst.path())?;
     let plan = load_plan(&ckpt);
     assert_eq!(plan.len(), 3 + ckpt.config.layer_kinds.len());
+    let injection_bytes = (ckpt.config.hc_count * ckpt.config.hc_width() * 2) as u64;
+    for (index, stage) in plan[3..].iter().enumerate() {
+        let (packed, affine_meta, floats) =
+            ckpt.resident_bytes_by_kind(&Qwen4ExpCheckpoint::layer_prefix(index));
+        assert_eq!(
+            stage.resident,
+            packed + affine_meta + 4 * floats + 2 * injection_bytes,
+            "both HC bf16 copies must be budgeted"
+        );
+        assert_eq!(
+            stage.transient,
+            2 * (packed + 2 * affine_meta) + injection_bytes,
+            "the bf16 upload vector must be budgeted"
+        );
+    }
     let total: u64 = plan.iter().map(|s| s.resident).sum();
     let mut before = 0;
     let mut peak = 0;
@@ -2489,12 +2507,14 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
         down: down.clone(),
         up: up.clone(),
         inject: Some(inject.clone()),
+        inject_bf16: None,
     };
     let no_inject = HcWeights {
         norm: norm.clone(),
         down: down.clone(),
         up: up.clone(),
         inject: None,
+        inject_bf16: None,
     };
     time("mix without injection", &|e| {
         encode_hc_mix(&kernels, &executor, e, &no_inject, &scratch, dims, &h, &x)
