@@ -371,30 +371,29 @@ pub(crate) fn generate_speculative(
         }
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
-        for i in 0..k {
+        let pairs: Vec<_> = (0..k)
+            .map(|i| {
+                #[cfg(test)]
+                let source = if options.mutation == Some(SpecMutation::StaleHistory) {
+                    &h
+                } else {
+                    &verified[i].residual
+                };
+                #[cfg(not(test))]
+                let source = &verified[i].residual;
+                (source.as_slice(), drafts[i])
+            })
+            .collect();
+        let rebuilt = session.mtp_rebuild(
+            &pairs,
             #[cfg(test)]
-            let source = if options.mutation == Some(SpecMutation::StaleHistory) {
-                &h
-            } else {
-                &verified[i].residual
-            };
-            #[cfg(not(test))]
-            let source = &verified[i].residual;
-            #[cfg(test)]
-            let step = if options.fail_rebuild == Some((cycle, i)) {
-                Err(InferError::Metal(
-                    "MTP history rebuild failed (injected)".to_string(),
-                ))
-            } else {
-                session.mtp_step(MtpInput::Host(source), drafts[i], false, false)
-            };
-            #[cfg(not(test))]
-            let step = session.mtp_step(MtpInput::Host(source), drafts[i], false, false);
-            // The pairs already added are verified, but the history must
-            // stay a gap-free prefix: back to the `p + 1` clean rows.
-            if let Err(error) = step {
-                return Err(fail(session, clean, error));
-            }
+            options
+                .fail_rebuild
+                .filter(|&(at, _)| at == cycle)
+                .map(|(_, pair)| pair),
+        );
+        if let Err(error) = rebuilt {
+            return Err(fail(session, clean, error));
         }
         #[cfg(test)]
         let rebuild = phase_started.elapsed();
