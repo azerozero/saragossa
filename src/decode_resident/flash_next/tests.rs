@@ -4571,6 +4571,308 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
     }
 }
 
+/// Distinct staged inputs must survive batching, including a pooled-key
+/// boundary, and the residual must still seed a resident MTP continuation.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
+fn mtp_rebuild_matches_full_steps_bitwise() {
+    check_mtp_rebuild_matches_full_steps_bitwise(false);
+}
+
+/// A reduced budget exercises sparse rebuild rows and two resident
+/// continuations without replaying thousands of prefix pairs.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
+fn mtp_rebuild_matches_full_steps_bitwise_sparse() {
+    check_mtp_rebuild_matches_full_steps_bitwise(true);
+}
+
+fn check_mtp_rebuild_matches_full_steps_bitwise(sparse: bool) {
+    use super::session::MtpInput;
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return;
+    };
+    let open = || {
+        let mut checkpoint = Qwen4ExpCheckpoint::open(&dir).expect("invariant: checkpoint");
+        if sparse {
+            // Keep one complete block: the second complete block enters QSA
+            // sparse selection, and the third is pooled by the continuation.
+            checkpoint.config.indexer_budget = checkpoint.config.indexer_compress;
+        }
+        let rows = if sparse {
+            3 * checkpoint.config.indexer_compress - 1
+        } else {
+            7
+        };
+        let session =
+            FlashNextSession::open(checkpoint, rows + 2, Some(&crate::MemoryGuard::process()))
+                .expect("invariant: session");
+        (session, rows)
+    };
+    let (mut session, rows) = open();
+    let width = session.hc_width();
+    let residuals: Vec<Vec<f32>> = (0..rows)
+        .map(|row| {
+            (0..width)
+                .map(|col| ((col % 19) as f32 - 9.0) * (row + 1) as f32 / 32.0)
+                .collect()
+        })
+        .collect();
+    let pairs: Vec<_> = residuals
+        .iter()
+        .enumerate()
+        .map(|(i, h)| (h.as_slice(), i + 1))
+        .collect();
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let seed = |session: &mut FlashNextSession| {
+        session.reset().expect("invariant: reset");
+        for &(h, token) in &pairs[..2] {
+            session
+                .mtp_step(MtpInput::Host(h), token, false, false)
+                .expect("invariant: prefix");
+        }
+        session.mtp_snapshot_raw().expect("invariant: snapshot");
+    };
+    seed(&mut session);
+    let prefix = session.mtp_state_digest().expect("invariant: prefix state");
+    let mut sparse_rebuild_rows = 0;
+    for &(h, token) in &pairs[2..] {
+        let step = session
+            .mtp_step(MtpInput::Host(h), token, false, false)
+            .expect("invariant: full MTP step");
+        sparse_rebuild_rows += usize::from(step.qsa.is_some());
+    }
+    assert_eq!(sparse_rebuild_rows > 0, sparse, "rebuild regime");
+    let expected_state = session.mtp_state_digest().expect("invariant: full state");
+    let previous = session
+        .mtp_hidden_buffer()
+        .cloned()
+        .expect("invariant: MTP residual");
+    let expected_hidden = bits(&read_f32_buffer(&previous, width).expect("invariant: hidden"));
+    drop(previous);
+    let expected_next: Vec<_> = (rows + 1..=rows + 2)
+        .map(|token| {
+            let previous = session
+                .mtp_hidden_buffer()
+                .cloned()
+                .expect("invariant: MTP residual");
+            let next = session
+                .mtp_step(MtpInput::Resident(&previous), token, true, true)
+                .expect("invariant: full continuation");
+            assert_eq!(next.qsa.is_some(), sparse, "continuation regime");
+            let state = session
+                .mtp_state_digest()
+                .expect("invariant: continuation state");
+            (next, state)
+        })
+        .collect();
+
+    // reset() only truncates lengths: reusing the reference's KV and pooled
+    // keys could hide missing rebuild writes. Allocate an independent session.
+    drop(session);
+    let (mut session, _) = open();
+    seed(&mut session);
+    assert_eq!(
+        session.mtp_state_digest().expect("invariant: fresh prefix"),
+        prefix
+    );
+    session
+        .mtp_rebuild(&pairs[2..], None)
+        .expect("invariant: batched rebuild");
+    assert_eq!(session.mtp_rows(), Some(pairs.len()));
+    assert_eq!(
+        session
+            .mtp_state_digest()
+            .expect("invariant: rebuilt state"),
+        expected_state
+    );
+    let previous = session
+        .mtp_hidden_buffer()
+        .cloned()
+        .expect("invariant: rebuilt residual");
+    assert_eq!(
+        bits(&read_f32_buffer(&previous, width).expect("invariant: hidden")),
+        expected_hidden
+    );
+    drop(previous);
+    for (token, (expected_next, expected_state)) in (rows + 1..=rows + 2).zip(&expected_next) {
+        let previous = session
+            .mtp_hidden_buffer()
+            .cloned()
+            .expect("invariant: rebuilt residual");
+        let next = session
+            .mtp_step(MtpInput::Resident(&previous), token, true, true)
+            .expect("invariant: rebuilt continuation");
+        assert_eq!(next.argmax, expected_next.argmax);
+        assert_eq!(
+            bits(next.logits.as_deref().expect("invariant: logits")),
+            bits(expected_next.logits.as_deref().expect("invariant: logits"))
+        );
+        assert_eq!(
+            bits(next.hidden.as_deref().expect("invariant: hidden")),
+            bits(expected_next.hidden.as_deref().expect("invariant: hidden"))
+        );
+        assert_eq!(next.qsa.is_some(), sparse, "continuation regime");
+        if let (Some((blocks, scores)), Some((want_blocks, want_scores))) =
+            (&next.qsa, &expected_next.qsa)
+        {
+            assert_eq!(blocks, want_blocks, "sparse selection");
+            assert_eq!(bits(scores), bits(want_scores), "sparse scores");
+        }
+        assert_eq!(
+            &session
+                .mtp_state_digest()
+                .expect("invariant: continuation state"),
+            expected_state
+        );
+    }
+    session.mtp_truncate(2).expect("invariant: raw restore");
+    assert_eq!(
+        session
+            .mtp_state_digest()
+            .expect("invariant: restored state"),
+        prefix
+    );
+    // Nothing was submitted on an encoding failure, even after earlier
+    // pairs crossed a pooled-key boundary while advancing host lengths.
+    for fail_at in [0, 2, 4] {
+        let error = session
+            .mtp_rebuild(&pairs[2..], Some(fail_at))
+            .expect_err("invariant: injected rebuild failure");
+        assert!(error.to_string().contains("injected"), "{error}");
+        assert_eq!(session.mtp_rows(), Some(2));
+        assert_eq!(
+            session.mtp_state_digest().expect("invariant: failed state"),
+            prefix
+        );
+        session
+            .mtp_snapshot_raw()
+            .expect("invariant: encoding failure remains recoverable");
+    }
+}
+
+/// D1 stays greedy-exact; forced acceptance guarantees that rebuild and its
+/// failure paths are exercised even when this prompt's natural drafts miss.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4EXP_GOLDEN"]
+fn speculative_d1_rebuild_matches_ar_and_reports_failures() {
+    use super::session::MtpInput;
+    use super::speculative::{generate_ar, generate_speculative, SpecOptions};
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
+        return;
+    };
+    let Some(golden) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_GOLDEN") else {
+        return;
+    };
+    let ids = n2_input_ids(std::path::Path::new(&golden));
+    let prompt = &ids[..32];
+    let open = || {
+        FlashNextSession::open(
+            Qwen4ExpCheckpoint::open(&dir).expect("invariant: checkpoint"),
+            64,
+            Some(&crate::MemoryGuard::process()),
+        )
+        .expect("invariant: session")
+    };
+    let mut session = open();
+    let reference = generate_ar(&mut session, prompt, 16, &[]).expect("invariant: AR");
+    let reference_state = session.state_digest().expect("invariant: AR state");
+    let oracle =
+        |_: usize, emitted: usize, rank: usize, _: usize| reference.tokens[emitted + 1 + rank];
+    let forced = SpecOptions {
+        overrides: Some(&oracle),
+        ..SpecOptions::default()
+    };
+    for options in [&SpecOptions::default(), &forced] {
+        let spec = generate_speculative(&mut session, prompt, 16, 1, &[], options)
+            .expect("invariant: greedy D1");
+        assert_eq!(spec.tokens, reference.tokens);
+        assert_eq!(spec.residuals.len(), reference.residuals.len());
+        for (got, want) in spec.residuals.iter().zip(&reference.residuals) {
+            assert!(got
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(want.iter().map(|x| x.to_bits())));
+        }
+        assert!(session.state_digest().expect("invariant: D1 state") == reference_state);
+        if options.overrides.is_some() {
+            assert!(spec.accepted.contains(&1), "rebuild was not exercised");
+        }
+    }
+    let failing = SpecOptions {
+        overrides: Some(&oracle),
+        fail_rebuild: Some((1, 0)),
+        ..SpecOptions::default()
+    };
+    let error = generate_speculative(&mut session, prompt, 16, 1, &[], &failing)
+        .err()
+        .expect("invariant: injected encoding failure");
+    assert!(error.to_string().contains("injected"), "{error}");
+    assert_eq!(session.mtp_rows(), Some(prompt.len() + 2));
+    assert_eq!(session.position(), prompt.len() + 4);
+    session
+        .mtp_snapshot_raw()
+        .expect("invariant: encoding failure remains recoverable");
+
+    // Three output tokens run exactly one full-acceptance D1 cycle, then
+    // emit the pending token. Capture its completed rebuild, including the
+    // new KV row and raw key, before injecting a post-submission failure.
+    let first_cycle = generate_speculative(&mut session, prompt, 3, 1, &[], &forced)
+        .expect("invariant: completed first cycle");
+    assert_eq!(first_cycle.accepted, [1]);
+    assert_eq!(first_cycle.tokens, reference.tokens[..3]);
+    assert_eq!(session.mtp_rows(), Some(prompt.len() + 1));
+    let completed_state = session
+        .mtp_state_digest()
+        .expect("invariant: completed rebuild state");
+
+    // An independent session cannot inherit the reference's completed rows.
+    // The hook fails only after commit_and_wait: the rebuild has executed,
+    // and poisoning prevents the cycle's cleanup from truncating its rows.
+    drop(session);
+    let mut session = open();
+    session.fail_mtp_rebuild_completion = true;
+    let error = generate_speculative(&mut session, prompt, 16, 1, &[], &forced)
+        .err()
+        .expect("invariant: injected completion failure");
+    assert!(
+        error.to_string().contains("completion failed (injected)"),
+        "{error}"
+    );
+    assert!(
+        !session.fail_mtp_rebuild_completion,
+        "completion hook not reached"
+    );
+    assert_eq!(session.mtp_rows(), Some(prompt.len() + 1));
+    assert_eq!(session.position(), prompt.len() + 2);
+    assert_eq!(
+        session
+            .mtp_state_digest()
+            .expect("invariant: executed rebuild state"),
+        completed_state,
+        "completion failure must occur after the rebuild writes"
+    );
+    assert!(session.mtp_truncate(prompt.len()).is_err());
+    assert_eq!(session.mtp_rows(), Some(prompt.len() + 1));
+    assert!(session.mtp_snapshot_raw().is_err());
+    assert!(session.mtp_rebuild(&[], None).is_err());
+    assert!(session.verify(&[prompt[0]]).is_err());
+    assert!(session
+        .mtp_step(
+            MtpInput::Host(&reference.residuals[0]),
+            prompt[0],
+            false,
+            false
+        )
+        .is_err());
+    session.reset().expect("invariant: recovery reset");
+    session
+        .mtp_rebuild(&[(&reference.residuals[0], prompt[0])], None)
+        .expect("invariant: rebuild after reset");
+}
+
 /// Strict identity of MTP speculative decoding (single-row steps) against greedy AR:
 /// 8 real prompts (N2 golden of 64, 512, 2040 and 3000 tokens, frozen wikitext of
 /// 1024 and 2600 tokens, two tokenized code files) × 256 tokens, at
@@ -4919,12 +5221,14 @@ fn speculative_greedy_matches_ar_bitwise() {
         Some(session.position()),
         "MTP history after a verification failure"
     );
-    // Failure of the history rebuild after two full-acceptance
+    // Encoding failure of the history rebuild after two full-acceptance
     // cycles: at cycle 2, the clean history has `|prompt| + 8` rows and the
-    // trunk is at `|prompt| + 12`. Failure at the 2nd pair on an aligned prefix
-    // (512), then at the 3rd on a prefix congruent to 3 modulo 4 (515): the
-    // rebuild completes the current block and writes a raw key of the next
-    // block before failing; the ring must be restored.
+    // trunk is at `|prompt| + 12`. Fail before encoding the 2nd pair on an
+    // aligned prefix (512), then the 3rd on a prefix congruent to 3 modulo 4
+    // (515). Earlier pairs advanced host lengths, but the batch is never
+    // submitted: no rebuild KV, pooled-key or raw-ring write has executed.
+    // The history must retain the clean prefix restored after drafting.
+    // Post-submission failure and poisoning are covered by the D1 test above.
     for (length, pair) in [(512, 1), (515, 2)] {
         let prompt = &ids[..length];
         let reference = generate_ar(&mut session, prompt, 64, &[]).expect("invariant: AR");
@@ -5560,6 +5864,10 @@ fn write_f32(path: &std::path::Path, values: &[f32], ids: &[usize]) -> DiagResul
 pub(super) fn diag_ids() -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
     let path = crate::runtime_flags::env_var_os("SARAGOSSA_QWEN4_DIAG_IDS")
         .ok_or("SARAGOSSA_QWEN4_DIAG_IDS is not set")?;
+    read_ids(std::path::Path::new(&path))
+}
+
+fn read_ids(path: &std::path::Path) -> std::result::Result<Vec<usize>, Box<dyn std::error::Error>> {
     let mut ids = Vec::new();
     for item in std::fs::read_to_string(path)?.split(',') {
         if !item.trim().is_empty() {
@@ -5632,6 +5940,163 @@ fn profile_qwen4_batched_verify() -> DiagResult {
             ar.as_secs_f64() * 1e3,
             verify.as_secs_f64() / (rows as f64 * ar.as_secs_f64()),
         );
+    }
+    Ok(())
+}
+
+/// Per-cycle MTP costs and acceptance, with greedy AR token identity required.
+#[test]
+#[cfg(feature = "devtools")]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_MTP_PROMPTS"]
+fn profile_qwen4_mtp_cycle() -> DiagResult {
+    use super::speculative::{generate_ar, generate_speculative, SpecOptions};
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+
+    fn mean_median(values: impl Iterator<Item = f64>) -> (f64, f64) {
+        let mut values: Vec<_> = values.collect();
+        if values.is_empty() {
+            return (f64::NAN, f64::NAN);
+        }
+        values.sort_by(f64::total_cmp);
+        let n = values.len();
+        (
+            values.iter().sum::<f64>() / n as f64,
+            (values[(n - 1) / 2] + values[n / 2]) / 2.0,
+        )
+    }
+
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or("SARAGOSSA_QWEN4EXP_DIR is not set")?;
+    let prompts = std::env::var("SARAGOSSA_QWEN4_MTP_PROMPTS")?;
+    let depths = std::env::var("SARAGOSSA_QWEN4_MTP_DEPTHS")
+        .unwrap_or_else(|_| "1,2,3".to_string())
+        .split(',')
+        .map(|s| s.trim().parse::<usize>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if depths.iter().any(|&d| d >= super::session::VERIFY_ROWS) {
+        return Err("MTP cycle depth exceeds verification capacity".into());
+    }
+    let tokens = std::env::var("SARAGOSSA_QWEN4_MTP_TOKENS")
+        .unwrap_or_else(|_| "256".to_string())
+        .trim()
+        .parse::<usize>()?;
+    for path in prompts.split(',').map(str::trim) {
+        let path = std::path::Path::new(path);
+        let label = path
+            .file_name()
+            .ok_or("prompt file name missing")?
+            .to_string_lossy();
+        let prompt = read_ids(path)?;
+        let capacity = prompt
+            .len()
+            .checked_add(tokens)
+            .and_then(|n| n.checked_add(8))
+            .ok_or("MTP cycle capacity too large")?;
+        let mut session = FlashNextSession::open(
+            Qwen4ExpCheckpoint::open(&dir)?,
+            capacity,
+            Some(&crate::MemoryGuard::process()),
+        )?;
+        if session.mtp_rows().is_none() {
+            return Err("MTP cycle profile requires MTP weights".into());
+        }
+        let ar = generate_ar(&mut session, &prompt, tokens, &[])?;
+        let ar_rate = ar.tokens.len() as f64 / ar.decode.as_secs_f64();
+        for &depth in &depths {
+            let spec = generate_speculative(
+                &mut session,
+                &prompt,
+                tokens,
+                depth,
+                &[],
+                &SpecOptions::default(),
+            )?;
+            if spec.tokens != ar.tokens {
+                return Err(format!("{label}, d{depth}: speculative tokens differ from AR").into());
+            }
+            let prefix = format!("mtpcycle\t{label}\td{depth}");
+            let cycles = &spec.cycles;
+            let rate = spec.tokens.len() as f64 / spec.decode.as_secs_f64();
+            let per_cycle = mean_median(cycles.iter().map(|c| (c.accepted + 1) as f64)).0;
+            eprintln!(
+                "{prefix}\trate\ttok_s={rate:.3}\tar_tok_s={ar_rate:.3}\tratio={:.4}\ttokens_per_cycle={per_cycle:.3}\tcycles={}",
+                rate / ar_rate,
+                cycles.len(),
+            );
+            let mut hist = vec![0usize; depth + 1];
+            let mut reduced = 0;
+            for c in cycles {
+                if c.depth == depth {
+                    hist[c.accepted] += 1;
+                } else {
+                    reduced += 1;
+                }
+            }
+            let counts = hist
+                .iter()
+                .enumerate()
+                .map(|(k, n)| format!("k{k}={n}"))
+                .collect::<Vec<_>>()
+                .join("\t");
+            eprintln!("{prefix}\thist\t{counts}\treduced={reduced}");
+            for i in 1..=depth {
+                let accepted = hist[i..].iter().sum::<usize>();
+                let reached = hist[i - 1..].iter().sum::<usize>();
+                eprintln!(
+                    "{prefix}\tcond\ti={i}\taccepted={accepted}\treached={reached}\tp={:.6}",
+                    accepted as f64 / reached as f64,
+                );
+            }
+            let phases: Vec<_> = cycles
+                .iter()
+                .map(|c| {
+                    let measured = c.draft + c.verify + c.accept + c.truncate + c.rebuild;
+                    [
+                        c.draft,
+                        c.verify,
+                        c.accept,
+                        c.truncate,
+                        c.rebuild,
+                        c.total,
+                        c.total.saturating_sub(measured),
+                    ]
+                })
+                .collect();
+            for (i, phase) in [
+                "draft", "verify", "accept", "truncate", "rebuild", "total", "other",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let (mean, median) = mean_median(phases.iter().map(|p| p[i].as_secs_f64() * 1e3));
+                eprintln!("{prefix}\tphase\t{phase}\tmean_ms={mean:.3}\tmedian_ms={median:.3}");
+            }
+            let draft_step = mean_median(
+                cycles
+                    .iter()
+                    .map(|c| c.draft.as_secs_f64() * 1e3 / c.depth.max(1) as f64),
+            )
+            .0;
+            let rebuild_step = mean_median(
+                cycles
+                    .iter()
+                    .filter(|c| c.accepted > 0)
+                    .map(|c| c.rebuild.as_secs_f64() * 1e3 / c.accepted as f64),
+            )
+            .0;
+            eprintln!(
+                "{prefix}\tmtp\tdraft_mean_ms_per_step={draft_step:.3}\trebuild_mean_ms_per_step={rebuild_step:.3}"
+            );
+            for k in 0..=depth {
+                let group: Vec<_> = cycles.iter().filter(|c| c.accepted == k).collect();
+                let verify = mean_median(group.iter().map(|c| c.verify.as_secs_f64() * 1e3)).0;
+                let accept = mean_median(group.iter().map(|c| c.accept.as_secs_f64() * 1e3)).0;
+                eprintln!(
+                    "{prefix}\tverify_by_k\tk={k}\tcycles={}\tverify_mean_ms={verify:.3}\taccept_mean_ms={accept:.3}",
+                    group.len(),
+                );
+            }
+        }
     }
     Ok(())
 }

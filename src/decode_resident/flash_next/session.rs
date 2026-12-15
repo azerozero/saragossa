@@ -28,6 +28,7 @@ use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
 use crate::{InferError, MemoryGuard, Result};
 
 mod prefill;
+mod rebuild;
 
 /// Recurrent state or KV cache of a layer.
 enum LayerState {
@@ -328,6 +329,9 @@ pub(crate) struct FlashNextSession {
     /// Oracles: MTP raw-key restore copy failing.
     #[cfg(test)]
     pub(crate) fail_mtp_raw_restore: bool,
+    /// Oracles: completion failure of the next submitted MTP rebuild.
+    #[cfg(test)]
+    pub(crate) fail_mtp_rebuild_completion: bool,
     /// Oracles: indexer selection and scores per layer of the last step
     /// (`[layers, keep]` u32, `[layers, max blocks]` f32).
     #[cfg(test)]
@@ -732,6 +736,8 @@ impl FlashNextSession {
             skip_mtp_raw_restore: false,
             #[cfg(test)]
             fail_mtp_raw_restore: false,
+            #[cfg(test)]
+            fail_mtp_rebuild_completion: false,
             #[cfg(test)]
             selection_capture: executor.device().new_buffer(
                 ((c.layer_kinds.len() + 1) * (c.indexer_budget / c.indexer_compress) * 4) as u64,
@@ -2166,7 +2172,7 @@ impl FlashNextSession {
                 Ok(())
             }),
         }
-        .and_then(|()| self.encode_mtp(&mut encoders, rows, logits));
+        .and_then(|()| self.encode_mtp(&mut encoders, rows, logits, true));
         if let Err(error) = encoded {
             drop(encoders);
             // Nothing is submitted: only the KV length advanced.
@@ -2242,9 +2248,15 @@ impl FlashNextSession {
     }
 
     /// Encodes an MTP step at row `rows`: per-stream fc input, QSA layer +
-    /// MoE ([`LayerEncoder::encode`]), output residual copy, head mixer
-    /// and lm_head (argmax, logits on request). Submits nothing.
-    fn encode_mtp(&mut self, encoders: &mut Encoders<'_>, rows: usize, logits: bool) -> Result<()> {
+    /// MoE ([`LayerEncoder::encode`]), output residual copy, and optionally
+    /// the head mixer and lm_head (argmax, logits on request). Submits nothing.
+    fn encode_mtp(
+        &mut self,
+        encoders: &mut Encoders<'_>,
+        rows: usize,
+        logits: bool,
+        head: bool,
+    ) -> Result<()> {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
         let missing = || InferError::Config("Flash-Next: MTP head missing".to_string());
@@ -2366,6 +2378,17 @@ impl FlashNextSession {
             0,
             width,
         )?;
+        if !head {
+            // Rebuilds need the full layer's KV/indexer writes and residual:
+            // `mtp_hidden_buffer` exposes `out` to the next resident draft.
+            // Keep h[cur] and its copy intact. Only the final head mixer and
+            // prediction outputs are dead: the next layer's attention mixer
+            // overwrites x and HC scratch before reading them, while index
+            // and logits are only read after a new head evaluation. The
+            // barrier also protects this copy before a batched rebuild reuses h.
+            crate::metal_backend::post_dispatch_barrier(encoder);
+            return Ok(());
+        }
         encode_hc_mix(
             &self.kernels,
             &self.executor,

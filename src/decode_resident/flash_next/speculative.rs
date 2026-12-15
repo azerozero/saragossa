@@ -33,12 +33,28 @@ pub(crate) struct Generation {
     pub(crate) residuals: Vec<Vec<f32>>,
     /// Drafts accepted per cycle (empty in AR).
     pub(crate) accepted: Vec<usize>,
+    #[cfg(test)]
+    pub(crate) cycles: Vec<CycleTiming>,
     /// Prompt processing before its last trunk step, including MTP history.
     pub(crate) prefill: std::time::Duration,
     /// Last prompt token's trunk step, through host read-back.
     pub(crate) first_step: std::time::Duration,
     /// Duration of the generation after the prompt (published throughput).
     pub(crate) decode: std::time::Duration,
+}
+
+/// Wall-clock phases of a completed speculative cycle.
+#[cfg(test)]
+#[cfg_attr(not(feature = "devtools"), allow(dead_code))]
+pub(crate) struct CycleTiming {
+    pub(crate) depth: usize,
+    pub(crate) accepted: usize,
+    pub(crate) draft: std::time::Duration,
+    pub(crate) verify: std::time::Duration,
+    pub(crate) accept: std::time::Duration,
+    pub(crate) truncate: std::time::Duration,
+    pub(crate) rebuild: std::time::Duration,
+    pub(crate) total: std::time::Duration,
 }
 
 /// Draft replacement (oracles): `(cycle, tokens already emitted, draft
@@ -102,6 +118,8 @@ pub(crate) fn generate_ar(
         tokens: Vec::new(),
         residuals: Vec::new(),
         accepted: Vec::new(),
+        #[cfg(test)]
+        cycles: Vec::new(),
         prefill: prefill_started.elapsed(),
         first_step: std::time::Duration::ZERO,
         decode: std::time::Duration::ZERO,
@@ -177,6 +195,8 @@ pub(crate) fn generate_speculative(
         tokens: Vec::new(),
         residuals: Vec::new(),
         accepted: Vec::new(),
+        #[cfg(test)]
+        cycles: Vec::new(),
         prefill: std::time::Duration::ZERO,
         first_step: std::time::Duration::ZERO,
         decode: std::time::Duration::ZERO,
@@ -209,6 +229,8 @@ pub(crate) fn generate_speculative(
     let mut h = h_prev.ok_or_else(|| InferError::Config("empty prompt".to_string()))?;
     let mut cycle = 0;
     while out.tokens.len() < max_tokens {
+        #[cfg(test)]
+        let cycle_started = std::time::Instant::now();
         let y = pending;
         if stop.contains(&y) || out.tokens.len() + 1 == max_tokens {
             // Last token: emitted without a cycle.
@@ -246,6 +268,8 @@ pub(crate) fn generate_speculative(
         let logits = options.draft_vocab.is_some();
         #[cfg(not(test))]
         let logits = false;
+        #[cfg(test)]
+        let phase_started = std::time::Instant::now();
         for i in 0..d.max(1) {
             let step = if i == 0 {
                 session.mtp_step(MtpInput::Host(&h), y, logits, false)
@@ -286,13 +310,19 @@ pub(crate) fn generate_speculative(
                 );
             }
         }
+        #[cfg(test)]
+        let draft = phase_started.elapsed();
         let mut rows = vec![y];
         rows.extend_from_slice(&drafts);
         #[cfg(test)]
         if options.fail_verify_cycle == Some(cycle) {
             session.fail_verify_row = Some(rows.len() - 1);
         }
+        #[cfg(test)]
+        let phase_started = std::time::Instant::now();
         let verified = session.verify(&rows);
+        #[cfg(test)]
+        let verify = phase_started.elapsed();
         #[cfg(test)]
         {
             session.fail_verify_row = None;
@@ -309,9 +339,13 @@ pub(crate) fn generate_speculative(
         if let Some(i) = drafts[..k].iter().position(|t| stop.contains(t)) {
             k = i;
         }
+        #[cfg(test)]
+        let phase_started = std::time::Instant::now();
         if let Err(error) = session.accept(k) {
             return Err(fail(session, clean, error));
         }
+        #[cfg(test)]
+        let accept = phase_started.elapsed();
         // History: row p (verified) kept, chained rows removed,
         // verified pairs (h_{p+1+i}, D_{i+1}) added.
         #[cfg(test)]
@@ -322,39 +356,47 @@ pub(crate) fn generate_speculative(
         {
             session.skip_mtp_raw_restore = options.mutation == Some(SpecMutation::NoRawRestore);
         }
+        #[cfg(test)]
+        let mut truncate_time = std::time::Duration::ZERO;
         if truncate {
+            #[cfg(test)]
+            let phase_started = std::time::Instant::now();
             let truncated = session.mtp_truncate(clean);
             #[cfg(test)]
             {
+                truncate_time = phase_started.elapsed();
                 session.skip_mtp_raw_restore = false;
             }
             truncated?;
         }
-        for i in 0..k {
+        #[cfg(test)]
+        let phase_started = std::time::Instant::now();
+        let pairs: Vec<_> = (0..k)
+            .map(|i| {
+                #[cfg(test)]
+                let source = if options.mutation == Some(SpecMutation::StaleHistory) {
+                    &h
+                } else {
+                    &verified[i].residual
+                };
+                #[cfg(not(test))]
+                let source = &verified[i].residual;
+                (source.as_slice(), drafts[i])
+            })
+            .collect();
+        let rebuilt = session.mtp_rebuild(
+            &pairs,
             #[cfg(test)]
-            let source = if options.mutation == Some(SpecMutation::StaleHistory) {
-                &h
-            } else {
-                &verified[i].residual
-            };
-            #[cfg(not(test))]
-            let source = &verified[i].residual;
-            #[cfg(test)]
-            let step = if options.fail_rebuild == Some((cycle, i)) {
-                Err(InferError::Metal(
-                    "MTP history rebuild failed (injected)".to_string(),
-                ))
-            } else {
-                session.mtp_step(MtpInput::Host(source), drafts[i], false, false)
-            };
-            #[cfg(not(test))]
-            let step = session.mtp_step(MtpInput::Host(source), drafts[i], false, false);
-            // The pairs already added are verified, but the history must
-            // stay a gap-free prefix: back to the `p + 1` clean rows.
-            if let Err(error) = step {
-                return Err(fail(session, clean, error));
-            }
+            options
+                .fail_rebuild
+                .filter(|&(at, _)| at == cycle)
+                .map(|(_, pair)| pair),
+        );
+        if let Err(error) = rebuilt {
+            return Err(fail(session, clean, error));
         }
+        #[cfg(test)]
+        let rebuild = phase_started.elapsed();
         out.tokens.push(y);
         out.tokens.extend_from_slice(&drafts[..k]);
         for row in &verified[..=k] {
@@ -364,6 +406,17 @@ pub(crate) fn generate_speculative(
         pending = verified[k].argmax as usize;
         h = verified[k].residual.clone();
         cycle += 1;
+        #[cfg(test)]
+        out.cycles.push(CycleTiming {
+            depth: d,
+            accepted: k,
+            draft,
+            verify,
+            accept,
+            truncate: truncate_time,
+            rebuild,
+            total: cycle_started.elapsed(),
+        });
     }
     // The residual of a pending token that is never emitted (end of budget) is removed:
     // `residuals[i]` is that of the position that produces `tokens[i]`.
