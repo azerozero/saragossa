@@ -10,6 +10,7 @@ include!("tests/affine_offsets.rs");
 mod dense_bf16;
 mod micro;
 include!("tests/na_gemm_delta.rs");
+mod na_gemm_u8;
 include!("tests/small_m_qmm.rs");
 include!("tests/na_exact.rs");
 include!("tests/coop_moe.rs");

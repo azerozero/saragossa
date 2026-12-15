@@ -430,7 +430,7 @@ kernel void gemm_nax_coop_qb_gs128(device const bfloat* A [[buffer(0)]],
   NaxFrag::store_c_masked(Cn0, C, m0, n0, N, M);
   NaxFrag::store_c_masked(Cn1, C, m0, n0 + 16u, N, M);
 }
-static void load_b_tile_quant_gs64(threadgroup bfloat* Ws,
+static void load_b_tile_quant_gs64_scalar(threadgroup bfloat* Ws,
                                    const device uint* Bp,
                                    const device bfloat* Bs,
                                    const device bfloat* Bb,
@@ -456,6 +456,56 @@ static void load_b_tile_quant_gs64(threadgroup bfloat* Ws,
       w = bfloat(float(q) * s + b);
     }
     Ws[idx] = w;
+  }
+}
+// Half a gs64 row per thread amortizes the affine reads over 32 weights. Keep
+// scalar uint fetches: legal buffer offsets need only four-byte alignment, not
+// the sixteen-byte alignment of uint4. The destination keeps the original BK
+// stride; padding it would change the layout consumed by the MMA.
+static void load_b_tile_quant_gs64(threadgroup bfloat* Ws,
+                                   const device uint* Bp,
+                                   const device bfloat* Bs,
+                                   const device bfloat* Bb,
+                                   uint n0,
+                                   uint k0,
+                                   uint N,
+                                   uint K,
+                                   uint lid,
+                                   uint threads) {
+  constexpr uint BN = 64, BK = 64;
+  // Preserve the scalar indexing for partial rows/groups and offset K tiles.
+  // In particular, do not round the legacy packed/group row strides upward.
+  if (threads != 128u || K % BK != 0u || k0 % BK != 0u ||
+      k0 + BK > K || n0 + BN > N) {
+    load_b_tile_quant_gs64_scalar(Ws, Bp, Bs, Bb, n0, k0, N, K, lid, threads);
+    return;
+  }
+  uint nl = lid >> 1u;
+  uint kl0 = (lid & 1u) * 32u;
+  uint nn = n0 + nl;
+  uint g = nn * (K / 64u) + k0 / 64u;
+  float s = float(Bs[g]);
+  float b = float(Bb[g]);
+  const device uint* src = Bp + nn * (K / 4u) + (k0 + kl0) / 4u;
+  uint words[8];
+  _Pragma("clang loop unroll(full)")
+  for (uint i = 0; i < 8u; i++) {
+    words[i] = src[i];
+  }
+  // Callers allocate vec<bfloat,8>; BK and kl0 preserve its 16-byte alignment.
+  threadgroup metal::vec<bfloat,8>* dst =
+      (threadgroup metal::vec<bfloat,8>*)(Ws + nl * BK + kl0);
+  _Pragma("clang loop unroll(full)")
+  for (uint v = 0; v < 4u; v++) {
+    metal::vec<bfloat,8> out;
+    _Pragma("clang loop unroll(full)")
+    for (uint j = 0; j < 8u; j++) {
+      uint q = (words[v * 2u + j / 4u] >> ((j & 3u) * 8u)) & 0xffu;
+      // Keep the scalar float expression and its single bf16 rounding, including
+      // the compiler's existing contraction policy; bf16 affine math would drift.
+      out[j] = bfloat(float(q) * s + b);
+    }
+    dst[v] = out;
   }
 }
 // Vectorized variant of the u4 gs64 loader for BK = 64 = group_size: each thread
@@ -617,7 +667,8 @@ kernel void gemm_nax_coop_qb_tiled(device const bfloat* A [[buffer(0)]],
                                    uint sgid [[simdgroup_index_in_threadgroup]]) {
   uint M = mnk.x, N = mnk.y, K = mnk.z;
   constexpr uint BN = 64, BK = 64, WM = 2, WN = 2;
-  threadgroup bfloat Ws[BN * BK];
+  threadgroup metal::vec<bfloat,8> Ws8[BN * BK / 8];
+  threadgroup bfloat* Ws = (threadgroup bfloat*)Ws8;
   uint sg_m = sgid / WN;
   uint sg_n = sgid - sg_m * WN;
   uint m0 = tgid.x * 64u + sg_m * 32u;
