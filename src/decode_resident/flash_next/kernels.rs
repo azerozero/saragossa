@@ -137,6 +137,20 @@ kernel void flash_next_hc_inject_partial_rows_f32(
                       tid, lane, simd, tg.xy, shared);
 }
 
+// NOTE: Preserve the combine ABI after a FAST injection GEMM. Only the first
+// partial carries the product; clearing the rest prevents stale split-K sums
+// from a preceding layer or a different prefill chunk size being consumed.
+kernel void flash_next_hc_inject_gemm_partials_f32(
+    device const float* products [[buffer(0)]],
+    device float* partial [[buffer(1)]],
+    constant uint2& dims [[buffer(2)]],
+    uint i [[thread_position_in_grid]]
+) {
+    if (i < dims.x * dims.y) {
+        partial[i] = i % dims.y == 0u ? products[i / dims.y] : 0.0f;
+    }
+}
+
 // `low[i] = SiLU((Σ_c partial[i, c]) / hc)`: reduces the `chunks` partial
 // sums of the Down (1 slice: `partial` can be `low`, in place).
 static inline void hc_silu_scale(
@@ -1167,6 +1181,7 @@ pub(crate) struct FlashNextKernels {
     /// Row twins of the hyper-connection kernels (contiguous `[rows, ...]`).
     pub(super) rms_norm_1p_groups_rows: ComputePipelineState,
     pub(super) hc_inject_partial_rows: ComputePipelineState,
+    pub(super) hc_inject_gemm_partials: ComputePipelineState,
     pub(super) hc_silu_scale_rows: ComputePipelineState,
     pub(super) qmv_u8_splitk_rows8: ComputePipelineState,
     /// HC Down shares activations across 4 output rows for 4 input rows.
@@ -1226,6 +1241,7 @@ impl FlashNextKernels {
                 "flash_next_mtp_add_streams_f32",
                 "flash_next_rms_norm_1p_groups_rows_f32",
                 "flash_next_hc_inject_partial_rows_f32",
+                "flash_next_hc_inject_gemm_partials_f32",
                 "flash_next_hc_silu_scale_rows_f32",
                 "flash_next_qmv_u8_gs64_splitk_rows8_f32",
                 "flash_next_hc_mix_rows_f32",
@@ -1274,6 +1290,7 @@ impl FlashNextKernels {
             mtp_add_streams: next()?,
             rms_norm_1p_groups_rows: next()?,
             hc_inject_partial_rows: next()?,
+            hc_inject_gemm_partials: next()?,
             hc_silu_scale_rows: next()?,
             qmv_u8_splitk_rows8: next()?,
             hc_mix_rows: next()?,

@@ -4,7 +4,7 @@ use super::matmul_select::AffineMatmulKernel;
 use super::*;
 
 const MATMUL_ROW_TG_WIDTH: u64 = 256;
-const TILED_U8_LHS: &str = "qmm_na_fused_tiled_lhs_bf16";
+pub(super) const TILED_U8_LHS: &str = "qmm_na_fused_tiled_lhs_bf16";
 const TILED_LOW_BIT_LHS: &str = "qmm_na_fused_tiled_u4_lhs_bf16";
 const QB_U8_LHS: &str = "qmm_na_qb_lhs_bf16";
 

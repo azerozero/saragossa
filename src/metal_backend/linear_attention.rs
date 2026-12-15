@@ -2969,7 +2969,7 @@ impl MetalExecutor {
                     checked_len(rows, stride, "linear-attn rows in_proj complet")?,
                     "linear_attn_rows_in_proj_full",
                 )?;
-                let projected = self.encode_matmul_weight_buffers(
+                let projected = self.encode_prefill_projection_buffers(
                     encoder,
                     matmul_input,
                     rows,
@@ -3000,7 +3000,7 @@ impl MetalExecutor {
                         checked_len(rows, qkv_z_concat_len, "linear-attn rows qkv+z")?,
                         "linear_attn_rows_qkv_z",
                     )?;
-                    self.encode_matmul_weight_buffers(
+                    self.encode_prefill_projection_buffers(
                         encoder,
                         matmul_input,
                         rows,
@@ -3024,7 +3024,7 @@ impl MetalExecutor {
                         checked_len(rows, value_dim, "linear-attn rows z")?,
                         "linear_attn_rows_z",
                     )?;
-                    self.encode_matmul_weight_buffers(
+                    self.encode_prefill_projection_buffers(
                         encoder,
                         matmul_input,
                         rows,
@@ -3033,7 +3033,7 @@ impl MetalExecutor {
                         &qkv_buffer,
                         false,
                     )?;
-                    self.encode_matmul_weight_buffers(
+                    self.encode_prefill_projection_buffers(
                         encoder,
                         matmul_input,
                         rows,
@@ -3267,7 +3267,7 @@ impl MetalExecutor {
                     spec,
                 )?;
                 return self
-                    .encode_matmul_weight_buffers(
+                    .encode_prefill_projection_buffers(
                         encoder,
                         &gated_batch_buffer,
                         rows,
@@ -3401,7 +3401,7 @@ impl MetalExecutor {
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
             return self
-                .encode_matmul_weight_buffers(
+                .encode_prefill_projection_buffers(
                     encoder,
                     &gated_batch_buffer,
                     rows,
@@ -3561,7 +3561,7 @@ impl MetalExecutor {
         }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
-        self.encode_matmul_weight_buffers(
+        self.encode_prefill_projection_buffers(
             encoder,
             &gated_batch_buffer,
             rows,

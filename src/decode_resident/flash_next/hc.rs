@@ -12,7 +12,9 @@ use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLSize};
 use super::kernels::FlashNextKernels;
 use super::ple::encode_rms_norm_1p;
 use super::{dispatch_1d, set_value};
-use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers};
+use crate::metal_backend::{
+    post_dispatch_barrier, LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers,
+};
 use crate::Result;
 
 /// GPU weights of a hyper-connection.
@@ -23,6 +25,21 @@ pub(crate) struct HcWeights {
     pub(crate) up: MetalLinearWeightBuffers,
     /// `[hc, hc·hidden]` in f32; `None` for the final mixer.
     pub(crate) inject: Option<Buffer>,
+    /// Load-time bf16 copy for FAST prefill, retained with the session weights.
+    pub(crate) inject_bf16: Option<Buffer>,
+}
+
+impl HcWeights {
+    /// Reuse the load-time bf16 copy without changing the f32 injection ABI.
+    pub(super) fn inject_linear(&self, dims: HcDims) -> Option<MetalLinearWeightBuffers> {
+        self.inject_bf16
+            .as_ref()
+            .map(|rhs| MetalLinearWeightBuffers::DenseBf16 {
+                rhs: rhs.clone(),
+                out_dim: dims.hc,
+                in_dim: dims.width(),
+            })
+    }
 }
 
 /// Intermediates reused from one layer to the next (sequential encoding).
@@ -342,6 +359,8 @@ pub(crate) struct HcRowsScratch {
 /// the single-row kernels (same inline bodies). By default, the u8 Down shares
 /// each weight word across 4 input rows and their activations across 4 output
 /// rows: each row keeps the single-row bits.
+/// `fast` is granted only by target row prefill; eligible projections then use
+/// bf16 NAX products while every declined projection retains this exact path.
 #[expect(
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
@@ -360,6 +379,7 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     rows: usize,
     h: &BufferRef,
     x: &BufferRef,
+    fast: bool,
     #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     let width = dims.width();
@@ -381,76 +401,126 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     // one barrier; keep that dispatch group intact when profiling.
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
-    let down_chunks = match &weights.down {
-        MetalLinearWeightBuffers::AffineQuantized {
-            packed,
-            packed_offset,
-            scales,
-            scales_offset,
-            biases,
-            biases_offset,
-            out_dim,
-            in_dim,
-            packed_cols,
-            group_size: 64,
-            bits: 8,
-            groups,
-        } if *in_dim == width && *packed_cols % DOWN_CHUNKS == 0 && *packed_cols * 4 == *in_dim => {
-            let (pipeline, down_grid) = if hc_down_ob_enabled() {
-                (
-                    &kernels.qmv_u8_splitk_rows_ob,
-                    grid(DOWN_CHUNKS, out_dim.div_ceil(32), rows.div_ceil(4)),
-                )
-            } else {
-                (
-                    &kernels.qmv_u8_splitk_rows8,
-                    grid(DOWN_CHUNKS, out_dim.div_ceil(8), rows.div_ceil(8)),
-                )
-            };
-            encoder.set_compute_pipeline_state(pipeline);
-            encoder.set_buffer(0, Some(&scratch.normed), 0);
-            encoder.set_buffer(1, Some(packed), *packed_offset);
-            encoder.set_buffer(2, Some(scales), *scales_offset);
-            encoder.set_buffer(3, Some(biases), *biases_offset);
-            encoder.set_buffer(4, Some(&scratch.down_partial), 0);
-            set_value(
-                encoder,
-                5,
-                &[
-                    *out_dim as u32,
-                    *in_dim as u32,
-                    *packed_cols as u32,
-                    *groups as u32,
-                ],
-            );
-            set_value(encoder, 6, &(DOWN_CHUNKS as u32));
-            set_value(encoder, 7, &(rows as u32));
-            crate::metal_backend::profile_dispatch();
-            encoder.dispatch_thread_groups(down_grid, MTLSize::new(256, 1, 1));
-            DOWN_CHUNKS
-        }
-        _ => {
-            executor.encode_matmul_weight_buffers(
-                encoder,
+    let mut normed = LinearNaxInput::new(&scratch.normed, rows, width);
+    let down_chunks = if executor.encode_linear_by_quant_shape_prepared(
+        encoder,
+        &mut normed,
+        &weights.down,
+        &scratch.down_partial,
+        fast,
+    )? {
+        1
+    } else {
+        if fast {
+            executor.validate_linear_fallback_buffers(
                 &scratch.normed,
                 rows,
                 width,
                 &weights.down,
                 &scratch.down_partial,
-                true,
             )?;
-            1
+        }
+        match &weights.down {
+            MetalLinearWeightBuffers::AffineQuantized {
+                packed,
+                packed_offset,
+                scales,
+                scales_offset,
+                biases,
+                biases_offset,
+                out_dim,
+                in_dim,
+                packed_cols,
+                group_size: 64,
+                bits: 8,
+                groups,
+            } if *in_dim == width
+                && *packed_cols % DOWN_CHUNKS == 0
+                && *packed_cols * 4 == *in_dim =>
+            {
+                let (pipeline, down_grid) = if hc_down_ob_enabled() {
+                    (
+                        &kernels.qmv_u8_splitk_rows_ob,
+                        grid(DOWN_CHUNKS, out_dim.div_ceil(32), rows.div_ceil(4)),
+                    )
+                } else {
+                    (
+                        &kernels.qmv_u8_splitk_rows8,
+                        grid(DOWN_CHUNKS, out_dim.div_ceil(8), rows.div_ceil(8)),
+                    )
+                };
+                encoder.set_compute_pipeline_state(pipeline);
+                encoder.set_buffer(0, Some(&scratch.normed), 0);
+                encoder.set_buffer(1, Some(packed), *packed_offset);
+                encoder.set_buffer(2, Some(scales), *scales_offset);
+                encoder.set_buffer(3, Some(biases), *biases_offset);
+                encoder.set_buffer(4, Some(&scratch.down_partial), 0);
+                set_value(
+                    encoder,
+                    5,
+                    &[
+                        *out_dim as u32,
+                        *in_dim as u32,
+                        *packed_cols as u32,
+                        *groups as u32,
+                    ],
+                );
+                set_value(encoder, 6, &(DOWN_CHUNKS as u32));
+                set_value(encoder, 7, &(rows as u32));
+                crate::metal_backend::profile_dispatch();
+                encoder.dispatch_thread_groups(down_grid, MTLSize::new(256, 1, 1));
+                DOWN_CHUNKS
+            }
+            _ => {
+                executor.encode_matmul_weight_buffers(
+                    encoder,
+                    &scratch.normed,
+                    rows,
+                    width,
+                    &weights.down,
+                    &scratch.down_partial,
+                    true,
+                )?;
+                1
+            }
         }
     };
     if let Some(inject) = &weights.inject {
-        encoder.set_compute_pipeline_state(&kernels.hc_inject_partial_rows);
-        encoder.set_buffer(0, Some(&scratch.normed), 0);
-        encoder.set_buffer(1, Some(inject), 0);
-        encoder.set_buffer(2, Some(&scratch.inject), 0);
-        set_value(encoder, 3, &[width as u32, INJECT_CHUNKS as u32]);
-        set_value(encoder, 4, &(dims.hc as u32));
-        crate::metal_backend::profile_dispatch();
-        encoder.dispatch_thread_groups(grid(INJECT_CHUNKS, dims.hc, rows), MTLSize::new(256, 1, 1));
+        // NOTE: Low is not live until SiLU below. Reuse it for [rows,hc]
+        // injection outputs, then restore the partial-sum ABI for combine.
+        let projected = if fast && dims.lowrank >= dims.hc {
+            match weights.inject_linear(dims) {
+                Some(weight) => executor.encode_linear_by_quant_shape_prepared(
+                    encoder,
+                    &mut normed,
+                    &weight,
+                    &scratch.low,
+                    fast,
+                )?,
+                None => false,
+            }
+        } else {
+            false
+        };
+        if projected {
+            encoder.set_compute_pipeline_state(&kernels.hc_inject_gemm_partials);
+            encoder.set_buffer(0, Some(&scratch.low), 0);
+            encoder.set_buffer(1, Some(&scratch.inject), 0);
+            set_value(encoder, 2, &[(rows * dims.hc) as u32, INJECT_CHUNKS as u32]);
+            dispatch_1d(encoder, rows * dims.hc * INJECT_CHUNKS);
+        } else {
+            encoder.set_compute_pipeline_state(&kernels.hc_inject_partial_rows);
+            encoder.set_buffer(0, Some(&scratch.normed), 0);
+            encoder.set_buffer(1, Some(inject), 0);
+            encoder.set_buffer(2, Some(&scratch.inject), 0);
+            set_value(encoder, 3, &[width as u32, INJECT_CHUNKS as u32]);
+            set_value(encoder, 4, &(dims.hc as u32));
+            crate::metal_backend::profile_dispatch();
+            encoder.dispatch_thread_groups(
+                grid(INJECT_CHUNKS, dims.hc, rows),
+                MTLSize::new(256, 1, 1),
+            );
+        }
     }
     post_dispatch_barrier(encoder);
     #[cfg(feature = "devtools")]
@@ -469,15 +539,34 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     post_dispatch_barrier(encoder);
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "up")?;
-    executor.encode_matmul_weight_buffers(
+    if !executor.encode_linear_by_quant_shape(
         encoder,
         &scratch.low,
         rows,
         dims.lowrank,
         &weights.up,
         &scratch.up,
-        true,
-    )?;
+        fast,
+    )? {
+        if fast {
+            executor.validate_linear_fallback_buffers(
+                &scratch.low,
+                rows,
+                dims.lowrank,
+                &weights.up,
+                &scratch.up,
+            )?;
+        }
+        executor.encode_matmul_weight_buffers(
+            encoder,
+            &scratch.low,
+            rows,
+            dims.lowrank,
+            &weights.up,
+            &scratch.up,
+            true,
+        )?;
+    }
     post_dispatch_barrier(encoder);
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "mix")?;

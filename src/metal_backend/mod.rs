@@ -78,6 +78,8 @@ mod matmul;
 pub(crate) use matmul::DENSE_BF16_GEMM_MIN_BATCH;
 mod matmul_align64;
 mod matmul_encode;
+mod matmul_linear;
+pub(crate) use matmul_linear::LinearNaxInput;
 mod matmul_resident;
 mod matmul_select;
 mod matmul_weight;
@@ -511,6 +513,8 @@ pub struct MetalExecutor {
     /// Neural Accelerators GEMM (`matmul2d`, bf16-in/f32-out); `None` if
     /// MetalPerformancePrimitives is not available (macOS < 26).
     na_gemm_bf16: Option<ComputePipelineState>,
+    /// Non-transposed weights, including narrow output tails, for opt-in linear GEMMs.
+    na_gemm_bf16_nt: Option<ComputePipelineState>,
     /// Whisper encoder variant closer to the MLX Steel NAX tiling (BN=128).
     na_gemm_bf16_bn128: Option<ComputePipelineState>,
     /// MLX NAX gated delta (MoE: 16/32 heads, dk = dv = 128).

@@ -96,6 +96,16 @@ pub(crate) struct LoadStage {
 }
 
 impl LoadStage {
+    /// Two HC injections per layer retain bf16 copies. Their upload vectors
+    /// are temporary and coexist one at a time with the original f32 data.
+    fn with_hc_injections(mut self, ckpt: &Qwen4ExpCheckpoint) -> Self {
+        let bytes = (ckpt.config.hc_count * ckpt.config.hc_width()) as u64
+            * std::mem::size_of::<u16>() as u64;
+        self.resident += 2 * bytes;
+        self.transient += bytes;
+        self
+    }
+
     /// Budget of a step read from the checkpoint under `prefix`.
     ///
     /// During the step these coexist:
@@ -143,13 +153,13 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
         ),
     ];
     for index in 0..c.layer_kinds.len() {
-        stages.push(LoadStage::from_checkpoint(
-            ckpt,
-            &Qwen4ExpCheckpoint::layer_prefix(index),
-        ));
+        stages.push(
+            LoadStage::from_checkpoint(ckpt, &Qwen4ExpCheckpoint::layer_prefix(index))
+                .with_hc_injections(ckpt),
+        );
     }
     if c.mtp_layers == 1 {
-        stages.push(LoadStage::from_checkpoint(ckpt, "mtp."));
+        stages.push(LoadStage::from_checkpoint(ckpt, "mtp.").with_hc_injections(ckpt));
     }
     stages
 }
@@ -250,7 +260,7 @@ impl FlashNextWeights {
                 "flash_next_hc",
             )
         };
-        let inject = if inject {
+        let (inject, inject_bf16) = if inject {
             // Dedicated buffer (bf16 → f32), read by the dedicated injection kernel.
             let data = ckpt.floats(&format!("{prefix}block_inject_weight.weight"))?;
             if data.len() != c.hc_count * c.hc_width() {
@@ -259,15 +269,19 @@ impl FlashNextWeights {
                     data.len()
                 )));
             }
-            Some(f32_buffer(executor, &data))
+            (
+                Some(f32_buffer(executor, &data)),
+                Some(executor.weight_buffer_from_f32_as_bf16(&data)?),
+            )
         } else {
-            None
+            (None, None)
         };
         Ok(HcWeights {
             norm: f32_buffer(executor, &ckpt.floats(&format!("{prefix}hc_norm.weight"))?),
             down: resolve(format!("{prefix}input_mix_weight_down"))?,
             up: resolve(format!("{prefix}input_mix_weight_up"))?,
             inject,
+            inject_bf16,
         })
     }
 
