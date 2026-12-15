@@ -719,7 +719,7 @@ fn profile_qsa_kernels(session: &FlashNextSession) -> DiagResult {
             "index_topk_oracle",
             complete * 4 * 5 + idx.keep * 4,
         ),
-        // Match the provisional decode default in attention::encode_indexer.
+        // Match the decode default in attention::encode_indexer.
         (
             QsaKernel::IndexTopk(DecodeTopk::B),
             "index_topk_decode_b",

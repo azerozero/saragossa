@@ -504,9 +504,9 @@ fn encode_indexer<'a>(
     #[cfg(not(test))]
     let skip_index_topk = false;
     if !skip_index_topk {
-        // Provisional default until the operator measures both variants on captured
-        // per-layer scores. The non-batched prefill fallback shares this core and
-        // this decode kernel; only batched QSA prefill keeps the rows twin.
+        // Default after card 21 (exact, bit-identical selection to the oracle; decode
+        // 115k x1.058). The non-batched prefill fallback shares this core and this
+        // decode kernel; only batched QSA prefill keeps the rows twin.
         let topk = DecodeTopk::B;
         encode_topk(
             kernels,
