@@ -1,7 +1,9 @@
 //! MTP history rebuilds share one submission without producing predictions.
 
-use super::{zeros, Brick, Encoders, FlashNextSession, LayerState};
-use crate::metal_backend::{commit_and_wait, post_dispatch_barrier, write_f32_buffer};
+use super::{zeros, Brick, Encoders, FlashNextSession, LayerState, MtpInput};
+use crate::metal_backend::{
+    commit_and_wait, post_dispatch_barrier, write_f32_buffer, write_f32_buffer_at,
+};
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 use crate::{InferError, Result};
 
@@ -21,23 +23,65 @@ impl FlashNextSession {
         pairs: &[(&[f32], usize)],
         #[cfg(test)] fail_at: Option<usize>,
     ) -> Result<()> {
+        self.mtp_rebuild_inputs(
+            pairs
+                .iter()
+                .map(|&(h, token)| (MtpInput::Host(h), 0, token)),
+            #[cfg(test)]
+            fail_at,
+        )
+    }
+
+    /// Seeds a completed prefill chunk from contiguous GPU residuals. The
+    /// caller keeps the chunk alive until this single submission completes.
+    /// Each row uses the ordinary state-only MTP kernels, outside the trunk's
+    /// row matmul scope, with no residual read-back or prediction head.
+    ///
+    /// # Errors
+    ///
+    /// Same errors as [`Self::mtp_rebuild`], or a residual buffer too short
+    /// for the requested rows. Encoding failures submit none of the chunk.
+    pub(super) fn mtp_seed_chunk(
+        &mut self,
+        residuals: &metal::BufferRef,
+        tokens: &[usize],
+    ) -> Result<()> {
+        let stride = (self.hc_dims.width() * std::mem::size_of::<f32>()) as u64;
+        self.mtp_rebuild_inputs(
+            tokens
+                .iter()
+                .enumerate()
+                .map(|(i, &token)| (MtpInput::Resident(residuals), i as u64 * stride, token)),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    /// Each input carries a byte offset (zero for a host residual). Share the
+    /// state-only encoding, rollback and completion contract with rebuilds.
+    fn mtp_rebuild_inputs<'a>(
+        &mut self,
+        pairs: impl ExactSizeIterator<Item = (MtpInput<'a>, u64, usize)>,
+        #[cfg(test)] fail_at: Option<usize>,
+    ) -> Result<()> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let rows = self
             .mtp_rows()
             .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".to_string()))?;
-        if pairs.is_empty() {
+        if pairs.len() == 0 {
             return Ok(());
         }
         let width = self.hc_dims.width();
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         let mut encoders = Encoders::single(command_buffer);
-        // Each row owns immutable Metal inputs until completion: rewriting
-        // embed or h[0] on the host would alias earlier, not-yet-executed rows.
+        // Embedding slots and residuals stay immutable until completion:
+        // rewriting embed or h[0] on the host would alias pending rows.
+        let embeddings = zeros(&self.executor, pairs.len() * self.ckpt.config.hidden);
         let mut inputs = Vec::with_capacity(pairs.len());
         let encoded = (|| {
-            for (i, &(h, token)) in pairs.iter().enumerate() {
+            for (i, (h, offset, token)) in pairs.enumerate() {
                 #[cfg(test)]
                 if fail_at == Some(i) {
                     return Err(InferError::Metal(
@@ -45,10 +89,9 @@ impl FlashNextSession {
                     ));
                 }
                 let c = &self.ckpt.config;
-                if h.len() != width || token >= c.vocab {
+                if token >= c.vocab {
                     return Err(InferError::Shape(format!(
-                        "MTP: h of {} values (width {width}), token {token} (vocabulary {})",
-                        h.len(),
+                        "MTP: token {token} outside the vocabulary {}",
                         c.vocab
                     )));
                 }
@@ -58,15 +101,37 @@ impl FlashNextSession {
                         self.capacity
                     )));
                 }
+                let residual = match h {
+                    MtpInput::Host(h) => {
+                        if h.len() != width {
+                            return Err(InferError::Shape(format!(
+                                "MTP: h of {} values (width {width})",
+                                h.len()
+                            )));
+                        }
+                        let residual = zeros(&self.executor, width);
+                        write_f32_buffer(&residual, h)?;
+                        residual
+                    }
+                    MtpInput::Resident(source) => {
+                        if offset
+                            .checked_add((width * std::mem::size_of::<f32>()) as u64)
+                            .is_none_or(|end| end > source.length())
+                        {
+                            return Err(InferError::Shape(
+                                "MTP: residual row outside the GPU buffer".to_string(),
+                            ));
+                        }
+                        // Retain the same allocation; no host copy or upload.
+                        source.to_owned()
+                    }
+                };
                 let row = self.ckpt.affine_rows(
                     &Qwen4ExpCheckpoint::trunk("embed_tokens"),
                     None,
                     token..token + 1,
                 )?;
-                let residual = zeros(&self.executor, width);
-                let embedding = zeros(&self.executor, c.hidden);
-                write_f32_buffer(&residual, h)?;
-                write_f32_buffer(&embedding, row.data())?;
+                write_f32_buffer_at(&embeddings, i * c.hidden, row.data())?;
                 let buffers = self.mtp.as_ref().ok_or_else(|| {
                     InferError::Config("Flash-Next: MTP head missing".to_string())
                 })?;
@@ -74,21 +139,21 @@ impl FlashNextSession {
                 self.executor.encode_copy_with_offsets(
                     encoder,
                     &residual,
-                    0,
+                    offset,
                     &buffers.h[0],
                     0,
                     width,
                 )?;
                 self.executor.encode_copy_with_offsets(
                     encoder,
-                    &embedding,
-                    0,
+                    &embeddings,
+                    (i * c.hidden * std::mem::size_of::<f32>()) as u64,
                     &buffers.embed,
                     0,
                     c.hidden,
                 )?;
                 post_dispatch_barrier(encoder);
-                inputs.push((residual, embedding));
+                inputs.push(residual);
                 self.encode_mtp(&mut encoders, rows + i, false, false)?;
             }
             Ok(())
