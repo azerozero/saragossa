@@ -1,0 +1,200 @@
+use super::*;
+
+#[test]
+fn fast_projection_policy_keeps_flag_off_decode_and_verify_exact() {
+    for enabled in [false, true] {
+        crate::runtime_flags::with_qwen4_prefill_fast(enabled, || {
+            for rows in [1, 2, 17, 33, 1024] {
+                assert!(!fast_prefill_projections(rows, true));
+                assert_eq!(fast_prefill_projections(rows, false), enabled && rows >= 2);
+            }
+        });
+    }
+}
+
+/// The default chunk must reach the exact NA: at 16 rows (below its
+/// 32-row minimum) #451 made `b` the default without it ever running.
+#[test]
+fn default_prefill_rows_reach_the_exact_na() {
+    const {
+        assert!(DEFAULT_PREFILL_ROWS >= crate::metal_backend::NA_EXACT_MIN_BATCH);
+    }
+}
+
+/// Exercises checkpoint-backed staging and the production chunk/replay loop.
+/// Run explicitly for both E4M3 and affine n-gram checkpoints. Missing weights,
+/// Metal, pipeline compilation and execution errors all fail on Apple Silicon.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR (E4M3 or affine n-grams)"]
+fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
+    use crate::metal_backend::read_u32_buffer;
+    use crate::qwen4_exp::ngram::ngram_ids;
+    use crate::runtime_flags::with_qwen4_prefill_fast;
+
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR").ok_or_else(|| {
+        InferError::Config("SARAGOSSA_QWEN4EXP_DIR is required for the staging oracle".into())
+    })?;
+    with_qwen4_prefill_fast(true, || -> Result<()> {
+        const ROWS: usize = 4;
+        let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+        ckpt.config.mtp_layers = 0;
+        let eos = ckpt.config.eos as usize;
+        assert!(ckpt.config.vocab > 16 && eos < ckpt.config.vocab);
+        // Three chunks reuse slot 0; EOS occurs at and inside chunk boundaries.
+        // The last token must be staged by replay using the committed context.
+        let warmup = [1, 2];
+        let tokens = [3, 4, 5, eos, 6, eos, 7, 8, 9, 10, 11, 12, 13];
+        let (tail, prefix) = tokens.split_last().expect("invariant: nonempty prompt");
+        let mut session = FlashNextSession::open(
+            ckpt,
+            warmup.len() + tokens.len() + 1,
+            Some(&crate::MemoryGuard::process()),
+        )?;
+        assert!(session.kernels.fast_prefill().is_err());
+        // FAST being enabled must not compile its pipelines for a one-row replay.
+        for token in warmup {
+            session.prefill_with_rows(&[token], ROWS)?;
+        }
+        assert!(session.kernels.fast_prefill().is_err());
+        let base = session.checkpoint(None)?;
+        with_qwen4_prefill_fast(false, || session.prefill_with_rows(&tokens[..ROWS], ROWS))?;
+        assert!(session.kernels.fast_prefill().is_err());
+        session.restore(&base)?;
+
+        let mut expected_context = session.ple_state.context.clone();
+        {
+            let c = &session.ckpt.config;
+            let p = &session.ckpt.ngram_params;
+            let heads = (c.ngram_size - 1) * c.heads_per_ngram;
+            let history: Vec<u64> = warmup
+                .iter()
+                .chain(&tokens)
+                .map(|&token| token as u64)
+                .collect();
+            let ids = ngram_ids(
+                &history,
+                eos as u64,
+                c.ngram_size,
+                c.heads_per_ngram,
+                &p.multipliers,
+                &p.vocab_sizes,
+                &p.offsets,
+            );
+            let input_bytes = session.ple_state.bytes.length();
+            assert!(input_bytes.is_multiple_of(4));
+            let words = (input_bytes / 4) as usize;
+            let mut buffers = session.row_buffers(ROWS);
+            buffers.ple = Some(PleRowsScratch::new(
+                &session.executor,
+                ROWS,
+                session.hc_dims,
+                c.ple_dim,
+                input_bytes,
+            ));
+            let scalar = session
+                .executor
+                .device()
+                .new_buffer(input_bytes, MTLResourceOptions::StorageModeShared);
+            let mut staged_context = expected_context.clone();
+            for (chunk, chunk_tokens) in prefix.chunks(ROWS).enumerate() {
+                let slot = chunk % 2;
+                let mut contexts = Vec::new();
+                // This selects stage_rows_batch, including its E4M3/affine branch.
+                session.stage_chunk(
+                    &buffers,
+                    slot,
+                    chunk_tokens,
+                    &mut staged_context,
+                    Some(&mut contexts),
+                )?;
+                assert_eq!(contexts.len(), chunk_tokens.len());
+                let mut expected_words = Vec::new();
+                for (row, &token) in chunk_tokens.iter().enumerate() {
+                    let offset = (warmup.len() + chunk * ROWS + row) * heads;
+                    let want_ids = &ids[offset..offset + heads];
+                    let got_ids = expected_context.step(
+                        token as u64,
+                        c.heads_per_ngram,
+                        &p.multipliers,
+                        &p.vocab_sizes,
+                        &p.offsets,
+                    );
+                    assert_eq!(got_ids, want_ids);
+                    assert_eq!(contexts[row], expected_context);
+                    stage_rows(&session.ckpt, want_ids, &scalar)?;
+                    expected_words.extend(read_u32_buffer(&scalar, words)?);
+                }
+                let staged = &buffers.ple.as_ref().expect("invariant: FAST scratch").input[slot];
+                assert_eq!(
+                    read_u32_buffer(staged, chunk_tokens.len() * words)?,
+                    expected_words,
+                    "chunk {chunk}, slot {slot}: batched staging differs from scalar reads"
+                );
+                assert_eq!(staged_context, expected_context);
+            }
+            assert_eq!(session.position, warmup.len());
+            assert_eq!(session.ple_state.context, base.ple_context);
+        }
+        let before_tail_context = expected_context.clone();
+        let c = &session.ckpt.config;
+        let p = &session.ckpt.ngram_params;
+        expected_context.step(
+            *tail as u64,
+            c.heads_per_ngram,
+            &p.multipliers,
+            &p.vocab_sizes,
+            &p.offsets,
+        );
+
+        session.prefill_with_rows(&tokens, ROWS)?;
+        assert_eq!(session.guarded_chunk_rows, ROWS);
+        assert!(session.kernels.fast_prefill().is_ok());
+        assert_eq!(session.position, warmup.len() + tokens.len());
+        assert_eq!(session.ple_state.step, session.position);
+        assert_eq!(session.ple_state.context, expected_context);
+        let automatic = session.state_digest()?;
+        let automatic_logits = session
+            .step(14, true, false)?
+            .logits
+            .expect("invariant: logits");
+
+        session.restore(&base)?;
+        session.prefill_with_rows(prefix, ROWS)?;
+        assert_eq!(session.guarded_chunk_rows, ROWS);
+        assert_eq!(session.ple_state.context, before_tail_context);
+        let before_tail = session.state_digest()?;
+        session.replay(*tail)?;
+        assert_eq!(session.state_digest()?, automatic);
+        let explicit_logits = session
+            .step(14, true, false)?
+            .logits
+            .expect("invariant: logits");
+        assert_eq!(
+            automatic_logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            explicit_logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        // Only replay consumes this hook. The full chunks must commit before
+        // the one-token tail fails, leaving the exact pre-tail state intact.
+        session.restore(&base)?;
+        session.fail_next_ngram_read = true;
+        let error = session
+            .prefill_with_rows(&tokens, ROWS)
+            .expect_err("the one-token tail must use replay");
+        assert!(error.to_string().contains("n-gram read failure (injected)"));
+        assert!(!session.fail_next_ngram_read);
+        assert_eq!(session.position, warmup.len() + prefix.len());
+        assert_eq!(session.ple_state.step, session.position);
+        assert_eq!(session.state_digest()?, before_tail);
+        session.replay(*tail)?;
+        assert_eq!(session.state_digest()?, automatic);
+        Ok(())
+    })
+}

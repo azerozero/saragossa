@@ -156,7 +156,8 @@ fn trunk_outputs(
             .check_allocation(retained)
             .map_err(InferError::MemoryGuard)?;
     }
-    let buffers = session.row_buffers(rows);
+    // Same preparation as production: FAST pipelines and PLE row scratch.
+    let buffers = session.prefill_row_buffers(rows)?;
     let mut outputs = Vec::new();
     for chunk in tokens.chunks(rows) {
         if chunk.len() == 1 {
