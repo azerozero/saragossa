@@ -1,6 +1,7 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
 mod hc_fast;
+mod ple_hc_rows;
 
 use metal::{Buffer, MTLResourceOptions};
 

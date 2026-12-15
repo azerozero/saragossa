@@ -380,22 +380,105 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     h: &BufferRef,
     x: &BufferRef,
     fast: bool,
+    #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+) -> Result<()> {
+    encode_hc_mix_rows_contig_impl(
+        kernels,
+        executor,
+        encoder,
+        weights,
+        scratch,
+        dims,
+        rows,
+        h,
+        x,
+        fast,
+        None,
+        #[cfg(feature = "devtools")]
+        stages,
+    )
+}
+
+/// FAST prefill consumes the preceding combine's norm when `norm_ready`.
+/// Down/injection/Up retain the shared FAST GEMM routing and exact fallbacks.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Metal encoding: explicit row buffers"
+)]
+#[allow(clippy::needless_lifetimes)]
+pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &'encoder ComputeCommandEncoderRef,
+    weights: &HcWeights,
+    scratch: &HcRowsScratch,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    x: &BufferRef,
+    norm_ready: bool,
+    #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+) -> Result<()> {
+    encode_hc_mix_rows_contig_impl(
+        kernels,
+        executor,
+        encoder,
+        weights,
+        scratch,
+        dims,
+        rows,
+        h,
+        x,
+        true,
+        Some(norm_ready),
+        #[cfg(feature = "devtools")]
+        stages,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Metal encoding: explicit row buffers"
+)]
+#[allow(clippy::needless_lifetimes)]
+fn encode_hc_mix_rows_contig_impl<'encoder>(
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &'encoder ComputeCommandEncoderRef,
+    weights: &HcWeights,
+    scratch: &HcRowsScratch,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    x: &BufferRef,
+    fast: bool,
+    fast_norm_ready: Option<bool>,
     #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
+    let mix = if fast_norm_ready.is_some() {
+        &kernels.fast_prefill()?.hc_mix_rows_local
+    } else {
+        &kernels.hc_mix_rows
+    };
     let width = dims.width();
     let grid = |x: usize, y: usize, z: usize| MTLSize::new(x as u64, y as u64, z as u64);
-    #[cfg(feature = "devtools")]
-    let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
-    encoder.set_compute_pipeline_state(&kernels.rms_norm_1p_groups_rows);
-    encoder.set_buffer(0, Some(h), 0);
-    encoder.set_buffer(1, Some(&weights.norm), 0);
-    encoder.set_buffer(2, Some(&scratch.normed), 0);
-    set_value(encoder, 3, &(dims.hidden as u32));
-    set_value(encoder, 4, &dims.eps);
-    set_value(encoder, 5, &(width as u32));
-    crate::metal_backend::profile_dispatch();
-    encoder.dispatch_thread_groups(grid(dims.hc, rows, 1), MTLSize::new(1024, 1, 1));
-    post_dispatch_barrier(encoder);
+    let encoder = if fast_norm_ready != Some(true) {
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
+        encoder.set_compute_pipeline_state(&kernels.rms_norm_1p_groups_rows);
+        encoder.set_buffer(0, Some(h), 0);
+        encoder.set_buffer(1, Some(&weights.norm), 0);
+        encoder.set_buffer(2, Some(&scratch.normed), 0);
+        set_value(encoder, 3, &(dims.hidden as u32));
+        set_value(encoder, 4, &dims.eps);
+        set_value(encoder, 5, &(width as u32));
+        crate::metal_backend::profile_dispatch();
+        encoder.dispatch_thread_groups(grid(dims.hc, rows, 1), MTLSize::new(1024, 1, 1));
+        post_dispatch_barrier(encoder);
+        encoder
+    } else {
+        encoder
+    };
 
     // Down and injection read the same normalized input and already share
     // one barrier; keep that dispatch group intact when profiling.
@@ -570,7 +653,7 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     post_dispatch_barrier(encoder);
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "mix")?;
-    encoder.set_compute_pipeline_state(&kernels.hc_mix_rows);
+    encoder.set_compute_pipeline_state(mix);
     encoder.set_buffer(0, Some(&scratch.normed), 0);
     encoder.set_buffer(1, Some(&scratch.up), 0);
     encoder.set_buffer(2, Some(x), 0);
@@ -616,4 +699,55 @@ pub(crate) fn encode_hc_combine_rows_contig(
         MTLSize::new(256, 1, 1),
     );
     post_dispatch_barrier(encoder);
+}
+
+/// Register storage in the fused kernel holds four columns per thread.
+/// Larger groups retain the old combine followed by the standalone norm.
+pub(crate) fn hc_combine_norm_supported(dims: HcDims) -> bool {
+    (1..=4096).contains(&dims.hidden)
+}
+
+/// FAST combine with an optional next-site norm. The caller must only supply
+/// a norm when no PLE or other residual transformation intervenes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Metal encoding: explicit row buffers"
+)]
+pub(crate) fn encode_hc_combine_norm_rows(
+    kernels: &FlashNextKernels,
+    encoder: &ComputeCommandEncoderRef,
+    scratch: &HcRowsScratch,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    f: &BufferRef,
+    out: &BufferRef,
+    next_norm: Option<&BufferRef>,
+) -> Result<()> {
+    debug_assert!(hc_combine_norm_supported(dims));
+    encoder.set_compute_pipeline_state(&kernels.fast_prefill()?.hc_combine_norm_rows);
+    encoder.set_buffer(0, Some(h), 0);
+    encoder.set_buffer(1, Some(&scratch.inject), 0);
+    encoder.set_buffer(2, Some(f), 0);
+    encoder.set_buffer(3, Some(out), 0);
+    set_value(
+        encoder,
+        4,
+        &[
+            dims.hidden as u32,
+            dims.hc as u32,
+            INJECT_CHUNKS as u32,
+            u32::from(next_norm.is_some()),
+        ],
+    );
+    encoder.set_buffer(5, Some(next_norm.unwrap_or(h)), 0);
+    encoder.set_buffer(6, Some(&scratch.normed), 0);
+    set_value(encoder, 7, &dims.eps);
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(
+        MTLSize::new(dims.hc as u64, rows as u64, 1),
+        MTLSize::new(1024, 1, 1),
+    );
+    post_dispatch_barrier(encoder);
+    Ok(())
 }

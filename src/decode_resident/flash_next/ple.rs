@@ -8,7 +8,7 @@
 //! Resident state: n-gram context (2 previous tokens, CPU) and a ring of the
 //! last `span = (k−1)·dilation` `normed` columns (GPU), indexed by step.
 
-use metal::{Buffer, BufferRef, ComputeCommandEncoderRef};
+use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLResourceOptions, MTLSize};
 
 use super::hc::HcDims;
 use super::kernels::FlashNextKernels;
@@ -49,6 +49,64 @@ pub(crate) struct PleScratch {
     pub(crate) query: Buffer,
     pub(crate) gated: Buffer,
     pub(crate) normed: Buffer,
+}
+
+/// FAST prefill only: contiguous inputs in two host staging slots and one
+/// chunk of intermediates. Decode and verification retain their row scratch.
+pub(crate) struct PleRowsScratch {
+    pub(crate) input: [Buffer; 2],
+    pub(crate) work: PleScratch,
+}
+
+impl PleRowsScratch {
+    pub(crate) fn bytes(rows: usize, dims: HcDims, ple_dim: usize, input_bytes: u64) -> u64 {
+        rows as u64 * (2 * input_bytes + 4 * (ple_dim + 5 * dims.width() + dims.hidden) as u64)
+    }
+
+    pub(crate) fn new(
+        executor: &MetalExecutor,
+        rows: usize,
+        dims: HcDims,
+        ple_dim: usize,
+        input_bytes: u64,
+    ) -> Self {
+        let alloc = |bytes| {
+            executor
+                .device()
+                .new_buffer(bytes, MTLResourceOptions::StorageModeShared)
+        };
+        let floats = |cols| alloc((rows * cols * 4) as u64);
+        Self {
+            input: [(); 2].map(|()| alloc(rows as u64 * input_bytes)),
+            work: PleScratch {
+                emb: floats(ple_dim),
+                key: floats(dims.width()),
+                key_normed: floats(dims.width()),
+                value: floats(dims.hidden),
+                query: floats(dims.width()),
+                gated: floats(dims.width()),
+                normed: floats(dims.width()),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        let w = &self.work;
+        self.input
+            .iter()
+            .chain([
+                &w.emb,
+                &w.key,
+                &w.key_normed,
+                &w.value,
+                &w.query,
+                &w.gated,
+                &w.normed,
+            ])
+            .map(|buffer| buffer.length())
+            .sum()
+    }
 }
 
 /// PLE state of one sequence.
@@ -104,6 +162,173 @@ pub(crate) fn stage_rows(
         ckpt.ngram_rows_raw(ids, &mut bytes)?;
         write_u8_buffer(buffer, &bytes)
     }
+}
+
+/// Stages a whole chunk without per-row GPU copies. The caller owns this
+/// ping-pong slot until its command buffer completes.
+pub(crate) fn stage_rows_batch(
+    ckpt: &crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
+    ids: &[Vec<u64>],
+    buffer: &BufferRef,
+) -> Result<()> {
+    if ckpt.has_affine_ngrams() {
+        let mut values = Vec::with_capacity(ids.len() * ckpt.config.ple_dim);
+        for row in ids {
+            values.extend(ckpt.ngram_rows(row)?);
+        }
+        write_f32_buffer(buffer, &values)
+    } else {
+        let mut bytes = vec![0; ids.len() * ckpt.config.ple_dim];
+        for (row, target) in ids.iter().zip(bytes.chunks_mut(ckpt.config.ple_dim)) {
+            ckpt.ngram_rows_raw(row, target)?;
+        }
+        write_u8_buffer(buffer, &bytes)
+    }
+}
+
+/// Batched lookup, projections, norms and gates, followed by a causal scan
+/// over the chunk per channel. `captures`, when supplied by an oracle, stores
+/// the complete ring after every row, including the last one.
+///
+/// Projection selection belongs to the caller's matmul scope. FAST may use
+/// bf16 GEMMs and therefore does not promise the old per-row projection bits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Metal encoding: pipelines, weights, state, scratch and buffers are explicit"
+)]
+pub(crate) fn encode_ple_rows(
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    weights: &PleWeights,
+    state: &mut PleState,
+    bytes: &BufferRef,
+    scratch: &PleRowsScratch,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    out: &BufferRef,
+    captures: Option<&BufferRef>,
+) -> Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let fast = kernels.fast_prefill()?;
+    let end = state
+        .step
+        .checked_add(rows)
+        .ok_or_else(|| InferError::Dimension("PLE: chunk step overflow".into()))?;
+    let end_u32 = u32::try_from(end)
+        .map_err(|_| InferError::Dimension("PLE: chunk exceeds u32 steps".into()))?;
+    let work = &scratch.work;
+    let width = dims.width();
+    let embedding = if let Some(lut) = &weights.lut {
+        encoder.set_compute_pipeline_state(&kernels.ple_gather);
+        encoder.set_buffer(0, Some(bytes), 0);
+        encoder.set_buffer(1, Some(lut), 0);
+        encoder.set_buffer(2, Some(&work.emb), 0);
+        set_value(encoder, 3, &((rows * weights.ple_dim) as u32));
+        dispatch_1d(encoder, rows * weights.ple_dim);
+        post_dispatch_barrier(encoder);
+        &*work.emb
+    } else {
+        bytes
+    };
+    executor.encode_shared_input_projections(
+        encoder,
+        embedding,
+        rows,
+        weights.ple_dim,
+        [
+            (&weights.key_proj, &*work.key),
+            (&weights.value_proj, &*work.value),
+        ]
+        .into_iter(),
+    )?;
+    post_dispatch_barrier(encoder);
+    for (input, norm, target) in [
+        (&*work.key, &weights.norm_key, &work.key_normed),
+        (h, &weights.norm_query, &work.query),
+    ] {
+        encode_rms_norm_1p_rows(kernels, encoder, input, norm, target, dims, rows);
+    }
+    post_dispatch_barrier(encoder);
+    encoder.set_compute_pipeline_state(&fast.ple_gate_rows);
+    encoder.set_buffer(0, Some(&work.key_normed), 0);
+    encoder.set_buffer(1, Some(&work.query), 0);
+    encoder.set_buffer(2, Some(&work.value), 0);
+    encoder.set_buffer(3, Some(&work.gated), 0);
+    set_value(encoder, 4, &[dims.hidden as u32, dims.hc as u32]);
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(
+        MTLSize::new(dims.hc as u64, rows as u64, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    post_dispatch_barrier(encoder);
+    encode_rms_norm_1p_rows(
+        kernels,
+        encoder,
+        &work.gated,
+        &weights.norm_conv,
+        &work.normed,
+        dims,
+        rows,
+    );
+    post_dispatch_barrier(encoder);
+    encoder.set_compute_pipeline_state(&fast.ple_conv_add_rows);
+    for (index, buffer) in [
+        h,
+        &work.gated,
+        &work.normed,
+        &state.ring,
+        &weights.conv,
+        out,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        encoder.set_buffer(index as u64, Some(buffer), 0);
+    }
+    set_value(
+        encoder,
+        6,
+        &[
+            width as u32,
+            weights.kernel as u32,
+            weights.dilation as u32,
+            end_u32 - rows as u32,
+        ],
+    );
+    set_value(encoder, 7, &[rows as u32, u32::from(captures.is_some())]);
+    encoder.set_buffer(8, Some(captures.unwrap_or(&state.ring)), 0);
+    dispatch_1d(encoder, width);
+    post_dispatch_barrier(encoder);
+    state.step = end;
+    Ok(())
+}
+
+/// Row twin of the grouped norm, preserving the scalar kernel's SIMD tree.
+fn encode_rms_norm_1p_rows(
+    kernels: &FlashNextKernels,
+    encoder: &ComputeCommandEncoderRef,
+    input: &BufferRef,
+    weight: &BufferRef,
+    out: &BufferRef,
+    dims: HcDims,
+    rows: usize,
+) {
+    encoder.set_compute_pipeline_state(&kernels.rms_norm_1p_groups_rows);
+    encoder.set_buffer(0, Some(input), 0);
+    encoder.set_buffer(1, Some(weight), 0);
+    encoder.set_buffer(2, Some(out), 0);
+    set_value(encoder, 3, &(dims.hidden as u32));
+    set_value(encoder, 4, &dims.eps);
+    set_value(encoder, 5, &(dims.width() as u32));
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(
+        MTLSize::new(dims.hc as u64, rows as u64, 1),
+        MTLSize::new(1024, 1, 1),
+    );
 }
 
 /// Adds the PLE contribution of the current token: `out = h + PLE(h, rows)`.

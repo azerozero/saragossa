@@ -2,11 +2,12 @@
 //! buffer. The MoE, the DeltaNet and the QSA projections run as row batches
 //! (weights read once per chunk); each hyper-connection phase is one dispatch
 //! over contiguous rows (row twins of the decode kernels), and so is each step
-//! of the causal QSA core ([`super::super::qsa_rows`]); PLE stays per row.
+//! of the causal QSA core ([`super::super::qsa_rows`]). FAST also batches PLE
+//! and fuses each eligible HC combine with the following norm.
 //! Verification shares the trunk, capturing each row for rollback and adding
 //! the final mixer and head. Prefill leaves the last token to `step`.
 
-use metal::{Buffer, MTLResourceOptions};
+use metal::{Buffer, BufferRef, MTLResourceOptions};
 
 use super::super::attention::{
     dense_max_visible, encode_qsa_core, encode_qsa_output, encode_qsa_projections, IndexerDims,
@@ -14,10 +15,13 @@ use super::super::attention::{
 };
 use super::super::encoders::{Brick, Encoders};
 use super::super::hc::{
-    encode_hc_combine_rows_contig, encode_hc_mix_rows_contig, HcRowsScratch, DOWN_CHUNKS,
-    INJECT_CHUNKS,
+    encode_hc_combine_norm_rows, encode_hc_combine_rows_contig, encode_hc_mix_rows_contig,
+    encode_hc_mix_rows_contig_fast, hc_combine_norm_supported, HcRowsScratch, HcWeights,
+    DOWN_CHUNKS, INJECT_CHUNKS,
 };
-use super::super::ple::{encode_ple_at, stage_rows};
+use super::super::ple::{
+    encode_ple_at, encode_ple_rows, stage_rows, stage_rows_batch, PleRowsScratch,
+};
 use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
@@ -98,6 +102,8 @@ pub(super) struct RowBuffers {
     /// into `h[0]` by the GPU) and the PLE bytes of each row.
     input: [Buffer; 2],
     ple_bytes: [Vec<Buffer>; 2],
+    /// Allocated only for FAST prefill; verification keeps the reference scan.
+    ple: Option<PleRowsScratch>,
     /// Branch inputs and outputs `[rows, hidden]`.
     x: Buffer,
     branch: Buffer,
@@ -178,6 +184,7 @@ impl RowBuffers {
             .map(|b| b.length())
             .sum::<u64>()
             + self.qsa_rows.allocated_bytes()
+            + self.ple.as_ref().map_or(0, PleRowsScratch::allocated_bytes)
     }
 }
 
@@ -185,7 +192,7 @@ impl FlashNextSession {
     /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
     /// [`EXECUTOR_ROW_BYTES`] per row, plus fast-path scratch missing from the cache.
     fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> Result<u64> {
-        let base = row_buffers_bytes(
+        let mut base = row_buffers_bytes(
             &self.ckpt.config,
             self.capacity,
             rows,
@@ -194,11 +201,22 @@ impl FlashNextSession {
         if rows < 2 || !crate::runtime_flags::qwen4_prefill_fast() {
             return Ok(base);
         }
+        base = base.saturating_add(PleRowsScratch::bytes(
+            rows,
+            self.hc_dims,
+            self.weights.ple.ple_dim,
+            self.ple_state.bytes.length(),
+        ));
         // The executor keeps one allocation per label and length across layers
         // and chunks. A one-row tail goes through replay.
         let mut scratch = std::collections::HashSet::new();
         with_fast_matmuls(true, || {
             for batch in [rows, tokens % rows].into_iter().filter(|&n| n >= 2) {
+                for weight in [&self.weights.ple.key_proj, &self.weights.ple.value_proj] {
+                    if let Some(key) = self.executor.affine_lhs_scratch_key(weight, batch, true) {
+                        scratch.insert(key);
+                    }
+                }
                 for layer in &self.weights.layers {
                     let mut projection =
                         |weight: &MetalLinearWeightBuffers, prefer_fast, linear| {
@@ -310,6 +328,23 @@ impl FlashNextSession {
         Ok(rows)
     }
 
+    /// Row buffers for a prefill of `rows`-row chunks: under FAST, also the
+    /// prepared FAST pipelines and the PLE row scratch the chunk loop reads.
+    pub(super) fn prefill_row_buffers(&mut self, rows: usize) -> Result<RowBuffers> {
+        let mut buffers = self.row_buffers(rows);
+        if rows >= 2 && crate::runtime_flags::qwen4_prefill_fast() {
+            self.kernels.prepare_fast_prefill(self.executor.device())?;
+            buffers.ple = Some(PleRowsScratch::new(
+                &self.executor,
+                rows,
+                self.hc_dims,
+                self.weights.ple.ple_dim,
+                self.ple_state.bytes.length(),
+            ));
+        }
+        Ok(buffers)
+    }
+
     pub(super) fn row_buffers(&self, rows: usize) -> RowBuffers {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
@@ -339,6 +374,7 @@ impl FlashNextSession {
                     })
                     .collect()
             }),
+            ple: None,
             x: zeros(&self.executor, rows * c.hidden),
             branch: zeros(&self.executor, rows * c.hidden),
             zero: zeros(&self.executor, rows * c.hidden),
@@ -501,7 +537,7 @@ impl FlashNextSession {
         {
             self.guarded_chunk_rows = rows;
         }
-        let buffers = self.row_buffers(rows);
+        let buffers = self.prefill_row_buffers(rows)?;
         let chunks: Vec<&[usize]> = tokens.chunks(rows).collect();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
         // (slot i % 2); a single-token chunk (only the last) is a replay.
@@ -555,6 +591,7 @@ impl FlashNextSession {
         }
         let p = &self.ckpt.ngram_params;
         let mut streams = Vec::with_capacity(tokens.len() * self.hc_dims.width());
+        let mut ple_ids = Vec::new();
         for (r, &token) in tokens.iter().enumerate() {
             let row = self.ckpt.affine_rows(
                 &Qwen4ExpCheckpoint::trunk("embed_tokens"),
@@ -571,10 +608,17 @@ impl FlashNextSession {
                 &p.vocab_sizes,
                 &p.offsets,
             );
-            stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[slot][r])?;
+            if buffers.ple.is_some() {
+                ple_ids.push(ids);
+            } else {
+                stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[slot][r])?;
+            }
             if let Some(contexts) = contexts.as_mut() {
                 contexts.push(context.clone());
             }
+        }
+        if let Some(ple) = &buffers.ple {
+            stage_rows_batch(&self.ckpt, &ple_ids, &ple.input[slot])?;
         }
         write_f32_buffer(&buffers.input[slot], &streams)
     }
@@ -802,70 +846,84 @@ impl FlashNextSession {
         let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
         let mut cur = 0_usize;
+        let mut norm_ready = false;
         let (mut linear_index, mut full_index) = (0, 0);
         for index in 0..self.weights.layers.len() {
             if index == ple_layer {
                 let encoder = row_stage!(encoders, Ple, "lookup/project/gate (merged)");
-                let row_bytes = (self.hc_dims.width() * std::mem::size_of::<f32>()) as u64;
-                for r in 0..rows {
-                    #[cfg(test)]
-                    let input = if verify.is_some()
-                        && self.verify_mutation == Some(super::VerifyMutation::AliasFirstRow)
-                    {
-                        0
-                    } else {
-                        r
-                    };
-                    #[cfg(not(test))]
-                    let input = r;
-                    encode_ple_at(
-                        &self.kernels,
-                        &self.executor,
-                        encoder,
-                        &self.weights.ple,
-                        &mut self.ple_state,
-                        &buffers.ple_bytes[slot][input],
-                        &self.ple_scratch,
-                        self.hc_dims,
-                        &buffers.h[cur],
-                        &buffers.h[1 - cur],
-                        r as u64 * row_bytes,
-                    )?;
-                    if let Some(verify) = verify.filter(|_| r + 1 < rows) {
-                        self.executor.encode_copy_with_offsets(
+                if fast {
+                    let scratch = buffers.ple.as_ref().ok_or_else(|| {
+                        InferError::Config("FAST prefill: PLE row scratch missing".into())
+                    })?;
+                    with_fast_matmuls(true, || {
+                        encode_ple_rows(
+                            &self.kernels,
+                            &self.executor,
                             encoder,
-                            &self.ple_state.ring,
-                            0,
-                            &verify.ring[r],
-                            0,
-                            (self.ple_state.ring.length() / 4) as usize,
+                            &self.weights.ple,
+                            &mut self.ple_state,
+                            &scratch.input[slot],
+                            scratch,
+                            self.hc_dims,
+                            rows,
+                            &buffers.h[cur],
+                            &buffers.h[1 - cur],
+                            None,
+                        )
+                    })?;
+                } else {
+                    let row_bytes = (self.hc_dims.width() * std::mem::size_of::<f32>()) as u64;
+                    for r in 0..rows {
+                        #[cfg(test)]
+                        let input = if verify.is_some()
+                            && self.verify_mutation == Some(super::VerifyMutation::AliasFirstRow)
+                        {
+                            0
+                        } else {
+                            r
+                        };
+                        #[cfg(not(test))]
+                        let input = r;
+                        encode_ple_at(
+                            &self.kernels,
+                            &self.executor,
+                            encoder,
+                            &self.weights.ple,
+                            &mut self.ple_state,
+                            &buffers.ple_bytes[slot][input],
+                            &self.ple_scratch,
+                            self.hc_dims,
+                            &buffers.h[cur],
+                            &buffers.h[1 - cur],
+                            r as u64 * row_bytes,
                         )?;
-                        post_dispatch_barrier(encoder);
+                        if let Some(verify) = verify.filter(|_| r + 1 < rows) {
+                            self.executor.encode_copy_with_offsets(
+                                encoder,
+                                &self.ple_state.ring,
+                                0,
+                                &verify.ring[r],
+                                0,
+                                (self.ple_state.ring.length() / 4) as usize,
+                            )?;
+                            post_dispatch_barrier(encoder);
+                        }
                     }
                 }
+                norm_ready = false;
                 cur = 1 - cur;
             }
             let layer = &self.weights.layers[index];
             // Attention hyper-connection of all rows, into `x`.
-            let encoder = row_stage!(encoders, Hc, "norm");
-            {
-                #[cfg(feature = "devtools")]
-                let mut stages = encoders.stage_hook(Brick::Hc);
-                encode_hc_mix_rows_contig(
-                    &self.kernels,
-                    &self.executor,
-                    encoder,
-                    &layer.attn_hc,
-                    &buffers.hc,
-                    self.hc_dims,
-                    rows,
-                    &buffers.h[cur],
-                    &buffers.x,
-                    fast,
-                    #[cfg(feature = "devtools")]
-                    stages.as_mut().map(|hook| hook as &mut _),
-                )?;
-            }
+            self.mix_hc_rows(
+                encoders,
+                buffers,
+                &layer.attn_hc,
+                rows,
+                cur,
+                fast,
+                norm_ready,
+            )?;
             match (&layer.mixer, &mut self.states[index]) {
                 (MixerWeights::Linear(w), LayerState::Linear(state)) => {
                     let encoder = row_stage!(encoders, DeltaNet, "in_proj");
@@ -1064,29 +1122,26 @@ impl FlashNextSession {
                     )))
                 }
             }
-            self.combine_rows(encoders, buffers, rows, cur)?;
+            norm_ready = self.combine_rows(
+                encoders,
+                buffers,
+                rows,
+                cur,
+                fast,
+                Some(&self.weights.layers[index].mlp_hc.norm),
+            )?;
             cur = 1 - cur;
             // MLP hyper-connection of all rows, then the batched MoE.
             let layer = &self.weights.layers[index];
-            let encoder = row_stage!(encoders, Hc, "norm");
-            {
-                #[cfg(feature = "devtools")]
-                let mut stages = encoders.stage_hook(Brick::Hc);
-                encode_hc_mix_rows_contig(
-                    &self.kernels,
-                    &self.executor,
-                    encoder,
-                    &layer.mlp_hc,
-                    &buffers.hc,
-                    self.hc_dims,
-                    rows,
-                    &buffers.h[cur],
-                    &buffers.x,
-                    fast,
-                    #[cfg(feature = "devtools")]
-                    stages.as_mut().map(|hook| hook as &mut _),
-                )?;
-            }
+            self.mix_hc_rows(
+                encoders,
+                buffers,
+                &layer.mlp_hc,
+                rows,
+                cur,
+                fast,
+                norm_ready,
+            )?;
             let cooperative = (fast || prefill_coop_enabled())
                 && self.executor.shared_rows_coop_ready(&layer.moe);
             #[cfg(feature = "devtools")]
@@ -1138,32 +1193,114 @@ impl FlashNextSession {
             #[cfg(feature = "devtools")]
             let encoder = encoders.at(Brick::Moe)?;
             post_dispatch_barrier(encoder);
-            self.combine_rows(encoders, buffers, rows, cur)?;
+            // PLE transforms the residual before the next attention HC.
+            let next_norm = self
+                .weights
+                .layers
+                .get(index + 1)
+                .filter(|_| index + 1 != ple_layer)
+                .map(|next| &*next.attn_hc.norm);
+            norm_ready = self.combine_rows(encoders, buffers, rows, cur, fast, next_norm)?;
             cur = 1 - cur;
         }
         Ok(cur)
     }
 
-    /// `h[1 - cur] = combine(h[cur], branch)` for every row.
+    /// The reference wrapper stays shared with verify; only FAST skips a norm
+    /// already produced by the previous combine and selects the local mix.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit row HC inputs and execution mode"
+    )]
+    fn mix_hc_rows(
+        &self,
+        encoders: &mut Encoders<'_>,
+        buffers: &RowBuffers,
+        weights: &HcWeights,
+        rows: usize,
+        cur: usize,
+        fast: bool,
+        norm_ready: bool,
+    ) -> Result<()> {
+        let encoder = if fast && norm_ready {
+            row_stage!(encoders, Hc, "down/inject")
+        } else {
+            row_stage!(encoders, Hc, "norm")
+        };
+        #[cfg(feature = "devtools")]
+        let mut stages = encoders.stage_hook(Brick::Hc);
+        if fast {
+            encode_hc_mix_rows_contig_fast(
+                &self.kernels,
+                &self.executor,
+                encoder,
+                weights,
+                &buffers.hc,
+                self.hc_dims,
+                rows,
+                &buffers.h[cur],
+                &buffers.x,
+                norm_ready,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )
+        } else {
+            encode_hc_mix_rows_contig(
+                &self.kernels,
+                &self.executor,
+                encoder,
+                weights,
+                &buffers.hc,
+                self.hc_dims,
+                rows,
+                &buffers.h[cur],
+                &buffers.x,
+                false,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )
+        }
+    }
+
+    /// Returns whether `hc.normed` now holds the next site's norm.
     fn combine_rows(
         &self,
         encoders: &mut Encoders<'_>,
         buffers: &RowBuffers,
         rows: usize,
         cur: usize,
-    ) -> Result<()> {
+        fast: bool,
+        next_norm: Option<&BufferRef>,
+    ) -> Result<bool> {
+        // Keep the profile label stable: combine includes the fused norm,
+        // while the following mix omits its standalone norm sample.
         let encoder = row_stage!(encoders, Hc, "combine");
-        encode_hc_combine_rows_contig(
-            &self.kernels,
-            encoder,
-            &buffers.hc,
-            self.hc_dims,
-            rows,
-            &buffers.h[cur],
-            &buffers.branch,
-            &buffers.h[1 - cur],
-        );
-        Ok(())
+        if fast && hc_combine_norm_supported(self.hc_dims) {
+            encode_hc_combine_norm_rows(
+                &self.kernels,
+                encoder,
+                &buffers.hc,
+                self.hc_dims,
+                rows,
+                &buffers.h[cur],
+                &buffers.branch,
+                &buffers.h[1 - cur],
+                next_norm,
+            )?;
+            Ok(next_norm.is_some())
+        } else {
+            encode_hc_combine_rows_contig(
+                &self.kernels,
+                encoder,
+                &buffers.hc,
+                self.hc_dims,
+                rows,
+                &buffers.h[cur],
+                &buffers.branch,
+                &buffers.h[1 - cur],
+            );
+            Ok(false)
+        }
     }
 }
 
@@ -1177,28 +1314,4 @@ fn fast_prefill_projections(rows: usize, verifying: bool) -> bool {
 mod mtp_tests;
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn fast_projection_policy_keeps_flag_off_decode_and_verify_exact() {
-        for enabled in [false, true] {
-            crate::runtime_flags::with_qwen4_prefill_fast(enabled, || {
-                for rows in [1, 2, 17, 33, 1024] {
-                    assert!(!super::fast_prefill_projections(rows, true));
-                    assert_eq!(
-                        super::fast_prefill_projections(rows, false),
-                        enabled && rows >= 2
-                    );
-                }
-            });
-        }
-    }
-
-    /// The default chunk must reach the exact NA: at 16 rows (below its
-    /// 32-row minimum) #451 made `b` the default without it ever running.
-    #[test]
-    fn default_prefill_rows_reach_the_exact_na() {
-        const {
-            assert!(super::DEFAULT_PREFILL_ROWS >= crate::metal_backend::NA_EXACT_MIN_BATCH);
-        }
-    }
-}
+mod tests;

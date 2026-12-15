@@ -7,6 +7,7 @@
 use metal::{ComputePipelineState, Device};
 
 use super::super::kernels::compile_kernels;
+use super::prefill_kernels::FastPrefillKernels;
 use crate::Result;
 
 const SOURCE: &str = r#"
@@ -1172,6 +1173,8 @@ kernel void flash_next_copy_u32(
 
 /// Pipelines of the Flash-Next kernels.
 pub(crate) struct FlashNextKernels {
+    /// Empty until multi-row FAST prefill; decode and MTP steps never compile it.
+    fast_prefill: Option<FastPrefillKernels>,
     pub(super) rms_norm_1p_groups: ComputePipelineState,
     pub(super) hc_silu_scale: ComputePipelineState,
     pub(super) hc_mix: ComputePipelineState,
@@ -1214,6 +1217,22 @@ pub(crate) struct FlashNextKernels {
 }
 
 impl FlashNextKernels {
+    /// Compiles and checks FAST-only pipelines on first activation.
+    /// Call only from the multi-row FAST prefill branch, before staging inputs.
+    pub(crate) fn prepare_fast_prefill(&mut self, device: &Device) -> Result<()> {
+        if self.fast_prefill.is_none() {
+            self.fast_prefill = Some(FastPrefillKernels::new(device)?);
+        }
+        Ok(())
+    }
+
+    /// Accesses pipelines already prepared by the FAST prefill entry point.
+    pub(crate) fn fast_prefill(&self) -> Result<&FastPrefillKernels> {
+        self.fast_prefill.as_ref().ok_or_else(|| {
+            crate::InferError::Config("FAST prefill pipelines were not prepared".into())
+        })
+    }
+
     /// Compiles the kernels (without fast-math: `exp` and divisions follow the oracle).
     ///
     /// # Errors
@@ -1273,6 +1292,7 @@ impl FlashNextKernels {
             )));
         }
         let kernels = Self {
+            fast_prefill: None,
             rms_norm_1p_groups,
             hc_silu_scale: next()?,
             hc_mix: next()?,
