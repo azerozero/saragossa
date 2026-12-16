@@ -625,6 +625,12 @@ pub fn dflash_draft_dir() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Diagnostic stage-1 oracle: CPU proposals, sequential prefill and target checks.
+/// Read per generation so callers can compare paths in separate runs.
+pub fn qwen4_dflash_oracle() -> bool {
+    env_flag("SARAGOSSA_QWEN4_DFLASH_ORACLE", false)
+}
+
 /// Opt-in CPU DFlash2 drafter for `qwen4-greedy` only; unset, empty or `0` is off.
 pub fn qwen4_dflash_dir() -> Option<std::path::PathBuf> {
     env_var_os("SARAGOSSA_QWEN4_DFLASH_DIR")

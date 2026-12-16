@@ -1,4 +1,4 @@
-//! Opt-in DFlash2 correctness path: CPU proposals and sequential target checks.
+//! Opt-in DFlash2 with eight-row target verification and a sequential oracle.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ pub struct Qwen4DFlashStats {
 
 impl Qwen4DFlashStats {
     /// Mean committed inputs per cycle (anchor plus accepted proposals).
-    /// This is acceptance length, not a speedup: every target row uses `step`.
+    /// This is acceptance length, not a wall-clock speedup.
     #[must_use]
     pub fn acceptance_length(&self) -> f64 {
         if self.cycles == 0 {
@@ -64,7 +64,7 @@ fn load_draft(target: &Qwen4ExpCheckpoint, directory: &Path) -> Result<DFlashDra
 }
 
 /// Fixed-count greedy output, including EOS, as in [`super::greedy_qwen4_ids`].
-/// Stage 1 uses sequential prompt replay and CPU drafting; no block rollback.
+/// The diagnostic oracle retains sequential prompt replay and target checks.
 ///
 /// # Errors
 /// Rejects incompatible drafts, invalid prompts/capacity and target or drafter failures.
@@ -148,11 +148,75 @@ fn propose(
     selector.select(&proposals, &candidates, anchor, ForwardRuntime::cpu())
 }
 
+/// The stage-1 oracle never consumes a rejected proposal.
+fn check_sequential(
+    session: &mut FlashNextSession,
+    draft: &DFlashDraft,
+    context: &mut Vec<f32>,
+    anchor: usize,
+    proposals: &[usize],
+) -> Result<(usize, usize)> {
+    let mut next = commit(session, draft, anchor, context)?;
+    let mut accepted = 0;
+    for &proposal in proposals {
+        if proposal != next {
+            break;
+        }
+        next = commit(session, draft, proposal, context)?;
+        accepted += 1;
+    }
+    Ok((accepted, next))
+}
+
+/// Verifies anchor + up to seven proposals, then appends only the committed taps.
+fn check_batched(
+    session: &mut FlashNextSession,
+    draft: &DFlashDraft,
+    context: &mut Vec<f32>,
+    anchor: usize,
+    proposals: &[usize],
+) -> Result<(usize, usize)> {
+    let inputs: Vec<_> = std::iter::once(anchor)
+        .chain(proposals.iter().copied())
+        .collect();
+    let rows = session.verify(&inputs)?;
+    let accepted = proposals
+        .iter()
+        .zip(&rows)
+        .take_while(|(proposal, row)| **proposal == row.argmax as usize)
+        .count();
+    session.accept(accepted)?;
+    for row in &rows[..=accepted] {
+        let taps = row
+            .dflash_taps
+            .as_ref()
+            .ok_or_else(|| InferError::Metal("DFlash verification taps missing".into()))?;
+        append_context(draft, taps, context)?;
+    }
+    Ok((accepted, rows[accepted].argmax as usize))
+}
+
 fn generate(
     session: &mut FlashNextSession,
     draft: &DFlashDraft,
     prompt: &[usize],
     count: usize,
+) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
+    generate_with_oracle(
+        session,
+        draft,
+        prompt,
+        count,
+        crate::runtime_flags::qwen4_dflash_oracle(),
+    )
+}
+
+fn generate_with_oracle(
+    session: &mut FlashNextSession,
+    draft: &DFlashDraft,
+    prompt: &[usize],
+    count: usize,
+    oracle: bool,
 ) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
     let (&last, prefix) = prompt
         .split_last()
@@ -185,33 +249,34 @@ fn generate(
         return Ok((run, stats));
     }
     let started = Instant::now();
-    let taps = session.prefill_dflash_taps(prefix)?;
     let mut context = Vec::new();
-    if !prefix.is_empty() {
-        append_context(draft, &taps, &mut context)?;
-    }
+    let width = session.dflash_tap_width()?;
+    session.prefill_dflash_with(prefix, oracle, &mut |_, rows, buffer| {
+        let taps = Tensor::from_vec(
+            vec![rows, width],
+            crate::metal_backend::read_f32_buffer(buffer, rows * width)?,
+        )?;
+        append_context(draft, &taps, &mut context)
+    })?;
     run.prefill = started.elapsed();
     let started = Instant::now();
     let mut anchor = commit(session, draft, last, &mut context)?;
     run.tokens.push(anchor);
     run.first_step = started.elapsed();
+    let started = Instant::now();
     while run.tokens.len() < count {
         // Reserve the bonus/replacement prediction; it becomes the next unconsumed anchor.
         let limit = (count - run.tokens.len() - 1).min(draft.info.block_size - 1);
         let proposals = propose(session.draft_target(), draft, &context, anchor, limit)?;
         stats.cycles += 1;
         stats.proposed += proposals.len();
-        let mut next = commit(session, draft, anchor, &mut context)?;
-        for proposal in proposals {
-            if proposal != next {
-                break;
-            }
-            run.tokens.push(next);
-            // Only a matching proposal is consumed: rejected rows never touch target state
-            // or drafter context, so QSA, DeltaNet, PLE and positions need no rollback.
-            next = commit(session, draft, proposal, &mut context)?;
-            stats.accepted += 1;
-        }
+        let (accepted, next) = if oracle {
+            check_sequential(session, draft, &mut context, anchor, &proposals)?
+        } else {
+            check_batched(session, draft, &mut context, anchor, &proposals)?
+        };
+        stats.accepted += accepted;
+        run.tokens.extend_from_slice(&proposals[..accepted]);
         run.tokens.push(next);
         anchor = next;
     }

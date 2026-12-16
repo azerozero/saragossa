@@ -106,6 +106,8 @@ struct VerifyBuffers {
     /// Shared prefill/verify row trunk buffers and contiguous row argmaxes.
     batched: prefill::RowBuffers,
     indices: Buffer,
+    /// Packed attention HC inputs `[rows, taps * hidden]`, only for DFlash.
+    dflash_taps: Option<Buffer>,
     /// `[row]`: embedding repeated across the streams (`[hc·hidden]`).
     embed: Vec<Buffer>,
     /// `[row]`: PLE E4M3 bytes (`[ple_dim]`).
@@ -174,6 +176,12 @@ struct PendingVerify {
 /// Output of a verification row.
 pub(crate) struct VerifyRow {
     pub(crate) argmax: u32,
+    /// Selected attention HC inputs for this row, when capture is enabled.
+    #[cfg_attr(
+        not(feature = "devtools"),
+        expect(dead_code, reason = "DFlash adapter requires devtools")
+    )]
+    pub(crate) dflash_taps: Option<crate::Tensor>,
     /// hc residual before the final mixer (the MTP's `h` for the next cycle).
     pub(crate) residual: Vec<f32>,
 }
@@ -837,8 +845,10 @@ impl FlashNextSession {
                 .map(|_| zeros(&self.executor, len))
                 .collect()
         };
+        let batched = self.row_buffers(VERIFY_ROWS);
         Ok(VerifyBuffers {
-            batched: self.row_buffers(VERIFY_ROWS),
+            dflash_taps: batched.dflash_taps.clone(),
+            batched,
             indices: zeros(&self.executor, VERIFY_ROWS),
             embed: rows(width),
             ple_bytes: (0..VERIFY_ROWS)
@@ -933,9 +943,27 @@ impl FlashNextSession {
                 let indices = batched
                     .then(|| read_u32_buffer(&buffers.indices, rows))
                     .transpose()?;
+                let tap_width = self
+                    .dflash_taps
+                    .as_ref()
+                    .map_or(0, |taps| taps.layers.len() * self.ckpt.config.hidden);
+                let taps = buffers
+                    .dflash_taps
+                    .as_ref()
+                    .map(|buffer| read_f32_buffer(buffer, rows * tap_width))
+                    .transpose()?;
                 (0..rows)
                     .map(|r| {
                         Ok(VerifyRow {
+                            dflash_taps: taps
+                                .as_ref()
+                                .map(|packed| {
+                                    crate::Tensor::from_vec(
+                                        vec![1, tap_width],
+                                        packed[r * tap_width..(r + 1) * tap_width].to_vec(),
+                                    )
+                                })
+                                .transpose()?,
                             argmax: if let Some(indices) = &indices {
                                 indices.get(r).copied()
                             } else {
@@ -1132,6 +1160,20 @@ impl FlashNextSession {
             residual: Some(buffers.residual[r].clone()),
         };
         self.encode_token(encoders, false, false, true, &io, false)?;
+        if let (Some(taps), Some(output)) = (&self.dflash_taps, &buffers.dflash_taps) {
+            let width = taps.layers.len() * self.ckpt.config.hidden;
+            let encoder = encoders.at(Brick::Hc)?;
+            crate::metal_backend::post_dispatch_barrier(encoder);
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                &taps.buffer,
+                0,
+                output,
+                (r * width * 4) as u64,
+                width,
+            )?;
+            crate::metal_backend::post_dispatch_barrier(encoder);
+        }
         if !capture {
             return Ok(());
         }
@@ -1482,6 +1524,10 @@ impl FlashNextSession {
         .iter()
         .map(|b| b.length())
         .sum::<u64>()
+            + self
+                .dflash_taps
+                .as_ref()
+                .map_or(0, |taps| taps.buffer.length())
             + self.verify.as_ref().map_or(0, |v| {
                 v.embed
                     .iter()
@@ -1883,38 +1929,61 @@ impl FlashNextSession {
         }
         let layers =
             crate::qwen4_exp::dflash_capture_layers(taps, self.ckpt.config.layer_kinds.len())?;
+        if self
+            .dflash_taps
+            .as_ref()
+            .is_some_and(|taps| taps.layers == layers)
+        {
+            return Ok(());
+        }
+        let tap_bytes = ((VERIFY_ROWS + 1) * layers.len() * self.ckpt.config.hidden * 4) as u64;
+        // The MTP estimate also includes its head state, so this bounds the
+        // verifier allocation even for an AR-only target with no MTP loaded.
+        let verify_bytes = if self.verify.is_none() {
+            let mut config = self.ckpt.config.clone();
+            config.mtp_layers = 1;
+            let with_verify = session_state_bytes(&config, self.capacity);
+            config.mtp_layers = 0;
+            with_verify.saturating_sub(session_state_bytes(&config, self.capacity))
+                + 2 * VERIFY_ROWS as u64 * ple_input_bytes(&self.ckpt)
+        } else {
+            0
+        };
+        crate::memory_guard::process_memory_guard()
+            .check_allocation(tap_bytes.saturating_add(verify_bytes))
+            .map_err(InferError::MemoryGuard)?;
         self.dflash_taps = Some(DFlashTapCapture {
             buffer: zeros(&self.executor, layers.len() * self.ckpt.config.hidden),
             layers,
         });
+        let width = self.dflash_tap_width()?;
+        if let Some(verify) = self.verify.as_mut() {
+            let taps = zeros(&self.executor, VERIFY_ROWS * width);
+            verify.dflash_taps = Some(taps.clone());
+            verify.batched.dflash_taps = Some(taps);
+        } else {
+            self.verify = Some(self.verify_buffers()?);
+        }
         Ok(())
     }
 
-    /// Sequential prefill with committed prompt taps packed as `[rows, taps * hidden]`.
     #[cfg(feature = "devtools")]
-    pub(super) fn prefill_dflash_taps(&mut self, tokens: &[usize]) -> Result<crate::Tensor> {
-        self.refuse_poisoned()?;
-        self.refuse_pending()?;
-        let taps = self
-            .dflash_taps
+    pub(super) fn dflash_tap_width(&self) -> Result<usize> {
+        self.dflash_taps
             .as_ref()
-            .ok_or_else(|| InferError::Config("DFlash prefill requires enabled taps".into()))?;
-        let width = taps.layers.len() * self.ckpt.config.hidden;
-        if tokens.len() > self.capacity.saturating_sub(self.position)
-            || tokens.iter().any(|&token| token >= self.ckpt.config.vocab)
-        {
-            return Err(InferError::Config(
-                "invalid DFlash prefill tokens or capacity".into(),
-            ));
-        }
+            .map(|taps| taps.layers.len() * self.ckpt.config.hidden)
+            .ok_or_else(|| InferError::Config("DFlash requires enabled taps".into()))
+    }
+
+    /// Committed prompt taps in row order, using the same prefill kernels as AR.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn prefill_dflash_taps(&mut self, tokens: &[usize]) -> Result<crate::Tensor> {
+        let width = self.dflash_tap_width()?;
         let mut packed = Vec::with_capacity(tokens.len() * width);
-        for &token in tokens {
-            let step = self.step_with(token, false, false, false, false)?;
-            let taps = step
-                .dflash_taps
-                .ok_or_else(|| InferError::Metal("DFlash prompt taps missing".into()))?;
-            packed.extend_from_slice(taps.data());
-        }
+        self.prefill_dflash_with(tokens, false, &mut |_, rows, buffer| {
+            packed.extend(read_f32_buffer(buffer, rows * width)?);
+            Ok(())
+        })?;
         crate::Tensor::from_vec(vec![tokens.len(), width], packed)
     }
 
