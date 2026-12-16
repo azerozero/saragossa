@@ -178,11 +178,8 @@ struct PendingVerify {
 /// Output of a verification row.
 pub(crate) struct VerifyRow {
     pub(crate) argmax: u32,
-    /// Selected attention HC inputs for this row, when capture is enabled.
-    #[cfg_attr(
-        not(feature = "devtools"),
-        expect(dead_code, reason = "DFlash adapter requires devtools")
-    )]
+    /// Selected attention HC inputs for the CPU verification oracle.
+    #[cfg(all(test, feature = "devtools"))]
     pub(crate) dflash_taps: Option<crate::Tensor>,
     /// hc residual before the final mixer (the MTP's `h` for the next cycle).
     pub(crate) residual: Vec<f32>,
@@ -951,10 +948,12 @@ impl FlashNextSession {
                 let indices = batched
                     .then(|| read_u32_buffer(&buffers.indices, rows))
                     .transpose()?;
+                #[cfg(all(test, feature = "devtools"))]
                 let tap_width = self
                     .dflash_taps
                     .as_ref()
                     .map_or(0, |taps| taps.layers.len() * self.ckpt.config.hidden);
+                #[cfg(all(test, feature = "devtools"))]
                 let taps = buffers
                     .dflash_taps
                     .as_ref()
@@ -964,6 +963,7 @@ impl FlashNextSession {
                 (0..rows)
                     .map(|r| {
                         Ok(VerifyRow {
+                            #[cfg(all(test, feature = "devtools"))]
                             dflash_taps: taps
                                 .as_ref()
                                 .map(|packed| {
