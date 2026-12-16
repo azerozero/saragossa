@@ -142,6 +142,74 @@ fn cli_and_toml_registration_reject_multiple_qwen4_engines_without_weights() {
 }
 
 #[test]
+fn context_capacity_accepts_the_boundary_and_rejects_overflow_with_400() {
+    let limit = saragossa::qwen4_generation::MAX_SESSION_CAPACITY;
+    for (prompt, output, capacity) in [
+        (1, 0, 0),
+        (1, limit, limit),
+        (limit, 1, limit),
+        (limit + 1, 0, limit),
+        (17, 32, 48),
+    ] {
+        assert_eq!(request_capacity(prompt, output).unwrap(), capacity);
+    }
+    for (prompt, output) in [
+        (1, limit + 1),
+        (limit, 2),
+        (limit + 2, 0),
+        (usize::MAX, 2),
+        (2, usize::MAX),
+    ] {
+        let error = request_capacity(prompt, output).unwrap_err();
+        assert_eq!(crate::serve::http::error_status(&error), 400);
+        assert!(error.to_string().contains("context length"));
+        assert!(error.to_string().contains(&limit.to_string()));
+    }
+}
+
+#[test]
+fn startup_rejects_cli_and_profile_token_rates_for_qwen4_without_weights() {
+    let directory = tempfile::tempdir().unwrap();
+    let registration = format!("qwen4={}", directory.path().display());
+    for model_type in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"] {
+        std::fs::write(
+            directory.path().join("config.json"),
+            json!({"model_type": model_type}).to_string(),
+        )
+        .unwrap();
+        let cli =
+            ServeArgs::parse(["--model", &registration, "--max-tok-s", "20"].map(str::to_string))
+                .unwrap();
+        let profile = saragossa::runtime_flags::Profile::parse(&format!(
+            "[serve]\nmax_tok_s = 20.0\n[[models]]\nid = \"qwen4\"\npath = {:?}\n",
+            directory.path().to_str().unwrap()
+        ))
+        .unwrap();
+        let toml = ServeArgs::parse_with(&profile, Vec::new()).unwrap();
+        for args in [cli, toml] {
+            let error = validate_token_rate(&args.models, args.max_tok_s).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("Qwen4 model qwen4"), "{message}");
+            assert!(
+                message.contains("--max-tok-s / serve.max_tok_s"),
+                "{message}"
+            );
+            validate_token_rate(&args.models, None).unwrap();
+        }
+    }
+    std::fs::write(
+        directory.path().join("config.json"),
+        r#"{"model_type":"qwen3_moe"}"#,
+    )
+    .unwrap();
+    let other =
+        ServeArgs::parse(["--model", &registration, "--max-tok-s", "20"].map(str::to_string))
+            .unwrap();
+    validate_token_rate(&other.models, other.max_tok_s).unwrap();
+    validate_token_rate(&[], Some(20.0)).unwrap();
+}
+
+#[test]
 fn explicit_ssd_and_profile_prefix_options_are_retained_for_request_errors() {
     for raw in [
         vec!["--prefix-cache-ssd-dir", "/cache"],

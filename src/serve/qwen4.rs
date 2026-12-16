@@ -37,6 +37,35 @@ pub(super) fn validate_engines(models: &[ServeModelConfig], engines: usize) -> S
     Ok(())
 }
 
+pub(super) fn validate_token_rate(
+    models: &[ServeModelConfig],
+    max_tok_s: Option<f64>,
+) -> ServeResult<()> {
+    if max_tok_s.is_some() {
+        if let Some(model) = models.iter().find(|model| is_model_dir(&model.path)) {
+            return Err(ServeError::args(format!(
+                "Qwen4 model {} does not support token-rate limits (--max-tok-s / serve.max_tok_s); remove the limit or unregister the model",
+                model.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(gpu_metal, test))]
+fn request_capacity(prompt_tokens: usize, max_tokens: usize) -> ServeResult<usize> {
+    let limit = saragossa::qwen4_generation::MAX_SESSION_CAPACITY;
+    prompt_tokens
+        .saturating_sub(1)
+        .checked_add(max_tokens)
+        .filter(|&capacity| capacity <= limit)
+        .ok_or_else(|| {
+            ServeError::Http(format!(
+                "Qwen4 context length: prompt {prompt_tokens} - 1 + max_tokens {max_tokens} exceeds session capacity {limit}"
+            ))
+        })
+}
+
 fn unsupported(feature: &'static str) -> ServeError {
     ServeError::InvalidParameter {
         param: feature,
@@ -240,9 +269,12 @@ mod metal {
     }
 
     impl LoadedQwen4 {
-        pub(in crate::serve) fn load(directory: &Path) -> ServeResult<Self> {
+        pub(in crate::serve) fn load(
+            directory: &Path,
+            checkpoint: Qwen4ExpCheckpoint,
+            initial_capacity: usize,
+        ) -> ServeResult<Self> {
             let tokenizer = Qwen4Tokenizer::from_dir(directory)?;
-            let checkpoint = Qwen4ExpCheckpoint::open(directory)?;
             if tokenizer.vocab_size() != checkpoint.config.vocab {
                 return Err(ServeError::args(
                     "Qwen4 tokenizer/model vocabulary mismatch",
@@ -258,13 +290,18 @@ mod metal {
                     }
                 }
             }
-            Ok(Self {
+            let mut loaded = Self {
                 directory: directory.into(),
                 tokenizer,
                 checkpoint: Some(checkpoint),
                 generator: None,
                 stop_token_ids,
-            })
+            };
+            // Preload must upload weights and allocate a session, just like
+            // the first request. Larger valid requests can still grow it.
+            loaded
+                .reserve(initial_capacity.min(saragossa::qwen4_generation::MAX_SESSION_CAPACITY))?;
+            Ok(loaded)
         }
 
         fn reserve(&mut self, capacity: usize) -> ServeResult<()> {
@@ -294,6 +331,8 @@ mod metal {
         ) -> ServeResult<ServedCompletion> {
             let started = Instant::now();
             let prompt = encode_prompt(&self.tokenizer, request)?;
+            // Reject before reserve can discard a healthy session or emit SSE.
+            let capacity = request_capacity(prompt.len(), max_tokens)?;
             let stop_texts = request.stop_texts();
             let stop_sequences = stop_texts
                 .iter()
@@ -306,11 +345,6 @@ mod metal {
             let options = generation_options(request, self.stop_token_ids.clone(), stop_sequences);
             // The adapter routes every nonzero temperature to sampled AR.
             GenerationMode::from_options(&options, DEFAULT_MTP_DEPTH)?;
-            let capacity = prompt
-                .len()
-                .saturating_sub(1)
-                .checked_add(max_tokens)
-                .ok_or_else(|| ServeError::args("Qwen4 capacity too large"))?;
             self.reserve(capacity)?;
             let generator = self
                 .generator

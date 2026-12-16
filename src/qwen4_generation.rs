@@ -11,6 +11,9 @@ pub use crate::decode_resident::FlashNextGenerator;
 // for AR; d2 gave no gain to justify an extra draft.
 pub const DEFAULT_MTP_DEPTH: usize = 1;
 
+/// Maximum number of input tokens held by a Flash-Next session (256k).
+pub const MAX_SESSION_CAPACITY: usize = 262_144;
+
 /// Identifies Flash-Next exports without opening weights or a tokenizer.
 ///
 /// # Errors

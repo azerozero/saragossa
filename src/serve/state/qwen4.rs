@@ -35,10 +35,18 @@ impl ServeState {
         }
         if self.models[index].qwen4.is_none() {
             self.enforce_model_pool_limit(index);
-            let additional = self.models[index].estimated_model_bytes();
+            let checkpoint = saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint::open(
+                &self.models[index].path,
+            )?;
+            let additional =
+                saragossa::qwen4_generation::FlashNextGenerator::resident_weight_bytes(&checkpoint);
             self.enforce_memory_budget(additional, Some(index))?;
             let started = Instant::now();
-            let loaded = super::super::qwen4::LoadedQwen4::load(&self.models[index].path)?;
+            let loaded = super::super::qwen4::LoadedQwen4::load(
+                &self.models[index].path,
+                checkpoint,
+                self.args.max_tokens_cap,
+            )?;
             self.models[index].qwen4 = Some(Box::new(loaded));
             eprintln!(
                 "saragossa serve loaded model={} family=qwen4 in_ms={}",

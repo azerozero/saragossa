@@ -224,9 +224,6 @@ fn reload(
     };
     let models = validate_models(models, current_models)?;
     super::qwen4::validate_engines(&models, args.engines).map_err(|e| e.to_string())?;
-    let diff = diff_models(current_models, &models);
-    READ_TIMEOUT_SECS.store(args.read_timeout.as_secs(), Ordering::Relaxed);
-    MAX_TOKENS_CAP.store(args.max_tokens_cap, Ordering::Relaxed);
     // `env_var` re-reads the profile installed at launch: on reload, the new
     // profile's value wins, unless set by the CLI or an environment variable.
     let pinned = |flag: &str, env: &str| {
@@ -235,6 +232,19 @@ fn reload(
                 .iter()
                 .any(|name| saragossa::runtime_flags::env_var_os_exact(name).is_some())
     };
+    let max_tok_s = if pinned("--max-tok-s", "SARAGOSSA_RUST_MAX_TOK_S") {
+        args.max_tok_s
+    } else if changed.contains(&"serve.max_tok_s") {
+        next.serve.max_tok_s
+    } else {
+        saragossa::decode_max_tokens_per_s()
+    };
+    // Validate the effective list and rate before publishing any hot key.
+    // A model-only reload can introduce Qwen4 under an unchanged rate limit.
+    super::qwen4::validate_token_rate(&models, max_tok_s).map_err(|e| e.to_string())?;
+    let diff = diff_models(current_models, &models);
+    READ_TIMEOUT_SECS.store(args.read_timeout.as_secs(), Ordering::Relaxed);
+    MAX_TOKENS_CAP.store(args.max_tokens_cap, Ordering::Relaxed);
     set_idle_unload_secs(
         if pinned("--idle-unload-secs", "SARAGOSSA_RUST_IDLE_UNLOAD_SECS") {
             args.idle_unload_secs
@@ -243,13 +253,7 @@ fn reload(
         },
     );
     if changed.contains(&"serve.max_tok_s") {
-        saragossa::set_decode_max_tokens_per_s(
-            if pinned("--max-tok-s", "SARAGOSSA_RUST_MAX_TOK_S") {
-                args.max_tok_s
-            } else {
-                next.serve.max_tok_s
-            },
-        );
+        saragossa::set_decode_max_tokens_per_s(max_tok_s);
     }
     // Without an environment variable, the re-parsed CLI already pins `--gpu-share`.
     if changed.contains(&"serve.gpu_share") {
@@ -312,7 +316,9 @@ pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>,
                     );
                     current = next;
                 }
-                Err(message) => eprintln!("saragossa serve: reload refused: {message}"),
+                Err(message) => eprintln!(
+                    "saragossa serve: warning: reload refused: {message}; keeping old configuration"
+                ),
             }
         }
     });
@@ -450,6 +456,130 @@ mod tests {
         });
         assert_eq!(rate(), Some(15.0));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn qwen4_token_rate_reload_is_refused_without_partial_changes() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *lock(&MODELS) = None;
+                *lock(&PENDING) = None;
+                READ_TIMEOUT_SECS.store(0, Ordering::Relaxed);
+                MAX_TOKENS_CAP.store(0, Ordering::Relaxed);
+                IDLE_UNLOAD_SECS.store(0, Ordering::Relaxed);
+                saragossa::set_decode_max_tokens_per_s(None);
+                super::super::auto_yield::set_configured(100);
+            }
+        }
+        let _reset = Reset;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"qwen4_moe"}"#,
+        )
+        .unwrap();
+        let current_models = [model("qwen4", dir.path().to_str().unwrap())];
+        set_launch_models(&current_models);
+        *lock(&PENDING) = None;
+        READ_TIMEOUT_SECS.store(30, Ordering::Relaxed);
+        MAX_TOKENS_CAP.store(128, Ordering::Relaxed);
+        IDLE_UNLOAD_SECS.store(60, Ordering::Relaxed);
+        saragossa::set_decode_max_tokens_per_s(None);
+        super::super::auto_yield::set_configured(100);
+        let file = dir.path().join("p.toml");
+        // The current Qwen4 was selected interactively, so it is absent from
+        // the profile and must be checked in the effective merged model list.
+        std::fs::write(
+            &file,
+            format!(
+                "[serve]\nmax_tok_s = 20.0\nread_timeout_secs = 7\nmax_tokens_cap = 64\nidle_unload_secs = 10\ngpu_share = 50\n[[models]]\nid = \"added\"\npath = {:?}\n",
+                dir.path().to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let error = reload(
+            file.to_str(),
+            &[],
+            &[],
+            &Profile::default(),
+            &current_models,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("Qwen4") && error.contains("token-rate"),
+            "{error}"
+        );
+        assert_eq!(read_timeout(Duration::ZERO), Duration::from_secs(30));
+        assert_eq!(max_tokens_cap(4096), 128);
+        assert_eq!(idle_unload_secs(), 60);
+        assert_eq!(saragossa::gpu_share(), 100);
+        assert_eq!(saragossa::decode_max_tokens_per_s(), None);
+        assert_eq!(model_ids(&[]), ["qwen4"]);
+        assert!(lock(&PENDING).is_none());
+    }
+
+    #[test]
+    fn adding_qwen4_checks_unchanged_and_pinned_token_rates() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *lock(&MODELS) = None;
+                *lock(&PENDING) = None;
+                READ_TIMEOUT_SECS.store(0, Ordering::Relaxed);
+                MAX_TOKENS_CAP.store(0, Ordering::Relaxed);
+                IDLE_UNLOAD_SECS.store(0, Ordering::Relaxed);
+                saragossa::set_decode_max_tokens_per_s(None);
+            }
+        }
+        let _reset = Reset;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"qwen4_exp"}"#,
+        )
+        .unwrap();
+        set_launch_models(&[]);
+        *lock(&PENDING) = None;
+        saragossa::set_decode_max_tokens_per_s(Some(20.0));
+        let file = dir.path().join("p.toml");
+        let models = format!(
+            "[[models]]\nid = \"qwen4\"\npath = {:?}\n",
+            dir.path().to_str().unwrap()
+        );
+        let current = Profile::parse("[serve]\nmax_tok_s = 20.0\n").unwrap();
+        std::fs::write(&file, format!("[serve]\nmax_tok_s = 20.0\n{models}")).unwrap();
+        let error = reload(file.to_str(), &[], &[], &current, &[]).unwrap_err();
+        assert!(
+            error.contains("Qwen4") && error.contains("token-rate"),
+            "{error}"
+        );
+        assert!(lock(&PENDING).is_none());
+
+        // Removing the TOML limit still leaves CLI or environment limits active.
+        std::fs::write(&file, &models).unwrap();
+        let cli = ["--max-tok-s", "10"].map(String::from);
+        let error = reload(file.to_str(), &[], &cli, &current, &[]).unwrap_err();
+        assert!(error.contains("token-rate"), "{error}");
+        for name in ["SARAGOSSA_RUST_MAX_TOK_S", "RETI_RUST_MAX_TOK_S"] {
+            super::super::args::with_env(name, "15", || {
+                let error = reload(file.to_str(), &[], &[], &current, &[]).unwrap_err();
+                assert!(error.contains("token-rate"), "{name}: {error}");
+            });
+        }
+        assert_eq!(
+            saragossa::decode_max_tokens_per_s().map(f64::round),
+            Some(20.0)
+        );
+        assert!(model_ids(&[]).is_empty());
+        assert!(lock(&PENDING).is_none());
+
+        // With no pinned limit, removing it and adding Qwen4 is valid atomically.
+        reload(file.to_str(), &[], &[], &current, &[]).unwrap();
+        assert_eq!(saragossa::decode_max_tokens_per_s(), None);
+        assert_eq!(lock(&PENDING).as_ref().unwrap()[0].id, "qwen4");
     }
 
     #[test]
