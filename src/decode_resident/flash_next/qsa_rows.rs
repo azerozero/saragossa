@@ -238,6 +238,7 @@ pub(super) struct QsaRowsLayer<'a> {
     pub(super) state: &'a IndexerState,
     pub(super) dims: QsaDecodeDims,
     pub(super) idx: IndexerDims,
+    pub(super) is_verify: bool,
 }
 
 /// Kill switch: `SARAGOSSA_QWEN4_QSA_ROWS=0` keeps the per-row core.
@@ -731,7 +732,13 @@ impl QsaRowsLayer<'_> {
             let q_offset = ((first + start) * q_heads * d * f32_size) as u64;
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, stages, "sparse attention pass 1")?;
-            encoder.set_compute_pipeline_state(self.kernels.attention_indexed_rows(d, gqa));
+            // Verification keeps the reference pass 1 to preserve replay bits.
+            let pipeline = if self.is_verify {
+                &self.kernels.attention_indexed
+            } else {
+                self.kernels.attention_indexed_rows(d, gqa)
+            };
+            encoder.set_compute_pipeline_state(pipeline);
             encoder.set_buffer(0, Some(&scratch.q_roped), q_offset);
             encoder.set_buffer(1, Some(keys), 0);
             encoder.set_buffer(2, Some(values), 0);
