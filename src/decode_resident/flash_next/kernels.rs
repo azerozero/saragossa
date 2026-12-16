@@ -1198,6 +1198,8 @@ pub(crate) struct FlashNextKernels {
     pub(super) index_scores_rows: ComputePipelineState,
     pub(super) index_topk_rows: ComputePipelineState,
     pub(super) attention_indexed: ComputePipelineState,
+    /// Absent when staging is disabled; the reference pipeline stays available.
+    pub(super) attention_indexed_staged: Option<ComputePipelineState>,
     pub(super) index_pool: ComputePipelineState,
     pub(super) norm_rope: ComputePipelineState,
     pub(super) index_scores: ComputePipelineState,
@@ -1217,6 +1219,21 @@ pub(crate) struct FlashNextKernels {
 }
 
 impl FlashNextKernels {
+    /// Sparse row prefill shares K/V only for the eight-head D=256 geometry.
+    /// Exact and FAST use the same pass 1; other geometries keep the reference.
+    pub(super) fn attention_indexed_rows(
+        &self,
+        head_dim: usize,
+        gqa: usize,
+    ) -> &ComputePipelineState {
+        self.attention_indexed_staged
+            .as_ref()
+            .filter(|_| {
+                head_dim == 256 && gqa == 8 && crate::runtime_flags::qwen4_qsa_stage_enabled()
+            })
+            .unwrap_or(&self.attention_indexed)
+    }
+
     /// Compiles and checks FAST-only pipelines on first activation.
     /// Call only from the multi-row FAST prefill branch, before staging inputs.
     pub(crate) fn prepare_fast_prefill(&mut self, device: &Device) -> Result<()> {
@@ -1335,6 +1352,24 @@ impl FlashNextKernels {
             .ok_or_else(|| {
                 crate::InferError::Metal("pipeline attention_indexed absent".to_string())
             })?,
+            attention_indexed_staged: if crate::runtime_flags::qwen4_qsa_stage_enabled() {
+                Some(
+                    compile_kernels(
+                        device,
+                        super::qsa_rows::ATTENTION_INDEXED_STAGED_SOURCE,
+                        &["flash_next_attention_2pass_1_indexed_staged_d256_f32"],
+                        true,
+                    )?
+                    .pop()
+                    .ok_or_else(|| {
+                        crate::InferError::Metal(
+                            "pipeline attention_indexed_staged absent".to_string(),
+                        )
+                    })?,
+                )
+            } else {
+                None
+            },
             #[cfg(test)]
             copy_u32: compile_kernels(device, TEST_SOURCE, &["flash_next_copy_u32"], false)?
                 .pop()
@@ -1364,6 +1399,19 @@ impl FlashNextKernels {
                     "Flash-Next decode top-k {name}: {} lanes, {} threads per threadgroup; 32 lanes and {threads} threads required",
                     pipeline.thread_execution_width(),
                     pipeline.max_total_threads_per_threadgroup()
+                )));
+            }
+        }
+        if let Some(pipeline) = &kernels.attention_indexed_staged {
+            if pipeline.thread_execution_width() != 32
+                || pipeline.max_total_threads_per_threadgroup() < 256
+                || pipeline.static_threadgroup_memory_length() > 16 * 1024
+            {
+                return Err(crate::InferError::Metal(format!(
+                    "Flash-Next staged QSA: {} lanes, {} threads, {} threadgroup bytes; requires 32 lanes, 256 threads and at most 16384 bytes",
+                    pipeline.thread_execution_width(),
+                    pipeline.max_total_threads_per_threadgroup(),
+                    pipeline.static_threadgroup_memory_length()
                 )));
             }
         }

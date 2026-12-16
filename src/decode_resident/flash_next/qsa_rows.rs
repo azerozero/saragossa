@@ -117,6 +117,9 @@ kernel void flash_next_attention_2pass_1_indexed_d256_f32(
 }
 "#;
 
+/// Same split-K arithmetic with eight selected K/V rows shared by the GQA heads.
+pub(super) const ATTENTION_INDEXED_STAGED_SOURCE: &str = include_str!("qsa_stage.metal");
+
 /// Sparse rows per indexed attention dispatch: bounds the split-K partials.
 const ATTENTION_ROWS: usize = 64;
 
@@ -728,7 +731,7 @@ impl QsaRowsLayer<'_> {
             let q_offset = ((first + start) * q_heads * d * f32_size) as u64;
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, stages, "sparse attention pass 1")?;
-            encoder.set_compute_pipeline_state(&self.kernels.attention_indexed);
+            encoder.set_compute_pipeline_state(self.kernels.attention_indexed_rows(d, gqa));
             encoder.set_buffer(0, Some(&scratch.q_roped), q_offset);
             encoder.set_buffer(1, Some(keys), 0);
             encoder.set_buffer(2, Some(values), 0);

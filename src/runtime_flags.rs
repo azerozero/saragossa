@@ -56,6 +56,24 @@ pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R)
     with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
 }
 
+/// Share f32 K/V stages across the eight GQA heads in sparse QSA row prefill.
+/// Default ON in both exact and FAST prefill; `0` restores the indexed kernel.
+/// Staging preserves the split, token order and per-head arithmetic.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_stage_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_STAGE_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_STAGE", true))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_qsa_stage<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_QSA_STAGE_TEST_OVERRIDE, enabled, run)
+}
+
 /// FAST u8 switches are subordinate to FAST; callers also require a target
 /// prefill scope. Exact prefill, decode and verification retain their kernels.
 #[cfg(gpu_metal)]
@@ -1466,6 +1484,7 @@ thread_local! {
     // parallel (`OnceLock` cannot be set in the test process).
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static ROPE_APPEND_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static TTS_TALKER_FUSED_KERNELS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
