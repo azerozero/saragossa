@@ -511,7 +511,7 @@ pub(super) fn help_text() -> String {
     }
     format!(
         "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
-         [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|DIR|ORG/REPO]... \\
+         [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|ID=ORG/REPO|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
          {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile NAME|FILE] [--set section.key=value]...\n\
          Profiles: exact, fast, low-mem, throughput or a TOML file (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI > --set > env > TOML > preset > default. SIGHUP reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. See `saragossa config print`.\n\
@@ -519,8 +519,8 @@ pub(super) fn help_text() -> String {
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
          --prefix-cache-ssd-priority-tokens 4096 (0 disables priority).\n\
          Models: repeat --model to expose any supported checkpoint. A bare path \\
-         gets its directory name as alias; ORG/REPO is resolved through the local \\
-         Hugging Face cache and downloaded when incomplete. Without --model, a TTY \\
+         gets its directory name as alias; ORG/REPO (also ID=ORG/REPO) is resolved through the local \\
+         Hugging Face cache and downloaded when incomplete. Use `saragossa pull ORG/REPO` to download first. Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME. Without --model, a TTY \\
          opens a local-model picker. \\
          Backward-compatible aliases: --model-27b registers reti-27b, \\
          --model-35b registers reti-35b.\n\
@@ -620,37 +620,31 @@ pub(super) fn parse_model_registration(value: &str) -> ServeResult<ServeModelCon
         if path.is_empty() {
             return Err(ServeError::args(format!("--model {id}: empty path")));
         }
-        return Ok(ServeModelConfig {
-            id: id.to_string(),
-            path: PathBuf::from(path),
-            hf_repo: None,
-        });
+        return model_registration(id.to_string(), path);
     }
     if value.is_empty() {
         return Err(ServeError::args("--model: empty reference"));
     }
     let id = model_alias(value)?;
-    let hf_repo = (!Path::new(value).exists() && hf_resolve::is_hf_model_id(value))
-        .then(|| value.to_string());
-    Ok(ServeModelConfig {
-        id,
-        path: PathBuf::from(value),
-        hf_repo,
-    })
+    model_registration(id, value)
 }
 
-/// Converts a `[[models]]` entry; a bare HF reference is resolved at launch.
+/// Converts a `[[models]]` entry; HF references are resolved at launch.
 pub(super) fn config_from_entry(entry: &ModelEntry) -> ServeResult<ServeModelConfig> {
     if entry.id.trim().is_empty() || entry.path.trim().is_empty() {
         return Err(ServeError::args("[[models]]: id and path required"));
     }
-    let hf_repo = (!Path::new(&entry.path).exists() && hf_resolve::is_hf_model_id(&entry.path))
-        .then(|| entry.path.clone());
-    Ok(ServeModelConfig {
-        id: entry.id.trim().to_string(),
-        path: PathBuf::from(entry.path.trim()),
-        hf_repo,
-    })
+    model_registration(entry.id.trim().to_string(), entry.path.trim())
+}
+
+fn model_registration(id: String, value: &str) -> ServeResult<ServeModelConfig> {
+    let reference = hf_resolve::ModelReference::parse(value)
+        .map_err(|error| ServeError::args(format!("--model {id}: {error}")))?;
+    let (path, hf_repo) = match reference {
+        hf_resolve::ModelReference::Local(path) => (path, None),
+        hf_resolve::ModelReference::HuggingFace(repo) => (PathBuf::from(&repo), Some(repo)),
+    };
+    Ok(ServeModelConfig { id, path, hf_repo })
 }
 
 fn model_alias(value: &str) -> ServeResult<String> {
@@ -1089,13 +1083,40 @@ mod tests {
     }
 
     #[test]
-    fn parse_keeps_explicit_alias_path_lazy() {
-        let args = ServeArgs::parse(["--model".to_string(), "custom=missing/local".to_string()])
+    fn parse_keeps_explicit_local_path_lazy() {
+        let args = ServeArgs::parse(["--model".to_string(), "custom=./missing/local".to_string()])
             .expect("invariant: legacy alias accepted");
 
         assert_eq!(args.models[0].id, "custom");
-        assert_eq!(args.models[0].path, PathBuf::from("missing/local"));
+        assert_eq!(args.models[0].path, PathBuf::from("./missing/local"));
         assert_eq!(args.models[0].hf_repo, None);
+    }
+
+    #[test]
+    fn parse_resolves_hf_id_with_explicit_alias() -> ServeResult<()> {
+        let args = ServeArgs::parse(["--model", "chat=mlx-community/Qwen3-4B"].map(String::from))?;
+        assert_eq!(args.models[0].id, "chat");
+        assert_eq!(
+            args.models[0].hf_repo.as_deref(),
+            Some("mlx-community/Qwen3-4B")
+        );
+        let profile =
+            Profile::parse("[[models]]\nid = \"chat\"\npath = \"mlx-community/Qwen3-4B\"\n")
+                .expect("invariant: valid model profile");
+        let from_profile = ServeArgs::parse_with(&profile, Vec::new())?;
+        assert_eq!(args.models, from_profile.models);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_alias_keeps_existing_model_local() -> ServeResult<()> {
+        let temp = tempfile::tempdir()?;
+        let value = format!("chat={}", temp.path().display());
+        let model = parse_model_registration(&value)?;
+        assert_eq!(model.id, "chat");
+        assert_eq!(model.path, temp.path());
+        assert_eq!(model.hf_repo, None);
+        Ok(())
     }
 
     #[test]
