@@ -224,6 +224,8 @@ pub(crate) struct StepOutput {
     pub(crate) logits: Option<Vec<f32>>,
     /// Widened residual `[hc·hidden]` after each layer, if requested.
     pub(crate) layers: Option<Vec<Vec<f32>>>,
+    /// Attention HC mixed inputs `[1, taps * hidden]`, when DFlash capture is enabled.
+    pub(crate) dflash_taps: Option<crate::Tensor>,
     /// Experts routed by the GPU `[layer][slot]`, if the residuals are requested
     /// (oracles only).
     #[cfg(test)]
@@ -236,6 +238,12 @@ pub(crate) struct StepOutput {
     pub(crate) host: std::time::Duration,
     /// CPU encoding of the command buffer (GPU idle during this time).
     pub(crate) encode: std::time::Duration,
+}
+
+/// Selected attention inputs, copied before the shared `x` scratch is reused.
+struct DFlashTapCapture {
+    layers: Vec<usize>,
+    buffer: Buffer,
 }
 
 /// Flash-Next resident decode of one sequence (<= 2051 tokens).
@@ -266,6 +274,7 @@ pub(crate) struct FlashNextSession {
     logits: Buffer,
     index: Buffer,
     capture: Buffer,
+    dflash_taps: Option<DFlashTapCapture>,
     hc_scratch: HcScratch,
     ple_scratch: PleScratch,
     qsa_scratch: QsaScratch,
@@ -647,6 +656,7 @@ impl FlashNextSession {
                 .device()
                 .new_buffer(4, MTLResourceOptions::StorageModeShared),
             capture: zeros(&executor, c.layer_kinds.len() * width),
+            dflash_taps: None,
             hc_scratch: HcScratch {
                 normed: zeros(&executor, width),
                 low: zeros(&executor, c.hc_lowrank),
@@ -1856,6 +1866,58 @@ impl FlashNextSession {
         commit_and_wait(command_buffer)
     }
 
+    #[cfg(feature = "devtools")]
+    pub(super) fn draft_target(&self) -> &Qwen4ExpCheckpoint {
+        &self.ckpt
+    }
+
+    /// Enables selected HC taps on a fresh sequence; no allocation in ordinary AR.
+    #[cfg(feature = "devtools")]
+    pub(super) fn enable_dflash_taps(&mut self, taps: &[usize]) -> Result<()> {
+        self.refuse_poisoned()?;
+        self.refuse_pending()?;
+        if self.position != 0 {
+            return Err(InferError::Config(
+                "DFlash taps require a fresh session".into(),
+            ));
+        }
+        let layers =
+            crate::qwen4_exp::dflash_capture_layers(taps, self.ckpt.config.layer_kinds.len())?;
+        self.dflash_taps = Some(DFlashTapCapture {
+            buffer: zeros(&self.executor, layers.len() * self.ckpt.config.hidden),
+            layers,
+        });
+        Ok(())
+    }
+
+    /// Sequential prefill with committed prompt taps packed as `[rows, taps * hidden]`.
+    #[cfg(feature = "devtools")]
+    pub(super) fn prefill_dflash_taps(&mut self, tokens: &[usize]) -> Result<crate::Tensor> {
+        self.refuse_poisoned()?;
+        self.refuse_pending()?;
+        let taps = self
+            .dflash_taps
+            .as_ref()
+            .ok_or_else(|| InferError::Config("DFlash prefill requires enabled taps".into()))?;
+        let width = taps.layers.len() * self.ckpt.config.hidden;
+        if tokens.len() > self.capacity.saturating_sub(self.position)
+            || tokens.iter().any(|&token| token >= self.ckpt.config.vocab)
+        {
+            return Err(InferError::Config(
+                "invalid DFlash prefill tokens or capacity".into(),
+            ));
+        }
+        let mut packed = Vec::with_capacity(tokens.len() * width);
+        for &token in tokens {
+            let step = self.step_with(token, false, false, false, false)?;
+            let taps = step
+                .dflash_taps
+                .ok_or_else(|| InferError::Metal("DFlash prompt taps missing".into()))?;
+            packed.extend_from_slice(taps.data());
+        }
+        crate::Tensor::from_vec(vec![tokens.len(), width], packed)
+    }
+
     /// Decodes `token` at the current position. `logits` and `layers` request
     /// reading back the logits and the per-layer residuals (oracles).
     ///
@@ -2017,6 +2079,14 @@ impl FlashNextSession {
         };
         Ok(StepOutput {
             argmax,
+            dflash_taps: self
+                .dflash_taps
+                .as_ref()
+                .map(|taps| {
+                    let width = taps.layers.len() * self.ckpt.config.hidden;
+                    crate::Tensor::from_vec(vec![1, width], read_f32_buffer(&taps.buffer, width)?)
+                })
+                .transpose()?,
             logits: logits
                 .then(|| read_f32_buffer(&self.logits, vocab))
                 .transpose()?,
@@ -2404,6 +2474,7 @@ impl FlashNextSession {
             hidden: c.hidden,
             top_k: c.top_k,
             qwen4_resident_decode: false,
+            dflash_taps: None,
         };
         let mut cur = 1;
         let mut owned = Vec::new();
@@ -2519,6 +2590,7 @@ impl FlashNextSession {
             hidden: c.hidden,
             top_k: c.top_k,
             qwen4_resident_decode,
+            dflash_taps: self.dflash_taps.as_ref(),
         };
         for (index, (layer, state)) in self
             .weights
@@ -2689,6 +2761,7 @@ struct LayerEncoder<'s> {
     hidden: usize,
     top_k: usize,
     qwen4_resident_decode: bool,
+    dflash_taps: Option<&'s DFlashTapCapture>,
 }
 
 /// Capture slot of a layer in the oracle buffers.
@@ -2757,6 +2830,19 @@ impl LayerEncoder<'_> {
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;
+        }
+        if let Some(taps) = self.dflash_taps {
+            if let Some(slot) = taps.layers.iter().position(|&layer| layer == index) {
+                let encoder = encoders.at(Brick::Hc)?;
+                self.executor.encode_copy_with_offsets(
+                    encoder,
+                    self.x,
+                    0,
+                    &taps.buffer,
+                    (slot * self.hidden * std::mem::size_of::<f32>()) as u64,
+                    self.hidden,
+                )?;
+            }
         }
         match (&layer.mixer, state) {
             (MixerWeights::Linear(w), LayerState::Linear(state)) => {

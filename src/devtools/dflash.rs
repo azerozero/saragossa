@@ -17,6 +17,24 @@ pub use discover::{
 };
 use weights::DraftWeights;
 
+/// Target dimensions needed by the drafter, independent of the decoder family.
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashTarget {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub vocab_size: usize,
+}
+
+impl From<&ModelConfig> for DFlashTarget {
+    fn from(target: &ModelConfig) -> Self {
+        Self {
+            hidden_size: target.hidden_size,
+            num_hidden_layers: target.num_hidden_layers,
+            vocab_size: target.vocab_size,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DFlashDraftInfo {
     /// Root directory of the DFlash draft.
@@ -657,7 +675,8 @@ struct RawDFlashDraftConfig {
     architectures: Vec<String>,
     hidden_size: usize,
     num_hidden_layers: usize,
-    num_target_layers: usize,
+    #[serde(default)]
+    num_target_layers: Option<usize>,
     intermediate_size: usize,
     num_attention_heads: usize,
     num_key_value_heads: usize,
@@ -704,9 +723,10 @@ struct RawRopeParameters {
 /// Returns an error if the directory is not a DFlash draft compatible
 /// with the trunk's layer count and hidden dimension.
 pub fn load_dflash_draft_for_target(
-    target: &ModelConfig,
+    target: impl Into<DFlashTarget>,
     draft_dir: impl AsRef<Path>,
 ) -> Result<DFlashDraftInfo> {
+    let target = target.into();
     let draft_dir = draft_dir.as_ref();
     if !draft_dir.is_dir() {
         return Err(InferError::MissingArtifact {
@@ -780,10 +800,28 @@ pub fn load_dflash_draft_for_target(
             raw.hidden_size, target.hidden_size
         )));
     }
-    if raw.num_target_layers != target.num_hidden_layers {
+    if raw
+        .num_target_layers
+        .is_some_and(|layers| layers != target.num_hidden_layers)
+    {
         return Err(InferError::Dimension(format!(
-            "DFlash draft num_target_layers={} incompatible with trunk layers={}",
+            "DFlash draft num_target_layers={:?} incompatible with trunk layers={}",
             raw.num_target_layers, target.num_hidden_layers
+        )));
+    }
+    if raw
+        .vocab_size
+        .is_some_and(|vocab| vocab != target.vocab_size)
+    {
+        return Err(InferError::Dimension(format!(
+            "DFlash draft vocab_size={vocab_size} incompatible with trunk vocab_size={}",
+            target.vocab_size
+        )));
+    }
+    if raw.dflash_config.mask_token_id >= target.vocab_size {
+        return Err(InferError::Config(format!(
+            "DFlash mask_token_id={} outside trunk vocab_size={}",
+            raw.dflash_config.mask_token_id, target.vocab_size
         )));
     }
     if raw.dflash_config.block_size == 0 {
@@ -870,7 +908,12 @@ pub fn load_dflash_draft_for_target(
             "DFlash draft target_layer_ids empty".to_string(),
         ));
     }
-    for layer_id in &raw.dflash_config.target_layer_ids {
+    for (slot, layer_id) in raw.dflash_config.target_layer_ids.iter().enumerate() {
+        if raw.dflash_config.target_layer_ids[..slot].contains(layer_id) {
+            return Err(InferError::Config(format!(
+                "DFlash duplicate target_layer_id {layer_id}"
+            )));
+        }
         if *layer_id >= target.num_hidden_layers {
             return Err(InferError::Dimension(format!(
                 "DFlash draft target_layer_id {layer_id} outside trunk layers={}",
@@ -974,7 +1017,7 @@ fn required_keys(layers: usize, conv: bool, selector: bool) -> Vec<String> {
 /// Returns an error if a required weight is missing, if a dtype cannot be
 /// converted to dense f32, or if a shape diverges from the draft config.
 pub fn load_dflash_draft_weights_for_target(
-    target: &ModelConfig,
+    target: impl Into<DFlashTarget>,
     draft_dir: impl AsRef<Path>,
 ) -> Result<DFlashDraft> {
     load_dflash_draft_weights_quantized(target, draft_dir, None)
@@ -988,7 +1031,7 @@ pub fn load_dflash_draft_weights_for_target(
 /// Returns an error if a required weight is missing, if a shape diverges from the
 /// draft config or if an input dimension is not a multiple of the group size.
 pub fn load_dflash_draft_weights_quantized(
-    target: &ModelConfig,
+    target: impl Into<DFlashTarget>,
     draft_dir: impl AsRef<Path>,
     quant: Option<DFlashQuant>,
 ) -> Result<DFlashDraft> {
@@ -996,7 +1039,7 @@ pub fn load_dflash_draft_weights_quantized(
 }
 
 pub(crate) fn load_dflash_draft_weights_with_runtime(
-    target: &ModelConfig,
+    target: impl Into<DFlashTarget>,
     draft_dir: impl AsRef<Path>,
     quant: Option<DFlashQuant>,
     runtime: ForwardRuntime<'_>,
@@ -1358,6 +1401,81 @@ mod tests {
             no_rope_layer_indices: Vec::new(),
             router_score_function: None,
             router_expert_bias: None,
+        }
+    }
+
+    #[test]
+    fn validates_qwen4_dflash2_nullable_target_fixture() {
+        let temp = tempfile::tempdir().expect("invariant: tempdir");
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/configs/qwen4_dflash2.json"
+        ))
+        .expect("invariant: fixture JSON");
+        let target = DFlashTarget {
+            hidden_size: 2048,
+            num_hidden_layers: 40,
+            vocab_size: 248_320,
+        };
+        // Only the header is read by the config loader; no real weights are needed.
+        let mut tensors = HashMap::new();
+        insert_f32(&mut tensors, "fc.weight", &[1, 4]);
+        std::fs::write(
+            temp.path().join("model.safetensors"),
+            serialize(tensors, None).expect("invariant: serialize fixture"),
+        )
+        .expect("invariant: write fixture weights");
+        let load = |config: &serde_json::Value| {
+            std::fs::write(temp.path().join("config.json"), config.to_string())
+                .expect("invariant: write fixture config");
+            load_dflash_draft_for_target(target, temp.path())
+        };
+        let info = load(&fixture).expect("invariant: nullable target layer count");
+        assert_eq!(info.hidden_size, 2048);
+        assert_eq!(info.vocab_size, 248_320);
+        assert_eq!(info.mask_token_id, 248_077);
+        assert_eq!(info.target_layer_ids, [19, 23, 27, 31, 35]);
+        assert_eq!(info.block_size, 8);
+        assert_eq!(info.num_hidden_layers, 5);
+        assert_eq!((info.conv_kernel_size, info.conv_group_size), (2, 16));
+        assert_eq!((info.selector_rank, info.selector_top_k), (256, 16));
+        let mut explicit = fixture.clone();
+        explicit["num_target_layers"] = 40.into();
+        assert!(load(&explicit).is_ok());
+        for (pointer, value, message) in [
+            (
+                "/num_target_layers",
+                serde_json::json!(39),
+                "num_target_layers",
+            ),
+            ("/vocab_size", serde_json::json!(248_319), "vocab_size"),
+            ("/vocab_size", serde_json::Value::Null, "vocab_size"),
+            (
+                "/dflash_config/mask_token_id",
+                serde_json::json!(248_320),
+                "mask_token_id",
+            ),
+            (
+                "/dflash_config/target_layer_ids",
+                serde_json::json!([]),
+                "target_layer_ids",
+            ),
+            (
+                "/dflash_config/target_layer_ids",
+                serde_json::json!([19, 40]),
+                "outside",
+            ),
+            (
+                "/dflash_config/target_layer_ids",
+                serde_json::json!([19, 19]),
+                "duplicate",
+            ),
+        ] {
+            let mut invalid = fixture.clone();
+            *invalid
+                .pointer_mut(pointer)
+                .expect("invariant: fixture field") = value;
+            let error = load(&invalid).expect_err("invariant: invalid target contract");
+            assert!(error.to_string().contains(message), "{error}");
         }
     }
 

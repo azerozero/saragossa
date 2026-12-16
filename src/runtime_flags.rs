@@ -600,6 +600,13 @@ pub fn dflash_draft_dir() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+/// Opt-in CPU DFlash2 drafter for `qwen4-greedy` only; unset, empty or `0` is off.
+pub fn qwen4_dflash_dir() -> Option<std::path::PathBuf> {
+    env_var_os("SARAGOSSA_QWEN4_DFLASH_DIR")
+        .filter(|value| !dflash_draft_dir_is_off(value))
+        .map(std::path::PathBuf::from)
+}
+
 /// Experimental release of the MoE weights on the CPU.
 ///
 /// Default OFF: the qualified dense path stays unchanged. Enabling it requires

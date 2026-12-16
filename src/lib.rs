@@ -46,6 +46,8 @@ pub mod quantization;
 pub mod qwen4_exp;
 pub mod qwen4_generation;
 pub mod qwen4_tokenizer;
+#[cfg(all(gpu_metal, feature = "devtools"))]
+pub use decode_resident::{dflash_qwen4_ids, Qwen4DFlashStats};
 #[cfg(gpu_metal)]
 pub use decode_resident::{greedy_qwen4_ids, speculative_qwen4_ids, Qwen4GreedyRun};
 pub mod qwen_loader;

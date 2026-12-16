@@ -343,6 +343,46 @@ fn mini_reference(dst: &Path) -> Qwen4ExpReference {
 
 #[cfg(feature = "devtools")]
 #[test]
+fn n1_dflash_taps_pack_attention_inputs_in_declared_order() {
+    let dst = tempfile::tempdir().expect("invariant: temporary directory");
+    let reference = mini_reference(dst.path());
+    let ids = [1, 2];
+    let taps = [1, 0];
+    let layers =
+        super::forward::dflash_capture_layers(&taps, 3).expect("invariant: valid fixture taps");
+    let hidden = reference.checkpoint().config.hidden;
+    let packed = reference
+        .dflash_taps(&ids, &taps)
+        .expect("invariant: CPU taps");
+    assert_eq!(packed.shape(), &[2, 2 * hidden]);
+    let mut h = reference.embed(&ids).expect("invariant: embeddings");
+    for index in 0..3 {
+        let output = reference
+            .layer(index, &h, &ids)
+            .expect("invariant: CPU layer");
+        if let Some(slot) = layers.iter().position(|&layer| layer == index) {
+            for row in 0..ids.len() {
+                assert_eq!(
+                    &packed.row_slice(row).expect("invariant: packed row")
+                        [slot * hidden..(slot + 1) * hidden],
+                    output
+                        .attention_input
+                        .row_slice(row)
+                        .expect("invariant: input row")
+                );
+            }
+        }
+        h = output.hidden;
+    }
+    assert!(reference.dflash_taps(&ids, &[]).is_err());
+    assert!(reference.dflash_taps(&ids, &[0, 0]).is_err());
+    assert!(reference
+        .dflash_taps(&ids, &[3 - super::DFLASH_TAP_LAYER_OFFSET])
+        .is_err());
+}
+
+#[cfg(feature = "devtools")]
+#[test]
 fn n1_mini_model_matches_transformers_layer_by_layer() {
     let dst = tempfile::tempdir().expect("invariant: temporary directory");
     let reference = mini_reference(dst.path());

@@ -7,7 +7,7 @@ use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
 use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
-const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile.";
+const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile.\nSARAGOSSA_QWEN4_DFLASH_DIR opts into CPU DFlash2 drafting with Metal verification and sequential prefill (devtools feature, without --mtp-depth).";
 
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let raw: Vec<_> = args.into_iter().collect();
@@ -115,6 +115,17 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
         mtp_depth,
         backend,
     } = args;
+    let dflash_dir = saragossa::runtime_flags::qwen4_dflash_dir();
+    if dflash_dir.is_some() {
+        if check || !matches!(backend, RuntimeKind::Metal) || mtp_depth.is_some() {
+            return Err(cli_error(
+                "SARAGOSSA_QWEN4_DFLASH_DIR requires --input-ids and --backend metal, without --mtp-depth",
+            ));
+        }
+        if !cfg!(feature = "devtools") {
+            return Err(cli_error("Qwen4 DFlash requires the devtools feature"));
+        }
+    }
     let checkpoint = Qwen4ExpCheckpoint::open(&dir)?;
     if check {
         println!(
@@ -128,11 +139,26 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
         RuntimeKind::Cpu => Qwen4ExpReference::new(checkpoint).greedy_ids(&ids, count)?,
         #[cfg(gpu_metal)]
         RuntimeKind::Metal => {
-            let run = match mtp_depth {
-                Some(depth) => saragossa::speculative_qwen4_ids(checkpoint, &ids, count, depth)?,
-                None => saragossa::greedy_qwen4_ids(checkpoint, &ids, count)?,
+            let (run, dflash_report) = match (dflash_dir.as_deref(), mtp_depth) {
+                #[cfg(feature = "devtools")]
+                (Some(directory), _) => {
+                    let (run, stats) =
+                        saragossa::dflash_qwen4_ids(checkpoint, &ids, count, directory)?;
+                    let report = serde_json::json!({
+                        "cycles": stats.cycles,
+                        "proposed": stats.proposed,
+                        "accepted": stats.accepted,
+                        "acceptance_length": stats.acceptance_length(),
+                    });
+                    (run, Some(report))
+                }
+                (_, Some(depth)) => (
+                    saragossa::speculative_qwen4_ids(checkpoint, &ids, count, depth)?,
+                    None,
+                ),
+                (_, None) => (saragossa::greedy_qwen4_ids(checkpoint, &ids, count)?, None),
             };
-            if timings {
+            if timings || dflash_report.is_some() {
                 let mut report = serde_json::json!({
                     "prompt": ids.len(),
                     "tokens": run.tokens.len(),
@@ -145,6 +171,9 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
                 if let Some(depth) = mtp_depth {
                     report["mtp_depth"] = serde_json::json!(depth);
                     report["tokens_per_cycle"] = serde_json::json!(run.tokens_per_cycle);
+                }
+                if let Some(stats) = dflash_report {
+                    report["dflash"] = stats;
                 }
                 eprintln!("{report}");
             }
