@@ -13,6 +13,7 @@ use super::attention::{
     dense_max_visible, encode_qsa, IndexerDims, IndexerScratch, IndexerState, QsaDecodeDims,
     QsaScratch, QsaSparse,
 };
+use super::cycle_profile::CycleProfile;
 use super::encoders::{Brick, Encoders};
 use super::hc::{encode_hc_combine, encode_hc_mix, HcDims, HcScratch};
 use super::kernels::FlashNextKernels;
@@ -909,7 +910,20 @@ impl FlashNextSession {
         self.verify_readback(tokens, true)
     }
 
-    fn verify_readback(&mut self, tokens: &[usize], readback: bool) -> Result<Vec<VerifyRow>> {
+    pub(super) fn verify_readback(
+        &mut self,
+        tokens: &[usize],
+        readback: bool,
+    ) -> Result<Vec<VerifyRow>> {
+        self.verify_readback_profiled(tokens, readback, &mut ())
+    }
+
+    fn verify_readback_profiled(
+        &mut self,
+        tokens: &[usize],
+        readback: bool,
+        profile: &mut impl CycleProfile,
+    ) -> Result<Vec<VerifyRow>> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -935,61 +949,62 @@ impl FlashNextSession {
             .verify
             .take()
             .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))?;
-        let result = self.verify_with(&buffers, tokens, batched);
+        let result = self.verify_with(&buffers, tokens, batched, profile);
         self.verify = Some(buffers);
         let pending = result?;
         // The rows are committed on the GPU: a failed read-back invalidates the
         // session rather than leaving a transaction without outputs.
-        let out = self
-            .verify
-            .as_ref()
-            .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))
-            .and_then(|buffers| {
-                let indices = batched
-                    .then(|| read_u32_buffer(&buffers.indices, rows))
-                    .transpose()?;
-                #[cfg(all(test, feature = "devtools"))]
-                let tap_width = self
-                    .dflash_taps
-                    .as_ref()
-                    .map_or(0, |taps| taps.layers.len() * self.ckpt.config.hidden);
-                #[cfg(all(test, feature = "devtools"))]
-                let taps = buffers
-                    .dflash_taps
-                    .as_ref()
-                    .filter(|_| readback)
-                    .map(|buffer| read_f32_buffer(buffer, rows * tap_width))
-                    .transpose()?;
-                (0..rows)
-                    .map(|r| {
-                        Ok(VerifyRow {
-                            #[cfg(all(test, feature = "devtools"))]
-                            dflash_taps: taps
-                                .as_ref()
-                                .map(|packed| {
-                                    crate::Tensor::from_vec(
-                                        vec![1, tap_width],
-                                        packed[r * tap_width..(r + 1) * tap_width].to_vec(),
-                                    )
-                                })
-                                .transpose()?,
-                            argmax: if let Some(indices) = &indices {
-                                indices.get(r).copied()
-                            } else {
-                                read_u32_buffer(&buffers.index[r], 1)?.first().copied()
-                            }
-                            .ok_or_else(|| {
-                                InferError::Metal("verification argmax missing".to_string())
-                            })?,
-                            residual: if readback {
-                                read_f32_buffer(&buffers.residual[r], width)?
-                            } else {
-                                Vec::new()
-                            },
+        let out = profile.span("target_readback", |_| {
+            self.verify
+                .as_ref()
+                .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))
+                .and_then(|buffers| {
+                    let indices = batched
+                        .then(|| read_u32_buffer(&buffers.indices, rows))
+                        .transpose()?;
+                    #[cfg(all(test, feature = "devtools"))]
+                    let tap_width = self
+                        .dflash_taps
+                        .as_ref()
+                        .map_or(0, |taps| taps.layers.len() * self.ckpt.config.hidden);
+                    #[cfg(all(test, feature = "devtools"))]
+                    let taps = buffers
+                        .dflash_taps
+                        .as_ref()
+                        .filter(|_| readback)
+                        .map(|buffer| read_f32_buffer(buffer, rows * tap_width))
+                        .transpose()?;
+                    (0..rows)
+                        .map(|r| {
+                            Ok(VerifyRow {
+                                #[cfg(all(test, feature = "devtools"))]
+                                dflash_taps: taps
+                                    .as_ref()
+                                    .map(|packed| {
+                                        crate::Tensor::from_vec(
+                                            vec![1, tap_width],
+                                            packed[r * tap_width..(r + 1) * tap_width].to_vec(),
+                                        )
+                                    })
+                                    .transpose()?,
+                                argmax: if let Some(indices) = &indices {
+                                    indices.get(r).copied()
+                                } else {
+                                    read_u32_buffer(&buffers.index[r], 1)?.first().copied()
+                                }
+                                .ok_or_else(|| {
+                                    InferError::Metal("verification argmax missing".to_string())
+                                })?,
+                                residual: if readback {
+                                    read_f32_buffer(&buffers.residual[r], width)?
+                                } else {
+                                    Vec::new()
+                                },
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            });
+                        .collect::<Result<Vec<_>>>()
+                })
+        });
         match out {
             Ok(rows) => {
                 self.pending = Some(pending);
@@ -1007,6 +1022,7 @@ impl FlashNextSession {
         buffers: &VerifyBuffers,
         tokens: &[usize],
         batched: bool,
+        profile: &mut impl CycleProfile,
     ) -> Result<PendingVerify> {
         let c = &self.ckpt.config;
         let rows = tokens.len();
@@ -1100,13 +1116,15 @@ impl FlashNextSession {
         if let Some(profiler) = profiler.as_ref() {
             profiler.encode_resolve(command_buffer);
         }
-        if let Err(error) = commit_and_wait(command_buffer) {
+        if let Err(error) = profile.submit("verify", command_buffer) {
             self.poisoned = true;
             return Err(error);
         }
         #[cfg(feature = "devtools")]
         {
-            let measured = profiler.as_mut().map_or(Ok(()), |p| p.end_step());
+            let measured = profile.span("counter_readback", |_| {
+                profiler.as_mut().map_or(Ok(()), |p| p.end_step())
+            });
             self.profiler = profiler;
             if let Err(error) = measured {
                 self.poisoned = true;
@@ -1225,6 +1243,10 @@ impl FlashNextSession {
     /// Returns an error without a pending verification, if `k` is outside the verified
     /// rows, or on Metal execution (session invalidated).
     pub(crate) fn accept(&mut self, k: usize) -> Result<()> {
+        self.accept_profiled(k, &mut ())
+    }
+
+    fn accept_profiled(&mut self, k: usize, profile: &mut impl CycleProfile) -> Result<()> {
         let rows = self
             .pending
             .as_ref()
@@ -1303,7 +1325,7 @@ impl FlashNextSession {
             }
             encoder.end_encoding();
             // A partial restore would leave mixed states.
-            if let Err(error) = restored.and_then(|()| commit_and_wait(command_buffer)) {
+            if let Err(error) = restored.and_then(|()| profile.submit("rollback", command_buffer)) {
                 self.poisoned = true;
                 return Err(error);
             }

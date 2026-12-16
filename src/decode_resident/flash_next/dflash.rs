@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use super::cycle_profile::{CycleProfile, DFlashProfiler};
 use super::session::dflash::ResidentDraft;
 use super::session::{FlashNextSession, StepOutput};
 use super::Qwen4GreedyRun;
@@ -16,7 +17,7 @@ use crate::{ForwardRuntime, InferError, Result, Tensor};
 #[cfg(test)]
 mod tests;
 
-const TARGET_TAPS: [usize; 5] = [19, 23, 27, 31, 35];
+pub(super) const TARGET_TAPS: [usize; 5] = [19, 23, 27, 31, 35];
 
 /// Proposal counters; the initial target prediction is outside the cycles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -260,6 +261,28 @@ fn generate_with_oracle(
     count: usize,
     oracle: bool,
 ) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
+    if super::profile::profile_requested() && !oracle {
+        generate_profiled(
+            session,
+            draft,
+            prompt,
+            count,
+            oracle,
+            &mut DFlashProfiler::default(),
+        )
+    } else {
+        generate_profiled(session, draft, prompt, count, oracle, &mut ())
+    }
+}
+
+fn generate_profiled(
+    session: &mut FlashNextSession,
+    draft: &DFlashDraft,
+    prompt: &[usize],
+    count: usize,
+    oracle: bool,
+    profile: &mut impl CycleProfile,
+) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
     let (&last, prefix) = prompt
         .split_last()
         .ok_or_else(|| InferError::Config("empty Qwen4 prompt".into()))?;
@@ -295,6 +318,7 @@ fn generate_with_oracle(
         tokens_per_cycle: Some(0.0),
     };
     if count == 0 {
+        profile.report();
         return Ok((run, stats));
     }
     let started = Instant::now();
@@ -323,25 +347,32 @@ fn generate_with_oracle(
     while run.tokens.len() < count {
         // Reserve the bonus/replacement prediction; it becomes the next unconsumed anchor.
         let limit = (count - run.tokens.len() - 1).min(draft.info.block_size - 1);
-        let proposals = if let Some(resident) = resident.as_mut() {
-            resident.propose(session, draft, anchor, limit)?
-        } else {
-            propose(session.draft_target(), draft, &context, anchor, limit)?.tokens
-        };
-        stats.cycles += 1;
-        stats.proposed += proposals.len();
-        let (accepted, next) = if let Some(resident) = resident.as_mut() {
-            resident.verify(session, anchor, &proposals)?
-        } else {
-            check_sequential(session, draft, &mut context, anchor, &proposals)?
-        };
-        stats.accepted += accepted;
-        run.tokens.extend_from_slice(&proposals[..accepted]);
-        run.tokens.push(next);
-        anchor = next;
+        profile.cycle(limit + 1, |profile| {
+            let proposals = profile.span("propose", |profile| {
+                if let Some(resident) = resident.as_mut() {
+                    resident.propose_profiled(session, draft, anchor, limit, profile)
+                } else {
+                    propose(session.draft_target(), draft, &context, anchor, limit)
+                        .map(|proposal| proposal.tokens)
+                }
+            })?;
+            stats.cycles += 1;
+            stats.proposed += proposals.len();
+            let (accepted, next) = if let Some(resident) = resident.as_mut() {
+                resident.verify_profiled(session, anchor, &proposals, profile)?
+            } else {
+                check_sequential(session, draft, &mut context, anchor, &proposals)?
+            };
+            stats.accepted += accepted;
+            run.tokens.extend_from_slice(&proposals[..accepted]);
+            run.tokens.push(next);
+            anchor = next;
+            Ok::<_, InferError>(())
+        })?;
     }
     run.decode = started.elapsed();
     run.device_bytes = session.device_allocated_bytes();
     run.tokens_per_cycle = Some(stats.acceptance_length());
+    profile.report();
     Ok((run, stats))
 }

@@ -6692,7 +6692,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         return Err("SARAGOSSA_QWEN4_PROFILE_STEPS must be positive".into());
     }
     let sizes: Vec<usize> = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PROFILE_VERIFY_ROWS")
-        .unwrap_or_else(|| "2,3,4".into())
+        .unwrap_or_else(|| "1,2,4,8".into())
         .split(',')
         .map(|value| value.trim().parse())
         .collect::<std::result::Result<_, _>>()?;
@@ -6719,10 +6719,21 @@ fn profile_qwen4_decode_verify() -> DiagResult {
     let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
         .ok_or("SARAGOSSA_QWEN4EXP_DIR is not set")?;
     let guard = crate::MemoryGuard::process();
-    let mut session =
-        FlashNextSession::open(Qwen4ExpCheckpoint::open(&dir)?, capacity, Some(&guard))?;
-    if session.mtp_rows().is_none() {
-        return Err("verification profile requires a checkpoint with MTP weights".into());
+    let dflash = crate::runtime_flags::qwen4_dflash_dir().is_some();
+    let mut checkpoint = Qwen4ExpCheckpoint::open(&dir)?;
+    if dflash {
+        checkpoint.config.mtp_layers = 0;
+    }
+    let mut session = FlashNextSession::open(checkpoint, capacity, Some(&guard))?;
+    // DFlash uses the same verifier without loading an MTP head. If requested,
+    // capture the same HC taps, but leave proposal and append out of the probe.
+    if dflash {
+        session.enable_dflash_taps(&super::dflash::TARGET_TAPS)?;
+        session.set_dflash_readback(false)?;
+    } else if session.mtp_rows().is_none() {
+        return Err(
+            "verification profile requires MTP weights or SARAGOSSA_QWEN4_DFLASH_DIR".into(),
+        );
     }
     session.verify_batched = Some(true);
     // Prefill's last token produces the pending greedy token at exactly the
@@ -6760,7 +6771,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
     for rows in sizes {
         session.restore(&checkpoint)?;
         session.without_profiling(|session| {
-            session.verify(&tokens[..rows])?;
+            session.verify_readback(&tokens[..rows], false)?;
             session.accept(rows - 1)
         })?;
         session.profiler_mut().ok_or("missing profiler")?.clear();
@@ -6768,7 +6779,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         for _ in 0..steps {
             session.restore(&checkpoint)?;
             let started = Instant::now();
-            session.verify(&tokens[..rows])?;
+            session.verify_readback(&tokens[..rows], false)?;
             wall += started.elapsed();
             session.accept(rows - 1)?;
         }

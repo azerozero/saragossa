@@ -5,6 +5,7 @@
 //! or `post_attention_norm`, but has 4-stream hyper-connections.
 
 mod attention;
+mod cycle_profile;
 #[cfg(feature = "devtools")]
 mod dflash;
 mod encoders;

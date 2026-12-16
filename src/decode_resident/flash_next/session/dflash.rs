@@ -3,7 +3,8 @@
 use metal::Buffer;
 use std::path::Path;
 
-use super::{commit_and_wait, zeros, FlashNextSession};
+use super::super::cycle_profile::CycleProfile;
+use super::{zeros, FlashNextSession};
 use crate::decode_resident::dflash::DFlashResident;
 use crate::devtools::dflash::DFlashDraft;
 use crate::metal_backend::{read_f32_buffer, read_u32_buffer, write_u32_buffer};
@@ -204,6 +205,16 @@ impl ResidentDraft {
         taps: &Buffer,
         rows: usize,
     ) -> Result<()> {
+        self.append_profiled(session, taps, rows, &mut ())
+    }
+
+    fn append_profiled(
+        &mut self,
+        session: &mut FlashNextSession,
+        taps: &Buffer,
+        rows: usize,
+        profile: &mut impl CycleProfile,
+    ) -> Result<()> {
         self.ready(session)?;
         if self.context_len().checked_add(rows) != Some(session.position) {
             return Err(InferError::Config(
@@ -227,7 +238,7 @@ impl ResidentDraft {
             rows,
         );
         encoder.end_encoding();
-        let result = result.and_then(|()| commit_and_wait(command));
+        let result = result.and_then(|()| profile.submit("context_append", command));
         if result.is_err() {
             self.valid = false;
             session.poisoned = true;
@@ -252,39 +263,69 @@ impl ResidentDraft {
         Ok(step.argmax as usize)
     }
 
+    #[cfg(test)]
     pub(in crate::decode_resident::flash_next) fn verify(
         &mut self,
         session: &mut FlashNextSession,
         anchor: usize,
         proposals: &[usize],
     ) -> Result<(usize, usize)> {
+        self.verify_profiled(session, anchor, proposals, &mut ())
+    }
+
+    pub(in crate::decode_resident::flash_next) fn verify_profiled(
+        &mut self,
+        session: &mut FlashNextSession,
+        anchor: usize,
+        proposals: &[usize],
+        profile: &mut impl CycleProfile,
+    ) -> Result<(usize, usize)> {
         self.ready(session)?;
         let inputs: Vec<_> = std::iter::once(anchor)
             .chain(proposals.iter().copied())
             .collect();
-        let rows = session.verify_readback(&inputs, false)?;
-        let accepted = proposals
-            .iter()
-            .zip(&rows)
-            .take_while(|(proposal, row)| **proposal == row.argmax as usize)
-            .count();
-        session.accept(accepted)?;
+        let rows = profile.span("verify", |profile| {
+            session.verify_readback_profiled(&inputs, false, profile)
+        })?;
+        let accepted = profile.span("accept_rollback", |profile| {
+            let accepted = proposals
+                .iter()
+                .zip(&rows)
+                .take_while(|(proposal, row)| **proposal == row.argmax as usize)
+                .count();
+            session.accept_profiled(accepted, profile)?;
+            Ok::<_, InferError>(accepted)
+        })?;
         let taps = session
             .verify
             .as_ref()
             .and_then(|v| v.dflash_taps.as_ref())
             .ok_or_else(|| InferError::Metal("DFlash verification taps missing".into()))?
             .clone();
-        self.append(session, &taps, accepted + 1)?;
+        profile.span("context_append", |profile| {
+            self.append_profiled(session, &taps, accepted + 1, profile)
+        })?;
         Ok((accepted, rows[accepted].argmax as usize))
     }
 
+    #[cfg(test)]
     pub(in crate::decode_resident::flash_next) fn propose(
         &mut self,
         session: &mut FlashNextSession,
         draft: &DFlashDraft,
         anchor: usize,
         count: usize,
+    ) -> Result<Vec<usize>> {
+        self.propose_profiled(session, draft, anchor, count, &mut ())
+    }
+
+    pub(in crate::decode_resident::flash_next) fn propose_profiled(
+        &mut self,
+        session: &mut FlashNextSession,
+        draft: &DFlashDraft,
+        anchor: usize,
+        count: usize,
+        profile: &mut impl CycleProfile,
     ) -> Result<Vec<usize>> {
         self.ready(session)?;
         if self.context_len() != session.position {
@@ -353,15 +394,19 @@ impl ResidentDraft {
             )
         })();
         encoder.end_encoding();
-        if let Err(error) = result.and_then(|()| commit_and_wait(command)) {
+        if let Err(error) = result.and_then(|()| profile.submit("propose", command)) {
             self.valid = false;
             session.poisoned = true;
             return Err(error);
         }
         // Only the small selector inputs cross to the CPU, as in the existing
         // resident drafter. Target taps and per-layer context K/V stay on GPU.
-        let indices = read_u32_buffer(&self.index, count * selector.top_k)?;
-        let values = read_f32_buffer(&self.value, indices.len())?;
+        let indices = profile.span("draft_indices_readback", |_| {
+            read_u32_buffer(&self.index, count * selector.top_k)
+        })?;
+        let values = profile.span("draft_values_readback", |_| {
+            read_f32_buffer(&self.value, indices.len())
+        })?;
         let candidates: Vec<Vec<_>> = indices
             .chunks_exact(selector.top_k)
             .zip(values.chunks_exact(selector.top_k))
@@ -379,7 +424,9 @@ impl ResidentDraft {
                 .map(|row| row.iter().map(|&(id, _)| id).collect())
                 .collect();
         }
-        let projected = read_f32_buffer(&self.projected, block * selector.rank)?;
+        let projected = profile.span("draft_projected_readback", |_| {
+            read_f32_buffer(&self.projected, block * selector.rank)
+        })?;
         selector.select_projected(&projected[selector.rank..], &candidates, anchor)
     }
 }
