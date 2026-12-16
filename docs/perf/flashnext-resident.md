@@ -221,9 +221,8 @@ The devtools test `profile_qwen4_row_prefill` with
 `SARAGOSSA_FLASH_NEXT_PROFILE=2` splits each row-prefill brick into named
 stages: HC norm/down/inject/up/mix/combine, DeltaNet projections/scan/state
 update, QSA projections/indexing/attention, and MoE router/experts/combine.
-Stages are named only for batched row prefill
-(`SARAGOSSA_QWEN4_PREFILL_ROWS > 1`). Resident decode and single-token replay
-show one "whole brick" stage per brick.
+Resident decode and single-token replay also name HC and MoE stages;
+their DeltaNet and QSA drivers retain explicitly merged decode labels.
 Fallback and cooperative paths keep their merged labels. Each stage reports
 GPU ms/token and encoders/step; dispatches/step additionally require
 `SARAGOSSA_RUST_DECODE_PROFILE=1`. More encoders add profiling overhead, so
@@ -232,6 +231,23 @@ Mode 2 allows 32,768 timestamp samples per chunk across eight counter buffers
 of 4,096 samples each, within Metal's 32 KiB limit per buffer (16,384 encoders
 at two samples each). Exceeding this capacity returns an error without
 dropping samples. Reduce the diagnostic chunk size if the buffer fills.
+
+For decode versus verification, run
+`SARAGOSSA_FLASH_NEXT_PROFILE=2 SARAGOSSA_RUST_DECODE_PROFILE=1 cargo test --features devtools profile_qwen4_decode_verify -- --ignored --nocapture --test-threads=1`
+with `SARAGOSSA_QWEN4EXP_DIR` pointing to a checkpoint with MTP weights and
+`SARAGOSSA_QWEN4_DIAG_IDS` to comma-separated context ids (unset: 4096
+synthetic ids, all `1`). `SARAGOSSA_QWEN4_PROFILE_STEPS` defaults to 64 AR
+steps and 64 calls per verification size;
+`SARAGOSSA_QWEN4_PROFILE_VERIFY_ROWS` defaults to `2,3,4` (allowed: 1–8).
+FAST prefill is allowed; setup and warmups are unprofiled. Verification
+forces the session's exact batched path, including state captures, at the
+original context checkpoint; AR advances its context over N tokens. Restores
+and acceptance are excluded. The nested prefill-style report gives GPU
+ms/token for AR, ms/call for verification, and verify-call/one-AR-token ratios.
+Mode 1 reports bricks; mode 2 adds stages. Greedy argmax is reported separately
+as sampling; any fused projection/partial argmax remains in `lm_head`.
+Weight bytes are omitted because routed expert traffic is data-dependent.
+Use the same profiling mode for comparisons; encoder boundaries add overhead.
 
 ### Effect on the numerics
 

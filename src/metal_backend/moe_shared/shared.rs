@@ -7,8 +7,8 @@ use super::*;
 
 mod phases;
 
-struct MoeSharedBufferEncodeContext<'a> {
-    encoder: &'a ComputeCommandEncoderRef,
+struct MoeSharedBufferEncodeContext<'a, 'encoder> {
+    encoder: &'encoder ComputeCommandEncoderRef,
     owned_buffers: &'a mut Vec<Buffer>,
     input_buffer: &'a BufferRef,
     residual: Option<&'a BufferRef>,
@@ -20,7 +20,7 @@ struct MoeSharedBufferEncodeContext<'a> {
     scratch: MoeSharedScratch,
 }
 
-impl MoeSharedBufferEncodeContext<'_> {
+impl MoeSharedBufferEncodeContext<'_, '_> {
     fn routed_phase(&mut self) -> MoeRoutedSharedPhase<'_> {
         MoeRoutedSharedPhase {
             encoder: self.encoder,
@@ -191,6 +191,35 @@ impl MetalExecutor {
         weights: &MetalMoeSharedWeights,
         top_k: usize,
     ) -> Result<()> {
+        self.encode_moe_shared_buffers_staged(
+            encoder,
+            owned_buffers,
+            input_buffer,
+            residual,
+            output_buffer,
+            in_dim,
+            weights,
+            top_k,
+            #[cfg(feature = "devtools")]
+            None,
+        )
+    }
+
+    /// Same resident dispatches, with optional devtools stage boundaries.
+    #[expect(clippy::too_many_arguments, reason = "Explicit resident MoE inputs")]
+    #[allow(clippy::needless_lifetimes)]
+    pub(crate) fn encode_moe_shared_buffers_staged<'encoder>(
+        &self,
+        encoder: &'encoder ComputeCommandEncoderRef,
+        owned_buffers: &mut Vec<Buffer>,
+        input_buffer: &BufferRef,
+        residual: Option<&BufferRef>,
+        output_buffer: &BufferRef,
+        in_dim: usize,
+        weights: &MetalMoeSharedWeights,
+        top_k: usize,
+        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+    ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
         let scratch = self.allocate_moe_shared_scratch(
             top_k,
@@ -212,11 +241,23 @@ impl MetalExecutor {
             scratch,
         };
 
+        #[cfg(feature = "devtools")]
+        {
+            context.encoder = at_encoder_stage(context.encoder, &mut stages, "router/top-k")?;
+        }
         self.encode_moe_shared_route_phase(&mut context)?;
         if moe_shared_route_overlap_enabled() {
-            self.encode_moe_shared_overlap_phases(&mut context)
+            self.encode_moe_shared_overlap_phases(
+                &mut context,
+                #[cfg(feature = "devtools")]
+                &mut stages,
+            )
         } else {
-            self.encode_moe_shared_sequential_phases(&mut context)
+            self.encode_moe_shared_sequential_phases(
+                &mut context,
+                #[cfg(feature = "devtools")]
+                &mut stages,
+            )
         }
     }
 

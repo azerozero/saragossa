@@ -777,7 +777,7 @@ impl FlashNextSession {
         debug_assert!((1..=VERIFY_ROWS).contains(&rows));
         let buffers = &verify.batched;
         let width = self.hc_dims.width();
-        let encoder = encoders.at(Brick::Hc)?;
+        let encoder = row_stage!(encoders, Hc, "input staging");
         self.executor.encode_copy_with_offsets(
             encoder,
             &buffers.input[0],
@@ -815,7 +815,7 @@ impl FlashNextSession {
         };
         #[cfg(not(test))]
         let source = cur;
-        let encoder = encoders.at(Brick::Mixer)?;
+        let encoder = row_stage!(encoders, Mixer, "residual captures");
         for (r, residual) in verify.residual.iter().enumerate().take(rows) {
             self.executor.encode_copy_with_offsets(
                 encoder,
@@ -826,33 +826,46 @@ impl FlashNextSession {
                 width,
             )?;
         }
-        encode_hc_mix_rows_contig(
-            &self.kernels,
-            &self.executor,
-            encoder,
-            &self.weights.mixer,
-            &buffers.hc,
-            self.hc_dims,
-            rows,
-            &buffers.h[cur],
-            &buffers.x,
-            false,
+        let encoder = row_stage!(encoders, Mixer, "norm");
+        {
             #[cfg(feature = "devtools")]
-            None,
-        )?;
-        let encoder = encoders.at(Brick::LmHead)?;
+            let mut stages = encoders.stage_hook(Brick::Mixer);
+            encode_hc_mix_rows_contig(
+                &self.kernels,
+                &self.executor,
+                encoder,
+                &self.weights.mixer,
+                &buffers.hc,
+                self.hc_dims,
+                rows,
+                &buffers.h[cur],
+                &buffers.x,
+                false,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )?;
+        }
+        let encoder = row_stage!(encoders, LmHead, "projection (may fuse partial argmax)");
         // The row-exact scope selects the u6 qmv rows path. Reduction uses
         // the solo argmax kernels, including their lowest-index tie-break.
-        self.executor.encode_lm_head_argmax_rows_buffers(
-            encoder,
-            &buffers.x,
-            &self.weights.lm_head,
-            &verify.indices,
-            0,
-            0,
-            rows,
-            self.ckpt.config.hidden,
-        )?;
+        {
+            #[cfg(feature = "devtools")]
+            let mut stages = encoders.head_hook();
+            self.executor.encode_lm_head_argmax_rows_buffers_staged(
+                encoder,
+                &buffers.x,
+                &self.weights.lm_head,
+                &verify.indices,
+                0,
+                0,
+                rows,
+                self.ckpt.config.hidden,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )?;
+        }
+        #[cfg(feature = "devtools")]
+        let encoder = encoders.at(Brick::Sampling)?;
         post_dispatch_barrier(encoder);
         Ok(())
     }

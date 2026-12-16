@@ -27,6 +27,17 @@ use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
 use crate::{InferError, MemoryGuard, Result};
 
+/// Devtools labels disappear from the production encoder path.
+macro_rules! step_stage {
+    ($encoders:expr, $brick:ident, $label:literal) => {{
+        #[cfg(feature = "devtools")]
+        let encoder = $encoders.at_stage(Brick::$brick, $label)?;
+        #[cfg(not(feature = "devtools"))]
+        let encoder = $encoders.at(Brick::$brick)?;
+        encoder
+    }};
+}
+
 mod prefill;
 mod rebuild;
 
@@ -994,6 +1005,17 @@ impl FlashNextSession {
             .collect();
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
+        #[cfg(feature = "devtools")]
+        let mut profiler = self.profiler.take();
+        #[cfg(feature = "devtools")]
+        let mut encoders = match profiler.as_mut() {
+            Some(profiler) => {
+                profiler.begin_step();
+                Encoders::profiled(command_buffer, profiler)
+            }
+            None => Encoders::single(command_buffer),
+        };
+        #[cfg(not(feature = "devtools"))]
         let mut encoders = Encoders::single(command_buffer);
         let encoded = if batched {
             crate::metal_backend::with_row_exact_matmuls(|| {
@@ -1014,6 +1036,13 @@ impl FlashNextSession {
         };
         if let Err(error) = encoded {
             drop(encoders);
+            #[cfg(feature = "devtools")]
+            {
+                if let Some(profiler) = profiler.as_mut() {
+                    profiler.abort_step();
+                }
+                self.profiler = profiler;
+            }
             self.position = base.0;
             self.ple_state.step = base.1;
             for (state, len) in self.states.iter_mut().zip(kv_lens) {
@@ -1026,9 +1055,22 @@ impl FlashNextSession {
             return Err(error);
         }
         encoders.end();
+        #[cfg(feature = "devtools")]
+        if let Some(profiler) = profiler.as_ref() {
+            profiler.encode_resolve(command_buffer);
+        }
         if let Err(error) = commit_and_wait(command_buffer) {
             self.poisoned = true;
             return Err(error);
+        }
+        #[cfg(feature = "devtools")]
+        {
+            let measured = profiler.as_mut().map_or(Ok(()), |p| p.end_step());
+            self.profiler = profiler;
+            if let Err(error) = measured {
+                self.poisoned = true;
+                return Err(error);
+            }
         }
         self.position = base.0 + rows;
         Ok(PendingVerify {
@@ -1498,6 +1540,18 @@ impl FlashNextSession {
     #[cfg(feature = "devtools")]
     pub(crate) fn profiler_mut(&mut self) -> Option<&mut super::profile::StepProfiler> {
         self.profiler.as_mut()
+    }
+
+    /// Runs diagnostic setup without opening sampled encoders.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(crate) fn without_profiling<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let profiler = self.profiler.take();
+        let result = run(self);
+        self.profiler = profiler;
+        result
     }
 
     /// Reads back the QSA selection and scores of the last step (oracles). The
@@ -2398,6 +2452,8 @@ impl FlashNextSession {
             self.hc_dims,
             &buffers.h[cur],
             &self.x,
+            #[cfg(feature = "devtools")]
+            None,
         )?;
         let encoder = encoders.at(Brick::LmHead)?;
         if logits {
@@ -2460,7 +2516,7 @@ impl FlashNextSession {
             .enumerate()
         {
             if index == c.ple_layer {
-                let encoder = encoders.at(Brick::Ple)?;
+                let encoder = step_stage!(encoders, Ple, "lookup/project/gate (merged)");
                 encode_ple(
                     &self.kernels,
                     &self.executor,
@@ -2545,18 +2601,24 @@ impl FlashNextSession {
         if !head {
             return Ok(());
         }
-        let encoder = encoders.at(Brick::Mixer)?;
-        encode_hc_mix(
-            &self.kernels,
-            &self.executor,
-            encoder,
-            &self.weights.mixer,
-            &self.hc_scratch,
-            self.hc_dims,
-            &self.h[cur],
-            &self.x,
-        )?;
-        let encoder = encoders.at(Brick::LmHead)?;
+        let encoder = step_stage!(encoders, Mixer, "norm");
+        {
+            #[cfg(feature = "devtools")]
+            let mut stages = encoders.stage_hook(Brick::Mixer);
+            encode_hc_mix(
+                &self.kernels,
+                &self.executor,
+                encoder,
+                &self.weights.mixer,
+                &self.hc_scratch,
+                self.hc_dims,
+                &self.h[cur],
+                &self.x,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )?;
+        }
+        let encoder = step_stage!(encoders, LmHead, "projection (may fuse partial argmax)");
         if logits {
             self.executor.encode_matmul_weight_buffers(
                 encoder,
@@ -2568,13 +2630,17 @@ impl FlashNextSession {
                 true,
             )?;
         }
-        self.executor.encode_lm_head_argmax_buffers(
+        #[cfg(feature = "devtools")]
+        let mut stages = encoders.head_hook();
+        self.executor.encode_lm_head_argmax_buffers_staged(
             encoder,
             &mut owned,
             &self.x,
             &self.weights.lm_head,
             &io.index,
             c.hidden,
+            #[cfg(feature = "devtools")]
+            stages.as_mut().map(|hook| hook as &mut _),
         )?;
         Ok(())
     }
@@ -2662,20 +2728,26 @@ impl LayerEncoder<'_> {
             forced_routing,
             capture,
         } = hooks;
-        let encoder = encoders.at(Brick::Hc)?;
-        encode_hc_mix(
-            self.kernels,
-            self.executor,
-            encoder,
-            &layer.attn_hc,
-            self.hc_scratch,
-            self.hc_dims,
-            &h[*cur],
-            self.x,
-        )?;
+        let encoder = step_stage!(encoders, Hc, "norm");
+        {
+            #[cfg(feature = "devtools")]
+            let mut stages = encoders.stage_hook(Brick::Hc);
+            encode_hc_mix(
+                self.kernels,
+                self.executor,
+                encoder,
+                &layer.attn_hc,
+                self.hc_scratch,
+                self.hc_dims,
+                &h[*cur],
+                self.x,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )?;
+        }
         match (&layer.mixer, state) {
             (MixerWeights::Linear(w), LayerState::Linear(state)) => {
-                let encoder = encoders.at(Brick::DeltaNet)?;
+                let encoder = step_stage!(encoders, DeltaNet, "recurrent decode (merged)");
                 self.executor.encode_linear_attn_resident_dense_buffers(
                     encoder,
                     self.x,
@@ -2688,7 +2760,7 @@ impl LayerEncoder<'_> {
                 )?;
             }
             (MixerWeights::Full(w), LayerState::Full(full)) => {
-                let encoder = encoders.at(Brick::Qsa)?;
+                let encoder = step_stage!(encoders, Qsa, "decode attention/indexing (merged)");
                 let (kv, indexer_state) = &mut **full;
                 let indexer = w.indexer.as_ref().ok_or_else(|| {
                     InferError::Config(format!("layer {index}: QSA indexer missing"))
@@ -2745,7 +2817,7 @@ impl LayerEncoder<'_> {
                 )))
             }
         }
-        let encoder = encoders.at(Brick::Hc)?;
+        let encoder = step_stage!(encoders, Hc, "combine");
         crate::metal_backend::post_dispatch_barrier(encoder);
         encode_hc_combine(
             self.kernels,
@@ -2757,31 +2829,46 @@ impl LayerEncoder<'_> {
             &h[1 - *cur],
         );
         *cur = 1 - *cur;
-        encode_hc_mix(
-            self.kernels,
-            self.executor,
-            encoder,
-            &layer.mlp_hc,
-            self.hc_scratch,
-            self.hc_dims,
-            &h[*cur],
-            self.x,
-        )?;
+        let encoder = step_stage!(encoders, Hc, "norm");
+        {
+            #[cfg(feature = "devtools")]
+            let mut stages = encoders.stage_hook(Brick::Hc);
+            encode_hc_mix(
+                self.kernels,
+                self.executor,
+                encoder,
+                &layer.mlp_hc,
+                self.hc_scratch,
+                self.hc_dims,
+                &h[*cur],
+                self.x,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )?;
+        }
         #[cfg(test)]
         if let Some(experts) = forced_routing.and_then(Option::take) {
             crate::metal_backend::force_next_topk(experts);
         }
+        let encoder = step_stage!(encoders, Moe, "router/top-k");
+        {
+            #[cfg(feature = "devtools")]
+            let mut stages = encoders.stage_hook(Brick::Moe);
+            self.executor.encode_moe_shared_buffers_staged(
+                encoder,
+                owned,
+                self.x,
+                None,
+                self.branch,
+                self.hidden,
+                &layer.moe,
+                self.top_k,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )?;
+        }
+        #[cfg(all(test, feature = "devtools"))]
         let encoder = encoders.at(Brick::Moe)?;
-        self.executor.encode_moe_shared_buffers(
-            encoder,
-            owned,
-            self.x,
-            None,
-            self.branch,
-            self.hidden,
-            &layer.moe,
-            self.top_k,
-        )?;
         #[cfg(test)]
         if crate::metal_backend::forced_topk_pending() {
             return Err(InferError::Metal(format!(
@@ -2804,7 +2891,7 @@ impl LayerEncoder<'_> {
             super::dispatch_1d(encoder, self.top_k);
             crate::metal_backend::post_dispatch_barrier(encoder);
         }
-        let encoder = encoders.at(Brick::Hc)?;
+        let encoder = step_stage!(encoders, Hc, "combine");
         crate::metal_backend::post_dispatch_barrier(encoder);
         encode_hc_combine(
             self.kernels,
