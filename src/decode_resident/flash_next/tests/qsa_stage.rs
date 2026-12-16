@@ -150,9 +150,7 @@ fn qwen4_qsa_stage_pass1_g0_bitwise() -> Result<()> {
                         let complete = (visible + row) / COMPRESS;
                         // Sorted, scattered, row-dependent selections: exercise
                         // gathers near both ends of a 32k cache and both KV heads.
-                        (0..keep).map(move |block| {
-                            (block * (complete - 1) / keep + row % 2) as u32
-                        })
+                        (0..keep).map(move |block| (block * (complete - 1) / keep + row % 2) as u32)
                     })
                     .collect();
                 let selected = executor.device().new_buffer_with_data(
@@ -176,10 +174,8 @@ fn qwen4_qsa_stage_pass1_g0_bitwise() -> Result<()> {
                     for fast in [false, true] {
                         let old = pass1(&executor, &kernels, &case, false, fast)?;
                         let new = pass1(&executor, &kernels, &case, true, fast)?;
-                        for ((label, expected), actual) in ["partials", "sums", "maxs"]
-                            .into_iter()
-                            .zip(&old)
-                            .zip(&new)
+                        for ((label, expected), actual) in
+                            ["partials", "sums", "maxs"].into_iter().zip(&old).zip(&new)
                         {
                             assert_eq!(actual.len(), expected.len());
                             for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
