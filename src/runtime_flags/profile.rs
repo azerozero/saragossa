@@ -95,6 +95,18 @@ pub struct EngineSection {
     pub preload: Option<bool>,
 }
 
+/// `[speculation]`: decode policy and optional local draft weights.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpeculationSection {
+    /// `off`, `auto`, `mtp` or `dflash` (requires a loadable drafter).
+    pub mode: Option<String>,
+    /// `SARAGOSSA_RUST_DFLASH_DRAFT_DIR`; empty or `0` disables discovery.
+    pub draft_model: Option<String>,
+    /// `SARAGOSSA_RUST_MTP_SIDECAR`.
+    pub mtp_sidecar: Option<String>,
+}
+
 /// `[[models]]` entry: equivalent of `--model ID=PATH`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +210,9 @@ pub struct Profile {
     /// Kernel policy, installed before any cached runtime flag is read.
     #[serde(default)]
     pub acceleration: AccelerationSection,
+    /// Speculative decode policy, resolved before loading weights.
+    #[serde(default)]
+    pub speculation: SpeculationSection,
     /// `serve` limits and caches.
     #[serde(default)]
     pub serve: ServeSection,
@@ -223,6 +238,12 @@ struct Row {
 impl Row {
     /// Mirror the owning reader, including zero/disable and fractional values.
     fn normalize_env(&self, value: &str) -> Option<String> {
+        if matches!(
+            self.key,
+            "speculation.draft_model" | "speculation.mtp_sidecar"
+        ) {
+            return Some(value.into());
+        }
         let value = value.trim();
         match self.key {
             "acceleration.opt_profile" => Some(
@@ -314,6 +335,14 @@ impl Profile {
 
     fn validate(self) -> Result<Self, ProfileError> {
         self.acceleration.validate()?;
+        if self
+            .speculation
+            .mode
+            .as_deref()
+            .is_some_and(|mode| !matches!(mode, "off" | "auto" | "mtp" | "dflash"))
+        {
+            return Err(err("speculation.mode", "expected off, auto, mtp or dflash"));
+        }
         let positive = [
             ("serve.max_connections", self.serve.max_connections),
             ("serve.queue", self.serve.queue),
@@ -418,6 +447,24 @@ impl Profile {
             value,
         };
         let mut rows = vec![
+            r(
+                "speculation.mode",
+                None,
+                "auto",
+                self.speculation.mode.clone(),
+            ),
+            r(
+                "speculation.draft_model",
+                Some("SARAGOSSA_RUST_DFLASH_DRAFT_DIR"),
+                "auto-discover",
+                self.speculation.draft_model.clone(),
+            ),
+            r(
+                "speculation.mtp_sidecar",
+                Some("SARAGOSSA_RUST_MTP_SIDECAR"),
+                "auto-detect",
+                self.speculation.mtp_sidecar.clone(),
+            ),
             r(
                 "engine.backend",
                 None,
@@ -585,10 +632,23 @@ impl Profile {
 
     /// Settings read via `env_var`, under their canonical name.
     fn env_entries(&self) -> HashMap<&'static str, String> {
-        self.rows()
+        let mut entries: HashMap<_, _> = self
+            .rows()
             .into_iter()
             .filter_map(|r| Some((r.env?, r.value?)))
-            .collect()
+            .collect();
+        if let Some(mode) = &self.speculation.mode {
+            // Internal profile key, not another environment variable. Keep the
+            // requested mode for capability checks after resolving legacy flags.
+            entries.insert("speculation.mode", mode.clone());
+            if mode == "off" {
+                entries.insert("SARAGOSSA_RUST_MTP_DECODE", "0".into());
+            }
+            if matches!(mode.as_str(), "off" | "mtp") {
+                entries.insert("SARAGOSSA_RUST_DFLASH_DRAFT_DIR", "0".into());
+            }
+        }
+        entries
     }
 
     /// Keys whose value differs from `other`.
@@ -737,7 +797,11 @@ impl Resolved {
         self.forced
             .env_entries()
             .remove(name)
-            .or_else(|| environment_value(name, read).map(|(_, v)| v))
+            .or_else(|| {
+                (name != "speculation.mode")
+                    .then(|| environment_value(name, read).map(|(_, v)| v))
+                    .flatten()
+            })
             .or_else(|| self.profile.env_entries().remove(name))
     }
 
@@ -751,18 +815,35 @@ impl Resolved {
 
     fn report_with(&self, read: &impl Fn(&str) -> Option<String>) -> String {
         let mut out = String::new();
-        for row in self.profile.rows() {
+        for mut row in self.profile.rows() {
+            let profile_key = if row.key == "speculation.draft_model"
+                && matches!(
+                    self.profile.speculation.mode.as_deref(),
+                    Some("off" | "mtp")
+                ) {
+                row.value = Some("0".into());
+                "speculation.mode"
+            } else {
+                row.key
+            };
             let from_env = row.env.and_then(|n| environment_value(n, read));
             let from_profile = || {
-                if has(&self.file, row.key) {
+                if has(&self.file, profile_key) {
                     (row.value.clone(), format!("profile {}", self.label))
-                } else if let Some((name, _)) = self.preset.iter().find(|(_, t)| has(t, row.key)) {
+                } else if let Some((name, _)) =
+                    self.preset.iter().find(|(_, t)| has(t, profile_key))
+                {
                     (row.value.clone(), format!("preset {name}"))
                 } else {
                     (None, "default".to_string())
                 }
             };
-            let (value, origin) = if has(&self.set, row.key) {
+            let forced = row
+                .env
+                .and_then(|name| self.forced.env_entries().remove(name));
+            let (value, origin) = if let Some(value) = forced {
+                (Some(value), "--set".to_string())
+            } else if has(&self.set, row.key) {
                 (row.value.clone(), "--set".to_string())
             } else if let Some((name, v)) = from_env {
                 match row.normalize_env(&v) {

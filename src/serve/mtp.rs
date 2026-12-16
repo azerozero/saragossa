@@ -14,6 +14,50 @@ use saragossa::ModelAssets;
 const MTP_DECODE_ENV: &str = "SARAGOSSA_RUST_MTP_DECODE";
 const MTP_MAX_DRAFT_ENV: &str = "SARAGOSSA_RUST_MTP_MAX_DRAFT";
 
+/// Olala's resident loader has no speculative decoding path.
+pub(crate) fn require_olala_ar() -> saragossa::Result<()> {
+    if matches!(
+        saragossa::runtime_flags::env_var("speculation.mode").as_deref(),
+        Some("mtp" | "dflash")
+    ) || saragossa::runtime_flags::dflash_draft_dir().is_some()
+        || saragossa::runtime_flags::mtp_sidecar_override().is_some()
+    {
+        return Err(saragossa::InferError::Config(
+            "Olala does not support MTP or DFlash; use --speculation off or auto \
+             without draft-model or mtp-sidecar settings"
+                .into(),
+        ));
+    }
+    eprintln!("saragossa speculation: off (Olala uses autoregressive decoding)");
+    Ok(())
+}
+
+/// Enforces an explicit DFlash request before loading or warming speculative weights.
+pub(crate) fn require_dflash_path(mtp_active: bool) -> saragossa::Result<()> {
+    if saragossa::runtime_flags::dflash_required()
+        && (!mtp_active || !cfg!(all(gpu_metal, feature = "devtools")))
+    {
+        return Err(saragossa::InferError::Config(
+            "speculation mode dflash requires Metal, a binary with devtools, an active MTP \
+             head and supported generation options; use --mtp-sidecar PATH for a matching \
+             MoE head, enable SARAGOSSA_RUST_MTP_DECODE, or select --speculation auto"
+                .into(),
+        ));
+    }
+    if !mtp_active {
+        let reason = if decode_enabled(saragossa::runtime_flags::env_var(MTP_DECODE_ENV).as_deref())
+        {
+            "no supported MTP path for this model/request"
+        } else {
+            "requested"
+        };
+        eprintln!("saragossa speculation: off ({reason})");
+    } else if !cfg!(all(gpu_metal, feature = "devtools")) {
+        eprintln!("saragossa speculation: mtp (dflash: requires Metal and devtools)");
+    }
+    Ok(())
+}
+
 /// Tells whether the model can automatically load its MTP head.
 ///
 /// Logs the choice: the MTP head selected, or the reason for the AR decode.

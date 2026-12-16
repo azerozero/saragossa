@@ -8,8 +8,8 @@ pub(crate) mod pairwise;
 
 mod profile;
 pub use profile::{
-    AccelerationSection, ModelEntry, Profile, ProfileError, Resolved, ServeSection, HOT_KEYS,
-    PRESETS,
+    AccelerationSection, ModelEntry, Profile, ProfileError, Resolved, ServeSection,
+    SpeculationSection, HOT_KEYS, PRESETS,
 };
 
 mod diagnostics;
@@ -439,6 +439,9 @@ fn claim_legacy_warning(legacy: &str) -> bool {
 /// the single point of passage so that the crate's public contract stops
 /// depending on the name of its consumer (see ADR 0011, "namespace" debt).
 pub fn env_var(name: &str) -> Option<String> {
+    if name == "speculation.mode" {
+        return profile::forced(name).or_else(|| profile::lookup(name));
+    }
     environment_sha256();
     if let Some(value) = profile::forced(name) {
         return Some(value);
@@ -497,15 +500,32 @@ pub fn env_var_os_exact(name: &str) -> Option<std::ffi::OsString> {
 /// `OsString` variant of [`env_var`], for flags that carry a path.
 pub fn env_var_os(name: &str) -> Option<std::ffi::OsString> {
     environment_sha256();
-    if let Some(value) = std::env::var_os(name) {
+    env_var_os_with(
+        name,
+        profile::forced(name),
+        |name| std::env::var_os(name),
+        profile::lookup,
+    )
+}
+
+fn env_var_os_with(
+    name: &str,
+    forced: Option<String>,
+    read: impl Fn(&str) -> Option<std::ffi::OsString>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<std::ffi::OsString> {
+    if let Some(value) = forced {
+        return Some(value.into());
+    }
+    if let Some(value) = read(name) {
         record_snapshot_ablation(name, value.to_str().unwrap_or_default());
         return Some(value);
     }
     let Some(legacy) = legacy_alias(name) else {
-        return profile::lookup(name).map(Into::into);
+        return lookup(name).map(Into::into);
     };
-    let Some(value) = std::env::var_os(&legacy) else {
-        return profile::lookup(name).map(Into::into);
+    let Some(value) = read(&legacy) else {
+        return lookup(name).map(Into::into);
     };
     warn_legacy_env_once(&legacy, name);
     record_snapshot_ablation(name, value.to_str().unwrap_or_default());
@@ -587,6 +607,11 @@ pub(crate) fn env_flag_value(value: &str) -> Option<bool> {
 
 /// Variable that selects, or disables, the DFlash drafter.
 pub const DFLASH_DRAFT_DIR_ENV: &str = "SARAGOSSA_RUST_DFLASH_DRAFT_DIR";
+
+/// Explicit DFlash policy must fail at load instead of falling back to MTP/AR.
+pub fn dflash_required() -> bool {
+    env_var("speculation.mode").as_deref() == Some("dflash")
+}
 
 /// True when a [`DFLASH_DRAFT_DIR_ENV`] value turns DFlash off (empty or `0`).
 pub fn dflash_draft_dir_is_off(value: &std::ffi::OsStr) -> bool {

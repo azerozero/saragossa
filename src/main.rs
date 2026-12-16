@@ -120,10 +120,17 @@ fn kl_run_args(mut args: Vec<String>) -> Vec<String> {
         // Startup profile options may precede the positional model, just as
         // they do for the REPL. Keep them intact for the shared extractor.
         let mut model = 0;
-        while args
-            .get(model)
-            .is_some_and(|arg| matches!(arg.as_str(), "--profile" | "--config" | "--set"))
-        {
+        while args.get(model).is_some_and(|arg| {
+            matches!(
+                arg.as_str(),
+                "--profile"
+                    | "--config"
+                    | "--set"
+                    | "--speculation"
+                    | "--draft-model"
+                    | "--mtp-sidecar"
+            )
+        }) {
             model += 2;
         }
         if args.get(model).is_some_and(|arg| !arg.starts_with('-')) {
@@ -198,6 +205,17 @@ fn run() -> CliResult<()> {
     let mut args = CliArgs::parse_with(&resolved.profile, profile_args.rest)?;
     resolved.install();
     saragossa::initialize_kernel_environment();
+    #[cfg(feature = "devtools")]
+    if saragossa::runtime_flags::dflash_required()
+        && (saragossa::devtools::mtp_acceptance_enabled()
+            || saragossa::devtools::dflash_acceptance_enabled())
+    {
+        return Err(cli_error(
+            "--speculation dflash is incompatible with SARAGOSSA_RUST_MTP_ACCEPTANCE \
+             and SARAGOSSA_RUST_DFLASH_ACCEPTANCE; unset the acceptance flags or use \
+             --speculation auto for acceptance runs",
+        ));
+    }
     if let Some(preset) = saragossa::runtime_preset_for_model_dir(&args.model_dir) {
         args.apply_generation_preset(preset);
     }
@@ -241,6 +259,7 @@ fn run() -> CliResult<()> {
             &generation_options(&args, &assets, args.top_p)?,
             serve::mtp::sampled_for(&assets.config),
         );
+    serve::mtp::require_dflash_path(mtp_active)?;
     // Load before warmup; the explicit oracle keeps its error without a head.
     #[cfg(feature = "devtools")]
     let load_mtp = saragossa::devtools::mtp_acceptance_enabled() || mtp_active;
@@ -1000,7 +1019,7 @@ fn cli_error(message: impl Into<String>) -> Box<dyn Error> {
 }
 
 fn help_text() -> String {
-    let mut help = "Usage: saragossa pull <org/repo|path> [--revision REV] [--cache-dir DIR]\n       saragossa run <path|org/repo> [--prompt TEXT|-] [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N]\n       saragossa list\n       saragossa --version | -V\n       saragossa config <check NAME|FILE|print [NAME|FILE]> [--profile NAME|FILE] [--set section.key=value]\n       saragossa <doctor|bench|serve|bench-serve|decide> [options]\n       saragossa qwen4-greedy <dir> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal])\n       saragossa convert-qwen4exp --src <fp8> --dst <out> --source-revision <sha> [--source-repo <org/name>] [--converter-commit <sha>] [--only <unit,…>] [--verify] [--plan]\n       saragossa convert <HF bf16 dir> <out> [--bits 4|8] [--minmax] [--keep-8bit pattern,…] [--keep-bf16 pattern,…] [--verify]\n       saragossa paired <diff CAND.json REF.json | factorial A0F0.json A0F1.json A1F0.json A1F1.json> [--metric kl_mean]\n       saragossa kl-eval --reference <dir> --candidate <dir> [--prompts FILE] [--backend cpu|metal]\n       saragossa --model-dir <dir> (--check | --load-only | --prefill-only (--prompt <text>|--prompt-tokens N) | --prompt <text> | --prompt-tokens N) [--backend cpu|metal] [--raw] [--ignore-stop-tokens] [--stop TEXT]... [--top-k N] [--top-p P] [--max-tokens N] [--temperature T] [--seed N] [--metrics] [--prefill-repeat N] [--kl-record PATH | --kl-compare PATH]\nKL: run <local path> also accepts these two modes; --max-tokens sets n, --kl-compare rereads the recorded prompt.\nProfiles (run, serve, qwen4-greedy): --profile NAME|FILE (--config alias), with exact, fast, low-mem and throughput presets.\nDefault max generated tokens (run, one-shot, serve): 512.\nDefault backend: metal when available, cpu otherwise.\n`pull` downloads without loading and prints the local snapshot path and total size. `run` accepts an existing local path or a Hugging Face org/repo id and downloads missing artifacts. With --prompt TEXT (or --prompt - for stdin), it writes only generated text to stdout; errors go to stderr with non-zero exit status. Without --prompt it opens a chat REPL. Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME. `list` shows the local HF snapshots containing config.json.\nSet SARAGOSSA_RUST_DFLASH_DRAFT_DIR during --check to validate a DFlash draft checkpoint. Set SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 with SARAGOSSA_RUST_DFLASH_DRAFT_DIR to run AR vs DFlash acceptance.".to_string();
+    let mut help = "Usage: saragossa pull <org/repo|path> [--revision REV] [--cache-dir DIR]\n       saragossa run <path|org/repo> [--prompt TEXT|-] [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N]\n       saragossa list\n       saragossa --version | -V\n       saragossa config <check NAME|FILE|print [NAME|FILE]> [--profile NAME|FILE] [--set section.key=value]\n       saragossa <doctor|bench|serve|bench-serve|decide> [options]\n       saragossa qwen4-greedy <dir> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal])\n       saragossa convert-qwen4exp --src <fp8> --dst <out> --source-revision <sha> [--source-repo <org/name>] [--converter-commit <sha>] [--only <unit,…>] [--verify] [--plan]\n       saragossa convert <HF bf16 dir> <out> [--bits 4|8] [--minmax] [--keep-8bit pattern,…] [--keep-bf16 pattern,…] [--verify]\n       saragossa paired <diff CAND.json REF.json | factorial A0F0.json A0F1.json A1F0.json A1F1.json> [--metric kl_mean]\n       saragossa kl-eval --reference <dir> --candidate <dir> [--prompts FILE] [--backend cpu|metal]\n       saragossa --model-dir <dir> (--check | --load-only | --prefill-only (--prompt <text>|--prompt-tokens N) | --prompt <text> | --prompt-tokens N) [--backend cpu|metal] [--raw] [--ignore-stop-tokens] [--stop TEXT]... [--top-k N] [--top-p P] [--max-tokens N] [--temperature T] [--seed N] [--metrics] [--prefill-repeat N] [--kl-record PATH | --kl-compare PATH]\nKL: run <local path> also accepts these two modes; --max-tokens sets n, --kl-compare rereads the recorded prompt.\nSpeculation (run, one-shot, serve): --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*; DFlash must load a drafter).\nProfiles (run, serve, qwen4-greedy): --profile NAME|FILE (--config alias), with exact, fast, low-mem and throughput presets.\nDefault max generated tokens (run, one-shot, serve): 512.\nDefault backend: metal when available, cpu otherwise.\n`pull` downloads without loading and prints the local snapshot path and total size. `run` accepts an existing local path or a Hugging Face org/repo id and downloads missing artifacts. With --prompt TEXT (or --prompt - for stdin), it writes only generated text to stdout; errors go to stderr with non-zero exit status. Without --prompt it opens a chat REPL. Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME. `list` shows the local HF snapshots containing config.json.\nSet SARAGOSSA_RUST_DFLASH_DRAFT_DIR during --check to validate a DFlash draft checkpoint. Set SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 with SARAGOSSA_RUST_DFLASH_DRAFT_DIR to run AR vs DFlash acceptance.".to_string();
     let commands = [
         Some("doctor"),
         Some("bench"),

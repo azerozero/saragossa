@@ -2981,9 +2981,11 @@ impl CausalDecoder {
     ///
     /// # Errors
     ///
-    /// Same errors as [`Self::with_dflash_draft_from_env`].
+    /// Same errors as [`Self::with_dflash_draft_from_env`]. Explicit `dflash`
+    /// mode also fails if no candidate can be loaded; `auto` may fall back to MTP.
     #[cfg(all(gpu_metal, feature = "devtools"))]
     pub fn with_dflash_draft_auto(mut self, assets: &crate::ModelAssets) -> Result<Self> {
+        let required = crate::runtime_flags::dflash_required();
         let env = crate::runtime_flags::env_var_os(crate::devtools::DFLASH_DRAFT_DIR_ENV);
         let hf_cache = crate::hf_resolve::hf_cache_dir_from_env();
         let found = crate::devtools::resolve_dflash_draft(
@@ -2993,36 +2995,55 @@ impl CausalDecoder {
             hf_cache.as_deref(),
         );
         let dense_bf16 = self.dense_bf16_mlp();
-        match found.dir.clone() {
-            Some(_) if !crate::devtools::dflash_beats_mtp(found.forced, dense_bf16) => {
+        let fallback = match found.dir.clone() {
+            Some(_)
+                if !required && !crate::devtools::dflash_beats_mtp(found.forced, dense_bf16) =>
+            {
                 eprintln!("saragossa {}", crate::devtools::DFLASH_SKIPPED_NOTE);
-                Ok(self)
+                "dflash: MTP is faster on this target"
             }
             Some(dir) => {
                 eprintln!("saragossa {}", found.note);
                 if found.forced {
-                    return self.with_dflash_draft_dir(&assets.config, dir);
-                }
-                // A discovered drafter must never block the model: try the
-                // next candidate, then fall back to MTP.
-                let config = &assets.config;
-                let loaded = crate::devtools::first_loadable(found.candidates(), |dir| {
-                    self.load_dflash_draft_dir(config, dir.to_path_buf())
-                });
-                match loaded {
-                    Some((dir, ())) if Some(dir) != found.dir.as_deref() => {
-                        eprintln!("saragossa DFlash : drafter {} (repli)", dir.display());
+                    self.load_dflash_draft_dir(&assets.config, dir)?;
+                } else {
+                    // Auto may fall back to MTP; explicit DFlash must load a candidate.
+                    let config = &assets.config;
+                    let loaded = crate::devtools::first_loadable(found.candidates(), |dir| {
+                        self.load_dflash_draft_dir(config, dir.to_path_buf())
+                    });
+                    if let Some((dir, ())) = loaded {
+                        if Some(dir) != found.dir.as_deref() {
+                            eprintln!("saragossa DFlash: fallback drafter {}", dir.display());
+                        }
                     }
-                    Some(_) => {}
-                    None => eprintln!("saragossa DFlash : aucun drafter utilisable, repli MTP"),
                 }
-                Ok(self)
+                "dflash: no loadable drafter found"
             }
             None => {
                 eprintln!("saragossa {}", found.note);
-                Ok(self)
+                if env
+                    .as_deref()
+                    .is_some_and(crate::runtime_flags::dflash_draft_dir_is_off)
+                {
+                    "dflash: disabled"
+                } else {
+                    "dflash: no drafter found"
+                }
             }
+        };
+        if self.dflash_draft().is_some() {
+            eprintln!("saragossa speculation: dflash");
+        } else if required {
+            return Err(InferError::Config(format!(
+                "speculation mode dflash requires a loadable drafter ({fallback}); \
+                 use --draft-model PATH or [speculation] draft_model = \"PATH\", \
+                 or select --speculation auto to allow fallback"
+            )));
+        } else {
+            eprintln!("saragossa speculation: mtp ({fallback})");
         }
+        Ok(self)
     }
 
     #[cfg(all(gpu_metal, feature = "devtools"))]
