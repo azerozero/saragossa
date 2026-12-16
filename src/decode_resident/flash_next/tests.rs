@@ -4374,8 +4374,8 @@ fn n2_resident_mtp_head_matches_cpu() {
 }
 
 /// Batched and replay verification against AR, bit for bit: after a context of
-/// `P` tokens of the N2 golden (dense and `P` = 2046..2049, all alignments
-/// around the sparse regime entry), `verify` at R = 2..8 must return for
+/// `P` tokens of the N2 golden (dense and `P` = 2046..2052 when available,
+/// around the sparse regime entry), `verify` at R = 1..8 must return for
 /// each row the argmax and the hc residual before mixer of AR (same bits).
 /// Then, for each `k` from 0 to R - 1: `accept(k)` followed by a step on a
 /// divergent token must equal AR `t_0..t_k` then that token (argmax and residuals of
@@ -4394,7 +4394,7 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
     let ids = n2_input_ids(std::path::Path::new(&golden));
     let rows = super::session::VERIFY_ROWS;
     let mut contexts = vec![62, 63, 64, 65, 2046, 2047, 2048, 2049];
-    for context in [4099, 4100] {
+    for context in [2050, 2051, 2052, 4099, 4100] {
         if ids.len() > context + rows {
             contexts.push(context);
         }
@@ -4456,7 +4456,7 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
                 digest,
             ));
         }
-        for count in 2..=rows {
+        for count in 1..=rows {
             for batched in [false, true] {
                 session.verify_batched = Some(batched);
                 for (k, (argmax, reference, digest)) in continuations[..count].iter().enumerate() {
@@ -4516,7 +4516,7 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
             }
         }
         session.verify_batched = Some(true);
-        eprintln!("verification P {context}: R = 2..8, every k, both paths identical to AR");
+        eprintln!("verification P {context}: R = 1..8, every k, both paths identical to AR");
         if context != 2047 {
             continue;
         }

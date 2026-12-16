@@ -254,6 +254,26 @@ This selects the target's DFlash HC captures without loading an MTP head or
 the drafter. Only argmax ids are read back, as in resident DFlash; proposal,
 accept/rollback and context append remain outside the verify timing.
 
+### DFlash verification width
+
+For `qwen4-greedy` with `SARAGOSSA_QWEN4_DFLASH_DIR`, set
+`SARAGOSSA_QWEN4_DFLASH_WIDTH` to `8` (default), `4` or `adaptive`. The width
+includes the anchor. Fixed four drafts up to three tokens. Adaptive drafts
+up to seven, then compares the expected committed tokens per millisecond for
+four and eight rows. Both estimates include the full proposal. Every mode
+caps the block at the remaining output budget and reserves one prediction
+for the replacement or bonus. The target checks only the chosen prefix.
+
+The initial rule uses the top-two score gap after the selector transition
+to estimate each conditional match probability. Its constants are provisional.
+For offline calibration, run fixed eight on calibration prompts with
+`SARAGOSSA_QWEN4_DFLASH_CALIB=/path/to/cycles.jsonl`. Each completed cycle
+appends one JSON object with the one-based `cycle`, all drafted `gaps` in
+order, actual `width` and the number of proposals `accepted`. An anchor-only
+cycle has empty gaps. When `accepted == width - 1`, agreement beyond that
+prefix is unknown. Use separate files for each arm and unset the trace
+for speed measurements. The trace also works with the sequential oracle.
+
 ### DFlash cycle phases
 
 With resident DFlash enabled, `SARAGOSSA_FLASH_NEXT_PROFILE=1` (or `2`)

@@ -369,6 +369,17 @@ impl DFlashSelector {
         anchor: usize,
         runtime: ForwardRuntime<'_>,
     ) -> Result<Vec<usize>> {
+        self.select_with_gaps(hidden, candidates, anchor, runtime, None)
+    }
+
+    pub(crate) fn select_with_gaps(
+        &self,
+        hidden: &Tensor,
+        candidates: &[Vec<(usize, f32)>],
+        anchor: usize,
+        runtime: ForwardRuntime<'_>,
+        gaps: Option<&mut [f32]>,
+    ) -> Result<Vec<usize>> {
         let (positions, _) = hidden.as_matrix()?;
         if candidates.len() != positions {
             return Err(InferError::Dimension(format!(
@@ -380,7 +391,7 @@ impl DFlashSelector {
         let projected = self
             .hidden_projection
             .forward_with_runtime(hidden, runtime)?;
-        self.select_projected(projected.data(), candidates, anchor)
+        self.select_projected_with_gaps(projected.data(), candidates, anchor, gaps)
     }
 
     /// Like [`Self::select`], with the `[positions, rank]` projection already computed
@@ -396,8 +407,25 @@ impl DFlashSelector {
         candidates: &[Vec<(usize, f32)>],
         anchor: usize,
     ) -> Result<Vec<usize>> {
+        self.select_projected_with_gaps(projected, candidates, anchor, None)
+    }
+
+    /// Optional top-two margins on the greedy path, after the predecessor
+    /// transition. Keep the original strict comparison and first-winner ties.
+    pub(crate) fn select_projected_with_gaps(
+        &self,
+        projected: &[f32],
+        candidates: &[Vec<(usize, f32)>],
+        anchor: usize,
+        mut gaps: Option<&mut [f32]>,
+    ) -> Result<Vec<usize>> {
         let positions = candidates.len();
         self.check_projection(projected, positions)?;
+        if gaps.as_ref().is_some_and(|out| out.len() != positions) {
+            return Err(InferError::Dimension(
+                "DFlash selector gap count mismatch".into(),
+            ));
+        }
         let mut previous = anchor;
         let mut path = Vec::with_capacity(positions);
         for (position, row_candidates) in candidates.iter().enumerate() {
@@ -406,15 +434,28 @@ impl DFlashSelector {
                 &projected[position * self.rank..(position + 1) * self.rank],
             )?;
             let mut best: Option<(usize, f32)> = None;
+            let mut runner_up = f32::NEG_INFINITY;
             for &(token, unary) in row_candidates {
                 let score = self.edge_score(&gate, token, unary)?;
                 if best.is_none_or(|(_, b)| score > b) {
+                    if let Some((_, old)) = best {
+                        runner_up = old;
+                    }
                     best = Some((token, score));
+                } else if gaps.is_some() && score > runner_up {
+                    runner_up = score;
                 }
             }
-            let (token, _) = best.ok_or_else(|| {
+            let (token, score) = best.ok_or_else(|| {
                 InferError::Config("DFlash draft selector without candidate".to_string())
             })?;
+            if let Some(out) = gaps.as_deref_mut() {
+                out[position] = if row_candidates.len() == 1 {
+                    0.0
+                } else {
+                    score - runner_up
+                };
+            }
             path.push(token);
             previous = token;
         }
@@ -1958,6 +1999,25 @@ mod dflash2_tests {
         let close = |left: &[f32], right: &[f32]| {
             left.len() == right.len() && left.iter().zip(right).all(|(l, r)| (l - r).abs() < 1e-6)
         };
+        let mut gaps = [0.0; 2];
+        let selected = selector
+            .select_with_gaps(
+                &hidden,
+                &candidates,
+                1,
+                ForwardRuntime::cpu(),
+                Some(&mut gaps),
+            )
+            .unwrap();
+        assert_eq!(selected, path);
+        assert!(close(&gaps, &[4.1, 1.9]));
+        // A tie after reranking has zero margin and keeps the first token.
+        let tied = [vec![(2, 4.0), (0, 0.0)], vec![(1, 0.0)]];
+        let selected = selector
+            .select_projected_with_gaps(&[1., 1.], &tied, 1, Some(&mut gaps))
+            .unwrap();
+        assert_eq!(selected, [2, 1]);
+        assert_eq!(gaps, [0.0, 0.0]);
         assert!(close(&scores[0], &[2.5, -1.6]));
         // prev 0 (pred 1, h −1): 0.5 − 1, 0.4 + 1; prev 2 (pred 3): 0.5 − 3, 0.4 + 3.
         assert!(close(&scores[1], &[-0.5, 1.4, -2.5, 3.4]));

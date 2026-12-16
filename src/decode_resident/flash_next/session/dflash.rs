@@ -284,6 +284,7 @@ impl ResidentDraft {
         let inputs: Vec<_> = std::iter::once(anchor)
             .chain(proposals.iter().copied())
             .collect();
+        profile.verify_rows(inputs.len());
         let rows = profile.span("verify", |profile| {
             session.verify_readback_profiled(&inputs, false, profile)
         })?;
@@ -316,7 +317,7 @@ impl ResidentDraft {
         anchor: usize,
         count: usize,
     ) -> Result<Vec<usize>> {
-        self.propose_profiled(session, draft, anchor, count, &mut ())
+        self.propose_profiled(session, draft, anchor, count, None, &mut ())
     }
 
     pub(in crate::decode_resident::flash_next) fn propose_profiled(
@@ -325,6 +326,7 @@ impl ResidentDraft {
         draft: &DFlashDraft,
         anchor: usize,
         count: usize,
+        gaps: Option<&mut [f32]>,
         profile: &mut impl CycleProfile,
     ) -> Result<Vec<usize>> {
         self.ready(session)?;
@@ -427,6 +429,6 @@ impl ResidentDraft {
         let projected = profile.span("draft_projected_readback", |_| {
             read_f32_buffer(&self.projected, block * selector.rank)
         })?;
-        selector.select_projected(&projected[selector.rank..], &candidates, anchor)
+        selector.select_projected_with_gaps(&projected[selector.rank..], &candidates, anchor, gaps)
     }
 }

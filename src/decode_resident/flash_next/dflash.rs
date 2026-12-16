@@ -1,4 +1,4 @@
-//! Opt-in DFlash2 with eight-row target verification and a sequential oracle.
+//! Opt-in DFlash2 with fixed or adaptive target verification and a sequential oracle.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -12,17 +12,47 @@ use crate::devtools::dflash::{
 };
 use crate::qwen4_exp::Qwen4ExpReference;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+use crate::runtime_flags::{self, QWEN4_DFLASH_WIDTH_ENV};
 use crate::{ForwardRuntime, InferError, Result, Tensor};
 
+mod calibration;
 #[cfg(test)]
 mod tests;
+mod width;
+
+use calibration::Calibration;
+use width::{Width, FULL_ROWS};
 
 pub(super) const TARGET_TAPS: [usize; 5] = [19, 23, 27, 31, 35];
+
+#[derive(Default)]
+struct Options {
+    oracle: bool,
+    width: Width,
+    calibration: Option<Calibration>,
+}
+
+impl Options {
+    fn from_env() -> Result<Self> {
+        let value = runtime_flags::env_var(QWEN4_DFLASH_WIDTH_ENV);
+        let width = Width::parse(value.as_deref()).ok_or_else(|| {
+            InferError::Config(format!("{QWEN4_DFLASH_WIDTH_ENV} must be 8, 4 or adaptive"))
+        })?;
+        Ok(Self {
+            oracle: runtime_flags::qwen4_dflash_oracle(),
+            width,
+            calibration: runtime_flags::qwen4_dflash_calib_path()
+                .map(Calibration::open)
+                .transpose()?,
+        })
+    }
+}
 
 /// Proposal counters; the initial target prediction is outside the cycles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Qwen4DFlashStats {
     pub cycles: usize,
+    /// Proposals offered to the target, excluding any suffix skipped by the policy.
     pub proposed: usize,
     pub accepted: usize,
 }
@@ -60,7 +90,7 @@ pub(super) fn load_draft_with_runtime(
     if info.hidden_size != 2048
         || info.vocab_size != 248_320
         || info.mask_token_id != 248_077
-        || info.block_size != 8
+        || info.block_size != FULL_ROWS
         || info.target_layer_ids != TARGET_TAPS
         || info.conv_kernel_size == 0
     {
@@ -102,6 +132,7 @@ pub fn dflash_qwen4_ids(
     let capacity = (prompt.len() - 1)
         .checked_add(count)
         .ok_or_else(|| InferError::Config("Qwen4 capacity too large".into()))?;
+    let options = Options::from_env()?;
     let started = Instant::now();
     let _prefetch = checkpoint.prefetch_ngrams();
     checkpoint.config.mtp_layers = 0;
@@ -110,12 +141,9 @@ pub fn dflash_qwen4_ids(
         capacity.max(1),
         Some(crate::memory_guard::process_memory_guard()),
     )?;
-    let draft = session.load_dflash_draft(
-        draft_dir.as_ref(),
-        crate::runtime_flags::qwen4_dflash_oracle(),
-    )?;
+    let draft = session.load_dflash_draft(draft_dir.as_ref(), options.oracle)?;
     let load = started.elapsed();
-    let (mut run, stats) = generate(&mut session, &draft, prompt, count)?;
+    let (mut run, stats) = generate(&mut session, &draft, prompt, count, options)?;
     run.load += load;
     Ok((run, stats))
 }
@@ -154,6 +182,7 @@ fn propose(
     context: &[f32],
     anchor: usize,
     count: usize,
+    gaps: Option<&mut [f32]>,
 ) -> Result<CpuProposal> {
     if count == 0 {
         return Ok(CpuProposal {
@@ -181,7 +210,13 @@ fn propose(
         .map(|row| selector.top_candidates(row))
         .collect();
     Ok(CpuProposal {
-        tokens: selector.select(&proposals, &candidates, anchor, ForwardRuntime::cpu())?,
+        tokens: selector.select_with_gaps(
+            &proposals,
+            &candidates,
+            anchor,
+            ForwardRuntime::cpu(),
+            gaps,
+        )?,
         #[cfg(test)]
         candidates: candidates
             .iter()
@@ -218,6 +253,7 @@ fn check_batched(
     context: &mut Vec<f32>,
     anchor: usize,
     proposals: &[usize],
+    oracle: &[StepOutput],
 ) -> Result<(usize, usize)> {
     let inputs: Vec<_> = std::iter::once(anchor)
         .chain(proposals.iter().copied())
@@ -229,11 +265,32 @@ fn check_batched(
         .take_while(|(proposal, row)| **proposal == row.argmax as usize)
         .count();
     session.accept(accepted)?;
-    for row in &rows[..=accepted] {
+    let same_bits = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .map(|x| x.to_bits())
+            .eq(b.iter().map(|x| x.to_bits()))
+    };
+    for (index, row) in rows[..=accepted].iter().enumerate() {
         let taps = row
             .dflash_taps
             .as_ref()
             .ok_or_else(|| InferError::Metal("DFlash verification taps missing".into()))?;
+        let step = &oracle[index];
+        let expected = step.dflash_taps.as_ref().expect("invariant: enabled taps");
+        let residual = step
+            .layers
+            .as_ref()
+            .and_then(|layers| layers.last())
+            .expect("invariant: requested residuals");
+        assert_eq!(row.argmax, step.argmax, "committed argmax at {index}");
+        assert!(
+            same_bits(taps.data(), expected.data()),
+            "committed taps at {index}"
+        );
+        assert!(
+            same_bits(&row.residual, residual),
+            "committed residual at {index}"
+        );
         append_context(draft, taps, context)?;
     }
     Ok((accepted, rows[accepted].argmax as usize))
@@ -244,34 +301,19 @@ fn generate(
     draft: &DFlashDraft,
     prompt: &[usize],
     count: usize,
+    options: Options,
 ) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
-    generate_with_oracle(
-        session,
-        draft,
-        prompt,
-        count,
-        crate::runtime_flags::qwen4_dflash_oracle(),
-    )
-}
-
-fn generate_with_oracle(
-    session: &mut FlashNextSession,
-    draft: &DFlashDraft,
-    prompt: &[usize],
-    count: usize,
-    oracle: bool,
-) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
-    if super::profile::profile_requested() && !oracle {
+    if super::profile::profile_requested() && !options.oracle {
         generate_profiled(
             session,
             draft,
             prompt,
             count,
-            oracle,
+            options,
             &mut DFlashProfiler::default(),
         )
     } else {
-        generate_profiled(session, draft, prompt, count, oracle, &mut ())
+        generate_profiled(session, draft, prompt, count, options, &mut ())
     }
 }
 
@@ -280,9 +322,14 @@ fn generate_profiled(
     draft: &DFlashDraft,
     prompt: &[usize],
     count: usize,
-    oracle: bool,
+    options: Options,
     profile: &mut impl CycleProfile,
 ) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
+    let Options {
+        oracle,
+        width: policy,
+        mut calibration,
+    } = options;
     let (&last, prefix) = prompt
         .split_last()
         .ok_or_else(|| InferError::Config("empty Qwen4 prompt".into()))?;
@@ -344,31 +391,45 @@ fn generate_profiled(
     };
     run.tokens.push(anchor);
     run.first_step = started.elapsed();
+    let collect_gaps = policy == Width::Adaptive || calibration.is_some();
     while run.tokens.len() < count {
-        // Reserve the bonus/replacement prediction; it becomes the next unconsumed anchor.
-        let limit = (count - run.tokens.len() - 1).min(draft.info.block_size - 1);
-        profile.cycle(limit + 1, |profile| {
-            let proposals = profile.span("propose", |profile| {
+        let limit = policy.draft_count(count - run.tokens.len());
+        let mut gaps = [0.0; FULL_ROWS - 1];
+        let gaps = &mut gaps[..limit];
+        let (width, accepted) = profile.cycle(|profile| {
+            let drafted = profile.span("propose", |profile| {
+                let margins = collect_gaps.then_some(&mut *gaps);
                 if let Some(resident) = resident.as_mut() {
-                    resident.propose_profiled(session, draft, anchor, limit, profile)
+                    resident.propose_profiled(session, draft, anchor, limit, margins, profile)
                 } else {
-                    propose(session.draft_target(), draft, &context, anchor, limit)
-                        .map(|proposal| proposal.tokens)
+                    propose(
+                        session.draft_target(),
+                        draft,
+                        &context,
+                        anchor,
+                        limit,
+                        margins,
+                    )
+                    .map(|proposal| proposal.tokens)
                 }
             })?;
-            stats.cycles += 1;
-            stats.proposed += proposals.len();
+            let proposals = policy.prefix(&drafted, gaps);
             let (accepted, next) = if let Some(resident) = resident.as_mut() {
-                resident.verify_profiled(session, anchor, &proposals, profile)?
+                resident.verify_profiled(session, anchor, proposals, profile)?
             } else {
-                check_sequential(session, draft, &mut context, anchor, &proposals)?
+                check_sequential(session, draft, &mut context, anchor, proposals)?
             };
-            stats.accepted += accepted;
             run.tokens.extend_from_slice(&proposals[..accepted]);
             run.tokens.push(next);
             anchor = next;
-            Ok::<_, InferError>(())
+            Ok::<_, InferError>((proposals.len() + 1, accepted))
         })?;
+        stats.cycles += 1;
+        stats.proposed += width - 1;
+        stats.accepted += accepted;
+        if let Some(trace) = calibration.as_mut() {
+            trace.record(stats.cycles, gaps, width, accepted)?;
+        }
     }
     run.decode = started.elapsed();
     run.device_bytes = session.device_allocated_bytes();
