@@ -105,6 +105,34 @@ fn run_session(
     }
 }
 
+/// Runs the actual one-shot path with an in-memory writer for serve parity tests.
+#[cfg(all(test, gpu_metal, feature = "serve"))]
+pub(crate) fn qwen4_completion_for_test(
+    directory: &Path,
+    prompt: &str,
+    max_tokens: usize,
+) -> CliResult<String> {
+    let args = RunArgs::parse([
+        directory.to_string_lossy().into_owned(),
+        "--backend".into(),
+        "metal".into(),
+        "--max-tokens".into(),
+        max_tokens.to_string(),
+        "--temperature".into(),
+        "0".into(),
+    ])?
+    .ok_or_else(|| cli_error("missing Qwen4 test arguments"))?;
+    let mut generator = qwen4::Qwen4Repl::load(directory, &args)?;
+    let mut output = Vec::new();
+    run_session(
+        Some(prompt),
+        &mut io::Cursor::new(Vec::new()),
+        &mut output,
+        &mut generator,
+    )?;
+    Ok(String::from_utf8(output)?)
+}
+
 /// Olala REPL: resident Metal session, only the `final` channel is displayed
 /// and kept in the history.
 #[cfg(gpu_metal)]

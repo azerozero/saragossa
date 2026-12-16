@@ -179,7 +179,7 @@ pub(crate) struct VerifyRow {
 }
 
 /// Maximum capacity of a session: 256k tokens (target context, plan §8.1).
-pub(crate) const MAX_CAPACITY: usize = 262_144;
+pub(crate) use crate::qwen4_generation::MAX_SESSION_CAPACITY as MAX_CAPACITY;
 
 /// QSA blocks kept and indexer scores of a layer (oracles).
 #[cfg(test)]

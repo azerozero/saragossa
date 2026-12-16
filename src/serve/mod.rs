@@ -101,6 +101,8 @@ pub(crate) mod mtp;
 mod priority;
 #[cfg(feature = "serve")]
 mod protocol;
+#[cfg(feature = "serve")]
+mod qwen4;
 #[cfg(all(feature = "ws", feature = "stt", feature = "tts"))]
 mod realtime;
 #[cfg(all(feature = "serve", unix))]
@@ -192,6 +194,8 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     }
     model_selection::select_if_missing(&mut args).map_err(boxed_error)?;
     model_selection::resolve_models(&mut args).map_err(boxed_error)?;
+    qwen4::validate_engines(&args.models, args.engines).map_err(boxed_error)?;
+    qwen4::validate_token_rate(&args.models, args.max_tok_s).map_err(boxed_error)?;
     if let Some(rate) = args.max_tok_s {
         saragossa::set_decode_max_tokens_per_s(Some(rate));
     }

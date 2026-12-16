@@ -1359,6 +1359,10 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[path = "http/qwen4_tests.rs"]
+mod qwen4_tests;
+
+#[cfg(test)]
 mod tests {
     use std::io::Cursor;
     use std::net::TcpStream;
@@ -1446,7 +1450,7 @@ mod tests {
     }
 
     /// Full path of a connection without threads: front then engine.
-    fn handle_connection<S: Read + Write>(
+    pub(super) fn handle_connection<S: Read + Write>(
         stream: &mut S,
         state: &mut ServeState,
         api_key: Option<&str>,

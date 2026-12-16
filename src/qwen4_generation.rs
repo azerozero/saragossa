@@ -11,6 +11,26 @@ pub use crate::decode_resident::FlashNextGenerator;
 // for AR; d2 gave no gain to justify an extra draft.
 pub const DEFAULT_MTP_DEPTH: usize = 1;
 
+/// Maximum number of input tokens held by a Flash-Next session (256k).
+pub const MAX_SESSION_CAPACITY: usize = 262_144;
+
+/// Identifies Flash-Next exports without opening weights or a tokenizer.
+///
+/// # Errors
+/// Propagates unreadable or malformed model configuration files.
+pub fn is_model_dir(directory: &std::path::Path) -> Result<bool> {
+    let path = directory.join("config.json");
+    let raw = std::fs::read(&path).map_err(|source| InferError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let config: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|source| InferError::Json { path, source })?;
+    Ok(config["model_type"]
+        .as_str()
+        .is_some_and(crate::qwen_loader::qwen4_exp::Qwen4ExpConfig::supports_model_type))
+}
+
 /// Greedy stays on the GPU; sampled requests always use autoregressive decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GenerationMode {

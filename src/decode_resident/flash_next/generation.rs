@@ -17,6 +17,15 @@ pub struct FlashNextGenerator {
 }
 
 impl FlashNextGenerator {
+    /// Estimated resident weight bytes, excluding disk-only n-gram tables.
+    #[must_use]
+    pub fn resident_weight_bytes(checkpoint: &Qwen4ExpCheckpoint) -> u64 {
+        super::weights::load_plan(checkpoint)
+            .iter()
+            .map(|stage| stage.resident)
+            .sum()
+    }
+
     /// Loads a session sized for the prompt plus its generation reserve.
     /// Set `checkpoint.config.mtp_layers` to zero when only AR is needed.
     ///
@@ -41,6 +50,14 @@ impl FlashNextGenerator {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.session.capacity()
+    }
+
+    /// Clears request history while retaining the weights and allocated buffers.
+    ///
+    /// # Errors
+    /// Propagates Metal failures while resetting the recurrent state.
+    pub fn reset(&mut self) -> Result<()> {
+        self.session.reset()
     }
 
     /// Generates with the same EOS, stop-sequence and cancellation contract as

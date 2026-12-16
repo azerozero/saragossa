@@ -1,0 +1,185 @@
+//! Full HTTP envelope tests with no model, plus opt-in real-weight parity.
+
+use std::io::Cursor;
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::serve::args::ServeArgs;
+
+fn chat(state: &mut ServeState, body: &Value) -> String {
+    let body = body.to_string();
+    let raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let offset = raw.len();
+    let mut stream = Cursor::new(raw.into_bytes());
+    // Request errors are returned for logging after the HTTP response is written.
+    // Callers assert on that response, including expected error envelopes.
+    let _ = super::tests::handle_connection(
+        &mut stream,
+        state,
+        None,
+        Instant::now() + Duration::from_secs(30),
+    );
+    String::from_utf8(stream.into_inner()[offset..].to_vec()).unwrap()
+}
+
+fn configured(directory: &std::path::Path) -> ServeState {
+    let args = ServeArgs::parse([
+        "--model".into(),
+        format!("qwen4={}", directory.display()),
+        "--backend".into(),
+        "metal".into(),
+        "--engines".into(),
+        "1".into(),
+    ])
+    .unwrap();
+    ServeState::new(&args)
+}
+
+#[test]
+fn unsupported_qwen4_requests_return_openai_400_before_loading_or_sse() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("config.json"),
+        r#"{"model_type":"qwen4_exp_text"}"#,
+    )
+    .unwrap();
+    let mut state = configured(directory.path());
+    for stream in [false, true] {
+        for (extra, feature) in [
+            (json!({"logprobs": true}), "logprobs"),
+            (
+                json!({"response_format": {"type": "json_object"}}),
+                "guided decoding",
+            ),
+            (
+                json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
+                "tools",
+            ),
+            (json!({"prefix_cache": true}), "prefix cache"),
+            (json!({"ssd_cache": true}), "SSD caching"),
+            (json!({"light_batch": true}), "light-batch"),
+            (json!({"dflash": true}), "DFlash"),
+        ] {
+            let mut request = json!({"model": "qwen4", "messages": [{"role": "user", "content": "Hi"}], "stream": stream});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let wire = chat(&mut state, &request);
+            assert!(wire.starts_with("HTTP/1.1 400 "), "{wire}");
+            assert_eq!(wire.matches("HTTP/1.1").count(), 1, "{wire}");
+            assert!(wire.contains("\r\nContent-Type: application/json; charset=utf-8\r\n"));
+            assert!(!wire.contains("text/event-stream") && !wire.contains("data:"));
+            let error: Value =
+                serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(feature),
+                "{error}"
+            );
+            assert!(error["error"]["param"].as_str().unwrap().contains(feature));
+        }
+    }
+}
+
+#[cfg(gpu_metal)]
+fn completed(state: &mut ServeState, request: &Value) -> Value {
+    let wire = chat(state, request);
+    assert!(wire.starts_with("HTTP/1.1 200 "), "{wire}");
+    serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+#[test]
+#[cfg(gpu_metal)]
+#[ignore = "real weights and Metal: SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_http_matches_run_after_resets_and_idle_unload() -> crate::CliResult<()> {
+    let directory = std::path::PathBuf::from(std::env::var("SARAGOSSA_QWEN4EXP_DIR")?);
+    let prompt = "Reply with a brief greeting.";
+    let budget = 32;
+    // The run session is dropped before constructing the server: one weight copy.
+    let expected = crate::run_repl::qwen4_completion_for_test(&directory, prompt, budget)?;
+    let mut state = configured(&directory);
+    assert!(!state.qwen4_loaded("qwen4"));
+    let request = json!({
+        "model": "qwen4", "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0, "max_tokens": budget, "user": "same-session"
+    });
+    let first = completed(&mut state, &request);
+    assert_eq!(first["choices"][0]["message"]["content"], expected);
+    assert!(state.qwen4_loaded("qwen4"));
+    assert!(first["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    assert!(first["usage"]["completion_tokens"].as_u64().unwrap() <= budget as u64);
+    assert_eq!(
+        first["usage"]["total_tokens"].as_u64().unwrap(),
+        first["usage"]["prompt_tokens"].as_u64().unwrap()
+            + first["usage"]["completion_tokens"].as_u64().unwrap()
+    );
+
+    // Interleave sampled AR with a different prompt and the same session key.
+    let mut other = request.clone();
+    other["messages"][0]["content"] = "Write three words about the sea.".into();
+    other["temperature"] = 0.7.into();
+    other["seed"] = 17.into();
+    other["max_tokens"] = 8.into();
+    let _ = completed(&mut state, &other);
+
+    let mut streaming = request.clone();
+    streaming["stream"] = true.into();
+    streaming["stream_options"] = json!({"include_usage": true});
+    let wire = chat(&mut state, &streaming);
+    assert!(wire.starts_with("HTTP/1.1 200 "), "{wire}");
+    assert!(wire.contains("text/event-stream") && wire.ends_with("data: [DONE]\n\n"));
+    let frames: Vec<Value> = wire
+        .split_once("\r\n\r\n")
+        .unwrap()
+        .1
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let text: String = frames
+        .iter()
+        .filter_map(|frame| frame["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(text, expected);
+    assert_eq!(frames.last().unwrap()["usage"], first["usage"]);
+    let reason = frames
+        .iter()
+        .find_map(|frame| frame["choices"][0]["finish_reason"].as_str())
+        .unwrap();
+    assert_eq!(
+        reason,
+        first["choices"][0]["finish_reason"].as_str().unwrap()
+    );
+
+    // A disconnected sink and a zero-budget request must not leak history.
+    let cancel = ChatCompletionRequest::parse(&serde_json::to_vec(&streaming)?)?;
+    let result = state.complete_streaming(cancel, Some("same-session"), |_| {
+        Err(ServeError::Http("test disconnect".into()))
+    });
+    assert!(result.is_err());
+    let mut zero = request.clone();
+    zero["max_tokens"] = 0.into();
+    let empty = completed(&mut state, &zero);
+    assert_eq!(empty["choices"][0]["message"]["content"], "");
+    assert_eq!(
+        completed(&mut state, &request)["choices"][0]["message"]["content"],
+        expected
+    );
+
+    state.unload_idle(1);
+    assert!(!state.qwen4_loaded("qwen4"));
+    assert_eq!(
+        completed(&mut state, &request)["choices"][0]["message"]["content"],
+        expected
+    );
+    Ok(())
+}
