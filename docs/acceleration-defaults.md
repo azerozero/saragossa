@@ -28,7 +28,7 @@ is given. No profile leaves the kernel defaults below unchanged.
 | Profile | Explicit policy |
 |---|---|
 | `exact` | Qwen4 FAST, grouped MoE and dense QSA Steel off; exact-weight NA GEMM off too, since its accumulation differs from replay. Disables automatic model kernel presets and uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
-| `fast` | Qwen4 FAST (`SARAGOSSA_QWEN4_PREFILL_FAST=1`), grouped MoE and dense QSA Steel on; dense bf16 GEMM, single-product X1 and b/a GEMMs on. These paths can change bits and are judged using KL. |
+| `fast` | Qwen4 FAST (the default, `SARAGOSSA_QWEN4_PREFILL_FAST=1`), grouped MoE and dense QSA Steel on; dense bf16 GEMM, single-product X1 and b/a GEMMs on. These paths can change bits and are judged using KL. |
 | `low-mem` | Smaller server connection/queue/model/cache budgets and 4 GiB memory headroom. |
 | `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
 
@@ -70,7 +70,7 @@ separate maximum-token cap remains unchanged.
 | MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal_flags.rs` |
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
-| Qwen4 row prefill | On, 1024 rows per chunk, 2048 with the opt-in `SARAGOSSA_QWEN4_PREFILL_FAST=1` (halved down to 16 under memory pressure) | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token, `16` with dense Steel off restores the replay bits | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
+| Qwen4 row prefill | On, 1024 rows per chunk, 2048 with FAST, the default since card 46 (`SARAGOSSA_QWEN4_PREFILL_FAST=0` or `--profile exact` restores the bit-exact path and 1024 rows) (halved down to 16 under memory pressure) | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token, `16` with dense Steel off restores the replay bits | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | HC Down 4x4 output rows in the Qwen4 row prefill (bit-identical) | On | `SARAGOSSA_QWEN4_HC_DOWN_OB=0` disables and restores rows8 | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md#hc-down-with-four-output-rows-per-simdgroup) |
 | Grouped bf16 MoE in the Qwen4 row prefill (not exact, fails K2 closeness) | Off | Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1` (1.41x prefill at 4k, 1.50x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Steel f32 attention for the dense QSA rows in the Qwen4 row prefill (not exact, passed K2 v2 tier-1 against the shipped default) | On | `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables (1.044x prefill at 4k, 1.005x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |

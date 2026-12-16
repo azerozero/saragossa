@@ -102,14 +102,16 @@ pub(crate) fn qwen4_prefill_fast() -> bool {
 
 #[cfg(any(test, gpu_metal))]
 fn qwen4_prefill_fast_value(value: Option<&str>) -> bool {
-    value.and_then(env_flag_value).unwrap_or(false)
+    // NOTE: FAST is the default since card 46 (criterion v4 PASS on the fresh set G46,
+    // R 0.511, UB 0.564); `0` or `--profile exact` restores the bit-exact path.
+    value.and_then(env_flag_value).unwrap_or(true)
 }
 
 #[test]
-fn qwen4_prefill_fast_defaults_off() {
-    assert!(!qwen4_prefill_fast_value(None));
+fn qwen4_prefill_fast_defaults_on() {
+    assert!(qwen4_prefill_fast_value(None));
     assert!(!qwen4_prefill_fast_value(Some("0")));
-    assert!(!qwen4_prefill_fast_value(Some("invalid")));
+    assert!(qwen4_prefill_fast_value(Some("invalid")));
     assert!(qwen4_prefill_fast_value(Some("1")));
 }
 

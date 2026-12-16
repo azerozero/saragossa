@@ -6439,7 +6439,7 @@ fn prefill_diag_session(dir: &std::path::Path, capacity: usize) -> Result<FlashN
 }
 
 #[test]
-#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, FAST off"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_PREFILL_FAST=0"]
 fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
         return Ok(());
@@ -6448,7 +6448,7 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
     const STEPS: usize = 8;
     assert!(
         !crate::runtime_flags::qwen4_prefill_fast(),
-        "the reference run requires SARAGOSSA_QWEN4_PREFILL_FAST off"
+        "the reference run requires SARAGOSSA_QWEN4_PREFILL_FAST=0"
     );
     for n in [2047, 1025] {
         let prompt: Vec<_> = (0..256).cycle().take(n + 1).collect();
