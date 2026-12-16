@@ -3,10 +3,11 @@
 pub(super) const FULL_ROWS: usize = 8;
 const SHORT_ROWS: usize = 4;
 
-// Frozen starting estimates for the opt-in rule. Refit only from fixed-eight
-// calibration traces. The top-two logistic is a proxy for conditional agreement
+// Frozen for DF04: temperature 2.0 fitted on the calibration split (849
+// fixed-eight cycles, modelled 90.2 vs 73.5 tok/s for fixed eight). Refit only
+// from fixed-eight calibration traces. The top-two logistic is a proxy for conditional agreement
 // with the target. No target score or acceptance from this cycle is available yet.
-const GAP_TEMPERATURE: f32 = 1.0;
+const GAP_TEMPERATURE: f32 = 2.0;
 const VERIFY_BASE_MS: f32 = 11.3;
 const VERIFY_ROW_MS: f32 = 2.26;
 // Full proposal, rollback and append (35.05 ms wall minus 29.29 ms verify).
