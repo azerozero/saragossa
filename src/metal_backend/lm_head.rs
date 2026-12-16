@@ -7,6 +7,9 @@
 
 use super::*;
 
+#[cfg(feature = "devtools")]
+use super::{at_encoder_stage, EncoderStageHook};
+
 const LM_HEAD_TG_WIDTH: u64 = 256;
 
 #[expect(
@@ -352,6 +355,30 @@ impl MetalExecutor {
         index_buffer: &BufferRef,
         in_dim: usize,
     ) -> Result<()> {
+        self.encode_lm_head_argmax_buffers_staged(
+            encoder,
+            owned_buffers,
+            input_buffer,
+            lm_head,
+            index_buffer,
+            in_dim,
+            #[cfg(feature = "devtools")]
+            None,
+        )
+    }
+
+    /// Same head kernels, with optional projection and argmax boundaries.
+    #[allow(clippy::needless_lifetimes)]
+    pub(crate) fn encode_lm_head_argmax_buffers_staged<'encoder>(
+        &self,
+        encoder: &'encoder ComputeCommandEncoderRef,
+        owned_buffers: &mut Vec<metal::Buffer>,
+        input_buffer: &BufferRef,
+        lm_head: &MetalLinearWeightBuffers,
+        index_buffer: &BufferRef,
+        in_dim: usize,
+        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+    ) -> Result<()> {
         let out_dim = self.linear_weight_out_dim(lm_head);
         let batch = 1;
         if let MetalLinearWeightBuffers::Dense {
@@ -376,6 +403,8 @@ impl MetalExecutor {
                     out_dim,
                     in_dim,
                 )?;
+                #[cfg(feature = "devtools")]
+                let encoder = at_encoder_stage(encoder, &mut stages, "argmax")?;
                 self.encode_argmax(
                     encoder,
                     owned_buffers,
@@ -408,6 +437,8 @@ impl MetalExecutor {
                     0,
                     in_dim,
                     out_dim,
+                    #[cfg(feature = "devtools")]
+                    stages,
                 )?;
                 return Ok(());
             }
@@ -430,6 +461,8 @@ impl MetalExecutor {
                 "argmax Metal projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "argmax")?;
         self.encode_argmax(
             encoder,
             owned_buffers,
@@ -630,6 +663,8 @@ impl MetalExecutor {
                     index_offset,
                     in_dim,
                     out_dim,
+                    #[cfg(feature = "devtools")]
+                    None,
                 )?;
                 return Ok(());
             }
@@ -731,6 +766,34 @@ impl MetalExecutor {
         rows: usize,
         in_dim: usize,
     ) -> Result<()> {
+        self.encode_lm_head_argmax_rows_buffers_staged(
+            encoder,
+            input_buffer,
+            lm_head,
+            index_buffer,
+            input_offset,
+            index_offset,
+            rows,
+            in_dim,
+            #[cfg(feature = "devtools")]
+            None,
+        )
+    }
+
+    /// Same head kernels, with optional projection and argmax boundaries.
+    #[allow(clippy::needless_lifetimes)]
+    pub(crate) fn encode_lm_head_argmax_rows_buffers_staged<'encoder>(
+        &self,
+        encoder: &'encoder ComputeCommandEncoderRef,
+        input_buffer: &BufferRef,
+        lm_head: &MetalLinearWeightBuffers,
+        index_buffer: &BufferRef,
+        input_offset: u64,
+        index_offset: u64,
+        rows: usize,
+        in_dim: usize,
+        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+    ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(
                 "argmax rows requires at least one row".to_string(),
@@ -773,6 +836,8 @@ impl MetalExecutor {
                 "argmax rows projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "argmax")?;
         let partial_count = out_dim.div_ceil(256);
         for row in 0..rows {
             let partial_values = self.private_f32_buffer(partial_count, "argmax_partial_values")?;
@@ -979,9 +1044,10 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "fast argmax with explicit offsets to batch the MTP verify"
     )]
-    fn encode_lm_head_argmax_fast_buffers_with_offsets(
+    #[allow(clippy::needless_lifetimes)]
+    fn encode_lm_head_argmax_fast_buffers_with_offsets<'encoder>(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'encoder ComputeCommandEncoderRef,
         _owned_buffers: &mut Vec<metal::Buffer>,
         input_buffer: &BufferRef,
         lm_head: &MetalLinearWeightBuffers,
@@ -990,6 +1056,7 @@ impl MetalExecutor {
         index_offset: u64,
         in_dim: usize,
         out_dim: usize,
+        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let MetalLinearWeightBuffers::AffineQuantized {
             packed,
@@ -1046,6 +1113,8 @@ impl MetalExecutor {
             MTLSize::new(64, 1, 1),
         );
         post_dispatch_barrier(encoder);
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "argmax")?;
         self.encode_argmax_finalize_with_offset(
             encoder,
             &partial_values,

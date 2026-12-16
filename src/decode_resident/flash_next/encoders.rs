@@ -1,9 +1,7 @@
 //! Encoders for one Flash-Next step: a single encoder in production. With the
 //! `devtools` profile, one encoder per brick (mode 1) or sub-step (mode 2),
 //! sampled at stage boundaries (the only counter mode on Apple GPUs).
-//! Mode 2 names stages only for batched row prefill
-//! (`SARAGOSSA_QWEN4_PREFILL_ROWS > 1`); resident decode and single-token
-//! replay show one "whole brick" stage per brick.
+//! Mode 2 names stages for row prefill, resident decode and verification.
 
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 
@@ -20,11 +18,13 @@ pub(crate) enum Brick {
     Moe,
     Mixer,
     LmHead,
+    #[cfg(feature = "devtools")]
+    Sampling,
 }
 
 impl Brick {
     #[cfg(feature = "devtools")]
-    pub(crate) const ALL: [Brick; 7] = [
+    pub(crate) const ALL: [Brick; 8] = [
         Brick::Ple,
         Brick::Hc,
         Brick::DeltaNet,
@@ -32,6 +32,7 @@ impl Brick {
         Brick::Moe,
         Brick::Mixer,
         Brick::LmHead,
+        Brick::Sampling,
     ];
 
     #[cfg_attr(
@@ -47,6 +48,8 @@ impl Brick {
             Brick::Moe => "MoE (router included)",
             Brick::Mixer => "final mixer",
             Brick::LmHead => "lm_head",
+            #[cfg(feature = "devtools")]
+            Brick::Sampling => "sampling (greedy argmax)",
         }
     }
 }
@@ -144,6 +147,23 @@ impl<'a> Encoders<'a> {
     ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
         let enabled = self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
         enabled.then_some(move |stage| self.at_stage(brick, stage))
+    }
+
+    /// Separates projection from greedy sampling in both profile modes.
+    /// A fused projection/partial argmax remains attributed to the head.
+    #[cfg(feature = "devtools")]
+    pub(crate) fn head_hook(
+        &mut self,
+    ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
+        let enabled = self.profiler.is_some();
+        enabled.then_some(move |stage| {
+            let brick = if stage == "argmax" {
+                Brick::Sampling
+            } else {
+                Brick::LmHead
+            };
+            self.at_stage(brick, stage)
+        })
     }
 
     /// Ends the previous pass before attaching the next timestamp pair.

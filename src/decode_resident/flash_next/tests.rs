@@ -176,6 +176,8 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
             dims,
             &h_buf,
             &x_buf,
+            #[cfg(feature = "devtools")]
+            None,
         )?;
         if with_inject {
             encode_hc_combine(&kernels, encoder, &scratch, dims, &h_buf, &f_buf, &out_buf);
@@ -2521,10 +2523,32 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
         inject_bf16: None,
     };
     time("mix without injection", &|e| {
-        encode_hc_mix(&kernels, &executor, e, &no_inject, &scratch, dims, &h, &x)
+        encode_hc_mix(
+            &kernels,
+            &executor,
+            e,
+            &no_inject,
+            &scratch,
+            dims,
+            &h,
+            &x,
+            #[cfg(feature = "devtools")]
+            None,
+        )
     })?;
     time("full mix (6 dispatches)", &|e| {
-        encode_hc_mix(&kernels, &executor, e, &weights, &scratch, dims, &h, &x)
+        encode_hc_mix(
+            &kernels,
+            &executor,
+            e,
+            &weights,
+            &scratch,
+            dims,
+            &h,
+            &x,
+            #[cfg(feature = "devtools")]
+            None,
+        )
     })?;
     time("combine", &|e| {
         encode_hc_combine(&kernels, e, &scratch, dims, &h, &x, &out);
@@ -6593,8 +6617,7 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
 /// on the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`, in chunks of
 /// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16). Mode 2 adds stages with
 /// ms/token, encoders/step and dispatches/step (one step per chunk).
-/// Named stages require batched row prefill (`SARAGOSSA_QWEN4_PREFILL_ROWS > 1`).
-/// Resident decode and single-token replay show one "whole brick" stage per brick.
+/// Single-token tails use the resident decode stage labels.
 /// Stages share their brick's timestamp pairs; dispatch counts need
 /// `SARAGOSSA_RUST_DECODE_PROFILE=1`.
 #[cfg(feature = "devtools")]
@@ -6646,4 +6669,175 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         }
     }
     Ok(())
+}
+
+/// GPU brick/stage costs of resident AR and the MTP/DFlash row verifier.
+/// Setup, warmups, checkpoint restore and accept are outside the profile.
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "profile: real weights, idle machine, SARAGOSSA_FLASH_NEXT_PROFILE=1 or 2"]
+fn profile_qwen4_decode_verify() -> DiagResult {
+    use super::session::VERIFY_ROWS;
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    use std::time::{Duration, Instant};
+
+    if !super::profile::profile_requested() {
+        return Err("SARAGOSSA_FLASH_NEXT_PROFILE=1 or 2 required".into());
+    }
+    let steps: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PROFILE_STEPS")
+        .unwrap_or_else(|| "64".into())
+        .trim()
+        .parse()?;
+    if steps == 0 {
+        return Err("SARAGOSSA_QWEN4_PROFILE_STEPS must be positive".into());
+    }
+    let sizes: Vec<usize> = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PROFILE_VERIFY_ROWS")
+        .unwrap_or_else(|| "2,3,4".into())
+        .split(',')
+        .map(|value| value.trim().parse())
+        .collect::<std::result::Result<_, _>>()?;
+    if sizes.is_empty() || sizes.iter().any(|&r| !(1..=VERIFY_ROWS).contains(&r)) {
+        return Err(format!("verification rows must be in 1..={VERIFY_ROWS}").into());
+    }
+    // The dot4 preset forces session.verify back to replay; do not silently
+    // report that as the batched verification path requested here.
+    if crate::KernelProfile::for_legacy_executor().qmv_u8_dot4 {
+        return Err("row verification profile requires the dot4 preset disabled".into());
+    }
+    let ids = if crate::runtime_flags::env_var_os("SARAGOSSA_QWEN4_DIAG_IDS").is_some() {
+        diag_ids()?
+    } else {
+        println!("SARAGOSSA_QWEN4_DIAG_IDS unset: synthetic context of 4096 token ids (1)");
+        vec![1; 4096]
+    };
+    let (&last, prefix) = ids.split_last().ok_or("empty diagnostic context")?;
+    let max_rows = sizes.iter().copied().max().ok_or("empty row list")?;
+    let capacity = ids
+        .len()
+        .checked_add(steps.max(max_rows))
+        .ok_or("profile capacity overflow")?;
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or("SARAGOSSA_QWEN4EXP_DIR is not set")?;
+    let guard = crate::MemoryGuard::process();
+    let mut session =
+        FlashNextSession::open(Qwen4ExpCheckpoint::open(&dir)?, capacity, Some(&guard))?;
+    if session.mtp_rows().is_none() {
+        return Err("verification profile requires a checkpoint with MTP weights".into());
+    }
+    session.verify_batched = Some(true);
+    // Prefill's last token produces the pending greedy token at exactly the
+    // requested context length. FAST is allowed only on the prefill prefix.
+    let seed = session.without_profiling(|session| {
+        session.prefill(prefix)?;
+        Ok(session.step(last, false, false)?.argmax as usize)
+    })?;
+    let checkpoint = session.checkpoint(Some(&guard))?;
+    let tokens = session.without_profiling(|session| {
+        let mut next = seed;
+        let mut tokens = Vec::with_capacity(max_rows);
+        for _ in 0..max_rows {
+            tokens.push(next);
+            next = session.step(next, false, false)?.argmax as usize;
+        }
+        Ok(tokens)
+    })?;
+    session.restore(&checkpoint)?;
+    session.profiler_mut().ok_or("missing profiler")?.clear();
+    let mut next = seed;
+    let started = Instant::now();
+    for _ in 0..steps {
+        next = session.step(next, false, false)?.argmax as usize;
+    }
+    let wall = started.elapsed();
+    let ar = print_decode_verify_profile(
+        &mut session,
+        &format!("AR after {} tokens, {steps} steps", ids.len()),
+        "token",
+        steps,
+        wall,
+        None,
+    )?;
+    for rows in sizes {
+        session.restore(&checkpoint)?;
+        session.without_profiling(|session| {
+            session.verify(&tokens[..rows])?;
+            session.accept(rows - 1)
+        })?;
+        session.profiler_mut().ok_or("missing profiler")?.clear();
+        let mut wall = Duration::ZERO;
+        for _ in 0..steps {
+            session.restore(&checkpoint)?;
+            let started = Instant::now();
+            session.verify(&tokens[..rows])?;
+            wall += started.elapsed();
+            session.accept(rows - 1)?;
+        }
+        print_decode_verify_profile(
+            &mut session,
+            &format!("verify after {} tokens, R={rows}, {steps} calls", ids.len()),
+            "verify",
+            steps,
+            wall,
+            Some(ar),
+        )?;
+    }
+    Ok(())
+}
+
+/// Same nested brick/stage layout as the row-prefill profile. A verify step
+/// is a whole call; its ratio deliberately uses one AR token, not R tokens.
+#[cfg(feature = "devtools")]
+fn print_decode_verify_profile(
+    session: &mut FlashNextSession,
+    label: &str,
+    unit: &str,
+    steps: usize,
+    wall: std::time::Duration,
+    ar_ms: Option<f64>,
+) -> std::result::Result<f64, Box<dyn std::error::Error>> {
+    let profiler = session.profiler_mut().ok_or("missing profiler")?;
+    if profiler.steps() != steps as u64 {
+        return Err(format!("expected {steps} profile steps, got {}", profiler.steps()).into());
+    }
+    // NOTE: Tiny decode encoders occasionally yield an invalid timestamp pair;
+    // the report skips them, so a few are tolerated and printed, not fatal.
+    if profiler.invalid_pairs() > steps as u64 {
+        return Err(format!(
+            "{label}: {} invalid GPU timestamp pairs",
+            profiler.invalid_pairs()
+        )
+        .into());
+    }
+    if profiler.invalid_pairs() != 0 {
+        println!(
+            "{label}: {} invalid GPU timestamp pairs skipped",
+            profiler.invalid_pairs()
+        );
+    }
+    let (report, dispatches) = profiler.report();
+    let gpu: f64 = report.iter().map(|row| row.ms_per_step).sum();
+    if gpu <= 0.0 || !gpu.is_finite() {
+        return Err(format!("{label}: GPU timestamps did not produce a positive duration").into());
+    }
+    println!(
+        "{label}: {:.3} ms/{unit} wall (profiled), GPU {gpu:.3} ms/{unit}, {dispatches:.2} dispatches/step",
+        wall.as_secs_f64() * 1e3 / steps as f64,
+    );
+    if let Some(ar) = ar_ms {
+        println!("  GPU verify / one AR token: {:.3}x", gpu / ar);
+    }
+    for row in report {
+        println!(
+            "  {:<24} {:.3} ms/{unit}",
+            row.brick.label(),
+            row.ms_per_step
+        );
+        for stage in row.stages {
+            println!(
+                "    {:<32} {:.3} ms/{unit}, {:.2} encoders/step, {:.2} dispatches/step",
+                stage.label, stage.ms_per_step, stage.encoders_per_step, stage.dispatches_per_step,
+            );
+        }
+    }
+    Ok(gpu)
 }

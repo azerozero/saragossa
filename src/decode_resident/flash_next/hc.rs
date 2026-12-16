@@ -87,15 +87,17 @@ impl HcDims {
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
-pub(crate) fn encode_hc_mix(
+#[allow(clippy::needless_lifetimes)]
+pub(crate) fn encode_hc_mix<'encoder>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: &'encoder ComputeCommandEncoderRef,
     weights: &HcWeights,
     scratch: &HcScratch,
     dims: HcDims,
     h: &BufferRef,
     x: &BufferRef,
+    #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     encode_hc_mix_rows(
         kernels,
@@ -107,6 +109,8 @@ pub(crate) fn encode_hc_mix(
         &[h],
         x,
         None,
+        #[cfg(feature = "devtools")]
+        stages,
     )
 }
 
@@ -126,16 +130,18 @@ pub(crate) struct UpRows<'a> {
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
-pub(crate) fn encode_hc_mix_rows(
+#[allow(clippy::needless_lifetimes)]
+pub(crate) fn encode_hc_mix_rows<'encoder>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: &'encoder ComputeCommandEncoderRef,
     weights: &HcWeights,
     scratches: &[HcScratch],
     dims: HcDims,
     h: &[&BufferRef],
     x: &BufferRef,
     up_rows: Option<UpRows<'_>>,
+    #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     if scratches.len() != h.len() {
         return Err(crate::InferError::Shape(format!(
@@ -145,6 +151,8 @@ pub(crate) fn encode_hc_mix_rows(
         )));
     }
     let width = dims.width();
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
     for (scratch, h) in scratches.iter().zip(h) {
         encode_rms_norm_1p(kernels, encoder, h, &weights.norm, &scratch.normed, dims);
     }
@@ -153,6 +161,8 @@ pub(crate) fn encode_hc_mix_rows(
     // Down: split-K if u8 gs64 aligned (320 rows, 10240 columns: the standard
     // qmv only occupies 40 threadgroups), otherwise standard qmv.
     let mut down_chunks = 1;
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
     for scratch in scratches {
         down_chunks = match &weights.down {
             MetalLinearWeightBuffers::AffineQuantized {
@@ -213,6 +223,8 @@ pub(crate) fn encode_hc_mix_rows(
     post_dispatch_barrier(encoder);
     let low_bytes = (dims.lowrank * std::mem::size_of::<f32>()) as u64;
     for (r, scratch) in scratches.iter().enumerate() {
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
         if let Some(inject) = &weights.inject {
             // Injection: 4 rows too short for a GEMV; slices in parallel,
             // partial sums reduced in `encode_hc_combine`.
@@ -227,6 +239,8 @@ pub(crate) fn encode_hc_mix_rows(
                 MTLSize::new(256, 1, 1),
             );
         }
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "silu/scale")?;
         encoder.set_compute_pipeline_state(&kernels.hc_silu_scale);
         let partial = if down_chunks == 1 {
             &scratch.low
@@ -243,6 +257,8 @@ pub(crate) fn encode_hc_mix_rows(
         set_value(encoder, 4, &(down_chunks as u32));
         dispatch_1d(encoder, dims.lowrank);
     }
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "up")?;
     post_dispatch_barrier(encoder);
 
     match &up_rows {
@@ -274,6 +290,8 @@ pub(crate) fn encode_hc_mix_rows(
     }
     post_dispatch_barrier(encoder);
 
+    #[cfg(feature = "devtools")]
+    let encoder = at_encoder_stage(encoder, &mut stages, "mix")?;
     let row_bytes = (dims.hidden * std::mem::size_of::<f32>()) as u64;
     let width_bytes = (width * std::mem::size_of::<f32>()) as u64;
     for (r, scratch) in scratches.iter().enumerate() {

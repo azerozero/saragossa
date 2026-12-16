@@ -5,9 +5,8 @@
 //! add overhead: the profiled total exceeds the time of a normal step, and
 //! the split between bricks stays the useful information.
 //!
-//! Mode 2 names stages only for batched row prefill
-//! (`SARAGOSSA_QWEN4_PREFILL_ROWS > 1`). Resident decode and single-token
-//! replay show one "whole brick" stage per brick.
+//! Mode 2 names stages for row prefill, resident decode and verification.
+//! One verification call counts as one step, regardless of its row count.
 
 use metal::{
     Buffer, CommandBufferRef, ComputePassDescriptor, CounterSampleBuffer,
@@ -63,12 +62,12 @@ struct SamplePair {
 /// CPU-only accumulation shared by the GPU readback and the report test.
 #[derive(Default)]
 struct ProfileTotals {
-    total_ns: [u128; 7],
-    encoders: [u64; 7],
+    total_ns: [u128; Brick::ALL.len()],
+    encoders: [u64; Brick::ALL.len()],
     steps: u64,
     dispatches: u64,
     invalid_pairs: u64,
-    brick_dispatches: [u64; 7],
+    brick_dispatches: [u64; Brick::ALL.len()],
     stages: Vec<StageTotal>,
 }
 
@@ -247,6 +246,12 @@ impl StepProfiler {
     )]
     pub(crate) fn steps(&self) -> u64 {
         self.totals.steps
+    }
+
+    /// Diagnostics must not compare ratios from incomplete GPU timings.
+    #[cfg(test)]
+    pub(crate) fn invalid_pairs(&self) -> u64 {
+        self.totals.invalid_pairs
     }
 
     /// Descriptor of an encoder of `brick`, sampled at start and end.
