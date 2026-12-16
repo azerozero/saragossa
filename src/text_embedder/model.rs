@@ -50,6 +50,15 @@ pub struct TextEmbedder {
 }
 
 impl TextEmbedder {
+    /// Validates the local BERT configuration without loading tokenizer or weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TextEmbedError::Config`] for missing, invalid or unsupported config.
+    pub fn validate_local_config(model_dir: impl AsRef<Path>) -> Result<(), TextEmbedError> {
+        BertConfig::from_file(&model_dir.as_ref().join("config.json")).map(|_| ())
+    }
+
     /// Loads the embedder from a local directory containing `config.json`,
     /// `tokenizer.json` and `model.safetensors` (an HF snapshot already
     /// resolved by the caller; same idiom as `WhisperModel::from_model_dir` /
@@ -66,21 +75,7 @@ impl TextEmbedder {
         let tokenizer_path = model_dir.join("tokenizer.json");
         let weights_path = model_dir.join("model.safetensors");
 
-        let cfg: BertConfig =
-            serde_json::from_reader(std::fs::File::open(&config_path).map_err(|e| {
-                TextEmbedError::Config(format!("opening {}: {e}", config_path.display()))
-            })?)
-            .map_err(|e| TextEmbedError::Config(format!("parsing config.json: {e}")))?;
-
-        // Guard: only the 384-dim BERT body is ported; any other hidden_size
-        // would surface inconsistent shapes in the forward pass, so we fail
-        // early with a clear error.
-        if cfg.hidden_size as usize != TEXT_EMBED_DIM {
-            return Err(TextEmbedError::Config(format!(
-                "hidden_size={} expected {TEXT_EMBED_DIM} (port is fixed to e5-small)",
-                cfg.hidden_size
-            )));
-        }
+        let cfg = BertConfig::from_file(&config_path)?;
 
         let tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| TextEmbedError::Tokenizer(format!("{e}")))?;

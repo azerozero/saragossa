@@ -843,7 +843,12 @@ impl WhisperLayerNorm {
     }
 }
 
-fn whisper_weights_path(model_dir: &Path) -> Result<PathBuf> {
+/// Finds the weights file accepted by the Whisper runtime without loading it.
+///
+/// # Errors
+///
+/// Returns an error if neither `model.safetensors` nor `weights.safetensors` exists.
+pub fn whisper_weights_path(model_dir: &Path) -> Result<PathBuf> {
     for name in ["model.safetensors", "weights.safetensors"] {
         let path = model_dir.join(name);
         if path.is_file() {

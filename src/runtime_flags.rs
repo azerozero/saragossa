@@ -9,6 +9,9 @@ pub(crate) mod pairwise;
 mod profile;
 pub use profile::{ModelEntry, Profile, ProfileError, Resolved, ServeSection, HOT_KEYS, PRESETS};
 
+mod diagnostics;
+pub use diagnostics::{diagnostic_settings, DiagnosticSettings, MetalSettings};
+
 #[cfg(gpu_metal)]
 use std::cell::Cell;
 #[cfg(gpu_metal)]

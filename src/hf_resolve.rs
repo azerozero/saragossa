@@ -200,6 +200,12 @@ fn hf_token_from_env() -> Option<String> {
     env_token("HF_TOKEN").or_else(|| env_token("HUGGING_FACE_HUB_TOKEN"))
 }
 
+/// Checks the resolver's credential sources without returning a secret.
+pub(super) fn hf_token_present(cache_dir: Option<&Path>) -> bool {
+    hf_token_from_env().is_some()
+        || cache_dir.is_some_and(|path| Cache::new(path.to_path_buf()).token().is_some())
+}
+
 fn env_token(name: &str) -> Option<String> {
     env::var(name)
         .ok()

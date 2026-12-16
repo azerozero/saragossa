@@ -1,6 +1,9 @@
 //! Subset of the HF `config.json` (`BertModel`) that the forward pass needs.
 
 use serde::Deserialize;
+use std::path::Path;
+
+use super::{TextEmbedError, TEXT_EMBED_DIM};
 
 /// Minimal BERT config (the rest of `config.json` is ignored). The defaults
 /// cover `multilingual-e5-small` if a key is missing (eps, pad).
@@ -18,6 +21,32 @@ pub(super) struct BertConfig {
     /// Padding token id (E5 = 0). Used as the fallback for an empty input.
     #[serde(default)]
     pub pad_token_id: u32,
+}
+
+impl BertConfig {
+    pub(super) fn from_file(path: &Path) -> Result<Self, TextEmbedError> {
+        let config: Self = serde_json::from_reader(std::fs::File::open(path).map_err(|error| {
+            TextEmbedError::Config(format!("opening {}: {error}", path.display()))
+        })?)
+        .map_err(|error| TextEmbedError::Config(format!("parsing config.json: {error}")))?;
+        if config.hidden_size as usize != TEXT_EMBED_DIM {
+            return Err(TextEmbedError::Config(format!(
+                "hidden_size={} expected {TEXT_EMBED_DIM} (port is fixed to e5-small)",
+                config.hidden_size
+            )));
+        }
+        if config.num_hidden_layers <= 0
+            || config.num_attention_heads <= 0
+            || config.hidden_size % config.num_attention_heads != 0
+            || !config.layer_norm_eps.is_finite()
+            || config.layer_norm_eps <= 0.0
+        {
+            return Err(TextEmbedError::Config(
+                "invalid BERT layers, attention heads or layer_norm_eps".to_string(),
+            ));
+        }
+        Ok(config)
+    }
 }
 
 fn default_eps() -> f32 {
