@@ -6819,14 +6819,15 @@ fn print_decode_verify_profile(
         println!("  GPU verify / one AR token: {:.3}x", gpu / ar);
     }
     for row in report {
-        println!("  {:<24} {:.3} ms/{unit}", row.brick.label(), row.ms_per_step);
+        println!(
+            "  {:<24} {:.3} ms/{unit}",
+            row.brick.label(),
+            row.ms_per_step
+        );
         for stage in row.stages {
             println!(
                 "    {:<32} {:.3} ms/{unit}, {:.2} encoders/step, {:.2} dispatches/step",
-                stage.label,
-                stage.ms_per_step,
-                stage.encoders_per_step,
-                stage.dispatches_per_step,
+                stage.label, stage.ms_per_step, stage.encoders_per_step, stage.dispatches_per_step,
             );
         }
     }
