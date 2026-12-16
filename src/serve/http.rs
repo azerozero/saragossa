@@ -261,7 +261,7 @@ pub(super) fn reply_on_error<S: Write>(stream: &mut S, result: ServeResult<()>) 
 }
 
 /// Routes independent of `ServeState`, served by the connection thread
-/// even during a generation: health, bearer and the model list. `None`
+/// even during a generation: probes, status, bearer and the model list. `None`
 /// leaves the request to the engine thread.
 pub(super) fn route_front<S: Write>(
     stream: &mut S,
@@ -271,6 +271,21 @@ pub(super) fn route_front<S: Write>(
     let path = request.route();
     if request.method == "GET" && path == "/health" {
         return Some(send_json(stream, 200, &HealthResponse::ok(), Vec::new()));
+    }
+    if request.method == "GET" && path == "/ready" {
+        let (status, body) = match front.status.not_ready_reason() {
+            Some(reason) => (
+                503,
+                serde_json::json!({"status": "not_ready", "reason": reason}),
+            ),
+            None => (200, serde_json::json!({"status": "ready"})),
+        };
+        return Some(send_json(
+            stream,
+            status,
+            &body,
+            vec![("Cache-Control", "no-store".into())],
+        ));
     }
     if let Some(expected) = front.api_key.as_deref() {
         if !is_authorized(request, expected) {
@@ -283,6 +298,25 @@ pub(super) fn route_front<S: Write>(
             }
             return Some(send_error(stream, 401, "bearer authentication required"));
         }
+    }
+    if request.method == "GET" && path == "/v1/status" {
+        let mut status = front.status.snapshot();
+        status["admission"] = serde_json::json!({
+            "connections": {
+                "in_use": front.connections.load(std::sync::atomic::Ordering::Relaxed),
+                "max": saragossa::runtime_flags::serve_max_connections(),
+            },
+            "queue": {
+                "depth": front.waiting.load(std::sync::atomic::Ordering::Relaxed),
+                "max": saragossa::runtime_flags::serve_queue_depth(),
+            },
+        });
+        return Some(send_json(
+            stream,
+            200,
+            &status,
+            vec![("Cache-Control", "no-store".into())],
+        ));
     }
     #[cfg(feature = "webtransport")]
     if request.method == "GET" && path == "/v1/audio/enhance/certificate" {
@@ -816,6 +850,7 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
             write_sse_event(
                 self.stream,
                 &ChatCompletionChunk::usage(&completion.model, completion.usage)
+                    .with_timings(completion.final_timings())
                     .with_identity(&self.id, self.created),
             )?;
         }
@@ -1461,6 +1496,7 @@ mod tests {
         };
         let front = Front {
             responses: state.responses(),
+            status: state.status(),
             ..Front::new(api_key.map(str::to_string), state.model_ids())
         };
         if let Some(result) = route_front(stream, &front, &request) {
@@ -1856,6 +1892,203 @@ mod tests {
         // exempt from auth must not repeat it.
         assert!(!response.contains("alpha"));
         assert!(!response.contains("models"));
+    }
+
+    #[test]
+    fn ready_route_tracks_preloads_without_authentication() {
+        use super::super::status::ModelLoad;
+
+        let args = ServeArgs::parse(
+            [
+                "--model",
+                "alpha=/nonexistent/a",
+                "--model",
+                "beta=/nonexistent/b",
+                "--preload",
+            ]
+            .map(String::from),
+        )
+        .expect("invariant: valid args");
+        let state = ServeState::new(&args);
+        let front = Front {
+            status: state.status(),
+            ..Front::new(Some("secret".into()), state.model_ids())
+        };
+        let request = HttpRequest {
+            method: "GET".into(),
+            path: "/ready".into(),
+            endpoint: Route::Other,
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let probe = |status| {
+            let mut wire = Vec::new();
+            route_front(&mut wire, &front, &request)
+                .expect("invariant: front route")
+                .expect("invariant: readiness reply");
+            response_json(wire, status)
+        };
+        assert_eq!(probe(503)["reason"], "preloaded models are not all loaded");
+        let mut first = ModelLoad::new(front.status.metrics(&args.models[0]));
+        let mut second = ModelLoad::new(front.status.metrics(&args.models[1]));
+        first.set_loaded(true);
+        assert_eq!(probe(503)["status"], "not_ready");
+        second.set_loaded(true);
+        assert_eq!(probe(200), serde_json::json!({"status": "ready"}));
+        first.set_loaded(false);
+        assert_eq!(probe(503)["status"], "not_ready");
+        // A replacement is lazy, even if the launch requested preload.
+        let mut lazy = args.models[0].clone();
+        lazy.path = "/nonexistent/replacement".into();
+        front.status.configure(&[lazy], false, 1);
+        assert_eq!(probe(200)["status"], "ready");
+        front.status.configure(&[], false, 1);
+        assert_eq!(probe(503)["reason"], "no models configured");
+    }
+
+    #[test]
+    fn ready_route_accepts_configured_non_chat_models() {
+        for (enabled, flag) in [
+            (cfg!(feature = "stt"), "--stt-model"),
+            (cfg!(feature = "tts"), "--tts-model"),
+            (cfg!(feature = "embed"), "--embed-model"),
+        ] {
+            if !enabled {
+                continue;
+            }
+            for preload in [false, true] {
+                let mut values = vec![flag, "/nonexistent/modality", "--backend", "cpu"];
+                if preload {
+                    values.push("--preload");
+                }
+                let args = ServeArgs::parse(values.into_iter().map(String::from))
+                    .expect("invariant: compiled modality accepted");
+                let mut state = ServeState::new(&args);
+                let front = Front {
+                    status: state.status(),
+                    ..Front::new(Some("secret".into()), state.model_ids())
+                };
+                let request = HttpRequest {
+                    method: "GET".into(),
+                    path: "/ready".into(),
+                    endpoint: Route::Other,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+                for reload in [false, true] {
+                    if reload {
+                        state.set_models(&[]);
+                    }
+                    let mut wire = Vec::new();
+                    route_front(&mut wire, &front, &request)
+                        .expect("invariant: front route")
+                        .expect("invariant: readiness reply");
+                    assert_eq!(response_json(wire, 200)["status"], "ready", "{flag}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_route_requires_bearer_and_reports_shared_model_counters() {
+        use super::super::status::ModelLoad;
+        use std::sync::atomic::Ordering;
+
+        let directory = tempfile::tempdir().expect("invariant: temporary model");
+        std::fs::write(
+            directory.path().join("config.json"),
+            r#"{"model_type":"qwen4_moe"}"#,
+        )
+        .expect("invariant: config written");
+        let args = ServeArgs::parse([
+            "--model".into(),
+            format!("chat={}", directory.path().display()),
+        ])
+        .expect("invariant: valid args");
+        let state = ServeState::new(&args);
+        let front = Front {
+            status: state.status(),
+            ..Front::new(Some("secret".into()), state.model_ids())
+        };
+        let mut request = HttpRequest {
+            method: "GET".into(),
+            path: "/v1/status".into(),
+            endpoint: Route::Other,
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let get = |request: &HttpRequest, status| {
+            let mut wire = Vec::new();
+            route_front(&mut wire, &front, request)
+                .expect("invariant: front route")
+                .expect("invariant: status reply");
+            response_json(wire, status)
+        };
+        assert!(get(&request, 401).get("models").is_none());
+        request
+            .headers
+            .push(("authorization".into(), "Bearer wrong".into()));
+        get(&request, 401);
+        request.headers[0].1 = "Bearer secret".into();
+        let initial = get(&request, 200);
+        assert_eq!(initial["version"], env!("CARGO_PKG_VERSION"));
+        assert!(initial["uptime_seconds"].as_f64().is_some_and(|s| s >= 0.0));
+        assert_eq!(initial["models"][0]["id"], "chat");
+        assert_eq!(initial["models"][0]["family"], "qwen4");
+        assert_eq!(initial["models"][0]["loaded"], false);
+        assert_eq!(initial["models"][0]["engines"], 1);
+        assert_eq!(initial["models"][0]["counters"]["requests"], 0);
+        assert!(initial["models"][0]["speculation"].is_null());
+        assert!(initial["models"][0]["counters"]
+            .get("speculative")
+            .is_none());
+        assert!(initial["memory"].get("resident_bytes").is_some());
+        assert!(initial["memory"]["headroom_bytes"].is_u64());
+        assert!(!initial
+            .to_string()
+            .contains(&directory.path().display().to_string()));
+
+        let metrics = front.status.metrics(&args.models[0]);
+        let mut first = ModelLoad::new(metrics.clone());
+        let mut second = ModelLoad::new(metrics.clone());
+        first.set_loaded(true);
+        second.set_loaded(true);
+        drop(first);
+        metrics.record(
+            7,
+            3,
+            Some("dflash"),
+            Some(&saragossa::SpeculativeStats {
+                proposed: 4,
+                accepted: 2,
+                ..Default::default()
+            }),
+        );
+        metrics.record(5, 1, Some("ar"), None);
+        front.connections.store(3, Ordering::Relaxed);
+        front.waiting.store(2, Ordering::Relaxed);
+        let status = get(&request, 200);
+        assert_eq!(status["models"][0]["loaded"], true);
+        assert_eq!(status["models"][0]["speculation"], "ar");
+        assert_eq!(
+            status["models"][0]["counters"],
+            serde_json::json!({
+                "requests": 2, "prompt_tokens": 12, "generated_tokens": 4,
+                "speculative": {"proposed": 4, "accepted": 2},
+            })
+        );
+        assert_eq!(status["admission"]["connections"]["in_use"], 3);
+        assert_eq!(
+            status["admission"]["connections"]["max"],
+            saragossa::runtime_flags::serve_max_connections()
+        );
+        assert_eq!(status["admission"]["queue"]["depth"], 2);
+        assert_eq!(
+            status["admission"]["queue"]["max"],
+            saragossa::runtime_flags::serve_queue_depth()
+        );
+        drop(second);
+        assert_eq!(get(&request, 200)["models"][0]["loaded"], false);
     }
 
     #[test]
@@ -2597,9 +2830,13 @@ mod tests {
             matched_stop: None,
             usage: super::super::protocol::Usage::new(7, 3),
             prompt_tokens: 7,
-            reused_prefix_tokens: 0,
-            timings: saragossa::GenerationTimings::default(),
-            total: Duration::from_millis(1),
+            reused_prefix_tokens: 2,
+            timings: saragossa::GenerationTimings {
+                prefill: Duration::from_millis(5),
+                decode: Duration::from_millis(11),
+                decode_tokens: 2,
+            },
+            total: Duration::from_millis(19),
         };
         let frames = |include_usage: bool| -> Vec<serde_json::Value> {
             let mut bytes = Vec::new();
@@ -2619,6 +2856,7 @@ mod tests {
                 .expect("invariant: in-memory write");
             let response = String::from_utf8(bytes).expect("invariant: SSE UTF-8");
             assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(response.contains("x-saragossa-decode-ms: 0\r\n"));
             assert!(response.ends_with("data: [DONE]\n\n"));
             response
                 .split_once("\r\n\r\n")
@@ -2638,6 +2876,7 @@ mod tests {
         assert_eq!(with_usage[2]["choices"][0]["finish_reason"], "stop");
         for chunk in &with_usage[..3] {
             assert_eq!(chunk.get("usage"), Some(&serde_json::Value::Null));
+            assert!(chunk.get("timings").is_none());
             assert_eq!(chunk["id"], with_usage[3]["id"]);
             assert_eq!(chunk["created"], 42);
         }
@@ -2645,7 +2884,18 @@ mod tests {
         assert_eq!(with_usage[3]["choices"], serde_json::json!([]));
         assert_eq!(with_usage[3]["usage"]["prompt_tokens"], 7);
         assert_eq!(with_usage[3]["usage"]["completion_tokens"], 3);
+        assert_eq!(
+            with_usage[3]["timings"],
+            serde_json::json!({
+                "prefill_ms": 5, "decode_ms": 11, "total_ms": 19,
+                "prompt_tokens": 7, "generated_tokens": 3, "decode_tokens": 2,
+                "reused_prefix_tokens": 2,
+            })
+        );
         assert_eq!(frames(false).len(), 3);
+        assert!(frames(false)
+            .iter()
+            .all(|chunk| chunk.get("timings").is_none()));
         for chunk in [
             ChatCompletionChunk::role("m"),
             ChatCompletionChunk::content("m", "ok".into()),

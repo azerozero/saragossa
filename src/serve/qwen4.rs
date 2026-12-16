@@ -280,6 +280,10 @@ mod metal {
     }
 
     impl LoadedQwen4 {
+        pub(in crate::serve) fn is_loaded(&self) -> bool {
+            self.generator.is_some()
+        }
+
         pub(in crate::serve) fn load(
             directory: &Path,
             checkpoint: Qwen4ExpCheckpoint,

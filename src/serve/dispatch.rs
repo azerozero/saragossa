@@ -1,7 +1,7 @@
 //! I/O concurrency of `saragossa serve`.
 //!
 //! One accept thread hands each connection to a connection thread that reads
-//! the request and serves the static routes (`/health`, `/v1/models`). The rest
+//! the request and serves probes, status and model discovery without the engine. The rest
 //! goes through a bounded queue to the engine thread, sole owner of
 //! [`ServeState`]: inference stays serial, only the I/O is parallel,
 //! except for the opt-in batches (`SARAGOSSA_SERVE_BATCH=1`, see [`run_engine`]) that
@@ -42,11 +42,13 @@ use super::http::{
 use super::shared::{SttOrder, SttTicket};
 use super::state::ServeState;
 
-/// Context frozen at startup, read by the connection threads without touching
-/// the engine state.
+/// Connection-thread context; shared snapshots never borrow the engine state.
 pub(super) struct Front {
     pub(super) api_key: Option<String>,
     pub(super) model_ids: Vec<String>,
+    pub(super) status: Arc<super::status::Status>,
+    pub(super) connections: Arc<AtomicUsize>,
+    pub(super) waiting: Arc<AtomicUsize>,
     /// `/v1/responses` store, shared with the engines.
     pub(super) responses: Arc<super::responses::store::ResponseStore>,
     #[cfg(feature = "denoise")]
@@ -58,6 +60,9 @@ impl Front {
         Self {
             api_key,
             model_ids,
+            status: Arc::default(),
+            connections: Arc::default(),
+            waiting: Arc::default(),
             responses: Arc::default(),
             #[cfg(feature = "denoise")]
             enhance: super::enhance::EnhanceService::new(None),
@@ -254,12 +259,13 @@ where
     S: ServeStream,
     A: FnOnce(Dispatcher<S>) -> ServeResult<()> + Send + 'static,
 {
-    let front = Front {
+    let front = Arc::new(Front {
         responses: state.responses(),
+        status: state.status(),
         #[cfg(feature = "denoise")]
         enhance: super::enhance::EnhanceService::new(state.audio_mut().enhance_path()),
         ..front
-    };
+    });
     let queue_depth = serve_queue_depth();
     let (jobs, queue) = sync_channel(queue_depth);
     let (lanes, lane_workers) = spawn_lanes(state, queue_depth)?;
@@ -267,12 +273,12 @@ where
         state.serve_evictions_here();
     }
     let dispatcher = Dispatcher {
-        front: Arc::new(front),
+        front: Arc::clone(&front),
         jobs,
         lanes,
-        connections: Arc::new(AtomicUsize::new(0)),
+        connections: Arc::clone(&front.connections),
         inflight_bytes: Arc::new(AtomicUsize::new(0)),
-        waiting: Arc::new(AtomicUsize::new(0)),
+        waiting: Arc::clone(&front.waiting),
         limits: Arc::new(Limits {
             max_connections: serve_max_connections(),
             max_inflight_bytes: serve_max_inflight_bytes(),

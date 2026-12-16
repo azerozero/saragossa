@@ -115,6 +115,8 @@ mod responses;
 mod shared;
 #[cfg(feature = "serve")]
 mod state;
+#[cfg(feature = "serve")]
+mod status;
 pub(crate) mod streaming;
 #[cfg(feature = "stt")]
 #[cfg(feature = "serve")]
