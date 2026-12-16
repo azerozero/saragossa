@@ -1,6 +1,6 @@
-//! Direct chat REPL for `saragossa run`.
+//! Interactive and one-shot chat for `saragossa run`.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 use saragossa::{
@@ -13,7 +13,7 @@ use crate::serve::error::ServeError;
 use crate::serve::streaming::{CompletionStreamEvent, StreamingTextDetokenizer};
 use crate::{cli_error, load_decoder_with_runtime, next_value, CliResult, RuntimeKind};
 
-/// Starts the interactive REPL.
+/// Starts the interactive REPL or generates a single response.
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let raw: Vec<_> = args.into_iter().collect();
     if raw
@@ -31,6 +31,16 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     };
     resolved.install();
     saragossa::initialize_kernel_environment();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    // Read stdin before downloading or loading a model so input errors fail early.
+    let prompt = args
+        .prompt
+        .as_deref()
+        .map(|prompt| read_prompt(prompt, &mut reader))
+        .transpose()?;
     if let Some(rate) = args.max_tok_s {
         saragossa::set_decode_max_tokens_per_s(Some(rate));
     }
@@ -40,21 +50,42 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     crate::power_mode::spawn(args.power);
     let model_dir = hf_resolve::resolve_model(&args.model)?;
     eprintln!("saragossa run loading {}", model_dir.display());
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = io::BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
     if saragossa::olala_chat::is_olala_model_dir(&model_dir) {
         #[cfg(gpu_metal)]
         {
             let mut generator = olala::OlalaRepl::load(&model_dir, &args)?;
-            return run_repl_once(&mut reader, &mut writer, &mut generator);
+            return run_session(prompt.as_deref(), &mut reader, &mut writer, &mut generator);
         }
         #[cfg(not(gpu_metal))]
         return Err(cli_error("olala : backend Metal requis"));
     }
     let mut generator = ReplModel::load(&model_dir, &args)?;
-    run_repl_once(&mut reader, &mut writer, &mut generator)
+    run_session(prompt.as_deref(), &mut reader, &mut writer, &mut generator)
+}
+
+fn read_prompt(value: &str, reader: &mut impl Read) -> CliResult<String> {
+    if value != "-" {
+        return Ok(value.to_string());
+    }
+    let mut prompt = String::new();
+    reader.read_to_string(&mut prompt)?;
+    Ok(prompt)
+}
+
+fn run_session(
+    prompt: Option<&str>,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    generator: &mut impl ChatTurnGenerator,
+) -> CliResult<()> {
+    if let Some(prompt) = prompt {
+        let history = [ChatTemplateMessage::new("user", prompt)];
+        generator.generate_turn(&history, writer)?;
+        writer.flush()?;
+        Ok(())
+    } else {
+        run_repl_once(reader, writer, generator)
+    }
 }
 
 /// Olala REPL: resident Metal session, only the `final` channel is displayed
@@ -142,13 +173,22 @@ mod olala {
 
 fn print_run_help() {
     println!(
-        "Usage: saragossa run <path|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--profile NAME|FILE] [--set section.key=value]...\n\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile. Default max generated tokens: 512.\nCtrl-D quits the REPL. HF_TOKEN or HUGGING_FACE_HUB_TOKEN is required for gated models."
+        "Usage: saragossa run <path|org/repo> [--prompt TEXT|-] [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--profile NAME|FILE] [--set section.key=value]...\n\n\
+         --prompt generates one response, writes only generated text to stdout, and exits.\n\
+         --prompt - reads all of stdin. Errors go to stderr with a non-zero exit status.\n\
+         Without --prompt, opens the REPL; Ctrl-D quits.\n\
+         Use saragossa pull <org/repo> to download without loading.\n\
+         Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME.\n\
+         Profiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias.\n\
+         SARAGOSSA_CONFIG supplies the default profile. Default max generated tokens: 512.\n\
+         HF_TOKEN or HUGGING_FACE_HUB_TOKEN is required for gated models."
     );
 }
 
 #[derive(Debug)]
 struct RunArgs {
     model: String,
+    prompt: Option<String>,
     backend: RuntimeKind,
     max_tokens: usize,
     temperature: f32,
@@ -175,6 +215,7 @@ impl RunArgs {
     ) -> CliResult<Option<Self>> {
         let profile = &resolved.profile;
         let mut model: Option<String> = None;
+        let mut prompt = None;
         let mut backend = match profile.engine.backend.as_deref() {
             Some(value) => RuntimeKind::parse(value)?,
             None => RuntimeKind::default_backend(),
@@ -203,6 +244,7 @@ impl RunArgs {
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--help" | "-h" => return Ok(None),
+                "--prompt" => prompt = Some(next_value(&mut iter, "--prompt")?),
                 "--backend" | "--runtime" => {
                     backend = RuntimeKind::parse(&next_value(&mut iter, "--backend")?)?;
                 }
@@ -260,6 +302,9 @@ impl RunArgs {
         }
 
         let Some(model) = model else {
+            if prompt.is_some() {
+                return Err(cli_error("saragossa run --prompt requires a model"));
+            }
             return Ok(None);
         };
         if max_tokens == 0 {
@@ -275,6 +320,7 @@ impl RunArgs {
         }
         Ok(Some(Self {
             model,
+            prompt,
             backend,
             max_tokens,
             temperature,
@@ -308,6 +354,15 @@ where
     W: Write,
     G: ChatTurnGenerator,
 {
+    run_repl_with_errors(reader, writer, &mut io::stderr(), generator)
+}
+
+fn run_repl_with_errors(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    errors: &mut impl Write,
+    generator: &mut impl ChatTurnGenerator,
+) -> CliResult<()> {
     let mut history = Vec::new();
     let mut line = String::new();
     loop {
@@ -330,8 +385,8 @@ where
                 // session: print it and remove the user message left
                 // unanswered (otherwise the history would carry an unpaired turn).
                 history.pop();
-                writeln!(writer, "\nerreur: {error}")?;
-                writer.flush()?;
+                writeln!(errors, "\nerror: {error}")?;
+                errors.flush()?;
                 continue;
             }
         };
@@ -644,5 +699,143 @@ mod tests {
         assert_eq!(cli.max_tokens, 7);
         assert_eq!(cli.max_tok_s, Some(3.5));
         assert_eq!(cli.gpu_share, Some(50));
+    }
+
+    #[test]
+    fn run_args_parse_prompt_and_keep_repl_defaults() -> CliResult<()> {
+        for prompt in ["Hello world", "-", ""] {
+            let args = RunArgs::parse(["org/repo", "--prompt", prompt].map(String::from))?
+                .ok_or_else(|| cli_error("expected run arguments"))?;
+            assert_eq!(args.model, "org/repo");
+            assert_eq!(args.prompt.as_deref(), Some(prompt));
+            assert_eq!(args.max_tokens, 512);
+        }
+        let args = RunArgs::parse(["org/repo".to_string()])?
+            .ok_or_else(|| cli_error("expected run arguments"))?;
+        assert!(args.prompt.is_none());
+        let args = RunArgs::parse(
+            [
+                "--prompt",
+                "Hello",
+                "./model",
+                "--max-tokens",
+                "64",
+                "--backend",
+                "cpu",
+            ]
+            .map(String::from),
+        )?
+        .ok_or_else(|| cli_error("expected run arguments"))?;
+        assert_eq!(args.max_tokens, 64);
+        assert_eq!(args.backend, RuntimeKind::Cpu);
+        Ok(())
+    }
+
+    #[test]
+    fn run_args_reject_missing_prompt_or_model() {
+        for args in [
+            vec!["org/repo", "--prompt"],
+            vec!["--prompt", "Hello"],
+            vec!["org/repo", "other/model", "--prompt", "Hello"],
+        ] {
+            assert!(RunArgs::parse(args.into_iter().map(String::from)).is_err());
+        }
+    }
+
+    #[test]
+    fn prompt_reads_stdin_verbatim_only_for_dash() -> CliResult<()> {
+        let mut reader = Cursor::new(b"first line\nsecond line\n");
+        assert_eq!(read_prompt("literal", &mut reader)?, "literal");
+        assert_eq!(reader.position(), 0);
+        assert_eq!(read_prompt("-", &mut reader)?, "first line\nsecond line\n");
+        assert!(read_prompt("-", &mut Cursor::new([0xff])).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn one_shot_outputs_only_generated_text() -> CliResult<()> {
+        let mut reader = Cursor::new(b"unused\n");
+        let mut writer = Vec::new();
+        let mut generator = FakeGenerator::default();
+        run_session(
+            Some("Hello\nworld"),
+            &mut reader,
+            &mut writer,
+            &mut generator,
+        )?;
+        assert_eq!(String::from_utf8(writer)?, "réponse 1");
+        assert_eq!(reader.position(), 0);
+        assert_eq!(generator.prompts.len(), 1);
+        assert_eq!(generator.prompts[0].len(), 1);
+        assert_eq!(
+            generator.prompts[0][0].content.as_deref(),
+            Some("Hello\nworld")
+        );
+        Ok(())
+    }
+
+    struct FailsOnce {
+        failed: bool,
+        subsequent: FakeGenerator,
+    }
+
+    impl ChatTurnGenerator for FailsOnce {
+        fn generate_turn(
+            &mut self,
+            history: &[ChatTemplateMessage],
+            writer: &mut dyn Write,
+        ) -> CliResult<String> {
+            if !self.failed {
+                self.failed = true;
+                return Err(cli_error("generation failed"));
+            }
+            self.subsequent.generate_turn(history, writer)
+        }
+    }
+
+    #[test]
+    fn one_shot_propagates_generation_errors() {
+        let mut writer = Vec::new();
+        let mut generator = FailsOnce {
+            failed: false,
+            subsequent: FakeGenerator::default(),
+        };
+        let result = run_session(
+            Some("Hello"),
+            &mut Cursor::new(b""),
+            &mut writer,
+            &mut generator,
+        );
+        assert!(result.is_err_and(|error| error.to_string() == "generation failed"));
+        assert!(writer.is_empty());
+    }
+
+    #[test]
+    fn one_shot_propagates_stdout_errors() {
+        let mut reader = Cursor::new(b"");
+        let mut buffer = [];
+        let mut writer = Cursor::new(&mut buffer[..]);
+        let mut generator = FakeGenerator::default();
+        assert!(run_session(Some("Hello"), &mut reader, &mut writer, &mut generator).is_err());
+    }
+
+    #[test]
+    fn repl_reports_errors_separately_and_recovers() -> CliResult<()> {
+        let mut reader = Cursor::new(b"first\nsecond\n");
+        let mut writer = Vec::new();
+        let mut errors = Vec::new();
+        let mut generator = FailsOnce {
+            failed: false,
+            subsequent: FakeGenerator::default(),
+        };
+        run_repl_with_errors(&mut reader, &mut writer, &mut errors, &mut generator)?;
+        assert_eq!(String::from_utf8(errors)?, "\nerror: generation failed\n");
+        assert_eq!(String::from_utf8(writer)?, "> > réponse 1\n> ");
+        assert_eq!(generator.subsequent.prompts[0].len(), 1);
+        assert_eq!(
+            generator.subsequent.prompts[0][0].content.as_deref(),
+            Some("second")
+        );
+        Ok(())
     }
 }

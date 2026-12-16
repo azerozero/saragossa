@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use hf_hub::api::sync::{ApiBuilder, ApiError};
-use hf_hub::Cache;
+use hf_hub::{Cache, Repo, RepoType};
 
 use crate::{cli_error, next_value, CliResult};
 
@@ -35,6 +35,8 @@ pub(super) struct CachedModel {
 #[derive(Debug)]
 pub(super) enum HfResolveError {
     InvalidModelRef(String),
+    PathNotFound(PathBuf),
+    MissingPathHome,
     MissingHome,
     MissingRepoFile { repo: String, file: &'static str },
     MissingWeights(String),
@@ -50,6 +52,8 @@ impl Display for HfResolveError {
                 f,
                 "invalid model: {value}; expected an existing local path or an HF org/repo id"
             ),
+            Self::PathNotFound(path) => write!(f, "path not found: {}", path.display()),
+            Self::MissingPathHome => f.write_str("cannot expand ~: HOME is unavailable"),
             Self::MissingHome => f.write_str(
                 "Hugging Face cache not found: HF_HUB_CACHE/HF_HOME unset and HOME unavailable",
             ),
@@ -79,16 +83,94 @@ impl Error for HfResolveError {
     }
 }
 
+/// Download options; local paths do not use revision or cache settings.
+#[derive(Debug, Default)]
+pub(super) struct ResolveOptions {
+    pub(super) revision: Option<String>,
+    pub(super) cache_dir: Option<PathBuf>,
+}
+
+/// Classification is offline; local paths are validated when resolved.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ModelReference {
+    Local(PathBuf),
+    HuggingFace(String),
+}
+
+impl ModelReference {
+    pub(super) fn parse(value: &str) -> Result<Self, HfResolveError> {
+        let home = env::var_os("HOME").filter(|home| !home.is_empty());
+        Self::parse_with_home(value, home.as_deref().map(Path::new))
+    }
+
+    fn parse_with_home(value: &str, home: Option<&Path>) -> Result<Self, HfResolveError> {
+        if value.is_empty() {
+            return Err(HfResolveError::InvalidModelRef(value.to_string()));
+        }
+        let path = expand_home(value, home)?;
+        if local_path_exists(&path)? || is_local_path(value) || !is_hf_model_id(value) {
+            Ok(Self::Local(path))
+        } else {
+            Ok(Self::HuggingFace(value.to_string()))
+        }
+    }
+
+    pub(super) fn resolve(&self, options: &ResolveOptions) -> Result<PathBuf, HfResolveError> {
+        match self {
+            Self::Local(path) => {
+                if local_path_exists(path)? {
+                    Ok(path.clone())
+                } else {
+                    Err(HfResolveError::PathNotFound(path.clone()))
+                }
+            }
+            Self::HuggingFace(repo) => pull_hf_model(repo, options),
+        }
+    }
+}
+
+pub(super) fn expand_home(value: &str, home: Option<&Path>) -> Result<PathBuf, HfResolveError> {
+    if value == "~" {
+        Ok(home.ok_or(HfResolveError::MissingPathHome)?.to_path_buf())
+    } else if let Some(relative) = value.strip_prefix("~/") {
+        Ok(home
+            .ok_or(HfResolveError::MissingPathHome)?
+            .join(relative.trim_start_matches('/')))
+    } else {
+        Ok(PathBuf::from(value))
+    }
+}
+
+fn is_local_path(value: &str) -> bool {
+    value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with('/')
+        || value.starts_with('~')
+}
+
+fn local_path_exists(path: &Path) -> Result<bool, HfResolveError> {
+    path.try_exists().map_err(|source| HfResolveError::Io {
+        context: format!("checking local model {}", path.display()),
+        source,
+    })
+}
+
 /// Resolves a local model or downloads a missing HF repo.
 pub(super) fn resolve_model(value: &str) -> Result<PathBuf, HfResolveError> {
-    let path = PathBuf::from(value);
-    if path.exists() {
-        return Ok(path);
-    }
-    if !is_hf_model_id(value) {
-        return Err(HfResolveError::InvalidModelRef(value.to_string()));
-    }
-    pull_hf_model(value)
+    ModelReference::parse(value)?.resolve(&ResolveOptions::default())
+}
+
+/// Downloads without loading weights and reports the snapshot's logical size.
+pub(super) fn pull_model(
+    value: &str,
+    options: &ResolveOptions,
+) -> Result<CachedModel, HfResolveError> {
+    let snapshot = ModelReference::parse(value)?.resolve(options)?;
+    Ok(CachedModel {
+        id: value.to_string(),
+        size_bytes: dir_size_following_links(&snapshot)?,
+        snapshot,
+    })
 }
 
 /// Sous-commande `saragossa list`.
@@ -139,8 +221,11 @@ fn print_list_help() {
     );
 }
 
-fn pull_hf_model(repo_id: &str) -> Result<PathBuf, HfResolveError> {
-    let cache_dir = hf_cache_dir_from_env()?;
+fn pull_hf_model(repo_id: &str, options: &ResolveOptions) -> Result<PathBuf, HfResolveError> {
+    let cache_dir = match &options.cache_dir {
+        Some(path) => path.clone(),
+        None => hf_cache_dir_from_env()?,
+    };
     let cache = Cache::new(cache_dir);
     let mut builder = ApiBuilder::from_cache(cache).with_progress(true);
     if let Ok(endpoint) = env::var("HF_ENDPOINT") {
@@ -152,10 +237,15 @@ fn pull_hf_model(repo_id: &str) -> Result<PathBuf, HfResolveError> {
         builder = builder.with_token(Some(token));
     }
     let api = builder.build().map_err(|source| HfResolveError::Api {
-        context: "initialisation API Hugging Face".to_string(),
+        context: "initializing Hugging Face API".to_string(),
         source,
     })?;
-    let repo = api.model(repo_id.to_string());
+    let revision = options.revision.as_deref().unwrap_or("main");
+    let repo = api.repo(Repo::with_revision(
+        repo_id.to_string(),
+        RepoType::Model,
+        revision.to_string(),
+    ));
     let info = repo
         .info()
         .map_err(|source| map_hf_error(repo_id, "reading HF repo metadata", source))?;
@@ -167,7 +257,7 @@ fn pull_hf_model(repo_id: &str) -> Result<PathBuf, HfResolveError> {
     let files = files_to_download(repo_id, &sibling_names)?;
     let mut snapshot = None;
     for file in files {
-        eprintln!("saragossa pull {repo_id}/{file}");
+        eprintln!("saragossa pull {repo_id} --revision {revision}: {file}");
         let path = repo
             .get(&file)
             .map_err(|source| map_hf_error(repo_id, format!("downloading {file}"), source))?;
@@ -215,7 +305,7 @@ fn env_token(name: &str) -> Option<String> {
 
 /// Tells whether the reference looks like a Hugging Face `org/repo` id.
 pub(super) fn is_hf_model_id(value: &str) -> bool {
-    if value.contains("://") || value.contains('\\') || value.starts_with('/') {
+    if value.contains("://") || value.contains('\\') || is_local_path(value) {
         return false;
     }
     let parts = value.split('/').collect::<Vec<_>>();
@@ -228,6 +318,9 @@ pub(super) fn is_hf_model_id(value: &str) -> bool {
             && *part != ".."
             && !part.starts_with('.')
             && !part.ends_with('.')
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     })
 }
 
@@ -452,6 +545,133 @@ mod tests {
         assert!(!is_hf_model_id("/models/Qwen3-4B"));
         assert!(!is_hf_model_id("org/repo/extra"));
         assert!(!is_hf_model_id("https://huggingface.co/org/repo"));
+        assert!(!is_hf_model_id("./repo"));
+        assert!(!is_hf_model_id("../repo"));
+        assert!(!is_hf_model_id("~/repo"));
+        assert!(!is_hf_model_id("~user/repo"));
+    }
+
+    #[test]
+    fn classifies_remote_reference_without_network() -> CliResult<()> {
+        assert_eq!(
+            ModelReference::parse("saragossa-test-org/nonexistent-model")?,
+            ModelReference::HuggingFace("saragossa-test-org/nonexistent-model".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_relative_path_wins_over_hf_id() -> CliResult<()> {
+        let temp = tempfile::Builder::new()
+            .prefix("model-reference-")
+            .tempdir_in(".")?;
+        let namespace = temp
+            .path()
+            .file_name()
+            .ok_or_else(|| cli_error("test directory has no name"))?;
+        let relative = PathBuf::from(namespace).join("repo");
+        fs::create_dir(&relative)?;
+        let value = relative
+            .to_str()
+            .ok_or_else(|| cli_error("test path is not UTF-8"))?;
+        assert!(is_hf_model_id(value));
+        assert_eq!(
+            ModelReference::parse(value)?,
+            ModelReference::Local(relative.clone())
+        );
+        assert_eq!(resolve_model(value)?, relative);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_explicit_paths_never_resolve_as_hf_ids() -> CliResult<()> {
+        let temp = tempfile::tempdir()?;
+        let absolute = temp.path().join("missing").to_string_lossy().into_owned();
+        for value in [
+            "./saragossa-test-missing/model",
+            "../saragossa-test-missing/model",
+            absolute.as_str(),
+            "~/missing",
+            "~saragossa-test-missing/model",
+        ] {
+            let reference = ModelReference::parse_with_home(value, Some(temp.path()))?;
+            assert!(matches!(reference, ModelReference::Local(_)), "{value}");
+            let result = reference.resolve(&ResolveOptions::default());
+            assert!(
+                matches!(result, Err(HfResolveError::PathNotFound(_))),
+                "{value}"
+            );
+            assert!(result
+                .expect_err("invariant: missing path")
+                .to_string()
+                .contains("path not found"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn expands_home_without_changing_the_environment() -> CliResult<()> {
+        let temp = tempfile::tempdir()?;
+        let model = temp.path().join("model");
+        fs::create_dir(&model)?;
+        let reference = ModelReference::parse_with_home("~/model", Some(temp.path()))?;
+        assert_eq!(reference.resolve(&ResolveOptions::default())?, model);
+        assert_eq!(
+            ModelReference::parse_with_home("~", Some(temp.path()))?,
+            ModelReference::Local(temp.path().to_path_buf())
+        );
+        assert!(matches!(
+            ModelReference::parse_with_home("~/model", None),
+            Err(HfResolveError::MissingPathHome)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn redundant_separators_after_tilde_stay_under_home() -> CliResult<()> {
+        let temp = tempfile::tempdir()?;
+        let model = temp.path().join("models/chat");
+        fs::create_dir_all(&model)?;
+        for value in ["~//models/chat", "~///models/chat"] {
+            let reference = ModelReference::parse_with_home(value, Some(temp.path()))?;
+            assert_eq!(reference, ModelReference::Local(model.clone()));
+            assert_eq!(reference.resolve(&ResolveOptions::default())?, model);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pull_local_directory_reports_size_without_model_loading() -> CliResult<()> {
+        let temp = tempfile::tempdir()?;
+        // Deliberately not a loadable model: pulling only inspects files.
+        fs::write(temp.path().join("config.json"), b"{}")?;
+        fs::write(temp.path().join("model.safetensors"), b"weights")?;
+        let value = temp
+            .path()
+            .to_str()
+            .ok_or_else(|| cli_error("test path is not UTF-8"))?;
+        let model = pull_model(value, &ResolveOptions::default())?;
+        assert_eq!(model.snapshot, temp.path());
+        assert_eq!(model.size_bytes, 9);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_counts_snapshot_symlink_targets() -> CliResult<()> {
+        let temp = tempfile::tempdir()?;
+        let snapshot = temp.path().join("snapshot");
+        fs::create_dir(&snapshot)?;
+        fs::write(temp.path().join("blob"), b"weights")?;
+        std::os::unix::fs::symlink("../blob", snapshot.join("model.safetensors"))?;
+        let model = pull_model(
+            snapshot
+                .to_str()
+                .ok_or_else(|| cli_error("test path is not UTF-8"))?,
+            &ResolveOptions::default(),
+        )?;
+        assert_eq!(model.size_bytes, 7);
+        Ok(())
     }
 
     #[test]

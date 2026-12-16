@@ -33,10 +33,20 @@ pub(super) fn select_if_missing(args: &mut ServeArgs) -> ServeResult<()> {
     args.add_model(model)
 }
 
-/// Resolves bare HF references and logs each registration.
+/// Resolves local paths and HF references and logs each registration.
 pub(super) fn resolve_models(args: &mut ServeArgs) -> ServeResult<()> {
     for model in &mut args.models {
         let Some(repo) = model.hf_repo.take() else {
+            // NOTE: models load lazily, so a missing local path stays registered
+            // (it may appear before the first request); `~` is still expanded.
+            model.path = match hf_resolve::ModelReference::Local(model.path.clone())
+                .resolve(&hf_resolve::ResolveOptions::default())
+            {
+                Err(hf_resolve::HfResolveError::PathNotFound(path)) => path,
+                other => other.map_err(|error| {
+                    ServeError::args(format!("resolving model {}: {error}", model.id))
+                })?,
+            };
             eprintln!(
                 "saragossa serve model registered alias={} path={} source=local",
                 model.id,
@@ -231,5 +241,17 @@ mod tests {
         assert!(message.contains("org/alpha (/cache/alpha)"));
         assert!(message.contains("--model models/Qwen3.6-27B-greedy36"));
         assert!(message.contains("--model Qwen/Qwen3-4B"));
+    }
+
+    #[test]
+    fn missing_explicit_local_path_stays_registered_for_lazy_loading() -> ServeResult<()> {
+        let temp = tempfile::tempdir()?;
+        let missing = temp.path().join("missing");
+        let mut args =
+            ServeArgs::parse(["--model".to_string(), format!("chat={}", missing.display())])?;
+        resolve_models(&mut args)?;
+        assert_eq!(args.models[0].path, missing);
+        assert!(args.models[0].hf_repo.is_none());
+        Ok(())
     }
 }

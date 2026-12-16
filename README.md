@@ -44,18 +44,32 @@ xcodebuild -downloadComponent MetalToolchain
 ## Quick start
 
 ```sh
-# Start an interactive chat, downloading the HF model if it is missing.
-saragossa run mlx-community/Qwen3-4B-4bit
+# Download without loading the model; print its snapshot path and total size.
+saragossa pull mlx-community/Qwen3-4B-4bit
 
-# List the models already present in the local Hugging Face cache.
-saragossa list
+# Generate one response and exit; stdout contains only the generated text.
+saragossa run mlx-community/Qwen3-4B-4bit --prompt "Say hello in one sentence."
 
-# Serve it on the default Unix socket; send a request from a second terminal.
-saragossa serve --model mlx-community/Qwen3-4B-4bit
+# Serve it on the default Unix socket with the alias "chat".
+saragossa serve --model chat=mlx-community/Qwen3-4B-4bit
+```
+
+Send a request from a second terminal:
+
+```sh
 curl --unix-socket /tmp/saragossa-serve.sock http://localhost/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen3-4B-4bit","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"model":"chat","messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+Use `--prompt -` to read a prompt from stdin. Omit `--prompt` for interactive
+chat; Ctrl-D exits. Generation errors go to stderr, and one-shot failures exit
+with a non-zero status. `saragossa list` shows cached snapshots.
+
+`pull` accepts `--revision REV` (branch, tag or commit) and `--cache-dir DIR`.
+To use that exact revision or a custom cache with `run` or `serve`, pass the
+snapshot path printed by `pull`. All three commands accept existing local paths.
+Paths beginning with `./`, `../`, `/` or `~` must exist; `~/` expands `HOME`.
 
 For gated models (Gemma, for instance) accept the license on the model's Hugging
 Face page first, then export `HF_TOKEN`.
