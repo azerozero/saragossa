@@ -638,8 +638,14 @@ pub(super) fn config_from_entry(entry: &ModelEntry) -> ServeResult<ServeModelCon
 }
 
 fn model_registration(id: String, value: &str) -> ServeResult<ServeModelConfig> {
-    let reference = hf_resolve::ModelReference::parse(value)
-        .map_err(|error| ServeError::args(format!("--model {id}: {error}")))?;
+    // NOTE: serve registers models lazily and reloads them on SIGHUP, so a local
+    // path may appear after startup; only run/pull reject a missing path up front.
+    let reference = match hf_resolve::ModelReference::parse(value) {
+        Err(hf_resolve::HfResolveError::PathNotFound(path)) => {
+            hf_resolve::ModelReference::Local(path)
+        }
+        other => other.map_err(|error| ServeError::args(format!("--model {id}: {error}")))?,
+    };
     let (path, hf_repo) = match reference {
         hf_resolve::ModelReference::Local(path) => (path, None),
         hf_resolve::ModelReference::HuggingFace(repo) => (PathBuf::from(&repo), Some(repo)),
