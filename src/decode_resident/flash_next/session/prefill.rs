@@ -16,8 +16,8 @@ use super::super::attention::{
 use super::super::encoders::{Brick, Encoders};
 use super::super::hc::{
     encode_hc_combine_norm_rows, encode_hc_combine_rows_contig, encode_hc_mix_rows_contig,
-    encode_hc_mix_rows_contig_fast, hc_combine_norm_supported, HcRowsScratch, HcWeights,
-    DOWN_CHUNKS, INJECT_CHUNKS,
+    encode_hc_mix_rows_contig_fast, hc_bf16_mirror_bytes, hc_combine_norm_supported, HcRowsScratch,
+    HcWeights, DOWN_CHUNKS, INJECT_CHUNKS,
 };
 use super::super::ple::{
     encode_ple_at, encode_ple_rows, stage_rows, stage_rows_batch, PleRowsScratch,
@@ -197,6 +197,11 @@ impl RowBuffers {
             .sum::<u64>()
             + self.qsa_rows.allocated_bytes()
             + self.ple.as_ref().map_or(0, PleRowsScratch::allocated_bytes)
+            + self
+                .hc
+                .normed_bf16
+                .as_ref()
+                .map_or(0, |buffer| buffer.length())
     }
 }
 
@@ -213,6 +218,7 @@ impl FlashNextSession {
         if rows < 2 || !crate::runtime_flags::qwen4_prefill_fast() {
             return Ok(base);
         }
+        base = base.saturating_add(hc_bf16_mirror_bytes(self.hc_dims, rows));
         base = base.saturating_add(PleRowsScratch::bytes(
             rows,
             self.hc_dims,
@@ -347,6 +353,14 @@ impl FlashNextSession {
         let mut buffers = self.row_buffers(rows);
         if rows >= 2 && crate::runtime_flags::qwen4_prefill_fast() {
             self.kernels.prepare_fast_prefill(self.executor.device())?;
+            let mirror_bytes = hc_bf16_mirror_bytes(self.hc_dims, rows);
+            if mirror_bytes > 0 {
+                buffers.hc.normed_bf16 = Some(
+                    self.executor
+                        .device()
+                        .new_buffer(mirror_bytes, MTLResourceOptions::StorageModePrivate),
+                );
+            }
             buffers.ple = Some(PleRowsScratch::new(
                 &self.executor,
                 rows,
@@ -369,6 +383,7 @@ impl FlashNextSession {
             ],
             hc: HcRowsScratch {
                 normed: zeros(&self.executor, rows * width),
+                normed_bf16: None,
                 low: zeros(&self.executor, rows * c.hc_lowrank),
                 up: zeros(&self.executor, rows * width),
                 inject: zeros(&self.executor, rows * c.hc_count * INJECT_CHUNKS),

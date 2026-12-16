@@ -43,6 +43,7 @@ fn compare(got: &[f32], expected: &[f32], exact: bool, label: &str) {
 fn row_scratch(executor: &MetalExecutor, rows: usize, dims: HcDims) -> HcRowsScratch {
     HcRowsScratch {
         normed: zeros(executor, rows * dims.width()),
+        normed_bf16: None,
         low: zeros(executor, rows * dims.lowrank),
         up: zeros(executor, rows * dims.width()),
         inject: zeros(executor, rows * dims.hc * INJECT_CHUNKS),

@@ -344,6 +344,8 @@ pub(crate) fn encode_hc_combine_rows(
 pub(crate) struct HcRowsScratch {
     /// `[rows, width]`.
     pub(crate) normed: Buffer,
+    /// Optional bf16 mirror, owned by the row batch through down and injection.
+    pub(crate) normed_bf16: Option<Buffer>,
     /// `[rows, lowrank]` (SiLU output, input of the up projection).
     pub(crate) low: Buffer,
     /// `[rows, width]`.
@@ -352,6 +354,75 @@ pub(crate) struct HcRowsScratch {
     pub(crate) inject: Buffer,
     /// `[rows, lowrank·DOWN_CHUNKS]` (`[rows, lowrank]` without split-K).
     pub(crate) down_partial: Buffer,
+}
+
+/// Extra row storage for the Qwen4-35B FAST norm epilogues. The same predicate
+/// drives the memory guard and allocation; exact/verify row buffers omit it.
+pub(crate) fn hc_bf16_mirror_bytes(dims: HcDims, rows: usize) -> u64 {
+    if dims.hidden != 2048 || dims.hc != 4 || !crate::runtime_flags::qwen4_hc_bf16_mirror() {
+        return 0;
+    }
+    rows.checked_mul(8192)
+        .filter(|&n| n <= u32::MAX as usize)
+        .map_or(0, |n| n as u64 * 2)
+}
+
+impl HcRowsScratch {
+    fn bf16_mirror(
+        &self,
+        kernels: &FlashNextKernels,
+        dims: HcDims,
+        rows: usize,
+    ) -> Option<&Buffer> {
+        if crate::metal_backend::verify_strict_active() {
+            return None;
+        }
+        let bytes = hc_bf16_mirror_bytes(dims, rows);
+        let pipeline = &kernels.fast_prefill().ok()?.hc_norm_mirror_rows;
+        self.normed_bf16.as_ref().filter(|buffer| {
+            bytes > 0
+                && buffer.length() >= bytes
+                && pipeline.thread_execution_width() == 32
+                && pipeline.max_total_threads_per_threadgroup() >= 1024
+        })
+    }
+}
+
+/// Standalone row norm, optionally producing the shared bf16 input with the
+/// same reduction as the exact kernel. The mirror must span `[rows,width]`.
+#[expect(clippy::too_many_arguments, reason = "explicit norm buffers and shape")]
+pub(crate) fn encode_hc_norm_rows(
+    kernels: &FlashNextKernels,
+    encoder: &ComputeCommandEncoderRef,
+    norm: &BufferRef,
+    scratch: &HcRowsScratch,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    mirror: Option<&BufferRef>,
+) -> Result<()> {
+    let pipeline = if mirror.is_some() {
+        &kernels.fast_prefill()?.hc_norm_mirror_rows
+    } else {
+        &kernels.rms_norm_1p_groups_rows
+    };
+    encoder.set_compute_pipeline_state(pipeline);
+    encoder.set_buffer(0, Some(h), 0);
+    encoder.set_buffer(1, Some(norm), 0);
+    encoder.set_buffer(2, Some(&scratch.normed), 0);
+    set_value(encoder, 3, &(dims.hidden as u32));
+    set_value(encoder, 4, &dims.eps);
+    set_value(encoder, 5, &(dims.width() as u32));
+    if let Some(mirror) = mirror {
+        encoder.set_buffer(6, Some(mirror), 0);
+    }
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(
+        MTLSize::new(dims.hc as u64, rows as u64, 1),
+        MTLSize::new(1024, 1, 1),
+    );
+    post_dispatch_barrier(encoder);
+    Ok(())
 }
 
 /// [`encode_hc_mix_rows`] on contiguous rows: `h` is `[rows, width]`, `x`
@@ -462,19 +533,24 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     };
     let width = dims.width();
     let grid = |x: usize, y: usize, z: usize| MTLSize::new(x as u64, y as u64, z as u64);
+    let mirror = if fast_norm_ready.is_some() {
+        scratch.bf16_mirror(kernels, dims, rows)
+    } else {
+        None
+    };
     let encoder = if fast_norm_ready != Some(true) {
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
-        encoder.set_compute_pipeline_state(&kernels.rms_norm_1p_groups_rows);
-        encoder.set_buffer(0, Some(h), 0);
-        encoder.set_buffer(1, Some(&weights.norm), 0);
-        encoder.set_buffer(2, Some(&scratch.normed), 0);
-        set_value(encoder, 3, &(dims.hidden as u32));
-        set_value(encoder, 4, &dims.eps);
-        set_value(encoder, 5, &(width as u32));
-        crate::metal_backend::profile_dispatch();
-        encoder.dispatch_thread_groups(grid(dims.hc, rows, 1), MTLSize::new(1024, 1, 1));
-        post_dispatch_barrier(encoder);
+        encode_hc_norm_rows(
+            kernels,
+            encoder,
+            &weights.norm,
+            scratch,
+            dims,
+            rows,
+            h,
+            mirror.map(|buffer| &**buffer),
+        )?;
         encoder
     } else {
         encoder
@@ -484,7 +560,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     // one barrier; keep that dispatch group intact when profiling.
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
-    let mut normed = LinearNaxInput::new(&scratch.normed, rows, width);
+    let mut normed = LinearNaxInput::with_bf16(&scratch.normed, rows, width, mirror);
     let down_chunks = if executor.encode_linear_by_quant_shape_prepared(
         encoder,
         &mut normed,
@@ -743,6 +819,13 @@ pub(crate) fn encode_hc_combine_norm_rows(
     encoder.set_buffer(5, Some(next_norm.unwrap_or(h)), 0);
     encoder.set_buffer(6, Some(&scratch.normed), 0);
     set_value(encoder, 7, &dims.eps);
+    let mirror = next_norm.and_then(|_| scratch.bf16_mirror(kernels, dims, rows));
+    encoder.set_buffer(
+        8,
+        Some(mirror.map_or(&*scratch.normed, |buffer| &**buffer)),
+        0,
+    );
+    set_value(encoder, 9, &u32::from(mirror.is_some()));
     crate::metal_backend::profile_dispatch();
     encoder.dispatch_thread_groups(
         MTLSize::new(dims.hc as u64, rows as u64, 1),

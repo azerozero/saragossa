@@ -60,6 +60,8 @@ kernel void flash_next_hc_combine_norm_rows_f32(
     device const float* norm [[buffer(5)]],
     device float* normed [[buffer(6)]],
     constant float& eps [[buffer(7)]],
+    device bfloat* mirror [[buffer(8)]],
+    constant uint& write_mirror [[buffer(9)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
@@ -91,7 +93,44 @@ kernel void flash_next_hc_combine_norm_rows_f32(
     const float total = simd_sum(lane < 32u ? sums[lane] : 0.0f);
     const float inv = 1.0f / sqrt(total / float(hidden) + eps);
     for (uint col = tid; col < hidden; col += 1024u) {
-        normed[base + col] = (values[col / 1024u] * inv) * (1.0f + norm[tg.x * hidden + col]);
+        const float v = (values[col / 1024u] * inv) * (1.0f + norm[tg.x * hidden + col]);
+        normed[base + col] = v;
+        // Same native bfloat cast as f32_to_bf16, with no residual rounding.
+        if (write_mirror != 0u) mirror[base + col] = bfloat(v);
+    }
+}
+
+// Standalone HC norm before the first site or after a PLE boundary. Retain
+// the reference 1024-thread reduction and scalar operation order.
+kernel void flash_next_hc_norm_mirror_rows_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& group [[buffer(3)]],
+    constant float& eps [[buffer(4)]],
+    constant uint& stride [[buffer(5)]],
+    device bfloat* mirror [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup float partial[32];
+    const uint base = tg.y * stride + tg.x * group;
+    float ss = 0.0f;
+    for (uint col = tid; col < group; col += 1024u) {
+        const float v = x[base + col];
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) partial[simd] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = simd_sum(lane < 32u ? partial[lane] : 0.0f);
+    const float inv = 1.0f / sqrt(total / float(group) + eps);
+    for (uint col = tid; col < group; col += 1024u) {
+        const float v = (x[base + col] * inv) * (1.0f + w[tg.x * group + col]);
+        out[base + col] = v;
+        mirror[base + col] = bfloat(v);
     }
 }
 
