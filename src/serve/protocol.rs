@@ -899,6 +899,8 @@ pub(super) struct ChatCompletionChunk {
     choices: Vec<ChatChoice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<Option<Usage>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timings: Option<serde_json::Value>,
 }
 
 impl ChatCompletionChunk {
@@ -912,6 +914,12 @@ impl ChatCompletionChunk {
     pub(super) fn with_identity(mut self, id: &str, created: u64) -> Self {
         id.clone_into(&mut self.id);
         self.created = created;
+        self
+    }
+
+    /// Final diagnostics are available only after decoding ends.
+    pub(super) fn with_timings(mut self, timings: serde_json::Value) -> Self {
+        self.timings = Some(timings);
         self
     }
 
@@ -932,6 +940,7 @@ impl ChatCompletionChunk {
             model: model.to_string(),
             choices: Vec::new(),
             usage: Some(Some(usage)),
+            timings: None,
         }
     }
 
@@ -1010,6 +1019,7 @@ impl ChatCompletionChunk {
                 finish_reason: Some(finish_reason.to_string()),
             }],
             usage: None,
+            timings: None,
         }
     }
 
@@ -1027,6 +1037,7 @@ impl ChatCompletionChunk {
                 finish_reason,
             }],
             usage: None,
+            timings: None,
         }
     }
 }

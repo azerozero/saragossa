@@ -253,6 +253,7 @@ mod tests {
         .expect("chargement");
         let loaded = LoadedModel {
             id: "local".into(),
+            metrics: std::sync::Arc::default(),
             llm: std::sync::Arc::new(llm),
             json_token_catalog: std::sync::OnceLock::new(),
             schema_token_catalog: std::sync::OnceLock::new(),

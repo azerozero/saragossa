@@ -48,6 +48,7 @@ impl ServeState {
                 self.args.max_tokens_cap,
             )?;
             self.models[index].qwen4 = Some(Box::new(loaded));
+            self.models[index].status.set_loaded(true);
             eprintln!(
                 "saragossa serve loaded model={} family=qwen4 in_ms={}",
                 self.models[index].id,
@@ -80,11 +81,26 @@ impl ServeState {
         self.ensure_loaded_index(index)?;
         self.clock = self.clock.saturating_add(1);
         self.models[index].last_used = self.clock;
-        let completion = self.models[index]
+        let loaded = self.models[index]
             .qwen4
             .as_mut()
-            .ok_or_else(|| ServeError::args("Qwen4 model missing after loading"))?
-            .complete(request, max_tokens, on_event)?;
+            .ok_or_else(|| ServeError::args("Qwen4 model missing after loading"))?;
+        let result = loaded.complete(request, max_tokens, on_event);
+        let is_loaded = loaded.is_loaded();
+        self.models[index].status.set_loaded(is_loaded);
+        let completion = result?;
+        // Flash-Next does not return proposed/accepted counts to the serve adapter.
+        let path = (max_tokens > 0).then_some(if request.temperature.unwrap_or(0.0) == 0.0 {
+            "mtp"
+        } else {
+            "ar"
+        });
+        self.models[index].status.metrics.record(
+            completion.prompt_tokens,
+            completion.usage.completion_tokens(),
+            path,
+            None,
+        );
         self.enforce_memory_budget(0, Some(index))?;
         Ok(completion)
     }

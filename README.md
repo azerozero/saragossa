@@ -111,6 +111,8 @@ the **single-user latency × Apple Silicon** quadrant:
 | Endpoint | Purpose |
 |---|---|
 | `GET /health` | Liveness probe |
+| `GET /ready` | Unauthenticated readiness probe: 200 when configured models are ready, otherwise 503 with a JSON reason |
+| `GET /v1/status` | Authenticated version, uptime, model load state and counters, memory and admission snapshot |
 | `GET /v1/models`, `GET /v1/models/{id}` | Served models |
 | `POST /v1/chat/completions` | OpenAI-compatible chat (SSE or not), `response_format`: `json_object`, `json_schema`, `logprobs` / `top_logprobs` |
 | `POST /v1/completions` | Legacy Completions, scoring only (`echo: true`, `max_tokens: 0`): per-token logprobs and perplexity |
@@ -128,6 +130,20 @@ the **single-user latency × Apple Silicon** quadrant:
 | `POST /v1/decide` | Decision model, `Decider.decide` body (opt-in `--decide-model`) |
 | `POST /v1/systemone` | Clef decision model, SystemOne body (opt-in `--systemone-model`) |
 | `GET /v1/realtime` | Voice loop over WebSocket, OpenAI Realtime GA subset: `audio/pcm` in (16/24 kHz) and out (24 kHz), `server_vad`, barge-in (needs `--model`, `--stt-model`, `--tts-model` and the `ws`, `stt`, `tts` features) |
+
+`/ready` and `/v1/status` stay available during inference. Readiness requires at
+least one configured `--model` alias and all models requested with `--preload`
+to be loaded; lazy aliases count as ready without loading their weights.
+`/v1/status` uses the same API key as `/v1/models`. Each model reports its `id`,
+`family` (`qwen4` for Flash-Next), `loaded` state across engines, configured
+`engines`, and the last observed `speculation` path (`ar`, `mtp`, or `dflash`;
+null until known). Its `counters` accumulate finished generations (`requests`,
+`prompt_tokens`, `generated_tokens`) and `speculative.proposed`/`accepted` when
+the adapter returns them. Audio and scoring requests are not counted. Counters
+survive eviction but reset on restart or alias replacement. Memory reports the
+existing process footprint as `resident_bytes` (null when unavailable) and the
+configured `headroom_bytes`; admission reports `connections.in_use`/`max` and
+`queue.depth`/`max`. These are snapshots, not reservations for a future request.
 
 ## Design principles
 
@@ -500,6 +516,10 @@ reproducible.
   chunk with `"choices": []` and `usage` precedes `data: [DONE]`; all preceding
   chunks carry `"usage": null`. Null or empty options are tolerated, including
   `include_usage: null`; options are ignored for non-streaming requests.
+  The final usage chunk also carries `timings`: `prefill_ms`, `decode_ms`,
+  `total_ms`, `prompt_tokens`, `generated_tokens`, `decode_tokens`, and
+  `reused_prefix_tokens`. These are final measurements; streaming response
+  headers describe the start of the stream and retain zero decode placeholders.
 - `min_p`, `presence_penalty`, `frequency_penalty` and `repetition_penalty`
   are not implemented: only their neutral value (`0`, `0`, `0`, `1`) is
   accepted, anything else returns HTTP 400 `invalid_request_error` (permanent

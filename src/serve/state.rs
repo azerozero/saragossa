@@ -37,6 +37,7 @@ use super::error::{ServeError, ServeResult};
 use super::mtp;
 use super::protocol::{ChatCompletionRequest, LogprobEntry, ResponseFormatMode, Usage};
 use super::shared::EngineShared;
+use super::status::{ModelLoad, ModelMetrics, Status};
 use super::streaming::{
     CompletionSink, CompletionStreamEvent, StreamTerminalError, StreamingCompletionStart,
     StreamingTextDetokenizer, TextStop,
@@ -72,6 +73,19 @@ pub(super) struct ServedCompletion {
 }
 
 impl ServedCompletion {
+    /// Final SSE diagnostics, alongside the optional OpenAI usage chunk.
+    pub(super) fn final_timings(&self) -> serde_json::Value {
+        serde_json::json!({
+            "prefill_ms": self.timings.prefill.as_millis(),
+            "decode_ms": self.timings.decode.as_millis(),
+            "total_ms": self.total.as_millis(),
+            "prompt_tokens": self.prompt_tokens,
+            "generated_tokens": self.usage.completion_tokens(),
+            "decode_tokens": self.timings.decode_tokens,
+            "reused_prefix_tokens": self.reused_prefix_tokens,
+        })
+    }
+
     /// Returns the non-standard diagnostic headers.
     pub(super) fn metric_headers(&self) -> Vec<(&'static str, String)> {
         vec![
@@ -165,6 +179,9 @@ impl ServeState {
     /// Builds the state of one engine on the calling thread, its weights coming
     /// from the `shared` registry common to all engines.
     pub(super) fn with_shared(args: &ServeArgs, shared: EngineShared) -> Self {
+        shared
+            .status
+            .configure(&args.models, args.preload, args.engines);
         Self::for_engine(Arc::new(args.clone()), shared)
     }
 
@@ -177,7 +194,9 @@ impl ServeState {
             models: args
                 .models
                 .iter()
-                .map(|model| ModelSlot::new(model, args.backend))
+                .map(|model| {
+                    ModelSlot::with_metrics(model, args.backend, shared.status.metrics(model))
+                })
                 .collect(),
             backend: args.backend,
             max_tokens_cap: args.max_tokens_cap,
@@ -202,6 +221,11 @@ impl ServeState {
     /// Magasin `/v1/responses` commun aux moteurs.
     pub(super) fn responses(&self) -> Arc<super::responses::store::ResponseStore> {
         Arc::clone(&self.shared.responses)
+    }
+
+    /// Operational counters shared with the connection threads.
+    pub(super) fn status(&self) -> Arc<Status> {
+        Arc::clone(&self.shared.status)
     }
 
     /// Engines requested by `--engines`.
@@ -389,6 +413,7 @@ impl ServeState {
     /// the unloaded models.
     pub(super) fn set_models(&mut self, wanted: &[ServeModelConfig]) {
         self.assert_engine_thread();
+        self.shared.status.configure(wanted, false, self.engines());
         let mut old = std::mem::take(&mut self.models);
         self.models = wanted
             .iter()
@@ -398,7 +423,11 @@ impl ServeState {
                     .position(|slot| slot.id == model.id && slot.path == model.path)
                 {
                     Some(index) => old.swap_remove(index),
-                    None => ModelSlot::new(model, self.backend),
+                    None => ModelSlot::with_metrics(
+                        model,
+                        self.backend,
+                        self.shared.status.metrics(model),
+                    ),
                 }
             })
             .collect();
@@ -419,6 +448,7 @@ impl ServeState {
     /// next request.
     pub(super) fn invalidate_models(&mut self) {
         for slot in &mut self.models {
+            slot.status.set_loaded(false);
             slot.loaded = None;
             #[cfg(gpu_metal)]
             {
@@ -715,6 +745,7 @@ impl ServeState {
                 other => ServeError::from(other),
             })?;
             self.models[index].olala = Some(Box::new(chat));
+            self.models[index].status.set_loaded(true);
             eprintln!(
                 "saragossa serve loaded model={} family=olala in_ms={}",
                 self.models[index].id,
@@ -803,6 +834,10 @@ impl ServeState {
         if !start_sent {
             on_event(CompletionStreamEvent::Start(&start(&model)))?;
         }
+        self.models[index]
+            .status
+            .metrics
+            .record(prompt_tokens, out.tokens.len(), Some("ar"), None);
         Ok(ServedCompletion {
             model,
             finish_reason: if out.stopped { "stop" } else { "length" },
@@ -875,6 +910,7 @@ impl ServeState {
         let before = process_footprint_bytes();
         let mut any = self.loaded_count() > 0;
         for slot in &mut self.models {
+            slot.status.set_loaded(false);
             slot.loaded = None;
             #[cfg(gpu_metal)]
             {
@@ -993,6 +1029,7 @@ impl ServeState {
             .min_by_key(|(_, model)| model.last_used)
             .map(|(index, _)| index)?;
         let id = self.models[index].id.clone();
+        self.models[index].status.set_loaded(false);
         self.models[index].loaded = None;
         #[cfg(gpu_metal)]
         {
@@ -1044,6 +1081,7 @@ fn memory_error_message(projection: MemoryProjection) -> String {
 
 struct ModelSlot {
     id: String,
+    status: ModelLoad,
     path: PathBuf,
     backend: RuntimeKind,
     loaded: Option<LoadedModel>,
@@ -1064,6 +1102,7 @@ impl ModelSlot {
     fn new(model: &ServeModelConfig, backend: RuntimeKind) -> Self {
         Self {
             id: model.id.clone(),
+            status: ModelLoad::default(),
             path: model.path.clone(),
             backend,
             loaded: None,
@@ -1075,6 +1114,17 @@ impl ModelSlot {
             is_olala: saragossa::olala_chat::is_olala_model_dir(&model.path),
             last_used: 0,
             estimated_model_bytes: 0,
+        }
+    }
+
+    fn with_metrics(
+        model: &ServeModelConfig,
+        backend: RuntimeKind,
+        metrics: Arc<ModelMetrics>,
+    ) -> Self {
+        Self {
+            status: ModelLoad::new(metrics),
+            ..Self::new(model, backend)
         }
     }
 
@@ -1105,11 +1155,13 @@ impl ModelSlot {
     fn attach(&mut self, llm: Arc<SharedLlm>) {
         self.loaded = Some(LoadedModel {
             id: self.id.clone(),
+            metrics: Arc::clone(&self.status.metrics),
             llm,
             json_token_catalog: OnceLock::new(),
             schema_token_catalog: OnceLock::new(),
             prefix_cache: BlockAwarePrefixCache::from_runtime_flags(),
         });
+        self.status.set_loaded(true);
     }
 }
 
@@ -1184,6 +1236,7 @@ struct SharedLlm {
 /// Model loaded by an engine: shared weights, engine-owned caches.
 struct LoadedModel {
     id: String,
+    metrics: Arc<ModelMetrics>,
     llm: Arc<SharedLlm>,
     /// Catalog of bytes per token, built lazily on the first `json_object` or
     /// `json_lines` request: a text-only deployment never pays for decoding the
@@ -1651,6 +1704,12 @@ impl LoadedModel {
             process_footprint_bytes().unwrap_or(0),
             self.prefix_cache_bytes(),
             prompt_fingerprint_log(&prepared.tokens, saragossa::runtime_flags::serve_log_prompt_fingerprint_enabled())
+        );
+        self.metrics.record(
+            prompt_tokens,
+            output.tokens.len(),
+            Some(speculative_decode_path(path.speculative.as_ref())),
+            path.speculative.as_ref(),
         );
         Ok(ServedCompletion {
             model: self.id.clone(),

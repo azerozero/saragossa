@@ -29,6 +29,7 @@ pub(crate) struct StreamingCompletionStart {
 
 impl StreamingCompletionStart {
     /// Returns the diagnostic headers available when the stream starts.
+    /// Final decode values travel in the optional usage chunk's `timings` object.
     pub(super) fn metric_headers(&self) -> Vec<(&'static str, String)> {
         vec![
             (

@@ -213,6 +213,7 @@ impl SharedWeights {
 #[derive(Clone, Default)]
 pub(super) struct EngineShared {
     pub(super) weights: SharedWeights,
+    pub(super) status: Arc<super::status::Status>,
     #[cfg(feature = "stt")]
     pub(super) stt_sessions: Arc<Mutex<super::stt::SttSessions>>,
     pub(super) stt_order: Arc<SttOrder>,

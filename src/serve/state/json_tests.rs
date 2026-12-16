@@ -493,6 +493,7 @@ pub(super) fn tiny_loaded_model_with_vocab(vocab_json: &str, unk_token: &str) ->
     };
     LoadedModel {
         id: "tiny".to_string(),
+        metrics: Arc::default(),
         llm: std::sync::Arc::new(SharedLlm {
             assets,
             decoder: CausalDecoder::from_tensors(tiny_weights(), CausalDecoderConfig::default())

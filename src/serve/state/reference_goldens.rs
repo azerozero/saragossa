@@ -51,6 +51,7 @@ fn template_model(path: &std::path::Path) -> TestResult<LoadedModel> {
     )?;
     Ok(LoadedModel {
         id: "reference".into(),
+        metrics: Arc::default(),
         llm: std::sync::Arc::new(SharedLlm {
             assets,
             decoder,
