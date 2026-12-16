@@ -44,6 +44,7 @@ pub mod olala_chat;
 pub mod olala_ref;
 pub mod quantization;
 pub mod qwen4_exp;
+pub mod qwen4_generation;
 pub mod qwen4_tokenizer;
 #[cfg(gpu_metal)]
 pub use decode_resident::{greedy_qwen4_ids, speculative_qwen4_ids, Qwen4GreedyRun};
