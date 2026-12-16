@@ -33,7 +33,8 @@ jobs:
     # The release PR only changes the version, changelog and lock after main's CI.
     if: github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-plz-')
     runs-on: macos-15
-    timeout-minutes: 60
+    # The suite takes 53-57 min on macos-15; 60 cancelled several PRs.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Rust toolchain
