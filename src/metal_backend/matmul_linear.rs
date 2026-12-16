@@ -35,6 +35,33 @@ impl<'a> LinearNaxInput<'a> {
             bf16: None,
         }
     }
+
+    /// The caller produced this mirror from the unchanged f32 input and
+    /// inserted a barrier. Retain its allocation across both projections;
+    /// an undersized mirror falls back to the ordinary lazy conversion.
+    pub(crate) fn with_bf16(
+        input: &'a BufferRef,
+        rows: usize,
+        in_dim: usize,
+        mirror: Option<&Buffer>,
+    ) -> Self {
+        let mut prepared = Self::new(input, rows, in_dim);
+        if let Some(mirror) = mirror {
+            if rows
+                .checked_mul(in_dim)
+                .and_then(|n| n.checked_mul(2))
+                .is_some_and(|bytes| bytes as u64 <= mirror.length())
+            {
+                prepared.bf16 = Some(mirror.clone());
+            }
+        }
+        prepared
+    }
+
+    /// Valid until this site's input or the shared conversion scratch changes.
+    pub(crate) fn bf16(&self) -> Option<&BufferRef> {
+        self.bf16.as_deref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

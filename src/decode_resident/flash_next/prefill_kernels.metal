@@ -60,6 +60,8 @@ kernel void flash_next_hc_combine_norm_rows_f32(
     device const float* norm [[buffer(5)]],
     device float* normed [[buffer(6)]],
     constant float& eps [[buffer(7)]],
+    device bfloat* mirror [[buffer(8)]],
+    constant uint& write_mirror [[buffer(9)]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
@@ -91,7 +93,74 @@ kernel void flash_next_hc_combine_norm_rows_f32(
     const float total = simd_sum(lane < 32u ? sums[lane] : 0.0f);
     const float inv = 1.0f / sqrt(total / float(hidden) + eps);
     for (uint col = tid; col < hidden; col += 1024u) {
-        normed[base + col] = (values[col / 1024u] * inv) * (1.0f + norm[tg.x * hidden + col]);
+        const float v = (values[col / 1024u] * inv) * (1.0f + norm[tg.x * hidden + col]);
+        normed[base + col] = v;
+        // Same native bfloat cast as f32_to_bf16, with no residual rounding.
+        if (write_mirror != 0u) mirror[base + col] = bfloat(v);
+    }
+}
+
+// Standalone HC norm before the first site or after a PLE boundary. Retain
+// the reference 1024-thread reduction and scalar operation order.
+kernel void flash_next_hc_norm_mirror_rows_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint& group [[buffer(3)]],
+    constant float& eps [[buffer(4)]],
+    constant uint& stride [[buffer(5)]],
+    device bfloat* mirror [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    threadgroup float partial[32];
+    const uint base = tg.y * stride + tg.x * group;
+    float ss = 0.0f;
+    for (uint col = tid; col < group; col += 1024u) {
+        const float v = x[base + col];
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) partial[simd] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = simd_sum(lane < 32u ? partial[lane] : 0.0f);
+    const float inv = 1.0f / sqrt(total / float(group) + eps);
+    for (uint col = tid; col < group; col += 1024u) {
+        const float v = (x[base + col] * inv) * (1.0f + w[tg.x * group + col]);
+        out[base + col] = v;
+        mirror[base + col] = bfloat(v);
+    }
+}
+
+// One SIMD group per row, four rows per threadgroup. Each lane reuses its
+// input across all four outputs; the row tail is uniform within each SIMD.
+// Write [rows,4,16] directly: full dot product followed by fifteen zeros.
+kernel void flash_next_hc_inject_n4_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device float* partial [[buffer(2)]],
+    constant uint& rows [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint tg [[threadgroup_position_in_grid]]
+) {
+    const uint row = tg * 4u + simd;
+    if (row >= rows) return;
+    float4 acc = float4(0.0f);
+    for (uint k = lane; k < 8192u; k += 32u) {
+        const float v = float(x[row * 8192u + k]);
+        acc.x += v * float(w[k]);
+        acc.y += v * float(w[8192u + k]);
+        acc.z += v * float(w[16384u + k]);
+        acc.w += v * float(w[24576u + k]);
+    }
+    for (uint s = 0u; s < 4u; ++s) {
+        const float product = simd_sum(acc[s]);
+        if (lane < 16u) {
+            partial[(row * 4u + s) * 16u + lane] = lane == 0u ? product : 0.0f;
+        }
     }
 }
 

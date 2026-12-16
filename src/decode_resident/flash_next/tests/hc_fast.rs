@@ -142,6 +142,7 @@ fn hc_fast_down_up_and_inject_match_exact_synthetic() -> Result<()> {
             let branch = buffer(&executor, &rng.fill(rows * dims.hidden, -1.0, 1.0));
             let scratch = HcRowsScratch {
                 normed: zeros(&executor, rows * width),
+                normed_bf16: None,
                 low: zeros(&executor, rows * dims.lowrank),
                 up: zeros(&executor, rows * width),
                 // Poison padding so an incomplete conversion to the old ABI fails.

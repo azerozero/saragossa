@@ -116,6 +116,50 @@ pub(crate) fn with_qwen4_u8_flags<R>(flags: [bool; 4], run: impl FnOnce() -> R) 
     run()
 }
 
+/// HC row-prefill switches default on only inside FAST. The encoding site
+/// additionally excludes decode, verification and unsupported shapes.
+#[cfg(gpu_metal)]
+fn qwen4_hc_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> bool {
+    #[cfg(test)]
+    if let Some(flags) = QWEN4_HC_TEST_OVERRIDE.with(Cell::get) {
+        return qwen4_prefill_fast() && flags[index];
+    }
+    #[cfg(not(test))]
+    let _ = index;
+    qwen4_prefill_fast() && *cached.get_or_init(|| env_flag(name, true))
+}
+
+/// Emit the shared bf16 input in the HC normalization epilogue.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_bf16_mirror() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_hc_flag(0, "SARAGOSSA_QWEN4_HC_BF16_MIRROR", &ENABLED)
+}
+
+/// Project the four HC injection outputs directly into the partials ABI.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_inject_n4() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_hc_flag(1, "SARAGOSSA_QWEN4_HC_INJECT_N4", &ENABLED)
+}
+
+#[cfg(all(test, gpu_metal))]
+thread_local! {
+    static QWEN4_HC_TEST_OVERRIDE: Cell<Option<[bool; 2]>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_hc_flags<R>(flags: [bool; 2], run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[bool; 2]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QWEN4_HC_TEST_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(QWEN4_HC_TEST_OVERRIDE.with(|slot| slot.replace(Some(flags))));
+    run()
+}
+
 // NOTE: set by `serve` (multi-model) to force resident linear-attn
 // regardless of the env frozen by OnceLock; ported from decoder/flags.rs
 // during the module extraction (rebase serve × tangle-quickwins).

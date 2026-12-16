@@ -9,6 +9,8 @@ use crate::{InferError, Result};
 pub(crate) struct FastPrefillKernels {
     pub(super) hc_mix_rows_local: ComputePipelineState,
     pub(super) hc_combine_norm_rows: ComputePipelineState,
+    pub(super) hc_norm_mirror_rows: ComputePipelineState,
+    pub(super) hc_inject_n4: ComputePipelineState,
     pub(super) ple_gate_rows: ComputePipelineState,
     pub(super) ple_conv_add_rows: ComputePipelineState,
 }
@@ -21,6 +23,8 @@ impl FastPrefillKernels {
             &[
                 "flash_next_hc_mix_rows_local_f32",
                 "flash_next_hc_combine_norm_rows_f32",
+                "flash_next_hc_norm_mirror_rows_f32",
+                "flash_next_hc_inject_n4_bf16",
                 "flash_next_ple_gate_rows_f32",
                 "flash_next_ple_conv_add_rows_f32",
             ],
@@ -35,6 +39,8 @@ impl FastPrefillKernels {
         let kernels = Self {
             hc_mix_rows_local: next()?,
             hc_combine_norm_rows: next()?,
+            hc_norm_mirror_rows: next()?,
+            hc_inject_n4: next()?,
             ple_gate_rows: next()?,
             ple_conv_add_rows: next()?,
         };

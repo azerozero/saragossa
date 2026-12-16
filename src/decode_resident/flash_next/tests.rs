@@ -1,5 +1,6 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
+mod hc_down;
 mod hc_fast;
 mod moe_fast;
 mod ple_hc_rows;
