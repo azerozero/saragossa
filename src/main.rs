@@ -88,12 +88,19 @@ impl Display for CliError {
 impl Error for CliError {}
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("saragossa: {error}");
-            ExitCode::from(2)
-        }
+    let result = run();
+    let status = cli_exit_code(&result);
+    if let Err(error) = result {
+        eprintln!("saragossa: {error}");
+    }
+    status
+}
+
+fn cli_exit_code(result: &CliResult<()>) -> ExitCode {
+    if result.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
     }
 }
 
