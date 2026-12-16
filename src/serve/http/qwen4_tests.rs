@@ -15,13 +15,14 @@ fn chat(state: &mut ServeState, body: &Value) -> String {
     );
     let offset = raw.len();
     let mut stream = Cursor::new(raw.into_bytes());
-    super::tests::handle_connection(
+    // Request errors are returned for logging after the HTTP response is written.
+    // Callers assert on that response, including expected error envelopes.
+    let _ = super::tests::handle_connection(
         &mut stream,
         state,
         None,
         Instant::now() + Duration::from_secs(30),
-    )
-    .unwrap();
+    );
     String::from_utf8(stream.into_inner()[offset..].to_vec()).unwrap()
 }
 
@@ -70,6 +71,8 @@ fn unsupported_qwen4_requests_return_openai_400_before_loading_or_sse() {
                 .extend(extra.as_object().unwrap().clone());
             let wire = chat(&mut state, &request);
             assert!(wire.starts_with("HTTP/1.1 400 "), "{wire}");
+            assert_eq!(wire.matches("HTTP/1.1").count(), 1, "{wire}");
+            assert!(wire.contains("\r\nContent-Type: application/json; charset=utf-8\r\n"));
             assert!(!wire.contains("text/event-stream") && !wire.contains("data:"));
             let error: Value =
                 serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
