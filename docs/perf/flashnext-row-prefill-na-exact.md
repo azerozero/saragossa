@@ -150,8 +150,11 @@ at both sizes.
 `SARAGOSSA_QWEN4_PREFILL_FAST=1` also enables grouped routed MoE where
 available. For prefill chunks of at least two rows it uses ordinary matmul
 selection for the DeltaNet input and output projections and the QSA q/gate,
-k, v, indexer qk and output projections. This non-exact mode defaults to
-off. Set it before the first row prefill. The measurements above cover
+k, v, indexer qk and output projections. This non-exact mode is the
+default since card 46: on a fresh held-out set its KL to the f32 reference is
+0.51 of mlx bf16's (one-sided 95 % bound 0.56; exact path 0.47), with no
+degenerate greedy continuation. `SARAGOSSA_QWEN4_PREFILL_FAST=0` or
+`--profile exact` restores the exact path. Set it before the first row prefill. The measurements above cover
 `SARAGOSSA_QWEN4_PREFILL_COOP=1` alone.
 
 ## Default: dense QSA rows on the Steel kernel

@@ -33,8 +33,8 @@ verify_strict = true
 olala_exact = true
 ";
 
-/// Opt-in paths judged using KL rather than bit identity. Grouped Qwen4 MoE
-/// fails the original K2 closeness bound; FAST is deliberately an opt-in.
+/// Paths judged using KL rather than bit identity. Qwen4 FAST is already the
+/// default (card 46, criterion v4); the other keys stay opt-in.
 /// See docs/perf/flashnext-row-prefill-na-exact.md and perf/prefill-bf16.md.
 /// Leave X1 unforced so it stays within dense Qwen resident and Qwen4 FAST prefill.
 pub(super) const FAST: &str = "\
