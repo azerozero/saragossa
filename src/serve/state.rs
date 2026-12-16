@@ -179,9 +179,7 @@ impl ServeState {
     /// Builds the state of one engine on the calling thread, its weights coming
     /// from the `shared` registry common to all engines.
     pub(super) fn with_shared(args: &ServeArgs, shared: EngineShared) -> Self {
-        shared
-            .status
-            .configure(&args.models, args.preload, args.engines);
+        shared.status.configure_launch(args);
         Self::for_engine(Arc::new(args.clone()), shared)
     }
 
@@ -2711,6 +2709,58 @@ mod tests {
         assert!(state.models.iter().all(|slot| slot.loaded.is_none()));
         state.set_models(&[cfg("b", "/y/b")]);
         assert_eq!(state.models[0].last_used, 0, "modified = new slot");
+    }
+
+    #[test]
+    fn set_models_keeps_status_metrics_when_an_engine_skips_a_reload() {
+        let args = ServeArgs::parse(
+            ["--model", "a=/x/a", "--backend", "cpu", "--engines", "2"].map(String::from),
+        )
+        .expect("invariant: valid args");
+        let mut state = ServeState::new(&args);
+        let mut busy = ServeState::for_engine(Arc::clone(&state.args), state.shared.clone());
+        busy.models[0].last_used = 7;
+        busy.models[0].status.set_loaded(true);
+        let metrics = Arc::clone(&busy.models[0].status.metrics);
+        metrics.record(2, 3, Some("ar"), None);
+
+        // The busy engine skips B and retains its original slot when A returns.
+        let replacement = [cfg("a", "/y/a")];
+        state.set_models(&replacement);
+        assert!(Arc::ptr_eq(
+            &metrics,
+            &state.status().metrics(&replacement[0])
+        ));
+        state.set_models(&args.models);
+        busy.set_models(&args.models);
+        assert_eq!(busy.models[0].last_used, 7);
+        assert!(Arc::ptr_eq(
+            &metrics,
+            &state.status().metrics(&args.models[0])
+        ));
+        busy.models[0].status.metrics.record(5, 7, Some("ar"), None);
+
+        let snapshot = state.status().snapshot();
+        let model = &snapshot["models"][0];
+        assert_eq!(model["loaded"], true);
+        assert_eq!(model["engines"], 2);
+        assert_eq!(model["counters"]["requests"], 2);
+        assert_eq!(model["counters"]["prompt_tokens"], 7);
+        assert_eq!(model["counters"]["generated_tokens"], 10);
+        drop(busy);
+        assert_eq!(state.status().snapshot()["models"][0]["loaded"], false);
+
+        state.set_models(&[]);
+        assert_eq!(Arc::strong_count(&metrics), 1);
+        state.set_models(&args.models);
+        assert!(!Arc::ptr_eq(
+            &metrics,
+            &state.status().metrics(&args.models[0])
+        ));
+        assert_eq!(
+            state.status().snapshot()["models"][0]["counters"]["requests"],
+            0
+        );
     }
 
     #[test]

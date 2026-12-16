@@ -1,17 +1,18 @@
 //! Small shared snapshots for probes, independent of the inference queues.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::args::ServeModelConfig;
+use super::args::{ServeArgs, ServeModelConfig};
 
 pub(super) struct Status {
     started: Instant,
     models: Mutex<Vec<Model>>,
+    non_chat_configured: AtomicBool,
 }
 
 impl Default for Status {
@@ -19,6 +20,7 @@ impl Default for Status {
         Self {
             started: Instant::now(),
             models: Mutex::default(),
+            non_chat_configured: AtomicBool::default(),
         }
     }
 }
@@ -112,14 +114,29 @@ impl ModelMetrics {
 }
 
 impl Status {
-    /// Keeps counters for unchanged aliases; replacements and additions start fresh.
+    pub(super) fn configure_launch(&self, args: &ServeArgs) {
+        // These modalities load lazily and their configuration is not hot-reloaded.
+        self.non_chat_configured.store(
+            args.stt_model.is_some() || args.tts_model.is_some() || args.embed_model.is_some(),
+            Ordering::Relaxed,
+        );
+        self.configure(&args.models, args.preload, args.engines);
+    }
+
+    /// Keeps counters for surviving aliases, including across path changes.
     pub(super) fn configure(&self, configs: &[ServeModelConfig], preload: bool, engines: usize) {
         let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
         let mut old = std::mem::take(&mut *models);
         *models = configs.iter().map(|config| {
-            if let Some(index) = old.iter().position(|m| super::reload::same_model(&m.config, config)) {
-                return old.swap_remove(index);
-            }
+            let metrics = if let Some(index) = old.iter().position(|m| m.config.id == config.id) {
+                let model = old.swap_remove(index);
+                if super::reload::same_model(&model.config, config) {
+                    return model;
+                }
+                model.metrics
+            } else {
+                Arc::default()
+            };
             // Only metadata is read here; probes never load weights or tokenizers.
             let family = std::fs::read(config.path.join("config.json")).ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -130,7 +147,7 @@ impl Status {
                         name.to_string()
                     }
                 }));
-            Model { config: config.clone(), family, preload, engines, metrics: Arc::default() }
+            Model { config: config.clone(), family, preload, engines, metrics }
         }).collect();
     }
 
@@ -146,7 +163,7 @@ impl Status {
 
     pub(super) fn not_ready_reason(&self) -> Option<&'static str> {
         let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
-        if models.is_empty() {
+        if models.is_empty() && !self.non_chat_configured.load(Ordering::Relaxed) {
             Some("no models configured")
         } else if models
             .iter()

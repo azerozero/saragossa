@@ -1947,6 +1947,49 @@ mod tests {
     }
 
     #[test]
+    fn ready_route_accepts_configured_non_chat_models() {
+        for (enabled, flag) in [
+            (cfg!(feature = "stt"), "--stt-model"),
+            (cfg!(feature = "tts"), "--tts-model"),
+            (cfg!(feature = "embed"), "--embed-model"),
+        ] {
+            if !enabled {
+                continue;
+            }
+            for preload in [false, true] {
+                let mut values = vec![flag, "/nonexistent/modality", "--backend", "cpu"];
+                if preload {
+                    values.push("--preload");
+                }
+                let args = ServeArgs::parse(values.into_iter().map(String::from))
+                    .expect("invariant: compiled modality accepted");
+                let mut state = ServeState::new(&args);
+                let front = Front {
+                    status: state.status(),
+                    ..Front::new(Some("secret".into()), state.model_ids())
+                };
+                let request = HttpRequest {
+                    method: "GET".into(),
+                    path: "/ready".into(),
+                    endpoint: Route::Other,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+                for reload in [false, true] {
+                    if reload {
+                        state.set_models(&[]);
+                    }
+                    let mut wire = Vec::new();
+                    route_front(&mut wire, &front, &request)
+                        .expect("invariant: front route")
+                        .expect("invariant: readiness reply");
+                    assert_eq!(response_json(wire, 200)["status"], "ready", "{flag}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn status_route_requires_bearer_and_reports_shared_model_counters() {
         use super::super::status::ModelLoad;
         use std::sync::atomic::Ordering;
