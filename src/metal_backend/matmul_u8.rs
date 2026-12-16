@@ -1,0 +1,305 @@
+//! FAST u8 tile geometry, checked views and deterministic split-K encoding.
+
+use super::*;
+
+pub(super) const U8_PARTIALS: &str = "qwen4_u8_split_partials";
+pub(super) const U8_PIPELINES: [&str; 12] = [
+    "gemm_nax_u8_gs64_m32n32",
+    "gemm_nax_u8_gs64_m32n32_vec",
+    "gemm_nax_u8_gs64_m32n64",
+    "gemm_nax_u8_gs64_m32n64_vec",
+    "gemm_nax_u8_gs64_m64n64",
+    "gemm_nax_u8_gs64_m64n64_vec",
+    "gemm_nax_u8_gs128_m32n32",
+    "gemm_nax_u8_gs128_m32n32_vec",
+    "gemm_nax_u8_gs128_m32n64",
+    "gemm_nax_u8_gs128_m32n64_vec",
+    "gemm_nax_u8_gs128_m64n64",
+    "gemm_nax_u8_gs128_m64n64_vec",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct U8TiledPlan {
+    pub(super) bm: usize,
+    pub(super) bn: usize,
+    pub(super) split_k: usize,
+    pub(super) pipeline: usize,
+}
+
+/// A checked affine buffer view, shared by the linear and prepared QSA paths.
+pub(super) struct U8TiledWeight<'a> {
+    pub(super) packed: &'a BufferRef,
+    pub(super) scales: &'a BufferRef,
+    pub(super) biases: &'a BufferRef,
+    pub(super) offsets: [u64; 3],
+    pub(super) n: usize,
+    pub(super) k: usize,
+    pub(super) gs: usize,
+}
+
+impl<'a> U8TiledWeight<'a> {
+    pub(super) fn from_weight(weight: &'a MetalLinearWeightBuffers) -> Option<Self> {
+        let MetalLinearWeightBuffers::AffineQuantized {
+            packed,
+            scales,
+            biases,
+            packed_offset,
+            scales_offset,
+            biases_offset,
+            out_dim,
+            in_dim,
+            group_size,
+            packed_cols,
+            groups,
+            bits: 8,
+        } = weight
+        else {
+            return None;
+        };
+        if !matches!(*group_size, 64 | 128)
+            || *packed_cols != *in_dim / 4
+            || *groups != *in_dim / *group_size
+        {
+            return None;
+        }
+        Some(Self {
+            packed,
+            scales,
+            biases,
+            offsets: [*packed_offset, *scales_offset, *biases_offset],
+            n: *out_dim,
+            k: *in_dim,
+            gs: *group_size,
+        })
+    }
+
+    fn valid(&self, rows: usize) -> bool {
+        let Self { n, k, gs, .. } = *self;
+        if rows == 0
+            || n == 0
+            || k == 0
+            || !matches!(gs, 64 | 128)
+            || !k.is_multiple_of(gs)
+            || !n.is_multiple_of(32)
+            || [rows, n, k].into_iter().any(|v| v > i32::MAX as usize)
+            || [(rows, k), (rows, n), (n, k)]
+                .into_iter()
+                .any(|(a, b)| a.checked_mul(b).is_none_or(|v| v > u32::MAX as usize))
+        {
+            return false;
+        }
+        [
+            (self.packed, self.offsets[0], n * (k / 4), 4),
+            (self.scales, self.offsets[1], n * (k / gs), 2),
+            (self.biases, self.offsets[2], n * (k / gs), 2),
+        ]
+        .into_iter()
+        .all(|(buffer, offset, len, bytes)| {
+            offset.is_multiple_of(bytes)
+                && (len as u64)
+                    .checked_mul(bytes)
+                    .and_then(|len| offset.checked_add(len))
+                    .is_some_and(|end| end <= buffer.length())
+        })
+    }
+}
+
+impl MetalExecutor {
+    /// No allocations or encoding on decline. Policy is supplied by the FAST
+    /// caller so this same selector also describes the memory-budget requests.
+    pub(super) fn u8_tiled_plan(
+        &self,
+        weight: &U8TiledWeight<'_>,
+        rows: usize,
+        narrow: bool,
+        vector: bool,
+        split: bool,
+    ) -> Option<U8TiledPlan> {
+        if !weight.valid(rows) {
+            return None;
+        }
+        let (bm, bn, geometry) = if narrow && weight.n <= 256 {
+            (32, 32, 0)
+        } else if narrow && weight.n <= 1024 && weight.n.is_multiple_of(64) {
+            (32, 64, 1)
+        } else if weight.n.is_multiple_of(64) {
+            (64, 64, 2)
+        } else {
+            return None;
+        };
+        // The scalar member remains legal for four-byte-aligned views. C alone
+        // falls back to T for such views; A/B can still use their scalar member.
+        let vector = vector && weight.offsets[0].is_multiple_of(16);
+        let pipeline = usize::from(weight.gs == 128) * 6 + geometry * 2 + usize::from(vector);
+        let pso = self.qwen4_u8_tiled[pipeline].as_ref()?;
+        let threads = (bm / 32) * (bn / 32) * 32;
+        if pso.thread_execution_width() != 32
+            || pso.max_total_threads_per_threadgroup() < threads as u64
+        {
+            return None;
+        }
+        let split_k = if split && bm == 32 && rows <= 1024 && weight.k >= 128 {
+            2
+        } else {
+            1
+        };
+        if split_k > 1 && self.qwen4_u8_reduce.is_none() {
+            return None;
+        }
+        Some(U8TiledPlan {
+            bm,
+            bn,
+            split_k,
+            pipeline,
+        })
+    }
+
+    pub(super) fn fast_u8_linear_plan(
+        &self,
+        weight: &MetalLinearWeightBuffers,
+        rows: usize,
+    ) -> Option<U8TiledPlan> {
+        use crate::runtime_flags::{
+            qwen4_shared_tiled, qwen4_u8_loader, qwen4_u8_narrow, qwen4_u8_split_k,
+        };
+        let view = U8TiledWeight::from_weight(weight)?;
+        // Keep small-row production fallbacks; the G0 harness calls the family
+        // directly at M=1/31 to exercise masked fragments.
+        if rows < 32 || !qmm_na_fused_tiled_enabled() {
+            return None;
+        }
+        let shared = view.gs == 128 && qwen4_shared_tiled();
+        let narrow = qwen4_u8_narrow() && view.n <= 1024;
+        let vector = qwen4_u8_loader() && view.offsets[0].is_multiple_of(16);
+        if (view.gs == 128 && !shared) || (!shared && !narrow && !vector) {
+            return None;
+        }
+        self.u8_tiled_plan(&view, rows, narrow, vector, qwen4_u8_split_k())
+    }
+
+    pub(super) fn u8_tiled_scratch_key(
+        &self,
+        plan: U8TiledPlan,
+        rows: usize,
+        n: usize,
+    ) -> Option<ScratchBufferKey> {
+        (plan.split_k > 1).then(|| {
+            ScratchBufferKey::current(
+                U8_PARTIALS,
+                rows * n * plan.split_k,
+                MetalBufferElement::F32,
+            )
+        })
+    }
+
+    /// The caller has already converted the unchanged input once. Split-K
+    /// partials share the existing scratch cache and are fully overwritten.
+    pub(super) fn dispatch_u8_tiled(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        lhs: &BufferRef,
+        weight: &U8TiledWeight<'_>,
+        output: &BufferRef,
+        rows: usize,
+        plan: U8TiledPlan,
+    ) -> Result<()> {
+        if !weight.valid(rows)
+            || lhs.length() < byte_len::<u16>(checked_len(rows, weight.k, "u8 lhs")?)?
+            || output.length() < byte_len::<f32>(checked_len(rows, weight.n, "u8 out")?)?
+            || !matches!(plan.split_k, 1 | 2)
+        {
+            return Err(InferError::Dimension("FAST u8 buffer span mismatch".into()));
+        }
+        let pso = self.qwen4_u8_tiled[plan.pipeline]
+            .as_ref()
+            .ok_or_else(|| InferError::Config("FAST u8 pipeline unavailable".into()))?;
+        let count = checked_len(rows, weight.n, "u8 output")?;
+        let partials = if plan.split_k > 1 {
+            Some(self.private_f32_buffer(
+                checked_len(count, plan.split_k, "u8 partials")?,
+                U8_PARTIALS,
+            )?)
+        } else {
+            None
+        };
+        let target = partials.as_deref().unwrap_or(output);
+        encoder.set_compute_pipeline_state(pso);
+        encoder.set_buffer(0, Some(lhs), 0);
+        encoder.set_buffer(1, Some(weight.packed), weight.offsets[0]);
+        encoder.set_buffer(2, Some(weight.scales), weight.offsets[1]);
+        encoder.set_buffer(3, Some(weight.biases), weight.offsets[2]);
+        encoder.set_buffer(4, Some(target), 0);
+        set_u32_bytes(
+            encoder,
+            5,
+            &[
+                checked_u32(rows, "u8 rows")?,
+                checked_u32(weight.n, "u8 N")?,
+                checked_u32(weight.k, "u8 K")?,
+                plan.split_k as u32,
+            ],
+            "u8 tiled dimensions",
+        )?;
+        let label = U8_PIPELINES[plan.pipeline];
+        profile_dispatch_shape(DispatchProfileShape::matmul(
+            label, rows, weight.k, weight.n, weight.gs, 8,
+        ));
+        trace_dispatch_path(label, rows, weight.n, weight.k);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(
+                (weight.n / plan.bn) as u64,
+                rows.div_ceil(plan.bm) as u64,
+                plan.split_k as u64,
+            ),
+            MTLSize::new(((plan.bm / 32) * (plan.bn / 32) * 32) as u64, 1, 1),
+        );
+        post_dispatch_barrier_buffer(encoder, target);
+        if let Some(partials) = partials {
+            let reduce = self
+                .qwen4_u8_reduce
+                .as_ref()
+                .ok_or_else(|| InferError::Config("FAST u8 split reduction unavailable".into()))?;
+            encoder.set_compute_pipeline_state(reduce);
+            encoder.set_buffer(0, Some(&partials), 0);
+            encoder.set_buffer(1, Some(output), 0);
+            set_u32_bytes(
+                encoder,
+                2,
+                &[
+                    checked_u32(count, "u8 reduction count")?,
+                    plan.split_k as u32,
+                ],
+                "u8 reduction dimensions",
+            )?;
+            trace_dispatch_path("gemm_nax_u8_reduce", rows, weight.n, plan.split_k);
+            self.dispatch_1d(encoder, reduce, count)?;
+            post_dispatch_barrier_buffer(encoder, output);
+        }
+        Ok(())
+    }
+
+    /// C also reaches QSA's prepared-input and ordinary tiled dispatches.
+    /// This route preserves T's 64x64 geometry and allocates no new scratch.
+    pub(super) fn try_dispatch_u8_loader(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        lhs: &BufferRef,
+        weight: &U8TiledWeight<'_>,
+        output: &BufferRef,
+        rows: usize,
+    ) -> Result<bool> {
+        if !crate::runtime_flags::qwen4_u8_loader()
+            || !super::eligibility::fast_prefill_matmuls_active()
+            || verify_strict_active()
+            || !weight.offsets[0].is_multiple_of(16)
+        {
+            return Ok(false);
+        }
+        let Some(plan) = self.u8_tiled_plan(weight, rows, false, true, false) else {
+            return Ok(false);
+        };
+        self.dispatch_u8_tiled(encoder, lhs, weight, output, rows, plan)?;
+        Ok(true)
+    }
+}

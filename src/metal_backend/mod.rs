@@ -79,6 +79,7 @@ pub(crate) use matmul::DENSE_BF16_GEMM_MIN_BATCH;
 mod matmul_align64;
 mod matmul_encode;
 mod matmul_linear;
+mod matmul_u8;
 pub(crate) use matmul_linear::LinearNaxInput;
 mod matmul_resident;
 mod matmul_select;
@@ -527,6 +528,8 @@ pub struct MetalExecutor {
     na_gemm_coop_qb_gs128: Option<ComputePipelineState>,
     na_gemm_coop_qb_tiled: Option<ComputePipelineState>,
     na_gemm_coop_qb_tiled_gs128: Option<ComputePipelineState>,
+    qwen4_u8_tiled: [Option<ComputePipelineState>; 12],
+    qwen4_u8_reduce: Option<ComputePipelineState>,
     na_gemm_coop_qb_tiled_u4: Option<ComputePipelineState>,
     /// Prefill tiled u3/u5/u6 gs64 GEMMs, same tiling as u4.
     na_gemm_coop_qb_tiled_u3: Option<ComputePipelineState>,

@@ -968,6 +968,8 @@ impl MetalExecutor {
         let na_gemm_coop_qb_gs128 = compile_na("gemm_nax_coop_qb_gs128");
         let na_gemm_coop_qb_tiled = compile_na("gemm_nax_coop_qb_tiled");
         let na_gemm_coop_qb_tiled_gs128 = compile_na("gemm_nax_coop_qb_tiled_gs128");
+        let qwen4_u8_tiled = super::matmul_u8::U8_PIPELINES.map(compile_na);
+        let qwen4_u8_reduce = compile_na("gemm_nax_u8_reduce");
         let na_gemm_coop_qb_tiled_u4 = compile_na("gemm_nax_coop_qb_tiled_u4");
         let na_gemm_coop_qb_tiled_u3 = compile_na("gemm_nax_coop_qb_tiled_u3");
         let na_gemm_coop_qb_tiled_u5 = compile_na("gemm_nax_coop_qb_tiled_u5");
@@ -1215,6 +1217,8 @@ impl MetalExecutor {
             na_gemm_coop_qb_gs128,
             na_gemm_coop_qb_tiled,
             na_gemm_coop_qb_tiled_gs128,
+            qwen4_u8_tiled,
+            qwen4_u8_reduce,
             na_gemm_coop_qb_tiled_u4,
             na_gemm_coop_qb_tiled_u3,
             na_gemm_coop_qb_tiled_u5,

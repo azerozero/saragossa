@@ -437,6 +437,23 @@ impl MetalExecutor {
         let lhs_len = checked_len(batch, in_dim, "qmm na fused-tiled lhs")?;
         let lhs_bf16 = self.private_bf16_buffer(lhs_len, TILED_U8_LHS)?;
         self.encode_f32_to_bf16(encoder, lhs_buffer, &lhs_bf16, lhs_len)?;
+        if self.try_dispatch_u8_loader(
+            encoder,
+            &lhs_bf16,
+            &super::matmul_u8::U8TiledWeight {
+                packed: packed_buffer,
+                scales: scales_buffer,
+                biases: biases_buffer,
+                offsets: [packed_offset, scales_offset, biases_offset],
+                n: out_dim,
+                k: in_dim,
+                gs: group_size,
+            },
+            output_buffer,
+            batch,
+        )? {
+            return Ok(());
+        }
         // `uint3` takes 16 bytes in MSL: Metal validation rejects 12.
         let mnk = [
             checked_u32(batch, "qmm na fused-tiled batch")?,
@@ -1066,6 +1083,25 @@ impl MetalExecutor {
         profile_label: &'static str,
         bits: usize,
     ) -> Result<()> {
+        if bits == 8
+            && self.try_dispatch_u8_loader(
+                encoder,
+                lhs_bf16,
+                &super::matmul_u8::U8TiledWeight {
+                    packed: packed_buffer,
+                    scales: scales_buffer,
+                    biases: biases_buffer,
+                    offsets: [packed_offset, scales_offset, biases_offset],
+                    n: out_dim,
+                    k: in_dim,
+                    gs: FAST_QMV_GROUP_SIZE,
+                },
+                output_buffer,
+                batch,
+            )?
+        {
+            return Ok(());
+        }
         let mnk = [
             checked_u32(batch, "qmm na fused-tiled u4 batch")?,
             checked_u32(out_dim, "qmm na fused-tiled u4 out_dim")?,
