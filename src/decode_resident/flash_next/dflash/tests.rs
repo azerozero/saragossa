@@ -1,4 +1,5 @@
 use super::*;
+use crate::qwen4_generation::DEFAULT_MTP_DEPTH;
 use crate::qwen4_tokenizer::{ChatOptions, Qwen4ChatEncoder, Qwen4Tokenizer};
 
 fn directories() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
@@ -44,8 +45,25 @@ fn prompts(directory: &Path) -> Result<Vec<(&'static str, Vec<usize>)>> {
 }
 
 #[test]
-#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DFLASH_DIR"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DFLASH_DIR and SARAGOSSA_QWEN4_PREFILL_ROWS=16"]
 fn flash_next_dflash_greedy_matches_ar_128_tokens() -> Result<()> {
+    // FAST prefill/verify and dense Steel are not bit-exact. Pin the equivalents
+    // of SARAGOSSA_QWEN4_PREFILL_FAST=0 and SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0
+    // locally; the cached row count has no test override.
+    assert_eq!(
+        crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS").as_deref(),
+        Some("16"),
+        "AR identity requires SARAGOSSA_QWEN4_PREFILL_ROWS=16"
+    );
+    crate::runtime_flags::with_qwen4_prefill_fast(false, || {
+        super::super::qsa_rows::with_qsa_dense_steel(
+            false,
+            check_dflash_greedy_matches_ar_128_tokens,
+        )
+    })
+}
+
+fn check_dflash_greedy_matches_ar_128_tokens() -> Result<()> {
     let (directory, draft_dir) = directories()?;
     let prompts = prompts(&directory)?;
     let mut checkpoint = Qwen4ExpCheckpoint::open(&directory)?;
@@ -164,11 +182,21 @@ fn flash_next_dflash_taps_match_cpu_hc_inputs() -> Result<()> {
     for id in ids {
         rowwise.extend_from_slice(session.prefill_dflash_taps(&[id])?.data());
     }
-    assert_eq!(
-        packed.data(),
-        rowwise,
-        "prompt taps are packed in row order"
-    );
+    assert_eq!(packed.data().len(), rowwise.len());
+    // Batched and single-row kernels may differ numerically; bound each row's
+    // relative L2 error to 1% while preserving the prompt's row order.
+    const MAX_RELATIVE_ERROR: f64 = 1e-2;
+    for (row, expected) in rowwise.chunks_exact(packed.shape()[1]).enumerate() {
+        let (error, max_abs) =
+            crate::qwen4_exp::math::relative_error(packed.row_slice(row)?, expected);
+        eprintln!(
+            "dflash prompt taps row={row} relative_error={error:.6e} bound={MAX_RELATIVE_ERROR:.6e} max_abs={max_abs:.6e}"
+        );
+        assert!(
+            error < MAX_RELATIVE_ERROR,
+            "prompt taps row {row}: relative error {error} exceeds bound {MAX_RELATIVE_ERROR}"
+        );
+    }
     Ok(())
 }
 
@@ -312,9 +340,27 @@ fn flash_next_dflash_resident_candidates_match_cpu() -> Result<()> {
                 "{name}, proposals={count}: selected ids"
             );
             assert_eq!(
-                resident.candidates, expected.candidates,
-                "{name}, proposals={count}: top-k ids"
+                resident.candidates.len(),
+                expected.candidates.len(),
+                "{name}, proposals={count}: candidate rows"
             );
+            // bf16 resident and f32 CPU scores may reorder near-tied candidates.
+            // Sort each row's ids to compare membership, preserving multiplicity.
+            for (row, (actual, expected)) in resident
+                .candidates
+                .iter()
+                .zip(&expected.candidates)
+                .enumerate()
+            {
+                let mut actual = actual.clone();
+                let mut expected = expected.clone();
+                actual.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(
+                    actual, expected,
+                    "{name}, proposals={count}, row={row}: top-k candidate sets"
+                );
+            }
             assert_eq!(
                 resident.context_len(),
                 prompt.len(),
@@ -348,7 +394,7 @@ fn flash_next_dflash_timing_ar_mtp_dflash_128_tokens() -> Result<()> {
             Qwen4ExpCheckpoint::open(&directory)?,
             &prompt,
             128,
-            4,
+            DEFAULT_MTP_DEPTH,
         )?;
         let (dflash, stats) = dflash_qwen4_ids(
             Qwen4ExpCheckpoint::open(&directory)?,
@@ -359,7 +405,7 @@ fn flash_next_dflash_timing_ar_mtp_dflash_128_tokens() -> Result<()> {
         let speed = |run: &Qwen4GreedyRun| {
             run.tokens.len() as f64 / run.decode.as_secs_f64().max(f64::MIN_POSITIVE)
         };
-        eprintln!("qwen4_timing prompt={name} tokens=128 mtp_depth=4 ar_tok_s={:.3} mtp_tok_s={:.3} dflash_tok_s={:.3} cycles={} AL={:.3} ar_prefill_s={:.6} mtp_prefill_s={:.6} dflash_prefill_s={:.6}",
+        eprintln!("qwen4_timing prompt={name} tokens=128 mtp_depth={DEFAULT_MTP_DEPTH} ar_tok_s={:.3} mtp_tok_s={:.3} dflash_tok_s={:.3} cycles={} AL={:.3} ar_prefill_s={:.6} mtp_prefill_s={:.6} dflash_prefill_s={:.6}",
             speed(&ar), speed(&mtp), speed(&dflash), stats.cycles, stats.acceptance_length(),
             ar.prefill.as_secs_f64(), mtp.prefill.as_secs_f64(), dflash.prefill.as_secs_f64());
         assert_eq!(mtp.tokens, ar.tokens, "{name}: MTP vs AR");
