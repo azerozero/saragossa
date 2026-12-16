@@ -99,6 +99,7 @@ fn default_prefill_rows_reach_the_exact_na() {
 fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
     use crate::metal_backend::read_u32_buffer;
     use crate::qwen4_exp::ngram::ngram_ids;
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
     use crate::runtime_flags::with_qwen4_prefill_fast;
 
     let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR").ok_or_else(|| {

@@ -235,10 +235,10 @@ dropping samples. Reduce the diagnostic chunk size if the buffer fills.
 For decode versus verification, run
 `SARAGOSSA_FLASH_NEXT_PROFILE=2 SARAGOSSA_RUST_DECODE_PROFILE=1 cargo test --features devtools profile_qwen4_decode_verify -- --ignored --nocapture --test-threads=1`
 with `SARAGOSSA_QWEN4EXP_DIR` pointing to a checkpoint with MTP weights and
-`SARAGOSSA_QWEN4_DIAG_IDS` to comma-separated context ids (unset: 4096
+`SARAGOSSA_QWEN4_DIAG_IDS` to a file of comma-separated context ids (unset: 4096
 synthetic ids, all `1`). `SARAGOSSA_QWEN4_PROFILE_STEPS` defaults to 64 AR
 steps and 64 calls per verification size;
-`SARAGOSSA_QWEN4_PROFILE_VERIFY_ROWS` defaults to `2,3,4` (allowed: 1–8).
+`SARAGOSSA_QWEN4_PROFILE_VERIFY_ROWS` defaults to `1,2,4,8` (allowed: 1–8).
 FAST prefill is allowed; setup and warmups are unprofiled. Verification
 forces the session's exact batched path, including state captures, at the
 original context checkpoint; AR advances its context over N tokens. Restores
@@ -248,6 +248,51 @@ Mode 1 reports bricks; mode 2 adds stages. Greedy argmax is reported separately
 as sampling; any fused projection/partial argmax remains in `lm_head`.
 Weight bytes are omitted because routed expert traffic is data-dependent.
 Use the same profiling mode for comparisons; encoder boundaries add overhead.
+
+For the DFlash verify-only probe, also set `SARAGOSSA_QWEN4_DFLASH_DIR`.
+This selects the target's DFlash HC captures without loading an MTP head or
+the drafter. Only argmax ids are read back, as in resident DFlash; proposal,
+accept/rollback and context append remain outside the verify timing.
+
+### DFlash cycle phases
+
+With resident DFlash enabled, `SARAGOSSA_FLASH_NEXT_PROFILE=1` (or `2`)
+also prints `dflash_cycle` records and an aggregate `dflash_profile` report
+to stderr at the end of `qwen4-greedy`. For an existing target, BF16 draft
+and token-id file:
+
+```bash
+SARAGOSSA_FLASH_NEXT_PROFILE=1 SARAGOSSA_QWEN4_DFLASH_ORACLE=0 \
+  SARAGOSSA_QWEN4_DFLASH_DIR="${SARAGOSSA_QWEN4_DFLASH_DIR:?}" \
+  cargo run --release --features devtools -- qwen4-greedy \
+  "${SARAGOSSA_QWEN4EXP_DIR:?}" --backend metal \
+  --input-ids "@${SARAGOSSA_QWEN4_DIAG_IDS:?}" --max-tokens 128 --timings
+```
+
+Set `SARAGOSSA_QWEN4_DFLASH_DIR` to the BF16 draft directory first.
+The cycle timer excludes setup, prompt prefill and the first target step.
+Each record includes the actual verification row count (normally eight,
+with shorter final cycles), wall time for proposal, verify, acceptance and
+rollback, and drafter context append. Proposal includes CPU encoding and
+selector work; `propose_gpu_ms` additionally reports GPU execution time
+from the completed command buffer's timestamps.
+
+Sync and readback times are **included** in the phase times, so do not add
+them again. Sync measures the existing commit/wait helper, including any
+thermal or duty pacing. The point report separates proposal, verification,
+rollback and append synchronization, the three drafter readbacks, target
+argmax readback and target profiling-counter readback/aggregation. Each
+successful synchronous submission counts one command buffer and one wait;
+fully accepted blocks skip the rollback submission. The aggregate divides
+totals by the actual cycle count, including short final cycles. Reporting
+is deferred until decode ends. The sequential CPU oracle is not covered.
+
+No additional GPU synchronization is introduced. This cycle report needs
+only the Flash-Next switch; `SARAGOSSA_RUST_DECODE_PROFILE` remains optional
+for brick dispatch counts. With the switch off, the scopes use a statically
+dispatched empty observer: no timing, counters, allocations or readbacks
+are added. Existing GPU brick profiling still splits encoders when enabled,
+so these measurements include that profiling overhead.
 
 ### Effect on the numerics
 

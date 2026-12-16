@@ -26,11 +26,11 @@ use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
 use crate::metal_backend::{
-    commit_and_wait_with, post_dispatch_barrier, with_fast_matmuls, write_f32_buffer,
+    commit_and_wait_with, post_dispatch_barrier, with_fast_matmuls,
     MetalLinearAttnResidentPairWeights, MetalLinearWeightBuffers,
 };
 use crate::qwen4_exp::ngram::NgramContext;
-use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
+use crate::qwen_loader::qwen4_exp::Qwen4ExpConfig;
 use crate::{InferError, Result};
 
 /// Selects a named stage only in devtools builds; production keeps the
@@ -72,7 +72,7 @@ const DEFAULT_FAST_PREFILL_ROWS: usize = 2048;
 /// A completed chunk's pre-mixer residuals, base index and row count. Called
 /// outside the row matmul scope; must finish before the GPU buffer is reused.
 type ResidualVisitor<'a> =
-    dyn FnMut(&mut FlashNextSession, usize, usize, &Buffer) -> Result<()> + 'a;
+    dyn FnMut(&mut FlashNextSession, usize, usize, &Buffer, Option<&Buffer>) -> Result<()> + 'a;
 
 #[cfg(test)]
 type SeedInputs = Vec<(usize, Vec<u32>)>;
@@ -109,14 +109,16 @@ fn prefill_rows() -> usize {
 
 /// Row trunk storage: temporary for prefill, resident for verification.
 pub(super) struct RowBuffers {
+    /// Packed DFlash attention HC inputs; shared with VerifyBuffers for verification.
+    pub(super) dflash_taps: Option<Buffer>,
     /// Ping-pong hc residuals `[rows, width]`.
     h: [Buffer; 2],
     /// Hyper-connection scratch of all rows (the injection is read by the
     /// combine after the batched branch).
     hc: HcRowsScratch,
     /// Host inputs, double-buffered so the next chunk is staged while the
-    /// GPU runs the current one: embedding streams `[rows, width]` (copied
-    /// into `h[0]` by the GPU) and the PLE bytes of each row.
+    /// GPU runs the current one: embedding streams `[rows, width]` or repeated
+    /// token indices for the resident gather, plus the PLE bytes of each row.
     input: [Buffer; 2],
     ple_bytes: [Vec<Buffer>; 2],
     /// Allocated only for FAST prefill; verification keeps the reference scan.
@@ -200,6 +202,10 @@ impl RowBuffers {
             ])
             .map(|b| b.length())
             .sum::<u64>()
+            + self
+                .dflash_taps
+                .as_ref()
+                .map_or(0, |buffer| buffer.length())
             + self.qsa_rows.allocated_bytes()
             + self.ple.as_ref().map_or(0, PleRowsScratch::allocated_bytes)
             + self
@@ -219,7 +225,10 @@ impl FlashNextSession {
             self.capacity,
             rows,
             self.ple_state.bytes.length(),
-        ) + rows as u64 * EXECUTOR_ROW_BYTES;
+        ) + rows as u64 * EXECUTOR_ROW_BYTES
+            + self.dflash_taps.as_ref().map_or(0, |taps| {
+                (rows * taps.layers.len() * self.ckpt.config.hidden * 4) as u64
+            });
         if rows < 2 || !crate::runtime_flags::qwen4_prefill_fast() {
             return Ok(base);
         }
@@ -382,6 +391,10 @@ impl FlashNextSession {
         let width = self.hc_dims.width();
         let ple_len = self.ple_state.bytes.length();
         RowBuffers {
+            dflash_taps: self
+                .dflash_taps
+                .as_ref()
+                .map(|taps| zeros(&self.executor, rows * taps.layers.len() * c.hidden)),
             h: [
                 zeros(&self.executor, rows * width),
                 zeros(&self.executor, rows * width),
@@ -501,7 +514,7 @@ impl FlashNextSession {
         let result = self.prefill_with_residuals(
             prefix,
             rows,
-            Some(&mut |session, base, count, residuals| {
+            Some(&mut |session, base, count, residuals, _| {
                 let tokens = &prompt[base + 1..base + count + 1];
                 #[cfg(test)]
                 if let Some(inputs) = seed_inputs.as_mut() {
@@ -523,6 +536,42 @@ impl FlashNextSession {
         if result.is_err() {
             // The trunk may have committed a whole chunk while only a prefix
             // of its MTP pairs committed. Do not expose that as resumable state.
+            self.poisoned = true;
+        }
+        result
+    }
+
+    /// Consumes each committed capture chunk before the prefill buffers are reused.
+    /// The visitor can project directly on the GPU; only the CPU oracle reads taps.
+    #[cfg(feature = "devtools")]
+    pub(in crate::decode_resident::flash_next) fn prefill_dflash_with(
+        &mut self,
+        tokens: &[usize],
+        sequential: bool,
+        visit: &mut dyn FnMut(&mut Self, usize, &Buffer) -> Result<()>,
+    ) -> Result<()> {
+        self.refuse_poisoned()?;
+        self.refuse_pending()?;
+        self.dflash_tap_width()?;
+        if tokens.len() > self.capacity.saturating_sub(self.position)
+            || tokens.iter().any(|&token| token >= self.ckpt.config.vocab)
+        {
+            return Err(InferError::Config(
+                "invalid DFlash prefill tokens or capacity".into(),
+            ));
+        }
+        let rows = if sequential { 1 } else { prefill_rows() };
+        let result = self.prefill_with_residuals(
+            tokens,
+            rows,
+            Some(&mut |session, _, rows, _, taps| {
+                let taps =
+                    taps.ok_or_else(|| InferError::Metal("DFlash prompt taps missing".into()))?;
+                visit(session, rows, taps)
+            }),
+        );
+        // The target may have advanced farther than its capture consumer.
+        if result.is_err() {
             self.poisoned = true;
         }
         result
@@ -592,7 +641,13 @@ impl FlashNextSession {
                 .map(|next| (*next, (i + 1) % 2));
             let cur = self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next)?;
             if let Some(visit) = visit.as_deref_mut() {
-                visit(self, i * rows, chunk.len(), &buffers.h[cur])?;
+                visit(
+                    self,
+                    i * rows,
+                    chunk.len(),
+                    &buffers.h[cur],
+                    buffers.dflash_taps.as_ref(),
+                )?;
             }
         }
         Ok(())
@@ -603,7 +658,8 @@ impl FlashNextSession {
         // replay leaves this pre-mixer residual intact, as does mtp_seed_chunk.
         let cur = usize::from(self.ckpt.config.ple_layer < self.weights.layers.len());
         let h = self.h[cur].clone();
-        visit(self, j, 1, &h)
+        let taps = self.dflash_taps.as_ref().map(|taps| taps.buffer.clone());
+        visit(self, j, 1, &h, taps.as_ref())
     }
 
     /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE
@@ -623,17 +679,9 @@ impl FlashNextSession {
             )));
         }
         let p = &self.ckpt.ngram_params;
-        let mut streams = Vec::with_capacity(tokens.len() * self.hc_dims.width());
+        self.stage_embeddings(tokens, &buffers.input[slot])?;
         let mut ple_ids = Vec::new();
         for (r, &token) in tokens.iter().enumerate() {
-            let row = self.ckpt.affine_rows(
-                &Qwen4ExpCheckpoint::trunk("embed_tokens"),
-                None,
-                token..token + 1,
-            )?;
-            for _ in 0..c.hc_count {
-                streams.extend_from_slice(row.data());
-            }
             let ids = context.step(
                 token as u64,
                 c.heads_per_ngram,
@@ -653,7 +701,7 @@ impl FlashNextSession {
         if let Some(ple) = &buffers.ple {
             stage_rows_batch(&self.ckpt, &ple_ids, &ple.input[slot])?;
         }
-        write_f32_buffer(&buffers.input[slot], &streams)
+        Ok(())
     }
 
     /// Runs the chunk staged in `slot` (`tokens`, `context` already advanced
@@ -706,14 +754,7 @@ impl FlashNextSession {
             // The staged streams become the residual rows on the GPU, so the
             // host may restage `input[slot]` once this buffer completes.
             let encoder = row_stage!(encoders, Hc, "input copy");
-            self.executor.encode_copy_with_offsets(
-                encoder,
-                &buffers.input[slot],
-                0,
-                &buffers.h[0],
-                0,
-                rows * self.hc_dims.width(),
-            )?;
+            self.encode_embeddings(encoder, &buffers.input[slot], &buffers.h[0], rows)?;
             post_dispatch_barrier(encoder);
             self.encode_rows(&mut encoders, buffers, rows, base.0, slot, None)
         });
@@ -783,14 +824,7 @@ impl FlashNextSession {
         let buffers = &verify.batched;
         let width = self.hc_dims.width();
         let encoder = row_stage!(encoders, Hc, "input staging");
-        self.executor.encode_copy_with_offsets(
-            encoder,
-            &buffers.input[0],
-            0,
-            &buffers.h[0],
-            0,
-            rows * width,
-        )?;
+        self.encode_embeddings(encoder, &buffers.input[0], &buffers.h[0], rows)?;
         #[cfg(test)]
         if self.verify_mutation == Some(super::VerifyMutation::AliasFirstRow) {
             for r in 1..rows {
@@ -970,6 +1004,23 @@ impl FlashNextSession {
                 fast,
                 norm_ready,
             )?;
+            if let (Some(taps), Some(output)) = (&self.dflash_taps, &buffers.dflash_taps) {
+                if let Some(tap) = taps.layers.iter().position(|&layer| layer == index) {
+                    let encoder = encoders.at(Brick::Hc)?;
+                    let width = taps.layers.len() * hidden;
+                    for row in 0..rows {
+                        self.executor.encode_copy_with_offsets(
+                            encoder,
+                            &buffers.x,
+                            (row * hidden * 4) as u64,
+                            output,
+                            ((row * width + tap * hidden) * 4) as u64,
+                            hidden,
+                        )?;
+                    }
+                    post_dispatch_barrier(encoder);
+                }
+            }
             match (&layer.mixer, &mut self.states[index]) {
                 (MixerWeights::Linear(w), LayerState::Linear(state)) => {
                     let encoder = row_stage!(encoders, DeltaNet, "in_proj");

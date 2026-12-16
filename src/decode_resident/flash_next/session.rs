@@ -13,6 +13,7 @@ use super::attention::{
     dense_max_visible, encode_qsa, IndexerDims, IndexerScratch, IndexerState, QsaDecodeDims,
     QsaScratch, QsaSparse,
 };
+use super::cycle_profile::CycleProfile;
 use super::encoders::{Brick, Encoders};
 use super::hc::{encode_hc_combine, encode_hc_mix, HcDims, HcScratch};
 use super::kernels::FlashNextKernels;
@@ -38,6 +39,8 @@ macro_rules! step_stage {
     }};
 }
 
+#[cfg(feature = "devtools")]
+pub(super) mod dflash;
 mod prefill;
 mod rebuild;
 
@@ -106,6 +109,8 @@ struct VerifyBuffers {
     /// Shared prefill/verify row trunk buffers and contiguous row argmaxes.
     batched: prefill::RowBuffers,
     indices: Buffer,
+    /// Packed attention HC inputs `[rows, taps * hidden]`, only for DFlash.
+    dflash_taps: Option<Buffer>,
     /// `[row]`: embedding repeated across the streams (`[hc·hidden]`).
     embed: Vec<Buffer>,
     /// `[row]`: PLE E4M3 bytes (`[ple_dim]`).
@@ -174,6 +179,9 @@ struct PendingVerify {
 /// Output of a verification row.
 pub(crate) struct VerifyRow {
     pub(crate) argmax: u32,
+    /// Selected attention HC inputs for the CPU verification oracle.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(crate) dflash_taps: Option<crate::Tensor>,
     /// hc residual before the final mixer (the MTP's `h` for the next cycle).
     pub(crate) residual: Vec<f32>,
 }
@@ -242,6 +250,8 @@ pub(crate) struct StepOutput {
 
 /// Selected attention inputs, copied before the shared `x` scratch is reused.
 struct DFlashTapCapture {
+    /// The resident consumer reads captures directly; the CPU oracle requests tensors.
+    readback: bool,
     layers: Vec<usize>,
     buffer: Buffer,
 }
@@ -837,8 +847,10 @@ impl FlashNextSession {
                 .map(|_| zeros(&self.executor, len))
                 .collect()
         };
+        let batched = self.row_buffers(VERIFY_ROWS);
         Ok(VerifyBuffers {
-            batched: self.row_buffers(VERIFY_ROWS),
+            dflash_taps: batched.dflash_taps.clone(),
+            batched,
             indices: zeros(&self.executor, VERIFY_ROWS),
             embed: rows(width),
             ple_bytes: (0..VERIFY_ROWS)
@@ -895,6 +907,23 @@ impl FlashNextSession {
     /// execution (nothing is committed if encoding fails; a GPU error
     /// invalidates the session).
     pub(crate) fn verify(&mut self, tokens: &[usize]) -> Result<Vec<VerifyRow>> {
+        self.verify_readback(tokens, true)
+    }
+
+    pub(super) fn verify_readback(
+        &mut self,
+        tokens: &[usize],
+        readback: bool,
+    ) -> Result<Vec<VerifyRow>> {
+        self.verify_readback_profiled(tokens, readback, &mut ())
+    }
+
+    fn verify_readback_profiled(
+        &mut self,
+        tokens: &[usize],
+        readback: bool,
+        profile: &mut impl CycleProfile,
+    ) -> Result<Vec<VerifyRow>> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -920,35 +949,62 @@ impl FlashNextSession {
             .verify
             .take()
             .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))?;
-        let result = self.verify_with(&buffers, tokens, batched);
+        let result = self.verify_with(&buffers, tokens, batched, profile);
         self.verify = Some(buffers);
         let pending = result?;
         // The rows are committed on the GPU: a failed read-back invalidates the
         // session rather than leaving a transaction without outputs.
-        let out = self
-            .verify
-            .as_ref()
-            .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))
-            .and_then(|buffers| {
-                let indices = batched
-                    .then(|| read_u32_buffer(&buffers.indices, rows))
-                    .transpose()?;
-                (0..rows)
-                    .map(|r| {
-                        Ok(VerifyRow {
-                            argmax: if let Some(indices) = &indices {
-                                indices.get(r).copied()
-                            } else {
-                                read_u32_buffer(&buffers.index[r], 1)?.first().copied()
-                            }
-                            .ok_or_else(|| {
-                                InferError::Metal("verification argmax missing".to_string())
-                            })?,
-                            residual: read_f32_buffer(&buffers.residual[r], width)?,
+        let out = profile.span("target_readback", |_| {
+            self.verify
+                .as_ref()
+                .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))
+                .and_then(|buffers| {
+                    let indices = batched
+                        .then(|| read_u32_buffer(&buffers.indices, rows))
+                        .transpose()?;
+                    #[cfg(all(test, feature = "devtools"))]
+                    let tap_width = self
+                        .dflash_taps
+                        .as_ref()
+                        .map_or(0, |taps| taps.layers.len() * self.ckpt.config.hidden);
+                    #[cfg(all(test, feature = "devtools"))]
+                    let taps = buffers
+                        .dflash_taps
+                        .as_ref()
+                        .filter(|_| readback)
+                        .map(|buffer| read_f32_buffer(buffer, rows * tap_width))
+                        .transpose()?;
+                    (0..rows)
+                        .map(|r| {
+                            Ok(VerifyRow {
+                                #[cfg(all(test, feature = "devtools"))]
+                                dflash_taps: taps
+                                    .as_ref()
+                                    .map(|packed| {
+                                        crate::Tensor::from_vec(
+                                            vec![1, tap_width],
+                                            packed[r * tap_width..(r + 1) * tap_width].to_vec(),
+                                        )
+                                    })
+                                    .transpose()?,
+                                argmax: if let Some(indices) = &indices {
+                                    indices.get(r).copied()
+                                } else {
+                                    read_u32_buffer(&buffers.index[r], 1)?.first().copied()
+                                }
+                                .ok_or_else(|| {
+                                    InferError::Metal("verification argmax missing".to_string())
+                                })?,
+                                residual: if readback {
+                                    read_f32_buffer(&buffers.residual[r], width)?
+                                } else {
+                                    Vec::new()
+                                },
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>>>()
-            });
+                        .collect::<Result<Vec<_>>>()
+                })
+        });
         match out {
             Ok(rows) => {
                 self.pending = Some(pending);
@@ -966,10 +1022,10 @@ impl FlashNextSession {
         buffers: &VerifyBuffers,
         tokens: &[usize],
         batched: bool,
+        profile: &mut impl CycleProfile,
     ) -> Result<PendingVerify> {
         let c = &self.ckpt.config;
         let rows = tokens.len();
-        let width = self.hc_dims.width();
         // Host inputs of all rows, prepared before encoding.
         let p = &self.ckpt.ngram_params;
         let mut context = self.ple_state.context.clone();
@@ -984,16 +1040,7 @@ impl FlashNextSession {
             )?;
         }
         for (r, &token) in tokens.iter().enumerate().filter(|_| !batched) {
-            let row = self.ckpt.affine_rows(
-                &Qwen4ExpCheckpoint::trunk("embed_tokens"),
-                None,
-                token..token + 1,
-            )?;
-            let mut streams = Vec::with_capacity(width);
-            for _ in 0..c.hc_count {
-                streams.extend_from_slice(row.data());
-            }
-            write_f32_buffer(&buffers.embed[r], &streams)?;
+            self.stage_embeddings(&[token], &buffers.embed[r])?;
             let ids = context.step(
                 token as u64,
                 c.heads_per_ngram,
@@ -1069,13 +1116,15 @@ impl FlashNextSession {
         if let Some(profiler) = profiler.as_ref() {
             profiler.encode_resolve(command_buffer);
         }
-        if let Err(error) = commit_and_wait(command_buffer) {
+        if let Err(error) = profile.submit("verify", command_buffer) {
             self.poisoned = true;
             return Err(error);
         }
         #[cfg(feature = "devtools")]
         {
-            let measured = profiler.as_mut().map_or(Ok(()), |p| p.end_step());
+            let measured = profile.span("counter_readback", |_| {
+                profiler.as_mut().map_or(Ok(()), |p| p.end_step())
+            });
             self.profiler = profiler;
             if let Err(error) = measured {
                 self.poisoned = true;
@@ -1101,7 +1150,6 @@ impl FlashNextSession {
         r: usize,
         capture: bool,
     ) -> Result<()> {
-        let width = self.hc_dims.width();
         #[cfg(test)]
         if self.fail_verify_row == Some(r) {
             return Err(InferError::Metal(format!(
@@ -1117,14 +1165,7 @@ impl FlashNextSession {
         #[cfg(not(test))]
         let input = r;
         let encoder = encoders.at(Brick::Hc)?;
-        self.executor.encode_copy_with_offsets(
-            encoder,
-            &buffers.embed[input],
-            0,
-            &self.h[0],
-            0,
-            width,
-        )?;
+        self.encode_embeddings(encoder, &buffers.embed[input], &self.h[0], 1)?;
         crate::metal_backend::post_dispatch_barrier(encoder);
         let io = TokenIo {
             ple_bytes: buffers.ple_bytes[input].clone(),
@@ -1132,6 +1173,20 @@ impl FlashNextSession {
             residual: Some(buffers.residual[r].clone()),
         };
         self.encode_token(encoders, false, false, true, &io, false)?;
+        if let (Some(taps), Some(output)) = (&self.dflash_taps, &buffers.dflash_taps) {
+            let width = taps.layers.len() * self.ckpt.config.hidden;
+            let encoder = encoders.at(Brick::Hc)?;
+            crate::metal_backend::post_dispatch_barrier(encoder);
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                &taps.buffer,
+                0,
+                output,
+                (r * width * 4) as u64,
+                width,
+            )?;
+            crate::metal_backend::post_dispatch_barrier(encoder);
+        }
         if !capture {
             return Ok(());
         }
@@ -1188,6 +1243,10 @@ impl FlashNextSession {
     /// Returns an error without a pending verification, if `k` is outside the verified
     /// rows, or on Metal execution (session invalidated).
     pub(crate) fn accept(&mut self, k: usize) -> Result<()> {
+        self.accept_profiled(k, &mut ())
+    }
+
+    fn accept_profiled(&mut self, k: usize, profile: &mut impl CycleProfile) -> Result<()> {
         let rows = self
             .pending
             .as_ref()
@@ -1266,7 +1325,7 @@ impl FlashNextSession {
             }
             encoder.end_encoding();
             // A partial restore would leave mixed states.
-            if let Err(error) = restored.and_then(|()| commit_and_wait(command_buffer)) {
+            if let Err(error) = restored.and_then(|()| profile.submit("rollback", command_buffer)) {
                 self.poisoned = true;
                 return Err(error);
             }
@@ -1482,6 +1541,10 @@ impl FlashNextSession {
         .iter()
         .map(|b| b.length())
         .sum::<u64>()
+            + self
+                .dflash_taps
+                .as_ref()
+                .map_or(0, |taps| taps.buffer.length())
             + self.verify.as_ref().map_or(0, |v| {
                 v.embed
                     .iter()
@@ -1883,39 +1946,132 @@ impl FlashNextSession {
         }
         let layers =
             crate::qwen4_exp::dflash_capture_layers(taps, self.ckpt.config.layer_kinds.len())?;
+        if self
+            .dflash_taps
+            .as_ref()
+            .is_some_and(|taps| taps.layers == layers)
+            && self.verify.is_some()
+        {
+            return Ok(());
+        }
+        let tap_bytes = ((VERIFY_ROWS + 1) * layers.len() * self.ckpt.config.hidden * 4) as u64;
+        // The MTP estimate also includes its head state, so this bounds the
+        // verifier allocation even for an AR-only target with no MTP loaded.
+        let verify_bytes = if self.verify.is_none() {
+            let mut config = self.ckpt.config.clone();
+            config.mtp_layers = 1;
+            let with_verify = session_state_bytes(&config, self.capacity);
+            config.mtp_layers = 0;
+            with_verify.saturating_sub(session_state_bytes(&config, self.capacity))
+                + 2 * VERIFY_ROWS as u64 * ple_input_bytes(&self.ckpt)
+        } else {
+            0
+        };
+        crate::memory_guard::process_memory_guard()
+            .check_allocation(tap_bytes.saturating_add(verify_bytes))
+            .map_err(InferError::MemoryGuard)?;
         self.dflash_taps = Some(DFlashTapCapture {
+            readback: true,
             buffer: zeros(&self.executor, layers.len() * self.ckpt.config.hidden),
             layers,
         });
+        let width = self.dflash_tap_width()?;
+        if let Some(verify) = self.verify.as_mut() {
+            let taps = zeros(&self.executor, VERIFY_ROWS * width);
+            verify.dflash_taps = Some(taps.clone());
+            verify.batched.dflash_taps = Some(taps);
+        } else {
+            self.verify = Some(self.verify_buffers()?);
+        }
         Ok(())
     }
 
-    /// Sequential prefill with committed prompt taps packed as `[rows, taps * hidden]`.
     #[cfg(feature = "devtools")]
-    pub(super) fn prefill_dflash_taps(&mut self, tokens: &[usize]) -> Result<crate::Tensor> {
-        self.refuse_poisoned()?;
-        self.refuse_pending()?;
-        let taps = self
-            .dflash_taps
+    pub(super) fn dflash_tap_width(&self) -> Result<usize> {
+        self.dflash_taps
             .as_ref()
-            .ok_or_else(|| InferError::Config("DFlash prefill requires enabled taps".into()))?;
-        let width = taps.layers.len() * self.ckpt.config.hidden;
-        if tokens.len() > self.capacity.saturating_sub(self.position)
-            || tokens.iter().any(|&token| token >= self.ckpt.config.vocab)
-        {
+            .map(|taps| taps.layers.len() * self.ckpt.config.hidden)
+            .ok_or_else(|| InferError::Config("DFlash requires enabled taps".into()))
+    }
+
+    /// Committed prompt taps in row order, using the same prefill kernels as AR.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn prefill_dflash_taps(&mut self, tokens: &[usize]) -> Result<crate::Tensor> {
+        let width = self.dflash_tap_width()?;
+        let mut packed = Vec::with_capacity(tokens.len() * width);
+        self.prefill_dflash_with(tokens, false, &mut |_, rows, buffer| {
+            packed.extend(read_f32_buffer(buffer, rows * width)?);
+            Ok(())
+        })?;
+        crate::Tensor::from_vec(vec![tokens.len(), width], packed)
+    }
+
+    fn resident_embedding(&self) -> Option<&crate::metal_backend::MetalEmbeddingWeightBuffers> {
+        self.dflash_taps
+            .as_ref()
+            .filter(|taps| !taps.readback)
+            .and(self.weights.embedding.as_ref())
+    }
+
+    fn stage_embeddings(&self, tokens: &[usize], output: &metal::BufferRef) -> Result<()> {
+        let c = &self.ckpt.config;
+        if tokens.iter().any(|&token| token >= c.vocab) {
             return Err(InferError::Config(
-                "invalid DFlash prefill tokens or capacity".into(),
+                "embedding token outside vocabulary".into(),
             ));
         }
-        let mut packed = Vec::with_capacity(tokens.len() * width);
-        for &token in tokens {
-            let step = self.step_with(token, false, false, false, false)?;
-            let taps = step
-                .dflash_taps
-                .ok_or_else(|| InferError::Metal("DFlash prompt taps missing".into()))?;
-            packed.extend_from_slice(taps.data());
+        if self.resident_embedding().is_some() {
+            let indices: Vec<_> = tokens
+                .iter()
+                .flat_map(|&id| std::iter::repeat_n(id as u32, c.hc_count))
+                .collect();
+            crate::metal_backend::write_u32_buffer(output, &indices)
+        } else {
+            let mut streams = Vec::with_capacity(tokens.len() * c.hc_width());
+            for &token in tokens {
+                let row = self.ckpt.affine_rows(
+                    &Qwen4ExpCheckpoint::trunk("embed_tokens"),
+                    None,
+                    token..token + 1,
+                )?;
+                for _ in 0..c.hc_count {
+                    streams.extend_from_slice(row.data());
+                }
+            }
+            write_f32_buffer(output, &streams)
         }
-        crate::Tensor::from_vec(vec![tokens.len(), width], packed)
+    }
+
+    fn encode_embeddings(
+        &self,
+        encoder: &metal::ComputeCommandEncoderRef,
+        input: &metal::BufferRef,
+        output: &metal::BufferRef,
+        rows: usize,
+    ) -> Result<()> {
+        if let Some(embedding) = self.resident_embedding() {
+            self.executor.encode_embeddings_from_indices_scaled(
+                encoder,
+                embedding,
+                input,
+                output,
+                self.ckpt.config.hidden,
+                rows * self.ckpt.config.hc_count,
+                1.0,
+                false,
+            )?;
+        } else {
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                input,
+                0,
+                output,
+                0,
+                rows * self.hc_dims.width(),
+            )?;
+        }
+        crate::metal_backend::post_dispatch_barrier(encoder);
+        Ok(())
     }
 
     /// Decodes `token` at the current position. `logits` and `layers` request
@@ -1958,17 +2114,17 @@ impl FlashNextSession {
             )));
         }
         let host_started = std::time::Instant::now();
-        // Embedding: dequantized u8 row, repeated across the `hc` streams.
-        let row = self.ckpt.affine_rows(
-            &Qwen4ExpCheckpoint::trunk("embed_tokens"),
-            None,
-            token..token + 1,
+        // The capture scratch is not read until after the input gather, so it
+        // also stages the HC-stream indices without aliasing the output h[0].
+        let gpu_embedding = self.resident_embedding().is_some();
+        self.stage_embeddings(
+            &[token],
+            if gpu_embedding {
+                &self.capture
+            } else {
+                &self.h[0]
+            },
         )?;
-        let mut streams = Vec::with_capacity(self.hc_dims.width());
-        for _ in 0..c.hc_count {
-            streams.extend_from_slice(row.data());
-        }
-        write_f32_buffer(&self.h[0], &streams)?;
         // PLE: hashing on a clone of the context (committed only if the step
         // succeeds) and n-gram reads finished before the commit.
         let p = &self.ckpt.ngram_params;
@@ -2020,14 +2176,19 @@ impl FlashNextSession {
             index: self.index.clone(),
             residual: None,
         };
-        let encoded = self.encode_token(
-            &mut encoders,
-            logits,
-            layers,
-            head,
-            &io,
-            qwen4_resident_decode,
-        );
+        let encoded = (|| {
+            if gpu_embedding {
+                self.encode_embeddings(encoders.at(Brick::Hc)?, &self.capture, &self.h[0], 1)?;
+            }
+            self.encode_token(
+                &mut encoders,
+                logits,
+                layers,
+                head,
+                &io,
+                qwen4_resident_decode,
+            )
+        })();
         if let Err(error) = encoded {
             drop(encoders);
             #[cfg(feature = "devtools")]
@@ -2082,6 +2243,7 @@ impl FlashNextSession {
             dflash_taps: self
                 .dflash_taps
                 .as_ref()
+                .filter(|taps| taps.readback)
                 .map(|taps| {
                     let width = taps.layers.len() * self.ckpt.config.hidden;
                     crate::Tensor::from_vec(vec![1, width], read_f32_buffer(&taps.buffer, width)?)

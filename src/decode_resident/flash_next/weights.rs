@@ -53,6 +53,9 @@ pub(crate) struct FlashNextWeights {
     pub(crate) mtp: Option<MtpWeights>,
     pub(crate) mixer: HcWeights,
     pub(crate) lm_head: MetalLinearWeightBuffers,
+    /// Target embedding shared by target row gathers and the resident DFlash block.
+    /// Loaded lazily; ordinary AR retains its inexpensive single-row CPU lookup.
+    pub(crate) embedding: Option<crate::metal_backend::MetalEmbeddingWeightBuffers>,
     pub(crate) ple: PleWeights,
     /// Sources of the buffers cached by address (see the header).
     keepalive: Vec<Linear>,
@@ -165,6 +168,29 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
 }
 
 impl FlashNextWeights {
+    #[cfg(feature = "devtools")]
+    pub(super) fn enable_dflash_embedding(
+        &mut self,
+        executor: &MetalExecutor,
+        ckpt: &Qwen4ExpCheckpoint,
+    ) -> Result<()> {
+        if self.embedding.is_some() {
+            return Ok(());
+        }
+        let key = Qwen4ExpCheckpoint::trunk("embed_tokens");
+        LoadStage::from_checkpoint(ckpt, &format!("{key}."))
+            .check(Some(crate::memory_guard::process_memory_guard()))?;
+        let weight = ckpt.quantized(&key, None)?;
+        self.embedding = Some(executor.resolve_embedding_weight_buffers(
+            &crate::EmbeddingWeight::AffineQuantized(weight.clone()),
+        )?);
+        self.keepalive.push(Linear::from_weight(
+            LinearWeight::AffineQuantized(weight),
+            None,
+        )?);
+        Ok(())
+    }
+
     /// Loads the trunk onto the GPU, layer by layer, under the memory guard.
     ///
     /// # Errors
@@ -205,6 +231,7 @@ impl FlashNextWeights {
             mtp: None,
             mixer,
             lm_head,
+            embedding: None,
             ple,
             keepalive: Vec::new(),
             keepalive_tensors: Vec::new(),

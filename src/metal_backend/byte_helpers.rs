@@ -110,7 +110,7 @@ pub(crate) fn shared_f32_buffer(device: &metal::DeviceRef, data: &[f32]) -> Resu
     Ok(buffer)
 }
 
-pub(super) fn write_u32_buffer(buffer: &BufferRef, data: &[u32]) -> Result<()> {
+pub(crate) fn write_u32_buffer(buffer: &BufferRef, data: &[u32]) -> Result<()> {
     write_pod_buffer(buffer, 0, data)
 }
 
