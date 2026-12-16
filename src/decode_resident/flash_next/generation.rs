@@ -166,7 +166,8 @@ impl FlashNextGenerator {
                 timings: GenerationTimings {
                     prefill: run.prefill + run.first_step,
                     decode: run.decode.saturating_sub(run.first_step),
-                    decode_tokens: output.tokens.len().saturating_sub(1),
+                    // The run includes the EOS step that output suppresses.
+                    decode_tokens: run.tokens.len().saturating_sub(1),
                 },
                 tokens: output.tokens,
             });

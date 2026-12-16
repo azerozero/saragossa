@@ -86,10 +86,10 @@ pub fn validate_speculation(
     let mtp = lookup("SARAGOSSA_RUST_MTP_DECODE")
         .as_deref()
         .and_then(env_flag_value)
-        .unwrap_or(true);
+        .unwrap_or(mode.as_deref() != Some("off"));
     Ok(if temperature != 0.0 {
         GenerationMode::Sampled
-    } else if mode.as_deref() == Some("off") || depth == 0 || !mtp {
+    } else if depth == 0 || !mtp {
         GenerationMode::Greedy
     } else {
         GenerationMode::Speculative { depth }
@@ -216,6 +216,29 @@ mod tests {
                 .to_string()
                 .contains("temperature"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_mtp_flag_takes_precedence_over_profile_off() -> Result<()> {
+        let resolve = |mtp: Option<&str>| {
+            validate_speculation(
+                |name| match name {
+                    "speculation.mode" => Some("off".into()),
+                    "SARAGOSSA_RUST_MTP_DECODE" => mtp.map(str::to_owned),
+                    _ => None,
+                },
+                0.0,
+                1,
+            )
+        };
+        assert_eq!(resolve(None)?, GenerationMode::Greedy);
+        assert_eq!(
+            resolve(Some("1"))?,
+            GenerationMode::Speculative { depth: 1 }
+        );
+        // Explicit CLI off forces the resolved flag to zero.
+        assert_eq!(resolve(Some("0"))?, GenerationMode::Greedy);
         Ok(())
     }
 
