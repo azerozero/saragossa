@@ -354,7 +354,7 @@ where
     W: Write,
     G: ChatTurnGenerator,
 {
-    run_repl_with_errors(reader, writer, &mut io::stderr().lock(), generator)
+    run_repl_with_errors(reader, writer, &mut io::stderr(), generator)
 }
 
 fn run_repl_with_errors(

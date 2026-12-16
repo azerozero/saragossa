@@ -107,13 +107,7 @@ impl ModelReference {
         if value.is_empty() {
             return Err(HfResolveError::InvalidModelRef(value.to_string()));
         }
-        let path = if value == "~" {
-            home.ok_or(HfResolveError::MissingPathHome)?.to_path_buf()
-        } else if let Some(relative) = value.strip_prefix("~/") {
-            home.ok_or(HfResolveError::MissingPathHome)?.join(relative)
-        } else {
-            PathBuf::from(value)
-        };
+        let path = expand_home(value, home)?;
         if local_path_exists(&path)? || is_local_path(value) || !is_hf_model_id(value) {
             Ok(Self::Local(path))
         } else {
@@ -132,6 +126,18 @@ impl ModelReference {
             }
             Self::HuggingFace(repo) => pull_hf_model(repo, options),
         }
+    }
+}
+
+pub(super) fn expand_home(value: &str, home: Option<&Path>) -> Result<PathBuf, HfResolveError> {
+    if value == "~" {
+        Ok(home.ok_or(HfResolveError::MissingPathHome)?.to_path_buf())
+    } else if let Some(relative) = value.strip_prefix("~/") {
+        Ok(home
+            .ok_or(HfResolveError::MissingPathHome)?
+            .join(relative.trim_start_matches('/')))
+    } else {
+        Ok(PathBuf::from(value))
     }
 }
 
@@ -312,6 +318,9 @@ pub(super) fn is_hf_model_id(value: &str) -> bool {
             && *part != ".."
             && !part.starts_with('.')
             && !part.ends_with('.')
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     })
 }
 
@@ -615,6 +624,19 @@ mod tests {
             ModelReference::parse_with_home("~/model", None),
             Err(HfResolveError::MissingPathHome)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn redundant_separators_after_tilde_stay_under_home() -> CliResult<()> {
+        let temp = tempfile::tempdir()?;
+        let model = temp.path().join("models/chat");
+        fs::create_dir_all(&model)?;
+        for value in ["~//models/chat", "~///models/chat"] {
+            let reference = ModelReference::parse_with_home(value, Some(temp.path()))?;
+            assert_eq!(reference, ModelReference::Local(model.clone()));
+            assert_eq!(reference.resolve(&ResolveOptions::default())?, model);
+        }
         Ok(())
     }
 

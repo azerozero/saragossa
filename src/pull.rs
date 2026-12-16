@@ -1,7 +1,7 @@
 //! Download-only CLI entry point.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::hf_resolve::{self, ResolveOptions};
 use crate::{cli_error, next_value, CliResult};
@@ -34,6 +34,14 @@ struct PullArgs {
 
 impl PullArgs {
     fn parse(args: impl IntoIterator<Item = String>) -> CliResult<Option<Self>> {
+        let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+        Self::parse_with_home(args, home.as_deref().map(Path::new))
+    }
+
+    fn parse_with_home(
+        args: impl IntoIterator<Item = String>,
+        home: Option<&Path>,
+    ) -> CliResult<Option<Self>> {
         let mut model = None;
         let mut options = ResolveOptions::default();
         let mut iter = args.into_iter().peekable();
@@ -45,8 +53,10 @@ impl PullArgs {
                 "--help" | "-h" => return Ok(None),
                 "--revision" => options.revision = Some(option_value(&mut iter, "--revision")?),
                 "--cache-dir" => {
-                    options.cache_dir =
-                        Some(PathBuf::from(option_value(&mut iter, "--cache-dir")?));
+                    options.cache_dir = Some(hf_resolve::expand_home(
+                        &option_value(&mut iter, "--cache-dir")?,
+                        home,
+                    )?);
                 }
                 other if other.starts_with('-') => {
                     return Err(cli_error(format!("unknown pull argument: {other}")));
@@ -74,6 +84,7 @@ fn option_value(iter: &mut impl Iterator<Item = String>, flag: &'static str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_model_revision_and_cache_directory() -> CliResult<()> {
@@ -91,6 +102,25 @@ mod tests {
         assert_eq!(args.model, "org/repo");
         assert_eq!(args.options.revision.as_deref(), Some("release/v1"));
         assert_eq!(args.options.cache_dir, Some(PathBuf::from("cache")));
+        Ok(())
+    }
+
+    #[test]
+    fn expands_cache_directory_before_downloading() -> CliResult<()> {
+        let temp = tempfile::tempdir()?;
+        for (value, suffix) in [("~", ""), ("~/cache", "cache"), ("~//cache", "cache")] {
+            let args = PullArgs::parse_with_home(
+                ["org/repo", "--cache-dir", value].map(String::from),
+                Some(temp.path()),
+            )?
+            .ok_or_else(|| cli_error("expected pull arguments"))?;
+            assert_eq!(args.options.cache_dir, Some(temp.path().join(suffix)));
+        }
+        assert!(PullArgs::parse_with_home(
+            ["org/repo", "--cache-dir", "~/cache"].map(String::from),
+            None,
+        )
+        .is_err());
         Ok(())
     }
 

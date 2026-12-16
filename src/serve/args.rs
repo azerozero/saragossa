@@ -1093,6 +1093,17 @@ mod tests {
     }
 
     #[test]
+    fn explicit_alias_keeps_invalid_hf_characters_local() -> ServeResult<()> {
+        for path in ["C:/model", "org/model=4", "org/model name"] {
+            let model = parse_model_registration(&format!("chat={path}"))?;
+            assert_eq!(model.id, "chat");
+            assert_eq!(model.path, PathBuf::from(path));
+            assert_eq!(model.hf_repo, None);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn parse_resolves_hf_id_with_explicit_alias() -> ServeResult<()> {
         let args = ServeArgs::parse(["--model", "chat=mlx-community/Qwen3-4B"].map(String::from))?;
         assert_eq!(args.models[0].id, "chat");
