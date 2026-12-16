@@ -136,16 +136,11 @@ use super::CliResult;
 fn take_config_args(
     args: Vec<String>,
 ) -> error::ServeResult<(Option<String>, Vec<String>, Vec<String>)> {
-    let mut path = saragossa::runtime_flags::env_var_exact("SARAGOSSA_CONFIG")
-        .filter(|value| !value.is_empty());
-    let mut sets = Vec::new();
     let mut rest = Vec::with_capacity(args.len());
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         let missing = || error::ServeError::args(format!("{arg} expects a value"));
         match arg.as_str() {
-            "--config" | "--profile" => path = Some(iter.next().ok_or_else(missing)?),
-            "--set" => sets.push(iter.next().ok_or_else(missing)?),
             // NOTE: a value in argv is visible to `ps`; it therefore goes through
             // the environment, which the SIGUSR2 relay passes on to the child.
             "--api-key" | "--bearer-token" => {
@@ -160,7 +155,9 @@ fn take_config_args(
             _ => rest.push(arg),
         }
     }
-    Ok((path, sets, rest))
+    let parsed = crate::profile_args::ProfileArgs::take(rest)
+        .map_err(|e| error::ServeError::args(e.to_string()))?;
+    Ok((parsed.source, parsed.sets, parsed.rest))
 }
 
 /// Runs the local OpenAI-compatible server.
@@ -177,6 +174,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let (config_path, sets, mut raw_args) = take_config_args(raw_args).map_err(boxed_error)?;
     let resolved = saragossa::runtime_flags::Resolved::resolve(config_path.as_deref(), &sets)?;
     resolved.install();
+    saragossa::initialize_kernel_environment();
     let profile = resolved.profile.clone();
     #[cfg(unix)]
     relay::configure(&mut raw_args, &profile.serve).map_err(boxed_error)?;

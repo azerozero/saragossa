@@ -173,7 +173,7 @@ impl ChatCompletionRequest {
     pub(super) fn max_tokens(&self) -> usize {
         self.max_tokens
             .or(self.max_completion_tokens)
-            .unwrap_or(512)
+            .unwrap_or(crate::DEFAULT_MAX_TOKENS)
     }
 
     /// Returns the effective budget after the server cap.
@@ -1116,6 +1116,14 @@ mod tests {
             #[cfg(not(feature = "vision"))]
             assert!(matches!(error, ServeError::NotImplementedParameter { .. }));
         }
+    }
+
+    #[test]
+    fn omitted_max_tokens_uses_shared_generation_default() {
+        let request: ChatCompletionRequest = serde_json::from_str(r#"{"model":"m","messages":[]}"#)
+            .expect("invariant: valid request");
+        assert_eq!(request.max_tokens(), crate::DEFAULT_MAX_TOKENS);
+        assert_eq!(request.max_tokens(), 512);
     }
 
     #[test]

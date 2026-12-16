@@ -1,6 +1,6 @@
-//! Optional TOML profile: fallback values for the `serve` settings.
+//! Optional TOML profile: fallback values for engine and server settings.
 //!
-//! Priority per key: CLI > environment variable > profile > default. The
+//! Priority per key: CLI > `--set` > environment > TOML > preset > default. The
 //! profile never overrides an environment variable: [`lookup`] is only
 //! consulted by `env_var` after the environment and its legacy alias (so a
 //! variable that is set but empty wins over the profile). With no profile
@@ -17,11 +17,23 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 use toml::{Table, Value};
 
-/// Embedded presets: same keys as profiles, no new values.
+mod acceleration;
+pub use acceleration::AccelerationSection;
+
+/// Embedded presets. Without a selected profile, all defaults stay unchanged.
 ///
-/// NOTE: values are unmeasured starting points derived from the defaults
+/// NOTE: `low-mem` and `throughput` are unmeasured starting points from the defaults
 /// (`serve`: 64 connections, queue 32, pool 2, prefix cache 16 GiB).
-pub const PRESETS: [(&str, &str); 2] = [
+pub const PRESETS: [(&str, &str); 4] = [
+    // Reference paths: Qwen4 replay arithmetic (including NA and dense Steel off),
+    // sequential prefill, f32 state/KV, per-row matmuls, strict verification and
+    // Olala's f32 oracle. Bit-preserving kernels keep their existing defaults.
+    ("exact", acceleration::EXACT),
+    // Opt-in non-bit-identical Qwen4 FAST/grouped MoE/dense Steel and dense bf16
+    // X1/b-a GEMMs. Their KL evidence and limits are in acceleration-defaults.md;
+    // this is a performance policy, not a claim of bit identity or universal K2.
+    ("fast", acceleration::FAST),
+    // Smaller server admission, model/cache budgets and larger memory headroom.
     (
         "low-mem",
         "[serve]\nmax_connections = 16\nqueue = 8\nmax_streams = 2\nmodel_pool = 1\n\
@@ -29,6 +41,7 @@ pub const PRESETS: [(&str, &str); 2] = [
          [enhance]\nmax_streams = 1\n\
          [memory]\nheadroom_bytes = 4294967296\n",
     ),
+    // Larger server admission, model/cache budgets and enhance concurrency.
     (
         "throughput",
         "[serve]\nmax_connections = 128\nqueue = 64\nmodel_pool = 4\n\
@@ -171,6 +184,9 @@ pub struct Profile {
     /// Backend and preload.
     #[serde(default)]
     pub engine: EngineSection,
+    /// Kernel policy, installed before any cached runtime flag is read.
+    #[serde(default)]
+    pub acceleration: AccelerationSection,
     /// `serve` limits and caches.
     #[serde(default)]
     pub serve: ServeSection,
@@ -193,6 +209,87 @@ struct Row {
     value: Option<String>,
 }
 
+impl Row {
+    /// Mirror the owning reader, including zero/disable and fractional values.
+    fn normalize_env(&self, value: &str) -> Option<String> {
+        let value = value.trim();
+        match self.key {
+            "acceleration.opt_profile" => Some(
+                match value.to_ascii_lowercase().as_str() {
+                    "qwen36-oq8" | "qwen3.6-oq8" | "linear-bf16" | "bf16" => "qwen36-oq8",
+                    "explore-fused" | "fused" => "explore-fused",
+                    _ => "default",
+                }
+                .into(),
+            ),
+            "acceleration.na_exact" => match value.to_ascii_lowercase().as_str() {
+                "off" | "0" => Some("off".into()),
+                "1" | "b" => Some("b".into()),
+                "a" => Some("a".into()),
+                "c" => Some("c".into()),
+                _ => None,
+            },
+            "acceleration.small_nax_gemm" => match value.to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" => Some("0".into()),
+                "1" | "true" | "on" => Some("1 (family variant)".into()),
+                "x4" => Some("x4".into()),
+                "x3" => Some("x3".into()),
+                _ => None,
+            },
+            _ if self.key.starts_with("acceleration.")
+                || matches!(self.default, "true" | "false") =>
+            {
+                super::env_flag_value(value).map(|v| v.to_string())
+            }
+            "serve.max_tok_s" => crate::parse_max_tok_s(value).ok().map(|v| v.to_string()),
+            "serve.engines" => value
+                .parse::<u64>()
+                .ok()
+                .filter(|v| (1..=16).contains(v))
+                .map(|v| v.to_string()),
+            _ => value
+                .parse::<u64>()
+                .ok()
+                .filter(|v| {
+                    *v > 0
+                        || matches!(
+                            self.key,
+                            "serve.max_inflight_bytes"
+                                | "serve.prefix_cache_bytes"
+                                | "serve.idle_unload_secs"
+                                | "memory.headroom_bytes"
+                        )
+                })
+                .map(|v| v.to_string()),
+        }
+    }
+
+    /// These CLI readers use the profile as their invalid-environment fallback.
+    /// Other readers fall back to their compiled default after an invalid value.
+    fn invalid_env_uses_profile(&self) -> bool {
+        matches!(
+            self.key,
+            "serve.max_tok_s"
+                | "serve.idle_unload_secs"
+                | "serve.auto_yield"
+                | "serve.auto_yield_dynamic"
+                | "serve.auto_yield_adaptive"
+        )
+    }
+}
+
+/// Select by presence before parsing: an invalid canonical value still masks
+/// its legacy alias and, for most readers, the profile layer.
+fn environment_value(
+    name: &str,
+    read: &impl Fn(&str) -> Option<String>,
+) -> Option<(String, String)> {
+    read(name).map(|v| (name.to_string(), v)).or_else(|| {
+        let legacy = super::legacy_alias(name)?;
+        Some((legacy.clone(), read(&legacy)?))
+    })
+}
+
 impl Profile {
     /// Parses and validates a profile, `extends` resolved; without `--set`.
     pub fn parse(text: &str) -> Result<Self, ProfileError> {
@@ -205,6 +302,7 @@ impl Profile {
     }
 
     fn validate(self) -> Result<Self, ProfileError> {
+        self.acceleration.validate()?;
         let positive = [
             ("serve.max_connections", self.serve.max_connections),
             ("serve.queue", self.serve.queue),
@@ -308,11 +406,11 @@ impl Profile {
             default,
             value,
         };
-        vec![
+        let mut rows = vec![
             r(
                 "engine.backend",
                 None,
-                "metal si disponible, sinon cpu",
+                "metal when available, otherwise cpu",
                 self.engine.backend.clone(),
             ),
             r(
@@ -469,7 +567,9 @@ impl Profile {
                 "2147483648",
                 num(m.headroom_bytes),
             ),
-        ]
+        ];
+        rows.extend(self.acceleration.rows());
+        rows
     }
 
     /// Settings read via `env_var`, under their canonical name.
@@ -534,7 +634,9 @@ fn from_table(table: Table, ctx: &str) -> Result<Profile, ProfileError> {
 }
 
 impl Resolved {
-    /// Resolves `source` (file path or preset name; `None` = empty)
+    /// Resolves `source` (file path or preset name; `None` = empty).
+    /// A bare preset name always selects the built-in; `./fast` is a file and
+    /// must exist. Missing explicit paths never silently become presets.
     /// then applies the `--set section.key=value` entries.
     pub fn resolve(source: Option<&str>, sets: &[String]) -> Result<Self, ProfileError> {
         match source {
@@ -611,37 +713,55 @@ impl Resolved {
         self.profile.install()
     }
 
+    /// Read a setting without installing global state, with the same precedence
+    /// as `env_var`. Useful when parsing CLI options before starting the engine.
+    pub fn env_var(&self, name: &str) -> Option<String> {
+        self.env_var_with(name, &|name| std::env::var(name).ok())
+    }
+
+    fn env_var_with(&self, name: &str, read: &impl Fn(&str) -> Option<String>) -> Option<String> {
+        self.forced
+            .env_entries()
+            .remove(name)
+            .or_else(|| environment_value(name, read).map(|(_, v)| v))
+            .or_else(|| self.profile.env_entries().remove(name))
+    }
+
     /// Effective configuration: one `key = value  # origin` line per key.
     ///
     /// The environment is read here under its canonical name; the dedicated
     /// `serve` CLI options (`--max-tokens-cap`...) are not known.
     pub fn report(&self) -> String {
+        self.report_with(&|name| std::env::var(name).ok())
+    }
+
+    fn report_with(&self, read: &impl Fn(&str) -> Option<String>) -> String {
         let mut out = String::new();
         for row in self.profile.rows() {
-            // Canonical name then legacy alias; empty or invalid = ignored here.
-            let valid = |v: &String| {
-                if row.default == "false" {
-                    return super::env_flag_value(v).is_some();
+            let from_env = row.env.and_then(|n| environment_value(n, read));
+            let from_profile = || {
+                if has(&self.file, row.key) {
+                    (row.value.clone(), format!("profile {}", self.label))
+                } else if let Some((name, _)) = self.preset.iter().find(|(_, t)| has(t, row.key)) {
+                    (row.value.clone(), format!("preset {name}"))
+                } else {
+                    (None, "default".to_string())
                 }
-                v.parse::<u64>()
-                    .is_ok_and(|n| n > 0 || row.key == "memory.headroom_bytes")
             };
-            let from_env = row.env.and_then(|n| {
-                let legacy = n.replacen("SARAGOSSA_", "RETI_", 1);
-                [n.to_string(), legacy]
-                    .into_iter()
-                    .find_map(|name| Some((name.clone(), std::env::var(&name).ok().filter(valid)?)))
-            });
             let (value, origin) = if has(&self.set, row.key) {
                 (row.value.clone(), "--set".to_string())
             } else if let Some((name, v)) = from_env {
-                (Some(v), format!("env {name}"))
-            } else if has(&self.file, row.key) {
-                (row.value.clone(), format!("profil {}", self.label))
-            } else if let Some((name, _)) = self.preset.iter().find(|(_, t)| has(t, row.key)) {
-                (row.value.clone(), format!("preset {name}"))
+                match row.normalize_env(&v) {
+                    Some(value) => (Some(value), format!("env {name}")),
+                    None if row.invalid_env_uses_profile() => from_profile(),
+                    None if row.key == "serve.engines" => (
+                        Some(format!("{v:?} (invalid: expected 1..=16)")),
+                        format!("env {name}"),
+                    ),
+                    None => (None, "default".to_string()),
+                }
             } else {
-                (None, "default".to_string())
+                from_profile()
             };
             let shown = value.unwrap_or_else(|| row.default.to_string());
             out.push_str(&format!("{} = {shown}  # {origin}\n", row.key));
@@ -664,136 +784,4 @@ pub(super) fn lookup(name: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const FULL: &str = "[engine]\nbackend = \"cpu\"\npreload = true\n\
-        [serve]\nmax_connections = 7\nqueue = 3\nread_timeout_secs = 9\n\
-        [enhance]\nmax_streams = 4\nidle_timeout_secs = 12\n\
-        [memory]\ncap_bytes = 100\nheadroom_bytes = 0\n";
-
-    #[test]
-    fn parses_short_keys() {
-        let p = Profile::parse(FULL).expect("profil valide");
-        assert_eq!(p.engine.backend.as_deref(), Some("cpu"));
-        assert_eq!(p.engine.preload, Some(true));
-        assert_eq!(p.serve.read_timeout_secs, Some(9));
-        let env = p.env_entries();
-        assert_eq!(env["SARAGOSSA_ENHANCE_MAX_STREAMS"], "4");
-        assert_eq!(env["SARAGOSSA_SERVE_QUEUE"], "3");
-        assert_eq!(env["SARAGOSSA_SERVE_MEMORY_HEADROOM_BYTES"], "0");
-        assert!(!env.contains_key("SARAGOSSA_SERVE_MODEL_POOL"));
-    }
-
-    #[test]
-    fn guarded_profile_preserves_explicit_temperature() {
-        let p = Profile::parse("[serve]\npower = \"guarded\"\npower_temp_c = 60\n")
-            .expect("invariant: valid guarded profile");
-        assert_eq!(p.serve.power.as_deref(), Some("guarded"));
-        assert_eq!(p.serve.power_temp_c, Some(60.0));
-    }
-
-    #[test]
-    fn empty_profile_changes_nothing() {
-        let p = Profile::parse("").expect("vide");
-        assert_eq!(p, Profile::default());
-        assert!(p.env_entries().is_empty());
-    }
-
-    #[test]
-    fn rejects_unknown_keys_and_bad_values() {
-        for bad in [
-            "[enhance]\nmax_stream = 2\n",
-            "[inconnu]\nx = 1\n",
-            "[enhance]\nmax_streams = 0\n",
-            "[enhance]\nmax_streams = \"2\"\n",
-            "[engine]\nbackend = \"cuda\"\n",
-            "[serve]\nread_timeout_secs = 0\n",
-        ] {
-            assert!(Profile::parse(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn presets_parse_and_file_overrides_them() {
-        for (name, _) in PRESETS {
-            let r = Resolved::resolve(Some(name), &[]).expect(name);
-            assert!(r.profile.serve.queue.is_some(), "{name}");
-        }
-        let p = Profile::parse("extends = \"low-mem\"\n[serve]\nqueue = 99\n").expect("extends");
-        assert_eq!(p.serve.queue, Some(99));
-        assert_eq!(p.serve.model_pool, Some(1), "preset value kept");
-        assert!(Profile::parse("extends = \"inconnu\"\n").is_err());
-    }
-
-    #[test]
-    fn set_layer_wins_and_is_validated() {
-        let sets = [
-            "serve.queue=5".to_string(),
-            "engine.backend=cpu".to_string(),
-        ];
-        let r = Resolved::from_text(
-            "extends = \"low-mem\"\n[serve]\nqueue = 99\n",
-            "f.toml",
-            &sets,
-        )
-        .expect("set");
-        assert_eq!(r.profile.serve.queue, Some(5));
-        assert_eq!(r.profile.engine.backend.as_deref(), Some("cpu"));
-        assert_eq!(r.forced.env_entries()["SARAGOSSA_SERVE_QUEUE"], "5");
-        for bad in [
-            "serve.queue=0",
-            "serve.nope=1",
-            "queue=1",
-            "serve.queue",
-            "serve.queue=\"x\"",
-        ] {
-            assert!(
-                Resolved::from_text("", "f", &[bad.to_string()]).is_err(),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn report_shows_origin_and_syntax_errors_have_line_column() {
-        let sets = ["serve.max_tokens_cap=7".to_string()];
-        let r = Resolved::from_text(
-            "extends = \"low-mem\"\n[serve]\nread_timeout_secs = 9\n",
-            "f.toml",
-            &sets,
-        )
-        .expect("profil");
-        let report = r.report();
-        assert!(
-            report.contains("serve.max_tokens_cap = 7  # --set"),
-            "{report}"
-        );
-        assert!(
-            report.contains("serve.read_timeout_secs = 9  # profil f.toml"),
-            "{report}"
-        );
-        assert!(
-            report.contains("serve.model_pool = 1  # preset low-mem"),
-            "{report}"
-        );
-        assert!(
-            report.contains("serve.max_streams = 2  # preset low-mem"),
-            "{report}"
-        );
-        assert!(
-            report.contains("enhance.idle_timeout_secs = 30  # default"),
-            "{report}"
-        );
-        let e = Profile::parse("[serve]\nqueue = 1\nnope = 2\n")
-            .expect_err("schema")
-            .to_string();
-        assert!(e.contains("line 3, column 1"), "{e}");
-    }
-
-    #[test]
-    fn load_reports_missing_file() {
-        let e = Profile::load(Path::new("/nonexistent/saragossa.toml")).expect_err("absent");
-        assert!(e.to_string().contains("/nonexistent/saragossa.toml"));
-    }
-}
+mod tests;

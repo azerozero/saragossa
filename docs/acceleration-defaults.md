@@ -19,6 +19,38 @@ skinny GEMM in `src/metal_backend/eligibility.rs`, a few Flash-Next flags in
 `src/decode_resident/flash_next/`), but they read it through the
 `runtime_flags` helpers.
 
+## Profiles
+
+`run`, `serve` and `qwen4-greedy` accept `--profile NAME|FILE` (`--config`
+remains an alias). `SARAGOSSA_CONFIG` supplies the source when neither option
+is given. No profile leaves the kernel defaults below unchanged.
+
+| Profile | Explicit policy |
+|---|---|
+| `exact` | Qwen4 FAST, grouped MoE and dense QSA Steel off; exact-weight NA GEMM off too, since its accumulation differs from replay. Disables automatic model kernel presets and uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
+| `fast` | Qwen4 FAST (`SARAGOSSA_QWEN4_PREFILL_FAST=1`), grouped MoE and dense QSA Steel on; dense bf16 GEMM, single-product X1 and b/a GEMMs on. These paths can change bits and are judged using KL. |
+| `low-mem` | Smaller server connection/queue/model/cache budgets and 4 GiB memory headroom. |
+| `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
+
+The fast policy is opt-in. See the [Qwen4 KL results and limits](perf/flashnext-row-prefill-na-exact.md)
+(grouped MoE fails the original K2 closeness bound) and
+[dense bf16 prefill measurements](perf/prefill-bf16.md). The resource presets
+are unmeasured starting points.
+
+Priority is dedicated CLI > `--set` > environment (canonical, then `RETI_`
+alias) > TOML > inherited preset > default. Higher-priority overrides can
+therefore re-enable kernels under `exact`. Use `extends = "exact"` in a TOML
+file and `[acceleration]` keys for individual overrides. A bare `fast` always
+means the built-in; `./fast` selects an existing file and fails if missing.
+`saragossa config print --profile fast` lists its settings and their origins;
+`config print` without a source also inherits `SARAGOSSA_CONFIG`.
+
+The default generation budget is 512 tokens for `run`, the root one-shot
+command and serve requests. An explicit token count still wins; the server's
+separate maximum-token cap remains unchanged.
+
+## Kernel defaults
+
 | Acceleration | Default | Kill switch / opt-in flag | Model families | Validation |
 |---|---|---|---|---|
 | MTP speculative decode | On when a dense checkpoint has an MTP head; an MoE trunk also needs `SARAGOSSA_RUST_MTP_SIDECAR` pointing at the head | `SARAGOSSA_RUST_MTP_DECODE=0` | Models whose checkpoint ships an MTP head | [mtp-pairwise](perf/mtp-pairwise.md), [flashnext-mtp](perf/flashnext-mtp.md) |

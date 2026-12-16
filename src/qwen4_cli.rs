@@ -7,62 +7,115 @@ use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
 use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
-const USAGE: &str = "saragossa qwen4-greedy <dossier> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings])";
+const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile.";
 
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
-    let mut args = args.into_iter();
-    let Some(dir) = args.next() else {
-        return Err(cli_error(USAGE));
-    };
-    if matches!(dir.as_str(), "--help" | "-h") {
+    let raw: Vec<_> = args.into_iter().collect();
+    if raw
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
         println!("{USAGE}");
         return Ok(());
     }
-    let mut check = false;
-    let mut timings = false;
-    let mut ids = None;
-    let mut count = 1;
-    let mut mtp_depth = None;
-    let mut backend = RuntimeKind::default_backend();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--check" => check = true,
-            "--timings" => timings = true,
-            "--input-ids" => {
-                // `@path` reads the list from a file: a 256k-token list
-                // exceeds the command-line limit.
-                let value = next_value(&mut args, "--input-ids")?;
-                let value = match value.strip_prefix('@') {
-                    Some(path) => std::fs::read_to_string(path)?,
-                    None => value,
-                };
-                ids = Some(
-                    value
-                        .split(',')
-                        .map(|s| s.trim().parse::<usize>())
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
+    let profile_args = crate::profile_args::ProfileArgs::take(raw)?;
+    let resolved = profile_args.resolve()?;
+    let parsed = Qwen4Args::parse(&resolved.profile, profile_args.rest)?;
+    resolved.install();
+    saragossa::initialize_kernel_environment();
+    execute(parsed)
+}
+
+#[derive(Debug)]
+struct Qwen4Args {
+    dir: PathBuf,
+    check: bool,
+    timings: bool,
+    ids: Option<Vec<usize>>,
+    count: usize,
+    mtp_depth: Option<usize>,
+    backend: RuntimeKind,
+}
+
+impl Qwen4Args {
+    fn parse(
+        profile: &saragossa::runtime_flags::Profile,
+        args: impl IntoIterator<Item = String>,
+    ) -> CliResult<Self> {
+        let mut args = args.into_iter();
+        let dir = args.next().ok_or_else(|| cli_error(USAGE))?;
+        let mut check = false;
+        let mut timings = false;
+        let mut ids = None;
+        let mut count = 1;
+        let mut mtp_depth = None;
+        let mut backend = match profile.engine.backend.as_deref() {
+            Some(value) => RuntimeKind::parse(value)?,
+            None => RuntimeKind::default_backend(),
+        };
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--check" => check = true,
+                "--timings" => timings = true,
+                "--input-ids" => {
+                    // `@path` reads the list from a file: a 256k-token list
+                    // exceeds the command-line limit.
+                    let value = next_value(&mut args, "--input-ids")?;
+                    let value = match value.strip_prefix('@') {
+                        Some(path) => std::fs::read_to_string(path)?,
+                        None => value,
+                    };
+                    ids = Some(
+                        value
+                            .split(',')
+                            .map(|s| s.trim().parse::<usize>())
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
+                }
+                "--backend" => backend = RuntimeKind::parse(&next_value(&mut args, "--backend")?)?,
+                "--max-tokens" => {
+                    count = next_value(&mut args, "--max-tokens")?.parse::<usize>()?
+                }
+                "--mtp-depth" => {
+                    mtp_depth = Some(next_value(&mut args, "--mtp-depth")?.parse::<usize>()?)
+                }
+                _ => return Err(cli_error(USAGE)),
             }
-            "--backend" => backend = RuntimeKind::parse(&next_value(&mut args, "--backend")?)?,
-            "--max-tokens" => count = next_value(&mut args, "--max-tokens")?.parse::<usize>()?,
-            "--mtp-depth" => {
-                mtp_depth = Some(next_value(&mut args, "--mtp-depth")?.parse::<usize>()?)
-            }
-            _ => return Err(cli_error(USAGE)),
         }
+        if check == ids.is_some() || count == 0 {
+            return Err(cli_error(USAGE));
+        }
+        if mtp_depth.is_some() && (check || !matches!(backend, RuntimeKind::Metal)) {
+            return Err(cli_error(
+                "--mtp-depth requires --input-ids and --backend metal",
+            ));
+        }
+        if mtp_depth.is_some_and(|depth| depth > 7) {
+            return Err(cli_error("--mtp-depth must be between 0 and 7"));
+        }
+        Ok(Self {
+            dir: dir.into(),
+            check,
+            timings,
+            ids,
+            count,
+            mtp_depth,
+            backend,
+        })
     }
-    if check == ids.is_some() || count == 0 {
-        return Err(cli_error(USAGE));
-    }
-    if mtp_depth.is_some() && (check || !matches!(backend, RuntimeKind::Metal)) {
-        return Err(cli_error(
-            "--mtp-depth requires --input-ids and --backend metal",
-        ));
-    }
-    if mtp_depth.is_some_and(|depth| depth > 7) {
-        return Err(cli_error("--mtp-depth must be between 0 and 7"));
-    }
-    let checkpoint = Qwen4ExpCheckpoint::open(&PathBuf::from(dir))?;
+}
+
+fn execute(args: Qwen4Args) -> CliResult<()> {
+    let Qwen4Args {
+        dir,
+        check,
+        timings,
+        ids,
+        count,
+        mtp_depth,
+        backend,
+    } = args;
+    let checkpoint = Qwen4ExpCheckpoint::open(&dir)?;
     if check {
         println!(
             "{}",
@@ -105,4 +158,46 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     };
     println!("{}", serde_json::to_string(&tokens)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_options_are_accepted_before_or_after_the_model() {
+        for raw in [
+            vec!["--profile", "fast", "local-model", "--check"],
+            vec!["local-model", "--config", "fast", "--check"],
+        ] {
+            let profile_args = crate::profile_args::ProfileArgs::take_with_source(
+                raw.into_iter().map(String::from),
+                None,
+            )
+            .expect("invariant: profile arguments");
+            let resolved = profile_args.resolve().expect("invariant: built-in preset");
+            let args = Qwen4Args::parse(&resolved.profile, profile_args.rest)
+                .expect("invariant: parse without loading a model");
+            assert!(args.check);
+            assert_eq!(args.dir, PathBuf::from("local-model"));
+            assert_eq!(resolved.profile.acceleration.qwen4_prefill_fast, Some(true));
+        }
+    }
+
+    #[test]
+    fn dedicated_backend_overrides_set_and_legacy_token_default_is_kept() {
+        let resolved = saragossa::runtime_flags::Resolved::resolve(
+            Some("exact"),
+            &["engine.backend=cpu".into()],
+        )
+        .expect("invariant: valid profile");
+        let args = Qwen4Args::parse(
+            &resolved.profile,
+            ["local-model", "--input-ids", "1,2", "--backend", "metal"].map(String::from),
+        )
+        .expect("invariant: parse only");
+        assert_eq!(args.backend, RuntimeKind::Metal);
+        assert_eq!(args.count, 1);
+        assert_eq!(args.ids, Some(vec![1, 2]));
+    }
 }

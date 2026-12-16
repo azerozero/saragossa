@@ -513,8 +513,8 @@ pub(super) fn help_text() -> String {
         "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
-         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile FILE|low-mem|throughput] [--set section.key=value]...\n\
-         Config: optional TOML profile (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI/--set > env > TOML > preset > default. SIGHUP reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. See `saragossa config print`.\n\
+         {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile NAME|FILE] [--set section.key=value]...\n\
+         Profiles: exact, fast, low-mem, throughput or a TOML file (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI > --set > env > TOML > preset > default. SIGHUP reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. See `saragossa config print`.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
          --prefix-cache-ssd-priority-tokens 4096 (0 disables priority).\n\
@@ -890,6 +890,25 @@ mod tests {
         .expect("args");
         assert_eq!(cli.read_timeout, Duration::from_secs(5));
         assert_eq!(cli.max_tokens_cap, 7);
+    }
+
+    #[test]
+    fn dedicated_options_override_set_layer() {
+        let resolved = saragossa::runtime_flags::Resolved::resolve(
+            Some("exact"),
+            &[
+                "serve.max_tokens_cap=100".into(),
+                "engine.backend=cpu".into(),
+            ],
+        )
+        .expect("invariant: valid preset and overrides");
+        let parsed = ServeArgs::parse_with(
+            &resolved.profile,
+            ["--max-tokens-cap", "7", "--backend", "metal"].map(String::from),
+        )
+        .expect("invariant: parse without loading a model");
+        assert_eq!(parsed.max_tokens_cap, 7);
+        assert_eq!(parsed.backend, RuntimeKind::Metal);
     }
 
     #[test]

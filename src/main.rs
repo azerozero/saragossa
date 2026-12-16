@@ -14,6 +14,7 @@ mod diarize_cli;
 mod hf_cache;
 mod hf_resolve;
 mod power_mode;
+mod profile_args;
 #[cfg(feature = "devtools")]
 mod quant_cli;
 mod run_repl;
@@ -39,6 +40,9 @@ mod doctor_bench;
 mod qwen4_cli;
 
 type CliResult<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// Default generation budget shared by the REPL, one-shot CLI and HTTP requests.
+pub(crate) const DEFAULT_MAX_TOKENS: usize = 512;
 
 #[derive(Debug)]
 struct CliArgs {
@@ -112,15 +116,23 @@ fn kl_run_args(mut args: Vec<String>) -> Vec<String> {
             .any(|arg| matches!(arg.as_str(), "--kl-record" | "--kl-compare"))
     {
         args.remove(0);
-        if args.first().is_some_and(|arg| !arg.starts_with('-')) {
-            args.insert(0, "--model-dir".into());
+        // Startup profile options may precede the positional model, just as
+        // they do for the REPL. Keep them intact for the shared extractor.
+        let mut model = 0;
+        while args
+            .get(model)
+            .is_some_and(|arg| matches!(arg.as_str(), "--profile" | "--config" | "--set"))
+        {
+            model += 2;
+        }
+        if args.get(model).is_some_and(|arg| !arg.starts_with('-')) {
+            args.insert(model, "--model-dir".into());
         }
     }
     args
 }
 
 fn run() -> CliResult<()> {
-    saragossa::initialize_kernel_environment();
     let raw_args = kl_run_args(env::args().skip(1).collect());
     if let Some(command) = raw_args.first() {
         match command.as_str() {
@@ -179,7 +191,11 @@ fn run() -> CliResult<()> {
         print_help();
         return Ok(());
     }
-    let mut args = CliArgs::parse(raw_args)?;
+    let profile_args = profile_args::ProfileArgs::take(raw_args)?;
+    let resolved = profile_args.resolve()?;
+    let mut args = CliArgs::parse_with(&resolved.profile, profile_args.rest)?;
+    resolved.install();
+    saragossa::initialize_kernel_environment();
     if let Some(preset) = saragossa::runtime_preset_for_model_dir(&args.model_dir) {
         args.apply_generation_preset(preset);
     }
@@ -776,12 +792,20 @@ fn env_prefill_repeat() -> Option<usize> {
 }
 
 impl CliArgs {
+    #[cfg(test)]
     fn parse(args: impl IntoIterator<Item = String>) -> CliResult<Self> {
+        Self::parse_with(&saragossa::runtime_flags::Profile::default(), args)
+    }
+
+    fn parse_with(
+        profile: &saragossa::runtime_flags::Profile,
+        args: impl IntoIterator<Item = String>,
+    ) -> CliResult<Self> {
         let mut model_dir = None;
         let mut prompt = None;
         let mut prompt_tokens = None;
         let mut prompt_b = None;
-        let mut max_tokens = 32_usize;
+        let mut max_tokens = DEFAULT_MAX_TOKENS;
         let mut temperature = 0.0_f32;
         let mut seed = 0_u64;
         let mut check_only = false;
@@ -800,7 +824,10 @@ impl CliArgs {
         let mut raw = false;
         let mut ignore_stop_tokens = false;
         let mut stop = Vec::new();
-        let mut backend = RuntimeKind::default_backend();
+        let mut backend = match profile.engine.backend.as_deref() {
+            Some(value) => RuntimeKind::parse(value)?,
+            None => RuntimeKind::default_backend(),
+        };
         let mut iter = args.into_iter();
 
         while let Some(arg) = iter.next() {
@@ -971,7 +998,7 @@ fn cli_error(message: impl Into<String>) -> Box<dyn Error> {
 }
 
 fn help_text() -> String {
-    let mut help = "Usage: saragossa run <path|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N]\n       saragossa list\n       saragossa --version | -V\n       saragossa config <check FILE|print [FILE]> [--set section.key=value]\n       saragossa <doctor|bench|serve|bench-serve|decide> [options]\n       saragossa qwen4-greedy <dir> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal])\n       saragossa convert-qwen4exp --src <fp8> --dst <out> --source-revision <sha> [--source-repo <org/name>] [--converter-commit <sha>] [--only <unit,…>] [--verify] [--plan]\n       saragossa convert <HF bf16 dir> <out> [--bits 4|8] [--minmax] [--keep-8bit pattern,…] [--keep-bf16 pattern,…] [--verify]\n       saragossa paired <diff CAND.json REF.json | factorial A0F0.json A0F1.json A1F0.json A1F1.json> [--metric kl_mean]\n       saragossa kl-eval --reference <dir> --candidate <dir> [--prompts FILE] [--backend cpu|metal]\n       saragossa --model-dir <dir> (--check | --load-only | --prefill-only (--prompt <text>|--prompt-tokens N) | --prompt <text> | --prompt-tokens N) [--backend cpu|metal] [--raw] [--ignore-stop-tokens] [--stop TEXT]... [--top-k N] [--top-p P] [--max-tokens N] [--temperature T] [--seed N] [--metrics] [--prefill-repeat N] [--kl-record PATH | --kl-compare PATH]\nKL: run <local path> also accepts these two modes; --max-tokens sets n, --kl-compare rereads the recorded prompt.\nDefault backend: metal when available, cpu otherwise.\n`run` accepts an existing local path or a Hugging Face org/repo id, downloads missing artifacts, then opens a chat REPL. `list` shows the local HF snapshots containing config.json.\nSet SARAGOSSA_RUST_DFLASH_DRAFT_DIR during --check to validate a DFlash draft checkpoint. Set SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 with SARAGOSSA_RUST_DFLASH_DRAFT_DIR to run AR vs DFlash acceptance.".to_string();
+    let mut help = "Usage: saragossa run <path|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N]\n       saragossa list\n       saragossa --version | -V\n       saragossa config <check NAME|FILE|print [NAME|FILE]> [--profile NAME|FILE] [--set section.key=value]\n       saragossa <doctor|bench|serve|bench-serve|decide> [options]\n       saragossa qwen4-greedy <dir> (--check | --input-ids 1,2,... [--max-tokens N] [--backend cpu|metal])\n       saragossa convert-qwen4exp --src <fp8> --dst <out> --source-revision <sha> [--source-repo <org/name>] [--converter-commit <sha>] [--only <unit,…>] [--verify] [--plan]\n       saragossa convert <HF bf16 dir> <out> [--bits 4|8] [--minmax] [--keep-8bit pattern,…] [--keep-bf16 pattern,…] [--verify]\n       saragossa paired <diff CAND.json REF.json | factorial A0F0.json A0F1.json A1F0.json A1F1.json> [--metric kl_mean]\n       saragossa kl-eval --reference <dir> --candidate <dir> [--prompts FILE] [--backend cpu|metal]\n       saragossa --model-dir <dir> (--check | --load-only | --prefill-only (--prompt <text>|--prompt-tokens N) | --prompt <text> | --prompt-tokens N) [--backend cpu|metal] [--raw] [--ignore-stop-tokens] [--stop TEXT]... [--top-k N] [--top-p P] [--max-tokens N] [--temperature T] [--seed N] [--metrics] [--prefill-repeat N] [--kl-record PATH | --kl-compare PATH]\nKL: run <local path> also accepts these two modes; --max-tokens sets n, --kl-compare rereads the recorded prompt.\nProfiles (run, serve, qwen4-greedy): --profile NAME|FILE (--config alias), with exact, fast, low-mem and throughput presets.\nDefault max generated tokens (run, one-shot, serve): 512.\nDefault backend: metal when available, cpu otherwise.\n`run` accepts an existing local path or a Hugging Face org/repo id, downloads missing artifacts, then opens a chat REPL. `list` shows the local HF snapshots containing config.json.\nSet SARAGOSSA_RUST_DFLASH_DRAFT_DIR during --check to validate a DFlash draft checkpoint. Set SARAGOSSA_RUST_DFLASH_ACCEPTANCE=1 with SARAGOSSA_RUST_DFLASH_DRAFT_DIR to run AR vs DFlash acceptance.".to_string();
     let commands = [
         Some("doctor"),
         Some("bench"),
@@ -1113,6 +1140,19 @@ mod tests {
             .is_some());
         let repl = vec!["run".to_string(), "fixture".to_string()];
         assert_eq!(kl_run_args(repl.clone()), repl);
+        for alias in ["--profile", "--config"] {
+            let raw = kl_run_args(
+                ["run", alias, "fast", "fixture", "--kl-compare", "reference"]
+                    .map(String::from)
+                    .to_vec(),
+            );
+            let startup = profile_args::ProfileArgs::take_with_source(raw, None)
+                .expect("invariant: profile before positional model");
+            let resolved = startup.resolve().expect("invariant: built-in preset");
+            let args = CliArgs::parse_with(&resolved.profile, startup.rest)
+                .expect("invariant: local KL run");
+            assert_eq!(args.model_dir, PathBuf::from("fixture"));
+        }
     }
 
     #[test]
@@ -1146,7 +1186,7 @@ mod tests {
         assert_eq!(args.model_dir, PathBuf::from("models/tiny"));
         assert_eq!(args.prompt.as_deref(), Some("bonjour"));
         assert_eq!(args.prompt_tokens, None);
-        assert_eq!(args.max_tokens, 32);
+        assert_eq!(args.max_tokens, DEFAULT_MAX_TOKENS);
         assert_eq!(args.temperature, 0.0);
         assert_eq!(args.seed, 0);
         assert!(!args.check_only);

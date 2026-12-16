@@ -7,7 +7,10 @@ pub(crate) mod metal_flags;
 pub(crate) mod pairwise;
 
 mod profile;
-pub use profile::{ModelEntry, Profile, ProfileError, Resolved, ServeSection, HOT_KEYS, PRESETS};
+pub use profile::{
+    AccelerationSection, ModelEntry, Profile, ProfileError, Resolved, ServeSection, HOT_KEYS,
+    PRESETS,
+};
 
 mod diagnostics;
 pub use diagnostics::{diagnostic_settings, DiagnosticSettings, MetalSettings};
