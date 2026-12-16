@@ -81,10 +81,15 @@ type SeedInputs = Vec<(usize, Vec<u32>)>;
 /// prefill run on the grouped bf16 NAX kernels instead of the row-exact gather
 /// (the shared expert keeps its matmul); without those kernels (no MPP) the
 /// gather stays. Faster, not exact: it fails the K2 criterion
-/// (docs/perf/flashnext-row-prefill-na-exact.md), so it stays off by default.
-fn prefill_coop_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_PREFILL_COOP", false))
+/// (docs/perf/flashnext-row-prefill-na-exact.md), so it defaults to FAST's policy.
+/// An explicit false overrides FAST too.
+fn prefill_coop_enabled(fast: bool) -> bool {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_COOP")
+            .and_then(|v| crate::runtime_flags::env_flag_value(&v))
+    })
+    .unwrap_or(fast)
 }
 
 /// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
@@ -1184,8 +1189,8 @@ impl FlashNextSession {
                 fast,
                 norm_ready,
             )?;
-            let cooperative = (fast || prefill_coop_enabled())
-                && self.executor.shared_rows_coop_ready(&layer.moe);
+            let cooperative =
+                prefill_coop_enabled(fast) && self.executor.shared_rows_coop_ready(&layer.moe);
             #[cfg(feature = "devtools")]
             let encoder = {
                 // Match the backend's first stage so merged paths do not

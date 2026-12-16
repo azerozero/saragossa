@@ -154,11 +154,13 @@ fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
     assert_eq!(flags["SARAGOSSA_OLALA_EXACT"], "true");
     let fast = Resolved::resolve(Some("fast"), &[]).expect("invariant: fast preset");
     let flags = fast.profile.env_entries();
+    // The global override would also enable X1 for Gemma, drafters and
+    // bf16 tensors in quantized models, outside the validated prefill scopes.
+    assert!(!flags.contains_key("SARAGOSSA_RUST_DENSE_BF16_GEMM_X1"));
     for name in [
         "SARAGOSSA_QWEN4_PREFILL_FAST",
         "SARAGOSSA_QWEN4_PREFILL_COOP",
         "SARAGOSSA_QWEN4_QSA_DENSE_STEEL",
-        "SARAGOSSA_RUST_DENSE_BF16_GEMM_X1",
         "SARAGOSSA_RUST_DENSE_BF16_LA_BA_GEMM",
     ] {
         assert_eq!(flags[name], "true", "{name}");
@@ -175,6 +177,26 @@ fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
         "[acceleration]\nsmall_nax_gemm = \"x2\"",
     ] {
         assert!(Profile::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn unknown_bare_profiles_list_presets_in_english() {
+    let error = Resolved::resolve(Some("nope"), &[])
+        .err()
+        .expect("invariant: unknown preset")
+        .to_string();
+    assert_eq!(
+        error,
+        "profile --profile: unknown preset \"nope\"; expected exact, fast, low-mem, \
+         throughput or a profile path (e.g. ./custom.toml)"
+    );
+    let error = Profile::parse("extends = \"nope\"")
+        .expect_err("invariant: unknown parent preset")
+        .to_string();
+    assert!(error.starts_with("profile extends: unknown preset \"nope\""));
+    for (name, _) in PRESETS {
+        assert!(error.contains(name), "{error}");
     }
 }
 
@@ -200,7 +222,54 @@ fn explicit_preset_paths_are_files_and_missing_paths_fail() {
         Some(true)
     );
     std::fs::remove_dir_all(&dir).expect("invariant: remove fixture");
-    assert!(Resolved::resolve(file.to_str(), &[]).is_err());
+    for path in [
+        file.to_str().expect("invariant: UTF-8 path"),
+        "./nope",
+        "nope.toml",
+    ] {
+        let error = Resolved::resolve(Some(path), &[])
+            .err()
+            .expect("invariant: missing profile file")
+            .to_string();
+        assert!(error.starts_with(&format!("profile {path}:")), "{error}");
+        assert!(!error.contains("unknown preset"), "{error}");
+    }
+}
+
+#[test]
+fn na_exact_report_preserves_runtime_case_sensitivity() {
+    let resolved = Resolved::resolve(Some("exact"), &[]).expect("invariant: exact preset");
+    for (raw, expected) in [
+        ("off", Some("off")),
+        (" 0 ", Some("off")),
+        ("1", Some("b")),
+        (" a ", Some("a")),
+        ("b", Some("b")),
+        ("c", Some("c")),
+        ("OFF", None),
+        (" Off ", None),
+        ("A", None),
+        ("B", None),
+        ("C", None),
+        ("", None),
+    ] {
+        #[cfg(gpu_metal)]
+        assert_eq!(
+            super::super::metal_flags::parse_na_exact(Some(raw))
+                .map(|variant| variant.map_or_else(|| "off".into(), |v| v.to_string())),
+            expected.map(String::from)
+        );
+        let report =
+            resolved.report_with(&|name| (name == "SARAGOSSA_RUST_NA_EXACT").then(|| raw.into()));
+        let (value, origin) = expected.map_or(
+            ("b in Qwen4 row prefill, off elsewhere", "default"),
+            |value| (value, "env SARAGOSSA_RUST_NA_EXACT"),
+        );
+        assert!(
+            report.contains(&format!("acceleration.na_exact = {value}  # {origin}\n")),
+            "{raw:?}: {report}"
+        );
+    }
 }
 
 #[test]

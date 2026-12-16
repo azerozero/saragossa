@@ -36,13 +36,13 @@ olala_exact = true
 /// Opt-in paths judged using KL rather than bit identity. Grouped Qwen4 MoE
 /// fails the original K2 closeness bound; FAST is deliberately an opt-in.
 /// See docs/perf/flashnext-row-prefill-na-exact.md and perf/prefill-bf16.md.
+/// Leave X1 unforced so it stays within dense Qwen resident and Qwen4 FAST prefill.
 pub(super) const FAST: &str = "\
 [acceleration]
 qwen4_prefill_fast = true
 qwen4_prefill_coop = true
 qwen4_qsa_dense_steel = true
 dense_bf16_gemm = true
-dense_bf16_gemm_x1 = true
 dense_bf16_la_ba_gemm = true
 ";
 
@@ -146,7 +146,7 @@ impl AccelerationSection {
             (
                 "acceleration.qwen4_prefill_coop",
                 "SARAGOSSA_QWEN4_PREFILL_COOP",
-                "false",
+                "same as acceleration.qwen4_prefill_fast",
                 self.qwen4_prefill_coop,
             ),
             (

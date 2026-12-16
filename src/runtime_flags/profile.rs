@@ -30,7 +30,7 @@ pub const PRESETS: [(&str, &str); 4] = [
     // Olala's f32 oracle. Bit-preserving kernels keep their existing defaults.
     ("exact", acceleration::EXACT),
     // Opt-in non-bit-identical Qwen4 FAST/grouped MoE/dense Steel and dense bf16
-    // X1/b-a GEMMs. Their KL evidence and limits are in acceleration-defaults.md;
+    // b/a GEMMs; X1 keeps its existing scope. Evidence is in acceleration-defaults.md;
     // this is a performance policy, not a claim of bit identity or universal K2.
     ("fast", acceleration::FAST),
     // Smaller server admission, model/cache budgets and larger memory headroom.
@@ -61,7 +61,7 @@ pub const HOT_KEYS: [&str; 5] = [
 
 /// Profile read or validation error.
 #[derive(Debug, thiserror::Error)]
-#[error("profil {context}: {message}")]
+#[error("profile {context}: {message}")]
 pub struct ProfileError {
     context: String,
     message: String,
@@ -72,6 +72,17 @@ fn err(context: &str, message: impl ToString) -> ProfileError {
         context: context.to_string(),
         message: message.to_string(),
     }
+}
+
+fn unknown_preset(context: &str, name: &str) -> ProfileError {
+    let known: Vec<_> = PRESETS.iter().map(|(n, _)| *n).collect();
+    err(
+        context,
+        format!(
+            "unknown preset {name:?}; expected {} or a profile path (e.g. ./custom.toml)",
+            known.join(", ")
+        ),
+    )
 }
 
 /// `[engine]` section: options also exposed on the CLI.
@@ -222,7 +233,7 @@ impl Row {
                 }
                 .into(),
             ),
-            "acceleration.na_exact" => match value.to_ascii_lowercase().as_str() {
+            "acceleration.na_exact" => match value {
                 "off" | "0" => Some("off".into()),
                 "1" | "b" => Some("b".into()),
                 "a" => Some("a".into()),
@@ -634,15 +645,21 @@ fn from_table(table: Table, ctx: &str) -> Result<Profile, ProfileError> {
 }
 
 impl Resolved {
-    /// Resolves `source` (file path or preset name; `None` = empty).
-    /// A bare preset name always selects the built-in; `./fast` is a file and
-    /// must exist. Missing explicit paths never silently become presets.
+    /// Resolves `source` (file path or preset name; `None` = empty),
     /// then applies the `--set section.key=value` entries.
+    /// Bare names select built-ins; paths contain a separator or extension.
+    /// `./fast` is a file and must exist; missing paths never become presets.
     pub fn resolve(source: Option<&str>, sets: &[String]) -> Result<Self, ProfileError> {
         match source {
             None => Self::from_text("", "default", sets),
             Some(name) if PRESETS.iter().any(|(n, _)| *n == name) => {
                 Self::from_text(&format!("extends = \"{name}\"\n"), name, sets)
+            }
+            Some(name)
+                if !name.contains(std::path::MAIN_SEPARATOR)
+                    && Path::new(name).extension().is_none() =>
+            {
+                Err(unknown_preset("--profile", name))
             }
             Some(path) => {
                 let text = std::fs::read_to_string(path).map_err(|e| err(path, e))?;
@@ -661,13 +678,10 @@ impl Resolved {
         let mut merged = Table::new();
         let mut preset = None;
         if let Some(name) = &typed.extends {
-            let (n, body) = PRESETS.iter().find(|(n, _)| n == name).ok_or_else(|| {
-                let known: Vec<_> = PRESETS.iter().map(|(n, _)| *n).collect();
-                err(
-                    "extends",
-                    format!("preset inconnu {name:?}, attendu {known:?}"),
-                )
-            })?;
+            let (n, body) = PRESETS
+                .iter()
+                .find(|(n, _)| n == name)
+                .ok_or_else(|| unknown_preset("extends", name))?;
             let table: Table = body.parse().map_err(|e: toml::de::Error| err(n, e))?;
             merged = table.clone();
             preset = Some((*n, table));
