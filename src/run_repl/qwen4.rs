@@ -67,6 +67,10 @@ pub(super) fn validate_options(
             "CPU backend; use --backend metal",
         ));
     }
+    // NOTE: the Flash-Next loops do not pace on decode_min_interval yet.
+    if args.max_tok_s.is_some() {
+        return Err(InferError::UnsupportedQwen4Option("--max-tok-s"));
+    }
     if let Some(option) = args.unsupported_option {
         return Err(InferError::UnsupportedQwen4Option(option));
     }
