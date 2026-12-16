@@ -1,4 +1,4 @@
-//! Card 37 G0: synthetic checkpoint shapes, no model files. Run explicitly
+//! Cards 37/39 G0: synthetic checkpoint shapes, no model files. Run explicitly
 //! under the campaign GPU lock; these cases include full 2048-row outputs.
 
 use super::*;
@@ -142,7 +142,7 @@ fn executor() -> Result<Option<MetalExecutor>> {
         executor.qwen4_u8_tiled.iter().all(Option::is_some) && executor.qwen4_u8_reduce.is_some();
     assert!(
         available || !executor.device.supports_family(metal::MTLGPUFamily::Metal4),
-        "Card 37 pipeline compilation failed on a Metal 4 device"
+        "FAST u8 pipeline compilation failed on a Metal 4 device"
     );
     Ok(available.then_some(executor))
 }
@@ -308,6 +308,66 @@ fn qwen4_u8_g0_loader_matches_t() -> Result<()> {
 }
 
 #[test]
+#[ignore = "G0 card 39 bit identity; orchestrator runs under gpulock"]
+fn qwen4_u8_g0_unroll_matches_vec() -> Result<()> {
+    let Some(mut executor) = executor()? else {
+        return Ok(());
+    };
+    // Include DeltaNet N12288/K2048 and N2048/K4096, HC N8192/K256,
+    // all QSA projections, and gs128 affine reuse. Force the 128-thread
+    // 64x64 geometry even for narrow N and M=1/31; never split K.
+    for shape in SHAPES {
+        let case = Case::new(&executor, shape)?;
+        let view = U8TiledWeight::from_weight(&case.weight).expect("invariant: G0 u8 weight");
+        for m in [1, 31, 2047, 2048] {
+            let select = |executor: &MetalExecutor, fast: bool, unroll: bool| {
+                with_qwen4_prefill_fast(fast, || {
+                    with_qwen4_u8_flags([true, true, true, false, unroll], || {
+                        executor
+                            .u8_tiled_plan(&view, m, false, true, false)
+                            .expect("invariant: G0 aligned checkpoint shape")
+                    })
+                })
+            };
+            let reference_plan = select(&executor, true, false);
+            let unrolled_plan = select(&executor, true, true);
+            let reference_name = format!("gemm_nax_u8_gs{}_m64n64_vec", shape.3);
+            assert_eq!(U8_PIPELINES[reference_plan.pipeline], reference_name);
+            assert_eq!(
+                U8_PIPELINES[unrolled_plan.pipeline],
+                format!("{reference_name}_unroll")
+            );
+            for plan in [reference_plan, unrolled_plan] {
+                assert_eq!((plan.bm, plan.bn, plan.split_k), (64, 64, 1));
+            }
+            assert_eq!(select(&executor, false, true), reference_plan);
+
+            // An unavailable variant must retain the vec pipeline, with the
+            // same geometry and scratch requirements, even when enabled.
+            let pipeline = executor.qwen4_u8_tiled[unrolled_plan.pipeline].take();
+            let fallback = select(&executor, true, true);
+            executor.qwen4_u8_tiled[unrolled_plan.pipeline] = pipeline;
+            assert_eq!(fallback, reference_plan);
+
+            // run_plan also checks the output guard after masked edge stores.
+            let reference = run_plan(&executor, &case, m, reference_plan)?;
+            let actual = run_plan(&executor, &case, m, unrolled_plan)?;
+            assert_eq!(reference.len(), actual.len());
+            for (index, (&expected, &value)) in reference.iter().zip(&actual).enumerate() {
+                assert!(expected.is_finite() && value.is_finite());
+                assert_eq!(
+                    expected.to_bits(),
+                    value.to_bits(),
+                    "{} M={m} output[{index}]: unrolling changed vec output",
+                    shape.0
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "G0 dispatch and scratch oracle; orchestrator runs under gpulock"]
 fn qwen4_u8_g0_flags_and_scratch() -> Result<()> {
     let Some(mut executor) = executor()? else {
@@ -317,7 +377,7 @@ fn qwen4_u8_g0_flags_and_scratch() -> Result<()> {
     let gate = Case::new(&executor, SHAPES[2])?;
     let up = Case::new(&executor, SHAPES[3])?;
     let down = Case::new(&executor, SHAPES[4])?;
-    with_qwen4_u8_flags([true; 4], || {
+    with_qwen4_u8_flags([true; 5], || {
         with_qwen4_prefill_fast(false, || {
             for case in [&hc, &gate, &up, &down] {
                 assert!(executor.fast_u8_linear_plan(&case.weight, 1024).is_none());
@@ -326,12 +386,12 @@ fn qwen4_u8_g0_flags_and_scratch() -> Result<()> {
     });
     with_qwen4_prefill_fast(true, || -> Result<()> {
         for (flags, hc_geometry, shared_geometry) in [
-            ([false; 4], None, None),
-            ([true, false, false, true], Some((32, 32, 2)), None),
-            ([false, true, false, true], None, Some((64, 64, 1))),
-            ([false, false, true, true], Some((64, 64, 1)), None),
+            ([false; 5], None, None),
+            ([true, false, false, true, false], Some((32, 32, 2)), None),
+            ([false, true, false, true, false], None, Some((64, 64, 1))),
+            ([false, false, true, true, false], Some((64, 64, 1)), None),
             (
-                [true, true, true, false],
+                [true, true, true, false, false],
                 Some((32, 32, 1)),
                 Some((32, 64, 1)),
             ),
@@ -346,7 +406,7 @@ fn qwen4_u8_g0_flags_and_scratch() -> Result<()> {
                 assert_eq!(geometry(&gate), shared_geometry);
             });
         }
-        with_qwen4_u8_flags([true; 4], || -> Result<()> {
+        with_qwen4_u8_flags([true; 5], || -> Result<()> {
             for m in [1, 31] {
                 assert!(executor.fast_u8_linear_plan(&hc.weight, m).is_none());
             }

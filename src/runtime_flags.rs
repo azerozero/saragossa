@@ -56,7 +56,7 @@ pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R)
     with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
 }
 
-/// Card 37 switches are subordinate to FAST; callers also require a target
+/// FAST u8 switches are subordinate to FAST; callers also require a target
 /// prefill scope. Exact prefill, decode and verification retain their kernels.
 #[cfg(gpu_metal)]
 fn qwen4_u8_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> bool {
@@ -99,14 +99,22 @@ pub(crate) fn qwen4_u8_split_k() -> bool {
     qwen4_u8_flag(3, "SARAGOSSA_QWEN4_U8_SPLIT_K", &ENABLED)
 }
 
-#[cfg(all(test, gpu_metal))]
-thread_local! {
-    static QWEN4_U8_TEST_OVERRIDE: Cell<Option<[bool; 4]>> = const { Cell::new(None) };
+/// Card 39: unroll K16 steps and use unmasked A loads on full 64x64 u8 tiles.
+/// Defaults on in FAST; 0 retains the current vector kernel for A/B comparisons.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_u8_unroll() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_u8_flag(4, "SARAGOSSA_QWEN4_U8_UNROLL", &ENABLED)
 }
 
 #[cfg(all(test, gpu_metal))]
-pub(crate) fn with_qwen4_u8_flags<R>(flags: [bool; 4], run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<[bool; 4]>);
+thread_local! {
+    static QWEN4_U8_TEST_OVERRIDE: Cell<Option<[bool; 5]>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_u8_flags<R>(flags: [bool; 5], run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[bool; 5]>);
     impl Drop for Restore {
         fn drop(&mut self) {
             QWEN4_U8_TEST_OVERRIDE.with(|slot| slot.set(self.0));
