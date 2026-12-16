@@ -34,6 +34,7 @@ impl ServeState {
             ));
         }
         if self.models[index].qwen4.is_none() {
+            saragossa::qwen4_generation::validate_speculation(saragossa::runtime_flags::env_var)?;
             self.enforce_model_pool_limit(index);
             let checkpoint = saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint::open(
                 &self.models[index].path,
@@ -59,6 +60,7 @@ impl ServeState {
 
     #[cfg(not(gpu_metal))]
     pub(super) fn ensure_qwen4_loaded(&mut self, _index: usize) -> ServeResult<()> {
+        saragossa::qwen4_generation::validate_speculation(saragossa::runtime_flags::env_var)?;
         Err(ServeError::InvalidParameter {
             param: "backend",
             message: "Qwen4 Flash-Next requires a Metal build",
