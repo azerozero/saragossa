@@ -1121,7 +1121,7 @@ impl FlashNextSession {
             index: buffers.index[r].clone(),
             residual: Some(buffers.residual[r].clone()),
         };
-        self.encode_token(encoders, false, false, true, &io)?;
+        self.encode_token(encoders, false, false, true, &io, false)?;
         if !capture {
             return Ok(());
         }
@@ -1864,7 +1864,7 @@ impl FlashNextSession {
     /// Returns an error if the capacity is reached, on an n-gram read or
     /// on Metal encoding and execution.
     pub(crate) fn step(&mut self, token: usize, logits: bool, layers: bool) -> Result<StepOutput> {
-        self.step_with(token, logits, layers, true)
+        self.step_with(token, logits, layers, true, true)
     }
 
     /// Replays `token` (context) without final mixer or lm_head: states, KV and
@@ -1874,7 +1874,8 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::step`].
     pub(crate) fn replay(&mut self, token: usize) -> Result<()> {
-        self.step_with(token, false, false, false).map(|_| ())
+        self.step_with(token, false, false, false, false)
+            .map(|_| ())
     }
 
     fn step_with(
@@ -1883,6 +1884,7 @@ impl FlashNextSession {
         logits: bool,
         layers: bool,
         head: bool,
+        qwen4_resident_decode: bool,
     ) -> Result<StepOutput> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -1956,7 +1958,14 @@ impl FlashNextSession {
             index: self.index.clone(),
             residual: None,
         };
-        let encoded = self.encode_token(&mut encoders, logits, layers, head, &io);
+        let encoded = self.encode_token(
+            &mut encoders,
+            logits,
+            layers,
+            head,
+            &io,
+            qwen4_resident_decode,
+        );
         if let Err(error) = encoded {
             drop(encoders);
             #[cfg(feature = "devtools")]
@@ -2394,6 +2403,7 @@ impl FlashNextSession {
             branch: &self.branch,
             hidden: c.hidden,
             top_k: c.top_k,
+            qwen4_resident_decode: false,
         };
         let mut cur = 1;
         let mut owned = Vec::new();
@@ -2486,6 +2496,7 @@ impl FlashNextSession {
         layers: bool,
         head: bool,
         io: &TokenIo,
+        qwen4_resident_decode: bool,
     ) -> Result<()> {
         let c = &self.ckpt.config;
         let mut owned = Vec::new();
@@ -2507,6 +2518,7 @@ impl FlashNextSession {
             branch: &self.branch,
             hidden: c.hidden,
             top_k: c.top_k,
+            qwen4_resident_decode,
         };
         for (index, (layer, state)) in self
             .weights
@@ -2676,6 +2688,7 @@ struct LayerEncoder<'s> {
     branch: &'s Buffer,
     hidden: usize,
     top_k: usize,
+    qwen4_resident_decode: bool,
 }
 
 /// Capture slot of a layer in the oracle buffers.
@@ -2863,6 +2876,7 @@ impl LayerEncoder<'_> {
                 self.hidden,
                 &layer.moe,
                 self.top_k,
+                self.qwen4_resident_decode,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;

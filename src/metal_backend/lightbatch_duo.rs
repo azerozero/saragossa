@@ -754,6 +754,7 @@ impl MetalExecutor {
                 &scratch.scores,
                 expert_count,
                 top_k,
+                false,
             )?;
             let shared_gate_out = self.encode_matmul_weight_buffers(
                 encoder,

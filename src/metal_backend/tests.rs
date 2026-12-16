@@ -9,6 +9,7 @@ include!("tests/gdn_weight_storage.rs");
 include!("tests/affine_offsets.rs");
 mod dense_bf16;
 mod micro;
+mod moe_decode_fast;
 include!("tests/na_gemm_delta.rs");
 mod na_gemm_u8;
 mod na_gemm_u8_fast;

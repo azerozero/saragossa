@@ -172,6 +172,7 @@ impl MetalExecutor {
                 &scratch.scores,
                 shape.expert_count,
                 top_k,
+                false,
             )?,
             crate::RouterScore::Sigmoid => self.encode_topk_sigmoid(
                 encoder,

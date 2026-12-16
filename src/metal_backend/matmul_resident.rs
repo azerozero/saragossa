@@ -8,6 +8,50 @@ use super::*;
     reason = "Metal dispatch: buffers, dimensions and quantized parameters stay explicit"
 )]
 impl MetalExecutor {
+    /// Single-row router only; a false return leaves the encoder untouched.
+    pub(super) fn encode_qwen4_dec_router(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        in_dim: usize,
+    ) -> Result<bool> {
+        let MetalLinearWeightBuffers::Dense {
+            rhs,
+            out_dim: 256,
+            in_dim: 2048,
+            ..
+        } = weight
+        else {
+            return Ok(false);
+        };
+        if in_dim != 2048
+            || !crate::runtime_flags::qwen4_dec_router_wide()
+            || !can_use_dense_qmv_fast(1, in_dim, 256)
+        {
+            return Ok(false);
+        }
+        encoder.set_compute_pipeline_state(&self.qwen4_dec_router_wide_f32);
+        encoder.set_buffer(0, Some(input), 0);
+        encoder.set_buffer(1, Some(rhs), 0);
+        encoder.set_buffer(2, Some(output), 0);
+        set_u32_bytes(encoder, 3, &[1, 256, 2048], "decode router dims")?;
+        profile_dispatch_shape(DispatchProfileShape::matmul(
+            "qwen4_dec_router_wide_f32",
+            1,
+            2048,
+            256,
+            0,
+            32,
+        ));
+        trace_dispatch_path("qwen4_dec_router_wide_f32", 1, 256, 2048);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(MTLSize::new(256, 1, 1), MTLSize::new(32, 1, 1));
+        post_dispatch_barrier_buffer(encoder, output);
+        Ok(true)
+    }
+
     /// Encodes a resident matmul with pre-resolved weight buffers.
     #[inline]
     pub(crate) fn encode_matmul_weight_buffers(

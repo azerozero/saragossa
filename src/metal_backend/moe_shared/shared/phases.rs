@@ -2,6 +2,18 @@
 
 use super::*;
 
+impl MoeSharedBufferEncodeContext<'_, '_> {
+    /// Restrict the decode-only dispatches to the Qwen4-35B shared MoE shape.
+    fn is_qwen4_decode_shape(&self) -> bool {
+        self.in_dim == 2048
+            && self.shape.out_dim == 2048
+            && self.shape.expert_count == 256
+            && self.shape.inter_dim == 512
+            && self.shape.shared_inter_dim == 512
+            && self.top_k == 8
+    }
+}
+
 impl MetalExecutor {
     /// Encodes the shared expert from the unresolved linear weights.
     ///
@@ -121,15 +133,28 @@ impl MetalExecutor {
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_, '_>,
     ) -> Result<()> {
-        let router_out_dim = self.encode_matmul_weight_buffers(
-            context.encoder,
-            context.input_buffer,
-            1,
-            context.in_dim,
-            &context.weights.router,
-            &context.scratch.router,
-            false,
-        )?;
+        let qwen4_resident_decode =
+            context.qwen4_resident_decode && context.is_qwen4_decode_shape();
+        let router_out_dim = if context.is_qwen4_decode_shape()
+            && self.encode_qwen4_dec_router(
+                context.encoder,
+                context.input_buffer,
+                &context.weights.router,
+                &context.scratch.router,
+                context.in_dim,
+            )? {
+            context.shape.expert_count
+        } else {
+            self.encode_matmul_weight_buffers(
+                context.encoder,
+                context.input_buffer,
+                1,
+                context.in_dim,
+                &context.weights.router,
+                &context.scratch.router,
+                false,
+            )?
+        };
         if router_out_dim != context.shape.expert_count {
             return Err(InferError::Dimension(format!(
                 "MoE router shared outputs {router_out_dim}, expected {}",
@@ -144,6 +169,7 @@ impl MetalExecutor {
             &context.scratch.scores,
             context.shape.expert_count,
             context.top_k,
+            qwen4_resident_decode,
         )
     }
 
@@ -509,6 +535,20 @@ impl MetalExecutor {
                 context.shape.out_dim,
             ),
             None => {
+                if context.is_qwen4_decode_shape()
+                    && self.encode_qwen4_dec_combine(
+                        context.encoder,
+                        &context.scratch.down,
+                        &context.scratch.scores,
+                        &context.scratch.shared_down,
+                        &context.scratch.shared_gate,
+                        context.output_buffer,
+                        context.top_k,
+                        context.shape.out_dim,
+                    )?
+                {
+                    return Ok(());
+                }
                 self.encode_weighted_sum_topk(
                     context.encoder,
                     context.owned_buffers,

@@ -569,7 +569,7 @@ fn bench_flash_next_moe_pieces_in_one_command_buffer() -> Result<()> {
             .map(|_| ())
     })?;
     time("top-10 softmax (512)", &|e, owned| {
-        executor.encode_topk_softmax(e, owned, &logits, &indices, &scores, experts_n, 10)
+        executor.encode_topk_softmax(e, owned, &logits, &indices, &scores, experts_n, 10, false)
     })?;
     time("MoE complet", &|e, owned| {
         executor.encode_moe_shared_buffers(e, owned, &input, None, &out, hidden, &weights, 10)
@@ -653,7 +653,16 @@ fn topk_softmax_wide_matches_parallel_bitwise() -> Result<()> {
     let scores = executor.uncached_f32_buffer(16, "topk_route_scores")?;
     let command_buffer = executor.queue.new_command_buffer();
     let encoder = command_buffer.new_compute_command_encoder();
-    executor.encode_topk_softmax(encoder, &mut Vec::new(), &input, &indices, &scores, 512, 10)?;
+    executor.encode_topk_softmax(
+        encoder,
+        &mut Vec::new(),
+        &input,
+        &indices,
+        &scores,
+        512,
+        10,
+        false,
+    )?;
     encoder.end_encoding();
     commit_and_wait(command_buffer)?;
     let reference = run(&executor.topk_softmax_f32, 32, logits, 10)?;

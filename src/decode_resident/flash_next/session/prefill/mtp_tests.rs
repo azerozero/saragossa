@@ -161,7 +161,7 @@ fn trunk_outputs(
     let mut outputs = Vec::new();
     for chunk in tokens.chunks(rows) {
         if chunk.len() == 1 {
-            let step = session.step_with(chunk[0], false, true, false)?;
+            let step = session.step_with(chunk[0], false, true, false, false)?;
             outputs.push(
                 step.layers
                     .and_then(|mut layers| layers.pop())
