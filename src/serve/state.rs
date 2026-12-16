@@ -702,6 +702,7 @@ impl ServeState {
         self.models[index].last_used = self.clock;
         #[cfg(gpu_metal)]
         if self.models[index].olala.is_none() {
+            mtp::require_olala_ar()?;
             self.enforce_model_pool_limit(index);
             let started = Instant::now();
             let additional = self.models[index].estimated_model_bytes();
@@ -1129,6 +1130,7 @@ fn load_shared_llm(
     let assets = ModelAssets::load_local(path)?;
     let mut decoder = load_decoder_with_runtime(&assets, backend, memory_guard)?;
     let mtp_active = mtp::active_for(&assets, backend);
+    mtp::require_dflash_path(mtp_active)?;
     if mtp_active {
         let path = assets.mtp.path.as_ref().ok_or_else(|| {
             ServeError::args(format!(

@@ -68,6 +68,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         return Err(cli_error(format!("unsupported run option: {option}")));
     }
     if saragossa::olala_chat::is_olala_model_dir(&model_dir) {
+        crate::serve::mtp::require_olala_ar()?;
         #[cfg(gpu_metal)]
         {
             let mut generator = olala::OlalaRepl::load(&model_dir, &args)?;
@@ -225,6 +226,7 @@ fn print_run_help() {
          Use saragossa pull <org/repo> to download without loading.\n\
          Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME.\n\
          Profiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias.\n\
+         Speculation: --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*). DFlash requires a loadable drafter; Qwen4 supports off/auto/mtp only.\n\
          SARAGOSSA_CONFIG supplies the default profile. Default max generated tokens: 512.\n\
          HF_TOKEN or HUGGING_FACE_HUB_TOKEN is required for gated models."
     );
@@ -466,6 +468,7 @@ impl ReplModel {
         let mut decoder = load_decoder_with_runtime(&assets, args.backend)?;
         let mtp_active = args.temperature.abs() <= f32::EPSILON
             && crate::serve::mtp::active_for(&assets, args.backend);
+        crate::serve::mtp::require_dflash_path(mtp_active)?;
         if mtp_active && assets.mtp.path.is_some() {
             decoder = decoder.with_mtp_weights(&assets.mtp)?;
         }

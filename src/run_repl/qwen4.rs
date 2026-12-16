@@ -28,7 +28,6 @@ pub(super) fn unsupported_flag(flag: &str) -> Option<(&'static str, bool)> {
 // Only explicit settings are rejected. The generic decoder's default-on
 // caches and light-batch kernels do not enable these features on Flash-Next.
 const UNSUPPORTED_ENV: &[(&str, &str)] = &[
-    ("SARAGOSSA_RUST_DFLASH_DRAFT_DIR", "DFlash"),
     ("SARAGOSSA_RUST_DFLASH_TREE", "DFlash"),
     ("SARAGOSSA_SERVE_BATCH", "light-batch"),
     ("SARAGOSSA_RUST_LIGHTBATCH_MULTI", "light-batch"),
@@ -64,6 +63,7 @@ pub(super) fn validate_options(
     if let Some(option) = args.unsupported_option {
         return Err(InferError::UnsupportedQwen4Option(option));
     }
+    saragossa::qwen4_generation::validate_speculation(&lookup)?;
     for &(name, feature) in UNSUPPORTED_ENV {
         if lookup(name).is_some_and(|value| {
             !matches!(
@@ -140,7 +140,21 @@ mod metal {
             } else {
                 0
             };
-            GenerationMode::from_options(&options, depth)?;
+            let mode = GenerationMode::from_options(&options, depth)?;
+            match mode {
+                GenerationMode::Speculative { .. } => eprintln!("saragossa speculation: mtp"),
+                _ => {
+                    let reason =
+                        if !saragossa::runtime_flags::env_flag("SARAGOSSA_RUST_MTP_DECODE", true) {
+                            "requested"
+                        } else if options.temperature != 0.0 {
+                            "Qwen4 sampling uses AR"
+                        } else {
+                            "no MTP head"
+                        };
+                    eprintln!("saragossa speculation: off ({reason})");
+                }
+            }
             Ok(Self {
                 directory: directory.into(),
                 tokenizer,

@@ -89,6 +89,54 @@ fn unsupported_qwen4_requests_return_openai_400_before_loading_or_sse() {
     }
 }
 
+#[test]
+fn qwen4_speculation_rejects_registration_without_weights_with_load_error_mapping() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("config.json"),
+        r#"{"model_type":"qwen4_exp_text"}"#,
+    )
+    .unwrap();
+    let models = [crate::serve::args::ServeModelConfig {
+        id: "qwen4".into(),
+        path: directory.path().into(),
+        hf_repo: None,
+    }];
+    for mode in ["off", "auto", "mtp"] {
+        crate::serve::qwen4::validate_speculation(&models, |name| {
+            (name == "speculation.mode").then(|| mode.into())
+        })
+        .unwrap();
+    }
+    for (name, value, option) in [
+        ("speculation.mode", "dflash", "--speculation dflash"),
+        (
+            saragossa::runtime_flags::DFLASH_DRAFT_DIR_ENV,
+            "draft-model",
+            "--draft-model (DFlash)",
+        ),
+    ] {
+        let error = crate::serve::qwen4::validate_speculation(&models, |key| {
+            (key == name).then(|| value.into())
+        })
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            ServeError::Inference(saragossa::InferError::UnsupportedQwen4Option(actual))
+                if *actual == option
+        ));
+        let mut wire = Vec::new();
+        send_failure(&mut wire, &error, false).unwrap();
+        let wire = String::from_utf8(wire).unwrap();
+        assert!(wire.starts_with("HTTP/1.1 500 "), "{wire}");
+        assert_eq!(wire.matches("HTTP/1.1").count(), 1, "{wire}");
+        assert!(!wire.contains("text/event-stream") && !wire.contains("data:"));
+        let body: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["error"]["type"], "saragossa_error");
+        assert!(body["error"]["message"].as_str().unwrap().contains(option));
+    }
+}
+
 #[cfg(gpu_metal)]
 fn completed(state: &mut ServeState, request: &Value) -> Value {
     let wire = chat(state, request);

@@ -196,6 +196,8 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     model_selection::resolve_models(&mut args).map_err(boxed_error)?;
     qwen4::validate_engines(&args.models, args.engines).map_err(boxed_error)?;
     qwen4::validate_token_rate(&args.models, args.max_tok_s).map_err(boxed_error)?;
+    qwen4::validate_speculation(&args.models, saragossa::runtime_flags::env_var)
+        .map_err(boxed_error)?;
     if let Some(rate) = args.max_tok_s {
         saragossa::set_decode_max_tokens_per_s(Some(rate));
     }

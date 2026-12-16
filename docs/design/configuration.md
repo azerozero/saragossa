@@ -7,6 +7,38 @@ default. `saragossa config print` shows the retained value and its origin.
 
 ## Commands, presets and reload
 
+`run`, one-shot (`--model-dir`) and `serve` accept `--speculation MODE`,
+`--draft-model PATH` and `--mtp-sidecar PATH`. These are aliases for
+`--set speculation.mode=MODE`, `--set speculation.draft_model=PATH` and
+`--set speculation.mtp_sidecar=PATH`. Dedicated options take priority over `--set`
+regardless of argument order; repeated dedicated options use the last value.
+They take priority over environment variables and reject control characters in
+their values. The equivalent profile section is:
+
+```toml
+[speculation]
+mode = "auto" # off | auto | mtp | dflash
+# draft_model = "/path/to/drafter"
+# mtp_sidecar = "/path/to/mtp.safetensors"
+```
+
+`auto` keeps existing discovery and fallback behavior. `off` disables MTP and
+DFlash; `mtp` disables DFlash discovery. `dflash` requires an eligible Metal MTP
+path and a loadable drafter (including auto-discovery), otherwise loading fails
+with guidance. It does not skip a discovered drafter merely because MTP is faster.
+The path settings map to `SARAGOSSA_RUST_DFLASH_DRAFT_DIR` and
+`SARAGOSSA_RUST_MTP_SIDECAR`; an empty draft path or `"0"` disables DFlash.
+Within one profile layer, `off`/`mtp` disable DFlash even when a draft path is
+present. Environment values still override TOML defaults per key; use the CLI
+options or `--set` to override the environment. The selected path is logged once
+at load, with a fallback reason. Qwen4 Flash-Next supports `off`, `auto` and `mtp`
+(sampling stays on AR); DFlash and enabled draft-model overrides are rejected.
+Olala accepts `off` and `auto` with AR decoding; explicit MTP/DFlash modes and
+enabled draft or sidecar overrides are rejected. One-shot `dflash` mode cannot
+be combined with `SARAGOSSA_RUST_MTP_ACCEPTANCE` or
+`SARAGOSSA_RUST_DFLASH_ACCEPTANCE`; use `auto` for those diagnostic runs.
+Speculation settings require a restart. Existing presets retain their decode policy.
+
 - `saragossa config check FILE|PRESET [--set k=v]...`: validates; syntax or schema error with line and column, exit code 2.
 - `saragossa config print [FILE|PRESET] [--set k=v]...`: one line `key = value  # origin` per key (`--set`, `env NAME`, `profile FILE`, `preset NAME`, `default`). The dedicated `serve` options (`--max-tokens-cap`...) and secrets are not covered.
 - `serve --set section.cle=valeur` (repeatable): CLI priority, so above the environment. TOML value, or plain text. An explicit dedicated option (`--read-timeout-secs`) wins over `--set` for the same key.

@@ -224,6 +224,8 @@ fn reload(
     };
     let models = validate_models(models, current_models)?;
     super::qwen4::validate_engines(&models, args.engines).map_err(|e| e.to_string())?;
+    super::qwen4::validate_speculation(&models, saragossa::runtime_flags::env_var)
+        .map_err(|e| e.to_string())?;
     // `env_var` re-reads the profile installed at launch: on reload, the new
     // profile's value wins, unless set by the CLI or an environment variable.
     let pinned = |flag: &str, env: &str| {

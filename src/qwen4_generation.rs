@@ -31,6 +31,22 @@ pub fn is_model_dir(directory: &std::path::Path) -> Result<bool> {
         .is_some_and(crate::qwen_loader::qwen4_exp::Qwen4ExpConfig::supports_model_type))
 }
 
+/// Rejects speculative features that Flash-Next cannot load.
+///
+/// # Errors
+/// DFlash mode or an enabled draft-model override is unsupported.
+pub fn validate_speculation(lookup: impl Fn(&str) -> Option<String>) -> Result<()> {
+    if lookup("speculation.mode").as_deref() == Some("dflash") {
+        return Err(InferError::UnsupportedQwen4Option("--speculation dflash"));
+    }
+    if lookup(crate::runtime_flags::DFLASH_DRAFT_DIR_ENV).is_some_and(|path| {
+        !crate::runtime_flags::dflash_draft_dir_is_off(std::ffi::OsStr::new(&path))
+    }) {
+        return Err(InferError::UnsupportedQwen4Option("--draft-model (DFlash)"));
+    }
+    Ok(())
+}
+
 /// Greedy stays on the GPU; sampled requests always use autoregressive decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GenerationMode {
@@ -46,6 +62,7 @@ impl GenerationMode {
     /// # Errors
     /// Rejects invalid sampling parameters, unsupported constraints and excessive depth.
     pub fn from_options(options: &GenerationOptions, depth: usize) -> Result<Self> {
+        validate_speculation(crate::runtime_flags::env_var)?;
         if options.token_constraint.is_some() {
             return Err(InferError::UnsupportedQwen4Option("token constraints"));
         }
@@ -62,7 +79,7 @@ impl GenerationMode {
         }
         Ok(if options.temperature != 0.0 {
             Self::Sampled
-        } else if depth == 0 {
+        } else if depth == 0 || !crate::runtime_flags::env_flag("SARAGOSSA_RUST_MTP_DECODE", true) {
             Self::Greedy
         } else {
             Self::Speculative { depth }
@@ -111,6 +128,26 @@ impl<'a> GeneratedTokens<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculation_rejects_dflash_and_accepts_disabled_draft_overrides() {
+        for mode in ["off", "auto", "mtp"] {
+            assert!(validate_speculation(|name| {
+                (name == "speculation.mode").then(|| mode.into())
+            })
+            .is_ok());
+        }
+        assert!(matches!(
+            validate_speculation(|name| (name == "speculation.mode").then(|| "dflash".into())),
+            Err(InferError::UnsupportedQwen4Option("--speculation dflash"))
+        ));
+        for path in ["", "0", "draft model"] {
+            let result = validate_speculation(|name| {
+                (name == crate::runtime_flags::DFLASH_DRAFT_DIR_ENV).then(|| path.into())
+            });
+            assert_eq!(result.is_ok(), path != "draft model");
+        }
+    }
 
     #[test]
     fn maps_greedy_mtp_and_sampled_ar() {

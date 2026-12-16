@@ -2,6 +2,263 @@
 
 use super::*;
 
+#[test]
+fn speculation_parses_and_validates() {
+    for mode in ["off", "auto", "mtp", "dflash"] {
+        let profile = Profile::parse(&format!(
+            "[speculation]\nmode = {mode:?}\ndraft_model = 'draft model'\nmtp_sidecar = 'head.safetensors'"
+        ))
+        .expect("invariant: valid speculation section");
+        assert_eq!(profile.speculation.mode.as_deref(), Some(mode));
+        assert_eq!(
+            profile.speculation.draft_model.as_deref(),
+            Some("draft model")
+        );
+        assert_eq!(
+            profile.speculation.mtp_sidecar.as_deref(),
+            Some("head.safetensors")
+        );
+    }
+    for text in [
+        "[speculation]\nmode = 'unknown'",
+        "[speculation]\nmode = 'MTP'",
+        "[speculation]\nmode = true",
+        "[speculation]\ndraft_model = 0",
+        "[speculation]\nmtp_sidecar = false",
+        "[speculation]\ndraft_modle = 'draft'",
+    ] {
+        assert!(Profile::parse(text).is_err(), "{text}");
+    }
+    let error = Profile::parse("[speculation]\nmode = 'unknown'")
+        .expect_err("invariant: invalid mode")
+        .to_string();
+    assert!(error.contains("speculation.mode"), "{error}");
+    assert!(
+        error.contains("expected off, auto, mtp or dflash"),
+        "{error}"
+    );
+    assert!(Resolved::resolve(None, &["speculation.mode=bad".into()]).is_err());
+}
+
+#[test]
+fn speculation_maps_existing_switches_without_changing_auto_defaults() {
+    for (mode, mtp, draft) in [
+        ("off", Some("0"), Some("0")),
+        ("mtp", None, Some("0")),
+        ("auto", None, None),
+        ("dflash", None, None),
+    ] {
+        let profile = Profile::parse(&format!("[speculation]\nmode = {mode:?}"))
+            .expect("invariant: valid mode");
+        let entries = profile.env_entries();
+        assert_eq!(
+            entries.get("SARAGOSSA_RUST_MTP_DECODE").map(String::as_str),
+            mtp
+        );
+        assert_eq!(
+            entries
+                .get("SARAGOSSA_RUST_DFLASH_DRAFT_DIR")
+                .map(String::as_str),
+            draft
+        );
+        assert_eq!(
+            entries.get("speculation.mode").map(String::as_str),
+            Some(mode)
+        );
+    }
+    for path in ["", "0", "draft model"] {
+        let profile = Profile::parse(&format!(
+            "[speculation]\ndraft_model = {path:?}\nmtp_sidecar = 'head.safetensors'"
+        ))
+        .expect("invariant: valid paths");
+        let entries = profile.env_entries();
+        assert_eq!(entries["SARAGOSSA_RUST_DFLASH_DRAFT_DIR"], path);
+        assert_eq!(entries["SARAGOSSA_RUST_MTP_SIDECAR"], "head.safetensors");
+    }
+}
+
+#[test]
+fn speculation_keeps_set_environment_profile_priority() {
+    let text =
+        "[speculation]\nmode = 'off'\ndraft_model = 'profile-draft'\nmtp_sidecar = 'profile-head'";
+    let env = |name: &str| match name {
+        "SARAGOSSA_RUST_MTP_DECODE" => Some("1".into()),
+        "SARAGOSSA_RUST_DFLASH_DRAFT_DIR" => Some("env-draft".into()),
+        "SARAGOSSA_RUST_MTP_SIDECAR" => Some("env-head".into()),
+        _ => None,
+    };
+    let profile = Resolved::from_text(text, "test", &[]).expect("invariant: valid profile");
+    assert_eq!(
+        profile
+            .env_var_with("SARAGOSSA_RUST_MTP_DECODE", &env)
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        profile
+            .env_var_with("SARAGOSSA_RUST_DFLASH_DRAFT_DIR", &env)
+            .as_deref(),
+        Some("env-draft")
+    );
+    assert_eq!(
+        profile
+            .env_var_with("SARAGOSSA_RUST_MTP_SIDECAR", &env)
+            .as_deref(),
+        Some("env-head")
+    );
+    let forced = Resolved::from_text(text, "test", &["speculation.mode=off".into()])
+        .expect("invariant: valid override");
+    assert_eq!(
+        forced
+            .env_var_with("SARAGOSSA_RUST_MTP_DECODE", &env)
+            .as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        forced
+            .env_var_with("SARAGOSSA_RUST_DFLASH_DRAFT_DIR", &env)
+            .as_deref(),
+        Some("0")
+    );
+    assert!(forced
+        .report_with(&env)
+        .contains("speculation.draft_model = 0  # --set"));
+    let forced = Resolved::from_text(
+        text,
+        "test",
+        &[
+            "speculation.mode=auto".into(),
+            "speculation.draft_model=cli-draft".into(),
+            "speculation.mtp_sidecar=cli-head".into(),
+        ],
+    )
+    .expect("invariant: valid path overrides");
+    assert_eq!(
+        forced
+            .env_var_with("SARAGOSSA_RUST_DFLASH_DRAFT_DIR", &env)
+            .as_deref(),
+        Some("cli-draft")
+    );
+    assert_eq!(
+        forced
+            .env_var_with("SARAGOSSA_RUST_MTP_SIDECAR", &env)
+            .as_deref(),
+        Some("cli-head")
+    );
+    assert!(forced
+        .report_with(&env)
+        .contains("speculation.draft_model = cli-draft  # --set"));
+    // Legacy aliases, including an explicit empty disable switch, still win over TOML.
+    let legacy = |name: &str| (name == "RETI_RUST_DFLASH_DRAFT_DIR").then(String::new);
+    assert_eq!(
+        profile
+            .env_var_with("SARAGOSSA_RUST_DFLASH_DRAFT_DIR", &legacy)
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[test]
+fn speculation_os_paths_use_forced_values_before_reading_environment() {
+    use std::cell::Cell;
+    use std::ffi::OsString;
+
+    for (setting, name, environment, expected) in [
+        (
+            "speculation.mode=mtp",
+            "SARAGOSSA_RUST_DFLASH_DRAFT_DIR",
+            "env-draft",
+            "0",
+        ),
+        (
+            "speculation.mode=off",
+            "SARAGOSSA_RUST_DFLASH_DRAFT_DIR",
+            "env-draft",
+            "0",
+        ),
+        (
+            "speculation.draft_model='cli draft'",
+            "SARAGOSSA_RUST_DFLASH_DRAFT_DIR",
+            "0",
+            "cli draft",
+        ),
+        (
+            "speculation.draft_model=''",
+            "SARAGOSSA_RUST_DFLASH_DRAFT_DIR",
+            "env-draft",
+            "",
+        ),
+        (
+            "speculation.mtp_sidecar='cli head'",
+            "SARAGOSSA_RUST_MTP_SIDECAR",
+            "env-head",
+            "cli head",
+        ),
+    ] {
+        let resolved = Resolved::resolve(None, &[setting.into()])
+            .expect("invariant: valid speculation override");
+        let legacy = super::super::legacy_alias(name).expect("invariant: engine variable");
+        for env_name in [name, legacy.as_str()] {
+            let reads = Cell::new(0);
+            let actual = super::super::env_var_os_with(
+                name,
+                resolved.forced.env_entries().remove(name),
+                |key| {
+                    reads.set(reads.get() + 1);
+                    (key == env_name).then(|| OsString::from(environment))
+                },
+                |key| resolved.profile.env_entries().remove(key),
+            );
+            assert_eq!(actual, Some(OsString::from(expected)), "{setting}");
+            assert_eq!(
+                reads.get(),
+                0,
+                "{setting} must win before reading {env_name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn speculation_os_paths_preserve_environment_alias_and_profile_fallbacks() {
+    use std::ffi::OsString;
+
+    let name = "SARAGOSSA_RUST_DFLASH_DRAFT_DIR";
+    let legacy = "RETI_RUST_DFLASH_DRAFT_DIR";
+    for (canonical, alias, expected) in [
+        (Some("env-draft"), Some("legacy-draft"), "env-draft"),
+        (Some(""), Some("legacy-draft"), ""),
+        (Some("0"), Some("legacy-draft"), "0"),
+        (None, Some("legacy-draft"), "legacy-draft"),
+        (None, None, "profile-draft"),
+    ] {
+        let actual = super::super::env_var_os_with(
+            name,
+            None,
+            |key| match key {
+                key if key == name => canonical.map(OsString::from),
+                key if key == legacy => alias.map(OsString::from),
+                _ => None,
+            },
+            |_| Some("profile-draft".into()),
+        );
+        assert_eq!(actual, Some(OsString::from(expected)));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = OsString::from_vec(b"draft-\xff".to_vec());
+        let actual = super::super::env_var_os_with(
+            name,
+            None,
+            |key| (key == name).then(|| path.clone()),
+            |_| None,
+        );
+        assert_eq!(actual, Some(path));
+    }
+}
+
 const FULL: &str = "[engine]\nbackend = \"cpu\"\npreload = true\n\
     [serve]\nmax_connections = 7\nqueue = 3\nread_timeout_secs = 9\n\
     [enhance]\nmax_streams = 4\nidle_timeout_secs = 12\n\

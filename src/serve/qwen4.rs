@@ -52,6 +52,16 @@ pub(super) fn validate_token_rate(
     Ok(())
 }
 
+pub(super) fn validate_speculation(
+    models: &[ServeModelConfig],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> ServeResult<()> {
+    if models.iter().any(|model| is_model_dir(&model.path)) {
+        saragossa::qwen4_generation::validate_speculation(lookup)?;
+    }
+    Ok(())
+}
+
 #[cfg(any(gpu_metal, test))]
 fn request_capacity(prompt_tokens: usize, max_tokens: usize) -> ServeResult<usize> {
     let limit = saragossa::qwen4_generation::MAX_SESSION_CAPACITY;
@@ -91,7 +101,6 @@ const UNSUPPORTED_ENV: &[(&str, &str)] = &[
     ("SARAGOSSA_RUST_LIGHTBATCH_MULTI", "light-batch"),
     ("SARAGOSSA_RUST_LIGHTBATCH_QMM2", "light-batch"),
     ("SARAGOSSA_RUST_LIGHTBATCH_MOE2", "light-batch"),
-    ("SARAGOSSA_RUST_DFLASH_DRAFT_DIR", "DFlash"),
     ("SARAGOSSA_RUST_DFLASH_TREE", "DFlash"),
 ];
 
@@ -169,6 +178,7 @@ pub(super) fn validate_request(
     if let Some(feature) = args.qwen4_unsupported_option {
         return Err(unsupported(feature));
     }
+    saragossa::qwen4_generation::validate_speculation(&lookup)?;
     for &(name, feature) in UNSUPPORTED_ENV {
         if lookup(name).is_some_and(|value| enabled(&value.into())) {
             return Err(unsupported(feature));
@@ -266,6 +276,7 @@ mod metal {
         checkpoint: Option<Qwen4ExpCheckpoint>,
         generator: Option<FlashNextGenerator>,
         stop_token_ids: Vec<usize>,
+        depth: usize,
     }
 
     impl LoadedQwen4 {
@@ -290,17 +301,34 @@ mod metal {
                     }
                 }
             }
+            let mtp_enabled = saragossa::runtime_flags::env_flag("SARAGOSSA_RUST_MTP_DECODE", true);
+            let depth = if checkpoint.config.mtp_layers > 0 && mtp_enabled {
+                DEFAULT_MTP_DEPTH
+            } else {
+                0
+            };
             let mut loaded = Self {
                 directory: directory.into(),
                 tokenizer,
                 checkpoint: Some(checkpoint),
                 generator: None,
                 stop_token_ids,
+                depth,
             };
             // Preload must upload weights and allocate a session, just like
             // the first request. Larger valid requests can still grow it.
             loaded
                 .reserve(initial_capacity.min(saragossa::qwen4_generation::MAX_SESSION_CAPACITY))?;
+            if depth > 0 {
+                eprintln!("saragossa speculation: mtp");
+            } else {
+                let reason = if !mtp_enabled {
+                    "requested"
+                } else {
+                    "no MTP head"
+                };
+                eprintln!("saragossa speculation: off ({reason})");
+            }
             Ok(loaded)
         }
 
@@ -315,10 +343,13 @@ mod metal {
             // Drop the old session before reopening: growing a request never
             // holds two weight copies. Every request prefills its entire history.
             self.generator = None;
-            let checkpoint = match self.checkpoint.take() {
+            let mut checkpoint = match self.checkpoint.take() {
                 Some(checkpoint) => checkpoint,
                 None => Qwen4ExpCheckpoint::open(&self.directory)?,
             };
+            if self.depth == 0 {
+                checkpoint.config.mtp_layers = 0;
+            }
             self.generator = Some(FlashNextGenerator::open(checkpoint, capacity)?);
             Ok(())
         }
@@ -344,7 +375,7 @@ mod metal {
                 .collect::<saragossa::qwen4_tokenizer::Result<Vec<Vec<usize>>>>()?;
             let options = generation_options(request, self.stop_token_ids.clone(), stop_sequences);
             // The adapter routes every nonzero temperature to sampled AR.
-            GenerationMode::from_options(&options, DEFAULT_MTP_DEPTH)?;
+            GenerationMode::from_options(&options, self.depth)?;
             self.reserve(capacity)?;
             let generator = self
                 .generator
@@ -355,7 +386,7 @@ mod metal {
             let mut stream_started = false;
             let mut failure = None;
             let generated =
-                generator.generate(&prompt, max_tokens, &options, DEFAULT_MTP_DEPTH, |token| {
+                generator.generate(&prompt, max_tokens, &options, self.depth, |token| {
                     let result = (|| {
                         if !stream_started {
                             on_event(CompletionStreamEvent::Start(&StreamingCompletionStart {
