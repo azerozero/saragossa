@@ -18,6 +18,7 @@ struct Goldens {
     source_sha256: BTreeMap<String, String>,
     texts: Vec<TextGolden>,
     chats: Vec<ChatGolden>,
+    decodes: Vec<DecodeGolden>,
 }
 
 #[derive(Deserialize)]
@@ -25,6 +26,13 @@ struct TextGolden {
     text: String,
     allow_special: bool,
     ids: Vec<u32>,
+}
+
+#[derive(Deserialize)]
+struct DecodeGolden {
+    ids: Vec<u32>,
+    skip_special_tokens: bool,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -37,8 +45,8 @@ struct ChatGolden {
     segments: Vec<EncodeSegment>,
 }
 
-fn assert_stream(tokenizer: &Qwen4Tokenizer, ids: &[u32], expected: &str) {
-    let mut stream = tokenizer.byte_level_decode_stream(false);
+fn assert_stream(tokenizer: &Qwen4Tokenizer, ids: &[u32], skip: bool, expected: &str) {
+    let mut stream = tokenizer.byte_level_decode_stream(skip);
     let mut text = String::new();
     for (index, &id) in ids.iter().enumerate() {
         if let Some(delta) = stream.step(id).expect("stream token") {
@@ -47,7 +55,7 @@ fn assert_stream(tokenizer: &Qwen4Tokenizer, ids: &[u32], expected: &str) {
         assert_eq!(
             format!("{text}{}", stream.pending_text().expect("tail")),
             tokenizer
-                .decode(&ids[..=index], false)
+                .decode(&ids[..=index], skip)
                 .expect("prefix decode")
         );
     }
@@ -66,7 +74,7 @@ fn qwen4_matches_python_tiktoken_and_segmented_chat() {
     let data = std::fs::read(fixture)
         .expect("run tools/qwen4_tokenizer_goldens.py before this ignored test");
     let goldens: Goldens = serde_json::from_slice(&data).expect("golden JSON");
-    assert_eq!(goldens.format, 1);
+    assert_eq!(goldens.format, 2);
     assert_eq!(goldens.pat_str, PAT_STR);
     for name in [
         "tiktoken.model",
@@ -89,6 +97,19 @@ fn qwen4_matches_python_tiktoken_and_segmented_chat() {
     assert_eq!(tokenizer.vocab_size(), goldens.vocab_size);
     assert_eq!(goldens.texts.len(), 32);
     assert_eq!(goldens.chats.len(), 6);
+    assert_eq!(goldens.decodes.len(), 12);
+    for case in goldens.decodes {
+        assert_eq!(
+            tokenizer
+                .decode(&case.ids, case.skip_special_tokens)
+                .expect("decode"),
+            case.text,
+            "ids={:?}, skip_special_tokens={}",
+            case.ids,
+            case.skip_special_tokens
+        );
+        assert_stream(&tokenizer, &case.ids, case.skip_special_tokens, &case.text);
+    }
     for case in goldens.texts {
         let ids = tokenizer
             .tokenize_segment(&case.text, case.allow_special)
@@ -99,7 +120,7 @@ fn qwen4_matches_python_tiktoken_and_segmented_chat() {
             case.text, case.allow_special
         );
         assert_eq!(tokenizer.decode(&ids, false).expect("decode"), case.text);
-        assert_stream(&tokenizer, &ids, &case.text);
+        assert_stream(&tokenizer, &ids, false, &case.text);
     }
     let encoder = Qwen4ChatEncoder::new(&tokenizer);
     for case in goldens.chats {
@@ -121,6 +142,6 @@ fn qwen4_matches_python_tiktoken_and_segmented_chat() {
             tokenizer.decode(&ids, false).expect("decode"),
             case.rendered
         );
-        assert_stream(&tokenizer, &ids, &case.rendered);
+        assert_stream(&tokenizer, &ids, false, &case.rendered);
     }
 }

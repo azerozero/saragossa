@@ -49,6 +49,21 @@ class ReferenceTokenizer:
             known.get(token_id, f"<|reserved_token_{token_id}|>"): token_id
             for token_id in range(len(ranks), len(ranks) + reserved)
         }
+        # HF's all_special_ids is narrower than tiktoken's recognition table.
+        self.all_special_ids = {
+            int(key) for key, value in config.get("added_tokens_decoder", {}).items()
+            if isinstance(value, dict) and value.get("special", False)
+        }
+        named = [config.get(name) for name in (
+            "bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token",
+        )]
+        for value in (named + config.get("additional_special_tokens", [])
+                      + list(config.get("extra_special_tokens", {}).values())):
+            content = value.get("content") if isinstance(value, dict) else value
+            if content is not None:
+                token_id = specials.get(content, ranks.get(content.encode("utf-8")))
+                if token_id is not None:
+                    self.all_special_ids.add(token_id)
         self.encoding = tiktoken.Encoding(
             name="qwen4-golden", pat_str=self.pattern, mergeable_ranks=ranks,
             special_tokens=specials,
@@ -62,7 +77,9 @@ class ReferenceTokenizer:
             return self.encoding.encode(text, allowed_special="all")
         return self.encoding.encode(text, disallowed_special=())
 
-    def decode(self, ids: list[int]) -> str:
+    def decode(self, ids: list[int], *, skip_special_tokens: bool = False) -> str:
+        if skip_special_tokens:
+            ids = [token_id for token_id in ids if token_id not in self.all_special_ids]
         return self.encoding.decode(ids)
 
 
@@ -139,11 +156,21 @@ def generate(directory: Path) -> dict:
         chats.append({**case, "rendered": rendered, "ids": ids, "segments": [
             {"text": segment.text, "allow_special": segment.allow_special} for segment in segments
         ]})
+    decode_ids = [
+        [], [248046], [248060], [248077],  # special, non-special added, unregistered reserve
+        tokenizer.tokenize_segment("a") + [248046, 248060, 248077] + tokenizer.tokenize_segment("🙂"),
+        list(range(248044, 248320)),
+    ]
+    decodes = [
+        {"ids": ids, "skip_special_tokens": skip,
+         "text": tokenizer.decode(ids, skip_special_tokens=skip)}
+        for ids in decode_ids for skip in (False, True)
+    ]
     files = ("tiktoken.model", "tokenizer_config.json", "tokenization_qwen4.py", "encoding_qwen4.py")
     return {
-        "format": 1, "pat_str": tokenizer.pattern, "vocab_size": tokenizer.encoding.n_vocab,
+        "format": 2, "pat_str": tokenizer.pattern, "vocab_size": tokenizer.encoding.n_vocab,
         "source_sha256": {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in files},
-        "texts": texts, "chats": chats,
+        "texts": texts, "chats": chats, "decodes": decodes,
     }
 
 
@@ -157,7 +184,7 @@ def main() -> None:
     fixture = generate(args.model_dir)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(fixture, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {len(fixture['texts'])} text cases and {len(fixture['chats'])} chats to {args.output}")
+    print(f"Wrote {len(fixture['texts'])} texts, {len(fixture['chats'])} chats and {len(fixture['decodes'])} decodes to {args.output}")
 
 
 if __name__ == "__main__":

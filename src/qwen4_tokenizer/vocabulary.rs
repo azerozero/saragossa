@@ -1,7 +1,7 @@
 use super::{Qwen4Error, Result, BASE_TOKENS, RESERVED_SPECIAL_TOKENS};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
@@ -9,8 +9,9 @@ use std::path::Path;
 pub(super) struct Vocabulary {
     pub ranks: HashMap<Vec<u8>, u32>,
     pub tokens: Vec<Vec<u8>>,
-    pub specials: Vec<(String, u32)>,
+    pub specials_by_first_byte: [Vec<(String, u32)>; 256],
     pub special_ids: HashMap<String, u32>,
+    pub decode_special_ids: HashSet<u32>,
 }
 
 impl Vocabulary {
@@ -75,6 +76,7 @@ impl Vocabulary {
             }
         };
         let mut configured = HashMap::new();
+        let mut decode_special_ids = HashSet::new();
         for (key, value) in known.into_iter().flatten() {
             let id: usize = key
                 .parse()
@@ -94,8 +96,11 @@ impl Vocabulary {
             if configured.insert(id, content).is_some() {
                 return Err(Qwen4Error::InvalidData("duplicate special token ID".into()));
             }
+            if value.get("special").and_then(Value::as_bool) == Some(true) {
+                decode_special_ids.insert(id as u32);
+            }
         }
-        let mut specials = Vec::with_capacity(RESERVED_SPECIAL_TOKENS);
+        let mut specials_by_first_byte: [Vec<_>; 256] = std::array::from_fn(|_| Vec::new());
         let mut special_ids = HashMap::new();
         for (id, slot) in tokens.iter_mut().enumerate().skip(count) {
             let text = configured
@@ -110,13 +115,47 @@ impl Vocabulary {
                 ));
             }
             *slot = text.as_bytes().to_vec();
-            specials.push((text, rank));
+            // Ascending IDs preserve the tie-break for overlapping spellings.
+            specials_by_first_byte[text.as_bytes()[0] as usize].push((text, rank));
+        }
+        // HF also registers named specials, independently of AddedToken.special.
+        let named = [
+            "bos_token",
+            "eos_token",
+            "unk_token",
+            "sep_token",
+            "pad_token",
+            "cls_token",
+            "mask_token",
+        ]
+        .into_iter()
+        .filter_map(|name| config.get(name));
+        let additional = config
+            .get("additional_special_tokens")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        let extra = config
+            .get("extra_special_tokens")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|map| map.values());
+        for value in named.chain(additional).chain(extra) {
+            let content = value
+                .as_str()
+                .or_else(|| value.get("content").and_then(Value::as_str));
+            if let Some(id) = content
+                .and_then(|text| special_ids.get(text).or_else(|| ranks.get(text.as_bytes())))
+            {
+                decode_special_ids.insert(*id);
+            }
         }
         Ok(Self {
             ranks,
             tokens,
-            specials,
+            specials_by_first_byte,
             special_ids,
+            decode_special_ids,
         })
     }
 }

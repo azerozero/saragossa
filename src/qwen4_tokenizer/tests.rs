@@ -14,11 +14,14 @@ fn toy() -> Qwen4Tokenizer {
     let mut ranks = byte_ranks();
     ranks.insert(b"ab".to_vec(), 256);
     let config = json!({"added_tokens_decoder": {
-        "257": {"content": "<|im_start|>"},
-        "258": {"content": "<|im_end|>"},
-        "259": {"content": "<think>"},
-        "260": {"content": "</think>"},
-        "261": {"content": "<tool_call>"}
+        "257": {"content": "<|im_start|>", "special": true},
+        "258": {"content": "<|im_end|>", "special": true},
+        "259": {"content": "<think>", "special": true},
+        "260": {"content": "</think>", "special": true},
+        "261": {"content": "<tool_call>", "special": true},
+        "263": {"content": "<|fim_prefix|>", "special": false},
+        "264": {"content": "<added>"},
+        "265": "<plain>"
     }});
     Qwen4Tokenizer::from_vocabulary(
         vocabulary::Vocabulary::new(ranks, &config).expect("toy vocabulary"),
@@ -148,7 +151,10 @@ fn specials_are_literal_unless_the_segment_allows_them() {
     for ids in [&literal, &allowed] {
         assert_eq!(tokenizer.decode(ids, false).expect("decode"), text);
     }
-    assert_eq!(tokenizer.decode(&allowed, true).expect("skip"), "ab🙂");
+    assert_eq!(
+        tokenizer.decode(&allowed, true).expect("skip"),
+        "ab<|reserved_token_262|>🙂"
+    );
     assert_eq!(tokenizer.raw_token_bytes(258).expect("raw"), b"<|im_end|>");
     assert!(tokenizer
         .decode_token_bytes(258)
@@ -158,6 +164,90 @@ fn specials_are_literal_unless_the_segment_allows_them() {
         tokenizer.decode(&[u32::MAX], true),
         Err(Qwen4Error::UnknownToken(_))
     ));
+}
+
+#[test]
+fn only_registered_special_ids_are_skipped() {
+    let tokenizer = toy();
+    for (id, special) in [
+        (258, true),
+        (263, false),
+        (262, false),
+        (264, false),
+        (265, false),
+    ] {
+        assert_eq!(tokenizer.is_special_token(id), special);
+        let spelling =
+            String::from_utf8(tokenizer.raw_token_bytes(id).expect("raw")).expect("UTF-8");
+        assert_eq!(tokenizer.encode(&spelling).expect("recognized"), [id]);
+        let visible = if special { "" } else { spelling.as_str() };
+        assert_eq!(
+            tokenizer.decode_token_bytes(id).expect("visible"),
+            visible.as_bytes()
+        );
+        for skip in [false, true] {
+            let expected = if skip { visible } else { spelling.as_str() };
+            assert_eq!(tokenizer.decode(&[id], skip).expect("decode"), expected);
+            let mut stream = tokenizer.byte_level_decode_stream(skip);
+            assert_eq!(stream.step(id).expect("step").unwrap_or_default(), expected);
+            assert_eq!(stream.pending_tokens(), 0);
+            assert_eq!(stream.pending_text().expect("tail"), "");
+        }
+    }
+}
+
+#[test]
+fn named_and_additional_specials_are_registered_for_decoding() {
+    let config = json!({
+        "added_tokens_decoder": {
+            "256": {"content": "<end>", "special": false},
+            "257": "<extra>",
+            "258": {"content": "<image>"}
+        },
+        "eos_token": "<end>",
+        "additional_special_tokens": [{"content": "<extra>"}],
+        "extra_special_tokens": {"image_token": "<image>"}
+    });
+    let tokenizer = Qwen4Tokenizer::from_vocabulary(
+        vocabulary::Vocabulary::new(byte_ranks(), &config).expect("vocabulary"),
+    )
+    .expect("tokenizer");
+    assert_eq!(tokenizer.decode(&[256, 257, 258], true).expect("skip"), "");
+    assert!(!tokenizer.is_special_token(259));
+}
+
+#[test]
+fn special_scan_handles_repetition_and_preserves_id_priority() {
+    let tokenizer = toy();
+    assert_eq!(
+        tokenizer
+            .encode(&"<think>".repeat(32_000))
+            .expect("repeated"),
+        vec![259; 32_000]
+    );
+    let config = json!({"added_tokens_decoder": {
+        "256": "<x>", "257": "<x>y", "258": "é!", "259": "é", "260": "ê", "261": "🙂"
+    }});
+    let tokenizer = Qwen4Tokenizer::from_vocabulary(
+        vocabulary::Vocabulary::new(byte_ranks(), &config).expect("vocabulary"),
+    )
+    .expect("tokenizer");
+    let text = "中<x>yé!éê🙂<<x>z";
+    let mut expected: Vec<u32> = "中".bytes().map(u32::from).collect();
+    expected.extend([
+        256,
+        u32::from(b'y'),
+        258,
+        259,
+        260,
+        261,
+        u32::from(b'<'),
+        256,
+        u32::from(b'z'),
+    ]);
+    assert_eq!(tokenizer.encode(text).expect("overlapping"), expected);
+    let literal = tokenizer.tokenize_segment(text, false).expect("literal");
+    assert_eq!(literal, text.bytes().map(u32::from).collect::<Vec<_>>());
 }
 
 #[test]
@@ -175,7 +265,9 @@ fn partial_utf8_and_invalid_bytes_match_full_decoding() {
     assert_eq!(stream.step(0x82).expect("complete"), Some("🙂".into()));
     assert_eq!(stream.pending_tokens(), 0);
     for skip in [false, true] {
-        let ids = [97, 0xe2, 0x82, 98, 0xff, 259, 0xf0, 0x9f, 0x99, 0x82, 0xc3];
+        let ids = [
+            97, 0xe2, 0x82, 98, 0xff, 259, 0xf0, 0x9f, 0x99, 0x82, 263, 262, 0xc3,
+        ];
         let mut stream = tokenizer.byte_level_decode_stream(skip);
         let mut emitted = String::new();
         for (index, &id) in ids.iter().enumerate() {

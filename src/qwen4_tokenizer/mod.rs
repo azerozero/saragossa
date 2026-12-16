@@ -101,27 +101,27 @@ impl Qwen4Tokenizer {
     /// Returns an error if regex splitting or byte-pair encoding fails.
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>> {
         let mut ids = Vec::new();
-        let mut remaining = text;
+        let mut start = 0;
         if allow_special {
-            while let Some((offset, special, id)) = self.next_special(remaining) {
-                self.encode_ordinary(&remaining[..offset], &mut ids)?;
-                ids.push(id);
-                remaining = &remaining[offset + special.len()..];
+            // Visit each character once; absent spellings never scan the suffix.
+            for (offset, _) in text.char_indices() {
+                if offset < start {
+                    continue;
+                }
+                let candidates =
+                    &self.vocab.specials_by_first_byte[text.as_bytes()[offset] as usize];
+                if let Some((special, id)) = candidates
+                    .iter()
+                    .find(|(special, _)| text[offset..].starts_with(special.as_str()))
+                {
+                    self.encode_ordinary(&text[start..offset], &mut ids)?;
+                    ids.push(*id);
+                    start = offset + special.len();
+                }
             }
         }
-        self.encode_ordinary(remaining, &mut ids)?;
+        self.encode_ordinary(&text[start..], &mut ids)?;
         Ok(ids)
-    }
-
-    fn next_special<'a>(&'a self, text: &str) -> Option<(usize, &'a str, u32)> {
-        self.vocab
-            .specials
-            .iter()
-            .filter_map(|(special, id)| {
-                text.find(special.as_str())
-                    .map(|pos| (pos, special.as_str(), *id))
-            })
-            .min_by_key(|(pos, _, id)| (*pos, *id))
     }
 
     fn encode_ordinary(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
@@ -209,9 +209,10 @@ impl Qwen4Tokenizer {
         self.vocab.tokens.len()
     }
 
+    /// Whether decoding omits this ID, matching the reference's `all_special_ids`.
     #[must_use]
     pub fn is_special_token(&self, id: u32) -> bool {
-        (self.vocab.ranks.len()..self.vocab.tokens.len()).contains(&(id as usize))
+        self.vocab.decode_special_ids.contains(&id)
     }
 
     /// Opens a byte-preserving stream with the existing detokenizer's step API.
