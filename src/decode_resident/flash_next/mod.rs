@@ -6,6 +6,7 @@
 
 mod attention;
 mod encoders;
+mod generation;
 mod hc;
 mod index_topk;
 mod kernels;
@@ -24,6 +25,8 @@ mod weights;
 mod tests;
 
 use metal::{ComputeCommandEncoderRef, MTLSize};
+
+pub use generation::FlashNextGenerator;
 
 /// Passes a small constant value (`set_bytes`) to the kernel.
 fn set_value<T>(encoder: &ComputeCommandEncoderRef, index: u64, value: &T) {

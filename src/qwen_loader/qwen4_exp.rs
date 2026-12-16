@@ -123,6 +123,15 @@ fn usize_or(text: &serde_json::Value, key: &str, default: usize) -> Result<usize
 }
 
 impl Qwen4ExpConfig {
+    /// Model types handled by the Flash-Next text loader, including text-only exports.
+    #[must_use]
+    pub fn supports_model_type(model_type: &str) -> bool {
+        matches!(
+            model_type,
+            "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text"
+        )
+    }
+
     /// Reads the config (root or `text_config`) and rejects only the invariants
     /// the code assumes (see upstream `validate_architecture`).
     ///
@@ -131,10 +140,7 @@ impl Qwen4ExpConfig {
     /// Returns an error if a field is missing or violates an invariant.
     pub fn from_json(config: &serde_json::Value) -> Result<Self> {
         let model_type = config.get("model_type").and_then(|v| v.as_str());
-        if !matches!(
-            model_type,
-            Some("qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text")
-        ) {
+        if !model_type.is_some_and(Self::supports_model_type) {
             return Err(cfg_err(format!("model_type={model_type:?}")));
         }
         let text = config.get("text_config").unwrap_or(config);

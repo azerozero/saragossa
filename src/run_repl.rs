@@ -13,6 +13,8 @@ use crate::serve::error::ServeError;
 use crate::serve::streaming::{CompletionStreamEvent, StreamingTextDetokenizer};
 use crate::{cli_error, load_decoder_with_runtime, next_value, CliResult, RuntimeKind};
 
+mod qwen4;
+
 /// Starts the interactive REPL or generates a single response.
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let raw: Vec<_> = args.into_iter().collect();
@@ -50,6 +52,21 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     crate::power_mode::spawn(args.power);
     let model_dir = hf_resolve::resolve_model(&args.model)?;
     eprintln!("saragossa run loading {}", model_dir.display());
+    if qwen4::is_model_dir(&model_dir)? {
+        qwen4::validate_options(&args, |name| resolved.env_var(name))?;
+        #[cfg(gpu_metal)]
+        {
+            let mut generator = qwen4::Qwen4Repl::load(&model_dir, &args)?;
+            return run_session(prompt.as_deref(), &mut reader, &mut writer, &mut generator);
+        }
+        #[cfg(not(gpu_metal))]
+        return Err(
+            saragossa::InferError::UnsupportedQwen4Option("Metal backend unavailable").into(),
+        );
+    }
+    if let Some(option) = args.unsupported_option {
+        return Err(cli_error(format!("unsupported run option: {option}")));
+    }
     if saragossa::olala_chat::is_olala_model_dir(&model_dir) {
         #[cfg(gpu_metal)]
         {
@@ -198,6 +215,7 @@ struct RunArgs {
     max_tok_s: Option<f64>,
     gpu_share: Option<u8>,
     power: crate::power_mode::PowerConfig,
+    unsupported_option: Option<&'static str>,
 }
 
 impl RunArgs {
@@ -225,6 +243,7 @@ impl RunArgs {
         let mut top_p: Option<f32> = None;
         let mut top_k: Option<usize> = None;
         let mut seed = 0_u64;
+        let mut unsupported_option = None;
         let mut max_tok_s = resolved
             .env_var("SARAGOSSA_RUST_MAX_TOK_S")
             .and_then(|v| saragossa::parse_max_tok_s(v.trim()).ok())
@@ -291,6 +310,13 @@ impl RunArgs {
                         .map_err(cli_error)?;
                 }
                 other if other.starts_with('-') => {
+                    if let Some((option, takes_value)) = qwen4::unsupported_flag(other) {
+                        unsupported_option.get_or_insert(option);
+                        if takes_value && !other.contains('=') {
+                            next_value(&mut iter, option)?;
+                        }
+                        continue;
+                    }
                     return Err(cli_error(format!("unknown run argument: {other}")));
                 }
                 other => {
@@ -330,6 +356,7 @@ impl RunArgs {
             max_tok_s,
             gpu_share,
             power,
+            unsupported_option,
         }))
     }
 }

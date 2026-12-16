@@ -106,6 +106,16 @@ pub(crate) fn generate_ar(
     max_tokens: usize,
     stop: &[usize],
 ) -> Result<Generation> {
+    generate_ar_streaming(session, prompt, max_tokens, stop, &mut |_| true)
+}
+
+fn generate_ar_streaming(
+    session: &mut FlashNextSession,
+    prompt: &[usize],
+    max_tokens: usize,
+    stop: &[usize],
+    on_token: &mut impl FnMut(usize) -> bool,
+) -> Result<Generation> {
     let (last, context) = prompt
         .split_last()
         .ok_or_else(|| InferError::Config("empty prompt".to_string()))?;
@@ -144,7 +154,7 @@ pub(crate) fn generate_ar(
         );
         let next = step.argmax as usize;
         out.tokens.push(next);
-        if stop.contains(&next) {
+        if !on_token(next) || stop.contains(&next) {
             break;
         }
         current = next;
@@ -169,6 +179,23 @@ pub(crate) fn generate_speculative(
     stop: &[usize],
     options: &SpecOptions<'_>,
 ) -> Result<Generation> {
+    if depth == 0 {
+        return generate_ar(session, prompt, max_tokens, stop);
+    }
+    generate_speculative_streaming(session, prompt, max_tokens, depth, stop, options, |_| true)
+}
+
+/// Calls back only on trunk-verified tokens, stopping immediately on `false`.
+/// A stopped generation is resumed only through the next generation's reset.
+pub(crate) fn generate_speculative_streaming(
+    session: &mut FlashNextSession,
+    prompt: &[usize],
+    max_tokens: usize,
+    depth: usize,
+    stop: &[usize],
+    options: &SpecOptions<'_>,
+    mut on_token: impl FnMut(usize) -> bool,
+) -> Result<Generation> {
     if prompt.is_empty() {
         return Err(InferError::Config("empty prompt".to_string()));
     }
@@ -181,7 +208,7 @@ pub(crate) fn generate_speculative(
     // Zero depth: pure AR, no MTP head. Zero budget: nothing to emit,
     // AR leaves the last prompt token unconsumed.
     if depth == 0 || max_tokens == 0 {
-        return generate_ar(session, prompt, max_tokens, stop);
+        return generate_ar_streaming(session, prompt, max_tokens, stop, &mut on_token);
     }
     if session.mtp_rows().is_none() {
         return Err(InferError::Config("MTP head missing".to_string()));
@@ -242,6 +269,12 @@ pub(crate) fn generate_speculative(
         #[cfg(test)]
         let cycle_started = std::time::Instant::now();
         let y = pending;
+        // `pending` comes from the prompt trunk or the preceding accepted
+        // verification. Publish it before doing any more speculative work.
+        if !on_token(y) {
+            out.tokens.push(y);
+            break;
+        }
         if stop.contains(&y) || out.tokens.len() + 1 == max_tokens {
             // Last token: emitted without a cycle.
             out.tokens.push(y);
@@ -408,7 +441,14 @@ pub(crate) fn generate_speculative(
         #[cfg(test)]
         let rebuild = phase_started.elapsed();
         out.tokens.push(y);
-        out.tokens.extend_from_slice(&drafts[..k]);
+        let mut cancelled = false;
+        for &token in &drafts[..k] {
+            out.tokens.push(token);
+            if !on_token(token) {
+                cancelled = true;
+                break;
+            }
+        }
         for row in &verified[..=k] {
             out.residuals.push(row.residual.clone());
         }
@@ -427,6 +467,9 @@ pub(crate) fn generate_speculative(
             rebuild,
             total: cycle_started.elapsed(),
         });
+        if cancelled {
+            break;
+        }
     }
     // The residual of a pending token that is never emitted (end of budget) is removed:
     // `residuals[i]` is that of the position that produces `tokens[i]`.

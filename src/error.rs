@@ -41,6 +41,10 @@ pub enum InferError {
     #[error("invalid model config: {0}")]
     Config(String),
 
+    /// An explicitly requested option is unavailable on the Flash-Next run path.
+    #[error("unsupported Qwen4 run option: {0}")]
+    UnsupportedQwen4Option(&'static str),
+
     /// Missing model artifact.
     #[error("missing model artifact {what}: {path}")]
     MissingArtifact { path: PathBuf, what: &'static str },

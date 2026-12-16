@@ -1,0 +1,155 @@
+//! Run-compatible generation over an engine-owned Flash-Next session.
+
+use std::time::{Duration, Instant};
+
+use super::session::FlashNextSession;
+use super::speculative::{generate_speculative_streaming, SpecOptions};
+use crate::qwen4_generation::{GeneratedTokens, GenerationMode};
+use crate::qwen_loader::qwen4_exp::{NgramPrefetch, Qwen4ExpCheckpoint};
+use crate::sampling::{sample_token_top_k_top_p, DeterministicSampler};
+use crate::{GenerationOptions, GenerationOutput, GenerationTimings, InferError, Result};
+
+/// A single mutable sequence, with weights retained across full-history resets.
+pub struct FlashNextGenerator {
+    session: FlashNextSession,
+    vocab: usize,
+    _prefetch: Option<NgramPrefetch>,
+}
+
+impl FlashNextGenerator {
+    /// Loads a session sized for the prompt plus its generation reserve.
+    /// Set `checkpoint.config.mtp_layers` to zero when only AR is needed.
+    ///
+    /// # Errors
+    /// Propagates checkpoint, capacity, memory guard and Metal failures.
+    pub fn open(checkpoint: Qwen4ExpCheckpoint, capacity: usize) -> Result<Self> {
+        let vocab = checkpoint.config.vocab;
+        let prefetch = checkpoint.prefetch_ngrams();
+        let session = FlashNextSession::open(
+            checkpoint,
+            capacity.max(1),
+            Some(crate::memory_guard::process_memory_guard()),
+        )?;
+        Ok(Self {
+            session,
+            vocab,
+            _prefetch: prefetch,
+        })
+    }
+
+    /// Maximum number of prompt and decoded input tokens held by this session.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.session.capacity()
+    }
+
+    /// Generates with the same EOS, stop-sequence and cancellation contract as
+    /// `CausalDecoder::generate_greedy_streaming_with_options`. Only verified
+    /// tokens reach `on_token`; a false return stops further callbacks.
+    /// `depth = 0` selects AR, and nonzero temperatures always select sampled AR.
+    ///
+    /// # Errors
+    /// Rejects invalid prompts/options, insufficient capacity or a missing MTP
+    /// head, and propagates Metal failures. The next call resets all history.
+    pub fn generate(
+        &mut self,
+        prompt: &[usize],
+        max_tokens: usize,
+        options: &GenerationOptions,
+        depth: usize,
+        mut on_token: impl FnMut(usize) -> bool,
+    ) -> Result<GenerationOutput> {
+        let mode = GenerationMode::from_options(options, depth)?;
+        let (&last, prefix) = prompt
+            .split_last()
+            .ok_or_else(|| InferError::Dimension("empty prompt token".into()))?;
+        if prompt.iter().any(|&id| id >= self.vocab) {
+            return Err(InferError::Config(
+                "Qwen4 token outside the vocabulary".into(),
+            ));
+        }
+        if max_tokens == 0 {
+            return Ok(GenerationOutput {
+                tokens: Vec::new(),
+                timings: GenerationTimings::default(),
+            });
+        }
+        let capacity = prefix
+            .len()
+            .checked_add(max_tokens)
+            .ok_or_else(|| InferError::Config("Qwen4 capacity too large".into()))?;
+        if capacity > self.capacity() {
+            return Err(InferError::Config(
+                "Qwen4 generation exceeds session capacity".into(),
+            ));
+        }
+        let mut output = GeneratedTokens::new(options, max_tokens);
+        if let GenerationMode::Speculative { depth } = mode {
+            let generation = generate_speculative_streaming(
+                &mut self.session,
+                prompt,
+                max_tokens,
+                depth,
+                &options.stop_token_ids,
+                &SpecOptions::default(),
+                |token| output.push(token, &mut on_token),
+            )?;
+            return Ok(GenerationOutput {
+                tokens: output.tokens,
+                timings: GenerationTimings {
+                    prefill: generation.prefill + generation.first_step,
+                    decode: generation.decode.saturating_sub(generation.first_step),
+                    decode_tokens: generation.tokens.len().saturating_sub(1),
+                },
+            });
+        }
+
+        self.session.reset()?;
+        let started = Instant::now();
+        // Match qwen4-greedy's chunking and final prompt step exactly.
+        self.session.prefill(prefix)?;
+        let mut prefill = started.elapsed();
+        let mut decode = Duration::ZERO;
+        let mut decode_tokens = 0;
+        let mut sampler = DeterministicSampler::new(options.seed);
+        let sampled = mode == GenerationMode::Sampled;
+        let mut input = last;
+        for index in 0..max_tokens {
+            let started = Instant::now();
+            let step = self.session.step(input, sampled, false)?;
+            let token = if sampled {
+                let logits = step
+                    .logits
+                    .as_deref()
+                    .ok_or_else(|| InferError::Metal("Qwen4 sampling logits missing".into()))?;
+                sample_token_top_k_top_p(
+                    logits,
+                    options.temperature,
+                    options.top_p,
+                    options.top_k,
+                    &mut sampler,
+                )?
+            } else {
+                step.argmax as usize
+            };
+            if index == 0 {
+                prefill += started.elapsed();
+            } else {
+                decode += started.elapsed();
+                decode_tokens += 1;
+            }
+            if !output.push(token, &mut on_token) {
+                break;
+            }
+            input = token;
+        }
+        Ok(GenerationOutput {
+            tokens: output.tokens,
+            timings: GenerationTimings {
+                prefill,
+                decode,
+                decode_tokens,
+            },
+        })
+    }
+}
