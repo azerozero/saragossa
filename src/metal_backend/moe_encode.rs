@@ -1122,6 +1122,8 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, &self.add_sigmoid_scaled_rows_f32, len)
     }
 
+    /// `qwen4_resident_decode` is supplied by the Qwen4 single-row session;
+    /// matching router dimensions alone must not opt other callers in.
     pub(super) fn encode_topk_softmax(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -1131,6 +1133,7 @@ impl MetalExecutor {
         scores_buffer: &BufferRef,
         count: usize,
         topk: usize,
+        qwen4_resident_decode: bool,
     ) -> Result<()> {
         ensure_valid_top_k(topk, count)?;
         #[cfg(test)]
@@ -1160,7 +1163,8 @@ impl MetalExecutor {
         ];
         let parallel = topk_parallel_enabled();
         let fast_topk8 = topk8_fast_enabled() && count == 256 && topk == 8;
-        let decode_parallel = fast_topk8
+        let decode_parallel = qwen4_resident_decode
+            && fast_topk8
             && crate::runtime_flags::qwen4_dec_topk_par()
             && self.qwen4_dec_topk8_par_f32.thread_execution_width() == 32
             && self
@@ -1301,6 +1305,7 @@ impl MetalExecutor {
             &scores_buffer,
             count,
             topk,
+            false,
         )?;
         warmup_encoder.end_encoding();
         crate::thermal_guard::commit(warmup)?;
@@ -1319,6 +1324,7 @@ impl MetalExecutor {
                 &scores_buffer,
                 count,
                 topk,
+                false,
             )?;
         }
         let encode_us = encode_started.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;

@@ -16,6 +16,7 @@ struct MoeSharedBufferEncodeContext<'a, 'encoder> {
     in_dim: usize,
     weights: &'a MetalMoeSharedWeights,
     top_k: usize,
+    qwen4_resident_decode: bool,
     shape: MoeSharedBufferShape,
     scratch: MoeSharedScratch,
 }
@@ -113,6 +114,7 @@ impl MetalExecutor {
             &scratch.scores,
             shape.expert_count,
             top_k,
+            false,
         )?;
         let mut routed_phase = MoeRoutedSharedPhase {
             encoder,
@@ -200,12 +202,14 @@ impl MetalExecutor {
             in_dim,
             weights,
             top_k,
+            false,
             #[cfg(feature = "devtools")]
             None,
         )
     }
 
     /// Same resident dispatches, with optional devtools stage boundaries.
+    /// Only Qwen4 single-row decode may opt into its parallel top-k.
     #[expect(clippy::too_many_arguments, reason = "Explicit resident MoE inputs")]
     #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_moe_shared_buffers_staged<'encoder>(
@@ -218,6 +222,7 @@ impl MetalExecutor {
         in_dim: usize,
         weights: &MetalMoeSharedWeights,
         top_k: usize,
+        qwen4_resident_decode: bool,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
@@ -237,6 +242,7 @@ impl MetalExecutor {
             in_dim,
             weights,
             top_k,
+            qwen4_resident_decode,
             shape,
             scratch,
         };

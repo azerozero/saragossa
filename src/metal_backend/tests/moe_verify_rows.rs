@@ -69,6 +69,7 @@ fn topk8_rows_matches_mono_bitwise() -> Result<()> {
                 &mono_scores,
                 COUNT,
                 TOPK,
+                false,
             )
         })?;
         assert_eq!(

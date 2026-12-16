@@ -133,6 +133,8 @@ impl MetalExecutor {
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_, '_>,
     ) -> Result<()> {
+        let qwen4_resident_decode =
+            context.qwen4_resident_decode && context.is_qwen4_decode_shape();
         let router_out_dim = if context.is_qwen4_decode_shape()
             && self.encode_qwen4_dec_router(
                 context.encoder,
@@ -167,6 +169,7 @@ impl MetalExecutor {
             &context.scratch.scores,
             context.shape.expert_count,
             context.top_k,
+            qwen4_resident_decode,
         )
     }
 

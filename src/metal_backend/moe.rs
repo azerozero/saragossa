@@ -321,6 +321,7 @@ impl MetalExecutor {
             &scores_buffer,
             expert_count,
             top_k,
+            false,
         )?;
         if !self.encode_gather_gate_up_swiglu(
             encoder,

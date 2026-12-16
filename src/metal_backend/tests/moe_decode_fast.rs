@@ -306,22 +306,45 @@ fn topk_case(ex: &MetalExecutor, logits: &[f32]) -> Result<(Vec<u32>, Vec<f32>)>
     assert!(results[1].0[..8].iter().all(|&i| i < 256));
     assert!(results[1].0[8..].iter().all(|&i| i == GUARD));
     assert!(results[1].1[8..].iter().all(|v| v.to_bits() == GUARD));
-    // Also cover both host flag routes, including the forced-index hook's
-    // normal (unforced) path. Require the existing fast-top8 reference mode.
+    // Cover both host flags and caller contexts. The dispatch trace must keep
+    // generic callers on the old kernel even when the decode flag is enabled.
     assert!(
         topk8_fast_enabled(),
         "G0 requires the legacy topk8 flag enabled"
     );
-    for enabled in [false, true] {
+    for (enabled, qwen4_resident_decode) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
         let indices = guarded(ex, 8)?;
         let scores = guarded(ex, 8)?;
         let cb = ex.queue.new_command_buffer();
         let enc = cb.new_compute_command_encoder();
         let mut owned = Vec::new();
-        with_qwen4_dec_flags([false, enabled, false, false], || {
-            ex.encode_topk_softmax(enc, &mut owned, &input, &indices, &scores, 256, 8)
-        })?;
+        let previous_trace =
+            super::profiling::OFFSET_TEST_DISPATCHES.with(|trace| trace.replace(Some(Vec::new())));
+        let encoded = with_qwen4_dec_flags([false, enabled, false, false], || {
+            ex.encode_topk_softmax(
+                enc,
+                &mut owned,
+                &input,
+                &indices,
+                &scores,
+                256,
+                8,
+                qwen4_resident_decode,
+            )
+        });
+        let trace = super::profiling::OFFSET_TEST_DISPATCHES
+            .with(|trace| trace.replace(previous_trace))
+            .expect("invariant: top-k dispatch capture active");
         enc.end_encoding();
+        encoded?;
+        let expected_kernel = if enabled && qwen4_resident_decode {
+            "qwen4_dec_topk8_par_f32"
+        } else {
+            "topk8_softmax_256_f32"
+        };
+        assert_eq!(trace, [format!("{expected_kernel} M=1 N=8 K=256")]);
         commit_and_wait(cb)?;
         assert_eq!(results[0].0, read_u32_buffer(&indices, 8 + GUARD_LEN)?);
         bits_equal(
@@ -388,11 +411,22 @@ fn g0_moe_decode_topk_par_bitwise() -> Result<()> {
         let cb = ex.queue.new_command_buffer();
         let enc = cb.new_compute_command_encoder();
         let mut owned = Vec::new();
-        for enabled in [false, true] {
+        for (enabled, qwen4_resident_decode) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
             with_qwen4_dec_flags([false, enabled, false, false], || {
                 for (count, k) in [(256, 0), (256, 17), (4, 8)] {
                     assert!(ex
-                        .encode_topk_softmax(enc, &mut owned, &buffer, &buffer, &buffer, count, k)
+                        .encode_topk_softmax(
+                            enc,
+                            &mut owned,
+                            &buffer,
+                            &buffer,
+                            &buffer,
+                            count,
+                            k,
+                            qwen4_resident_decode,
+                        )
                         .is_err());
                 }
             });

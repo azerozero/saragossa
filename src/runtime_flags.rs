@@ -17,45 +17,51 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// Independent exact single-row MoE switches; each defaults on and has a
-/// legacy dispatch fallback. The resident caller also checks checkpoint shapes.
+/// Independent single-row MoE switches with a legacy dispatch fallback.
+/// The resident caller also checks checkpoint shapes.
 #[cfg(gpu_metal)]
-fn qwen4_dec_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> bool {
+fn qwen4_dec_flag(
+    index: usize,
+    name: &str,
+    cached: &'static OnceLock<bool>,
+    default: bool,
+) -> bool {
     #[cfg(test)]
     if let Some(flags) = QWEN4_DEC_TEST_OVERRIDE.with(Cell::get) {
         return flags[index];
     }
     #[cfg(not(test))]
     let _ = index;
-    *cached.get_or_init(|| env_flag(name, true))
+    *cached.get_or_init(|| env_flag(name, default))
 }
 
 /// Vector loads and a joint gate/up dispatch for the gs128 shared expert.
+/// Opt-in until the bitwise G0 passes with both fast-math settings.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_shared_vec() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_dec_flag(0, "SARAGOSSA_QWEN4_DEC_SHARED_VEC", &ENABLED)
+    qwen4_dec_flag(0, "SARAGOSSA_QWEN4_DEC_SHARED_VEC", &ENABLED, false)
 }
 
 /// Parallel selection for the single-row 256-expert top-8 softmax.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_topk_par() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_dec_flag(1, "SARAGOSSA_QWEN4_DEC_TOPK_PAR", &ENABLED)
+    qwen4_dec_flag(1, "SARAGOSSA_QWEN4_DEC_TOPK_PAR", &ENABLED, true)
 }
 
 /// Combine routed and shared outputs in one dispatch when there is no residual.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_combine_fused() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_dec_flag(2, "SARAGOSSA_QWEN4_DEC_COMBINE_FUSED", &ENABLED)
+    qwen4_dec_flag(2, "SARAGOSSA_QWEN4_DEC_COMBINE_FUSED", &ENABLED, true)
 }
 
 /// One output per threadgroup for the resident f32 router.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_router_wide() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_dec_flag(3, "SARAGOSSA_QWEN4_DEC_ROUTER_WIDE", &ENABLED)
+    qwen4_dec_flag(3, "SARAGOSSA_QWEN4_DEC_ROUTER_WIDE", &ENABLED, true)
 }
 
 #[cfg(all(test, gpu_metal))]

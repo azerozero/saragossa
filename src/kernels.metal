@@ -2573,9 +2573,11 @@ kernel void affine_qmv_fast_aligned_u8_gs128_f32(
     }
 }
 
-// Card 43 A: vector memory transactions, with the original lane assignment.
-// Each lane loads four adjacent packed words, then shuffles them back to
-// lane + word*32. No dot(), bf16 dequantization or reassociation is introduced.
+// Card 43 A: mirror affine_qmv_fast_aligned_u8_gs128_f32, including its
+// row guard, per-lane K order, block accumulator and simd_sum. Only loads differ:
+// uint4 transactions are shuffled back to simd_lid + word*32; float4 is unpacked
+// before the scalar affine products. Keep the reference's contraction policy
+// (no local fp pragma); both kernels use the same library/fast-math options.
 // Host guards guarantee K%512 == 0, N%8 == 0 and a 16-byte packed offset.
 static inline void qwen4_dec_shared_vec_qmv(
     device const float* lhs,
@@ -2583,43 +2585,60 @@ static inline void qwen4_dec_shared_vec_qmv(
     device const bfloat* scales,
     device const bfloat* biases,
     device float* out,
-    uint4 dims,
+    constant uint4& dims,
     uint simd_gid,
-    uint lane,
-    uint tile
+    uint simd_lid,
+    uint2 tile
 ) {
+    const uint out_dim = dims.x;
     const uint in_dim = dims.y;
     const uint packed_cols = dims.z;
     const uint groups = dims.w;
-    const uint row_base = tile * 8u + simd_gid * 4u;
-    const device uint* ws = packed + row_base * packed_cols;
+    const uint results_per_simdgroup = 4u;
+    const uint simdgroups = 2u;
+    const uint values_per_word = 4u;
+    const uint words_per_thread = 4u;
+    const uint values_per_thread = values_per_word * words_per_thread;
+    const uint values_per_block = values_per_thread * 32u;
+    const uint words_per_block = values_per_block / values_per_word;
+    const uint row_base = tile.y * (simdgroups * results_per_simdgroup) +
+        simd_gid * results_per_simdgroup;
+
+    const device uint* ws = packed + row_base * packed_cols + simd_lid;
     const device bfloat* scale_base = scales + row_base * groups;
     const device bfloat* bias_base = biases + row_base * groups;
-    const device float* x = lhs + lane * 4u;
+    const device float* x = lhs + tile.x * in_dim + simd_lid * values_per_word;
+
     float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (uint k = 0u; k < in_dim; k += 512u) {
+    for (uint k = 0u; k < in_dim; k += values_per_block) {
         float xt[16];
-        for (uint word = 0u; word < 4u; ++word) {
-            const float4 v = *((const device float4*)(x + word * 128u));
-            const uint base = word * 4u;
+        for (uint word = 0u; word < words_per_thread; ++word) {
+            const uint base = word * values_per_word;
+            const uint x_offset = word * 32u * values_per_word;
+            const float4 v = *((const device float4*)(x + x_offset));
             xt[base] = v.x;
             xt[base + 1u] = v.y;
             xt[base + 2u] = v.z;
             xt[base + 3u] = v.w;
         }
-        for (uint row = 0u; row < 4u; ++row) {
-            const uint4 words = ((const device uint4*)(ws + row * packed_cols))[lane];
+
+        for (uint row = 0u; row < results_per_simdgroup; ++row) {
+            if (row_base + row >= out_dim) {
+                continue;
+            }
+            const device uint* row_words = ws + row * packed_cols;
+            const uint4 words = ((const device uint4*)(row_words - simd_lid))[simd_lid];
             float accum = 0.0f;
-            for (uint word = 0u; word < 4u; ++word) {
-                const uint source_lane = lane / 4u + word * 8u;
+            for (uint word = 0u; word < words_per_thread; ++word) {
+                const uint source_lane = simd_lid / 4u + word * 8u;
                 const uint4 shuffled = uint4(
                     simd_shuffle(words.x, source_lane), simd_shuffle(words.y, source_lane),
                     simd_shuffle(words.z, source_lane), simd_shuffle(words.w, source_lane));
-                const uint packed_word = shuffled[lane % 4u];
-                const uint group = (lane + word * 32u) / 32u;
+                const uint packed_word = shuffled[simd_lid % 4u];
+                const uint group = (simd_lid + word * 32u) / 32u;
                 const float scale = scale_base[row * groups + group];
                 const float bias = bias_base[row * groups + group];
-                const uint base = word * 4u;
+                const uint base = word * values_per_word;
                 accum += xt[base] * ((float(packed_word & 0x000000ffu) * scale) + bias);
                 accum += xt[base + 1u] * ((float((packed_word >> 8u) & 0x000000ffu) * scale) + bias);
                 accum += xt[base + 2u] * ((float((packed_word >> 16u) & 0x000000ffu) * scale) + bias);
@@ -2627,15 +2646,17 @@ static inline void qwen4_dec_shared_vec_qmv(
             }
             result[row] += accum;
         }
-        ws += 128u;
-        scale_base += 4u;
-        bias_base += 4u;
-        x += 512u;
+
+        ws += words_per_block;
+        scale_base += values_per_block / 128u;
+        bias_base += values_per_block / 128u;
+        x += values_per_block;
     }
-    for (uint row = 0u; row < 4u; ++row) {
+
+    for (uint row = 0u; row < results_per_simdgroup; ++row) {
         const float reduced = simd_sum(result[row]);
-        if (lane == 0u) {
-            out[row_base + row] = reduced;
+        if (simd_lid == 0u) {
+            out[tile.x * out_dim + row_base + row] = reduced;
         }
     }
 }
@@ -2651,7 +2672,7 @@ kernel void qwen4_dec_shared_vec_f32(
     uint lane [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    qwen4_dec_shared_vec_qmv(lhs, packed, scales, biases, out, dims, simd_gid, lane, tile.y);
+    qwen4_dec_shared_vec_qmv(lhs, packed, scales, biases, out, dims, simd_gid, lane, tile);
 }
 
 // Gate and up share a dispatch (grid.z), retaining their separate f32 stores
@@ -2676,7 +2697,7 @@ kernel void qwen4_dec_shared_gate_up_vec_f32(
         tile.z == 0u ? gate_scales : up_scales,
         tile.z == 0u ? gate_biases : up_biases,
         tile.z == 0u ? gate_out : up_out,
-        dims, simd_gid, lane, tile.y);
+        dims, simd_gid, lane, tile.xy);
 }
 
 kernel void affine_qmv_fast_aligned_u8_gs64_dot4_f32(

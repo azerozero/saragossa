@@ -75,6 +75,7 @@ impl MetalExecutor {
                 &scratch.scores,
                 shape.expert_count,
                 top_k,
+                false,
             )
         })?;
 

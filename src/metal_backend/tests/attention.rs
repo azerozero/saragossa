@@ -1304,6 +1304,7 @@ fn gpu_topk_softmax(
         &scores_buffer,
         logits.len(),
         top_k,
+        false,
     );
     encoder.end_encoding();
     encoded?;
