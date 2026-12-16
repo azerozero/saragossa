@@ -656,7 +656,7 @@ impl Resolved {
                 Self::from_text(&format!("extends = \"{name}\"\n"), name, sets)
             }
             Some(name)
-                if !name.contains(std::path::MAIN_SEPARATOR)
+                if !name.chars().any(std::path::is_separator)
                     && Path::new(name).extension().is_none() =>
             {
                 Err(unknown_preset("--profile", name))
