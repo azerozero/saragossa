@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl MoeSharedBufferEncodeContext<'_> {
+impl MoeSharedBufferEncodeContext<'_, '_> {
     /// Restrict the decode-only dispatches to the Qwen4-35B shared MoE shape.
     fn is_qwen4_decode_shape(&self) -> bool {
         self.in_dim == 2048
