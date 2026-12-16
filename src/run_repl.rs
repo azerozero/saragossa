@@ -64,6 +64,14 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             saragossa::InferError::UnsupportedQwen4Option("Metal backend unavailable").into(),
         );
     }
+    if args.max_tokens == 0 {
+        return Err(cli_error("--max-tokens must be > 0"));
+    }
+    if args.timings || !args.stops.is_empty() {
+        return Err(cli_error(
+            "run --timings and --stop require Qwen4 Flash-Next",
+        ));
+    }
     if let Some(option) = args.unsupported_option {
         return Err(cli_error(format!("unsupported run option: {option}")));
     }
@@ -219,14 +227,14 @@ mod olala {
 
 fn print_run_help() {
     println!(
-        "Usage: saragossa run <path|org/repo> [--prompt TEXT|-] [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--profile NAME|FILE] [--set section.key=value]...\n\n\
+        "Usage: saragossa run <path|org/repo> [--prompt TEXT|-] [--backend cpu|metal] [--max-tokens N] [--stop TEXT]... [--timings] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--profile NAME|FILE] [--set section.key=value]...\n\n\
          --prompt generates one response, writes only generated text to stdout, and exits.\n\
          --prompt - reads all of stdin. Errors go to stderr with a non-zero exit status.\n\
          Without --prompt, opens the REPL; Ctrl-D quits.\n\
          Use saragossa pull <org/repo> to download without loading.\n\
          Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME.\n\
          Profiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias.\n\
-         Speculation: --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*). DFlash requires a loadable drafter; Qwen4 supports off/auto/mtp only.\n\
+         Speculation: --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*). Qwen4 DFlash requires --draft-model PATH and temperature 0. --timings reports the Qwen4 decode path on stderr.\n\
          SARAGOSSA_CONFIG supplies the default profile. Default max generated tokens: 512.\n\
          HF_TOKEN or HUGGING_FACE_HUB_TOKEN is required for gated models."
     );
@@ -238,6 +246,8 @@ struct RunArgs {
     prompt: Option<String>,
     backend: RuntimeKind,
     max_tokens: usize,
+    timings: bool,
+    stops: Vec<String>,
     temperature: f32,
     top_p: Option<f32>,
     top_k: Option<usize>,
@@ -269,6 +279,8 @@ impl RunArgs {
             None => RuntimeKind::default_backend(),
         };
         let mut max_tokens = crate::DEFAULT_MAX_TOKENS;
+        let mut timings = false;
+        let mut stops = Vec::new();
         let mut temperature = 0.0_f32;
         let mut top_p: Option<f32> = None;
         let mut top_k: Option<usize> = None;
@@ -300,6 +312,8 @@ impl RunArgs {
                 "--max-tokens" => {
                     max_tokens = next_value(&mut iter, "--max-tokens")?.parse()?;
                 }
+                "--timings" => timings = true,
+                "--stop" => stops.push(next_value(&mut iter, "--stop")?),
                 "--temperature" => {
                     temperature = next_value(&mut iter, "--temperature")?.parse()?;
                 }
@@ -363,9 +377,6 @@ impl RunArgs {
             }
             return Ok(None);
         };
-        if max_tokens == 0 {
-            return Err(cli_error("--max-tokens must be > 0"));
-        }
         if !temperature.is_finite() || temperature < 0.0 {
             return Err(cli_error("--temperature must be a positive float"));
         }
@@ -379,6 +390,8 @@ impl RunArgs {
             prompt,
             backend,
             max_tokens,
+            timings,
+            stops,
             temperature,
             top_p,
             top_k,

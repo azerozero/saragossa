@@ -256,7 +256,8 @@ accept/rollback and context append remain outside the verify timing.
 
 ### DFlash verification width
 
-For `qwen4-greedy` with `SARAGOSSA_QWEN4_DFLASH_DIR`, set
+For Qwen4 `run` and `serve` with `--speculation dflash`, or for
+`qwen4-greedy` with `SARAGOSSA_QWEN4_DFLASH_DIR`, set
 `SARAGOSSA_QWEN4_DFLASH_WIDTH` to `adaptive` (default), `8` or `4`. The width
 includes the anchor. Fixed four drafts up to three tokens. Adaptive drafts
 up to seven, then compares the expected committed tokens per millisecond for
@@ -276,7 +277,8 @@ appends one JSON object with the one-based `cycle`, all drafted `gaps` in
 order, actual `width` and the number of proposals `accepted`. An anchor-only
 cycle has empty gaps. When `accepted == width - 1`, agreement beyond that
 prefix is unknown. Use separate files for each arm and unset the trace
-for speed measurements. The trace also works with the sequential oracle.
+for speed measurements. Cycle numbers restart with each request. Only
+`qwen4-greedy` supports the sequential oracle (`SARAGOSSA_QWEN4_DFLASH_ORACLE=1`).
 
 ### DFlash cycle phases
 

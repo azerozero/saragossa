@@ -445,7 +445,7 @@ fn contains_stop(text: &str, stop_texts: &[String]) -> bool {
         .any(|stop| !stop.is_empty() && text.contains(stop.as_str()))
 }
 
-fn first_stop(text: &str, stop_texts: &[String]) -> Option<usize> {
+pub(crate) fn first_stop(text: &str, stop_texts: &[String]) -> Option<usize> {
     stop_texts
         .iter()
         .filter(|stop| !stop.is_empty())
@@ -458,7 +458,7 @@ fn strip_after_first_stop<'a>(text: &'a str, stop_texts: &[String]) -> &'a str {
     &text[..first_stop(text, stop_texts).unwrap_or(text.len())]
 }
 
-fn longest_stop_prefix_suffix_len(text: &str, stop_texts: &[String]) -> usize {
+pub(crate) fn longest_stop_prefix_suffix_len(text: &str, stop_texts: &[String]) -> usize {
     let mut hold = 0;
     for stop in stop_texts.iter().filter(|stop| !stop.is_empty()) {
         for (index, _) in stop.char_indices().skip(1) {

@@ -249,3 +249,53 @@ fn chat_options_dispatch_greedy_to_depth_one_and_sampling_to_ar() {
         );
     }
 }
+
+#[test]
+fn serve_dflash_flags_and_profile_use_the_same_greedy_policy() -> crate::CliResult<()> {
+    use saragossa::qwen4_generation::GenerationMode;
+    let profile = tempfile::Builder::new().suffix(".toml").tempfile()?;
+    std::fs::write(
+        profile.path(),
+        "[speculation]\nmode = 'dflash'\ndraft_model = 'draft dir'\n",
+    )?;
+    for flags in [
+        vec!["--speculation", "dflash", "--draft-model", "draft dir"],
+        vec![
+            "--profile",
+            profile.path().to_str().ok_or("non-UTF-8 profile path")?,
+        ],
+    ] {
+        let (source, sets, rest) = crate::serve::take_config_args(
+            flags
+                .into_iter()
+                .chain(["--backend", "metal"])
+                .map(str::to_owned)
+                .collect(),
+        )?;
+        let resolved = saragossa::runtime_flags::Resolved::resolve(source.as_deref(), &sets)?;
+        let args = ServeArgs::parse_with(&resolved.profile, rest)?;
+        let lookup = |name: &str| resolved.env_var(name);
+        assert_eq!(
+            resolve_mode(lookup, 0.0, 1)?,
+            GenerationMode::DFlash {
+                draft_model: "draft dir".into(),
+            }
+        );
+        validate_request(&request(json!({})), &args, lookup)?;
+        let error = validate_request(
+            &request(json!({"temperature": 0.1, "stream": true})),
+            &args,
+            lookup,
+        )
+        .unwrap_err();
+        assert_eq!(crate::serve::http::error_status(&error), 400);
+        assert!(matches!(
+            error,
+            ServeError::InvalidParameter {
+                param: "temperature",
+                ..
+            }
+        ));
+    }
+    Ok(())
+}

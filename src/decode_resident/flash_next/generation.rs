@@ -2,9 +2,13 @@
 
 use std::time::{Duration, Instant};
 
+use super::session::dflash::ResidentDraft;
 use super::session::FlashNextSession;
 use super::speculative::{generate_speculative_streaming, SpecOptions};
-use crate::qwen4_generation::{GeneratedTokens, GenerationMode};
+use crate::dflash::DFlashDraft;
+use crate::qwen4_generation::{
+    validate_speculation, GeneratedTokens, GenerationMode, DEFAULT_MTP_DEPTH, MAX_SESSION_CAPACITY,
+};
 use crate::qwen_loader::qwen4_exp::{NgramPrefetch, Qwen4ExpCheckpoint};
 use crate::sampling::{sample_token_top_k_top_p, DeterministicSampler};
 use crate::{GenerationOptions, GenerationOutput, GenerationTimings, InferError, Result};
@@ -12,6 +16,7 @@ use crate::{GenerationOptions, GenerationOutput, GenerationTimings, InferError, 
 /// A single mutable sequence, with weights retained across full-history resets.
 pub struct FlashNextGenerator {
     session: FlashNextSession,
+    dflash: Option<Box<(DFlashDraft, ResidentDraft)>>,
     vocab: usize,
     _prefetch: Option<NgramPrefetch>,
 }
@@ -26,21 +31,55 @@ impl FlashNextGenerator {
             .sum()
     }
 
+    /// Includes retained MTP weights, if present, and the full DFlash reserve.
+    ///
+    /// # Errors
+    /// Rejects invalid capacity or incompatible draft metadata before upload.
+    pub fn load_bytes(
+        checkpoint: &Qwen4ExpCheckpoint,
+        capacity: usize,
+        mode: &GenerationMode,
+    ) -> Result<u64> {
+        let weights = Self::resident_weight_bytes(checkpoint);
+        if let GenerationMode::DFlash { draft_model } = mode {
+            if capacity > MAX_SESSION_CAPACITY {
+                return Err(InferError::Config("Qwen4 capacity too large".into()));
+            }
+            super::session::validate_resident_config(&checkpoint.config)?;
+            let extra = super::dflash::additional_bytes(checkpoint, draft_model, capacity.max(1))?;
+            return Ok(weights.saturating_add(extra));
+        }
+        Ok(weights)
+    }
+
     /// Loads a session sized for the prompt plus its generation reserve.
     /// Set `checkpoint.config.mtp_layers` to zero when only AR is needed.
     ///
     /// # Errors
     /// Propagates checkpoint, capacity, memory guard and Metal failures.
     pub fn open(checkpoint: Qwen4ExpCheckpoint, capacity: usize) -> Result<Self> {
+        let mode = validate_speculation(crate::runtime_flags::env_var, 0.0, DEFAULT_MTP_DEPTH)?;
+        let guard = crate::memory_guard::process_memory_guard();
+        if matches!(mode, GenerationMode::DFlash { .. }) {
+            guard
+                .check_allocation(Self::load_bytes(&checkpoint, capacity, &mode)?)
+                .map_err(InferError::MemoryGuard)?;
+        }
         let vocab = checkpoint.config.vocab;
         let prefetch = checkpoint.prefetch_ngrams();
-        let session = FlashNextSession::open(
-            checkpoint,
-            capacity.max(1),
-            Some(crate::memory_guard::process_memory_guard()),
-        )?;
+        let mut session = FlashNextSession::open(checkpoint, capacity.max(1), Some(guard))?;
+        let dflash = if let GenerationMode::DFlash { draft_model } = mode {
+            let draft = session.load_dflash_draft(&draft_model, false)?;
+            session.enable_dflash_taps(&draft.info.target_layer_ids)?;
+            session.set_dflash_readback(false)?;
+            let resident = ResidentDraft::new(&mut session, &draft)?;
+            Some(Box::new((draft, resident)))
+        } else {
+            None
+        };
         Ok(Self {
             session,
+            dflash,
             vocab,
             _prefetch: prefetch,
         })
@@ -57,13 +96,17 @@ impl FlashNextGenerator {
     /// # Errors
     /// Propagates Metal failures while resetting the recurrent state.
     pub fn reset(&mut self) -> Result<()> {
-        self.session.reset()
+        self.session.reset()?;
+        if let Some(draft) = &mut self.dflash {
+            draft.1.reset()?;
+        }
+        Ok(())
     }
 
     /// Generates with the same EOS, stop-sequence and cancellation contract as
     /// `CausalDecoder::generate_greedy_streaming_with_options`. Only verified
     /// tokens reach `on_token`; a false return stops further callbacks.
-    /// `depth = 0` selects AR, and nonzero temperatures always select sampled AR.
+    /// Depth controls MTP only. Explicit DFlash requires greedy decoding.
     ///
     /// # Errors
     /// Rejects invalid prompts/options, insufficient capacity or a missing MTP
@@ -86,6 +129,7 @@ impl FlashNextGenerator {
             ));
         }
         if max_tokens == 0 {
+            self.reset()?;
             return Ok(GenerationOutput {
                 tokens: Vec::new(),
                 timings: GenerationTimings::default(),
@@ -101,6 +145,32 @@ impl FlashNextGenerator {
             ));
         }
         let mut output = GeneratedTokens::new(options, max_tokens);
+        if let GenerationMode::DFlash { draft_model } = &mode {
+            self.reset()?;
+            let (draft, resident) = self
+                .dflash
+                .as_deref_mut()
+                .filter(|(draft, _)| draft.info.draft_dir == *draft_model)
+                .ok_or_else(|| {
+                    InferError::Config("Qwen4 DFlash draft changed; reopen the session".into())
+                })?;
+            let (run, _) = super::dflash::generate_streaming(
+                &mut self.session,
+                draft,
+                resident,
+                prompt,
+                max_tokens,
+                |token| output.push(token, &mut on_token),
+            )?;
+            return Ok(GenerationOutput {
+                timings: GenerationTimings {
+                    prefill: run.prefill + run.first_step,
+                    decode: run.decode.saturating_sub(run.first_step),
+                    decode_tokens: output.tokens.len().saturating_sub(1),
+                },
+                tokens: output.tokens,
+            });
+        }
         if let GenerationMode::Speculative { depth } = mode {
             let generation = generate_speculative_streaming(
                 &mut self.session,

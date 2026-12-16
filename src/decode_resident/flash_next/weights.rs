@@ -167,8 +167,11 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
     stages
 }
 
+pub(super) fn dflash_embedding_stage(ckpt: &Qwen4ExpCheckpoint) -> LoadStage {
+    LoadStage::from_checkpoint(ckpt, &Qwen4ExpCheckpoint::trunk("embed_tokens."))
+}
+
 impl FlashNextWeights {
-    #[cfg(feature = "devtools")]
     pub(super) fn enable_dflash_embedding(
         &mut self,
         executor: &MetalExecutor,
@@ -178,8 +181,7 @@ impl FlashNextWeights {
             return Ok(());
         }
         let key = Qwen4ExpCheckpoint::trunk("embed_tokens");
-        LoadStage::from_checkpoint(ckpt, &format!("{key}."))
-            .check(Some(crate::memory_guard::process_memory_guard()))?;
+        dflash_embedding_stage(ckpt).check(Some(crate::memory_guard::process_memory_guard()))?;
         let weight = ckpt.quantized(&key, None)?;
         self.embedding = Some(executor.resolve_embedding_weight_buffers(
             &crate::EmbeddingWeight::AffineQuantized(weight.clone()),

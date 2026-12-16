@@ -1,6 +1,7 @@
 //! Slot lifecycle for the single-engine Flash-Next path.
 
 use super::*;
+use saragossa::qwen4_generation::{validate_speculation, DEFAULT_MTP_DEPTH};
 
 impl ServeState {
     #[cfg(all(test, gpu_metal))]
@@ -34,19 +35,34 @@ impl ServeState {
             ));
         }
         if self.models[index].qwen4.is_none() {
-            saragossa::qwen4_generation::validate_speculation(saragossa::runtime_flags::env_var)?;
             self.enforce_model_pool_limit(index);
-            let checkpoint = saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint::open(
+            let mut checkpoint = saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint::open(
                 &self.models[index].path,
             )?;
-            let additional =
-                saragossa::qwen4_generation::FlashNextGenerator::resident_weight_bytes(&checkpoint);
+            let mode = validate_speculation(
+                saragossa::runtime_flags::env_var,
+                0.0,
+                DEFAULT_MTP_DEPTH.min(checkpoint.config.mtp_layers),
+            )?;
+            if mode.mtp_depth() == 0 {
+                checkpoint.config.mtp_layers = 0;
+            }
+            let capacity = self
+                .args
+                .max_tokens_cap
+                .min(saragossa::qwen4_generation::MAX_SESSION_CAPACITY);
+            let additional = saragossa::qwen4_generation::FlashNextGenerator::load_bytes(
+                &checkpoint,
+                capacity,
+                &mode,
+            )?;
             self.enforce_memory_budget(additional, Some(index))?;
             let started = Instant::now();
             let loaded = super::super::qwen4::LoadedQwen4::load(
                 &self.models[index].path,
                 checkpoint,
-                self.args.max_tokens_cap,
+                capacity,
+                mode,
             )?;
             self.models[index].qwen4 = Some(Box::new(loaded));
             self.models[index].status.set_loaded(true);
@@ -61,7 +77,7 @@ impl ServeState {
 
     #[cfg(not(gpu_metal))]
     pub(super) fn ensure_qwen4_loaded(&mut self, _index: usize) -> ServeResult<()> {
-        saragossa::qwen4_generation::validate_speculation(saragossa::runtime_flags::env_var)?;
+        validate_speculation(saragossa::runtime_flags::env_var, 0.0, DEFAULT_MTP_DEPTH)?;
         Err(ServeError::InvalidParameter {
             param: "backend",
             message: "Qwen4 Flash-Next requires a Metal build",
@@ -87,20 +103,14 @@ impl ServeState {
             .qwen4
             .as_mut()
             .ok_or_else(|| ServeError::args("Qwen4 model missing after loading"))?;
-        let result = loaded.complete(request, max_tokens, on_event);
+        let result = loaded.complete(request, max_tokens, &self.memory_guard, on_event);
         let is_loaded = loaded.is_loaded();
         self.models[index].status.set_loaded(is_loaded);
-        let completion = result?;
-        // Flash-Next does not return proposed/accepted counts to the serve adapter.
-        let path = (max_tokens > 0).then_some(if request.temperature.unwrap_or(0.0) == 0.0 {
-            "mtp"
-        } else {
-            "ar"
-        });
+        let (completion, path) = result?;
         self.models[index].status.metrics.record(
             completion.prompt_tokens,
             completion.usage.completion_tokens(),
-            path,
+            (max_tokens > 0).then_some(path),
             None,
         );
         self.enforce_memory_budget(0, Some(index))?;

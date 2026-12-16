@@ -15,7 +15,7 @@ use super::kernels::compile_kernel;
 use super::rows::RowsKernels;
 use super::utils::byte_offset_f32;
 use super::*;
-use crate::devtools::{DFlashConv, DFlashDraft};
+use crate::dflash::{DFlashConv, DFlashDraft};
 
 const DFLASH_KERNELS: &str = r#"
 #include <metal_stdlib>
@@ -167,6 +167,7 @@ impl DFlashResident {
     /// Returns an error if a shape is incompatible with the row kernels
     /// (`head_dim` a multiple of 32, <= 256), if the kernels do not compile
     /// or if an allocation fails.
+    #[cfg(feature = "devtools")]
     pub(crate) fn new(
         state: &DecodeResidentState,
         executor: &MetalExecutor,
@@ -327,13 +328,24 @@ impl DFlashResident {
         self.context_len
     }
 
-    #[cfg(test)]
+    /// Flash-Next keeps an unrebased dense KV. Stale rows become invisible
+    /// before the next request projects its prompt from position zero.
+    pub(crate) fn reset(&mut self) -> Result<()> {
+        for layer in &mut self.layers {
+            layer.kv.truncate(0)?;
+        }
+        self.context_len = 0;
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "devtools"))]
     pub(super) fn context_kv_for_test(&self) -> impl Iterator<Item = &FullAttentionMetalState> {
         self.layers.iter().map(|layer| &layer.kv)
     }
 
     /// Sets the suffix origin before any append. Pre-validates all layers
     /// to honor the empty-arena contract of `FullAttentionMetalState::rebase`.
+    #[cfg(feature = "devtools")]
     pub(crate) fn rebase(&mut self, base: usize) -> Result<()> {
         if self.context_len != 0
             || self.layers.iter().any(|layer| {
@@ -360,6 +372,7 @@ impl DFlashResident {
     ///
     /// Returns an error if a layer is not windowed (it would read these
     /// positions) or if the KV overflows.
+    #[cfg(feature = "devtools")]
     pub(crate) fn skip_context(&mut self, rows: usize) -> Result<()> {
         if rows == 0 {
             return Ok(());

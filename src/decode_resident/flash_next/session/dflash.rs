@@ -6,11 +6,11 @@ use std::path::Path;
 use super::super::cycle_profile::CycleProfile;
 use super::{zeros, FlashNextSession};
 use crate::decode_resident::dflash::DFlashResident;
-use crate::devtools::dflash::DFlashDraft;
+use crate::dflash::{DFlashDraft, DFlashDraftInfo};
 use crate::metal_backend::{read_f32_buffer, read_u32_buffer, write_u32_buffer};
 use crate::{ForwardRuntime, InferError, LinearWeight, Result};
 
-/// Per-generation context and proposal buffers. We keep absolute positions and
+/// Reusable context and proposal buffers. We keep absolute positions and
 /// reserve the entire requested context plus a transient block: sliding-window
 /// attention never needs a lossy eviction or a RoPE position rebase.
 pub(in crate::decode_resident::flash_next) struct ResidentDraft {
@@ -22,7 +22,7 @@ pub(in crate::decode_resident::flash_next) struct ResidentDraft {
     value: Buffer,
     projected: Buffer,
     valid: bool,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "devtools"))]
     pub(in crate::decode_resident::flash_next) candidates: Vec<Vec<usize>>,
 }
 
@@ -30,37 +30,51 @@ pub(in crate::decode_resident::flash_next) struct ResidentDraft {
 /// chunks 1..=64 retained in the arena's size-keyed pool. Dense matrices already
 /// loaded as bf16 are shared by handle; only norms and convolution bases acquire
 /// small f32 GPU copies. The target embedding has its own LoadStage budget.
-fn resident_bytes(draft: &DFlashDraft, capacity: usize) -> Result<u64> {
-    let i = &draft.info;
-    let h = i.hidden_size as u64;
-    let q = (i.num_attention_heads * i.head_dim) as u64;
-    let kv = (i.num_key_value_heads * i.head_dim) as u64;
-    let layers = i.num_hidden_layers as u64;
-    let block = i.block_size as u64;
-    let cols = h * i.target_layer_ids.len() as u64;
-    let dynamic = (2 * i.conv_kernel_size * i.hidden_size / i.conv_group_size) as u64;
-    let context = (capacity as u64)
-        .checked_mul(2 * kv * layers)
-        .ok_or_else(|| InferError::Shape("DFlash KV budget overflow".into()))?;
+pub(in crate::decode_resident::flash_next) fn resident_bytes(
+    i: &DFlashDraftInfo,
+    capacity: usize,
+) -> Result<u64> {
+    // Admission reads untrusted config dimensions before any weight shape
+    // checks. Metal uses uint dimensions. Widen their products for budgeting.
+    if [
+        i.num_attention_heads,
+        i.num_hidden_layers,
+        i.intermediate_size,
+        i.conv_kernel_size,
+        i.selector_rank,
+    ]
+    .iter()
+    .any(|&v| u32::try_from(v).is_err())
+        || i.head_dim > 256
+        || !i.head_dim.is_multiple_of(32)
+    {
+        return Err(InferError::Shape(
+            "unsupported DFlash Metal dimensions".into(),
+        ));
+    }
+    let h = i.hidden_size as u128;
+    let q = (i.num_attention_heads * i.head_dim) as u128;
+    let kv = (i.num_key_value_heads * i.head_dim) as u128;
+    let layers = i.num_hidden_layers as u128;
+    let block = i.block_size as u128;
+    let cols = h * i.target_layer_ids.len() as u128;
+    let dynamic = (2 * i.conv_kernel_size * i.hidden_size / i.conv_group_size) as u128;
+    let context = capacity as u128 * 2 * kv * layers;
     let block_rows = block * (block + 1) / 2;
     let scratch = block_rows
         * (32 * h
-            + 8 * i.intermediate_size as u64
+            + 8 * i.intermediate_size as u128
             + 8 * q
             + 12 * kv
             + 4 * dynamic
-            + i.vocab_size as u64)
+            + i.vocab_size as u128)
         + 64 * 65 / 2 * (cols + 2 * h + 3 * kv)
-        + layers * i.num_attention_heads as u64 * capacity as u64;
-    let copies = layers * (4 * h + 2 * i.head_dim as u64 + 4 * i.conv_kernel_size as u64 * h);
-    let outputs = block * (2 * h + i.selector_rank as u64 + 2 * i.selector_top_k as u64 + 1);
+        + layers * i.num_attention_heads as u128 * capacity as u128;
+    let copies = layers * (4 * h + 2 * i.head_dim as u128 + 4 * i.conv_kernel_size as u128 * h);
+    let outputs = block * (2 * h + i.selector_rank as u128 + 2 * i.selector_top_k as u128 + 1);
     // Executor-side matmul scratch, pipeline scratch and allocation alignment.
-    context
-        .checked_add(scratch)
-        .and_then(|n| n.checked_add(copies + outputs))
-        .and_then(|n| n.checked_mul(4))
-        .and_then(|n| n.checked_add(32 << 20))
-        .ok_or_else(|| InferError::Shape("DFlash resident budget overflow".into()))
+    u64::try_from((context + scratch + copies + outputs) * 4 + (32 << 20))
+        .map_err(|_| InferError::Shape("DFlash resident budget overflow".into()))
 }
 
 fn require_bf16(draft: &DFlashDraft) -> Result<()> {
@@ -140,7 +154,7 @@ impl ResidentDraft {
             .weights
             .enable_dflash_embedding(&session.executor, &session.ckpt)?;
         crate::memory_guard::process_memory_guard()
-            .check_allocation(resident_bytes(draft, capacity)?)
+            .check_allocation(resident_bytes(&draft.info, capacity)?)
             .map_err(InferError::MemoryGuard)?;
         let i = &draft.info;
         Ok(Self {
@@ -157,9 +171,16 @@ impl ResidentDraft {
             value: zeros(&session.executor, i.block_size * i.selector_top_k),
             projected: zeros(&session.executor, i.block_size * i.selector_rank),
             valid: true,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "devtools"))]
             candidates: Vec::new(),
         })
+    }
+
+    pub(in crate::decode_resident::flash_next) fn reset(&mut self) -> Result<()> {
+        self.valid = false;
+        self.drafter.reset()?;
+        self.valid = true;
+        Ok(())
     }
 
     pub(in crate::decode_resident::flash_next) fn context_len(&self) -> usize {
@@ -168,7 +189,7 @@ impl ResidentDraft {
 
     /// Rebuilds the same prefix for each rollback oracle. Production appends the
     /// original GPU buffer and never takes this test-only host round trip.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "devtools"))]
     pub(in crate::decode_resident::flash_next) fn seed_captures(
         &mut self,
         session: &mut FlashNextSession,
@@ -263,7 +284,7 @@ impl ResidentDraft {
         Ok(step.argmax as usize)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "devtools"))]
     pub(in crate::decode_resident::flash_next) fn verify(
         &mut self,
         session: &mut FlashNextSession,
@@ -309,7 +330,7 @@ impl ResidentDraft {
         Ok((accepted, rows[accepted].argmax as usize))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "devtools"))]
     pub(in crate::decode_resident::flash_next) fn propose(
         &mut self,
         session: &mut FlashNextSession,
@@ -419,7 +440,7 @@ impl ResidentDraft {
                     .collect()
             })
             .collect();
-        #[cfg(test)]
+        #[cfg(all(test, feature = "devtools"))]
         {
             self.candidates = candidates
                 .iter()
