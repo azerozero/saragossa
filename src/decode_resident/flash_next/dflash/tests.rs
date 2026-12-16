@@ -114,6 +114,14 @@ fn check_dflash_greedy_matches_ar_128_tokens() -> Result<()> {
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DFLASH_DIR"]
 fn flash_next_dflash_taps_match_cpu_hc_inputs() -> Result<()> {
+    // Batched FAST prompt taps differ from single-row taps by design; compare
+    // the exact paths.
+    crate::runtime_flags::with_qwen4_prefill_fast(false, || {
+        super::super::qsa_rows::with_qsa_dense_steel(false, check_dflash_taps_match_cpu_hc_inputs)
+    })
+}
+
+fn check_dflash_taps_match_cpu_hc_inputs() -> Result<()> {
     let (directory, draft_dir) = directories()?;
     let mut checkpoint = Qwen4ExpCheckpoint::open(&directory)?;
     let c = checkpoint.config.clone();
