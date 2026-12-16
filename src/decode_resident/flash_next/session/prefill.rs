@@ -62,6 +62,13 @@ macro_rules! row_stage {
 // down to 16 rows (`guarded_prefill_rows`).
 const DEFAULT_PREFILL_ROWS: usize = 1024;
 
+/// Default chunk size of the opt-in FAST prefill. Re-measured on 16 Dec 2026
+/// (main 61b558bd, Qwen4-35B-A3B, M5 Max, paired ABBA against 1024 rows):
+/// 1.021x at 4096 tokens (6 blocks) and 1.045x at 32768 (2 blocks), FAST
+/// teacher-forced logits byte-equal to 1024 rows on the three G prompts,
+/// peak footprint +1.1 GB at 4096 and +1.3 GB at 32768.
+const DEFAULT_FAST_PREFILL_ROWS: usize = 2048;
+
 /// A completed chunk's pre-mixer residuals, base index and row count. Called
 /// outside the row matmul scope; must finish before the GPU buffer is reused.
 type ResidualVisitor<'a> =
@@ -82,11 +89,16 @@ fn prefill_coop_enabled() -> bool {
 
 /// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
 fn prefill_rows() -> usize {
-    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| {
-        crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_PREFILL_ROWS)
+    static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let rows = *ROWS.get_or_init(|| {
+        crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS").and_then(|v| v.parse().ok())
+    });
+    rows.unwrap_or_else(|| {
+        if crate::runtime_flags::qwen4_prefill_fast() {
+            DEFAULT_FAST_PREFILL_ROWS
+        } else {
+            DEFAULT_PREFILL_ROWS
+        }
     })
 }
 
