@@ -34,7 +34,7 @@ struct PullArgs {
 
 impl PullArgs {
     fn parse(args: impl IntoIterator<Item = String>) -> CliResult<Option<Self>> {
-        let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+        let home = saragossa::runtime_flags::env_var_os("HOME").filter(|home| !home.is_empty());
         Self::parse_with_home(args, home.as_deref().map(Path::new))
     }
 
