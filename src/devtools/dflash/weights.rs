@@ -168,6 +168,24 @@ impl<'a> DraftWeights<'a> {
                 );
             }
         }
+        #[cfg(gpu_metal)]
+        if quant.is_none() && info.dtype == safetensors::Dtype::BF16 {
+            if let Some(metal) = self.runtime.metal_executor() {
+                let (start, end) = info.data_offsets;
+                let buffer = metal.weight_buffer_from_bf16_file(
+                    &self.path,
+                    (self.data_start + start) as u64,
+                    end - start,
+                )?;
+                return Linear::from_weight(
+                    crate::LinearWeight::DenseBf16(crate::DenseBf16Tensor::new(
+                        &info.shape,
+                        buffer,
+                    )?),
+                    None,
+                );
+            }
+        }
         #[cfg(not(gpu_metal))]
         let _ = self.runtime;
         let tensor = self.tensor(&key)?;

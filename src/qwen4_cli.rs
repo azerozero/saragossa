@@ -7,7 +7,7 @@ use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
 use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
-const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile.\nSARAGOSSA_QWEN4_DFLASH_DIR opts into DFlash2 drafting with eight-row Metal verification (SARAGOSSA_QWEN4_DFLASH_ORACLE=1 restores the sequential oracle) (devtools feature, without --mtp-depth).";
+const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile.\nSARAGOSSA_QWEN4_DFLASH_DIR opts into resident BF16 DFlash2 drafting with eight-row Metal verification (SARAGOSSA_QWEN4_DFLASH_ORACLE=1 restores the sequential oracle) (devtools feature, without --mtp-depth).";
 
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let raw: Vec<_> = args.into_iter().collect();
@@ -149,7 +149,7 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
                         "proposed": stats.proposed,
                         "accepted": stats.accepted,
                         "acceptance_length": stats.acceptance_length(),
-                        "tok_s": run.tokens.len().saturating_sub(1) as f64
+                        "tok_s": run.tokens.len() as f64
                             / run.decode.as_secs_f64().max(f64::MIN_POSITIVE),
                         "oracle": saragossa::runtime_flags::qwen4_dflash_oracle(),
                     });

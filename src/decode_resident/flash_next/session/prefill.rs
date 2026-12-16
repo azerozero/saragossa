@@ -26,11 +26,11 @@ use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
 use crate::metal_backend::{
-    commit_and_wait_with, post_dispatch_barrier, with_fast_matmuls, write_f32_buffer,
+    commit_and_wait_with, post_dispatch_barrier, with_fast_matmuls,
     MetalLinearAttnResidentPairWeights, MetalLinearWeightBuffers,
 };
 use crate::qwen4_exp::ngram::NgramContext;
-use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
+use crate::qwen_loader::qwen4_exp::Qwen4ExpConfig;
 use crate::{InferError, Result};
 
 /// Selects a named stage only in devtools builds; production keeps the
@@ -117,8 +117,8 @@ pub(super) struct RowBuffers {
     /// combine after the batched branch).
     hc: HcRowsScratch,
     /// Host inputs, double-buffered so the next chunk is staged while the
-    /// GPU runs the current one: embedding streams `[rows, width]` (copied
-    /// into `h[0]` by the GPU) and the PLE bytes of each row.
+    /// GPU runs the current one: embedding streams `[rows, width]` or repeated
+    /// token indices for the resident gather, plus the PLE bytes of each row.
     input: [Buffer; 2],
     ple_bytes: [Vec<Buffer>; 2],
     /// Allocated only for FAST prefill; verification keeps the reference scan.
@@ -679,17 +679,9 @@ impl FlashNextSession {
             )));
         }
         let p = &self.ckpt.ngram_params;
-        let mut streams = Vec::with_capacity(tokens.len() * self.hc_dims.width());
+        self.stage_embeddings(tokens, &buffers.input[slot])?;
         let mut ple_ids = Vec::new();
         for (r, &token) in tokens.iter().enumerate() {
-            let row = self.ckpt.affine_rows(
-                &Qwen4ExpCheckpoint::trunk("embed_tokens"),
-                None,
-                token..token + 1,
-            )?;
-            for _ in 0..c.hc_count {
-                streams.extend_from_slice(row.data());
-            }
             let ids = context.step(
                 token as u64,
                 c.heads_per_ngram,
@@ -709,7 +701,7 @@ impl FlashNextSession {
         if let Some(ple) = &buffers.ple {
             stage_rows_batch(&self.ckpt, &ple_ids, &ple.input[slot])?;
         }
-        write_f32_buffer(&buffers.input[slot], &streams)
+        Ok(())
     }
 
     /// Runs the chunk staged in `slot` (`tokens`, `context` already advanced
@@ -762,14 +754,7 @@ impl FlashNextSession {
             // The staged streams become the residual rows on the GPU, so the
             // host may restage `input[slot]` once this buffer completes.
             let encoder = row_stage!(encoders, Hc, "input copy");
-            self.executor.encode_copy_with_offsets(
-                encoder,
-                &buffers.input[slot],
-                0,
-                &buffers.h[0],
-                0,
-                rows * self.hc_dims.width(),
-            )?;
+            self.encode_embeddings(encoder, &buffers.input[slot], &buffers.h[0], rows)?;
             post_dispatch_barrier(encoder);
             self.encode_rows(&mut encoders, buffers, rows, base.0, slot, None)
         });
@@ -839,14 +824,7 @@ impl FlashNextSession {
         let buffers = &verify.batched;
         let width = self.hc_dims.width();
         let encoder = row_stage!(encoders, Hc, "input staging");
-        self.executor.encode_copy_with_offsets(
-            encoder,
-            &buffers.input[0],
-            0,
-            &buffers.h[0],
-            0,
-            rows * width,
-        )?;
+        self.encode_embeddings(encoder, &buffers.input[0], &buffers.h[0], rows)?;
         #[cfg(test)]
         if self.verify_mutation == Some(super::VerifyMutation::AliasFirstRow) {
             for r in 1..rows {

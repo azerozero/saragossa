@@ -91,7 +91,7 @@ pub struct DFlashQuant {
 }
 
 impl DFlashQuant {
-    /// `SARAGOSSA_RUST_DFLASH_QUANT_BITS`: absent or `0` -> dense f32; `4` or `8` ->
+    /// `SARAGOSSA_RUST_DFLASH_QUANT_BITS`: absent or `0` -> unquantized; `4` or `8` ->
     /// affine in groups of 64 (format of the trunk's u4/u8 gs64 kernels).
     ///
     /// # Errors
@@ -122,7 +122,7 @@ impl DFlashQuant {
 pub struct DFlashDraft {
     pub(crate) snapshot_sources: crate::decoder::SnapshotSources,
     pub info: DFlashDraftInfo,
-    /// Quantization applied to the projections (None: dense f32).
+    /// Quantization applied to the projections (None: native bf16 on Metal, f32 on CPU).
     pub quant: Option<DFlashQuant>,
     pub hidden_norm: Tensor,
     pub fc: Linear,

@@ -38,6 +38,8 @@ macro_rules! step_stage {
     }};
 }
 
+#[cfg(feature = "devtools")]
+pub(super) mod dflash;
 mod prefill;
 mod rebuild;
 
@@ -250,6 +252,8 @@ pub(crate) struct StepOutput {
 
 /// Selected attention inputs, copied before the shared `x` scratch is reused.
 struct DFlashTapCapture {
+    /// The resident consumer reads captures directly; the CPU oracle requests tensors.
+    readback: bool,
     layers: Vec<usize>,
     buffer: Buffer,
 }
@@ -905,6 +909,10 @@ impl FlashNextSession {
     /// execution (nothing is committed if encoding fails; a GPU error
     /// invalidates the session).
     pub(crate) fn verify(&mut self, tokens: &[usize]) -> Result<Vec<VerifyRow>> {
+        self.verify_readback(tokens, true)
+    }
+
+    fn verify_readback(&mut self, tokens: &[usize], readback: bool) -> Result<Vec<VerifyRow>> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -950,6 +958,7 @@ impl FlashNextSession {
                 let taps = buffers
                     .dflash_taps
                     .as_ref()
+                    .filter(|_| readback)
                     .map(|buffer| read_f32_buffer(buffer, rows * tap_width))
                     .transpose()?;
                 (0..rows)
@@ -972,7 +981,11 @@ impl FlashNextSession {
                             .ok_or_else(|| {
                                 InferError::Metal("verification argmax missing".to_string())
                             })?,
-                            residual: read_f32_buffer(&buffers.residual[r], width)?,
+                            residual: if readback {
+                                read_f32_buffer(&buffers.residual[r], width)?
+                            } else {
+                                Vec::new()
+                            },
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -997,7 +1010,6 @@ impl FlashNextSession {
     ) -> Result<PendingVerify> {
         let c = &self.ckpt.config;
         let rows = tokens.len();
-        let width = self.hc_dims.width();
         // Host inputs of all rows, prepared before encoding.
         let p = &self.ckpt.ngram_params;
         let mut context = self.ple_state.context.clone();
@@ -1012,16 +1024,7 @@ impl FlashNextSession {
             )?;
         }
         for (r, &token) in tokens.iter().enumerate().filter(|_| !batched) {
-            let row = self.ckpt.affine_rows(
-                &Qwen4ExpCheckpoint::trunk("embed_tokens"),
-                None,
-                token..token + 1,
-            )?;
-            let mut streams = Vec::with_capacity(width);
-            for _ in 0..c.hc_count {
-                streams.extend_from_slice(row.data());
-            }
-            write_f32_buffer(&buffers.embed[r], &streams)?;
+            self.stage_embeddings(&[token], &buffers.embed[r])?;
             let ids = context.step(
                 token as u64,
                 c.heads_per_ngram,
@@ -1129,7 +1132,6 @@ impl FlashNextSession {
         r: usize,
         capture: bool,
     ) -> Result<()> {
-        let width = self.hc_dims.width();
         #[cfg(test)]
         if self.fail_verify_row == Some(r) {
             return Err(InferError::Metal(format!(
@@ -1145,14 +1147,7 @@ impl FlashNextSession {
         #[cfg(not(test))]
         let input = r;
         let encoder = encoders.at(Brick::Hc)?;
-        self.executor.encode_copy_with_offsets(
-            encoder,
-            &buffers.embed[input],
-            0,
-            &self.h[0],
-            0,
-            width,
-        )?;
+        self.encode_embeddings(encoder, &buffers.embed[input], &self.h[0], 1)?;
         crate::metal_backend::post_dispatch_barrier(encoder);
         let io = TokenIo {
             ple_bytes: buffers.ple_bytes[input].clone(),
@@ -1933,6 +1928,7 @@ impl FlashNextSession {
             .dflash_taps
             .as_ref()
             .is_some_and(|taps| taps.layers == layers)
+            && self.verify.is_some()
         {
             return Ok(());
         }
@@ -1953,6 +1949,7 @@ impl FlashNextSession {
             .check_allocation(tap_bytes.saturating_add(verify_bytes))
             .map_err(InferError::MemoryGuard)?;
         self.dflash_taps = Some(DFlashTapCapture {
+            readback: true,
             buffer: zeros(&self.executor, layers.len() * self.ckpt.config.hidden),
             layers,
         });
@@ -1985,6 +1982,74 @@ impl FlashNextSession {
             Ok(())
         })?;
         crate::Tensor::from_vec(vec![tokens.len(), width], packed)
+    }
+
+    fn resident_embedding(&self) -> Option<&crate::metal_backend::MetalEmbeddingWeightBuffers> {
+        self.dflash_taps
+            .as_ref()
+            .filter(|taps| !taps.readback)
+            .and(self.weights.embedding.as_ref())
+    }
+
+    fn stage_embeddings(&self, tokens: &[usize], output: &metal::BufferRef) -> Result<()> {
+        let c = &self.ckpt.config;
+        if tokens.iter().any(|&token| token >= c.vocab) {
+            return Err(InferError::Config(
+                "embedding token outside vocabulary".into(),
+            ));
+        }
+        if self.resident_embedding().is_some() {
+            let indices: Vec<_> = tokens
+                .iter()
+                .flat_map(|&id| std::iter::repeat_n(id as u32, c.hc_count))
+                .collect();
+            crate::metal_backend::write_u32_buffer(output, &indices)
+        } else {
+            let mut streams = Vec::with_capacity(tokens.len() * c.hc_width());
+            for &token in tokens {
+                let row = self.ckpt.affine_rows(
+                    &Qwen4ExpCheckpoint::trunk("embed_tokens"),
+                    None,
+                    token..token + 1,
+                )?;
+                for _ in 0..c.hc_count {
+                    streams.extend_from_slice(row.data());
+                }
+            }
+            write_f32_buffer(output, &streams)
+        }
+    }
+
+    fn encode_embeddings(
+        &self,
+        encoder: &metal::ComputeCommandEncoderRef,
+        input: &metal::BufferRef,
+        output: &metal::BufferRef,
+        rows: usize,
+    ) -> Result<()> {
+        if let Some(embedding) = self.resident_embedding() {
+            self.executor.encode_embeddings_from_indices_scaled(
+                encoder,
+                embedding,
+                input,
+                output,
+                self.ckpt.config.hidden,
+                rows * self.ckpt.config.hc_count,
+                1.0,
+                false,
+            )?;
+        } else {
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                input,
+                0,
+                output,
+                0,
+                rows * self.hc_dims.width(),
+            )?;
+        }
+        crate::metal_backend::post_dispatch_barrier(encoder);
+        Ok(())
     }
 
     /// Decodes `token` at the current position. `logits` and `layers` request
@@ -2027,17 +2092,17 @@ impl FlashNextSession {
             )));
         }
         let host_started = std::time::Instant::now();
-        // Embedding: dequantized u8 row, repeated across the `hc` streams.
-        let row = self.ckpt.affine_rows(
-            &Qwen4ExpCheckpoint::trunk("embed_tokens"),
-            None,
-            token..token + 1,
+        // The capture scratch is not read until after the input gather, so it
+        // also stages the HC-stream indices without aliasing the output h[0].
+        let gpu_embedding = self.resident_embedding().is_some();
+        self.stage_embeddings(
+            &[token],
+            if gpu_embedding {
+                &self.capture
+            } else {
+                &self.h[0]
+            },
         )?;
-        let mut streams = Vec::with_capacity(self.hc_dims.width());
-        for _ in 0..c.hc_count {
-            streams.extend_from_slice(row.data());
-        }
-        write_f32_buffer(&self.h[0], &streams)?;
         // PLE: hashing on a clone of the context (committed only if the step
         // succeeds) and n-gram reads finished before the commit.
         let p = &self.ckpt.ngram_params;
@@ -2089,14 +2154,19 @@ impl FlashNextSession {
             index: self.index.clone(),
             residual: None,
         };
-        let encoded = self.encode_token(
-            &mut encoders,
-            logits,
-            layers,
-            head,
-            &io,
-            qwen4_resident_decode,
-        );
+        let encoded = (|| {
+            if gpu_embedding {
+                self.encode_embeddings(encoders.at(Brick::Hc)?, &self.capture, &self.h[0], 1)?;
+            }
+            self.encode_token(
+                &mut encoders,
+                logits,
+                layers,
+                head,
+                &io,
+                qwen4_resident_decode,
+            )
+        })();
         if let Err(error) = encoded {
             drop(encoders);
             #[cfg(feature = "devtools")]
@@ -2151,6 +2221,7 @@ impl FlashNextSession {
             dflash_taps: self
                 .dflash_taps
                 .as_ref()
+                .filter(|taps| taps.readback)
                 .map(|taps| {
                     let width = taps.layers.len() * self.ckpt.config.hidden;
                     crate::Tensor::from_vec(vec![1, width], read_f32_buffer(&taps.buffer, width)?)

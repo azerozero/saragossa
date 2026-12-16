@@ -173,6 +173,26 @@ impl DFlashResident {
         draft: &DFlashDraft,
         capacity: usize,
     ) -> Result<Self> {
+        Self::new_with_context_format(state, executor, draft, capacity, false)
+    }
+
+    /// Flash-Next's oracle contract pins context K/V to f32 even under global KV flags.
+    pub(crate) fn new_with_f32_context(
+        state: &DecodeResidentState,
+        executor: &MetalExecutor,
+        draft: &DFlashDraft,
+        capacity: usize,
+    ) -> Result<Self> {
+        Self::new_with_context_format(state, executor, draft, capacity, true)
+    }
+
+    fn new_with_context_format(
+        state: &DecodeResidentState,
+        executor: &MetalExecutor,
+        draft: &DFlashDraft,
+        capacity: usize,
+        f32_context: bool,
+    ) -> Result<Self> {
         let info = &draft.info;
         if info.head_dim == 0 || !info.head_dim.is_multiple_of(32) || info.head_dim > 256 {
             return Err(InferError::Config(format!(
@@ -259,13 +279,24 @@ impl DFlashResident {
                     .transpose()?,
                 mlp_conv: layer.mlp_conv.as_ref().map(resolve_conv).transpose()?,
                 sliding_window,
-                kv: state.full_attention_dense(
-                    capacity,
-                    dims.q_heads,
-                    dims.kv_heads,
-                    dims.head_dim,
-                    false,
-                )?,
+                kv: if f32_context {
+                    state.full_attention_with_format(
+                        capacity,
+                        dims.q_heads,
+                        dims.kv_heads,
+                        dims.head_dim,
+                        KvFormat::F32,
+                        None,
+                    )?
+                } else {
+                    state.full_attention_dense(
+                        capacity,
+                        dims.q_heads,
+                        dims.kv_heads,
+                        dims.head_dim,
+                        false,
+                    )?
+                },
             });
         }
         Ok(Self {
@@ -292,7 +323,6 @@ impl DFlashResident {
     }
 
     /// Context positions already projected into each layer's KV.
-    #[cfg(test)]
     pub(crate) fn context_len(&self) -> usize {
         self.context_len
     }
