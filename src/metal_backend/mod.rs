@@ -528,7 +528,7 @@ pub struct MetalExecutor {
     na_gemm_coop_qb_gs128: Option<ComputePipelineState>,
     na_gemm_coop_qb_tiled: Option<ComputePipelineState>,
     na_gemm_coop_qb_tiled_gs128: Option<ComputePipelineState>,
-    qwen4_u8_tiled: [Option<ComputePipelineState>; 12],
+    qwen4_u8_tiled: [Option<ComputePipelineState>; matmul_u8::U8_PIPELINES.len()],
     qwen4_u8_reduce: Option<ComputePipelineState>,
     na_gemm_coop_qb_tiled_u4: Option<ComputePipelineState>,
     /// Prefill tiled u3/u5/u6 gs64 GEMMs, same tiling as u4.

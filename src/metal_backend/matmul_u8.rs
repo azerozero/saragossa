@@ -3,7 +3,8 @@
 use super::*;
 
 pub(super) const U8_PARTIALS: &str = "qwen4_u8_split_partials";
-pub(super) const U8_PIPELINES: [&str; 12] = [
+const U8_UNROLL_BASE: usize = 12;
+pub(super) const U8_PIPELINES: [&str; 14] = [
     "gemm_nax_u8_gs64_m32n32",
     "gemm_nax_u8_gs64_m32n32_vec",
     "gemm_nax_u8_gs64_m32n64",
@@ -16,6 +17,8 @@ pub(super) const U8_PIPELINES: [&str; 12] = [
     "gemm_nax_u8_gs128_m32n64_vec",
     "gemm_nax_u8_gs128_m64n64",
     "gemm_nax_u8_gs128_m64n64_vec",
+    "gemm_nax_u8_gs64_m64n64_vec_unroll",
+    "gemm_nax_u8_gs128_m64n64_vec_unroll",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,11 +134,27 @@ impl MetalExecutor {
         // falls back to T for such views; A/B can still use their scalar member.
         let vector = vector && weight.offsets[0].is_multiple_of(16);
         let pipeline = usize::from(weight.gs == 128) * 6 + geometry * 2 + usize::from(vector);
-        let pso = self.qwen4_u8_tiled[pipeline].as_ref()?;
         let threads = (bm / 32) * (bn / 32) * 32;
-        if pso.thread_execution_width() != 32
-            || pso.max_total_threads_per_threadgroup() < threads as u64
+        let supports = |index: usize| {
+            self.qwen4_u8_tiled[index].as_ref().is_some_and(|pso| {
+                pso.thread_execution_width() == 32
+                    && pso.max_total_threads_per_threadgroup() >= threads as u64
+            })
+        };
+        // Card 39 keeps the 128-thread, 2x2-simdgroup vector geometry. Missing
+        // or unsupported unrolled pipelines fall back to the same vec member.
+        let unrolled = U8_UNROLL_BASE + usize::from(weight.gs == 128);
+        let pipeline = if vector
+            && bm == 64
+            && bn == 64
+            && crate::runtime_flags::qwen4_u8_unroll()
+            && supports(unrolled)
         {
+            unrolled
+        } else {
+            pipeline
+        };
+        if !supports(pipeline) {
             return None;
         }
         let split_k = if split && bm == 32 && rows <= 1024 && weight.k >= 128 {

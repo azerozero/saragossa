@@ -1059,6 +1059,7 @@ impl FlashNextSession {
                         state: indexer_state,
                         dims: self.qsa_dims,
                         idx: self.indexer_dims,
+                        is_verify: verify.is_some(),
                     };
                     let batched = qsa_rows_enabled() && layer.supported(base, rows);
                     if batched {

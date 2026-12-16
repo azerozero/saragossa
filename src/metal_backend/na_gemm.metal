@@ -10,8 +10,8 @@ using namespace mpp;
 // from 50 to 57 TFLOP/s (from 43 to 55 on the down_proj). Same sequence of operations,
 // bit-identical results. Kill-switch `SARAGOSSA_RUST_NAX_KK_UNROLL=0`, which
 // defines the macro empty before this source. NOTE: only the single-B-tile GEMMs
-// use it (`gemm_nax_coop_qb_tiled_u4`, `micro_gemm_*`). It slows the fused gate+up
-// and the bf16×3 by 20 to 28 % (register pressure, probe
+// use it (`gemm_nax_coop_qb_tiled_u4`, `gemm_nax_u8_unroll`, `micro_gemm_*`).
+// It slows the fused gate+up and the bf16×3 by 20 to 28 % (register pressure, probe
 // `nax_kk_unroll_probe`); u8, gs128, align64 and grouped MoE are not measured.
 #ifndef NAX_KK_UNROLL
 #define NAX_KK_UNROLL _Pragma("clang loop unroll(full)")
@@ -827,6 +827,66 @@ U8_FAST(gemm_nax_u8_gs128_m32n64_vec, 128u, 32u, 64u, true)
 U8_FAST(gemm_nax_u8_gs128_m64n64, 128u, 64u, 64u, false)
 U8_FAST(gemm_nax_u8_gs128_m64n64_vec, 128u, 64u, 64u, true)
 #undef U8_FAST
+
+// Card 39: keep the card 37 vec pipelines above as the A/B reference. Reuse
+// their affine loader and f32 stores; only the K16 loop and full A loads change.
+template <uint GS>
+kernel void gemm_nax_u8_unroll(device const bfloat* A [[buffer(0)]],
+                              device const uint* Bp [[buffer(1)]],
+                              device const bfloat* Bs [[buffer(2)]],
+                              device const bfloat* Bb [[buffer(3)]],
+                              device float* C [[buffer(4)]],
+                              constant uint4& dims [[buffer(5)]],
+                              uint3 tile [[threadgroup_position_in_grid]],
+                              uint lid [[thread_index_in_threadgroup]],
+                              uint sgid [[simdgroup_index_in_threadgroup]]) {
+  uint M = dims.x, N = dims.y, K = dims.z, splits = dims.w;
+  constexpr uint BM = 64u, BN = 64u, BK = 64u, STRIDE = 72u;
+  constexpr uint WM = 2u, WN = 2u, THREADS = WM * WN * 32u;
+  constexpr uint SLOTS = BN * 2u / THREADS;
+  threadgroup metal::vec<bfloat,8> Ws8[BN * STRIDE / 8u];
+  threadgroup bfloat* Ws = (threadgroup bfloat*)Ws8;
+  float scales[SLOTS], biases[SLOTS];
+  uint n0 = tile.x * BN, ns = (sgid % WN) * 32u;
+  uint m0 = tile.y * BM + (sgid / WN) * 32u;
+  uint begin = ((K / BK) * tile.z / splits) * BK;
+  uint end = ((K / BK) * (tile.z + 1u) / splits) * BK;
+  device float* out = C + size_t(tile.z) * M * N;
+  metal::vec<float,8> c0a = float(0), c0b = float(0), c1a = float(0), c1b = float(0);
+  for (uint k = begin; k < end; k += BK) {
+    load_b_tile_u8_fast<GS, BN, THREADS, true>(
+        Ws, Bp, Bs, Bb, n0, k, K, lid, k == begin || k % GS == 0u, scales, biases);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Keep the accumulation order kk=0,16,32,48, as in the rolled vec kernel.
+    NAX_KK_UNROLL
+    for (uint kk = 0; kk < BK; kk += 16u) {
+      metal::vec<bfloat,8> af0, af1, b0, b1;
+      // The host guarantees K%GS == 0; only the final M fragments need masks.
+      if (m0 + 32u <= M) {
+        NaxFrag::load_a(af0, A + m0 * K + k + kk, int(K));
+        NaxFrag::load_a(af1, A + (m0 + 16u) * K + k + kk, int(K));
+      } else {
+        NaxFrag::load_a_masked(af0, A, m0, k + kk, K, M);
+        NaxFrag::load_a_masked(af1, A, m0 + 16u, k + kk, K, M);
+      }
+      NaxFrag::load_a_tg(b0, Ws + ns * STRIDE + kk, int(STRIDE));
+      NaxFrag::load_a_tg(b1, Ws + (ns + 16u) * STRIDE + kk, int(STRIDE));
+      NaxFrag::mma(c0a, c0b, af0, b0, b1);
+      NaxFrag::mma(c1a, c1b, af1, b0, b1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  NaxFrag::store_c_masked(c0a, out, m0, n0 + ns, N, M);
+  NaxFrag::store_c_masked(c0b, out, m0, n0 + ns + 16u, N, M);
+  NaxFrag::store_c_masked(c1a, out, m0 + 16u, n0 + ns, N, M);
+  NaxFrag::store_c_masked(c1b, out, m0 + 16u, n0 + ns + 16u, N, M);
+}
+#define U8_UNROLL(NAME, GS) template [[host_name(#NAME)]] kernel void \
+    gemm_nax_u8_unroll<GS>(device const bfloat*, device const uint*, \
+    device const bfloat*, device const bfloat*, device float*, constant uint4&, uint3, uint, uint);
+U8_UNROLL(gemm_nax_u8_gs64_m64n64_vec_unroll, 64u)
+U8_UNROLL(gemm_nax_u8_gs128_m64n64_vec_unroll, 128u)
+#undef U8_UNROLL
 
 kernel void gemm_nax_u8_reduce(device const float* partials [[buffer(0)]],
                               device float* out [[buffer(1)]],
