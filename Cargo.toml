@@ -51,7 +51,7 @@ required-features = ["metal", "devtools"]
 default = ["metal", "devtools", "stt", "tts", "diar", "vision", "denoise", "embed", "serve", "decision", "ws"]
 webtransport = ["serve", "denoise", "dep:tokio", "dep:http", "dep:quinn", "dep:rustls", "dep:rcgen", "dep:web-transport-quinn", "dep:url", "dep:x509-parser"]
 h2 = ["serve", "denoise", "dep:h2", "dep:tokio", "dep:bytes", "dep:http"]
-ws = ["serve", "denoise", "dep:sha1_smol", "dep:base64"]
+ws = ["serve", "denoise", "dep:sha1_smol"]
 stt = ["dep:flate2", "dep:rustfft", "dep:hound", "dep:symphonia", "dep:symphonia-opus"]
 tts = ["dep:rustfft", "dep:hound"]
 diar = ["dep:rustfft", "dep:hound"]
@@ -96,7 +96,8 @@ tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "ma
 bytes = { version = "1", optional = true }
 http = { version = "1", optional = true }
 sha1_smol = { version = "1", optional = true }
-base64 = { version = "0.23", optional = true }
+# Also used by the CPU Qwen4 tiktoken vocabulary loader.
+base64 = "0.23"
 
 # llguidance and toktrie are pinned together; keep them aligned.
 [dependencies.llguidance]

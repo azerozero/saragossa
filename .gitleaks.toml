@@ -52,3 +52,10 @@ condition = "AND"
 paths = ['''^tests/serve_realtime\.rs$''']
 regexTarget = "match"
 regexes = ['''Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==''']
+
+[[allowlists]]
+description = "Public SHA256 of the Qwen4 tokenizer sources in the golden file"
+condition = "AND"
+paths = ['''^tests/data/qwen4_tokenizer_goldens\.json$''']
+regexTarget = "line"
+regexes = ['''^\s*"(tiktoken\.model|tokenizer_config\.json|tokenization_qwen4\.py|encoding_qwen4\.py)": "[0-9a-f]{64}",?\s*$''']
