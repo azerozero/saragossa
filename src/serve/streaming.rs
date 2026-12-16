@@ -133,11 +133,72 @@ impl<'a> TextStop<'a> {
     }
 }
 
+enum CompletionTokenizer<'a> {
+    Standard(&'a ModelAssets),
+    #[cfg(all(feature = "serve", gpu_metal))]
+    Qwen4(&'a saragossa::qwen4_tokenizer::Qwen4Tokenizer),
+}
+
+impl<'a> CompletionTokenizer<'a> {
+    fn stream(&self) -> Option<CompletionDecodeStream<'a>> {
+        match self {
+            Self::Standard(assets) => (!assets.config.is_gemma4())
+                .then(|| assets.tokenizer.byte_level_decode_stream(true))
+                .flatten()
+                .map(CompletionDecodeStream::Standard),
+            #[cfg(all(feature = "serve", gpu_metal))]
+            Self::Qwen4(tokenizer) => Some(CompletionDecodeStream::Qwen4(
+                tokenizer.byte_level_decode_stream(true),
+            )),
+        }
+    }
+
+    fn decode(&self, ids: &[u32], controls: &[(u32, &'static str)]) -> ServeResult<String> {
+        match self {
+            Self::Standard(assets) => decode_with_controls(assets, ids, controls),
+            #[cfg(all(feature = "serve", gpu_metal))]
+            Self::Qwen4(tokenizer) => Ok(tokenizer.decode(ids, true)?),
+        }
+    }
+}
+
+enum CompletionDecodeStream<'a> {
+    Standard(saragossa::tokenizer::ByteLevelDecodeStream<'a>),
+    #[cfg(all(feature = "serve", gpu_metal))]
+    Qwen4(saragossa::qwen4_tokenizer::Qwen4DecodeStream<'a>),
+}
+
+impl CompletionDecodeStream<'_> {
+    fn step(&mut self, token: u32) -> ServeResult<Option<String>> {
+        match self {
+            Self::Standard(stream) => Ok(stream.step(token)?),
+            #[cfg(all(feature = "serve", gpu_metal))]
+            Self::Qwen4(stream) => Ok(stream.step(token)?),
+        }
+    }
+
+    fn pending_text(&self) -> ServeResult<String> {
+        match self {
+            Self::Standard(stream) => Ok(stream.pending_text()?),
+            #[cfg(all(feature = "serve", gpu_metal))]
+            Self::Qwen4(stream) => Ok(stream.pending_text()?),
+        }
+    }
+
+    fn pending_tokens(&self) -> usize {
+        match self {
+            Self::Standard(stream) => stream.pending_tokens(),
+            #[cfg(all(feature = "serve", gpu_metal))]
+            Self::Qwen4(stream) => stream.pending_tokens(),
+        }
+    }
+}
+
 pub(crate) struct StreamingTextDetokenizer<'a> {
-    assets: &'a ModelAssets,
+    tokenizer: CompletionTokenizer<'a>,
     stop_texts: &'a [String],
     generated: Vec<u32>,
-    stream: Option<saragossa::tokenizer::ByteLevelDecodeStream<'a>>,
+    stream: Option<CompletionDecodeStream<'a>>,
     decoded: String,
     stable_len: usize,
     max_stop_len: usize,
@@ -154,19 +215,46 @@ impl<'a> StreamingTextDetokenizer<'a> {
         stop_texts: &'a [String],
         max_tokens: usize,
     ) -> Self {
+        Self::with_tokenizer(
+            CompletionTokenizer::Standard(assets),
+            completion_controls(assets),
+            stop_texts,
+            max_tokens,
+        )
+    }
+
+    #[cfg(all(feature = "serve", gpu_metal))]
+    pub(super) fn qwen4(
+        tokenizer: &'a saragossa::qwen4_tokenizer::Qwen4Tokenizer,
+        stop_texts: &'a [String],
+        max_tokens: usize,
+    ) -> Self {
+        Self::with_tokenizer(
+            CompletionTokenizer::Qwen4(tokenizer),
+            Vec::new(),
+            stop_texts,
+            max_tokens,
+        )
+    }
+
+    fn with_tokenizer(
+        tokenizer: CompletionTokenizer<'a>,
+        controls: Vec<(u32, &'static str)>,
+        stop_texts: &'a [String],
+        max_tokens: usize,
+    ) -> Self {
+        let stream = tokenizer.stream();
         Self {
-            assets,
+            tokenizer,
             stop_texts,
             generated: Vec::with_capacity(max_tokens),
-            stream: (!assets.config.is_gemma4())
-                .then(|| assets.tokenizer.byte_level_decode_stream(true))
-                .flatten(),
+            stream,
             decoded: String::new(),
             stable_len: 0,
             max_stop_len: stop_texts.iter().map(String::len).max().unwrap_or(0),
             fallback_decodes: 0,
             degraded: false,
-            controls: completion_controls(assets),
+            controls,
             emitter: StreamingTextEmitter::default(),
             stopped: false,
         }
@@ -206,7 +294,7 @@ impl<'a> StreamingTextDetokenizer<'a> {
         let incremental = self.stream.is_some();
         if !incremental {
             self.fallback_decodes += 1;
-            let decoded = decode_with_controls(self.assets, &self.generated, &self.controls)?;
+            let decoded = self.tokenizer.decode(&self.generated, &self.controls)?;
             self.emitter.check_prefix(
                 strip_empty_think_streaming(&self.decoded),
                 strip_empty_think_streaming(&decoded),
@@ -216,7 +304,7 @@ impl<'a> StreamingTextDetokenizer<'a> {
             // ends with U+FFFD. Restarting without history is then exact:
             // no incomplete byte can change this prefix afterwards.
             if self.degraded && !self.decoded.ends_with('\u{FFFD}') {
-                self.stream = self.assets.tokenizer.byte_level_decode_stream(true);
+                self.stream = self.tokenizer.stream();
                 self.stable_len = self.decoded.len();
             }
         }

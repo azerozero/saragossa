@@ -2,7 +2,6 @@
 
 use std::path::Path;
 
-use saragossa::qwen_loader::qwen4_exp::Qwen4ExpConfig;
 use saragossa::InferError;
 
 use super::RunArgs;
@@ -11,16 +10,7 @@ use crate::CliResult;
 use crate::RuntimeKind;
 
 pub(super) fn is_model_dir(directory: &Path) -> saragossa::Result<bool> {
-    let path = directory.join("config.json");
-    let raw = std::fs::read(&path).map_err(|source| InferError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    let config: serde_json::Value =
-        serde_json::from_slice(&raw).map_err(|source| InferError::Json { path, source })?;
-    Ok(config["model_type"]
-        .as_str()
-        .is_some_and(Qwen4ExpConfig::supports_model_type))
+    saragossa::qwen4_generation::is_model_dir(directory)
 }
 
 pub(super) fn unsupported_flag(flag: &str) -> Option<(&'static str, bool)> {

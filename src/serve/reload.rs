@@ -223,6 +223,7 @@ fn reload(
         list
     };
     let models = validate_models(models, current_models)?;
+    super::qwen4::validate_engines(&models, args.engines).map_err(|e| e.to_string())?;
     let diff = diff_models(current_models, &models);
     READ_TIMEOUT_SECS.store(args.read_timeout.as_secs(), Ordering::Relaxed);
     MAX_TOKENS_CAP.store(args.max_tokens_cap, Ordering::Relaxed);

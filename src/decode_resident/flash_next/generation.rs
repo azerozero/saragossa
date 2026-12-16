@@ -43,6 +43,14 @@ impl FlashNextGenerator {
         self.session.capacity()
     }
 
+    /// Clears request history while retaining the weights and allocated buffers.
+    ///
+    /// # Errors
+    /// Propagates Metal failures while resetting the recurrent state.
+    pub fn reset(&mut self) -> Result<()> {
+        self.session.reset()
+    }
+
     /// Generates with the same EOS, stop-sequence and cancellation contract as
     /// `CausalDecoder::generate_greedy_streaming_with_options`. Only verified
     /// tokens reach `on_token`; a false return stops further callbacks.

@@ -44,6 +44,8 @@ use super::streaming::{
 use super::warmup;
 use crate::RuntimeKind;
 
+mod qwen4;
+
 /// Inference response ready to serialize as OpenAI.
 #[derive(Debug)]
 pub(super) struct ServedCompletion {
@@ -333,6 +335,11 @@ impl ServeState {
             .iter()
             .find(|slot| slot.id == request.model)
             .ok_or_else(|| ServeError::UnknownModel(request.model.clone()))?;
+        if slot.is_qwen4 {
+            self.validate_qwen4(request)?;
+            let tokenizer = saragossa::qwen4_tokenizer::Qwen4Tokenizer::from_dir(&slot.path)?;
+            return Ok(super::qwen4::encode_prompt(&tokenizer, request)?.len());
+        }
         if let Some(loaded) = &slot.loaded {
             return Ok(loaded.prompt_encoding(request)?.tokens.len());
         }
@@ -346,6 +353,9 @@ impl ServeState {
         &self,
         request: &ChatCompletionRequest,
     ) -> ServeResult<Option<super::tool_output::ToolOutputParser>> {
+        if self.validate_qwen4(request)? {
+            return Ok(None);
+        }
         let slot = self
             .models
             .iter()
@@ -396,7 +406,7 @@ impl ServeState {
             eprintln!(
                 "saragossa serve removed model={} loaded={}",
                 slot.id,
-                slot.loaded.is_some()
+                slot.is_occupied()
             );
         }
     }
@@ -413,6 +423,7 @@ impl ServeState {
             #[cfg(gpu_metal)]
             {
                 slot.olala = None;
+                slot.qwen4 = None;
             }
         }
         #[cfg(any(
@@ -445,6 +456,9 @@ impl ServeState {
     ) -> ServeResult<ServedCompletion> {
         let max_tokens_cap = self.max_tokens_cap();
         let max_tokens = request.validate(max_tokens_cap)?;
+        if self.validate_qwen4(&request)? {
+            return self.complete_qwen4(&request, max_tokens, &mut |_| Ok(()));
+        }
         if let Some(index) = self.olala_index(&request.model)? {
             return self.complete_olala(index, &request, max_tokens, &mut |_| Ok(()));
         }
@@ -476,6 +490,9 @@ impl ServeState {
     ) -> ServeResult<ServedCompletion> {
         let max_tokens_cap = self.max_tokens_cap();
         let max_tokens = request.validate(max_tokens_cap)?;
+        if self.validate_qwen4(&request)? {
+            return self.complete_qwen4(&request, max_tokens, &mut on_event);
+        }
         if let Some(index) = self.olala_index(&request.model)? {
             return self.complete_olala(index, &request, max_tokens, &mut on_event);
         }
@@ -511,6 +528,9 @@ impl ServeState {
         let Some(index) = self.models.iter().position(|slot| slot.id == model) else {
             return false;
         };
+        if self.models[index].is_qwen4 {
+            return false;
+        }
         self.ensure_loaded_index(index).is_ok()
             && self.models[index]
                 .loaded
@@ -637,6 +657,9 @@ impl ServeState {
         &mut self,
         request: &ChatCompletionRequest,
     ) -> ServeResult<Option<super::tool_output::ToolOutputParser>> {
+        if self.validate_qwen4(request)? {
+            return Ok(None);
+        }
         if self.is_olala_model(&request.model) {
             return Ok(Some(super::tool_output::ToolOutputParser::olala(
                 request.parallel_tool_calls(),
@@ -812,6 +835,9 @@ impl ServeState {
     fn ensure_loaded_index(&mut self, index: usize) -> ServeResult<()> {
         // NOTE: every LLM decoder call goes through here, loaded or not.
         self.assert_engine_thread();
+        if self.models[index].is_qwen4 {
+            return self.ensure_qwen4_loaded(index);
+        }
         if self.models[index].loaded.is_some() {
             return Ok(());
         }
@@ -853,6 +879,7 @@ impl ServeState {
             #[cfg(gpu_metal)]
             {
                 slot.olala = None;
+                slot.qwen4 = None;
             }
         }
         #[cfg(any(
@@ -970,6 +997,7 @@ impl ServeState {
         #[cfg(gpu_metal)]
         {
             self.models[index].olala = None;
+            self.models[index].qwen4 = None;
         }
         eprintln!("saragossa serve evicted model={id} reason=lru-memory");
         Some(id)
@@ -1022,6 +1050,10 @@ struct ModelSlot {
     /// Resident Olala session (family served outside `CausalDecoder`).
     #[cfg(gpu_metal)]
     olala: Option<Box<saragossa::olala_chat::OlalaChat>>,
+    /// Flash-Next weights and mutable session belong only to this engine.
+    #[cfg(gpu_metal)]
+    qwen4: Option<Box<super::qwen4::LoadedQwen4>>,
+    is_qwen4: bool,
     /// Olala family, read once from `config.json` when the slot is created.
     is_olala: bool,
     last_used: u64,
@@ -1037,16 +1069,19 @@ impl ModelSlot {
             loaded: None,
             #[cfg(gpu_metal)]
             olala: None,
+            #[cfg(gpu_metal)]
+            qwen4: None,
+            is_qwen4: super::qwen4::is_model_dir(&model.path),
             is_olala: saragossa::olala_chat::is_olala_model_dir(&model.path),
             last_used: 0,
             estimated_model_bytes: 0,
         }
     }
 
-    /// Weights present in memory: `CausalDecoder` or Olala session.
+    /// Weights present in memory: generic decoder or engine-owned session.
     fn is_occupied(&self) -> bool {
         #[cfg(gpu_metal)]
-        if self.olala.is_some() {
+        if self.olala.is_some() || self.qwen4.is_some() {
             return true;
         }
         self.loaded.is_some()
@@ -1581,11 +1616,7 @@ impl LoadedModel {
     ) -> ServeResult<ServedCompletion> {
         let prompt_tokens = prepared.tokens.len();
         let generated = tokens_to_u32(&output.tokens)?;
-        let decoded = strip_empty_think(super::streaming::decode_completion_tokens(
-            &self.llm.assets,
-            &generated,
-        )?);
-        let matched_stop = matched_text_stop(&decoded, &prepared.stop_texts);
+        let decoded = super::streaming::decode_completion_tokens(&self.llm.assets, &generated)?;
         // The root closure ends json_object even when it consumes the last token of
         // the budget: no extra step for EOS is then available. An NDJSON boundary
         // stays extendable.
@@ -1597,15 +1628,13 @@ impl LoadedModel {
             .token_constraint
             .as_ref()
             .is_some_and(|constraint| constraint.is_finished());
-        let finish_reason = if output.tokens.len() >= prepared.max_tokens
-            && matched_stop.is_none()
-            && !completed_json_object
-        {
-            "length"
-        } else {
-            "stop"
-        };
-        let content = strip_text_stops(decoded, &prepared.stop_texts);
+        let (content, finish_reason, matched_stop) = completion_text(
+            decoded,
+            &prepared.stop_texts,
+            output.tokens.len(),
+            prepared.max_tokens,
+            completed_json_object,
+        );
         eprintln!(
             "saragossa serve completion model={} prompt_tokens={} completion_tokens={} prefill_ms={} decode_ms={} total_ms={} reused_prefix_tokens={} prefix_cache={} decode_path={}{}{} footprint_bytes={} prefix_cache_bytes={}{}",
             self.id,
@@ -2307,6 +2336,29 @@ fn prefix_blocks_usable(flint: bool, resident_extend: bool) -> bool {
 fn strip_empty_think(text: String) -> String {
     text.strip_prefix(saragossa::QWEN_EMPTY_THINK_BLOCK)
         .map_or(text.clone(), ToString::to_string)
+}
+
+/// Common visible-text and finish-reason policy for every text generator.
+pub(super) fn completion_text(
+    decoded: String,
+    stop_texts: &[String],
+    generated_tokens: usize,
+    max_tokens: usize,
+    completed_json_object: bool,
+) -> (String, &'static str, Option<String>) {
+    let decoded = strip_empty_think(decoded);
+    let matched_stop = matched_text_stop(&decoded, stop_texts);
+    let finish_reason =
+        if generated_tokens >= max_tokens && matched_stop.is_none() && !completed_json_object {
+            "length"
+        } else {
+            "stop"
+        };
+    (
+        strip_text_stops(decoded, stop_texts),
+        finish_reason,
+        matched_stop,
+    )
 }
 
 fn strip_text_stops(text: String, stop_texts: &[String]) -> String {

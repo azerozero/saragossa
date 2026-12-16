@@ -73,6 +73,8 @@ pub(super) struct ServeArgs {
     pub(super) background_share: u8,
     /// Cap on the `/v1/responses` store in MiB (0: `store` ignored).
     pub(super) responses_store_mib: usize,
+    /// Explicit launch features unavailable to Flash-Next; checked before loading.
+    pub(super) qwen4_unsupported_option: Option<&'static str>,
 }
 
 /// Model exposed by `saragossa serve`.
@@ -191,6 +193,11 @@ impl ServeArgs {
             watts: profile.serve.power_watts,
         };
         let mut prefix_ssd = saragossa::runtime_flags::ServePrefixSsdOptions::from_env()?;
+        let mut qwen4_unsupported_option = profile
+            .serve
+            .prefix_cache_bytes
+            .filter(|&bytes| bytes > 0)
+            .map(|_| "prefix cache");
         // invariant: `Profile::validate` bounds `serve.engines` to 1..=16.
         // Validated after the CLI: `--engines` wins over an invalid environment value.
         let engines_env = saragossa::runtime_flags::env_var("SARAGOSSA_SERVE_ENGINES");
@@ -272,13 +279,16 @@ impl ServeArgs {
                         .map_err(|e| ServeError::args(e.to_string()))?;
                 }
                 "--prefix-cache-ssd-dir" => {
+                    qwen4_unsupported_option = Some("SSD caching");
                     prefix_ssd.directory =
                         Some(next_value(&mut iter, "--prefix-cache-ssd-dir")?.into())
                 }
                 "--prefix-cache-ssd-gib" => {
+                    qwen4_unsupported_option = Some("SSD caching");
                     prefix_ssd.gib = parse_positive_u64("--prefix-cache-ssd-gib", &mut iter)?
                 }
                 "--prefix-cache-ssd-priority-tokens" => {
+                    qwen4_unsupported_option = Some("SSD caching");
                     prefix_ssd.priority_tokens =
                         next_value(&mut iter, "--prefix-cache-ssd-priority-tokens")?
                             .parse()
@@ -376,6 +386,7 @@ impl ServeArgs {
                 models.push(config_from_entry(entry)?);
             }
         }
+        super::qwen4::validate_engines(&models, engines)?;
         prefix_ssd.bytes()?;
         if engines > 1 && prefix_ssd.directory.is_some() {
             // The SSD cache is a process singleton, shared by the engines.
@@ -421,6 +432,7 @@ impl ServeArgs {
             background_models,
             background_share,
             responses_store_mib,
+            qwen4_unsupported_option,
         })
     }
 

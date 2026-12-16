@@ -92,6 +92,9 @@ pub(super) struct ChatCompletionRequest {
     /// `logprobs: true`, as in OpenAI.
     #[serde(default)]
     pub(super) top_logprobs: Option<usize>,
+    /// Extensions retained for model-specific capability validation.
+    #[serde(flatten)]
+    pub(super) extensions: serde_json::Map<String, Value>,
 }
 
 /// Plafond OpenAI de `top_logprobs`.
@@ -584,6 +587,9 @@ pub(super) struct WireMessage {
     /// Tool calls of a past assistant turn.
     #[serde(default)]
     pub(super) tool_calls: Option<Vec<Box<RawValue>>>,
+    /// Legacy OpenAI function call, retained for capability rejection.
+    #[serde(default)]
+    pub(super) function_call: Option<Value>,
 }
 
 impl WireMessage {
