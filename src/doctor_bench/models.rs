@@ -238,12 +238,20 @@ pub(super) fn missing_artifacts(path: &Path, role: ModelRole) -> Vec<String> {
         .filter(|file| !path.join(file).is_file())
         .map(|file| format!("incomplete download: missing {file}"))
         .collect::<Vec<_>>();
-    if matches!(role, ModelRole::Llm | ModelRole::Whisper) {
+    if role == ModelRole::Llm {
         if let Ok(shards) = super::list_safetensors(path) {
             if !shards.iter().any(|shard| shard.is_file()) {
                 missing.push("incomplete download: missing *.safetensors".to_string());
             }
         }
+    }
+    #[cfg(feature = "stt")]
+    if role == ModelRole::Whisper {
+        let _ = record(
+            saragossa::whisper::whisper_weights_path(path),
+            "Whisper weights",
+            &mut missing,
+        );
     }
     let index = path.join("model.safetensors.index.json");
     if index.is_file() {

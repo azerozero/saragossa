@@ -176,6 +176,46 @@ fn named_whisper_uses_whisper_config_without_llm_fields() -> CliResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "stt")]
+#[test]
+fn whisper_requires_a_runtime_weights_filename() -> CliResult<()> {
+    let temp = tempfile::tempdir()?;
+    write_config(
+        temp.path(),
+        &json!({"model_type":"whisper", "d_model": 8,
+            "encoder_attention_heads":2, "encoder_layers":1,
+            "decoder_attention_heads":2, "decoder_layers":1,
+            "num_mel_bins":80, "max_target_positions":16, "vocab_size":32}),
+    )?;
+    write_tokenizer(temp.path())?;
+    let backup = temp.path().join("backup.safetensors");
+    write_shard(&backup, "model.encoder.conv1.weight")?;
+    for scope in [ModelScope::Named, ModelScope::Inventory] {
+        let summary = load_model_summary(temp.path(), scope)?;
+        let issues = if scope == ModelScope::Named {
+            &summary.validation_errors
+        } else {
+            assert!(summary.validation_errors.is_empty());
+            &summary.warnings
+        };
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert!(issues[0].starts_with("Whisper weights:"));
+        assert!(issues[0].contains("model.safetensors or weights.safetensors"));
+    }
+    for filename in ["model.safetensors", "weights.safetensors"] {
+        let weights = temp.path().join(filename);
+        std::fs::rename(&backup, &weights)?;
+        let summary = load_model_summary(temp.path(), ModelScope::Named)?;
+        assert!(
+            summary.validation_errors.is_empty(),
+            "{:?}",
+            summary.validation_errors
+        );
+        std::fs::rename(&weights, &backup)?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "embed")]
 #[test]
 fn named_embedder_uses_bert_config_without_llm_fields() -> CliResult<()> {

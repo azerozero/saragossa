@@ -148,6 +148,7 @@ impl DoctorReport {
             return;
         };
         let mut aggregate = 0_u64;
+        let mut aggregate_weights = 0_u64;
         let models = self
             .models
             .iter()
@@ -158,12 +159,27 @@ impl DoctorReport {
                 .weight_bytes
                 .saturating_add(model.kv_bytes_at_context.unwrap_or(0));
             aggregate = aggregate.saturating_add(bytes);
-            if bytes >= memory {
-                self.checks.push(Check::new(Status::Fail, format!("memory fit {}", model.path.display()), "Weights plus estimated context KV reach or exceed RAM; use a smaller model or context."));
+            aggregate_weights = aggregate_weights.saturating_add(model.weight_bytes);
+            if model.weight_bytes >= memory {
+                self.checks.push(Check::new(
+                    Status::Fail,
+                    format!("memory fit {}", model.path.display()),
+                    "Weights reach or exceed RAM; use a smaller model.",
+                ));
+            } else if bytes >= memory {
+                self.checks.push(Check::new(Status::Warn, format!("memory fit {}", model.path.display()), "Weights plus KV at the declared maximum context reach or exceed RAM; runtime usage depends on prompt and generation length."));
             }
         }
         if models.len() > 1 && aggregate >= memory {
-            self.checks.push(Check::new(Status::Fail, "aggregate memory fit", "Named models plus estimated context KV reach or exceed RAM; reduce simultaneously loaded models or context."));
+            if aggregate_weights >= memory {
+                self.checks.push(Check::new(
+                    Status::Fail,
+                    "aggregate memory fit",
+                    "Named model weights reach or exceed RAM; reduce simultaneously loaded models.",
+                ));
+            } else {
+                self.checks.push(Check::new(Status::Warn, "aggregate memory fit", "Named models plus KV at the declared maximum contexts reach or exceed RAM; runtime usage depends on prompt and generation length."));
+            }
         }
     }
 }
@@ -1051,7 +1067,7 @@ fn doctor_json(report: &DoctorReport) -> Value {
 fn model_json(model: &ModelSummary) -> Value {
     json!({
         "name": model.name,
-        "path": model.path,
+        "path": model.path.to_string_lossy(),
         "scope": model.scope.label(),
         "role": model.role.label(),
         "model_type": model.model_type,
@@ -1346,6 +1362,54 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_snapshots_serialize_with_both_json_options() -> CliResult<()> {
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = tempfile::tempdir()?;
+        let snapshot = temp
+            .path()
+            .join("models--org--repo/snapshots")
+            .join(std::ffi::OsString::from_vec(b"revision-\xff".to_vec()));
+        // NOTE: APFS rejects non-UTF8 names (EILSEQ); the case only exists on
+        // filesystems that store raw bytes, so the test is moot here.
+        if let Err(error) = std::fs::create_dir_all(&snapshot) {
+            if error.raw_os_error() == Some(92) {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+        for flags in [vec!["--json"], vec!["--format", "json"]] {
+            let args = DoctorArgs::parse(flags.into_iter().map(str::to_string))?
+                .expect("invariant: valid JSON arguments");
+            assert_eq!(args.format, OutputFormat::Json);
+            let mut report = report_fixture();
+            let targets = resolve_model_dirs(&args, Some(temp.path()), &mut report.checks);
+            let target = targets
+                .iter()
+                .find(|target| target.path == snapshot)
+                .expect("invariant: snapshot fixture discovered");
+            assert_eq!(target.scope, ModelScope::Inventory);
+            report.add_model(target);
+            let value: Value = serde_json::from_str(&doctor_json(&report).to_string())?;
+            assert_eq!(
+                value["models"][0]["path"],
+                snapshot.to_string_lossy().as_ref()
+            );
+            assert_eq!(value["ok"], true);
+            assert!(report
+                .checks
+                .iter()
+                .any(|check| check.status == Status::Warn));
+            assert_eq!(
+                crate::cli_exit_code(&report.outcome()),
+                std::process::ExitCode::SUCCESS
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn report_and_cli_exit_codes_agree_for_pass_warning_and_failure() -> CliResult<()> {
         let mut report = report_fixture();
@@ -1488,6 +1552,42 @@ mod tests {
             crate::cli_exit_code(&report.outcome()),
             std::process::ExitCode::from(2)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn maximum_context_memory_estimates_only_warn() -> CliResult<()> {
+        let temp = tempfile::tempdir()?;
+        std::fs::write(
+            temp.path().join("config.json"),
+            br#"{"model_type":"qwen3"}"#,
+        )?;
+        let gib = 1024 * 1024 * 1024;
+        for kv_bytes in [8 * gib, 32 * gib] {
+            let mut report = report_fixture();
+            for _ in 0..2 {
+                let mut model = load_model_summary(temp.path(), ModelScope::Named)?;
+                model.weight_bytes = 2 * gib;
+                model.context = Some(128 * 1024);
+                model.kv_bytes_at_context = Some(kv_bytes);
+                report.models.push(model);
+            }
+            report.check_memory_fit();
+            let warnings = report
+                .checks
+                .iter()
+                .filter(|check| check.status == Status::Warn)
+                .collect::<Vec<_>>();
+            assert_eq!(warnings.len(), if kv_bytes == 8 * gib { 1 } else { 3 });
+            assert!(warnings
+                .iter()
+                .any(|check| check.name == "aggregate memory fit"));
+            assert_eq!(doctor_json(&report)["ok"], true);
+            assert_eq!(
+                crate::cli_exit_code(&report.outcome()),
+                std::process::ExitCode::SUCCESS
+            );
+        }
         Ok(())
     }
 
