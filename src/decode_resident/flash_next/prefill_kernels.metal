@@ -134,36 +134,6 @@ kernel void flash_next_hc_norm_mirror_rows_f32(
     }
 }
 
-// One SIMD group per row, four rows per threadgroup. Each lane reuses its
-// input across all four outputs; the row tail is uniform within each SIMD.
-// Write [rows,4,16] directly: full dot product followed by fifteen zeros.
-kernel void flash_next_hc_inject_n4_bf16(
-    device const bfloat* x [[buffer(0)]],
-    device const bfloat* w [[buffer(1)]],
-    device float* partial [[buffer(2)]],
-    constant uint& rows [[buffer(3)]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd [[simdgroup_index_in_threadgroup]],
-    uint tg [[threadgroup_position_in_grid]]
-) {
-    const uint row = tg * 4u + simd;
-    if (row >= rows) return;
-    float4 acc = float4(0.0f);
-    for (uint k = lane; k < 8192u; k += 32u) {
-        const float v = float(x[row * 8192u + k]);
-        acc.x += v * float(w[k]);
-        acc.y += v * float(w[8192u + k]);
-        acc.z += v * float(w[16384u + k]);
-        acc.w += v * float(w[24576u + k]);
-    }
-    for (uint s = 0u; s < 4u; ++s) {
-        const float product = simd_sum(acc[s]);
-        if (lane < 16u) {
-            partial[(row * 4u + s) * 16u + lane] = lane == 0u ? product : 0.0f;
-        }
-    }
-}
-
 // Row gate twin: same 256-thread tree and scalar nonlinearities as the scan.
 kernel void flash_next_ple_gate_rows_f32(
     device const float* key [[buffer(0)]],

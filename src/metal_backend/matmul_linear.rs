@@ -57,11 +57,6 @@ impl<'a> LinearNaxInput<'a> {
         }
         prepared
     }
-
-    /// Valid until this site's input or the shared conversion scratch changes.
-    pub(crate) fn bf16(&self) -> Option<&BufferRef> {
-        self.bf16.as_deref()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

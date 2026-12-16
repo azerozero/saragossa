@@ -136,21 +136,14 @@ pub(crate) fn qwen4_hc_bf16_mirror() -> bool {
     qwen4_hc_flag(0, "SARAGOSSA_QWEN4_HC_BF16_MIRROR", &ENABLED)
 }
 
-/// Project the four HC injection outputs directly into the partials ABI.
-#[cfg(gpu_metal)]
-pub(crate) fn qwen4_hc_inject_n4() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_hc_flag(1, "SARAGOSSA_QWEN4_HC_INJECT_N4", &ENABLED)
-}
-
 #[cfg(all(test, gpu_metal))]
 thread_local! {
-    static QWEN4_HC_TEST_OVERRIDE: Cell<Option<[bool; 2]>> = const { Cell::new(None) };
+    static QWEN4_HC_TEST_OVERRIDE: Cell<Option<[bool; 1]>> = const { Cell::new(None) };
 }
 
 #[cfg(all(test, gpu_metal))]
-pub(crate) fn with_qwen4_hc_flags<R>(flags: [bool; 2], run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<[bool; 2]>);
+pub(crate) fn with_qwen4_hc_flags<R>(flags: [bool; 1], run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[bool; 1]>);
     impl Drop for Restore {
         fn drop(&mut self) {
             QWEN4_HC_TEST_OVERRIDE.with(|slot| slot.set(self.0));

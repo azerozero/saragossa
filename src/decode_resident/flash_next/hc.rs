@@ -425,47 +425,6 @@ pub(crate) fn encode_hc_norm_rows(
     Ok(())
 }
 
-/// Fixed K=8192, N=4 bf16 injection. Declines without encoding when a buffer
-/// span or SIMD geometry is unsupported. Policy belongs to the FAST caller.
-pub(crate) fn encode_hc_inject_n4(
-    kernels: &FlashNextKernels,
-    encoder: &ComputeCommandEncoderRef,
-    input: &BufferRef,
-    weight: &BufferRef,
-    partial: &BufferRef,
-    rows: usize,
-) -> Result<bool> {
-    let Ok(fast) = kernels.fast_prefill() else {
-        return Ok(false);
-    };
-    let pipeline = &fast.hc_inject_n4;
-    let Some(elements) = rows.checked_mul(8192).filter(|&n| n <= u32::MAX as usize) else {
-        return Ok(false);
-    };
-    if rows == 0
-        || input.length() < elements as u64 * 2
-        || weight.length() < 4 * 8192 * 2
-        || partial.length() < rows as u64 * 4 * INJECT_CHUNKS as u64 * 4
-        || pipeline.thread_execution_width() != 32
-        || pipeline.max_total_threads_per_threadgroup() < 128
-    {
-        return Ok(false);
-    }
-    encoder.set_compute_pipeline_state(pipeline);
-    encoder.set_buffer(0, Some(input), 0);
-    encoder.set_buffer(1, Some(weight), 0);
-    encoder.set_buffer(2, Some(partial), 0);
-    set_value(encoder, 3, &(rows as u32));
-    crate::metal_backend::trace_dispatch_path("hc_inject_n4_bf16", rows, 4, 8192);
-    crate::metal_backend::profile_dispatch();
-    encoder.dispatch_thread_groups(
-        MTLSize::new(rows.div_ceil(4) as u64, 1, 1),
-        MTLSize::new(128, 1, 1),
-    );
-    post_dispatch_barrier(encoder);
-    Ok(true)
-}
-
 /// [`encode_hc_mix_rows`] on contiguous rows: `h` is `[rows, width]`, `x`
 /// `[rows, hidden]`. One dispatch per phase for all rows with the row twins of
 /// the single-row kernels (same inline bodies). By default, the u8 Down shares
@@ -686,28 +645,9 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
         }
     };
     if let Some(inject) = &weights.inject {
-        // Keep short rows on their existing f32 fallback. N=4 replaces only
-        // the bf16 FAST site and can reuse either the mirror or down's cast.
-        let injected = if fast_norm_ready.is_some()
-            && crate::runtime_flags::qwen4_hc_inject_n4()
-            && !crate::metal_backend::verify_strict_active()
-            && rows >= 32
-            && dims.hidden == 2048
-            && dims.hc == 4
-            && dims.lowrank >= dims.hc
-        {
-            match (normed.bf16(), weights.inject_bf16.as_ref()) {
-                (Some(input), Some(weight)) => {
-                    encode_hc_inject_n4(kernels, encoder, input, weight, &scratch.inject, rows)?
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
         // NOTE: Low is not live until SiLU below. Reuse it for [rows,hc]
         // injection outputs, then restore the partial-sum ABI for combine.
-        let projected = if !injected && fast && dims.lowrank >= dims.hc {
+        let projected = if fast && dims.lowrank >= dims.hc {
             match weights.inject_linear(dims) {
                 Some(weight) => executor.encode_linear_by_quant_shape_prepared(
                     encoder,
@@ -727,7 +667,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
             encoder.set_buffer(1, Some(&scratch.inject), 0);
             set_value(encoder, 2, &[(rows * dims.hc) as u32, INJECT_CHUNKS as u32]);
             dispatch_1d(encoder, rows * dims.hc * INJECT_CHUNKS);
-        } else if !injected {
+        } else {
             encoder.set_compute_pipeline_state(&kernels.hc_inject_partial_rows);
             encoder.set_buffer(0, Some(&scratch.normed), 0);
             encoder.set_buffer(1, Some(inject), 0);
