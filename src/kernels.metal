@@ -327,6 +327,41 @@ kernel void dense_qmv_fast_f32(
     }
 }
 
+// Card 43 D: widen only the output grid, never split K. Each lane retains
+// dense_qmv_fast_f32's 16-term block accumulator, block sum and simd_sum.
+kernel void qwen4_dec_router_wide_f32(
+    device const float* lhs [[buffer(0)]],
+    device const float* rhs [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant uint3& dims [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    const uint out_dim = dims.y;
+    const uint in_dim = dims.z;
+    if (row >= out_dim) {
+        return;
+    }
+    const device float* x = lhs + lane;
+    const device float* w = rhs + row * in_dim + lane;
+    float result = 0.0f;
+    for (uint k = 0u; k < in_dim; k += 512u) {
+        float xt[16];
+        for (uint i = 0u; i < 16u; ++i) {
+            xt[i] = x[k + i * 32u];
+        }
+        float accum = 0.0f;
+        for (uint i = 0u; i < 16u; ++i) {
+            accum += xt[i] * w[k + i * 32u];
+        }
+        result += accum;
+    }
+    const float reduced = simd_sum(result);
+    if (lane == 0u) {
+        out[row] = reduced;
+    }
+}
+
 // Tiled dense GEMM `out[batch,out_dim] = lhs[batch,in_dim] · rhs[out_dim,in_dim]^T`.
 // The qmv kernel (`dense_matmul_rhs_t_f32`) rereads the weight row for EACH
 // batch row, so it is memory-bound for batch≫1 (Whisper encoder: ~7.5 TB of
@@ -2536,6 +2571,112 @@ kernel void affine_qmv_fast_aligned_u8_gs128_f32(
             out[tile.x * out_dim + row_base + row] = reduced;
         }
     }
+}
+
+// Card 43 A: vector memory transactions, with the original lane assignment.
+// Each lane loads four adjacent packed words, then shuffles them back to
+// lane + word*32. No dot(), bf16 dequantization or reassociation is introduced.
+// Host guards guarantee K%512 == 0, N%8 == 0 and a 16-byte packed offset.
+static inline void qwen4_dec_shared_vec_qmv(
+    device const float* lhs,
+    device const uint* packed,
+    device const bfloat* scales,
+    device const bfloat* biases,
+    device float* out,
+    uint4 dims,
+    uint simd_gid,
+    uint lane,
+    uint tile
+) {
+    const uint in_dim = dims.y;
+    const uint packed_cols = dims.z;
+    const uint groups = dims.w;
+    const uint row_base = tile * 8u + simd_gid * 4u;
+    const device uint* ws = packed + row_base * packed_cols;
+    const device bfloat* scale_base = scales + row_base * groups;
+    const device bfloat* bias_base = biases + row_base * groups;
+    const device float* x = lhs + lane * 4u;
+    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint k = 0u; k < in_dim; k += 512u) {
+        float xt[16];
+        for (uint word = 0u; word < 4u; ++word) {
+            const float4 v = *((const device float4*)(x + word * 128u));
+            const uint base = word * 4u;
+            xt[base] = v.x;
+            xt[base + 1u] = v.y;
+            xt[base + 2u] = v.z;
+            xt[base + 3u] = v.w;
+        }
+        for (uint row = 0u; row < 4u; ++row) {
+            const uint4 words = ((const device uint4*)(ws + row * packed_cols))[lane];
+            float accum = 0.0f;
+            for (uint word = 0u; word < 4u; ++word) {
+                const uint source_lane = lane / 4u + word * 8u;
+                const uint4 shuffled = uint4(
+                    simd_shuffle(words.x, source_lane), simd_shuffle(words.y, source_lane),
+                    simd_shuffle(words.z, source_lane), simd_shuffle(words.w, source_lane));
+                const uint packed_word = shuffled[lane % 4u];
+                const uint group = (lane + word * 32u) / 32u;
+                const float scale = scale_base[row * groups + group];
+                const float bias = bias_base[row * groups + group];
+                const uint base = word * 4u;
+                accum += xt[base] * ((float(packed_word & 0x000000ffu) * scale) + bias);
+                accum += xt[base + 1u] * ((float((packed_word >> 8u) & 0x000000ffu) * scale) + bias);
+                accum += xt[base + 2u] * ((float((packed_word >> 16u) & 0x000000ffu) * scale) + bias);
+                accum += xt[base + 3u] * ((float((packed_word >> 24u) & 0x000000ffu) * scale) + bias);
+            }
+            result[row] += accum;
+        }
+        ws += 128u;
+        scale_base += 4u;
+        bias_base += 4u;
+        x += 512u;
+    }
+    for (uint row = 0u; row < 4u; ++row) {
+        const float reduced = simd_sum(result[row]);
+        if (lane == 0u) {
+            out[row_base + row] = reduced;
+        }
+    }
+}
+
+kernel void qwen4_dec_shared_vec_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* packed [[buffer(1)]],
+    device const bfloat* scales [[buffer(2)]],
+    device const bfloat* biases [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 tile [[threadgroup_position_in_grid]]
+) {
+    qwen4_dec_shared_vec_qmv(lhs, packed, scales, biases, out, dims, simd_gid, lane, tile.y);
+}
+
+// Gate and up share a dispatch (grid.z), retaining their separate f32 stores
+// before the existing SwiGLU. No dependent phase is scheduled concurrently.
+kernel void qwen4_dec_shared_gate_up_vec_f32(
+    device const float* lhs [[buffer(0)]],
+    device const uint* gate_packed [[buffer(1)]],
+    device const bfloat* gate_scales [[buffer(2)]],
+    device const bfloat* gate_biases [[buffer(3)]],
+    device float* gate_out [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    device const uint* up_packed [[buffer(6)]],
+    device const bfloat* up_scales [[buffer(7)]],
+    device const bfloat* up_biases [[buffer(8)]],
+    device float* up_out [[buffer(9)]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tile [[threadgroup_position_in_grid]]
+) {
+    qwen4_dec_shared_vec_qmv(lhs,
+        tile.z == 0u ? gate_packed : up_packed,
+        tile.z == 0u ? gate_scales : up_scales,
+        tile.z == 0u ? gate_biases : up_biases,
+        tile.z == 0u ? gate_out : up_out,
+        dims, simd_gid, lane, tile.y);
 }
 
 kernel void affine_qmv_fast_aligned_u8_gs64_dot4_f32(
@@ -9221,6 +9362,32 @@ kernel void weighted_sum_topk_f32(
     out[gid] = acc;
 }
 
+// Card 43 C: the volatile f32 retains the former device-store rounding
+// boundary. The slot loop and the sigmoid expression match both old kernels;
+// contraction within either expression retains the library's existing policy.
+kernel void qwen4_dec_combine_f32(
+    device const float* src [[buffer(0)]],
+    device const float* scores [[buffer(1)]],
+    device const float* shared [[buffer(2)]],
+    device const float* gate [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant uint2& dims [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint topk = dims.x;
+    const uint out_dim = dims.y;
+    if (gid >= out_dim) {
+        return;
+    }
+    float acc = 0.0f;
+    for (uint slot = 0; slot < topk; ++slot) {
+        acc += src[(slot * out_dim) + gid] * scores[slot];
+    }
+    volatile float routed = acc;
+    const float scale = 1.0f / (1.0f + fast::exp(-gate[0]));
+    out[gid] = routed + shared[gid] * scale;
+}
+
 kernel void scale_topk_scores_f32(
     device const uint* indices [[buffer(0)]],
     device float* scores [[buffer(1)]],
@@ -11908,6 +12075,76 @@ kernel void topk_softmax_wide_f32(
         denom = max(denom, 1.0e-20f);
         for (uint slot = 0u; slot < topk; ++slot) {
             // An empty slot must never become an out-of-bounds gather index.
+            indices[slot] = (chosen_indices[slot] < count) ? chosen_indices[slot] : 0u;
+            scores[slot] = (chosen_indices[slot] < count) ? exp(chosen_values[slot] - max_value) / denom : 0.0f;
+        }
+    }
+}
+
+// Card 43 B: eight parallel argmax selections, one logit per thread. Keep
+// the insertion kernel's sentinel and comparator, including rejection of NaN
+// and -infinity, signed-zero ties and valid -FLT_MAX values. Softmax stays
+// serial in sorted slot order, with exactly the original f32 expressions.
+kernel void qwen4_dec_topk8_par_f32(
+    device const float* logits [[buffer(0)]],
+    device uint* indices [[buffer(1)]],
+    device float* scores [[buffer(2)]],
+    constant uint2& dims [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]
+) {
+    const uint count = dims.x;
+    if (count != 256u || dims.y != 8u) {
+        return;
+    }
+    threadgroup float tg_values[8];
+    threadgroup uint tg_indices[8];
+    threadgroup float chosen_values[8];
+    threadgroup uint chosen_indices[8];
+    float mine = -3.402823466e38f;
+    uint mine_index = 0xffffffffu;
+    const float value = logits[tid];
+    if (topk_better(value, tid, mine, mine_index)) {
+        mine = value;
+        mine_index = tid;
+    }
+    for (uint slot = 0u; slot < 8u; ++slot) {
+        float best = mine;
+        uint best_index = mine_index;
+        for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+            topk_wide_pick(best, best_index, simd_shuffle_down(best, offset), simd_shuffle_down(best_index, offset));
+        }
+        if (lane == 0u) {
+            tg_values[simd] = best;
+            tg_indices[simd] = best_index;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0u) {
+            float v = lane < 8u ? tg_values[lane] : -3.402823466e38f;
+            uint i = lane < 8u ? tg_indices[lane] : 0xffffffffu;
+            for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+                topk_wide_pick(v, i, simd_shuffle_down(v, offset), simd_shuffle_down(i, offset));
+            }
+            if (lane == 0u) {
+                chosen_values[slot] = v;
+                chosen_indices[slot] = i;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (mine_index != 0xffffffffu && mine_index == chosen_indices[slot]) {
+            mine = -3.402823466e38f;
+            mine_index = 0xffffffffu;
+        }
+    }
+    if (tid == 0u) {
+        const float max_value = chosen_values[0];
+        float denom = 0.0f;
+        for (uint slot = 0u; slot < 8u; ++slot) {
+            denom += (chosen_indices[slot] < count) ? exp(chosen_values[slot] - max_value) : 0.0f;
+        }
+        denom = max(denom, 1.0e-20f);
+        for (uint slot = 0u; slot < 8u; ++slot) {
             indices[slot] = (chosen_indices[slot] < count) ? chosen_indices[slot] : 0u;
             scores[slot] = (chosen_indices[slot] < count) ? exp(chosen_values[slot] - max_value) / denom : 0.0f;
         }

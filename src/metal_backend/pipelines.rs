@@ -416,6 +416,12 @@ impl MetalExecutor {
         let dense_qmv_rhs_bf16_stage_f32 =
             pipeline(&library, &device, "dense_qmv_rhs_bf16_stage_f32")?;
         let dense_qmv_fast_f32 = pipeline(&library, &device, "dense_qmv_fast_f32")?;
+        let qwen4_dec_router_wide_f32 = pipeline(&library, &device, "qwen4_dec_router_wide_f32")?;
+        let qwen4_dec_shared_vec_f32 = pipeline(&library, &device, "qwen4_dec_shared_vec_f32")?;
+        let qwen4_dec_shared_gate_up_vec_f32 =
+            pipeline(&library, &device, "qwen4_dec_shared_gate_up_vec_f32")?;
+        let qwen4_dec_topk8_par_f32 = pipeline(&library, &device, "qwen4_dec_topk8_par_f32")?;
+        let qwen4_dec_combine_f32 = pipeline(&library, &device, "qwen4_dec_combine_f32")?;
         let dense_gemm_rhs_t_f32 = pipeline(&library, &device, "dense_gemm_rhs_t_f32")?;
         let affine_matmul_rhs_t_u32_f32 =
             pipeline(&library, &device, "affine_matmul_rhs_t_u32_f32")?;
@@ -1017,6 +1023,11 @@ impl MetalExecutor {
             dense_qmv_rhs_bf16_f32,
             dense_qmv_rhs_bf16_stage_f32,
             dense_qmv_fast_f32,
+            qwen4_dec_router_wide_f32,
+            qwen4_dec_shared_vec_f32,
+            qwen4_dec_shared_gate_up_vec_f32,
+            qwen4_dec_topk8_par_f32,
+            qwen4_dec_combine_f32,
             dense_gemm_rhs_t_f32,
             affine_matmul_rhs_t_u32_f32,
             affine_qmv_fast_u4_gs64_f32,

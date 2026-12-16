@@ -2,6 +2,18 @@
 
 use super::*;
 
+impl MoeSharedBufferEncodeContext<'_> {
+    /// Restrict the decode-only dispatches to the Qwen4-35B shared MoE shape.
+    fn is_qwen4_decode_shape(&self) -> bool {
+        self.in_dim == 2048
+            && self.shape.out_dim == 2048
+            && self.shape.expert_count == 256
+            && self.shape.inter_dim == 512
+            && self.shape.shared_inter_dim == 512
+            && self.top_k == 8
+    }
+}
+
 impl MetalExecutor {
     /// Encodes the shared expert from the unresolved linear weights.
     ///
@@ -121,15 +133,26 @@ impl MetalExecutor {
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_, '_>,
     ) -> Result<()> {
-        let router_out_dim = self.encode_matmul_weight_buffers(
-            context.encoder,
-            context.input_buffer,
-            1,
-            context.in_dim,
-            &context.weights.router,
-            &context.scratch.router,
-            false,
-        )?;
+        let router_out_dim = if context.is_qwen4_decode_shape()
+            && self.encode_qwen4_dec_router(
+                context.encoder,
+                context.input_buffer,
+                &context.weights.router,
+                &context.scratch.router,
+                context.in_dim,
+            )? {
+            context.shape.expert_count
+        } else {
+            self.encode_matmul_weight_buffers(
+                context.encoder,
+                context.input_buffer,
+                1,
+                context.in_dim,
+                &context.weights.router,
+                &context.scratch.router,
+                false,
+            )?
+        };
         if router_out_dim != context.shape.expert_count {
             return Err(InferError::Dimension(format!(
                 "MoE router shared outputs {router_out_dim}, expected {}",
@@ -348,6 +371,27 @@ impl MetalExecutor {
                 )));
             }
         }
+        // Keep explicit legacy fusion profiles. The default gs128 path joins
+        // only gate/up projections, so the caller still runs and barriers SwiGLU.
+        if context.is_qwen4_decode_shape()
+            && !shared_gate_qmv_fused
+            && !fused_shared_with_gate
+            && !self.can_fuse_shared_gate_up_buffers(
+                &context.weights.shared_gate_proj,
+                &context.weights.shared_up_proj,
+            )
+            && self.encode_qwen4_dec_shared_vec(
+                context.encoder,
+                context.input_buffer,
+                &context.weights.shared_gate_proj,
+                &context.scratch.shared_proj_gate,
+                Some((&context.weights.shared_up_proj, &context.scratch.shared_up)),
+                context.in_dim,
+                context.shape.shared_inter_dim,
+            )?
+        {
+            return Ok(false);
+        }
         let fused_shared = !shared_gate_qmv_fused
             && (fused_shared_with_gate
                 || (self.can_fuse_shared_gate_up_buffers(
@@ -469,6 +513,19 @@ impl MetalExecutor {
         &self,
         context: &MoeSharedBufferEncodeContext<'_, '_>,
     ) -> Result<()> {
+        if context.is_qwen4_decode_shape()
+            && self.encode_qwen4_dec_shared_vec(
+                context.encoder,
+                &context.scratch.shared_hidden,
+                &context.weights.shared_down_proj,
+                &context.scratch.shared_down,
+                None,
+                context.shape.shared_inter_dim,
+                context.shape.out_dim,
+            )?
+        {
+            return Ok(());
+        }
         let projected_shared_down_dim = self.encode_matmul_weight_buffers(
             context.encoder,
             &context.scratch.shared_hidden,
@@ -509,6 +566,20 @@ impl MetalExecutor {
                 context.shape.out_dim,
             ),
             None => {
+                if context.is_qwen4_decode_shape()
+                    && self.encode_qwen4_dec_combine(
+                        context.encoder,
+                        &context.scratch.down,
+                        &context.scratch.scores,
+                        &context.scratch.shared_down,
+                        &context.scratch.shared_gate,
+                        context.output_buffer,
+                        context.top_k,
+                        context.shape.out_dim,
+                    )?
+                {
+                    return Ok(());
+                }
                 self.encode_weighted_sum_topk(
                     context.encoder,
                     context.owned_buffers,

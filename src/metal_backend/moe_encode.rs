@@ -788,6 +788,33 @@ impl MetalExecutor {
         self.dispatch_1d(encoder, &self.weighted_sum_topk_f32, out_dim)
     }
 
+    /// No-residual single-row combine with the old weighted-sum store rounding.
+    pub(super) fn encode_qwen4_dec_combine(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        src: &BufferRef,
+        scores: &BufferRef,
+        shared: &BufferRef,
+        gate: &BufferRef,
+        output: &BufferRef,
+        topk: usize,
+        out_dim: usize,
+    ) -> Result<bool> {
+        if !crate::runtime_flags::qwen4_dec_combine_fused() || (topk, out_dim) != (8, 2048) {
+            return Ok(false);
+        }
+        encoder.set_compute_pipeline_state(&self.qwen4_dec_combine_f32);
+        encoder.set_buffer(0, Some(src), 0);
+        encoder.set_buffer(1, Some(scores), 0);
+        encoder.set_buffer(2, Some(shared), 0);
+        encoder.set_buffer(3, Some(gate), 0);
+        encoder.set_buffer(4, Some(output), 0);
+        set_u32_bytes(encoder, 5, &[8, 2048], "decode combine dims")?;
+        trace_dispatch_path("qwen4_dec_combine_f32", 1, out_dim, topk);
+        self.dispatch_1d(encoder, &self.qwen4_dec_combine_f32, out_dim)?;
+        Ok(true)
+    }
+
     /// Applies the scale of the selected expert to each top-k score.
     ///
     /// # Errors
@@ -1133,6 +1160,13 @@ impl MetalExecutor {
         ];
         let parallel = topk_parallel_enabled();
         let fast_topk8 = topk8_fast_enabled() && count == 256 && topk == 8;
+        let decode_parallel = fast_topk8
+            && crate::runtime_flags::qwen4_dec_topk_par()
+            && self.qwen4_dec_topk8_par_f32.thread_execution_width() == 32
+            && self
+                .qwen4_dec_topk8_par_f32
+                .max_total_threads_per_threadgroup()
+                >= 256;
         // Beyond 256 experts, one thread per logit: the 32-thread parallel kernel
         // sweeps the logits serially (47 µs at 512 / top-10).
         let wide = topk_wide_enabled()
@@ -1158,7 +1192,9 @@ impl MetalExecutor {
             post_dispatch_barrier(encoder);
             return Ok(());
         }
-        let (pipeline, kernel_name) = if fast_topk8 {
+        let (pipeline, kernel_name) = if decode_parallel {
+            (&self.qwen4_dec_topk8_par_f32, "qwen4_dec_topk8_par_f32")
+        } else if fast_topk8 {
             (&self.topk8_softmax_256_f32, "topk8_softmax_256_f32")
         } else if parallel {
             (&self.topk_softmax_f32, "topk_softmax_f32")
@@ -1175,7 +1211,15 @@ impl MetalExecutor {
         if fast_topk8 || parallel {
             encoder.dispatch_thread_groups(
                 MTLSize::new(1, 1, 1),
-                MTLSize::new(TOPK_SOFTMAX_TG_WIDTH, 1, 1),
+                MTLSize::new(
+                    if decode_parallel {
+                        256
+                    } else {
+                        TOPK_SOFTMAX_TG_WIDTH
+                    },
+                    1,
+                    1,
+                ),
             );
         } else {
             let width = pipeline.thread_execution_width().max(1);

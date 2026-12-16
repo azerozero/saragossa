@@ -3,11 +3,193 @@
 use super::matmul_select::AffineMatmulKernel;
 use super::*;
 
+/// A checked vector-load view of one Qwen4 shared projection.
+struct DecodeSharedU8<'a> {
+    packed: &'a BufferRef,
+    packed_offset: NSUInteger,
+    scales: &'a BufferRef,
+    scales_offset: NSUInteger,
+    biases: &'a BufferRef,
+    biases_offset: NSUInteger,
+}
+
+impl<'a> DecodeSharedU8<'a> {
+    fn new(weight: &'a MetalLinearWeightBuffers, n: usize, k: usize) -> Option<Self> {
+        let MetalLinearWeightBuffers::AffineQuantized {
+            packed,
+            packed_offset,
+            scales,
+            scales_offset,
+            biases,
+            biases_offset,
+            out_dim,
+            in_dim,
+            packed_cols,
+            group_size,
+            bits,
+            groups,
+        } = weight
+        else {
+            return None;
+        };
+        if (*out_dim, *in_dim, *bits, *group_size, *packed_cols, *groups)
+            != (n, k, 8, 128, k / 4, k / 128)
+            || !packed_offset.is_multiple_of(16)
+            || !scales_offset.is_multiple_of(2)
+            || !biases_offset.is_multiple_of(2)
+            || packed.length().checked_sub(*packed_offset)? < (n * k) as u64
+            || scales.length().checked_sub(*scales_offset)? < (n * k / 128 * 2) as u64
+            || biases.length().checked_sub(*biases_offset)? < (n * k / 128 * 2) as u64
+        {
+            return None;
+        }
+        Some(Self {
+            packed,
+            packed_offset: *packed_offset,
+            scales,
+            scales_offset: *scales_offset,
+            biases,
+            biases_offset: *biases_offset,
+        })
+    }
+
+    fn bind(&self, encoder: &ComputeCommandEncoderRef, base: NSUInteger) {
+        encoder.set_buffer(base, Some(self.packed), self.packed_offset);
+        encoder.set_buffer(base + 1, Some(self.scales), self.scales_offset);
+        encoder.set_buffer(base + 2, Some(self.biases), self.biases_offset);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Metal dispatch: buffers, dimensions and quantized parameters stay explicit"
 )]
 impl MetalExecutor {
+    /// Single-row router only; a false return leaves the encoder untouched.
+    pub(super) fn encode_qwen4_dec_router(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        in_dim: usize,
+    ) -> Result<bool> {
+        let MetalLinearWeightBuffers::Dense {
+            rhs,
+            out_dim: 256,
+            in_dim: 2048,
+            ..
+        } = weight
+        else {
+            return Ok(false);
+        };
+        if in_dim != 2048
+            || !crate::runtime_flags::qwen4_dec_router_wide()
+            || !can_use_dense_qmv_fast(1, in_dim, 256)
+        {
+            return Ok(false);
+        }
+        encoder.set_compute_pipeline_state(&self.qwen4_dec_router_wide_f32);
+        encoder.set_buffer(0, Some(input), 0);
+        encoder.set_buffer(1, Some(rhs), 0);
+        encoder.set_buffer(2, Some(output), 0);
+        set_u32_bytes(encoder, 3, &[1, 256, 2048], "decode router dims")?;
+        profile_dispatch_shape(DispatchProfileShape::matmul(
+            "qwen4_dec_router_wide_f32",
+            1,
+            2048,
+            256,
+            0,
+            32,
+        ));
+        trace_dispatch_path("qwen4_dec_router_wide_f32", 1, 256, 2048);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(MTLSize::new(256, 1, 1), MTLSize::new(32, 1, 1));
+        post_dispatch_barrier_buffer(encoder, output);
+        Ok(true)
+    }
+
+    /// Vector gs128 QMV, optionally joining gate and up in grid.z. Separate
+    /// f32 outputs preserve the rounding boundary before the existing SwiGLU.
+    /// Only the resident single-row shared phases call this entry point.
+    pub(super) fn encode_qwen4_dec_shared_vec(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        up: Option<(&MetalLinearWeightBuffers, &BufferRef)>,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> Result<bool> {
+        if !crate::runtime_flags::qwen4_dec_shared_vec()
+            || !matches!((out_dim, in_dim), (512, 2048) | (2048, 512))
+            || (up.is_some() && out_dim != 512)
+            || self.kernel_profile.qmv_u8_dot4
+            || self.kernel_profile.qmv_u8_tg128
+            || self.kernel_profile.qmv_u8_tg256
+            || self.select_resident_affine_matmul_kernel(1, in_dim, out_dim, 128, 8, false)
+                != AffineMatmulKernel::FastQmvU8
+        {
+            return Ok(false);
+        }
+        let Some(view) = DecodeSharedU8::new(weight, out_dim, in_dim) else {
+            return Ok(false);
+        };
+        let up_view = if let Some((weight, output)) = up {
+            let Some(view) = DecodeSharedU8::new(weight, out_dim, in_dim) else {
+                return Ok(false);
+            };
+            Some((view, output))
+        } else {
+            None
+        };
+        let (pipeline, name) = if up_view.is_some() {
+            (
+                &self.qwen4_dec_shared_gate_up_vec_f32,
+                "qwen4_dec_shared_gate_up_vec_f32",
+            )
+        } else {
+            (&self.qwen4_dec_shared_vec_f32, "qwen4_dec_shared_vec_f32")
+        };
+        let dims = [
+            checked_u32(out_dim, "decode shared out_dim")?,
+            checked_u32(in_dim, "decode shared in_dim")?,
+            checked_u32(in_dim / 4, "decode shared packed_cols")?,
+            checked_u32(in_dim / 128, "decode shared groups")?,
+        ];
+        encoder.set_compute_pipeline_state(pipeline);
+        encoder.set_buffer(0, Some(input), 0);
+        view.bind(encoder, 1);
+        encoder.set_buffer(4, Some(output), 0);
+        set_u32_bytes(encoder, 5, &dims, "decode shared dims")?;
+        if let Some((view, output)) = &up_view {
+            view.bind(encoder, 6);
+            encoder.set_buffer(9, Some(output), 0);
+        }
+        profile_dispatch_shape(DispatchProfileShape::matmul(
+            name,
+            1,
+            in_dim,
+            out_dim * if up_view.is_some() { 2 } else { 1 },
+            128,
+            8,
+        ));
+        trace_dispatch_path(name, 1, out_dim, in_dim);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(
+                1,
+                checked_nsuint(out_dim / 8, "decode shared groups")?,
+                if up_view.is_some() { 2 } else { 1 },
+            ),
+            MTLSize::new(64, 1, 1),
+        );
+        // The paired dispatch writes two buffers; keep both visible to SwiGLU.
+        post_dispatch_barrier(encoder);
+        Ok(true)
+    }
+
     /// Encodes a resident matmul with pre-resolved weight buffers.
     #[inline]
     pub(crate) fn encode_matmul_weight_buffers(
