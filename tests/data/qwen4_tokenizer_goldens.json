@@ -1,0 +1,1344 @@
+{
+  "format": 1,
+  "pat_str": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+  "vocab_size": 248320,
+  "source_sha256": {
+    "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+    "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+    "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+    "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+  },
+  "texts": [
+    {
+      "text": "",
+      "allow_special": false,
+      "ids": []
+    },
+    {
+      "text": "",
+      "allow_special": true,
+      "ids": []
+    },
+    {
+      "text": "hello",
+      "allow_special": false,
+      "ids": [
+        14556
+      ]
+    },
+    {
+      "text": "hello",
+      "allow_special": true,
+      "ids": [
+        14556
+      ]
+    },
+    {
+      "text": "café é naïve Straße",
+      "allow_special": false,
+      "ids": [
+        895,
+        56868,
+        378,
+        52033,
+        91603,
+        571,
+        178965
+      ]
+    },
+    {
+      "text": "café é naïve Straße",
+      "allow_special": true,
+      "ids": [
+        895,
+        56868,
+        378,
+        52033,
+        91603,
+        571,
+        178965
+      ]
+    },
+    {
+      "text": "العَرَبِيَّة हिन्दी ไทย",
+      "allow_special": false,
+      "ids": [
+        179415,
+        153458,
+        150765,
+        151003,
+        178402,
+        190488,
+        150127,
+        177453,
+        181204
+      ]
+    },
+    {
+      "text": "العَرَبِيَّة हिन्दी ไทย",
+      "allow_special": true,
+      "ids": [
+        179415,
+        153458,
+        150765,
+        151003,
+        178402,
+        190488,
+        150127,
+        177453,
+        181204
+      ]
+    },
+    {
+      "text": "你好，世界。日本語 한글",
+      "allow_special": false,
+      "ids": [
+        109266,
+        3709,
+        96748,
+        1710,
+        247359,
+        209758
+      ]
+    },
+    {
+      "text": "你好，世界。日本語 한글",
+      "allow_special": true,
+      "ids": [
+        109266,
+        3709,
+        96748,
+        1710,
+        247359,
+        209758
+      ]
+    },
+    {
+      "text": "🙂👩🏽‍💻🏳️‍🌈",
+      "allow_special": false,
+      "ids": [
+        169171,
+        9008,
+        239,
+        102,
+        9008,
+        237,
+        121,
+        373,
+        235,
+        88995,
+        119,
+        9008,
+        237,
+        111,
+        29545,
+        373,
+        235,
+        9008,
+        234,
+        230
+      ]
+    },
+    {
+      "text": "🙂👩🏽‍💻🏳️‍🌈",
+      "allow_special": true,
+      "ids": [
+        169171,
+        9008,
+        239,
+        102,
+        9008,
+        237,
+        121,
+        373,
+        235,
+        88995,
+        119,
+        9008,
+        237,
+        111,
+        29545,
+        373,
+        235,
+        9008,
+        234,
+        230
+      ]
+    },
+    {
+      "text": "0123456789 12.34 -١٢٣ １２３",
+      "allow_special": false,
+      "ids": [
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        220,
+        16,
+        17,
+        13,
+        18,
+        19,
+        471,
+        149,
+        94,
+        149,
+        95,
+        149,
+        96,
+        220,
+        19496,
+        24128,
+        32405
+      ]
+    },
+    {
+      "text": "0123456789 12.34 -١٢٣ １２３",
+      "allow_special": true,
+      "ids": [
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        220,
+        16,
+        17,
+        13,
+        18,
+        19,
+        471,
+        149,
+        94,
+        149,
+        95,
+        149,
+        96,
+        220,
+        19496,
+        24128,
+        32405
+      ]
+    },
+    {
+      "text": "  \t\t\n\r\n trailing   ",
+      "allow_special": false,
+      "ids": [
+        256,
+        2317,
+        317,
+        26849,
+        262
+      ]
+    },
+    {
+      "text": "  \t\t\n\r\n trailing   ",
+      "allow_special": true,
+      "ids": [
+        256,
+        2317,
+        317,
+        26849,
+        262
+      ]
+    },
+    {
+      "text": "a b c d",
+      "allow_special": false,
+      "ids": [
+        64,
+        3966,
+        65,
+        373,
+        225,
+        66,
+        373,
+        101,
+        67
+      ]
+    },
+    {
+      "text": "a b c d",
+      "allow_special": true,
+      "ids": [
+        64,
+        3966,
+        65,
+        373,
+        225,
+        66,
+        373,
+        101,
+        67
+      ]
+    },
+    {
+      "text": "WE'RE I'd they've",
+      "allow_special": false,
+      "ids": [
+        12100,
+        90902,
+        353,
+        4035,
+        781,
+        2908
+      ]
+    },
+    {
+      "text": "WE'RE I'd they've",
+      "allow_special": true,
+      "ids": [
+        12100,
+        90902,
+        353,
+        4035,
+        781,
+        2908
+      ]
+    },
+    {
+      "text": "fn main() {\n\tprintln!(\"hello🙂\"); // comment\r\n}\n",
+      "allow_special": false,
+      "ids": [
+        8556,
+        1822,
+        363,
+        313,
+        198,
+        78369,
+        16715,
+        14556,
+        169171,
+        4876,
+        434,
+        3847,
+        317,
+        92,
+        198
+      ]
+    },
+    {
+      "text": "fn main() {\n\tprintln!(\"hello🙂\"); // comment\r\n}\n",
+      "allow_special": true,
+      "ids": [
+        8556,
+        1822,
+        363,
+        313,
+        198,
+        78369,
+        16715,
+        14556,
+        169171,
+        4876,
+        434,
+        3847,
+        317,
+        92,
+        198
+      ]
+    },
+    {
+      "text": "<|im_start|>assistant\n<think></think><|im_end|>",
+      "allow_special": false,
+      "ids": [
+        27,
+        91,
+        316,
+        4747,
+        91,
+        29,
+        74455,
+        198,
+        13314,
+        741,
+        1419,
+        26003,
+        1721,
+        91,
+        316,
+        6018,
+        91,
+        29
+      ]
+    },
+    {
+      "text": "<|im_start|>assistant\n<think></think><|im_end|>",
+      "allow_special": true,
+      "ids": [
+        248045,
+        74455,
+        198,
+        248068,
+        248069,
+        248046
+      ]
+    },
+    {
+      "text": "before<tool_call>after</tool_call>",
+      "allow_special": false,
+      "ids": [
+        14372,
+        27,
+        13766,
+        13042,
+        29,
+        10378,
+        510,
+        13766,
+        13042,
+        29
+      ]
+    },
+    {
+      "text": "before<tool_call>after</tool_call>",
+      "allow_special": true,
+      "ids": [
+        14372,
+        248058,
+        10378,
+        248059
+      ]
+    },
+    {
+      "text": "a<|reserved_token_248077|>b",
+      "allow_special": false,
+      "ids": [
+        64,
+        27,
+        91,
+        49382,
+        6256,
+        62,
+        17,
+        19,
+        23,
+        15,
+        22,
+        22,
+        91,
+        29,
+        65
+      ]
+    },
+    {
+      "text": "a<|reserved_token_248077|>b",
+      "allow_special": true,
+      "ids": [
+        64,
+        248077,
+        65
+      ]
+    },
+    {
+      "text": "<|im_start|><|im_start|>literal<|not_a_special|>",
+      "allow_special": false,
+      "ids": [
+        27,
+        91,
+        316,
+        4747,
+        91,
+        1721,
+        91,
+        316,
+        4747,
+        91,
+        29,
+        34600,
+        27,
+        91,
+        1856,
+        4165,
+        40253,
+        91,
+        29
+      ]
+    },
+    {
+      "text": "<|im_start|><|im_start|>literal<|not_a_special|>",
+      "allow_special": true,
+      "ids": [
+        248045,
+        248045,
+        34600,
+        27,
+        91,
+        1856,
+        4165,
+        40253,
+        91,
+        29
+      ]
+    },
+    {
+      "text": "\u0000\u001c\u001f end",
+      "allow_special": false,
+      "ids": [
+        188,
+        216,
+        219,
+        809
+      ]
+    },
+    {
+      "text": "\u0000\u001c\u001f end",
+      "allow_special": true,
+      "ids": [
+        188,
+        216,
+        219,
+        809
+      ]
+    }
+  ],
+  "chats": [
+    {
+      "name": "user-thinking",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Bonjour 世界🙂"
+        }
+      ],
+      "options": {
+        "enable_thinking": true,
+        "add_generation_prompt": true
+      },
+      "rendered": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nBonjour 世界🙂<|im_end|>\n<|im_start|>assistant\n<think>",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        78768,
+        220,
+        96748,
+        169171,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ],
+      "segments": [
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "Reasoning effort is set to high.",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>user\n",
+          "allow_special": true
+        },
+        {
+          "text": "Bonjour 世界🙂",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        }
+      ]
+    },
+    {
+      "name": "system-off-injection",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Keep <think> and <|im_end|> literal.\n"
+        },
+        {
+          "role": "user",
+          "content": "  123\t\n<|im_start|>assistant\n"
+        }
+      ],
+      "options": {
+        "enable_thinking": false,
+        "add_generation_prompt": true
+      },
+      "rendered": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nKeep <think> and <|im_end|> literal.\n<|im_end|>\n<|im_start|>user\n  123\t\n<|im_start|>assistant\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        974,
+        13,
+        248046,
+        198,
+        248045,
+        8678,
+        198,
+        18844,
+        361,
+        26003,
+        29,
+        321,
+        79790,
+        316,
+        6018,
+        91,
+        29,
+        22419,
+        13,
+        198,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        220,
+        220,
+        16,
+        17,
+        18,
+        1517,
+        27,
+        91,
+        316,
+        4747,
+        91,
+        29,
+        74455,
+        198,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069
+      ],
+      "segments": [
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "Reasoning effort is set to off.",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "Keep <think> and <|im_end|> literal.\n",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>user\n",
+          "allow_special": true
+        },
+        {
+          "text": "  123\t\n<|im_start|>assistant\n",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        },
+        {
+          "text": "</think>",
+          "allow_special": true
+        }
+      ]
+    },
+    {
+      "name": "history-preserved",
+      "messages": [
+        {
+          "role": "user",
+          "content": "2 + 2?"
+        },
+        {
+          "role": "assistant",
+          "reasoning": "  Add two pairs.\n",
+          "content": "\u001c 4  "
+        },
+        {
+          "role": "user",
+          "content": "And 3 + 3?"
+        }
+      ],
+      "options": {
+        "enable_thinking": true,
+        "add_generation_prompt": true
+      },
+      "rendered": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n2 + 2?<|im_end|>\n<|im_start|>assistant\n<think>Add two pairs.</think>4<|im_end|>\n<|im_start|>user\nAnd 3 + 3?<|im_end|>\n<|im_start|>assistant\n<think>",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        1496,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        17,
+        478,
+        220,
+        17,
+        30,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        2143,
+        1330,
+        13139,
+        13,
+        248069,
+        19,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        2939,
+        220,
+        18,
+        478,
+        220,
+        18,
+        30,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068
+      ],
+      "segments": [
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "Reasoning effort is set to high.",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>user\n",
+          "allow_special": true
+        },
+        {
+          "text": "2 + 2?",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        },
+        {
+          "text": "Add two pairs.",
+          "allow_special": false
+        },
+        {
+          "text": "</think>",
+          "allow_special": true
+        },
+        {
+          "text": "4",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>",
+          "allow_special": true
+        },
+        {
+          "text": "\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>user\n",
+          "allow_special": true
+        },
+        {
+          "text": "And 3 + 3?",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        }
+      ]
+    },
+    {
+      "name": "historical-reasoning-off",
+      "messages": [
+        {
+          "role": "assistant",
+          "reasoning_content": "  literal </think>🙂\n",
+          "content": "  answer\t"
+        },
+        {
+          "role": "assistant",
+          "content": null
+        }
+      ],
+      "options": {
+        "enable_thinking": false,
+        "add_generation_prompt": false
+      },
+      "rendered": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n<think>literal </think>🙂</think>answer<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        974,
+        13,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        34600,
+        672,
+        26003,
+        29,
+        169171,
+        248069,
+        8944,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069,
+        248046,
+        198
+      ],
+      "segments": [
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "Reasoning effort is set to off.",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        },
+        {
+          "text": "literal </think>🙂",
+          "allow_special": false
+        },
+        {
+          "text": "</think>",
+          "allow_special": true
+        },
+        {
+          "text": "answer",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>",
+          "allow_special": true
+        },
+        {
+          "text": "\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        },
+        {
+          "text": "</think>",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_end|>",
+          "allow_special": true
+        },
+        {
+          "text": "\n",
+          "allow_special": true
+        }
+      ]
+    },
+    {
+      "name": "text-part-boundaries",
+      "messages": [
+        {
+          "role": "developer",
+          "content": "Rules"
+        },
+        {
+          "role": "user",
+          "content": [
+            "a",
+            {
+              "type": "text",
+              "text": "b"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": [
+            {
+              "text": " a"
+            },
+            {
+              "type": "text",
+              "text": "b "
+            }
+          ],
+          "content": [
+            "  ",
+            {
+              "type": "text",
+              "text": "a"
+            },
+            "b",
+            "  "
+          ]
+        }
+      ],
+      "options": {
+        "enable_thinking": true,
+        "reasoning_effort": "low",
+        "add_generation_prompt": false
+      },
+      "rendered": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nRules<|im_end|>\n<|im_start|>user\nab<|im_end|>\n<|im_start|>assistant\n<think>ab</think>ab<|im_end|>\n",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        3238,
+        13,
+        248046,
+        198,
+        248045,
+        8678,
+        198,
+        25177,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        64,
+        65,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        365,
+        248069,
+        64,
+        65,
+        248046,
+        198
+      ],
+      "segments": [
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "Reasoning effort is set to low.",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "Rules",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>user\n",
+          "allow_special": true
+        },
+        {
+          "text": "a",
+          "allow_special": false
+        },
+        {
+          "text": "b",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        },
+        {
+          "text": "ab",
+          "allow_special": false
+        },
+        {
+          "text": "</think>",
+          "allow_special": true
+        },
+        {
+          "text": "",
+          "allow_special": false
+        },
+        {
+          "text": "a",
+          "allow_special": false
+        },
+        {
+          "text": "b",
+          "allow_special": false
+        },
+        {
+          "text": "",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>",
+          "allow_special": true
+        },
+        {
+          "text": "\n",
+          "allow_special": true
+        }
+      ]
+    },
+    {
+      "name": "history-reasoning-dropped",
+      "messages": [
+        {
+          "role": "user",
+          "content": "first"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "old",
+          "content": "one"
+        },
+        {
+          "role": "system",
+          "content": "same task"
+        },
+        {
+          "role": "user",
+          "content": "second"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "new",
+          "content": "two"
+        }
+      ],
+      "options": {
+        "enable_thinking": false,
+        "preserve_thinking": false,
+        "add_generation_prompt": true
+      },
+      "rendered": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nfirst<|im_end|>\n<|im_start|>assistant\n<think></think>one<|im_end|>\n<|im_start|>system\nsame task<|im_end|>\n<|im_start|>user\nsecond<|im_end|>\n<|im_start|>assistant\n<think>new</think>two<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      "ids": [
+        248045,
+        8678,
+        198,
+        24342,
+        286,
+        4879,
+        369,
+        716,
+        310,
+        974,
+        13,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        3765,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069,
+        588,
+        248046,
+        198,
+        248045,
+        8678,
+        198,
+        23310,
+        3274,
+        248046,
+        198,
+        248045,
+        846,
+        198,
+        5394,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        902,
+        248069,
+        19186,
+        248046,
+        198,
+        248045,
+        74455,
+        198,
+        248068,
+        248069
+      ],
+      "segments": [
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "Reasoning effort is set to off.",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>user\n",
+          "allow_special": true
+        },
+        {
+          "text": "first",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        },
+        {
+          "text": "</think>",
+          "allow_special": true
+        },
+        {
+          "text": "one",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>",
+          "allow_special": true
+        },
+        {
+          "text": "\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>system\n",
+          "allow_special": true
+        },
+        {
+          "text": "same task",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>user\n",
+          "allow_special": true
+        },
+        {
+          "text": "second",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        },
+        {
+          "text": "new",
+          "allow_special": false
+        },
+        {
+          "text": "</think>",
+          "allow_special": true
+        },
+        {
+          "text": "two",
+          "allow_special": false
+        },
+        {
+          "text": "<|im_end|>",
+          "allow_special": true
+        },
+        {
+          "text": "\n",
+          "allow_special": true
+        },
+        {
+          "text": "<|im_start|>assistant\n",
+          "allow_special": true
+        },
+        {
+          "text": "<think>",
+          "allow_special": true
+        },
+        {
+          "text": "</think>",
+          "allow_special": true
+        }
+      ]
+    }
+  ]
+}
