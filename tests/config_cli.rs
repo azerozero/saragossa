@@ -3,12 +3,22 @@
 use std::process::Command;
 
 fn run(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_saragossa"))
-        .arg("config")
-        .args(args)
-        .env_remove("SARAGOSSA_SERVE_QUEUE")
-        .output()
-        .expect("launch")
+    command().args(args).output().expect("launch")
+}
+
+fn command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saragossa"));
+    command.arg("config");
+    // Test only the supplied configuration, without mutating the parent process.
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with("SARAGOSSA_") || n.starts_with("RETI_"))
+        {
+            command.env_remove(name);
+        }
+    }
+    command
 }
 
 #[test]
@@ -45,9 +55,8 @@ fn check_and_print() {
     );
     // Empty or invalid env: no env origin; valid legacy alias: env origin.
     let print_with = |name: &str, value: &str| {
-        let out = Command::new(env!("CARGO_BIN_EXE_saragossa"))
-            .args(["config", "print"])
-            .env_remove("SARAGOSSA_SERVE_QUEUE")
+        let out = command()
+            .arg("print")
             .env(name, value)
             .output()
             .expect("launch");
@@ -57,4 +66,95 @@ fn check_and_print() {
     assert!(print_with("SARAGOSSA_SERVE_QUEUE", "abc").contains("serve.queue = 32  # default"));
     assert!(print_with("RETI_SERVE_QUEUE", "7").contains("serve.queue = 7  # env RETI_SERVE_QUEUE"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn help_exits_zero_even_with_an_invalid_inherited_config() {
+    for args in [vec!["--help"], vec!["check", "--help"], vec!["print", "-h"]] {
+        let output = command()
+            .args(args)
+            .env("SARAGOSSA_CONFIG", "/nonexistent/profile.toml")
+            .output()
+            .expect("invariant: test binary available");
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&output.stdout).starts_with("Usage:"));
+    }
+}
+
+#[test]
+fn named_presets_files_and_environment_config_resolve_consistently() {
+    let dir = std::env::temp_dir().join(format!("saragossa-config-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("invariant: temporary directory");
+    std::fs::write(
+        dir.join("fast"),
+        "extends = \"exact\"\n[serve]\nqueue = 9\n",
+    )
+    .expect("invariant: temporary profile");
+    for (source, expected) in [
+        (
+            "fast",
+            "acceleration.qwen4_prefill_fast = true  # preset fast",
+        ),
+        (
+            "./fast",
+            "acceleration.qwen4_prefill_fast = false  # preset exact",
+        ),
+    ] {
+        let out = command()
+            .current_dir(&dir)
+            .args(["print", "--profile", source])
+            .output()
+            .expect("invariant: test binary available");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(expected));
+    }
+    let out = command()
+        .current_dir(&dir)
+        .arg("print")
+        .env("SARAGOSSA_CONFIG", "./fast")
+        .output()
+        .expect("invariant: test binary available");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("serve.queue = 9  # profile ./fast"));
+    assert!(!command()
+        .current_dir(&dir)
+        .args(["print", "./missing/fast"])
+        .output()
+        .expect("invariant: test binary available")
+        .status
+        .success());
+    std::fs::remove_dir_all(dir).expect("invariant: remove fixture");
+}
+
+#[test]
+fn effective_output_preserves_rates_disable_values_and_boolean_meaning() {
+    let output = command()
+        .args(["print", "--profile", "fast", "--set", "serve.queue=5"])
+        .env("SARAGOSSA_SERVE_QUEUE", "7")
+        .env("SARAGOSSA_RUST_MAX_TOK_S", "2.5")
+        .env("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES", "0")
+        .env("SARAGOSSA_RUST_IDLE_UNLOAD_SECS", "0")
+        .env("SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC", "off")
+        .env("SARAGOSSA_SERVE_AUTO_YIELD", "ON")
+        .env("SARAGOSSA_QWEN4_PREFILL_FAST", "false")
+        .output()
+        .expect("invariant: test binary available");
+    assert_eq!(output.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "serve.queue = 5  # --set",
+        "serve.max_tok_s = 2.5  # env SARAGOSSA_RUST_MAX_TOK_S",
+        "serve.prefix_cache_bytes = 0  # env SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
+        "serve.idle_unload_secs = 0  # env SARAGOSSA_RUST_IDLE_UNLOAD_SECS",
+        "serve.auto_yield_dynamic = false  # env SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC",
+        "serve.auto_yield = true  # env SARAGOSSA_SERVE_AUTO_YIELD",
+        "acceleration.qwen4_prefill_fast = false  # env SARAGOSSA_QWEN4_PREFILL_FAST",
+    ] {
+        assert!(text.contains(line), "missing {line}: {text}");
+    }
 }

@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn coop_overrides_win_over_fast() {
+    const CHILD: &str = "SARAGOSSA_TEST_PREFILL_COOP_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let sets = if mode == "set" {
+            vec!["acceleration.qwen4_prefill_coop=false".into()]
+        } else {
+            Vec::new()
+        };
+        let resolved =
+            crate::runtime_flags::Resolved::resolve((mode != "unset").then_some("fast"), &sets)
+                .expect("invariant: valid profile");
+        assert!(resolved.install());
+        for fast in [false, true] {
+            let expected = if mode == "unset" {
+                fast
+            } else {
+                mode == "preset"
+            };
+            assert_eq!(prefill_coop_enabled(fast), expected, "{mode}, fast={fast}");
+        }
+        if matches!(mode.as_str(), "set" | "env") {
+            assert!(crate::runtime_flags::qwen4_prefill_fast());
+            assert!(resolved
+                .report()
+                .contains("acceleration.qwen4_prefill_coop = false"));
+        }
+        return;
+    }
+    // Each child gets fresh profile and flag OnceLocks; no model or device is opened.
+    for mode in ["unset", "preset", "set", "env"] {
+        let mut command = std::process::Command::new(
+            std::env::current_exe().expect("invariant: current test executable"),
+        );
+        command.args([
+            "--exact",
+            concat!(
+                "decode_resident::flash_next::session::prefill::tests::",
+                "coop_overrides_win_over_fast"
+            ),
+            "--test-threads=1",
+        ]);
+        for (name, _) in std::env::vars_os() {
+            if name
+                .to_str()
+                .is_some_and(|n| n.starts_with("SARAGOSSA_") || n.starts_with("RETI_"))
+            {
+                command.env_remove(name);
+            }
+        }
+        if mode == "env" {
+            command.env("SARAGOSSA_QWEN4_PREFILL_COOP", "0");
+        } else if mode == "set" {
+            command.env("SARAGOSSA_QWEN4_PREFILL_COOP", "1");
+        }
+        let output = command
+            .env(CHILD, mode)
+            .output()
+            .expect("invariant: child test");
+        assert!(
+            output.status.success(),
+            "{mode}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+}
+
+#[test]
 fn fast_projection_policy_keeps_flag_off_decode_and_verify_exact() {
     for enabled in [false, true] {
         crate::runtime_flags::with_qwen4_prefill_fast(enabled, || {

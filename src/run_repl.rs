@@ -15,10 +15,22 @@ use crate::{cli_error, load_decoder_with_runtime, next_value, CliResult, Runtime
 
 /// Starts the interactive REPL.
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
-    let Some(args) = RunArgs::parse(args)? else {
+    let raw: Vec<_> = args.into_iter().collect();
+    if raw
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        print_run_help();
+        return Ok(());
+    }
+    let profile_args = crate::profile_args::ProfileArgs::take(raw)?;
+    let resolved = profile_args.resolve()?;
+    let Some(args) = RunArgs::parse_with(&resolved, profile_args.rest)? else {
         print_run_help();
         return Ok(());
     };
+    resolved.install();
+    saragossa::initialize_kernel_environment();
     if let Some(rate) = args.max_tok_s {
         saragossa::set_decode_max_tokens_per_s(Some(rate));
     }
@@ -130,7 +142,7 @@ mod olala {
 
 fn print_run_help() {
     println!(
-        "Usage: saragossa run <path|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W]\n\nCtrl-D quits the REPL. HF_TOKEN or HUGGING_FACE_HUB_TOKEN is required for gated models."
+        "Usage: saragossa run <path|org/repo> [--backend cpu|metal] [--max-tokens N] [--temperature T] [--top-k N] [--top-p P] [--seed N] [--max-tok-s R] [--gpu-share 10-100] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--profile NAME|FILE] [--set section.key=value]...\n\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile. Default max generated tokens: 512.\nCtrl-D quits the REPL. HF_TOKEN or HUGGING_FACE_HUB_TOKEN is required for gated models."
     );
 }
 
@@ -149,17 +161,43 @@ struct RunArgs {
 }
 
 impl RunArgs {
+    #[cfg(test)]
     fn parse(args: impl IntoIterator<Item = String>) -> CliResult<Option<Self>> {
+        Self::parse_with(
+            &saragossa::runtime_flags::Resolved::resolve(None, &[])?,
+            args,
+        )
+    }
+
+    fn parse_with(
+        resolved: &saragossa::runtime_flags::Resolved,
+        args: impl IntoIterator<Item = String>,
+    ) -> CliResult<Option<Self>> {
+        let profile = &resolved.profile;
         let mut model: Option<String> = None;
-        let mut backend = RuntimeKind::default_backend();
-        let mut max_tokens = 512_usize;
+        let mut backend = match profile.engine.backend.as_deref() {
+            Some(value) => RuntimeKind::parse(value)?,
+            None => RuntimeKind::default_backend(),
+        };
+        let mut max_tokens = crate::DEFAULT_MAX_TOKENS;
         let mut temperature = 0.0_f32;
         let mut top_p: Option<f32> = None;
         let mut top_k: Option<usize> = None;
         let mut seed = 0_u64;
-        let mut max_tok_s = None;
-        let mut gpu_share = None;
+        let mut max_tok_s = resolved
+            .env_var("SARAGOSSA_RUST_MAX_TOK_S")
+            .and_then(|v| saragossa::parse_max_tok_s(v.trim()).ok())
+            .or(profile.serve.max_tok_s);
+        // invariant: profile validation bounds the share to 10..=100.
+        let mut gpu_share = profile.serve.gpu_share.map(|v| v as u8);
         let mut power = crate::power_mode::PowerConfig::default();
+        if let Some(mode) = &profile.serve.power {
+            crate::power_mode::apply_flag(&mut power, "--power", mode).map_err(cli_error)?;
+        }
+        if let Some(temp_c) = profile.serve.power_temp_c {
+            power.temp_c = temp_c;
+        }
+        power.watts = profile.serve.power_watts;
         let mut iter = args.into_iter();
 
         while let Some(arg) = iter.next() {
@@ -565,5 +603,46 @@ mod tests {
     fn run_args_without_model_requests_help() {
         let args = RunArgs::parse(Vec::<String>::new()).expect("invariant: parse without args");
         assert!(args.is_none());
+    }
+
+    #[test]
+    fn profile_and_set_supply_defaults_but_dedicated_cli_wins() {
+        let resolved = saragossa::runtime_flags::Resolved::resolve(
+            Some("fast"),
+            &[
+                "engine.backend=cpu".into(),
+                "serve.max_tok_s=2.5".into(),
+                "serve.gpu_share=25".into(),
+            ],
+        )
+        .expect("invariant: valid profile overrides");
+        let defaults = RunArgs::parse_with(&resolved, ["local-model".into()])
+            .expect("invariant: valid arguments")
+            .expect("invariant: model supplied");
+        assert_eq!(defaults.backend, RuntimeKind::Cpu);
+        assert_eq!(defaults.max_tokens, crate::DEFAULT_MAX_TOKENS);
+        assert_eq!(defaults.max_tok_s, Some(2.5));
+        assert_eq!(defaults.gpu_share, Some(25));
+        let cli = RunArgs::parse_with(
+            &resolved,
+            [
+                "local-model",
+                "--backend",
+                "metal",
+                "--max-tokens",
+                "7",
+                "--max-tok-s",
+                "3.5",
+                "--gpu-share",
+                "50",
+            ]
+            .map(String::from),
+        )
+        .expect("invariant: valid CLI")
+        .expect("invariant: model supplied");
+        assert_eq!(cli.backend, RuntimeKind::Metal);
+        assert_eq!(cli.max_tokens, 7);
+        assert_eq!(cli.max_tok_s, Some(3.5));
+        assert_eq!(cli.gpu_share, Some(50));
     }
 }
