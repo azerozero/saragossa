@@ -479,6 +479,27 @@ impl MetalExecutor {
             }
         }
         self.linear_by_quant_shape_scratch_keys(&weights.router, rows, fast_router, keys);
+        if fast_router
+            && crate::runtime_flags::qwen4_shared_tiled()
+            && !crate::runtime_flags::moe_coop_skip_shared()
+        {
+            for weight in [
+                &weights.shared_gate_proj,
+                &weights.shared_up_proj,
+                &weights.shared_down_proj,
+            ] {
+                if matches!(
+                    weight,
+                    MetalLinearWeightBuffers::AffineQuantized {
+                        bits: 8,
+                        group_size: 128,
+                        ..
+                    }
+                ) {
+                    self.linear_by_quant_shape_scratch_keys(weight, rows, true, keys);
+                }
+            }
+        }
     }
 
     /// Returns true if all the pipelines of the routed coop path exist for
@@ -768,8 +789,8 @@ impl MetalExecutor {
     /// `gather_qmm`), into the caller's encoder.
     /// With a devtools stage hook, split only at complete dispatch groups;
     /// without it, retain the caller's encoder and command stream.
-    /// `fast_router` opts only Flash-Next FAST row prefill's router into the
-    /// shared GEMM. Shared-expert projections always keep the current matmuls.
+    /// `fast_router` identifies Flash-Next FAST row prefill. The shared gs128
+    /// projections have their own switch and preserve exact fallbacks.
     ///
     /// # Errors
     ///
@@ -836,18 +857,15 @@ impl MetalExecutor {
         // Router and row-major top-k.
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
-        // NOTE: B3 keeps card 27's GEMM for the router only: the gs128 shared
-        // expert regressed. Confine the opt-in to this projection so the
-        // shared expert retains its previous kernels and dispatch count.
-        let router_out = self.encode_linear_by_quant_shape_or_fallback(
+        // The grouped routed kernels read f32 directly and do not overwrite
+        // TILED_U8_LHS. Keep the router conversion alive for shared gate/up.
+        let mut prepared = super::matmul_linear::LinearNaxInput::new(input_buffer, rows, in_dim);
+        let router_out = self.encode_linear_prepared_or_fallback(
             encoder,
-            input_buffer,
-            rows,
-            in_dim,
+            &mut prepared,
             &weights.router,
             &scratch.router,
             fast_router,
-            false,
         )?;
         if router_out != experts {
             return Err(InferError::Dimension(format!(
@@ -979,23 +997,33 @@ impl MetalExecutor {
             )));
         }
         if !skip_shared {
-            let sg = self.encode_matmul_weight_buffers(
+            let fast_shared = |weight: &MetalLinearWeightBuffers| {
+                fast_router
+                    && crate::runtime_flags::qwen4_shared_tiled()
+                    && matches!(
+                        weight,
+                        MetalLinearWeightBuffers::AffineQuantized {
+                            bits: 8,
+                            group_size: 128,
+                            ..
+                        }
+                    )
+            };
+            // Separate allocations/views cannot be treated as a concatenated
+            // N dimension without copying weights. Share only the input here.
+            let sg = self.encode_linear_prepared_or_fallback(
                 encoder,
-                input_buffer,
-                rows,
-                in_dim,
+                &mut prepared,
                 &weights.shared_gate_proj,
                 &scratch.shared_proj_gate,
-                false,
+                fast_shared(&weights.shared_gate_proj),
             )?;
-            let su = self.encode_matmul_weight_buffers(
+            let su = self.encode_linear_prepared_or_fallback(
                 encoder,
-                input_buffer,
-                rows,
-                in_dim,
+                &mut prepared,
                 &weights.shared_up_proj,
                 &scratch.shared_up,
-                false,
+                fast_shared(&weights.shared_up_proj),
             )?;
             if sg != shared_inter || su != shared_inter {
                 return Err(InferError::Dimension(format!(
@@ -1010,14 +1038,16 @@ impl MetalExecutor {
                 &scratch.shared_hidden,
                 checked_len(rows, shared_inter, "moe coop shared swiglu")?,
             )?;
-            let sd = self.encode_matmul_weight_buffers(
+            let sd = self.encode_linear_prepared_or_fallback(
                 encoder,
-                &scratch.shared_hidden,
-                rows,
-                shared_inter,
+                &mut super::matmul_linear::LinearNaxInput::new(
+                    &scratch.shared_hidden,
+                    rows,
+                    shared_inter,
+                ),
                 &weights.shared_down_proj,
                 &scratch.shared_down,
-                false,
+                fast_shared(&weights.shared_down_proj),
             )?;
             if sd != out_dim {
                 return Err(InferError::Dimension(format!("shared down coop sort {sd}")));

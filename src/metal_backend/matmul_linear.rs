@@ -5,6 +5,7 @@
 
 use super::matmul_encode::TILED_U8_LHS;
 use super::matmul_select::AffineMatmulKernel;
+use super::matmul_u8::{U8TiledPlan, U8TiledWeight};
 use super::*;
 
 const DENSE_RHS: &str = "linear_nax_rhs_bf16";
@@ -39,6 +40,7 @@ impl<'a> LinearNaxInput<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LinearNaxKind {
     U8Gs64,
+    U8Tiled(U8TiledPlan),
     Bf16,
     F32,
 }
@@ -175,6 +177,9 @@ impl MetalExecutor {
         if !approximate || verify_strict_active() {
             return None;
         }
+        if let Some(plan) = self.fast_u8_linear_plan(weight, rows) {
+            return Some(LinearNaxKind::U8Tiled(plan));
+        }
         let kind = match weight {
             MetalLinearWeightBuffers::AffineQuantized {
                 bits: 8,
@@ -304,6 +309,13 @@ impl MetalExecutor {
             rows * input,
             MetalBufferElement::Bf16,
         ));
+        if let LinearNaxKind::U8Tiled(plan) = kind {
+            if let Some(key) =
+                self.u8_tiled_scratch_key(plan, rows, self.linear_weight_out_dim(weight))
+            {
+                keys.insert(key);
+            }
+        }
         if kind == LinearNaxKind::F32 {
             keys.insert(ScratchBufferKey::current(
                 DENSE_RHS,
@@ -314,7 +326,7 @@ impl MetalExecutor {
     }
 
     /// `out[rows,N] = input[rows,K] * weight[N,K]^T`, with f32 activations
-    /// and output. Opt-in bf16 MMA for u8 gs64, bf16 or dense f32 weights.
+    /// and output. Opt-in bf16 MMA for u8 gs64/128, bf16 or dense f32 weights.
     /// Returns false without encoding anything when ineligible, preserving the
     /// caller's exact fallback. The policy must be confined to target prefill.
     #[expect(
@@ -340,8 +352,46 @@ impl MetalExecutor {
         )
     }
 
-    /// Reuses a site's bf16 input across eligible projections. A declined
-    /// projection leaves both the encoder and the prepared input untouched.
+    /// Reuses a site's bf16 input across eligible projections, otherwise
+    /// delegates to the existing resident selector with its current policy.
+    pub(crate) fn encode_linear_prepared_or_fallback(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &mut LinearNaxInput<'_>,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        approximate: bool,
+    ) -> Result<usize> {
+        if self.encode_linear_by_quant_shape_prepared(
+            encoder,
+            input,
+            weight,
+            output,
+            approximate,
+        )? {
+            return Ok(self.linear_weight_out_dim(weight));
+        }
+        if approximate {
+            self.validate_linear_fallback_buffers(
+                input.input,
+                input.rows,
+                input.in_dim,
+                weight,
+                output,
+            )?;
+        }
+        self.encode_matmul_weight_buffers(
+            encoder,
+            input.input,
+            input.rows,
+            input.in_dim,
+            weight,
+            output,
+            false,
+        )
+    }
+
+    /// A declined projection leaves the prepared input untouched.
     pub(crate) fn encode_linear_by_quant_shape_prepared(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -377,6 +427,12 @@ impl MetalExecutor {
             }
         };
         match (kind, weight) {
+            (LinearNaxKind::U8Tiled(plan), _) => {
+                let view = U8TiledWeight::from_weight(weight).ok_or_else(|| {
+                    InferError::Config("linear FAST u8 selection mismatch".into())
+                })?;
+                self.dispatch_u8_tiled(encoder, lhs, &view, output, rows, plan)?;
+            }
             (
                 LinearNaxKind::U8Gs64,
                 MetalLinearWeightBuffers::AffineQuantized {
@@ -567,9 +623,11 @@ mod tests {
             bits: 8,
             groups: k / 64,
         };
-        assert_eq!(
-            executor.linear_by_quant_shape_kind(&valid, rows, true),
-            Some(LinearNaxKind::U8Gs64),
+        assert!(
+            matches!(
+                executor.linear_by_quant_shape_kind(&valid, rows, true),
+                Some(LinearNaxKind::U8Gs64 | LinearNaxKind::U8Tiled(_))
+            ),
             "the valid control must be eligible"
         );
         let cb = executor.queue.new_command_buffer();

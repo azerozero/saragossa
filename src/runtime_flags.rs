@@ -56,6 +56,66 @@ pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R)
     with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
 }
 
+/// Card 37 switches are subordinate to FAST; callers also require a target
+/// prefill scope. Exact prefill, decode and verification retain their kernels.
+#[cfg(gpu_metal)]
+fn qwen4_u8_flag(index: usize, name: &str, cached: &'static OnceLock<bool>) -> bool {
+    #[cfg(test)]
+    if let Some(flags) = QWEN4_U8_TEST_OVERRIDE.with(Cell::get) {
+        return qwen4_prefill_fast() && flags[index];
+    }
+    #[cfg(not(test))]
+    let _ = index;
+    qwen4_prefill_fast() && *cached.get_or_init(|| env_flag(name, true))
+}
+
+/// A: narrow-N u8 tiles, including HC input_mix down.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_u8_narrow() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_u8_flag(0, "SARAGOSSA_QWEN4_U8_NARROW", &ENABLED)
+}
+
+/// B: gs128 shared-expert projections with one bf16 input conversion.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_shared_tiled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_u8_flag(1, "SARAGOSSA_QWEN4_SHARED_TILED", &ENABLED)
+}
+
+/// C: aligned uint4 weight loads and padded threadgroup tiles. Disable
+/// independently of A/B to retain scalar loads in the new tile geometries.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_u8_loader() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_u8_flag(2, "SARAGOSSA_QWEN4_U8_LOADER", &ENABLED)
+}
+
+/// Set to 0 for the no-split microbenchmark. The initial schedule uses two
+/// partitions at M <= 1024 on narrow tiles and one above that threshold.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_u8_split_k() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_u8_flag(3, "SARAGOSSA_QWEN4_U8_SPLIT_K", &ENABLED)
+}
+
+#[cfg(all(test, gpu_metal))]
+thread_local! {
+    static QWEN4_U8_TEST_OVERRIDE: Cell<Option<[bool; 4]>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_u8_flags<R>(flags: [bool; 4], run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[bool; 4]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QWEN4_U8_TEST_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(QWEN4_U8_TEST_OVERRIDE.with(|slot| slot.replace(Some(flags))));
+    run()
+}
+
 // NOTE: set by `serve` (multi-model) to force resident linear-attn
 // regardless of the env frozen by OnceLock; ported from decoder/flags.rs
 // during the module extraction (rebase serve × tangle-quickwins).

@@ -715,6 +715,132 @@ kernel void gemm_nax_coop_qb_tiled(device const bfloat* A [[buffer(0)]],
   NaxFrag::store_c_masked(c1a, C, m0 + 16u, n0 + ns, N, M);
   NaxFrag::store_c_masked(c1b, C, m0 + 16u, n0 + ns + 16u, N, M);
 }
+// Card 37: FAST-only u8 family. The Rust gate guarantees whole K groups,
+// whole N tiles, and 16-byte packed offsets for VECTOR. Keep the legacy
+// kernels above/below intact for flag-off and ineligible views.
+template <uint GS, uint BN, uint THREADS, bool VECTOR>
+static void load_b_tile_u8_fast(threadgroup bfloat* Ws,
+                              const device uint* Bp,
+                              const device bfloat* Bs,
+                              const device bfloat* Bb,
+                              uint n0, uint k0, uint K, uint lid,
+                              bool reload_affine,
+                              thread float* scales, thread float* biases) {
+  constexpr uint STRIDE = VECTOR ? 72u : 64u;
+  for (uint segment = lid, slot = 0; segment < BN * 2u; segment += THREADS, slot++) {
+    uint nl = segment / 2u, kl = (segment & 1u) * 32u;
+    uint nn = n0 + nl;
+    if (reload_affine) {
+      uint group = nn * (K / GS) + k0 / GS;
+      scales[slot] = float(Bs[group]);
+      biases[slot] = float(Bb[group]);
+    }
+    float s = scales[slot], b = biases[slot];
+    const device uint* src = Bp + nn * (K / 4u) + (k0 + kl) / 4u;
+    uint words[8];
+    if (VECTOR) {
+      // K%GS == 0, GS in {64,128}, k0%64 == 0, kl in {0,32}.
+      // Together with the host's offset guard every uint4 is 16-byte aligned.
+      const device uint4* src4 = (const device uint4*)src;
+      uint4 lo = src4[0], hi = src4[1];
+      for (uint i = 0; i < 4u; i++) {
+        words[i] = lo[i];
+        words[i + 4u] = hi[i];
+      }
+    } else {
+      for (uint i = 0; i < 8u; i++) { words[i] = src[i]; }
+    }
+    threadgroup metal::vec<bfloat,8>* dst =
+        (threadgroup metal::vec<bfloat,8>*)(Ws + nl * STRIDE + kl);
+    for (uint v = 0; v < 4u; v++) {
+      metal::vec<bfloat,8> out;
+      for (uint j = 0; j < 8u; j++) {
+        uint q = (words[v * 2u + j / 4u] >> ((j & 3u) * 8u)) & 0xffu;
+        // Same f32 affine expression, contraction policy and bf16 rounding
+        // as T. Padding changes addresses, never operand values or MMA order.
+        out[j] = bfloat(float(q) * s + b);
+      }
+      dst[v] = out;
+    }
+  }
+}
+
+template <uint GS, uint BM, uint BN, bool VECTOR>
+kernel void gemm_nax_u8_fast(device const bfloat* A [[buffer(0)]],
+                            device const uint* Bp [[buffer(1)]],
+                            device const bfloat* Bs [[buffer(2)]],
+                            device const bfloat* Bb [[buffer(3)]],
+                            device float* C [[buffer(4)]],
+                            constant uint4& dims [[buffer(5)]],
+                            uint3 tile [[threadgroup_position_in_grid]],
+                            uint lid [[thread_index_in_threadgroup]],
+                            uint sgid [[simdgroup_index_in_threadgroup]]) {
+  uint M = dims.x, N = dims.y, K = dims.z, splits = dims.w;
+  constexpr uint BK = 64u, STRIDE = VECTOR ? 72u : 64u;
+  constexpr uint WN = BN / 32u, THREADS = (BM / 32u) * WN * 32u;
+  constexpr uint SLOTS = BN * 2u / THREADS;
+  threadgroup metal::vec<bfloat,8> Ws8[BN * STRIDE / 8u];
+  threadgroup bfloat* Ws = (threadgroup bfloat*)Ws8;
+  float scales[SLOTS], biases[SLOTS];
+  // N-first grid improves contiguous weight-tile scheduling. Each z plane
+  // owns one f32 partial matrix; no two threadgroups write the same element.
+  uint n0 = tile.x * BN, ns = (sgid % WN) * 32u;
+  uint m0 = tile.y * BM + (sgid / WN) * 32u;
+  uint begin = ((K / BK) * tile.z / splits) * BK;
+  uint end = ((K / BK) * (tile.z + 1u) / splits) * BK;
+  device float* out = C + size_t(tile.z) * M * N;
+  metal::vec<float,8> c0a = float(0), c0b = float(0), c1a = float(0), c1b = float(0);
+  for (uint k = begin; k < end; k += BK) {
+    // gs128 reuses the same affine pair across both BK64 tiles.
+    load_b_tile_u8_fast<GS, BN, THREADS, VECTOR>(
+        Ws, Bp, Bs, Bb, n0, k, K, lid, k == begin || k % GS == 0u, scales, biases);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint kk = 0; kk < BK; kk += 16u) {
+      metal::vec<bfloat,8> af0, af1, b0, b1;
+      NaxFrag::load_a_masked(af0, A, m0, k + kk, K, M);
+      NaxFrag::load_a_masked(af1, A, m0 + 16u, k + kk, K, M);
+      NaxFrag::load_a_tg(b0, Ws + ns * STRIDE + kk, int(STRIDE));
+      NaxFrag::load_a_tg(b1, Ws + (ns + 16u) * STRIDE + kk, int(STRIDE));
+      NaxFrag::mma(c0a, c0b, af0, b0, b1);
+      NaxFrag::mma(c1a, c1b, af1, b0, b1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  NaxFrag::store_c_masked(c0a, out, m0, n0 + ns, N, M);
+  NaxFrag::store_c_masked(c0b, out, m0, n0 + ns + 16u, N, M);
+  NaxFrag::store_c_masked(c1a, out, m0 + 16u, n0 + ns, N, M);
+  NaxFrag::store_c_masked(c1b, out, m0 + 16u, n0 + ns + 16u, N, M);
+}
+#define U8_FAST(NAME, GS, BM, BN, VECTOR) template [[host_name(#NAME)]] kernel void \
+    gemm_nax_u8_fast<GS, BM, BN, VECTOR>(device const bfloat*, device const uint*, \
+    device const bfloat*, device const bfloat*, device float*, constant uint4&, uint3, uint, uint);
+U8_FAST(gemm_nax_u8_gs64_m32n32, 64u, 32u, 32u, false)
+U8_FAST(gemm_nax_u8_gs64_m32n32_vec, 64u, 32u, 32u, true)
+U8_FAST(gemm_nax_u8_gs64_m32n64, 64u, 32u, 64u, false)
+U8_FAST(gemm_nax_u8_gs64_m32n64_vec, 64u, 32u, 64u, true)
+U8_FAST(gemm_nax_u8_gs64_m64n64, 64u, 64u, 64u, false)
+U8_FAST(gemm_nax_u8_gs64_m64n64_vec, 64u, 64u, 64u, true)
+U8_FAST(gemm_nax_u8_gs128_m32n32, 128u, 32u, 32u, false)
+U8_FAST(gemm_nax_u8_gs128_m32n32_vec, 128u, 32u, 32u, true)
+U8_FAST(gemm_nax_u8_gs128_m32n64, 128u, 32u, 64u, false)
+U8_FAST(gemm_nax_u8_gs128_m32n64_vec, 128u, 32u, 64u, true)
+U8_FAST(gemm_nax_u8_gs128_m64n64, 128u, 64u, 64u, false)
+U8_FAST(gemm_nax_u8_gs128_m64n64_vec, 128u, 64u, 64u, true)
+#undef U8_FAST
+
+kernel void gemm_nax_u8_reduce(device const float* partials [[buffer(0)]],
+                              device float* out [[buffer(1)]],
+                              constant uint2& dims [[buffer(2)]],
+                              uint i [[thread_position_in_grid]]) {
+  if (i >= dims.x) { return; }
+  float sum = partials[i];
+  // Fixed partition order, f32 throughout, no atomics or cross-group races.
+  for (uint part = 1u; part < dims.y; part++) {
+    sum += partials[size_t(part) * dims.x + i];
+  }
+  out[i] = sum;
+}
+
 // BITS = 3, 4, 5 or 6: only the B tile loader changes.
 template <uint BITS>
 kernel void gemm_nax_coop_qb_tiled_ub(device const bfloat* A [[buffer(0)]],
