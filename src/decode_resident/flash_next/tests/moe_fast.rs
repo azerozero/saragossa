@@ -319,7 +319,11 @@ fn moe_fast_g0_ineligible_router_and_shared_projections_keep_current_kernels() -
     ] {
         let weights = projections(&executor, &mut rng, router, sigmoid, shared)?;
         let exact = run(&executor, &weights, &input, rows, None, false)?;
-        let fast = run(&executor, &weights, &input, rows, Some(true), false)?;
+        // Keep this fallback oracle independent of the newer FAST u8 tile family,
+        // which FAST-by-default (#502) now enables for u8/gs128 routers.
+        let fast = crate::runtime_flags::with_qwen4_u8_flags([false; 5], || {
+            run(&executor, &weights, &input, rows, Some(true), false)
+        })?;
         assert_eq!((fast.dispatches, fast.conversions), (expected, expected));
         for (i, label) in LABELS.into_iter().enumerate() {
             if i == 0 && expected != 0 {
