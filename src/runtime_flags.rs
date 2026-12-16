@@ -35,43 +35,35 @@ fn qwen4_dec_flag(
     *cached.get_or_init(|| env_flag(name, default))
 }
 
-/// Vector loads and a joint gate/up dispatch for the gs128 shared expert.
-/// Opt-in until the bitwise G0 passes with both fast-math settings.
-#[cfg(gpu_metal)]
-pub(crate) fn qwen4_dec_shared_vec() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_dec_flag(0, "SARAGOSSA_QWEN4_DEC_SHARED_VEC", &ENABLED, false)
-}
-
 /// Parallel selection for the single-row 256-expert top-8 softmax.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_topk_par() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_dec_flag(1, "SARAGOSSA_QWEN4_DEC_TOPK_PAR", &ENABLED, true)
+    qwen4_dec_flag(0, "SARAGOSSA_QWEN4_DEC_TOPK_PAR", &ENABLED, true)
 }
 
 /// Combine routed and shared outputs in one dispatch when there is no residual.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_combine_fused() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_dec_flag(2, "SARAGOSSA_QWEN4_DEC_COMBINE_FUSED", &ENABLED, true)
+    qwen4_dec_flag(1, "SARAGOSSA_QWEN4_DEC_COMBINE_FUSED", &ENABLED, true)
 }
 
 /// One output per threadgroup for the resident f32 router.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_router_wide() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    qwen4_dec_flag(3, "SARAGOSSA_QWEN4_DEC_ROUTER_WIDE", &ENABLED, true)
+    qwen4_dec_flag(2, "SARAGOSSA_QWEN4_DEC_ROUTER_WIDE", &ENABLED, true)
 }
 
 #[cfg(all(test, gpu_metal))]
 thread_local! {
-    static QWEN4_DEC_TEST_OVERRIDE: Cell<Option<[bool; 4]>> = const { Cell::new(None) };
+    static QWEN4_DEC_TEST_OVERRIDE: Cell<Option<[bool; 3]>> = const { Cell::new(None) };
 }
 
 #[cfg(all(test, gpu_metal))]
-pub(crate) fn with_qwen4_dec_flags<R>(flags: [bool; 4], run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<[bool; 4]>);
+pub(crate) fn with_qwen4_dec_flags<R>(flags: [bool; 3], run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[bool; 3]>);
     impl Drop for Restore {
         fn drop(&mut self) {
             QWEN4_DEC_TEST_OVERRIDE.with(|slot| slot.set(self.0));

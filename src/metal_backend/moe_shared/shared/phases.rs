@@ -374,27 +374,6 @@ impl MetalExecutor {
                 )));
             }
         }
-        // Keep explicit legacy fusion profiles. The default gs128 path joins
-        // only gate/up projections, so the caller still runs and barriers SwiGLU.
-        if context.is_qwen4_decode_shape()
-            && !shared_gate_qmv_fused
-            && !fused_shared_with_gate
-            && !self.can_fuse_shared_gate_up_buffers(
-                &context.weights.shared_gate_proj,
-                &context.weights.shared_up_proj,
-            )
-            && self.encode_qwen4_dec_shared_vec(
-                context.encoder,
-                context.input_buffer,
-                &context.weights.shared_gate_proj,
-                &context.scratch.shared_proj_gate,
-                Some((&context.weights.shared_up_proj, &context.scratch.shared_up)),
-                context.in_dim,
-                context.shape.shared_inter_dim,
-            )?
-        {
-            return Ok(false);
-        }
         let fused_shared = !shared_gate_qmv_fused
             && (fused_shared_with_gate
                 || (self.can_fuse_shared_gate_up_buffers(
@@ -516,19 +495,6 @@ impl MetalExecutor {
         &self,
         context: &MoeSharedBufferEncodeContext<'_, '_>,
     ) -> Result<()> {
-        if context.is_qwen4_decode_shape()
-            && self.encode_qwen4_dec_shared_vec(
-                context.encoder,
-                &context.scratch.shared_hidden,
-                &context.weights.shared_down_proj,
-                &context.scratch.shared_down,
-                None,
-                context.shape.shared_inter_dim,
-                context.shape.out_dim,
-            )?
-        {
-            return Ok(());
-        }
         let projected_shared_down_dim = self.encode_matmul_weight_buffers(
             context.encoder,
             &context.scratch.shared_hidden,

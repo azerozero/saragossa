@@ -74,207 +74,11 @@ fn compare(exact: &BufferRef, candidate: &BufferRef, n: usize, label: &str) -> R
 fn math_modes(mut run: impl FnMut(&MetalExecutor) -> Result<()>) -> Result<()> {
     for fast_math in [true, false] {
         with_metal_fast_math_override(fast_math, || {
-            let mut ex = MetalExecutor::new()?;
-            ex.kernel_profile.qmv_u8_dot4 = false;
-            ex.kernel_profile.qmv_u8_tg128 = false;
-            ex.kernel_profile.qmv_u8_tg256 = false;
+            let ex = MetalExecutor::new()?;
             run(&ex)
         })?;
     }
     Ok(())
-}
-
-fn shared_weight(
-    ex: &MetalExecutor,
-    n: usize,
-    k: usize,
-    seed: u64,
-) -> Result<MetalLinearWeightBuffers> {
-    let mut rng = Rng(seed);
-    // Nonzero, independently aligned view offsets exercise the loader guards.
-    let mut packed = vec![GUARD; 4];
-    packed.extend((0..n * k / 4).map(|_| rng.word()));
-    let mut scales = vec![0.0; 8];
-    let mut biases = vec![0.0; 8];
-    for _ in 0..n * k / 128 {
-        let scale = bf16_round((1.0 + rng.signed() * 0.5) / 2048.0);
-        scales.push(scale);
-        biases.push(bf16_round(-128.0 * scale + rng.signed() / 128.0));
-    }
-    Ok(MetalLinearWeightBuffers::AffineQuantized {
-        packed: ex.buffer_from_slice(&packed, "decode_g0_packed")?,
-        packed_offset: 16,
-        scales: ex.buffer_from_f32_as_bf16(&scales, "decode_g0_scales")?,
-        scales_offset: 16,
-        biases: ex.buffer_from_f32_as_bf16(&biases, "decode_g0_biases")?,
-        biases_offset: 16,
-        out_dim: n,
-        in_dim: k,
-        packed_cols: k / 4,
-        group_size: 128,
-        bits: 8,
-        groups: k / 128,
-    })
-}
-
-fn legacy_shared(
-    ex: &MetalExecutor,
-    enc: &ComputeCommandEncoderRef,
-    input: &BufferRef,
-    weight: &MetalLinearWeightBuffers,
-    output: &BufferRef,
-) -> Result<()> {
-    let MetalLinearWeightBuffers::AffineQuantized {
-        packed,
-        packed_offset,
-        scales,
-        scales_offset,
-        biases,
-        biases_offset,
-        out_dim,
-        in_dim,
-        packed_cols,
-        groups,
-        ..
-    } = weight
-    else {
-        return Err(InferError::Config("G0 shared weight must be affine".into()));
-    };
-    enc.set_compute_pipeline_state(&ex.affine_qmv_fast_aligned_u8_gs128_f32);
-    enc.set_buffer(0, Some(input), 0);
-    enc.set_buffer(1, Some(packed), *packed_offset);
-    enc.set_buffer(2, Some(scales), *scales_offset);
-    enc.set_buffer(3, Some(biases), *biases_offset);
-    enc.set_buffer(4, Some(output), 0);
-    set_u32_bytes(
-        enc,
-        5,
-        &[
-            *out_dim as u32,
-            *in_dim as u32,
-            *packed_cols as u32,
-            *groups as u32,
-        ],
-        "g0_shared_dims",
-    )?;
-    enc.dispatch_thread_groups(
-        MTLSize::new(1, (out_dim / 8) as u64, 1),
-        MTLSize::new(64, 1, 1),
-    );
-    post_dispatch_barrier(enc);
-    Ok(())
-}
-
-#[test]
-#[ignore = "G0 bitwise Metal gate; run explicitly under the campaign GPU lock"]
-fn g0_moe_decode_shared_vec_bitwise() -> Result<()> {
-    math_modes(|ex| {
-        for (n, k) in [(512, 2048), (2048, 512)] {
-            let gate = shared_weight(ex, n, k, 43)?;
-            let up = shared_weight(ex, n, k, 131)?;
-            for pattern in 0..4 {
-                let input = ex.buffer_from_slice(&inputs(k, pattern), "decode_g0_input")?;
-                let gate_old = guarded(ex, n)?;
-                let gate_new = guarded(ex, n)?;
-                let up_old = guarded(ex, n)?;
-                let up_new = guarded(ex, n)?;
-                let solo_new = guarded(ex, n)?;
-                let hidden_old = guarded(ex, n)?;
-                let hidden_new = guarded(ex, n)?;
-                let cb = ex.queue.new_command_buffer();
-                let enc = cb.new_compute_command_encoder();
-                let _barriers = install_dispatch_barrier_scope();
-                legacy_shared(ex, enc, &input, &gate, &gate_old)?;
-                legacy_shared(ex, enc, &input, &up, &up_old)?;
-                with_qwen4_dec_flags([true, false, false, false], || -> Result<()> {
-                    assert!(
-                        ex.encode_qwen4_dec_shared_vec(enc, &input, &gate, &solo_new, None, k, n)?
-                    );
-                    if n == 512 {
-                        assert!(ex.encode_qwen4_dec_shared_vec(
-                            enc,
-                            &input,
-                            &gate,
-                            &gate_new,
-                            Some((&up, &up_new)),
-                            k,
-                            n,
-                        )?);
-                        memory_barrier_buffers(enc);
-                        let mut owned = Vec::new();
-                        ex.encode_swiglu(enc, &mut owned, &gate_old, &up_old, &hidden_old, n)?;
-                        ex.encode_swiglu(enc, &mut owned, &gate_new, &up_new, &hidden_new, n)?;
-                    }
-                    Ok(())
-                })?;
-                // Flag-off declines without writing; the original dispatch is
-                // still available and is the reference above.
-                with_qwen4_dec_flags([false; 4], || -> Result<()> {
-                    assert!(
-                        !ex.encode_qwen4_dec_shared_vec(enc, &input, &gate, &solo_new, None, k, n)?
-                    );
-                    Ok(())
-                })?;
-                enc.end_encoding();
-                commit_and_wait(cb)?;
-                compare(&gate_old, &solo_new, n, "shared vector QMV")?;
-                if n == 512 {
-                    compare(&gate_old, &gate_new, n, "joint gate")?;
-                    compare(&up_old, &up_new, n, "joint up")?;
-                    compare(&hidden_old, &hidden_new, n, "joint gate/up then SwiGLU")?;
-                }
-            }
-            // Ineligible views must fall back, including a misaligned second
-            // weight in the paired dispatch (no partially encoded gate).
-            let mut misaligned = shared_weight(ex, n, k, 17)?;
-            if let MetalLinearWeightBuffers::AffineQuantized { packed_offset, .. } = &mut misaligned
-            {
-                *packed_offset = 4;
-            }
-            let input = ex.buffer_from_slice(&inputs(k, 0), "decode_g0_fallback_input")?;
-            let output = guarded(ex, n)?;
-            let cb = ex.queue.new_command_buffer();
-            let enc = cb.new_compute_command_encoder();
-            with_qwen4_dec_flags([true, false, false, false], || -> Result<()> {
-                assert!(!ex.encode_qwen4_dec_shared_vec(
-                    enc,
-                    &input,
-                    &misaligned,
-                    &output,
-                    None,
-                    k,
-                    n
-                )?);
-                if n == 512 {
-                    assert!(!ex.encode_qwen4_dec_shared_vec(
-                        enc,
-                        &input,
-                        &gate,
-                        &output,
-                        Some((&misaligned, &output)),
-                        k,
-                        n,
-                    )?);
-                }
-                assert!(!ex.encode_qwen4_dec_shared_vec(
-                    enc,
-                    &input,
-                    &gate,
-                    &output,
-                    None,
-                    k + 1,
-                    n
-                )?);
-                Ok(())
-            })?;
-            enc.end_encoding();
-            commit_and_wait(cb)?;
-            assert!(read_u32_buffer(&output, n + GUARD_LEN)?
-                .iter()
-                .all(|&v| v == GUARD));
-        }
-        Ok(())
-    })
 }
 
 fn topk_case(ex: &MetalExecutor, logits: &[f32]) -> Result<(Vec<u32>, Vec<f32>)> {
@@ -322,7 +126,7 @@ fn topk_case(ex: &MetalExecutor, logits: &[f32]) -> Result<(Vec<u32>, Vec<f32>)>
         let mut owned = Vec::new();
         let previous_trace =
             super::profiling::OFFSET_TEST_DISPATCHES.with(|trace| trace.replace(Some(Vec::new())));
-        let encoded = with_qwen4_dec_flags([false, enabled, false, false], || {
+        let encoded = with_qwen4_dec_flags([enabled, false, false], || {
             ex.encode_topk_softmax(
                 enc,
                 &mut owned,
@@ -414,7 +218,7 @@ fn g0_moe_decode_topk_par_bitwise() -> Result<()> {
         for (enabled, qwen4_resident_decode) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
-            with_qwen4_dec_flags([false, enabled, false, false], || {
+            with_qwen4_dec_flags([enabled, false, false], || {
                 for (count, k) in [(256, 0), (256, 17), (4, 8)] {
                     assert!(ex
                         .encode_topk_softmax(
@@ -468,7 +272,7 @@ fn g0_moe_decode_combine_fused_bitwise() -> Result<()> {
                 ex.encode_weighted_sum_topk(enc, &mut owned, &src, &scores, &old, 8, n)?;
                 memory_barrier_buffers(enc);
                 ex.encode_add_sigmoid_scaled(enc, &shared, &gate, &old, n)?;
-                with_qwen4_dec_flags([false, false, true, false], || -> Result<()> {
+                with_qwen4_dec_flags([false, true, false], || -> Result<()> {
                     assert!(ex.encode_qwen4_dec_combine(
                         enc, &src, &scores, &shared, &gate, &new, 8, n
                     )?);
@@ -477,7 +281,7 @@ fn g0_moe_decode_combine_fused_bitwise() -> Result<()> {
                     )?);
                     Ok(())
                 })?;
-                with_qwen4_dec_flags([false; 4], || -> Result<()> {
+                with_qwen4_dec_flags([false; 3], || -> Result<()> {
                     assert!(!ex.encode_qwen4_dec_combine(
                         enc, &src, &scores, &shared, &gate, &new, 8, n
                     )?);
@@ -519,12 +323,12 @@ fn g0_moe_decode_router_wide_bitwise() -> Result<()> {
                 enc.set_buffer(2, Some(&old), 0);
                 set_u32_bytes(enc, 3, &[1, n as u32, k as u32], "g0_router_dims")?;
                 enc.dispatch_thread_groups(MTLSize::new(1, 32, 1), MTLSize::new(64, 1, 1));
-                with_qwen4_dec_flags([false, false, false, true], || -> Result<()> {
+                with_qwen4_dec_flags([false, false, true], || -> Result<()> {
                     assert!(ex.encode_qwen4_dec_router(enc, &input, &weight, &new, k)?);
                     assert!(!ex.encode_qwen4_dec_router(enc, &input, &weight, &new, k + 1)?);
                     Ok(())
                 })?;
-                with_qwen4_dec_flags([false; 4], || -> Result<()> {
+                with_qwen4_dec_flags([false; 3], || -> Result<()> {
                     assert!(!ex.encode_qwen4_dec_router(enc, &input, &weight, &new, k)?);
                     Ok(())
                 })?;
