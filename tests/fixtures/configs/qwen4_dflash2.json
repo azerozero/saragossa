@@ -1,0 +1,30 @@
+{
+  "architectures": ["DFlash2DraftModel"],
+  "hidden_size": 2048,
+  "vocab_size": 248320,
+  "num_hidden_layers": 5,
+  "num_target_layers": null,
+  "intermediate_size": 6144,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "rms_norm_eps": 0.000001,
+  "rope_theta": 10000000,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention"
+  ],
+  "sliding_window": 2048,
+  "dflash_config": {
+    "block_size": 8,
+    "mask_token_id": 248077,
+    "target_layer_ids": [19, 23, 27, 31, 35],
+    "conv_kernel_size": 2,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 16
+  }
+}

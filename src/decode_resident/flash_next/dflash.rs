@@ -1,0 +1,222 @@
+//! Opt-in DFlash2 correctness path: CPU proposals and sequential target checks.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use super::session::{FlashNextSession, StepOutput};
+use super::Qwen4GreedyRun;
+use crate::devtools::dflash::{
+    load_dflash_draft_for_target, load_dflash_draft_weights_for_target, DFlashDraft, DFlashTarget,
+};
+use crate::qwen4_exp::Qwen4ExpReference;
+use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+use crate::{ForwardRuntime, InferError, Result, Tensor};
+
+#[cfg(test)]
+mod tests;
+
+const TARGET_TAPS: [usize; 5] = [19, 23, 27, 31, 35];
+
+/// Proposal counters; the initial target prediction is outside the cycles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Qwen4DFlashStats {
+    pub cycles: usize,
+    pub proposed: usize,
+    pub accepted: usize,
+}
+
+impl Qwen4DFlashStats {
+    /// Mean committed inputs per cycle (anchor plus accepted proposals).
+    /// This is acceptance length, not a speedup: every target row uses `step`.
+    #[must_use]
+    pub fn acceptance_length(&self) -> f64 {
+        if self.cycles == 0 {
+            0.0
+        } else {
+            1.0 + self.accepted as f64 / self.cycles as f64
+        }
+    }
+}
+
+fn load_draft(target: &Qwen4ExpCheckpoint, directory: &Path) -> Result<DFlashDraft> {
+    let c = &target.config;
+    let descriptor = DFlashTarget {
+        hidden_size: c.hidden,
+        num_hidden_layers: c.layer_kinds.len(),
+        vocab_size: c.vocab,
+    };
+    let info = load_dflash_draft_for_target(descriptor, directory)?;
+    if info.hidden_size != 2048
+        || info.vocab_size != 248_320
+        || info.mask_token_id != 248_077
+        || info.block_size != 8
+        || info.target_layer_ids != TARGET_TAPS
+        || info.conv_kernel_size == 0
+    {
+        return Err(InferError::Config(
+            "Qwen4 DFlash requires the 2048-wide DFlash2 checkpoint with block 8, \
+             vocab 248320, mask 248077 and taps [19,23,27,31,35]"
+                .into(),
+        ));
+    }
+    crate::qwen4_exp::dflash_capture_layers(&info.target_layer_ids, c.layer_kinds.len())?;
+    load_dflash_draft_weights_for_target(descriptor, directory)
+}
+
+/// Fixed-count greedy output, including EOS, as in [`super::greedy_qwen4_ids`].
+/// Stage 1 uses sequential prompt replay and CPU drafting; no block rollback.
+///
+/// # Errors
+/// Rejects incompatible drafts, invalid prompts/capacity and target or drafter failures.
+pub fn dflash_qwen4_ids(
+    mut checkpoint: Qwen4ExpCheckpoint,
+    prompt: &[usize],
+    count: usize,
+    draft_dir: impl AsRef<Path>,
+) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
+    if prompt.is_empty() || prompt.iter().any(|&id| id >= checkpoint.config.vocab) {
+        return Err(InferError::Config("invalid Qwen4 prompt".into()));
+    }
+    let capacity = (prompt.len() - 1)
+        .checked_add(count)
+        .ok_or_else(|| InferError::Config("Qwen4 capacity too large".into()))?;
+    let started = Instant::now();
+    let _prefetch = checkpoint.prefetch_ngrams();
+    let draft = load_draft(&checkpoint, draft_dir.as_ref())?;
+    checkpoint.config.mtp_layers = 0;
+    let mut session = FlashNextSession::open(
+        checkpoint,
+        capacity.max(1),
+        Some(crate::memory_guard::process_memory_guard()),
+    )?;
+    let load = started.elapsed();
+    let (mut run, stats) = generate(&mut session, &draft, prompt, count)?;
+    run.load = load;
+    Ok((run, stats))
+}
+
+fn append_context(draft: &DFlashDraft, taps: &Tensor, context: &mut Vec<f32>) -> Result<()> {
+    let projected = draft.project_target_hidden(taps, ForwardRuntime::cpu())?;
+    context.extend_from_slice(projected.data());
+    Ok(())
+}
+
+fn commit(
+    session: &mut FlashNextSession,
+    draft: &DFlashDraft,
+    input: usize,
+    context: &mut Vec<f32>,
+) -> Result<usize> {
+    let StepOutput {
+        argmax,
+        dflash_taps,
+        ..
+    } = session.step(input, false, false)?;
+    let taps = dflash_taps.ok_or_else(|| InferError::Metal("DFlash target taps missing".into()))?;
+    append_context(draft, &taps, context)?;
+    Ok(argmax as usize)
+}
+
+fn propose(
+    target: &Qwen4ExpCheckpoint,
+    draft: &DFlashDraft,
+    context: &[f32],
+    anchor: usize,
+    count: usize,
+) -> Result<Vec<usize>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let hidden = draft.info.hidden_size;
+    let context = Tensor::from_vec(vec![context.len() / hidden, hidden], context.to_vec())?;
+    let mut noise = vec![draft.info.mask_token_id; count + 1];
+    noise[0] = anchor;
+    let embedding = Qwen4ExpReference::embed_checkpoint_rows(target, &noise)?;
+    let states = draft.forward_projected_context(&embedding, &context, ForwardRuntime::cpu())?;
+    // Row zero is the confirmed anchor; mask rows predict proposals at their own positions.
+    let proposals = Tensor::from_vec(vec![count, hidden], states.data()[hidden..].to_vec())?;
+    let logits = Qwen4ExpReference::checkpoint_logits(target, &proposals)?;
+    let selector = draft
+        .selector
+        .as_ref()
+        .ok_or_else(|| InferError::Config("Qwen4 DFlash2 selector missing".into()))?;
+    let candidates: Vec<_> = logits
+        .data()
+        .chunks_exact(target.config.vocab)
+        .map(|row| selector.top_candidates(row))
+        .collect();
+    selector.select(&proposals, &candidates, anchor, ForwardRuntime::cpu())
+}
+
+fn generate(
+    session: &mut FlashNextSession,
+    draft: &DFlashDraft,
+    prompt: &[usize],
+    count: usize,
+) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
+    let (&last, prefix) = prompt
+        .split_last()
+        .ok_or_else(|| InferError::Config("empty Qwen4 prompt".into()))?;
+    if prompt
+        .iter()
+        .any(|&id| id >= session.draft_target().config.vocab)
+        || prefix
+            .len()
+            .checked_add(count)
+            .is_none_or(|n| n > session.capacity())
+    {
+        return Err(InferError::Config(
+            "invalid DFlash prompt or capacity".into(),
+        ));
+    }
+    session.reset()?;
+    session.enable_dflash_taps(&draft.info.target_layer_ids)?;
+    let mut stats = Qwen4DFlashStats::default();
+    let mut run = Qwen4GreedyRun {
+        tokens: Vec::with_capacity(count),
+        load: Duration::ZERO,
+        prefill: Duration::ZERO,
+        first_step: Duration::ZERO,
+        decode: Duration::ZERO,
+        device_bytes: session.device_allocated_bytes(),
+        tokens_per_cycle: Some(0.0),
+    };
+    if count == 0 {
+        return Ok((run, stats));
+    }
+    let started = Instant::now();
+    let taps = session.prefill_dflash_taps(prefix)?;
+    let mut context = Vec::new();
+    if !prefix.is_empty() {
+        append_context(draft, &taps, &mut context)?;
+    }
+    run.prefill = started.elapsed();
+    let started = Instant::now();
+    let mut anchor = commit(session, draft, last, &mut context)?;
+    run.tokens.push(anchor);
+    run.first_step = started.elapsed();
+    while run.tokens.len() < count {
+        // Reserve the bonus/replacement prediction; it becomes the next unconsumed anchor.
+        let limit = (count - run.tokens.len() - 1).min(draft.info.block_size - 1);
+        let proposals = propose(session.draft_target(), draft, &context, anchor, limit)?;
+        stats.cycles += 1;
+        stats.proposed += proposals.len();
+        let mut next = commit(session, draft, anchor, &mut context)?;
+        for proposal in proposals {
+            if proposal != next {
+                break;
+            }
+            run.tokens.push(next);
+            // Only a matching proposal is consumed: rejected rows never touch target state
+            // or drafter context, so QSA, DeltaNet, PLE and positions need no rollback.
+            next = commit(session, draft, proposal, &mut context)?;
+            stats.accepted += 1;
+        }
+        run.tokens.push(next);
+        anchor = next;
+    }
+    run.decode = started.elapsed();
+    run.device_bytes = session.device_allocated_bytes();
+    run.tokens_per_cycle = Some(stats.acceptance_length());
+    Ok((run, stats))
+}

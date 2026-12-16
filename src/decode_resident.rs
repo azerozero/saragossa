@@ -50,6 +50,8 @@ mod dense_tail;
 pub(crate) mod dflash;
 mod duo;
 mod flash_next;
+#[cfg(feature = "devtools")]
+pub use flash_next::{dflash_qwen4_ids, Qwen4DFlashStats};
 pub use flash_next::{greedy_qwen4_ids, speculative_qwen4_ids, FlashNextGenerator, Qwen4GreedyRun};
 mod gpu_position;
 mod kernels;

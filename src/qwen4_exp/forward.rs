@@ -17,10 +17,32 @@ use crate::{InferError, Linear, Result, Tensor};
 /// lm_head rows dequantized per block (≈ 256 MB f32 at hidden 2560).
 const LM_HEAD_BLOCK_ROWS: usize = 25_600;
 
+/// SGLang captures the attention HC input at the layer after each declared tap.
+pub const DFLASH_TAP_LAYER_OFFSET: usize = 1;
+
+pub(crate) fn dflash_capture_layers(taps: &[usize], layers: usize) -> Result<Vec<usize>> {
+    if taps.is_empty() {
+        return Err(InferError::Config("DFlash target taps are empty".into()));
+    }
+    taps.iter()
+        .enumerate()
+        .map(|(slot, &tap)| {
+            if taps[..slot].contains(&tap) {
+                return Err(InferError::Config(format!("duplicate DFlash tap {tap}")));
+            }
+            tap.checked_add(DFLASH_TAP_LAYER_OFFSET)
+                .filter(|&layer| layer < layers)
+                .ok_or_else(|| InferError::Config(format!("DFlash tap {tap} outside target")))
+        })
+        .collect()
+}
+
 /// Output of a layer and selection traces.
 pub struct LayerOutput {
     /// Widened residual `[T, hc·hidden]` after the layer.
     pub hidden: Tensor,
+    /// Attention HC mixed input `[T, hidden]`, before attention (DFlash tap).
+    pub attention_input: Tensor,
     /// Routed experts per token (sorted sets).
     pub routing: Vec<Vec<usize>>,
     /// Probability gap to the router's top-k threshold, per token.
@@ -98,7 +120,14 @@ impl Qwen4ExpReference {
     ///
     /// Returns an error if a token is outside the vocabulary or on a read failure.
     pub(crate) fn embed_rows(&self, ids: &[usize]) -> Result<Tensor> {
-        let c = &self.ckpt.config;
+        Self::embed_checkpoint_rows(&self.ckpt, ids)
+    }
+
+    pub(crate) fn embed_checkpoint_rows(
+        ckpt: &Qwen4ExpCheckpoint,
+        ids: &[usize],
+    ) -> Result<Tensor> {
+        let c = &ckpt.config;
         let base = Qwen4ExpCheckpoint::trunk("embed_tokens");
         let mut out = Vec::with_capacity(ids.len() * c.hidden);
         for &id in ids {
@@ -107,7 +136,7 @@ impl Qwen4ExpReference {
                     "token {id} outside the vocabulary"
                 )));
             }
-            out.extend_from_slice(self.ckpt.affine_rows(&base, None, id..id + 1)?.data());
+            out.extend_from_slice(ckpt.affine_rows(&base, None, id..id + 1)?.data());
         }
         tensor(ids.len(), c.hidden, out)
     }
@@ -372,6 +401,7 @@ impl Qwen4ExpReference {
                 (out, Some(trace))
             }
         };
+        let attention_input = mixed.input;
         let inject = mixed
             .inject
             .ok_or_else(|| InferError::Config("hyper-connection without injection".to_string()))?;
@@ -384,6 +414,7 @@ impl Qwen4ExpReference {
             .ok_or_else(|| InferError::Config("hyper-connection without injection".to_string()))?;
         Ok(LayerOutput {
             hidden: combine(&h, &moe_out.output, &inject, c.hc_count)?,
+            attention_input,
             routing: moe_out.routing,
             routing_margins: moe_out.margins,
             routing_logit_margins: moe_out.logit_margins,
@@ -422,6 +453,38 @@ impl Qwen4ExpReference {
         self.logits(&final_hidden)
     }
 
+    /// Captures the attention HC inputs in declared tap order, packed as
+    /// `[rows, taps * hidden]`. Prompt rows use the same capture convention.
+    ///
+    /// # Errors
+    /// Returns an error for invalid taps, tokens, weights or shapes.
+    pub fn dflash_taps(&self, ids: &[usize], taps: &[usize]) -> Result<Tensor> {
+        let c = &self.ckpt.config;
+        let layers = dflash_capture_layers(taps, c.layer_kinds.len())?;
+        let width = taps.len() * c.hidden;
+        let mut packed = vec![0.0; ids.len() * width];
+        let mut h = self.embed(ids)?;
+        for index in 0..c.layer_kinds.len() {
+            let output = self.layer(index, &h, ids)?;
+            if let Some(slot) = layers.iter().position(|&layer| layer == index) {
+                for (row, input) in output
+                    .attention_input
+                    .data()
+                    .chunks_exact(c.hidden)
+                    .enumerate()
+                {
+                    let start = row * width + slot * c.hidden;
+                    packed[start..start + c.hidden].copy_from_slice(input);
+                }
+            }
+            h = output.hidden;
+            if layers.iter().all(|&layer| layer <= index) {
+                break;
+            }
+        }
+        tensor(ids.len(), width, packed)
+    }
+
     /// Greedy reference generation on already tokenized ids.
     /// The length is fixed, even if EOS is emitted, to compare two engines.
     ///
@@ -446,15 +509,20 @@ impl Qwen4ExpReference {
     ///
     /// Returns an error on a read or shape failure.
     pub fn logits(&self, final_hidden: &Tensor) -> Result<Tensor> {
-        let c = &self.ckpt.config;
+        Self::checkpoint_logits(&self.ckpt, final_hidden)
+    }
+
+    pub(crate) fn checkpoint_logits(
+        ckpt: &Qwen4ExpCheckpoint,
+        final_hidden: &Tensor,
+    ) -> Result<Tensor> {
+        let c = &ckpt.config;
         let (tokens, _) = final_hidden.as_matrix()?;
         let mut out = vec![0.0_f32; tokens * c.vocab];
         let mut start = 0;
         while start < c.vocab {
             let end = (start + LM_HEAD_BLOCK_ROWS).min(c.vocab);
-            let block = self
-                .ckpt
-                .affine_rows(Qwen4ExpCheckpoint::lm_head(), None, start..end)?;
+            let block = ckpt.affine_rows(Qwen4ExpCheckpoint::lm_head(), None, start..end)?;
             let part = linear(final_hidden, &block)?;
             for t in 0..tokens {
                 out[t * c.vocab + start..t * c.vocab + end]

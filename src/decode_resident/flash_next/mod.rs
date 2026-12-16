@@ -5,6 +5,8 @@
 //! or `post_attention_norm`, but has 4-stream hyper-connections.
 
 mod attention;
+#[cfg(feature = "devtools")]
+mod dflash;
 mod encoders;
 mod generation;
 mod hc;
@@ -26,6 +28,8 @@ mod tests;
 
 use metal::{ComputeCommandEncoderRef, MTLSize};
 
+#[cfg(feature = "devtools")]
+pub use dflash::{dflash_qwen4_ids, Qwen4DFlashStats};
 pub use generation::FlashNextGenerator;
 
 /// Passes a small constant value (`set_bytes`) to the kernel.
