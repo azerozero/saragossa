@@ -231,6 +231,8 @@ impl MetalExecutor {
         encoder.set_buffer(8, Some(tile_expert), 0);
         encoder.set_buffer(9, Some(perm), 0);
         encoder.set_bytes(10, 16, mnkt.as_ptr().cast::<c_void>());
+        #[cfg(all(test, feature = "devtools"))]
+        row_trace::trace_swiglu(self, encoder, kernel_name, n)?;
         trace_dispatch_path(kernel_name, max_m, n, k);
         profile_dispatch();
         encoder.dispatch_thread_groups(coop_grid(max_m, n, tiled), coop_threads(tiled));

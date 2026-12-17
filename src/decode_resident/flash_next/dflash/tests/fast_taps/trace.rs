@@ -2,7 +2,6 @@
 //! and the numeric difference of a given expert are separate observations.
 
 use super::*;
-use crate::quantization::bf16_round;
 use serde_json::Value;
 
 fn words<'a>(layer: &'a Layer, name: &str, row: usize) -> &'a [u32] {
@@ -85,33 +84,28 @@ fn routing(layer: &Layer, row: usize, forced: bool) -> Result<Value> {
     )
 }
 
-// Match the grouped u4 oracle in metal_backend/tests/coop_moe.rs: BF16
-// operands, f32 accumulation, then BF16 again at the SwiGLU boundary.
-fn expert(ckpt: &Qwen4ExpCheckpoint, index: usize, id: u32, x: &[f32]) -> Result<Vec<f32>> {
-    let prefix = Qwen4ExpCheckpoint::layer_prefix(index);
-    let project = |name: &str, input: &[f32]| -> Result<Vec<f32>> {
-        let w = ckpt.expert(&format!("{prefix}mlp.switch_mlp.{name}_proj"), id as usize)?;
-        assert_eq!(w.shape()[1], input.len());
-        Ok(w.data()
-            .chunks_exact(input.len())
-            .map(|weights| {
-                weights
-                    .iter()
-                    .zip(input)
-                    .map(|(&w, &a)| bf16_round(w) * a)
-                    .sum()
-            })
-            .collect())
-    };
-    let x: Vec<_> = x.iter().copied().map(bf16_round).collect();
-    let gate = project("gate", &x)?;
-    let up = project("up", &x)?;
-    let h: Vec<_> = gate
-        .iter()
-        .zip(up)
-        .map(|(&g, u)| bf16_round((g / (1.0 + (-g).exp())) * u))
-        .collect();
-    project("down", &h)
+const BOUND: f32 = 5e-2;
+
+#[derive(Default, serde::Serialize)]
+struct SlotChecks {
+    checked: usize,
+    explained: usize,
+    worst_other: f32,
+    unexplained: Vec<(usize, usize, usize, u32)>,
+}
+
+impl SlotChecks {
+    fn record(&mut self, location: (usize, usize, usize, u32), error: f32, explained: bool) {
+        self.checked += 1;
+        if explained {
+            self.explained += 1;
+        } else {
+            self.worst_other = self.worst_other.max(error);
+            if error >= BOUND {
+                self.unexplained.push(location);
+            }
+        }
+    }
 }
 
 fn max_relative(actual: &[f32], expected: &[f32]) -> f32 {
@@ -132,17 +126,37 @@ fn experts(
     row: usize,
     fast: &Layer,
     reference: &Layer,
+    checks: &mut SlotChecks,
 ) -> Result<Value> {
-    const BOUND: f32 = 5e-2;
+    let inter = ckpt.config.moe_inter;
+    let capture: &[[f32; 4]] = bytemuck::cast_slice(values(fast, "swiglu", row));
+    assert_eq!(capture.len(), K * inter);
+    assert!(
+        capture.iter().flatten().all(|v| v.is_finite()),
+        "incomplete SwiGLU trace at layer {index}, row {row}"
+    );
     let mut slots = Vec::new();
     let mut combined = vec![0.0; HIDDEN];
     let mut routed = vec![0.0; HIDDEN];
     let mut worst = 0.0_f32;
     for (slot, &id) in words(fast, "ids", row).iter().enumerate() {
         let y = &values(fast, "down", row)[slot * HIDDEN..(slot + 1) * HIDDEN];
-        let expected = expert(ckpt, index, id, values(fast, "moe_hc", row))?;
-        let error = max_relative(y, &expected);
+        let expert = oracle::Expert::new(ckpt, index, id, values(fast, "moe_hc", row))?;
+        let expected = &expert.output;
+        let error = max_relative(y, expected);
         worst = worst.max(error);
+        let explained = if error >= BOUND {
+            let evidence = expert.diagnose(&capture[slot * inter..(slot + 1) * inter], y);
+            eprintln!(
+                "{}",
+                json!({"event": "bf16_slot", "layer": index, "row": row,
+                "slot": slot, "expert": id, "max_relative": error, "diagnosis": evidence})
+            );
+            evidence.explained
+        } else {
+            false
+        };
+        checks.record((index, row, slot, id), error, explained);
         let other = words(reference, "ids", row).iter().position(|&e| e == id);
         let matched = other.map(|s| {
             delta(
@@ -152,7 +166,7 @@ fn experts(
         });
         slots.push(
             json!({"id": id, "reference_slot": other, "vs_same_expert": matched,
-            "vs_bf16": delta(y, &expected), "max_relative": error}),
+            "vs_bf16": delta(y, expected), "max_relative": error, "bf16_pass": error < BOUND}),
         );
         let score = values(fast, "scores", row)[slot];
         for i in 0..HIDDEN {
@@ -280,6 +294,20 @@ fn cpu_trace_distinguishes_bits_order_and_membership() -> Result<()> {
 }
 
 #[test]
+fn cpu_slot_bound_is_strict_without_a_diagnosis() {
+    let mut checks = SlotChecks::default();
+    let below = f32::from_bits(0.05_f32.to_bits() - 1);
+    checks.record((0, 0, 0, 1), below, false);
+    checks.record((0, 0, 1, 2), 0.05, true);
+    assert_eq!(checks.explained, 1);
+    assert_eq!(checks.worst_other, below);
+    assert!(checks.unexplained.is_empty());
+    checks.record((0, 1, 0, 3), 0.05, false);
+    assert_eq!(checks.unexplained, [(0, 1, 0, 3)]);
+    assert_eq!(checks.checked, 3);
+}
+
+#[test]
 fn cpu_slot_permutation_skips_padding() {
     let layer = Layer::from([
         ("ids".into(), vec![4, 3, 4]),
@@ -319,6 +347,7 @@ pub(super) fn compare(
 ) -> Diagnostic {
     let mut first = [First::default(), First::default()];
     let mut replay = [First::default(), First::default()];
+    let mut checks = SlotChecks::default();
     for (index, ((control, fast), fixed)) in reference.iter().zip(free).zip(forced).enumerate() {
         for name in ["ids", "scores"] {
             assert_eq!(fixed[name], control[name], "forced {name}, layer {index}");
@@ -334,7 +363,7 @@ pub(super) fn compare(
                 "fast_forced": routing(fixed, row, true)?,
                 "fast_vs_no_coop": first[row].observe(index, row, fast, control),
                 "forced_vs_no_coop": replay[row].observe(index, row, fixed, control),
-                "expert_outputs": experts(ckpt, index, row, fast, control)?})
+                "expert_outputs": experts(ckpt, index, row, fast, control, &mut checks)?})
             );
             for (arm, layer) in [
                 ("fast_no_coop", control),
@@ -367,5 +396,21 @@ pub(super) fn compare(
             "packed_forced_vs_no_coop": delta(&packed(forced, row), &target)})
         );
     }
+    // Keep the original per-slot and routed bf16_pass results visible even
+    // when the rounding diagnosis succeeds. Report all outliers before failing.
+    eprintln!(
+        "{}",
+        json!({"event": "bf16_summary", "bound": BOUND, "slots": checks})
+    );
+    assert_eq!(checks.checked, free.len() * IDS.len() * K);
+    assert!(
+        checks.unexplained.is_empty(),
+        "unexplained (layer, row, slot, expert): {:?}",
+        checks.unexplained
+    );
+    assert!(
+        checks.worst_other < BOUND,
+        "non-crossing slot exceeds the frozen bound"
+    );
     Ok(())
 }

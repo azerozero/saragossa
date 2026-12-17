@@ -9,11 +9,20 @@ use std::collections::BTreeMap;
 /// Keep the precise f32 bits (including signed zero) across child processes.
 pub(crate) type Layer = BTreeMap<String, Vec<u32>>;
 
+pub(crate) enum Capture<'a> {
+    Free,
+    Forced(&'a [Layer]),
+    FreeWithSwiGlu,
+}
+
 #[derive(Default)]
 struct Trace {
     layers: Vec<BTreeMap<&'static str, Buffer>>,
     routes: Vec<[Vec<u32>; 2]>,
     uploads: Vec<Buffer>,
+    capture_swiglu: bool,
+    slots: usize,
+    swiglu: Option<ComputePipelineState>,
 }
 
 thread_local! {
@@ -28,7 +37,7 @@ pub(crate) fn grouped_calls() -> usize {
 }
 
 pub(crate) fn capture<T>(
-    forced: &[Layer],
+    mode: Capture<'_>,
     run: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Vec<Layer>)> {
     struct Reset;
@@ -39,7 +48,12 @@ pub(crate) fn capture<T>(
     }
     assert!(!active());
     let _reset = Reset;
+    let forced = match mode {
+        Capture::Forced(layers) => layers,
+        _ => &[][..],
+    };
     TRACE.set(Some(Trace {
+        capture_swiglu: matches!(mode, Capture::FreeWithSwiGlu),
         routes: forced
             .iter()
             .map(|l| [l["ids"].clone(), l["scores"].clone()])
@@ -119,6 +133,44 @@ pub(super) fn experts(
     )
 }
 
+/// Instrument only the free-routing grouped dispatch. Its fused epilogue
+/// writes one float4 per live (slot, hidden coordinate) alongside the BF16
+/// input to down. The forced and restored runs keep the ordinary pipeline.
+pub(super) fn trace_swiglu(
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    kernel: &str,
+    inter: usize,
+) -> Result<()> {
+    TRACE.with_borrow_mut(|trace| {
+        let Some(trace) = trace.as_mut().filter(|t| t.capture_swiglu) else {
+            return Ok(());
+        };
+        assert_eq!(kernel, "gemm_nax_coop_qb_grouped_gate_up_swiglu_u4");
+        if trace.swiglu.is_none() {
+            let source = format!(
+                "#define SARAGOSSA_TEST_SWIGLU 1\n{}{NA_GEMM_SRC}",
+                flags::nax_source_prelude()
+            );
+            let device = executor.device();
+            let lib = pipelines::compile_library(device, &source, true, "grouped SwiGLU trace")?;
+            trace.swiglu = Some(pipelines::pipeline(&lib, device, kernel)?);
+        }
+        let pso = trace.swiglu.as_ref().expect("invariant: compiled trace");
+        let layer = trace
+            .layers
+            .last_mut()
+            .expect("invariant: capturing a layer");
+        // Poison unwritten lanes so an incomplete scatter cannot pass as zero.
+        let output =
+            executor.buffer_from_slice(&vec![f32::NAN; trace.slots * inter * 4], "swiglu")?;
+        encoder.set_compute_pipeline_state(pso);
+        encoder.set_buffer(11, Some(&output), 0);
+        assert!(layer.insert("swiglu", output).is_none());
+        Ok(())
+    })
+}
+
 /// Replace both outputs of top-k before the histogram sees any slots. Keep
 /// the actual logits for diagnosis and read back the consumed routes at combine.
 pub(super) fn before_grouping(
@@ -130,9 +182,11 @@ pub(super) fn before_grouping(
 ) -> Result<()> {
     GROUPED.set(GROUPED.get() + 1);
     TRACE.with_borrow_mut(|trace| {
-        let Some(trace) = trace.as_mut().filter(|t| !t.routes.is_empty()) else {
+        let Some(trace) = trace else { return Ok(()) };
+        trace.slots = slots;
+        if trace.routes.is_empty() {
             return Ok(());
-        };
+        }
         let [ids, scores] = &trace.routes[trace.layers.len() - 1];
         assert!(ids.iter().all(|&id| (id as usize) < experts));
         assert!(scores.iter().all(|&bits| f32::from_bits(bits).is_finite()));

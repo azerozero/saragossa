@@ -1,12 +1,13 @@
 //! Two-token DFlash prompt diagnostics. Only the target checkpoint is needed.
 
 use super::*;
-use crate::metal_backend::row_trace::{self, Layer};
+use crate::metal_backend::row_trace::{self, Capture, Layer};
 use crate::qwen4_exp::math::relative_error;
 use serde_json::json;
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
 
+mod oracle;
 mod trace;
 
 type Diagnostic = std::result::Result<(), Box<dyn std::error::Error>>;
@@ -192,7 +193,12 @@ fn fast_taps_layer_trace() -> Diagnostic {
     };
     let path = std::env::var_os(REFERENCE).expect("invariant: reference file in child");
     let mut session = session(&arm)?;
-    let (taps, free) = row_trace::capture(&[], || batch(&mut session, &arm))?;
+    let mode = if arm == "fast" {
+        Capture::FreeWithSwiGlu
+    } else {
+        Capture::Free
+    };
+    let (taps, free) = row_trace::capture(mode, || batch(&mut session, &arm))?;
     assert_eq!(free.len(), session.draft_target().config.layer_kinds.len());
     trace::check_taps(&arm, &free, &taps)?;
     if arm == "fast_no_coop" {
@@ -205,11 +211,23 @@ fn fast_taps_layer_trace() -> Diagnostic {
     let reference: Vec<Layer> = serde_json::from_slice(&std::fs::read(path)?)?;
     assert_eq!(reference.len(), free.len());
     session.reset()?;
-    let (forced_taps, forced) = row_trace::capture(&reference, || batch(&mut session, &arm))?;
+    let (forced_taps, forced) =
+        row_trace::capture(Capture::Forced(&reference), || batch(&mut session, &arm))?;
     assert_eq!(forced.len(), free.len());
     trace::check_taps("fast_forced", &forced, &forced_taps)?;
     session.reset()?;
-    let restored = batch(&mut session, &arm)?;
+    let (restored, ordinary) = row_trace::capture(Capture::Free, || batch(&mut session, &arm))?;
+    // The last tap precedes several MoE layers. Check the instrumented
+    // epilogue against the ordinary kernel all the way through the trunk.
+    assert_eq!(ordinary.len(), free.len());
+    for (index, (plain, traced)) in ordinary.iter().zip(&free).enumerate() {
+        for name in ["moe_hc", "ids", "down"] {
+            assert!(
+                plain[name] == traced[name],
+                "SwiGLU trace changed {name} at layer {index}"
+            );
+        }
+    }
     trace::compare(session.draft_target(), &reference, &free, &forced)?;
     assert_eq!(
         delta(restored.data(), taps.data()).differing_bits,
