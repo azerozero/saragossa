@@ -219,9 +219,10 @@ impl MetalExecutor {
         lhs: &BufferRef,
         weight: &U8TiledWeight<'_>,
         output: &BufferRef,
-        rows: usize,
+        batch: super::matmul_linear::LinearNaxRows,
         plan: U8TiledPlan,
     ) -> Result<()> {
+        let rows = batch.active;
         if !weight.valid(rows)
             || lhs.length() < byte_len::<u16>(checked_len(rows, weight.k, "u8 lhs")?)?
             || output.length() < byte_len::<f32>(checked_len(rows, weight.n, "u8 out")?)?
@@ -234,10 +235,7 @@ impl MetalExecutor {
             .ok_or_else(|| InferError::Config("FAST u8 pipeline unavailable".into()))?;
         let count = checked_len(rows, weight.n, "u8 output")?;
         let partials = if plan.split_k > 1 {
-            Some(self.private_f32_buffer(
-                checked_len(count, plan.split_k, "u8 partials")?,
-                U8_PARTIALS,
-            )?)
+            Some(self.private_f32_buffer(batch.partials_len(weight.n, plan.split_k)?, U8_PARTIALS)?)
         } else {
             None
         };
@@ -318,7 +316,7 @@ impl MetalExecutor {
         let Some(plan) = self.u8_tiled_plan(weight, rows, false, true, false) else {
             return Ok(false);
         };
-        self.dispatch_u8_tiled(encoder, lhs, weight, output, rows, plan)?;
+        self.dispatch_u8_tiled(encoder, lhs, weight, output, rows.into(), plan)?;
         Ok(true)
     }
 }

@@ -16,21 +16,62 @@ thread_local! {
     static LINEAR_NAX_LHS_CONVERSIONS: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Kernels only see the active rows. A resident arena can reserve scratch for
+/// its full capacity so every shorter prefill uses the same cache entries.
+#[derive(Clone, Copy)]
+pub(super) struct LinearNaxRows {
+    pub(super) active: usize,
+    capacity: usize,
+}
+
+impl LinearNaxRows {
+    fn new(active: usize, capacity: usize) -> Self {
+        Self {
+            active,
+            capacity: capacity.max(active),
+        }
+    }
+
+    fn lhs_len(self, in_dim: usize) -> Result<usize> {
+        checked_len(self.capacity, in_dim, "linear NAX lhs scratch")
+    }
+
+    pub(super) fn partials_len(self, out_dim: usize, split_k: usize) -> Result<usize> {
+        let count = checked_len(self.capacity, out_dim, "u8 output scratch")?;
+        checked_len(count, split_k, "u8 partials")
+    }
+}
+
+impl From<usize> for LinearNaxRows {
+    fn from(rows: usize) -> Self {
+        Self::new(rows, rows)
+    }
+}
+
 /// One unchanged f32 input, prepared lazily for consecutive linear projections.
 /// Keep this local to an encoding site: the scratch allocation is shared with
 /// later matmuls and must not be reused after another input has overwritten it.
 pub(crate) struct LinearNaxInput<'a> {
     input: &'a BufferRef,
-    rows: usize,
+    rows: LinearNaxRows,
     in_dim: usize,
     bf16: Option<Buffer>,
 }
 
 impl<'a> LinearNaxInput<'a> {
     pub(crate) fn new(input: &'a BufferRef, rows: usize, in_dim: usize) -> Self {
+        Self::with_row_capacity(input, rows, in_dim, rows)
+    }
+
+    pub(crate) fn with_row_capacity(
+        input: &'a BufferRef,
+        rows: usize,
+        in_dim: usize,
+        capacity: usize,
+    ) -> Self {
         Self {
             input,
-            rows,
+            rows: LinearNaxRows::new(rows, capacity),
             in_dim,
             bf16: None,
         }
@@ -392,7 +433,7 @@ impl MetalExecutor {
         if approximate {
             self.validate_linear_fallback_buffers(
                 input.input,
-                input.rows,
+                input.rows.active,
                 input.in_dim,
                 weight,
                 output,
@@ -401,7 +442,7 @@ impl MetalExecutor {
         self.encode_matmul_weight_buffers(
             encoder,
             input.input,
-            input.rows,
+            input.rows.active,
             input.in_dim,
             weight,
             output,
@@ -418,7 +459,7 @@ impl MetalExecutor {
         output: &BufferRef,
         approximate: bool,
     ) -> Result<bool> {
-        let (rows, in_dim) = (input.rows, input.in_dim);
+        let (rows, in_dim) = (input.rows.active, input.in_dim);
         let policy = LinearPolicy::projection(approximate);
         let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, policy) else {
             return Ok(false);
@@ -438,7 +479,7 @@ impl MetalExecutor {
         let lhs = match &mut input.bf16 {
             Some(lhs) => lhs,
             slot @ None => {
-                let lhs = self.private_bf16_buffer(lhs_len, TILED_U8_LHS)?;
+                let lhs = self.private_bf16_buffer(input.rows.lhs_len(in_dim)?, TILED_U8_LHS)?;
                 self.encode_f32_to_bf16(encoder, input.input, &lhs, lhs_len)?;
                 #[cfg(test)]
                 LINEAR_NAX_LHS_CONVERSIONS.with(|count| count.set(count.get() + 1));
@@ -450,7 +491,7 @@ impl MetalExecutor {
                 let view = U8TiledWeight::from_weight(weight).ok_or_else(|| {
                     InferError::Config("linear FAST u8 selection mismatch".into())
                 })?;
-                self.dispatch_u8_tiled(encoder, lhs, &view, output, rows, plan)?;
+                self.dispatch_u8_tiled(encoder, lhs, &view, output, input.rows, plan)?;
             }
             (
                 LinearNaxKind::U8Gs64,
@@ -839,8 +880,6 @@ mod tests {
                 assert!(accepts(rows, input, output, LinearNaxKind::U8Gs64));
             }
             assert!(accepts(rows, 10240, 4, LinearNaxKind::F32));
-            // Olala's ragged projections are legal for the dense kernel.
-            // Their caller keeps its own exact fallback until it opts in.
             for output in [7344, 11908] {
                 assert!(accepts(rows, 2048, output, LinearNaxKind::Bf16));
                 assert!(!accepts(rows, 2048, output, LinearNaxKind::U8Gs64));
@@ -857,5 +896,75 @@ mod tests {
             assert!(!accepts(rows, input, output, LinearNaxKind::U8Gs64));
         }
         assert!(!accepts(usize::MAX, 64, 64, LinearNaxKind::Bf16));
+    }
+
+    #[test]
+    fn olala_prefill_scratch_is_bounded_across_lengths() -> Result<()> {
+        use super::super::matmul_u8::U8_PARTIALS;
+
+        for capacity in [256, 1024] {
+            // Simulate the separate attention, Mamba and MoE caches, starting
+            // cold with a tail. Only the narrow u8 latent projection splits K.
+            for (widths, split_k) in [
+                ([1536, 4608], false),
+                ([1536, 3072], false),
+                ([1536, 384], true),
+            ] {
+                let mut cache = std::collections::HashSet::new();
+                for rows in (32..=capacity).chain((32..capacity).rev()) {
+                    let batch = LinearNaxRows::new(rows, capacity);
+                    assert_eq!(batch.active, rows);
+                    for width in widths {
+                        cache.insert(ScratchBufferKey::current(
+                            TILED_U8_LHS,
+                            batch.lhs_len(width)?,
+                            MetalBufferElement::Bf16,
+                        ));
+                    }
+                    if split_k {
+                        cache.insert(ScratchBufferKey::current(
+                            U8_PARTIALS,
+                            batch.partials_len(384, 2)?,
+                            MetalBufferElement::F32,
+                        ));
+                    }
+                    assert_eq!(cache.len(), widths.len() + usize::from(split_k));
+                }
+                let bytes: u64 = cache.into_iter().map(ScratchBufferKey::bytes).sum();
+                let partials = if split_k { 384 * 2 * 4 } else { 0 };
+                let row_bytes = 2 * widths.iter().sum::<usize>() + partials;
+                assert_eq!(bytes, (capacity * row_bytes) as u64);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linear_by_quant_shape_olala_prefill() {
+        for (k, n) in [
+            (1536, 7344),
+            (3072, 1536), // Mamba
+            (1536, 11908),
+            (4608, 1536), // attention
+            (1536, 384),
+            (384, 1536),  // latent down/up
+            (1536, 1536), // both shared expert projections
+        ] {
+            for rows in [1, 2, 31, 32, 33, 63, 65, 256, 1024] {
+                let layout = LinearLayout::rhs_t(rows, k, n);
+                for policy in [
+                    LinearPolicy::Exact,
+                    LinearPolicy::Verify,
+                    LinearPolicy::Fast,
+                ] {
+                    let fast = policy == LinearPolicy::Fast && rows >= 32;
+                    assert_eq!(linear_nax_shape(policy, layout, LinearNaxKind::Bf16), fast);
+                    assert_eq!(
+                        linear_nax_shape(policy, layout, LinearNaxKind::U8Gs64),
+                        fast && !matches!(n, 7344 | 11908)
+                    );
+                }
+            }
+        }
     }
 }

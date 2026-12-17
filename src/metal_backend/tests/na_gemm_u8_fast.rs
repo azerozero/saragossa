@@ -179,7 +179,7 @@ fn run_plan(
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
     executor.encode_f32_to_bf16(guard.encoder(), &input, &lhs, m * case.k)?;
     let view = U8TiledWeight::from_weight(&case.weight).expect("invariant: G0 u8 weight");
-    executor.dispatch_u8_tiled(guard.encoder(), &lhs, &view, &out, m, plan)?;
+    executor.dispatch_u8_tiled(guard.encoder(), &lhs, &view, &out, m.into(), plan)?;
     guard.end();
     commit_and_wait(cb)?;
     let mut words = read_u32_buffer(&out, m * case.n + 16)?;

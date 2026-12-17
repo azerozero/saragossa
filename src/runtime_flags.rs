@@ -2763,24 +2763,21 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Forced Olala levers (`SARAGOSSA_OLALA_FAST`, comma-separated list
-/// among `weights`, `attention`, `reductions`, `reorg`; empty:
-/// no lever): `[weights, attention, reductions, reorg]`, `None` without the
-/// variable (session default). `SARAGOSSA_OLALA_EXACT=1` takes priority.
+/// Forced Olala levers (`weights,attention,reductions,reorg,linear`).
+/// An empty list disables all levers. An unset list selects the session default.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_levers() -> Option<[bool; 4]> {
-    static LEVERS: OnceLock<Option<[bool; 4]>> = OnceLock::new();
-    *LEVERS.get_or_init(|| {
-        env_var("SARAGOSSA_OLALA_FAST").map(|value| {
-            let has = |name: &str| value.split(',').any(|part| part.trim() == name);
-            [
-                has("weights"),
-                has("attention"),
-                has("reductions"),
-                has("reorg"),
-            ]
-        })
-    })
+pub(crate) fn olala_fast_levers() -> Option<&'static str> {
+    static LEVERS: OnceLock<Option<String>> = OnceLock::new();
+    LEVERS
+        .get_or_init(|| env_var("SARAGOSSA_OLALA_FAST"))
+        .as_deref()
+}
+
+/// Add NAX prefill projections to the selected Olala levers, unless exact.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_linear() -> bool {
+    static LINEAR: OnceLock<bool> = OnceLock::new();
+    *LINEAR.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_LINEAR", false))
 }
 
 /// At most this many tokens per command buffer of the Olala prefill

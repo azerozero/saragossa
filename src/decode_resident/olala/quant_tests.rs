@@ -108,6 +108,81 @@ fn affine_concat_and_dequantize_match_fused_quantization() {
 }
 
 #[test]
+#[ignore = "Metal GPU, synthetic bf16 and affine weights"]
+fn olala_linear_ragged_tiles_synthetic() -> crate::Result<()> {
+    use crate::quantization::bf16_bits;
+    use crate::runtime_flags::metal_flags::qmm_na_fused_tiled_enabled;
+
+    let executor = MetalExecutor::new()?;
+    let nax = executor.linear_nax_test_pipelines_available();
+    let queue = executor.device().new_command_queue();
+    // Select the last K element with a distinct multiplier per input row.
+    // Small integers are exact in bf16, including at the last partial tile.
+    let rows = 33;
+    for (k, n) in [(1536, 7344_usize), (1536, 11908), (384, 1536)] {
+        let mut x = vec![0.0_f32; rows * k];
+        for (i, row) in x.chunks_exact_mut(k).enumerate() {
+            row[k - 1] = (i + 1) as f32;
+        }
+        let input = buffer(&executor, &x);
+        let value = |j: usize| (1 + j % 127) as f32;
+        for bits in [16, 4, 8] {
+            let weight = if bits == 16 {
+                let mut data = vec![0.0; n * k];
+                for (j, row) in data.chunks_exact_mut(k).enumerate() {
+                    row[k - 1] = value(j);
+                }
+                super::weights(&executor, n, n, k, &data, true, None)?
+            } else {
+                let groups = k / 64;
+                let affine = OlalaAffine {
+                    rows: n,
+                    cols: k,
+                    bits,
+                    packed: vec![0; n * k * bits / 32],
+                    scales: vec![0; n * groups],
+                    biases: (0..n * groups)
+                        .map(|g| bf16_bits(value(g / groups)))
+                        .collect(),
+                };
+                super::affine_weights(&executor, n, n, k, &affine)?
+            };
+            let capacity = 64 * n.next_multiple_of(64);
+            let out = buffer(&executor, &vec![-1.0_f32; capacity]);
+            let cb = queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            let before = executor.linear_by_quant_shape_dispatches();
+            super::linear(
+                &executor,
+                guard.encoder(),
+                &input,
+                [rows, k],
+                &weight,
+                &out,
+                Some(64),
+            )?;
+            guard.end();
+            commit_and_wait(cb)?;
+            let gemm = bits == 16 || (bits == 8 && n == 1536 && qmm_na_fused_tiled_enabled());
+            assert_eq!(
+                executor.linear_by_quant_shape_dispatches() - before,
+                usize::from(nax && gemm)
+            );
+            let got = read_f32_buffer(&out, capacity)?;
+            for (i, &v) in got[..rows * n].iter().enumerate() {
+                assert_eq!(
+                    v,
+                    (1 + i / n) as f32 * value(i % n),
+                    "{bits} bits N={n} at {i}"
+                );
+            }
+            assert!(got[rows * n..].iter().all(|&v| v == -1.0));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
     let executor = MetalExecutor::new().expect("invariant: Metal");
     let (experts, top_k, rows) = (8_usize, 2_usize, 20_usize);
