@@ -158,6 +158,12 @@ def judge(args):
     require(candidate != "E", "E is the baseline, not a candidate")
     fast = arm_levers(candidate, m["split"])
     sealed = m["split"] == "sealed"
+    if getattr(args, "calibration", None):
+        from build_v4 import read_calibration
+
+        require(not sealed, "cannot override sealed calibration")
+        calibration, _ = read_calibration(args.calibration, m)
+        m = dict(m, calibration=calibration)
     complete = bool(args.upstream and args.fork)
     require(not sealed or complete, "sealed evaluation requires both bf16 controls")
     roots = {"E": args.exact, candidate: args.candidate}
@@ -206,6 +212,7 @@ if __name__ == "__main__":
         parser.add_argument(name, type=Path)
     parser.add_argument("--upstream", type=Path)
     parser.add_argument("--fork", type=Path)
+    parser.add_argument("--calibration", type=Path, help="rejudge a pilot with frozen f32 estimates")
     parser.add_argument("--candidate-arm", choices=("X", *DEV_ARMS), default="X",
                         help="compare this arm with E (default X, ablations require a pilot)")
     parser.add_argument("--force", action="store_true", help="replace an existing judge report and digest")

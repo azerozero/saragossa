@@ -8,8 +8,8 @@ the first user turn to omit the shared system preamble. Use the same id for all
 extracts of one document. No joining, padding or recycling short documents.
 
 For a hold-out, --pilot supplies the excluded development manifest, --power
-is the sealed power_v4 result, and --calibration is independent JSON with
-mean_floor, p99_floor, margin (nats). Register previous sets with --exclude.
+is the sealed power_v4 result, and --calibration is the sealed calibrate_v4
+result. Pass its directory and previous development sets with --exclude.
 """
 
 import argparse
@@ -135,6 +135,23 @@ def select(pools, tokenizer, n, seed, excluded, used):
     return prompts
 
 
+def read_calibration(path, pilot):
+    """Use the same frozen estimates for pilot rejudging and the hold-out."""
+    data = unseal(path)
+    plan = unseal(path.parent / "manifest.json")
+    key = digest(encoded(plan))
+    require(plan["split"] == "calibration" and key == data["manifest_sha256"],
+            "wrong calibration manifest")
+    used = {mark for case in plan["prompts"].values() for mark in case["fingerprints"]}
+    require(all(used.isdisjoint(p["fingerprints"]) for p in pilot["prompts"].values()),
+            "pilot reuses calibration sources")
+    fields = ("mean_floor", "p99_floor", "margin")
+    for field in fields:
+        require(type(data[field]) in (float, int) and math.isfinite(data[field]) and data[field] > 0,
+                f"missing positive calibrated {field}")
+    return dict({k: data[k] for k in fields}, sha256=digest(encoded(data))), key
+
+
 def freeze(args):
     from tokenizers import Tokenizer
 
@@ -168,13 +185,8 @@ def freeze(args):
             "paired_sd", "delta", "absolute_sd", "absolute", "discordance", "loss")))
         require(all(power[k] == v for k, v in expected.items()), "inconsistent power calculation")
         n, tasks = power["prompts"] // len(STRATA), power["tasks"]
-        calibration = parse(args.calibration.read_bytes())
-        for field in ("mean_floor", "p99_floor", "margin"):
-            require(type(calibration[field]) in (float, int) and
-                    math.isfinite(calibration[field]) and calibration[field] > 0,
-                    f"missing positive calibrated {field}")
-        calibration = {k: calibration[k] for k in ("mean_floor", "p99_floor", "margin")}
-        calibration["sha256"] = sha(args.calibration)
+        calibration, cal_key = read_calibration(args.calibration, pilot)
+        require(any(k == cal_key for _, k in previous), "missing --exclude for the calibration manifest")
     tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
     ids, used, prior_tasks = exclusions(args.v3, [m for m, _ in previous], tokenizer)
     sources_sha = sha(args.sources)

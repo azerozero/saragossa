@@ -333,7 +333,7 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(set(self.m["arms"]), {"E", "X"})
         protocol = self.m["protocol"]
         self.assertEqual(c.digest(c.encoded(protocol)),
-                         "268cb4b33b6e813384beddc0de5b5a3eeb4588fd603e7187216dd68bf9d4716e")
+                         "c263dde8f37139b7cc1ac6819e33baf1e577d1173bdd2ca70ac6197d5fbec1cd")
         scripts = Path(c.__file__).parent.glob("*.py")
         self.assertEqual(protocol["scripts"], {p.name: c.sha(p) for p in scripts
                                                if not p.name.startswith("test_")})
@@ -385,6 +385,9 @@ class Pipeline(unittest.TestCase):
             args.candidate_arm = "X"
             args.fork = None
             with self.assertRaisesRegex(ValueError, "both bf16 controls"):
+                judge.judge(args)
+            args.calibration = self.root / "other.json"
+            with self.assertRaisesRegex(ValueError, "cannot override sealed"):
                 judge.judge(args)
 
     def test_downstream_same_requests_and_no_pilot_promotion(self):
@@ -599,8 +602,14 @@ class Pipeline(unittest.TestCase):
     def test_complete_replay_and_corruption(self):
         root, m, key = self.root, self.m, self.key
         args = self.synthetic_replays("E", "X")
+        plan = dict(split="calibration", prompts={"other": dict(fingerprints=["unused"])})
+        cal_key = c.seal(root / "manifest.json", plan)
+        args.calibration = root / "calibration.json"
+        sha = c.seal(args.calibration, dict(mean_floor=.001, p99_floor=.001, margin=.01,
+                                           manifest_sha256=cal_key))
         self.assertTrue(judge.judge(args))
         report = c.unseal(args.report)
+        self.assertEqual(report["calibration"]["sha256"], sha)
         self.assertNotIn("candidate_arm", report)
         self.assertEqual(report["K_X"], 0.)
         self.assertTrue(report["kl_pass"])
