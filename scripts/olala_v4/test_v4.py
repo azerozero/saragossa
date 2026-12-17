@@ -301,6 +301,50 @@ class Pipeline(unittest.TestCase):
                          "weights,reorg,linear,attention,geodesic,router,experts,scan,"
                          "grouped_experts,attention_tiled")
 
+    def test_frozen_protocol_and_development_levers(self):
+        self.assertEqual(set(self.m["arms"]), {"E", "X"})
+        self.assertEqual(c.digest(c.encoded(self.m["protocol"])),
+                         "56bff6362e31b47924abb1197d0e76f679f614184e60ab48a8b900006c96be9f")
+        real_sha = c.sha
+        with patch.object(c, "sha", lambda p: "changed" if p.name == "judge_v4.py" else real_sha(p)):
+            with self.assertRaisesRegex(ValueError, "protocol"):
+                c.manifest(self.args.out)
+        removed = {"X1": {"linear"}, "X2": {"linear", "grouped_experts"},
+                   "X3": {"linear", "grouped_experts", "scan"}, "Xa": {"attention_tiled"},
+                   "Xd": {"geodesic", "router", "experts"}}
+        self.assertEqual(set(c.DEV_ARMS), set(removed))
+        switch = "SARAGOSSA_OLALA_FAST_ATTENTION_TILED"
+        for arm, disabled in removed.items():
+            with self.subTest(arm=arm), patch.dict(os.environ, {switch: "fast"}):
+                env = c.arm_env(arm, "pilot")
+                self.assertEqual(env["SARAGOSSA_OLALA_FAST"].split(","),
+                                 [s for s in c.ARMS["X"].split(",") if s not in disabled])
+                self.assertEqual(env.get(switch), None if arm == "Xa" else "precise")
+
+    def test_sealed_rejects_ablations_before_replay_or_judging(self):
+        # Keep all 256 hold-out prompts and shorten only their token sequences.
+        prompts = {f"{s}-{i:04d}": dict(stratum=s, rows=1, prompt=[j, i], forced=[],
+                                         fingerprints=[f"{s}-{i}"])
+                   for j, s in enumerate(c.STRATA) for i in range(32)}
+        sealed = dict(self.m, split="sealed", per_stratum=32, prompts=prompts, excluded=[self.key],
+                      power=dict(prompts=256, tasks=8, pilot_sha256=self.key),
+                      calibration=dict(mean_floor=.001, p99_floor=.001, margin=.01))
+        corpus = self.root / "sealed"
+        corpus.mkdir()
+        c.seal(corpus / "manifest.json", sealed)
+        with patch.object(c, "layout", return_value=[(2, 1)] * 32):
+            for arm in c.DEV_ARMS:
+                args = SimpleNamespace(corpus=corpus, arm=arm, candidate_arm=arm,
+                                       upstream=self.root, fork=self.root, force=True)
+                for action in (replay.replay, judge.judge):
+                    with self.subTest(arm=arm, action=action), self.assertRaisesRegex(
+                            ValueError, "pilot"):
+                        action(args)
+            args.candidate_arm = "X"
+            args.fork = None
+            with self.assertRaisesRegex(ValueError, "both bf16 controls"):
+                judge.judge(args)
+
     def test_downstream_same_requests_and_no_pilot_promotion(self):
         seen = {"E": [], "X": []}
 
@@ -321,7 +365,7 @@ class Pipeline(unittest.TestCase):
         self.assertTrue(result["downstream_pass"])
         self.assertFalse(result["v4_pass"])
 
-    def test_complete_replay_and_corruption(self):
+    def synthetic_replays(self, *arms):
         root, m, key = self.root, self.m, self.key
         truth = root / "T"
         truth.mkdir()
@@ -333,15 +377,17 @@ class Pipeline(unittest.TestCase):
             folder = Path(env["SARAGOSSA_OLALA_DIAG_OUT"])
             name = Path(env["SARAGOSSA_OLALA_DIAG_IDS"]).parent.name
             raw = (truth / name / export.TORCH_FILE).read_bytes()
-            (folder / judge.METAL_FILE).write_bytes(raw)
             fast = env["SARAGOSSA_OLALA_FAST"]
+            if fast == c.DEV_ARMS["X1"]:
+                raw = np.frombuffer(raw, dtype="<f4")[::-1].tobytes()
+            (folder / judge.METAL_FILE).write_bytes(raw)
             flags = {s: s in fast.split(",") for s in c.ARMS["X"].split(",")}
             flags["attention_tiled"] = env.get("SARAGOSSA_OLALA_FAST_ATTENTION_TILED")
-            counter = dict(linear_nax=0, tiled_scan=0, grouped_products=0,
-                           tiled_attention_steel=0, tiled_attention_nax=0)
-            if flags["attention_tiled"]:
-                counter.update(linear_nax=4, tiled_scan=29, grouped_products=72,
-                               tiled_attention_nax=7)
+            counter = dict(linear_nax=4 if flags["linear"] else 0,
+                           tiled_scan=29 if flags["scan"] else 0,
+                           grouped_products=72 if flags["grouped_experts"] else 0,
+                           tiled_attention_steel=0,
+                           tiled_attention_nax=7 if flags["attention_tiled"] else 0)
             meta = dict(source="saragossa", fast=fast, resolved=dict(flags, reductions=False),
                         state_mode="upstream", quant=0, chunk=256, dispatches=counter,
                         prefill_dispatches=counter, decode_dispatches=dict.fromkeys(counter, 0),
@@ -351,13 +397,97 @@ class Pipeline(unittest.TestCase):
             (folder / (judge.METAL_FILE + ".json")).write_bytes(c.encoded(meta))
 
         with patch.object(replay, "verify_model"), patch.object(replay.subprocess, "run", rust):
-            for arm in c.ARMS:
+            for arm in arms:
                 replay.replay(SimpleNamespace(corpus=self.args.out, binary=self.args.replay_bin,
                                               model=root, out=root / arm, arm=arm, truth=truth))
-        args = SimpleNamespace(corpus=self.args.out, truth=truth, exact=root / "E",
-                               candidate=root / "X", upstream=None, fork=None, report=root / "kl")
+        return SimpleNamespace(corpus=self.args.out, truth=truth, exact=root / "E",
+                               candidate=root / arms[-1], candidate_arm=arms[-1],
+                               upstream=None, fork=None, report=root / "kl", force=False)
+
+    def test_pilot_candidates_and_report_replacement(self):
+        args = self.synthetic_replays("E", *c.DEV_ARMS)
+        for arm, fast in c.DEV_ARMS.items():
+            with self.subTest(arm=arm):
+                args.candidate_arm, args.candidate = arm, self.root / arm
+                self.assertTrue(judge.judge(args))
+                report = c.unseal(args.report)
+                self.assertEqual(report["candidate_arm"], arm)
+                self.assertEqual(report["candidate_levers"], fast)
+                self.assertEqual(report["control_kl"], {})
+                self.assertEqual(report["kl_pass"], arm != "X1")
+                self.assertEqual(report[f"K_{arm}"] > 0, arm == "X1")
+                self.assertNotIn("K_X", report)
+                flips = report["decisive_rows"] if arm == "X1" else 0
+                self.assertEqual(report["decisive_flips"], {"E": 0, arm: flips})
+                for p in report["prompts"].values():
+                    self.assertIn(arm, p)
+                    self.assertNotIn("X", p)
+                    self.assertEqual(set(p["dispatches"]), {"E", arm})
+                    self.assertEqual(set(p["sha256"]), {"T", "E", arm})
+                args.force = True
+        args.force = False
+        with self.assertRaises(FileExistsError):
+            judge.judge(args)
+        self.assertEqual(c.unseal(args.report), report)
+
+    def test_legacy_pilot_resume_and_strict_identity(self):
+        legacy = dict(self.m, arms=c.ARMS | c.DEV_ARMS, protocol=c.protocol(legacy_pilot=True))
+        self.assertEqual(c.digest(c.encoded(legacy["protocol"])),
+                         "c303ab65a9309225bebfa7cd3b19c6d92d22b1b72bdac33ef71871c08097470a")
+        for i, change in enumerate((dict(split="sealed"), dict(arms=c.ARMS),
+                                    dict(arms=dict(legacy["arms"], X2=c.ARMS["X"])),
+                                    dict(protocol=c.protocol()))):
+            bad = self.root / f"bad-{i}"
+            bad.mkdir()
+            c.seal(bad / "manifest.json", dict(legacy, **change))
+            with self.assertRaisesRegex(ValueError, "protocol"):
+                c.manifest(bad)
+        self.args.out = self.root / "legacy"
+        self.args.out.mkdir()
+        self.m = legacy
+        self.key = c.seal(self.args.out / "manifest.json", legacy)
+        args = self.synthetic_replays("E", "X2")
+        resume = SimpleNamespace(corpus=args.corpus, truth=args.truth, binary=self.args.replay_bin,
+                                 model=self.root, arm="X2", out=args.candidate)
+        with patch.object(replay, "verify_model"), patch.object(replay.subprocess, "run") as run:
+            replay.replay(resume)
+            run.assert_not_called()
+        self.assertTrue(judge.judge(args))
+        original = c.unseal(args.report)
+        self.assertEqual(original["manifest_sha256"], self.key)
+        args.force = True
+        args.candidate_arm = "X1"
+        with self.assertRaisesRegex(ValueError, "Rerun the X1 replay"):
+            judge.judge(args)
+        args.candidate_arm = "X2"
+        identity = c.unseal(args.candidate / "run.json")
+        for field in ("manifest_sha256", "binary_sha256"):
+            wrong = self.root / field
+            wrong.mkdir()
+            c.seal(wrong / "run.json", dict(identity, **{field: "other"}))
+            with self.assertRaisesRegex(ValueError, "wrong X2 replay identity"):
+                judge.judge(SimpleNamespace(**dict(vars(args), candidate=wrong)))
+        side = next(args.candidate.glob("*/metal-tf-logits.f32.json"))
+        meta = c.parse(side.read_bytes())
+        counts = dict(meta["dispatches"], grouped_products=1)
+        for change in (dict(fast=c.ARMS["X"]), dict(resolved=dict(meta["resolved"], linear=True)),
+                       dict(dispatches=counts, prefill_dispatches=counts), dict(ids_sha256="bad")):
+            side.write_bytes(c.encoded(dict(meta, **change)))
+            with self.assertRaisesRegex(ValueError, "Rerun the X2 replay"):
+                judge.judge(args)
+        self.assertEqual(c.unseal(args.report), original)
+        with patch.object(replay, "verify_model"), patch.object(replay.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "wrong ids_sha256"):
+                replay.replay(resume)
+            run.assert_not_called()
+
+    def test_complete_replay_and_corruption(self):
+        root, m, key = self.root, self.m, self.key
+        args = self.synthetic_replays("E", "X")
         self.assertTrue(judge.judge(args))
         report = c.unseal(args.report)
+        self.assertNotIn("candidate_arm", report)
+        self.assertEqual(report["K_X"], 0.)
         self.assertTrue(report["kl_pass"])
         self.assertEqual(len(report["prompts"]), 16)
         self.assertEqual(report["absolute_ub95"], 0.)

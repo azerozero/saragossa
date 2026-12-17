@@ -29,6 +29,20 @@ ARMS = {
     "E": "weights,reorg",
     "X": "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled",
 }
+
+
+def _without(*removed):
+    return ",".join(name for name in ARMS["X"].split(",") if name not in removed)
+
+
+# Only E and X are preregistered by build_v4. Preserve X's order in dump identities.
+DEV_ARMS = {
+    "X1": _without("linear"),
+    "X2": _without("linear", "grouped_experts"),
+    "X3": _without("linear", "grouped_experts", "scan"),
+    "Xa": _without("attention_tiled"),
+    "Xd": _without("geodesic", "router", "experts"),
+}
 DRAWS = 10_000
 BOOT_SEED = 20261213
 EXCESS = math.log(1.001)
@@ -124,21 +138,36 @@ def layout(n):
     return short[:-8] + [(2048, 128)] * 4 + [(4096, 128)] * 2 + [(8192, 128), (31745, 1024)]
 
 
-def protocol():
+def protocol(*, legacy_pilot=False):
+    """Keep the original E/X fingerprint for this exact ablation-aware implementation.
+
+    The detached pin covers the canonical map of all non-test Python file hashes,
+    including DEV_ARMS. Only a matching map can use the three original script
+    hashes. Any further edit fingerprints the actual sources again. The older
+    seven-arm pilot also pinned its own copy of common.py.
+    """
+    folder = Path(__file__).parent
+    scripts = {p.name: sha(p) for p in folder.glob("*.py") if not p.name.startswith("test_")}
+    pins = parse((folder / "protocol_compat.json").read_bytes())
+    if digest(encoded(scripts)) == pins["implementation_sha256"]:
+        scripts.update(pins["frozen"])
+        if legacy_pilot:
+            scripts["common.py"] = pins["legacy_pilot_common_sha256"]
+    else:
+        require(not legacy_pilot, "unrecognized scripts for legacy pilot")
     return dict(draws=DRAWS, bootstrap_seed=BOOT_SEED, strata=list(STRATA),
                 weighting="equal strata, equal prompts within stratum",
                 excess=EXCESS, absolute=ABSOLUTE, loss=LOSS, guard_factor=2,
-                chunk=256, quant=0, state_mode="upstream",
-                scripts={p.name: sha(p) for p in Path(__file__).parent.glob("*.py")
-                         if not p.name.startswith("test_")})
+                chunk=256, quant=0, state_mode="upstream", scripts=scripts)
 
 
 def manifest(root):
     path = root / "manifest.json"
     m = unseal(path)
+    legacy = m["split"] == "pilot" and m["arms"] == ARMS | DEV_ARMS
     require(m["format"] == "olala-v4" and m["revision"] == REVISION and
-            m["vocab"] == VOCAB and m["arms"] == ARMS and m["pins"] == PINS and
-            m["protocol"] == protocol(), "wrong v4 model, lever set or protocol")
+            m["vocab"] == VOCAB and (m["arms"] == ARMS or legacy) and m["pins"] == PINS and
+            m["protocol"] == protocol(legacy_pilot=legacy), "wrong v4 model, lever set or protocol")
     n = m["per_stratum"]
     require(type(n) is int and n >= 2 and type(m["prefill"]) is int and 2 <= m["prefill"] <= 4096,
             "invalid prompt count or prefill bound")
@@ -167,11 +196,20 @@ def manifest(root):
     return m, digest(encoded(m))
 
 
-def arm_env(arm):
+def arm_levers(arm, split):
+    if arm in ARMS:
+        return ARMS[arm]
+    require(arm in DEV_ARMS, f"unknown arm: {arm}")
+    require(split == "pilot", f"{arm} is only allowed on a pilot manifest")
+    return DEV_ARMS[arm]
+
+
+def arm_env(arm, split="sealed"):
+    fast = arm_levers(arm, split)
     env = {k: v for k, v in os.environ.items() if not k.startswith("SARAGOSSA_")}
-    if "attention_tiled" in ARMS[arm].split(","):
+    if "attention_tiled" in fast.split(","):
         env["SARAGOSSA_OLALA_FAST_ATTENTION_TILED"] = "precise"
-    return dict(env, SARAGOSSA_OLALA_FAST=ARMS[arm], SARAGOSSA_OLALA_QUANT="0",
+    return dict(env, SARAGOSSA_OLALA_FAST=fast, SARAGOSSA_OLALA_QUANT="0",
                 SARAGOSSA_OLALA_EXACT="0", SARAGOSSA_OLALA_PREFILL_CHUNK="256")
 
 

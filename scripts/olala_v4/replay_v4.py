@@ -2,9 +2,11 @@
 
     replay_v4.py CORPUS T REPLAY_BINARY E OUTPUT_E
     replay_v4.py CORPUS T REPLAY_BINARY X OUTPUT_X
+    replay_v4.py PILOT T REPLAY_BINARY X1 OUTPUT_X1
 
 X includes precise tiled prefill and online decode attention. Both fresh
 and resumed cases must match the frozen arm and its dispatch counters.
+Use a separate output directory per arm. X1, X2, X3, Xa and Xd are pilot-only.
 """
 
 import argparse
@@ -14,13 +16,14 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ARMS, MODEL, arm_env, manifest, require, seal, sha, unseal, verify_model
+from common import ARMS, DEV_ARMS, MODEL, arm_env, manifest, require, seal, sha, unseal, verify_model
 from export_v4 import read_shard
 from judge_v4 import metal
 
 
 def replay(args):
     m, key = manifest(args.corpus)
+    base_env = arm_env(args.arm, m["split"])
     binary = args.binary.resolve()
     run = dict(arm=args.arm, manifest_sha256=key, binary_sha256=sha(binary))
     require(run["binary_sha256"] == m["binaries"]["replay"], "unregistered replay binary")
@@ -32,13 +35,13 @@ def replay(args):
     for name, case in sorted(m["prompts"].items()):
         truth = args.truth / name
         ids = read_shard(truth, case, key, m["prefill"], m["vocab"])[0]
-        params = ids, case["rows"], m["vocab"], args.arm
+        params = ids, case["rows"], m["vocab"], args.arm, m["split"]
         target = args.out / name
         if target.exists():
             metal(target, *params)
             continue
         with tempfile.TemporaryDirectory(dir=args.out, prefix=".partial-") as tmp:
-            env = dict(arm_env(args.arm), SARAGOSSA_OLALA_DIR=str(args.model.resolve()),
+            env = dict(base_env, SARAGOSSA_OLALA_DIR=str(args.model.resolve()),
                        SARAGOSSA_OLALA_DIAG_IDS=str((truth / "seq.ids").resolve()),
                        SARAGOSSA_OLALA_DIAG_ROWS=str(case["rows"]),
                        SARAGOSSA_OLALA_DIAG_OUT=str(Path(tmp).resolve()))
@@ -53,7 +56,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("corpus", "truth", "binary"):
         parser.add_argument(name, type=Path)
-    parser.add_argument("arm", choices=ARMS)
+    parser.add_argument("arm", choices=(*ARMS, *DEV_ARMS))
     parser.add_argument("out", type=Path)
     parser.add_argument("--model", type=Path, default=MODEL)
     replay(parser.parse_args())

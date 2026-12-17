@@ -1,0 +1,9 @@
+{
+  "implementation_sha256": "1290ac9bf5b02840c4f5d4111168b8164cdfb9e574ca8924c067d39fbf09eeff",
+  "frozen": {
+    "common.py": "e565d1ae0d2e4e1e29778fa0803157b4896dc10bc384b6d5ec4a701c4f4a8860",
+    "judge_v4.py": "8ba75d4f58c290f61c868886f665de69f410c0779b85ea6fc6f40aba45a8b664",
+    "replay_v4.py": "a6fa702d7f2962db0c8b884a77eeea1d9a9d9ba0961aa80b1a6d94bd39d2b5e4"
+  },
+  "legacy_pilot_common_sha256": "b1e1a6ea25ae38cf8c95ea3ea689564fee85910d3f39a76daf13e112fb854ae7"
+}
