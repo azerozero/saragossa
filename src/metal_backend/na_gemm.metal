@@ -1470,6 +1470,66 @@ kernel void gemm_nax_coop_qb_tiled_gs128(device const bfloat* A [[buffer(0)]],
   NaxFrag::store_c_masked(c1a, C, m0 + 16u, n0 + ns, N, M);
   NaxFrag::store_c_masked(c1b, C, m0 + 16u, n0 + ns + 16u, N, M);
 }
+// One SIMD group per 16 slots of one expert and 32 output channels. The GPU
+// prefix scan emits a tile count then (expert, begin, end) triples into plan.
+// Both products use the same compact row p in H. Only the registers are
+// padded: repeat a valid input row for the tail and suppress its stores.
+template <typename X, typename Y, bool GATHER>
+kernel void gemm_nax_grouped_bf16(
+    device const X* input [[buffer(0)]],
+    device const bfloat* weights [[buffer(1)]],
+    device const uint* plan [[buffer(2)]],
+    device const uint* slots [[buffer(3)]],
+    device Y* output [[buffer(4)]],
+    constant uint4& dims [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]]) {
+  if (tg.y >= plan[0]) { return; }
+  const device uint* tile = plan + 1u + 3u * tg.y;
+  uint e = tile[0], begin = tile[1], end = tile[2];
+  uint K = dims.x, N = dims.y, top_k = dims.z, n0 = tg.x * 32u;
+  const device bfloat* B = weights + (ulong(e) * N + n0) * K;
+  short2 sc = NaxFrag::get_coord();
+  uint src[2], dst[2];
+  for (short i = 0; i < 2; ++i) {
+    uint p = min(begin + uint(sc.y) + uint(i) * 8u, end - 1u);
+    uint slot = slots[p];
+    src[i] = (GATHER ? slot / top_k : p) * K + uint(sc.x);
+    dst[i] = (GATHER ? p : slot) * N + n0 + uint(sc.x);
+  }
+  metal::vec<float,8> c0 = float(0), c1 = float(0);
+  for (uint k = 0; k < K; k += 16u) {
+    metal::vec<bfloat,8> a, b0, b1;
+    for (short i = 0; i < 2; ++i)
+      for (short j = 0; j < 4; ++j)
+        a[i * 4 + j] = bfloat(input[src[i] + k + uint(j)]);
+    NaxFrag::load_a(b0, B + k, int(K));
+    NaxFrag::load_a(b1, B + 16u * K + k, int(K));
+    NaxFrag::mma(c0, c1, a, b0, b1);
+  }
+  for (short i = 0; i < 2; ++i) {
+    if (begin + uint(sc.y) + uint(i) * 8u >= end) { continue; }
+    for (short j = 0; j < 4; ++j) {
+      float x = c0[i * 4 + j], y = c1[i * 4 + j];
+      if (GATHER) {
+        x = max(x, 0.0f);
+        y = max(y, 0.0f);
+        x *= x;
+        y *= y;
+      }
+      output[dst[i] + uint(j)] = Y(x);
+      output[dst[i] + 16u + uint(j)] = Y(y);
+    }
+  }
+}
+template [[host_name("gemm_nax_grouped_bf16_relu2")]]
+kernel void gemm_nax_grouped_bf16<float, bfloat, true>(
+    device const float*, device const bfloat*, device const uint*, device const uint*,
+    device bfloat*, constant uint4&, uint2);
+template [[host_name("gemm_nax_grouped_bf16_scatter")]]
+kernel void gemm_nax_grouped_bf16<bfloat, float, false>(
+    device const bfloat*, device const bfloat*, device const uint*, device const uint*,
+    device float*, constant uint4&, uint2);
+
 // Port of qmm_t_nax brick 7: grouped GEMM + FUSED GATHER (gate/up). Reads A directly
 // from input[token] f32 through perm (zero a_padded buffer). mnkt=(max_m,N,K,top_k).
 kernel void gemm_nax_coop_qb_grouped_gather(device const float* input [[buffer(0)]],

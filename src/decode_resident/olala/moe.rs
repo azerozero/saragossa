@@ -15,12 +15,15 @@
 //! reference bit for bit on the exact paths. Single-row opt-ins use compensated
 //! geodesic and gate dots, or SIMD expert products. They leave multi-row
 //! prefill and Mamba alone. The older `reductions` bundle also changes both.
+//! The independent grouped bf16 prefill path keeps the router and final
+//! weighted sum intact. Only its two expert products use NAX.
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, weights, OlalaFast};
 use crate::metal_backend::{
     compile_library, pipeline, read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers,
+    MOE_COOP_TILE_M,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaConfig};
@@ -671,12 +674,13 @@ kernel void olala_expert_out_fast(
 // Fast mode, multi-row chunk: (row, rank) pairs grouped
 // by expert, one threadgroup of 256 threads. `offsets[e]..offsets[e + 1]`
 // bounds the pairs of expert `e` in `slots` (any internal order:
-// each pair is computed on its own).
+// each pair is computed on its own). For NAX, emit one descriptor per
+// nonempty tile instead of offsets so hot experts run across multiple groups.
 kernel void olala_moe_group(
     device const uint* ids [[buffer(0)]],
     device uint* offsets [[buffer(1)]],
     device uint* slots [[buffer(2)]],
-    constant uint2& dims [[buffer(3)]],
+    constant uint4& dims [[buffer(3)]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
     const uint experts = dims.x;
@@ -693,12 +697,25 @@ kernel void olala_moe_group(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         uint acc = 0u;
+        uint tiles = 0u;
+        const uint bm = dims.z;
         for (uint e = 0u; e < experts; ++e) {
             start[e] = acc;
-            offsets[e] = acc;
+            const uint first = acc;
             acc += atomic_load_explicit(&counts[e], memory_order_relaxed);
+            if (bm == 0u) {
+                offsets[e] = first;
+            } else {
+                for (uint p = first; p < acc; p += bm) {
+                    offsets[1u + 3u * tiles] = e;
+                    offsets[2u + 3u * tiles] = p;
+                    offsets[3u + 3u * tiles] = min(p + bm, acc);
+                    ++tiles;
+                }
+            }
         }
-        offsets[experts] = acc;
+        if (bm == 0u) { offsets[experts] = acc; }
+        else { offsets[0] = tiles; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = tid; e < experts; e += 256u) {
@@ -1288,6 +1305,7 @@ struct Scratch {
     ids: Buffer,
     /// `[k]` weights then the router margin.
     weights: Buffer,
+    /// Slot-major f32, or compact expert-major bf16 for both NAX products.
     h: Buffer,
     routed_latent: Buffer,
     routed: Buffer,
@@ -1295,7 +1313,7 @@ struct Scratch {
     shared: Buffer,
     /// `[E]` logits then `[E]` router σ, for the diagnosis of flips.
     trace: Buffer,
-    /// `[E + 1]` bounds of the pairs of each expert in `slots`.
+    /// `[E + 1]` bounds of each expert in `slots`, or the NAX tile plan.
     offsets: Buffer,
     /// `[rows·k]` pairs `t·k + j` sorted by expert.
     slots: Buffer,
@@ -1322,6 +1340,7 @@ enum ExpertDispatch {
     Parts,
     GroupedSeq,
     GroupedSimd,
+    GroupedNax,
 }
 
 /// Geodesics and MoE of Olala on Metal.
@@ -1343,6 +1362,9 @@ pub(super) struct OlalaMoeMetal {
     /// Replay the former default for the digest and segment profile.
     #[cfg(test)]
     pub(super) force_grouped_prefill: bool,
+    /// Count both NAX products to catch silent fallbacks in the KL probe.
+    #[cfg(test)]
+    pub(super) grouped_products: std::cell::Cell<usize>,
     #[cfg(test)]
     route_capture: Option<RouteCapture>,
 }
@@ -1437,7 +1459,26 @@ impl Dims {
         ]
     }
 
+    /// Each active expert contributes at most 15 unused lanes in its
+    /// last tile. No expert can contribute more tiles than live slots.
+    fn max_tiles(self, rows: usize) -> usize {
+        let slots = rows * self.top_k;
+        slots.min((slots + self.experts * (MOE_COOP_TILE_M - 1)) / MOE_COOP_TILE_M)
+    }
+
     fn expert_dispatch(self, rows: usize, bf16: bool, fast: OlalaFast) -> ExpertDispatch {
+        // The two products swap N and K. Both must cover whole 32-column
+        // tiles, which also satisfies the 16-wide K step. The kernel uses
+        // 32-bit activation indices and 64-bit stacked weight offsets.
+        if fast.grouped_experts
+            && rows > 1
+            && bf16
+            && [self.latent, self.inter].into_iter().all(|n| {
+                n > 0 && n.is_multiple_of(32) && n <= u32::MAX as usize / (rows * self.top_k)
+            })
+        {
+            return ExpertDispatch::GroupedNax;
+        }
         if RowPlan::new(fast, rows).simd_experts {
             return if rows > 1 && self.latent <= 512 && self.inter <= 1024 {
                 ExpertDispatch::GroupedSimd
@@ -1567,6 +1608,31 @@ impl OlalaMoeMetal {
                 ],
             });
         }
+        Ok(Self::from_layers(
+            executor,
+            kernels,
+            dims,
+            c.routed_scale,
+            layers,
+            rows,
+            fast,
+        ))
+    }
+
+    fn from_layers(
+        executor: MetalExecutor,
+        kernels: Kernels,
+        dims: Dims,
+        scale: f32,
+        layers: Vec<Layer>,
+        rows: usize,
+        mut fast: OlalaFast,
+    ) -> Self {
+        let mut plan_words = dims.experts + 1;
+        if fast.grouped_experts {
+            plan_words = plan_words.max(1 + 3 * dims.max_tiles(rows));
+            fast.grouped_experts = executor.grouped_relu2_pipelines().is_some();
+        }
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; rows * len]);
         let scratch = Scratch {
             mid: buffer(dims.hidden),
@@ -1579,15 +1645,15 @@ impl OlalaMoeMetal {
             shared_h: buffer(dims.shared_inter),
             shared: buffer(dims.hidden),
             trace: buffer(2 * dims.experts),
-            offsets: f32_buffer(&executor, &vec![0.0; dims.experts + 1]),
+            offsets: f32_buffer(&executor, &vec![0.0; plan_words]),
             slots: buffer(dims.top_k),
             partial: buffer(dims.top_k * dims.latent),
         };
-        Ok(Self {
+        Self {
             executor,
             kernels,
             dims,
-            scale: c.routed_scale,
+            scale,
             layers,
             scratch,
             rows,
@@ -1597,8 +1663,10 @@ impl OlalaMoeMetal {
             #[cfg(test)]
             force_grouped_prefill: false,
             #[cfg(test)]
+            grouped_products: std::cell::Cell::new(0),
+            #[cfg(test)]
             route_capture: None,
-        })
+        }
     }
 
     #[cfg(test)]
@@ -1780,19 +1848,7 @@ impl OlalaMoeMetal {
         if self.step(2) {
             matmul(&s.mid, d.hidden, &w.down, &s.latent)?;
         }
-        let experts = d.expert_dispatch(rows, w.experts.bf16, self.fast);
-        #[cfg(test)]
-        let experts = if self.force_grouped_prefill && rows > 1 {
-            ExpertDispatch::GroupedSeq
-        } else {
-            experts
-        };
-        if self.step(3) {
-            self.encode_experts_in(encoder, w, rows, experts);
-        }
-        if self.step(4) {
-            self.encode_experts_out(encoder, w, rows, experts);
-        }
+        self.encode_experts(encoder, &w.experts, rows);
         if self.step(5) {
             matmul(&s.routed_latent, d.latent, &w.up, &s.routed)?;
         }
@@ -1849,30 +1905,74 @@ impl OlalaMoeMetal {
         dispatch(encoder, (rows, 1), 32);
     }
 
+    fn encode_experts(&self, encoder: &ComputeCommandEncoderRef, w: &Experts, rows: usize) {
+        let experts = self.dims.expert_dispatch(rows, w.bf16, self.fast);
+        #[cfg(test)]
+        let experts = if self.force_grouped_prefill && rows > 1 {
+            ExpertDispatch::GroupedSeq
+        } else {
+            experts
+        };
+        if self.step(3) {
+            self.encode_experts_in(encoder, w, rows, experts);
+        }
+        if self.step(4) {
+            self.encode_experts_out(encoder, w, rows, experts);
+        }
+    }
+
+    /// The grouped input writes compact bf16 H. The output restores slot
+    /// order in f32 partials for the usual deterministic, weighted combine.
+    fn encode_nax_product(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Experts,
+        rows: usize,
+        gather: bool,
+    ) {
+        let (d, s) = (self.dims, &self.scratch);
+        let [relu2, scatter] = self
+            .executor
+            .grouped_relu2_pipelines()
+            .expect("invariant: from_layers disables grouped experts without both pipelines");
+        let (kernel, x, weight, y, k, n) = if gather {
+            (relu2, &s.latent, &w.w_in, &s.h, d.latent, d.inter)
+        } else {
+            (scatter, &s.h, &w.w_out, &s.partial, d.inter, d.latent)
+        };
+        encoder.set_compute_pipeline_state(kernel);
+        bind(encoder, &[x, weight, &s.offsets, &s.slots, y]);
+        set_value(encoder, 5, &[k as u32, n as u32, d.top_k as u32, 0]);
+        dispatch(encoder, (n / 32, d.max_tiles(rows)), 32);
+        #[cfg(test)]
+        self.grouped_products.set(self.grouped_products.get() + 1);
+    }
+
     /// Input of the chosen experts `h`: grouped by expert, or
     /// per row (one simdgroup per output in fast mode, one thread otherwise).
     fn encode_experts_in(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        w: &Layer,
+        w: &Experts,
         rows: usize,
         path: ExpertDispatch,
     ) {
         let (d, s) = (self.dims, &self.scratch);
         if matches!(
             path,
-            ExpertDispatch::GroupedSeq | ExpertDispatch::GroupedSimd
+            ExpertDispatch::GroupedSeq | ExpertDispatch::GroupedSimd | ExpertDispatch::GroupedNax
         ) {
-            self.encode_group(encoder, rows);
+            self.encode_group(encoder, rows, path);
         }
-        if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
+        if path == ExpertDispatch::GroupedNax {
+            self.encode_nax_product(encoder, w, rows, true);
+            return;
+        }
+        if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.affine) {
             let q = &qs[usize::from(a.in_bits == 8)];
             if path == ExpertDispatch::GroupedSeq {
                 encoder.set_compute_pipeline_state(&q.expert_in_seq);
-                bind(
-                    encoder,
-                    &[&s.latent, &w.experts.w_in, &s.offsets, &s.slots, &s.h],
-                );
+                bind(encoder, &[&s.latent, &w.w_in, &s.offsets, &s.slots, &s.h]);
                 set_value(
                     encoder,
                     5,
@@ -1883,7 +1983,7 @@ impl OlalaMoeMetal {
                 dispatch(encoder, (d.experts, d.inter.div_ceil(128)), 128);
             } else {
                 encoder.set_compute_pipeline_state(&q.expert_in);
-                bind(encoder, &[&s.latent, &w.experts.w_in, &s.ids, &s.h]);
+                bind(encoder, &[&s.latent, &w.w_in, &s.ids, &s.h]);
                 set_value(encoder, 4, &d.moe(rows));
                 encoder.set_buffer(5, Some(&a.in_scales), 0);
                 encoder.set_buffer(6, Some(&a.in_biases), 0);
@@ -1891,13 +1991,10 @@ impl OlalaMoeMetal {
             }
             return;
         }
-        let variant = usize::from(w.experts.bf16);
+        let variant = usize::from(w.bf16);
         if path == ExpertDispatch::GroupedSeq {
             encoder.set_compute_pipeline_state(&self.kernels.expert_in_seq[variant]);
-            bind(
-                encoder,
-                &[&s.latent, &w.experts.w_in, &s.offsets, &s.slots, &s.h],
-            );
+            bind(encoder, &[&s.latent, &w.w_in, &s.offsets, &s.slots, &s.h]);
             set_value(
                 encoder,
                 5,
@@ -1908,10 +2005,7 @@ impl OlalaMoeMetal {
         }
         if path == ExpertDispatch::GroupedSimd {
             encoder.set_compute_pipeline_state(&self.kernels.expert_in_grouped[variant]);
-            bind(
-                encoder,
-                &[&s.latent, &w.experts.w_in, &s.offsets, &s.slots, &s.h],
-            );
+            bind(encoder, &[&s.latent, &w.w_in, &s.offsets, &s.slots, &s.h]);
             set_value(encoder, 5, &d.moe(rows));
             dispatch(encoder, (d.experts, d.inter.div_ceil(8)), 256);
             return;
@@ -1919,7 +2013,7 @@ impl OlalaMoeMetal {
         let kernels = self.kernels.for_rows(rows);
         let per_group = if kernels.plan.simd_experts { 8 } else { 256 };
         encoder.set_compute_pipeline_state(&kernels.expert_in[variant]);
-        bind(encoder, &[&s.latent, &w.experts.w_in, &s.ids, &s.h]);
+        bind(encoder, &[&s.latent, &w.w_in, &s.ids, &s.h]);
         set_value(encoder, 4, &d.moe(rows));
         dispatch(
             encoder,
@@ -1933,21 +2027,18 @@ impl OlalaMoeMetal {
     fn encode_experts_out(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        w: &Layer,
+        w: &Experts,
         rows: usize,
         path: ExpertDispatch,
     ) {
         let (d, s) = (self.dims, &self.scratch);
-        let variant = usize::from(w.experts.bf16);
+        let variant = usize::from(w.bf16);
         if path != ExpertDispatch::Direct {
-            if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.experts.affine) {
+            if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.affine) {
                 let q = &qs[usize::from(a.out_bits == 8)];
                 if path == ExpertDispatch::GroupedSeq {
                     encoder.set_compute_pipeline_state(&q.expert_out_seq);
-                    bind(
-                        encoder,
-                        &[&s.h, &w.experts.w_out, &s.offsets, &s.slots, &s.partial],
-                    );
+                    bind(encoder, &[&s.h, &w.w_out, &s.offsets, &s.slots, &s.partial]);
                     set_value(
                         encoder,
                         5,
@@ -1958,18 +2049,17 @@ impl OlalaMoeMetal {
                     dispatch(encoder, (d.experts, d.latent.div_ceil(128)), 128);
                 } else {
                     encoder.set_compute_pipeline_state(&q.expert_out_parts);
-                    bind(encoder, &[&s.h, &w.experts.w_out, &s.ids, &s.partial]);
+                    bind(encoder, &[&s.h, &w.w_out, &s.ids, &s.partial]);
                     set_value(encoder, 4, &d.moe(rows));
                     encoder.set_buffer(5, Some(&a.out_scales), 0);
                     encoder.set_buffer(6, Some(&a.out_biases), 0);
                     dispatch(encoder, ((rows * d.top_k * d.latent).div_ceil(256), 1), 256);
                 }
+            } else if path == ExpertDispatch::GroupedNax {
+                self.encode_nax_product(encoder, w, rows, false);
             } else if path == ExpertDispatch::GroupedSeq {
                 encoder.set_compute_pipeline_state(&self.kernels.expert_out_seq[variant]);
-                bind(
-                    encoder,
-                    &[&s.h, &w.experts.w_out, &s.offsets, &s.slots, &s.partial],
-                );
+                bind(encoder, &[&s.h, &w.w_out, &s.offsets, &s.slots, &s.partial]);
                 set_value(
                     encoder,
                     5,
@@ -1978,15 +2068,12 @@ impl OlalaMoeMetal {
                 dispatch(encoder, (d.experts, d.latent.div_ceil(128)), 128);
             } else if path == ExpertDispatch::GroupedSimd {
                 encoder.set_compute_pipeline_state(&self.kernels.expert_out_grouped[variant]);
-                bind(
-                    encoder,
-                    &[&s.h, &w.experts.w_out, &s.offsets, &s.slots, &s.partial],
-                );
+                bind(encoder, &[&s.h, &w.w_out, &s.offsets, &s.slots, &s.partial]);
                 set_value(encoder, 5, &d.moe(rows));
                 dispatch(encoder, (d.experts, d.latent.div_ceil(8)), 256);
             } else {
                 encoder.set_compute_pipeline_state(&self.kernels.expert_out_parts[variant]);
-                bind(encoder, &[&s.h, &w.experts.w_out, &s.ids, &s.partial]);
+                bind(encoder, &[&s.h, &w.w_out, &s.ids, &s.partial]);
                 set_value(encoder, 4, &d.moe(rows));
                 dispatch(encoder, ((rows * d.top_k * d.latent).div_ceil(256), 1), 256);
             }
@@ -2001,18 +2088,27 @@ impl OlalaMoeMetal {
         encoder.set_compute_pipeline_state(&kernels.expert_out[variant]);
         bind(
             encoder,
-            &[&s.h, &w.experts.w_out, &s.ids, &s.weights, &s.routed_latent],
+            &[&s.h, &w.w_out, &s.ids, &s.weights, &s.routed_latent],
         );
         set_value(encoder, 5, &d.moe(rows));
         dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
     }
 
     /// (row, rank) pairs grouped by expert in `offsets`/`slots`.
-    fn encode_group(&self, encoder: &ComputeCommandEncoderRef, rows: usize) {
+    fn encode_group(&self, encoder: &ComputeCommandEncoderRef, rows: usize, path: ExpertDispatch) {
         let (d, s) = (self.dims, &self.scratch);
         encoder.set_compute_pipeline_state(&self.kernels.group);
         bind(encoder, &[&s.ids, &s.offsets, &s.slots]);
-        set_value(encoder, 3, &[d.experts as u32, (rows * d.top_k) as u32]);
+        let bm = if path == ExpertDispatch::GroupedNax {
+            MOE_COOP_TILE_M
+        } else {
+            0
+        };
+        set_value(
+            encoder,
+            3,
+            &[d.experts as u32, (rows * d.top_k) as u32, bm as u32, 0],
+        );
         dispatch(encoder, (1, 1), 256);
     }
 
@@ -2026,6 +2122,133 @@ impl OlalaMoeMetal {
         let _ = k;
         true
     }
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic bf16 experts with skewed routing"]
+fn olala_grouped_experts_synthetic() -> Result<()> {
+    use crate::metal_backend::{commit_and_wait, read_u32_buffer, EncoderEndGuard};
+
+    // Six slots per expert on average. Include empty, singleton, full,
+    // 17-slot and multi-tile experts, with unequal weights and a margin.
+    let rows = 37;
+    let d = Dims {
+        hidden: 64,
+        experts: rows,
+        top_k: 6,
+        latent: 64,
+        inter: 96,
+        shared_inter: 64,
+    };
+    let executor = MetalExecutor::new()?;
+    let fast = OlalaFast {
+        grouped_experts: true,
+        ..OlalaFast::DEFAULT
+    };
+    let kernels = Kernels::new(&executor, fast, false)?;
+    let mut moe = OlalaMoeMetal::from_layers(executor, kernels, d, 1.0, vec![], rows, fast);
+    let candidate = moe.fast;
+    let nax = candidate.grouped_experts;
+    assert!(
+        nax || !moe
+            .executor
+            .device()
+            .supports_family(metal::MTLGPUFamily::Metal4),
+        "grouped bf16 pipelines missing on Metal 4"
+    );
+    let queue = moe.executor.device().new_command_queue();
+    let mut ids = Vec::new();
+    let mut scores = Vec::new();
+    for t in 0..rows as u32 {
+        ids.extend([
+            0,
+            1 + u32::from(t >= 16),
+            3 + u32::from(t >= 17),
+            5 + u32::from(t != 0),
+            7 + t % 11,
+            18 + t * 7 % 17,
+        ]);
+        scores.extend((0..6).map(|j| (1 + (t + j) % 7) as f32 / 16.0));
+        scores.push(-100.0); // Poison the margin column.
+    }
+    moe.scratch.ids = f32_buffer(&moe.executor, bytemuck::cast_slice(&ids));
+    moe.scratch.weights = f32_buffer(&moe.executor, &scores);
+
+    // Check the actual GPU plan even on macOS 15, where MPP is absent.
+    let cb = queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    moe.encode_group(guard.encoder(), rows, ExpertDispatch::GroupedNax);
+    guard.end();
+    commit_and_wait(cb)?;
+    let plan = read_u32_buffer(&moe.scratch.offsets, 1 + 3 * d.max_tiles(rows))?;
+    let mut slots = read_u32_buffer(&moe.scratch.slots, ids.len())?;
+    let mut cursor = 0;
+    for tile in plan[1..].chunks_exact(3).take(plan[0] as usize) {
+        let (e, begin, end) = (tile[0], tile[1] as usize, tile[2] as usize);
+        assert_eq!(begin, cursor);
+        assert!((1..=MOE_COOP_TILE_M).contains(&(end - begin)));
+        assert!(slots[begin..end].iter().all(|&s| ids[s as usize] == e));
+        cursor = end;
+    }
+    assert_eq!(cursor, ids.len());
+    slots.sort_unstable();
+    assert!(slots.into_iter().eq(0..ids.len() as u32));
+
+    // Small integers make every dot and bf16 conversion exact. Select three
+    // signed inputs across K, including the last column, then mix all hidden
+    // channels. The second pass uses dense weights and non-bf16 activations.
+    let mut seed = 41_u32;
+    let mut sample = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as f32 - 128.0
+    };
+    for dense in [false, true] {
+        let mut w_in = vec![0.0; d.experts * d.inter * d.latent];
+        for row in w_in.chunks_exact_mut(d.latent) {
+            if dense {
+                row.iter_mut().for_each(|x| *x = sample() / 512.0);
+            } else {
+                for k in [3, 32, d.latent - 1] {
+                    row[k] = sample().signum();
+                }
+            }
+        }
+        let w_out: Vec<_> = (0..w_in.len()).map(|_| sample() / 512.0).collect();
+        let w = experts_buffers(&moe.executor, &w_in, &w_out);
+        assert!(w.bf16);
+        let x: Vec<_> = (0..rows * d.latent)
+            .map(|_| {
+                if dense {
+                    sample() / 127.0
+                } else {
+                    (sample() % 5.0).trunc()
+                }
+            })
+            .collect();
+        moe.scratch.latent = f32_buffer(&moe.executor, &x);
+        let mut run = |mode| -> Result<_> {
+            moe.fast = mode;
+            let cb = queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            moe.encode_experts(guard.encoder(), &w, rows);
+            guard.end();
+            commit_and_wait(cb)?;
+            read_f32_buffer(&moe.scratch.routed_latent, rows * d.latent)
+        };
+        let got = run(candidate)?;
+        let want = run(OlalaFast::EXACT)?;
+        assert!(want.iter().any(|&v| v != 0.0));
+        if dense && nax {
+            let err: f32 = got.iter().zip(&want).map(|(x, y)| (x - y).powi(2)).sum();
+            let norm: f32 = want.iter().map(|y| y * y).sum();
+            let rel = (err / norm).sqrt();
+            assert!(rel < 0.015, "grouped relative L2 error: {rel}");
+        } else {
+            assert_eq!(got, want);
+        }
+    }
+    assert_eq!(moe.grouped_products.get(), if nax { 4 } else { 0 });
+    Ok(())
 }
 
 #[test]
@@ -2150,7 +2373,7 @@ fn olala_moe_reductions_are_single_row_and_independent() {
 
 #[test]
 fn expert_dispatch_by_shape() {
-    use ExpertDispatch::{Direct, GroupedSeq, GroupedSimd, Parts};
+    use ExpertDispatch::{Direct, GroupedNax, GroupedSeq, GroupedSimd, Parts};
 
     let d = Dims {
         hidden: 1536,
@@ -2195,7 +2418,33 @@ fn expert_dispatch_by_shape() {
         }
     }
     assert_eq!(d.expert_dispatch(1, true, OlalaFast::ALL), Direct);
-    assert_eq!(d.expert_dispatch(256, true, OlalaFast::ALL), GroupedSimd);
+    assert_eq!(d.expert_dispatch(256, true, OlalaFast::ALL), GroupedNax);
+    assert_eq!(d.expert_dispatch(256, false, OlalaFast::ALL), GroupedSimd);
+    assert_eq!(
+        d.expert_dispatch(256, true, OlalaFast::REDUCTIONS),
+        GroupedSimd
+    );
     let wide = Dims { latent: 513, ..d };
     assert_eq!(wide.expert_dispatch(256, true, OlalaFast::ALL), Direct);
+
+    let grouped = OlalaFast {
+        grouped_experts: true,
+        ..default
+    };
+    assert!(grouped.affine_kernels());
+    assert_eq!(d.expert_dispatch(1, true, grouped), Parts);
+    for rows in [2, 88, 256, 342, 1024] {
+        assert_eq!(d.expert_dispatch(rows, true, grouped), GroupedNax);
+        assert_eq!(d.expert_dispatch(rows, false, grouped), GroupedSeq);
+        for ragged in [wide, Dims { inter: 752, ..d }] {
+            assert_eq!(
+                ragged.expert_dispatch(rows, true, grouped),
+                ragged.expert_dispatch(rows, true, default)
+            );
+        }
+    }
+    // At most one partial tile per expert, even under extreme imbalance.
+    assert_eq!(d.max_tiles(2), 12);
+    assert_eq!(d.max_tiles(256), 336);
+    assert_eq!(d.max_tiles(1024), 624);
 }

@@ -994,6 +994,9 @@ impl MetalExecutor {
         #[cfg(test)]
         let na_gemm_coop_qb_grouped = compile_na("gemm_nax_coop_qb_grouped");
         let na_gemm_coop_qb_grouped_gather = compile_na("gemm_nax_coop_qb_grouped_gather");
+        let na_grouped_relu2 = compile_na("gemm_nax_grouped_bf16_relu2")
+            .zip(compile_na("gemm_nax_grouped_bf16_scatter"))
+            .map(|(gather, scatter)| [gather, scatter]);
         let na_gemm_coop_qb_grouped_gate_up_swiglu =
             compile_na("gemm_nax_coop_qb_grouped_gate_up_swiglu");
         let na_gemm_coop_qb_grouped_gate_up_swiglu_u4 =
@@ -1245,6 +1248,7 @@ impl MetalExecutor {
             #[cfg(test)]
             na_gemm_coop_qb_grouped,
             na_gemm_coop_qb_grouped_gather,
+            na_grouped_relu2,
             na_gemm_coop_qb_grouped_gate_up_swiglu,
             na_gemm_coop_qb_grouped_gate_up_swiglu_u4,
             na_gemm_coop_qb_grouped_scatter,

@@ -40,7 +40,7 @@ const FAST_QMV_BITS: usize = 4;
 /// Rows per tile (single expert) of the tiled grouped MoE kernels.
 const MOE_COOP_TILED_BM: usize = 32;
 /// Rows per tile of the 16 x 32 grouped MoE kernels.
-const MOE_COOP_TILE_M: usize = 16;
+pub(crate) const MOE_COOP_TILE_M: usize = 16;
 const FAST_QMV_U2_BITS: usize = 2;
 const FAST_QMV_U3_BITS: usize = 3;
 const FAST_QMV_U5_BITS: usize = 5;
@@ -564,6 +564,8 @@ pub struct MetalExecutor {
     #[cfg(test)]
     na_gemm_coop_qb_grouped: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_gather: Option<ComputePipelineState>,
+    /// Gather + ReLU² and scatter share a compact bf16 intermediate.
+    na_grouped_relu2: Option<[ComputePipelineState; 2]>,
     na_gemm_coop_qb_grouped_gate_up_swiglu: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_gate_up_swiglu_u4: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_scatter: Option<ComputePipelineState>,
