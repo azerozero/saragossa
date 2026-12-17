@@ -77,7 +77,7 @@ type ResidualVisitor<'a> =
     dyn FnMut(&mut FlashNextSession, usize, usize, &Buffer, Option<&Buffer>) -> Result<()> + 'a;
 
 #[cfg(test)]
-type SeedInputs = Vec<(usize, Vec<u32>)>;
+type SeedVisitor<'a> = dyn FnMut(&FlashNextSession, &BufferRef, &[usize]) -> Result<()> + 'a;
 
 /// Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1`: the routed experts of the row
 /// prefill run on the grouped bf16 NAX kernels instead of the row-exact gather
@@ -495,7 +495,7 @@ impl FlashNextSession {
         &mut self,
         prompt: &[usize],
         rows: usize,
-        #[cfg(test)] mut seed_inputs: Option<&mut SeedInputs>,
+        #[cfg(test)] mut observe_seed: Option<&mut SeedVisitor<'_>>,
     ) -> Result<()> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -518,21 +518,12 @@ impl FlashNextSession {
             rows,
             Some(&mut |session, base, count, residuals, _| {
                 let tokens = &prompt[base + 1..base + count + 1];
+                session.mtp_seed_chunk(residuals, tokens)?;
                 #[cfg(test)]
-                if let Some(inputs) = seed_inputs.as_mut() {
-                    let width = session.hc_dims.width();
-                    let h = crate::metal_backend::read_f32_buffer(residuals, count * width)?;
-                    inputs.extend(
-                        h.chunks_exact(width)
-                            .zip(tokens)
-                            .map(|(h, &token)| (token, h.iter().map(|x| x.to_bits()).collect())),
-                    );
+                if let Some(observe) = observe_seed.as_deref_mut() {
+                    observe(session, residuals, tokens)?;
                 }
-                // TODO: The card 31 review's alternative batches the input
-                // norms/FC and MTP HC, causal QSA/indexer and MoE across rows.
-                // Keep these per-step kernels until strict reductions, RoPE,
-                // causal visibility and pooling pass the state-bit oracles.
-                session.mtp_seed_chunk(residuals, tokens)
+                Ok(())
             }),
         );
         if result.is_err() {

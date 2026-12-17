@@ -1,6 +1,6 @@
 //! MTP history rebuilds share one submission without producing predictions.
 
-use super::{zeros, Brick, Encoders, FlashNextSession, LayerState, MtpInput};
+use super::{zeros, Brick, Encoders, FlashNextSession, LayerState, MtpInput, MtpWork};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, write_f32_buffer, write_f32_buffer_at,
 };
@@ -27,6 +27,7 @@ impl FlashNextSession {
             pairs
                 .iter()
                 .map(|&(h, token)| (MtpInput::Host(h), 0, token)),
+            false,
             #[cfg(test)]
             fail_at,
         )
@@ -34,8 +35,8 @@ impl FlashNextSession {
 
     /// Seeds a completed prefill chunk from contiguous GPU residuals. The
     /// caller keeps the chunk alive until this single submission completes.
-    /// Each row uses the ordinary state-only MTP kernels, outside the trunk's
-    /// row matmul scope, with no residual read-back or prediction head.
+    /// Only the last residual is observable. Earlier pairs have independent
+    /// trunk inputs and need only append the single MTP layer's history.
     ///
     /// # Errors
     ///
@@ -52,16 +53,18 @@ impl FlashNextSession {
                 .iter()
                 .enumerate()
                 .map(|(i, &token)| (MtpInput::Resident(residuals), i as u64 * stride, token)),
+            crate::runtime_flags::qwen4_mtp_seed_state_only(),
             #[cfg(test)]
             None,
         )
     }
 
-    /// Each input carries a byte offset (zero for a host residual). Share the
-    /// state-only encoding, rollback and completion contract with rebuilds.
+    /// Each input carries a byte offset (zero for a host residual). Only
+    /// prefill may omit intermediate residuals. Decode rebuilds stay full.
     fn mtp_rebuild_inputs<'a>(
         &mut self,
         pairs: impl ExactSizeIterator<Item = (MtpInput<'a>, u64, usize)>,
+        state_only_prefix: bool,
         #[cfg(test)] fail_at: Option<usize>,
     ) -> Result<()> {
         self.refuse_poisoned()?;
@@ -69,7 +72,8 @@ impl FlashNextSession {
         let rows = self
             .mtp_rows()
             .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".to_string()))?;
-        if pairs.len() == 0 {
+        let count = pairs.len();
+        if count == 0 {
             return Ok(());
         }
         let width = self.hc_dims.width();
@@ -78,8 +82,8 @@ impl FlashNextSession {
         let mut encoders = Encoders::single(command_buffer);
         // Embedding slots and residuals stay immutable until completion:
         // rewriting embed or h[0] on the host would alias pending rows.
-        let embeddings = zeros(&self.executor, pairs.len() * self.ckpt.config.hidden);
-        let mut inputs = Vec::with_capacity(pairs.len());
+        let embeddings = zeros(&self.executor, count * self.ckpt.config.hidden);
+        let mut inputs = Vec::with_capacity(count);
         let encoded = (|| {
             for (i, (h, offset, token)) in pairs.enumerate() {
                 #[cfg(test)]
@@ -154,7 +158,12 @@ impl FlashNextSession {
                 )?;
                 post_dispatch_barrier(encoder);
                 inputs.push(residual);
-                self.encode_mtp(&mut encoders, rows + i, false, false)?;
+                let work = if state_only_prefix && i + 1 < count {
+                    MtpWork::SeedState
+                } else {
+                    MtpWork::Residual
+                };
+                self.encode_mtp(&mut encoders, rows + i, work)?;
             }
             Ok(())
         })();
