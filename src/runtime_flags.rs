@@ -2763,7 +2763,7 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts`)
+/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`)
 /// and the legacy `reductions` bundle.
 /// An empty list disables all levers. An unset list selects the session default.
 #[cfg(gpu_metal)]
@@ -2786,6 +2786,13 @@ pub(crate) fn olala_fast_linear() -> bool {
 pub(crate) fn olala_fast_attention() -> bool {
     static ATTENTION: OnceLock<bool> = OnceLock::new();
     *ATTENTION.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false))
+}
+
+/// Tile multi-row attention independently of the online decode lever.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_attention_tiled() -> bool {
+    static TILED: OnceLock<bool> = OnceLock::new();
+    *TILED.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION_TILED", false))
 }
 
 /// Tiled rank-4 Mamba prefill, unless exact.

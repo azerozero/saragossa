@@ -2647,7 +2647,13 @@ template <
     typename AccumType = float,
     typename OT = T>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attention_nax(
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+    // The online op stores already bf16-rounded queries in f32. Narrow on
+    // fragment load to avoid a conversion dispatch and a second Q buffer.
+    const device float* Q [[buffer(0)]],
+#else
     const device T* Q [[buffer(0)]],
+#endif
     const device T* K [[buffer(1)]],
     const device T* V [[buffer(2)]],
     device OT* O [[buffer(3)]],
@@ -2660,6 +2666,9 @@ template <
     // Keys kept by query r (relative to the K/V buffer):
     // max(0, r + 1 - W) <= c <= r, current token included (see the naive version).
     const constant int* window [[buffer(9), function_constant(has_window)]],
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+    constant float& softcap [[buffer(10)]],
+#endif
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -2848,6 +2857,14 @@ template <
     // Scale S
     STEEL_PRAGMA_UNROLL
     for (short ii = 0; ii < stile_t::kElemsPerTile; ii++) {
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+      // Softcap in natural units, before log2 conversion and either mask.
+      if (softcap > 0) {
+        Stile.elems()[ii] = tanh(Stile.elems()[ii] * params->scale / softcap)
+            * (softcap * M_LOG2E_F);
+        continue;
+      }
+#endif
       Stile.elems()[ii] *= float(scale2);
     }
 

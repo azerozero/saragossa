@@ -49,6 +49,16 @@ fn check_online(
     pos: usize,
     rows: usize,
 ) -> Result<()> {
+    check_attention(executor, spec, pos, rows, None)
+}
+
+fn check_attention(
+    executor: &MetalExecutor,
+    spec: OnlineAttentionSpec,
+    pos: usize,
+    rows: usize,
+    tiled: Option<&TiledAttention>,
+) -> Result<()> {
     let width = spec.heads * spec.head_dim;
     let kv_width = spec.kv_heads * spec.head_dim;
     let q: Vec<_> = (0..rows * width)
@@ -67,16 +77,104 @@ fn check_online(
     let query = executor.buffer_from_f32(&q, "test query")?;
     let (keys, values) = (ring(31)?, ring(109)?);
     let context = executor.new_f32_buffer(q.len(), "test context")?;
-    let op = OnlineAttention::new(executor, spec)?;
     let queue = executor.device().new_command_queue();
     let cb = queue.new_command_buffer();
     let encoder = cb.new_compute_command_encoder();
     let guard = EncoderEndGuard::new(encoder);
-    op.encode(encoder, pos, rows, &query, [&keys, &values], &context)?;
+    let mut tolerance = 3.0e-5;
+    if let Some(op) = tiled {
+        let (steel, nax) = op.dispatches();
+        op.encode(encoder, pos, rows, &query, [&keys, &values], &context)?;
+        let first = pos.saturating_sub(spec.lookback.unwrap_or(pos));
+        if executor.causal_attention_prefill_nax_d128.is_some()
+            && first / spec.ring == (pos + rows - 1) / spec.ring
+        {
+            assert_eq!(op.dispatches(), (steel, nax + 1));
+            // P is narrowed before the NAX product. With |V| < 1 the
+            // maximum relative bf16 rounding error bounds the absolute gap.
+            tolerance += 1.0 / 256.0;
+        } else {
+            assert_eq!(op.dispatches(), (steel + 1, nax));
+        }
+    } else {
+        OnlineAttention::new(executor, spec)?.encode(
+            encoder,
+            pos,
+            rows,
+            &query,
+            [&keys, &values],
+            &context,
+        )?;
+    }
     guard.end();
     commit_and_wait(cb)?;
     let got = read_f32_buffer(&context, q.len())?;
-    assert_close_eps(&got, &reference(spec, pos, &q), 3.0e-5);
+    assert_close_eps(&got, &reference(spec, pos, &q), tolerance);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic weights"]
+fn tiled_attention_ring_window_and_softcap_synthetic() -> Result<()> {
+    let executor = MetalExecutor::new()?;
+    if crate::runtime_flags::prefill_attn_nax_enabled()
+        && executor
+            .device()
+            .supports_family(metal::MTLGPUFamily::Metal4)
+    {
+        assert!(executor.causal_attention_prefill_nax_d128.is_some());
+    }
+    let spec = OnlineAttentionSpec {
+        heads: 8,
+        kv_heads: 2,
+        head_dim: 128,
+        ring: 33 + 65,
+        lookback: Some(33),
+        scale: 0.375,
+        softcap: Some(0.75),
+    };
+    // Both sides of W, BK=16/32, BQ=32/64, and the same logical chunk
+    // with an offset, a wrap inside a tile, and a wrap between tiles.
+    let op = TiledAttention::new(&executor, spec)?;
+    for (pos, rows) in [
+        (0, 65),
+        (32, 2),
+        (33, 65),
+        (34, 31),
+        (65, 33),
+        (66, 32),
+        (97, 65),
+        (98, 64),
+        (99, 65),
+        (3 * spec.ring + 9, 65),
+    ] {
+        check_attention(&executor, spec, pos, rows, Some(&op))?;
+    }
+    for (lookback, softcap) in [(Some(0), Some(0.75)), (Some(8), None), (None, None)] {
+        let spec = OnlineAttentionSpec {
+            lookback,
+            softcap,
+            ..spec
+        };
+        let op = TiledAttention::new(&executor, spec)?;
+        check_attention(&executor, spec, 17, 65, Some(&op))?;
+        if lookback.is_some() {
+            check_attention(&executor, spec, 95, 65, Some(&op))?;
+        }
+    }
+    // Final ragged queries of a 4096-token prompt with the real completed-P
+    // scale and cap. Exercise the online rescaling across many K tiles.
+    let spec = OnlineAttentionSpec {
+        heads: 4,
+        kv_heads: 1,
+        ring: 4096,
+        lookback: Some(32768),
+        scale: 1.0 / 128.0,
+        softcap: Some(150.0),
+        ..spec
+    };
+    let op = TiledAttention::new(&executor, spec)?;
+    check_attention(&executor, spec, 4093, 3, Some(&op))?;
     Ok(())
 }
 
