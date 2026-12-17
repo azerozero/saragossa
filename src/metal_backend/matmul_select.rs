@@ -65,11 +65,11 @@ thread_local! {
 // keeps its old summation order; strict mode replicates the new aligned qmv to
 // keep the bits of single-row decode.
 pub(super) fn select_u6_matmul_kernel(batch: usize, batched: bool) -> AffineMatmulKernel {
-    if batch > 1
-        && batched
-        && !super::verify_strict_active()
-        && !super::eligibility::row_exact_scope()
-    {
+    u6_kernel(LinearPolicy::affine(), batch, batched)
+}
+
+fn u6_kernel(policy: LinearPolicy, batch: usize, batched: bool) -> AffineMatmulKernel {
+    if batch > 1 && batched && policy == LinearPolicy::Fast {
         AffineMatmulKernel::QmmBatchedU6
     } else {
         AffineMatmulKernel::FastQmvU6
@@ -173,46 +173,152 @@ impl MetalExecutor {
         bits: usize,
         prefer_fast_affine: bool,
     ) -> AffineMatmulKernel {
+        self.select_affine_kernel(
+            LinearLayout::rhs_t(batch, in_dim, out_dim),
+            AffinePrecision { bits, group_size },
+            LinearPolicy::affine(),
+            prefer_fast_affine,
+            None,
+        )
+    }
+
+    #[inline]
+    pub(super) fn select_owned_affine_matmul_kernel(
+        &self,
+        batch: usize,
+        in_dim: usize,
+        weight: &AffineQuantizedTensor,
+        prefer_fast_affine: bool,
+    ) -> AffineMatmulKernel {
+        let [out_dim, weight_in] = weight.shape() else {
+            return AffineMatmulKernel::Fallback;
+        };
+        if *weight_in != in_dim {
+            return AffineMatmulKernel::Fallback;
+        }
+        self.select_affine_kernel(
+            LinearLayout::rhs_t(batch, in_dim, *out_dim),
+            AffinePrecision {
+                bits: weight.bits(),
+                group_size: weight.group_size(),
+            },
+            LinearPolicy::affine(),
+            prefer_fast_affine,
+            Some(weight),
+        )
+    }
+
+    /// The two callers differ only in weight identity (the u4 floor) and
+    /// access to the owned dequantization path. Keep pipeline probes lazy.
+    #[inline]
+    pub(super) fn select_affine_kernel(
+        &self,
+        layout: LinearLayout,
+        precision: AffinePrecision,
+        policy: LinearPolicy,
+        prefer_fast_affine: bool,
+        owned: Option<&AffineQuantizedTensor>,
+    ) -> AffineMatmulKernel {
         #[cfg(test)]
         if let Some(kernel) = OFFSET_TEST_KERNEL.with(Cell::get) {
             return kernel;
         }
-        // Strict greedy verification: only the exact row paths (qmm2,
-        // qmm u6, qmv-T, replicated qmv); the NA GEMMs (bf16 MMA) are excluded.
-        let strict = super::verify_strict_active();
-        if !strict
-            && self.na_gemm_coop_qb_tiled.is_some()
-            && super::na_exact::can_use_na_exact_buffers(batch, in_dim, out_dim, group_size, bits)
-        {
+        let LinearLayout {
+            rows,
+            in_dim,
+            out_dim,
+        } = layout;
+        let AffinePrecision { group_size, bits } = precision;
+        let min_dim = || {
+            owned.map_or_else(
+                || self.qmm_na_u4_min_dim(),
+                |w| self.qmm_na_u4_min_dim_for(w),
+            )
+        };
+        layout.select_affine(precision, policy, prefer_fast_affine, min_dim, |kernel| {
+            use AffineMatmulKernel::*;
+            match kernel {
+                QmmNaExact => {
+                    self.na_gemm_coop_qb_tiled.is_some()
+                        && match owned {
+                            Some(w) => super::na_exact::can_use_na_exact(rows, in_dim, w),
+                            None => super::na_exact::can_use_na_exact_buffers(
+                                rows, in_dim, out_dim, group_size, bits,
+                            ),
+                        }
+                }
+                Skinny => self.qmm_skinny_available(bits),
+                // The diagnostic qmm8 switch historically checks row-exact
+                // independently of strict verification.
+                Qmm8 => qmm8_enabled() && (policy == LinearPolicy::Fast || !row_exact_scope()),
+                QmmNaFusedTiledU4 => self.qmm_na_fused_tiled_u4_available(group_size),
+                QmmNaFusedTiledU4Align64 => {
+                    self.qmm_na_fused_tiled_u4_align64_available(group_size)
+                }
+                QmmNaFusedTiledUb => self.qmm_na_fused_tiled_ub_pipeline(bits).is_some(),
+                QmmNaFusedTiledU8 => self.qmm_na_fused_tiled_available(group_size),
+                QmmNaU8Gs128 => self.na_gemm_coop_qb_gs128.is_some(),
+                QmmNaDequant => {
+                    self.na_gemm_bf16.is_some()
+                        && owned.is_some_and(|w| can_use_qmm_na_dequant(rows, in_dim, w))
+                }
+                _ => false,
+            }
+        })
+    }
+}
+
+impl LinearLayout {
+    /// Device-independent precedence, shared by owned and resident projections.
+    #[inline]
+    fn select_affine(
+        self,
+        precision: AffinePrecision,
+        policy: LinearPolicy,
+        prefer_fast_affine: bool,
+        min_dim: impl FnOnce() -> usize,
+        available: impl Fn(AffineMatmulKernel) -> bool,
+    ) -> AffineMatmulKernel {
+        let LinearLayout {
+            rows: batch,
+            in_dim,
+            out_dim,
+        } = self;
+        let AffinePrecision { group_size, bits } = precision;
+        let fast = policy == LinearPolicy::Fast;
+        if policy != LinearPolicy::Verify && available(AffineMatmulKernel::QmmNaExact) {
             AffineMatmulKernel::QmmNaExact
         } else if can_use_fast_affine_qmm2_buffers(batch, in_dim, out_dim, group_size, bits)
             || can_use_fast_affine_qmm2_u3_buffers(batch, in_dim, out_dim, group_size, bits)
             || can_use_fast_affine_qmm2_u8_buffers(batch, in_dim, out_dim, group_size, bits)
         {
             AffineMatmulKernel::Qmm2
-        } else if can_use_qmvt_buffers(batch, in_dim, out_dim, group_size, bits, prefer_fast_affine)
-        {
+        } else if can_use_qmvt_buffers(
+            policy,
+            batch,
+            in_dim,
+            out_dim,
+            group_size,
+            bits,
+            prefer_fast_affine,
+        ) {
             AffineMatmulKernel::QmvT
-        } else if self.qmm_skinny_available(bits)
-            && can_use_qmm_skinny_buffers(batch, in_dim, out_dim, group_size, bits)
+        } else if available(AffineMatmulKernel::Skinny)
+            && can_use_qmm_skinny_buffers(policy, batch, in_dim, out_dim, group_size, bits)
         {
             AffineMatmulKernel::Skinny
-        } else if can_use_fast_affine_qmm8_buffers(batch, in_dim, out_dim, group_size, bits) {
+        } else if policy != LinearPolicy::Exact
+            && available(AffineMatmulKernel::Qmm8)
+            && can_use_fast_affine_qmm8_buffers(batch, in_dim, out_dim, group_size, bits)
+        {
             AffineMatmulKernel::Qmm8
-        } else if !strict
-            && self.qmm_na_fused_tiled_u4_available(group_size)
-            && can_use_qmm_na_fused_tiled_u4_buffers(
-                batch,
-                in_dim,
-                out_dim,
-                group_size,
-                bits,
-                self.qmm_na_u4_min_dim(),
-            )
+        } else if fast
+            && available(AffineMatmulKernel::QmmNaFusedTiledU4)
+            && tiled_u4_shape(batch, in_dim, out_dim, group_size, bits, min_dim())
         {
             AffineMatmulKernel::QmmNaFusedTiledU4
-        } else if !strict
-            && self.qmm_na_fused_tiled_u4_align64_available(group_size)
+        } else if fast
+            && available(AffineMatmulKernel::QmmNaFusedTiledU4Align64)
             && can_use_qmm_na_fused_tiled_u4_align64_buffers(
                 batch, in_dim, out_dim, group_size, bits,
             )
@@ -229,29 +335,33 @@ impl MetalExecutor {
             AffineMatmulKernel::FastQmvU4
         } else if can_use_fast_affine_qmv_u2_buffers(batch, in_dim, out_dim, group_size, bits) {
             AffineMatmulKernel::FastQmvU2
-        } else if !strict
-            && self.qmm_na_fused_tiled_ub_pipeline(bits).is_some()
+        } else if fast
+            && available(AffineMatmulKernel::QmmNaFusedTiledUb)
             && can_use_qmm_na_fused_tiled_ub_buffers(batch, in_dim, out_dim, group_size, bits)
         {
             AffineMatmulKernel::QmmNaFusedTiledUb
         } else if can_use_fast_affine_qmv_u3_buffers(batch, in_dim, out_dim, group_size, bits) {
             AffineMatmulKernel::FastQmvU3
+        } else if fast && matches!(bits, 5 | 6) && available(AffineMatmulKernel::QmmNaDequant) {
+            AffineMatmulKernel::QmmNaDequant
         } else if can_use_fast_affine_qmv_u5_buffers(batch, in_dim, out_dim, group_size, bits) {
             AffineMatmulKernel::FastQmvU5
         } else if can_use_fast_affine_qmv_u6_buffers(batch, in_dim, out_dim, group_size, bits) {
-            select_u6_matmul_kernel(batch, qmm_u6_enabled())
+            u6_kernel(policy, batch, qmm_u6_enabled())
         } else if can_use_fast_affine_qmv_one_u8_buffers(batch, in_dim, out_dim, group_size, bits) {
             AffineMatmulKernel::FastQmvOneU8
-        } else if !strict
-            && self.qmm_na_fused_tiled_available(group_size)
+        } else if fast
+            && available(AffineMatmulKernel::QmmNaFusedTiledU8)
             && can_use_qmm_na_fused_tiled_u8_buffers(batch, in_dim, out_dim, group_size, bits)
         {
             AffineMatmulKernel::QmmNaFusedTiledU8
-        } else if !strict
-            && self.na_gemm_coop_qb_gs128.is_some()
+        } else if fast
+            && available(AffineMatmulKernel::QmmNaU8Gs128)
             && can_use_qmm_na_u8_gs128_buffers(batch, in_dim, out_dim, group_size, bits)
         {
             AffineMatmulKernel::QmmNaU8Gs128
+        } else if fast && bits == 8 && available(AffineMatmulKernel::QmmNaDequant) {
+            AffineMatmulKernel::QmmNaDequant
         } else if can_use_fast_affine_qmv_u8_buffers(batch, in_dim, out_dim, group_size, bits) {
             AffineMatmulKernel::FastQmvU8
         } else if can_use_fast_affine_qmv_u8_align64_buffers(
@@ -266,103 +376,115 @@ impl MetalExecutor {
             AffineMatmulKernel::Fallback
         }
     }
+}
 
-    #[inline]
-    pub(super) fn select_owned_affine_matmul_kernel(
-        &self,
-        batch: usize,
-        in_dim: usize,
-        weight: &AffineQuantizedTensor,
-        prefer_fast_affine: bool,
-    ) -> AffineMatmulKernel {
-        #[cfg(test)]
-        if let Some(kernel) = OFFSET_TEST_KERNEL.with(Cell::get) {
-            return kernel;
-        }
-        // Strict greedy verification: only the exact row paths (qmm2,
-        // qmm u6, qmv-T, replicated qmv); the NA GEMMs (bf16 MMA) are excluded.
-        let strict = super::verify_strict_active();
-        if !strict
-            && self.na_gemm_coop_qb_tiled.is_some()
-            && super::na_exact::can_use_na_exact(batch, in_dim, weight)
-        {
-            AffineMatmulKernel::QmmNaExact
-        } else if can_use_fast_affine_qmm2(batch, in_dim, weight)
-            || can_use_fast_affine_qmm2_u3(batch, in_dim, weight)
-            || can_use_fast_affine_qmm2_u8(batch, in_dim, weight)
-        {
-            AffineMatmulKernel::Qmm2
-        } else if can_use_qmvt(batch, in_dim, weight, prefer_fast_affine) {
-            AffineMatmulKernel::QmvT
-        } else if self.qmm_skinny_available(weight.bits())
-            && can_use_qmm_skinny(batch, in_dim, weight)
-        {
-            AffineMatmulKernel::Skinny
-        } else if can_use_fast_affine_qmm8(batch, in_dim, weight) {
-            AffineMatmulKernel::Qmm8
-        } else if !strict
-            && self.qmm_na_fused_tiled_u4_available(weight.group_size())
-            && can_use_qmm_na_fused_tiled_u4(
-                batch,
-                in_dim,
-                weight,
-                self.qmm_na_u4_min_dim_for(weight),
+/// Default routing golden with synthetic pipeline availability. No device,
+/// allocation or weight data is needed to exercise the production selector.
+#[test]
+fn linear_policy_routing_matrix() {
+    use AffineMatmulKernel::*;
+    use LinearPolicy::{Exact, Fast, Verify};
+    let dense = QMM_NA_U4_DEFAULT_MIN_DIM;
+    let moe = QMM_NA_U4_FLINT_MIN_DIM;
+    let prefill = |row, gemm| [row, gemm, row];
+    let u4 = prefill(FastQmvU4, QmmNaFusedTiledU4);
+    let u5 = prefill(FastQmvU5, QmmNaFusedTiledUb);
+    let u6 = prefill(FastQmvU6, QmmNaFusedTiledUb);
+    let u8 = prefill(FastQmvU8, QmmNaFusedTiledU8);
+    // Layout, precision, model floor and expected [Exact, Fast, Verify].
+    // Exact here uses the row kernels (exact-weight NA off).
+    for (rows, k, n, bits, gs, floor, expected) in [
+        (1, 2048, 4096, 4, 64, dense, [FastQmvU4; 3]),
+        (2, 2048, 4096, 3, 64, dense, [Qmm2; 3]),
+        (2, 2048, 4096, 8, 128, dense, [Qmm2; 3]),
+        (5, 2048, 4096, 4, 64, dense, [QmvT; 3]),
+        (8, 2048, 4096, 4, 64, dense, [FastQmvU4, Skinny, QmvT]),
+        (8, 2048, 4096, 2, 64, dense, [FastQmvU2, Skinny, FastQmvU2]),
+        (31, 2048, 12288, 8, 64, dense, [FastQmvU8; 3]),
+        (32, 2048, 12288, 8, 64, dense, u8),
+        (256, 2048, 512, 8, 128, dense, u8),
+        (256, 320, 10240, 8, 64, dense, [FastQmvU8Align64; 3]),
+        (256, 2048, 1, 8, 64, dense, [FastQmvOneU8; 3]),
+        (256, 2048, 512, 4, 64, dense, [FastQmvU4; 3]),
+        (256, 2048, 512, 4, 64, moe, u4),
+        (256, 5120, 1024, 4, 64, 0, u4), // registered target K/V
+        (256, 5120, 1024, 4, 64, dense, [FastQmvU4; 3]), // drafter
+        (256, 2048, 4096, 5, 64, dense, u5),
+        (256, 2048, 4096, 6, 64, dense, u6),
+        (256, 2048, 11908, 8, 64, dense, [Fallback; 3]),
+    ] {
+        let layout = LinearLayout::rhs_t(rows, k, n);
+        let precision = AffinePrecision {
+            bits,
+            group_size: gs,
+        };
+        let actual = [Exact, Fast, Verify].map(|policy| {
+            layout.select_affine(
+                precision,
+                policy,
+                false,
+                || floor,
+                |kernel| !matches!(kernel, QmmNaExact | Qmm8 | QmmNaDequant),
             )
-        {
-            AffineMatmulKernel::QmmNaFusedTiledU4
-        } else if !strict
-            && self.qmm_na_fused_tiled_u4_align64_available(weight.group_size())
-            && can_use_qmm_na_fused_tiled_u4_align64(batch, in_dim, weight)
-        {
-            AffineMatmulKernel::QmmNaFusedTiledU4Align64
-        } else if can_use_fast_affine_qmv_preferred(batch, in_dim, weight, prefer_fast_affine) {
-            AffineMatmulKernel::FastQmvU4
-        } else if can_use_fast_affine_qmv_u2(batch, in_dim, weight) {
-            AffineMatmulKernel::FastQmvU2
-        } else if !strict
-            && self.qmm_na_fused_tiled_ub_pipeline(weight.bits()).is_some()
-            && can_use_qmm_na_fused_tiled_ub(batch, in_dim, weight)
-        {
-            AffineMatmulKernel::QmmNaFusedTiledUb
-        } else if can_use_fast_affine_qmv_u3(batch, in_dim, weight) {
-            // NOTE: under the tiled GEMM floor, u3 keeps the f32 qmv (row-wise
-            // from 3), like the resident selector: no bf16 here.
-            AffineMatmulKernel::FastQmvU3
-        } else if !strict
-            && self.na_gemm_bf16.is_some()
-            && can_use_qmm_na_dequant(batch, in_dim, weight)
-            && matches!(weight.bits(), 5 | 6)
-        {
-            AffineMatmulKernel::QmmNaDequant
-        } else if can_use_fast_affine_qmv_u5(batch, in_dim, weight) {
-            AffineMatmulKernel::FastQmvU5
-        } else if can_use_fast_affine_qmv_u6(batch, in_dim, weight) {
-            select_u6_matmul_kernel(batch, qmm_u6_enabled())
-        } else if can_use_fast_affine_qmv_one_u8(batch, in_dim, weight) {
-            AffineMatmulKernel::FastQmvOneU8
-        } else if !strict
-            && self.qmm_na_fused_tiled_available(weight.group_size())
-            && can_use_qmm_na_fused_tiled_u8(batch, in_dim, weight)
-        {
-            AffineMatmulKernel::QmmNaFusedTiledU8
-        } else if !strict
-            && self.na_gemm_coop_qb_gs128.is_some()
-            && can_use_qmm_na_u8_gs128(batch, in_dim, weight)
-        {
-            AffineMatmulKernel::QmmNaU8Gs128
-        } else if !strict
-            && self.na_gemm_bf16.is_some()
-            && can_use_qmm_na_dequant(batch, in_dim, weight)
-        {
-            AffineMatmulKernel::QmmNaDequant
-        } else if can_use_fast_affine_qmv_u8(batch, in_dim, weight) {
-            AffineMatmulKernel::FastQmvU8
-        } else if can_use_fast_affine_qmv_u8_align64(batch, in_dim, weight) {
-            AffineMatmulKernel::FastQmvU8Align64
-        } else if can_use_fast_affine_qmv_u4_align64(batch, in_dim, weight) {
-            AffineMatmulKernel::FastQmvU4Align64
-        } else {
-            AffineMatmulKernel::Fallback
-        }
+        });
+        assert_eq!(actual, expected, "{layout:?} {precision:?} floor={floor}");
     }
+}
+
+#[test]
+fn linear_policy_flash_next_scope_and_strict_precedence() {
+    use AffineMatmulKernel::*;
+    use LinearPolicy::{Exact, Fast, Verify};
+    let layout = LinearLayout::rhs_t(1024, 2048, 12288);
+    let precision = AffinePrecision {
+        bits: 8,
+        group_size: 64,
+    };
+    let select = |policy| {
+        layout.select_affine(
+            precision,
+            policy,
+            false,
+            || QMM_NA_U4_DEFAULT_MIN_DIM,
+            |kernel| match kernel {
+                QmmNaExact => super::na_exact::can_use_na_exact_buffers(
+                    layout.rows,
+                    layout.in_dim,
+                    layout.out_dim,
+                    precision.group_size,
+                    precision.bits,
+                ),
+                QmmNaFusedTiledU8 => true,
+                _ => false,
+            },
+        )
+    };
+    assert_eq!(LinearPolicy::affine(), Fast);
+    assert_eq!(
+        LinearPolicy::projection(fast_prefill_matmuls_active()),
+        Exact
+    );
+    with_row_exact_matmuls(|| {
+        assert_eq!(LinearPolicy::affine(), Exact);
+        with_na_exact_variant(Some('b'), || {
+            assert_eq!(select(LinearPolicy::affine()), QmmNaExact);
+            let _greedy = install_verify_greedy_scope(true);
+            with_verify_strict_override(true, || {
+                assert_eq!(LinearPolicy::projection(true), Verify);
+                assert_eq!(select(LinearPolicy::affine()), FastQmvU8);
+            });
+        });
+        with_na_exact_variant(None, || {
+            assert_eq!(select(Exact), FastQmvU8);
+            // An explicit policy is independent of the enclosing row scope.
+            assert_eq!(select(Fast), QmmNaFusedTiledU8);
+            with_fast_matmuls(true, || {
+                assert_eq!(
+                    LinearPolicy::projection(fast_prefill_matmuls_active()),
+                    Fast
+                );
+                assert_eq!(select(LinearPolicy::affine()), QmmNaFusedTiledU8);
+            });
+        });
+    });
 }

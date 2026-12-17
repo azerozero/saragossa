@@ -2,6 +2,60 @@
 
 use super::*;
 
+/// Contract of one projection. Only Fast admits a new bf16 MMA. Exact
+/// preserves the caller's existing route (including Flash-Next's exact-weight
+/// NA variant), while strict greedy verification vetoes even that variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinearPolicy {
+    Exact,
+    Fast,
+    Verify,
+}
+
+impl LinearPolicy {
+    /// Resolve legacy scopes only at the call boundary. Ordinary affine
+    /// selection allows batch-dependent kernels outside a row-exact scope,
+    /// whereas the shared prefill projection requires an explicit opt-in.
+    pub(super) fn projection(fast: bool) -> Self {
+        if verify_strict_active() {
+            Self::Verify
+        } else if fast {
+            Self::Fast
+        } else {
+            Self::Exact
+        }
+    }
+
+    pub(super) fn affine() -> Self {
+        Self::projection(!row_exact_scope())
+    }
+}
+
+/// Contiguous f32 `[rows, K]` times transposed `[N, K]`, producing f32 `[rows, N]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LinearLayout {
+    pub(super) rows: usize,
+    pub(super) in_dim: usize,
+    pub(super) out_dim: usize,
+}
+
+impl LinearLayout {
+    pub(super) fn rhs_t(rows: usize, in_dim: usize, out_dim: usize) -> Self {
+        Self {
+            rows,
+            in_dim,
+            out_dim,
+        }
+    }
+}
+
+/// Bits per code and number of codes sharing one bf16 scale and bias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AffinePrecision {
+    pub(super) bits: usize,
+    pub(super) group_size: usize,
+}
+
 pub(super) fn ensure_biasless(linear: &Linear, label: &'static str) -> Result<()> {
     if linear.bias().is_some() {
         return Err(InferError::Config(format!(
@@ -176,27 +230,13 @@ pub(super) fn can_use_fast_affine_qmm8_buffers(
     group_size: usize,
     bits: usize,
 ) -> bool {
-    qmm8_enabled()
-        && !row_exact_scope()
-        && fast_affine_qmv_enabled(out_dim)
+    fast_affine_qmv_enabled(out_dim)
         && batch >= 3
         && batch < qmm_na_min_batch()
         && bits == FAST_QMV_BITS
         && group_size == FAST_QMV_GROUP_SIZE
         && in_dim.is_multiple_of(512)
         && out_dim.is_multiple_of(8)
-}
-
-pub(super) fn can_use_fast_affine_qmm8(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_fast_affine_qmm8_buffers(batch, in_dim, out_dim, weight.group_size(), weight.bits())
-        && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
 /// "Skinny" u2/u3/u4 gs64 GEMM on matrix units (`gemm_nax_skinny_u4_x2`
@@ -219,6 +259,7 @@ pub(super) fn can_use_fast_affine_qmm8(
 /// `SARAGOSSA_RUST_QMM_SKINNY=0` restores the replicated qmv. Excluded in strict
 /// greedy verification, where it is not exact.
 pub(super) fn can_use_qmm_skinny_buffers(
+    policy: LinearPolicy,
     batch: usize,
     in_dim: usize,
     out_dim: usize,
@@ -229,8 +270,8 @@ pub(super) fn can_use_qmm_skinny_buffers(
         batch,
         bits,
         qmm_na_min_batch,
-        super::verify_strict_active(),
-        row_exact_scope(),
+        policy == LinearPolicy::Verify,
+        policy == LinearPolicy::Exact,
     ) && fast_affine_qmv_enabled(out_dim)
         && group_size == FAST_QMV_GROUP_SIZE
         && in_dim.is_multiple_of(512)
@@ -254,6 +295,7 @@ pub(super) const QMVT_MAX_BATCH: usize = 16;
 /// `fast_affine_qmv_enabled(out_dim) || prefer_fast_affine`); when the single-row
 /// leaves the fast qmv (`SARAGOSSA_RUST_QMV_FAST`), qmv-T does too.
 pub(super) fn can_use_qmvt_buffers(
+    policy: LinearPolicy,
     batch: usize,
     in_dim: usize,
     out_dim: usize,
@@ -267,7 +309,7 @@ pub(super) fn can_use_qmvt_buffers(
         && group_size == FAST_QMV_GROUP_SIZE
         && in_dim.is_multiple_of(512)
         && out_dim.is_multiple_of(32)
-        && SkinnyPolicy::current().serves_qmvt_rows(batch, bits, super::verify_strict_active())
+        && SkinnyPolicy::current().serves_qmvt_rows(batch, bits, policy == LinearPolicy::Verify)
 }
 
 /// qmv-T outside strict mode for widths below the skinny (3-4 rows: the
@@ -286,37 +328,6 @@ pub(super) fn qmvt_small_enabled() -> bool {
 pub(super) fn qmv_rows_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_RUST_QMV_ROWS", true))
-}
-
-pub(super) fn can_use_qmvt(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-    prefer_fast_affine: bool,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_qmvt_buffers(
-        batch,
-        in_dim,
-        out_dim,
-        weight.group_size(),
-        weight.bits(),
-        prefer_fast_affine,
-    ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
-}
-
-pub(super) fn can_use_qmm_skinny(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_qmm_skinny_buffers(batch, in_dim, out_dim, weight.group_size(), weight.bits())
-        && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
 pub(super) fn qmm_skinny_enabled() -> bool {
@@ -583,42 +594,6 @@ pub(super) fn can_use_fast_affine_qmv_u8(
         && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
-/// Checks the eligibility of a u8 gs64 weight for the 64-aligned qmv.
-pub(super) fn can_use_fast_affine_qmv_u8_align64(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_fast_affine_qmv_u8_align64_buffers(
-        batch,
-        in_dim,
-        out_dim,
-        weight.group_size(),
-        weight.bits(),
-    ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
-}
-
-/// Checks the eligibility of a u4 gs64 weight for the 64-aligned qmv.
-pub(super) fn can_use_fast_affine_qmv_u4_align64(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_fast_affine_qmv_u4_align64_buffers(
-        batch,
-        in_dim,
-        out_dim,
-        weight.group_size(),
-        weight.bits(),
-    ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
-}
-
 /// Predicate of the tiled NA GEMM with fused dequantization: bf16 A, u8 B staged in
 /// bf16 threadgroup memory per BM=BN=BK=64 tile. Opt-in, because the gain depends on weight
 /// traffic and the results follow the tiled accumulation order.
@@ -637,23 +612,6 @@ pub(super) fn can_use_qmm_na_fused_tiled_u8_buffers(
         && in_dim.is_multiple_of(512)
 }
 
-pub(super) fn can_use_qmm_na_fused_tiled_u8(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_qmm_na_fused_tiled_u8_buffers(
-        batch,
-        in_dim,
-        out_dim,
-        weight.group_size(),
-        weight.bits(),
-    ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
-}
-
 /// Default floor of `in_dim` and `out_dim` for the u4 gs64 NA GEMM.
 pub(super) const QMM_NA_U4_DEFAULT_MIN_DIM: usize = 2048;
 
@@ -669,6 +627,17 @@ pub(super) const QMM_NA_U4_FLINT_MIN_DIM: usize = 512;
 /// by the executor because flint shares these shapes with Qwen: only
 /// the model identity, validated by its own oracles, can lower it.
 pub(super) fn can_use_qmm_na_fused_tiled_u4_buffers(
+    batch: usize,
+    in_dim: usize,
+    out_dim: usize,
+    group_size: usize,
+    bits: usize,
+    min_dim: usize,
+) -> bool {
+    !row_exact_scope() && tiled_u4_shape(batch, in_dim, out_dim, group_size, bits, min_dim)
+}
+
+pub(super) fn tiled_u4_shape(
     batch: usize,
     in_dim: usize,
     out_dim: usize,
@@ -714,42 +683,6 @@ pub(super) fn can_use_qmm_na_fused_tiled_ub_buffers(
         && in_dim.is_multiple_of(512)
 }
 
-pub(super) fn can_use_qmm_na_fused_tiled_ub(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_qmm_na_fused_tiled_ub_buffers(
-        batch,
-        in_dim,
-        out_dim,
-        weight.group_size(),
-        weight.bits(),
-    ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
-}
-
-pub(super) fn can_use_qmm_na_fused_tiled_u4(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-    min_dim: usize,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_qmm_na_fused_tiled_u4_buffers(
-        batch,
-        in_dim,
-        out_dim,
-        weight.group_size(),
-        weight.bits(),
-        min_dim,
-    ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
-}
-
 /// Checks the eligibility of the NA u4 GEMM for K aligned to 64 outside the Qwen path.
 pub(super) fn can_use_qmm_na_fused_tiled_u4_align64_buffers(
     batch: usize,
@@ -768,24 +701,6 @@ pub(super) fn can_use_qmm_na_fused_tiled_u4_align64_buffers(
         && group_size == FAST_QMV_GROUP_SIZE
         && in_dim.is_multiple_of(64)
         && !in_dim.is_multiple_of(512)
-}
-
-/// Checks the owned eligibility of the 64-aligned NA u4 GEMM.
-pub(super) fn can_use_qmm_na_fused_tiled_u4_align64(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_qmm_na_fused_tiled_u4_align64_buffers(
-        batch,
-        in_dim,
-        out_dim,
-        weight.group_size(),
-        weight.bits(),
-    ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
 /// Predicate of the prefill GEMM on Neural Accelerators (bf16 matmul2d): transposed
@@ -830,35 +745,6 @@ pub(super) fn can_use_qmm_na_u8_gs128_buffers(
         && bits == 8
         && group_size == QMM_NA_GS128_GROUP_SIZE
         && in_dim.is_multiple_of(512)
-}
-
-pub(super) fn can_use_qmm_na_u8_gs128(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_qmm_na_u8_gs128_buffers(batch, in_dim, out_dim, weight.group_size(), weight.bits())
-        && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
-}
-
-pub(super) fn can_use_fast_affine_qmv_one_u8(
-    batch: usize,
-    in_dim: usize,
-    weight: &AffineQuantizedTensor,
-) -> bool {
-    let Some(out_dim) = fast_affine_qmv_out_dim(weight) else {
-        return false;
-    };
-    can_use_fast_affine_qmv_one_u8_buffers(
-        batch,
-        in_dim,
-        out_dim,
-        weight.group_size(),
-        weight.bits(),
-    ) && matches!(weight.shape(), [_, weight_in_dim] if *weight_in_dim == in_dim)
 }
 
 pub(super) fn can_use_fast_affine_qmm2_u8(
@@ -1206,6 +1092,7 @@ pub(crate) fn row_exact_scope() -> bool {
 
 /// Minimum width (rows) to route a quantized matmul to the tensor-core NA GEMM
 /// rather than the replicated qmv. Override: `SARAGOSSA_RUST_QMM_NA_MIN_BATCH`.
+/// The selector applies the numerical policy separately from this threshold.
 ///
 /// MEASUREMENT (`small_m_qmm_microbench`, M5 Max, 27B u4 gs64 shapes, 2026-10-16): the
 /// NA GEMM costs a constant time (gate/up 1.25 ms, down 2.0, qkv 0.77, o_proj 0.74)
@@ -1213,10 +1100,6 @@ pub(crate) fn row_exact_scope() -> bool {
 /// down and o_proj; only lm_head (636 MB) prefers the NA from 16. At 16 rows, the old
 /// threshold cost 2.6 ms more per layer on the MLP (M=16 verification: 366 ms).
 pub(super) fn qmm_na_min_batch() -> usize {
-    // A row-exact scope wins over SARAGOSSA_RUST_QMM_NA_MIN_BATCH.
-    if row_exact_scope() {
-        return usize::MAX;
-    }
     static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_RUST_QMM_NA_MIN_BATCH")
@@ -1251,18 +1134,19 @@ fn qmm_na_dequant_budget_bounds_and_overflow() {
 
 #[test]
 fn row_exact_scope_drops_batch_dependent_kernels_and_restores() {
-    // u4 gs64 shapes at 8 rows: skinny is eligible there by default outside the
-    // scope (qmm8 only when opted in); inside, neither may be picked.
-    let skinny = || can_use_qmm_skinny_buffers(8, 2048, 4096, FAST_QMV_GROUP_SIZE, FAST_QMV_BITS);
-    let qmm8 =
-        || can_use_fast_affine_qmm8_buffers(8, 2048, 4096, FAST_QMV_GROUP_SIZE, FAST_QMV_BITS);
-    let outside = (qmm_na_min_batch(), skinny());
+    let outside = LinearPolicy::affine();
     with_row_exact_matmuls(|| {
-        assert_eq!(qmm_na_min_batch(), usize::MAX);
-        assert!(!skinny());
-        assert!(!qmm8());
-        assert!(!can_use_qmm_na_fused_tiled_u8_buffers(
-            256, 2048, 4096, 64, 8
+        assert_eq!(LinearPolicy::affine(), LinearPolicy::Exact);
+        assert!(!can_use_qmm_skinny_buffers(
+            LinearPolicy::affine(),
+            8,
+            2048,
+            4096,
+            64,
+            4
+        ));
+        assert!(!can_use_qmm_na_fused_tiled_u4_buffers(
+            256, 2048, 4096, 64, 4, 2048
         ));
         with_row_exact_matmuls(|| assert!(row_exact_scope()));
         assert!(
@@ -1275,7 +1159,7 @@ fn row_exact_scope_drops_batch_dependent_kernels_and_restores() {
         );
     });
     assert!(!row_exact_scope());
-    assert_eq!((qmm_na_min_batch(), skinny()), outside);
+    assert_eq!(LinearPolicy::affine(), outside);
     // Restored on unwind too.
     let unwound = std::panic::catch_unwind(|| with_row_exact_matmuls(|| panic!("unwind")));
     assert!(unwound.is_err());
