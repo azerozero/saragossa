@@ -969,6 +969,14 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
         }
         let count = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
         assert_eq!(count > 0, fast.linear, "{fast:?}: {count} NAX projections");
+        // Two 256-row chunks per prompt, 29 M layers. A fallback or a
+        // single-row dispatch must not pass as a scan measurement.
+        let scans = if fast.scan {
+            scenarios.len() * 2 * 29
+        } else {
+            0
+        };
+        assert_eq!(gpu.blocks.m.tiled_dispatches, scans, "{fast:?}");
         assert!(logits.iter().flatten().flatten().all(|v| v.is_finite()));
         (logits, routes)
     };
@@ -1020,6 +1028,12 @@ fn olala_session_attention_kl_smoke_real() {
         OlalaFast::DEFAULT_ATTENTION,
         "default + attention against exact",
     );
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_scan_kl_smoke_real() {
+    lever_kl_smoke(OlalaFast::DEFAULT_SCAN, "default + scan against exact");
 }
 
 #[test]
