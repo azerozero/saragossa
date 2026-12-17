@@ -15,18 +15,18 @@ const NON_VERIFY_MS: f32 = 5.76;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Width {
-    #[default]
     Eight,
     Four,
+    #[default]
     Adaptive,
 }
 
 impl Width {
     pub(super) fn parse(value: Option<&str>) -> Option<Self> {
         match value.map(str::trim) {
-            None | Some("8") => Some(Self::Eight),
+            Some("8") => Some(Self::Eight),
             Some("4") => Some(Self::Four),
-            Some("adaptive") => Some(Self::Adaptive),
+            None | Some("adaptive") => Some(Self::Adaptive),
             _ => None,
         }
     }
@@ -82,8 +82,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn width_defaults_to_eight_and_rejects_unknown_policies() {
-        assert_eq!(Width::parse(None), Some(Width::Eight));
+    fn width_defaults_to_adaptive_and_rejects_unknown_policies() {
+        assert_eq!(Width::parse(None), Some(Width::Adaptive));
         assert_eq!(Width::parse(Some("8")), Some(Width::Eight));
         assert_eq!(Width::parse(Some("4")), Some(Width::Four));
         assert_eq!(Width::parse(Some("adaptive")), Some(Width::Adaptive));
@@ -116,9 +116,9 @@ mod tests {
         let tokens = [1, 2, 3, 4, 5, 6, 7];
         let width = |gaps: &[f32]| Width::Adaptive.prefix(&tokens, gaps).len() + 1;
         assert_eq!(width(&[0., 0., 0., 4., 4., 4., 4.]), 4);
-        assert_eq!(width(&[4., 4., 4., 4., 0., 0., 0.]), 8);
+        assert_eq!(width(&[5., 5., 5., 5., 0., 0., 0.]), 8);
         assert_eq!(width(&[1.; 7]), 4);
-        assert_eq!(width(&[2.; 7]), 8);
+        assert_eq!(width(&[4.; 7]), 8);
         assert_eq!(width(&[]), 4);
         for invalid in [f32::NAN, f32::INFINITY, -1.0] {
             let mut gaps = [10.; 7];
