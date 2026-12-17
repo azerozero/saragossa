@@ -5,17 +5,17 @@
 //! norms and token shift, causal softcap attention over a bf16 KV ring of
 //! `W + T_max` rows (sliding window `[pos − W, pos]`, no length
 //! bound; the K/V of a pass is written before the attention), differential
-//! combination and gate, then `mixer_proj`. Each kernel transcribes the f32
+//! combination and gate, then `mixer_proj`. The exact kernels follow the f32
 //! operation order of the CPU reference (`src/olala_ref/attention.rs`):
 //! sequential sums, split FMA contraction, bf16 roundings of `q`/`k`/`v`
 //! and of the attention output at the same places.
 //!
 //! These exact kernels remain the oracle (`SARAGOSSA_OLALA_EXACT=1`). The default
 //! ([`OlalaFast::DEFAULT`]) takes the dense bf16 weights through the bf16 qmv and
-//! reorganizations, bit-identical to the exact path; online-softmax attention and
-//! tree sums stay off by default (v3 tolerances not met,
-//! see `corpus_tests.rs`), available through `SARAGOSSA_OLALA_FAST`. The
-//! approximate NAX prefill projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`)
+//! reorganizations, bit-identical to the exact path. The earlier online softmax
+//! and tree sums missed the v3 tolerances (see `corpus_tests.rs`). Online
+//! attention (`SARAGOSSA_OLALA_FAST_ATTENTION=1`) and approximate NAX
+//! prefill projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`)
 //! remain opt-in pending evaluation against the Olala v4 criterion.
 //!
 //! The M layers (Mamba-3 MIMO) go through [`mamba::OlalaMambaMetal`], the
@@ -47,7 +47,8 @@ pub(crate) struct OlalaFast {
     pub(crate) weights: bool,
     /// Allow the shared NAX selector to round prefill activations to bf16.
     pub(crate) linear: bool,
-    /// Softcap attention with online softmax.
+    /// Online softmax changes the dot and normalization order. Split-K
+    /// decode also reduces partial sums across SIMD lanes.
     pub(crate) attention: bool,
     /// Tree or per-simdgroup sums: geodesics, router, experts,
     /// MIMO output; experts grouped by expert in prefill.
@@ -102,23 +103,31 @@ impl OlalaFast {
         ..Self::DEFAULT
     };
 
-    /// `SARAGOSSA_OLALA_EXACT=1` overrides both the forced list and the
-    /// independent `SARAGOSSA_OLALA_FAST_LINEAR` opt-in.
+    /// Isolate the online attention change against the shipping default.
+    #[cfg(test)]
+    const DEFAULT_ATTENTION: Self = Self {
+        attention: true,
+        ..Self::DEFAULT
+    };
+
+    /// `SARAGOSSA_OLALA_EXACT=1` overrides the forced list and both opt-ins.
     pub(crate) fn from_flags() -> Self {
         Self::resolve(
             crate::runtime_flags::olala_exact_kernels(),
             crate::runtime_flags::olala_fast_levers(),
             crate::runtime_flags::olala_fast_linear(),
+            crate::runtime_flags::olala_fast_attention(),
         )
     }
 
-    fn resolve(exact: bool, levers: Option<&str>, linear: bool) -> Self {
+    fn resolve(exact: bool, levers: Option<&str>, linear: bool, attention: bool) -> Self {
         if exact {
             return Self::EXACT;
         }
         let Some(list) = levers else {
             return Self {
                 linear,
+                attention,
                 ..Self::DEFAULT
             };
         };
@@ -126,7 +135,7 @@ impl OlalaFast {
         Self {
             weights: has("weights"),
             linear: linear || has("linear"),
-            attention: has("attention"),
+            attention: attention || has("attention"),
             reductions: has("reductions"),
             reorg: has("reorg"),
         }
@@ -147,8 +156,8 @@ use super::kernels::compile_kernels;
 #[cfg(test)]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
-    commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, LinearNaxInput,
-    MetalExecutor, MetalLinearWeightBuffers,
+    commit_and_wait, post_dispatch_barrier, read_f32_buffer, DifferentialOutput, EncoderEndGuard,
+    LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
@@ -457,178 +466,7 @@ kernel void olala_attention_softcap_reorg(
     }
 }
 
-// Differential combination per group (`signal − σ(λ)·noise`, attention
-// outputs rounded to bf16) then gate `silu(g + bias)`, `rows.x` rows.
-kernel void olala_diff_gate(
-    device const float* ctx [[buffer(0)]],
-    device const float* proj [[buffer(1)]],
-    device float* out [[buffer(2)]],
-    constant uint4& dims [[buffer(3)]],
-    constant uint2& offsets [[buffer(4)]],
-    constant float& gate_bias [[buffer(5)]],
-    constant uint3& rows [[buffer(6)]],
-    uint gid [[thread_position_in_grid]]
-) {
-    #pragma METAL fp contract(off)
-    const uint group = dims.y;
-    const uint d = dims.z;
-    if (gid >= rows.x * dims.w) {
-        return;
-    }
-    // rows: (rows, width of `proj`, width of `ctx`).
-    const uint t = gid / dims.w;
-    const uint idx = gid % dims.w;
-    ctx += ulong(t) * rows.z;
-    proj += ulong(t) * rows.y;
-    out += ulong(t) * dims.w;
-    const uint snr = group - 1u;
-    const uint c = idx % d;
-    const uint i = (idx / d) % snr;
-    const uint g = idx / (d * snr);
-    const float lam = 1.0f / (1.0f + exp(-proj[offsets.x + g]));
-    const float sig = bf16r(ctx[(g * group + i) * d + c]);
-    const float noise = bf16r(ctx[(g * group + snr) * d + c]);
-    const float gv = proj[offsets.y + idx] + gate_bias;
-    out[idx] = (sig - lam * noise) * (gv * (1.0f / (1.0f + exp(-gv))));
-}
-
-// Fast softcap attention (online softmax), fast mode: one threadgroup
-// of `heads / kv` simdgroups per (KV head `tg.x`, row `t0 + tg.y`, slice
-// `tg.z` of the visible positions). Each simdgroup carries one q head of the group
-// (K/V re-read from the cache by the other heads) and walks the positions
-// in blocks of 32: lane `l` computes the whole q·k product of position
-// `block + l` (q in threadgroup memory), softcap, `exp` and maximum once
-// per position, then each lane accumulates its channels `l + 32·i` of
-// `Σ p·v` (weights broadcast by `simd_shuffle`). A single slice writes the
-// normalized output; several (decode) write `(m, l, acc)` to
-// `partial`, merged by `olala_attention_merge`. `d % 4 == 0`,
-// `(heads / kv)·d ≤ 4096`.
-kernel void olala_attention_fast(
-    device const float* q [[buffer(0)]],
-    device const bfloat* keys [[buffer(1)]],
-    device const bfloat* values [[buffer(2)]],
-    device float* partial [[buffer(3)]],
-    device float* out [[buffer(4)]],
-    constant uint4& dims [[buffer(5)]],
-    constant uint4& ring [[buffer(6)]],
-    constant float2& scale_cap [[buffer(7)]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint3 tg [[threadgroup_position_in_grid]]
-) {
-    // dims: (q heads, KV heads, d, slices); ring: (pos0, W, cap, t0).
-    const uint heads = dims.x;
-    const uint kv = dims.y;
-    const uint d = dims.z;
-    const uint splits = dims.w;
-    const uint per = (d + 31u) / 32u;
-    const uint t = ring.w + tg.y;
-    const uint p = ring.x + t;
-    const uint first = p > ring.y ? p - ring.y : 0u;
-    const uint count = p + 1u - first;
-    const uint chunk = (count + splits - 1u) / splits;
-    const uint begin = first + min(count, tg.z * chunk);
-    const uint end = first + min(count, (tg.z + 1u) * chunk);
-    const uint head = tg.x * (heads / kv) + sg;
-    threadgroup float qs_all[4096];
-    threadgroup float* qs = qs_all + sg * d;
-    device const float* qh = q + (ulong(t) * heads + head) * d;
-    for (uint c = lane; c < d; c += 32u) {
-        qs[c] = qh[c];
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    const float scale = scale_cap.x / scale_cap.y;
-    float acc[8];
-    for (uint i = 0u; i < per; ++i) {
-        acc[i] = 0.0f;
-    }
-    float m = -INFINITY;
-    float l = 0.0f;
-    for (uint base = begin; base < end; base += 32u) {
-        const uint pos = base + lane;
-        float sc = -INFINITY;
-        if (pos < end) {
-            device const bfloat4* k4 =
-                (device const bfloat4*)(keys + (ulong(pos % ring.z) * kv + tg.x) * d);
-            threadgroup const float4* q4 = (threadgroup const float4*)qs;
-            float4 dot4 = 0.0f;
-            for (uint c = 0u; c < d / 4u; ++c) {
-                dot4 += q4[c] * float4(k4[c]);
-            }
-            sc = tanh((dot4.x + dot4.y + dot4.z + dot4.w) * scale) * scale_cap.y;
-        }
-        const float m_new = max(m, simd_max(sc));
-        const float corr = exp(m - m_new);
-        const float e = pos < end ? exp(sc - m_new) : 0.0f;
-        l = l * corr + simd_sum(e);
-        for (uint i = 0u; i < per; ++i) {
-            acc[i] *= corr;
-        }
-        const uint n = min(32u, end - base);
-        for (uint j = 0u; j < n; ++j) {
-            const float pj = simd_shuffle(e, ushort(j));
-            device const bfloat* v =
-                values + (ulong((base + j) % ring.z) * kv + tg.x) * d + lane;
-            for (uint i = 0u; i < per; ++i) {
-                if (lane + 32u * i < d) {
-                    acc[i] += pj * float(v[32u * i]);
-                }
-            }
-        }
-        m = m_new;
-    }
-    if (splits == 1u) {
-        device float* o = out + (ulong(t) * heads + head) * d;
-        for (uint i = 0u; i < per; ++i) {
-            if (lane + 32u * i < d) {
-                o[lane + 32u * i] = acc[i] / l;
-            }
-        }
-        return;
-    }
-    device float* part = partial + ((ulong(tg.y) * heads + head) * splits + tg.z) * (d + 2u);
-    if (lane == 0u) {
-        part[0] = m;
-        part[1] = l;
-    }
-    for (uint i = 0u; i < per; ++i) {
-        if (lane + 32u * i < d) {
-            part[2u + lane + 32u * i] = acc[i];
-        }
-    }
-}
-
-// Merge of the slices of `olala_attention_fast`: `d` threads per (head, row).
-kernel void olala_attention_merge(
-    device const float* partial [[buffer(0)]],
-    device float* out [[buffer(1)]],
-    constant uint4& dims [[buffer(2)]],
-    constant uint& t0 [[buffer(3)]],
-    uint c [[thread_index_in_threadgroup]],
-    uint2 tg [[threadgroup_position_in_grid]]
-) {
-    const uint heads = dims.x;
-    const uint d = dims.z;
-    const uint splits = dims.w;
-    device const float* part = partial + (ulong(tg.y) * heads + tg.x) * splits * (d + 2u);
-    float m = -INFINITY;
-    for (uint s = 0u; s < splits; ++s) {
-        m = max(m, part[s * (d + 2u)]);
-    }
-    float l = 0.0f;
-    float acc = 0.0f;
-    for (uint s = 0u; s < splits; ++s) {
-        device const float* ps = part + s * (d + 2u);
-        const float w = ps[1] > 0.0f ? exp(ps[0] - m) : 0.0f;
-        l += ps[1] * w;
-        acc += ps[2u + c] * w;
-    }
-    out[(ulong(t0 + tg.y) * heads + tg.x) * d + c] = acc / l;
-}
 "#;
-
-/// Maximum position slices of the fast attention of a single token.
-const MAX_SPLITS: usize = 64;
 
 /// Maximum tokens per pass: `ln(min(pos + 1, W))` of each row goes through
 /// `set_bytes` (4 KiB).
@@ -646,11 +484,18 @@ fn scores_len(heads: usize, ring: usize, rows: usize) -> usize {
 struct Kernels {
     q_prep: ComputePipelineState,
     kv_prep: ComputePipelineState,
-    attention: ComputePipelineState,
-    diff_gate: ComputePipelineState,
-    attention_fast: ComputePipelineState,
-    attention_reorg: ComputePipelineState,
-    attention_merge: ComputePipelineState,
+    attention: Attention,
+    diff_gate: DifferentialOutput,
+}
+
+/// Only ordered attention materializes scores. The online op owns its
+/// single-token split scratch and serves all V layers in encoding order.
+enum Attention {
+    Ordered {
+        pipeline: ComputePipelineState,
+        scores: Buffer,
+    },
+    Online(OnlineAttention),
 }
 
 /// Dimensions and offsets of the fused projection `[rows, hidden]`:
@@ -733,7 +578,7 @@ struct VLayer {
     q_norm: Buffer,
     k_norm: Buffer,
     scaler: Buffer,
-    /// `[W + 1, kv·d]` bf16: position `p` occupies row `p % (W + 1)`.
+    /// `[ring, kv·d]` bf16: position `p` occupies row `p % ring`.
     keys: Buffer,
     values: Buffer,
     /// `[2, kv·d]` f32: raw K then V (before shift) of the last token.
@@ -746,15 +591,11 @@ struct VLayer {
 struct Scratch {
     proj: Buffer,
     q: Buffer,
-    scores: Buffer,
     ctx: Buffer,
     gated: Buffer,
     /// `[2, kv·d]`: raw K/V of the last token of a chunk, before copy
     /// to `VLayer::prev`.
     last: Buffer,
-    /// `[heads, MAX_SPLITS, d + 2]`: `(m, l, acc)` slices of the fast
-    /// attention of a single token.
-    partial: Buffer,
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "layer-by-layer path of the tests")
@@ -770,7 +611,7 @@ enum AttentionKernel {
 }
 
 fn attention_kernel(fast: OlalaFast, d: usize, group: usize) -> AttentionKernel {
-    if fast.attention && d.is_multiple_of(4) && group <= 32 && group * d <= 4096 {
+    if fast.attention && OnlineAttentionSpec::supports(d, group) {
         AttentionKernel::Online
     } else if fast.reorg && d <= 256 {
         AttentionKernel::SoftcapReorg
@@ -796,10 +637,8 @@ pub(crate) struct OlalaAttnMetal {
     /// Maximum tokens per pass.
     rows: usize,
     eps: f32,
-    gate_bias: f32,
     softmax_scale: f32,
     softcap: f32,
-    attention: AttentionKernel,
     fast_linear: bool,
     /// One entry per model layer, `Some` for the V layers.
     layers: Vec<Option<VLayer>>,
@@ -1022,8 +861,7 @@ impl OlalaAttnMetal {
     /// Loads the V layers of `reference` onto the GPU for passes of at most
     /// `rows` tokens (1 to [`MAX_ROWS`]), KV ring of `W + rows` rows.
     ///
-    /// f32 weights (exact, the fixture mixes f32 and bf16); if `fast`, bf16
-    /// when they are exactly bf16 and online-softmax attention.
+    /// Lossless bf16 weights and online attention are independent levers.
     ///
     /// # Errors
     ///
@@ -1036,28 +874,52 @@ impl OlalaAttnMetal {
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
         let kv_bytes = (ring * layout.kv * layout.d * 2) as u64;
-        let [q_prep, kv_prep, attention, diff_gate, attention_fast, attention_merge, attention_reorg] =
-            pipelines(
+        let [q_prep, kv_prep, exact, reorg] = pipelines(
+            &executor,
+            SOURCE,
+            [
+                "olala_q_prep",
+                "olala_kv_prep",
+                "olala_attention_softcap_bf16",
+                "olala_attention_softcap_reorg",
+            ],
+        )?;
+        let attention = match attention_kernel(fast, layout.d, layout.group()) {
+            AttentionKernel::Online => Attention::Online(OnlineAttention::new(
                 &executor,
-                SOURCE,
-                [
-                    "olala_q_prep",
-                    "olala_kv_prep",
-                    "olala_attention_softcap_bf16",
-                    "olala_diff_gate",
-                    "olala_attention_fast",
-                    "olala_attention_merge",
-                    "olala_attention_softcap_reorg",
-                ],
-            )?;
+                OnlineAttentionSpec {
+                    heads: layout.heads,
+                    kv_heads: layout.kv,
+                    head_dim: layout.d,
+                    ring,
+                    lookback: Some(c.window),
+                    scale: c.softmax_scale,
+                    softcap: Some(c.softcap),
+                },
+            )?),
+            kind => Attention::Ordered {
+                pipeline: if kind == AttentionKernel::SoftcapReorg {
+                    reorg
+                } else {
+                    exact
+                },
+                scores: crate::metal_backend::checked_buffer(
+                    executor.device(),
+                    4 * scores_len(layout.heads, ring, rows) as u64,
+                    MTLResourceOptions::StorageModePrivate,
+                )?,
+            },
+        };
         let kernels = Kernels {
             q_prep,
             kv_prep,
             attention,
-            diff_gate,
-            attention_fast,
-            attention_merge,
-            attention_reorg,
+            diff_gate: DifferentialOutput::new(
+                &executor,
+                [layout.heads, layout.kv, layout.d],
+                [layout.stride, layout.lambda, layout.gate],
+                c.gate_bias,
+            )?,
         };
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for (index, kind) in c.layer_kinds.iter().enumerate() {
@@ -1130,11 +992,9 @@ impl OlalaAttnMetal {
         let scratch = Scratch {
             proj: private(rows * layout.stride),
             q: private(rows * layout.heads * layout.d),
-            scores: private(scores_len(layout.heads, ring, rows)),
             ctx: private(rows * layout.heads * layout.d),
             gated: private(rows * layout.gated()),
             last: private(2 * layout.kv * layout.d),
-            partial: private(layout.heads * MAX_SPLITS * (layout.d + 2)),
             y: buffer(layout.hidden),
         };
         Ok(Self {
@@ -1146,10 +1006,8 @@ impl OlalaAttnMetal {
             ring,
             rows,
             eps: c.norm_eps,
-            gate_bias: c.gate_bias,
             softmax_scale: c.softmax_scale,
             softcap: c.softcap,
-            attention: attention_kernel(fast, layout.d, layout.group()),
             fast_linear: fast.linear,
             layers,
             scratch,
@@ -1255,8 +1113,8 @@ impl OlalaAttnMetal {
 
     /// Encodes the mixer of V layer `layer` on `rows` tokens, `x`
     /// `[rows, hidden]` → `y` `[rows, hidden]`, and advances the position by that much.
-    /// Each row redoes the decode computation of one token in the same
-    /// f32 order: the K/V of the chunk is written to the ring before the attention.
+    /// The whole chunk writes K/V before attention. Ordered kernels replay
+    /// the decode sums per row. Online decode can split the visible keys.
     ///
     /// # Errors
     ///
@@ -1379,108 +1237,53 @@ impl OlalaAttnMetal {
         }
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.2 attention")?;
-        if self.attention == AttentionKernel::Online {
-            // A single token splits its visible positions into slices of at least
-            // 64; a chunk has enough rows to fill the GPU.
-            let splits = if rows == 1 {
-                ((pos.min(window) + 1).div_ceil(64)).clamp(1, MAX_SPLITS)
-            } else {
-                1
-            };
-            let dims = [lay.heads as u32, lay.kv as u32, lay.d as u32, splits as u32];
-            encoder.set_compute_pipeline_state(&kernels.attention_fast);
-            bind(
+        match &kernels.attention {
+            Attention::Online(op) => op.encode(
                 encoder,
-                &[
-                    &scratch.q,
-                    &state.keys,
-                    &state.values,
-                    &scratch.partial,
-                    &scratch.ctx,
-                ],
-            );
-            set_value(encoder, 5, &dims);
-            set_value(encoder, 6, &[pos_u32, window as u32, ring as u32, 0u32]);
-            set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
-            crate::metal_backend::profile_dispatch();
-            encoder.dispatch_thread_groups(
-                MTLSize::new(lay.kv as u64, rows as u64, splits as u64),
-                MTLSize::new((32 * lay.group()) as u64, 1, 1),
-            );
-            post_dispatch_barrier(encoder);
-            if splits > 1 {
-                encoder.set_compute_pipeline_state(&kernels.attention_merge);
-                bind(encoder, &[&scratch.partial, &scratch.ctx]);
-                set_value(encoder, 2, &dims);
-                set_value(encoder, 3, &0u32);
-                dispatch(encoder, (lay.heads, rows), lay.d);
-            }
-        } else {
-            encoder.set_compute_pipeline_state(
-                if self.attention == AttentionKernel::SoftcapReorg {
-                    &kernels.attention_reorg
-                } else {
-                    &kernels.attention
-                },
-            );
-            bind(
-                encoder,
-                &[
-                    &scratch.q,
-                    &state.keys,
-                    &state.values,
-                    &scratch.scores,
-                    &scratch.ctx,
-                ],
-            );
-            set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
-            // Row sub-passes: the `[heads, width]` score row of
-            // each token fits in the budget, width = visible positions
-            // of the last token of the sub-pass.
-            let budget = scratch.scores.length() as usize / 4;
-            let visible = |t: usize| (pos + t).min(window) + 1;
-            let mut t0 = 0;
-            while t0 < rows {
-                let mut t1 = t0 + 1;
-                while t1 < rows && (t1 + 1 - t0) * lay.heads * visible(t1) <= budget {
-                    t1 += 1;
+                pos,
+                rows,
+                &scratch.q,
+                [&state.keys, &state.values],
+                &scratch.ctx,
+            )?,
+            Attention::Ordered { pipeline, scores } => {
+                encoder.set_compute_pipeline_state(pipeline);
+                bind(
+                    encoder,
+                    &[&scratch.q, &state.keys, &state.values, scores, &scratch.ctx],
+                );
+                set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
+                // Row sub-passes: the `[heads, width]` score row of
+                // each token fits in the budget, width = visible positions
+                // of the last token of the sub-pass.
+                let budget = scores.length() as usize / 4;
+                let visible = |t: usize| (pos + t).min(window) + 1;
+                let mut t0 = 0;
+                while t0 < rows {
+                    let mut t1 = t0 + 1;
+                    while t1 < rows && (t1 + 1 - t0) * lay.heads * visible(t1) <= budget {
+                        t1 += 1;
+                    }
+                    set_value(
+                        encoder,
+                        5,
+                        &[lay.heads as u32, lay.kv as u32, lay.d as u32, t0 as u32],
+                    );
+                    set_value(
+                        encoder,
+                        6,
+                        &[pos_u32, window as u32, ring as u32, visible(t1 - 1) as u32],
+                    );
+                    dispatch(encoder, (lay.heads, t1 - t0), 256);
+                    t0 = t1;
                 }
-                set_value(
-                    encoder,
-                    5,
-                    &[lay.heads as u32, lay.kv as u32, lay.d as u32, t0 as u32],
-                );
-                set_value(
-                    encoder,
-                    6,
-                    &[pos_u32, window as u32, ring as u32, visible(t1 - 1) as u32],
-                );
-                dispatch(encoder, (lay.heads, t1 - t0), 256);
-                t0 = t1;
             }
         }
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.3 diff_gate")?;
-        encoder.set_compute_pipeline_state(&kernels.diff_gate);
-        bind(encoder, &[&scratch.ctx, &scratch.proj, &scratch.gated]);
-        set_value(
-            encoder,
-            3,
-            &[
-                lay.kv as u32,
-                lay.group() as u32,
-                lay.d as u32,
-                lay.gated() as u32,
-            ],
-        );
-        set_value(encoder, 4, &[lay.lambda as u32, lay.gate as u32]);
-        set_value(encoder, 5, &self.gate_bias);
-        set_value(
-            encoder,
-            6,
-            &[rows as u32, lay.stride as u32, (lay.heads * lay.d) as u32],
-        );
-        dispatch(encoder, ((rows * lay.gated()).div_ceil(256), 1), 256);
+        kernels
+            .diff_gate
+            .encode(encoder, rows, &scratch.ctx, &scratch.proj, &scratch.gated)?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.4 out_proj")?;
         linear(
@@ -1501,24 +1304,57 @@ impl OlalaAttnMetal {
 fn olala_linear_lever_is_opt_in() {
     use OlalaFast as Fast;
     let all = Some("weights, attention, reductions, reorg, linear");
-    let default = Fast::resolve(false, None, false);
+    let default = Fast::resolve(false, None, false, false);
     assert_eq!(default, Fast::DEFAULT);
     assert!(!default.linear);
-    assert_eq!(Fast::resolve(false, None, true), Fast::DEFAULT_LINEAR);
-    assert_eq!(Fast::resolve(false, Some(""), false), Fast::EXACT);
     assert_eq!(
-        Fast::resolve(false, Some("weights,reorg"), true),
+        Fast::resolve(false, None, true, false),
         Fast::DEFAULT_LINEAR
     );
-    assert_eq!(Fast::resolve(false, all, false), Fast::ALL);
-    assert_eq!(Fast::resolve(true, all, true), Fast::EXACT);
+    assert_eq!(Fast::resolve(false, Some(""), false, false), Fast::EXACT);
     assert_eq!(
-        Fast::resolve(false, Some("weights"), false),
+        Fast::resolve(false, Some("weights,reorg"), true, false),
+        Fast::DEFAULT_LINEAR
+    );
+    assert_eq!(Fast::resolve(false, all, false, false), Fast::ALL);
+    assert_eq!(Fast::resolve(true, all, true, false), Fast::EXACT);
+    assert_eq!(
+        Fast::resolve(false, Some("weights"), false, false),
         Fast {
             weights: true,
             ..Fast::EXACT
         }
     );
+}
+
+#[test]
+fn olala_attention_lever_is_opt_in() {
+    use OlalaFast as Fast;
+    assert!(!Fast::resolve(false, None, false, false).attention);
+    assert_eq!(
+        Fast::resolve(false, None, false, true),
+        Fast::DEFAULT_ATTENTION
+    );
+    assert_eq!(
+        Fast::resolve(false, Some("weights,reorg"), false, true),
+        Fast::DEFAULT_ATTENTION
+    );
+    assert_eq!(
+        Fast::resolve(false, Some("attention"), false, false),
+        Fast {
+            attention: true,
+            ..Fast::EXACT
+        }
+    );
+    assert_eq!(
+        Fast::resolve(false, Some("weights,reductions,reorg"), true, true),
+        Fast::ALL
+    );
+    assert_eq!(
+        Fast::resolve(true, Some("attention"), true, true),
+        Fast::EXACT
+    );
+    assert_eq!(Fast::resolve(true, None, false, true), Fast::EXACT);
 }
 
 #[test]
@@ -1531,6 +1367,11 @@ fn olala_mixer_kernel_routing_golden() {
             OlalaFast::DEFAULT,
             ("olala_m_state_reorg", false),
             SoftcapReorg,
+        ),
+        (
+            OlalaFast::DEFAULT_ATTENTION,
+            ("olala_m_state_reorg", false),
+            Online,
         ),
         (OlalaFast::ALL, ("olala_m_state_fast", true), Online),
     ] {

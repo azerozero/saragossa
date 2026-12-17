@@ -2780,6 +2780,13 @@ pub(crate) fn olala_fast_linear() -> bool {
     *LINEAR.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_LINEAR", false))
 }
 
+/// Add online attention to the selected Olala levers, unless exact.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_attention() -> bool {
+    static ATTENTION: OnceLock<bool> = OnceLock::new();
+    *ATTENTION.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false))
+}
+
 /// At most this many tokens per command buffer of the Olala prefill
 /// (`SARAGOSSA_OLALA_PREFILL_CHUNK`, default 256, clamped to [1, 1024]). `1`
 /// replays the prefill token by token, oracle of the chunked prefill.

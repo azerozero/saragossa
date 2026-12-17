@@ -711,6 +711,35 @@ fn fast_vs_exact(
 }
 
 #[test]
+fn olala_online_attention_session_synthetic() -> crate::Result<()> {
+    if metal::Device::system_default().is_none() {
+        return Ok(());
+    }
+    let (reference, golden) = mini();
+    // Five-row chunks over an eight-position lookback. The 17-token
+    // prefill wraps the ring before the three single-row calls.
+    let scenarios = length_scenarios(&golden.ids("ids"), &[7, 8, 9, 17], 3);
+    let run = |fast: OlalaFast| -> crate::Result<_> {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            5,
+            fast,
+        )?;
+        assert_attention_route(&gpu, fast);
+        let logits = scenario_logits(&mut gpu, &scenarios, 5);
+        assert!(logits.iter().flatten().flatten().all(|v| v.is_finite()));
+        Ok(logits)
+    };
+    let want = run(OlalaFast::EXACT)?;
+    let got = run(OlalaFast::DEFAULT_ATTENTION)?;
+    let failures = drift("online attention", &want, &got, Tol::PerCall);
+    assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}
+
+#[test]
 #[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_fast_matches_exact_synthetic() {
     let (reference, _) = mini();
@@ -820,11 +849,9 @@ fn olala_session_reorg_matches_bits_real() {
     reorg_bits(&reference, &scenarios, 256);
 }
 
-/// Diagnostic KL(exact || default + linear) on three 512-token prefixes,
+/// Diagnostic KL(exact || candidate) on three 512-token prefixes,
 /// each followed by eight teacher-forced tokens. Only v4 can qualify a default.
-#[test]
-#[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
-fn olala_session_linear_kl_smoke_real() {
+fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
     // The development corpus includes several lengths of the same text.
     let mut seen = std::collections::HashSet::new();
     let scenarios: Vec<_> = super::corpus_tests::development_prompts()
@@ -843,6 +870,8 @@ fn olala_session_linear_kl_smoke_real() {
             fast,
         )
         .expect("invariant: Olala session");
+        assert_attention_route(&gpu, fast);
+        assert_eq!(gpu.blocks.v.layers.iter().flatten().count(), 7);
         let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
         let logits = scenario_logits(&mut gpu, &scenarios, 256);
         let count = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
@@ -851,8 +880,31 @@ fn olala_session_linear_kl_smoke_real() {
         logits
     };
     let want = run(OlalaFast::EXACT);
-    let got = run(OlalaFast::DEFAULT_LINEAR);
-    drift("default + linear against exact", &want, &got, Tol::None);
+    let got = run(candidate);
+    drift(label, &want, &got, Tol::None);
+}
+
+fn assert_attention_route(gpu: &OlalaSession, fast: OlalaFast) {
+    assert_eq!(
+        matches!(gpu.blocks.v.kernels.attention, super::Attention::Online(_)),
+        fast.attention,
+        "{fast:?}"
+    );
+}
+
+#[test]
+#[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_linear_kl_smoke_real() {
+    lever_kl_smoke(OlalaFast::DEFAULT_LINEAR, "default + linear against exact");
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_attention_kl_smoke_real() {
+    lever_kl_smoke(
+        OlalaFast::DEFAULT_ATTENTION,
+        "default + attention against exact",
+    );
 }
 
 /// Measurement without threshold: gap of each fast lever alone to the exact kernels
@@ -962,7 +1014,8 @@ fn olala_session_segment_profile_real() {
 }
 
 /// Run a single arm through the same flags as a serving session, so that
-/// changing only SARAGOSSA_OLALA_FAST_LINEAR isolates the projection cost.
+/// changing only SARAGOSSA_OLALA_FAST_LINEAR or SARAGOSSA_OLALA_FAST_ATTENTION
+/// isolates the projection or attention cost respectively.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_configured_profile_real() {
@@ -1006,6 +1059,7 @@ fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
             fast,
         )
         .expect("invariant: Olala session");
+        assert_attention_route(&gpu, fast);
         gpu.blocks.moe.force_grouped_prefill = grouped;
         for context in [512_usize, 4096] {
             gpu.reset().expect("invariant: reset");
@@ -1087,6 +1141,16 @@ fn olala_session_bits_digest_real() {
     // order differs, the observed identity likely comes from the
     // Metal compiler's reassociation. This assertion guards it.
     let (_, _, exact, exact_routes) = digests[0];
+    // Both paths share the differential gate. Catch common drift on the
+    // reference GPU with the original bf16 checkpoint and greedy fixture.
+    let checkpoint = reference.checkpoint();
+    if crate::metal_backend::tests::bitwise_reference_gpu()
+        && !checkpoint
+            .tensor_shapes()
+            .any(|(name, _)| checkpoint.is_quantized(name))
+    {
+        assert_eq!(exact, 0xa69a_ce60_dacc_1a50, "bf16 exact fingerprint");
+    }
     for (name, chunk, digest, routes) in digests {
         assert_eq!(digest, exact, "{name}, chunks {chunk}: logits or states");
         assert_eq!(routes, exact_routes, "{name}, chunks {chunk}: routes");
