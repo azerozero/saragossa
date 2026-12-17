@@ -1,11 +1,17 @@
-//! Real-weight prefill oracles. Sessions are opened sequentially so the
+//! MTP prefill oracles. Real sessions are opened sequentially so the
 //! reference cannot hide missing writes through reused KV or indexer storage.
 
-use super::super::{zeros, MtpInput, MtpOutput, StateDigest, VerifyRow};
-use super::{FlashNextSession, LayerState, DEFAULT_PREFILL_ROWS};
+use super::super::{zeros, MtpInput, MtpOutput, MtpWork, StateDigest, VerifyRow};
+use super::{Brick, FlashNextSession, LayerState, DEFAULT_FAST_PREFILL_ROWS, DEFAULT_PREFILL_ROWS};
 use crate::decode_resident::flash_next::speculative::{generate_speculative, SpecOptions};
-use crate::metal_backend::{read_f32_buffer, read_u32_buffer, write_f32_buffer, write_u8_buffer};
+use crate::metal_backend::{
+    read_f32_buffer, read_f32_buffer_at, read_u32_buffer, write_f32_buffer, write_u32_buffer,
+    write_u8_buffer,
+};
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+use crate::runtime_flags::{
+    with_qwen4_mtp_seed_batched, with_qwen4_mtp_seed_state_only, with_qwen4_prefill_fast,
+};
 use crate::{InferError, Result};
 
 fn weights_dir() -> Result<std::path::PathBuf> {
@@ -60,6 +66,100 @@ fn assert_bits_equal(got: &[u32], want: &[u32], label: &str) {
     if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
         assert_eq!(got[i], want[i], "{label} at word {i}");
     }
+}
+
+/// Synthetic u8 gs64 table with exactly representable bf16 metadata. Check
+/// reordered and repeated IDs and every stream, including the last row.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn qwen4_mtp_seed_gather_and_broadcast_bitwise() -> Result<()> {
+    use crate::decode_resident::flash_next::hc::{encode_mtp_add_streams, HcDims};
+    use crate::decode_resident::flash_next::kernels::FlashNextKernels;
+    use crate::metal_backend::{commit_and_wait, post_dispatch_barrier, MetalExecutor};
+    use crate::{AffineQuantizedTensor, EmbeddingWeight, Tensor};
+
+    let executor = MetalExecutor::new()?;
+    let kernels = FlashNextKernels::new(executor.device())?;
+    let queue = executor.device().new_command_queue();
+    let dims = HcDims {
+        hidden: 128,
+        hc: 4,
+        lowrank: 64,
+        eps: 1.0e-6,
+    };
+    let vocab = 19;
+    let n = vocab * dims.hidden / 4;
+    let table = AffineQuantizedTensor::new(
+        &[vocab, dims.hidden / 4],
+        (0..n)
+            .map(|i| (i as u32).wrapping_mul(0x9e37_79b9))
+            .collect(),
+        Tensor::from_vec(
+            vec![vocab, 2],
+            (1..=2 * vocab).map(|i| i as f32 / 4096.0).collect(),
+        )?,
+        Tensor::from_vec(vec![vocab, 2], vec![-0.625; 2 * vocab])?,
+        64,
+        8,
+    )?;
+    let cpu = table.dequantize()?;
+    let gpu =
+        executor.resolve_embedding_weight_buffers(&EmbeddingWeight::AffineQuantized(table))?;
+    for rows in [1, 2, 16, 32, 65, 66] {
+        let ids: Vec<_> = (0..rows).map(|i| ((i * 13 + 7) % vocab) as u32).collect();
+        let indices = zeros(&executor, rows);
+        write_u32_buffer(&indices, &ids)?;
+        let embeddings = zeros(&executor, rows * dims.hidden);
+        let width = dims.width();
+        let values: Vec<_> = (0..rows * width).map(|i| (i % 71) as f32 / 32.0).collect();
+        let streams = zeros(&executor, values.len());
+        write_f32_buffer(&streams, &values)?;
+        let output = zeros(&executor, values.len());
+        let cb = queue.new_command_buffer();
+        let encoder = cb.new_compute_command_encoder();
+        executor.encode_embeddings_from_indices_scaled(
+            encoder,
+            &gpu,
+            &indices,
+            &embeddings,
+            dims.hidden,
+            rows,
+            1.0,
+            false,
+        )?;
+        post_dispatch_barrier(encoder);
+        encode_mtp_add_streams(
+            &kernels,
+            encoder,
+            dims,
+            rows,
+            &streams,
+            &embeddings,
+            &output,
+        );
+        encoder.end_encoding();
+        commit_and_wait(cb)?;
+        let got = read_u32_buffer(&output, values.len())?;
+        let gathered = read_u32_buffer(&embeddings, rows * dims.hidden)?;
+        for (r, &id) in ids.iter().enumerate() {
+            let first = id as usize * dims.hidden;
+            let e = &cpu.data()[first..first + dims.hidden];
+            assert_bits_equal(
+                &gathered[r * dims.hidden..(r + 1) * dims.hidden],
+                &bits(e),
+                "gather",
+            );
+            for i in 0..width {
+                let want = values[r * width + i] + e[i % dims.hidden];
+                assert_eq!(
+                    got[r * width + i],
+                    want.to_bits(),
+                    "broadcast row {r}, word {i}"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn assert_seed_chunks(reduced: &[MtpSnapshot], full: &[MtpSnapshot], len: usize, rows: usize) {
@@ -132,7 +232,7 @@ fn assert_draft(got: &MtpOutput, want: &MtpOutput) {
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
 fn qwen4_mtp_prefill_flag_off_matches_legacy_bitwise() -> Result<()> {
     let dir = weights_dir()?;
-    crate::runtime_flags::with_qwen4_prefill_fast(false, || {
+    with_qwen4_prefill_fast(false, || {
         for (len, batched) in [(1, true), (35, true), (35, false)] {
             let prompt: Vec<_> = (1..=len).collect();
             let mut reference = open(&dir, len + 2, false)?;
@@ -232,6 +332,7 @@ fn seed_prompt(
 ) -> Result<(FlashNextSession, Vec<MtpSnapshot>)> {
     let len = prompt.len();
     let mut session = open(dir, len + 2, sparse)?;
+    let batched = crate::runtime_flags::qwen4_mtp_seed_batched();
     write_u8_buffer(&session.index, &u32::MAX.to_ne_bytes())?;
     let untouched_logits = vec![17.0; session.ckpt.config.vocab];
     write_f32_buffer(&session.logits, &untouched_logits)?;
@@ -255,15 +356,14 @@ fn seed_prompt(
             reduced += tokens.len() - 1;
         }
         assert_eq!(s.mtp_seed_state_rows, reduced, "reduced rows per chunk");
+        assert_eq!(s.mtp_seed_batched_rows, if batched { reduced } else { 0 });
         assert_eq!(s.mtp_rows(), Some(seen));
         if sparse {
             chunks.push(mtp_snapshot(s)?);
         }
         Ok(())
     };
-    crate::runtime_flags::with_qwen4_mtp_seed_state_only(state_only, || {
-        session.prefill_mtp_with_rows(prompt, rows, Some(&mut observe))
-    })?;
+    session.prefill_mtp_with_rows(prompt, rows, Some(&mut observe))?;
     assert_eq!(read_u32_buffer(&session.index, 1)?, [u32::MAX]);
     assert_eq!(
         bits(&read_f32_buffer(&session.logits, untouched_logits.len())?),
@@ -287,7 +387,7 @@ fn seed_prompt(
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
 fn qwen4_fast_mtp_prefill_matches_trunk_then_seed_bitwise() -> Result<()> {
     let dir = weights_dir()?;
-    crate::runtime_flags::with_qwen4_prefill_fast(true, || {
+    with_qwen4_prefill_fast(true, || {
         // Empty prefix, one-row fallback, exact chunks, multiple chunks with a
         // one-row tail, forced replay, sparse QSA pooling and a FAST-size chunk.
         for (len, rows, sparse) in [
@@ -328,10 +428,17 @@ fn qwen4_fast_mtp_prefill_matches_trunk_then_seed_bitwise() -> Result<()> {
             drop(reference);
 
             let mut full_chunks = Vec::new();
-            let modes: &[bool] = if sparse { &[false, true] } else { &[true] };
-            for &state_only in modes {
-                let (mut session, chunks) =
-                    seed_prompt(&dir, &prompt, rows, sparse, state_only, &expected_inputs)?;
+            let modes: &[(bool, bool)] = if sparse {
+                &[(false, true), (true, false), (true, true)]
+            } else {
+                &[(true, true)]
+            };
+            for &(state_only, batched) in modes {
+                let (mut session, chunks) = with_qwen4_mtp_seed_state_only(state_only, || {
+                    with_qwen4_mtp_seed_batched(batched, || {
+                        seed_prompt(&dir, &prompt, rows, sparse, state_only, &expected_inputs)
+                    })
+                })?;
                 if !state_only {
                     full_chunks = chunks;
                 } else if sparse {
@@ -339,7 +446,7 @@ fn qwen4_fast_mtp_prefill_matches_trunk_then_seed_bitwise() -> Result<()> {
                 }
                 assert!(
                     snapshot(&session)? == expected,
-                    "seed state, n={len}, rows={rows}, state_only={state_only}"
+                    "seed state, n={len}, rows={rows}, state_only={state_only}, batched={batched}"
                 );
                 let got_last = session.verify(&prompt[len - 1..])?.remove(0);
                 session.accept(0)?;
@@ -364,32 +471,211 @@ fn qwen4_fast_mtp_prefill_matches_trunk_then_seed_bitwise() -> Result<()> {
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
 fn qwen4_mtp_seed_chunk_failures_preserve_or_invalidate_state() -> Result<()> {
+    for batched in [false, true] {
+        with_seed_mode(batched, seed_chunk_failures)?;
+    }
+    Ok(())
+}
+
+fn with_seed_mode<T>(batched: bool, run: impl FnOnce() -> T) -> T {
+    with_qwen4_prefill_fast(true, || {
+        with_qwen4_mtp_seed_state_only(true, || with_qwen4_mtp_seed_batched(batched, run))
+    })
+}
+
+/// Run each arm in a separate session. Include both prompt lengths and
+/// pair counts at the FAST boundary: the final prompt token is verified
+/// separately, so a 2049-token prompt has exactly one 2048-pair seed.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_mtp_seed_batched_matches_per_row_at_chunk_boundaries() -> Result<()> {
+    let dir = weights_dir()?;
+    let rows = DEFAULT_FAST_PREFILL_ROWS;
+    let lengths = [16, 17, 32, 33, 65, 66, 67, 2048, 2049, 2050, 2052, 2053];
+    let run = |batched| -> Result<Vec<_>> {
+        let mut session = open(&dir, 2055, false)?;
+        assert_eq!(session.weights.embedding.is_some(), batched);
+        let mut results = Vec::new();
+        for len in lengths {
+            session.reset()?;
+            let vocab = session.ckpt.config.vocab;
+            let prompt: Vec<_> = (0..len).map(|i| (i * 197 + 31) % vocab).collect();
+            let mut chunks = Vec::new();
+            session.prefill_mtp_with_rows(
+                &prompt,
+                rows,
+                Some(&mut |s, _, _| {
+                    chunks.push(mtp_snapshot(s)?);
+                    Ok(())
+                }),
+            )?;
+            assert_eq!(session.guarded_chunk_rows, rows.min(len - 1));
+            let reduced = len - 1 - (len - 1).div_ceil(rows);
+            assert_eq!(session.mtp_seed_state_rows, reduced);
+            assert_eq!(
+                session.mtp_seed_batched_rows,
+                if batched { reduced } else { 0 }
+            );
+            let last = session.verify(&prompt[len - 1..])?.remove(0);
+            session.accept(0)?;
+            let draft = session.mtp_step(
+                MtpInput::Host(&last.residual),
+                last.argmax as usize,
+                true,
+                true,
+            )?;
+            results.push((chunks, draft));
+        }
+        Ok(results)
+    };
+    let reference = with_seed_mode(false, || run(false))?;
+    let candidate = with_seed_mode(true, || run(true))?;
+    for ((len, (got, draft)), (want, expected)) in lengths.into_iter().zip(candidate).zip(reference)
+    {
+        assert_seed_chunks(&got, &want, len, rows);
+        assert_draft(&draft, &expected);
+    }
+    Ok(())
+}
+
+/// Split the batch at the scratch reuse boundary to inspect both FC
+/// products. Compare every reduced row to the scalar seed before scratch
+/// is overwritten, including keys that would disappear from the raw ring.
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_mtp_seed_batched_projections_match_per_row_bitwise() -> Result<()> {
+    with_seed_mode(true, || {
+        let mut session = open(&weights_dir()?, 67, true)?;
+        for rows in [16, 32, 65, 66] {
+            check_seed_projections(&mut session, rows)?;
+        }
+        Ok(())
+    })
+}
+
+fn check_seed_projections(session: &mut FlashNextSession, rows: usize) -> Result<()> {
+    session.reset()?;
+    let dims = session.hc_dims;
+    let width = dims.width();
+    let kv = session.qsa_dims.kv_heads * session.qsa_dims.head_dim;
+    let buffers = session.row_buffers(rows);
+    let [residuals, input] = &buffers.h;
+    let h: Vec<_> = (0..rows * width)
+        .map(|i| ((i * 137 % 8191) as f32 - 4095.0) / 1024.0)
+        .collect();
+    write_f32_buffer(residuals, &h)?;
+    let vocab = session.ckpt.config.vocab;
+    let ids: Vec<_> = (0..rows)
+        .map(|i| (vocab - 1 - (i * 271 % vocab)) as u32)
+        .collect();
+    let indices = zeros(&session.executor, rows);
+    write_u32_buffer(&indices, &ids)?;
+    let embeddings = zeros(&session.executor, rows * dims.hidden);
+    session.submit_mtp_history(0, |s, encoders| {
+        let encoder = encoders.at(Brick::Hc)?;
+        s.gather_seed_embeddings(encoder, &indices, &embeddings, rows)?;
+        s.encode_seed_fc(encoder, &buffers, residuals, &embeddings, input, rows)
+    })?;
+    let fh = read_u32_buffer(&buffers.hc.up, rows * width)?;
+    session.submit_mtp_history(0, |s, encoders| {
+        s.encode_seed_mixer(encoders.at(Brick::Hc)?, &buffers, input, rows)
+    })?;
+    let history = session.mtp_state_digest()?;
+    session.reset()?;
+    for (r, &token) in ids.iter().enumerate() {
+        let token = token as usize;
+        let e = session.ckpt.affine_rows(
+            &Qwen4ExpCheckpoint::trunk("embed_tokens"),
+            None,
+            token..token + 1,
+        )?;
+        let m = session.mtp.as_ref().expect("invariant: MTP session");
+        write_f32_buffer(&m.embed, e.data())?;
+        write_f32_buffer(&m.h[0], &h[r * width..(r + 1) * width])?;
+        session.submit_mtp_history(r, |s, encoders| {
+            s.encode_mtp(encoders, r, MtpWork::SeedState)
+        })?;
+        let m = session.mtp.as_ref().expect("invariant: MTP session");
+        assert_bits_equal(
+            &fh[r * width..(r + 1) * width],
+            &read_u32_buffer(&m.fh, width)?,
+            &format!("fc_hidden row {r}/{rows}"),
+        );
+        for (name, batch, scalar, cols) in [
+            ("embedding", &embeddings, &m.embed, dims.hidden),
+            ("fc_embedding", &buffers.branch, &m.fe, dims.hidden),
+            ("stream sum", input, &m.h[1], width),
+            (
+                "HC down/SiLU",
+                &buffers.hc.low,
+                &session.hc_scratch.low,
+                dims.lowrank,
+            ),
+            ("HC up", &buffers.hc.up, &session.hc_scratch.up, width),
+            ("HC mix", &buffers.x, &session.x, dims.hidden),
+            ("K", &buffers.qsa[1], &session.qsa_scratch.k_raw, kv),
+            ("V", &buffers.qsa[2], &session.qsa_scratch.v, kv),
+            (
+                "index key",
+                &buffers.qsa[3],
+                &session.indexer_scratch.qk,
+                session.indexer_dims.head_dim,
+            ),
+        ] {
+            assert_bits_equal(
+                &bits(&read_f32_buffer_at(batch, r * cols, cols)?),
+                &read_u32_buffer(scalar, cols)?,
+                &format!("{name} row {r}/{rows}"),
+            );
+        }
+    }
+    assert_bits_equal(&history, &session.mtp_state_digest()?, "seed history");
+    Ok(())
+}
+
+fn seed_chunk_failures() -> Result<()> {
     let dir = weights_dir()?;
     let mut session = open(&dir, 4, false)?;
     let width = session.hc_width();
     let residuals = zeros(&session.executor, 2 * width);
     write_f32_buffer(&residuals, &vec![0.25; 2 * width])?;
-    session.mtp_seed_chunk(&residuals, &[1])?;
+    let buffers = session.row_buffers(2);
+    let spare = Some((&buffers, &*buffers.h[1]));
+    session.mtp_seed_chunk(&residuals, &[1], None)?;
     let before = snapshot(&session)?;
 
-    // Fail after earlier rows were encoded: none may reach the GPU, and host
-    // KV lengths must roll back without restoring stale raw-key snapshots.
+    // The per-row path discovers these errors after encoding earlier rows.
+    // The batch must reject them before gathering or reading the last row.
     let invalid_token = session.ckpt.config.vocab;
     for tokens in [&[2, invalid_token][..], &[2, 3, 4][..]] {
-        assert!(session.mtp_seed_chunk(&residuals, tokens).is_err());
+        assert!(session.mtp_seed_chunk(&residuals, tokens, spare).is_err());
         assert_eq!(session.mtp_rows(), Some(1));
         assert!(!session.poisoned);
         assert!(snapshot(&session)? == before, "unsubmitted seed state");
     }
 
+    if crate::runtime_flags::qwen4_mtp_seed_batched() {
+        // Fail after the batched KV append advanced the host length but
+        // before encoding the final full row. No commands may be submitted.
+        let error = session.submit_mtp_history(1, |s, encoders| {
+            s.encode_seed_mixer(encoders.at(Brick::Hc)?, &buffers, &residuals, 1)?;
+            assert_eq!(s.mtp_rows(), Some(2));
+            Err(InferError::Metal("injected final-row failure".into()))
+        });
+        assert!(error.is_err());
+        assert_eq!(session.mtp_rows(), Some(1));
+        assert!(!session.poisoned);
+        assert!(snapshot(&session)? == before, "unsubmitted batch");
+    }
+
     session.fail_mtp_rebuild_completion = true;
     let error = session
-        .mtp_seed_chunk(&residuals, &[2, 3])
+        .mtp_seed_chunk(&residuals, &[2, 3], spare)
         .expect_err("invariant: injected seed completion failure");
     assert!(error.to_string().contains("injected"));
     assert!(session.poisoned);
     assert!(!session.fail_mtp_rebuild_completion);
-    assert!(session.mtp_seed_chunk(&residuals, &[1]).is_err());
+    assert!(session.mtp_seed_chunk(&residuals, &[1], None).is_err());
     session.reset()?;
     session.prefill_mtp_with_rows(&[1, 2], 2, None)?;
     assert_eq!(session.position(), 1);

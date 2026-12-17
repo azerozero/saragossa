@@ -721,17 +721,18 @@ kernel void flash_next_rms_norm_rope_rows_f32(
 }
 
 
-// MTP input: `out[s, d] = fh[s, d] + fe[d]`, `fc_embedding·e` broadcast over
-// the streams. dims = (width hc, hidden).
+// MTP input: broadcast each token's fc_embedding over its own streams.
+// The scalar dispatch has a single row (gid.y == 0).
 kernel void flash_next_mtp_add_streams_f32(
     device const float* fh [[buffer(0)]],
     device const float* fe [[buffer(1)]],
     device float* out [[buffer(2)]],
     constant uint2& dims [[buffer(3)]],
-    uint i [[thread_position_in_grid]]
+    uint2 gid [[thread_position_in_grid]]
 ) {
-    if (i < dims.x) {
-        out[i] = fh[i] + fe[i % dims.y];
+    if (gid.x < dims.x) {
+        const uint i = gid.y * dims.x + gid.x;
+        out[i] = fh[i] + fe[gid.y * dims.y + gid.x % dims.y];
     }
 }
 

@@ -105,7 +105,7 @@ impl MetalExecutor {
                 weight,
                 output_buffer,
                 prefer_fast_affine,
-                0,
+                None,
             ),
         }
     }
@@ -219,11 +219,67 @@ impl MetalExecutor {
         self.dispatch_qmv(encoder, &self.dense_matmul_rhs_t_f32, out_dim, batch)
     }
 
-    /// Project a resident affine weight. A single input row can request only
-    /// the suffix starting at `first_output`, written at offset zero. Keep the
-    /// original width for kernel selection, including width-sensitive QMV flags.
+    /// Can the reference projection (e.g. four streams of one token) be
+    /// replicated using the one-row kernel? A forced low NA threshold or a
+    /// different quantization can change the reference's reduction.
+    pub(crate) fn uses_replicated_qmv(
+        &self,
+        weight: &MetalLinearWeightBuffers,
+        reference_rows: usize,
+    ) -> bool {
+        let MetalLinearWeightBuffers::AffineQuantized {
+            in_dim,
+            out_dim,
+            group_size,
+            bits,
+            ..
+        } = weight
+        else {
+            return false;
+        };
+        let select = |rows| {
+            self.select_resident_affine_matmul_kernel(
+                rows,
+                *in_dim,
+                *out_dim,
+                *group_size,
+                *bits,
+                true,
+            )
+        };
+        select(reference_rows) == select(1)
+    }
+
+    /// Replicate decode QMV over independent rows. The dispatch spans the
+    /// full batch, but even a two-row tail uses the one-row reduction. The
+    /// row-prefill selector can otherwise choose an approximate NA product.
+    /// Each output row contains only the suffix starting at `first_output`.
+    pub(crate) fn encode_affine_qmv_rows(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        lhs: &BufferRef,
+        rows: usize,
+        in_dim: usize,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        first_output: usize,
+    ) -> Result<usize> {
+        self.encode_resident_affine_matmul(
+            encoder,
+            lhs,
+            rows,
+            in_dim,
+            weight,
+            output,
+            true,
+            Some(first_output),
+        )
+    }
+
+    /// Keep the original width for kernel selection, including width-sensitive
+    /// QMV flags. Only replicated QMV can request a packed output suffix.
     #[inline]
-    pub(crate) fn encode_resident_affine_matmul(
+    fn encode_resident_affine_matmul(
         &self,
         encoder: &ComputeCommandEncoderRef,
         lhs_buffer: &BufferRef,
@@ -232,7 +288,7 @@ impl MetalExecutor {
         weight: &MetalLinearWeightBuffers,
         output_buffer: &BufferRef,
         prefer_fast_affine: bool,
-        first_output: usize,
+        qmv_suffix: Option<usize>,
     ) -> Result<usize> {
         let MetalLinearWeightBuffers::AffineQuantized {
             ref packed,
@@ -257,11 +313,11 @@ impl MetalExecutor {
             )));
         }
         let full_out_dim = out_dim;
+        let first_output = qmv_suffix.unwrap_or(0);
         if first_output != 0 {
             // Whole output tiles preserve lane assignment even for the
             // 32-output QMV. Packed words are u32, scales and biases bf16.
-            if batch != 1
-                || first_output >= out_dim
+            if first_output >= out_dim
                 || !first_output.is_multiple_of(32)
                 || !out_dim.is_multiple_of(32)
             {
@@ -281,6 +337,7 @@ impl MetalExecutor {
             biases_offset = advance(biases_offset, groups, std::mem::size_of::<u16>())?;
         }
         let out_dim = full_out_dim - first_output;
+        let selection_batch = if qmv_suffix.is_some() { 1 } else { batch };
         let dims = [
             checked_u32(batch, "batch")?,
             checked_u32(out_dim, "out_dim")?,
@@ -295,7 +352,7 @@ impl MetalExecutor {
         ];
         match self
             .select_resident_affine_matmul_kernel(
-                batch,
+                selection_batch,
                 in_dim,
                 full_out_dim,
                 group_size,

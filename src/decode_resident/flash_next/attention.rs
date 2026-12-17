@@ -215,14 +215,13 @@ pub(super) fn encode_qsa_seed(
     }
     // The indexer stacks its queries before the raw key. Project just the
     // key into the start of qk, keeping the full projection's reduction order.
-    executor.encode_resident_affine_matmul(
+    executor.encode_affine_qmv_rows(
         encoder,
         x,
         1,
         dims.hidden,
         &indexer.qk_proj,
         &index_scratch.qk,
-        true,
         idx.heads * idx.head_dim,
     )?;
     post_dispatch_barrier(encoder);

@@ -137,6 +137,22 @@ pub(crate) fn with_qwen4_mtp_seed_state_only<R>(enabled: bool, run: impl FnOnce(
     with_test_override(&QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE, enabled, run)
 }
 
+/// Batch independent state-only seed rows. Set to 0 for the per-row seed.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_mtp_seed_batched() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_MTP_SEED_BATCHED", true))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_mtp_seed_batched<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE, enabled, run)
+}
+
 /// Share f32 K/V stages across the eight GQA heads in sparse QSA row prefill.
 /// Default ON in both exact and FAST prefill; `0` restores the indexed kernel.
 /// Staging preserves the split, token order and per-head arithmetic.
@@ -1616,6 +1632,7 @@ thread_local! {
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static ROPE_APPEND_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

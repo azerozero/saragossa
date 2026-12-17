@@ -42,7 +42,7 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::mtp_rebuild`], or a residual buffer too short
     /// for the requested rows. Encoding failures submit none of the chunk.
-    pub(super) fn mtp_seed_chunk(
+    pub(super) fn mtp_seed_per_row(
         &mut self,
         residuals: &metal::BufferRef,
         tokens: &[usize],
@@ -67,24 +67,17 @@ impl FlashNextSession {
         state_only_prefix: bool,
         #[cfg(test)] fail_at: Option<usize>,
     ) -> Result<()> {
-        self.refuse_poisoned()?;
-        self.refuse_pending()?;
-        let rows = self
-            .mtp_rows()
-            .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".to_string()))?;
+        let rows = self.mtp_history_start()?;
         let count = pairs.len();
         if count == 0 {
             return Ok(());
         }
         let width = self.hc_dims.width();
-        let queue = self.queue.clone();
-        let command_buffer = queue.new_command_buffer();
-        let mut encoders = Encoders::single(command_buffer);
         // Embedding slots and residuals stay immutable until completion:
         // rewriting embed or h[0] on the host would alias pending rows.
         let embeddings = zeros(&self.executor, count * self.ckpt.config.hidden);
         let mut inputs = Vec::with_capacity(count);
-        let encoded = (|| {
+        self.submit_mtp_history(rows, |session, encoders| {
             for (i, (h, offset, token)) in pairs.enumerate() {
                 #[cfg(test)]
                 if fail_at == Some(i) {
@@ -92,17 +85,17 @@ impl FlashNextSession {
                         "MTP history rebuild failed (injected)".to_string(),
                     ));
                 }
-                let c = &self.ckpt.config;
+                let c = &session.ckpt.config;
                 if token >= c.vocab {
                     return Err(InferError::Shape(format!(
                         "MTP: token {token} outside the vocabulary {}",
                         c.vocab
                     )));
                 }
-                if i >= self.capacity.saturating_sub(rows) {
+                if i >= session.capacity.saturating_sub(rows) {
                     return Err(InferError::Config(format!(
                         "Flash-Next MTP: capacity of {} rows reached",
-                        self.capacity
+                        session.capacity
                     )));
                 }
                 let residual = match h {
@@ -113,7 +106,7 @@ impl FlashNextSession {
                                 h.len()
                             )));
                         }
-                        let residual = zeros(&self.executor, width);
+                        let residual = zeros(&session.executor, width);
                         write_f32_buffer(&residual, h)?;
                         residual
                     }
@@ -130,17 +123,17 @@ impl FlashNextSession {
                         source.to_owned()
                     }
                 };
-                let row = self.ckpt.affine_rows(
+                let row = session.ckpt.affine_rows(
                     &Qwen4ExpCheckpoint::trunk("embed_tokens"),
                     None,
                     token..token + 1,
                 )?;
                 write_f32_buffer_at(&embeddings, i * c.hidden, row.data())?;
-                let buffers = self.mtp.as_ref().ok_or_else(|| {
+                let buffers = session.mtp.as_ref().ok_or_else(|| {
                     InferError::Config("Flash-Next: MTP head missing".to_string())
                 })?;
                 let encoder = encoders.at(Brick::Hc)?;
-                self.executor.encode_copy_with_offsets(
+                session.executor.encode_copy_with_offsets(
                     encoder,
                     &residual,
                     offset,
@@ -148,7 +141,7 @@ impl FlashNextSession {
                     0,
                     width,
                 )?;
-                self.executor.encode_copy_with_offsets(
+                session.executor.encode_copy_with_offsets(
                     encoder,
                     &embeddings,
                     (i * c.hidden * std::mem::size_of::<f32>()) as u64,
@@ -163,11 +156,30 @@ impl FlashNextSession {
                 } else {
                     MtpWork::Residual
                 };
-                self.encode_mtp(&mut encoders, rows + i, work)?;
+                session.encode_mtp(encoders, rows + i, work)?;
             }
             Ok(())
-        })();
-        if let Err(error) = encoded {
+        })
+    }
+
+    pub(super) fn mtp_history_start(&self) -> Result<usize> {
+        self.refuse_poisoned()?;
+        self.refuse_pending()?;
+        self.mtp_rows()
+            .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".into()))
+    }
+
+    /// One transaction for a seed chunk or a decode rebuild. In particular,
+    /// a failed final row must roll back the entire unsubmitted prefix.
+    pub(super) fn submit_mtp_history(
+        &mut self,
+        rows: usize,
+        encode: impl FnOnce(&mut Self, &mut Encoders<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let queue = self.queue.clone();
+        let command_buffer = queue.new_command_buffer();
+        let mut encoders = Encoders::single(command_buffer);
+        if let Err(error) = encode(self, &mut encoders) {
             drop(encoders);
             // Encoded rows only advanced host KV lengths; their raw-key and
             // residual writes never ran, so a GPU restore would be incorrect.

@@ -129,7 +129,13 @@ pub(super) fn additional_bytes(
         }
     }
     let resident = super::session::dflash::resident_bytes(&info, capacity + info.block_size)?;
-    let embedding = super::weights::dflash_embedding_stage(target);
+    let embedding = super::weights::embedding_stage(target);
+    // The target load plan may already charge the gather table.
+    let extra_embedding = if super::weights::load_seed_embedding(target) {
+        0
+    } else {
+        embedding.resident
+    };
     let mut config = target.config.clone();
     // With no MTP head the same eight-row verifier is allocated on demand.
     config.mtp_layers = 1;
@@ -137,7 +143,7 @@ pub(super) fn additional_bytes(
     let taps = (super::session::VERIFY_ROWS + 1) * TARGET_TAPS.len() * config.hidden * 4;
     Ok(state
         .saturating_add(taps as u64)
-        .saturating_add(embedding.resident)
+        .saturating_add(extra_embedding)
         .saturating_add(embedding.transient)
         .saturating_add(bytes.saturating_mul(4))
         .saturating_add(resident))

@@ -324,6 +324,9 @@ pub(crate) struct FlashNextSession {
     /// Oracles: number of MTP rows encoded without the residual path.
     #[cfg(test)]
     mtp_seed_state_rows: usize,
+    /// Subset of state-only rows dispatched by the batched seed.
+    #[cfg(test)]
+    mtp_seed_batched_rows: usize,
     /// Oracles: experts routed per layer in the last step `[layers × top_k]`.
     #[cfg(test)]
     routing_capture: Buffer,
@@ -745,6 +748,8 @@ impl FlashNextSession {
             guarded_chunk_rows: 0,
             #[cfg(test)]
             mtp_seed_state_rows: 0,
+            #[cfg(test)]
+            mtp_seed_batched_rows: 0,
             #[cfg(test)]
             routing_capture: executor.device().new_buffer(
                 ((c.layer_kinds.len() + 1) * c.top_k * std::mem::size_of::<u32>()) as u64,
@@ -1797,6 +1802,11 @@ impl FlashNextSession {
         self.position = 0;
         self.mtp_raw_rows = None;
         self.epoch += 1;
+        #[cfg(test)]
+        {
+            self.mtp_seed_state_rows = 0;
+            self.mtp_seed_batched_rows = 0;
+        }
         self.base_checkpoint = None;
         self.poisoned = false;
         Ok(())
@@ -2606,13 +2616,15 @@ impl FlashNextSession {
             true,
         )?;
         crate::metal_backend::post_dispatch_barrier(encoder);
-        encoder.set_compute_pipeline_state(&self.kernels.mtp_add_streams);
-        encoder.set_buffer(0, Some(&buffers.fh), 0);
-        encoder.set_buffer(1, Some(&buffers.fe), 0);
-        encoder.set_buffer(2, Some(&buffers.h[1]), 0);
-        super::set_value(encoder, 3, &[width as u32, c.hidden as u32]);
-        super::dispatch_1d(encoder, width);
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        super::hc::encode_mtp_add_streams(
+            &self.kernels,
+            encoder,
+            self.hc_dims,
+            1,
+            &buffers.fh,
+            &buffers.fe,
+            &buffers.h[1],
+        );
         if matches!(work, MtpWork::SeedState) {
             #[cfg(test)]
             {

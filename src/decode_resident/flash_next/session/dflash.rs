@@ -150,9 +150,13 @@ impl ResidentDraft {
             .capacity
             .checked_add(draft.info.block_size)
             .ok_or_else(|| InferError::Shape("DFlash capacity overflow".into()))?;
-        session
-            .weights
-            .enable_dflash_embedding(&session.executor, &session.ckpt)?;
+        if session.weights.embedding.is_none() {
+            super::super::weights::embedding_stage(&session.ckpt)
+                .check(Some(crate::memory_guard::process_memory_guard()))?;
+            session
+                .weights
+                .load_embedding(&session.executor, &session.ckpt)?;
+        }
         crate::memory_guard::process_memory_guard()
             .check_allocation(resident_bytes(&draft.info, capacity)?)
             .map_err(InferError::MemoryGuard)?;

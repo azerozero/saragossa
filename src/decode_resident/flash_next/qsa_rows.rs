@@ -281,6 +281,60 @@ pub(super) fn with_qsa_dense_steel<R>(enabled: bool, run: impl FnOnce() -> R) ->
 }
 
 impl QsaRowsLayer<'_> {
+    /// Append independent seed rows without projecting queries or evaluating
+    /// attention. Only the key suffix of the fused indexer is materialized.
+    pub(super) fn encode_seed(
+        &mut self,
+        encoder: &ComputeCommandEncoderRef,
+        scratch: &QsaRowsScratch,
+        x: &BufferRef,
+        [k, v, key]: [&BufferRef; 3],
+        rows: usize,
+    ) -> Result<()> {
+        let base = self.kv.len();
+        let dims = self.dims;
+        let kv_dim = dims.kv_heads * dims.head_dim;
+        let d = self.idx.head_dim;
+        for (weight, output, first) in [
+            (&self.weights.k_proj, k, 0),
+            (&self.weights.v_proj, v, 0),
+            (&self.indexer.qk_proj, key, self.idx.heads * d),
+        ] {
+            self.executor.encode_affine_qmv_rows(
+                encoder,
+                x,
+                rows,
+                dims.hidden,
+                weight,
+                output,
+                first,
+            )?;
+        }
+        post_dispatch_barrier(encoder);
+        self.norm_rope_rows(
+            encoder,
+            (k, 0, kv_dim),
+            &self.weights.k_norm,
+            (&scratch.k_roped, kv_dim),
+            dims.kv_heads,
+            dims.head_dim,
+            base,
+            rows,
+        )?;
+        self.pool_rows(encoder, key, d, 0, base, rows)?;
+        self.kv.encode_append_kv_rows(
+            encoder,
+            self.arena.rows_kernels()?,
+            &scratch.k_roped,
+            0,
+            kv_dim,
+            v,
+            0,
+            kv_dim,
+            rows,
+        )
+    }
+
     /// Whether the batched core keeps the per-row bits for rows `[base,
     /// base + rows)`: f32 d256 KV with no window, sinks nor quantization, and
     /// the sparse rows on the split-K path (as the gathered copy picks it).
@@ -366,7 +420,7 @@ impl QsaRowsLayer<'_> {
         )?;
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "index pool")?;
-        self.pool_rows(encoder, qk, qk_stride, base, rows)?;
+        self.pool_rows(encoder, qk, qk_stride, idx.heads * idx.head_dim, base, rows)?;
         let rows_kernels = self.arena.rows_kernels()?;
         // Dense rows see every complete block: plain causal attention on the
         // KV, appended first so the row attention reads its own length.
@@ -542,6 +596,7 @@ impl QsaRowsLayer<'_> {
         encoder: &ComputeCommandEncoderRef,
         qk: &BufferRef,
         qk_stride: usize,
+        key_offset: usize,
         base: usize,
         rows: usize,
     ) -> Result<()> {
@@ -570,7 +625,7 @@ impl QsaRowsLayer<'_> {
             set_value(
                 encoder,
                 6,
-                &[base as u32, qk_stride as u32, (idx.heads * d) as u32, 0],
+                &[base as u32, qk_stride as u32, key_offset as u32, 0],
             );
             encoder.set_buffer(7, Some(qk), 0);
             crate::metal_backend::profile_dispatch();
@@ -587,7 +642,7 @@ impl QsaRowsLayer<'_> {
             self.executor.encode_copy_with_offsets(
                 encoder,
                 qk,
-                (((p - base) * qk_stride + idx.heads * d) as u64) * f32_size,
+                (((p - base) * qk_stride + key_offset) as u64) * f32_size,
                 &self.state.raw,
                 ((p % c) * d) as u64 * f32_size,
                 d,
