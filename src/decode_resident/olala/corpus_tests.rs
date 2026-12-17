@@ -73,6 +73,11 @@
 //! sums have a variant bit-identical to the sequential order of the exact one;
 //! their gaps stay those of the floor (expert flips), but v3, fixed
 //! at this floor, rejects them. Default: bf16 weights (qmv) + reorganizations.
+//!
+//! The historical tree-sum result covers the whole bundle, including
+//! prefill and MIMO. It does not isolate a single MoE operation. The current
+//! bundle compensates single-row geodesics and router logits. The per-lever
+//! KL smoke tests in `session_tests.rs` are development diagnostics only.
 
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::env_dir;
@@ -453,10 +458,11 @@ fn olala_corpus_v3_real() {
             },
         ),
         (
-            "+ tree sums",
+            "+ reductions",
             OlalaFast {
-                reductions: true,
-                ..base
+                weights: base.weights,
+                reorg: base.reorg,
+                ..OlalaFast::REDUCTIONS
             },
         ),
         ("all", OlalaFast::ALL),

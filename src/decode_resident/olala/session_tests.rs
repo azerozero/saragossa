@@ -762,10 +762,9 @@ fn olala_session_fast_matches_exact_real() {
     let mut scenarios = length_scenarios(&text, &[17, 300, 4096], 16);
     // New scenarios (v2): same text shifted by 1000 tokens.
     scenarios.extend(length_scenarios(&text[1000..], &[17, 300, 1000, 4096], 16));
-    let only = |weights, attention, reductions| OlalaFast {
+    let only = |weights, attention| OlalaFast {
         weights,
         attention,
-        reductions,
         ..OlalaFast::EXACT
     };
     fast_vs_exact(
@@ -774,9 +773,9 @@ fn olala_session_fast_matches_exact_real() {
         256,
         Tol::Routing,
         &[
-            ("weights", only(true, false, false)),
-            ("attention", only(false, true, false)),
-            ("reductions", only(false, false, true)),
+            ("weights", only(true, false)),
+            ("attention", only(false, true)),
+            ("reductions", OlalaFast::REDUCTIONS),
             ("all", OlalaFast::ALL),
             ("default", OlalaFast::DEFAULT),
         ],
@@ -849,6 +848,85 @@ fn olala_session_reorg_matches_bits_real() {
     reorg_bits(&reference, &scenarios, 256);
 }
 
+/// One flip per (layer, token) whose sorted expert IDs differ. The last
+/// weight word is the biased score gap at the top-k boundary.
+#[derive(Debug, PartialEq)]
+struct RouteStats {
+    flips: usize,
+    min_exact: f32,
+    min_candidate: f32,
+    first_flip: Option<(usize, usize, f32, f32)>,
+}
+
+fn decode_route_stats(exact: &[u32], candidate: &[u32], tokens: usize, k: usize) -> RouteStats {
+    let layer_words = tokens * (2 * k + 1);
+    assert_eq!(exact.len(), candidate.len());
+    assert!(!exact.is_empty() && exact.len().is_multiple_of(layer_words));
+    let mut stats = RouteStats {
+        flips: 0,
+        min_exact: f32::INFINITY,
+        min_candidate: f32::INFINITY,
+        first_flip: None,
+    };
+    // Visit tokens first so the first flip is in execution order.
+    for token in 0..tokens {
+        for (layer, (a, b)) in exact
+            .chunks_exact(layer_words)
+            .zip(candidate.chunks_exact(layer_words))
+            .enumerate()
+        {
+            let (a_ids, a_weights) = a.split_at(tokens * k);
+            let (b_ids, b_weights) = b.split_at(tokens * k);
+            let margin = token * (k + 1) + k;
+            let (ma, mb) = (
+                f32::from_bits(a_weights[margin]),
+                f32::from_bits(b_weights[margin]),
+            );
+            assert!(ma.is_finite() && mb.is_finite() && ma >= 0.0 && mb >= 0.0);
+            stats.min_exact = stats.min_exact.min(ma);
+            stats.min_candidate = stats.min_candidate.min(mb);
+            let ids = token * k..(token + 1) * k;
+            if a_ids[ids.clone()] != b_ids[ids] {
+                stats.flips += 1;
+                stats.first_flip.get_or_insert((layer, token, ma, mb));
+            }
+        }
+    }
+    stats
+}
+
+#[test]
+fn olala_decode_route_stats_count_sets_and_read_biased_margins() {
+    // Two layers, two tokens, k=2. Weight changes alone are not flips.
+    let layer = [
+        1,
+        3,
+        2,
+        4,
+        0,
+        0,
+        0.5_f32.to_bits(),
+        0,
+        0,
+        0.25_f32.to_bits(),
+    ];
+    let exact = [layer, layer].concat();
+    let mut candidate = exact.clone();
+    candidate[4] = 0.75_f32.to_bits();
+    candidate[3] = 5; // layer 0, token 1
+    candidate[11] = 5; // layer 1, token 0 comes first
+    candidate[16] = 0.0_f32.to_bits();
+    assert_eq!(
+        decode_route_stats(&exact, &candidate, 2, 2),
+        RouteStats {
+            flips: 2,
+            min_exact: 0.25,
+            min_candidate: 0.0,
+            first_flip: Some((1, 0, 0.5, 0.0)),
+        }
+    );
+}
+
 /// Diagnostic KL(exact || candidate) on three 512-token prefixes,
 /// each followed by eight teacher-forced tokens. Only v4 can qualify a default.
 fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
@@ -861,6 +939,7 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
         .collect();
     assert_eq!(scenarios.len(), 3);
     let reference = real_reference();
+    let decode_only = candidate.geodesic || candidate.router || candidate.experts;
     let run = |fast| {
         let mut gpu = OlalaSession::with_chunk(
             &reference,
@@ -873,14 +952,50 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
         assert_attention_route(&gpu, fast);
         assert_eq!(gpu.blocks.v.layers.iter().flatten().count(), 7);
         let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
-        let logits = scenario_logits(&mut gpu, &scenarios, 256);
+        let mut routes = Vec::new();
+        let mut logits = Vec::new();
+        for calls in &scenarios {
+            gpu.reset().expect("invariant: reset");
+            let mut steps = vec![gpu.logits(&calls[0]).expect("invariant: prefill")];
+            // Capture on the ordinary, unsplit command buffer. The prompt
+            // must not dilute the single-row flip rate or minimum margin.
+            gpu.blocks.moe.capture_routes(calls.len() - 1);
+            for ids in &calls[1..] {
+                assert_eq!(ids.len(), 1);
+                steps.push(gpu.logits(ids).expect("invariant: decode"));
+            }
+            routes.push(gpu.blocks.moe.take_routes().expect("invariant: routes"));
+            logits.push(steps);
+        }
         let count = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
         assert_eq!(count > 0, fast.linear, "{fast:?}: {count} NAX projections");
         assert!(logits.iter().flatten().flatten().all(|v| v.is_finite()));
-        logits
+        (logits, routes)
     };
-    let want = run(OlalaFast::EXACT);
-    let got = run(candidate);
+    let (mut want, exact_routes) = run(OlalaFast::EXACT);
+    let (mut got, candidate_routes) = run(candidate);
+    let config = &reference.checkpoint().config;
+    for (i, calls) in scenarios.iter().enumerate() {
+        let tokens = calls.len() - 1;
+        let stats =
+            decode_route_stats(&exact_routes[i], &candidate_routes[i], tokens, config.top_k);
+        eprintln!(
+            "  {label}, scenario {i}: decode route flips={}/{}, min top-k margin \
+             exact={:.3e} candidate={:.3e}, first flip (layer, token, exact margin, candidate margin) {:?}",
+            stats.flips, tokens * config.layer_kinds.len(), stats.min_exact, stats.min_candidate, stats.first_flip
+        );
+        if decode_only {
+            // Check the unchanged multi-row prefill separately. Only the
+            // eight calls that actually use the lever contribute to KL.
+            let (a, b) = (want[i].remove(0), got[i].remove(0));
+            assert!(
+                a.iter()
+                    .map(|x| x.to_bits())
+                    .eq(b.iter().map(|x| x.to_bits())),
+                "{label}: prefill drift in scenario {i}"
+            );
+        }
+    }
     drift(label, &want, &got, Tol::None);
 }
 
@@ -904,6 +1019,42 @@ fn olala_session_attention_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast::DEFAULT_ATTENTION,
         "default + attention against exact",
+    );
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_geodesic_kl_smoke_real() {
+    lever_kl_smoke(
+        OlalaFast {
+            geodesic: true,
+            ..OlalaFast::DEFAULT
+        },
+        "default + geodesic against exact",
+    );
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_router_kl_smoke_real() {
+    lever_kl_smoke(
+        OlalaFast {
+            router: true,
+            ..OlalaFast::DEFAULT
+        },
+        "default + router against exact",
+    );
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_experts_kl_smoke_real() {
+    lever_kl_smoke(
+        OlalaFast {
+            experts: true,
+            ..OlalaFast::DEFAULT
+        },
+        "default + experts against exact",
     );
 }
 
@@ -939,13 +1090,7 @@ fn olala_session_fast_levers_real() {
                 ..OlalaFast::EXACT
             },
         ),
-        (
-            "reductions",
-            OlalaFast {
-                reductions: true,
-                ..OlalaFast::EXACT
-            },
-        ),
+        ("reductions", OlalaFast::REDUCTIONS),
         ("default + linear", OlalaFast::DEFAULT_LINEAR),
         ("all", OlalaFast::ALL),
     ] {
@@ -1014,8 +1159,7 @@ fn olala_session_segment_profile_real() {
 }
 
 /// Run a single arm through the same flags as a serving session, so that
-/// changing only SARAGOSSA_OLALA_FAST_LINEAR or SARAGOSSA_OLALA_FAST_ATTENTION
-/// isolates the projection or attention cost respectively.
+/// each SARAGOSSA_OLALA_FAST_* switch can be profiled in isolation.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_configured_profile_real() {
