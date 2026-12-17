@@ -5,12 +5,12 @@
 //! `[z, x, dt, A, trap]` then `in_proj_dyn` `[B, C, angles]`), RMS norms of B
 //! and C, per-head preparation (time step, unreduced cumulative angle, biased
 //! and rotated `q`/`k`), f32 SSM state update `[H, P, N]` and MIMO output,
-//! then `mixer_proj`. The order of f32 operations is that of the CPU
+//! then `mixer_proj`. The exact order of f32 operations is that of the CPU
 //! reference (`src/olala_ref/mamba.rs`): sequential sums, split FMA
 //! contraction. The per-head preparation and the SSM state loop over the `T`
 //! tokens in order, one dispatch each: a sequential recurrence with an
-//! initial state, bit-identical to token-by-token decode (no block scan,
-//! whose summation would differ).
+//! initial state, bit-identical to token-by-token decode. The opt-in tiled
+//! scan keeps this state order and parallelizes the output dots and gates.
 //!
 //! The states (angle, SSM, last `k` and last `x`) stay exact f32, like
 //! `OlalaCache::exact`. The last `k`/`x` alternates between two buffers by
@@ -27,11 +27,14 @@ use super::{
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
-    MetalLinearWeightBuffers,
+    MetalLinearWeightBuffers, StatefulScan,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaConfig, OlalaLayerKind};
 use crate::{InferError, Result, Tensor};
+
+#[cfg(test)]
+mod scan_tests;
 
 const SOURCE: &str = r#"
 #include <metal_stdlib>
@@ -545,6 +548,7 @@ struct Kernels {
     angle: ComputePipelineState,
     head_rows: ComputePipelineState,
     state_simd: ComputePipelineState,
+    tiled: Option<ComputePipelineState>,
 }
 
 /// Dimensions of the fused projection `[in_proj ; in_proj_dyn]`.
@@ -611,6 +615,11 @@ impl Layout {
 
     fn dims(self, last: usize) -> [u32; 4] {
         [self.p as u32, self.n as u32, self.rank as u32, last as u32]
+    }
+
+    fn tiled_scan(self, fast: OlalaFast, rows: usize) -> bool {
+        // Four 32-lane SIMD groups own two complete P rows each.
+        fast.scan && rows > 1 && self.rank == 4 && self.n == 128 && self.p.is_multiple_of(8)
     }
 }
 
@@ -686,6 +695,8 @@ pub(crate) struct OlalaMambaMetal {
     fast_linear: bool,
     /// MIMO output reduced per simdgroup instead of by the exact kernel.
     simd: bool,
+    #[cfg(test)]
+    pub(super) tiled_dispatches: usize,
     /// Per-head preparation in two dispatches (rows in parallel),
     /// bit-identical.
     split: bool,
@@ -704,30 +715,6 @@ impl OlalaMambaMetal {
         let c = &ckpt.config;
         let layout = Layout::new(c)?;
         let executor = MetalExecutor::new()?;
-        let queue = executor.device().new_command_queue();
-        let (state_name, simd) = scan_kernels(fast, layout.n);
-        let [bc_norm, head, state, round, angle, head_rows, state_simd] = pipelines(
-            &executor,
-            SOURCE,
-            [
-                "olala_m_bc_norm",
-                "olala_m_head",
-                state_name,
-                "olala_m_round",
-                "olala_m_angle",
-                "olala_m_head_rows",
-                "olala_m_state_simd",
-            ],
-        )?;
-        let kernels = Kernels {
-            bc_norm,
-            head,
-            state,
-            round,
-            angle,
-            head_rows,
-            state_simd,
-        };
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for (index, kind) in c.layer_kinds.iter().enumerate() {
@@ -784,6 +771,55 @@ impl OlalaMambaMetal {
                 pos: 0,
             }));
         }
+        Self::from_layers(executor, layout, c.norm_eps, rows, fast, layers)
+    }
+
+    fn from_layers(
+        executor: MetalExecutor,
+        layout: Layout,
+        eps: f32,
+        rows: usize,
+        fast: OlalaFast,
+        layers: Vec<Option<MLayer>>,
+    ) -> Result<Self> {
+        let queue = executor.device().new_command_queue();
+        let (state_name, simd) = scan_kernels(fast, layout.n);
+        let [bc_norm, head, state, round, angle, head_rows, state_simd] = pipelines(
+            &executor,
+            SOURCE,
+            [
+                "olala_m_bc_norm",
+                "olala_m_head",
+                state_name,
+                "olala_m_round",
+                "olala_m_angle",
+                "olala_m_head_rows",
+                "olala_m_state_simd",
+            ],
+        )?;
+        // Keep the new source out of exact/default compilation entirely.
+        let tiled = if layout.tiled_scan(fast, rows) {
+            let [pipeline] = pipelines(
+                &executor,
+                include_str!("mamba_scan.metal"),
+                ["olala_m_scan_tiled"],
+            )?;
+            (pipeline.thread_execution_width() == 32
+                && pipeline.max_total_threads_per_threadgroup() >= 128)
+                .then_some(pipeline)
+        } else {
+            None
+        };
+        let kernels = Kernels {
+            bc_norm,
+            head,
+            state,
+            round,
+            angle,
+            head_rows,
+            state_simd,
+            tiled,
+        };
         let private = |len: usize| {
             executor.device().new_buffer(
                 (4 * rows * len) as u64,
@@ -800,18 +836,20 @@ impl OlalaMambaMetal {
             x: private(layout.inner()),
             inner: private(layout.inner()),
             angles_t: private(layout.heads * layout.angles),
-            y: buffer(layout.hidden),
+            y: f32_buffer(&executor, &vec![0.0; layout.hidden]),
         };
         Ok(Self {
             executor,
             queue,
             kernels,
             layout,
-            eps: c.norm_eps,
+            eps,
             layers,
             scratch,
             rows,
             simd,
+            #[cfg(test)]
+            tiled_dispatches: 0,
             split: fast.reductions || fast.reorg,
             fast_linear: fast.linear,
         })
@@ -1077,7 +1115,20 @@ impl OlalaMambaMetal {
         dispatch(encoder, (lay.heads, if split { rows } else { 1 }), lay.n);
         #[cfg(test)]
         let mut encoder = at_encoder_stage(encoder, &mut stages, "M.2 scan")?;
-        encoder.set_compute_pipeline_state(&kernels.state);
+        let tiled = kernels.tiled.as_ref().filter(|_| rows > 1);
+        let (pipeline, groups, threads) = if let Some(pipeline) = tiled {
+            #[cfg(test)]
+            {
+                self.tiled_dispatches += 1;
+            }
+            (pipeline, lay.p / 8, 128)
+        } else if *simd {
+            (&kernels.state_simd, lay.p.div_ceil(8), 256)
+        } else {
+            (&kernels.state, lay.p, lay.n)
+        };
+        let scan = StatefulScan::new(rows, [lay.heads, lay.p, lay.n], &state.ssm, &scratch.inner)?;
+        encoder.set_compute_pipeline_state(pipeline);
         bind(
             encoder,
             &[
@@ -1092,22 +1143,16 @@ impl OlalaMambaMetal {
                 &state.mimo_z,
                 &state.mimo_out,
                 &state.d,
-                &state.ssm,
-                &scratch.inner,
             ],
         );
+        scan.bind(encoder, 11, 11, 12);
         set_value(encoder, 13, &lay.dims(usize::from(state.pos > 0)));
         set_value(
             encoder,
             14,
-            &[rows as u32, lay.stride as u32, lay.heads as u32, 0],
+            &[scan.steps, lay.stride as u32, lay.heads as u32, 0],
         );
-        if *simd {
-            encoder.set_compute_pipeline_state(&kernels.state_simd);
-            dispatch(encoder, (lay.p.div_ceil(8), lay.heads), 256);
-        } else {
-            dispatch(encoder, (lay.p, lay.heads), lay.n);
-        }
+        dispatch(encoder, (groups, lay.heads), threads);
         if rows > 1 {
             #[cfg(test)]
             {
