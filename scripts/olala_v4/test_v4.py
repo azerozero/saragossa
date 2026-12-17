@@ -304,7 +304,7 @@ class Pipeline(unittest.TestCase):
     def test_frozen_protocol_and_development_levers(self):
         self.assertEqual(set(self.m["arms"]), {"E", "X"})
         self.assertEqual(c.digest(c.encoded(self.m["protocol"])),
-                         "56bff6362e31b47924abb1197d0e76f679f614184e60ab48a8b900006c96be9f")
+                         "66477a0361284f5e3552aa85bca75666c3b4f62777874274dcc0126f2742c857")
         real_sha = c.sha
         with patch.object(c, "sha", lambda p: "changed" if p.name == "judge_v4.py" else real_sha(p)):
             with self.assertRaisesRegex(ValueError, "protocol"):
@@ -348,6 +348,9 @@ class Pipeline(unittest.TestCase):
             args.candidate_arm = "X"
             args.fork = None
             with self.assertRaisesRegex(ValueError, "both bf16 controls"):
+                judge.judge(args)
+            args.calibration = self.root / "other.json"
+            with self.assertRaisesRegex(ValueError, "cannot override sealed"):
                 judge.judge(args)
 
     def test_downstream_same_requests_and_no_pilot_promotion(self):
@@ -456,22 +459,10 @@ class Pipeline(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "lever mismatch"):
                     judge.judge(args)
 
-    def test_legacy_pilot_resume_and_strict_identity(self):
-        legacy = dict(self.m, arms=c.ARMS | c.LEGACY_DEV_ARMS, protocol=c.protocol(legacy_pilot=True))
-        self.assertEqual(c.digest(c.encoded(legacy["protocol"])),
-                         "c303ab65a9309225bebfa7cd3b19c6d92d22b1b72bdac33ef71871c08097470a")
-        for i, change in enumerate((dict(split="sealed"), dict(arms=c.ARMS),
-                                    dict(arms=dict(legacy["arms"], X2=c.ARMS["X"])),
-                                    dict(protocol=c.protocol()))):
-            bad = self.root / f"bad-{i}"
-            bad.mkdir()
-            c.seal(bad / "manifest.json", dict(legacy, **change))
-            with self.assertRaisesRegex(ValueError, "protocol"):
-                c.manifest(bad)
-        self.args.out = self.root / "legacy"
-        self.args.out.mkdir()
-        self.m = legacy
-        self.key = c.seal(self.args.out / "manifest.json", legacy)
+    def test_legacy_sidecar_resume_and_strict_identity(self):
+        # Additional protocol scripts invalidate the old seven-arm manifest.
+        with self.assertRaisesRegex(ValueError, "unrecognized scripts for legacy pilot"):
+            c.protocol(legacy_pilot=True)
         args = self.synthetic_replays("E", "X2")
         for root in (args.exact, args.candidate):
             for side in root.glob("*/metal-tf-logits.f32.json"):
@@ -519,8 +510,14 @@ class Pipeline(unittest.TestCase):
     def test_complete_replay_and_corruption(self):
         root, m, key = self.root, self.m, self.key
         args = self.synthetic_replays("E", "X")
+        plan = dict(split="calibration", prompts={"other": dict(fingerprints=["unused"])})
+        cal_key = c.seal(root / "manifest.json", plan)
+        args.calibration = root / "calibration.json"
+        sha = c.seal(args.calibration, dict(mean_floor=.001, p99_floor=.001, margin=.01,
+                                           manifest_sha256=cal_key))
         self.assertTrue(judge.judge(args))
         report = c.unseal(args.report)
+        self.assertEqual(report["calibration"]["sha256"], sha)
         self.assertNotIn("candidate_arm", report)
         self.assertEqual(report["K_X"], 0.)
         self.assertTrue(report["kl_pass"])
