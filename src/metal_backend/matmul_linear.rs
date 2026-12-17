@@ -839,8 +839,6 @@ mod tests {
                 assert!(accepts(rows, input, output, LinearNaxKind::U8Gs64));
             }
             assert!(accepts(rows, 10240, 4, LinearNaxKind::F32));
-            // Olala's ragged projections are legal for the dense kernel.
-            // Their caller keeps its own exact fallback until it opts in.
             for output in [7344, 11908] {
                 assert!(accepts(rows, 2048, output, LinearNaxKind::Bf16));
                 assert!(!accepts(rows, 2048, output, LinearNaxKind::U8Gs64));
@@ -857,5 +855,34 @@ mod tests {
             assert!(!accepts(rows, input, output, LinearNaxKind::U8Gs64));
         }
         assert!(!accepts(usize::MAX, 64, 64, LinearNaxKind::Bf16));
+    }
+
+    #[test]
+    fn linear_by_quant_shape_olala_prefill() {
+        for (k, n) in [
+            (1536, 7344),
+            (3072, 1536), // Mamba
+            (1536, 11908),
+            (4608, 1536), // attention
+            (1536, 384),
+            (384, 1536),  // latent down/up
+            (1536, 1536), // both shared expert projections
+        ] {
+            for rows in [1, 2, 31, 32, 33, 63, 65, 256, 1024] {
+                let layout = LinearLayout::rhs_t(rows, k, n);
+                for policy in [
+                    LinearPolicy::Exact,
+                    LinearPolicy::Verify,
+                    LinearPolicy::Fast,
+                ] {
+                    let fast = policy == LinearPolicy::Fast && rows >= 32;
+                    assert_eq!(linear_nax_shape(policy, layout, LinearNaxKind::Bf16), fast);
+                    assert_eq!(
+                        linear_nax_shape(policy, layout, LinearNaxKind::U8Gs64),
+                        fast && !matches!(n, 7344 | 11908)
+                    );
+                }
+            }
+        }
     }
 }

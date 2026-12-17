@@ -1635,7 +1635,8 @@ impl OlalaMoeMetal {
 
     /// Encodes the end of block `layer` over `rows` tokens: input `x` and output
     /// `y` of the mixer (`[rows, hidden]` f32) → output residual `out`.
-    /// Each row redoes the computation of a single token, in the same f32 order.
+    /// The optional NAX projections leave routing and routed expert dispatch
+    /// under their own levers.
     ///
     /// # Errors
     ///
@@ -1674,7 +1675,15 @@ impl OlalaMoeMetal {
         }
         let matmul =
             |input: &Buffer, in_dim: usize, weight: &MetalLinearWeightBuffers, output: &Buffer| {
-                linear(&self.executor, encoder, input, rows, in_dim, weight, output)
+                linear(
+                    &self.executor,
+                    encoder,
+                    input,
+                    [rows, in_dim],
+                    weight,
+                    output,
+                    self.fast.linear,
+                )
             };
         if self.step(2) {
             matmul(&s.mid, d.hidden, &w.down, &s.latent)?;

@@ -146,6 +146,11 @@ fn corpus() -> Vec<Case> {
         .collect()
 }
 
+/// Development prompts only. The v4 hold-out is separate.
+pub(super) fn development_prompts() -> impl Iterator<Item = Vec<usize>> {
+    corpus().into_iter().map(|case| case.ids)
+}
+
 fn log_softmax(x: &[f32]) -> Vec<f32> {
     let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let sum: f64 = x.iter().map(|&v| f64::from(v - max).exp()).sum();

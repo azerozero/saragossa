@@ -14,7 +14,9 @@
 //! ([`OlalaFast::DEFAULT`]) takes the dense bf16 weights through the bf16 qmv and
 //! reorganizations, bit-identical to the exact path; online-softmax attention and
 //! tree sums stay off by default (v3 tolerances not met,
-//! see `corpus_tests.rs`), available through `SARAGOSSA_OLALA_FAST`.
+//! see `corpus_tests.rs`), available through `SARAGOSSA_OLALA_FAST`. The
+//! approximate NAX prefill projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`)
+//! remain opt-in pending evaluation against the Olala v4 criterion.
 //!
 //! The M layers (Mamba-3 MIMO) go through [`mamba::OlalaMambaMetal`], the
 //! geodesics and the MoE through [`moe::OlalaMoeMetal`];
@@ -41,8 +43,10 @@ pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 /// Fast-kernel levers, each with its exact oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OlalaFast {
-    /// Exact dense bf16 weights through the bf16 qmv, in prefill as in decode.
+    /// Store lossless bf16 weights or the checkpoint's affine buffers.
     pub(crate) weights: bool,
+    /// Allow the shared NAX selector to round prefill activations to bf16.
+    pub(crate) linear: bool,
     /// Softcap attention with online softmax.
     pub(crate) attention: bool,
     /// Tree or per-simdgroup sums: geodesics, router, experts,
@@ -65,6 +69,7 @@ impl OlalaFast {
     #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         weights: true,
+        linear: true,
         attention: true,
         reductions: true,
         reorg: true,
@@ -76,6 +81,7 @@ impl OlalaFast {
     /// off by default (`SARAGOSSA_OLALA_FAST`).
     pub(crate) const DEFAULT: Self = Self {
         weights: true,
+        linear: false,
         attention: false,
         reductions: false,
         reorg: true,
@@ -83,26 +89,47 @@ impl OlalaFast {
     /// Exact kernels, oracle.
     pub(crate) const EXACT: Self = Self {
         weights: false,
+        linear: false,
         attention: false,
         reductions: false,
         reorg: false,
     };
 
-    /// Levers from the flags: `SARAGOSSA_OLALA_EXACT=1`, otherwise the list in
-    /// `SARAGOSSA_OLALA_FAST`, otherwise [`Self::DEFAULT`].
+    /// Isolate the prefill projection change against the shipping default.
+    #[cfg(test)]
+    const DEFAULT_LINEAR: Self = Self {
+        linear: true,
+        ..Self::DEFAULT
+    };
+
+    /// `SARAGOSSA_OLALA_EXACT=1` overrides both the forced list and the
+    /// independent `SARAGOSSA_OLALA_FAST_LINEAR` opt-in.
     pub(crate) fn from_flags() -> Self {
-        if crate::runtime_flags::olala_exact_kernels() {
+        Self::resolve(
+            crate::runtime_flags::olala_exact_kernels(),
+            crate::runtime_flags::olala_fast_levers(),
+            crate::runtime_flags::olala_fast_linear(),
+        )
+    }
+
+    fn resolve(exact: bool, levers: Option<&str>, linear: bool) -> Self {
+        if exact {
             return Self::EXACT;
         }
-        crate::runtime_flags::olala_fast_levers().map_or(
-            Self::DEFAULT,
-            |[weights, attention, reductions, reorg]| Self {
-                weights,
-                attention,
-                reductions,
-                reorg,
-            },
-        )
+        let Some(list) = levers else {
+            return Self {
+                linear,
+                ..Self::DEFAULT
+            };
+        };
+        let has = |name: &str| list.split(',').any(|part| part.trim() == name);
+        Self {
+            weights: has("weights"),
+            linear: linear || has("linear"),
+            attention: has("attention"),
+            reductions: has("reductions"),
+            reorg: has("reorg"),
+        }
     }
 }
 
@@ -773,6 +800,7 @@ pub(crate) struct OlalaAttnMetal {
     softmax_scale: f32,
     softcap: f32,
     attention: AttentionKernel,
+    fast_linear: bool,
     /// One entry per model layer, `Some` for the V layers.
     layers: Vec<Option<VLayer>>,
     scratch: Scratch,
@@ -916,19 +944,26 @@ fn fused_affine(ckpt: &OlalaCheckpoint, names: &[String]) -> Result<Option<Olala
     OlalaAffine::concat(&refs, rows).map(Some)
 }
 
-/// Matmul `out = x·Wᵀ` of `rows` rows. bf16 weights: bf16 qmv (blocks of 256,
-/// in rows of 16 at prefill), same per-row arithmetic as decode and
-/// same bits as the exact f32 qmv, never the NAX hi + lo GEMM (activation
-/// truncated to ~16 bits). f32 weights: usual resident path.
+/// Olala's exact bf16 fallback must use the same QMV arithmetic as decode.
+/// The generic resident bf16 fallback can itself select an approximate GEMM.
 fn linear(
     executor: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,
     x: &Buffer,
-    rows: usize,
-    in_dim: usize,
+    [rows, in_dim]: [usize; 2],
     weight: &MetalLinearWeightBuffers,
     out: &Buffer,
+    fast_linear: bool,
 ) -> Result<()> {
+    if fast_linear && rows > 1 {
+        // The shared selector masks dense M/N tails and declines unsupported
+        // affine tiles without encoding a conversion or changing the stride.
+        if executor.encode_linear_by_quant_shape(encoder, x, rows, in_dim, weight, out, true)? {
+            post_dispatch_barrier(encoder);
+            return Ok(());
+        }
+        executor.validate_linear_fallback_buffers(x, rows, in_dim, weight, out)?;
+    }
     match weight {
         MetalLinearWeightBuffers::DenseBf16 {
             rhs,
@@ -1112,6 +1147,7 @@ impl OlalaAttnMetal {
             softmax_scale: c.softmax_scale,
             softcap: c.softcap,
             attention: attention_kernel(fast, layout.d, layout.group()),
+            fast_linear: fast.linear,
             layers,
             scratch,
         })
@@ -1265,10 +1301,10 @@ impl OlalaAttnMetal {
             executor,
             encoder,
             x_buf,
-            rows,
-            lay.hidden,
+            [rows, lay.hidden],
             &state.proj,
             &scratch.proj,
+            self.fast_linear,
         )?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.1 prep")?;
@@ -1448,14 +1484,38 @@ impl OlalaAttnMetal {
             executor,
             encoder,
             &scratch.gated,
-            rows,
-            lay.gated(),
+            [rows, lay.gated()],
             &state.mixer_proj,
             y,
+            self.fast_linear,
         )?;
         state.pos += rows;
         Ok(())
     }
+}
+
+#[test]
+fn olala_linear_lever_is_opt_in() {
+    use OlalaFast as Fast;
+    let all = Some("weights, attention, reductions, reorg, linear");
+    let default = Fast::resolve(false, None, false);
+    assert_eq!(default, Fast::DEFAULT);
+    assert!(!default.linear);
+    assert_eq!(Fast::resolve(false, None, true), Fast::DEFAULT_LINEAR);
+    assert_eq!(Fast::resolve(false, Some(""), false), Fast::EXACT);
+    assert_eq!(
+        Fast::resolve(false, Some("weights,reorg"), true),
+        Fast::DEFAULT_LINEAR
+    );
+    assert_eq!(Fast::resolve(false, all, false), Fast::ALL);
+    assert_eq!(Fast::resolve(true, all, true), Fast::EXACT);
+    assert_eq!(
+        Fast::resolve(false, Some("weights"), false),
+        Fast {
+            weights: true,
+            ..Fast::EXACT
+        }
+    );
 }
 
 #[test]

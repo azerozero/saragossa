@@ -737,7 +737,7 @@ fn olala_session_fast_matches_exact_real() {
         weights,
         attention,
         reductions,
-        reorg: false,
+        ..OlalaFast::EXACT
     };
     fast_vs_exact(
         &reference,
@@ -820,6 +820,41 @@ fn olala_session_reorg_matches_bits_real() {
     reorg_bits(&reference, &scenarios, 256);
 }
 
+/// Diagnostic KL(exact || default + linear) on three 512-token prefixes,
+/// each followed by eight teacher-forced tokens. Only v4 can qualify a default.
+#[test]
+#[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_linear_kl_smoke_real() {
+    // The development corpus includes several lengths of the same text.
+    let mut seen = std::collections::HashSet::new();
+    let scenarios: Vec<_> = super::corpus_tests::development_prompts()
+        .filter(|ids| ids.len() >= 520 && seen.insert(ids[..512].to_vec()))
+        .take(3)
+        .flat_map(|ids| length_scenarios(&ids, &[512], 8))
+        .collect();
+    assert_eq!(scenarios.len(), 3);
+    let reference = real_reference();
+    let run = |fast| {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            256,
+            fast,
+        )
+        .expect("invariant: Olala session");
+        let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
+        let logits = scenario_logits(&mut gpu, &scenarios, 256);
+        let count = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
+        assert_eq!(count > 0, fast.linear, "{fast:?}: {count} NAX projections");
+        assert!(logits.iter().flatten().flatten().all(|v| v.is_finite()));
+        logits
+    };
+    let want = run(OlalaFast::EXACT);
+    let got = run(OlalaFast::DEFAULT_LINEAR);
+    drift("default + linear against exact", &want, &got, Tol::None);
+}
+
 /// Measurement without threshold: gap of each fast lever alone to the exact kernels
 /// (upstream mode, prefill of 300 and 4096 tokens then 16 tokens), to
 /// attribute the drift.
@@ -859,6 +894,7 @@ fn olala_session_fast_levers_real() {
                 ..OlalaFast::EXACT
             },
         ),
+        ("default + linear", OlalaFast::DEFAULT_LINEAR),
         ("all", OlalaFast::ALL),
     ] {
         let got = scenario_logits(&mut open(fast), &scenarios, 256);
@@ -917,6 +953,25 @@ fn olala_session_fast_route_flips_real() {
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_segment_profile_real() {
+    segment_profile(&[
+        ("exact", OlalaFast::EXACT, false),
+        ("default", OlalaFast::DEFAULT, false),
+        ("default-grouped", OlalaFast::DEFAULT, true),
+        ("all", OlalaFast::ALL, false),
+    ]);
+}
+
+/// Run a single arm through the same flags as a serving session, so that
+/// changing only SARAGOSSA_OLALA_FAST_LINEAR isolates the projection cost.
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
+fn olala_session_configured_profile_real() {
+    let fast = OlalaFast::from_flags();
+    eprintln!("configured: {fast:?}");
+    segment_profile(&[("configured", fast, false)]);
+}
+
+fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
     let reference = real_reference();
     let text = real_text();
     let decode = 32;
@@ -942,12 +997,7 @@ fn olala_session_segment_profile_real() {
             parts.join(", ")
         );
     };
-    for (name, fast, grouped) in [
-        ("exact", OlalaFast::EXACT, false),
-        ("default", OlalaFast::DEFAULT, false),
-        ("default-grouped", OlalaFast::DEFAULT, true),
-        ("all", OlalaFast::ALL, false),
-    ] {
+    for &(name, fast, grouped) in configs {
         let mut gpu = OlalaSession::with_chunk(
             &reference,
             OlalaStateMode::Upstream,
