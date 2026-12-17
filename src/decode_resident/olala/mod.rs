@@ -147,8 +147,8 @@ use super::kernels::compile_kernels;
 #[cfg(test)]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
-    commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
-    MetalLinearWeightBuffers,
+    commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, LinearNaxInput,
+    MetalExecutor, MetalLinearWeightBuffers,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
@@ -953,12 +953,15 @@ fn linear(
     [rows, in_dim]: [usize; 2],
     weight: &MetalLinearWeightBuffers,
     out: &Buffer,
-    fast_linear: bool,
+    fast_capacity: Option<usize>,
 ) -> Result<()> {
-    if fast_linear && rows > 1 {
+    if let Some(capacity) = fast_capacity.filter(|_| rows > 1) {
+        // Each Olala executor lives across prompts. Key its lazy scratch by
+        // session capacity even when the first prefill is a short chunk.
+        let mut input = LinearNaxInput::with_row_capacity(x, rows, in_dim, capacity);
         // The shared selector masks dense M/N tails and declines unsupported
         // affine tiles without encoding a conversion or changing the stride.
-        if executor.encode_linear_by_quant_shape(encoder, x, rows, in_dim, weight, out, true)? {
+        if executor.encode_linear_by_quant_shape_prepared(encoder, &mut input, weight, out, true)? {
             post_dispatch_barrier(encoder);
             return Ok(());
         }
@@ -1304,7 +1307,7 @@ impl OlalaAttnMetal {
             [rows, lay.hidden],
             &state.proj,
             &scratch.proj,
-            self.fast_linear,
+            self.fast_linear.then_some(self.rows),
         )?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.1 prep")?;
@@ -1487,7 +1490,7 @@ impl OlalaAttnMetal {
             [rows, lay.gated()],
             &state.mixer_proj,
             y,
-            self.fast_linear,
+            self.fast_linear.then_some(self.rows),
         )?;
         state.pos += rows;
         Ok(())

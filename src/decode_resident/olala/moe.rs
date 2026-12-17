@@ -1682,7 +1682,7 @@ impl OlalaMoeMetal {
                     [rows, in_dim],
                     weight,
                     output,
-                    self.fast.linear,
+                    self.fast.linear.then_some(self.rows),
                 )
             };
         if self.step(2) {

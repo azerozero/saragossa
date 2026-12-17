@@ -993,7 +993,7 @@ impl OlalaMambaMetal {
             [rows, lay.hidden],
             &state.proj,
             &scratch.proj,
-            self.fast_linear,
+            self.fast_linear.then_some(self.rows),
         )?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
@@ -1142,7 +1142,7 @@ impl OlalaMambaMetal {
             [rows, lay.inner()],
             &state.mixer_proj,
             y,
-            self.fast_linear,
+            self.fast_linear.then_some(self.rows),
         )?;
         state.pos += rows;
         Ok(())
