@@ -21,9 +21,9 @@ import sys
 import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (ARMS, DOMAINS, MODEL, PINS, REVISION, STRATA, VOCAB, arm_env, digest,
-                    encoded, ids_bytes, layout, manifest, parse, protocol, require, seal, sha,
-                    unseal, validate_ids)
+from common import (ARMS, CHUNK, DOMAINS, MODEL, PINS, REVISION, STRATA, VOCAB, arm_env, digest,
+                    encoded, ids_bytes, layout, manifest, parse, protocol, require, resolved_levers,
+                    seal, sha, unseal, validate_ids)
 from downstream_v4 import make_tasks
 from power_v4 import design
 
@@ -32,11 +32,17 @@ V3_SHA = "866b872646d6c04269967c273cd6310158a613db1fafafb94519828515323b7c"
 
 def preflight(binary):
     """Reject an older binary even if its flag parser silently ignores new levers."""
+    test = "decode_resident::olala::v4_tests::olala_v4_check_levers"
+    marker = "olala_v4_config="
     for arm in ARMS:
-        run = subprocess.run([str(binary.resolve()), "olala_v4_check_levers", "--ignored"],
+        run = subprocess.run([str(binary.resolve()), test, "--exact", "--ignored", "--nocapture"],
                              env=arm_env(arm), check=True, capture_output=True, text=True)
-        require("1 passed" in run.stdout and "olala_v4_check_levers" in run.stdout,
+        configs = [parse(line.partition(marker)[2]) for line in run.stdout.splitlines()
+                   if marker in line]
+        require("1 passed" in run.stdout and test in run.stdout and len(configs) == 1,
                 f"missing Rust lever preflight for {arm}")
+        expected = dict(resolved=resolved_levers(arm, "sealed"), chunk=CHUNK, quant=0)
+        require(encoded(configs[0]) == encoded(expected), f"wrong Rust configuration for {arm}")
 
 
 def normalized(text):
@@ -175,6 +181,8 @@ def freeze(args):
     pools = records(args.sources, tokenizer)
     prompts = select(pools, tokenizer, n, args.seed, ids, used)
     require(sha(args.sources) == sources_sha, "source file changed during build")
+    require(binaries == {"replay": sha(args.replay_bin), "serve": sha(args.serve_bin)},
+            "binaries changed during build")
     obj = dict(format="olala-v4", split="sealed" if sealed else "pilot", seed=args.seed,
                revision=REVISION, pins=PINS, vocab=VOCAB, v3_sha256=V3_SHA,
                excluded=[key for _, key in previous], sources_sha256=sources_sha,

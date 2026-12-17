@@ -35,24 +35,21 @@ def _without(*removed):
     return ",".join(name for name in ARMS["X"].split(",") if name not in removed)
 
 
-# Only E and X are preregistered by build_v4. Preserve X's order in dump identities.
-LEGACY_DEV_ARMS = {
+# Only E and X are preregistered. Keep the original fast ablations on
+# pilots, even though enabled Olala GEMMs now default to precise.
+DEV_ARMS = {
     "X1": _without("linear"),
     "X2": _without("linear", "grouped_experts"),
     "X3": _without("linear", "grouped_experts", "scan"),
     "Xa": _without("attention_tiled"),
     "Xd": _without("geodesic", "router", "experts"),
-}
-# Restore either GEMM on top of X2, then both. Precision is independent
-# of the lever list, so Xp shares X's list and X1p shares X1's list.
-DEV_ARMS = {
-    **LEGACY_DEV_ARMS,
     "Xp": ARMS["X"],
-    "X1p": LEGACY_DEV_ARMS["X1"],       # X2 + precise grouped experts
+    "X1p": _without("linear"),           # X2 + precise grouped experts
     "X2p": _without("grouped_experts"),  # X2 + precise linear
 }
-PRECISE_ARMS = {"Xp", "X1p", "X2p"}
+PRECISE_ARMS = {"X", "Xp", "X1p", "X2p"}
 GEMM_LEVERS = ("linear", "grouped_experts")
+CHUNK = 256
 DRAWS = 10_000
 BOOT_SEED = 20261213
 EXCESS = math.log(1.001)
@@ -148,36 +145,27 @@ def layout(n):
     return short[:-8] + [(2048, 128)] * 4 + [(4096, 128)] * 2 + [(8192, 128), (31745, 1024)]
 
 
-def protocol(*, legacy_pilot=False):
-    """Keep the original E/X fingerprint for this exact ablation-aware implementation.
-
-    The detached pin covers the canonical map of all non-test Python file hashes,
-    including DEV_ARMS. Only a matching map can use the three original script
-    hashes. Any further edit fingerprints the actual sources again. The older
-    seven-arm pilot also pinned its own copy of common.py.
-    """
+def protocol():
+    """Pin the actual scripts and resolved E/X variants for both splits."""
     folder = Path(__file__).parent
     scripts = {p.name: sha(p) for p in folder.glob("*.py") if not p.name.startswith("test_")}
-    pins = parse((folder / "protocol_compat.json").read_bytes())
-    if digest(encoded(scripts)) == pins["implementation_sha256"]:
-        scripts.update(pins["frozen"])
-        if legacy_pilot:
-            scripts["common.py"] = pins["legacy_pilot_common_sha256"]
-    else:
-        require(not legacy_pilot, "unrecognized scripts for legacy pilot")
     return dict(draws=DRAWS, bootstrap_seed=BOOT_SEED, strata=list(STRATA),
                 weighting="equal strata, equal prompts within stratum",
                 excess=EXCESS, absolute=ABSOLUTE, loss=LOSS, guard_factor=2,
-                chunk=256, quant=0, state_mode="upstream", scripts=scripts)
+                chunk=CHUNK, quant=0, state_mode="upstream", scripts=scripts,
+                resolved={arm: resolved_levers(arm, "sealed") for arm in ARMS})
 
 
 def manifest(root):
     path = root / "manifest.json"
     m = unseal(path)
-    legacy = m["split"] == "pilot" and m["arms"] == ARMS | LEGACY_DEV_ARMS
     require(m["format"] == "olala-v4" and m["revision"] == REVISION and
-            m["vocab"] == VOCAB and (m["arms"] == ARMS or legacy) and m["pins"] == PINS and
-            m["protocol"] == protocol(legacy_pilot=legacy), "wrong v4 model, lever set or protocol")
+            m["vocab"] == VOCAB and m["arms"] == ARMS and m["pins"] == PINS and
+            encoded(m["protocol"]) == encoded(protocol()), "wrong v4 model, lever set or protocol")
+    binaries = m.get("binaries")
+    require(isinstance(binaries, dict) and binaries.keys() == {"replay", "serve"} and
+            all(isinstance(h, str) and len(h) == 64 and set(h) <= set("0123456789abcdef")
+                for h in binaries.values()), "invalid replay or server identity")
     n = m["per_stratum"]
     require(type(n) is int and n >= 2 and type(m["prefill"]) is int and 2 <= m["prefill"] <= 4096,
             "invalid prompt count or prefill bound")
@@ -219,17 +207,23 @@ def gemm_modes(arm, enabled):
     return {name: mode if name in enabled else None for name in GEMM_LEVERS}
 
 
+def resolved_levers(arm, split):
+    enabled = arm_levers(arm, split).split(",")
+    flags = {name: name in enabled for name in ARMS["X"].split(",")}
+    flags.update(gemm_modes(arm, enabled))
+    flags["attention_tiled"] = "precise" if "attention_tiled" in enabled else None
+    flags["reductions"] = False
+    return flags
+
+
 def arm_env(arm, split="sealed"):
     fast = arm_levers(arm, split)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SARAGOSSA_")}
-    enabled = fast.split(",")
-    for lever, mode in gemm_modes(arm, enabled).items():
-        if mode:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SARAGOSSA_", "RETI_"))}
+    for lever, mode in resolved_levers(arm, split).items():
+        if isinstance(mode, str):
             env["SARAGOSSA_OLALA_FAST_" + lever.upper()] = mode
-    if "attention_tiled" in enabled:
-        env["SARAGOSSA_OLALA_FAST_ATTENTION_TILED"] = "precise"
     return dict(env, SARAGOSSA_OLALA_FAST=fast, SARAGOSSA_OLALA_QUANT="0",
-                SARAGOSSA_OLALA_EXACT="0", SARAGOSSA_OLALA_PREFILL_CHUNK="256")
+                SARAGOSSA_OLALA_EXACT="0", SARAGOSSA_OLALA_PREFILL_CHUNK=str(CHUNK))
 
 
 def bootstrap(values, groups):

@@ -20,9 +20,10 @@
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
-#[cfg(test)]
-use super::TiledPrecision;
-use super::{bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, weights, OlalaFast};
+use super::{
+    bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, weights, OlalaFast,
+    TiledPrecision,
+};
 use crate::metal_backend::{
     compile_library, pipeline, read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers,
     MOE_COOP_TILE_M,
@@ -1470,6 +1471,21 @@ impl Dims {
         slots.min((slots + self.experts * (MOE_COOP_TILE_M - 1)) / MOE_COOP_TILE_M)
     }
 
+    /// The grouping kernel can emit a tile plan even without NAX products.
+    /// Reserve its requested layout before selecting the executable variant.
+    fn grouped_plan(
+        self,
+        rows: usize,
+        requested: Option<TiledPrecision>,
+        available: impl FnOnce(TiledPrecision) -> bool,
+    ) -> (usize, Option<TiledPrecision>) {
+        let mut words = self.experts + 1;
+        if requested.is_some() {
+            words = words.max(1 + 3 * self.max_tiles(rows));
+        }
+        (words, requested.filter(|&p| available(p)))
+    }
+
     fn expert_dispatch(self, rows: usize, bf16: bool, fast: OlalaFast) -> ExpertDispatch {
         // The two products swap N and K. Both must cover whole 32-column
         // tiles, which also satisfies the 16-wide K step. The kernel uses
@@ -1632,13 +1648,10 @@ impl OlalaMoeMetal {
         rows: usize,
         mut fast: OlalaFast,
     ) -> Self {
-        let mut plan_words = dims.experts + 1;
-        fast.grouped_experts = fast
-            .grouped_experts
-            .filter(|&p| executor.grouped_relu2_pipelines(p).is_some());
-        if fast.grouped_experts.is_some() {
-            plan_words = plan_words.max(1 + 3 * dims.max_tiles(rows));
-        }
+        let (plan_words, grouped) = dims.grouped_plan(rows, fast.grouped_experts, |p| {
+            executor.grouped_relu2_pipelines(p).is_some()
+        });
+        fast.grouped_experts = grouped;
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; rows * len]);
         let scratch = Scratch {
             mid: buffer(dims.hidden),
@@ -2141,6 +2154,41 @@ impl OlalaMoeMetal {
     }
 }
 
+#[cfg(test)]
+fn synthetic_expert_dims() -> Dims {
+    Dims {
+        hidden: 64,
+        experts: 37,
+        top_k: 6,
+        latent: 64,
+        inter: 96,
+        shared_inter: 64,
+    }
+}
+
+#[test]
+fn grouped_plan_without_nax_keeps_tile_capacity() {
+    let d = synthetic_expert_dims();
+    let rows = d.experts;
+    assert_eq!(d.grouped_plan(rows, None, |_| false), (38, None));
+    for mode in [TiledPrecision::Fast, TiledPrecision::Precise] {
+        let (words, grouped_experts) = d.grouped_plan(rows, Some(mode), |_| false);
+        assert_eq!((words, grouped_experts), (145, None));
+        let fallback = OlalaFast {
+            grouped_experts,
+            ..OlalaFast::DEFAULT
+        };
+        assert_eq!(
+            d.expert_dispatch(rows, true, fallback),
+            ExpertDispatch::Direct
+        );
+        assert_eq!(
+            d.grouped_plan(rows, Some(mode), |_| true),
+            (145, Some(mode))
+        );
+    }
+}
+
 #[test]
 #[ignore = "Metal GPU, synthetic bf16 experts with skewed routing"]
 fn olala_grouped_experts_synthetic() -> Result<()> {
@@ -2148,15 +2196,8 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
 
     // Six slots per expert on average. Include empty, singleton, full,
     // 17-slot and multi-tile experts, with unequal weights and a margin.
-    let rows = 37;
-    let d = Dims {
-        hidden: 64,
-        experts: rows,
-        top_k: 6,
-        latent: 64,
-        inter: 96,
-        shared_inter: 64,
-    };
+    let d = synthetic_expert_dims();
+    let rows = d.experts;
     let executor = MetalExecutor::new()?;
     let fast = OlalaFast {
         grouped_experts: Some(TiledPrecision::Fast),
@@ -2202,12 +2243,15 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
     moe.scratch.weights = f32_buffer(&moe.executor, &scores);
 
     // Check the actual GPU plan even on macOS 15, where MPP is absent.
+    let plan_words = 1 + 3 * d.max_tiles(rows);
+    assert!(moe.scratch.offsets.length() >= (plan_words * size_of::<u32>()) as u64);
     let cb = queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
     moe.encode_group(guard.encoder(), rows, ExpertDispatch::GroupedNax);
     guard.end();
     commit_and_wait(cb)?;
-    let plan = read_u32_buffer(&moe.scratch.offsets, 1 + 3 * d.max_tiles(rows))?;
+    let plan = read_u32_buffer(&moe.scratch.offsets, plan_words)?;
+    assert_eq!(plan[0], 42);
     let mut slots = read_u32_buffer(&moe.scratch.slots, ids.len())?;
     let mut cursor = 0;
     for tile in plan[1..].chunks_exact(3).take(plan[0] as usize) {

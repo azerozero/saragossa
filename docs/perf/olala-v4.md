@@ -37,18 +37,42 @@ in one session call. Its sidecar adds `source` ("saragossa"), `fast`
 (comma-separated `SARAGOSSA_OLALA_FAST`), `resolved`, `chunk` (256 by default),
 `state_mode` ("upstream"), `quant` (0) and `dispatches`.
 
-Run `olala_v4_check_levers` with `--ignored` for a device-free preflight.
-Use one process per lever set. E is `weights,reorg`. X adds
-`linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`
-and leaves `reductions` off. The pilot pins
-`SARAGOSSA_OLALA_FAST_ATTENTION_TILED=precise` for X. In `resolved`, the
-`attention_tiled` field is `null` for E and `"precise"` for X. All other
-fields are booleans. A missing lever or a fast precision override fails
-the preflight.
+## Registered arms
 
-`dispatches` counts `linear_nax`, `tiled_scan`, `grouped_products`,
-`tiled_attention_steel` and `tiled_attention_nax` on the ordinary logits
-path. Each count is the sum of its `prefill_dispatches` and
-`decode_dispatches` deltas. Only multi-row X prefill uses tiled attention.
-The KV ring can wrap, so a prompt may use both Steel and NAX.
-`projection_paths` records kernel and shape selections, including fallbacks.
+Both splits use upstream state, 256-token chunks, unquantized weights and
+`reductions` off. E keeps the shipping default `weights,reorg`. X is the
+pilot's Xp and adds
+`linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`.
+The three precision fields in `resolved` are `null` for E and `"precise"`
+for X. The other fields are booleans.
+
+The two Olala GEMMs remain opt-in. Enabling either with a boolean or the
+lever list selects split bf16 activations. Explicit `fast` selects a
+single plane. At 4096 tokens the two precise GEMMs together reduced
+measured prefill throughput from 3030 to 2748 tok/s (about 9%).
+
+`build_v4.py` runs `olala_v4_check_levers --ignored --nocapture` in a fresh
+process per arm without opening a device. It checks the resolved precision,
+chunk and quantization and records the actual script, replay and server
+SHA-256 hashes. Build a fresh pilot and rerun E and X after changing any
+of these files. Earlier manifests can still be supplied to `--exclude`.
+Development arms, including Xp, X1p and X2p, are pilot-only. All launches
+discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
+
+## Dispatch checks
+
+The judge checks all seven counters in `dispatches`, `prefill_dispatches`
+and `decode_dispatches`. E and every decode have zero accelerated dispatches.
+For each chunk of X prefill the expected counts are
+
+| Counter | 1 row | 2–31 rows | 32–256 rows |
+|---|---:|---:|---:|
+| `linear_nax` and `linear_precise`, each | 0 | 0 | 216 |
+| `grouped_products` and `grouped_precise`, each | 0 | 72 | 72 |
+| `tiled_scan` | 0 | 29 | 29 |
+| `tiled_attention_nax` | 0 | 7 | 7 |
+| `tiled_attention_steel` | 0 | 0 | 0 |
+
+The sealed prompts fit the 32768-token KV window. Pilot runs can split
+the seven attention dispatches between Steel and NAX. `projection_paths`
+records kernel and shape selections, including fallbacks.

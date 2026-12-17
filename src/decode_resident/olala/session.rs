@@ -588,7 +588,7 @@ fn olala_projection_routing_golden_real() -> Result<()> {
         OlalaFast::DEFAULT,
         OlalaFast::DEFAULT_LINEAR,
         OlalaFast {
-            linear: Some(super::TiledPrecision::Precise),
+            linear: Some(super::TiledPrecision::Fast),
             ..OlalaFast::DEFAULT
         },
         OlalaFast::ALL,

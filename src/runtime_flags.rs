@@ -2809,10 +2809,11 @@ impl TiledPrecision {
     /// The lever itself remains off by default.
     pub(crate) const DEFAULT: Self = Self::Precise;
 
-    // Keep unmeasured GEMMs on their original variant until each passes
-    // the KL smoke and the paired 4096-token 2x cost gate.
-    pub(crate) const DEFAULT_LINEAR: Self = Self::Fast;
-    pub(crate) const DEFAULT_GROUPED: Self = Self::Fast;
+    // Both Olala GEMMs remain opt-in. Splitting both inputs costs about
+    // 9% at 4096 prefill tokens (3030 to 2748 tok/s). Explicit fast keeps
+    // the single-plane variant available for pilot comparisons.
+    pub(crate) const DEFAULT_LINEAR: Self = Self::Precise;
+    pub(crate) const DEFAULT_GROUPED: Self = Self::Precise;
 
     #[cfg(gpu_metal)]
     fn read(name: &str, default: Self) -> Option<Self> {
@@ -2851,7 +2852,7 @@ fn olala_tiled_precision_preserves_boolean_switch() {
     use TiledPrecision as P;
     for default in [P::DEFAULT, P::DEFAULT_LINEAR, P::DEFAULT_GROUPED] {
         for value in ["1", " ON ", "true"] {
-            assert_eq!(P::parse(value, default), Some(default));
+            assert_eq!(P::parse(value, default), Some(P::Precise));
         }
         for value in ["0", "false", "off", "", "invalid"] {
             assert_eq!(P::parse(value, default), None);

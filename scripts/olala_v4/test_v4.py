@@ -280,7 +280,13 @@ class Pipeline(unittest.TestCase):
     def test_build_rejects_reuse_and_stale_binary(self):
         with patch.object(build, "preflight"), self.assertRaises(FileExistsError):
             build.freeze(self.args)
-        self.args.replay_bin.write_bytes(b"changed")
+        other = self.root / "other"
+        other.write_bytes(b"other")
+        with self.assertRaisesRegex(ValueError, "wrong server binary"):
+            downstream.run(SimpleNamespace(corpus=self.args.out, binary=other))
+        with patch.object(build, "preflight", side_effect=lambda p: p.write_bytes(b"changed")):
+            with self.assertRaisesRegex(ValueError, "binaries changed"):
+                build.freeze(self.args)
         with self.assertRaisesRegex(ValueError, "unregistered"):
             replay.replay(SimpleNamespace(corpus=self.args.out, binary=self.args.replay_bin,
                                           arm="X"))
@@ -290,21 +296,52 @@ class Pipeline(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing Rust lever"):
                 build.preflight(self.args.replay_bin)
 
-    def test_pilot_pins_precise_tiling_only_for_x(self):
-        switch = "SARAGOSSA_OLALA_FAST_ATTENTION_TILED"
-        with patch.dict(os.environ, {switch: "fast"}):
-            e, x = c.arm_env("E"), c.arm_env("X")
-        self.assertEqual(e["SARAGOSSA_OLALA_FAST"], "weights,reorg")
-        self.assertNotIn(switch, e)
-        self.assertEqual(x[switch], "precise")
-        self.assertEqual(x["SARAGOSSA_OLALA_FAST"],
-                         "weights,reorg,linear,attention,geodesic,router,experts,scan,"
-                         "grouped_experts,attention_tiled")
+        def stale(cmd, **kwargs):
+            arm = "E" if kwargs["env"]["SARAGOSSA_OLALA_FAST"] == c.ARMS["E"] else "X"
+            resolved = c.resolved_levers(arm, "sealed")
+            if arm == "X":
+                resolved["linear"] = "fast"
+            obj = c.encoded(dict(resolved=resolved, chunk=256, quant=0)).decode()
+            return SimpleNamespace(stdout=f"{cmd[1]} ... ok\nolala_v4_config={obj}\n1 passed")
+
+        with patch.object(build.subprocess, "run", stale):
+            with self.assertRaisesRegex(ValueError, "wrong Rust configuration for X"):
+                build.preflight(self.args.replay_bin)
+
+    def test_clean_arm_environment_and_precise_x(self):
+        inherited = {prefix + key: "1" for prefix in ("RETI_", "SARAGOSSA_")
+                     for key in ("OLALA_FAST_LINEAR", "OLALA_FAST_GROUPED_EXPERTS",
+                                 "OLALA_FAST_SCAN", "OLALA_FAST_ATTENTION_TILED", "OLALA_EXACT",
+                                 "OLALA_QUANT", "OLALA_PREFILL_CHUNK", "RUST_PROFILE", "FUTURE")}
+        with patch.dict(os.environ, dict(inherited, PATH="keep"), clear=True):
+            e = dict(PATH="keep", SARAGOSSA_OLALA_FAST="weights,reorg", SARAGOSSA_OLALA_QUANT="0",
+                     SARAGOSSA_OLALA_EXACT="0", SARAGOSSA_OLALA_PREFILL_CHUNK="256")
+            x = dict(e, SARAGOSSA_OLALA_FAST="weights,reorg,linear,attention,geodesic,router,"
+                     "experts,scan,grouped_experts,attention_tiled",
+                     SARAGOSSA_OLALA_FAST_LINEAR="precise",
+                     SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS="precise",
+                     SARAGOSSA_OLALA_FAST_ATTENTION_TILED="precise")
+            for split in ("pilot", "sealed"):
+                self.assertEqual(c.arm_env("E", split), e)
+                self.assertEqual(c.arm_env("X", split), x)
+            self.assertEqual(c.arm_env("Xp", "pilot"), x)
+            self.assertEqual(c.arm_env("X3", "pilot"), dict(e, SARAGOSSA_OLALA_FAST=c.DEV_ARMS["X3"],
+                             SARAGOSSA_OLALA_FAST_ATTENTION_TILED="precise"))
+            self.assertEqual(os.environ["RETI_OLALA_FAST_SCAN"], "1")
 
     def test_frozen_protocol_and_development_levers(self):
         self.assertEqual(set(self.m["arms"]), {"E", "X"})
-        self.assertEqual(c.digest(c.encoded(self.m["protocol"])),
-                         "56bff6362e31b47924abb1197d0e76f679f614184e60ab48a8b900006c96be9f")
+        protocol = self.m["protocol"]
+        self.assertEqual(c.digest(c.encoded(protocol)),
+                         "268cb4b33b6e813384beddc0de5b5a3eeb4588fd603e7187216dd68bf9d4716e")
+        scripts = Path(c.__file__).parent.glob("*.py")
+        self.assertEqual(protocol["scripts"], {p.name: c.sha(p) for p in scripts
+                                               if not p.name.startswith("test_")})
+        self.assertEqual(protocol["resolved"]["X"], c.resolved_levers("Xp", "pilot"))
+        for arm in c.ARMS:
+            self.assertIs(protocol["resolved"][arm]["reductions"], False)
+            for lever in ("linear", "grouped_experts", "attention_tiled"):
+                self.assertEqual(protocol["resolved"][arm][lever], "precise" if arm == "X" else None)
         real_sha = c.sha
         with patch.object(c, "sha", lambda p: "changed" if p.name == "judge_v4.py" else real_sha(p)):
             with self.assertRaisesRegex(ValueError, "protocol"):
@@ -456,32 +493,75 @@ class Pipeline(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "lever mismatch"):
                     judge.judge(args)
 
-    def test_legacy_pilot_resume_and_strict_identity(self):
-        legacy = dict(self.m, arms=c.ARMS | c.LEGACY_DEV_ARMS, protocol=c.protocol(legacy_pilot=True))
-        self.assertEqual(c.digest(c.encoded(legacy["protocol"])),
-                         "c303ab65a9309225bebfa7cd3b19c6d92d22b1b72bdac33ef71871c08097470a")
-        for i, change in enumerate((dict(split="sealed"), dict(arms=c.ARMS),
-                                    dict(arms=dict(legacy["arms"], X2=c.ARMS["X"])),
-                                    dict(protocol=c.protocol()))):
+    def test_sealed_dispatches_by_chunk_and_tail(self):
+        x = c.resolved_levers("X", "sealed")
+        for length, linear, multi in [(1, 0, 0), (2, 0, 1), (31, 0, 1), (32, 1, 1),
+                                      (255, 1, 1), (256, 1, 1), (257, 1, 1), (258, 1, 2),
+                                      (287, 1, 2), (288, 2, 2), (4096, 16, 16),
+                                      (8192, 32, 32), (31745, 124, 124)]:
+            with self.subTest(length=length):
+                counts = dict(linear_nax=216 * linear, linear_precise=216 * linear,
+                              grouped_products=72 * multi, grouped_precise=72 * multi,
+                              tiled_scan=29 * multi, tiled_attention_nax=7 * multi,
+                              tiled_attention_steel=0)
+                self.assertEqual(judge.expected_dispatches(length, x), counts)
+                self.assertEqual(judge.expected_dispatches(length, c.resolved_levers("E", "sealed")),
+                                 dict.fromkeys(counts, 0))
+
+    def test_sealed_rejects_fallback_extra_and_missing_dispatches(self):
+        args = self.synthetic_replays("E", "X")
+        for arm, root in (("E", args.exact), ("X", args.candidate)):
+            side = next(root.glob("*/metal-tf-logits.f32.json"))
+            meta = c.parse(side.read_bytes())
+            ids = list(map(int, (args.truth / side.parent.name / "seq.ids").read_bytes().split(b",")))
+            params = side.parent, ids, 128, 64, arm, "sealed"
+            judge.metal(*params)
+            for name, count in meta["dispatches"].items():
+                for change in (count + 1, None, False):
+                    counts = meta["dispatches"].copy()
+                    if change is None:
+                        del counts[name]
+                    else:
+                        counts[name] = change
+                    side.write_bytes(c.encoded(dict(meta, dispatches=counts, prefill_dispatches=counts)))
+                    with self.subTest(arm=arm, name=name, change=change), self.assertRaises(ValueError):
+                        judge.metal(*params)
+            # A matching total cannot hide a decode dispatch or an old boolean schema.
+            legacy = dict(meta["resolved"], linear=arm == "X", grouped_experts=arm == "X")
+            side.write_bytes(c.encoded(dict(meta, resolved=legacy)))
+            with self.assertRaisesRegex(ValueError, "lever mismatch"):
+                judge.metal(*params)
+            if arm == "X":
+                zero = dict.fromkeys(meta["dispatches"], 0)
+                side.write_bytes(c.encoded(dict(meta, prefill_dispatches=zero,
+                                                decode_dispatches=meta["dispatches"])))
+                with self.assertRaisesRegex(ValueError, "in decode"):
+                    judge.metal(*params)
+                for change in (dict(linear_nax=0, linear_precise=0),
+                               dict(grouped_products=0, grouped_precise=0), dict(tiled_scan=0),
+                               dict(tiled_attention_nax=0, tiled_attention_steel=7)):
+                    counts = dict(meta["dispatches"], **change)
+                    side.write_bytes(c.encoded(dict(meta, dispatches=counts, prefill_dispatches=counts)))
+                    with self.subTest(change=change), self.assertRaisesRegex(ValueError, "expected"):
+                        judge.metal(*params)
+                mixed = dict(meta["dispatches"], tiled_attention_nax=4, tiled_attention_steel=3)
+                side.write_bytes(c.encoded(dict(meta, dispatches=mixed, prefill_dispatches=mixed)))
+                judge.metal(*params[:-1], "pilot")
+
+    def test_old_protocol_and_incomplete_binary_pins_are_rejected(self):
+        old = dict(self.m["protocol"])
+        del old["resolved"]
+        for i, change in enumerate((dict(protocol=old), dict(arms=c.ARMS | c.DEV_ARMS),
+                                    dict(binaries={"replay": "0" * 64}),
+                                    dict(binaries=dict(self.m["binaries"], serve="bad")))):
             bad = self.root / f"bad-{i}"
             bad.mkdir()
-            c.seal(bad / "manifest.json", dict(legacy, **change))
-            with self.assertRaisesRegex(ValueError, "protocol"):
+            c.seal(bad / "manifest.json", dict(self.m, **change))
+            with self.assertRaisesRegex(ValueError, "protocol|identity"):
                 c.manifest(bad)
-        self.args.out = self.root / "legacy"
-        self.args.out.mkdir()
-        self.m = legacy
-        self.key = c.seal(self.args.out / "manifest.json", legacy)
+
+    def test_pilot_resume_and_strict_identity(self):
         args = self.synthetic_replays("E", "X2")
-        for root in (args.exact, args.candidate):
-            for side in root.glob("*/metal-tf-logits.f32.json"):
-                meta = c.parse(side.read_bytes())
-                for lever in ("linear", "grouped_experts"):
-                    meta["resolved"][lever] = bool(meta["resolved"][lever])
-                for phase in ("dispatches", "prefill_dispatches", "decode_dispatches"):
-                    for counter in ("linear_precise", "grouped_precise"):
-                        del meta[phase][counter]
-                side.write_bytes(c.encoded(meta))
         resume = SimpleNamespace(corpus=args.corpus, truth=args.truth, binary=self.args.replay_bin,
                                  model=self.root, arm="X2", out=args.candidate)
         with patch.object(replay, "verify_model"), patch.object(replay.subprocess, "run") as run:
@@ -553,10 +633,10 @@ class Pipeline(unittest.TestCase):
         zero = dict.fromkeys(meta["dispatches"], 0)
         side.write_bytes(c.encoded(dict(meta, prefill_dispatches=zero,
                                         decode_dispatches=meta["dispatches"])))
-        with self.assertRaisesRegex(ValueError, "tiled attention in decode"):
+        with self.assertRaisesRegex(ValueError, "in decode"):
             judge.judge(args)
         side.write_bytes(c.encoded(dict(meta, dispatches=zero, prefill_dispatches=zero)))
-        with self.assertRaisesRegex(ValueError, "tiled attention dispatch mismatch"):
+        with self.assertRaisesRegex(ValueError, "expected 216 linear_nax"):
             judge.judge(args)
 
 

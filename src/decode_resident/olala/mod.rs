@@ -25,8 +25,9 @@
 //! compensated sums change the f32 order and need Olala v4 qualification.
 //! The expert switch requires unpacked f32 or bf16 expert matrices.
 //! `SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS=1` independently enables grouped
-//! NAX prefill for bf16 experts. It rounds the latent and ReLU² activations
-//! to bf16 and keeps the weighted sum in f32.
+//! NAX prefill for bf16 experts. Both GEMM switches default to `precise`
+//! when enabled, splitting f32 activations into two bf16 planes. Select
+//! `fast` for one plane. The weighted expert sum stays in f32.
 //!
 //! The M layers (Mamba-3 MIMO) go through [`mamba::OlalaMambaMetal`], the
 //! geodesics and the MoE through [`moe::OlalaMoeMetal`];

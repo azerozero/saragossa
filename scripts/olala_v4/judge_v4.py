@@ -19,67 +19,56 @@ import tempfile
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (ABSOLUTE, ARMS, BOOT_SEED, DEV_ARMS, DRAWS, EXCESS, PRECISE_ARMS,
-                    arm_levers, bootstrap, encoded, gemm_modes, manifest, require, seal, unseal)
+from common import (ABSOLUTE, BOOT_SEED, CHUNK, DEV_ARMS, DRAWS, EXCESS, PRECISE_ARMS,
+                    arm_levers, bootstrap, encoded, gemm_modes, manifest, require, resolved_levers,
+                    seal, unseal)
 from export_v4 import read_logits, read_shard
 
 METAL_FILE = "metal-tf-logits.f32"
 
 
+def expected_dispatches(prompt_len, flags):
+    """Count the pinned model's accelerated products on the full prompt call."""
+    full, tail = divmod(prompt_len, CHUNK)
+    multi = full + (tail >= 2)
+    # Each of the 36 layers has six projections (minimum 32 rows) and
+    # two grouped expert products. Singleton tails use decode kernels.
+    linear = 36 * 6 * (full + (tail >= 32)) if flags["linear"] else 0
+    grouped = 36 * 2 * multi if flags["grouped_experts"] else 0
+    return dict(linear_nax=linear, linear_precise=linear if flags["linear"] == "precise" else 0,
+                grouped_products=grouped,
+                grouped_precise=grouped if flags["grouped_experts"] == "precise" else 0,
+                tiled_scan=29 * multi if flags["scan"] else 0,
+                tiled_attention_nax=7 * multi if flags["attention_tiled"] else 0,
+                tiled_attention_steel=0)
+
+
 def metal(folder, ids, rows, vocab, arm, split="sealed"):
     fast = arm_levers(arm, split)
-    expected = dict(source="saragossa", fast=fast, quant=0, state_mode="upstream", chunk=256)
+    expected = dict(source="saragossa", fast=fast, quant=0, state_mode="upstream", chunk=CHUNK)
     data, meta = read_logits(folder / METAL_FILE, ids, rows, vocab, "f32", expected)
-    enabled = set(fast.split(","))
-    flags = {name: name in enabled for name in ARMS["X"].split(",")}
-    flags["reductions"] = False
-    flags["attention_tiled"] = "precise" if "attention_tiled" in enabled else None
-    # Frozen replays recorded boolean GEMMs without precision counters.
-    # Only the original arms can use that complete legacy schema.
-    legacy = arm not in PRECISE_ARMS and encoded(meta.get("resolved")) == encoded(flags)
-    if not legacy:
-        flags.update(gemm_modes(arm, enabled))
-        require(encoded(meta.get("resolved")) == encoded(flags), f"{folder}: lever mismatch")
-    tiled = ("tiled_attention_steel", "tiled_attention_nax")
+    flags = resolved_levers(arm, split)
+    require(encoded(meta.get("resolved")) == encoded(flags), f"{folder}: lever mismatch")
+    counts = expected_dispatches(len(ids) - rows + 1, flags)
     phases = ("dispatches", "prefill_dispatches", "decode_dispatches")
-    require(all(isinstance(meta.get(p), dict) for p in phases), f"{folder}: missing dispatches")
-    precise = ("linear_precise", "grouped_precise")
-    if legacy:
-        require(not any(k in meta[p] for k in precise for p in phases),
-                f"{folder}: mixed GEMM counter schemas")
-    for name in ("linear_nax", "tiled_scan", "grouped_products", *tiled,
-                 *(() if legacy else precise)):
-        counts = [meta[phase].get(name) for phase in phases]
-        total, prefill, decode = counts
-        require(all(type(n) is int and n >= 0 for n in counts) and total == prefill + decode,
+    for phase in phases:
+        require(isinstance(meta.get(phase), dict) and meta[phase].keys() == counts.keys(),
+                f"{folder}: wrong {phase} fields")
+    for name in counts:
+        values = [meta[phase][name] for phase in phases]
+        total, prefill, decode = values
+        require(all(type(n) is int and n >= 0 for n in values) and total == prefill + decode,
                 f"{folder}: invalid counter {name}")
-        if name in tiled:
-            require(decode == 0, f"{folder}: tiled attention in decode")
-    if arm in DEV_ARMS:
-        for lever, counter in (("linear", "linear_nax"), ("scan", "tiled_scan"),
-                               ("grouped_experts", "grouped_products")):
-            require(lever in enabled or meta["dispatches"][counter] == 0,
-                    f"{folder}: dispatch for disabled {lever}")
-    dispatched = any(meta["dispatches"][name] for name in tiled)
-    prompt_len = len(ids) - rows + 1
-    require(dispatched == ("attention_tiled" in enabled and prompt_len > 1),
-            f"{folder}: tiled attention dispatch mismatch")
-    if not legacy:
-        # Six projections and two expert products per layer, 36 layers.
-        full, tail = divmod(prompt_len, expected["chunk"])
-        for lever, total, counter, per_layer, minimum in (
-                ("linear", "linear_nax", "linear_precise", 6, 32),
-                ("grouped_experts", "grouped_products", "grouped_precise", 2, 2)):
-            count = meta["dispatches"][total]
-            split_count = meta["dispatches"][counter]
-            require(meta["decode_dispatches"][total] == meta["decode_dispatches"][counter] == 0,
-                    f"{folder}: {lever} in decode")
-            require(split_count == (count if flags[lever] == "precise" else 0),
-                    f"{folder}: wrong {lever} precision counter")
-            if arm in PRECISE_ARMS:
-                chunks = full + (tail >= minimum)
-                require(count == (chunks * 36 * per_layer if lever in enabled else 0),
-                        f"{folder}: incomplete {lever} dispatches")
+        require(decode == 0, f"{folder}: {name} in decode")
+    # Sealed prompts fit the 32768-token KV window, so the registered NAX
+    # path never wraps. Pilot attention may also run on Steel.
+    observed = meta["dispatches"].copy()
+    if split == "pilot":
+        observed["tiled_attention_nax"] += observed.pop("tiled_attention_steel")
+        del counts["tiled_attention_steel"]
+    for name, count in counts.items():
+        actual = observed[name]
+        require(actual == count, f"{folder}: expected {count} {name} dispatches, got {actual}")
     return data, meta
 
 

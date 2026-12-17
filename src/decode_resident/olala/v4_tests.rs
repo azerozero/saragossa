@@ -196,7 +196,13 @@ fn olala_v4_teacher_forced_logits() -> TestResult {
 #[ignore = "preflight SARAGOSSA_OLALA_FAST on the replay binary without opening a device"]
 fn olala_v4_check_levers() -> TestResult {
     let arm = configuration()?;
-    eprintln!("resolved={:?} chunk={}", arm.fast, arm.chunk);
+    println!(
+        "olala_v4_config={}",
+        json!({
+            "resolved": arm.fast, "chunk": arm.chunk,
+            "quant": crate::runtime_flags::olala_quant_bits().unwrap_or(0),
+        })
+    );
     Ok(())
 }
 
@@ -221,10 +227,10 @@ fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
             ..OlalaFast::ALL
         }
     );
-    assert_eq!(
-        serde_json::to_value(candidate)?["attention_tiled"],
-        "precise"
-    );
+    let resolved = serde_json::to_value(candidate)?;
+    for lever in ["linear", "grouped_experts", "attention_tiled"] {
+        assert_eq!(resolved[lever], "precise");
+    }
     let fast = OlalaFast {
         attention_tiled: Some(TiledPrecision::Fast),
         ..candidate

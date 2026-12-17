@@ -4,9 +4,10 @@
     replay_v4.py CORPUS T REPLAY_BINARY X OUTPUT_X
     replay_v4.py PILOT T REPLAY_BINARY X1 OUTPUT_X1
 
-X includes precise tiled prefill and online decode attention. Both fresh
-and resumed cases must match the frozen arm and its dispatch counters.
-Use a separate output directory per arm. Only E and X are allowed on sealed manifests.
+X uses precise linear and grouped GEMMs, precise tiled prefill attention
+and online decode attention. Fresh and resumed cases must match the frozen
+arm and its dispatch counters. Use a separate output directory per arm.
+Only E and X are allowed on sealed manifests.
 """
 
 import argparse
