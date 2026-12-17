@@ -3,10 +3,9 @@
 // NAX attention from MLX 0.32.4 (`steel/attn/kernels/steel_attention_nax.h`) frozen
 // into a standalone source: `kernels/utils.h` then the `mlx/...` headers are
 // inlined, the system includes (`<metal_stdlib>`, MetalPerformancePrimitives)
-// stay. Only deviation from upstream: the `OT` parameter gives the output O a type
-// distinct from the inputs (f32, like the rest of the resident prefill). Regeneration:
-// recursively inline these `#include "mlx/..."` from `site-packages/mlx/include`
-// and reapply `OT` to the signature of `attention_nax`.
+// stay. The `OT` parameter gives O a type distinct from the inputs (f32).
+// Preserve the local window, online softcap and split-P specializations
+// when regenerating from `site-packages/mlx/include`.
 
 // ---- mlx/backend/metal/kernels/utils.h
 // Copyright © 2023-2024 Apple Inc.
@@ -3058,6 +3057,20 @@ template <
     // Update O
     Otile.template row_bin_op<MulOp>(factor);
 
+#ifdef SARAGOSSA_ONLINE_SPLIT_P
+    // The relaxed mixed float x bfloat MMA may narrow P. Split only P:
+    // Q, K and V are already bf16 at the oracle boundary. Keep the sum
+    // above in f32 and reuse both halves across all V column pairs.
+    NAXTile<T, TQ, TK> P_hi, P_lo;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < stile_t::kElemsPerTile; ++i) {
+      const float p = Stile.elems()[i];
+      const T hi = T(p);
+      P_hi.elems()[i] = hi;
+      P_lo.elems()[i] = T(p - float(hi));
+    }
+#endif
+
     simdgroup_barrier(mem_flags::mem_none);
 
     // Do O = P @ V
@@ -3089,11 +3102,25 @@ template <
           otile_t::NAXFrag_t::mma(
               Otile.frag_at(iq, id),
               Otile.frag_at(iq, id + 1),
+#ifdef SARAGOSSA_ONLINE_SPLIT_P
+              P_hi.frag_at(iq, ik),
+#else
               Stile.frag_at(iq, ik),
+#endif
               metal::false_type{},
               Vtile.frag_at(0, 0),
               Vtile.frag_at(0, 1),
               metal::false_type{});
+#ifdef SARAGOSSA_ONLINE_SPLIT_P
+          otile_t::NAXFrag_t::mma(
+              Otile.frag_at(iq, id),
+              Otile.frag_at(iq, id + 1),
+              P_lo.frag_at(iq, ik),
+              metal::false_type{},
+              Vtile.frag_at(0, 0),
+              Vtile.frag_at(0, 1),
+              metal::false_type{});
+#endif
         }
       }
     }

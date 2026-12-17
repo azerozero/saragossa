@@ -15,7 +15,7 @@
 //! reorganizations, bit-identical to the exact path. The earlier online softmax
 //! and tree sums missed the v3 tolerances (see `corpus_tests.rs`). Online
 //! attention (`SARAGOSSA_OLALA_FAST_ATTENTION=1`), tiled multi-row attention
-//! (`SARAGOSSA_OLALA_FAST_ATTENTION_TILED=1`) and approximate NAX prefill
+//! (`SARAGOSSA_OLALA_FAST_ATTENTION_TILED=fast` or `precise`) and approximate NAX prefill
 //! projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`) remain opt-in.
 //! The single-row MoE switches `SARAGOSSA_OLALA_FAST_GEODESIC`,
 //! `SARAGOSSA_OLALA_FAST_ROUTER` and `SARAGOSSA_OLALA_FAST_EXPERTS` isolate
@@ -43,6 +43,7 @@ mod session_tests;
 #[cfg(test)]
 mod tests;
 
+use crate::runtime_flags::TiledPrecision;
 pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
 /// Fast-kernel levers, each with its exact oracle.
@@ -56,7 +57,7 @@ pub(crate) struct OlalaFast {
     /// decode also reduces partial sums across SIMD lanes.
     pub(crate) attention: bool,
     /// Reuse K/V across rows of a query tile. Single rows still follow `attention`.
-    pub(crate) attention_tiled: bool,
+    pub(crate) attention_tiled: Option<TiledPrecision>,
     /// Multi-row MoE tree sums and grouped experts, plus MIMO output.
     /// The `reductions` list entry also enables all three single-row levers.
     pub(crate) reductions: bool,
@@ -86,7 +87,7 @@ impl OlalaFast {
         reorg: true,
         linear: true,
         attention: true,
-        attention_tiled: true,
+        attention_tiled: Some(TiledPrecision::DEFAULT),
         ..Self::REDUCTIONS
     };
     /// The original reductions bundle, including the Mamba and prefill paths.
@@ -113,7 +114,7 @@ impl OlalaFast {
         weights: false,
         linear: false,
         attention: false,
-        attention_tiled: false,
+        attention_tiled: None,
         reductions: false,
         geodesic: false,
         router: false,
@@ -137,7 +138,7 @@ impl OlalaFast {
 
     #[cfg(test)]
     const DEFAULT_ATTENTION_TILED: Self = Self {
-        attention_tiled: true,
+        attention_tiled: Some(TiledPrecision::DEFAULT),
         ..Self::DEFAULT
     };
 
@@ -176,7 +177,7 @@ impl OlalaFast {
                 reorg: has("reorg"),
                 linear: has("linear"),
                 attention: has("attention"),
-                attention_tiled: has("attention_tiled"),
+                attention_tiled: has("attention_tiled").then_some(TiledPrecision::DEFAULT),
                 reductions,
                 geodesic: reductions || has("geodesic"),
                 router: reductions || has("router"),
@@ -188,7 +189,7 @@ impl OlalaFast {
         Self {
             linear: opt.linear || base.linear,
             attention: opt.attention || base.attention,
-            attention_tiled: opt.attention_tiled || base.attention_tiled,
+            attention_tiled: opt.attention_tiled.or(base.attention_tiled),
             geodesic: opt.geodesic || base.geodesic,
             router: opt.router || base.router,
             experts: opt.experts || base.experts,
@@ -677,8 +678,9 @@ fn attention_kernel(fast: OlalaFast, d: usize, group: usize) -> AttentionKernel 
     }
 }
 
-fn tiled_prefill(fast: OlalaFast, d: usize, group: usize, rows: usize) -> bool {
-    fast.attention_tiled && rows > 1 && TiledAttention::supports(d, group)
+fn tiled_prefill(fast: OlalaFast, d: usize, group: usize, rows: usize) -> Option<TiledPrecision> {
+    fast.attention_tiled
+        .filter(|_| rows > 1 && TiledAttention::supports(d, group))
 }
 
 /// Olala V layers on Metal, for hybrid decode.
@@ -955,7 +957,7 @@ impl OlalaAttnMetal {
             softcap: Some(c.softcap),
         };
         let tiled = tiled_prefill(fast, layout.d, layout.group(), rows)
-            .then(|| TiledAttention::new(&executor, spec))
+            .map(|precision| TiledAttention::new(&executor, spec, precision))
             .transpose()?;
         // With tiled prefill only singleton tails and decode need scores.
         let ordered_rows = if tiled.is_some() { 1 } else { rows };
@@ -1374,6 +1376,23 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
     assert_eq!(Fast::resolve(false, Some(""), Fast::EXACT), Fast::EXACT);
     assert_eq!(Fast::resolve(false, all, Fast::EXACT), Fast::ALL);
     assert_eq!(Fast::resolve(true, all, Fast::ALL), Fast::EXACT);
+    for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
+        let opt = Fast {
+            attention_tiled: Some(precision),
+            ..Fast::EXACT
+        };
+        let mode = Fast::resolve(false, Some("weights,reorg,attention_tiled"), opt);
+        assert_eq!(
+            mode,
+            Fast {
+                attention_tiled: Some(precision),
+                ..Fast::DEFAULT
+            }
+        );
+        assert_eq!(tiled_prefill(mode, 128, 4, 256), Some(precision));
+        assert_eq!(tiled_prefill(mode, 128, 4, 1), None);
+        assert_eq!(Fast::resolve(true, all, opt), Fast::EXACT);
+    }
     assert_eq!(
         Fast::resolve(false, Some("reductions"), Fast::EXACT),
         Fast::REDUCTIONS
@@ -1454,7 +1473,7 @@ fn olala_mixer_kernel_routing_golden() {
         assert_eq!(mamba::scan_kernels(mode, 128), scan);
         assert_eq!(attention_kernel(mode, 128, 4), attention);
         assert_eq!(tiled_prefill(mode, 128, 4, 256), mode.attention_tiled);
-        assert!(!tiled_prefill(mode, 128, 4, 1));
+        assert_eq!(tiled_prefill(mode, 128, 4, 1), None);
     }
     // The mini fixture uses a non-SIMD scan. Unsupported shapes fall back.
     assert_eq!(
@@ -1466,6 +1485,9 @@ fn olala_mixer_kernel_routing_golden() {
         ("olala_m_state", false)
     );
     assert_eq!(attention_kernel(OlalaFast::ALL, 256, 32), SoftcapReorg);
-    assert!(!tiled_prefill(OlalaFast::ALL, 256, 4, 256));
-    assert!(tiled_prefill(OlalaFast::ALL, 16, 4, 2));
+    assert_eq!(tiled_prefill(OlalaFast::ALL, 256, 4, 256), None);
+    assert_eq!(
+        tiled_prefill(OlalaFast::ALL, 16, 4, 2),
+        OlalaFast::ALL.attention_tiled
+    );
 }

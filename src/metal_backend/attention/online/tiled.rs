@@ -3,8 +3,17 @@
 //! The ordinary Qwen, flint and Whisper pipelines keep their original ABI.
 
 use super::*;
+use crate::runtime_flags::TiledPrecision;
 
 const ONLINE: &str = "#define SARAGOSSA_ONLINE_ATTENTION 1\n";
+
+fn nax_source(precision: TiledPrecision) -> String {
+    let split = match precision {
+        TiledPrecision::Fast => "",
+        TiledPrecision::Precise => "#define SARAGOSSA_ONLINE_SPLIT_P 1\n",
+    };
+    format!("{ONLINE}{split}{STEEL_ATTENTION_NAX_KERNELS}")
+}
 
 struct Span {
     first_slot: usize,
@@ -37,6 +46,8 @@ pub(crate) struct TiledAttention {
     steel: ComputePipelineState,
     nax: Option<NaxCausalAttention>,
     #[cfg(test)]
+    pub(crate) precision: TiledPrecision,
+    #[cfg(test)]
     dispatches: Cell<(usize, usize)>,
 }
 
@@ -45,7 +56,11 @@ impl TiledAttention {
         matches!(d, 16 | 128) && OnlineAttentionSpec::supports(d, group)
     }
 
-    pub(crate) fn new(executor: &MetalExecutor, spec: OnlineAttentionSpec) -> Result<Self> {
+    pub(crate) fn new(
+        executor: &MetalExecutor,
+        spec: OnlineAttentionSpec,
+        precision: TiledPrecision,
+    ) -> Result<Self> {
         spec.validate()?;
         // Fragment loads use signed strides within a query or key tile.
         checked_i32(
@@ -72,12 +87,14 @@ impl TiledAttention {
             Some(
                 pipelines::compile_nax_causal_attention(
                     device,
-                    &format!("{ONLINE}{STEEL_ATTENTION_NAX_KERNELS}"),
+                    &nax_source(precision),
                     NAX_CAUSAL_ATTN_D128,
                     false,
                     true,
                 )
-                .ok_or_else(|| InferError::Metal("tiled NAX attention pipeline".into()))?,
+                .ok_or_else(|| {
+                    InferError::Metal(format!("tiled NAX attention pipeline ({precision:?})"))
+                })?,
             )
         } else {
             None
@@ -95,6 +112,8 @@ impl TiledAttention {
             steel,
             nax,
             #[cfg(test)]
+            precision,
+            #[cfg(test)]
             dispatches: Cell::default(),
         })
     }
@@ -105,8 +124,8 @@ impl TiledAttention {
         self.dispatches.get()
     }
 
-    /// Q holds bf16-rounded values in f32. NAX narrows them on load and
-    /// rounds the softmax numerators for P @ V. Both paths accumulate in f32.
+    /// Q holds bf16-rounded values in f32. NAX narrows them losslessly on
+    /// load. Only NAX's P @ V depends on precision. Steel uses f32 throughout.
     pub(crate) fn encode(
         &self,
         encoder: &ComputeCommandEncoderRef,

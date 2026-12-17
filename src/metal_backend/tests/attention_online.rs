@@ -1,4 +1,7 @@
 use super::*;
+use crate::runtime_flags::TiledPrecision;
+
+mod precision;
 
 // Exact binary fractions survive the bf16 upload. Use absolute positions
 // for the oracle and physically wrap only the GPU inputs.
@@ -90,9 +93,13 @@ fn check_attention(
             && first / spec.ring == (pos + rows - 1) / spec.ring
         {
             assert_eq!(op.dispatches(), (steel, nax + 1));
-            // P is narrowed before the NAX product. With |V| < 1 the
-            // maximum relative bf16 rounding error bounds the absolute gap.
-            tolerance += 1.0 / 256.0;
+            // |V| < 1. Two successive bf16 roundings (high part, then
+            // residual) square the single-part relative error bound.
+            let u = 1.0 / 256.0;
+            tolerance += match op.precision {
+                TiledPrecision::Fast => u,
+                TiledPrecision::Precise => u * u,
+            };
         } else {
             assert_eq!(op.dispatches(), (steel + 1, nax));
         }
@@ -124,6 +131,16 @@ fn tiled_attention_ring_window_and_softcap_synthetic() -> Result<()> {
     {
         assert!(executor.causal_attention_prefill_nax_d128.is_some());
     }
+    for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
+        check_tiled_cases(&executor, precision)?;
+        if executor.causal_attention_prefill_nax_d128.is_some() {
+            precision::recover_nax_numerators(&executor, precision)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_tiled_cases(executor: &MetalExecutor, precision: TiledPrecision) -> Result<()> {
     let spec = OnlineAttentionSpec {
         heads: 8,
         kv_heads: 2,
@@ -135,7 +152,7 @@ fn tiled_attention_ring_window_and_softcap_synthetic() -> Result<()> {
     };
     // Both sides of W, BK=16/32, BQ=32/64, and the same logical chunk
     // with an offset, a wrap inside a tile, and a wrap between tiles.
-    let op = TiledAttention::new(&executor, spec)?;
+    let op = TiledAttention::new(executor, spec, precision)?;
     for (pos, rows) in [
         (0, 65),
         (32, 2),
@@ -148,7 +165,7 @@ fn tiled_attention_ring_window_and_softcap_synthetic() -> Result<()> {
         (99, 65),
         (3 * spec.ring + 9, 65),
     ] {
-        check_attention(&executor, spec, pos, rows, Some(&op))?;
+        check_attention(executor, spec, pos, rows, Some(&op))?;
     }
     for (lookback, softcap) in [(Some(0), Some(0.75)), (Some(8), None), (None, None)] {
         let spec = OnlineAttentionSpec {
@@ -156,10 +173,10 @@ fn tiled_attention_ring_window_and_softcap_synthetic() -> Result<()> {
             softcap,
             ..spec
         };
-        let op = TiledAttention::new(&executor, spec)?;
-        check_attention(&executor, spec, 17, 65, Some(&op))?;
+        let op = TiledAttention::new(executor, spec, precision)?;
+        check_attention(executor, spec, 17, 65, Some(&op))?;
         if lookback.is_some() {
-            check_attention(&executor, spec, 95, 65, Some(&op))?;
+            check_attention(executor, spec, 95, 65, Some(&op))?;
         }
     }
     // Final ragged queries of a 4096-token prompt with the real completed-P
@@ -173,9 +190,8 @@ fn tiled_attention_ring_window_and_softcap_synthetic() -> Result<()> {
         softcap: Some(150.0),
         ..spec
     };
-    let op = TiledAttention::new(&executor, spec)?;
-    check_attention(&executor, spec, 4093, 3, Some(&op))?;
-    Ok(())
+    let op = TiledAttention::new(executor, spec, precision)?;
+    check_attention(executor, spec, 4093, 3, Some(&op))
 }
 
 #[test]
