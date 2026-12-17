@@ -3,10 +3,9 @@
 // NAX attention from MLX 0.32.4 (`steel/attn/kernels/steel_attention_nax.h`) frozen
 // into a standalone source: `kernels/utils.h` then the `mlx/...` headers are
 // inlined, the system includes (`<metal_stdlib>`, MetalPerformancePrimitives)
-// stay. Only deviation from upstream: the `OT` parameter gives the output O a type
-// distinct from the inputs (f32, like the rest of the resident prefill). Regeneration:
-// recursively inline these `#include "mlx/..."` from `site-packages/mlx/include`
-// and reapply `OT` to the signature of `attention_nax`.
+// stay. The `OT` parameter gives O a type distinct from the inputs (f32).
+// Preserve the local window, online softcap and split-P specializations
+// when regenerating from `site-packages/mlx/include`.
 
 // ---- mlx/backend/metal/kernels/utils.h
 // Copyright © 2023-2024 Apple Inc.
@@ -2647,7 +2646,13 @@ template <
     typename AccumType = float,
     typename OT = T>
 [[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]] void attention_nax(
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+    // The online op stores already bf16-rounded queries in f32. Narrow on
+    // fragment load to avoid a conversion dispatch and a second Q buffer.
+    const device float* Q [[buffer(0)]],
+#else
     const device T* Q [[buffer(0)]],
+#endif
     const device T* K [[buffer(1)]],
     const device T* V [[buffer(2)]],
     device OT* O [[buffer(3)]],
@@ -2660,6 +2665,9 @@ template <
     // Keys kept by query r (relative to the K/V buffer):
     // max(0, r + 1 - W) <= c <= r, current token included (see the naive version).
     const constant int* window [[buffer(9), function_constant(has_window)]],
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+    constant float& softcap [[buffer(10)]],
+#endif
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -2848,6 +2856,14 @@ template <
     // Scale S
     STEEL_PRAGMA_UNROLL
     for (short ii = 0; ii < stile_t::kElemsPerTile; ii++) {
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+      // Softcap in natural units, before log2 conversion and either mask.
+      if (softcap > 0) {
+        Stile.elems()[ii] = tanh(Stile.elems()[ii] * params->scale / softcap)
+            * (softcap * M_LOG2E_F);
+        continue;
+      }
+#endif
       Stile.elems()[ii] *= float(scale2);
     }
 
@@ -3041,6 +3057,20 @@ template <
     // Update O
     Otile.template row_bin_op<MulOp>(factor);
 
+#ifdef SARAGOSSA_ONLINE_SPLIT_P
+    // The relaxed mixed float x bfloat MMA may narrow P. Split only P:
+    // Q, K and V are already bf16 at the oracle boundary. Keep the sum
+    // above in f32 and reuse both halves across all V column pairs.
+    NAXTile<T, TQ, TK> P_hi, P_lo;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < stile_t::kElemsPerTile; ++i) {
+      const float p = Stile.elems()[i];
+      const T hi = T(p);
+      P_hi.elems()[i] = hi;
+      P_lo.elems()[i] = T(p - float(hi));
+    }
+#endif
+
     simdgroup_barrier(mem_flags::mem_none);
 
     // Do O = P @ V
@@ -3072,11 +3102,25 @@ template <
           otile_t::NAXFrag_t::mma(
               Otile.frag_at(iq, id),
               Otile.frag_at(iq, id + 1),
+#ifdef SARAGOSSA_ONLINE_SPLIT_P
+              P_hi.frag_at(iq, ik),
+#else
               Stile.frag_at(iq, ik),
+#endif
               metal::false_type{},
               Vtile.frag_at(0, 0),
               Vtile.frag_at(0, 1),
               metal::false_type{});
+#ifdef SARAGOSSA_ONLINE_SPLIT_P
+          otile_t::NAXFrag_t::mma(
+              Otile.frag_at(iq, id),
+              Otile.frag_at(iq, id + 1),
+              P_lo.frag_at(iq, ik),
+              metal::false_type{},
+              Vtile.frag_at(0, 0),
+              Vtile.frag_at(0, 1),
+              metal::false_type{});
+#endif
         }
       }
     }

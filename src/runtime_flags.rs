@@ -2763,7 +2763,7 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts`)
+/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`)
 /// and the legacy `reductions` bundle.
 /// An empty list disables all levers. An unset list selects the session default.
 #[cfg(gpu_metal)]
@@ -2786,6 +2786,59 @@ pub(crate) fn olala_fast_linear() -> bool {
 pub(crate) fn olala_fast_attention() -> bool {
     static ATTENTION: OnceLock<bool> = OnceLock::new();
     *ATTENTION.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false))
+}
+
+/// Precision of the softmax numerator in the tiled NAX value product.
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TiledPrecision {
+    Fast,
+    Precise,
+}
+
+#[cfg(gpu_metal)]
+impl TiledPrecision {
+    /// Precise costs 1.2x fast on V.2 at 4096 rows (50 vs 42 ms) and keeps
+    /// the KL smoke mean at or below 3.8e-4, against 1.0e-2 for fast.
+    /// The lever itself remains off by default.
+    pub(crate) const DEFAULT: Self = Self::Precise;
+
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("precise") {
+            Some(Self::Precise)
+        } else if value.eq_ignore_ascii_case("fast") {
+            Some(Self::Fast)
+        } else {
+            (env_flag_value(value) == Some(true)).then_some(Self::DEFAULT)
+        }
+    }
+}
+
+/// Tile multi-row attention independently of the online decode lever.
+/// `fast` and `precise` also select the variant for a forced `attention_tiled`.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_attention_tiled() -> Option<TiledPrecision> {
+    static TILED: OnceLock<Option<TiledPrecision>> = OnceLock::new();
+    *TILED.get_or_init(|| {
+        env_var("SARAGOSSA_OLALA_FAST_ATTENTION_TILED")
+            .as_deref()
+            .and_then(TiledPrecision::parse)
+    })
+}
+
+#[cfg(all(test, gpu_metal))]
+#[test]
+fn olala_tiled_precision_preserves_boolean_switch() {
+    use TiledPrecision as P;
+    for value in ["1", " ON ", "true"] {
+        assert_eq!(P::parse(value), Some(P::DEFAULT));
+    }
+    for value in ["0", "false", "off", "", "invalid"] {
+        assert_eq!(P::parse(value), None);
+    }
+    assert_eq!(P::parse("fast"), Some(P::Fast));
+    assert_eq!(P::parse(" Precise "), Some(P::Precise));
 }
 
 /// Tiled rank-4 Mamba prefill, unless exact.

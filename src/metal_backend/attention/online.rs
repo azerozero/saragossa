@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod tiled;
+pub(crate) use tiled::TiledAttention;
+
 const MAX_SPLITS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +46,7 @@ impl OnlineAttentionSpec {
         Ok(())
     }
 
-    fn splits(self, pos: usize, rows: usize) -> Result<usize> {
+    fn checked_past(self, pos: usize, rows: usize) -> Result<usize> {
         // The entire chunk is appended before any query is evaluated.
         // Even the first query must retain its oldest visible position.
         let past = pos.min(self.lookback.unwrap_or(pos));
@@ -56,6 +59,26 @@ impl OnlineAttentionSpec {
                 self.ring
             )));
         }
+        Ok(past)
+    }
+
+    fn check_buffers(
+        self,
+        rows: usize,
+        q: &BufferRef,
+        [keys, values]: [&BufferRef; 2],
+        context: &BufferRef,
+    ) -> Result<()> {
+        let q_width = self.heads * self.head_dim;
+        let kv_width = self.kv_heads * self.head_dim;
+        require_rows::<f32>(q, rows, q_width, "online Q")?;
+        require_rows::<f32>(context, rows, q_width, "online context")?;
+        require_rows::<u16>(keys, self.ring, kv_width, "online K")?;
+        require_rows::<u16>(values, self.ring, kv_width, "online V")
+    }
+
+    fn splits(self, pos: usize, rows: usize) -> Result<usize> {
+        let past = self.checked_past(pos, rows)?;
         // Prefill already supplies parallel query rows. Only decode uses scratch.
         Ok(if rows == 1 {
             (past + 1).div_ceil(64).min(MAX_SPLITS)
@@ -145,12 +168,7 @@ impl OnlineAttention {
     ) -> Result<()> {
         let spec = self.spec;
         let splits = spec.splits(pos, rows)?;
-        let q_width = spec.heads * spec.head_dim;
-        let kv_width = spec.kv_heads * spec.head_dim;
-        require_rows::<f32>(q, rows, q_width, "online Q")?;
-        require_rows::<f32>(context, rows, q_width, "online context")?;
-        require_rows::<u16>(keys, spec.ring, kv_width, "online K")?;
-        require_rows::<u16>(values, spec.ring, kv_width, "online V")?;
+        spec.check_buffers(rows, q, [keys, values], context)?;
 
         let dims = [
             spec.heads as u32,
