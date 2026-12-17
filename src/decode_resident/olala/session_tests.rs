@@ -912,8 +912,8 @@ fn olala_session_fast_route_flips_real() {
 
 /// Measurement without threshold: GPU budget per stage (embed, V, M, MoE, lm_head), one
 /// command buffer per stage, of the prefill then of 32 decode tokens after a
-/// context of 512 then 4096 tokens, exact kernels, default then all
-/// levers.
+/// context of 512 then 4096 tokens. The grouped control differs from
+/// default only in the prefill dispatch of MoE.3 and MoE.4.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_segment_profile_real() {
@@ -942,10 +942,11 @@ fn olala_session_segment_profile_real() {
             parts.join(", ")
         );
     };
-    for (name, fast) in [
-        ("exact", OlalaFast::EXACT),
-        ("default", OlalaFast::DEFAULT),
-        ("all", OlalaFast::ALL),
+    for (name, fast, grouped) in [
+        ("exact", OlalaFast::EXACT, false),
+        ("default", OlalaFast::DEFAULT, false),
+        ("default-grouped", OlalaFast::DEFAULT, true),
+        ("all", OlalaFast::ALL, false),
     ] {
         let mut gpu = OlalaSession::with_chunk(
             &reference,
@@ -955,6 +956,7 @@ fn olala_session_segment_profile_real() {
             fast,
         )
         .expect("invariant: Olala session");
+        gpu.blocks.moe.force_grouped_prefill = grouped;
         for context in [512_usize, 4096] {
             gpu.reset().expect("invariant: reset");
             let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
@@ -974,18 +976,24 @@ fn olala_session_segment_profile_real() {
     }
 }
 
-/// Fingerprint of the bits of the logits and states of each configuration (exact,
-/// default, bf16 weights, all levers) on a real scenario, chunks of
-/// 256 then token by token: compared before and after a refactor, it
-/// must stay bit-identical; exact, default and bf16 weights equal.
+/// Keep the historical logits and state fingerprint, and check every
+/// layer's expert IDs, weights and margins separately. Replay the former
+/// grouped default on the same 256 + 256 + 88 rows and eight decode calls.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; fingerprint"]
 fn olala_session_bits_digest_real() {
     use std::hash::{Hash, Hasher};
+    fn fingerprint(value: &impl Hash) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
     let reference = real_reference();
     let text: Vec<usize> = real_text().into_iter().cycle().take(700).collect();
     let mut calls = vec![text[..600].to_vec()];
     calls.extend(text[600..608].iter().map(|&t| vec![t]));
+    let tokens = calls.iter().map(Vec::len).sum();
     let mut digests = Vec::new();
     for (name, fast) in [
         ("exact", OlalaFast::EXACT),
@@ -1007,12 +1015,20 @@ fn olala_session_bits_digest_real() {
             fast,
         )
         .expect("invariant: Olala session");
-        for chunk in [256, 1] {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            play_bits(&mut gpu, &calls, chunk).hash(&mut hasher);
-            let digest = hasher.finish();
+        let control = (fast == OlalaFast::DEFAULT).then_some(("default-grouped", 256, true));
+        for (name, chunk, grouped) in [(name, 256, false), (name, 1, false)]
+            .into_iter()
+            .chain(control)
+        {
+            gpu.blocks.moe.force_grouped_prefill = grouped;
+            gpu.blocks.moe.capture_routes(tokens);
+            let digest = fingerprint(&play_bits(&mut gpu, &calls, chunk));
+            let routes = fingerprint(&gpu.blocks.moe.take_routes().expect("invariant: routes"));
             eprintln!("fingerprint {name}, chunks {chunk}: {digest:016x}");
-            digests.push((name, digest));
+            eprintln!("routes {name}, chunks {chunk}: {routes:016x}");
+            if fast != OlalaFast::ALL {
+                digests.push((name, chunk, digest, routes));
+            }
         }
     }
     // The default and the weights lever must stay bit-identical to exact
@@ -1020,9 +1036,10 @@ fn olala_session_bits_digest_real() {
     // continuously and the fast f32 qmv by sub-sums of 512 blocks: the source
     // order differs, the observed identity likely comes from the
     // Metal compiler's reassociation. This assertion guards it.
-    let exact = digests[0].1;
-    for (name, digest) in &digests[..6] {
-        assert_eq!(*digest, exact, "{name}: fingerprint differs from exact");
+    let (_, _, exact, exact_routes) = digests[0];
+    for (name, chunk, digest, routes) in digests {
+        assert_eq!(digest, exact, "{name}, chunks {chunk}: logits or states");
+        assert_eq!(routes, exact_routes, "{name}, chunks {chunk}: routes");
     }
 }
 
