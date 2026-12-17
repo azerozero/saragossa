@@ -2,6 +2,9 @@
 
     replay_v4.py CORPUS T REPLAY_BINARY E OUTPUT_E
     replay_v4.py CORPUS T REPLAY_BINARY X OUTPUT_X
+
+X includes precise tiled prefill and online decode attention. Both fresh
+and resumed cases must match the frozen arm and its dispatch counters.
 """
 
 import argparse

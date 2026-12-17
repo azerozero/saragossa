@@ -24,13 +24,25 @@ METAL_FILE = "metal-tf-logits.f32"
 def metal(folder, ids, rows, vocab, arm):
     expected = dict(source="saragossa", fast=ARMS[arm], quant=0, state_mode="upstream", chunk=256)
     data, meta = read_logits(folder / METAL_FILE, ids, rows, vocab, "f32", expected)
-    flags = meta["resolved"]
-    require(all(type(v) is bool for v in flags.values()) and flags.get("reductions") is False
-            and {k for k, v in flags.items() if v} == set(ARMS[arm].split(",")),
-            f"{folder}: lever mismatch")
-    for name in ("linear_nax", "tiled_scan", "grouped_products"):
-        n = meta["dispatches"][name]
-        require(type(n) is int and n >= 0, f"{folder}: invalid counter {name}")
+    enabled = set(ARMS[arm].split(","))
+    flags = {name: name in enabled for name in ARMS["X"].split(",")}
+    flags["reductions"] = False
+    flags["attention_tiled"] = "precise" if "attention_tiled" in enabled else None
+    require(encoded(meta["resolved"]) == encoded(flags), f"{folder}: lever mismatch")
+    tiled = ("tiled_attention_steel", "tiled_attention_nax")
+    phases = ("dispatches", "prefill_dispatches", "decode_dispatches")
+    require(all(isinstance(meta.get(p), dict) for p in phases), f"{folder}: missing dispatches")
+    for name in ("linear_nax", "tiled_scan", "grouped_products", *tiled):
+        counts = [meta[phase].get(name) for phase in phases]
+        total, prefill, decode = counts
+        require(all(type(n) is int and n >= 0 for n in counts) and total == prefill + decode,
+                f"{folder}: invalid counter {name}")
+        if name in tiled:
+            require(decode == 0, f"{folder}: tiled attention in decode")
+    dispatched = any(meta["dispatches"][name] for name in tiled)
+    prompt_len = len(ids) - rows + 1
+    require(dispatched == ("attention_tiled" in enabled and prompt_len > 1),
+            f"{folder}: tiled attention dispatch mismatch")
     return data, meta
 
 

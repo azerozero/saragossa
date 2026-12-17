@@ -34,13 +34,21 @@ These checks do not calibrate the paired v4 judge.
 
 The ignored test `olala_v4_teacher_forced_logits` takes the whole prompt
 in one session call. Its sidecar adds `source` ("saragossa"), `fast`
-(comma-separated `SARAGOSSA_OLALA_FAST`), `resolved` (boolean fields),
-`chunk` (256 by default), `state_mode` ("upstream"), `quant` (0) and
-`dispatches` (integer counts `linear_nax`, `tiled_scan`, `grouped_products`).
-The counts are deltas on the ordinary logits path. `prefill_dispatches`
-and `decode_dispatches` split them by phase. `projection_paths` counts
-the actual kernel and shape selections, including fallbacks. Run
-`olala_v4_check_levers` with `--ignored` for a device-free preflight.
+(comma-separated `SARAGOSSA_OLALA_FAST`), `resolved`, `chunk` (256 by default),
+`state_mode` ("upstream"), `quant` (0) and `dispatches`.
+
+Run `olala_v4_check_levers` with `--ignored` for a device-free preflight.
 Use one process per lever set. E is `weights,reorg`. X adds
-`linear,attention,geodesic,router,experts,scan,grouped_experts` and leaves
-`reductions` off. A binary missing any requested lever fails before replay.
+`linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`
+and leaves `reductions` off. The pilot pins
+`SARAGOSSA_OLALA_FAST_ATTENTION_TILED=precise` for X. In `resolved`, the
+`attention_tiled` field is `null` for E and `"precise"` for X. All other
+fields are booleans. A missing lever or a fast precision override fails
+the preflight.
+
+`dispatches` counts `linear_nax`, `tiled_scan`, `grouped_products`,
+`tiled_attention_steel` and `tiled_attention_nax` on the ordinary logits
+path. Each count is the sum of its `prefill_dispatches` and
+`decode_dispatches` deltas. Only multi-row X prefill uses tiled attention.
+The KV ring can wrap, so a prompt may use both Steel and NAX.
+`projection_paths` records kernel and shape selections, including fallbacks.

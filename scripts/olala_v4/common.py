@@ -27,7 +27,7 @@ DOMAINS = ("prose", "code", "chat", "tools")
 STRATA = tuple(f"{d}-{s}" for d in DOMAINS for s in ("independent", "greedy"))
 ARMS = {
     "E": "weights,reorg",
-    "X": "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts",
+    "X": "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled",
 }
 DRAWS = 10_000
 BOOT_SEED = 20261213
@@ -169,6 +169,8 @@ def manifest(root):
 
 def arm_env(arm):
     env = {k: v for k, v in os.environ.items() if not k.startswith("SARAGOSSA_")}
+    if "attention_tiled" in ARMS[arm].split(","):
+        env["SARAGOSSA_OLALA_FAST_ATTENTION_TILED"] = "precise"
     return dict(env, SARAGOSSA_OLALA_FAST=ARMS[arm], SARAGOSSA_OLALA_QUANT="0",
                 SARAGOSSA_OLALA_EXACT="0", SARAGOSSA_OLALA_PREFILL_CHUNK="256")
 

@@ -67,17 +67,28 @@ struct Dispatches {
     linear_nax: usize,
     tiled_scan: usize,
     grouped_products: usize,
+    tiled_attention_steel: usize,
+    tiled_attention_nax: usize,
 }
 
 impl Dispatches {
     fn snapshot(session: &OlalaSession) -> Self {
         let blocks = &session.blocks;
+        // A single prompt can use both backends when the KV ring wraps.
+        let (tiled_attention_steel, tiled_attention_nax) = blocks
+            .v
+            .kernels
+            .tiled
+            .as_ref()
+            .map_or((0, 0), |op| op.dispatches());
         // The linear counter is thread-local across all three executors.
         // The optional tiled and grouped kernels own their session counters.
         Self {
             linear_nax: blocks.v.executor.linear_by_quant_shape_dispatches(),
             tiled_scan: blocks.m.tiled_dispatches,
             grouped_products: blocks.moe.grouped_products.get(),
+            tiled_attention_steel,
+            tiled_attention_nax,
         }
     }
 
@@ -86,6 +97,8 @@ impl Dispatches {
             linear_nax: self.linear_nax - before.linear_nax,
             tiled_scan: self.tiled_scan - before.tiled_scan,
             grouped_products: self.grouped_products - before.grouped_products,
+            tiled_attention_steel: self.tiled_attention_steel - before.tiled_attention_steel,
+            tiled_attention_nax: self.tiled_attention_nax - before.tiled_attention_nax,
         }
     }
 }
@@ -176,6 +189,42 @@ fn olala_v4_check_levers() -> TestResult {
     Ok(())
 }
 
+const X: &str =
+    "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled";
+
+#[test]
+fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
+    let base = X
+        .strip_suffix(",attention_tiled")
+        .ok_or("missing tiled lever")?;
+    let untiled = OlalaFast::resolve(false, Some(base), OlalaFast::EXACT);
+    validate_levers(base, untiled)?;
+    assert!(serde_json::to_value(untiled)?["attention_tiled"].is_null());
+
+    let candidate = OlalaFast::resolve(false, Some(X), OlalaFast::EXACT);
+    validate_levers(X, candidate)?;
+    assert_eq!(
+        candidate,
+        OlalaFast {
+            reductions: false,
+            ..OlalaFast::ALL
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(candidate)?["attention_tiled"],
+        "precise"
+    );
+    let fast = OlalaFast {
+        attention_tiled: Some(TiledPrecision::Fast),
+        ..candidate
+    };
+    assert!(validate_levers(X, fast).is_err());
+    assert!(validate_levers(X, untiled).is_err());
+    assert!(validate_levers(base, candidate).is_err());
+    assert!(validate_levers(X, OlalaFast::ALL).is_err());
+    Ok(())
+}
+
 #[test]
 fn v4_refuses_unknown_or_overridden_levers() -> TestResult {
     validate_levers("weights,reorg", OlalaFast::DEFAULT)?;
@@ -203,10 +252,12 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
         linear_nax: 17,
         tiled_scan: 3,
         grouped_products: 6,
+        tiled_attention_steel: 5,
+        tiled_attention_nax: 11,
     };
     let arm = Arm {
-        list: "weights,reorg".into(),
-        fast: OlalaFast::DEFAULT,
+        list: X.into(),
+        fast: OlalaFast::resolve(false, Some(X), OlalaFast::EXACT),
         chunk: 256,
     };
     let meta = replay(&case, &mut dump, &arm, counts, |ids| {
@@ -215,6 +266,8 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
         if ids.len() > 1 {
             counts.tiled_scan += 1;
             counts.grouped_products += 2;
+            counts.tiled_attention_steel += 2;
+            counts.tiled_attention_nax += 5;
         }
         Ok(Step {
             position: seen.len(),
@@ -224,15 +277,21 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
         })
     })?;
     assert_eq!(seen, [1, 0, 1, 1]);
-    assert_eq!(meta["fast"], "weights,reorg");
+    assert_eq!(meta["fast"], X);
+    assert_eq!(meta["resolved"]["attention_tiled"], "precise");
     assert_eq!(meta["resolved"]["reductions"], false);
     assert_eq!(
         meta["dispatches"],
-        json!({"linear_nax":4,"tiled_scan":1,"grouped_products":2})
+        json!({"linear_nax":4,"tiled_scan":1,"grouped_products":2,
+               "tiled_attention_steel":2,"tiled_attention_nax":5})
     );
     assert_eq!(meta["prefill_dispatches"]["linear_nax"], 2);
     assert_eq!(meta["decode_dispatches"]["linear_nax"], 2);
     assert_eq!(meta["decode_dispatches"]["grouped_products"], 0);
+    for name in ["tiled_attention_steel", "tiled_attention_nax"] {
+        assert_eq!(meta["prefill_dispatches"][name], meta["dispatches"][name]);
+        assert_eq!(meta["decode_dispatches"][name], 0);
+    }
     assert_eq!(meta["projection_paths"]["projection"], 3);
     dump.finish(meta)?;
     let data = std::fs::read(tmp.path().join("metal-tf-logits.f32"))?;

@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext, redirect_stdout
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -288,9 +289,17 @@ class Pipeline(unittest.TestCase):
         with patch.object(build.subprocess, "run", return_value=SimpleNamespace(stdout="0 passed")):
             with self.assertRaisesRegex(ValueError, "missing Rust lever"):
                 build.preflight(self.args.replay_bin)
-        self.assertNotEqual(c.arm_env("E")["SARAGOSSA_OLALA_FAST"],
-                            c.arm_env("X")["SARAGOSSA_OLALA_FAST"])
-        self.assertNotIn("reductions", c.arm_env("X")["SARAGOSSA_OLALA_FAST"])
+
+    def test_pilot_pins_precise_tiling_only_for_x(self):
+        switch = "SARAGOSSA_OLALA_FAST_ATTENTION_TILED"
+        with patch.dict(os.environ, {switch: "fast"}):
+            e, x = c.arm_env("E"), c.arm_env("X")
+        self.assertEqual(e["SARAGOSSA_OLALA_FAST"], "weights,reorg")
+        self.assertNotIn(switch, e)
+        self.assertEqual(x[switch], "precise")
+        self.assertEqual(x["SARAGOSSA_OLALA_FAST"],
+                         "weights,reorg,linear,attention,geodesic,router,experts,scan,"
+                         "grouped_experts,attention_tiled")
 
     def test_downstream_same_requests_and_no_pilot_promotion(self):
         seen = {"E": [], "X": []}
@@ -327,9 +336,15 @@ class Pipeline(unittest.TestCase):
             (folder / judge.METAL_FILE).write_bytes(raw)
             fast = env["SARAGOSSA_OLALA_FAST"]
             flags = {s: s in fast.split(",") for s in c.ARMS["X"].split(",")}
-            counter = dict(linear_nax=0, tiled_scan=0, grouped_products=0)
+            flags["attention_tiled"] = env.get("SARAGOSSA_OLALA_FAST_ATTENTION_TILED")
+            counter = dict(linear_nax=0, tiled_scan=0, grouped_products=0,
+                           tiled_attention_steel=0, tiled_attention_nax=0)
+            if flags["attention_tiled"]:
+                counter.update(linear_nax=4, tiled_scan=29, grouped_products=72,
+                               tiled_attention_nax=7)
             meta = dict(source="saragossa", fast=fast, resolved=dict(flags, reductions=False),
                         state_mode="upstream", quant=0, chunk=256, dispatches=counter,
+                        prefill_dispatches=counter, decode_dispatches=dict.fromkeys(counter, 0),
                         rows=128, vocab=64, compute_dtype="f32", sha256=c.digest(raw),
                         ids_sha256=c.sha(truth / name / "seq.ids"),
                         ids_len=len(m["prompts"][name]["prompt"]) + 127)
@@ -354,11 +369,30 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(plan["prompts"], 256)
         side = next((root / "X").glob("*/metal-tf-logits.f32.json"))
         meta = c.parse(side.read_bytes())
-        meta["resolved"]["reductions"] = True
-        side.write_bytes(c.encoded(meta))
-        with self.assertRaisesRegex(ValueError, "lever mismatch"):
+        reported = report["prompts"][side.parent.name]["dispatches"]["X"]
+        self.assertEqual(reported["tiled_attention_nax"], 7)
+        for field, value in (("reductions", True), ("attention_tiled", "fast"),
+                             ("attention_tiled", True), ("grouped_experts", False)):
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                    ValueError, "lever mismatch"):
+                resolved = dict(meta["resolved"], **{field: value})
+                side.write_bytes(c.encoded(dict(meta, resolved=resolved)))
+                judge.judge(args)
+        for phase, name, value in (("dispatches", "tiled_attention_nax", -1),
+                                   ("prefill_dispatches", "tiled_attention_steel", True),
+                                   ("decode_dispatches", "tiled_attention_nax", 1)):
+            with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "invalid counter"):
+                counts = dict(meta[phase], **{name: value})
+                side.write_bytes(c.encoded(dict(meta, **{phase: counts})))
+                judge.judge(args)
+        zero = dict.fromkeys(meta["dispatches"], 0)
+        side.write_bytes(c.encoded(dict(meta, prefill_dispatches=zero,
+                                        decode_dispatches=meta["dispatches"])))
+        with self.assertRaisesRegex(ValueError, "tiled attention in decode"):
             judge.judge(args)
-
+        side.write_bytes(c.encoded(dict(meta, dispatches=zero, prefill_dispatches=zero)))
+        with self.assertRaisesRegex(ValueError, "tiled attention dispatch mismatch"):
+            judge.judge(args)
 
 
 if __name__ == "__main__":
