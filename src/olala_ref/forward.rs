@@ -2,14 +2,13 @@
 //!
 //! Each layer is read, run, then freed; the routed experts are read one by
 //! one and lm_head in blocks of rows. The cached path ([`OlalaCache`]) chains
-//! the same computations row by row: only the upstream cache roundings (Mamba
-//! `k`/`x` states in bf16, angle reduced after a prefill) set it apart from
-//! the full forward.
+//! the same computations row by row. [`OlalaCacheMode`] controls the Mamba
+//! state written at a call boundary, independently of attention's bf16 casts.
 
 use super::attention::{attention_cached, AttnState, AttnWeights};
 #[cfg(test)]
 use super::attention::{attention_with, FlipStats, ForcedQkv};
-use super::mamba::{mamba, MambaState, MambaWeights};
+use super::mamba::{mamba, MambaState, MambaWeights, Writeback};
 use super::moe::{moe, MoeOutput, MoeWeights};
 use crate::qwen4_exp::math::{linear, silu};
 use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
@@ -31,6 +30,8 @@ pub struct OlalaLayerOutput {
     pub route_margin: f32,
     /// Experts chosen per token (ascending indices).
     pub routes: Vec<Vec<usize>>,
+    #[cfg(test)]
+    pub(super) route_margins: Vec<f32>,
 }
 
 /// State of a layer.
@@ -48,33 +49,54 @@ impl LayerCache {
     }
 }
 
+/// Mamba cache semantics. Angle and SSM storage always use f32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OlalaCacheMode {
+    /// Keep the full forward's unreduced angles and f32 factors.
+    Exact,
+    /// PyTorch f32: reduce angles after a multi-token prefill, keep f32 k/x.
+    TorchF32,
+    /// Shipping session: also round k/x to bf16 after every call.
+    UpstreamBf16,
+}
+
+impl OlalaCacheMode {
+    pub(super) fn writeback(self, call_tokens: usize) -> Writeback {
+        Writeback {
+            reduce_angle: call_tokens > 1 && self != Self::Exact,
+            bf16_factors: self == Self::UpstreamBf16,
+        }
+    }
+}
+
 /// Decode cache: Mamba states and sliding-window KV of each layer.
 pub struct OlalaCache {
     layers: Vec<LayerCache>,
-    /// Upstream cache roundings (bf16, reduced angle); false = exact f32 states.
-    round: bool,
+    mode: OlalaCacheMode,
 }
 
 impl OlalaCache {
     /// Empty cache, upstream roundings on.
     pub fn new(c: &OlalaConfig) -> Self {
+        Self::with_mode(c, OlalaCacheMode::UpstreamBf16)
+    }
+
+    /// Empty cache with explicit Mamba state semantics.
+    pub fn with_mode(c: &OlalaConfig, mode: OlalaCacheMode) -> Self {
         Self {
             layers: c
                 .layer_kinds
                 .iter()
                 .map(|&k| LayerCache::new(c, k))
                 .collect(),
-            round: true,
+            mode,
         }
     }
 
     /// Empty cache without rounding: decode reproduces the full forward bit for bit.
     #[cfg(test)]
     pub(crate) fn exact(c: &OlalaConfig) -> Self {
-        Self {
-            round: false,
-            ..Self::new(c)
-        }
+        Self::with_mode(c, OlalaCacheMode::Exact)
     }
 }
 
@@ -218,7 +240,7 @@ impl OlalaReference {
             layer,
             x,
             &mut cache,
-            false,
+            Writeback::default(),
             &mut |w, s| attention_cached(c, w, x, s),
             &mut |_, _, cpu| cpu(),
         )
@@ -239,7 +261,7 @@ impl OlalaReference {
             layer,
             x,
             &mut cache,
-            false,
+            Writeback::default(),
             &mut |w, s| {
                 let (y, trace) = attention_with(c, w, x, s, Some(forced))?;
                 flips = trace.flips;
@@ -255,7 +277,7 @@ impl OlalaReference {
         layer: usize,
         x: &Tensor,
         cache: &mut LayerCache,
-        round: bool,
+        writeback: Writeback,
         attn: &mut dyn FnMut(&AttnWeights, &mut AttnState) -> Result<Tensor>,
         hook: &mut MixerHook<'_>,
     ) -> Result<OlalaLayerOutput> {
@@ -265,7 +287,7 @@ impl OlalaReference {
         let mut cpu = || -> Result<Tensor> {
             let y = match &mut *cache {
                 LayerCache::Mamba(state) => {
-                    mamba(c, &self.mamba_weights(&mixer)?, x, state, round)?
+                    mamba(c, &self.mamba_weights(&mixer)?, x, state, writeback)?
                 }
                 LayerCache::Attention(state) => {
                     let y = attn(&self.attn_weights(&mixer)?, state)?;
@@ -313,6 +335,8 @@ impl OlalaReference {
             hidden,
             route_margin: out.min_margin,
             routes: out.routes,
+            #[cfg(test)]
+            route_margins: out.margins,
         })
     }
 
@@ -401,6 +425,19 @@ impl OlalaReference {
         ids: &[usize],
         hook: &mut MixerHook<'_>,
     ) -> Result<Tensor> {
+        self.forward_cached_part(cache, ids, Some(ids.len()), hook, |_, _| {})
+    }
+
+    /// Only the last part receives the logical call length. In particular a
+    /// one-row tail of a multi-row prefill must still reduce its angles.
+    pub(super) fn forward_cached_part(
+        &self,
+        cache: &mut OlalaCache,
+        ids: &[usize],
+        end_of_call: Option<usize>,
+        hook: &mut MixerHook<'_>,
+        mut observe: impl FnMut(usize, &OlalaLayerOutput),
+    ) -> Result<Tensor> {
         let c = &self.ckpt.config;
         if ids.is_empty() {
             return Err(InferError::Shape("empty sequence".into()));
@@ -409,18 +446,21 @@ impl OlalaReference {
             return Err(InferError::Shape("cache from another config".into()));
         }
         let mut x = self.embed(ids)?;
+        let writeback = end_of_call
+            .map(|n| cache.mode.writeback(n))
+            .unwrap_or_default();
         for (layer, state) in cache.layers.iter_mut().enumerate() {
             let input = x;
-            x = self
-                .layer_with(
-                    layer,
-                    &input,
-                    state,
-                    cache.round,
-                    &mut |w, s| attention_cached(c, w, &input, s),
-                    hook,
-                )?
-                .hidden;
+            let output = self.layer_with(
+                layer,
+                &input,
+                state,
+                writeback,
+                &mut |w, s| attention_cached(c, w, &input, s),
+                hook,
+            )?;
+            observe(layer, &output);
+            x = output.hidden;
         }
         Ok(x)
     }

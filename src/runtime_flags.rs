@@ -2791,6 +2791,7 @@ pub(crate) fn olala_fast_attention() -> bool {
 /// Precision of the softmax numerator in the tiled NAX value product.
 #[cfg(gpu_metal)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize), serde(rename_all = "lowercase"))]
 pub(crate) enum TiledPrecision {
     Fast,
     Precise,

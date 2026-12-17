@@ -1,0 +1,246 @@
+//! One v4 arm and one T prefix sequence per process. Unlike a greedy probe,
+//! the last prompt row and every forced decode row go through the same head.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use super::{OlalaFast, OlalaSession, OlalaStateMode, MAX_ROWS};
+use crate::metal_backend::capture_dispatch_paths;
+use crate::olala_ref::tests::v4::{Case, Dump, TestResult};
+use crate::runtime_flags::{env_var, TiledPrecision};
+use crate::MemoryGuard;
+
+/// Check the actual binary's fields, including any independently integrated
+/// levers. The production flag parser intentionally ignores unknown names.
+fn validate_levers(list: &str, fast: OlalaFast) -> TestResult {
+    let resolved = serde_json::to_value(fast)?;
+    let fields = resolved.as_object().ok_or("expected OlalaFast fields")?;
+    let mut names = BTreeSet::new();
+    if !list.is_empty() {
+        for name in list.split(',').map(str::trim) {
+            if !fields.contains_key(name) || !names.insert(name) {
+                return Err(format!("unknown or repeated Olala lever {name:?}").into());
+            }
+        }
+    }
+    for (name, value) in fields {
+        // The legacy bundle also switches on the three decode reductions.
+        let bundled = names.contains("reductions")
+            && matches!(name.as_str(), "geodesic" | "router" | "experts");
+        let requested = bundled || names.contains(name.as_str());
+        let matches = if name == "attention_tiled" {
+            fast.attention_tiled == requested.then_some(TiledPrecision::Precise)
+        } else {
+            value.as_bool() == Some(requested)
+        };
+        if !matches {
+            return Err(format!("Olala lever override: {list:?} resolved to {fast:?}").into());
+        }
+    }
+    Ok(())
+}
+
+struct Arm {
+    list: String,
+    fast: OlalaFast,
+    chunk: usize,
+}
+
+fn configuration() -> TestResult<Arm> {
+    let list = env_var("SARAGOSSA_OLALA_FAST").ok_or("set SARAGOSSA_OLALA_FAST explicitly")?;
+    let fast = OlalaFast::from_flags();
+    validate_levers(&list, fast)?;
+    let chunk = env_var("SARAGOSSA_OLALA_PREFILL_CHUNK")
+        .map(|s| s.parse::<usize>())
+        .transpose()?
+        .unwrap_or(256);
+    if !(1..=MAX_ROWS).contains(&chunk) {
+        return Err(format!("invalid prefill chunk {chunk}").into());
+    }
+    Ok(Arm { list, fast, chunk })
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Dispatches {
+    linear_nax: usize,
+    tiled_scan: usize,
+    grouped_products: usize,
+}
+
+impl Dispatches {
+    fn snapshot(session: &OlalaSession) -> Self {
+        let blocks = &session.blocks;
+        // The linear counter is thread-local across all three executors.
+        // The optional tiled and grouped kernels own their session counters.
+        Self {
+            linear_nax: blocks.v.executor.linear_by_quant_shape_dispatches(),
+            tiled_scan: blocks.m.tiled_dispatches,
+            grouped_products: blocks.moe.grouped_products.get(),
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        Self {
+            linear_nax: self.linear_nax - before.linear_nax,
+            tiled_scan: self.tiled_scan - before.tiled_scan,
+            grouped_products: self.grouped_products - before.grouped_products,
+        }
+    }
+}
+
+struct Step {
+    position: usize,
+    logits: Vec<f32>,
+    paths: Vec<String>,
+    counters: Dispatches,
+}
+
+fn replay(
+    case: &Case,
+    dump: &mut Dump<'_>,
+    arm: &Arm,
+    before: Dispatches,
+    mut step: impl FnMut(&[usize]) -> TestResult<Step>,
+) -> TestResult<Value> {
+    let mut prefill = Dispatches::default();
+    let mut total = Dispatches::default();
+    let mut paths = BTreeMap::<String, usize>::new();
+    for (row, ids) in case.calls().enumerate() {
+        let output = step(ids)?;
+        if output.position != case.prompt_len() + row || output.paths.is_empty() {
+            return Err(format!("missing prefix or projection trace at row {row}").into());
+        }
+        for path in output.paths {
+            *paths.entry(path).or_default() += 1;
+        }
+        total = output.counters.since(before);
+        if row == 0 {
+            prefill = total;
+        }
+        dump.row(&output.logits)?;
+    }
+    Ok(json!({
+        "source": "saragossa", "fast": arm.list, "resolved": arm.fast,
+        "chunk": arm.chunk, "state_mode": "upstream", "quant": 0,
+        "dispatches": total, "prefill_dispatches": prefill,
+        "decode_dispatches": total.since(prefill), "projection_paths": paths,
+    }))
+}
+
+#[test]
+#[ignore = "Metal GPU, unquantized Olala weights and v4 seq.ids"]
+fn olala_v4_teacher_forced_logits() -> TestResult {
+    let arm = configuration()?;
+    let (case, reference, out) = Case::load()?;
+    let mut dump = Dump::new(&case, &out, "metal-tf-logits.f32")?;
+    let mut session = OlalaSession::with_chunk(
+        &reference,
+        OlalaStateMode::Upstream,
+        &MemoryGuard::process(),
+        arm.chunk,
+        arm.fast,
+    )?;
+    let meta = replay(
+        &case,
+        &mut dump,
+        &arm,
+        Dispatches::snapshot(&session),
+        |ids| {
+            let mut logits = Vec::new();
+            let paths = capture_dispatch_paths(|| {
+                logits = session.logits(ids)?;
+                Ok(())
+            })?;
+            Ok(Step {
+                position: session.position(),
+                logits,
+                paths,
+                counters: Dispatches::snapshot(&session),
+            })
+        },
+    )?;
+    eprintln!(
+        "{} chunk={} dispatches={}",
+        arm.list, arm.chunk, meta["dispatches"]
+    );
+    dump.finish(meta)
+}
+
+#[test]
+#[ignore = "preflight SARAGOSSA_OLALA_FAST on the replay binary without opening a device"]
+fn olala_v4_check_levers() -> TestResult {
+    let arm = configuration()?;
+    eprintln!("resolved={:?} chunk={}", arm.fast, arm.chunk);
+    Ok(())
+}
+
+#[test]
+fn v4_refuses_unknown_or_overridden_levers() -> TestResult {
+    validate_levers("weights,reorg", OlalaFast::DEFAULT)?;
+    validate_levers("", OlalaFast::EXACT)?;
+    for list in [
+        "weights,reorg,future",
+        "weights,weights,reorg",
+        "weights,reorg,",
+        "weights",
+        "",
+    ] {
+        assert!(validate_levers(list, OlalaFast::DEFAULT).is_err());
+    }
+    assert!(validate_levers("weights,reorg", OlalaFast::EXACT).is_err());
+    Ok(())
+}
+
+#[test]
+fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
+    let case = Case::parse("1,0,1,1", 3, 2)?;
+    let tmp = tempfile::tempdir()?;
+    let mut dump = Dump::new(&case, tmp.path(), "metal-tf-logits.f32")?;
+    let mut seen = Vec::new();
+    let mut counts = Dispatches {
+        linear_nax: 17,
+        tiled_scan: 3,
+        grouped_products: 6,
+    };
+    let arm = Arm {
+        list: "weights,reorg".into(),
+        fast: OlalaFast::DEFAULT,
+        chunk: 256,
+    };
+    let meta = replay(&case, &mut dump, &arm, counts, |ids| {
+        seen.extend_from_slice(ids);
+        counts.linear_nax += ids.len();
+        if ids.len() > 1 {
+            counts.tiled_scan += 1;
+            counts.grouped_products += 2;
+        }
+        Ok(Step {
+            position: seen.len(),
+            logits: vec![seen.len() as f32, -1.], // Greedy would always choose zero.
+            paths: vec!["projection".into()],
+            counters: counts,
+        })
+    })?;
+    assert_eq!(seen, [1, 0, 1, 1]);
+    assert_eq!(meta["fast"], "weights,reorg");
+    assert_eq!(meta["resolved"]["reductions"], false);
+    assert_eq!(
+        meta["dispatches"],
+        json!({"linear_nax":4,"tiled_scan":1,"grouped_products":2})
+    );
+    assert_eq!(meta["prefill_dispatches"]["linear_nax"], 2);
+    assert_eq!(meta["decode_dispatches"]["linear_nax"], 2);
+    assert_eq!(meta["decode_dispatches"]["grouped_products"], 0);
+    assert_eq!(meta["projection_paths"]["projection"], 3);
+    dump.finish(meta)?;
+    let data = std::fs::read(tmp.path().join("metal-tf-logits.f32"))?;
+    assert_eq!(
+        data,
+        [2_f32, -1., 3., -1., 4., -1.]
+            .map(f32::to_le_bytes)
+            .concat()
+    );
+    Ok(())
+}

@@ -24,6 +24,8 @@ pub(super) struct MoeWeights {
 pub(super) struct MoeOutput {
     pub(super) output: Tensor,
     pub(super) min_margin: f32,
+    #[cfg(test)]
+    pub(super) margins: Vec<f32>,
     /// Experts chosen per token, ascending indices.
     pub(super) routes: Vec<Vec<usize>>,
 }
@@ -52,6 +54,8 @@ pub(super) fn moe(
     let width = latent.as_matrix()?.1;
     let mut by_expert: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
     let mut min_margin = f32::INFINITY;
+    #[cfg(test)]
+    let mut margins = Vec::with_capacity(tokens);
     let mut routes = Vec::with_capacity(tokens);
     for (t, row) in logits.data().chunks_exact(experts).enumerate() {
         let scores: Vec<f32> = row.iter().map(|v| sigmoid(*v)).collect();
@@ -62,9 +66,12 @@ pub(super) fn moe(
             .enumerate()
             .collect();
         order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        if let (Some(kth), Some(next)) = (order.get(w.top_k - 1), order.get(w.top_k)) {
-            min_margin = min_margin.min(kth.1 - next.1);
-        }
+        let margin = order
+            .get(w.top_k)
+            .map_or(f32::INFINITY, |next| order[w.top_k - 1].1 - next.1);
+        min_margin = min_margin.min(margin);
+        #[cfg(test)]
+        margins.push(margin);
         let chosen = &order[..w.top_k];
         let mut route: Vec<usize> = chosen.iter().map(|(e, _)| *e).collect();
         route.sort_unstable();
@@ -101,6 +108,8 @@ pub(super) fn moe(
     Ok(MoeOutput {
         output: shared.add(&routed)?,
         min_margin,
+        #[cfg(test)]
+        margins,
         routes,
     })
 }
