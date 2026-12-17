@@ -741,6 +741,47 @@ fn olala_online_attention_session_synthetic() -> crate::Result<()> {
 
 #[test]
 #[ignore = "Metal GPU, synthetic weights"]
+fn olala_session_attention_tiled_matches_exact_synthetic() -> crate::Result<()> {
+    let (reference, _) = mini();
+    let c = &reference.checkpoint().config;
+    let ids: Vec<_> = (0..70).map(|i| (i * 37 + 11) % c.vocab).collect();
+    // W=8, BQ=32. Cross each edge, including a one-row final chunk,
+    // and continue decoding after the ring has wrapped several times.
+    let lengths = [7, 8, 9, 31, 32, 33, 34, 67];
+    let scenarios = length_scenarios(&ids, &lengths, 3);
+    for chunk in [5, 33] {
+        let run = |fast| -> crate::Result<_> {
+            let mut gpu = OlalaSession::with_chunk(
+                &reference,
+                OlalaStateMode::Upstream,
+                &MemoryGuard::disabled(),
+                chunk,
+                fast,
+            )?;
+            assert_attention_route(&gpu, fast);
+            let logits = scenario_logits(&mut gpu, &scenarios, chunk);
+            assert!(logits.iter().flatten().flatten().all(|v| v.is_finite()));
+            if let Some(op) = &gpu.blocks.v.kernels.tiled {
+                let layers = gpu.blocks.v.layers.iter().flatten().count();
+                let chunks: usize = lengths
+                    .iter()
+                    .map(|n| n / chunk + usize::from(n % chunk > 1))
+                    .sum();
+                assert!(layers > 0);
+                assert_eq!(op.dispatches(), (layers * chunks, 0));
+            }
+            Ok(logits)
+        };
+        let want = run(OlalaFast::EXACT)?;
+        let got = run(OlalaFast::DEFAULT_ATTENTION_TILED)?;
+        let failures = drift("tiled attention", &want, &got, Tol::PerCall);
+        assert!(failures.is_empty(), "chunk {chunk}: {failures:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_fast_matches_exact_synthetic() {
     let (reference, _) = mini();
     let c = reference.checkpoint().config.clone();
@@ -969,6 +1010,12 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
         }
         let count = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
         assert_eq!(count > 0, fast.linear, "{fast:?}: {count} NAX projections");
+        if let Some(op) = &gpu.blocks.v.kernels.tiled {
+            let (steel, nax) = op.dispatches();
+            // Two prefill chunks per prompt, all seven mixers, no decode.
+            assert_eq!(steel + nax, scenarios.len() * 2 * 7);
+            eprintln!("{label}: {steel} Steel and {nax} NAX attention dispatches");
+        }
         assert!(logits.iter().flatten().flatten().all(|v| v.is_finite()));
         (logits, routes)
     };
@@ -1000,6 +1047,14 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
 }
 
 fn assert_attention_route(gpu: &OlalaSession, fast: OlalaFast) {
+    let v = &gpu.blocks.v;
+    // Both the mini and real models have a tiled specialization. A silent
+    // fallback would invalidate the isolated KL and timing measurements.
+    assert_eq!(
+        v.kernels.tiled.is_some(),
+        fast.attention_tiled && v.rows > 1,
+        "{fast:?}"
+    );
     assert_eq!(
         matches!(gpu.blocks.v.kernels.attention, super::Attention::Online(_)),
         fast.attention,
@@ -1019,6 +1074,15 @@ fn olala_session_attention_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast::DEFAULT_ATTENTION,
         "default + attention against exact",
+    );
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_attention_tiled_kl_smoke_real() {
+    lever_kl_smoke(
+        OlalaFast::DEFAULT_ATTENTION_TILED,
+        "default + tiled attention against exact",
     );
 }
 
@@ -1209,8 +1273,23 @@ fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
             gpu.reset().expect("invariant: reset");
             let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
             let mut acc = std::collections::BTreeMap::new();
+            let before = gpu
+                .blocks
+                .v
+                .kernels
+                .tiled
+                .as_ref()
+                .map(|op| op.dispatches());
             let mut next = gpu.profile(&prompt, &mut acc).expect("invariant: prefill");
             show(&format!("{name}, prefill {context} (total)"), &acc, 1.0);
+            if let (Some((s, n)), Some(op)) = (before, &gpu.blocks.v.kernels.tiled) {
+                let (steel, nax) = op.dispatches();
+                eprintln!(
+                    "{name}, prefill {context}: {} Steel and {} NAX tiled attention dispatches",
+                    steel - s,
+                    nax - n
+                );
+            }
             let mut acc = std::collections::BTreeMap::new();
             for _ in 0..decode {
                 next = gpu.profile(&[next], &mut acc).expect("invariant: decode");

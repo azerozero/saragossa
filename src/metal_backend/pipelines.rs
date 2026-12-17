@@ -226,7 +226,7 @@ type SteelCausalAttentions = (
 );
 
 #[cfg(gpu_metal)]
-fn steel_causal_function(
+pub(super) fn steel_causal_function(
     device: &Device,
     library: &metal::Library,
     name: &str,
@@ -285,7 +285,7 @@ pub(super) fn compile_nax_sink_d128_attention(
 }
 
 #[cfg(gpu_metal)]
-fn compile_nax_causal_attention(
+pub(super) fn compile_nax_causal_attention(
     device: &Device,
     source: &str,
     shape: attention::NaxCausalAttnShape,

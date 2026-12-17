@@ -49,7 +49,9 @@ const FAST_QMV_U6_BITS: usize = 6;
 const U6_QMM_BATCH_TILE: usize = 8;
 
 mod attention;
-pub(crate) use attention::{DifferentialOutput, OnlineAttention, OnlineAttentionSpec};
+pub(crate) use attention::{
+    DifferentialOutput, OnlineAttention, OnlineAttentionSpec, TiledAttention,
+};
 mod attention_checks;
 mod micro;
 mod na_exact;

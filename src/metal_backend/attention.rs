@@ -4,7 +4,7 @@ use super::attention_checks::TailMoeSharedShape;
 use super::*;
 
 mod online;
-pub(crate) use online::{DifferentialOutput, OnlineAttention, OnlineAttentionSpec};
+pub(crate) use online::{DifferentialOutput, OnlineAttention, OnlineAttentionSpec, TiledAttention};
 
 // Local to the encoding thread: no false positive from a parallel oracle.
 #[cfg(test)]
@@ -2121,48 +2121,59 @@ pub(super) fn steel_attn_params(
     kv_rows: usize,
     label: &'static str,
 ) -> Result<SteelAttnParams> {
-    if kv_rows < spec.seq {
+    steel_attn_layout(
+        [spec.seq, kv_rows],
+        [spec.q_heads, spec.kv_heads, spec.head_dim],
+        [block_q, block_k],
+        causal_prefill_scale_params(spec)?[0],
+        label,
+    )
+}
+
+// Online attention supplies its own scale (including completed-P) and has
+// no RoPE or projection parameters. Share the chunk offsets and strides.
+fn steel_attn_layout(
+    [seq, kv_rows]: [usize; 2],
+    [q_heads, kv_heads, head_dim]: [usize; 3],
+    [block_q, block_k]: [usize; 2],
+    scale: f32,
+    label: &'static str,
+) -> Result<SteelAttnParams> {
+    if kv_rows < seq {
         return Err(InferError::Dimension(format!(
-            "{label} kv_rows={kv_rows} < q_rows={}",
-            spec.seq
+            "{label} kv_rows={kv_rows} < q_rows={seq}"
         )));
     }
-    if spec.kv_heads == 0 || spec.q_heads == 0 || !spec.q_heads.is_multiple_of(spec.kv_heads) {
+    if kv_heads == 0 || q_heads == 0 || !q_heads.is_multiple_of(kv_heads) {
         return Err(InferError::Dimension(format!(
-            "{label} invalid heads q_heads={} kv_heads={}",
-            spec.q_heads, spec.kv_heads
+            "{label} invalid heads q_heads={q_heads} kv_heads={kv_heads}"
         )));
     }
-    let q_dim = checked_len(spec.q_heads, spec.head_dim, "steel attention q_dim")?;
-    let kv_dim = checked_len(spec.kv_heads, spec.head_dim, "steel attention kv_dim")?;
-    let n_q = spec.seq.div_ceil(block_q);
+    let q_dim = checked_len(q_heads, head_dim, "steel attention q_dim")?;
+    let kv_dim = checked_len(kv_heads, head_dim, "steel attention kv_dim")?;
+    let n_q = seq.div_ceil(block_q);
     let n_k = kv_rows.div_ceil(block_k);
-    let n_q_aligned = spec.seq / block_q;
+    let n_q_aligned = seq / block_q;
     let n_k_aligned = kv_rows / block_k;
-    let scale = causal_prefill_scale_params(spec)?[0];
     Ok(SteelAttnParams {
         b: 1,
-        h: checked_i32(spec.q_heads, "steel attention heads")?,
-        d: checked_i32(spec.head_dim, "steel attention head_dim")?,
-        q_l: checked_i32(spec.seq, "steel attention qL")?,
+        h: checked_i32(q_heads, "steel attention heads")?,
+        d: checked_i32(head_dim, "steel attention head_dim")?,
+        q_l: checked_i32(seq, "steel attention qL")?,
         k_l: checked_i32(kv_rows, "steel attention kL")?,
-        gqa_factor: checked_i32(spec.q_heads / spec.kv_heads, "steel attention gqa")?,
+        gqa_factor: checked_i32(q_heads / kv_heads, "steel attention gqa")?,
         scale,
         n_q: checked_i32(n_q, label)?,
         n_k: checked_i32(n_k, label)?,
         n_q_aligned: checked_i32(n_q_aligned, label)?,
         n_k_aligned: checked_i32(n_k_aligned, label)?,
-        q_l_rem: checked_i32(spec.seq - n_q_aligned * block_q, label)?,
+        q_l_rem: checked_i32(seq - n_q_aligned * block_q, label)?,
         k_l_rem: checked_i32(kv_rows - n_k_aligned * block_k, label)?,
         // MLX convention: the queries are aligned to the end of the keys.
-        q_l_off: checked_i32(kv_rows - spec.seq, label)?,
+        q_l_off: checked_i32(kv_rows - seq, label)?,
         q_strides: [
-            checked_i64(checked_len(
-                spec.seq,
-                q_dim,
-                "steel attention Q batch stride",
-            )?)?,
-            checked_i64(spec.head_dim)?,
+            checked_i64(checked_len(seq, q_dim, "steel attention Q batch stride")?)?,
+            checked_i64(head_dim)?,
             checked_i64(q_dim)?,
         ],
         k_strides: [
@@ -2171,7 +2182,7 @@ pub(super) fn steel_attn_params(
                 kv_dim,
                 "steel attention K batch stride",
             )?)?,
-            checked_i64(spec.head_dim)?,
+            checked_i64(head_dim)?,
             checked_i64(kv_dim)?,
         ],
         v_strides: [
@@ -2180,16 +2191,12 @@ pub(super) fn steel_attn_params(
                 kv_dim,
                 "steel attention V batch stride",
             )?)?,
-            checked_i64(spec.head_dim)?,
+            checked_i64(head_dim)?,
             checked_i64(kv_dim)?,
         ],
         o_strides: [
-            checked_i64(checked_len(
-                spec.seq,
-                q_dim,
-                "steel attention O batch stride",
-            )?)?,
-            checked_i64(spec.head_dim)?,
+            checked_i64(checked_len(seq, q_dim, "steel attention O batch stride")?)?,
+            checked_i64(head_dim)?,
             checked_i64(q_dim)?,
         ],
     })

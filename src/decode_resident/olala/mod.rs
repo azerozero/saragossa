@@ -14,8 +14,9 @@
 //! ([`OlalaFast::DEFAULT`]) takes the dense bf16 weights through the bf16 qmv and
 //! reorganizations, bit-identical to the exact path. The earlier online softmax
 //! and tree sums missed the v3 tolerances (see `corpus_tests.rs`). Online
-//! attention (`SARAGOSSA_OLALA_FAST_ATTENTION=1`) and approximate NAX
-//! prefill projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`) remain opt-in.
+//! attention (`SARAGOSSA_OLALA_FAST_ATTENTION=1`), tiled multi-row attention
+//! (`SARAGOSSA_OLALA_FAST_ATTENTION_TILED=1`) and approximate NAX prefill
+//! projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`) remain opt-in.
 //! The single-row MoE switches `SARAGOSSA_OLALA_FAST_GEODESIC`,
 //! `SARAGOSSA_OLALA_FAST_ROUTER` and `SARAGOSSA_OLALA_FAST_EXPERTS` isolate
 //! the two geodesics, gate logits and routed products respectively. Even
@@ -54,6 +55,8 @@ pub(crate) struct OlalaFast {
     /// Online softmax changes the dot and normalization order. Split-K
     /// decode also reduces partial sums across SIMD lanes.
     pub(crate) attention: bool,
+    /// Reuse K/V across rows of a query tile. Single rows still follow `attention`.
+    pub(crate) attention_tiled: bool,
     /// Multi-row MoE tree sums and grouped experts, plus MIMO output.
     /// The `reductions` list entry also enables all three single-row levers.
     pub(crate) reductions: bool,
@@ -83,6 +86,7 @@ impl OlalaFast {
         reorg: true,
         linear: true,
         attention: true,
+        attention_tiled: true,
         ..Self::REDUCTIONS
     };
     /// The original reductions bundle, including the Mamba and prefill paths.
@@ -109,6 +113,7 @@ impl OlalaFast {
         weights: false,
         linear: false,
         attention: false,
+        attention_tiled: false,
         reductions: false,
         geodesic: false,
         router: false,
@@ -130,6 +135,12 @@ impl OlalaFast {
         ..Self::DEFAULT
     };
 
+    #[cfg(test)]
+    const DEFAULT_ATTENTION_TILED: Self = Self {
+        attention_tiled: true,
+        ..Self::DEFAULT
+    };
+
     /// Packed experts have only exact-order, reorganized kernels.
     fn affine_kernels(self) -> bool {
         self.weights && self.reorg && !self.reductions && !self.experts
@@ -144,6 +155,7 @@ impl OlalaFast {
             Self {
                 linear: flags::olala_fast_linear(),
                 attention: flags::olala_fast_attention(),
+                attention_tiled: flags::olala_fast_attention_tiled(),
                 geodesic: flags::olala_fast_geodesic(),
                 router: flags::olala_fast_router(),
                 experts: flags::olala_fast_experts(),
@@ -164,6 +176,7 @@ impl OlalaFast {
                 reorg: has("reorg"),
                 linear: has("linear"),
                 attention: has("attention"),
+                attention_tiled: has("attention_tiled"),
                 reductions,
                 geodesic: reductions || has("geodesic"),
                 router: reductions || has("router"),
@@ -175,6 +188,7 @@ impl OlalaFast {
         Self {
             linear: opt.linear || base.linear,
             attention: opt.attention || base.attention,
+            attention_tiled: opt.attention_tiled || base.attention_tiled,
             geodesic: opt.geodesic || base.geodesic,
             router: opt.router || base.router,
             experts: opt.experts || base.experts,
@@ -199,6 +213,7 @@ use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, DifferentialOutput, EncoderEndGuard,
     LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec,
+    TiledAttention,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
@@ -526,6 +541,7 @@ struct Kernels {
     q_prep: ComputePipelineState,
     kv_prep: ComputePipelineState,
     attention: Attention,
+    tiled: Option<TiledAttention>,
     diff_gate: DifferentialOutput,
 }
 
@@ -659,6 +675,10 @@ fn attention_kernel(fast: OlalaFast, d: usize, group: usize) -> AttentionKernel 
     } else {
         AttentionKernel::SoftcapBf16
     }
+}
+
+fn tiled_prefill(fast: OlalaFast, d: usize, group: usize, rows: usize) -> bool {
+    fast.attention_tiled && rows > 1 && TiledAttention::supports(d, group)
 }
 
 /// Olala V layers on Metal, for hybrid decode.
@@ -925,19 +945,22 @@ impl OlalaAttnMetal {
                 "olala_attention_softcap_reorg",
             ],
         )?;
+        let spec = OnlineAttentionSpec {
+            heads: layout.heads,
+            kv_heads: layout.kv,
+            head_dim: layout.d,
+            ring,
+            lookback: Some(c.window),
+            scale: c.softmax_scale,
+            softcap: Some(c.softcap),
+        };
+        let tiled = tiled_prefill(fast, layout.d, layout.group(), rows)
+            .then(|| TiledAttention::new(&executor, spec))
+            .transpose()?;
+        // With tiled prefill only singleton tails and decode need scores.
+        let ordered_rows = if tiled.is_some() { 1 } else { rows };
         let attention = match attention_kernel(fast, layout.d, layout.group()) {
-            AttentionKernel::Online => Attention::Online(OnlineAttention::new(
-                &executor,
-                OnlineAttentionSpec {
-                    heads: layout.heads,
-                    kv_heads: layout.kv,
-                    head_dim: layout.d,
-                    ring,
-                    lookback: Some(c.window),
-                    scale: c.softmax_scale,
-                    softcap: Some(c.softcap),
-                },
-            )?),
+            AttentionKernel::Online => Attention::Online(OnlineAttention::new(&executor, spec)?),
             kind => Attention::Ordered {
                 pipeline: if kind == AttentionKernel::SoftcapReorg {
                     reorg
@@ -946,7 +969,7 @@ impl OlalaAttnMetal {
                 },
                 scores: crate::metal_backend::checked_buffer(
                     executor.device(),
-                    4 * scores_len(layout.heads, ring, rows) as u64,
+                    4 * scores_len(layout.heads, ring, ordered_rows) as u64,
                     MTLResourceOptions::StorageModePrivate,
                 )?,
             },
@@ -955,6 +978,7 @@ impl OlalaAttnMetal {
             q_prep,
             kv_prep,
             attention,
+            tiled,
             diff_gate: DifferentialOutput::new(
                 &executor,
                 [layout.heads, layout.kv, layout.d],
@@ -1278,16 +1302,16 @@ impl OlalaAttnMetal {
         }
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.2 attention")?;
-        match &kernels.attention {
-            Attention::Online(op) => op.encode(
-                encoder,
-                pos,
-                rows,
-                &scratch.q,
-                [&state.keys, &state.values],
-                &scratch.ctx,
-            )?,
-            Attention::Ordered { pipeline, scores } => {
+        let kv = [state.keys.as_ref(), state.values.as_ref()];
+        match (
+            &kernels.attention,
+            kernels.tiled.as_ref().filter(|_| rows > 1),
+        ) {
+            (_, Some(op)) => op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx)?,
+            (Attention::Online(op), None) => {
+                op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx)?
+            }
+            (Attention::Ordered { pipeline, scores }, None) => {
                 encoder.set_compute_pipeline_state(pipeline);
                 bind(
                     encoder,
@@ -1345,7 +1369,7 @@ impl OlalaAttnMetal {
 fn olala_fast_levers_are_independent_and_exact_wins() {
     use OlalaFast as Fast;
 
-    let all = Some("weights, attention, reductions, reorg, linear");
+    let all = Some("weights, attention, attention_tiled, reductions, reorg, linear");
     assert_eq!(Fast::resolve(false, None, Fast::EXACT), Fast::DEFAULT);
     assert_eq!(Fast::resolve(false, Some(""), Fast::EXACT), Fast::EXACT);
     assert_eq!(Fast::resolve(false, all, Fast::EXACT), Fast::ALL);
@@ -1357,6 +1381,7 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
     for (name, opt) in [
         ("linear", Fast::DEFAULT_LINEAR),
         ("attention", Fast::DEFAULT_ATTENTION),
+        ("attention_tiled", Fast::DEFAULT_ATTENTION_TILED),
         (
             "geodesic",
             Fast {
@@ -1419,10 +1444,17 @@ fn olala_mixer_kernel_routing_golden() {
             ("olala_m_state_reorg", false),
             Online,
         ),
+        (
+            OlalaFast::DEFAULT_ATTENTION_TILED,
+            ("olala_m_state_reorg", false),
+            SoftcapReorg,
+        ),
         (OlalaFast::ALL, ("olala_m_state_fast", true), Online),
     ] {
         assert_eq!(mamba::scan_kernels(mode, 128), scan);
         assert_eq!(attention_kernel(mode, 128, 4), attention);
+        assert_eq!(tiled_prefill(mode, 128, 4, 256), mode.attention_tiled);
+        assert!(!tiled_prefill(mode, 128, 4, 1));
     }
     // The mini fixture uses a non-SIMD scan. Unsupported shapes fall back.
     assert_eq!(
@@ -1434,4 +1466,6 @@ fn olala_mixer_kernel_routing_golden() {
         ("olala_m_state", false)
     );
     assert_eq!(attention_kernel(OlalaFast::ALL, 256, 32), SoftcapReorg);
+    assert!(!tiled_prefill(OlalaFast::ALL, 256, 4, 256));
+    assert!(tiled_prefill(OlalaFast::ALL, 16, 4, 2));
 }

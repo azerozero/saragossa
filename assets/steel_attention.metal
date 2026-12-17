@@ -2949,6 +2949,11 @@ template <
     const constant AttnMaskParams* mask_params [[buffer(5), function_constant(has_mask)]],
     const device MaskType* mask [[buffer(6), function_constant(has_mask)]],
     const device T* sinks [[buffer(7), function_constant(has_sinks)]],
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+    constant int& window [[buffer(9)]],
+    constant float& softcap [[buffer(10)]],
+    constant uint2& ring [[buffer(11)]], // first physical slot, capacity
+#endif
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -3121,10 +3126,29 @@ template <
     kb_min_causal = (q_min / BK);
   }
 
+  int kb_start = 0;
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+  // Logical row zero is the first key still visible to query zero.
+  const int q_first = int(tid.x) * BQ + params->qL_off;
+  kb_start = max(0, q_first + 1 - window) / BK;
+  const int q_last = min(q_first + BQ, params->kL) - 1;
+  static_assert(KBlockLoader::n_rows == 1 && VBlockLoader::n_rows == 1,
+                "Ring addressing requires one source row per thread");
+#endif
   // Loop over KV seq length
-  for (int kb = 0; kb < kb_lim; kb++) {
+  for (int kb = kb_start; kb < kb_lim; kb++) {
     // Load K block and apply scale
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+    // Both loaders read the same row. Only the destinations differ (K^T, V).
+    // Even a tile straddling slot zero needs no copy or second dispatch.
+    const uint row = kb * BK + loader_k.bi;
+    const uint tail = ring.y - ring.x;
+    const uint slot = row < tail ? ring.x + row : row - tail;
+    const ulong offset = row < uint(params->kL) ? ulong(slot) * params->K_strides[2] : 0;
+    loader_k.src = K + offset + loader_k.bj;
+    loader_v.src = V + offset + loader_v.bj;
+#endif
     if (!align_K && kb == (params->NK_aligned)) {
       loader_k.load_safe(short2(BD, params->kL_rem));
     } else {
@@ -3150,9 +3174,16 @@ template <
       tile_matmad(Stile, Qtile, Ktile, Stile);
     }
 
-    // Apply scale in float32
+    // Apply the cap in natural units, before log2 conversion and masking.
     STEEL_PRAGMA_UNROLL
     for (short ii = 0; ii < decltype(Stile)::kElemsPerTile; ii++) {
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+      if (softcap > 0) {
+        Stile.elems()[ii] = tanh(Stile.elems()[ii] * params->scale / softcap)
+            * (softcap * M_LOG2E_F);
+        continue;
+      }
+#endif
       Stile.elems()[ii] *= scale;
     }
 
@@ -3200,6 +3231,21 @@ template <
       }
     }
 
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+    if (kb * BK <= q_last - window) {
+      // One 8-row fragment per SIMD group, two adjacent scores per lane.
+      const int first = q_first + tm + sm + 1 - window;
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < TK; ++j) {
+        STEEL_PRAGMA_UNROLL
+        for (short jj = 0; jj < MMAFrag_acc_t::kElemCols; ++jj) {
+          if (kb * BK + sn + j * kFragSize + jj < first) {
+            Stile.frag_at(0, j)[jj] = Limits<AccumType>::finite_min;
+          }
+        }
+      }
+    }
+#endif
     // Other masking as needed
     if (has_mask) {
       using stile_t = decltype(Stile);
@@ -3326,9 +3372,11 @@ template <
       }
     }
 
+#ifndef SARAGOSSA_ONLINE_ATTENTION
     // Prepare for next iteration
     loader_k.next();
     loader_v.next();
+#endif
   }
 
   // Normalize output
@@ -3370,6 +3418,12 @@ attention<float, 32, 16, 128, 4, 1, float>;
 template [[host_name("steel_attention_float32_bq32_bk16_bd128_wm4_wn1_sinks_kvbf16")]]
 [[kernel]] decltype(attention<float, 32, 16, 128, 4, 1, float, float, bfloat16_t>)
 attention<float, 32, 16, 128, 4, 1, float, float, bfloat16_t>;
+
+#ifdef SARAGOSSA_ONLINE_ATTENTION
+template [[host_name("steel_attention_online_d16")]]
+[[kernel]] decltype(attention<float, 32, 16, 16, 4, 1, float, float, bfloat16_t>)
+attention<float, 32, 16, 16, 4, 1, float, float, bfloat16_t>;
+#endif
 
 // Causal d256 variant for the 35B prefill. It derives from the Steel BD64 kernel:
 // QK accumulates the 4 D sub-tiles before softmax, then applies the same tile of
