@@ -2,6 +2,9 @@ use super::*;
 use crate::qwen4_generation::DEFAULT_MTP_DEPTH;
 use crate::qwen4_tokenizer::{ChatOptions, Qwen4ChatEncoder, Qwen4Tokenizer};
 
+#[cfg(gpu_metal)]
+mod fast_taps;
+
 fn directories() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let target = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
         .ok_or_else(|| InferError::Config("SARAGOSSA_QWEN4EXP_DIR is required".into()))?;

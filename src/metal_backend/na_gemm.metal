@@ -379,14 +379,32 @@ struct NaxFrag {
   }
   static void store_swiglu_bf16(const thread metal::vec<float,8>& gate,
                                 const thread metal::vec<float,8>& up,
+#ifdef SARAGOSSA_TEST_SWIGLU
+                                device bfloat* dst, int str_x,
+                                device float4* trace = nullptr, device const uint* slots = nullptr) {
+#else
                                 device bfloat* dst, int str_x) {
+#endif
     short2 sc = get_coord();
     dst += sc.y * str_x + sc.x;
     for (short i = 0; i < 2; i++) {
       for (short j = 0; j < 4; j++) {
         short idx = i * 4 + j;
         float g = gate[idx];
+#ifdef SARAGOSSA_TEST_SWIGLU
+        float pre = (g / (1.0f + exp(-g))) * up[idx];
+        bfloat post = bfloat(pre);
+        dst[(i * 8) * str_x + j] = post;
+        // Scatter only live rows, in the same slot order as the down projection.
+        if (trace != nullptr) {
+          uint slot = slots[sc.y + i * 8];
+          if (slot != 0xFFFFFFFFu) {
+            trace[slot * uint(str_x) + uint(sc.x + j)] = float4(g, up[idx], pre, float(post));
+          }
+        }
+#else
         dst[(i * 8) * str_x + j] = bfloat((g / (1.0f + exp(-g))) * up[idx]);
+#endif
       }
     }
   }
@@ -1517,6 +1535,9 @@ kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu(
   NaxFrag::store_swiglu_bf16(Gn1, Un1, H + m0 * N + n0 + 16u, int(N));
 }
 kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu_u4(
+#ifdef SARAGOSSA_TEST_SWIGLU
+                                            device float4* trace     [[buffer(11)]],
+#endif
                                             device const float* input [[buffer(0)]],
                                             device const uint* Gp    [[buffer(1)]],
                                             device const bfloat* Gs  [[buffer(2)]],
@@ -1547,8 +1568,13 @@ kernel void gemm_nax_coop_qb_grouped_gate_up_swiglu_u4(
     NaxFrag::load_b_quant_u4(Bn1, Up + pe, Us + ge, Ub + ge, n0 + 16u, k, K);
     NaxFrag::mma(Un0, Un1, Af, Bn0, Bn1);
   }
+#ifdef SARAGOSSA_TEST_SWIGLU
+  NaxFrag::store_swiglu_bf16(Gn0, Un0, H + m0 * N + n0, int(N), trace + n0, perm + m0);
+  NaxFrag::store_swiglu_bf16(Gn1, Un1, H + m0 * N + n0 + 16u, int(N), trace + n0 + 16u, perm + m0);
+#else
   NaxFrag::store_swiglu_bf16(Gn0, Un0, H + m0 * N + n0, int(N));
   NaxFrag::store_swiglu_bf16(Gn1, Un1, H + m0 * N + n0 + 16u, int(N));
+#endif
 }
 // Port of qmm_t_nax brick 7: grouped GEMM + FUSED SCATTER (down). A=contiguous padded hidden2,
 // writes C[slot] through perm (zero down_res buffer, zero scatter pass). C=scratch.down per slot.
