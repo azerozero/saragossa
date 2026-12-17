@@ -927,9 +927,37 @@ fn olala_decode_route_stats_count_sets_and_read_biased_margins() {
     );
 }
 
+/// Compare useful rows with the number of 16-row fragments actually needed.
+/// Only inspect a completed diagnostic capture, outside the timed path.
+fn report_expert_tiles(routes: &[u32], tokens: usize, k: usize, experts: usize, chunk: usize) {
+    use crate::metal_backend::MOE_COOP_TILE_M;
+    let mut histogram = [0_usize; 4];
+    let mut slots = 0;
+    let mut tiles = 0;
+    for layer in routes.chunks_exact(tokens * (2 * k + 1)) {
+        for ids in layer[..tokens * k].chunks(chunk * k) {
+            let mut counts = vec![0_usize; experts];
+            for &id in ids {
+                counts[id as usize] += 1;
+            }
+            for n in counts {
+                histogram[n.div_ceil(8).min(3)] += 1;
+                slots += n;
+                tiles += n.div_ceil(MOE_COOP_TILE_M);
+            }
+        }
+    }
+    let padded = tiles * MOE_COOP_TILE_M;
+    eprintln!(
+        "  expert slots per chunk (0, 1-8, 9-16, 17+): {histogram:?}, BM{MOE_COOP_TILE_M} fill {slots}/{padded} ({:.1}%)",
+        100.0 * slots as f64 / padded as f64,
+    );
+}
+
 /// Diagnostic KL(exact || candidate) on three 512-token prefixes,
 /// each followed by eight teacher-forced tokens. Only v4 can qualify a default.
 fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
+    const CHUNK: usize = 256;
     // The development corpus includes several lengths of the same text.
     let mut seen = std::collections::HashSet::new();
     let scenarios: Vec<_> = super::corpus_tests::development_prompts()
@@ -945,7 +973,7 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
             &reference,
             OlalaStateMode::Upstream,
             &MemoryGuard::disabled(),
-            256,
+            CHUNK,
             fast,
         )
         .expect("invariant: Olala session");
@@ -956,7 +984,27 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
         let mut logits = Vec::new();
         for calls in &scenarios {
             gpu.reset().expect("invariant: reset");
+            let before_prefill = gpu.blocks.moe.grouped_products.get();
+            if fast.grouped_experts {
+                gpu.blocks.moe.capture_routes(calls[0].len());
+            }
             let mut steps = vec![gpu.logits(&calls[0]).expect("invariant: prefill")];
+            let after_prefill = gpu.blocks.moe.grouped_products.get();
+            // Two 256-row chunks, two expert products per layer. A missing
+            // MPP pipeline must fail the probe rather than report zero KL.
+            let expected = if fast.grouped_experts {
+                let c = &reference.checkpoint().config;
+                let prefill = gpu
+                    .blocks
+                    .moe
+                    .take_routes()
+                    .expect("invariant: prefill routes");
+                report_expert_tiles(&prefill, calls[0].len(), c.top_k, c.experts, CHUNK);
+                2 * calls[0].len().div_ceil(CHUNK) * c.layer_kinds.len()
+            } else {
+                0
+            };
+            assert_eq!(after_prefill - before_prefill, expected, "{fast:?}");
             // Capture on the ordinary, unsplit command buffer. The prompt
             // must not dilute the single-row flip rate or minimum margin.
             gpu.blocks.moe.capture_routes(calls.len() - 1);
@@ -964,6 +1012,7 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
                 assert_eq!(ids.len(), 1);
                 steps.push(gpu.logits(ids).expect("invariant: decode"));
             }
+            assert_eq!(gpu.blocks.moe.grouped_products.get(), after_prefill);
             routes.push(gpu.blocks.moe.take_routes().expect("invariant: routes"));
             logits.push(steps);
         }
@@ -1027,6 +1076,18 @@ fn olala_session_attention_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast::DEFAULT_ATTENTION,
         "default + attention against exact",
+    );
+}
+
+#[test]
+#[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_grouped_experts_kl_smoke_real() {
+    lever_kl_smoke(
+        OlalaFast {
+            grouped_experts: true,
+            ..OlalaFast::DEFAULT
+        },
+        "default + grouped experts against exact",
     );
 }
 
@@ -1223,8 +1284,13 @@ fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
             gpu.reset().expect("invariant: reset");
             let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
             let mut acc = std::collections::BTreeMap::new();
+            let before = gpu.blocks.moe.grouped_products.get();
             let mut next = gpu.profile(&prompt, &mut acc).expect("invariant: prefill");
             show(&format!("{name}, prefill {context} (total)"), &acc, 1.0);
+            if fast.grouped_experts {
+                let count = gpu.blocks.moe.grouped_products.get() - before;
+                eprintln!("{name}, prefill {context}: {count} grouped NAX products including stage replays");
+            }
             let mut acc = std::collections::BTreeMap::new();
             for _ in 0..decode {
                 next = gpu.profile(&[next], &mut acc).expect("invariant: decode");
