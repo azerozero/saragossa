@@ -50,7 +50,9 @@ pub(crate) struct OlalaFast {
     pub(crate) reductions: bool,
     /// Reorganizations bit-identical to the exact kernels: router logits
     /// spread over several threadgroups (sequential sum) and
-    /// top-k by `simd_max`, expert output with one thread per `(t, j, c)`,
+    /// top-k by `simd_max`, single-row expert output with one thread per
+    /// `(t, j, c)`, grouped prefill except for bf16 chunks averaging
+    /// fewer than eight routed slots per expert,
     /// Mamba preparation in two dispatches, operands of the sequential sums
     /// of the geodesics and of the attention softmax first copied to
     /// threadgroup memory, Mamba `s·q_r` and geodesics read as float4, attention
