@@ -461,7 +461,7 @@ impl MetalExecutor {
     }
 
     /// Tiled NA GEMM `C[M,N] = A[M,K]·B[N,K]^T`, A f32 split into hi + lo, B bf16.
-    fn encode_dense_bf16_gemm(
+    pub(super) fn encode_dense_bf16_gemm(
         &self,
         encoder: &ComputeCommandEncoderRef,
         pso: &ComputePipelineState,

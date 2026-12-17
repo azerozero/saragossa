@@ -7,11 +7,13 @@ use super::matmul_encode::TILED_U8_LHS;
 use super::matmul_select::AffineMatmulKernel;
 use super::matmul_u8::{U8TiledPlan, U8TiledWeight};
 use super::*;
+use crate::runtime_flags::TiledPrecision;
 
 const DENSE_RHS: &str = "linear_nax_rhs_bf16";
 
 #[cfg(test)]
 thread_local! {
+    static LINEAR_NAX_PRECISE: Cell<usize> = const { Cell::new(0) };
     static LINEAR_NAX_DISPATCHES: Cell<usize> = const { Cell::new(0) };
     static LINEAR_NAX_LHS_CONVERSIONS: Cell<usize> = const { Cell::new(0) };
 }
@@ -116,7 +118,8 @@ fn linear_nax_shape(policy: LinearPolicy, layout: LinearLayout, kind: LinearNaxK
     } = layout;
     // NOTE: K=320 is legal: the u8 loader consumes complete 64-column groups,
     // not 512-column qmv blocks. M tails are masked; keep N tiles whole for u8.
-    policy == LinearPolicy::Fast
+    (policy == LinearPolicy::Fast
+        || (policy == LinearPolicy::Precise && kind == LinearNaxKind::Bf16))
         && rows >= 32
         && input > 0
         && input.is_multiple_of(64)
@@ -210,6 +213,11 @@ impl MetalExecutor {
     }
 
     #[cfg(test)]
+    pub(crate) fn linear_precise_dispatches(&self) -> usize {
+        LINEAR_NAX_PRECISE.with(Cell::get)
+    }
+
+    #[cfg(test)]
     pub(crate) fn linear_by_quant_shape_lhs_conversions(&self) -> usize {
         LINEAR_NAX_LHS_CONVERSIONS.with(Cell::get)
     }
@@ -226,6 +234,14 @@ impl MetalExecutor {
         available
     }
 
+    fn linear_precise_pipeline(&self, out_dim: usize) -> Option<&ComputePipelineState> {
+        if out_dim.is_multiple_of(64) {
+            self.na_gemm_bf16_nt_tiled_x2.as_ref()
+        } else {
+            self.na_gemm_bf16_nt_tiled_x2_maskn.as_ref()
+        }
+    }
+
     fn linear_by_quant_shape_kind(
         &self,
         weight: &MetalLinearWeightBuffers,
@@ -234,13 +250,32 @@ impl MetalExecutor {
     ) -> Option<LinearNaxKind> {
         // NOTE: Exit before inspecting weights or allocating scratch when the
         // caller keeps the exact policy (decode and verification never opt in).
-        if policy != LinearPolicy::Fast {
-            return None;
-        }
-        if let Some(plan) = self.fast_u8_linear_plan(weight, rows) {
-            return Some(LinearNaxKind::U8Tiled(plan));
-        }
-        let kind = match weight {
+        let kind = match policy {
+            LinearPolicy::Exact | LinearPolicy::Verify => return None,
+            LinearPolicy::Precise => {
+                if !matches!(weight, MetalLinearWeightBuffers::DenseBf16 { .. }) {
+                    return None;
+                }
+                LinearNaxKind::Bf16
+            }
+            LinearPolicy::Fast => {
+                if let Some(plan) = self.fast_u8_linear_plan(weight, rows) {
+                    return Some(LinearNaxKind::U8Tiled(plan));
+                }
+                self.fast_linear_kind(weight)?
+            }
+        };
+        let layout = LinearLayout::rhs_t(
+            rows,
+            self.linear_weight_in_dim(weight),
+            self.linear_weight_out_dim(weight),
+        );
+        (linear_nax_shape(policy, layout, kind) && self.linear_weight_span_fits(weight))
+            .then_some(kind)
+    }
+
+    fn fast_linear_kind(&self, weight: &MetalLinearWeightBuffers) -> Option<LinearNaxKind> {
+        Some(match weight {
             MetalLinearWeightBuffers::AffineQuantized {
                 bits: 8,
                 group_size: 64,
@@ -270,16 +305,7 @@ impl MetalExecutor {
                 LinearNaxKind::F32
             }
             _ => return None,
-        };
-        let layout = LinearLayout::rhs_t(
-            rows,
-            self.linear_weight_in_dim(weight),
-            self.linear_weight_out_dim(weight),
-        );
-        if !linear_nax_shape(policy, layout, kind) {
-            return None;
-        }
-        self.linear_weight_span_fits(weight).then_some(kind)
+        })
     }
 
     fn linear_weight_span_fits(&self, weight: &MetalLinearWeightBuffers) -> bool {
@@ -459,8 +485,27 @@ impl MetalExecutor {
         output: &BufferRef,
         approximate: bool,
     ) -> Result<bool> {
+        self.encode_linear_by_quant_shape_with_precision(
+            encoder,
+            input,
+            weight,
+            output,
+            approximate.then_some(TiledPrecision::Fast),
+        )
+    }
+
+    /// The precision belongs to the caller. Legacy projections, including
+    /// Flash-Next, use the single-plane wrapper above regardless of Olala flags.
+    pub(crate) fn encode_linear_by_quant_shape_with_precision(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &mut LinearNaxInput<'_>,
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        precision: Option<TiledPrecision>,
+    ) -> Result<bool> {
         let (rows, in_dim) = (input.rows.active, input.in_dim);
-        let policy = LinearPolicy::projection(approximate);
+        let policy = LinearPolicy::tiled(precision);
         let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, policy) else {
             return Ok(false);
         };
@@ -475,6 +520,42 @@ impl MetalExecutor {
             || output.length() < byte_len::<f32>(checked_len(rows, out_dim, "linear NAX output")?)?
         {
             return Ok(false);
+        }
+        // Consume the original f32 buffer, even if a one-plane mirror exists.
+        // The x2 kernels split in registers and reuse each loaded weight.
+        if policy == LinearPolicy::Precise {
+            let MetalLinearWeightBuffers::DenseBf16 { rhs, .. } = weight else {
+                return Err(InferError::Config(
+                    "split linear requires bf16 weights".into(),
+                ));
+            };
+            let Some(pipeline) = self.linear_precise_pipeline(out_dim) else {
+                return Ok(false);
+            };
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                "linear_nax_bf16_nt_precise",
+                rows,
+                in_dim,
+                out_dim,
+                0,
+                16,
+            ));
+            self.encode_dense_bf16_gemm(
+                encoder,
+                pipeline,
+                input.input,
+                rhs,
+                output,
+                rows,
+                out_dim,
+                in_dim,
+            )?;
+            #[cfg(test)]
+            {
+                LINEAR_NAX_DISPATCHES.with(|count| count.set(count.get() + 1));
+                LINEAR_NAX_PRECISE.with(|count| count.set(count.get() + 1));
+            }
+            return Ok(true);
         }
         let lhs = match &mut input.bf16 {
             Some(lhs) => lhs,
@@ -850,6 +931,35 @@ mod tests {
     }
 
     #[test]
+    fn linear_precision_is_explicit_and_bf16_only() {
+        let split = Some(TiledPrecision::Precise);
+        assert_eq!(LinearPolicy::tiled(None), LinearPolicy::Exact);
+        assert_eq!(
+            LinearPolicy::tiled(Some(TiledPrecision::Fast)),
+            LinearPolicy::Fast
+        );
+        assert_eq!(LinearPolicy::tiled(split), LinearPolicy::Precise);
+        assert_eq!(LinearPolicy::projection(true), LinearPolicy::Fast);
+        with_verify_strict_override(true, || {
+            let _greedy = install_verify_greedy_scope(true);
+            assert_eq!(LinearPolicy::tiled(split), LinearPolicy::Verify);
+        });
+        for rows in [1, 31, 32, 65, 256] {
+            let layout = LinearLayout::rhs_t(rows, 1536, 11908);
+            for kind in [
+                LinearNaxKind::Bf16,
+                LinearNaxKind::F32,
+                LinearNaxKind::U8Gs64,
+            ] {
+                assert_eq!(
+                    linear_nax_shape(LinearPolicy::Precise, layout, kind),
+                    rows >= 32 && kind == LinearNaxKind::Bf16
+                );
+            }
+        }
+    }
+
+    #[test]
     fn linear_by_quant_shape_flag_off_and_strict_decline() {
         for kind in [
             LinearNaxKind::U8Gs64,
@@ -956,9 +1066,12 @@ mod tests {
                     LinearPolicy::Exact,
                     LinearPolicy::Verify,
                     LinearPolicy::Fast,
+                    LinearPolicy::Precise,
                 ] {
                     let fast = policy == LinearPolicy::Fast && rows >= 32;
-                    assert_eq!(linear_nax_shape(policy, layout, LinearNaxKind::Bf16), fast);
+                    let dense =
+                        matches!(policy, LinearPolicy::Fast | LinearPolicy::Precise) && rows >= 32;
+                    assert_eq!(linear_nax_shape(policy, layout, LinearNaxKind::Bf16), dense);
                     assert_eq!(
                         linear_nax_shape(policy, layout, LinearNaxKind::U8Gs64),
                         fast && !matches!(n, 7344 | 11908)

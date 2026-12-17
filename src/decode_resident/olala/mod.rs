@@ -59,8 +59,8 @@ pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 pub(crate) struct OlalaFast {
     /// Store lossless bf16 weights or the checkpoint's affine buffers.
     pub(crate) weights: bool,
-    /// Allow the shared NAX selector to round prefill activations to bf16.
-    pub(crate) linear: bool,
+    /// Prefill projection activations use one bf16 plane or a split pair.
+    pub(crate) linear: Option<TiledPrecision>,
     /// Online softmax changes the dot and normalization order. Split-K
     /// decode also reduces partial sums across SIMD lanes.
     pub(crate) attention: bool,
@@ -78,7 +78,7 @@ pub(crate) struct OlalaFast {
     /// Single-row routed expert products and weighted output.
     pub(crate) experts: bool,
     /// Multi-row bf16 routed experts on NAX.
-    pub(crate) grouped_experts: bool,
+    pub(crate) grouped_experts: Option<TiledPrecision>,
     /// Reorganizations bit-identical to the exact kernels: router logits
     /// spread over several threadgroups (sequential sum) and
     /// top-k by `simd_max`, single-row expert output with one thread per
@@ -97,11 +97,11 @@ impl OlalaFast {
     pub(crate) const ALL: Self = Self {
         weights: true,
         reorg: true,
-        linear: true,
+        linear: Some(TiledPrecision::DEFAULT_LINEAR),
         attention: true,
         attention_tiled: Some(TiledPrecision::DEFAULT),
         scan: true,
-        grouped_experts: true,
+        grouped_experts: Some(TiledPrecision::DEFAULT_GROUPED),
         ..Self::REDUCTIONS
     };
     /// The original reductions bundle, including the Mamba and prefill paths.
@@ -126,7 +126,7 @@ impl OlalaFast {
     /// Exact kernels, oracle.
     pub(crate) const EXACT: Self = Self {
         weights: false,
-        linear: false,
+        linear: None,
         attention: false,
         attention_tiled: None,
         scan: false,
@@ -134,14 +134,14 @@ impl OlalaFast {
         geodesic: false,
         router: false,
         experts: false,
-        grouped_experts: false,
+        grouped_experts: None,
         reorg: false,
     };
 
     /// Isolate the prefill projection change against the shipping default.
     #[cfg(test)]
     const DEFAULT_LINEAR: Self = Self {
-        linear: true,
+        linear: Some(TiledPrecision::DEFAULT_LINEAR),
         ..Self::DEFAULT
     };
 
@@ -199,7 +199,7 @@ impl OlalaFast {
             Self {
                 weights: has("weights"),
                 reorg: has("reorg"),
-                linear: has("linear"),
+                linear: has("linear").then_some(TiledPrecision::DEFAULT_LINEAR),
                 attention: has("attention"),
                 attention_tiled: has("attention_tiled").then_some(TiledPrecision::DEFAULT),
                 scan: has("scan"),
@@ -207,20 +207,20 @@ impl OlalaFast {
                 geodesic: reductions || has("geodesic"),
                 router: reductions || has("router"),
                 experts: reductions || has("experts"),
-                grouped_experts: has("grouped_experts"),
+                grouped_experts: has("grouped_experts").then_some(TiledPrecision::DEFAULT_GROUPED),
             }
         } else {
             Self::DEFAULT
         };
         Self {
-            linear: opt.linear || base.linear,
+            linear: opt.linear.or(base.linear),
             attention: opt.attention || base.attention,
             attention_tiled: opt.attention_tiled.or(base.attention_tiled),
             scan: opt.scan || base.scan,
             geodesic: opt.geodesic || base.geodesic,
             router: opt.router || base.router,
             experts: opt.experts || base.experts,
-            grouped_experts: opt.grouped_experts || base.grouped_experts,
+            grouped_experts: opt.grouped_experts.or(base.grouped_experts),
             ..base
         }
     }
@@ -730,7 +730,7 @@ pub(crate) struct OlalaAttnMetal {
     eps: f32,
     softmax_scale: f32,
     softcap: f32,
-    fast_linear: bool,
+    fast_linear: Option<TiledPrecision>,
     /// One entry per model layer, `Some` for the V layers.
     layers: Vec<Option<VLayer>>,
     scratch: Scratch,
@@ -883,15 +883,21 @@ fn linear(
     [rows, in_dim]: [usize; 2],
     weight: &MetalLinearWeightBuffers,
     out: &Buffer,
-    fast_capacity: Option<usize>,
+    nax: Option<(TiledPrecision, usize)>,
 ) -> Result<()> {
-    if let Some(capacity) = fast_capacity.filter(|_| rows > 1) {
+    if let Some((precision, capacity)) = nax.filter(|_| rows > 1) {
         // Each Olala executor lives across prompts. Key its lazy scratch by
         // session capacity even when the first prefill is a short chunk.
         let mut input = LinearNaxInput::with_row_capacity(x, rows, in_dim, capacity);
         // The shared selector masks dense M/N tails and declines unsupported
         // affine tiles without encoding a conversion or changing the stride.
-        if executor.encode_linear_by_quant_shape_prepared(encoder, &mut input, weight, out, true)? {
+        if executor.encode_linear_by_quant_shape_with_precision(
+            encoder,
+            &mut input,
+            weight,
+            out,
+            Some(precision),
+        )? {
             post_dispatch_barrier(encoder);
             return Ok(());
         }
@@ -1260,7 +1266,7 @@ impl OlalaAttnMetal {
             [rows, lay.hidden],
             &state.proj,
             &scratch.proj,
-            self.fast_linear.then_some(self.rows),
+            self.fast_linear.map(|p| (p, self.rows)),
         )?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.1 prep")?;
@@ -1388,7 +1394,7 @@ impl OlalaAttnMetal {
             [rows, lay.gated()],
             &state.mixer_proj,
             y,
-            self.fast_linear.then_some(self.rows),
+            self.fast_linear.map(|p| (p, self.rows)),
         )?;
         state.pos += rows;
         Ok(())
@@ -1407,6 +1413,16 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
     assert_eq!(Fast::resolve(false, all, Fast::EXACT), Fast::ALL);
     assert_eq!(Fast::resolve(true, all, Fast::ALL), Fast::EXACT);
     for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
+        let gemms = Fast {
+            linear: Some(precision),
+            grouped_experts: Some(precision),
+            ..Fast::EXACT
+        };
+        assert_eq!(
+            Fast::resolve(false, Some("linear,grouped_experts"), gemms),
+            gemms
+        );
+        assert_eq!(Fast::resolve(true, all, gemms), Fast::EXACT);
         let opt = Fast {
             attention_tiled: Some(precision),
             ..Fast::EXACT
@@ -1435,7 +1451,7 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
         (
             "grouped_experts",
             Fast {
-                grouped_experts: true,
+                grouped_experts: Some(TiledPrecision::DEFAULT_GROUPED),
                 ..Fast::DEFAULT
             },
         ),

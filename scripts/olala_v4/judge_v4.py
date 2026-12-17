@@ -19,8 +19,8 @@ import tempfile
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (ABSOLUTE, ARMS, BOOT_SEED, DEV_ARMS, DRAWS, EXCESS, arm_levers,
-                    bootstrap, encoded, manifest, require, seal, unseal)
+from common import (ABSOLUTE, ARMS, BOOT_SEED, DEV_ARMS, DRAWS, EXCESS, PRECISE_ARMS,
+                    arm_levers, bootstrap, encoded, gemm_modes, manifest, require, seal, unseal)
 from export_v4 import read_logits, read_shard
 
 METAL_FILE = "metal-tf-logits.f32"
@@ -34,11 +34,21 @@ def metal(folder, ids, rows, vocab, arm, split="sealed"):
     flags = {name: name in enabled for name in ARMS["X"].split(",")}
     flags["reductions"] = False
     flags["attention_tiled"] = "precise" if "attention_tiled" in enabled else None
-    require(encoded(meta.get("resolved")) == encoded(flags), f"{folder}: lever mismatch")
+    # Frozen replays recorded boolean GEMMs without precision counters.
+    # Only the original arms can use that complete legacy schema.
+    legacy = arm not in PRECISE_ARMS and encoded(meta.get("resolved")) == encoded(flags)
+    if not legacy:
+        flags.update(gemm_modes(arm, enabled))
+        require(encoded(meta.get("resolved")) == encoded(flags), f"{folder}: lever mismatch")
     tiled = ("tiled_attention_steel", "tiled_attention_nax")
     phases = ("dispatches", "prefill_dispatches", "decode_dispatches")
     require(all(isinstance(meta.get(p), dict) for p in phases), f"{folder}: missing dispatches")
-    for name in ("linear_nax", "tiled_scan", "grouped_products", *tiled):
+    precise = ("linear_precise", "grouped_precise")
+    if legacy:
+        require(not any(k in meta[p] for k in precise for p in phases),
+                f"{folder}: mixed GEMM counter schemas")
+    for name in ("linear_nax", "tiled_scan", "grouped_products", *tiled,
+                 *(() if legacy else precise)):
         counts = [meta[phase].get(name) for phase in phases]
         total, prefill, decode = counts
         require(all(type(n) is int and n >= 0 for n in counts) and total == prefill + decode,
@@ -54,6 +64,22 @@ def metal(folder, ids, rows, vocab, arm, split="sealed"):
     prompt_len = len(ids) - rows + 1
     require(dispatched == ("attention_tiled" in enabled and prompt_len > 1),
             f"{folder}: tiled attention dispatch mismatch")
+    if not legacy:
+        # Six projections and two expert products per layer, 36 layers.
+        full, tail = divmod(prompt_len, expected["chunk"])
+        for lever, total, counter, per_layer, minimum in (
+                ("linear", "linear_nax", "linear_precise", 6, 32),
+                ("grouped_experts", "grouped_products", "grouped_precise", 2, 2)):
+            count = meta["dispatches"][total]
+            split_count = meta["dispatches"][counter]
+            require(meta["decode_dispatches"][total] == meta["decode_dispatches"][counter] == 0,
+                    f"{folder}: {lever} in decode")
+            require(split_count == (count if flags[lever] == "precise" else 0),
+                    f"{folder}: wrong {lever} precision counter")
+            if arm in PRECISE_ARMS:
+                chunks = full + (tail >= minimum)
+                require(count == (chunks * 36 * per_layer if lever in enabled else 0),
+                        f"{folder}: incomplete {lever} dispatches")
     return data, meta
 
 
@@ -174,6 +200,8 @@ def judge(args):
     report = gates(prompts, candidate)
     if candidate in DEV_ARMS:
         report.update(candidate_arm=candidate, candidate_levers=fast)
+        if candidate in PRECISE_ARMS:
+            report["gemm_precision"] = gemm_modes(candidate, fast.split(","))
     controls = {a: float(np.mean([p[a]["mean"] for p in prompts.values()]))
                 for a in arrays if a not in roots}
     report.update(manifest_sha256=key, split=m["split"], calibration=m["calibration"],

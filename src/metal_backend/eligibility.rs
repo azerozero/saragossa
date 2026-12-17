@@ -1,14 +1,17 @@
 //! Eligibility predicates of the Metal fast paths.
 
 use super::*;
+use crate::runtime_flags::TiledPrecision;
 
-/// Contract of one projection. Only Fast admits a new bf16 MMA. Exact
+/// Contract of one projection. Fast and Precise admit bf16 MMA. Exact
 /// preserves the caller's existing route (including Flash-Next's exact-weight
 /// NA variant), while strict greedy verification vetoes even that variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinearPolicy {
     Exact,
     Fast,
+    /// Split the f32 activation against a lossless bf16 RHS.
+    Precise,
     Verify,
 }
 
@@ -23,6 +26,13 @@ impl LinearPolicy {
             Self::Fast
         } else {
             Self::Exact
+        }
+    }
+
+    pub(super) fn tiled(precision: Option<TiledPrecision>) -> Self {
+        match (Self::projection(precision.is_some()), precision) {
+            (Self::Fast, Some(TiledPrecision::Precise)) => Self::Precise,
+            (policy, _) => policy,
         }
     }
 

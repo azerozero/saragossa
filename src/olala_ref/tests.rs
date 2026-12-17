@@ -11,6 +11,7 @@
 //! (teacher forcing); the chained pass is only a safeguard.
 
 mod decode;
+pub(crate) mod gemm;
 pub(crate) mod v4;
 
 use std::path::{Path, PathBuf};

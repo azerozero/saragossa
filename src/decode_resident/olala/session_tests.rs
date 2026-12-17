@@ -162,6 +162,7 @@
 //! the boundary hinges on an expert flip on a near-tie, the default
 //! is not changed on this draw.
 
+use super::v4_tests::Dispatches;
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
 use crate::olala_ref::{OlalaCache, OlalaReference};
@@ -599,8 +600,8 @@ fn scenario_logits(
 enum Tol {
     /// Measurement only.
     None,
-    /// Per-prefix target for the isolated precise tiled attention smoke.
-    TiledSmoke,
+    /// Per-prefix target for the isolated precise NAX smokes.
+    PreciseSmoke,
     /// v1: at each call KL < 1e-4, logits < 5e-2, identical argmax.
     PerCall,
     /// v2: at each call KL < 5e-3, per-scenario mean < 1e-4, identical argmax
@@ -642,7 +643,7 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
         );
         let failed = match tol {
             Tol::None => false,
-            Tol::TiledSmoke => !mean.is_finite() || mean > 1.0e-3,
+            Tol::PreciseSmoke => !mean.is_finite() || mean > 1.0e-3,
             Tol::PerCall => rel >= LOGITS_TOL || worst >= KL_TOL || !flips.is_empty(),
             Tol::Routing => {
                 worst >= KL_CALL_TOL_V2
@@ -671,7 +672,7 @@ fn olala_tiled_smoke_checks_each_scenario_mean() {
         vec![uniform, shifted.clone()],
         vec![shifted.clone(), shifted],
     ];
-    let failures = drift("probe", &want, &got, Tol::TiledSmoke);
+    let failures = drift("probe", &want, &got, Tol::PreciseSmoke);
     assert_eq!(failures.len(), 1);
     assert!(failures[0].contains("scenario 1"));
 }
@@ -1041,19 +1042,21 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
         assert_attention_route(&gpu, fast);
         assert_eq!(gpu.blocks.v.layers.iter().flatten().count(), 7);
         let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
+        let split_before = gpu.blocks.v.executor.linear_precise_dispatches();
         let mut routes = Vec::new();
         let mut logits = Vec::new();
         for calls in &scenarios {
             gpu.reset().expect("invariant: reset");
             let before_prefill = gpu.blocks.moe.grouped_products.get();
-            if fast.grouped_experts {
+            let precise_before = gpu.blocks.moe.grouped_precise.get();
+            if fast.grouped_experts.is_some() {
                 gpu.blocks.moe.capture_routes(calls[0].len());
             }
             let mut steps = vec![gpu.logits(&calls[0]).expect("invariant: prefill")];
             let after_prefill = gpu.blocks.moe.grouped_products.get();
             // Two 256-row chunks, two expert products per layer. A missing
             // MPP pipeline must fail the probe rather than report zero KL.
-            let expected = if fast.grouped_experts {
+            let expected = if fast.grouped_experts.is_some() {
                 let c = &reference.checkpoint().config;
                 let prefill = gpu
                     .blocks
@@ -1066,6 +1069,15 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
                 0
             };
             assert_eq!(after_prefill - before_prefill, expected, "{fast:?}");
+            let precise = gpu.blocks.moe.grouped_precise.get() - precise_before;
+            assert_eq!(
+                precise,
+                if fast.grouped_experts == Some(TiledPrecision::Precise) {
+                    expected
+                } else {
+                    0
+                }
+            );
             // Capture on the ordinary, unsplit command buffer. The prompt
             // must not dilute the single-row flip rate or minimum margin.
             gpu.blocks.moe.capture_routes(calls.len() - 1);
@@ -1078,7 +1090,26 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
             logits.push(steps);
         }
         let count = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
-        assert_eq!(count > 0, fast.linear, "{fast:?}: {count} NAX projections");
+        let split = gpu.blocks.v.executor.linear_precise_dispatches() - split_before;
+        let expected = scenarios.len() * 2 * reference.checkpoint().config.layer_kinds.len() * 6;
+        assert_eq!(
+            count,
+            if fast.linear.is_some() { expected } else { 0 },
+            "{fast:?}"
+        );
+        assert_eq!(
+            split,
+            if fast.linear == Some(TiledPrecision::Precise) {
+                count
+            } else {
+                0
+            }
+        );
+        eprintln!(
+            "{fast:?}: linear {count} ({split} precise), grouped {} ({} precise)",
+            gpu.blocks.moe.grouped_products.get(),
+            gpu.blocks.moe.grouped_precise.get()
+        );
         if let Some(op) = &gpu.blocks.v.kernels.tiled {
             let (steel, nax) = op.dispatches();
             // Two prefill chunks per prompt, all seven mixers, no decode.
@@ -1128,8 +1159,14 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
             );
         }
     }
-    let tol = if candidate.attention_tiled == Some(TiledPrecision::Precise) {
-        Tol::TiledSmoke
+    let tol = if [
+        candidate.attention_tiled,
+        candidate.linear,
+        candidate.grouped_experts,
+    ]
+    .contains(&Some(TiledPrecision::Precise))
+    {
+        Tol::PreciseSmoke
     } else {
         Tol::None
     };
@@ -1156,7 +1193,15 @@ fn assert_attention_route(gpu: &OlalaSession, fast: OlalaFast) {
 #[test]
 #[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
 fn olala_session_linear_kl_smoke_real() {
-    lever_kl_smoke(OlalaFast::DEFAULT_LINEAR, "default + linear against exact");
+    let precision =
+        crate::runtime_flags::olala_fast_linear().unwrap_or(TiledPrecision::DEFAULT_LINEAR);
+    lever_kl_smoke(
+        OlalaFast {
+            linear: Some(precision),
+            ..OlalaFast::DEFAULT
+        },
+        &format!("default + linear ({precision:?}) against exact"),
+    );
 }
 
 #[test]
@@ -1171,12 +1216,14 @@ fn olala_session_attention_kl_smoke_real() {
 #[test]
 #[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
 fn olala_session_grouped_experts_kl_smoke_real() {
+    let precision = crate::runtime_flags::olala_fast_grouped_experts()
+        .unwrap_or(TiledPrecision::DEFAULT_GROUPED);
     lever_kl_smoke(
         OlalaFast {
-            grouped_experts: true,
+            grouped_experts: Some(precision),
             ..OlalaFast::DEFAULT
         },
-        "default + grouped experts against exact",
+        &format!("default + grouped experts ({precision:?}) against exact"),
     );
 }
 
@@ -1389,28 +1436,11 @@ fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
             gpu.reset().expect("invariant: reset");
             let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
             let mut acc = std::collections::BTreeMap::new();
-            let products_before = gpu.blocks.moe.grouped_products.get();
-            let attention_before = gpu
-                .blocks
-                .v
-                .kernels
-                .tiled
-                .as_ref()
-                .map(|op| op.dispatches());
+            let before = Dispatches::snapshot(&gpu);
             let mut next = gpu.profile(&prompt, &mut acc).expect("invariant: prefill");
             show(&format!("{name}, prefill {context} (total)"), &acc, 1.0);
-            if let (Some((s, n)), Some(op)) = (attention_before, &gpu.blocks.v.kernels.tiled) {
-                let (steel, nax) = op.dispatches();
-                eprintln!(
-                    "{name}, prefill {context}: {} Steel and {} NAX tiled attention dispatches",
-                    steel - s,
-                    nax - n
-                );
-            }
-            if fast.grouped_experts {
-                let count = gpu.blocks.moe.grouped_products.get() - products_before;
-                eprintln!("{name}, prefill {context}: {count} grouped NAX products including stage replays");
-            }
+            let counts = Dispatches::snapshot(&gpu).since(before);
+            eprintln!("{name}, prefill {context} including stage replays: {counts:?}");
             let mut acc = std::collections::BTreeMap::new();
             for _ in 0..decode {
                 next = gpu.profile(&[next], &mut acc).expect("invariant: decode");
@@ -1590,9 +1620,12 @@ fn olala_session_decode_throughput_real() {
     for context in [512_usize, 4096] {
         gpu.reset().expect("invariant: reset");
         let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
+        let before = Dispatches::snapshot(&gpu);
         let started = std::time::Instant::now();
         let mut next = gpu.next_token(&prompt, None).expect("invariant: prefill");
         let prefill = started.elapsed();
+        let counts = Dispatches::snapshot(&gpu).since(before);
+        eprintln!("context {context} prefill: {counts:?}");
         let started = std::time::Instant::now();
         for _ in 0..decode {
             next = gpu.next_token(&[next], None).expect("invariant: decode");

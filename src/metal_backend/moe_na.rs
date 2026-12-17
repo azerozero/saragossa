@@ -4,6 +4,7 @@
 //! Each projection takes one dispatch and shares the same slot permutation.
 
 use super::*;
+use crate::runtime_flags::TiledPrecision;
 
 /// N columns (and K step) of a tile of the tiled grouped kernels.
 const COOP_TILED_BN: usize = 64;
@@ -98,9 +99,15 @@ fn check_coop_tiled_shape(bits: usize, max_m: usize, n: usize, k: usize) -> Resu
 
 impl MetalExecutor {
     /// Both halves must be available before the caller can switch from
-    /// slot-major f32 to expert-major bf16 hidden rows.
-    pub(crate) fn grouped_relu2_pipelines(&self) -> Option<&[ComputePipelineState; 2]> {
-        self.na_grouped_relu2.as_ref()
+    /// slot-major to expert-major hidden rows of the selected width.
+    pub(crate) fn grouped_relu2_pipelines(
+        &self,
+        precision: TiledPrecision,
+    ) -> Option<&[ComputePipelineState; 2]> {
+        match precision {
+            TiledPrecision::Fast => self.na_grouped_relu2.as_ref(),
+            TiledPrecision::Precise => self.na_grouped_relu2_precise.as_ref(),
+        }
     }
 
     /// Grouped GEMM + fused GATHER (gate/up): reads f32 `input[token]` via `perm`, no a_padded.

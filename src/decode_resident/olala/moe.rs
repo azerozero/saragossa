@@ -20,6 +20,8 @@
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
+#[cfg(test)]
+use super::TiledPrecision;
 use super::{bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, weights, OlalaFast};
 use crate::metal_backend::{
     compile_library, pipeline, read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers,
@@ -1366,6 +1368,8 @@ pub(super) struct OlalaMoeMetal {
     #[cfg(test)]
     pub(super) grouped_products: std::cell::Cell<usize>,
     #[cfg(test)]
+    pub(super) grouped_precise: std::cell::Cell<usize>,
+    #[cfg(test)]
     route_capture: Option<RouteCapture>,
 }
 
@@ -1470,7 +1474,7 @@ impl Dims {
         // The two products swap N and K. Both must cover whole 32-column
         // tiles, which also satisfies the 16-wide K step. The kernel uses
         // 32-bit activation indices and 64-bit stacked weight offsets.
-        if fast.grouped_experts
+        if fast.grouped_experts.is_some()
             && rows > 1
             && bf16
             && [self.latent, self.inter].into_iter().all(|n| {
@@ -1629,9 +1633,11 @@ impl OlalaMoeMetal {
         mut fast: OlalaFast,
     ) -> Self {
         let mut plan_words = dims.experts + 1;
-        if fast.grouped_experts {
+        fast.grouped_experts = fast
+            .grouped_experts
+            .filter(|&p| executor.grouped_relu2_pipelines(p).is_some());
+        if fast.grouped_experts.is_some() {
             plan_words = plan_words.max(1 + 3 * dims.max_tiles(rows));
-            fast.grouped_experts = executor.grouped_relu2_pipelines().is_some();
         }
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; rows * len]);
         let scratch = Scratch {
@@ -1664,6 +1670,8 @@ impl OlalaMoeMetal {
             force_grouped_prefill: false,
             #[cfg(test)]
             grouped_products: std::cell::Cell::new(0),
+            #[cfg(test)]
+            grouped_precise: std::cell::Cell::new(0),
             #[cfg(test)]
             route_capture: None,
         }
@@ -1842,7 +1850,7 @@ impl OlalaMoeMetal {
                     [rows, in_dim],
                     weight,
                     output,
-                    self.fast.linear.then_some(self.rows),
+                    self.fast.linear.map(|p| (p, self.rows)),
                 )
             };
         if self.step(2) {
@@ -1921,7 +1929,7 @@ impl OlalaMoeMetal {
         }
     }
 
-    /// The grouped input writes compact bf16 H. The output restores slot
+    /// The grouped input writes compact H (bf16 fast, f32 precise). The output restores slot
     /// order in f32 partials for the usual deterministic, weighted combine.
     fn encode_nax_product(
         &self,
@@ -1931,9 +1939,13 @@ impl OlalaMoeMetal {
         gather: bool,
     ) {
         let (d, s) = (self.dims, &self.scratch);
+        let precision = self
+            .fast
+            .grouped_experts
+            .expect("invariant: grouped NAX dispatch has a precision");
         let [relu2, scatter] = self
             .executor
-            .grouped_relu2_pipelines()
+            .grouped_relu2_pipelines(precision)
             .expect("invariant: from_layers disables grouped experts without both pipelines");
         let (kernel, x, weight, y, k, n) = if gather {
             (relu2, &s.latent, &w.w_in, &s.h, d.latent, d.inter)
@@ -1945,7 +1957,12 @@ impl OlalaMoeMetal {
         set_value(encoder, 5, &[k as u32, n as u32, d.top_k as u32, 0]);
         dispatch(encoder, (n / 32, d.max_tiles(rows)), 32);
         #[cfg(test)]
-        self.grouped_products.set(self.grouped_products.get() + 1);
+        {
+            self.grouped_products.set(self.grouped_products.get() + 1);
+            if precision == TiledPrecision::Precise {
+                self.grouped_precise.set(self.grouped_precise.get() + 1);
+            }
+        }
     }
 
     /// Input of the chosen experts `h`: grouped by expert, or
@@ -2142,13 +2159,23 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
     };
     let executor = MetalExecutor::new()?;
     let fast = OlalaFast {
-        grouped_experts: true,
+        grouped_experts: Some(TiledPrecision::Fast),
         ..OlalaFast::DEFAULT
     };
     let kernels = Kernels::new(&executor, fast, false)?;
     let mut moe = OlalaMoeMetal::from_layers(executor, kernels, d, 1.0, vec![], rows, fast);
     let candidate = moe.fast;
-    let nax = candidate.grouped_experts;
+    let nax = candidate.grouped_experts.is_some();
+    let precise = OlalaFast {
+        grouped_experts: nax.then_some(TiledPrecision::Precise),
+        ..candidate
+    };
+    assert_eq!(
+        moe.executor
+            .grouped_relu2_pipelines(TiledPrecision::Precise)
+            .is_some(),
+        nax
+    );
     assert!(
         nax || !moe
             .executor
@@ -2236,18 +2263,22 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
             read_f32_buffer(&moe.scratch.routed_latent, rows * d.latent)
         };
         let got = run(candidate)?;
+        let split = run(precise)?;
         let want = run(OlalaFast::EXACT)?;
         assert!(want.iter().any(|&v| v != 0.0));
         if dense && nax {
-            let err: f32 = got.iter().zip(&want).map(|(x, y)| (x - y).powi(2)).sum();
-            let norm: f32 = want.iter().map(|y| y * y).sum();
-            let rel = (err / norm).sqrt();
-            assert!(rel < 0.015, "grouped relative L2 error: {rel}");
+            use crate::olala_ref::tests::gemm::relative_l2;
+            let fast = relative_l2(&got, &want);
+            let precise = relative_l2(&split, &want);
+            eprintln!("grouped relative L2 vs exact: fast={fast:.3e}, precise={precise:.3e}");
+            assert!(fast < 0.015 && precise < 5e-5 && precise < fast / 50.0);
         } else {
             assert_eq!(got, want);
+            assert_eq!(split, want);
         }
     }
-    assert_eq!(moe.grouped_products.get(), if nax { 4 } else { 0 });
+    assert_eq!(moe.grouped_products.get(), if nax { 8 } else { 0 });
+    assert_eq!(moe.grouped_precise.get(), if nax { 4 } else { 0 });
     Ok(())
 }
 
@@ -2427,20 +2458,22 @@ fn expert_dispatch_by_shape() {
     let wide = Dims { latent: 513, ..d };
     assert_eq!(wide.expert_dispatch(256, true, OlalaFast::ALL), Direct);
 
-    let grouped = OlalaFast {
-        grouped_experts: true,
-        ..default
-    };
-    assert!(grouped.affine_kernels());
-    assert_eq!(d.expert_dispatch(1, true, grouped), Parts);
-    for rows in [2, 88, 256, 342, 1024] {
-        assert_eq!(d.expert_dispatch(rows, true, grouped), GroupedNax);
-        assert_eq!(d.expert_dispatch(rows, false, grouped), GroupedSeq);
-        for ragged in [wide, Dims { inter: 752, ..d }] {
-            assert_eq!(
-                ragged.expert_dispatch(rows, true, grouped),
-                ragged.expert_dispatch(rows, true, default)
-            );
+    for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
+        let grouped = OlalaFast {
+            grouped_experts: Some(precision),
+            ..default
+        };
+        assert!(grouped.affine_kernels());
+        assert_eq!(d.expert_dispatch(1, true, grouped), Parts);
+        for rows in [2, 88, 256, 342, 1024] {
+            assert_eq!(d.expert_dispatch(rows, true, grouped), GroupedNax);
+            assert_eq!(d.expert_dispatch(rows, false, grouped), GroupedSeq);
+            for ragged in [wide, Dims { inter: 752, ..d }] {
+                assert_eq!(
+                    ragged.expert_dispatch(rows, true, grouped),
+                    ragged.expert_dispatch(rows, true, default)
+                );
+            }
         }
     }
     // At most one partial tile per expert, even under extreme imbalance.

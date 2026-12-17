@@ -13,6 +13,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("decision_dense_bf16_gemm_rounds_activation_once", "na"),
     ("dense_bf16_prefill_kill_switch_selects_qmv", "na"),
     ("dense_bf16_pair_gemm_matches_f32", "na"),
+    ("olala_linear_precision_synthetic", "na"),
     ("dense_bf16_fused_mlp_matches_x1", "na"),
     ("dense_bf16_prefill_x1_scope_rounds_activation_once", "na"),
     ("dense_bf16_prefill_x1_kill_switch_selects_hi_lo", "na"),

@@ -6,7 +6,7 @@
 
 X includes precise tiled prefill and online decode attention. Both fresh
 and resumed cases must match the frozen arm and its dispatch counters.
-Use a separate output directory per arm. X1, X2, X3, Xa and Xd are pilot-only.
+Use a separate output directory per arm. Only E and X are allowed on sealed manifests.
 """
 
 import argparse

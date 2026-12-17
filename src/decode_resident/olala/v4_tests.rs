@@ -30,10 +30,15 @@ fn validate_levers(list: &str, fast: OlalaFast) -> TestResult {
         let bundled = names.contains("reductions")
             && matches!(name.as_str(), "geodesic" | "router" | "experts");
         let requested = bundled || names.contains(name.as_str());
-        let matches = if name == "attention_tiled" {
-            fast.attention_tiled == requested.then_some(TiledPrecision::Precise)
-        } else {
-            value.as_bool() == Some(requested)
+        let matches = match name.as_str() {
+            "attention_tiled" => {
+                fast.attention_tiled == requested.then_some(TiledPrecision::Precise)
+            }
+            // Both variants are valid on the pilot. The judge checks the
+            // serialized precision and observed products against the arm.
+            "linear" => fast.linear.is_some() == requested,
+            "grouped_experts" => fast.grouped_experts.is_some() == requested,
+            _ => value.as_bool() == Some(requested),
         };
         if !matches {
             return Err(format!("Olala lever override: {list:?} resolved to {fast:?}").into());
@@ -62,17 +67,19 @@ fn configuration() -> TestResult<Arm> {
     Ok(Arm { list, fast, chunk })
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
-struct Dispatches {
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub(super) struct Dispatches {
     linear_nax: usize,
+    linear_precise: usize,
     tiled_scan: usize,
     grouped_products: usize,
+    grouped_precise: usize,
     tiled_attention_steel: usize,
     tiled_attention_nax: usize,
 }
 
 impl Dispatches {
-    fn snapshot(session: &OlalaSession) -> Self {
+    pub(super) fn snapshot(session: &OlalaSession) -> Self {
         let blocks = &session.blocks;
         // A single prompt can use both backends when the KV ring wraps.
         let (tiled_attention_steel, tiled_attention_nax) = blocks
@@ -85,18 +92,22 @@ impl Dispatches {
         // The optional tiled and grouped kernels own their session counters.
         Self {
             linear_nax: blocks.v.executor.linear_by_quant_shape_dispatches(),
+            linear_precise: blocks.v.executor.linear_precise_dispatches(),
             tiled_scan: blocks.m.tiled_dispatches,
             grouped_products: blocks.moe.grouped_products.get(),
+            grouped_precise: blocks.moe.grouped_precise.get(),
             tiled_attention_steel,
             tiled_attention_nax,
         }
     }
 
-    fn since(self, before: Self) -> Self {
+    pub(super) fn since(self, before: Self) -> Self {
         Self {
             linear_nax: self.linear_nax - before.linear_nax,
+            linear_precise: self.linear_precise - before.linear_precise,
             tiled_scan: self.tiled_scan - before.tiled_scan,
             grouped_products: self.grouped_products - before.grouped_products,
+            grouped_precise: self.grouped_precise - before.grouped_precise,
             tiled_attention_steel: self.tiled_attention_steel - before.tiled_attention_steel,
             tiled_attention_nax: self.tiled_attention_nax - before.tiled_attention_nax,
         }
@@ -250,20 +261,29 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
     let mut seen = Vec::new();
     let mut counts = Dispatches {
         linear_nax: 17,
+        linear_precise: 8,
         tiled_scan: 3,
         grouped_products: 6,
+        grouped_precise: 4,
         tiled_attention_steel: 5,
         tiled_attention_nax: 11,
     };
     let arm = Arm {
         list: X.into(),
-        fast: OlalaFast::resolve(false, Some(X), OlalaFast::EXACT),
+        fast: OlalaFast {
+            linear: Some(TiledPrecision::Precise),
+            grouped_experts: Some(TiledPrecision::Precise),
+            ..OlalaFast::resolve(false, Some(X), OlalaFast::EXACT)
+        },
         chunk: 256,
     };
+    validate_levers(X, arm.fast)?;
     let meta = replay(&case, &mut dump, &arm, counts, |ids| {
         seen.extend_from_slice(ids);
-        counts.linear_nax += ids.len();
         if ids.len() > 1 {
+            counts.linear_nax += ids.len();
+            counts.linear_precise += ids.len();
+            counts.grouped_precise += 2;
             counts.tiled_scan += 1;
             counts.grouped_products += 2;
             counts.tiled_attention_steel += 2;
@@ -280,13 +300,15 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
     assert_eq!(meta["fast"], X);
     assert_eq!(meta["resolved"]["attention_tiled"], "precise");
     assert_eq!(meta["resolved"]["reductions"], false);
+    assert_eq!(meta["resolved"]["linear"], "precise");
+    assert_eq!(meta["resolved"]["grouped_experts"], "precise");
     assert_eq!(
         meta["dispatches"],
-        json!({"linear_nax":4,"tiled_scan":1,"grouped_products":2,
+        json!({"linear_nax":2,"linear_precise":2,"tiled_scan":1,"grouped_products":2,"grouped_precise":2,
                "tiled_attention_steel":2,"tiled_attention_nax":5})
     );
     assert_eq!(meta["prefill_dispatches"]["linear_nax"], 2);
-    assert_eq!(meta["decode_dispatches"]["linear_nax"], 2);
+    assert_eq!(meta["decode_dispatches"]["linear_nax"], 0);
     assert_eq!(meta["decode_dispatches"]["grouped_products"], 0);
     for name in ["tiled_attention_steel", "tiled_attention_nax"] {
         assert_eq!(meta["prefill_dispatches"][name], meta["dispatches"][name]);

@@ -587,6 +587,10 @@ fn olala_projection_routing_golden_real() -> Result<()> {
         OlalaFast::EXACT,
         OlalaFast::DEFAULT,
         OlalaFast::DEFAULT_LINEAR,
+        OlalaFast {
+            linear: Some(super::TiledPrecision::Precise),
+            ..OlalaFast::DEFAULT
+        },
         OlalaFast::ALL,
     ] {
         let mut gpu = OlalaSession::with_chunk(
@@ -598,7 +602,7 @@ fn olala_projection_routing_golden_real() -> Result<()> {
         )?;
         let available = gpu.blocks.v.executor.linear_nax_test_pipelines_available();
         for rows in [256, 33, 31, 1] {
-            let nax = mode.linear && rows >= 32 && available;
+            let nax = mode.linear.is_some() && rows >= 32 && available;
             let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
             let paths = crate::metal_backend::capture_dispatch_paths(|| {
                 gpu.next_token(&vec![0; rows], None).map(drop)
@@ -630,7 +634,9 @@ fn olala_projection_routing_golden_real() -> Result<()> {
                     (aligned, 1536, 1536),
                     (aligned, 1536, 1536),
                 ] {
-                    let kernel = if nax {
+                    let kernel = if nax && mode.linear == Some(super::TiledPrecision::Precise) {
+                        "gemm_nax_bf16_nt_tiled_x2"
+                    } else if nax {
                         let cast = format!("f32_to_bf16 M={} N=1 K=0", rows * k);
                         assert_eq!(paths.next(), Some(&cast), "{mode:?} layer {layer}");
                         "gemm_nax_bf16_nt"

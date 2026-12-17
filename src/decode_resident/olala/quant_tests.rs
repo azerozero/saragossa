@@ -159,7 +159,7 @@ fn olala_linear_ragged_tiles_synthetic() -> crate::Result<()> {
                 [rows, k],
                 &weight,
                 &out,
-                Some(64),
+                Some((super::TiledPrecision::Fast, 64)),
             )?;
             guard.end();
             commit_and_wait(cb)?;

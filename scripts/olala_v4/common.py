@@ -36,13 +36,23 @@ def _without(*removed):
 
 
 # Only E and X are preregistered by build_v4. Preserve X's order in dump identities.
-DEV_ARMS = {
+LEGACY_DEV_ARMS = {
     "X1": _without("linear"),
     "X2": _without("linear", "grouped_experts"),
     "X3": _without("linear", "grouped_experts", "scan"),
     "Xa": _without("attention_tiled"),
     "Xd": _without("geodesic", "router", "experts"),
 }
+# Restore either GEMM on top of X2, then both. Precision is independent
+# of the lever list, so Xp shares X's list and X1p shares X1's list.
+DEV_ARMS = {
+    **LEGACY_DEV_ARMS,
+    "Xp": ARMS["X"],
+    "X1p": LEGACY_DEV_ARMS["X1"],       # X2 + precise grouped experts
+    "X2p": _without("grouped_experts"),  # X2 + precise linear
+}
+PRECISE_ARMS = {"Xp", "X1p", "X2p"}
+GEMM_LEVERS = ("linear", "grouped_experts")
 DRAWS = 10_000
 BOOT_SEED = 20261213
 EXCESS = math.log(1.001)
@@ -164,7 +174,7 @@ def protocol(*, legacy_pilot=False):
 def manifest(root):
     path = root / "manifest.json"
     m = unseal(path)
-    legacy = m["split"] == "pilot" and m["arms"] == ARMS | DEV_ARMS
+    legacy = m["split"] == "pilot" and m["arms"] == ARMS | LEGACY_DEV_ARMS
     require(m["format"] == "olala-v4" and m["revision"] == REVISION and
             m["vocab"] == VOCAB and (m["arms"] == ARMS or legacy) and m["pins"] == PINS and
             m["protocol"] == protocol(legacy_pilot=legacy), "wrong v4 model, lever set or protocol")
@@ -204,10 +214,19 @@ def arm_levers(arm, split):
     return DEV_ARMS[arm]
 
 
+def gemm_modes(arm, enabled):
+    mode = "precise" if arm in PRECISE_ARMS else "fast"
+    return {name: mode if name in enabled else None for name in GEMM_LEVERS}
+
+
 def arm_env(arm, split="sealed"):
     fast = arm_levers(arm, split)
     env = {k: v for k, v in os.environ.items() if not k.startswith("SARAGOSSA_")}
-    if "attention_tiled" in fast.split(","):
+    enabled = fast.split(",")
+    for lever, mode in gemm_modes(arm, enabled).items():
+        if mode:
+            env["SARAGOSSA_OLALA_FAST_" + lever.upper()] = mode
+    if "attention_tiled" in enabled:
         env["SARAGOSSA_OLALA_FAST_ATTENTION_TILED"] = "precise"
     return dict(env, SARAGOSSA_OLALA_FAST=fast, SARAGOSSA_OLALA_QUANT="0",
                 SARAGOSSA_OLALA_EXACT="0", SARAGOSSA_OLALA_PREFILL_CHUNK="256")

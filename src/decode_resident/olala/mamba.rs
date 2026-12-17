@@ -692,7 +692,7 @@ pub(crate) struct OlalaMambaMetal {
     scratch: Scratch,
     /// Maximum tokens per pass.
     rows: usize,
-    fast_linear: bool,
+    fast_linear: Option<super::TiledPrecision>,
     /// MIMO output reduced per simdgroup instead of by the exact kernel.
     simd: bool,
     #[cfg(test)]
@@ -1031,7 +1031,7 @@ impl OlalaMambaMetal {
             [rows, lay.hidden],
             &state.proj,
             &scratch.proj,
-            self.fast_linear.then_some(self.rows),
+            self.fast_linear.map(|p| (p, self.rows)),
         )?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
@@ -1187,7 +1187,7 @@ impl OlalaMambaMetal {
             [rows, lay.inner()],
             &state.mixer_proj,
             y,
-            self.fast_linear.then_some(self.rows),
+            self.fast_linear.map(|p| (p, self.rows)),
         )?;
         state.pos += rows;
         Ok(())

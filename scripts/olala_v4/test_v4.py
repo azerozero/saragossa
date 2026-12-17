@@ -311,7 +311,8 @@ class Pipeline(unittest.TestCase):
                 c.manifest(self.args.out)
         removed = {"X1": {"linear"}, "X2": {"linear", "grouped_experts"},
                    "X3": {"linear", "grouped_experts", "scan"}, "Xa": {"attention_tiled"},
-                   "Xd": {"geodesic", "router", "experts"}}
+                   "Xd": {"geodesic", "router", "experts"},
+                   "Xp": set(), "X1p": {"linear"}, "X2p": {"grouped_experts"}}
         self.assertEqual(set(c.DEV_ARMS), set(removed))
         switch = "SARAGOSSA_OLALA_FAST_ATTENTION_TILED"
         for arm, disabled in removed.items():
@@ -320,6 +321,10 @@ class Pipeline(unittest.TestCase):
                 self.assertEqual(env["SARAGOSSA_OLALA_FAST"].split(","),
                                  [s for s in c.ARMS["X"].split(",") if s not in disabled])
                 self.assertEqual(env.get(switch), None if arm == "Xa" else "precise")
+                for name in ("linear", "grouped_experts"):
+                    expected = "precise" if arm.endswith("p") else "fast"
+                    self.assertEqual(env.get("SARAGOSSA_OLALA_FAST_" + name.upper()),
+                                     None if name in disabled else expected)
 
     def test_sealed_rejects_ablations_before_replay_or_judging(self):
         # Keep all 256 hold-out prompts and shorten only their token sequences.
@@ -378,12 +383,16 @@ class Pipeline(unittest.TestCase):
             name = Path(env["SARAGOSSA_OLALA_DIAG_IDS"]).parent.name
             raw = (truth / name / export.TORCH_FILE).read_bytes()
             fast = env["SARAGOSSA_OLALA_FAST"]
-            if fast == c.DEV_ARMS["X1"]:
+            if fast == c.DEV_ARMS["X1"] and env["SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS"] == "fast":
                 raw = np.frombuffer(raw, dtype="<f4")[::-1].tobytes()
             (folder / judge.METAL_FILE).write_bytes(raw)
             flags = {s: s in fast.split(",") for s in c.ARMS["X"].split(",")}
             flags["attention_tiled"] = env.get("SARAGOSSA_OLALA_FAST_ATTENTION_TILED")
-            counter = dict(linear_nax=4 if flags["linear"] else 0,
+            for lever in ("linear", "grouped_experts"):
+                flags[lever] = env.get("SARAGOSSA_OLALA_FAST_" + lever.upper())
+            counter = dict(linear_nax=216 if flags["linear"] else 0,
+                           linear_precise=216 if flags["linear"] == "precise" else 0,
+                           grouped_precise=72 if flags["grouped_experts"] == "precise" else 0,
                            tiled_scan=29 if flags["scan"] else 0,
                            grouped_products=72 if flags["grouped_experts"] else 0,
                            tiled_attention_steel=0,
@@ -430,8 +439,25 @@ class Pipeline(unittest.TestCase):
             judge.judge(args)
         self.assertEqual(c.unseal(args.report), report)
 
+    def test_precise_replay_rejects_missing_mixed_or_fast_products(self):
+        args = self.synthetic_replays("E", "Xp")
+        side = next(args.candidate.glob("*/metal-tf-logits.f32.json"))
+        meta = c.parse(side.read_bytes())
+        for lever, total, counter in (("linear", "linear_nax", "linear_precise"),
+                                      ("grouped_experts", "grouped_products", "grouped_precise")):
+            for counts in ({counter: 0}, {total: 0, counter: 0}, {counter: True}):
+                altered = dict(meta["dispatches"], **counts)
+                side.write_bytes(c.encoded(dict(meta, dispatches=altered, prefill_dispatches=altered)))
+                with self.assertRaisesRegex(ValueError, "Rerun the Xp replay"):
+                    judge.judge(args)
+            for value in (True, "fast", None):
+                resolved = dict(meta["resolved"], **{lever: value})
+                side.write_bytes(c.encoded(dict(meta, resolved=resolved)))
+                with self.assertRaisesRegex(ValueError, "lever mismatch"):
+                    judge.judge(args)
+
     def test_legacy_pilot_resume_and_strict_identity(self):
-        legacy = dict(self.m, arms=c.ARMS | c.DEV_ARMS, protocol=c.protocol(legacy_pilot=True))
+        legacy = dict(self.m, arms=c.ARMS | c.LEGACY_DEV_ARMS, protocol=c.protocol(legacy_pilot=True))
         self.assertEqual(c.digest(c.encoded(legacy["protocol"])),
                          "c303ab65a9309225bebfa7cd3b19c6d92d22b1b72bdac33ef71871c08097470a")
         for i, change in enumerate((dict(split="sealed"), dict(arms=c.ARMS),
@@ -447,6 +473,15 @@ class Pipeline(unittest.TestCase):
         self.m = legacy
         self.key = c.seal(self.args.out / "manifest.json", legacy)
         args = self.synthetic_replays("E", "X2")
+        for root in (args.exact, args.candidate):
+            for side in root.glob("*/metal-tf-logits.f32.json"):
+                meta = c.parse(side.read_bytes())
+                for lever in ("linear", "grouped_experts"):
+                    meta["resolved"][lever] = bool(meta["resolved"][lever])
+                for phase in ("dispatches", "prefill_dispatches", "decode_dispatches"):
+                    for counter in ("linear_precise", "grouped_precise"):
+                        del meta[phase][counter]
+                side.write_bytes(c.encoded(meta))
         resume = SimpleNamespace(corpus=args.corpus, truth=args.truth, binary=self.args.replay_bin,
                                  model=self.root, arm="X2", out=args.candidate)
         with patch.object(replay, "verify_model"), patch.object(replay.subprocess, "run") as run:
