@@ -2763,7 +2763,7 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Forced Olala levers (`weights,attention,reductions,reorg,linear,geodesic,router,experts`).
+/// Forced Olala levers (`weights,attention,reductions,reorg,linear,scan,geodesic,router,experts`).
 /// An empty list disables all levers. An unset list selects the session default.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_levers() -> Option<&'static str> {
@@ -2785,6 +2785,13 @@ pub(crate) fn olala_fast_linear() -> bool {
 pub(crate) fn olala_fast_attention() -> bool {
     static ATTENTION: OnceLock<bool> = OnceLock::new();
     *ATTENTION.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false))
+}
+
+/// Tiled rank-4 Mamba prefill, unless exact.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_scan() -> bool {
+    static SCAN: OnceLock<bool> = OnceLock::new();
+    *SCAN.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_SCAN", false))
 }
 
 /// Compensated single-row geodesic reductions, unless exact.
