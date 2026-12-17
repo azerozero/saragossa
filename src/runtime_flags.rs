@@ -2798,9 +2798,10 @@ pub(crate) enum TiledPrecision {
 
 #[cfg(gpu_metal)]
 impl TiledPrecision {
-    /// Keep the original shorthand until the 4096-row V.2 timing clears
-    /// the 2x gate. The lever itself remains off by default.
-    pub(crate) const DEFAULT: Self = Self::Fast;
+    /// Precise costs 1.2x fast on V.2 at 4096 rows (50 vs 42 ms) and keeps
+    /// the KL smoke mean at or below 3.8e-4, against 1.0e-2 for fast.
+    /// The lever itself remains off by default.
+    pub(crate) const DEFAULT: Self = Self::Precise;
 
     fn parse(value: &str) -> Option<Self> {
         let value = value.trim();

@@ -3,8 +3,9 @@
 Tiled attention stays opt-in. Set `SARAGOSSA_OLALA_FAST_ATTENTION_TILED`
 to `precise` for split softmax weights or `fast` for the original NAX product.
 The boolean shorthand `1` and the `attention_tiled` entry in
-`SARAGOSSA_OLALA_FAST` select `TiledPrecision::DEFAULT`, currently `Fast`
-pending GPU timing. An explicit variant overrides the list entry.
+`SARAGOSSA_OLALA_FAST` select `TiledPrecision::DEFAULT`, which is `Precise`:
+on the reference M5, V.2 at 4096 rows costs 50 ms against 42 ms for `fast`, and
+the KL smoke mean drops from 1.0e-2 to at most 3.8e-4. An explicit variant overrides the list entry.
 `SARAGOSSA_OLALA_EXACT=1` disables both. Single rows still follow the
 independent online attention switch. A wrapped KV span, d16 or unavailable
 NAX uses the same f32 Steel kernel for both variants.
