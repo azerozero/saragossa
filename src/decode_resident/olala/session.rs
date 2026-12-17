@@ -161,7 +161,7 @@ impl OlalaSession {
         guard
             .check_allocation(crate::qwen_loader::olala::resident_bytes_with(
                 ckpt,
-                fast.weights && fast.reorg && !fast.reductions,
+                fast.affine_kernels(),
             ))
             .map_err(InferError::MemoryGuard)?;
         let c = &ckpt.config;
