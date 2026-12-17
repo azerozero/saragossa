@@ -1080,12 +1080,78 @@ fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
     }
 }
 
+/// Olala-v1.0-mini-7A1B (94836be2) config, llamacpp_greedy4/greedy.json
+/// and model.safetensors. Check the two small files before the weights.
+const BF16_INPUTS_SHA256: [&str; 3] = [
+    "f2668c0a369eeb2285e21edb46dd6307c32d55aaaefa985a1abf0eeb73dbd8e3",
+    "0d5f102c5d60756a3c0d9b42a66be1c1c7828d4cfdbdff660422d825d186d30b",
+    "99a208e1b45a4677ac1ce2eeaeb45150aa3c28aac173df3d22dc7985e9356442",
+];
+
+fn bits_inputs_match(
+    dir: &std::path::Path,
+    greedy: &std::path::Path,
+    expected: [&str; 3],
+) -> std::io::Result<bool> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let paths = [
+        dir.join("config.json"),
+        greedy.to_owned(),
+        dir.join("model.safetensors"),
+    ];
+    let mut buffer = vec![0; 1 << 20];
+    for (path, want) in paths.into_iter().zip(expected) {
+        let mut file = std::fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        if crate::hex(hash.finalize()) != want {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn olala_bits_fingerprint_requires_reference_inputs() -> std::io::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.json");
+    let greedy = dir.path().join("greedy.json");
+    let weights = dir.path().join("model.safetensors");
+    let inputs = [
+        (&config, "config"),
+        (&greedy, "greedy"),
+        (&weights, "weights"),
+    ];
+    let hashes = inputs.map(|(_, data)| crate::hex(Sha256::digest(data)));
+    let matches = || bits_inputs_match(dir.path(), &greedy, hashes.each_ref().map(String::as_str));
+    for (path, data) in inputs {
+        std::fs::write(path, data)?;
+    }
+    assert!(matches()?);
+    for (path, data) in inputs {
+        std::fs::write(path, "changed")?;
+        assert!(!matches()?, "{data} changed");
+        std::fs::write(path, data)?;
+    }
+    Ok(())
+}
+
 /// Keep the historical logits and state fingerprint, and check every
 /// layer's expert IDs, weights and margins separately. Replay the former
 /// grouped default on the same 256 + 256 + 88 rows and eight decode calls.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; fingerprint"]
-fn olala_session_bits_digest_real() {
+fn olala_session_bits_digest_real() -> std::io::Result<()> {
     use std::hash::{Hash, Hasher};
     fn fingerprint(value: &impl Hash) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1141,20 +1207,30 @@ fn olala_session_bits_digest_real() {
     // order differs, the observed identity likely comes from the
     // Metal compiler's reassociation. This assertion guards it.
     let (_, _, exact, exact_routes) = digests[0];
-    // Both paths share the differential gate. Catch common drift on the
-    // reference GPU with the original bf16 checkpoint and greedy fixture.
+    for (name, chunk, digest, routes) in digests {
+        assert_eq!(digest, exact, "{name}, chunks {chunk}: logits or states");
+        assert_eq!(routes, exact_routes, "{name}, chunks {chunk}: routes");
+    }
+    // Both paths share the differential gate. Check for common drift only
+    // on the reference inputs. Avoid rereading 13 GB when the digest agrees.
+    const BF16_EXACT: u64 = 0xa69a_ce60_dacc_1a50;
     let checkpoint = reference.checkpoint();
     if crate::metal_backend::tests::bitwise_reference_gpu()
         && !checkpoint
             .tensor_shapes()
             .any(|(name, _)| checkpoint.is_quantized(name))
     {
-        assert_eq!(exact, 0xa69a_ce60_dacc_1a50, "bf16 exact fingerprint");
+        assert!(
+            exact == BF16_EXACT
+                || !bits_inputs_match(
+                    &env_dir("SARAGOSSA_OLALA_DIR"),
+                    &env_dir("SARAGOSSA_OLALA_GREEDY"),
+                    BF16_INPUTS_SHA256,
+                )?,
+            "bf16 exact fingerprint: {exact:016x}, expected {BF16_EXACT:016x}"
+        );
     }
-    for (name, chunk, digest, routes) in digests {
-        assert_eq!(digest, exact, "{name}, chunks {chunk}: logits or states");
-        assert_eq!(routes, exact_routes, "{name}, chunks {chunk}: routes");
-    }
+    Ok(())
 }
 
 /// Measurement without threshold: prefill then greedy decode after a context of 512
