@@ -351,13 +351,12 @@ impl MetalExecutor {
             0,
         ];
         match self
-            .select_resident_affine_matmul_kernel(
-                selection_batch,
-                in_dim,
-                full_out_dim,
-                group_size,
-                bits,
+            .select_affine_kernel(
+                LinearLayout::rhs_t(selection_batch, in_dim, full_out_dim),
+                AffinePrecision { bits, group_size },
+                LinearPolicy::affine(),
                 prefer_fast_affine,
+                None,
             )
             .with_offsets(packed_offset, scales_offset, biases_offset)
         {

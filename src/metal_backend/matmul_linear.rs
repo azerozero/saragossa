@@ -67,18 +67,15 @@ enum LinearNaxKind {
     F32,
 }
 
-fn linear_nax_shape(
-    approximate: bool,
-    strict: bool,
-    rows: usize,
-    input: usize,
-    output: usize,
-    kind: LinearNaxKind,
-) -> bool {
+fn linear_nax_shape(policy: LinearPolicy, layout: LinearLayout, kind: LinearNaxKind) -> bool {
+    let LinearLayout {
+        rows,
+        in_dim: input,
+        out_dim: output,
+    } = layout;
     // NOTE: K=320 is legal: the u8 loader consumes complete 64-column groups,
     // not 512-column qmv blocks. M tails are masked; keep N tiles whole for u8.
-    approximate
-        && !strict
+    policy == LinearPolicy::Fast
         && rows >= 32
         && input > 0
         && input.is_multiple_of(64)
@@ -192,11 +189,11 @@ impl MetalExecutor {
         &self,
         weight: &MetalLinearWeightBuffers,
         rows: usize,
-        approximate: bool,
+        policy: LinearPolicy,
     ) -> Option<LinearNaxKind> {
         // NOTE: Exit before inspecting weights or allocating scratch when the
         // caller keeps the exact policy (decode and verification never opt in).
-        if !approximate || verify_strict_active() {
+        if policy != LinearPolicy::Fast {
             return None;
         }
         if let Some(plan) = self.fast_u8_linear_plan(weight, rows) {
@@ -233,14 +230,12 @@ impl MetalExecutor {
             }
             _ => return None,
         };
-        if !linear_nax_shape(
-            approximate,
-            false,
+        let layout = LinearLayout::rhs_t(
             rows,
             self.linear_weight_in_dim(weight),
             self.linear_weight_out_dim(weight),
-            kind,
-        ) {
+        );
+        if !linear_nax_shape(policy, layout, kind) {
             return None;
         }
         self.linear_weight_span_fits(weight).then_some(kind)
@@ -322,7 +317,8 @@ impl MetalExecutor {
         approximate: bool,
         keys: &mut std::collections::HashSet<ScratchBufferKey>,
     ) {
-        let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, approximate) else {
+        let policy = LinearPolicy::projection(approximate);
+        let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, policy) else {
             return;
         };
         let input = self.linear_weight_in_dim(weight);
@@ -423,7 +419,8 @@ impl MetalExecutor {
         approximate: bool,
     ) -> Result<bool> {
         let (rows, in_dim) = (input.rows, input.in_dim);
-        let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, approximate) else {
+        let policy = LinearPolicy::projection(approximate);
+        let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, policy) else {
             return Ok(false);
         };
         let out_dim = self.linear_weight_out_dim(weight);
@@ -647,7 +644,7 @@ mod tests {
         };
         assert!(
             matches!(
-                executor.linear_by_quant_shape_kind(&valid, rows, true),
+                executor.linear_by_quant_shape_kind(&valid, rows, LinearPolicy::Fast),
                 Some(LinearNaxKind::U8Gs64 | LinearNaxKind::U8Tiled(_))
             ),
             "the valid control must be eligible"
@@ -820,8 +817,9 @@ mod tests {
         ] {
             for rows in [1, 2, 31, 32, 63, 1023, 1024, 1025] {
                 for (input, output) in [(10240, 320), (320, 10240), (10240, 4)] {
-                    assert!(!linear_nax_shape(false, false, rows, input, output, kind));
-                    assert!(!linear_nax_shape(true, true, rows, input, output, kind));
+                    let layout = LinearLayout::rhs_t(rows, input, output);
+                    assert!(!linear_nax_shape(LinearPolicy::Exact, layout, kind));
+                    assert!(!linear_nax_shape(LinearPolicy::Verify, layout, kind));
                 }
             }
         }
@@ -829,25 +827,24 @@ mod tests {
 
     #[test]
     fn linear_by_quant_shape_accepts_rank320_and_row_tails() {
+        let accepts = |rows, in_dim, out_dim, kind| {
+            linear_nax_shape(
+                LinearPolicy::Fast,
+                LinearLayout::rhs_t(rows, in_dim, out_dim),
+                kind,
+            )
+        };
         for rows in [32, 63, 65, 1023, 1024, 1025] {
             for (input, output) in [(10240, 320), (320, 10240), (2048, 12288), (4096, 2048)] {
-                assert!(linear_nax_shape(
-                    true,
-                    false,
-                    rows,
-                    input,
-                    output,
-                    LinearNaxKind::U8Gs64
-                ));
+                assert!(accepts(rows, input, output, LinearNaxKind::U8Gs64));
             }
-            assert!(linear_nax_shape(
-                true,
-                false,
-                rows,
-                10240,
-                4,
-                LinearNaxKind::F32
-            ));
+            assert!(accepts(rows, 10240, 4, LinearNaxKind::F32));
+            // Olala's ragged projections are legal for the dense kernel.
+            // Their caller keeps its own exact fallback until it opts in.
+            for output in [7344, 11908] {
+                assert!(accepts(rows, 2048, output, LinearNaxKind::Bf16));
+                assert!(!accepts(rows, 2048, output, LinearNaxKind::U8Gs64));
+            }
         }
         for (rows, input, output) in [
             (1, 320, 10240),
@@ -857,22 +854,8 @@ mod tests {
             (1024, 0, 64),
             (1024, 64, 0),
         ] {
-            assert!(!linear_nax_shape(
-                true,
-                false,
-                rows,
-                input,
-                output,
-                LinearNaxKind::U8Gs64
-            ));
+            assert!(!accepts(rows, input, output, LinearNaxKind::U8Gs64));
         }
-        assert!(!linear_nax_shape(
-            true,
-            false,
-            usize::MAX,
-            64,
-            64,
-            LinearNaxKind::Bf16
-        ));
+        assert!(!accepts(usize::MAX, 64, 64, LinearNaxKind::Bf16));
     }
 }
