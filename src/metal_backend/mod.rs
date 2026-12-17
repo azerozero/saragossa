@@ -93,6 +93,8 @@ mod moe_shared;
 mod moe_slot_order;
 pub(crate) mod mtp_control;
 mod mtp_seed;
+#[cfg(all(test, feature = "devtools"))]
+pub(crate) mod row_trace;
 mod shared_rows;
 pub(crate) use self::mtp_seed::{MtpPrefillSeed, MtpSeedStates, MtpSeedWeights};
 pub(crate) use self::shared_rows::{

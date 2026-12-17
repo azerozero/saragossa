@@ -706,6 +706,13 @@ impl MetalExecutor {
         }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
+        #[cfg(all(test, feature = "devtools"))]
+        crate::metal_backend::row_trace::experts(
+            self,
+            encoder,
+            &scratch,
+            (rows, expert_count, top_k, out_dim),
+        )?;
         self.encode_weighted_sum_add_grouped_topk_shared(
             encoder,
             &scratch.down,

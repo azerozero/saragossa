@@ -61,6 +61,15 @@ fn rank_logits(row: &[f32]) -> Result<Vec<usize>> {
     Ok(order)
 }
 
+/// Natural top-k and the first excluded expert on the captured GPU logits.
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+pub(crate) fn topk_boundary(row: &[f32], k: usize) -> Result<(Vec<u32>, usize, f32)> {
+    let order = rank_logits(row)?;
+    assert!(k > 0 && k < order.len());
+    let ids = order[..k].iter().map(|&id| id as u32).collect();
+    Ok((ids, order[k], row[order[k - 1]] - row[order[k]]))
+}
+
 /// MoE over `x` `[T, hidden]`; `expert(e)` returns the dequantized `(gate, up, down)`.
 pub(crate) fn moe(
     x: &Tensor,

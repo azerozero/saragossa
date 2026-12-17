@@ -23,3 +23,5 @@ mod tests;
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) use forward::dflash_capture_layers;
 pub use forward::{LayerOutput, QsaTrace, Qwen4ExpReference, DFLASH_TAP_LAYER_OFFSET};
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+pub(crate) use moe::topk_boundary;

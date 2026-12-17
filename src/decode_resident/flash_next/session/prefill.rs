@@ -25,6 +25,8 @@ use super::super::ple::{
 use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
+#[cfg(all(test, feature = "devtools"))]
+use crate::metal_backend::row_trace;
 use crate::metal_backend::{
     commit_and_wait_with, post_dispatch_barrier, with_fast_matmuls,
     MetalLinearAttnResidentPairWeights, MetalLinearWeightBuffers,
@@ -1004,6 +1006,17 @@ impl FlashNextSession {
                 fast,
                 norm_ready,
             )?;
+            #[cfg(all(test, feature = "devtools"))]
+            if row_trace::begin_layer(index) {
+                row_trace::save(
+                    &self.executor,
+                    encoders.at(Brick::Hc)?,
+                    &[
+                        ("input", &buffers.h[cur], rows * c.hc_width()),
+                        ("attention_hc", &buffers.x, rows * hidden),
+                    ],
+                )?;
+            }
             if let (Some(taps), Some(output)) = (&self.dflash_taps, &buffers.dflash_taps) {
                 if let Some(tap) = taps.layers.iter().position(|&layer| layer == index) {
                     let encoder = encoders.at(Brick::Hc)?;
@@ -1257,6 +1270,16 @@ impl FlashNextSession {
             };
             #[cfg(not(feature = "devtools"))]
             let encoder = encoders.at(Brick::Moe)?;
+            #[cfg(all(test, feature = "devtools"))]
+            row_trace::save(
+                &self.executor,
+                encoder,
+                &[
+                    ("attention", &buffers.branch, rows * hidden),
+                    ("attention_residual", &buffers.h[cur], rows * c.hc_width()),
+                    ("moe_hc", &buffers.x, rows * hidden),
+                ],
+            )?;
             if verify.is_none() && cooperative {
                 // Opt-in fast mode: grouped bf16 MoE, not exact (fails K2).
                 #[cfg(feature = "devtools")]
@@ -1305,6 +1328,17 @@ impl FlashNextSession {
                 .map(|next| &*next.attn_hc.norm);
             norm_ready = self.combine_rows(encoders, buffers, rows, cur, fast, next_norm)?;
             cur = 1 - cur;
+            #[cfg(all(test, feature = "devtools"))]
+            if row_trace::active() {
+                row_trace::save(
+                    &self.executor,
+                    encoders.at(Brick::Hc)?,
+                    &[
+                        ("combine", &buffers.branch, rows * hidden),
+                        ("residual", &buffers.h[cur], rows * c.hc_width()),
+                    ],
+                )?;
+            }
         }
         Ok(cur)
     }

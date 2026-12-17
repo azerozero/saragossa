@@ -162,6 +162,15 @@ impl Qwen4ExpReference {
         })
     }
 
+    /// Isolate the DFlash tap from earlier layers using the post-PLE GPU streams.
+    #[cfg(all(test, gpu_metal, feature = "devtools"))]
+    pub(crate) fn attention_hc_input(&self, layer: usize, h: &Tensor) -> Result<Tensor> {
+        let c = &self.ckpt.config;
+        let prefix = Qwen4ExpCheckpoint::layer_prefix(layer);
+        let hc = self.residual(&format!("{prefix}attn_hyper_connection."), false)?;
+        Ok(hc.mix(h, c.hc_count, c.hidden, c.rms_eps)?.input)
+    }
+
     fn deltanet(&self, prefix: &str, x: &Tensor) -> Result<Tensor> {
         let c = &self.ckpt.config;
         let l = format!("{prefix}linear_attn.");

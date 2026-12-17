@@ -887,6 +887,8 @@ impl MetalExecutor {
             experts,
             top_k,
         )?;
+        #[cfg(all(test, feature = "devtools"))]
+        row_trace::before_grouping(self, encoder, &scratch, total, experts)?;
         // Grouping GPU : zero/sentinel → histogram → scan offsets → build perm.
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "grouping/offsets")?;
@@ -1055,6 +1057,14 @@ impl MetalExecutor {
         }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
+        #[cfg(all(test, feature = "devtools"))]
+        row_trace::experts(self, encoder, &scratch, (rows, experts, top_k, out_dim))?;
+        #[cfg(all(test, feature = "devtools"))]
+        row_trace::save(
+            self,
+            encoder,
+            &[("perm", &perm, max_m), ("tiles", &tile_expert, max_tiles)],
+        )?;
         match residual {
             Some(r) => self.encode_weighted_sum_add_grouped_topk(
                 encoder,
