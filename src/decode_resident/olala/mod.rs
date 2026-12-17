@@ -17,6 +17,8 @@
 //! attention (`SARAGOSSA_OLALA_FAST_ATTENTION=1`), tiled multi-row attention
 //! (`SARAGOSSA_OLALA_FAST_ATTENTION_TILED=fast` or `precise`) and approximate NAX prefill
 //! projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`) remain opt-in.
+//! `SARAGOSSA_OLALA_FAST_SCAN=1` tiles the rank-4 Mamba prefill and
+//! changes only its output reductions. Decode keeps its selected kernel.
 //! The single-row MoE switches `SARAGOSSA_OLALA_FAST_GEODESIC`,
 //! `SARAGOSSA_OLALA_FAST_ROUTER` and `SARAGOSSA_OLALA_FAST_EXPERTS` isolate
 //! the two geodesics, gate logits and routed products respectively. Even
@@ -58,6 +60,8 @@ pub(crate) struct OlalaFast {
     pub(crate) attention: bool,
     /// Reuse K/V across rows of a query tile. Single rows still follow `attention`.
     pub(crate) attention_tiled: Option<TiledPrecision>,
+    /// Tiled rank-4 Mamba prefill with SIMD output dots.
+    pub(crate) scan: bool,
     /// Multi-row MoE tree sums and grouped experts, plus MIMO output.
     /// The `reductions` list entry also enables all three single-row levers.
     pub(crate) reductions: bool,
@@ -88,6 +92,7 @@ impl OlalaFast {
         linear: true,
         attention: true,
         attention_tiled: Some(TiledPrecision::DEFAULT),
+        scan: true,
         ..Self::REDUCTIONS
     };
     /// The original reductions bundle, including the Mamba and prefill paths.
@@ -115,6 +120,7 @@ impl OlalaFast {
         linear: false,
         attention: false,
         attention_tiled: None,
+        scan: false,
         reductions: false,
         geodesic: false,
         router: false,
@@ -142,6 +148,12 @@ impl OlalaFast {
         ..Self::DEFAULT
     };
 
+    #[cfg(test)]
+    const DEFAULT_SCAN: Self = Self {
+        scan: true,
+        ..Self::DEFAULT
+    };
+
     /// Packed experts have only exact-order, reorganized kernels.
     fn affine_kernels(self) -> bool {
         self.weights && self.reorg && !self.reductions && !self.experts
@@ -157,6 +169,7 @@ impl OlalaFast {
                 linear: flags::olala_fast_linear(),
                 attention: flags::olala_fast_attention(),
                 attention_tiled: flags::olala_fast_attention_tiled(),
+                scan: flags::olala_fast_scan(),
                 geodesic: flags::olala_fast_geodesic(),
                 router: flags::olala_fast_router(),
                 experts: flags::olala_fast_experts(),
@@ -178,6 +191,7 @@ impl OlalaFast {
                 linear: has("linear"),
                 attention: has("attention"),
                 attention_tiled: has("attention_tiled").then_some(TiledPrecision::DEFAULT),
+                scan: has("scan"),
                 reductions,
                 geodesic: reductions || has("geodesic"),
                 router: reductions || has("router"),
@@ -190,6 +204,7 @@ impl OlalaFast {
             linear: opt.linear || base.linear,
             attention: opt.attention || base.attention,
             attention_tiled: opt.attention_tiled.or(base.attention_tiled),
+            scan: opt.scan || base.scan,
             geodesic: opt.geodesic || base.geodesic,
             router: opt.router || base.router,
             experts: opt.experts || base.experts,
@@ -1371,7 +1386,7 @@ impl OlalaAttnMetal {
 fn olala_fast_levers_are_independent_and_exact_wins() {
     use OlalaFast as Fast;
 
-    let all = Some("weights, attention, attention_tiled, reductions, reorg, linear");
+    let all = Some("weights, attention, attention_tiled, reductions, reorg, linear, scan");
     assert_eq!(Fast::resolve(false, None, Fast::EXACT), Fast::DEFAULT);
     assert_eq!(Fast::resolve(false, Some(""), Fast::EXACT), Fast::EXACT);
     assert_eq!(Fast::resolve(false, all, Fast::EXACT), Fast::ALL);
@@ -1401,6 +1416,7 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
         ("linear", Fast::DEFAULT_LINEAR),
         ("attention", Fast::DEFAULT_ATTENTION),
         ("attention_tiled", Fast::DEFAULT_ATTENTION_TILED),
+        ("scan", Fast::DEFAULT_SCAN),
         (
             "geodesic",
             Fast {
