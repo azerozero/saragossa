@@ -117,6 +117,8 @@ use metal::{
 };
 
 use super::kernels::compile_kernels;
+#[cfg(test)]
+use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
     MetalLinearWeightBuffers,
@@ -733,6 +735,23 @@ struct Scratch {
     y: Buffer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttentionKernel {
+    SoftcapBf16,
+    SoftcapReorg,
+    Online,
+}
+
+fn attention_kernel(fast: OlalaFast, d: usize, group: usize) -> AttentionKernel {
+    if fast.attention && d.is_multiple_of(4) && group <= 32 && group * d <= 4096 {
+        AttentionKernel::Online
+    } else if fast.reorg && d <= 256 {
+        AttentionKernel::SoftcapReorg
+    } else {
+        AttentionKernel::SoftcapBf16
+    }
+}
+
 /// Olala V layers on Metal, for hybrid decode.
 pub(crate) struct OlalaAttnMetal {
     executor: MetalExecutor,
@@ -753,11 +772,7 @@ pub(crate) struct OlalaAttnMetal {
     gate_bias: f32,
     softmax_scale: f32,
     softcap: f32,
-    /// Online-softmax attention (`olala_attention_fast`) instead of
-    /// the exact sequential order.
-    fast_attention: bool,
-    /// Reorganized exact attention (`olala_attention_softcap_reorg`).
-    reorg_attention: bool,
+    attention: AttentionKernel,
     /// One entry per model layer, `Some` for the V layers.
     layers: Vec<Option<VLayer>>,
     scratch: Scratch,
@@ -1096,11 +1111,7 @@ impl OlalaAttnMetal {
             gate_bias: c.gate_bias,
             softmax_scale: c.softmax_scale,
             softcap: c.softcap,
-            fast_attention: fast.attention
-                && layout.d % 4 == 0
-                && layout.group() <= 32
-                && layout.group() * layout.d <= 4096,
-            reorg_attention: fast.reorg && layout.d <= 256,
+            attention: attention_kernel(fast, layout.d, layout.group()),
             layers,
             scratch,
         })
@@ -1189,7 +1200,15 @@ impl OlalaAttnMetal {
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
         let y = self.scratch.y.clone();
-        self.encode(encoder, layer, &x_buf, &y, 1)?;
+        self.encode(
+            encoder,
+            layer,
+            &x_buf,
+            &y,
+            1,
+            #[cfg(test)]
+            None,
+        )?;
         guard.end();
         commit_and_wait(&command_buffer)?;
         read_f32_buffer(&y, self.layout.hidden)
@@ -1204,13 +1223,15 @@ impl OlalaAttnMetal {
     ///
     /// Returns an error if `layer` is not a V layer, if `rows` exceeds
     /// the capacity, on a position outside u32 or on encoding.
-    pub(super) fn encode(
+    #[cfg_attr(not(test), allow(clippy::needless_lifetimes))]
+    pub(super) fn encode<'a>(
         &mut self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'a ComputeCommandEncoderRef,
         layer: usize,
         x_buf: &Buffer,
         y: &Buffer,
         rows: usize,
+        #[cfg(test)] mut stages: Option<&mut EncoderStageHook<'a, '_>>,
     ) -> Result<()> {
         let lay = self.layout;
         let (window, ring) = (self.window, self.ring);
@@ -1249,6 +1270,8 @@ impl OlalaAttnMetal {
             &state.proj,
             &scratch.proj,
         )?;
+        #[cfg(test)]
+        let encoder = at_encoder_stage(encoder, &mut stages, "V.1 prep")?;
         encoder.set_compute_pipeline_state(&kernels.q_prep);
         bind(
             encoder,
@@ -1315,7 +1338,9 @@ impl OlalaAttnMetal {
             executor.encode_copy(encoder, &scratch.last, &state.prev, 2 * lay.kv * lay.d)?;
             post_dispatch_barrier(encoder);
         }
-        if self.fast_attention {
+        #[cfg(test)]
+        let encoder = at_encoder_stage(encoder, &mut stages, "V.2 attention")?;
+        if self.attention == AttentionKernel::Online {
             // A single token splits its visible positions into slices of at least
             // 64; a chunk has enough rows to fill the GPU.
             let splits = if rows == 1 {
@@ -1352,11 +1377,13 @@ impl OlalaAttnMetal {
                 dispatch(encoder, (lay.heads, rows), lay.d);
             }
         } else {
-            encoder.set_compute_pipeline_state(if self.reorg_attention {
-                &kernels.attention_reorg
-            } else {
-                &kernels.attention
-            });
+            encoder.set_compute_pipeline_state(
+                if self.attention == AttentionKernel::SoftcapReorg {
+                    &kernels.attention_reorg
+                } else {
+                    &kernels.attention
+                },
+            );
             bind(
                 encoder,
                 &[
@@ -1393,6 +1420,8 @@ impl OlalaAttnMetal {
                 t0 = t1;
             }
         }
+        #[cfg(test)]
+        let encoder = at_encoder_stage(encoder, &mut stages, "V.3 diff_gate")?;
         encoder.set_compute_pipeline_state(&kernels.diff_gate);
         bind(encoder, &[&scratch.ctx, &scratch.proj, &scratch.gated]);
         set_value(
@@ -1413,6 +1442,8 @@ impl OlalaAttnMetal {
             &[rows as u32, lay.stride as u32, (lay.heads * lay.d) as u32],
         );
         dispatch(encoder, ((rows * lay.gated()).div_ceil(256), 1), 256);
+        #[cfg(test)]
+        let encoder = at_encoder_stage(encoder, &mut stages, "V.4 out_proj")?;
         linear(
             executor,
             encoder,
@@ -1425,4 +1456,32 @@ impl OlalaAttnMetal {
         state.pos += rows;
         Ok(())
     }
+}
+
+#[test]
+fn olala_mixer_kernel_routing_golden() {
+    use AttentionKernel::{Online, SoftcapBf16, SoftcapReorg};
+    // Olala's Mamba state width and differential attention head geometry.
+    for (mode, scan, attention) in [
+        (OlalaFast::EXACT, ("olala_m_state", false), SoftcapBf16),
+        (
+            OlalaFast::DEFAULT,
+            ("olala_m_state_reorg", false),
+            SoftcapReorg,
+        ),
+        (OlalaFast::ALL, ("olala_m_state_fast", true), Online),
+    ] {
+        assert_eq!(mamba::scan_kernels(mode, 128), scan);
+        assert_eq!(attention_kernel(mode, 128, 4), attention);
+    }
+    // The mini fixture uses a non-SIMD scan. Unsupported shapes fall back.
+    assert_eq!(
+        mamba::scan_kernels(OlalaFast::ALL, 16),
+        ("olala_m_state_fast", false)
+    );
+    assert_eq!(
+        mamba::scan_kernels(OlalaFast::DEFAULT, 6),
+        ("olala_m_state", false)
+    );
+    assert_eq!(attention_kernel(OlalaFast::ALL, 256, 32), SoftcapReorg);
 }

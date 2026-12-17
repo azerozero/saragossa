@@ -58,10 +58,12 @@ mod buffers;
 mod byte_helpers;
 mod core;
 mod eligibility;
-#[cfg(feature = "devtools")]
+#[cfg(any(test, feature = "devtools"))]
 mod encoder_stage;
-#[cfg(feature = "devtools")]
+#[cfg(any(test, feature = "devtools"))]
 pub(crate) use encoder_stage::{at_encoder_stage, EncoderStageHook};
+#[cfg(test)]
+pub(crate) use encoder_stage::{capture_dispatch_paths, time_encoder_stages};
 mod flags;
 mod kernel_timing;
 mod lightbatch_duo;
