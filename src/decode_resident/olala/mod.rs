@@ -24,6 +24,9 @@
 //! the two geodesics, gate logits and routed products respectively. Even
 //! compensated sums change the f32 order and need Olala v4 qualification.
 //! The expert switch requires unpacked f32 or bf16 expert matrices.
+//! `SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS=1` independently enables grouped
+//! NAX prefill for bf16 experts. It rounds the latent and ReLU² activations
+//! to bf16 and keeps the weighted sum in f32.
 //!
 //! The M layers (Mamba-3 MIMO) go through [`mamba::OlalaMambaMetal`], the
 //! geodesics and the MoE through [`moe::OlalaMoeMetal`];
@@ -71,6 +74,8 @@ pub(crate) struct OlalaFast {
     pub(crate) router: bool,
     /// Single-row routed expert products and weighted output.
     pub(crate) experts: bool,
+    /// Multi-row bf16 routed experts on NAX.
+    pub(crate) grouped_experts: bool,
     /// Reorganizations bit-identical to the exact kernels: router logits
     /// spread over several threadgroups (sequential sum) and
     /// top-k by `simd_max`, single-row expert output with one thread per
@@ -93,6 +98,7 @@ impl OlalaFast {
         attention: true,
         attention_tiled: Some(TiledPrecision::DEFAULT),
         scan: true,
+        grouped_experts: true,
         ..Self::REDUCTIONS
     };
     /// The original reductions bundle, including the Mamba and prefill paths.
@@ -125,6 +131,7 @@ impl OlalaFast {
         geodesic: false,
         router: false,
         experts: false,
+        grouped_experts: false,
         reorg: false,
     };
 
@@ -173,6 +180,7 @@ impl OlalaFast {
                 geodesic: flags::olala_fast_geodesic(),
                 router: flags::olala_fast_router(),
                 experts: flags::olala_fast_experts(),
+                grouped_experts: flags::olala_fast_grouped_experts(),
                 ..Self::EXACT
             },
         )
@@ -196,6 +204,7 @@ impl OlalaFast {
                 geodesic: reductions || has("geodesic"),
                 router: reductions || has("router"),
                 experts: reductions || has("experts"),
+                grouped_experts: has("grouped_experts"),
             }
         } else {
             Self::DEFAULT
@@ -208,6 +217,7 @@ impl OlalaFast {
             geodesic: opt.geodesic || base.geodesic,
             router: opt.router || base.router,
             experts: opt.experts || base.experts,
+            grouped_experts: opt.grouped_experts || base.grouped_experts,
             ..base
         }
     }
@@ -1386,7 +1396,9 @@ impl OlalaAttnMetal {
 fn olala_fast_levers_are_independent_and_exact_wins() {
     use OlalaFast as Fast;
 
-    let all = Some("weights, attention, attention_tiled, reductions, reorg, linear, scan");
+    let all = Some(
+        "weights, attention, attention_tiled, reductions, reorg, linear, scan, grouped_experts",
+    );
     assert_eq!(Fast::resolve(false, None, Fast::EXACT), Fast::DEFAULT);
     assert_eq!(Fast::resolve(false, Some(""), Fast::EXACT), Fast::EXACT);
     assert_eq!(Fast::resolve(false, all, Fast::EXACT), Fast::ALL);
@@ -1417,6 +1429,13 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
         ("attention", Fast::DEFAULT_ATTENTION),
         ("attention_tiled", Fast::DEFAULT_ATTENTION_TILED),
         ("scan", Fast::DEFAULT_SCAN),
+        (
+            "grouped_experts",
+            Fast {
+                grouped_experts: true,
+                ..Fast::DEFAULT
+            },
+        ),
         (
             "geodesic",
             Fast {

@@ -2763,7 +2763,8 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Forced Olala levers (`weights,attention,attention_tiled,reductions,reorg,linear,scan,geodesic,router,experts`).
+/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`)
+/// and the legacy `reductions` bundle.
 /// An empty list disables all levers. An unset list selects the session default.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_levers() -> Option<&'static str> {
@@ -2866,6 +2867,13 @@ pub(crate) fn olala_fast_router() -> bool {
 pub(crate) fn olala_fast_experts() -> bool {
     static EXPERTS: OnceLock<bool> = OnceLock::new();
     *EXPERTS.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_EXPERTS", false))
+}
+
+/// Grouped NAX products for bf16 routed experts during prefill, unless exact.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_grouped_experts() -> bool {
+    static GROUPED_EXPERTS: OnceLock<bool> = OnceLock::new();
+    *GROUPED_EXPERTS.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS", false))
 }
 
 /// At most this many tokens per command buffer of the Olala prefill

@@ -1,8 +1,7 @@
-//! Routed MoE prefill through the ported `gather_qmm` kernel (quantized cooperative_tensor
-//! grouped `gemm_nax_coop_qb_grouped`, ~7.6× the qmv-gather). Sort+pad of the tokens by
-//! expert (16-aligned, on the CPU from a readback of the indices), ONE dispatch per
-//! projection reading the STACKED packed/scales/biases weight DIRECTLY (zero
-//! bf16 materialization). Opt-in `SARAGOSSA_RUST_MOE_COOP`.
+//! Grouped MoE prefill on NAX. The quantized SwiGLU path groups and pads
+//! slots on the GPU and reads packed weights directly (`SARAGOSSA_RUST_MOE_COOP`).
+//! The bf16 ReLU² pair consumes compact tiles from the Olala GPU prefix scan.
+//! Each projection takes one dispatch and shares the same slot permutation.
 
 use super::*;
 
@@ -98,6 +97,12 @@ fn check_coop_tiled_shape(bits: usize, max_m: usize, n: usize, k: usize) -> Resu
 }
 
 impl MetalExecutor {
+    /// Both halves must be available before the caller can switch from
+    /// slot-major f32 to expert-major bf16 hidden rows.
+    pub(crate) fn grouped_relu2_pipelines(&self) -> Option<&[ComputePipelineState; 2]> {
+        self.na_grouped_relu2.as_ref()
+    }
+
     /// Grouped GEMM + fused GATHER (gate/up): reads f32 `input[token]` via `perm`, no a_padded.
     #[expect(
         clippy::too_many_arguments,
