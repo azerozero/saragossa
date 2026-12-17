@@ -97,38 +97,15 @@ impl MetalExecutor {
                 *out_dim,
                 *rhs_in_dim,
             ),
-            MetalLinearWeightBuffers::AffineQuantized {
-                packed,
-                packed_offset,
-                scales,
-                scales_offset,
-                biases,
-                biases_offset,
-                out_dim,
-                in_dim: weight_in_dim,
-                packed_cols,
-                group_size,
-                bits,
-                groups,
-            } => self.encode_resident_affine_matmul(
+            MetalLinearWeightBuffers::AffineQuantized { .. } => self.encode_resident_affine_matmul(
                 encoder,
                 lhs_buffer,
-                packed,
-                *packed_offset,
-                scales,
-                *scales_offset,
-                biases,
-                *biases_offset,
-                output_buffer,
                 batch,
                 in_dim,
-                *out_dim,
-                *weight_in_dim,
-                *packed_cols,
-                *group_size,
-                *bits,
-                *groups,
+                weight,
+                output_buffer,
                 prefer_fast_affine,
+                0,
             ),
         }
     }
@@ -242,33 +219,68 @@ impl MetalExecutor {
         self.dispatch_qmv(encoder, &self.dense_matmul_rhs_t_f32, out_dim, batch)
     }
 
+    /// Project a resident affine weight. A single input row can request only
+    /// the suffix starting at `first_output`, written at offset zero. Keep the
+    /// original width for kernel selection, including width-sensitive QMV flags.
     #[inline]
-    fn encode_resident_affine_matmul(
+    pub(crate) fn encode_resident_affine_matmul(
         &self,
         encoder: &ComputeCommandEncoderRef,
         lhs_buffer: &BufferRef,
-        packed: &BufferRef,
-        packed_offset: NSUInteger,
-        scales: &BufferRef,
-        scales_offset: NSUInteger,
-        biases: &BufferRef,
-        biases_offset: NSUInteger,
-        output_buffer: &BufferRef,
         batch: usize,
         in_dim: usize,
-        out_dim: usize,
-        weight_in_dim: usize,
-        packed_cols: usize,
-        group_size: usize,
-        bits: usize,
-        groups: usize,
+        weight: &MetalLinearWeightBuffers,
+        output_buffer: &BufferRef,
         prefer_fast_affine: bool,
+        first_output: usize,
     ) -> Result<usize> {
+        let MetalLinearWeightBuffers::AffineQuantized {
+            ref packed,
+            mut packed_offset,
+            ref scales,
+            mut scales_offset,
+            ref biases,
+            mut biases_offset,
+            out_dim,
+            in_dim: weight_in_dim,
+            packed_cols,
+            group_size,
+            bits,
+            groups,
+        } = *weight
+        else {
+            return Err(InferError::Dimension("expected an affine weight".into()));
+        };
         if in_dim != weight_in_dim {
             return Err(InferError::Dimension(format!(
                 "resolved quantized Metal matmul x=[{batch},{in_dim}] rhs=[{out_dim},{weight_in_dim}]"
             )));
         }
+        let full_out_dim = out_dim;
+        if first_output != 0 {
+            // Whole output tiles preserve lane assignment even for the
+            // 32-output QMV. Packed words are u32, scales and biases bf16.
+            if batch != 1
+                || first_output >= out_dim
+                || !first_output.is_multiple_of(32)
+                || !out_dim.is_multiple_of(32)
+            {
+                return Err(InferError::Dimension(format!(
+                    "invalid affine suffix {first_output}..{out_dim} for batch {batch}"
+                )));
+            }
+            let advance = |base: u64, stride: usize, bytes: usize| {
+                first_output
+                    .checked_mul(stride)
+                    .and_then(|n| n.checked_mul(bytes))
+                    .and_then(|n| base.checked_add(n as u64))
+                    .ok_or_else(|| InferError::Dimension("affine suffix offset overflow".into()))
+            };
+            packed_offset = advance(packed_offset, packed_cols, std::mem::size_of::<u32>())?;
+            scales_offset = advance(scales_offset, groups, std::mem::size_of::<u16>())?;
+            biases_offset = advance(biases_offset, groups, std::mem::size_of::<u16>())?;
+        }
+        let out_dim = full_out_dim - first_output;
         let dims = [
             checked_u32(batch, "batch")?,
             checked_u32(out_dim, "out_dim")?,
@@ -285,7 +297,7 @@ impl MetalExecutor {
             .select_resident_affine_matmul_kernel(
                 batch,
                 in_dim,
-                out_dim,
+                full_out_dim,
                 group_size,
                 bits,
                 prefer_fast_affine,

@@ -261,6 +261,49 @@ fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
     Ok(())
 }
 
+/// The MTP indexer needs only the key at the end of its fused projection.
+/// Start with nonzero offsets so replacing an existing view is detectable.
+#[test]
+#[ignore = "Metal device required; no model"]
+fn affine_qmv_suffix_matches_full_projection_bitwise() -> Result<()> {
+    let metal = MetalExecutor::new()?;
+    let _reset = OffsetKernelGuard;
+    let (n, k, first) = (640, 2048, 512);
+    let lhs = metal.upload_f32_buffer(
+        &(0..k)
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.03125)
+            .collect::<Vec<_>>(),
+        "suffix_lhs",
+    )?;
+    let sentinel = -12345.0_f32;
+    for (kernel, weight) in [
+        (AffineMatmulKernel::FastQmvU8, test_affine_varied_u8(n, k)?),
+        (AffineMatmulKernel::FastQmvU4, test_affine_varied(n, k)?),
+        (AffineMatmulKernel::Fallback, test_affine_varied_u8(n, k)?),
+    ] {
+        super::matmul_select::OFFSET_TEST_KERNEL.with(|value| value.set(Some(kernel)));
+        let (full, _) = offset_dispatch(&metal, &weight, 1, true)?;
+        let shifted = offset_weight(&metal, &weight, [64, 128, 192], 0x7fc1)?;
+        let buffers = metal.resolve_linear_weight_buffers(
+            &LinearWeight::AffineQuantized(shifted),
+            "suffix_weight",
+        )?;
+        let output = metal.upload_f32_buffer(&vec![sentinel; n], "suffix_output")?;
+        let cb = metal.queue.new_command_buffer();
+        let encoder = cb.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(encoder);
+        let written = metal
+            .encode_resident_affine_matmul(encoder, &lhs, 1, k, &buffers, &output, true, first)?;
+        guard.end();
+        commit_and_wait(cb)?;
+        assert_eq!(written, n - first);
+        let got = super::byte_helpers::read_u32_buffer(&output, n)?;
+        assert_eq!(got[..written], full[first..], "{kernel:?}");
+        assert!(got[written..].iter().all(|&v| v == sentinel.to_bits()));
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "Metal device required; real selection with no override"]
 fn affine_offsets_natural_selection_and_standalone() -> Result<()> {

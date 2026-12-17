@@ -183,6 +183,65 @@ pub(crate) fn encode_qsa(
     encode_qsa_output(executor, encoder, weights, dims, &scratch.gated, 1, out)
 }
 
+/// Append the history of one independent MTP seed row. Both writes use
+/// the same single-row kernels and absolute position as full attention.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Metal encoding: explicit KV and indexer state, weights and scratch"
+)]
+pub(super) fn encode_qsa_seed(
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    kv: &mut FullAttentionMetalState,
+    weights: &QsaLayerWeights,
+    scratch: &QsaScratch,
+    dims: QsaDecodeDims,
+    state: &IndexerState,
+    index_scratch: &IndexerScratch,
+    idx: IndexerDims,
+    position: usize,
+    x: &BufferRef,
+) -> Result<()> {
+    let indexer = weights
+        .indexer
+        .as_ref()
+        .ok_or_else(|| InferError::Config("MTP seed: QSA indexer missing".into()))?;
+    for (weight, target) in [
+        (&weights.k_proj, &scratch.k_raw),
+        (&weights.v_proj, &scratch.v),
+    ] {
+        executor.encode_matmul_weight_buffers(encoder, x, 1, dims.hidden, weight, target, true)?;
+    }
+    // The indexer stacks its queries before the raw key. Project just the
+    // key into the start of qk, keeping the full projection's reduction order.
+    executor.encode_resident_affine_matmul(
+        encoder,
+        x,
+        1,
+        dims.hidden,
+        &indexer.qk_proj,
+        &index_scratch.qk,
+        true,
+        idx.heads * idx.head_dim,
+    )?;
+    post_dispatch_barrier(encoder);
+    encode_qsa_kv(kernels, encoder, kv, weights, scratch, dims, position)?;
+    encode_index_key(
+        kernels,
+        executor,
+        encoder,
+        &weights.freqs,
+        indexer,
+        state,
+        &index_scratch.qk,
+        0,
+        idx,
+        dims,
+        position,
+    )
+}
+
 /// Projections q (interleaved with the gate), k, v and, in the sparse regime, the indexer's
 /// qk, over `rows` rows `x [rows, hidden]`: the weights are read once
 /// for all rows. Ends with a barrier.
@@ -265,37 +324,20 @@ pub(crate) fn encode_qsa_core(
     let q_position = position + dims.query_offset;
     #[cfg(not(test))]
     let q_position = position;
-    for (input, norm, target, heads, position) in [
-        (
-            &scratch.q_raw,
-            &weights.q_norm,
-            &scratch.q_roped,
-            dims.heads,
-            q_position,
-        ),
-        (
-            &scratch.k_raw,
-            &weights.k_norm,
-            &scratch.k_roped,
-            dims.kv_heads,
-            position,
-        ),
-    ] {
-        encode_norm_rope(
-            kernels,
-            encoder,
-            input,
-            norm,
-            &weights.freqs,
-            target,
-            heads,
-            dims.head_dim,
-            dims.rotary_dim,
-            position,
-            dims.eps,
-        )?;
-    }
-    kv.encode_append_kv(encoder, &scratch.k_roped, &scratch.v)?;
+    encode_norm_rope(
+        kernels,
+        encoder,
+        &scratch.q_raw,
+        &weights.q_norm,
+        &weights.freqs,
+        &scratch.q_roped,
+        dims.heads,
+        dims.head_dim,
+        dims.rotary_dim,
+        q_position,
+        dims.eps,
+    )?;
+    encode_qsa_kv(kernels, encoder, kv, weights, scratch, dims, position)?;
     let attended = match sparse {
         Some(sparse) => encode_indexer(
             kernels,
@@ -333,6 +375,31 @@ pub(crate) fn encode_qsa_core(
         dims.q_dim(),
     )?;
     Ok(())
+}
+
+fn encode_qsa_kv(
+    kernels: &FlashNextKernels,
+    encoder: &ComputeCommandEncoderRef,
+    kv: &mut FullAttentionMetalState,
+    weights: &QsaLayerWeights,
+    scratch: &QsaScratch,
+    dims: QsaDecodeDims,
+    position: usize,
+) -> Result<()> {
+    encode_norm_rope(
+        kernels,
+        encoder,
+        &scratch.k_raw,
+        &weights.k_norm,
+        &weights.freqs,
+        &scratch.k_roped,
+        dims.kv_heads,
+        dims.head_dim,
+        dims.rotary_dim,
+        position,
+        dims.eps,
+    )?;
+    kv.encode_append_kv(encoder, &scratch.k_roped, &scratch.v)
 }
 
 /// `o_proj` over `rows` gated rows `[rows, heads·head_dim]` → `out
@@ -400,6 +467,62 @@ pub(crate) fn encode_norm_rope(
     Ok(())
 }
 
+/// Update the raw ring and pool a completed block before any query reads it
+/// or the next row reuses projection scratch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Metal encoding: explicit key source, ring, pooling weights and dimensions"
+)]
+fn encode_index_key(
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    freqs: &BufferRef,
+    weights: &IndexerWeights,
+    state: &IndexerState,
+    source: &BufferRef,
+    key_offset: usize,
+    idx: IndexerDims,
+    dims: QsaDecodeDims,
+    position: usize,
+) -> Result<()> {
+    let d = idx.head_dim;
+    let f32_size = std::mem::size_of::<f32>() as u64;
+    // Raw key → row `position mod compress` of the block in progress.
+    executor.encode_copy_with_offsets(
+        encoder,
+        source,
+        key_offset as u64 * f32_size,
+        &state.raw,
+        ((position % idx.compress) * d) as u64 * f32_size,
+        d,
+    )?;
+    post_dispatch_barrier(encoder);
+    if position % idx.compress == idx.compress - 1 {
+        let block = position / idx.compress;
+        encoder.set_compute_pipeline_state(&kernels.index_pool);
+        encoder.set_buffer(0, Some(&state.raw), 0);
+        encoder.set_buffer(1, Some(&weights.k_norm), 0);
+        encoder.set_buffer(2, Some(freqs), 0);
+        encoder.set_buffer(3, Some(&state.pooled), 0);
+        set_value(
+            encoder,
+            4,
+            &[
+                d as u32,
+                idx.compress as u32,
+                block as u32,
+                (dims.rotary_dim / 2) as u32,
+            ],
+        );
+        set_value(encoder, 5, &dims.eps);
+        crate::metal_backend::profile_dispatch();
+        encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(d as u64, 1, 1));
+        post_dispatch_barrier(encoder);
+    }
+    Ok(())
+}
+
 /// Indexer of the token at `position`: stores its raw key, pools the block it
 /// completes, then, in the sparse regime, scores the complete blocks, keeps the
 /// best `keep` and copies the retained K/V rows into the compact KV, which it
@@ -430,39 +553,19 @@ fn encode_indexer<'a>(
         forced,
     } = sparse;
     let d = idx.head_dim;
-    let f32_size = std::mem::size_of::<f32>() as u64;
-    // Raw key → row `position mod compress` of the block in progress.
-    executor.encode_copy_with_offsets(
+    encode_index_key(
+        kernels,
+        executor,
         encoder,
+        freqs,
+        weights,
+        state,
         &scratch.qk,
-        (idx.heads * d) as u64 * f32_size,
-        &state.raw,
-        ((position % idx.compress) * d) as u64 * f32_size,
-        d,
+        idx.heads * d,
+        idx,
+        dims,
+        position,
     )?;
-    post_dispatch_barrier(encoder);
-    if position % idx.compress == idx.compress - 1 {
-        let block = position / idx.compress;
-        encoder.set_compute_pipeline_state(&kernels.index_pool);
-        encoder.set_buffer(0, Some(&state.raw), 0);
-        encoder.set_buffer(1, Some(&weights.k_norm), 0);
-        encoder.set_buffer(2, Some(freqs), 0);
-        encoder.set_buffer(3, Some(&state.pooled), 0);
-        set_value(
-            encoder,
-            4,
-            &[
-                d as u32,
-                idx.compress as u32,
-                block as u32,
-                (dims.rotary_dim / 2) as u32,
-            ],
-        );
-        set_value(encoder, 5, &dims.eps);
-        crate::metal_backend::profile_dispatch();
-        encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(d as u64, 1, 1));
-        post_dispatch_barrier(encoder);
-    }
     let visible = position + 1;
     let complete = visible / idx.compress;
     if complete <= idx.keep {

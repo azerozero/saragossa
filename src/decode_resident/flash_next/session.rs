@@ -10,12 +10,12 @@
 use metal::{Buffer, CommandQueue, MTLResourceOptions};
 
 use super::attention::{
-    dense_max_visible, encode_qsa, IndexerDims, IndexerScratch, IndexerState, QsaDecodeDims,
-    QsaScratch, QsaSparse,
+    dense_max_visible, encode_qsa, encode_qsa_seed, IndexerDims, IndexerScratch, IndexerState,
+    QsaDecodeDims, QsaScratch, QsaSparse,
 };
 use super::cycle_profile::CycleProfile;
 use super::encoders::{Brick, Encoders};
-use super::hc::{encode_hc_combine, encode_hc_mix, HcDims, HcScratch};
+use super::hc::{encode_hc_combine, encode_hc_mix, encode_hc_mix_rows, HcDims, HcScratch};
 use super::kernels::FlashNextKernels;
 use super::ple::{encode_ple, encode_rms_norm_1p, stage_rows, PleScratch, PleState};
 use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
@@ -71,6 +71,13 @@ struct MtpBuffers {
 pub(crate) enum MtpInput<'a> {
     Host(&'a [f32]),
     Resident(&'a metal::BufferRef),
+}
+
+/// Last observable output of a single MTP row.
+enum MtpWork {
+    SeedState,
+    Residual,
+    Predict { logits: bool },
 }
 
 /// Output of an MTP step.
@@ -314,6 +321,9 @@ pub(crate) struct FlashNextSession {
     /// Chunk size selected by the last row prefill's memory guard.
     #[cfg(test)]
     pub(crate) guarded_chunk_rows: usize,
+    /// Oracles: number of MTP rows encoded without the residual path.
+    #[cfg(test)]
+    mtp_seed_state_rows: usize,
     /// Oracles: experts routed per layer in the last step `[layers × top_k]`.
     #[cfg(test)]
     routing_capture: Buffer,
@@ -733,6 +743,8 @@ impl FlashNextSession {
             poisoned: false,
             #[cfg(test)]
             guarded_chunk_rows: 0,
+            #[cfg(test)]
+            mtp_seed_state_rows: 0,
             #[cfg(test)]
             routing_capture: executor.device().new_buffer(
                 ((c.layer_kinds.len() + 1) * c.top_k * std::mem::size_of::<u32>()) as u64,
@@ -2463,7 +2475,7 @@ impl FlashNextSession {
                 Ok(())
             }),
         }
-        .and_then(|()| self.encode_mtp(&mut encoders, rows, logits, true));
+        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits }));
         if let Err(error) = encoded {
             drop(encoders);
             // Nothing is submitted: only the KV length advanced.
@@ -2538,15 +2550,13 @@ impl FlashNextSession {
         })
     }
 
-    /// Encodes an MTP step at row `rows`: per-stream fc input, QSA layer +
-    /// MoE ([`LayerEncoder::encode`]), output residual copy, and optionally
-    /// the head mixer and lm_head (argmax, logits on request). Submits nothing.
+    /// Encodes the per-stream FC input and advances MTP history at row `rows`.
+    /// Only residuals and predictions require the rest of the layer.
     fn encode_mtp(
         &mut self,
         encoders: &mut Encoders<'_>,
         rows: usize,
-        logits: bool,
-        head: bool,
+        work: MtpWork,
     ) -> Result<()> {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
@@ -2603,6 +2613,48 @@ impl FlashNextSession {
         super::set_value(encoder, 3, &[width as u32, c.hidden as u32]);
         super::dispatch_1d(encoder, width);
         crate::metal_backend::post_dispatch_barrier(encoder);
+        if matches!(work, MtpWork::SeedState) {
+            #[cfg(test)]
+            {
+                self.mtp_seed_state_rows += 1;
+            }
+            // The next pair overwrites h[0] with its own trunk residual.
+            // No combine consumes the HC injection and no later MTP layer
+            // needs this row's branch output.
+            let (MixerWeights::Full(qsa), LayerState::Full(full)) = (&weights.layer.mixer, state)
+            else {
+                return Err(InferError::Config("MTP seed requires a QSA layer".into()));
+            };
+            encode_hc_mix_rows(
+                &self.kernels,
+                &self.executor,
+                encoder,
+                &weights.layer.attn_hc,
+                None,
+                std::slice::from_ref(&self.hc_scratch),
+                self.hc_dims,
+                &[&buffers.h[1]],
+                &self.x,
+                None,
+                #[cfg(feature = "devtools")]
+                None,
+            )?;
+            let (kv, indexer) = &mut **full;
+            return encode_qsa_seed(
+                &self.kernels,
+                &self.executor,
+                encoders.at(Brick::Qsa)?,
+                kv,
+                qsa,
+                &self.qsa_scratch,
+                self.qsa_dims,
+                indexer,
+                &self.indexer_scratch,
+                self.indexer_dims,
+                rows,
+                &self.x,
+            );
+        }
         #[cfg(test)]
         {
             self.executor.encode_copy_with_offsets(
@@ -2671,17 +2723,11 @@ impl FlashNextSession {
             0,
             width,
         )?;
-        if !head {
-            // Rebuilds need the full layer's KV/indexer writes and residual:
-            // `mtp_hidden_buffer` exposes `out` to the next resident draft.
-            // Keep h[cur] and its copy intact. Only the final head mixer and
-            // prediction outputs are dead: the next layer's attention mixer
-            // overwrites x and HC scratch before reading them, while index
-            // and logits are only read after a new head evaluation. The
-            // barrier also protects this copy before a batched rebuild reuses h.
+        let MtpWork::Predict { logits } = work else {
+            // Protect the exposed residual before a rebuild reuses h.
             crate::metal_backend::post_dispatch_barrier(encoder);
             return Ok(());
-        }
+        };
         encode_hc_mix(
             &self.kernels,
             &self.executor,

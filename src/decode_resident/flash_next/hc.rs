@@ -104,6 +104,7 @@ pub(crate) fn encode_hc_mix<'encoder>(
         executor,
         encoder,
         weights,
+        weights.inject.as_deref(),
         std::slice::from_ref(scratch),
         dims,
         &[h],
@@ -114,10 +115,6 @@ pub(crate) fn encode_hc_mix<'encoder>(
     )
 }
 
-/// [`encode_hc_mix`] on several independent rows: row `r` reads `h[r]`, uses
-/// `scratches[r]` and writes `x` at row `r` (`[rows, hidden]`). Each phase is
-/// encoded for every row before one barrier, with the single-row kernels, so
-/// each row keeps the single-row bits.
 /// Contiguous low-rank and up-projection rows (`[rows, lowrank]`,
 /// `[rows, width]`): the up projection then reads its weights once for all
 /// rows instead of once per row.
@@ -126,6 +123,9 @@ pub(crate) struct UpRows<'a> {
     pub(crate) up: &'a BufferRef,
 }
 
+/// [`encode_hc_mix`] on independent rows. Each row reads `h[r]`, uses
+/// `scratches[r]` and writes row `r` of `x` with the single-row kernels.
+/// Pass the injection weights only when a subsequent combine consumes them.
 #[expect(
     clippy::too_many_arguments,
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
@@ -136,6 +136,7 @@ pub(crate) fn encode_hc_mix_rows<'encoder>(
     executor: &MetalExecutor,
     encoder: &'encoder ComputeCommandEncoderRef,
     weights: &HcWeights,
+    inject: Option<&BufferRef>,
     scratches: &[HcScratch],
     dims: HcDims,
     h: &[&BufferRef],
@@ -225,7 +226,7 @@ pub(crate) fn encode_hc_mix_rows<'encoder>(
     for (r, scratch) in scratches.iter().enumerate() {
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
-        if let Some(inject) = &weights.inject {
+        if let Some(inject) = inject {
             // Injection: 4 rows too short for a GEMV; slices in parallel,
             // partial sums reduced in `encode_hc_combine`.
             encoder.set_compute_pipeline_state(&kernels.hc_inject_partial);
