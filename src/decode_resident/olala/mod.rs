@@ -47,12 +47,15 @@ mod session;
 mod session_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v4_tests;
 
 use crate::runtime_flags::TiledPrecision;
 pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
 /// Fast-kernel levers, each with its exact oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct OlalaFast {
     /// Store lossless bf16 weights or the checkpoint's affine buffers.
     pub(crate) weights: bool,

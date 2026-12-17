@@ -15,4 +15,4 @@ pub(crate) mod tests;
 
 #[cfg(all(test, gpu_metal))]
 pub(crate) use forward::{geodesic, MixerHook};
-pub use forward::{OlalaCache, OlalaLayerOutput, OlalaReference};
+pub use forward::{OlalaCache, OlalaCacheMode, OlalaLayerOutput, OlalaReference};
