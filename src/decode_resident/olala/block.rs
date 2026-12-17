@@ -250,9 +250,9 @@ impl OlalaBlocksMetal {
         Ok(self.io[self.layers % 2].clone())
     }
 
-    /// [`Self::encode_layers`] in one command buffer per mixer and per block
-    /// end, GPU durations (ns) added to `acc` per stage (`V`, `M`, `MoE`);
-    /// `steps` also measures each MoE step alone (`MoE.k`, outside the total).
+    /// GPU durations (ns) by stage. Dotted steps stay outside the grand total.
+    /// M and V sum their steps because replay would advance the state twice.
+    /// The stateless MoE tail keeps its independent whole-block measurement.
     #[cfg(test)]
     pub(super) fn profile_layers(
         &mut self,
@@ -269,9 +269,32 @@ impl OlalaBlocksMetal {
                 self.io[layer % 2].clone()
             };
             let dst = self.io[(layer + 1) % 2].clone();
-            let label = if self.v.is_attention(layer) { "V" } else { "M" };
-            *acc.entry(label).or_default() +=
-                self.timed(|s, e| s.encode_mixer(e, layer, &src, &y, rows))?;
+            let attention = self.v.is_attention(layer);
+            let (label, first) = if attention {
+                ("V", "V.0 in_proj")
+            } else {
+                ("M", "M.0 in_proj")
+            };
+            if steps {
+                crate::metal_backend::time_encoder_stages(
+                    &self.queue,
+                    first,
+                    |step, ns| {
+                        *acc.entry(step).or_default() += ns;
+                        *acc.entry(label).or_default() += ns;
+                    },
+                    |e, stages| {
+                        if attention {
+                            self.v.encode(e, layer, &src, &y, rows, Some(stages))
+                        } else {
+                            self.m.encode(e, layer, &src, &y, rows, Some(stages))
+                        }
+                    },
+                )?;
+            } else {
+                *acc.entry(label).or_default() +=
+                    self.timed(|s, e| s.encode_mixer(e, layer, &src, &y, rows))?;
+            }
             const STEPS: [&str; 8] = [
                 "MoE.0 geodesic",
                 "MoE.1 router",
@@ -324,9 +347,25 @@ impl OlalaBlocksMetal {
         rows: usize,
     ) -> Result<()> {
         if self.v.is_attention(layer) {
-            self.v.encode(encoder, layer, x, y, rows)
+            self.v.encode(
+                encoder,
+                layer,
+                x,
+                y,
+                rows,
+                #[cfg(test)]
+                None,
+            )
         } else {
-            self.m.encode(encoder, layer, x, y, rows)
+            self.m.encode(
+                encoder,
+                layer,
+                x,
+                y,
+                rows,
+                #[cfg(test)]
+                None,
+            )
         }
     }
 }

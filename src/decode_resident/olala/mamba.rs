@@ -23,6 +23,8 @@ use metal::{Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState
 use super::{
     bind, dispatch, f32_buffer, fused_affine, linear, pipelines, set_value, weights, OlalaFast,
 };
+#[cfg(test)]
+use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
     MetalLinearWeightBuffers,
@@ -654,6 +656,17 @@ struct Scratch {
     y: Buffer,
 }
 
+/// Pipeline compiled for the general scan, and the optional SIMD override.
+pub(super) fn scan_kernels(fast: OlalaFast, n: usize) -> (&'static str, bool) {
+    if fast.reductions {
+        ("olala_m_state_fast", n.is_multiple_of(32) && n <= 256)
+    } else if fast.reorg && n.is_multiple_of(4) {
+        ("olala_m_state_reorg", false)
+    } else {
+        ("olala_m_state", false)
+    }
+}
+
 /// Olala M layers on Metal, for the hybrid decode.
 pub(crate) struct OlalaMambaMetal {
     executor: MetalExecutor,
@@ -671,7 +684,7 @@ pub(crate) struct OlalaMambaMetal {
     /// Maximum tokens per pass.
     rows: usize,
     /// MIMO output reduced per simdgroup instead of by the exact kernel.
-    fast: bool,
+    simd: bool,
     /// Per-head preparation in two dispatches (rows in parallel),
     /// bit-identical.
     split: bool,
@@ -691,13 +704,7 @@ impl OlalaMambaMetal {
         let layout = Layout::new(c)?;
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
-        let state_name = if fast.reductions {
-            "olala_m_state_fast"
-        } else if fast.reorg && layout.n % 4 == 0 {
-            "olala_m_state_reorg"
-        } else {
-            "olala_m_state"
-        };
+        let (state_name, simd) = scan_kernels(fast, layout.n);
         let [bc_norm, head, state, round, angle, head_rows, state_simd] = pipelines(
             &executor,
             SOURCE,
@@ -803,7 +810,7 @@ impl OlalaMambaMetal {
             layers,
             scratch,
             rows,
-            fast: fast.reductions,
+            simd,
             split: fast.reductions || fast.reorg,
         })
     }
@@ -915,7 +922,15 @@ impl OlalaMambaMetal {
         let encoder = command_buffer.new_compute_command_encoder();
         let guard = EncoderEndGuard::new(encoder);
         let y = self.scratch.y.clone();
-        self.encode(encoder, layer, &x_buf, &y, 1)?;
+        self.encode(
+            encoder,
+            layer,
+            &x_buf,
+            &y,
+            1,
+            #[cfg(test)]
+            None,
+        )?;
         guard.end();
         commit_and_wait(&command_buffer)?;
         read_f32_buffer(&y, self.layout.hidden)
@@ -930,13 +945,15 @@ impl OlalaMambaMetal {
     ///
     /// Returns an error if `layer` is not an M layer, if `rows` exceeds the
     /// capacity, or on an encoding failure.
-    pub(super) fn encode(
+    #[cfg_attr(not(test), allow(clippy::needless_lifetimes))]
+    pub(super) fn encode<'a>(
         &mut self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: &'a ComputeCommandEncoderRef,
         layer: usize,
         x_buf: &Buffer,
         y: &Buffer,
         rows: usize,
+        #[cfg(test)] mut stages: Option<&mut EncoderStageHook<'a, '_>>,
     ) -> Result<()> {
         let lay = self.layout;
         if rows == 0 || rows > self.rows {
@@ -951,7 +968,7 @@ impl OlalaMambaMetal {
             scratch,
             layers,
             eps,
-            fast,
+            simd,
             split,
             ..
         } = self;
@@ -976,6 +993,8 @@ impl OlalaMambaMetal {
             &state.proj,
             &scratch.proj,
         )?;
+        #[cfg(test)]
+        let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
         encoder.set_compute_pipeline_state(&kernels.bc_norm);
         bind(
             encoder,
@@ -993,7 +1012,7 @@ impl OlalaMambaMetal {
         );
         set_value(encoder, 5, eps);
         dispatch(encoder, (2 * lay.rank, rows), lay.n);
-        let (fast, split) = (*fast, *split);
+        let split = *split;
         if split {
             encoder.set_compute_pipeline_state(&kernels.angle);
             bind(
@@ -1054,6 +1073,8 @@ impl OlalaMambaMetal {
             ],
         );
         dispatch(encoder, (lay.heads, if split { rows } else { 1 }), lay.n);
+        #[cfg(test)]
+        let mut encoder = at_encoder_stage(encoder, &mut stages, "M.2 scan")?;
         encoder.set_compute_pipeline_state(&kernels.state);
         bind(
             encoder,
@@ -1079,13 +1100,17 @@ impl OlalaMambaMetal {
             14,
             &[rows as u32, lay.stride as u32, lay.heads as u32, 0],
         );
-        if fast && lay.n.is_multiple_of(32) && lay.n <= 256 {
+        if *simd {
             encoder.set_compute_pipeline_state(&kernels.state_simd);
             dispatch(encoder, (lay.p.div_ceil(8), lay.heads), 256);
         } else {
             dispatch(encoder, (lay.p, lay.heads), lay.n);
         }
         if rows > 1 {
+            #[cfg(test)]
+            {
+                encoder = at_encoder_stage(encoder, &mut stages, "M.3 state copy")?;
+            }
             let k_len = lay.heads * lay.rank * lay.n;
             let tail = |len: usize| ((rows - 1) * len * 4) as u64;
             executor.encode_copy_with_offsets(
@@ -1106,6 +1131,8 @@ impl OlalaMambaMetal {
             )?;
             post_dispatch_barrier(encoder);
         }
+        #[cfg(test)]
+        let encoder = at_encoder_stage(encoder, &mut stages, "M.4 out_proj")?;
         linear(
             executor,
             encoder,

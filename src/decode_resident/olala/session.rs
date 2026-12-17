@@ -367,7 +367,8 @@ impl OlalaSession {
 
     /// Adds `ids` greedily like [`Self::next_token`], one command buffer
     /// per stage; GPU durations (ns) added to `acc` (`embed`, `V`, `M`,
-    /// `MoE`, `lm_head`). Measurement only: the result is that of `next_token`.
+    /// `MoE`, `lm_head`). Dotted mixer steps sum to their parent. Route tracing
+    /// keeps whole mixers and tails. The result is that of `next_token`.
     #[cfg(test)]
     pub(crate) fn profile(
         &mut self,
@@ -526,4 +527,104 @@ impl OlalaSession {
         drop(owned);
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic weights"]
+fn olala_session_profile_reconciles_synthetic() -> Result<()> {
+    let (reference, golden) = crate::olala_ref::tests::mini();
+    let ids = golden.ids("ids");
+    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::ALL] {
+        let open = || {
+            OlalaSession::with_chunk(
+                &reference,
+                OlalaStateMode::Upstream,
+                &MemoryGuard::disabled(),
+                8,
+                mode,
+            )
+        };
+        let (mut plain, mut profiled) = (open()?, open()?);
+        // Cross the mini KV window with a ragged chunk, then decode.
+        for call in [&ids[..11], &ids[11..12]] {
+            let mut acc = std::collections::BTreeMap::new();
+            assert_eq!(
+                profiled.profile(call, &mut acc)?,
+                plain.next_token(call, None)?
+            );
+            assert_eq!(profiled.snapshot()?, plain.snapshot()?, "{mode:?}");
+            assert_eq!(acc.contains_key("M.3 state copy"), call.len() > 1);
+            assert_eq!(
+                acc["M"],
+                acc["M.0 in_proj"]
+                    + acc["M.1 prep"]
+                    + acc["M.2 scan"]
+                    + acc.get("M.3 state copy").copied().unwrap_or_default()
+                    + acc["M.4 out_proj"]
+            );
+            assert_eq!(
+                acc["V"],
+                acc["V.0 in_proj"]
+                    + acc["V.1 prep"]
+                    + acc["V.2 attention"]
+                    + acc["V.3 diff_gate"]
+                    + acc["V.4 out_proj"]
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Pin the actual projections on the ordinary, unsplit prefill and decode paths.
+#[test]
+#[ignore = "Metal GPU, bf16 weights: SARAGOSSA_OLALA_DIR"]
+fn olala_projection_routing_golden_real() -> Result<()> {
+    use crate::olala_ref::tests::env_dir;
+    use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaLayerKind};
+
+    let reference = OlalaReference::new(OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))?);
+    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::ALL] {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            256,
+            mode,
+        )?;
+        for rows in [256, 1] {
+            let paths = crate::metal_backend::capture_dispatch_paths(|| {
+                gpu.next_token(&vec![0; rows], None).map(drop)
+            })?;
+            let (aligned, fallback) = match (mode, rows) {
+                (OlalaFast::EXACT, _) => ("dense_qmv_fast_f32", "dense_matmul_rhs_t_f32"),
+                (_, 1) => ("dense_qmv_rhs_bf16_stage_f32", "dense_qmv_rhs_bf16_f32"),
+                _ => ("dense_qmv_rhs_bf16_rows_f32", "dense_qmv_rhs_bf16_f32"),
+            };
+            let mut paths = paths.iter();
+            for (layer, kind) in reference.checkpoint().config.layer_kinds.iter().enumerate() {
+                let (input, n, k) = match kind {
+                    OlalaLayerKind::Mamba => (aligned, 7344, 3072),
+                    OlalaLayerKind::Attention if mode == OlalaFast::EXACT => {
+                        (fallback, 11908, 4608)
+                    }
+                    OlalaLayerKind::Attention => (aligned, 11908, 4608),
+                };
+                for (kernel, n, k) in [
+                    (input, n, 1536),
+                    (aligned, 1536, k),
+                    (aligned, 384, 1536),
+                    (fallback, 1536, 384),
+                    (aligned, 1536, 1536),
+                    (aligned, 1536, 1536),
+                ] {
+                    let want = format!("{kernel} M={rows} N={n} K={k}");
+                    assert_eq!(paths.next(), Some(&want), "{mode:?} layer {layer}");
+                }
+            }
+            let head = format!("dense_qmv_rhs_bf16_stage_f32 M=1 N={} K=1536", gpu.vocab);
+            assert_eq!(paths.next(), Some(&head));
+            assert_eq!(paths.next(), None);
+        }
+    }
+    Ok(())
 }
