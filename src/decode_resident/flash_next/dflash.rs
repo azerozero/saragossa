@@ -3,12 +3,15 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::cycle_profile::{CycleProfile, DFlashProfiler};
+use super::cycle_profile::CycleProfile;
+#[cfg(feature = "devtools")]
+use super::cycle_profile::DFlashProfiler;
 use super::session::dflash::ResidentDraft;
 use super::session::{FlashNextSession, StepOutput};
 use super::Qwen4GreedyRun;
-use crate::devtools::dflash::{
-    load_dflash_draft_for_target, load_dflash_draft_weights_with_runtime, DFlashDraft, DFlashTarget,
+use crate::dflash::{
+    load_dflash_draft_for_target, load_dflash_draft_weights_with_runtime, DFlashDraft,
+    DFlashDraftInfo, DFlashTarget,
 };
 use crate::qwen4_exp::Qwen4ExpReference;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
@@ -16,7 +19,7 @@ use crate::runtime_flags::{self, QWEN4_DFLASH_WIDTH_ENV};
 use crate::{ForwardRuntime, InferError, Result, Tensor};
 
 mod calibration;
-#[cfg(test)]
+#[cfg(all(test, feature = "devtools"))]
 mod tests;
 mod width;
 
@@ -33,13 +36,13 @@ struct Options {
 }
 
 impl Options {
-    fn from_env() -> Result<Self> {
+    fn from_env(oracle: bool) -> Result<Self> {
         let value = runtime_flags::env_var(QWEN4_DFLASH_WIDTH_ENV);
         let width = Width::parse(value.as_deref()).ok_or_else(|| {
             InferError::Config(format!("{QWEN4_DFLASH_WIDTH_ENV} must be 8, 4 or adaptive"))
         })?;
         Ok(Self {
-            oracle: runtime_flags::qwen4_dflash_oracle(),
+            oracle,
             width,
             calibration: runtime_flags::qwen4_dflash_calib_path()
                 .map(Calibration::open)
@@ -70,16 +73,15 @@ impl Qwen4DFlashStats {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "devtools"))]
 fn load_draft(target: &Qwen4ExpCheckpoint, directory: &Path) -> Result<DFlashDraft> {
     load_draft_with_runtime(target, directory, ForwardRuntime::cpu())
 }
 
-pub(super) fn load_draft_with_runtime(
+fn draft_info(
     target: &Qwen4ExpCheckpoint,
     directory: &Path,
-    runtime: ForwardRuntime<'_>,
-) -> Result<DFlashDraft> {
+) -> Result<(DFlashTarget, DFlashDraftInfo, u64)> {
     let c = &target.config;
     let descriptor = DFlashTarget {
         hidden_size: c.hidden,
@@ -93,6 +95,8 @@ pub(super) fn load_draft_with_runtime(
         || info.block_size != FULL_ROWS
         || info.target_layer_ids != TARGET_TAPS
         || info.conv_kernel_size == 0
+        || info.selector_top_k > info.vocab_size
+        || info.num_hidden_layers > info.tensor_count
     {
         return Err(InferError::Config(
             "Qwen4 DFlash requires the 2048-wide DFlash2 checkpoint with block 8, \
@@ -107,6 +111,44 @@ pub(super) fn load_draft_with_runtime(
             source,
         })?
         .len();
+    Ok((descriptor, info, bytes))
+}
+
+/// Include the target embedding, verification arena, captures, draft weights
+/// and all context/scratch sizes in admission before uploading the trunk.
+pub(super) fn additional_bytes(
+    target: &Qwen4ExpCheckpoint,
+    directory: &Path,
+    capacity: usize,
+) -> Result<u64> {
+    let (_, info, bytes) = draft_info(target, directory)?;
+    let keys = crate::catalog::read_safetensors_keys(&info.weight_path)?;
+    for key in crate::dflash::dflash_required_keys(&info) {
+        if !keys.contains(&key) {
+            return Err(InferError::MissingWeight(format!("Qwen4 DFlash {key}")));
+        }
+    }
+    let resident = super::session::dflash::resident_bytes(&info, capacity + info.block_size)?;
+    let embedding = super::weights::dflash_embedding_stage(target);
+    let mut config = target.config.clone();
+    // With no MTP head the same eight-row verifier is allocated on demand.
+    config.mtp_layers = 1;
+    let state = super::session::session_state_bytes(&config, capacity);
+    let taps = (super::session::VERIFY_ROWS + 1) * TARGET_TAPS.len() * config.hidden * 4;
+    Ok(state
+        .saturating_add(taps as u64)
+        .saturating_add(embedding.resident)
+        .saturating_add(embedding.transient)
+        .saturating_add(bytes.saturating_mul(4))
+        .saturating_add(resident))
+}
+
+pub(super) fn load_draft_with_runtime(
+    target: &Qwen4ExpCheckpoint,
+    directory: &Path,
+    runtime: ForwardRuntime<'_>,
+) -> Result<DFlashDraft> {
+    let (descriptor, _, bytes) = draft_info(target, directory)?;
     // Covers weights, optional expanded CPU codebooks and one temporary tensor.
     // Resident BF16 matrices load directly into their final shared buffers.
     crate::memory_guard::process_memory_guard()
@@ -120,6 +162,7 @@ pub(super) fn load_draft_with_runtime(
 ///
 /// # Errors
 /// Rejects incompatible drafts, invalid prompts/capacity and target or drafter failures.
+#[cfg(feature = "devtools")]
 pub fn dflash_qwen4_ids(
     mut checkpoint: Qwen4ExpCheckpoint,
     prompt: &[usize],
@@ -132,7 +175,7 @@ pub fn dflash_qwen4_ids(
     let capacity = (prompt.len() - 1)
         .checked_add(count)
         .ok_or_else(|| InferError::Config("Qwen4 capacity too large".into()))?;
-    let options = Options::from_env()?;
+    let options = Options::from_env(runtime_flags::qwen4_dflash_oracle())?;
     let started = Instant::now();
     let _prefetch = checkpoint.prefetch_ngrams();
     checkpoint.config.mtp_layers = 0;
@@ -172,7 +215,7 @@ fn commit(
 
 struct CpuProposal {
     tokens: Vec<usize>,
-    #[cfg(test)]
+    #[cfg(all(test, feature = "devtools"))]
     candidates: Vec<Vec<usize>>,
 }
 
@@ -187,7 +230,7 @@ fn propose(
     if count == 0 {
         return Ok(CpuProposal {
             tokens: Vec::new(),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "devtools"))]
             candidates: Vec::new(),
         });
     }
@@ -217,7 +260,7 @@ fn propose(
             ForwardRuntime::cpu(),
             gaps,
         )?,
-        #[cfg(test)]
+        #[cfg(all(test, feature = "devtools"))]
         candidates: candidates
             .iter()
             .map(|row| row.iter().map(|&(id, _)| id).collect())
@@ -246,7 +289,7 @@ fn check_sequential(
 }
 
 /// Stage-2 CPU consumer oracle for the accepted captures.
-#[cfg(test)]
+#[cfg(all(test, feature = "devtools"))]
 fn check_batched(
     session: &mut FlashNextSession,
     draft: &DFlashDraft,
@@ -296,6 +339,7 @@ fn check_batched(
     Ok((accepted, rows[accepted].argmax as usize))
 }
 
+#[cfg(feature = "devtools")]
 fn generate(
     session: &mut FlashNextSession,
     draft: &DFlashDraft,
@@ -303,27 +347,80 @@ fn generate(
     count: usize,
     options: Options,
 ) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
-    if super::profile::profile_requested() && !options.oracle {
+    let oracle = options.oracle;
+    let setup = Instant::now();
+    session.reset()?;
+    session.enable_dflash_taps(&draft.info.target_layer_ids)?;
+    session.set_dflash_readback(oracle)?;
+    let mut resident = if oracle || count == 0 {
+        None
+    } else {
+        Some(ResidentDraft::new(session, draft)?)
+    };
+    let load = setup.elapsed();
+    let (mut run, stats) = if super::profile::profile_requested() && !oracle {
         generate_profiled(
             session,
             draft,
             prompt,
             count,
+            resident.as_mut(),
             options,
             &mut DFlashProfiler::default(),
-        )
+            |_| true,
+        )?
     } else {
-        generate_profiled(session, draft, prompt, count, options, &mut ())
-    }
+        generate_profiled(
+            session,
+            draft,
+            prompt,
+            count,
+            resident.as_mut(),
+            options,
+            &mut (),
+            |_| true,
+        )?
+    };
+    run.load += load;
+    Ok((run, stats))
 }
 
+/// Streaming reuses the resident draft across requests. The sequential
+/// oracle is only available to the diagnostic entry point.
+pub(super) fn generate_streaming(
+    session: &mut FlashNextSession,
+    draft: &DFlashDraft,
+    resident: &mut ResidentDraft,
+    prompt: &[usize],
+    count: usize,
+    on_token: impl FnMut(usize) -> bool,
+) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
+    generate_profiled(
+        session,
+        draft,
+        prompt,
+        count,
+        Some(resident),
+        Options::from_env(false)?,
+        &mut (),
+        on_token,
+    )
+}
+
+/// The caller resets both histories before entering this loop.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "separate resident state, per-request options, profiler and token sink"
+)]
 fn generate_profiled(
     session: &mut FlashNextSession,
     draft: &DFlashDraft,
     prompt: &[usize],
     count: usize,
+    mut resident: Option<&mut ResidentDraft>,
     options: Options,
     profile: &mut impl CycleProfile,
+    mut on_token: impl FnMut(usize) -> bool,
 ) -> Result<(Qwen4GreedyRun, Qwen4DFlashStats)> {
     let Options {
         oracle,
@@ -345,19 +442,10 @@ fn generate_profiled(
             "invalid DFlash prompt or capacity".into(),
         ));
     }
-    let setup = Instant::now();
-    session.reset()?;
-    session.enable_dflash_taps(&draft.info.target_layer_ids)?;
-    session.set_dflash_readback(oracle)?;
-    let mut resident = if oracle || count == 0 {
-        None
-    } else {
-        Some(ResidentDraft::new(session, draft)?)
-    };
     let mut stats = Qwen4DFlashStats::default();
     let mut run = Qwen4GreedyRun {
         tokens: Vec::with_capacity(count),
-        load: setup.elapsed(),
+        load: Duration::ZERO,
         prefill: Duration::ZERO,
         first_step: Duration::ZERO,
         decode: Duration::ZERO,
@@ -392,7 +480,8 @@ fn generate_profiled(
     run.tokens.push(anchor);
     run.first_step = started.elapsed();
     let collect_gaps = policy == Width::Adaptive || calibration.is_some();
-    while run.tokens.len() < count {
+    let mut keep_going = on_token(anchor);
+    while keep_going && run.tokens.len() < count {
         let limit = policy.draft_count(count - run.tokens.len());
         let mut gaps = [0.0; FULL_ROWS - 1];
         let gaps = &mut gaps[..limit];
@@ -419,8 +508,15 @@ fn generate_profiled(
             } else {
                 check_sequential(session, draft, &mut context, anchor, proposals)?
             };
-            run.tokens.extend_from_slice(&proposals[..accepted]);
-            run.tokens.push(next);
+            // The target has committed this prefix. A stop inside it must
+            // suppress the remaining accepted IDs and the bonus prediction.
+            for &token in proposals[..accepted].iter().chain(std::iter::once(&next)) {
+                run.tokens.push(token);
+                if !on_token(token) {
+                    keep_going = false;
+                    break;
+                }
+            }
             anchor = next;
             Ok::<_, InferError>((proposals.len() + 1, accepted))
         })?;

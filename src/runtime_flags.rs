@@ -632,11 +632,11 @@ pub fn qwen4_dflash_oracle() -> bool {
 }
 
 /// Qwen4 verification rows, including the anchor. Parsed once per generation.
-#[cfg(all(gpu_metal, feature = "devtools"))]
+#[cfg(gpu_metal)]
 pub(crate) const QWEN4_DFLASH_WIDTH_ENV: &str = "SARAGOSSA_QWEN4_DFLASH_WIDTH";
 
 /// Append selector margins and target acceptance for offline calibration.
-#[cfg(all(gpu_metal, feature = "devtools"))]
+#[cfg(gpu_metal)]
 pub(crate) fn qwen4_dflash_calib_path() -> Option<std::path::PathBuf> {
     env_var_os("SARAGOSSA_QWEN4_DFLASH_CALIB")
         .filter(|value| !value.is_empty())
@@ -3203,7 +3203,7 @@ pub(super) fn dflash_switch_min() -> f64 {
 /// Windowed attention of the DFlash drafter in rows (default);
 /// `SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=0` restores the naive row-by-row
 /// loop, reference for drift and throughput.
-#[cfg(feature = "devtools")]
+#[cfg(any(gpu_metal, feature = "devtools"))]
 pub(crate) fn dflash_windowed_rows() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS", true))

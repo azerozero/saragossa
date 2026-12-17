@@ -19,17 +19,14 @@ pub(super) trait CycleProfile: Sized {
         commit_and_wait(command)
     }
 
-    #[cfg(feature = "devtools")]
     #[inline]
     fn cycle<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
         run(self)
     }
 
-    #[cfg(feature = "devtools")]
     #[inline]
     fn verify_rows(&mut self, _rows: usize) {}
 
-    #[cfg(feature = "devtools")]
     #[inline]
     fn report(&self) {}
 }

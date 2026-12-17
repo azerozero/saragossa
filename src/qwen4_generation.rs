@@ -31,59 +31,112 @@ pub fn is_model_dir(directory: &std::path::Path) -> Result<bool> {
         .is_some_and(crate::qwen_loader::qwen4_exp::Qwen4ExpConfig::supports_model_type))
 }
 
-/// Rejects speculative features that Flash-Next cannot load.
+/// Resolves the shared profile/CLI policy for a particular request. A zero
+/// depth means the target has no usable MTP head. DFlash needs only the trunk.
 ///
 /// # Errors
-/// DFlash mode or an enabled draft-model override is unsupported.
-pub fn validate_speculation(lookup: impl Fn(&str) -> Option<String>) -> Result<()> {
-    if lookup("speculation.mode").as_deref() == Some("dflash") {
-        return Err(InferError::UnsupportedQwen4Option("--speculation dflash"));
+/// Rejects invalid depth or temperature, implicit drafts and sampled DFlash.
+pub fn validate_speculation(
+    lookup: impl Fn(&str) -> Option<String>,
+    temperature: f32,
+    depth: usize,
+) -> Result<GenerationMode> {
+    use crate::runtime_flags::{dflash_draft_dir_is_off, env_flag_value, DFLASH_DRAFT_DIR_ENV};
+
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err(InferError::Config("invalid sampling temperature".into()));
     }
-    if lookup(crate::runtime_flags::DFLASH_DRAFT_DIR_ENV).is_some_and(|path| {
-        !crate::runtime_flags::dflash_draft_dir_is_off(std::ffi::OsStr::new(&path))
-    }) {
-        return Err(InferError::UnsupportedQwen4Option("--draft-model (DFlash)"));
+    if depth > 7 {
+        return Err(InferError::Config(
+            "Qwen4 MTP depth must be in 0..=7".into(),
+        ));
     }
-    Ok(())
+    let mode = lookup("speculation.mode");
+    let draft =
+        || lookup(DFLASH_DRAFT_DIR_ENV).filter(|path| !dflash_draft_dir_is_off(path.as_ref()));
+    match mode.as_deref() {
+        Some("dflash") => {
+            if temperature != 0.0 {
+                return Err(InferError::UnsupportedQwen4Option(
+                    "DFlash requires temperature = 0 (greedy decoding)",
+                ));
+            }
+            let path = draft().ok_or_else(|| {
+                InferError::Config(
+                    "Qwen4 --speculation dflash requires --draft-model PATH or speculation.draft_model"
+                        .into(),
+                )
+            })?;
+            return Ok(GenerationMode::DFlash {
+                draft_model: path.into(),
+            });
+        }
+        None if draft().is_some() => {
+            return Err(InferError::Config(
+                "Qwen4 --draft-model requires --speculation dflash".into(),
+            ));
+        }
+        None | Some("off" | "mtp" | "auto") => {}
+        Some(other) => {
+            return Err(InferError::Config(format!(
+                "invalid speculation mode {other}"
+            )))
+        }
+    }
+    let mtp = lookup("SARAGOSSA_RUST_MTP_DECODE")
+        .as_deref()
+        .and_then(env_flag_value)
+        .unwrap_or(mode.as_deref() != Some("off"));
+    Ok(if temperature != 0.0 {
+        GenerationMode::Sampled
+    } else if depth == 0 || !mtp {
+        GenerationMode::Greedy
+    } else {
+        GenerationMode::Speculative { depth }
+    })
 }
 
-/// Greedy stays on the GPU; sampled requests always use autoregressive decoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Effective decoding path for one Flash-Next request.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenerationMode {
     Greedy,
     Speculative { depth: usize },
+    DFlash { draft_model: std::path::PathBuf },
     Sampled,
 }
 
 impl GenerationMode {
+    /// Name used in run timings and the last completed request in server status.
+    #[must_use]
+    pub fn decode_path(&self) -> &'static str {
+        match self {
+            Self::Greedy | Self::Sampled => "ar",
+            Self::Speculative { .. } => "mtp",
+            Self::DFlash { .. } => "dflash",
+        }
+    }
+
+    /// Only MTP needs a head in the target checkpoint.
+    #[must_use]
+    pub fn mtp_depth(&self) -> usize {
+        match self {
+            Self::Speculative { depth } => *depth,
+            _ => 0,
+        }
+    }
+
     /// Maps the ordinary run options without silently ignoring unsupported controls.
-    /// A zero depth explicitly selects greedy AR.
     ///
     /// # Errors
     /// Rejects invalid sampling parameters, unsupported constraints and excessive depth.
     pub fn from_options(options: &GenerationOptions, depth: usize) -> Result<Self> {
-        validate_speculation(crate::runtime_flags::env_var)?;
         if options.token_constraint.is_some() {
             return Err(InferError::UnsupportedQwen4Option("token constraints"));
-        }
-        if !options.temperature.is_finite() || options.temperature < 0.0 {
-            return Err(InferError::Config("invalid sampling temperature".into()));
         }
         if !options.top_p.is_finite() || options.top_p <= 0.0 || options.top_p > 1.0 {
             return Err(InferError::Config("invalid sampling top_p".into()));
         }
-        if depth > 7 {
-            return Err(InferError::Config(
-                "Qwen4 MTP depth must be in 0..=7".into(),
-            ));
-        }
-        Ok(if options.temperature != 0.0 {
-            Self::Sampled
-        } else if depth == 0 || !crate::runtime_flags::env_flag("SARAGOSSA_RUST_MTP_DECODE", true) {
-            Self::Greedy
-        } else {
-            Self::Speculative { depth }
-        })
+        validate_speculation(crate::runtime_flags::env_var, options.temperature, depth)
     }
 }
 
@@ -130,23 +183,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn speculation_rejects_dflash_and_accepts_disabled_draft_overrides() {
-        for mode in ["off", "auto", "mtp"] {
-            assert!(validate_speculation(|name| {
-                (name == "speculation.mode").then(|| mode.into())
-            })
-            .is_ok());
+    fn explicit_dflash_requires_a_draft_and_greedy_decoding() -> Result<()> {
+        let resolve = |path: Option<&str>, temperature| {
+            validate_speculation(
+                |name| match name {
+                    "speculation.mode" => Some("dflash".into()),
+                    crate::runtime_flags::DFLASH_DRAFT_DIR_ENV => path.map(str::to_owned),
+                    "SARAGOSSA_RUST_MTP_DECODE" => Some("0".into()),
+                    _ => None,
+                },
+                temperature,
+                0,
+            )
+        };
+        for path in [None, Some(""), Some("0")] {
+            assert!(resolve(path, 0.0)
+                .unwrap_err()
+                .to_string()
+                .contains("--draft-model"));
         }
-        assert!(matches!(
-            validate_speculation(|name| (name == "speculation.mode").then(|| "dflash".into())),
-            Err(InferError::UnsupportedQwen4Option("--speculation dflash"))
-        ));
+        let mode = resolve(Some("draft model"), 0.0)?;
+        assert_eq!(
+            mode,
+            GenerationMode::DFlash {
+                draft_model: "draft model".into()
+            }
+        );
+        assert_eq!(mode.decode_path(), "dflash");
+        for temperature in [f32::EPSILON / 2.0, 0.7] {
+            assert!(resolve(Some("draft"), temperature)
+                .unwrap_err()
+                .to_string()
+                .contains("temperature"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_mtp_flag_takes_precedence_over_profile_off() -> Result<()> {
+        let resolve = |mtp: Option<&str>| {
+            validate_speculation(
+                |name| match name {
+                    "speculation.mode" => Some("off".into()),
+                    "SARAGOSSA_RUST_MTP_DECODE" => mtp.map(str::to_owned),
+                    _ => None,
+                },
+                0.0,
+                1,
+            )
+        };
+        assert_eq!(resolve(None)?, GenerationMode::Greedy);
+        assert_eq!(
+            resolve(Some("1"))?,
+            GenerationMode::Speculative { depth: 1 }
+        );
+        // Explicit CLI off forces the resolved flag to zero.
+        assert_eq!(resolve(Some("0"))?, GenerationMode::Greedy);
+        Ok(())
+    }
+
+    #[test]
+    fn only_explicit_dflash_selects_the_draft() -> Result<()> {
+        for mode in ["off", "auto", "mtp"] {
+            let resolve = |temperature, depth| {
+                validate_speculation(
+                    |name| match name {
+                        "speculation.mode" => Some(mode.into()),
+                        crate::runtime_flags::DFLASH_DRAFT_DIR_ENV => Some("unused".into()),
+                        _ => None,
+                    },
+                    temperature,
+                    depth,
+                )
+            };
+            let greedy = resolve(0.0, DEFAULT_MTP_DEPTH)?;
+            assert_eq!(
+                greedy,
+                if mode == "off" {
+                    GenerationMode::Greedy
+                } else {
+                    GenerationMode::Speculative { depth: 1 }
+                }
+            );
+            assert_eq!(resolve(0.0, 0)?, GenerationMode::Greedy);
+            assert_eq!(resolve(0.7, 1)?, GenerationMode::Sampled);
+            assert_eq!(resolve(0.7, 1)?.decode_path(), "ar");
+        }
+        assert_eq!(
+            validate_speculation(
+                |name| (name == "SARAGOSSA_RUST_MTP_DECODE").then(|| "0".into()),
+                0.0,
+                1
+            )?,
+            GenerationMode::Greedy
+        );
         for path in ["", "0", "draft model"] {
-            let result = validate_speculation(|name| {
-                (name == crate::runtime_flags::DFLASH_DRAFT_DIR_ENV).then(|| path.into())
-            });
+            let result = validate_speculation(
+                |name| (name == crate::runtime_flags::DFLASH_DRAFT_DIR_ENV).then(|| path.into()),
+                0.0,
+                1,
+            );
             assert_eq!(result.is_ok(), path != "draft model");
         }
+        Ok(())
     }
 
     #[test]
@@ -204,7 +343,7 @@ mod tests {
     #[test]
     fn textual_stop_spans_verified_batches_and_keeps_the_sequence() {
         let options = GenerationOptions {
-            stop_sequences: vec![vec![], vec![2, 3], vec![3]],
+            stop_sequences: vec![vec![], vec![2, 3]],
             ..Default::default()
         };
         let mut output = GeneratedTokens::new(&options, 8);
@@ -224,11 +363,11 @@ mod tests {
     #[test]
     fn cancellation_and_budgets_never_emit_a_later_verified_token() {
         let options = GenerationOptions::default();
-        for budget in 0..=4 {
-            for cancel_at in 1..=4 {
+        for budget in [0, 1, 7, 8, 9, 128] {
+            for cancel_at in [1, 3, 8, 9, 129] {
                 let mut output = GeneratedTokens::new(&options, budget);
                 let mut streamed = Vec::new();
-                for token in 1..=5 {
+                for token in 1..=129 {
                     output.push(token, &mut |id| {
                         streamed.push(id);
                         streamed.len() < cancel_at

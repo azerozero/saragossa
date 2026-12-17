@@ -543,7 +543,6 @@ impl FlashNextSession {
 
     /// Consumes each committed capture chunk before the prefill buffers are reused.
     /// The visitor can project directly on the GPU; only the CPU oracle reads taps.
-    #[cfg(feature = "devtools")]
     pub(in crate::decode_resident::flash_next) fn prefill_dflash_with(
         &mut self,
         tokens: &[usize],

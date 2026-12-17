@@ -1,7 +1,7 @@
 //! Diagnostic harnesses and loaders that sit outside the nominal engine.
 
 pub mod convert;
-pub mod dflash;
+pub use crate::dflash;
 pub mod kl_eval;
 pub mod kl_ref;
 pub(crate) mod layer_dump;

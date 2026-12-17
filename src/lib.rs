@@ -23,6 +23,9 @@ pub mod decoder;
 pub mod denoise;
 #[cfg(feature = "devtools")]
 pub mod devtools;
+#[cfg(any(gpu_metal, feature = "devtools"))]
+#[path = "devtools/dflash.rs"]
+pub mod dflash;
 #[cfg(feature = "diar")]
 pub mod diarization;
 pub mod embedding;

@@ -63,7 +63,11 @@ pub(super) fn validate_options(
     if let Some(option) = args.unsupported_option {
         return Err(InferError::UnsupportedQwen4Option(option));
     }
-    saragossa::qwen4_generation::validate_speculation(&lookup)?;
+    saragossa::qwen4_generation::validate_speculation(
+        &lookup,
+        args.temperature,
+        saragossa::qwen4_generation::DEFAULT_MTP_DEPTH,
+    )?;
     for &(name, feature) in UNSUPPORTED_ENV {
         if lookup(name).is_some_and(|value| {
             !matches!(
@@ -89,6 +93,33 @@ fn generation_options(args: &RunArgs, stop_token_ids: Vec<usize>) -> saragossa::
     }
 }
 
+/// Keep a partial stop out of stdout until the next verified delta resolves it.
+#[cfg(any(gpu_metal, test))]
+fn flush_text(
+    writer: &mut dyn std::io::Write,
+    answer: &mut String,
+    written: &mut usize,
+    stops: &[String],
+    finished: bool,
+) -> std::io::Result<bool> {
+    use crate::serve::streaming::{first_stop, longest_stop_prefix_suffix_len};
+
+    let pending = &answer[*written..];
+    let stop = first_stop(pending, stops);
+    let end = if let Some(index) = stop {
+        answer.truncate(*written + index);
+        answer.len()
+    } else if finished {
+        answer.len()
+    } else {
+        answer.len() - longest_stop_prefix_suffix_len(pending, stops)
+    };
+    writer.write_all(&answer.as_bytes()[*written..end])?;
+    writer.flush()?;
+    *written = end;
+    Ok(stop.is_some())
+}
+
 #[cfg(gpu_metal)]
 pub(super) use metal::Qwen4Repl;
 
@@ -112,7 +143,9 @@ mod metal {
         generator: Option<FlashNextGenerator>,
         options: GenerationOptions,
         max_tokens: usize,
-        depth: usize,
+        mode: GenerationMode,
+        timings: bool,
+        stops: Vec<String>,
     }
 
     impl Qwen4Repl {
@@ -133,28 +166,9 @@ mod metal {
                 }
             }
             let options = generation_options(args, stop_token_ids);
-            let depth = if checkpoint.config.mtp_layers > 0
-                && saragossa::runtime_flags::env_flag("SARAGOSSA_RUST_MTP_DECODE", true)
-            {
-                DEFAULT_MTP_DEPTH
-            } else {
-                0
-            };
+            let depth = DEFAULT_MTP_DEPTH.min(checkpoint.config.mtp_layers);
             let mode = GenerationMode::from_options(&options, depth)?;
-            match mode {
-                GenerationMode::Speculative { .. } => eprintln!("saragossa speculation: mtp"),
-                _ => {
-                    let reason =
-                        if !saragossa::runtime_flags::env_flag("SARAGOSSA_RUST_MTP_DECODE", true) {
-                            "requested"
-                        } else if options.temperature != 0.0 {
-                            "Qwen4 sampling uses AR"
-                        } else {
-                            "no MTP head"
-                        };
-                    eprintln!("saragossa speculation: off ({reason})");
-                }
-            }
+            eprintln!("saragossa speculation: {}", mode.decode_path());
             Ok(Self {
                 directory: directory.into(),
                 tokenizer,
@@ -162,7 +176,9 @@ mod metal {
                 generator: None,
                 options,
                 max_tokens: args.max_tokens,
-                depth,
+                mode,
+                timings: args.timings,
+                stops: args.stops.clone(),
             })
         }
 
@@ -181,7 +197,7 @@ mod metal {
                 Some(checkpoint) => checkpoint,
                 None => Qwen4ExpCheckpoint::open(&self.directory)?,
             };
-            if self.options.temperature != 0.0 || self.depth == 0 {
+            if self.mode.mtp_depth() == 0 {
                 checkpoint.config.mtp_layers = 0;
             }
             self.generator = Some(FlashNextGenerator::open(checkpoint, capacity)?);
@@ -228,22 +244,24 @@ mod metal {
             let mut stream = self.tokenizer.byte_level_decode_stream(true);
             let mut failure = None;
             let mut answer = String::new();
-            generator.generate(
+            let mut written = 0;
+            let mut stopped = false;
+            let stops = &self.stops;
+            let generated = generator.generate(
                 &prompt,
                 self.max_tokens,
                 &self.options,
-                self.depth,
+                self.mode.mtp_depth(),
                 |token| {
                     let result = (|| -> CliResult<()> {
                         if let Some(delta) = stream.step(u32::try_from(token)?)? {
-                            writer.write_all(delta.as_bytes())?;
-                            writer.flush()?;
                             answer.push_str(&delta);
+                            stopped = flush_text(writer, &mut answer, &mut written, stops, false)?;
                         }
                         Ok(())
                     })();
                     match result {
-                        Ok(()) => true,
+                        Ok(()) => !stopped,
                         Err(error) => {
                             failure = Some(error);
                             false
@@ -254,10 +272,22 @@ mod metal {
             if let Some(error) = failure {
                 return Err(error);
             }
-            let tail = stream.pending_text()?;
-            writer.write_all(tail.as_bytes())?;
-            writer.flush()?;
-            answer.push_str(&tail);
+            if !stopped {
+                answer.push_str(&stream.pending_text()?);
+                flush_text(writer, &mut answer, &mut written, stops, true)?;
+            }
+            if self.timings {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "speculation": self.mode.decode_path(),
+                        "prompt": prompt.len(),
+                        "tokens": generated.tokens.len(),
+                        "prefill_s": generated.timings.prefill.as_secs_f64(),
+                        "decode_s": generated.timings.decode.as_secs_f64(),
+                    })
+                );
+            }
             Ok(answer)
         }
     }
@@ -266,6 +296,75 @@ mod metal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_holds_cross_block_stops_and_flushes_incomplete_matches() -> CliResult<()> {
+        let stops = ["é. END".to_owned()];
+        let mut answer = "OK é.".to_owned();
+        let mut written = 0;
+        let mut out = Vec::new();
+        assert!(!flush_text(
+            &mut out,
+            &mut answer,
+            &mut written,
+            &stops,
+            false
+        )?);
+        assert_eq!(out.as_slice(), b"OK ");
+        answer.push_str(" END ignored");
+        assert!(flush_text(
+            &mut out,
+            &mut answer,
+            &mut written,
+            &stops,
+            false
+        )?);
+        assert_eq!(answer, "OK ");
+        assert_eq!(out.as_slice(), b"OK ");
+        answer.push_str("é.");
+        assert!(!flush_text(
+            &mut out,
+            &mut answer,
+            &mut written,
+            &stops,
+            true
+        )?);
+        assert_eq!(out, answer.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn run_resolves_dflash_flags_before_loading_a_model() -> CliResult<()> {
+        let parsed = crate::profile_args::ProfileArgs::take_with_source(
+            [
+                "--speculation",
+                "dflash",
+                "model",
+                "--draft-model",
+                "draft dir",
+                "--backend",
+                "metal",
+                "--timings",
+                "--stop",
+                "END",
+                "--max-tokens",
+                "0",
+            ]
+            .map(str::to_owned),
+            None,
+        )?;
+        let resolved = parsed.resolve()?;
+        let mut args =
+            RunArgs::parse_with(&resolved, parsed.rest)?.expect("invariant: model supplied");
+        assert!(args.timings);
+        assert_eq!(args.stops, ["END"]);
+        assert_eq!(args.max_tokens, 0);
+        validate_options(&args, |name| resolved.env_var(name))?;
+        args.temperature = 0.1;
+        let error = validate_options(&args, |name| resolved.env_var(name)).unwrap_err();
+        assert!(error.to_string().contains("temperature"));
+        Ok(())
+    }
 
     #[test]
     fn maps_cli_sampling_options_without_losing_the_seed() -> CliResult<()> {

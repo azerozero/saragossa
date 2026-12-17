@@ -20,6 +20,6 @@ pub(crate) mod residual;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(gpu_metal, feature = "devtools"))]
+#[cfg(gpu_metal)]
 pub(crate) use forward::dflash_capture_layers;
 pub use forward::{LayerOutput, QsaTrace, Qwen4ExpReference, DFLASH_TAP_LAYER_OFFSET};

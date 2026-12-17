@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use saragossa::qwen4_generation::{validate_speculation as resolve_mode, DEFAULT_MTP_DEPTH};
 use saragossa::qwen4_tokenizer::{ChatOptions, Qwen4ChatEncoder, Qwen4Tokenizer};
 
 use super::args::{ServeArgs, ServeModelConfig};
@@ -57,7 +58,7 @@ pub(super) fn validate_speculation(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> ServeResult<()> {
     if models.iter().any(|model| is_model_dir(&model.path)) {
-        saragossa::qwen4_generation::validate_speculation(lookup)?;
+        resolve_mode(lookup, 0.0, DEFAULT_MTP_DEPTH)?;
     }
     Ok(())
 }
@@ -178,7 +179,6 @@ pub(super) fn validate_request(
     if let Some(feature) = args.qwen4_unsupported_option {
         return Err(unsupported(feature));
     }
-    saragossa::qwen4_generation::validate_speculation(&lookup)?;
     for &(name, feature) in UNSUPPORTED_ENV {
         if lookup(name).is_some_and(|value| enabled(&value.into())) {
             return Err(unsupported(feature));
@@ -202,6 +202,18 @@ pub(super) fn validate_request(
             message: "expected a number in (0, 1]",
         });
     }
+    resolve_mode(
+        &lookup,
+        request.temperature.unwrap_or(0.0),
+        DEFAULT_MTP_DEPTH,
+    )
+    .map_err(|error| match error {
+        saragossa::InferError::UnsupportedQwen4Option(message) => ServeError::InvalidParameter {
+            param: "temperature",
+            message,
+        },
+        other => ServeError::Inference(other),
+    })?;
     Ok(())
 }
 
@@ -260,7 +272,7 @@ mod metal {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    use saragossa::qwen4_generation::{FlashNextGenerator, GenerationMode, DEFAULT_MTP_DEPTH};
+    use saragossa::qwen4_generation::{FlashNextGenerator, GenerationMode};
     use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
     use super::*;
@@ -276,7 +288,7 @@ mod metal {
         checkpoint: Option<Qwen4ExpCheckpoint>,
         generator: Option<FlashNextGenerator>,
         stop_token_ids: Vec<usize>,
-        depth: usize,
+        mode: GenerationMode,
     }
 
     impl LoadedQwen4 {
@@ -288,6 +300,7 @@ mod metal {
             directory: &Path,
             checkpoint: Qwen4ExpCheckpoint,
             initial_capacity: usize,
+            mode: GenerationMode,
         ) -> ServeResult<Self> {
             let tokenizer = Qwen4Tokenizer::from_dir(directory)?;
             if tokenizer.vocab_size() != checkpoint.config.vocab {
@@ -305,38 +318,26 @@ mod metal {
                     }
                 }
             }
-            let mtp_enabled = saragossa::runtime_flags::env_flag("SARAGOSSA_RUST_MTP_DECODE", true);
-            let depth = if checkpoint.config.mtp_layers > 0 && mtp_enabled {
-                DEFAULT_MTP_DEPTH
-            } else {
-                0
-            };
             let mut loaded = Self {
                 directory: directory.into(),
                 tokenizer,
                 checkpoint: Some(checkpoint),
                 generator: None,
                 stop_token_ids,
-                depth,
+                mode,
             };
             // Preload must upload weights and allocate a session, just like
             // the first request. Larger valid requests can still grow it.
-            loaded
-                .reserve(initial_capacity.min(saragossa::qwen4_generation::MAX_SESSION_CAPACITY))?;
-            if depth > 0 {
-                eprintln!("saragossa speculation: mtp");
-            } else {
-                let reason = if !mtp_enabled {
-                    "requested"
-                } else {
-                    "no MTP head"
-                };
-                eprintln!("saragossa speculation: off ({reason})");
-            }
+            loaded.reserve(initial_capacity, None)?;
+            eprintln!("saragossa speculation: {}", loaded.mode.decode_path());
             Ok(loaded)
         }
 
-        fn reserve(&mut self, capacity: usize) -> ServeResult<()> {
+        fn reserve(
+            &mut self,
+            capacity: usize,
+            guard: Option<&saragossa::MemoryGuard>,
+        ) -> ServeResult<()> {
             if self
                 .generator
                 .as_ref()
@@ -351,8 +352,19 @@ mod metal {
                 Some(checkpoint) => checkpoint,
                 None => Qwen4ExpCheckpoint::open(&self.directory)?,
             };
-            if self.depth == 0 {
+            if self.mode.mtp_depth() == 0 {
                 checkpoint.config.mtp_layers = 0;
+            }
+            // The slot already checked initial admission. A growing context
+            // needs a new projection after dropping the previous allocation.
+            if let Some(guard) = guard {
+                guard
+                    .check_allocation(FlashNextGenerator::load_bytes(
+                        &checkpoint,
+                        capacity,
+                        &self.mode,
+                    )?)
+                    .map_err(saragossa::InferError::MemoryGuard)?;
             }
             self.generator = Some(FlashNextGenerator::open(checkpoint, capacity)?);
             Ok(())
@@ -362,8 +374,9 @@ mod metal {
             &mut self,
             request: &ChatCompletionRequest,
             max_tokens: usize,
+            guard: &saragossa::MemoryGuard,
             on_event: &mut impl FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
-        ) -> ServeResult<ServedCompletion> {
+        ) -> ServeResult<(ServedCompletion, &'static str)> {
             let started = Instant::now();
             let prompt = encode_prompt(&self.tokenizer, request)?;
             // Reject before reserve can discard a healthy session or emit SSE.
@@ -378,9 +391,9 @@ mod metal {
                 })
                 .collect::<saragossa::qwen4_tokenizer::Result<Vec<Vec<usize>>>>()?;
             let options = generation_options(request, self.stop_token_ids.clone(), stop_sequences);
-            // The adapter routes every nonzero temperature to sampled AR.
-            GenerationMode::from_options(&options, self.depth)?;
-            self.reserve(capacity)?;
+            let depth = self.mode.mtp_depth();
+            let mode = GenerationMode::from_options(&options, depth)?;
+            self.reserve(capacity, Some(guard))?;
             let generator = self
                 .generator
                 .as_mut()
@@ -389,28 +402,27 @@ mod metal {
                 StreamingTextDetokenizer::qwen4(&self.tokenizer, &stop_texts, max_tokens);
             let mut stream_started = false;
             let mut failure = None;
-            let generated =
-                generator.generate(&prompt, max_tokens, &options, self.depth, |token| {
-                    let result = (|| {
-                        if !stream_started {
-                            on_event(CompletionStreamEvent::Start(&StreamingCompletionStart {
-                                model: request.model.clone(),
-                                prompt_tokens: prompt.len(),
-                                reused_prefix_tokens: 0,
-                                prefill: started.elapsed(),
-                            }))?;
-                            stream_started = true;
-                        }
-                        detokenizer.push_token(token, on_event)
-                    })();
-                    match result {
-                        Ok(()) => !detokenizer.stopped(),
-                        Err(error) => {
-                            failure = Some(error);
-                            false
-                        }
+            let generated = generator.generate(&prompt, max_tokens, &options, depth, |token| {
+                let result = (|| {
+                    if !stream_started {
+                        on_event(CompletionStreamEvent::Start(&StreamingCompletionStart {
+                            model: request.model.clone(),
+                            prompt_tokens: prompt.len(),
+                            reused_prefix_tokens: 0,
+                            prefill: started.elapsed(),
+                        }))?;
+                        stream_started = true;
                     }
-                });
+                    detokenizer.push_token(token, on_event)
+                })();
+                match result {
+                    Ok(()) => !detokenizer.stopped(),
+                    Err(error) => {
+                        failure = Some(error);
+                        false
+                    }
+                }
+            });
             // Reset on success, cancellation and inference errors, including a
             // zero-token request. A failed reset invalidates the whole session.
             let reset = generator.reset();
@@ -442,7 +454,7 @@ mod metal {
             let (content, finish_reason, matched_stop) =
                 completion_text(decoded, &stop_texts, output.tokens.len(), max_tokens, false);
             detokenizer.finish(&content, on_event)?;
-            Ok(ServedCompletion {
+            let completion = ServedCompletion {
                 model: request.model.clone(),
                 content,
                 finish_reason,
@@ -453,7 +465,8 @@ mod metal {
                 timings: output.timings,
                 total: started.elapsed(),
                 logprobs: None,
-            })
+            };
+            Ok((completion, mode.decode_path()))
         }
     }
 }

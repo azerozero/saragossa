@@ -39,7 +39,6 @@ macro_rules! step_stage {
     }};
 }
 
-#[cfg(feature = "devtools")]
 pub(super) mod dflash;
 mod prefill;
 mod rebuild;
@@ -1929,13 +1928,11 @@ impl FlashNextSession {
         commit_and_wait(command_buffer)
     }
 
-    #[cfg(feature = "devtools")]
     pub(super) fn draft_target(&self) -> &Qwen4ExpCheckpoint {
         &self.ckpt
     }
 
     /// Enables selected HC taps on a fresh sequence; no allocation in ordinary AR.
-    #[cfg(feature = "devtools")]
     pub(super) fn enable_dflash_taps(&mut self, taps: &[usize]) -> Result<()> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -1986,7 +1983,6 @@ impl FlashNextSession {
         Ok(())
     }
 
-    #[cfg(feature = "devtools")]
     pub(super) fn dflash_tap_width(&self) -> Result<usize> {
         self.dflash_taps
             .as_ref()

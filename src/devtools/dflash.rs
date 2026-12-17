@@ -7,8 +7,11 @@ use crate::{
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+#[path = "dflash/codebook.rs"]
 mod codebook;
+#[path = "dflash/discover.rs"]
 mod discover;
+#[path = "dflash/weights.rs"]
 mod weights;
 pub use codebook::DFlashCodebook;
 pub use discover::{
@@ -120,6 +123,7 @@ impl DFlashQuant {
 
 #[derive(Debug, Clone)]
 pub struct DFlashDraft {
+    #[cfg(feature = "devtools")]
     pub(crate) snapshot_sources: crate::decoder::SnapshotSources,
     pub info: DFlashDraftInfo,
     /// Quantization applied to the projections (None: native bf16 on Metal, f32 on CPU).
@@ -1085,6 +1089,7 @@ pub(crate) fn load_dflash_draft_weights_with_runtime(
     quant: Option<DFlashQuant>,
     runtime: ForwardRuntime<'_>,
 ) -> Result<DFlashDraft> {
+    #[cfg(feature = "devtools")]
     let sources = if crate::runtime_flags::state_snapshot_dir().is_some()
         || crate::decoder::persistent_prefix_enabled()
     {
@@ -1216,6 +1221,7 @@ pub(crate) fn load_dflash_draft_weights_with_runtime(
         None
     };
     Ok(DFlashDraft {
+        #[cfg(feature = "devtools")]
         snapshot_sources: sources.finish_loading(),
         info,
         quant,

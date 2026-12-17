@@ -6,7 +6,6 @@
 
 mod attention;
 mod cycle_profile;
-#[cfg(feature = "devtools")]
 mod dflash;
 mod encoders;
 mod generation;

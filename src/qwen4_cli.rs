@@ -116,15 +116,12 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
         backend,
     } = args;
     let dflash_dir = saragossa::runtime_flags::qwen4_dflash_dir();
-    if dflash_dir.is_some() {
-        if check || !matches!(backend, RuntimeKind::Metal) || mtp_depth.is_some() {
-            return Err(cli_error(
-                "SARAGOSSA_QWEN4_DFLASH_DIR requires --input-ids and --backend metal, without --mtp-depth",
-            ));
-        }
-        if !cfg!(feature = "devtools") {
-            return Err(cli_error("Qwen4 DFlash requires the devtools feature"));
-        }
+    if dflash_dir.is_some()
+        && (check || !matches!(backend, RuntimeKind::Metal) || mtp_depth.is_some())
+    {
+        return Err(cli_error(
+            "SARAGOSSA_QWEN4_DFLASH_DIR requires --input-ids and --backend metal, without --mtp-depth",
+        ));
     }
     let checkpoint = Qwen4ExpCheckpoint::open(&dir)?;
     if check {
@@ -140,7 +137,6 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
         #[cfg(gpu_metal)]
         RuntimeKind::Metal => {
             let (run, dflash_report) = match (dflash_dir.as_deref(), mtp_depth) {
-                #[cfg(feature = "devtools")]
                 (Some(directory), _) => {
                     let (run, stats) =
                         saragossa::dflash_qwen4_ids(checkpoint, &ids, count, directory)?;
