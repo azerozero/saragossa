@@ -53,8 +53,7 @@ pub(crate) struct FlashNextWeights {
     pub(crate) mtp: Option<MtpWeights>,
     pub(crate) mixer: HcWeights,
     pub(crate) lm_head: MetalLinearWeightBuffers,
-    /// Target embedding shared by target row gathers and the resident DFlash block.
-    /// Loaded lazily; ordinary AR retains its inexpensive single-row CPU lookup.
+    /// Gather table for batched MTP seeding or the resident DFlash block.
     pub(crate) embedding: Option<crate::metal_backend::MetalEmbeddingWeightBuffers>,
     pub(crate) ple: PleWeights,
     /// Sources of the buffers cached by address (see the header).
@@ -144,7 +143,7 @@ impl LoadStage {
 
 /// Loading steps, in the order of [`FlashNextWeights::load`]: final mixer,
 /// lm_head, PLE, one step per layer, then the MTP head (`mtp.`) if the
-/// checkpoint declares one.
+/// checkpoint declares one, then the optional target embedding.
 pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
     let c = &ckpt.config;
     let mut stages = vec![
@@ -164,15 +163,25 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
     if c.mtp_layers == 1 {
         stages.push(LoadStage::from_checkpoint(ckpt, "mtp.").with_hc_injections(ckpt));
     }
+    if load_seed_embedding(ckpt) {
+        stages.push(embedding_stage(ckpt));
+    }
     stages
 }
 
-pub(super) fn dflash_embedding_stage(ckpt: &Qwen4ExpCheckpoint) -> LoadStage {
+pub(super) fn load_seed_embedding(ckpt: &Qwen4ExpCheckpoint) -> bool {
+    ckpt.config.mtp_layers == 1
+        && crate::runtime_flags::qwen4_prefill_fast()
+        && crate::runtime_flags::qwen4_mtp_seed_state_only()
+        && crate::runtime_flags::qwen4_mtp_seed_batched()
+}
+
+pub(super) fn embedding_stage(ckpt: &Qwen4ExpCheckpoint) -> LoadStage {
     LoadStage::from_checkpoint(ckpt, &Qwen4ExpCheckpoint::trunk("embed_tokens."))
 }
 
 impl FlashNextWeights {
-    pub(super) fn enable_dflash_embedding(
+    pub(super) fn load_embedding(
         &mut self,
         executor: &MetalExecutor,
         ckpt: &Qwen4ExpCheckpoint,
@@ -181,15 +190,10 @@ impl FlashNextWeights {
             return Ok(());
         }
         let key = Qwen4ExpCheckpoint::trunk("embed_tokens");
-        dflash_embedding_stage(ckpt).check(Some(crate::memory_guard::process_memory_guard()))?;
-        let weight = ckpt.quantized(&key, None)?;
-        self.embedding = Some(executor.resolve_embedding_weight_buffers(
-            &crate::EmbeddingWeight::AffineQuantized(weight.clone()),
-        )?);
-        self.keepalive.push(Linear::from_weight(
-            LinearWeight::AffineQuantized(weight),
-            None,
-        )?);
+        // The three affine cache keys use weight IDs, not CPU addresses.
+        // Drop the host triplet after upload, as for the layer projections.
+        let weight = crate::EmbeddingWeight::AffineQuantized(ckpt.quantized(&key, None)?);
+        self.embedding = Some(executor.resolve_embedding_weight_buffers(&weight)?);
         Ok(())
     }
 
@@ -269,6 +273,10 @@ impl FlashNextWeights {
                 layer,
                 mixer: Self::hc(executor, ckpt, "mtp.hyper_connection_mixer.", false)?,
             });
+        }
+        if load_seed_embedding(ckpt) {
+            next(&mut stages)?;
+            weights.load_embedding(executor, ckpt)?;
         }
         if stages.next().is_some() {
             return Err(InferError::Config("loading plan not exhausted".to_string()));

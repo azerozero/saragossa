@@ -81,6 +81,30 @@ impl HcDims {
     }
 }
 
+/// Broadcast the projected embedding of each MTP pair over its own streams.
+pub(super) fn encode_mtp_add_streams(
+    kernels: &FlashNextKernels,
+    encoder: &ComputeCommandEncoderRef,
+    dims: HcDims,
+    rows: usize,
+    fh: &BufferRef,
+    fe: &BufferRef,
+    out: &BufferRef,
+) {
+    let width = dims.width();
+    encoder.set_compute_pipeline_state(&kernels.mtp_add_streams);
+    encoder.set_buffer(0, Some(fh), 0);
+    encoder.set_buffer(1, Some(fe), 0);
+    encoder.set_buffer(2, Some(out), 0);
+    set_value(encoder, 3, &[width as u32, dims.hidden as u32]);
+    crate::metal_backend::profile_dispatch();
+    encoder.dispatch_thread_groups(
+        MTLSize::new(width.div_ceil(256) as u64, rows as u64, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    post_dispatch_barrier(encoder);
+}
+
 /// Mixes the streams `h` (`[hc·hidden]`) into the branch input `x`
 /// (`[hidden]`); writes the raw injection `W_inject·n` into `scratch.inject`.
 #[expect(
@@ -482,8 +506,7 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
         rows,
         h,
         x,
-        fast,
-        None,
+        HcRowMode::Standard { fast },
         #[cfg(feature = "devtools")]
         stages,
     )
@@ -519,11 +542,46 @@ pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
         rows,
         h,
         x,
-        true,
-        Some(norm_ready),
+        HcRowMode::Fused { norm_ready },
         #[cfg(feature = "devtools")]
         stages,
     )
+}
+
+/// The seed has no combine. Keep the decode split-K layout and replicate
+/// the scalar QMV for Up and for any non-split Down.
+#[expect(clippy::too_many_arguments, reason = "explicit row buffers")]
+pub(super) fn encode_hc_seed_rows(
+    kernels: &FlashNextKernels,
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    weights: &HcWeights,
+    scratch: &HcRowsScratch,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    x: &BufferRef,
+) -> Result<()> {
+    encode_hc_mix_rows_contig_impl(
+        kernels,
+        executor,
+        encoder,
+        weights,
+        scratch,
+        dims,
+        rows,
+        h,
+        x,
+        HcRowMode::Seed,
+        #[cfg(feature = "devtools")]
+        None,
+    )
+}
+
+enum HcRowMode {
+    Standard { fast: bool },
+    Fused { norm_ready: bool },
+    Seed,
 }
 
 #[expect(
@@ -541,10 +599,14 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     rows: usize,
     h: &BufferRef,
     x: &BufferRef,
-    fast: bool,
-    fast_norm_ready: Option<bool>,
+    mode: HcRowMode,
     #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
+    let (fast, fast_norm_ready, seed) = match mode {
+        HcRowMode::Standard { fast } => (fast, None, false),
+        HcRowMode::Fused { norm_ready } => (true, Some(norm_ready), false),
+        HcRowMode::Seed => (false, None, true),
+    };
     let mix = if fast_norm_ready.is_some() {
         &kernels.fast_prefill()?.hc_mix_rows_local
     } else {
@@ -649,6 +711,18 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
                 encoder.dispatch_thread_groups(down_grid, MTLSize::new(256, 1, 1));
                 DOWN_CHUNKS
             }
+            _ if seed => {
+                executor.encode_affine_qmv_rows(
+                    encoder,
+                    &scratch.normed,
+                    rows,
+                    width,
+                    &weights.down,
+                    &scratch.down_partial,
+                    0,
+                )?;
+                1
+            }
             _ => {
                 executor.encode_matmul_weight_buffers(
                     encoder,
@@ -663,7 +737,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
             }
         }
     };
-    if let Some(inject) = &weights.inject {
+    if let Some(inject) = weights.inject.as_ref().filter(|_| !seed) {
         // NOTE: Low is not live until SiLU below. Reuse it for [rows,hc]
         // injection outputs, then restore the partial-sum ABI for combine.
         let projected = if fast && dims.lowrank >= dims.hc {
@@ -717,7 +791,17 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     post_dispatch_barrier(encoder);
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "up")?;
-    if !executor.encode_linear_by_quant_shape(
+    if seed {
+        executor.encode_affine_qmv_rows(
+            encoder,
+            &scratch.low,
+            rows,
+            dims.lowrank,
+            &weights.up,
+            &scratch.up,
+            0,
+        )?;
+    } else if !executor.encode_linear_by_quant_shape(
         encoder,
         &scratch.low,
         rows,

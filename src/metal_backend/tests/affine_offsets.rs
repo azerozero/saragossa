@@ -270,7 +270,7 @@ fn affine_qmv_suffix_matches_full_projection_bitwise() -> Result<()> {
     let _reset = OffsetKernelGuard;
     let (n, k, first) = (640, 2048, 512);
     let lhs = metal.upload_f32_buffer(
-        &(0..k)
+        &(0..66 * k)
             .map(|i| ((i % 29) as f32 - 14.0) * 0.03125)
             .collect::<Vec<_>>(),
         "suffix_lhs",
@@ -282,24 +282,29 @@ fn affine_qmv_suffix_matches_full_projection_bitwise() -> Result<()> {
         (AffineMatmulKernel::Fallback, test_affine_varied_u8(n, k)?),
     ] {
         super::matmul_select::OFFSET_TEST_KERNEL.with(|value| value.set(Some(kernel)));
-        let (full, _) = offset_dispatch(&metal, &weight, 1, true)?;
         let shifted = offset_weight(&metal, &weight, [64, 128, 192], 0x7fc1)?;
         let buffers = metal.resolve_linear_weight_buffers(
             &LinearWeight::AffineQuantized(shifted),
             "suffix_weight",
         )?;
-        let output = metal.upload_f32_buffer(&vec![sentinel; n], "suffix_output")?;
-        let cb = metal.queue.new_command_buffer();
-        let encoder = cb.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
-        let written = metal
-            .encode_resident_affine_matmul(encoder, &lhs, 1, k, &buffers, &output, true, first)?;
-        guard.end();
-        commit_and_wait(cb)?;
-        assert_eq!(written, n - first);
-        let got = super::byte_helpers::read_u32_buffer(&output, n)?;
-        assert_eq!(got[..written], full[first..], "{kernel:?}");
-        assert!(got[written..].iter().all(|&v| v == sentinel.to_bits()));
+        for rows in [1, 2, 16, 32, 65, 66] {
+            let (full, _) = offset_dispatch(&metal, &weight, rows, true)?;
+            let len = rows * (n - first);
+            let output = metal.upload_f32_buffer(&vec![sentinel; rows * n], "suffix_output")?;
+            let cb = metal.queue.new_command_buffer();
+            let encoder = cb.new_compute_command_encoder();
+            let guard = EncoderEndGuard::new(encoder);
+            let written =
+                metal.encode_affine_qmv_rows(encoder, &lhs, rows, k, &buffers, &output, first)?;
+            guard.end();
+            commit_and_wait(cb)?;
+            assert_eq!(written, n - first);
+            let got = super::byte_helpers::read_u32_buffer(&output, rows * n)?;
+            for (row, want) in got[..len].chunks_exact(written).zip(full.chunks_exact(n)) {
+                assert_eq!(row, &want[first..], "{kernel:?}, rows={rows}");
+            }
+            assert!(got[len..].iter().all(|&v| v == sentinel.to_bits()));
+        }
     }
     Ok(())
 }

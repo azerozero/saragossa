@@ -74,7 +74,15 @@ const DEFAULT_FAST_PREFILL_ROWS: usize = 2048;
 /// A completed chunk's pre-mixer residuals, base index and row count. Called
 /// outside the row matmul scope; must finish before the GPU buffer is reused.
 type ResidualVisitor<'a> =
-    dyn FnMut(&mut FlashNextSession, usize, usize, &Buffer, Option<&Buffer>) -> Result<()> + 'a;
+    dyn FnMut(&mut FlashNextSession, usize, usize, ChunkOutput<'_>) -> Result<()> + 'a;
+
+struct ChunkOutput<'a> {
+    residuals: &'a BufferRef,
+    taps: Option<&'a Buffer>,
+    /// Completed trunk scratch and the idle ping-pong buffer. Neither
+    /// staging slot is available: the next chunk may already be staged.
+    spare: Option<(&'a RowBuffers, &'a BufferRef)>,
+}
 
 #[cfg(test)]
 type SeedVisitor<'a> = dyn FnMut(&FlashNextSession, &BufferRef, &[usize]) -> Result<()> + 'a;
@@ -516,12 +524,12 @@ impl FlashNextSession {
         let result = self.prefill_with_residuals(
             prefix,
             rows,
-            Some(&mut |session, base, count, residuals, _| {
+            Some(&mut |session, base, count, output| {
                 let tokens = &prompt[base + 1..base + count + 1];
-                session.mtp_seed_chunk(residuals, tokens)?;
+                session.mtp_seed_chunk(output.residuals, tokens, output.spare)?;
                 #[cfg(test)]
                 if let Some(observe) = observe_seed.as_deref_mut() {
-                    observe(session, residuals, tokens)?;
+                    observe(session, output.residuals, tokens)?;
                 }
                 Ok(())
             }),
@@ -556,9 +564,10 @@ impl FlashNextSession {
         let result = self.prefill_with_residuals(
             tokens,
             rows,
-            Some(&mut |session, _, rows, _, taps| {
-                let taps =
-                    taps.ok_or_else(|| InferError::Metal("DFlash prompt taps missing".into()))?;
+            Some(&mut |session, _, rows, output| {
+                let taps = output
+                    .taps
+                    .ok_or_else(|| InferError::Metal("DFlash prompt taps missing".into()))?;
                 visit(session, rows, taps)
             }),
         );
@@ -579,10 +588,9 @@ impl FlashNextSession {
         let embedding_bytes = (self.ckpt.config.hidden * std::mem::size_of::<f32>()) as u64;
         let extra_bytes = |rows: usize| {
             if seed {
-                // The GPU chunk residual is already in row_buffers_bytes (or
-                // self.h for replay), with no separate retained copy. Rebuild
-                // keeps one embedding slot and retained Buffer handle per row,
-                // plus one decoded host embedding while staging the chunk.
+                // Both seed paths keep one embedding slot per row. The
+                // per-row handles cover the batched u32 host and GPU IDs.
+                // FC, HC and QSA reuse the completed trunk's row scratch.
                 rows as u64 * (embedding_bytes + std::mem::size_of::<Buffer>() as u64)
                     + embedding_bytes
             } else {
@@ -637,8 +645,11 @@ impl FlashNextSession {
                     self,
                     i * rows,
                     chunk.len(),
-                    &buffers.h[cur],
-                    buffers.dflash_taps.as_ref(),
+                    ChunkOutput {
+                        residuals: &buffers.h[cur],
+                        taps: buffers.dflash_taps.as_ref(),
+                        spare: Some((&buffers, &buffers.h[1 - cur])),
+                    },
                 )?;
             }
         }
@@ -651,7 +662,16 @@ impl FlashNextSession {
         let cur = usize::from(self.ckpt.config.ple_layer < self.weights.layers.len());
         let h = self.h[cur].clone();
         let taps = self.dflash_taps.as_ref().map(|taps| taps.buffer.clone());
-        visit(self, j, 1, &h, taps.as_ref())
+        visit(
+            self,
+            j,
+            1,
+            ChunkOutput {
+                residuals: &h,
+                taps: taps.as_ref(),
+                spare: None,
+            },
+        )
     }
 
     /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE
@@ -1436,6 +1456,8 @@ impl FlashNextSession {
 fn fast_prefill_projections(rows: usize, verifying: bool) -> bool {
     !verifying && rows >= 2 && crate::runtime_flags::qwen4_prefill_fast()
 }
+
+mod mtp;
 
 #[cfg(test)]
 mod mtp_tests;

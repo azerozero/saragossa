@@ -308,7 +308,7 @@ pub(crate) fn encode_ple_rows(
 }
 
 /// Row twin of the grouped norm, preserving the scalar kernel's SIMD tree.
-fn encode_rms_norm_1p_rows(
+pub(super) fn encode_rms_norm_1p_rows(
     kernels: &FlashNextKernels,
     encoder: &ComputeCommandEncoderRef,
     input: &BufferRef,
