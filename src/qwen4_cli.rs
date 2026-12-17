@@ -7,7 +7,7 @@ use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
 use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
-const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile.\nSARAGOSSA_QWEN4_DFLASH_DIR opts into resident BF16 DFlash2 drafting with eight-row Metal verification (SARAGOSSA_QWEN4_DFLASH_ORACLE=1 restores the sequential oracle) (devtools feature, without --mtp-depth).";
+const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile.\nSARAGOSSA_QWEN4_DFLASH_DIR opts into resident BF16 DFlash2 drafting with Metal verification (devtools feature, without --mtp-depth).\nSARAGOSSA_QWEN4_DFLASH_WIDTH accepts adaptive (default), 8 or 4. SARAGOSSA_QWEN4_DFLASH_CALIB appends per-cycle JSONL to the given path. SARAGOSSA_QWEN4_DFLASH_ORACLE=1 restores the sequential oracle.";
 
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let raw: Vec<_> = args.into_iter().collect();

@@ -47,6 +47,10 @@ fn prompts(directory: &Path) -> Result<Vec<(&'static str, Vec<usize>)>> {
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DFLASH_DIR and SARAGOSSA_QWEN4_PREFILL_ROWS=16"]
 fn flash_next_dflash_greedy_matches_ar_128_tokens() -> Result<()> {
+    with_exact_dflash(check_dflash_greedy_matches_ar_128_tokens)
+}
+
+fn with_exact_dflash(run: impl FnOnce() -> Result<()>) -> Result<()> {
     // FAST prefill/verify and dense Steel are not bit-exact. Pin the equivalents
     // of SARAGOSSA_QWEN4_PREFILL_FAST=0 and SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0
     // locally; the cached row count has no test override.
@@ -55,11 +59,16 @@ fn flash_next_dflash_greedy_matches_ar_128_tokens() -> Result<()> {
         Some("16"),
         "AR identity requires SARAGOSSA_QWEN4_PREFILL_ROWS=16"
     );
-    crate::runtime_flags::with_qwen4_prefill_fast(false, || {
-        super::super::qsa_rows::with_qsa_dense_steel(
-            false,
-            check_dflash_greedy_matches_ar_128_tokens,
-        )
+    assert!(!runtime_flags::env_flag(
+        "SARAGOSSA_QWEN4_PREFILL_COOP",
+        false
+    ));
+    assert!(
+        !crate::KernelProfile::for_legacy_executor().qmv_u8_dot4,
+        "dot4 disables batched verification"
+    );
+    runtime_flags::with_qwen4_prefill_fast(false, || {
+        super::super::qsa_rows::with_qsa_dense_steel(false, run)
     })
 }
 
@@ -75,37 +84,71 @@ fn check_dflash_greedy_matches_ar_128_tokens() -> Result<()> {
         .unwrap_or(1);
     let mut session = FlashNextSession::open(checkpoint, capacity, None)?;
     let draft = session.load_dflash_draft(&draft_dir, false)?;
+    let cpu = load_draft(session.draft_target(), &draft_dir)?;
     session.enable_dflash_taps(&draft.info.target_layer_ids)?;
     for (name, prompt) in prompts {
         session.set_dflash_readback(true)?;
         // AR keeps the sequential target kernels; the fast path uses row verification.
         let ar = super::super::speculative::generate_ar(&mut session, &prompt, 128, &[])?;
-        let (run, stats) = generate_with_oracle(&mut session, &draft, &prompt, 128, false)?;
-        eprintln!(
-            "dflash prompt={name} tokens={} cycles={} proposed={} accepted={} acceptance_length={:.3}",
-            run.tokens.len(), stats.cycles, stats.proposed, stats.accepted, stats.acceptance_length()
-        );
-        assert_eq!(run.tokens.len(), 128, "{name}");
-        assert_eq!(run.tokens, ar.tokens, "{name}: DFlash vs AR");
-        assert_eq!(
-            session.position(),
-            prompt.len() + 127,
-            "{name}: committed inputs"
-        );
-        assert_eq!(
-            stats.cycles + stats.accepted,
-            127,
-            "{name}: cycle accounting"
-        );
-        assert!(stats.accepted <= stats.proposed);
-        assert!((1.0..=8.0).contains(&stats.acceptance_length()));
-        // Zero budget, the initial prediction alone, and a cycle with no proposal slots.
-        for count in 0..=2 {
-            let (tail, counters) =
-                generate_with_oracle(&mut session, &draft, &prompt, count, false)?;
-            assert_eq!(tail.tokens, ar.tokens[..count], "{name}: budget {count}");
-            assert_eq!(counters.cycles, count.saturating_sub(1));
-            assert_eq!((counters.proposed, counters.accepted), (0, 0));
+        for width in [Width::Eight, Width::Four, Width::Adaptive] {
+            let options = || Options {
+                width,
+                ..Options::default()
+            };
+            session.verify_batched = Some(true);
+            let (run, stats) = generate(&mut session, &draft, &prompt, 128, options())?;
+            eprintln!(
+                "dflash prompt={name} width={width:?} tokens={} cycles={} proposed={} accepted={} acceptance_length={:.3}",
+                run.tokens.len(), stats.cycles, stats.proposed, stats.accepted, stats.acceptance_length()
+            );
+            assert_eq!(run.tokens.len(), 128, "{name}");
+            assert_eq!(run.tokens, ar.tokens, "{name}: {width:?} vs AR");
+            assert_eq!(
+                session.position(),
+                prompt.len() + 127,
+                "{name}: committed inputs"
+            );
+            assert_eq!(
+                stats.cycles + stats.accepted,
+                127,
+                "{name}: cycle accounting"
+            );
+            assert!(stats.accepted <= stats.proposed);
+            assert!(stats.proposed <= stats.cycles * width.draft_count(FULL_ROWS));
+            assert!((1.0..=8.0).contains(&stats.acceptance_length()));
+
+            // Same resident proposals with the sequential target must also
+            // preserve the cycle boundaries, including adaptive decisions.
+            session.verify_batched = Some(false);
+            let (replay, counters) = generate(&mut session, &draft, &prompt, 128, options())?;
+            assert_eq!(run.tokens, replay.tokens, "{name}: {width:?} vs replay");
+            assert_eq!(stats, counters, "{name}: {width:?} replay accounting");
+
+            // CPU draft and sequential commit on the first full block. Its
+            // floating-point margins need not give the same cycle boundaries.
+            let (oracle, _) = generate(
+                &mut session,
+                &cpu,
+                &prompt,
+                9,
+                Options {
+                    oracle: true,
+                    ..options()
+                },
+            )?;
+            session.verify_batched = Some(true);
+            for count in [0, 1, 2, 4, 5, 7, 8, 9] {
+                let (tail, counters) = generate(&mut session, &draft, &prompt, count, options())?;
+                assert_eq!(
+                    tail.tokens,
+                    oracle.tokens[..count],
+                    "{name}: {width:?} budget {count}"
+                );
+                assert_eq!(counters.cycles + counters.accepted, count.saturating_sub(1));
+                if count <= 2 {
+                    assert_eq!((counters.proposed, counters.accepted), (0, 0));
+                }
+            }
         }
     }
     Ok(())
@@ -209,15 +252,30 @@ fn check_dflash_taps_match_cpu_hc_inputs() -> Result<()> {
 }
 
 #[test]
-#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DFLASH_DIR"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DFLASH_DIR and SARAGOSSA_QWEN4_PREFILL_ROWS=16"]
 fn flash_next_dflash_rejection_every_prefix_matches_oracle() -> Result<()> {
+    with_exact_dflash(check_dflash_rejection_every_prefix)
+}
+
+fn check_dflash_rejection_every_prefix() -> Result<()> {
     let (directory, draft_dir) = directories()?;
     let mut checkpoint = Qwen4ExpCheckpoint::open(&directory)?;
     let draft = load_draft(&checkpoint, &draft_dir)?;
     let compress = checkpoint.config.indexer_compress;
-    let contexts = [0, compress.saturating_sub(1), 2047];
+    let sparse = checkpoint.config.indexer_budget + compress;
+    let contexts = [
+        0,
+        compress.saturating_sub(1),
+        2047,
+        2048,
+        2049,
+        2050,
+        2051,
+        2052,
+        sparse,
+    ];
     checkpoint.config.mtp_layers = 0;
-    let mut session = FlashNextSession::open(checkpoint, 2060.max(compress + 12), None)?;
+    let mut session = FlashNextSession::open(checkpoint, 2052.max(sparse) + FULL_ROWS + 1, None)?;
     session.enable_dflash_taps(&draft.info.target_layer_ids)?;
     session.verify_batched = Some(true);
     let resident_draft = session.load_dflash_draft(&draft_dir, false)?;
@@ -228,32 +286,56 @@ fn flash_next_dflash_rejection_every_prefix_matches_oracle() -> Result<()> {
         let base = session.checkpoint(None)?;
         let anchor = 2;
         let mut next = anchor;
-        let mut greedy = Vec::new();
-        for _ in 0..7 {
-            next = session.step(next, false, false)?.argmax as usize;
-            greedy.push(next);
+        let mut oracle = Vec::new();
+        for _ in 0..FULL_ROWS {
+            let step = session.step(next, false, true)?;
+            next = step.argmax as usize;
+            oracle.push(step);
         }
-        // Include short terminal blocks as well as all eight acceptance positions.
-        for width in [1, 3, 8] {
-            for k in 0..width {
-                let mut proposals = greedy[..width - 1].to_vec();
-                if k < proposals.len() {
-                    proposals[k] = (proposals[k] + 1) % session.draft_target().config.vocab;
-                }
+        let greedy: Vec<_> = oracle[..FULL_ROWS - 1]
+            .iter()
+            .map(|step| step.argmax as usize)
+            .collect();
+        // A mismatch at k and a block ending just before k must commit exactly
+        // the same inputs. Reuse that sequential reference for every wider suffix.
+        for k in 0..FULL_ROWS {
+            let mut drafted = greedy.clone();
+            let vocab = session.draft_target().config.vocab;
+            if let Some(token) = drafted.get_mut(k) {
+                *token = (*token + 1) % vocab;
+            }
+            session.restore(&base)?;
+            session.set_dflash_readback(true)?;
+            let mut expected_taps = Vec::new();
+            let expected =
+                check_sequential(&mut session, &draft, &mut expected_taps, anchor, &drafted)?;
+            assert_eq!(expected.0, k);
+            let digest = session.state_digest()?;
+            let raw = session.raw_ring_bits()?;
+            let continuation = session.step(3, false, false)?.argmax;
+            let continued = session.state_digest()?;
+            let mut alternate = drafted.clone();
+            for token in alternate.iter_mut().skip(k + 1) {
+                *token = (*token + 17) % vocab;
+            }
+            for width in k + 1..=FULL_ROWS {
+                let fixed = if width == 4 {
+                    Width::Four
+                } else {
+                    Width::Eight
+                };
+                let proposals = &drafted[..fixed.draft_count(width)];
                 session.restore(&base)?;
                 session.set_dflash_readback(true)?;
-                let mut expected_taps = Vec::new();
-                let expected =
-                    check_sequential(&mut session, &draft, &mut expected_taps, anchor, &proposals)?;
-                assert_eq!(expected.0, k);
-                let digest = session.state_digest()?;
-                let raw = session.raw_ring_bits()?;
-                let continuation = session.step(3, false, false)?.argmax;
-                let continued = session.state_digest()?;
-                session.restore(&base)?;
                 let mut actual_taps = Vec::new();
-                let actual =
-                    check_batched(&mut session, &draft, &mut actual_taps, anchor, &proposals)?;
+                let actual = check_batched(
+                    &mut session,
+                    &draft,
+                    &mut actual_taps,
+                    anchor,
+                    proposals,
+                    &oracle,
+                )?;
                 assert_eq!(actual, expected, "P={context}, width={width}, k={k}");
                 assert_eq!(session.state_digest()?, digest, "committed target state");
                 assert_eq!(session.raw_ring_bits()?, raw, "QSA raw ring");
@@ -264,11 +346,23 @@ fn flash_next_dflash_rejection_every_prefix_matches_oracle() -> Result<()> {
                 assert_eq!(actual_taps.len(), (k + 1) * draft.info.hidden_size);
                 assert_eq!(session.step(3, false, false)?.argmax, continuation);
                 assert_eq!(session.state_digest()?, continued, "divergent continuation");
+
+                // Force adaptive truncation from eight to four and exercise the
+                // long choice at every budget, varying the rejected suffix.
+                let (available, gap) = if width == 4 {
+                    (FULL_ROWS, 0.0)
+                } else {
+                    (width, 20.0)
+                };
+                let count = Width::Adaptive.draft_count(available);
+                let prefix = Width::Adaptive.prefix(&alternate[..count], &[gap; 7][..count]);
+                assert_eq!(prefix.len() + 1, width);
                 session.restore(&base)?;
                 session.set_dflash_readback(false)?;
                 let mut resident = ResidentDraft::new(&mut session, &resident_draft)?;
                 resident.seed_captures(&mut session, &prefix_taps)?;
-                assert_eq!(resident.verify(&mut session, anchor, &proposals)?, expected);
+                assert_eq!(resident.verify(&mut session, anchor, prefix)?, expected);
+                assert_eq!(session.position(), context + k + 1);
                 assert_eq!(
                     resident.context_len(),
                     context + k + 1,
@@ -283,26 +377,40 @@ fn flash_next_dflash_rejection_every_prefix_matches_oracle() -> Result<()> {
         session.restore(&base)?;
         session.set_dflash_readback(true)?;
         let before = session.state_digest()?;
-        session.fail_verify_row = Some(3);
-        let mut context_taps = Vec::new();
-        assert!(check_batched(&mut session, &draft, &mut context_taps, anchor, &greedy).is_err());
-        session.fail_verify_row = None;
-        assert!(
-            context_taps.is_empty(),
-            "failed verify must not append taps"
-        );
-        assert_eq!(
-            session.state_digest()?,
-            before,
-            "failed encode must not commit"
-        );
+        for width in [4, 8] {
+            session.fail_verify_row = Some(width - 1);
+            let mut context_taps = Vec::new();
+            assert!(check_batched(
+                &mut session,
+                &draft,
+                &mut context_taps,
+                anchor,
+                &greedy[..width - 1],
+                &oracle
+            )
+            .is_err());
+            session.fail_verify_row = None;
+            assert!(
+                context_taps.is_empty(),
+                "failed verify must not append taps"
+            );
+            assert_eq!(
+                session.state_digest()?,
+                before,
+                "failed encode must not commit"
+            );
+        }
     }
     Ok(())
 }
 
 #[test]
-#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DFLASH_DIR"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DFLASH_DIR and SARAGOSSA_QWEN4_PREFILL_ROWS=16"]
 fn flash_next_dflash_resident_candidates_match_cpu() -> Result<()> {
+    with_exact_dflash(check_dflash_resident_candidates)
+}
+
+fn check_dflash_resident_candidates() -> Result<()> {
     let (directory, draft_dir) = directories()?;
     let prompts = prompts(&directory)?;
     let mut checkpoint = Qwen4ExpCheckpoint::open(&directory)?;
@@ -339,10 +447,42 @@ fn flash_next_dflash_resident_candidates_match_cpu() -> Result<()> {
             resident.append(session, buffer, rows)
         })?;
         assert_eq!(resident.context_len(), prompt.len());
-        for count in [1, 3, 7] {
+        let mut full = Vec::new();
+        for count in [7, 3, 1] {
             let anchor = 2;
-            let expected = propose(session.draft_target(), &cpu, &context, anchor, count)?;
-            let actual = resident.propose(&mut session, &draft, anchor, count)?;
+            let mut cpu_gaps = vec![f32::NAN; count];
+            let expected = propose(
+                session.draft_target(),
+                &cpu,
+                &context,
+                anchor,
+                count,
+                Some(&mut cpu_gaps),
+            )?;
+            let mut gaps = vec![f32::NAN; count];
+            let actual = resident.propose_profiled(
+                &mut session,
+                &draft,
+                anchor,
+                count,
+                Some(&mut gaps),
+                &mut (),
+            )?;
+            assert!(gaps
+                .iter()
+                .chain(&cpu_gaps)
+                .all(|g| g.is_finite() && *g >= 0.0));
+            if count == 7 {
+                full.clone_from(&expected.tokens);
+            }
+            for policy in [Width::Eight, Width::Four, Width::Adaptive] {
+                let prefix = policy.prefix(&actual, &gaps);
+                assert_eq!(
+                    prefix,
+                    &full[..prefix.len()],
+                    "{name}: {policy:?} vs CPU prefix"
+                );
+            }
             assert_eq!(
                 actual, expected.tokens,
                 "{name}, proposals={count}: selected ids"

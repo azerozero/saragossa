@@ -631,6 +631,18 @@ pub fn qwen4_dflash_oracle() -> bool {
     env_flag("SARAGOSSA_QWEN4_DFLASH_ORACLE", false)
 }
 
+/// Qwen4 verification rows, including the anchor. Parsed once per generation.
+#[cfg(all(gpu_metal, feature = "devtools"))]
+pub(crate) const QWEN4_DFLASH_WIDTH_ENV: &str = "SARAGOSSA_QWEN4_DFLASH_WIDTH";
+
+/// Append selector margins and target acceptance for offline calibration.
+#[cfg(all(gpu_metal, feature = "devtools"))]
+pub(crate) fn qwen4_dflash_calib_path() -> Option<std::path::PathBuf> {
+    env_var_os("SARAGOSSA_QWEN4_DFLASH_CALIB")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Opt-in resident BF16 DFlash2 drafter for `qwen4-greedy` only; unset, empty or `0` is off.
 pub fn qwen4_dflash_dir() -> Option<std::path::PathBuf> {
     env_var_os("SARAGOSSA_QWEN4_DFLASH_DIR")

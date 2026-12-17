@@ -21,9 +21,13 @@ pub(super) trait CycleProfile: Sized {
 
     #[cfg(feature = "devtools")]
     #[inline]
-    fn cycle<T>(&mut self, _rows: usize, run: impl FnOnce(&mut Self) -> T) -> T {
+    fn cycle<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
         run(self)
     }
+
+    #[cfg(feature = "devtools")]
+    #[inline]
+    fn verify_rows(&mut self, _rows: usize) {}
 
     #[cfg(feature = "devtools")]
     #[inline]
@@ -163,16 +167,16 @@ mod enabled {
             result
         }
 
-        fn cycle<T>(&mut self, rows: usize, run: impl FnOnce(&mut Self) -> T) -> T {
-            self.current = Cycle {
-                rows,
-                ..Cycle::default()
-            };
+        fn cycle<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
             let started = Instant::now();
             let result = run(self);
             self.current.wall = started.elapsed();
             self.cycles.push(std::mem::take(&mut self.current));
             result
+        }
+
+        fn verify_rows(&mut self, rows: usize) {
+            self.current.rows = rows;
         }
 
         fn report(&self) {
@@ -224,6 +228,21 @@ mod enabled {
         use super::*;
 
         #[test]
+        fn cycle_records_width_after_proposal() {
+            let mut profile = DFlashProfiler::default();
+            for rows in [8, 4, 1] {
+                profile.cycle(|p| {
+                    p.span("propose", |_| ());
+                    p.verify_rows(rows);
+                });
+            }
+            assert_eq!(
+                profile.cycles.iter().map(|c| c.rows).collect::<Vec<_>>(),
+                [8, 4, 1]
+            );
+        }
+
+        #[test]
         fn aggregates_short_cycles_and_nested_points_without_double_counting() {
             let mut total = Cycle::default();
             for rows in [8, 1] {
@@ -273,7 +292,7 @@ mod enabled {
         #[test]
         fn disabled_scopes_execute_once_and_return_errors_unchanged() {
             let mut calls = 0;
-            let result: std::result::Result<(), &str> = ().cycle(8, |p| {
+            let result: std::result::Result<(), &str> = ().cycle(|p| {
                 p.span("propose", |_| {
                     calls += 1;
                     Err("encoding failed")
