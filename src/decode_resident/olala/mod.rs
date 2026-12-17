@@ -35,11 +35,14 @@ mod session;
 mod session_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v4_tests;
 
 pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
 /// Fast-kernel levers, each with its exact oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct OlalaFast {
     /// Exact dense bf16 weights through the bf16 qmv, in prefill as in decode.
     pub(crate) weights: bool,

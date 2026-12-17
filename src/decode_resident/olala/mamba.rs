@@ -685,6 +685,8 @@ pub(crate) struct OlalaMambaMetal {
     rows: usize,
     /// MIMO output reduced per simdgroup instead of by the exact kernel.
     simd: bool,
+    #[cfg(test)]
+    pub(super) tiled_dispatches: usize,
     /// Per-head preparation in two dispatches (rows in parallel),
     /// bit-identical.
     split: bool,
@@ -811,6 +813,8 @@ impl OlalaMambaMetal {
             scratch,
             rows,
             simd,
+            #[cfg(test)]
+            tiled_dispatches: 0,
             split: fast.reductions || fast.reorg,
         })
     }

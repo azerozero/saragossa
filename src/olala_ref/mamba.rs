@@ -9,9 +9,9 @@
 //!
 //! The state carried from one call to the next reproduces the upstream cache
 //! (`allocate_inference_cache`, l. 1376-1410): f32 angle and SSM, last `k`
-//! (biased, rotated) and last raw `x`. In rounding mode, `k`/`x` are stored
-//! in bf16 (model dtype, l. 864 and 1370) and the angle is reduced mod 2π
-//! after a prefill (`T > 1`, l. 864) but not after a decode step (l. 864, 870).
+//! (biased, rotated) and last raw `x`. PyTorch stores `k`/`x` in the model
+//! dtype (l. 864 and 1370). It reduces the angle mod 2π after a prefill
+//! (`T > 1`, l. 828) but not after a decode step (l. 870).
 
 use rayon::prelude::*;
 
@@ -84,14 +84,34 @@ fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
     }
 }
 
-/// Mamba-3 mixer on `x` `[T, hidden]` → `[T, H·P]`, starting from `state`
-/// updated in place; `round` applies the upstream cache roundings.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Writeback {
+    pub(super) reduce_angle: bool,
+    pub(super) bf16_factors: bool,
+}
+
+impl Writeback {
+    fn apply(self, head: &mut HeadState) {
+        if self.bf16_factors {
+            if let Some((k, x)) = &mut head.prev {
+                k.iter_mut().chain(x).for_each(|v| *v = bf16_round(*v));
+            }
+        }
+        if self.reduce_angle {
+            for a in &mut head.angle {
+                *a = a.rem_euclid(std::f32::consts::TAU);
+            }
+        }
+    }
+}
+
+/// Mamba-3 mixer on `x` `[T, hidden]` → `[T, H·P]`, updating `state` in place.
 pub(super) fn mamba(
     c: &OlalaConfig,
     w: &MambaWeights,
     x: &Tensor,
     state: &mut MambaState,
-    round: bool,
+    writeback: Writeback,
 ) -> Result<Tensor> {
     let tokens = x.as_matrix()?.0;
     let (heads, p, n, r, angles) = (
@@ -196,18 +216,7 @@ pub(super) fn mamba(
                 }
                 *prev = Some((k, xs.to_vec()));
             }
-            if round {
-                if let Some((k, x)) = prev.as_mut() {
-                    k.iter_mut()
-                        .chain(x.iter_mut())
-                        .for_each(|v| *v = bf16_round(*v));
-                }
-                if tokens > 1 {
-                    angle
-                        .iter_mut()
-                        .for_each(|a| *a = a.rem_euclid(std::f32::consts::TAU));
-                }
-            }
+            writeback.apply(hs);
             y
         })
         .collect();
@@ -219,4 +228,37 @@ pub(super) fn mamba(
         }
     }
     Tensor::from_vec(vec![tokens, heads * p], out)
+}
+
+#[test]
+fn cache_modes_keep_angle_reduction_independent_of_factor_dtype() {
+    use super::OlalaCacheMode::{Exact, TorchF32, UpstreamBf16};
+
+    let original = HeadState {
+        angle: vec![-0.5, 8.0],
+        ssm: vec![1.001],
+        prev: Some((vec![1.001], vec![-2.001])),
+    };
+    for (mode, tokens, reduce, round) in [
+        (Exact, 257, false, false),
+        (TorchF32, 257, true, false),
+        (TorchF32, 1, false, false),
+        (UpstreamBf16, 257, true, true),
+        (UpstreamBf16, 1, false, true),
+    ] {
+        let mut head = original.clone();
+        mode.writeback(tokens).apply(&mut head);
+        assert_eq!(head.ssm, original.ssm);
+        let tau = std::f32::consts::TAU;
+        if reduce {
+            assert_eq!(head.angle, [tau - 0.5, 8.0 - tau]);
+        } else {
+            assert_eq!(head.angle, original.angle);
+        }
+        if round {
+            assert_eq!(head.prev, Some((vec![1.0], vec![-2.0])));
+        } else {
+            assert_eq!(head.prev, original.prev);
+        }
+    }
 }

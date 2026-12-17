@@ -1192,6 +1192,9 @@ pub(super) struct OlalaMoeMetal {
     /// Replay the former default for the digest and segment profile.
     #[cfg(test)]
     pub(super) force_grouped_prefill: bool,
+    /// Count both NAX products to catch silent fallbacks in the KL probe.
+    #[cfg(test)]
+    pub(super) grouped_products: std::cell::Cell<usize>,
     #[cfg(test)]
     route_capture: Option<RouteCapture>,
 }
@@ -1500,6 +1503,8 @@ impl OlalaMoeMetal {
             only: std::cell::Cell::new(None),
             #[cfg(test)]
             force_grouped_prefill: false,
+            #[cfg(test)]
+            grouped_products: std::cell::Cell::new(0),
             #[cfg(test)]
             route_capture: None,
         })
