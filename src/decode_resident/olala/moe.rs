@@ -12,19 +12,23 @@
 //! `up_proj` and shared expert matmuls (GPU reduction). `exp`, `sqrt`, `sin`, `cos`
 //! and the divisions of the geodesic and the router are correctly rounded,
 //! like the CPU libm, so that the input and the router σ are those of the
-//! reference bit for bit.
+//! reference bit for bit on the exact paths. Single-row opt-ins use compensated
+//! geodesic and gate dots, or SIMD expert products. They leave multi-row
+//! prefill and Mamba alone. The older `reductions` bundle also changes both.
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, weights, OlalaFast};
-use crate::metal_backend::{read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers};
+use crate::metal_backend::{
+    compile_library, pipeline, read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers,
+};
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaConfig};
 use crate::{InferError, Result};
 
-pub(super) const SOURCE: &str = r#"
-#include <metal_stdlib>
-using namespace metal;
+pub(super) const SOURCE: &str = concat!(
+    include_str!("../../metal_backend/moe_shared/compensated.metal"),
+    r#"
 
 // Correctly rounded functions (outside cases within ~2^-40 of a midpoint)
 // to reproduce the CPU libm of the reference bit for bit: `sqrt` and division
@@ -32,20 +36,6 @@ using namespace metal;
 // rounded once. The Metal versions differ by 1 to 2 ulp and flip
 // the router's top-k on 1-ulp margins.
 #pragma METAL fp contract(off)
-struct ff { float hi; float lo; };
-static inline ff two_sum(float a, float b) {
-    const float s = a + b;
-    const float bb = s - a;
-    return {s, (a - (s - bb)) + (b - bb)};
-}
-static inline ff quick_sum(float a, float b) {
-    const float s = a + b;
-    return {s, b - (s - a)};
-}
-static inline ff ff_add(ff a, ff b) {
-    const ff s = two_sum(a.hi, b.hi);
-    return quick_sum(s.hi, s.lo + (a.lo + b.lo));
-}
 static inline ff ff_mul(ff a, ff b) {
     const float p = a.hi * b.hi;
     const float e = fma(a.hi, b.hi, -p);
@@ -172,7 +162,8 @@ static inline float tg_sum256(float v, threadgroup float* part, uint tid) {
 // 1e-12 (|x|²), 1e-8 (|g_⊥|) and 1e-6 (|x|). `MODE` 1 (fast): tree
 // sums; 2 (exact reorganization): `x` and `g` first copied to
 // threadgroup memory by all threads, then the same sequential sums of
-// thread 0 read them with no memory latency.
+// thread 0 read them with no memory latency. Mode 3 compensates all three
+// single-row sums, keeping the same floors and correctly rounded functions.
 template <uint MODE>
 kernel void olala_geodesic(
     device const float* x [[buffer(0)]],
@@ -196,6 +187,7 @@ kernel void olala_geodesic(
     threadgroup float radius;
     threadgroup float4 coef;
     threadgroup float part[8];
+    threadgroup ff compensated[MODE == 3u ? 8 : 1];
     threadgroup float xs[MODE == 2u ? 2048 : 1];
     threadgroup float gs[MODE == 2u ? 2048 : 1];
     const bool FAST = MODE == 1u;
@@ -231,6 +223,20 @@ kernel void olala_geodesic(
             proj = div_cr(dotv, max(norm_sq, 1.0e-12f));
             radius = max(sqrt_cr(norm_sq), 1.0e-6f);
         }
+    } else if (MODE == 3u) {
+        ff norm = {0.0f, 0.0f};
+        ff dotv = {0.0f, 0.0f};
+        for (uint c = tid; c < width; c += 256u) {
+            const float g = add ? ga[c] + gb[c] : ga[c];
+            norm = dot_add(norm, x[c], x[c]);
+            dotv = dot_add(dotv, x[c], g);
+        }
+        const float norm_sq = tg_dot_sum(norm, compensated, tid);
+        const float projection = tg_dot_sum(dotv, compensated, tid);
+        if (tid == 0u) {
+            proj = div_cr(projection, max(norm_sq, 1.0e-12f));
+            radius = max(sqrt_cr(norm_sq), 1.0e-6f);
+        }
     } else if (FAST) {
         float norm_sq = 0.0f;
         float dotv = 0.0f;
@@ -263,7 +269,13 @@ kernel void olala_geodesic(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tsq = 0.0f;
-    if (FAST) {
+    if (MODE == 3u) {
+        ff tangent_sq = {0.0f, 0.0f};
+        for (uint c = tid; c < width; c += 256u) {
+            tangent_sq = dot_add(tangent_sq, grad[c], grad[c]);
+        }
+        tsq = tg_dot_sum(tangent_sq, compensated, tid);
+    } else if (FAST) {
         for (uint c = tid; c < width; c += 256u) {
             tsq += grad[c] * grad[c];
         }
@@ -283,7 +295,7 @@ kernel void olala_geodesic(
             for (; c < width; ++c) {
                 tsq += grad[c] * grad[c];
             }
-        } else if (!FAST) {
+        } else if (MODE == 0u) {
             for (uint c = 0u; c < width; ++c) {
                 tsq += grad[c] * grad[c];
             }
@@ -394,8 +406,10 @@ kernel void olala_router(
 
 // Fast mode, router in two dispatches. Logits: one simdgroup per expert
 // `tg.y·8 + sg` of row `tg.x`, lanes over the width (coalesced read),
-// `simd_sum`; logit then σ in `trace` `[rows, 2, E]`.
-kernel void olala_router_logits_fast(
+// logit then σ in `trace` `[rows, 2, E]`. Compensate the single-row
+// dot before rounding to f32 for the same sigmoid and biased top-k.
+template <bool COMPENSATED>
+kernel void olala_router_logits_simd(
     device const float* x [[buffer(0)]],
     device const float* gate [[buffer(1)]],
     device float* trace [[buffer(2)]],
@@ -413,16 +427,30 @@ kernel void olala_router_logits_fast(
     x += ulong(tg.x) * hidden;
     device const float* g = gate + ulong(e) * hidden;
     float acc = 0.0f;
-    for (uint c = lane; c < hidden; c += 32u) {
-        acc += x[c] * g[c];
+    if (COMPENSATED) {
+        ff dotv = {0.0f, 0.0f};
+        for (uint c = lane; c < hidden; c += 32u) {
+            dotv = dot_add(dotv, x[c], g[c]);
+        }
+        dotv = simd_dot_sum(dotv);
+        acc = dotv.hi + dotv.lo;
+    } else {
+        for (uint c = lane; c < hidden; c += 32u) {
+            acc += x[c] * g[c];
+        }
+        acc = simd_sum(acc);
     }
-    acc = simd_sum(acc);
     if (lane == 0u) {
         trace += ulong(tg.x) * 2u * experts;
         trace[e] = acc;
         trace[experts + e] = div_cr(1.0f, 1.0f + exp_cr(-acc));
     }
 }
+
+template [[host_name("olala_router_logits_fast")]] kernel void olala_router_logits_simd<false>(
+    device const float*, device const float*, device float*, constant uint3&, uint, uint, uint2);
+template [[host_name("olala_router_logits_compensated")]] kernel void olala_router_logits_simd<true>(
+    device const float*, device const float*, device float*, constant uint3&, uint, uint, uint2);
 
 // Selection: one simdgroup per row; each of the `k + 1` rounds takes the
 // best biased score (tie: smallest index) by `simd_max` then
@@ -1003,6 +1031,9 @@ template [[host_name("olala_geodesic_fast")]] kernel void olala_geodesic<1u>(
 template [[host_name("olala_geodesic_reorg")]] kernel void olala_geodesic<2u>(
     device const float*, device const float*, device const float*, device float*,
     constant uint2&, constant float4&, uint, uint);
+template [[host_name("olala_geodesic_compensated")]] kernel void olala_geodesic<3u>(
+    device const float*, device const float*, device const float*, device float*,
+    constant uint2&, constant float4&, uint, uint);
 template [[host_name("olala_expert_in_f32")]] kernel void olala_expert_in<float>(
     device const float*, device const float*, device const uint*, device float*,
     constant uint4&, uint);
@@ -1057,13 +1088,66 @@ kernel void olala_relu2(
         v[idx] = m * m;
     }
 }
-"#;
+"#
+);
+
+/// The monolithic router and the two logits grids have distinct bindings
+/// or thread counts. Both SIMD variants feed the exact same top-k kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Router {
+    Exact,
+    Sequential,
+    Tree,
+    Compensated,
+}
+
+/// Select by the current pass, never by the session's maximum chunk size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowPlan {
+    geodesic: &'static str,
+    router: Router,
+    simd_experts: bool,
+}
+
+impl RowPlan {
+    fn new(fast: OlalaFast, rows: usize) -> Self {
+        let prefill_tree = rows > 1 && fast.reductions;
+        Self {
+            geodesic: if rows == 1 && fast.geodesic {
+                "olala_geodesic_compensated"
+            } else if prefill_tree {
+                "olala_geodesic_fast"
+            } else if fast.reorg {
+                "olala_geodesic_reorg"
+            } else {
+                "olala_geodesic"
+            },
+            router: if rows == 1 && fast.router {
+                Router::Compensated
+            } else if prefill_tree {
+                Router::Tree
+            } else if fast.reorg {
+                Router::Sequential
+            } else {
+                Router::Exact
+            },
+            simd_experts: (rows == 1 && fast.experts) || prefill_tree,
+        }
+    }
+}
 
 /// Pipelines of the block end; experts `[f32, bf16]`.
-struct Kernels {
+struct RowKernels {
+    plan: RowPlan,
     geodesic: ComputePipelineState,
-    /// Exact router, or fast router logits.
     router: ComputePipelineState,
+    expert_in: [ComputePipelineState; 2],
+    expert_out: [ComputePipelineState; 2],
+}
+
+struct Kernels {
+    decode: RowKernels,
+    prefill: RowKernels,
     /// Top-k selection of the fast router.
     router_select: ComputePipelineState,
     /// Expert grouping and grouped experts of the fast prefill.
@@ -1071,21 +1155,88 @@ struct Kernels {
     expert_in_grouped: [ComputePipelineState; 2],
     expert_out_grouped: [ComputePipelineState; 2],
     combine: ComputePipelineState,
-    /// Exact reorganizations: spread sequential logits, expert output
-    /// by `(t, j, c)`.
-    router_seq: ComputePipelineState,
+    /// Exact reorganized expert output by `(t, j, c)`.
     expert_out_parts: [ComputePipelineState; 2],
-    geodesic_reorg: ComputePipelineState,
     /// Exact grouped experts of the reorganized prefill.
     expert_in_seq: [ComputePipelineState; 2],
     expert_out_seq: [ComputePipelineState; 2],
-    expert_in: [ComputePipelineState; 2],
-    expert_out: [ComputePipelineState; 2],
     relu2: ComputePipelineState,
     embed: ComputePipelineState,
     /// Affine experts (`quant.rs`) for u4 then u8, compiled only for a
     /// quantized session.
     quant: Option<[QuantKernels; 2]>,
+}
+
+impl Kernels {
+    fn new(executor: &MetalExecutor, fast: OlalaFast, quantized: bool) -> Result<Self> {
+        let quant = quant_kernels(executor, quantized && fast.weights, fast)?;
+        let library = compile_library(executor.device(), SOURCE, false, "Olala MoE")?;
+        let load = |name: &str| pipeline(&library, executor.device(), name);
+        let pair = |name: &str| -> Result<_> {
+            Ok([
+                load(&format!("olala_expert_{name}_f32"))?,
+                load(&format!("olala_expert_{name}_bf16"))?,
+            ])
+        };
+        let router = |kind| {
+            load(match kind {
+                Router::Exact => "olala_router",
+                Router::Sequential => "olala_router_logits_seq",
+                Router::Tree => "olala_router_logits_fast",
+                Router::Compensated => "olala_router_logits_compensated",
+            })
+        };
+        // Keep both plans resident, sharing every unchanged pipeline.
+        let row_kernels = |plan: RowPlan, reuse: Option<&RowKernels>| -> Result<RowKernels> {
+            let geodesic = match reuse {
+                Some(k) if k.plan.geodesic == plan.geodesic => k.geodesic.clone(),
+                _ => load(plan.geodesic)?,
+            };
+            let router = match reuse {
+                Some(k) if k.plan.router == plan.router => k.router.clone(),
+                _ => router(plan.router)?,
+            };
+            let (expert_in, expert_out) = match reuse {
+                Some(k) if k.plan.simd_experts == plan.simd_experts => {
+                    (k.expert_in.clone(), k.expert_out.clone())
+                }
+                _ if plan.simd_experts => (pair("in_fast")?, pair("out_fast")?),
+                _ => (pair("in")?, pair("out")?),
+            };
+            Ok(RowKernels {
+                plan,
+                geodesic,
+                router,
+                expert_in,
+                expert_out,
+            })
+        };
+        let decode = row_kernels(RowPlan::new(fast, 1), None)?;
+        let prefill = row_kernels(RowPlan::new(fast, 2), Some(&decode))?;
+        Ok(Self {
+            decode,
+            prefill,
+            relu2: load("olala_relu2")?,
+            embed: load("olala_embed")?,
+            router_select: load("olala_router_select_fast")?,
+            group: load("olala_moe_group")?,
+            expert_in_grouped: pair("in_grouped")?,
+            expert_out_grouped: pair("out_grouped")?,
+            combine: load("olala_expert_combine")?,
+            expert_out_parts: pair("out_parts")?,
+            expert_in_seq: pair("in_seq")?,
+            expert_out_seq: pair("out_seq")?,
+            quant,
+        })
+    }
+
+    fn for_rows(&self, rows: usize) -> &RowKernels {
+        if rows == 1 {
+            &self.decode
+        } else {
+            &self.prefill
+        }
+    }
 }
 
 /// Exact-order affine expert kernels: decode in, decode out parts, prefill
@@ -1197,7 +1348,7 @@ pub(super) struct OlalaMoeMetal {
 }
 
 /// Per layer, all IDs followed by all weights and margins, in token order
-/// independent of the chunk boundaries. Only allocated by the digest test.
+/// independent of the chunk boundaries. Only allocated by diagnostic tests.
 #[cfg(test)]
 struct RouteCapture {
     bits: Buffer,
@@ -1287,7 +1438,7 @@ impl Dims {
     }
 
     fn expert_dispatch(self, rows: usize, bf16: bool, fast: OlalaFast) -> ExpertDispatch {
-        if fast.reductions {
+        if RowPlan::new(fast, rows).simd_experts {
             return if rows > 1 && self.latent <= 512 && self.inter <= 1024 {
                 ExpertDispatch::GroupedSimd
             } else {
@@ -1318,7 +1469,7 @@ impl Dims {
 
 /// Affine expert kernels for `bits`, `None` without quantization. They
 /// mirror the exact-order kernels picked by the reorganized default, so a
-/// quantized session needs `reorg` without `reductions`.
+/// quantized session needs `reorg` without SIMD expert products.
 fn quant_kernels(
     executor: &MetalExecutor,
     quantized: bool,
@@ -1327,9 +1478,9 @@ fn quant_kernels(
     if !quantized {
         return Ok(None);
     }
-    if !fast.reorg || fast.reductions {
+    if !fast.affine_kernels() {
         return Err(InferError::Config(
-            "olala: quantized experts need the reorg lever without reductions".into(),
+            "olala: packed experts require `reorg` without `reductions` or `experts`".into(),
         ));
     }
     let kernels = |bits: usize| -> Result<QuantKernels> {
@@ -1365,62 +1516,7 @@ impl OlalaMoeMetal {
         let c = &ckpt.config;
         let dims = Dims::new(c)?;
         let executor = MetalExecutor::new()?;
-        let fast_or = |fast_name, exact_name| {
-            if fast.reductions {
-                fast_name
-            } else {
-                exact_name
-            }
-        };
-        let [geodesic, router, in_f32, in_bf16, out_f32, out_bf16, relu2, embed, router_select, group, in_grouped_f32, in_grouped_bf16, out_grouped_f32, out_grouped_bf16, combine, router_seq, parts_f32, parts_bf16, geodesic_reorg, in_seq_f32, in_seq_bf16, out_seq_f32, out_seq_bf16] =
-            pipelines(
-                &executor,
-                SOURCE,
-                [
-                    fast_or("olala_geodesic_fast", "olala_geodesic"),
-                    fast_or("olala_router_logits_fast", "olala_router"),
-                    fast_or("olala_expert_in_fast_f32", "olala_expert_in_f32"),
-                    fast_or("olala_expert_in_fast_bf16", "olala_expert_in_bf16"),
-                    fast_or("olala_expert_out_fast_f32", "olala_expert_out_f32"),
-                    fast_or("olala_expert_out_fast_bf16", "olala_expert_out_bf16"),
-                    "olala_relu2",
-                    "olala_embed",
-                    "olala_router_select_fast",
-                    "olala_moe_group",
-                    "olala_expert_in_grouped_f32",
-                    "olala_expert_in_grouped_bf16",
-                    "olala_expert_out_grouped_f32",
-                    "olala_expert_out_grouped_bf16",
-                    "olala_expert_combine",
-                    "olala_router_logits_seq",
-                    "olala_expert_out_parts_f32",
-                    "olala_expert_out_parts_bf16",
-                    "olala_geodesic_reorg",
-                    "olala_expert_in_seq_f32",
-                    "olala_expert_in_seq_bf16",
-                    "olala_expert_out_seq_f32",
-                    "olala_expert_out_seq_bf16",
-                ],
-            )?;
-        let kernels = Kernels {
-            geodesic,
-            router,
-            expert_in: [in_f32, in_bf16],
-            expert_out: [out_f32, out_bf16],
-            relu2,
-            embed,
-            router_select,
-            group,
-            expert_in_grouped: [in_grouped_f32, in_grouped_bf16],
-            expert_out_grouped: [out_grouped_f32, out_grouped_bf16],
-            combine,
-            router_seq,
-            expert_out_parts: [parts_f32, parts_bf16],
-            geodesic_reorg,
-            expert_in_seq: [in_seq_f32, in_seq_bf16],
-            expert_out_seq: [out_seq_f32, out_seq_bf16],
-            quant: quant_kernels(&executor, ckpt.quant_bits().is_some() && fast.weights, fast)?,
-        };
+        let kernels = Kernels::new(&executor, fast, ckpt.quant_bits().is_some())?;
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
             let l = format!("model.layers.{index}.");
@@ -1618,11 +1714,7 @@ impl OlalaMoeMetal {
         layer: usize,
         rows: usize,
     ) {
-        encoder.set_compute_pipeline_state(if self.fast.reorg && !self.fast.reductions {
-            &self.kernels.geodesic_reorg
-        } else {
-            &self.kernels.geodesic
-        });
+        encoder.set_compute_pipeline_state(&self.kernels.for_rows(rows).geodesic);
         bind(encoder, &buffers);
         set_value(encoder, 4, &[self.dims.hidden as u32, u32::from(add)]);
         set_value(
@@ -1730,8 +1822,9 @@ impl OlalaMoeMetal {
     fn encode_router(&self, encoder: &ComputeCommandEncoderRef, w: &Layer, rows: usize) {
         let (d, s) = (self.dims, &self.scratch);
         let dims = [d.hidden as u32, d.experts as u32, d.top_k as u32];
-        if !(self.fast.reductions || self.fast.reorg) {
-            encoder.set_compute_pipeline_state(&self.kernels.router);
+        let kernels = self.kernels.for_rows(rows);
+        encoder.set_compute_pipeline_state(&kernels.router);
+        if kernels.plan.router == Router::Exact {
             bind(
                 encoder,
                 &[&s.mid, &w.gate, &w.expert_bias, &s.ids, &s.weights],
@@ -1744,12 +1837,10 @@ impl OlalaMoeMetal {
         }
         bind(encoder, &[&s.mid, &w.gate, &s.trace]);
         set_value(encoder, 3, &dims);
-        if self.fast.reductions {
-            encoder.set_compute_pipeline_state(&self.kernels.router);
-            dispatch(encoder, (rows, d.experts.div_ceil(8)), 256);
-        } else {
-            encoder.set_compute_pipeline_state(&self.kernels.router_seq);
+        if kernels.plan.router == Router::Sequential {
             dispatch(encoder, (rows, d.experts.div_ceil(64)), 64);
+        } else {
+            dispatch(encoder, (rows, d.experts.div_ceil(8)), 256);
         }
         encoder.set_compute_pipeline_state(&self.kernels.router_select);
         bind(encoder, &[&s.trace, &w.expert_bias, &s.ids, &s.weights]);
@@ -1825,8 +1916,9 @@ impl OlalaMoeMetal {
             dispatch(encoder, (d.experts, d.inter.div_ceil(8)), 256);
             return;
         }
-        let per_group = if self.fast.reductions { 8 } else { 256 };
-        encoder.set_compute_pipeline_state(&self.kernels.expert_in[variant]);
+        let kernels = self.kernels.for_rows(rows);
+        let per_group = if kernels.plan.simd_experts { 8 } else { 256 };
+        encoder.set_compute_pipeline_state(&kernels.expert_in[variant]);
         bind(encoder, &[&s.latent, &w.experts.w_in, &s.ids, &s.h]);
         set_value(encoder, 4, &d.moe(rows));
         dispatch(
@@ -1904,8 +1996,9 @@ impl OlalaMoeMetal {
             dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
             return;
         }
-        let per_group = if self.fast.reductions { 8 } else { 256 };
-        encoder.set_compute_pipeline_state(&self.kernels.expert_out[variant]);
+        let kernels = self.kernels.for_rows(rows);
+        let per_group = if kernels.plan.simd_experts { 8 } else { 256 };
+        encoder.set_compute_pipeline_state(&kernels.expert_out[variant]);
         bind(
             encoder,
             &[&s.h, &w.experts.w_out, &s.ids, &s.weights, &s.routed_latent],
@@ -1933,6 +2026,126 @@ impl OlalaMoeMetal {
         let _ = k;
         true
     }
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic one-ulp top-k boundary"]
+fn olala_router_compensated_margin_synthetic() -> Result<()> {
+    use crate::metal_backend::{commit_and_wait, read_u32_buffer, EncoderEndGuard};
+
+    // At 16, adding 2^-20 rounds back to 16. Expert 1 needs that residual
+    // after cancellation with -16 from another lane. Expert 2 has the
+    // same dot, but loses the residual at the first SIMD merge instead.
+    // Both sigmoid scores are four ulps above 0.5. Bias expert 0 by three
+    // ulps so the margin for k=2 is exactly one ulp.
+    let executor = MetalExecutor::new()?;
+    let [logits, select] = pipelines(
+        &executor,
+        SOURCE,
+        [
+            "olala_router_logits_compensated",
+            "olala_router_select_fast",
+        ],
+    )?;
+    let ulp = f32::EPSILON / 2.0;
+    let residual = 16.0 * ulp;
+    let mut gate = [0.0; 3 * 64];
+    for (expert, channel) in [(1, 32), (2, 16)] {
+        gate[expert * 64] = 16.0;
+        gate[expert * 64 + channel] = residual;
+        gate[expert * 64 + 1] = -16.0;
+    }
+    let buffer = |data: &[f32]| f32_buffer(&executor, data);
+    let (x, gate) = (buffer(&[1.0; 64]), buffer(&gate));
+    let bias = buffer(&[3.0 * ulp, 0.0, 0.0]);
+    let (trace, ids, weights) = (buffer(&[0.0; 6]), buffer(&[0.0; 2]), buffer(&[0.0; 3]));
+    let dims = [64_u32, 3, 2, 0];
+    let queue = executor.device().new_command_queue();
+    let cb = queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    let encoder = guard.encoder();
+    encoder.set_compute_pipeline_state(&logits);
+    bind(encoder, &[&x, &gate, &trace]);
+    set_value(encoder, 3, &dims);
+    dispatch(encoder, (1, 1), 256);
+    encoder.set_compute_pipeline_state(&select);
+    bind(encoder, &[&trace, &bias, &ids, &weights]);
+    set_value(encoder, 4, &dims);
+    set_value(encoder, 5, &1.0_f32);
+    dispatch(encoder, (1, 1), 32);
+    guard.end();
+    commit_and_wait(cb)?;
+    assert_eq!(read_f32_buffer(&trace, 3)?, [0.0, residual, residual]);
+    assert_eq!(read_u32_buffer(&ids, 2)?, [1, 2]);
+    assert_eq!(read_f32_buffer(&weights, 3)?[2], ulp);
+    Ok(())
+}
+
+#[test]
+fn olala_moe_reductions_are_single_row_and_independent() {
+    use OlalaFast as Fast;
+    let default = RowPlan {
+        geodesic: "olala_geodesic_reorg",
+        router: Router::Sequential,
+        simd_experts: false,
+    };
+    let exact = RowPlan {
+        geodesic: "olala_geodesic",
+        router: Router::Exact,
+        simd_experts: false,
+    };
+    let all = RowPlan {
+        geodesic: "olala_geodesic_compensated",
+        router: Router::Compensated,
+        simd_experts: true,
+    };
+    for (flag, expected) in [
+        (
+            "geodesic",
+            RowPlan {
+                geodesic: all.geodesic,
+                ..default
+            },
+        ),
+        (
+            "router",
+            RowPlan {
+                router: all.router,
+                ..default
+            },
+        ),
+        (
+            "experts",
+            RowPlan {
+                simd_experts: true,
+                ..default
+            },
+        ),
+    ] {
+        let fast = Fast::resolve(false, Some(&format!("weights,reorg,{flag}")), Fast::EXACT);
+        assert_eq!(RowPlan::new(fast, 1), expected);
+        assert_eq!(fast.affine_kernels(), flag != "experts");
+        assert_eq!(
+            super::mamba::scan_kernels(fast, 128),
+            super::mamba::scan_kernels(Fast::DEFAULT, 128)
+        );
+        for rows in [2, 88, 256, 1024] {
+            assert_eq!(RowPlan::new(fast, rows), default);
+        }
+    }
+    for rows in [1, 256] {
+        assert_eq!(RowPlan::new(Fast::EXACT, rows), exact);
+        assert_eq!(RowPlan::new(Fast::DEFAULT, rows), default);
+    }
+    assert_eq!(RowPlan::new(Fast::ALL, 1), all);
+    assert_eq!(
+        RowPlan::new(Fast::ALL, 256),
+        RowPlan {
+            geodesic: "olala_geodesic_fast",
+            router: Router::Tree,
+            simd_experts: true
+        }
+    );
 }
 
 #[test]
@@ -1968,6 +2181,19 @@ fn expert_dispatch_by_shape() {
     // f32 and affine experts retain the original reorganization.
     assert_eq!(d.expert_dispatch(1, false, default), Parts);
     assert_eq!(d.expert_dispatch(256, false, default), GroupedSeq);
+    let experts = OlalaFast {
+        experts: true,
+        ..default
+    };
+    for bf16 in [true, false] {
+        assert_eq!(d.expert_dispatch(1, bf16, experts), Direct);
+        for rows in [2, 256, 342] {
+            assert_eq!(
+                d.expert_dispatch(rows, bf16, experts),
+                d.expert_dispatch(rows, bf16, default)
+            );
+        }
+    }
     assert_eq!(d.expert_dispatch(1, true, OlalaFast::ALL), Direct);
     assert_eq!(d.expert_dispatch(256, true, OlalaFast::ALL), GroupedSimd);
     let wide = Dims { latent: 513, ..d };

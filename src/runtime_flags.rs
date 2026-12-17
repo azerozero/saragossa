@@ -2763,7 +2763,7 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Forced Olala levers (`weights,attention,reductions,reorg,linear`).
+/// Forced Olala levers (`weights,attention,reductions,reorg,linear,geodesic,router,experts`).
 /// An empty list disables all levers. An unset list selects the session default.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_levers() -> Option<&'static str> {
@@ -2785,6 +2785,27 @@ pub(crate) fn olala_fast_linear() -> bool {
 pub(crate) fn olala_fast_attention() -> bool {
     static ATTENTION: OnceLock<bool> = OnceLock::new();
     *ATTENTION.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false))
+}
+
+/// Compensated single-row geodesic reductions, unless exact.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_geodesic() -> bool {
+    static GEODESIC: OnceLock<bool> = OnceLock::new();
+    *GEODESIC.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_GEODESIC", false))
+}
+
+/// Compensated single-row router dots, unless exact.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_router() -> bool {
+    static ROUTER: OnceLock<bool> = OnceLock::new();
+    *ROUTER.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ROUTER", false))
+}
+
+/// Single-row SIMD products for routed experts, unless exact.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_experts() -> bool {
+    static EXPERTS: OnceLock<bool> = OnceLock::new();
+    *EXPERTS.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_EXPERTS", false))
 }
 
 /// At most this many tokens per command buffer of the Olala prefill

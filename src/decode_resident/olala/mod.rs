@@ -15,8 +15,12 @@
 //! reorganizations, bit-identical to the exact path. The earlier online softmax
 //! and tree sums missed the v3 tolerances (see `corpus_tests.rs`). Online
 //! attention (`SARAGOSSA_OLALA_FAST_ATTENTION=1`) and approximate NAX
-//! prefill projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`)
-//! remain opt-in pending evaluation against the Olala v4 criterion.
+//! prefill projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`) remain opt-in.
+//! The single-row MoE switches `SARAGOSSA_OLALA_FAST_GEODESIC`,
+//! `SARAGOSSA_OLALA_FAST_ROUTER` and `SARAGOSSA_OLALA_FAST_EXPERTS` isolate
+//! the two geodesics, gate logits and routed products respectively. Even
+//! compensated sums change the f32 order and need Olala v4 qualification.
+//! The expert switch requires unpacked f32 or bf16 expert matrices.
 //!
 //! The M layers (Mamba-3 MIMO) go through [`mamba::OlalaMambaMetal`], the
 //! geodesics and the MoE through [`moe::OlalaMoeMetal`];
@@ -50,9 +54,15 @@ pub(crate) struct OlalaFast {
     /// Online softmax changes the dot and normalization order. Split-K
     /// decode also reduces partial sums across SIMD lanes.
     pub(crate) attention: bool,
-    /// Tree or per-simdgroup sums: geodesics, router, experts,
-    /// MIMO output; experts grouped by expert in prefill.
+    /// Multi-row MoE tree sums and grouped experts, plus MIMO output.
+    /// The `reductions` list entry also enables all three single-row levers.
     pub(crate) reductions: bool,
+    /// Single-row geodesic norms and projection.
+    pub(crate) geodesic: bool,
+    /// Single-row sigmoid gate logits.
+    pub(crate) router: bool,
+    /// Single-row routed expert products and weighted output.
+    pub(crate) experts: bool,
     /// Reorganizations bit-identical to the exact kernels: router logits
     /// spread over several threadgroups (sequential sum) and
     /// top-k by `simd_max`, single-row expert output with one thread per
@@ -70,10 +80,19 @@ impl OlalaFast {
     #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         weights: true,
+        reorg: true,
         linear: true,
         attention: true,
+        ..Self::REDUCTIONS
+    };
+    /// The original reductions bundle, including the Mamba and prefill paths.
+    #[cfg(test)]
+    const REDUCTIONS: Self = Self {
         reductions: true,
-        reorg: true,
+        geodesic: true,
+        router: true,
+        experts: true,
+        ..Self::EXACT
     };
     /// Default levers: the fastest configuration that meets the
     /// v3 tolerances of the corpus (`corpus_tests.rs`): bf16 weights through the
@@ -82,10 +101,8 @@ impl OlalaFast {
     /// off by default (`SARAGOSSA_OLALA_FAST`).
     pub(crate) const DEFAULT: Self = Self {
         weights: true,
-        linear: false,
-        attention: false,
-        reductions: false,
         reorg: true,
+        ..Self::EXACT
     };
     /// Exact kernels, oracle.
     pub(crate) const EXACT: Self = Self {
@@ -93,6 +110,9 @@ impl OlalaFast {
         linear: false,
         attention: false,
         reductions: false,
+        geodesic: false,
+        router: false,
+        experts: false,
         reorg: false,
     };
 
@@ -110,34 +130,55 @@ impl OlalaFast {
         ..Self::DEFAULT
     };
 
-    /// `SARAGOSSA_OLALA_EXACT=1` overrides the forced list and both opt-ins.
+    /// Packed experts have only exact-order, reorganized kernels.
+    fn affine_kernels(self) -> bool {
+        self.weights && self.reorg && !self.reductions && !self.experts
+    }
+
+    /// `SARAGOSSA_OLALA_EXACT=1` overrides the forced list and all opt-ins.
     pub(crate) fn from_flags() -> Self {
+        use crate::runtime_flags as flags;
         Self::resolve(
-            crate::runtime_flags::olala_exact_kernels(),
-            crate::runtime_flags::olala_fast_levers(),
-            crate::runtime_flags::olala_fast_linear(),
-            crate::runtime_flags::olala_fast_attention(),
+            flags::olala_exact_kernels(),
+            flags::olala_fast_levers(),
+            Self {
+                linear: flags::olala_fast_linear(),
+                attention: flags::olala_fast_attention(),
+                geodesic: flags::olala_fast_geodesic(),
+                router: flags::olala_fast_router(),
+                experts: flags::olala_fast_experts(),
+                ..Self::EXACT
+            },
         )
     }
 
-    fn resolve(exact: bool, levers: Option<&str>, linear: bool, attention: bool) -> Self {
+    fn resolve(exact: bool, levers: Option<&str>, opt: Self) -> Self {
         if exact {
             return Self::EXACT;
         }
-        let Some(list) = levers else {
-            return Self {
-                linear,
-                attention,
-                ..Self::DEFAULT
-            };
+        let base = if let Some(list) = levers {
+            let has = |name: &str| list.split(',').any(|part| part.trim() == name);
+            let reductions = has("reductions");
+            Self {
+                weights: has("weights"),
+                reorg: has("reorg"),
+                linear: has("linear"),
+                attention: has("attention"),
+                reductions,
+                geodesic: reductions || has("geodesic"),
+                router: reductions || has("router"),
+                experts: reductions || has("experts"),
+            }
+        } else {
+            Self::DEFAULT
         };
-        let has = |name: &str| list.split(',').any(|part| part.trim() == name);
         Self {
-            weights: has("weights"),
-            linear: linear || has("linear"),
-            attention: attention || has("attention"),
-            reductions: has("reductions"),
-            reorg: has("reorg"),
+            linear: opt.linear || base.linear,
+            attention: opt.attention || base.attention,
+            geodesic: opt.geodesic || base.geodesic,
+            router: opt.router || base.router,
+            experts: opt.experts || base.experts,
+            ..base
         }
     }
 }
@@ -1301,60 +1342,65 @@ impl OlalaAttnMetal {
 }
 
 #[test]
-fn olala_linear_lever_is_opt_in() {
+fn olala_fast_levers_are_independent_and_exact_wins() {
     use OlalaFast as Fast;
-    let all = Some("weights, attention, reductions, reorg, linear");
-    let default = Fast::resolve(false, None, false, false);
-    assert_eq!(default, Fast::DEFAULT);
-    assert!(!default.linear);
-    assert_eq!(
-        Fast::resolve(false, None, true, false),
-        Fast::DEFAULT_LINEAR
-    );
-    assert_eq!(Fast::resolve(false, Some(""), false, false), Fast::EXACT);
-    assert_eq!(
-        Fast::resolve(false, Some("weights,reorg"), true, false),
-        Fast::DEFAULT_LINEAR
-    );
-    assert_eq!(Fast::resolve(false, all, false, false), Fast::ALL);
-    assert_eq!(Fast::resolve(true, all, true, false), Fast::EXACT);
-    assert_eq!(
-        Fast::resolve(false, Some("weights"), false, false),
-        Fast {
-            weights: true,
-            ..Fast::EXACT
-        }
-    );
-}
 
-#[test]
-fn olala_attention_lever_is_opt_in() {
-    use OlalaFast as Fast;
-    assert!(!Fast::resolve(false, None, false, false).attention);
+    let all = Some("weights, attention, reductions, reorg, linear");
+    assert_eq!(Fast::resolve(false, None, Fast::EXACT), Fast::DEFAULT);
+    assert_eq!(Fast::resolve(false, Some(""), Fast::EXACT), Fast::EXACT);
+    assert_eq!(Fast::resolve(false, all, Fast::EXACT), Fast::ALL);
+    assert_eq!(Fast::resolve(true, all, Fast::ALL), Fast::EXACT);
     assert_eq!(
-        Fast::resolve(false, None, false, true),
-        Fast::DEFAULT_ATTENTION
+        Fast::resolve(false, Some("reductions"), Fast::EXACT),
+        Fast::REDUCTIONS
     );
+    for (name, opt) in [
+        ("linear", Fast::DEFAULT_LINEAR),
+        ("attention", Fast::DEFAULT_ATTENTION),
+        (
+            "geodesic",
+            Fast {
+                geodesic: true,
+                ..Fast::DEFAULT
+            },
+        ),
+        (
+            "router",
+            Fast {
+                router: true,
+                ..Fast::DEFAULT
+            },
+        ),
+        (
+            "experts",
+            Fast {
+                experts: true,
+                ..Fast::DEFAULT
+            },
+        ),
+    ] {
+        let alone = Fast {
+            weights: false,
+            reorg: false,
+            ..opt
+        };
+        assert_eq!(Fast::resolve(false, Some(name), Fast::EXACT), alone);
+        assert_eq!(Fast::resolve(false, None, alone), opt);
+        assert_eq!(Fast::resolve(false, Some("weights,reorg"), alone), opt);
+        assert_eq!(Fast::resolve(true, None, alone), Fast::EXACT);
+    }
     assert_eq!(
-        Fast::resolve(false, Some("weights,reorg"), false, true),
-        Fast::DEFAULT_ATTENTION
-    );
-    assert_eq!(
-        Fast::resolve(false, Some("attention"), false, false),
+        Fast::resolve(
+            false,
+            Some("weights, reorg, router, experts"),
+            Fast::DEFAULT_LINEAR
+        ),
         Fast {
-            attention: true,
-            ..Fast::EXACT
+            router: true,
+            experts: true,
+            ..Fast::DEFAULT_LINEAR
         }
     );
-    assert_eq!(
-        Fast::resolve(false, Some("weights,reductions,reorg"), true, true),
-        Fast::ALL
-    );
-    assert_eq!(
-        Fast::resolve(true, Some("attention"), true, true),
-        Fast::EXACT
-    );
-    assert_eq!(Fast::resolve(true, None, false, true), Fast::EXACT);
 }
 
 #[test]
