@@ -711,6 +711,35 @@ fn fast_vs_exact(
 }
 
 #[test]
+fn olala_online_attention_session_synthetic() -> crate::Result<()> {
+    if metal::Device::system_default().is_none() {
+        return Ok(());
+    }
+    let (reference, golden) = mini();
+    // Five-row chunks over an eight-position lookback. The 17-token
+    // prefill wraps the ring before the three single-row calls.
+    let scenarios = length_scenarios(&golden.ids("ids"), &[7, 8, 9, 17], 3);
+    let run = |fast: OlalaFast| -> crate::Result<_> {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            5,
+            fast,
+        )?;
+        assert_attention_route(&gpu, fast);
+        let logits = scenario_logits(&mut gpu, &scenarios, 5);
+        assert!(logits.iter().flatten().flatten().all(|v| v.is_finite()));
+        Ok(logits)
+    };
+    let want = run(OlalaFast::EXACT)?;
+    let got = run(OlalaFast::DEFAULT_ATTENTION)?;
+    let failures = drift("online attention", &want, &got, Tol::PerCall);
+    assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
+}
+
+#[test]
 #[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_fast_matches_exact_synthetic() {
     let (reference, _) = mini();
@@ -820,11 +849,9 @@ fn olala_session_reorg_matches_bits_real() {
     reorg_bits(&reference, &scenarios, 256);
 }
 
-/// Diagnostic KL(exact || default + linear) on three 512-token prefixes,
+/// Diagnostic KL(exact || candidate) on three 512-token prefixes,
 /// each followed by eight teacher-forced tokens. Only v4 can qualify a default.
-#[test]
-#[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
-fn olala_session_linear_kl_smoke_real() {
+fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
     // The development corpus includes several lengths of the same text.
     let mut seen = std::collections::HashSet::new();
     let scenarios: Vec<_> = super::corpus_tests::development_prompts()
@@ -843,6 +870,8 @@ fn olala_session_linear_kl_smoke_real() {
             fast,
         )
         .expect("invariant: Olala session");
+        assert_attention_route(&gpu, fast);
+        assert_eq!(gpu.blocks.v.layers.iter().flatten().count(), 7);
         let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
         let logits = scenario_logits(&mut gpu, &scenarios, 256);
         let count = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
@@ -851,8 +880,31 @@ fn olala_session_linear_kl_smoke_real() {
         logits
     };
     let want = run(OlalaFast::EXACT);
-    let got = run(OlalaFast::DEFAULT_LINEAR);
-    drift("default + linear against exact", &want, &got, Tol::None);
+    let got = run(candidate);
+    drift(label, &want, &got, Tol::None);
+}
+
+fn assert_attention_route(gpu: &OlalaSession, fast: OlalaFast) {
+    assert_eq!(
+        matches!(gpu.blocks.v.kernels.attention, super::Attention::Online(_)),
+        fast.attention,
+        "{fast:?}"
+    );
+}
+
+#[test]
+#[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_linear_kl_smoke_real() {
+    lever_kl_smoke(OlalaFast::DEFAULT_LINEAR, "default + linear against exact");
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
+fn olala_session_attention_kl_smoke_real() {
+    lever_kl_smoke(
+        OlalaFast::DEFAULT_ATTENTION,
+        "default + attention against exact",
+    );
 }
 
 /// Measurement without threshold: gap of each fast lever alone to the exact kernels
@@ -962,7 +1014,8 @@ fn olala_session_segment_profile_real() {
 }
 
 /// Run a single arm through the same flags as a serving session, so that
-/// changing only SARAGOSSA_OLALA_FAST_LINEAR isolates the projection cost.
+/// changing only SARAGOSSA_OLALA_FAST_LINEAR or SARAGOSSA_OLALA_FAST_ATTENTION
+/// isolates the projection or attention cost respectively.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_configured_profile_real() {
@@ -1006,6 +1059,7 @@ fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
             fast,
         )
         .expect("invariant: Olala session");
+        assert_attention_route(&gpu, fast);
         gpu.blocks.moe.force_grouped_prefill = grouped;
         for context in [512_usize, 4096] {
             gpu.reset().expect("invariant: reset");
@@ -1026,12 +1080,78 @@ fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
     }
 }
 
+/// Olala-v1.0-mini-7A1B (94836be2) config, llamacpp_greedy4/greedy.json
+/// and model.safetensors. Check the two small files before the weights.
+const BF16_INPUTS_SHA256: [&str; 3] = [
+    "f2668c0a369eeb2285e21edb46dd6307c32d55aaaefa985a1abf0eeb73dbd8e3",
+    "0d5f102c5d60756a3c0d9b42a66be1c1c7828d4cfdbdff660422d825d186d30b",
+    "99a208e1b45a4677ac1ce2eeaeb45150aa3c28aac173df3d22dc7985e9356442",
+];
+
+fn bits_inputs_match(
+    dir: &std::path::Path,
+    greedy: &std::path::Path,
+    expected: [&str; 3],
+) -> std::io::Result<bool> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let paths = [
+        dir.join("config.json"),
+        greedy.to_owned(),
+        dir.join("model.safetensors"),
+    ];
+    let mut buffer = vec![0; 1 << 20];
+    for (path, want) in paths.into_iter().zip(expected) {
+        let mut file = std::fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        if crate::hex(hash.finalize()) != want {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[test]
+fn olala_bits_fingerprint_requires_reference_inputs() -> std::io::Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("config.json");
+    let greedy = dir.path().join("greedy.json");
+    let weights = dir.path().join("model.safetensors");
+    let inputs = [
+        (&config, "config"),
+        (&greedy, "greedy"),
+        (&weights, "weights"),
+    ];
+    let hashes = inputs.map(|(_, data)| crate::hex(Sha256::digest(data)));
+    let matches = || bits_inputs_match(dir.path(), &greedy, hashes.each_ref().map(String::as_str));
+    for (path, data) in inputs {
+        std::fs::write(path, data)?;
+    }
+    assert!(matches()?);
+    for (path, data) in inputs {
+        std::fs::write(path, "changed")?;
+        assert!(!matches()?, "{data} changed");
+        std::fs::write(path, data)?;
+    }
+    Ok(())
+}
+
 /// Keep the historical logits and state fingerprint, and check every
 /// layer's expert IDs, weights and margins separately. Replay the former
 /// grouped default on the same 256 + 256 + 88 rows and eight decode calls.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; fingerprint"]
-fn olala_session_bits_digest_real() {
+fn olala_session_bits_digest_real() -> std::io::Result<()> {
     use std::hash::{Hash, Hasher};
     fn fingerprint(value: &impl Hash) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1091,6 +1211,26 @@ fn olala_session_bits_digest_real() {
         assert_eq!(digest, exact, "{name}, chunks {chunk}: logits or states");
         assert_eq!(routes, exact_routes, "{name}, chunks {chunk}: routes");
     }
+    // Both paths share the differential gate. Check for common drift only
+    // on the reference inputs. Avoid rereading 13 GB when the digest agrees.
+    const BF16_EXACT: u64 = 0xa69a_ce60_dacc_1a50;
+    let checkpoint = reference.checkpoint();
+    if crate::metal_backend::tests::bitwise_reference_gpu()
+        && !checkpoint
+            .tensor_shapes()
+            .any(|(name, _)| checkpoint.is_quantized(name))
+    {
+        assert!(
+            exact == BF16_EXACT
+                || !bits_inputs_match(
+                    &env_dir("SARAGOSSA_OLALA_DIR"),
+                    &env_dir("SARAGOSSA_OLALA_GREEDY"),
+                    BF16_INPUTS_SHA256,
+                )?,
+            "bf16 exact fingerprint: {exact:016x}, expected {BF16_EXACT:016x}"
+        );
+    }
+    Ok(())
 }
 
 /// Measurement without threshold: prefill then greedy decode after a context of 512

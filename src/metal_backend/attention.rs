@@ -3,6 +3,9 @@
 use super::attention_checks::TailMoeSharedShape;
 use super::*;
 
+mod online;
+pub(crate) use online::{DifferentialOutput, OnlineAttention, OnlineAttentionSpec};
+
 // Local to the encoding thread: no false positive from a parallel oracle.
 #[cfg(test)]
 thread_local! {
