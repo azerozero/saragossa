@@ -2788,11 +2788,56 @@ pub(crate) fn olala_fast_attention() -> bool {
     *ATTENTION.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false))
 }
 
-/// Tile multi-row attention independently of the online decode lever.
+/// Precision of the softmax numerator in the tiled NAX value product.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_attention_tiled() -> bool {
-    static TILED: OnceLock<bool> = OnceLock::new();
-    *TILED.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION_TILED", false))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TiledPrecision {
+    Fast,
+    Precise,
+}
+
+#[cfg(gpu_metal)]
+impl TiledPrecision {
+    /// Keep the original shorthand until the 4096-row V.2 timing clears
+    /// the 2x gate. The lever itself remains off by default.
+    pub(crate) const DEFAULT: Self = Self::Fast;
+
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("precise") {
+            Some(Self::Precise)
+        } else if value.eq_ignore_ascii_case("fast") {
+            Some(Self::Fast)
+        } else {
+            (env_flag_value(value) == Some(true)).then_some(Self::DEFAULT)
+        }
+    }
+}
+
+/// Tile multi-row attention independently of the online decode lever.
+/// `fast` and `precise` also select the variant for a forced `attention_tiled`.
+#[cfg(gpu_metal)]
+pub(crate) fn olala_fast_attention_tiled() -> Option<TiledPrecision> {
+    static TILED: OnceLock<Option<TiledPrecision>> = OnceLock::new();
+    *TILED.get_or_init(|| {
+        env_var("SARAGOSSA_OLALA_FAST_ATTENTION_TILED")
+            .as_deref()
+            .and_then(TiledPrecision::parse)
+    })
+}
+
+#[cfg(all(test, gpu_metal))]
+#[test]
+fn olala_tiled_precision_preserves_boolean_switch() {
+    use TiledPrecision as P;
+    for value in ["1", " ON ", "true"] {
+        assert_eq!(P::parse(value), Some(P::DEFAULT));
+    }
+    for value in ["0", "false", "off", "", "invalid"] {
+        assert_eq!(P::parse(value), None);
+    }
+    assert_eq!(P::parse("fast"), Some(P::Fast));
+    assert_eq!(P::parse(" Precise "), Some(P::Precise));
 }
 
 /// Tiled rank-4 Mamba prefill, unless exact.

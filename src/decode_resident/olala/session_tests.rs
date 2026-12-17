@@ -167,6 +167,7 @@ use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
 use crate::olala_ref::{OlalaCache, OlalaReference};
 use crate::qwen4_exp::math::relative_error;
 use crate::qwen_loader::olala::OlalaCheckpoint;
+use crate::runtime_flags::TiledPrecision;
 use crate::{MemoryGuard, Tensor};
 
 /// KL(reference‖session) of the logits at each call.
@@ -598,6 +599,8 @@ fn scenario_logits(
 enum Tol {
     /// Measurement only.
     None,
+    /// Per-prefix target for the isolated precise tiled attention smoke.
+    TiledSmoke,
     /// v1: at each call KL < 1e-4, logits < 5e-2, identical argmax.
     PerCall,
     /// v2: at each call KL < 5e-3, per-scenario mean < 1e-4, identical argmax
@@ -639,6 +642,7 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
         );
         let failed = match tol {
             Tol::None => false,
+            Tol::TiledSmoke => !mean.is_finite() || mean > 1.0e-3,
             Tol::PerCall => rel >= LOGITS_TOL || worst >= KL_TOL || !flips.is_empty(),
             Tol::Routing => {
                 worst >= KL_CALL_TOL_V2
@@ -654,6 +658,22 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
         }
     }
     failures
+}
+
+#[test]
+fn olala_tiled_smoke_checks_each_scenario_mean() {
+    let uniform = vec![1.0, 1.0];
+    let want = vec![vec![uniform.clone(), uniform.clone()]; 2];
+    // KL(uniform || softmax([1.1, 1])) is about 1.25e-3. One such
+    // call in two passes, two such calls fail even if the global mean passes.
+    let shifted = vec![1.1, 1.0];
+    let got = vec![
+        vec![uniform, shifted.clone()],
+        vec![shifted.clone(), shifted],
+    ];
+    let failures = drift("probe", &want, &got, Tol::TiledSmoke);
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("scenario 1"));
 }
 
 /// Levers `configs` against exact kernels over `scenarios` (upstream mode),
@@ -1064,6 +1084,14 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
             // Two prefill chunks per prompt, all seven mixers, no decode.
             assert_eq!(steel + nax, scenarios.len() * 2 * 7);
             eprintln!("{label}: {steel} Steel and {nax} NAX attention dispatches");
+            if op.precision == TiledPrecision::Precise
+                && crate::runtime_flags::prefill_attn_nax_enabled()
+            {
+                assert_eq!(
+                    steel, 0,
+                    "the split-P smoke requires NAX, use SARAGOSSA_RUST_PREFILL_ATTN_NAX=0 for the Steel control"
+                );
+            }
         }
         // Two 256-row chunks per prompt, 29 M layers. A fallback or a
         // single-row dispatch must not pass as a scan measurement.
@@ -1100,7 +1128,13 @@ fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
             );
         }
     }
-    drift(label, &want, &got, Tol::None);
+    let tol = if candidate.attention_tiled == Some(TiledPrecision::Precise) {
+        Tol::TiledSmoke
+    } else {
+        Tol::None
+    };
+    let failures = drift(label, &want, &got, tol);
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 fn assert_attention_route(gpu: &OlalaSession, fast: OlalaFast) {
@@ -1108,8 +1142,8 @@ fn assert_attention_route(gpu: &OlalaSession, fast: OlalaFast) {
     // Both the mini and real models have a tiled specialization. A silent
     // fallback would invalidate the isolated KL and timing measurements.
     assert_eq!(
-        v.kernels.tiled.is_some(),
-        fast.attention_tiled && v.rows > 1,
+        v.kernels.tiled.as_ref().map(|op| op.precision),
+        fast.attention_tiled.filter(|_| v.rows > 1),
         "{fast:?}"
     );
     assert_eq!(
@@ -1149,9 +1183,16 @@ fn olala_session_grouped_experts_kl_smoke_real() {
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
 fn olala_session_attention_tiled_kl_smoke_real() {
+    // Isolate this lever even when the serving profile also selects linear,
+    // online decode or MoE. Only read the tiled precision for the A/B.
+    let precision =
+        crate::runtime_flags::olala_fast_attention_tiled().unwrap_or(TiledPrecision::DEFAULT);
     lever_kl_smoke(
-        OlalaFast::DEFAULT_ATTENTION_TILED,
-        "default + tiled attention against exact",
+        OlalaFast {
+            attention_tiled: Some(precision),
+            ..OlalaFast::DEFAULT
+        },
+        &format!("default + tiled attention ({precision:?}) against exact"),
     );
 }
 
