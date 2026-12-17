@@ -263,6 +263,12 @@ def visible(domain, text):
     return True
 
 
+def sample_size(domain, per_stratum):
+    # Prose and code each span two shards. TCA chats often share the first
+    # 512 tokens, so keep extra rows from the same shard for distinct prompts.
+    return (per_stratum + 24) * {"chat": 4, "tools": 2}.get(domain, 1)
+
+
 def sample(shard, stream, template, tokenizer, overlap, seed, count, seen):
     """Bound memory independently of shard size. Reserve long candidates
     before sampling across both length bins, with date priority in each.
@@ -362,9 +368,7 @@ def main():
     def documents():
         seen = set()
         for shard, path in download(args.dir, args.max_mib * 1024**2):
-            count = args.per_stratum + 24
-            if shard.domain in ("chat", "tools"):
-                count *= 2
+            count = sample_size(shard.domain, args.per_stratum)
             yield from sample(shard, rows(path), template, tokenizer, overlap,
                               args.seed, count, seen)
 

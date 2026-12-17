@@ -82,6 +82,32 @@ class Sources(unittest.TestCase):
                             42, 2, set())
         self.assertEqual({doc["row_id"] for doc in docs}, {2, 3})
 
+    @patch.object(fetch.build, "STRATA", ("chat-independent", "chat-greedy"))
+    def test_shared_chat_openings_exhaust_short_prompts(self):
+        # The first 112 documents have only 54 distinct openings. The rest
+        # show a second user turn after 255 tokens, so sample ranks them later.
+        rows = [chat(i) for i in range(224)]
+        for i, row in enumerate(rows):
+            turns = row["messages"]
+            if 53 <= i < 112:
+                turns[0]["content"] = "Shared question"
+            if i >= 112:
+                turns[1]["content"] = "y" * 300
+            turns[-1]["content"] = "x" * (91_000 if i < 12 else 4500) + str(i)
+
+        def publish(count):
+            docs = fetch.sample(CHAT, rows, self.template, Tokenizer(), fetch.Overlap([]),
+                                20261217, count, set())
+            used = set()
+            with redirect_stdout(io.StringIO()):
+                fetch.publish(self.root, docs, Tokenizer(), 32, 20261217, set(), used)
+            return used
+
+        with self.assertRaisesRegex(ValueError, "chat-greedy: exhausted .* for 512 tokens"):
+            publish(112)
+        used = publish(fetch.sample_size("chat", 32))
+        self.assertEqual(len(used), (3 + 32) * 2 * 4)
+
     def test_unicode_overlap_in_continuation_and_short_chat(self):
         phrase = "Événement " * 7
         old = fetch.Overlap([dict(kind="raw", text="start " + phrase + "end"),
