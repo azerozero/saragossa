@@ -11,6 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+if importlib.util.find_spec("numpy") is None:
+    raise unittest.SkipTest("Olala v4 fixtures require NumPy")
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch_sources_v4 as fetch
 from common import encoded, parse, sha

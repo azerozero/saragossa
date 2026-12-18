@@ -1,6 +1,7 @@
 """Synthetic CPU tests. No framework import, checkpoint, inference or download."""
 
 from contextlib import nullcontext, redirect_stdout
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -9,6 +10,9 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+if importlib.util.find_spec("numpy") is None:
+    raise unittest.SkipTest("Olala v4 fixtures require NumPy")
 
 import numpy as np
 

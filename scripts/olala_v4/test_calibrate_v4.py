@@ -1,6 +1,7 @@
 """Synthetic, offline calibration tests. Never load a model or framework."""
 
 from contextlib import redirect_stdout
+import importlib.util
 import io
 from pathlib import Path
 import sys
@@ -8,6 +9,9 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+if importlib.util.find_spec("numpy") is None:
+    raise unittest.SkipTest("Olala v4 fixtures require NumPy")
 
 import numpy as np
 
