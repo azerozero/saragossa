@@ -246,7 +246,16 @@ fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
 fn v4_refuses_unknown_or_overridden_levers() -> TestResult {
     validate_levers("weights,reorg", OlalaFast::DEFAULT)?;
     validate_levers("", OlalaFast::EXACT)?;
+    let list = format!("{X},moe_decode");
+    let fused = OlalaFast::resolve(false, Some(&list), OlalaFast::EXACT);
+    validate_levers(&list, fused)?;
+    assert!(validate_levers(X, fused).is_err());
+    assert!(validate_levers(&list, OlalaFast::resolve(false, Some(X), OlalaFast::EXACT)).is_err());
+    assert!(serde_json::to_value(OlalaFast::DEFAULT)?
+        .get("moe_decode")
+        .is_none());
     for list in [
+        "weights,reorg,moe_decod",
         "weights,reorg,future",
         "weights,weights,reorg",
         "weights,reorg,",

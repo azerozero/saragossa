@@ -22,6 +22,7 @@ use metal::{Buffer, MTLResourceOptions, NSRange};
 #[cfg(test)]
 use super::block::Timings;
 use super::block::{Execution, OlalaBlocksMetal};
+use super::moe::Pass;
 use super::{copy_last_row, exact_bf16, upload, OlalaFast};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_u32_buffer, MetalLinearWeightBuffers,
@@ -387,7 +388,9 @@ impl OlalaSession {
                         self.blocks.moe.encode_embed(e, &self.embed, part, &io[0]);
                         Ok(())
                     })?;
-                    let hidden = self.blocks.encode_layers(pass, &io, part.len())?;
+                    // A one-row tail still belongs to the original prefill call.
+                    let chunk = Pass::new(part.len(), request.prefill);
+                    let hidden = self.blocks.encode_layers(pass, &io, chunk)?;
                     if parts.peek().is_none() {
                         pass.stage("lm_head", |e| {
                             self.encode_head(e, hidden, part.len(), &mut request)
@@ -644,6 +647,52 @@ fn olala_session_profile_reconciles_synthetic() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+/// A one-row tail of a multi-row prompt must stay on the original path,
+/// including in the split stage profiler.
+#[test]
+#[ignore = "Metal GPU, synthetic ragged Olala prefill"]
+fn olala_moe_decode_prefill_synthetic() -> Result<()> {
+    let (reference, golden) = crate::olala_ref::tests::mini();
+    let ids = golden.ids("ids");
+    let open = |moe_decode| {
+        OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            8,
+            OlalaFast {
+                moe_decode,
+                ..OlalaFast::DEFAULT
+            },
+        )
+    };
+    let (mut current, mut fused) = (open(false)?, open(true)?);
+    for chunk in [1, 8] {
+        for session in [&mut current, &mut fused] {
+            session.reset()?;
+            session.set_chunk(chunk);
+        }
+        assert_eq!(current.logits(&ids[..9])?, fused.logits(&ids[..9])?);
+        assert_eq!(current.snapshot()?, fused.snapshot()?);
+        assert_eq!(fused.blocks.moe.fused_tails.get(), 0);
+    }
+    fused.reset()?;
+    let mut acc = std::collections::BTreeMap::new();
+    fused.profile(&ids[..9], &mut acc)?;
+    assert!(acc.contains_key("MoE.7 geodesic"));
+    assert!(!acc.contains_key("MoE.2 up + geodesic"));
+    assert_eq!(fused.blocks.moe.fused_tails.get(), 0);
+    acc.clear();
+    fused.profile(&ids[9..10], &mut acc)?;
+    assert_eq!(acc.keys().filter(|key| key.starts_with("MoE.")).count(), 3);
+    assert!(acc.contains_key("MoE.2 up + geodesic"));
+    assert_eq!(
+        fused.blocks.moe.fused_tails.get(),
+        reference.checkpoint().config.layer_kinds.len()
+    );
     Ok(())
 }
 

@@ -1621,17 +1621,25 @@ fn olala_session_decode_throughput_real() {
     for context in [512_usize, 4096] {
         gpu.reset().expect("invariant: reset");
         let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
+        let tails_before = gpu.blocks.moe.fused_tails.get();
         let before = Dispatches::snapshot(&gpu);
         let started = std::time::Instant::now();
         let mut next = gpu.next_token(&prompt, None).expect("invariant: prefill");
         let prefill = started.elapsed();
         let counts = Dispatches::snapshot(&gpu).since(before);
         eprintln!("context {context} prefill: {counts:?}");
+        assert_eq!(gpu.blocks.moe.fused_tails.get(), tails_before);
         let started = std::time::Instant::now();
         for _ in 0..decode {
             next = gpu.next_token(&[next], None).expect("invariant: decode");
         }
         let elapsed = started.elapsed().as_secs_f64();
+        if OlalaFast::from_flags().moe_decode {
+            let tails = gpu.blocks.moe.fused_tails.get() - tails_before;
+            let expected = decode * reference.checkpoint().config.layer_kinds.len();
+            eprintln!("context {context} decode: {tails}/{expected} fused MoE tails");
+            assert_eq!(tails, expected, "requested MoE decode benchmark fell back");
+        }
         eprintln!(
             "metal allocated {} bytes, resident estimate {} bytes",
             metal::Device::system_default().map_or(0, |d| d.current_allocated_size()),

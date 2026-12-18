@@ -24,6 +24,9 @@
 //! the two geodesics, gate logits and routed products respectively. Even
 //! compensated sums change the f32 order and need Olala v4 qualification.
 //! The expert switch requires unpacked f32 or bf16 expert matrices.
+//! The `moe_decode` list entry fuses the whole single-token tail, including
+//! both compensated geodesics and the router. It changes the expert sum
+//! order and never applies to a chunk of a multi-token prompt.
 //! `SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS=1` independently enables grouped
 //! NAX prefill for bf16 experts. Both GEMM switches default to `precise`
 //! when enabled, splitting f32 activations into two bf16 planes. Select
@@ -78,6 +81,9 @@ pub(crate) struct OlalaFast {
     pub(crate) router: bool,
     /// Single-row routed expert products and weighted output.
     pub(crate) experts: bool,
+    /// Omit the inactive experiment from the pinned v4 arm manifests.
+    #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
+    pub(crate) moe_decode: bool,
     /// Multi-row bf16 routed experts on NAX.
     pub(crate) grouped_experts: Option<TiledPrecision>,
     /// Reorganizations bit-identical to the exact kernels: router logits
@@ -93,7 +99,7 @@ pub(crate) struct OlalaFast {
 }
 
 impl OlalaFast {
-    /// All levers.
+    /// Historical all-levers control. New experiments opt in separately.
     #[cfg(test)]
     pub(crate) const ALL: Self = Self {
         weights: true,
@@ -135,6 +141,7 @@ impl OlalaFast {
         geodesic: false,
         router: false,
         experts: false,
+        moe_decode: false,
         grouped_experts: None,
         reorg: false,
     };
@@ -215,6 +222,7 @@ impl OlalaFast {
                     "geodesic" => base.geodesic = true,
                     "router" => base.router = true,
                     "experts" => base.experts = true,
+                    "moe_decode" => base.moe_decode = true,
                     "grouped_experts" => base.grouped_experts = Some(TiledPrecision::DEFAULT),
                     _ => {
                         stderrln!("saragossa: ignoring unknown SARAGOSSA_OLALA_FAST lever {name:?}")
@@ -1468,6 +1476,15 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
         Fast::DEFAULT
     );
     assert_eq!(Fast::resolve(true, all, Fast::ALL), Fast::EXACT);
+    let fused = Some("weights,reorg,moe_decode");
+    assert_eq!(
+        Fast::resolve(false, fused, Fast::EXACT),
+        Fast {
+            moe_decode: true,
+            ..Fast::DEFAULT
+        }
+    );
+    assert_eq!(Fast::resolve(true, fused, Fast::ALL), Fast::EXACT);
     for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
         let gemms = Fast {
             linear: Some(precision),

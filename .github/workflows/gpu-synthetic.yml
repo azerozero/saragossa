@@ -80,6 +80,9 @@ jobs:
             decode_resident::olala::quant_tests::olala_linear_ragged_tiles_synthetic
             decode_resident::olala::session::olala_session_profile_reconciles_synthetic
             decode_resident::olala::session::olala_session_scratch_reuse_synthetic
+            decode_resident::olala::session::olala_moe_decode_prefill_synthetic
+            decode_resident::olala::tests::olala_moe_decode_oracle_synthetic
+            decode_resident::olala::moe::decode::tests::olala_moe_decode_dispatches_synthetic
             decode_resident::olala::tests::olala_blocks_metal_match_cpu_reference_synthetic
             decode_resident::olala::moe::tests::olala_grouped_experts_synthetic
             decode_resident::olala::session_tests::olala_session_exact_matches_cpu_reference_synthetic

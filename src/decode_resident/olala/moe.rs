@@ -18,6 +18,8 @@
 //! The independent grouped bf16 prefill path keeps the router and final
 //! weighted sum intact. Only its two expert products use NAX.
 
+mod decode;
+
 use std::sync::Arc;
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
@@ -41,6 +43,31 @@ pub(super) const SOURCE: &str = concat!(
     "\n\n",
     include_str!("moe.metal")
 );
+
+/// A prefill can end on one row, or even run entirely in chunks of one.
+/// The legacy row kernels still use the chunk size in both cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pass {
+    Decode,
+    Prefill(usize),
+}
+
+impl Pass {
+    pub(super) fn new(rows: usize, prefill: bool) -> Self {
+        if rows == 1 && !prefill {
+            Self::Decode
+        } else {
+            Self::Prefill(rows)
+        }
+    }
+
+    pub(super) fn rows(self) -> usize {
+        match self {
+            Self::Decode => 1,
+            Self::Prefill(rows) => rows,
+        }
+    }
+}
 
 /// The monolithic router and the two logits grids have distinct bindings
 /// or thread counts. Both SIMD variants feed the exact same top-k kernel.
@@ -98,6 +125,7 @@ struct RowKernels {
 
 struct Kernels {
     decode: RowKernels,
+    fused: Option<decode::Kernels>,
     prefill: RowKernels,
     /// Top-k selection of the fast router.
     router_select: ComputePipelineState,
@@ -166,6 +194,11 @@ impl Kernels {
         let prefill = row_kernels(RowPlan::new(fast, 2), Some(&decode))?;
         Ok(Self {
             decode,
+            fused: if fast.moe_decode && quant.is_none() {
+                Some(decode::Kernels::new(executor)?)
+            } else {
+                None
+            },
             prefill,
             relu2: load("olala_relu2")?,
             embed: load("olala_embed")?,
@@ -311,7 +344,7 @@ pub(super) struct OlalaMoeMetal {
     fast: OlalaFast,
     /// Measurement: only step `k` of [`Self::encode`] is encoded (geodesic,
     /// router, down, expert input and output, up, shared expert,
-    /// final geodesic, from 0 to 7).
+    /// final geodesic, from 0 to 7, or the three fused stages).
     #[cfg(test)]
     pub(super) only: std::cell::Cell<Option<u32>>,
     /// Replay the former default for the digest and segment profile.
@@ -322,6 +355,9 @@ pub(super) struct OlalaMoeMetal {
     pub(super) grouped_products: std::cell::Cell<usize>,
     #[cfg(test)]
     pub(super) grouped_precise: std::cell::Cell<usize>,
+    /// Full fused tails encoded, excluding isolated stage replays.
+    #[cfg(test)]
+    pub(super) fused_tails: std::cell::Cell<usize>,
     #[cfg(test)]
     route_capture: Option<RouteCapture>,
 }
@@ -617,6 +653,8 @@ impl OlalaMoeMetal {
             #[cfg(test)]
             grouped_precise: std::cell::Cell::new(0),
             #[cfg(test)]
+            fused_tails: std::cell::Cell::new(0),
+            #[cfg(test)]
             route_capture: None,
         }
     }
@@ -796,14 +834,18 @@ impl OlalaMoeMetal {
         layer: usize,
         [x, y, out]: [&Buffer; 3],
         s: &Scratch,
-        rows: usize,
+        pass: Pass,
     ) -> Result<()> {
+        let rows = pass.rows();
         let d = self.dims;
         let linear = Projections::new(&self.executor, rows, self.rows, self.fast.linear)?;
         let w = self
             .layers
             .get(layer)
             .ok_or_else(|| InferError::Config(format!("olala Metal: layer {layer} missing")))?;
+        if let Some(plan) = self.fused_plan(pass, w) {
+            return self.encode_fused(encoder, layer, plan, [x, y, out], s);
+        }
         if self.step(0) {
             self.encode_geodesic(encoder, [x, y, y, &s.mid], false, w.geo[0], layer, rows);
         }

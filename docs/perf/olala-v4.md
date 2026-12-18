@@ -117,6 +117,22 @@ manifests can still be supplied to `--exclude`.
 Development arms, including Xp, X1p and X2p, are pilot-only. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
 
+## Single-token MoE experiment
+
+Append `,moe_decode` to the `SARAGOSSA_OLALA_FAST` list for a local
+comparison. Neither registered arm includes it. `SARAGOSSA_OLALA_EXACT=1`
+overrides the list. Multi-token prompts keep their original kernels even
+when the last chunk contains one token.
+
+On eligible dense layers the first dispatch rotates the mixer residual and
+computes the latent projection and compensated gate logits. The second
+selects the experts and accumulates routed and shared ReLU² slices with
+f32 atomics. The third projects back to hidden width and rotates the final
+residual. Atomic addition order can vary between runs. Check route IDs,
+relative L2 and repeatability before drawing conclusions from throughput.
+Packed experts and unsupported shapes retain the existing path. The
+throughput test checks that every requested layer used the fusion.
+
 ## Local NAX checks
 
 Run these synthetic tests from the checkout root on a NAX-capable Mac.

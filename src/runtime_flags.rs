@@ -2763,7 +2763,7 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`)
+/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,moe_decode,scan,grouped_experts,attention_tiled`)
 /// and the legacy `reductions` bundle.
 /// An empty list disables all levers. An unset list selects the session default.
 #[cfg(gpu_metal)]

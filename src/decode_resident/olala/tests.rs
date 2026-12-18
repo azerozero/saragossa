@@ -423,6 +423,72 @@ fn block_teacher_forced(
     stats
 }
 
+/// Compare both tails on the same CPU mixer outputs. A changed route is
+/// a failure even if its contribution is too small to move the residual.
+#[test]
+#[ignore = "Metal GPU, synthetic Olala block tails"]
+fn olala_moe_decode_oracle_synthetic() -> Result<()> {
+    use super::OlalaFast;
+    let (reference, golden) = mini();
+    let ids = golden.ids("ids");
+    let base = OlalaFast {
+        geodesic: true,
+        router: true,
+        experts: true,
+        ..OlalaFast::DEFAULT
+    };
+    let mut current = OlalaBlocksMetal::new(&reference, 1, base)?;
+    let mut fused = OlalaBlocksMetal::new(
+        &reference,
+        1,
+        OlalaFast {
+            moe_decode: true,
+            ..base
+        },
+    )?;
+    let mut max_current = 0.0_f64;
+    let mut max_cpu = 0.0_f64;
+    let mut rows = 0;
+    run(&reference, &ids, 1, &mut |layer, x, cpu| {
+        let y = cpu()?;
+        let want = reference.finish_layer(layer, x, &y)?;
+        let old = current.finish(layer, x, &y)?;
+        assert!(fused
+            .moe
+            .fused_steps(super::moe::Pass::Decode, layer)
+            .is_some());
+        let got = fused.finish(layer, x, &y)?;
+        let a = relative_error(got.hidden.data(), old.hidden.data()).0;
+        let b = relative_error(got.hidden.data(), want.hidden.data()).0;
+        assert!(
+            a < FINISH_TOL && b < FINISH_TOL,
+            "row {rows} layer {layer}: relative L2 current={a:.3e}, CPU={b:.3e}"
+        );
+        assert_eq!(
+            got.routes, old.routes,
+            "row {rows} layer {layer}, margin {:?}",
+            old.margins
+        );
+        assert_eq!(
+            got.routes, want.routes,
+            "row {rows} layer {layer}, CPU margin {}",
+            want.route_margin
+        );
+        assert_eq!(got.margins, old.margins);
+        assert_eq!(fused.router_trace()?, current.router_trace()?);
+        max_current = max_current.max(a);
+        max_cpu = max_cpu.max(b);
+        rows += 1;
+        Ok(y)
+    });
+    assert_eq!(
+        rows,
+        ids.len() * reference.checkpoint().config.layer_kinds.len()
+    );
+    eprintln!("MoE decode: {rows} identical routes, max relative L2 current={max_current:.3e}, CPU={max_cpu:.3e}");
+    Ok(())
+}
+
 /// Logits of all positions, all-GPU.
 fn gpu_logits(reference: &OlalaReference, ids: &[usize]) -> Vec<f32> {
     let mut gpu = OlalaBlocksMetal::new(reference, 1, super::OlalaFast::EXACT)
