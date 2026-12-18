@@ -142,7 +142,16 @@ impl OlalaChannels {
         }
         match self.cursor {
             Cursor::In(channel) => out.push((channel, text)),
-            Cursor::Between => {}
+            Cursor::Between => {
+                // Warn once across streaming deltas without exposing generated text.
+                #[cfg(debug_assertions)]
+                {
+                    static DROPPED: std::sync::Once = std::sync::Once::new();
+                    DROPPED.call_once(|| {
+                        eprintln!("saragossa: Olala dropped text outside a recognized channel");
+                    });
+                }
+            }
             Cursor::Header => self.name.push_str(&text),
         }
     }
@@ -421,6 +430,20 @@ mod tests {
             OlalaChannels::split("a<|channel_start|>final<|content|>b"),
             ("a".into(), "b".into(), String::new())
         );
+    }
+
+    #[test]
+    fn discarded_text_never_enters_a_recognized_channel() {
+        let mut parser = OlalaChannels::default();
+        assert!(parser.push("<|channel_end|>outside").is_empty());
+        assert!(parser
+            .push("<|channel_start|>other<|content|>private")
+            .is_empty());
+        assert_eq!(
+            parser.push("more<|channel_start|>final<|content|>answer"),
+            [(OlalaChannel::Final, "answer".to_owned())]
+        );
+        assert!(parser.finish().is_empty());
     }
 
     #[test]
