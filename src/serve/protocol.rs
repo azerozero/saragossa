@@ -1356,6 +1356,21 @@ mod tests {
     }
 
     #[test]
+    fn olala_default_effort_opens_analysis_on_the_wire() {
+        let wire = br#"{"model":"olala","messages":[{"role":"user","content":"42"}],"temperature":0,"seed":0,"stream":false,"max_tokens":1024}"#;
+        let request = ChatCompletionRequest::parse(wire).expect("valid v4 request");
+        request.validate(1024).expect("default reasoning");
+        let rendered = saragossa::chat_template::render_olala_chat(
+            &request.template_messages(),
+            &[],
+            true,
+            request.olala_reasoning_effort().expect("effort"),
+        );
+        assert!(rendered.contains("Reasoning effort: medium\n"));
+        assert!(rendered.ends_with("<|im_start|>assistant<|channel_start|>analysis<|content|>"));
+    }
+
+    #[test]
     fn olala_disabled_effort_closes_analysis_on_the_wire() {
         for kwargs in [
             r#"{"reasoning_effort":"none"}"#,

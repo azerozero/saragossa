@@ -26,6 +26,7 @@ import long_dev_v4 as long_dev
 import power_v4 as power
 import probe_tail
 import replay_v4 as replay
+import sequential_v4 as seq
 
 
 def step(ids, offset, cache):
@@ -261,8 +262,10 @@ class Statistics(unittest.TestCase):
 
     def test_power_and_impossible_alternatives(self):
         d = power.design(.005, .0002, .002, .001, .05, 0)
-        self.assertEqual(d["primary_n"], 242)
+        self.assertEqual(d["primary_fixed_n"], 242)
+        self.assertEqual(d["primary_n"], 255)
         self.assertEqual(d["prompts"], 256)
+        self.assertAlmostEqual(d["sequential"]["inflation"], 1.0541, places=4)
         self.assertEqual(d["tasks"], 3200)
         self.assertEqual(d["downstream_n"], 3092)
         self.assertEqual(power.design(.005, .0002, .002, .001, .1, 0)["downstream_n"], 6183)
@@ -309,7 +312,8 @@ class Corpus(unittest.TestCase):
             if t["kind"] == "tools":
                 fn = dict(name=answer["name"], arguments=c.encoded(answer["arguments"]).decode())
                 call = dict(type="function", id="call_0", function=fn)
-                results[name] = dict(finish="tool_calls", content="", calls=[call])
+                results[name] = dict(finish="tool_calls", content="", calls=[call], completion_tokens=144)
+                self.assertFalse(downstream.grade(t, dict(results[name], finish="length")))
                 for args in ('{}', '{"quantity":true}', '{"item":"x","item":"y"}'):
                     bad = dict(call, function=dict(fn, arguments=args))
                     self.assertFalse(downstream.grade(t, dict(results[name], calls=[bad])))
@@ -317,13 +321,16 @@ class Corpus(unittest.TestCase):
             else:
                 choice = dict(finish_reason="stop", message=dict(role="assistant", content=answer,
                                                                 reasoning_content="discard"))
-                results[name] = downstream.visible(dict(model="olala", choices=[choice]))
+                results[name] = downstream.visible(dict(model="olala", choices=[choice],
+                                                        usage=dict(completion_tokens=120)))
                 self.assertNotIn("discard", str(results[name]))
                 self.assertFalse(downstream.grade(t, dict(results[name], finish="length")))
             self.assertTrue(downstream.grade(t, results[name]))
         passed = downstream.evaluate(tasks, dict(E=results, X=results))
         self.assertEqual(passed["accuracy_E"], 1)
         self.assertTrue(passed["downstream_pass"])
+        self.assertEqual(passed["by_kind"]["tools"]["E"]["completion_tokens"]["p99"], 144)
+        self.assertEqual(passed["by_kind"]["code"]["X"]["completion_tokens"]["mean"], 120)
         wrong = {name: dict(result, content="wrong") for name, result in results.items()}
         failed = downstream.evaluate(tasks, dict(E=results, X=wrong))
         self.assertFalse(failed["downstream_pass"])
@@ -335,9 +342,10 @@ class Corpus(unittest.TestCase):
         seen = set()
         for t in tasks.values():
             request = t["request"]
-            self.assertEqual(request["chat_template_kwargs"], {"reasoning_effort": "none"})
+            self.assertEqual(request["chat_template_kwargs"], {"reasoning_effort": "medium"})
+            self.assertNotIn("chat_template_kwargs", downstream.wire_request(request))
             self.assertEqual((request["temperature"], request["seed"], request["max_tokens"],
-                              request["stream"]), (0, 0, 128, False))
+                              request["stream"]), (0, 0, 1024, False))
             user = request["messages"][-1]
             self.assertEqual(user["role"], "user")
             legacy = dict(request, messages=[user], chat_template_kwargs={"enable_thinking": False})
@@ -349,7 +357,8 @@ class Corpus(unittest.TestCase):
                 call = dict(type="function", id="call_0", function=fn)
                 message = dict(role="assistant", content=None, tool_calls=[call])
                 choice = dict(finish_reason="tool_calls", message=message)
-                result = downstream.visible(dict(model="olala", choices=[choice]))
+                result = downstream.visible(dict(model="olala", choices=[choice],
+                                                 usage=dict(completion_tokens=140)))
                 self.assertTrue(downstream.grade(t, result))
                 self.assertFalse(downstream.grade(t, dict(result, content="Called.")))
                 args = answer["arguments"]
@@ -459,7 +468,7 @@ class Pipeline(unittest.TestCase):
                                                         plain_through=4096, decode=1))
         self.assertNotIn("tail_chunk", protocol)
         self.assertEqual(c.digest(c.encoded(protocol)),
-                         "3412207e1c149614ee023a7ac6a92b0e624aac0934e6e9a6d013fc1df17f80e8")
+                         "d30c4dc8390914d081e160274cd235e76f3997705e8068d3137b456c7bb80fab")
         scripts = Path(c.__file__).parent.glob("*.py")
         self.assertEqual(protocol["scripts"], {p.name: c.sha(p) for p in scripts
                                                if not p.name.startswith("test_")})
@@ -523,7 +532,7 @@ class Pipeline(unittest.TestCase):
             def generate(request):
                 self.assertEqual(request["temperature"], 0)
                 seen[arm].append(c.encoded(request))
-                return dict(content="no answer", calls=[], finish="stop")
+                return dict(content="no answer", calls=[], finish="stop", completion_tokens=120)
             return nullcontext(generate)
 
         args = SimpleNamespace(corpus=self.args.out, binary=self.args.serve_bin, model=self.root,
@@ -585,6 +594,33 @@ class Pipeline(unittest.TestCase):
         return SimpleNamespace(corpus=self.args.out, truth=truth, exact=root / "E",
                                candidate=root / arms[-1], candidate_arm=arms[-1],
                                upstream=None, fork=None, report=root / "kl", force=False)
+
+    def test_sequential_readers_bind_both_controls_and_match_full_judge(self):
+        args = self.synthetic_replays("E", "X")
+        root = self.root
+        fork = dict(source="llama.cpp", compute_dtype="bf16", manifest_sha256=self.key)
+        (root / "fork").mkdir()
+        (root / "upstream").mkdir()
+        c.seal(root / "fork/run.json", fork)
+        for name, case in self.m["prompts"].items():
+            params = case, self.key, c.PLAIN_LIMIT, 64
+            ids, _, meta = export.read_shard(root / "T" / name, *params)
+            export.export_one(root / "upstream" / name, *params, lambda *args: (np.arange(64), 1), ids)
+            path = root / "fork" / name / seq.FORK_FILE
+            path.parent.mkdir()
+            path.write_bytes((root / "T" / name / export.TORCH_FILE).read_bytes())
+            side = Path(str(path) + ".json")
+            control = dict(meta, **fork, truth_sha256=meta["sha256"])
+            side.write_bytes(c.encoded(control))
+        m = dict(self.m, split="sealed")
+        prefix = seq.interim(root, m, self.key, list(m["prompts"])[:8])
+        with patch.object(judge, "manifest", return_value=(m, self.key)):
+            report = seq.full_report(SimpleNamespace(corpus=args.corpus, out=root))
+        self.assertTrue(report["controls_complete"])
+        seq.check_prefix(prefix, report["prompts"])
+        side.write_bytes(c.encoded(dict(control, truth_sha256="changed")))
+        with self.assertRaisesRegex(ValueError, "truth_sha256"):
+            seq.interim(root, m, self.key, [name])
 
     def test_long_development_from_calibration_through_power(self):
         root, pilot, pilot_key = self.root, self.m, self.key
@@ -663,6 +699,34 @@ class Pipeline(unittest.TestCase):
         (cal / "samples/long-margin-code.json").write_bytes(b"{}")
         with self.assertRaisesRegex(ValueError, "changed artifact"):
             long_dev.prepare(cal, root / "pilot", root / "other")
+
+    def test_only_unchanged_kl_inputs_can_cross_the_downstream_revision(self):
+        old = c.protocol()
+        for name in ("group_sequential.py", "sequential_v4.py"):
+            del old["scripts"][name]
+        old["scripts"]["downstream_v4.py"] = "0" * 64
+        prior_tasks = {k: dict(v, request=dict(v["request"], max_tokens=128,
+                       chat_template_kwargs={"reasoning_effort": "none"}))
+                       for k, v in self.m["tasks"].items()}
+        prior = dict(self.m, protocol=old, tasks=prior_tasks)
+        old_key = c.seal(self.root / "manifest.json", prior)
+        with self.assertRaisesRegex(ValueError, "unknown KL"):
+            power.previous_kl_pilot(self.root, self.m)
+        self.enterContext(patch.object(power, "KL_PROTOCOL", c.digest(c.encoded(old))))
+        self.assertEqual(power.previous_kl_pilot(self.root, self.m), (prior, old_key))
+        for field in ("prompts", "binaries", "tasks"):
+            with self.assertRaisesRegex(ValueError, "inputs or binaries"):
+                power.previous_kl_pilot(self.root, dict(self.m, **{field: {}}))
+        opts = SimpleNamespace(kl_pilot=self.root, min_paired_sd=.005, min_absolute_sd=.005,
+                               delta=.0002, absolute=.002, min_discordance=.05, loss=0.)
+        pair = dict(E=dict(mean=.001), X=dict(mean=.001))
+        kl = dict(split="pilot", manifest_sha256=old_key, prompts=dict.fromkeys(prior["prompts"], pair))
+        scores = dict(split="pilot", manifest_sha256=self.key,
+                      tasks=dict.fromkeys(self.m["tasks"], dict(E=True, X=True)))
+        result = power.pilot_design(kl, scores, self.m, self.key, opts)
+        self.assertEqual(result["kl_pilot_sha256"], old_key)
+        with self.assertRaisesRegex(ValueError, "wrong paired"):
+            power.pilot_design(kl, dict(scores, manifest_sha256=old_key), self.m, self.key, opts)
 
     def test_pilot_candidates_and_report_replacement(self):
         args = self.synthetic_replays("E", *c.DEV_ARMS)
