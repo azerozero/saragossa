@@ -8,8 +8,7 @@ number of positions even at EOS. Only T chooses greedy tokens.
 """
 
 import argparse
-from contextlib import ExitStack, contextmanager, nullcontext
-from functools import partial
+from contextlib import contextmanager, nullcontext
 import inspect
 import os
 from pathlib import Path
@@ -20,11 +19,12 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (MODEL, PINS, REVISION, TAIL_CHUNK, TORCH_THREADS, VERSIONS, checked,
-                    digest, encoded, ids_bytes, manifest, parse, require, sha, validate_ids,
-                    verify_model)
+from common import (CONTEXT, MODEL, PINS, PLAIN_LIMIT, QUERY_BLOCK, REVISION, TORCH_THREADS,
+                    VERSIONS, checked, digest, encoded, ids_bytes, manifest, parse, require,
+                    sha, torch_prefill, validate_ids, verify_model)
 
 TORCH_FILE = "torch-tf-logits.f32"
+MAX_EAGER_PROBE = 8192
 ENV = {
     "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_HUB_DISABLE_TELEMETRY": "1",
     "CUDA_VISIBLE_DEVICES": "", "NVIDIA_TF32_OVERRIDE": "0",
@@ -33,32 +33,66 @@ ENV = {
 }
 
 
-def _mamba_tail(forward, hidden_states, cache_params, **kwargs):
-    """Run the pinned mixer's own cached decode, including all four states."""
+def blocked_attention(query, key, value, *, causal, window_size, softcap, softmax_scale):
+    """Pinned eager_attention_forward for one dense, uncached Olala prompt."""
     import torch
 
-    # Its q_len > 1 path always starts from zero, even though it increments
-    # past_length. Only the single-token branch consumes the previous state.
-    outputs = [forward(token, cache_params=cache_params)[0]
-               for token in hidden_states.split(1, dim=1)]
-    return torch.cat(outputs, dim=1), None, None
+    batch, n, heads, dim = query.shape
+    require(batch == 1 and QUERY_BLOCK <= n <= CONTEXT and key.shape == value.shape and
+            key.shape[:2] == (batch, n) and key.size(3) == dim and heads % key.size(2) == 0
+            and causal and window_size == (CONTEXT, 0) and softcap > 0 and softmax_scale == 1 / dim,
+            "unexpected eager attention contract")
+    # The V mixer already applied token shift, position scaling and its
+    # explicit bf16 casts. Expand GQA just once, as in the pinned function.
+    q = query.transpose(1, 2).float()
+    repeats = heads // key.size(2)
+    k = key.transpose(1, 2).float().repeat_interleave(repeats, dim=1).transpose(2, 3)
+    v = value.transpose(1, 2).float().repeat_interleave(repeats, dim=1)
+    result = torch.empty_like(query, memory_format=torch.contiguous_format)
+    positions = torch.arange(n, device=q.device)
+    for pos in range(0, n, QUERY_BLOCK):
+        # A 31,745-token prompt ends in a singleton. Overlap the last
+        # block to keep both products on the matrix path even there.
+        end = min(pos + QUERY_BLOCK, n)
+        start = end - QUERY_BLOCK
+        scores = torch.matmul(q[:, :, start:end], k) * softmax_scale
+        scores = torch.tanh(scores / softcap) * softcap
+        # Every key is within the left window. Use absolute query rows:
+        # calling upstream on a slice would right-align it at n - block.
+        future = positions[None, :] > positions[start:end, None]
+        scores.masked_fill_(future, float("-inf"))
+        weights = torch.nn.functional.softmax(scores, dim=-1, dtype=torch.float32)
+        del scores
+        output = torch.matmul(weights, v).transpose(1, 2).contiguous().to(query.dtype)
+        result[:, pos:end] = output[:, pos - start:]
+        del weights, output
+    return result
 
 
 @contextmanager
-def cached_mamba_tail(model):
-    """Adapt only this call's Mamba mixers. Attention and MoE stay batched."""
-    with ExitStack() as stack:
-        for kind, layer in zip(model.config.layers_config, model.model.layers, strict=True):
-            if kind == "M":
-                mixer = layer.mixer
-                require(type(mixer).__name__ == "OlalaMamba3MimoFast" and
-                        "forward" not in vars(mixer), "unexpected Mamba mixer")
-                mixer.forward = partial(_mamba_tail, mixer.forward)
-                stack.callback(delattr, mixer, "forward")
+def query_blocked(model, tokens):
+    """Scope the replacement to one forward in the single-process exporter."""
+    module = inspect.getmodule(type(model))
+    eager = module.eager_attention_forward
+    require(module.ATTN_IMPL == "eager" and inspect.getmodule(eager) is module and
+            eager.__name__ == "eager_attention_forward", "unexpected attention implementation")
+    calls = 0
+
+    def blocked(query, key, value, **kwargs):
+        nonlocal calls
+        require(query.size(1) == tokens, "incomplete prompt in attention")
+        calls += 1
+        return blocked_attention(query, key, value, **kwargs)
+
+    module.eager_attention_forward = blocked
+    try:
         yield
+        require(calls == model.config.layers_config.count("V") > 0, "missing attention layer")
+    finally:
+        module.eager_attention_forward = eager
 
 
-def load_step(model_dir, dtype):
+def load_step(model_dir, dtype, *, plain_eager=False):
     os.environ.update(ENV)
     verify_model(model_dir)
     import torch
@@ -85,12 +119,22 @@ def load_step(model_dir, dtype):
     model.eval()
     require(model.dtype == precision and all(p.device.type == "cpu" for p in model.parameters()),
             "wrong model precision or device")
+    return model_step(model, plain_eager=plain_eager)
+
+
+def model_step(model, *, plain_eager=False):
+    import torch
 
     @torch.inference_mode()
     def step(ids, offset, cache):
+        require((cache is None and offset == 0 and len(ids) >= 2) or
+                (cache is not None and offset > 0 and len(ids) == 1),
+                "expected a fresh prefill or a single cached token")
+        require(offset + len(ids) <= CONTEXT and (not plain_eager or len(ids) <= MAX_EAGER_PROBE),
+                "prompt exceeds attention budget")
         positions = torch.arange(offset, offset + len(ids), dtype=torch.long, device="cpu")
-        multi_tail = cache is not None and len(ids) > 1
-        with cached_mamba_tail(model) if multi_tail else nullcontext():
+        block = len(ids) > PLAIN_LIMIT and not plain_eager
+        with query_blocked(model, len(ids)) if block else nullcontext():
             out = model(input_ids=torch.tensor([ids], dtype=torch.long, device="cpu"),
                         position_ids=positions[None, :], cache_position=positions,
                         past_key_values=cache, use_cache=True, logits_to_keep=1)
@@ -98,20 +142,23 @@ def load_step(model_dir, dtype):
         require(state is not None and (cache is None or state is cache) and
                 state.past_length == [offset + len(ids)] * model.config.num_hidden_layers,
                 f"cache did not advance at {offset}")
+        if cache is None:
+            for i, kind in enumerate(model.config.layers_config):
+                if kind == "M":
+                    require(all(s[i] is not None for s in (
+                        state.mamba3_angle_states, state.mamba3_ssm_states,
+                        state.mamba3_k_states, state.mamba3_v_states)), f"missing Mamba state at {i}")
         return out.logits[0, -1].float().numpy(), state
 
     return step
 
 
-def rows_for(step, prompt, forced, rows, bound, vocab, *, tail_chunk=TAIL_CHUNK):
-    """No recurrent reset after the first call, including an unscored long tail."""
-    n = min(len(prompt), bound)
-    require(n >= 2 and (forced is None or len(forced) == rows - 1), "invalid prefill or tail")
-    require(1 <= tail_chunk <= TAIL_CHUNK and len(prompt) + rows - 1 <= 32768,
-            "tail exceeds the v4 attention budget")
-    logits, cache = step(prompt[:n], 0, None)
-    for pos in range(n, len(prompt), tail_chunk):
-        logits, cache = step(prompt[pos:pos + tail_chunk], pos, cache)
+def rows_for(step, prompt, forced, rows, bound, vocab):
+    """One full prefill produces row zero. Only scored steps consume the cache."""
+    require(bound == PLAIN_LIMIT and len(prompt) >= 2 and rows >= 1 and
+            (forced is None or len(forced) == rows - 1), "invalid prefill or continuation")
+    require(len(prompt) + rows - 1 <= CONTEXT, "sequence exceeds the v4 attention budget")
+    logits, cache = step(prompt, 0, None)
     for i in range(rows):
         if i:
             logits, cache = step([token], len(prompt) + i - 1, cache)
@@ -137,11 +184,12 @@ def read_logits(path, ids, rows, vocab, dtype, expected):
 
 
 def identity(case, manifest_sha, bound, dtype):
+    require(bound == PLAIN_LIMIT, "wrong plain eager cutoff")
     meta = dict(source="pytorch", revision=REVISION, tf32=False, versions=VERSIONS,
-                prefill_tokens=min(len(case["prompt"]), bound), manifest_sha256=manifest_sha,
+                prefill_tokens=len(case["prompt"]), manifest_sha256=manifest_sha,
                 env=ENV, pins=PINS, compute_dtype=dtype, threads=TORCH_THREADS)
     if len(case["prompt"]) > bound:
-        meta["tail_chunk"] = TAIL_CHUNK
+        meta["torch_prefill"] = torch_prefill()
     return meta
 
 
@@ -154,6 +202,8 @@ def read_shard(folder, case, manifest_sha, bound, vocab, truth_ids=None):
     dtype = "f32" if truth_ids is None else "bf16"
     expected = identity(case, manifest_sha, bound, dtype)
     logits, meta = read_logits(folder / TORCH_FILE, ids, rows, vocab, dtype, expected)
+    require("tail_chunk" not in meta and ("torch_prefill" in meta) == (len(prompt) > bound),
+            f"{folder}: unexpected prefill policy")
     if truth_ids is not None:
         require(ids == truth_ids, f"{folder}: control changed prefixes")
     elif case["stratum"].endswith("greedy"):

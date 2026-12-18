@@ -21,6 +21,8 @@ struct Truth {
     compute_dtype: String,
     tf32: bool,
     prefill_tokens: usize,
+    torch_prefill: Option<serde_json::Value>,
+    tail_chunk: Option<usize>,
     ids_len: usize,
     ids_sha256: String,
     rows: usize,
@@ -29,6 +31,17 @@ struct Truth {
 }
 
 impl Truth {
+    fn matches_prefill(&self, prompt: usize) -> bool {
+        let policy = (prompt > 4096).then(
+            || json!({"mode": "full", "plain_through": 4096, "query_block": 512, "decode": 1}),
+        );
+        prompt >= 2
+            && self.ids_len <= 32768
+            && self.prefill_tokens == prompt
+            && self.torch_prefill == policy
+            && self.tail_chunk.is_none()
+    }
+
     fn open(root: &Path, case: &Case) -> TestResult<(Self, BufReader<File>)> {
         let path = root.join("torch-tf-logits.f32");
         let meta = root.join("torch-tf-logits.f32.json");
@@ -40,7 +53,7 @@ impl Truth {
             || t.revision != REVISION
             || t.compute_dtype != "f32"
             || t.tf32
-            || !(2..=case.prompt_len().min(4096)).contains(&t.prefill_tokens)
+            || !t.matches_prefill(case.prompt_len())
             || t.ids_len != case.ids.len()
             || t.ids_sha256 != case.ids_sha256
             || t.rows != case.rows
@@ -178,15 +191,8 @@ fn qualify(
     let mut failed = Vec::new();
     let mut raw = vec![0; case.vocab * 4];
     let mut start = 0;
-    let mut closest = None::<Route>;
-    while start < case.ids.len() {
-        // A second multi-token call would reset the upstream Mamba state.
-        let end = if start == 0 {
-            t.prefill_tokens
-        } else {
-            start + 1
-        };
-        let ids = &case.ids[start..end];
+    for (row, ids) in case.calls().enumerate() {
+        let end = start + ids.len();
         let (hidden, routes) = call(reference, &mut cache, ids, start, chunk)?;
         if let Some(other) = &mut control {
             let (whole, expected) = call(reference, other, ids, start, control_chunk(ids.len()))?;
@@ -202,19 +208,12 @@ fn qualify(
             }
         }
         start = end;
-        let minimum = routes
+        let route = routes
             .iter()
             .min_by(|a, b| a.margin.total_cmp(&b.margin))
             .ok_or("no router")?;
-        if closest.as_ref().is_none_or(|r| minimum.margin < r.margin) {
-            closest = Some(minimum.clone());
-        }
-        if end < case.prompt_len() {
-            continue;
-        }
         let scored_routes =
             &routes[routes.len() - reference.checkpoint().config.layer_kinds.len()..];
-        let row = end - case.prompt_len();
         file.read_exact(&mut raw)?;
         let truth: Vec<_> = raw
             .chunks_exact(4)
@@ -231,7 +230,6 @@ fn qualify(
         let (rel, max_abs) = relative_error(&cpu, &truth);
         let (want, gap) = top_two(&truth);
         let got = top_two(&cpu).0;
-        let route = closest.take().ok_or("no routing margin")?;
         eprintln!("row {row} prefix {end} KL={divergence:.4e} rel={rel:.4e} T={want} CPU={got} gap={gap:.4e} min_route={route:?}");
         metrics.push(
             json!({"prefix": end, "kl": divergence, "relative_error": rel,
@@ -278,7 +276,7 @@ fn olala_v4_qualify_chunks() -> TestResult {
 }
 
 #[test]
-fn mini_qualifies_against_f32_fixture_with_unscored_cached_tail() -> TestResult {
+fn mini_qualifies_full_prefill_and_cached_scored_rows() -> TestResult {
     let (reference, golden) = mini();
     let ids = golden.ids("ids");
     let vocab = reference.checkpoint().config.vocab;
@@ -299,7 +297,7 @@ fn mini_qualifies_against_f32_fixture_with_unscored_cached_tail() -> TestResult 
     let sidecar = root.join("torch-tf-logits.f32.json");
     fs::write(&path, &bytes)?;
     let mut meta = json!({"source": "pytorch", "revision": REVISION, "compute_dtype": "f32",
-        "tf32": false, "prefill_tokens": 15, "ids_len": ids.len(), "ids_sha256": case.ids_sha256,
+        "tf32": false, "prefill_tokens": 17, "ids_len": ids.len(), "ids_sha256": case.ids_sha256,
         "rows":case.rows, "vocab":vocab, "sha256":crate::hex(Sha256::digest(&bytes))});
     fs::write(&sidecar, serde_json::to_vec(&meta)?)?;
     qualify(&reference, &case, root, &root.join("cpu"), true)?;
@@ -314,6 +312,7 @@ fn mini_qualifies_against_f32_fixture_with_unscored_cached_tail() -> TestResult 
         ("tf32", json!(true)),
         ("revision", json!("wrong")),
         ("compute_dtype", json!("bf16")),
+        ("prefill_tokens", json!(15)),
         ("prefill_tokens", json!(18)),
     ] {
         let saved = meta[field].take();
@@ -343,6 +342,26 @@ fn mini_qualifies_against_f32_fixture_with_unscored_cached_tail() -> TestResult 
     fs::write(&path, &corrupt)?;
     assert!(qualify(&reference, &case, root, &root.join("bad"), false).is_err());
     assert!(!root.join("bad/cpu-tf-logits.f32").exists());
+    Ok(())
+}
+
+#[test]
+fn long_truth_requires_the_registered_full_prefill() -> TestResult {
+    let mut t: Truth = serde_json::from_value(json!({
+        "source": "pytorch", "revision": REVISION, "compute_dtype": "f32",
+        "tf32": false, "ids_len": 32768, "ids_sha256": "", "sha256": "",
+        "rows": 1024, "vocab": 3, "prefill_tokens": 31745,
+    }))?;
+    assert!(!t.matches_prefill(31745));
+    t.torch_prefill = Some(json!({
+        "mode": "full", "plain_through": 4096, "query_block": 512, "decode": 1
+    }));
+    assert!(t.matches_prefill(31745));
+    t.tail_chunk = Some(256);
+    assert!(!t.matches_prefill(31745));
+    t.tail_chunk = None;
+    t.prefill_tokens = 4096;
+    assert!(!t.matches_prefill(31745));
     Ok(())
 }
 

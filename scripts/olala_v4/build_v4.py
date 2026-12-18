@@ -21,9 +21,9 @@ import sys
 import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (ARMS, CHUNK, DOMAINS, MODEL, PINS, REVISION, STRATA, TAIL_CHUNK, VOCAB,
+from common import (ARMS, CHUNK, DOMAINS, MODEL, PINS, PLAIN_LIMIT, REVISION, STRATA, VOCAB,
                     arm_env, digest, encoded, ids_bytes, layout, manifest, parse, protocol,
-                    require, resolved_levers, seal, sha, unseal, validate_ids)
+                    require, resolved_levers, seal, sha, torch_prefill, unseal, validate_ids)
 from downstream_v4 import make_tasks
 from power_v4 import design
 
@@ -142,8 +142,9 @@ def read_calibration(path, pilot):
     key = digest(encoded(plan))
     require(plan["split"] == "calibration" and key == data["manifest_sha256"],
             "wrong calibration manifest")
-    require(encoded(plan.get("tail_chunk")) == encoded(TAIL_CHUNK),
-            "wrong calibration tail_chunk")
+    require(encoded(plan.get("torch_prefill")) == encoded(torch_prefill()) and
+            plan.get("prefill") == PLAIN_LIMIT and "tail_chunk" not in plan,
+            "wrong calibration prefill")
     used = {mark for case in plan["prompts"].values() for mark in case["fingerprints"]}
     require(all(used.isdisjoint(p["fingerprints"]) for p in pilot["prompts"].values()),
             "pilot reuses calibration sources")
@@ -160,7 +161,7 @@ def freeze(args):
     sealed = args.pilot is not None
     require(sealed == bool(args.power) == bool(args.calibration),
             "--pilot, --power and --calibration must be supplied together")
-    require(2 <= args.prefill <= 4096 and args.pilot_per_stratum >= 2, "invalid design")
+    require(args.prefill == PLAIN_LIMIT and args.pilot_per_stratum >= 2, "invalid design")
     require(args.pilot_tasks >= 8 and args.pilot_tasks % 4 == 0, "use balanced pilot tasks")
     require(sha(args.model / "tokenizer.json") == PINS["tokenizer.json"], "wrong tokenizer")
     binaries = {"replay": sha(args.replay_bin), "serve": sha(args.serve_bin)}
@@ -217,7 +218,8 @@ def main():
     parser.add_argument("--replay-bin", type=Path, required=True)
     parser.add_argument("--serve-bin", type=Path, required=True)
     parser.add_argument("--seed", type=int, required=True)
-    parser.add_argument("--prefill", type=int, default=4096)
+    parser.add_argument("--prefill", type=int, default=PLAIN_LIMIT, choices=[PLAIN_LIMIT],
+                        help="plain eager cutoff, independent of the full prompt length")
     parser.add_argument("--pilot-per-stratum", type=int, default=3)
     parser.add_argument("--pilot-tasks", type=int, default=200)
     parser.add_argument("--pilot", type=Path)

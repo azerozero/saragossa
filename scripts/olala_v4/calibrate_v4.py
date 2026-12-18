@@ -26,8 +26,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_v4 as build
-from common import (MODEL, PINS, REVISION, TAIL_CHUNK, TORCH_THREADS, VERSIONS, VOCAB, digest,
-                    encoded, ids_bytes, parse, require, seal, sha, unseal, validate_ids)
+from common import (MODEL, PINS, PLAIN_LIMIT, REVISION, TORCH_THREADS, VERSIONS, VOCAB, digest,
+                    encoded, ids_bytes, parse, require, seal, sha, torch_prefill, unseal, validate_ids)
 from export_v4 import ENV, export_one, load_step, read_shard, rows_for
 from fetch_sources_v4 import visible
 from judge_v4 import logp
@@ -120,8 +120,8 @@ def prepare(args):
                 "fetch_sources_v4.py", "judge_v4.py")}
     plan = dict(format="olala-v4", split="calibration", prompts=prompts, tasks={},
                 revision=REVISION, pins=PINS, vocab=VOCAB, v3_sha256=build.V3_SHA,
-                sources_sha256=source_sha, excluded=keys, prefill=4096, method=METHOD,
-                tail_chunk=TAIL_CHUNK, versions=VERSIONS, env=ENV, tf32=False,
+                sources_sha256=source_sha, excluded=keys, prefill=PLAIN_LIMIT, method=METHOD,
+                torch_prefill=torch_prefill(), versions=VERSIONS, env=ENV, tf32=False,
                 threads=TORCH_THREADS, scripts=scripts)
     args.out.mkdir(parents=True, exist_ok=True)
     path = args.out / "manifest.json"

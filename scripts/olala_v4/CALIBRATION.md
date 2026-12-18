@@ -33,8 +33,35 @@ token fingerprints and overlapping prompt prefixes using the v4 exclusions.
 
 The domain columns give prompt lengths for the additional documents.
 Each 31,745-token prompt contributes 1,024 rows, reaching 32,768 tokens.
-All others contribute 128. Both passes use a fresh cache, the same first
-call of at most 4,096 tokens, then one input per call, even past EOS.
+All others contribute 128. Both passes start with a single full prompt,
+then feed one token per scored call, even past EOS. Above 4,096 tokens
+only the attention queries are blocked. The [v4 protocol](../../docs/perf/olala-v4.md)
+specifies the memory bounds and cache handoff.
+
+## Qualify long prompts before calibration
+
+Use a pinned development plan for IDs, including an older plan if needed.
+Run each command under the campaign lock in the pinned export environment.
+Use a fresh calibration directory for the new protocol.
+
+```sh
+python -I -B probe_tail.py "$CAL" --case long-floors-prose --tokens 6144
+python -I -B probe_tail.py "$CAL" --case long-floors-prose --tokens 32768 --timing-only
+```
+
+The first probe runs blocked prefill, plain eager prefill and the historical
+4,096-token prefill with a single-token tail in separate processes. Check
+`eager_to_blocked` first. Expect KL near 1e−12 or smaller for row zero and
+the next two identical forced inputs. Investigate larger differences before
+using T. `single_to_blocked` measures the effect of changing the prompt
+schedule. Each comparison gives full-vocabulary KL in nats, maximum absolute
+logit error, top-one agreement, byte equality and the prompt speed ratio.
+Load time is excluded. Peak RSS includes model load and is reported in bytes.
+
+Above 8,192 tokens the probe requires `--timing-only` and runs only the
+blocked path. For 32,768 it takes the 31,745-token prompt and its 1,023
+independent continuation IDs in one call. No decode fits after that call.
+The probe writes no shards.
 
 ## Measure reference noise
 

@@ -50,14 +50,12 @@ DEV_ARMS = {
 PRECISE_ARMS = {"X", "Xp", "X1p", "X2p"}
 GEMM_LEVERS = ("linear", "grouped_experts")
 CHUNK = 256
-# Independent of the Metal chunk. At 32k keys a [1,48,256,32768] f32
-# score tensor is 1.5 GiB. Eager softcap can hold three at once, plus
-# 2 * 48 * 32768 * 128 * 4 bytes for expanded K/V (6 GiB total before
-# masks and casts, excluding the persistent cache). 1024 would need
-# 6 GiB per score tensor alone. The original 4096 prefill is unchanged.
-TAIL_CHUNK = 256
+PLAIN_LIMIT = 4096
+QUERY_BLOCK = 512  # Independent of Metal. At 32k keys each f32 score tensor is 3 GiB.
+CONTEXT = 32768
 TORCH_THREADS = 4
 PRE_TAIL_PROTOCOL = "c263dde8f37139b7cc1ac6819e33baf1e577d1173bdd2ca70ac6197d5fbec1cd"
+HYBRID_PROTOCOL = "2d3bf6d4975608fa0da5a8613bb17bb9cdb3b369274a89b8d8e46e7c9696b630"
 DRAWS = 10_000
 BOOT_SEED = 20261213
 EXCESS = math.log(1.001)
@@ -153,6 +151,10 @@ def layout(n):
     return short[:-8] + [(2048, 128)] * 4 + [(4096, 128)] * 2 + [(8192, 128), (31745, 1024)]
 
 
+def torch_prefill():
+    return dict(mode="full", plain_through=PLAIN_LIMIT, query_block=QUERY_BLOCK, decode=1)
+
+
 def protocol():
     """Pin the actual scripts and resolved E/X variants for both splits."""
     folder = Path(__file__).parent
@@ -160,7 +162,7 @@ def protocol():
     return dict(draws=DRAWS, bootstrap_seed=BOOT_SEED, strata=list(STRATA),
                 weighting="equal strata, equal prompts within stratum",
                 excess=EXCESS, absolute=ABSOLUTE, loss=LOSS, guard_factor=2,
-                chunk=CHUNK, tail_chunk=TAIL_CHUNK, quant=0, state_mode="upstream", scripts=scripts,
+                chunk=CHUNK, torch_prefill=torch_prefill(), quant=0, state_mode="upstream", scripts=scripts,
                 resolved={arm: resolved_levers(arm, "sealed") for arm in ARMS})
 
 
@@ -168,13 +170,18 @@ def matching_protocol(m):
     current, frozen = protocol(), m["protocol"]
     if encoded(frozen) == encoded(current):
         return True
-    # Keep the original manifest digest (also in T, E, X and power). Only
-    # the immediately preceding pilot with no tail can reuse its dumps.
-    if (m["split"] != "pilot" or digest(encoded(frozen)) != PRE_TAIL_PROTOCOL or
+    # Keep the digest in T, E, X and power only for pinned pilots that
+    # never entered either of the retired tail paths.
+    previous = digest(encoded(frozen))
+    if (m["split"] != "pilot" or previous not in (PRE_TAIL_PROTOCOL, HYBRID_PROTOCOL) or
             any(len(p["prompt"]) > m["prefill"] for p in m["prompts"].values())):
         return False
-    del current["tail_chunk"]
-    del current["scripts"]["probe_tail.py"]
+    del current["torch_prefill"]
+    if previous == PRE_TAIL_PROTOCOL:
+        del current["scripts"]["probe_tail.py"]
+    else:
+        current["tail_chunk"] = 256
+        current["scripts"]["probe_tail.py"] = frozen["scripts"]["probe_tail.py"]
     for name in ("common.py", "export_v4.py", "calibrate_v4.py", "build_v4.py"):
         current["scripts"][name] = frozen["scripts"][name]
     return encoded(current) == encoded(frozen)
@@ -191,8 +198,8 @@ def manifest(root):
             all(isinstance(h, str) and len(h) == 64 and set(h) <= set("0123456789abcdef")
                 for h in binaries.values()), "invalid replay or server identity")
     n = m["per_stratum"]
-    require(type(n) is int and n >= 2 and type(m["prefill"]) is int and 2 <= m["prefill"] <= 4096,
-            "invalid prompt count or prefill bound")
+    require(type(n) is int and n >= 2 and type(m["prefill"]) is int and m["prefill"] == PLAIN_LIMIT,
+            "invalid prompt count or plain eager limit")
     require(m["split"] in ("pilot", "sealed"), "unknown split")
     if m["split"] == "sealed":
         require(n >= 32 and n * 8 >= m["power"]["prompts"] and

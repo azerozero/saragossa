@@ -13,9 +13,66 @@ with a JSON sidecar named by appending `.json`. Required keys are
 `ids_sha256`, `ids_len`, `rows`, `vocab`, `sha256` (raw logits),
 `compute_dtype` (`f32`) and `source`. For T set `source` to `pytorch`,
 `revision` to `94836be2ae9bfd5c7c7e7f68f481c9f14f2ee6ea`, `tf32` to
-false and `prefill_tokens` to the actual first call length (2 through
-min(P, 4096)). Only this first call can contain multiple tokens. Feed
-the rest through the cache one at a time, including unscored prompt tokens.
+false and `prefill_tokens` to P. Require P ≥ 2 and P+R−1 ≤ 32,768.
+Start with an empty cache and consume the entire prompt in one forward.
+Save the returned cache for the R−1 single-token calls, even past EOS.
+
+## PyTorch prefill
+
+The manifest field `prefill` is the plain eager cutoff, fixed at 4,096.
+The protocol, calibration plan and long PyTorch sidecars also pin
+`torch_prefill` to
+`{"mode":"full","plain_through":4096,"query_block":512,"decode":1}`.
+Short prompts retain the original eager code and sidecar fields. The
+reader accepts the two pinned former pilot protocols only when every
+prompt fit its original first call. Old long shards and calibration
+samples cannot be resumed under this protocol.
+
+Above 4,096 tokens, the exporter replaces only the pinned module's
+`eager_attention_forward` during prefill. The V mixer still projects and
+shifts K/V, scales queries by position, updates the cache once and casts
+Q/K/V to bf16 even for f32 T. Each block uses 512 absolute query rows and
+all keys. The window covers the entire context, so mask j > i before the
+f32 softmax. Keep the upstream scale, tanh softcap, f32 value product and
+output cast. Overlap the last block and copy only new rows to avoid a
+one-row product at 31,745. This keeps the softmax reduction width fixed.
+The arithmetic cost remains quadratic.
+
+At 32,768 tokens a 48-head f32 score tensor takes 3 GiB per block
+(192 GiB unblocked), with up to three live during softcap. The boolean
+mask takes 16 MiB and expanded K/V take 1.5 GiB together. These figures
+exclude weights, cache and other activations. The pinned M/V stack has
+no indexer and builds no other prompt-wide square mask. The PyTorch
+Mamba-3 scan already bounds its pairwise tensors to 64 × 64 positions.
+Its expanded Q and K are linear in length, 3 GiB each at 32k. One prompt
+forms one segment. The scan exports the final angle, SSM, rotated K and
+raw V. A cached one-token call reads and replaces all four. A second
+multi-token call would start that scan from zero.
+
+### Why the cached tail was retired
+
+The 256-token hybrid stepped every Mamba mixer once per token. The code
+uses absolute positions, shifts the raw previous K/V across calls and
+offsets causal rows by the cached key count. No reset or mask offset error
+was apparent. Batching changed the shapes of dense, router and per-expert
+products and the width of attention reductions. Small rounding changes
+can cross bf16 rounding boundaries or change the top-six experts. The
+observed KL reached 4.87e−4 and the largest logit difference reached
+0.344 at 4,608 tokens. The aggregate measurements cannot identify the
+first diverging layer. A full scan also groups Mamba reductions and
+accumulates rotary angles differently from repeated decode steps.
+
+Use the development probe in [CALIBRATION.md](../../scripts/olala_v4/CALIBRATION.md)
+to isolate attention blocking from the change in call boundaries.
+
+On four CPU threads, a synthetic attention check used bf16 Q/K/V with
+48 query heads, 12 KV heads and width 128. At 6,144 tokens all output
+bits matched the pinned eager function (2.84 s blocked, 3.92 s eager).
+At 32,768 tokens a fresh process ran one blocked attention call in 74.13 s
+with peak RSS of 12.74 GiB. These measurements cover random tensors in a
+single attention call. Full-model KL, time and memory require the probe.
+
+## Replay and qualification
 
 Set `SARAGOSSA_OLALA_DIR` to the checkpoint, `SARAGOSSA_OLALA_DIAG_IDS`
 to seq.ids, `SARAGOSSA_OLALA_DIAG_ROWS` to R and `SARAGOSSA_OLALA_DIAG_OUT`
@@ -54,8 +111,9 @@ measured prefill throughput from 3030 to 2748 tok/s (about 9%).
 `build_v4.py` runs `olala_v4_check_levers --ignored --nocapture` in a fresh
 process per arm without opening a device. It checks the resolved precision,
 chunk and quantization and records the actual script, replay and server
-SHA-256 hashes. Build a fresh pilot and rerun E and X after changing any
-of these files. Earlier manifests can still be supplied to `--exclude`.
+SHA-256 hashes. Apart from the short-pilot exception above, build a fresh
+pilot and rerun E and X after changing any of these files. Earlier
+manifests can still be supplied to `--exclude`.
 Development arms, including Xp, X1p and X2p, are pilot-only. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
 

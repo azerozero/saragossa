@@ -78,9 +78,9 @@ class Fork(unittest.TestCase):
                                case=None, fork=self.root, lib=None, gguf=self.root / "fake")
         cases = dict(greedy=dict(stratum="v3-greedy", prompt=[1] * 513, forced=[], rows=3),
                      independent=dict(stratum="code-independent", prompt=[1, 2], forced=[2, 0], rows=3))
-        m = dict(prompts=cases, vocab=4, prefill=512)
+        m = dict(prompts=cases, vocab=4, prefill=c.PLAIN_LIMIT)
         for name, case in cases.items():
-            truth.export_one(args.truth / name, case, "plan", 512, 4,
+            truth.export_one(args.truth / name, case, "plan", c.PLAIN_LIMIT, 4,
                              lambda *args: (np.array([3., 1., 0., -1.]), 1))
         self.enterContext(patch.object(fork, "manifest", return_value=(m, "plan")))
         self.enterContext(patch.object(fork, "identity", return_value=self.run_id))
