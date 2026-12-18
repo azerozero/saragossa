@@ -3,30 +3,43 @@
 import argparse
 import math
 from pathlib import Path
-from statistics import NormalDist, mean, stdev
+from statistics import mean, stdev
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ABSOLUTE, EXCESS, LOSS, digest, encoded, manifest, require, seal, sha, unseal
+from common import (ABSOLUTE, EXCESS, LOSS, digest, encoded, manifest, protocol, require, seal,
+                    sha, unseal, validate_manifest)
+from downstream_v4 import MAX_TOKENS, REASONING_EFFORT, task_key
+from group_sequential import ALPHA, FIXED_DRIFT, POWER, schedule
 
-Z = NormalDist().inv_cdf(0.95) + NormalDist().inv_cdf(0.8)
+# The preceding development protocol used identical numerical paths. Its
+# generation scores are never inputs to this design.
+KL_PROTOCOL = "9db170809217f134fffe2a6b9d174a8593de5a2d6c3a26194c2f3c5c2d0878ca"
 
 
 def needed(sd, expected, limit):
     require(math.isfinite(sd) and sd > 0 and math.isfinite(expected) and expected < limit,
             f"no finite design for SD {sd}, expected {expected}, cap {limit}")
-    return math.ceil((Z * sd / (limit - expected)) ** 2)
+    return math.ceil((FIXED_DRIFT * sd / (limit - expected)) ** 2)
 
 
 def design(paired_sd, delta, absolute_sd, absolute, discordance, loss):
     require(0 <= absolute and abs(loss) <= discordance <= 1, "invalid pilot assumptions")
-    primary = needed(paired_sd, delta, EXCESS)
+    fixed = needed(paired_sd, delta, EXCESS)
     cap = needed(absolute_sd, absolute, ABSOLUTE)
     downstream = needed(math.sqrt(discordance - loss ** 2), loss, LOSS)
+    # Length quotas are fixed, so the information times change with total N.
+    prompts = max(256, 8 * math.ceil(max(fixed, cap) / 8))
+    while True:
+        sequential = schedule(prompts)
+        primary = math.ceil((sequential["drift"] * paired_sd / (EXCESS - delta)) ** 2)
+        if primary <= prompts:
+            break
+        prompts = 8 * math.ceil(primary / 8)
     return dict(paired_sd=paired_sd, delta=delta, absolute_sd=absolute_sd, absolute=absolute,
-                discordance=discordance, loss=loss, alpha=0.05, power=0.8,
-                primary_n=primary, absolute_n=cap, downstream_n=downstream,
-                prompts=max(256, 8 * math.ceil(max(primary, cap) / 8)),
+                discordance=discordance, loss=loss, alpha=ALPHA, power=POWER,
+                primary_fixed_n=fixed, primary_n=primary, absolute_n=cap, downstream_n=downstream,
+                prompts=prompts, sequential=sequential,
                 tasks=200 * math.ceil(downstream / 200))
 
 
@@ -38,8 +51,31 @@ def prompt_stats(prompts):
                 delta=mean(diff), absolute=mean(x))
 
 
+def previous_kl_pilot(root, pilot):
+    old = unseal(root / "manifest.json")
+    current = protocol()
+    require(digest(encoded(old["protocol"])) == KL_PROTOCOL, "unknown KL pilot protocol")
+    for name in ("group_sequential.py", "sequential_v4.py"):
+        del current["scripts"][name]
+    for name in ("downstream_v4.py", "power_v4.py", "replay_v4.py"):
+        current["scripts"][name] = old["protocol"]["scripts"][name]
+    require(encoded(current) == encoded(old["protocol"]), "numerical KL paths changed")
+
+    def comparable(m):
+        tasks = {k: [t["kind"], task_key(t["request"]), t["answer"]] for k, t in m["tasks"].items()}
+        return encoded(dict(m, tasks=tasks, protocol=None))
+
+    require(comparable(old) == comparable(pilot), "KL pilot inputs or binaries changed")
+    return old, digest(encoded(old))
+
+
 def long_stats(corpus, path, pilot, pilot_key, calibration):
-    m, key = manifest(corpus)
+    m = unseal(corpus / "manifest.json")
+    key = digest(encoded(m))
+    require(m["protocol"] == pilot["protocol"], "different long development protocol")
+    # Validate structure under today's rules after matching the exact pilot
+    # protocol above. Keep the original digest for all report comparisons.
+    validate_manifest(dict(m, protocol=protocol()))
     report = unseal(path)
     require(m["split"] == report["split"] == "long-dev" and m["pilot_sha256"] == pilot_key
             and m["binaries"] == pilot["binaries"] and report["manifest_sha256"] == key
@@ -57,9 +93,14 @@ def long_stats(corpus, path, pilot, pilot_key, calibration):
 
 
 def pilot_design(kl, downstream, m, key, args):
-    for report in (kl, downstream):
-        require(report["split"] == "pilot" and report["manifest_sha256"] == key,
-                "power requires paired development reports from the same pilot")
+    evidence = {}
+    pilot, kl_key = m, key
+    if getattr(args, "kl_pilot", None):
+        pilot, kl_key = previous_kl_pilot(args.kl_pilot, m)
+        evidence["kl_pilot_sha256"] = kl_key
+    require(kl["split"] == downstream["split"] == "pilot" and "candidate_arm" not in kl
+            and kl["manifest_sha256"] == kl_key and downstream["manifest_sha256"] == key,
+            "wrong paired development reports")
     require(set(kl["prompts"]) == set(m["prompts"]) and
             set(downstream["tasks"]) == set(m["tasks"]), "missing pilot observations")
     short = prompt_stats(kl["prompts"])
@@ -70,12 +111,11 @@ def pilot_design(kl, downstream, m, key, args):
     absolute = short["absolute"] if args.absolute is None else args.absolute
     paired_sd = max(args.min_paired_sd, short["paired_sd"])
     absolute_sd = max(args.min_absolute_sd, short["absolute_sd"])
-    evidence = {}
     if getattr(args, "long_dev", None):
-        long = long_stats(*args.long_dev, m, key, kl["calibration"])
+        long = long_stats(*args.long_dev, pilot, kl_key, kl["calibration"])
         paired_sd = max(paired_sd, long["paired_sd"])
         absolute_sd = max(absolute_sd, long["absolute_sd"])
-        evidence = dict(short_dev=short, long_dev=long)
+        evidence.update(short_dev=short, long_dev=long)
     return dict(design(paired_sd, delta, absolute_sd, absolute,
                        max(args.min_discordance, discordance), args.loss), **evidence)
 
@@ -86,6 +126,8 @@ def main():
     parser.add_argument("kl", type=Path)
     parser.add_argument("downstream", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--kl-pilot", type=Path,
+                        help="reuse only the preceding protocol's matching development KL reports")
     parser.add_argument("--long-dev", nargs=2, type=Path, metavar=("CORPUS", "REPORT"),
                         help="also floor both SDs at the independent long-prompt estimates")
     parser.add_argument("--delta", type=float, help="expected excess KL (default pilot mean)")
@@ -97,7 +139,10 @@ def main():
     args = parser.parse_args()
     m, key = manifest(args.pilot)
     require(m["split"] == "pilot", "cannot size from hold-out")
-    result = pilot_design(unseal(args.kl), unseal(args.downstream), m, key, args)
+    downstream = unseal(args.downstream)
+    require(downstream.get("reasoning_effort") == REASONING_EFFORT
+            and downstream.get("max_tokens") == MAX_TOKENS, "wrong downstream protocol")
+    result = pilot_design(unseal(args.kl), downstream, m, key, args)
     result.update(pilot_sha256=key, kl_sha256=sha(args.kl), downstream_sha256=sha(args.downstream))
     seal(args.out, result)
     print(encoded(result).decode())

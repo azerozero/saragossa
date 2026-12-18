@@ -119,32 +119,126 @@ discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
 
 ## Development before sealing
 
-The downstream request uses `chat_template_kwargs={"reasoning_effort":"none"}`,
-greedy decoding, seed zero and 128 generated tokens. Serve renders the same
-empty analysis channel for the older `enable_thinking=false` spelling.
-The saved pilot contains parsed content and calls. It cannot establish
-which raw channel contained the extra prose. Only `final` text is visible
-now. Unframed text, unknown headers and broken tool XML cannot become an
-answer. The grader ignores `reasoning_content`.
+Freeze `reasoning_effort="medium"`, greedy temperature zero, seed zero,
+non-streaming output and a **1,024-token** completion budget. The manifest
+and per-task request digest record the explicit effort. On the wire omit
+`chat_template_kwargs` because this version of serve rejects explicit
+`medium` and renders medium with an open analysis channel by default.
+The server hash and a request-to-template test pin this behaviour.
+Disabling reasoning led to repeated answers and self-corrections in the
+final channel. Read only the parsed final content and structured calls.
+Never parse or save `reasoning_content`.
 
 A fixed developer instruction specifies the non-tool answer format.
 Arithmetic and code require the exact decimal string. Extraction requires
 the exact eight-character hexadecimal value. Strip outer whitespace only,
 require a normal stop and reject any calls. Tools require one `reserve`
 call, matching typed arguments, no visible text and a `tool_calls` finish.
-Truncation always fails. With the pinned tokenizer, the longest expected
+Truncation always fails, even for an otherwise exact answer. With the pinned tokenizer, the longest expected
 replies in the 200-task pilot took 10, 7, 13 and 58 tokens respectively,
 including channel framing, formatted tool XML and end of turn.
-Inspect `by_kind` for correct counts and finish reasons before using power.
+The medium arithmetic probe used about 120 completion tokens. A budget of
+1,024 allows over eight times that example and leaves room for longer code
+traces and tool syntax. This is a proposed allowance, not a measured p99.
+Inspect `by_kind` for each arm before sealing. Check correct counts,
+finish histograms, length rates and mean, nearest-rank p50/p95/p99 and
+maximum of `usage.completion_tokens` (analysis plus answer). A p99 at
+the cap is censored. With 50 cases per kind the empirical p99 is the
+maximum. Revisit the budget on development data if the tail is censored.
+At 90 decode tokens/s, 3,200 tasks × two arms take 2 h 22 min at a mean
+of 120 tokens, 5 h 03 min at 256, or 20 h 14 min at the cap. Add server
+startup, prefill and request overhead. Use the measured pilot means for
+the operational estimate.
 Changing request options or the developer instruction preserves exclusions
 by the underlying user task.
 
-Use fresh directories for the short pilot and
+Use a fresh pilot manifest and downstream directory. Usually export T,
+replay E and X, judge with the frozen calibration and run the
 [long development run](../../scripts/olala_v4/CALIBRATION.md#long-context-paired-variance).
-Rebuild the server and short manifest, export T, replay E and X, judge
-with the frozen calibration, rerun both downstream arms and recompute
-power. All these artifacts bind the manifest digest. Keep the existing
-calibration and replay executable when the numerical paths are unchanged.
+For the immediately preceding protocol only, `power_v4.py --kl-pilot OLD`
+can reuse its short and long KL summaries. It verifies the old protocol
+digest, unchanged numerical scripts, identical binaries, prompts, task
+identities and answers. It records both pilot digests. Only the new
+manifest can supply downstream scores. No shard is relabelled. Retain the
+frozen calibration, including its exclusion manifest.
+
+## Sealed sequential protocol
+
+Run `sequential_v4.py` for sealed inference and judging. It calls the
+unchanged T exporter with an ordered `--case` list, then runs the upstream
+bf16 control, CPU fork control, E and X with that same list. Complete each
+tier and seal its cumulative analysis before starting the next. Within a
+tier sort by descending prompt length, then case name. No partial look,
+row-level look or extra look on restart is allowed.
+
+| Look | New prompt lengths | New prompts | Cumulative prompts at N = 256 |
+|---|---|---:|---:|
+| 1 | 31,745 (last scored prefix 32,768) | 8 | 8 |
+| 2 | 8,192 | 8 | 16 |
+| 3 | 4,096 | 16 | 32 |
+| 4 | 2,048 and shorter | N − 32 | 256 |
+
+Use one difference per prompt, mean KL(T ‖ X) minus mean KL(T ‖ E).
+Each tier is balanced across the eight domain × continuation strata,
+so the pooled mean D equals the equal-stratum mean. Use the frozen
+planning SD σ of paired differences (maximum of the registered floor
+and applicable development estimates). The first look has one observation
+per stratum. A within-stratum bootstrap there would have zero variance.
+Set M = log(1.001), SE = σ/√n, Z = (M − D)/SE and information time t = n/N.
+
+* **Binding futility** ends the run if D − Φ⁻¹(.95) SE > M at an interim.
+  The one-sided lower bound is nominal. Futility spends no efficacy alpha.
+* **Efficacy** uses one-sided α = .05 and the
+  [Lan–DeMets O’Brien–Fleming spending function](https://keaven.github.io/gsd-tech-manual/spendfn.html)
+  A(t) = 2 Φ(−Φ⁻¹(.975)/√t). For each look solve for b such that the
+  null probability of a **first** upper crossing there is A(t) − A(t_prev).
+  Integrate the surviving canonical normal density with 96-point
+  Gauss–Legendre quadrature, correlation √(t_prev/t). Ignore futility
+  during efficacy calibration. For extreme tails (incremental marginal
+  z ≥ 10) use the conservative marginal cut, disabling a crossing when
+  spending underflows. Cross when D + b SE ≤ M. Each report includes
+  the index, tier, information, cumulative and incremental spend, z cuts,
+  observed bounds and decision.
+* The canonical calculation assumes independent Gaussian prompt
+  differences, common drift and the planning variance. Alpha control
+  is model-based. Length order can change the mean or variance. An early
+  efficacy stop describes the observed prefix and never clears the full
+  protocol. For qualification, continue with `--complete-gates` and require
+  the final adjusted upper bound **and** the original full-mix stratified
+  bootstrap upper bound to clear M. Even after an early crossing all
+  subsequent futility rules bind. Only look 4 evaluates absolute KL,
+  decisive flips and per-prompt mean/p99 guards. Only a passing look 4
+  with both controls and the intact report chain unlocks downstream.
+
+Power planning solves for the standardised final drift d giving 80%
+probability of surviving all three lower boundaries and passing the
+final adjusted z cut under the same Gaussian model. The primary inflation
+is [d/(Φ⁻¹(.95) + Φ⁻¹(.80))]². Recompute information times and inflation
+at the rounded N until the design fits. This targets the sequential
+primary statistic. The additional bootstrap safeguard and other gates can
+reduce the probability of overall qualification. Absolute KL and downstream
+retain their fixed-look sizing. For σ = .005 and expected D = .0002 the
+inflation is about 1.054, giving 255 primary prompts instead of 242 and
+256 after balancing, provided the absolute gate fits. At discordance .05
+and zero expected loss the downstream design remains 3,200 tasks.
+
+From `scripts/olala_v4`, under the campaign lock, run the following after
+freezing the powered corpus `$C`. Keep the output directory outside the
+checkout. At N = 256 the five raw logit streams require about 113 GiB.
+
+```sh
+python -I -B sequential_v4.py "$C" "$R" "$OUT" --lib "$CPU_BUILD/bin"
+python -I -B downstream_v4.py "$C" "$SERVE" "$OUT/downstream" --kl "$OUT/look-4.json"
+```
+
+Run downstream only on status 0. Status 1 denotes futility, a failed final
+gate or an execution error. Check the last sealed report and stderr.
+Status 2 with an efficacy report pauses before the next tier. Repeat the
+first command with `--complete-gates` to qualify the full corpus. On
+interruption repeat the same command. Completed reports are immutable,
+unfinished tiers verify existing shards, and the final judge checks the
+earlier prompt hashes and paired means. A standalone `judge_v4.py`
+report cannot authorise sealed downstream.
 
 ## Dispatch checks
 

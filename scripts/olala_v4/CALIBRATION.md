@@ -129,6 +129,30 @@ of each short SD, long SD and planning floor. It keeps the stated effect
 assumptions and records the two estimates and input hashes. Check the
 resulting prompt and task counts before freezing the design.
 
+### Rerun generation with the preceding KL evidence
+
+For the development protocol immediately before sequential testing, keep
+the old short and long KL reports in place. Rebuild the pilot with the
+same sources, seed, binaries, task count and exclusion list. Use fresh
+output paths. The old request envelope and scores are ineligible. Run
+each command under the campaign lock in the pinned export environment.
+
+```sh
+python -I -B build_v4.py "$SRC" "$P" --seed "$PILOT_SEED" --replay-bin "$R" --serve-bin "$SERVE"
+python -I -B downstream_v4.py "$P" "$SERVE" "$DEV/downstream"
+python -I -B power_v4.py "$P" "$OLD/kl.json" "$DEV/downstream/downstream.json" "$DEV/power.json" \
+  --kl-pilot "$OLD/corpus" --long-dev "$OLD/long/corpus" "$OLD/long/kl.json" \
+  --min-paired-sd .005 --delta .0002 --min-absolute-sd .005 --absolute .002 \
+  --min-discordance .05 --loss 0
+```
+
+Inspect the [generation diagnostics and sequential design](../../docs/perf/olala-v4.md#development-before-sealing)
+before opening the hold-out. The power artifact pins the spending rule,
+information times, boundaries and inflation. Build the sealed corpus with
+the new pilot and power artifact, the original calibration and all
+development exclusions. Use the [sequential runner](../../docs/perf/olala-v4.md#sealed-sequential-protocol)
+for all five logit streams.
+
 ## Export the fork control
 
 The original server goldens retain only the top 20 log probabilities.

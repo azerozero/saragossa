@@ -33,7 +33,10 @@ def replay(args):
         args.out.mkdir(parents=True)
         seal(args.out / "run.json", run)
     require(unseal(args.out / "run.json") == run, "wrong replay identity")
-    for name, case in sorted(m["prompts"].items()):
+    names = getattr(args, "case", None) or sorted(m["prompts"])
+    require(len(names) == len(set(names)) and set(names) <= m["prompts"].keys(), "bad case list")
+    for name in names:
+        case = m["prompts"][name]
         truth = args.truth / name
         ids = read_shard(truth, case, key, m["prefill"], m["vocab"])[0]
         params = ids, case["rows"], m["vocab"], args.arm, m["split"]
@@ -60,4 +63,5 @@ if __name__ == "__main__":
     parser.add_argument("arm", choices=(*ARMS, *DEV_ARMS))
     parser.add_argument("out", type=Path)
     parser.add_argument("--model", type=Path, default=MODEL)
+    parser.add_argument("--case", action="append", help="replay named shards in the given order")
     replay(parser.parse_args())
