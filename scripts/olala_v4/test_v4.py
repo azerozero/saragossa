@@ -468,7 +468,7 @@ class Pipeline(unittest.TestCase):
                                                         plain_through=4096, decode=1))
         self.assertNotIn("tail_chunk", protocol)
         self.assertEqual(c.digest(c.encoded(protocol)),
-                         "d30c4dc8390914d081e160274cd235e76f3997705e8068d3137b456c7bb80fab")
+                         "58fbea85f1a66161e7051e8fe3aaf717942d46ef62eb1dde161bf37cb7909d44")
         scripts = Path(c.__file__).parent.glob("*.py")
         self.assertEqual(protocol["scripts"], {p.name: c.sha(p) for p in scripts
                                                if not p.name.startswith("test_")})

@@ -54,7 +54,8 @@ def task(kind, rng):
         answer = str((2 * ((2 * a + b) % 97) + c) % 97)
     else:
         item, count = f"P{rng.getrandbits(24):06X}", rng.randint(1, 50)
-        text = f"Call reserve once for item {item}, quantity {count}. Return only the tool call."
+        # "Return only the tool call" made the model print the arguments as final text.
+        text = f"Call reserve once for item {item}, quantity {count}."
         properties = {"item": {"type": "string"}, "quantity": {"type": "integer"}}
         tools = [{"type": "function", "function": {
             "name": "reserve", "description": "Reserve warehouse stock.",
