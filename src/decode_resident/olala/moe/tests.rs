@@ -1,0 +1,373 @@
+use super::super::mamba;
+use super::*;
+
+fn synthetic_expert_dims() -> Dims {
+    Dims {
+        hidden: 64,
+        experts: 37,
+        top_k: 6,
+        latent: 64,
+        inter: 96,
+        shared_inter: 64,
+    }
+}
+
+#[test]
+fn grouped_plan_without_nax_keeps_tile_capacity() {
+    let d = synthetic_expert_dims();
+    let rows = d.experts;
+    assert_eq!(d.grouped_plan(rows, None, |_| false), (38, None));
+    for mode in [TiledPrecision::Fast, TiledPrecision::Precise] {
+        let (words, grouped_experts) = d.grouped_plan(rows, Some(mode), |_| false);
+        assert_eq!((words, grouped_experts), (145, None));
+        let fallback = OlalaFast {
+            grouped_experts,
+            ..OlalaFast::DEFAULT
+        };
+        assert_eq!(
+            d.expert_dispatch(rows, true, fallback),
+            ExpertDispatch::Direct
+        );
+        assert_eq!(
+            d.grouped_plan(rows, Some(mode), |_| true),
+            (145, Some(mode))
+        );
+    }
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic bf16 experts with skewed routing"]
+fn olala_grouped_experts_synthetic() -> Result<()> {
+    use crate::metal_backend::{commit_and_wait, read_u32_buffer, EncoderEndGuard};
+
+    // Six slots per expert on average. Include empty, singleton, full,
+    // 17-slot and multi-tile experts, with unequal weights and a margin.
+    let d = synthetic_expert_dims();
+    let rows = d.experts;
+    let executor = MetalExecutor::new()?;
+    let fast = OlalaFast {
+        grouped_experts: Some(TiledPrecision::Fast),
+        ..OlalaFast::DEFAULT
+    };
+    let kernels = Kernels::new(&executor, fast, false)?;
+    let mut moe = OlalaMoeMetal::from_layers(executor, kernels, d, 1.0, vec![], rows, fast);
+    let candidate = moe.fast;
+    let nax = candidate.grouped_experts.is_some();
+    let precise = OlalaFast {
+        grouped_experts: nax.then_some(TiledPrecision::Precise),
+        ..candidate
+    };
+    assert_eq!(
+        moe.executor
+            .grouped_relu2_pipelines(TiledPrecision::Precise)
+            .is_some(),
+        nax
+    );
+    assert!(
+        nax || !moe
+            .executor
+            .device()
+            .supports_family(metal::MTLGPUFamily::Metal4),
+        "grouped bf16 pipelines missing on Metal 4"
+    );
+    let queue = moe.executor.device().new_command_queue();
+    let mut ids = Vec::new();
+    let mut scores = Vec::new();
+    for t in 0..rows as u32 {
+        ids.extend([
+            0,
+            1 + u32::from(t >= 16),
+            3 + u32::from(t >= 17),
+            5 + u32::from(t != 0),
+            7 + t % 11,
+            18 + t * 7 % 17,
+        ]);
+        scores.extend((0..6).map(|j| (1 + (t + j) % 7) as f32 / 16.0));
+        scores.push(-100.0); // Poison the margin column.
+    }
+    moe.scratch.ids = f32_buffer(&moe.executor, bytemuck::cast_slice(&ids));
+    moe.scratch.weights = f32_buffer(&moe.executor, &scores);
+
+    // Check the actual GPU plan even on macOS 15, where MPP is absent.
+    let plan_words = 1 + 3 * d.max_tiles(rows);
+    assert!(moe.scratch.offsets.length() >= (plan_words * size_of::<u32>()) as u64);
+    let cb = queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    moe.encode_group(guard.encoder(), rows, ExpertDispatch::GroupedNax);
+    guard.end();
+    commit_and_wait(cb)?;
+    let plan = read_u32_buffer(&moe.scratch.offsets, plan_words)?;
+    assert_eq!(plan[0], 42);
+    let mut slots = read_u32_buffer(&moe.scratch.slots, ids.len())?;
+    let mut cursor = 0;
+    for tile in plan[1..].chunks_exact(3).take(plan[0] as usize) {
+        let (e, begin, end) = (tile[0], tile[1] as usize, tile[2] as usize);
+        assert_eq!(begin, cursor);
+        assert!((1..=MOE_COOP_TILE_M).contains(&(end - begin)));
+        assert!(slots[begin..end].iter().all(|&s| ids[s as usize] == e));
+        cursor = end;
+    }
+    assert_eq!(cursor, ids.len());
+    slots.sort_unstable();
+    assert!(slots.into_iter().eq(0..ids.len() as u32));
+
+    // Small integers make every dot and bf16 conversion exact. Select three
+    // signed inputs across K, including the last column, then mix all hidden
+    // channels. The second pass uses dense weights and non-bf16 activations.
+    let mut seed = 41_u32;
+    let mut sample = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as f32 - 128.0
+    };
+    for dense in [false, true] {
+        let mut w_in = vec![0.0; d.experts * d.inter * d.latent];
+        for row in w_in.chunks_exact_mut(d.latent) {
+            if dense {
+                row.iter_mut().for_each(|x| *x = sample() / 512.0);
+            } else {
+                for k in [3, 32, d.latent - 1] {
+                    row[k] = sample().signum();
+                }
+            }
+        }
+        let w_out: Vec<_> = (0..w_in.len()).map(|_| sample() / 512.0).collect();
+        let w = experts_buffers(&moe.executor, &w_in, &w_out);
+        assert!(w.bf16);
+        let x: Vec<_> = (0..rows * d.latent)
+            .map(|_| {
+                if dense {
+                    sample() / 127.0
+                } else {
+                    (sample() % 5.0).trunc()
+                }
+            })
+            .collect();
+        moe.scratch.latent = f32_buffer(&moe.executor, &x);
+        let mut run = |mode| -> Result<_> {
+            moe.fast = mode;
+            let cb = queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            moe.encode_experts(guard.encoder(), &w, rows);
+            guard.end();
+            commit_and_wait(cb)?;
+            read_f32_buffer(&moe.scratch.routed_latent, rows * d.latent)
+        };
+        let got = run(candidate)?;
+        let split = run(precise)?;
+        let want = run(OlalaFast::EXACT)?;
+        assert!(want.iter().any(|&v| v != 0.0));
+        if dense && nax {
+            use crate::olala_ref::tests::gemm::relative_l2;
+            let fast = relative_l2(&got, &want);
+            let precise = relative_l2(&split, &want);
+            eprintln!("grouped relative L2 vs exact: fast={fast:.3e}, precise={precise:.3e}");
+            assert!(fast < 0.015 && precise < 5e-5 && precise < fast / 50.0);
+        } else {
+            assert_eq!(got, want);
+            assert_eq!(split, want);
+        }
+    }
+    assert_eq!(moe.grouped_products.get(), if nax { 8 } else { 0 });
+    assert_eq!(moe.grouped_precise.get(), if nax { 4 } else { 0 });
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic one-ulp top-k boundary"]
+fn olala_router_compensated_margin_synthetic() -> Result<()> {
+    use crate::metal_backend::{commit_and_wait, read_u32_buffer, EncoderEndGuard};
+
+    // At 16, adding 2^-20 rounds back to 16. Expert 1 needs that residual
+    // after cancellation with -16 from another lane. Expert 2 has the
+    // same dot, but loses the residual at the first SIMD merge instead.
+    // Both sigmoid scores are four ulps above 0.5. Bias expert 0 by three
+    // ulps so the margin for k=2 is exactly one ulp.
+    let executor = MetalExecutor::new()?;
+    let [logits, select] = pipelines(
+        &executor,
+        SOURCE,
+        [
+            "olala_router_logits_compensated",
+            "olala_router_select_fast",
+        ],
+    )?;
+    let ulp = f32::EPSILON / 2.0;
+    let residual = 16.0 * ulp;
+    let mut gate = [0.0; 3 * 64];
+    for (expert, channel) in [(1, 32), (2, 16)] {
+        gate[expert * 64] = 16.0;
+        gate[expert * 64 + channel] = residual;
+        gate[expert * 64 + 1] = -16.0;
+    }
+    let buffer = |data: &[f32]| f32_buffer(&executor, data);
+    let (x, gate) = (buffer(&[1.0; 64]), buffer(&gate));
+    let bias = buffer(&[3.0 * ulp, 0.0, 0.0]);
+    let (trace, ids, weights) = (buffer(&[0.0; 6]), buffer(&[0.0; 2]), buffer(&[0.0; 3]));
+    let dims = [64_u32, 3, 2, 0];
+    let queue = executor.device().new_command_queue();
+    let cb = queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    let encoder = guard.encoder();
+    encoder.set_compute_pipeline_state(&logits);
+    bind(encoder, &[&x, &gate, &trace]);
+    set_value(encoder, 3, &dims);
+    dispatch(encoder, (1, 1), 256);
+    encoder.set_compute_pipeline_state(&select);
+    bind(encoder, &[&trace, &bias, &ids, &weights]);
+    set_value(encoder, 4, &dims);
+    set_value(encoder, 5, &1.0_f32);
+    dispatch(encoder, (1, 1), 32);
+    guard.end();
+    commit_and_wait(cb)?;
+    assert_eq!(read_f32_buffer(&trace, 3)?, [0.0, residual, residual]);
+    assert_eq!(read_u32_buffer(&ids, 2)?, [1, 2]);
+    assert_eq!(read_f32_buffer(&weights, 3)?[2], ulp);
+    Ok(())
+}
+
+#[test]
+fn olala_moe_reductions_are_single_row_and_independent() {
+    use OlalaFast as Fast;
+    let default = RowPlan {
+        geodesic: "olala_geodesic_reorg",
+        router: Router::Sequential,
+        simd_experts: false,
+    };
+    let exact = RowPlan {
+        geodesic: "olala_geodesic",
+        router: Router::Exact,
+        simd_experts: false,
+    };
+    let all = RowPlan {
+        geodesic: "olala_geodesic_compensated",
+        router: Router::Compensated,
+        simd_experts: true,
+    };
+    for (flag, expected) in [
+        (
+            "geodesic",
+            RowPlan {
+                geodesic: all.geodesic,
+                ..default
+            },
+        ),
+        (
+            "router",
+            RowPlan {
+                router: all.router,
+                ..default
+            },
+        ),
+        (
+            "experts",
+            RowPlan {
+                simd_experts: true,
+                ..default
+            },
+        ),
+    ] {
+        let fast = Fast::resolve(false, Some(&format!("weights,reorg,{flag}")), Fast::EXACT);
+        assert_eq!(RowPlan::new(fast, 1), expected);
+        assert_eq!(fast.affine_kernels(), flag != "experts");
+        assert_eq!(
+            mamba::scan_kernels(fast, 128),
+            mamba::scan_kernels(Fast::DEFAULT, 128)
+        );
+        for rows in [2, 88, 256, 1024] {
+            assert_eq!(RowPlan::new(fast, rows), default);
+        }
+    }
+    for rows in [1, 256] {
+        assert_eq!(RowPlan::new(Fast::EXACT, rows), exact);
+        assert_eq!(RowPlan::new(Fast::DEFAULT, rows), default);
+    }
+    assert_eq!(RowPlan::new(Fast::ALL, 1), all);
+    assert_eq!(
+        RowPlan::new(Fast::ALL, 256),
+        RowPlan {
+            geodesic: "olala_geodesic_fast",
+            router: Router::Tree,
+            simd_experts: true
+        }
+    );
+}
+
+#[test]
+fn expert_dispatch_by_shape() {
+    use ExpertDispatch::{Direct, GroupedNax, GroupedSeq, GroupedSimd, Parts};
+
+    let d = Dims {
+        hidden: 1536,
+        experts: 256,
+        top_k: 6,
+        latent: 384,
+        inter: 768,
+        shared_inter: 1536,
+    };
+    let default = OlalaFast::DEFAULT;
+    for (rows, expected) in [
+        (1, Parts),
+        (2, Direct),
+        (88, Direct), // tail of a 600-token prefill
+        (256, Direct),
+        (341, Direct),
+        (342, GroupedSeq),
+        (1024, GroupedSeq),
+    ] {
+        assert_eq!(d.expert_dispatch(rows, true, default), expected, "{rows}");
+        assert_eq!(d.expert_dispatch(rows, true, OlalaFast::EXACT), Direct);
+    }
+    // Exactly eight slots per expert. The threshold follows the shape.
+    let full = Dims { top_k: 8, ..d };
+    assert_eq!(full.expert_dispatch(255, true, default), Direct);
+    assert_eq!(full.expert_dispatch(256, true, default), GroupedSeq);
+
+    // f32 and affine experts retain the original reorganization.
+    assert_eq!(d.expert_dispatch(1, false, default), Parts);
+    assert_eq!(d.expert_dispatch(256, false, default), GroupedSeq);
+    let experts = OlalaFast {
+        experts: true,
+        ..default
+    };
+    for bf16 in [true, false] {
+        assert_eq!(d.expert_dispatch(1, bf16, experts), Direct);
+        for rows in [2, 256, 342] {
+            assert_eq!(
+                d.expert_dispatch(rows, bf16, experts),
+                d.expert_dispatch(rows, bf16, default)
+            );
+        }
+    }
+    assert_eq!(d.expert_dispatch(1, true, OlalaFast::ALL), Direct);
+    assert_eq!(d.expert_dispatch(256, true, OlalaFast::ALL), GroupedNax);
+    assert_eq!(d.expert_dispatch(256, false, OlalaFast::ALL), GroupedSimd);
+    assert_eq!(
+        d.expert_dispatch(256, true, OlalaFast::REDUCTIONS),
+        GroupedSimd
+    );
+    let wide = Dims { latent: 513, ..d };
+    assert_eq!(wide.expert_dispatch(256, true, OlalaFast::ALL), Direct);
+
+    for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
+        let grouped = OlalaFast {
+            grouped_experts: Some(precision),
+            ..default
+        };
+        assert!(grouped.affine_kernels());
+        assert_eq!(d.expert_dispatch(1, true, grouped), Parts);
+        for rows in [2, 88, 256, 342, 1024] {
+            assert_eq!(d.expert_dispatch(rows, true, grouped), GroupedNax);
+            assert_eq!(d.expert_dispatch(rows, false, grouped), GroupedSeq);
+            for ragged in [wide, Dims { inter: 752, ..d }] {
+                assert_eq!(
+                    ragged.expert_dispatch(rows, true, grouped),
+                    ragged.expert_dispatch(rows, true, default)
+                );
+            }
+        }
+    }
+    // At most one partial tile per expert, even under extreme imbalance.
+    assert_eq!(d.max_tiles(2), 12);
+    assert_eq!(d.max_tiles(256), 336);
+    assert_eq!(d.max_tiles(1024), 624);
+}
