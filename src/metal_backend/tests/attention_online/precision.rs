@@ -191,6 +191,8 @@ fn tiled_attention_precision_stages_cpu() {
         );
     }
     // Check an order-of-magnitude separation, not a particular CPU's ulps.
-    assert!(ctx[1] < ctx[2] * 0.01 && ctx[3] < ctx[2] * 0.01);
-    assert!(flips[3] * 10 < flips[2] && diff[3] < diff[2] * 0.1);
+    assert!(ctx[1] < ctx[2] * 0.01, "ctx={ctx:?}");
+    assert!(ctx[3] < ctx[2] * 0.01, "ctx={ctx:?}");
+    assert!(flips[3] * 10 < flips[2], "flips={flips:?}");
+    assert!(diff[3] < diff[2] * 0.1, "diff={diff:?}");
 }

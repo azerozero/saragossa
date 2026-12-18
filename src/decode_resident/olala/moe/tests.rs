@@ -93,7 +93,10 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
 
     // Check the actual GPU plan even on macOS 15, where MPP is absent.
     let plan_words = 1 + 3 * d.max_tiles(rows);
-    assert_eq!(moe.scratch.offsets.length(), ((d.experts + 1) * size_of::<u32>()) as u64);
+    assert_eq!(
+        moe.scratch.offsets.length(),
+        ((d.experts + 1) * size_of::<u32>()) as u64
+    );
     assert!(moe.scratch.tile_plan().length() >= (plan_words * size_of::<u32>()) as u64);
     let cb = queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
@@ -165,7 +168,12 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
             let fast = relative_l2(&got, &want);
             let precise = relative_l2(&split, &want);
             eprintln!("grouped relative L2 vs exact: fast={fast:.3e}, precise={precise:.3e}");
-            assert!(fast < 0.015 && precise < 5e-5 && precise < fast / 50.0);
+            assert!(fast < 0.015, "fast={fast:.3e}");
+            assert!(precise < 5e-5, "precise={precise:.3e}");
+            assert!(
+                precise < fast / 50.0,
+                "precise={precise:.3e}, fast={fast:.3e}"
+            );
         } else {
             assert_eq!(got, want);
             assert_eq!(split, want);

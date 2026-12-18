@@ -92,7 +92,9 @@ fn olala_gemm_precision_stages_cpu() {
     let linear = |p| relative_l2(&first(p), &exact);
     let (order, fast, split) = (linear(TiledF32), linear(Fast), linear(Split));
     eprintln!("linear relative L2: f32 tiles={order:.3e}, bf16={fast:.3e}, split={split:.3e}");
-    assert!(order < 2e-6 && fast > 1e-3 && split < fast / 100.0);
+    assert!(order < 2e-6, "order={order:.3e}");
+    assert!(fast > 1e-3, "fast={fast:.3e}");
+    assert!(split < fast / 100.0, "split={split:.3e}, fast={fast:.3e}");
     let exact = expert(Exact, Exact);
     let error = |a, b| relative_l2(&expert(a, b), &exact);
     let order = error(TiledF32, TiledF32);
@@ -101,6 +103,9 @@ fn olala_gemm_precision_stages_cpu() {
     let fast = error(Fast, Fast);
     let split = error(Split, Split);
     eprintln!("expert relative L2: f32 tiles={order:.3e}, latent only={latent_only:.3e}, ReLU2 only={hidden_only:.3e}, both={fast:.3e}, split both={split:.3e}");
-    assert!(order < 3e-6 && latent_only > 1e-3 && hidden_only > 1e-3);
-    assert!(split < fast / 100.0 && split < 3e-5);
+    assert!(order < 3e-6, "order={order:.3e}");
+    assert!(latent_only > 1e-3, "latent_only={latent_only:.3e}");
+    assert!(hidden_only > 1e-3, "hidden_only={hidden_only:.3e}");
+    assert!(split < fast / 100.0, "split={split:.3e}, fast={fast:.3e}");
+    assert!(split < 3e-5, "split={split:.3e}");
 }

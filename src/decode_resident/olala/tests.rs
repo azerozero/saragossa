@@ -703,7 +703,12 @@ fn olala_linear_precision_synthetic() -> crate::Result<()> {
         let fast = relative_l2(&run(Some(TiledPrecision::Fast))?, &want);
         let split = relative_l2(&run(Some(TiledPrecision::Precise))?, &want);
         eprintln!("linear N={n} relative L2 vs exact: fast={fast:.3e}, precise={split:.3e}");
-        assert!(fast < 0.005 && split < 3e-5 && split < fast / 50.0);
+        assert!(fast < 0.005, "N={n}, fast={fast:.3e}");
+        assert!(split < 3e-5, "N={n}, split={split:.3e}");
+        assert!(
+            split < fast / 50.0,
+            "N={n}, split={split:.3e}, fast={fast:.3e}"
+        );
     }
     Ok(())
 }
