@@ -27,20 +27,28 @@ from export_v4 import read_logits, read_shard
 
 METAL_FILE = "metal-tf-logits.f32"
 
+# Pinned Olala-v1.0 mixer layout and accelerated products per layer.
+MAMBA_LAYERS = 29
+ATTENTION_LAYERS = 7
+LAYERS = MAMBA_LAYERS + ATTENTION_LAYERS
+PROJECTIONS_PER_LAYER = 6
+GROUPED_PRODUCTS_PER_LAYER = 2
+LINEAR_MIN_ROWS = 32
+
 
 def expected_dispatches(prompt_len, flags):
     """Count the pinned model's accelerated products on the full prompt call."""
     full, tail = divmod(prompt_len, CHUNK)
     multi = full + (tail >= 2)
-    # Each of the 36 layers has six projections (minimum 32 rows) and
-    # two grouped expert products. Singleton tails use decode kernels.
-    linear = 36 * 6 * (full + (tail >= 32)) if flags["linear"] else 0
-    grouped = 36 * 2 * multi if flags["grouped_experts"] else 0
+    # Singleton tails use decode kernels.
+    linear_chunks = full + (tail >= LINEAR_MIN_ROWS)
+    linear = LAYERS * PROJECTIONS_PER_LAYER * linear_chunks if flags["linear"] else 0
+    grouped = LAYERS * GROUPED_PRODUCTS_PER_LAYER * multi if flags["grouped_experts"] else 0
     return dict(linear_nax=linear, linear_precise=linear if flags["linear"] == "precise" else 0,
                 grouped_products=grouped,
                 grouped_precise=grouped if flags["grouped_experts"] == "precise" else 0,
-                tiled_scan=29 * multi if flags["scan"] else 0,
-                tiled_attention_nax=7 * multi if flags["attention_tiled"] else 0,
+                tiled_scan=MAMBA_LAYERS * multi if flags["scan"] else 0,
+                tiled_attention_nax=ATTENTION_LAYERS * multi if flags["attention_tiled"] else 0,
                 tiled_attention_steel=0)
 
 
@@ -146,7 +154,8 @@ def write_report(path, report, force):
         previous = unseal(path)
         require(("kl_pass" in previous or "long_dev" in previous) and "prompts" in previous,
                 f"not a judge report: {path}")
-    # Finish validation and stage both files before replacing either one.
+    # Each rename is atomic, the pair is not. After an interruption between
+    # renames unseal rejects the mismatch. Rejudge into a fresh path.
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         staged = Path(tmp) / "report"
         seal(staged, report)

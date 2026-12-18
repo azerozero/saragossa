@@ -32,6 +32,9 @@ def design(paired_sd, delta, absolute_sd, absolute, discordance, loss):
 
 def prompt_stats(prompts):
     """Each independent prompt contributes one paired mean, regardless of row count."""
+    require(all("E" in p and "X" in p for p in prompts.values()),
+            "power requires paired E/X prompts; rerun judge_v4.py with --candidate-arm X")
+    require(len(prompts) >= 2, "power requires at least two paired prompts")
     x = [p["X"]["mean"] for p in prompts.values()]
     diff = [p["X"]["mean"] - p["E"]["mean"] for p in prompts.values()]
     return dict(n=len(x), paired_sd=stdev(diff), absolute_sd=stdev(x),
@@ -64,6 +67,7 @@ def pilot_design(kl, downstream, m, key, args):
             set(downstream["tasks"]) == set(m["tasks"]), "missing pilot observations")
     short = prompt_stats(kl["prompts"])
     scores = list(downstream["tasks"].values())
+    require(scores, "power requires nonempty downstream tasks")
     discordance = sum(t["E"] != t["X"] for t in scores) / len(scores)
     # Use conservative planning floors when a small pilot sees very few events.
     delta = short["delta"] if args.delta is None else args.delta

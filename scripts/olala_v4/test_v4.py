@@ -247,6 +247,18 @@ class Statistics(unittest.TestCase):
         p["stratum"] = "s"
         self.assertFalse(judge.gates({"p": p})["kl_pass"])
 
+    def test_power_requires_paired_prompts_and_nonempty_tasks(self):
+        pair = dict(E=dict(mean=.001), X=dict(mean=.002))
+        with self.assertRaisesRegex(ValueError, "at least two"):
+            power.prompt_stats({"only": pair})
+        prompts = dict.fromkeys(("a", "b"), pair)
+        pilot = dict(prompts=prompts, tasks={})
+        report = dict(split="pilot", manifest_sha256="key", **pilot)
+        with self.assertRaisesRegex(ValueError, "nonempty downstream tasks"):
+            power.pilot_design(report, report, pilot, "key", SimpleNamespace())
+        with self.assertRaisesRegex(ValueError, "incomplete downstream strata"):
+            downstream.evaluate({}, {})
+
     def test_power_and_impossible_alternatives(self):
         d = power.design(.005, .0002, .002, .001, .05, 0)
         self.assertEqual(d["primary_n"], 242)
@@ -447,7 +459,7 @@ class Pipeline(unittest.TestCase):
                                                         plain_through=4096, decode=1))
         self.assertNotIn("tail_chunk", protocol)
         self.assertEqual(c.digest(c.encoded(protocol)),
-                         "9db170809217f134fffe2a6b9d174a8593de5a2d6c3a26194c2f3c5c2d0878ca")
+                         "3412207e1c149614ee023a7ac6a92b0e624aac0934e6e9a6d013fc1df17f80e8")
         scripts = Path(c.__file__).parent.glob("*.py")
         self.assertEqual(protocol["scripts"], {p.name: c.sha(p) for p in scripts
                                                if not p.name.startswith("test_")})
@@ -665,6 +677,8 @@ class Pipeline(unittest.TestCase):
                 self.assertEqual(report["kl_pass"], arm != "X1")
                 self.assertEqual(report[f"K_{arm}"] > 0, arm == "X1")
                 self.assertNotIn("K_X", report)
+                with self.assertRaisesRegex(ValueError, "--candidate-arm X"):
+                    power.prompt_stats(report["prompts"])
                 flips = report["decisive_rows"] if arm == "X1" else 0
                 self.assertEqual(report["decisive_flips"], {"E": 0, arm: flips})
                 for p in report["prompts"].values():
@@ -677,6 +691,22 @@ class Pipeline(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             judge.judge(args)
         self.assertEqual(c.unseal(args.report), report)
+
+    def test_interrupted_report_replacement_rejects_mismatched_digest(self):
+        path = self.root / "report"
+        previous = dict(kl_pass=False, prompts={})
+        c.seal(path, previous)
+        replace = Path.replace
+
+        def interrupt(source, target):
+            if source.suffix == ".sha256":
+                raise InterruptedError
+            return replace(source, target)
+
+        with patch.object(Path, "replace", interrupt), self.assertRaises(InterruptedError):
+            judge.write_report(path, dict(previous, kl_pass=True), force=True)
+        with self.assertRaisesRegex(ValueError, "changed artifact"):
+            c.unseal(path)
 
     def test_precise_replay_rejects_missing_mixed_or_fast_products(self):
         args = self.synthetic_replays("E", "Xp")
