@@ -117,6 +117,53 @@ manifests can still be supplied to `--exclude`.
 Development arms, including Xp, X1p and X2p, are pilot-only. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
 
+## Local NAX checks
+
+Run these synthetic tests from the checkout root on a NAX-capable Mac.
+The macOS 15 job exercises the grouping plan and fallback. Both precise
+products need a local run. Keep the two linear relative L2 lines (N = 64
+and 68) and the grouped relative L2 line with the PR results.
+
+```sh
+nax_tests() {
+  test "$#" -gt 0 || return 2
+  rtk proxy python3 -I -B tools/gpulock.py run --owner quality --prio 25 -- \
+    nice -n 10 env CARGO_BUILD_JOBS=2 SARAGOSSA_RUST_GPU_TIMESTAMPS=0 \
+    SARAGOSSA_RUST_PREFILL_LINEAR_NAX=1 SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1 \
+    SARAGOSSA_RUST_PREFIX_ALIGN=64 \
+    cargo test --locked --release --all-features --lib -- \
+    --exact --include-ignored --nocapture --test-threads=1 "$@"
+}
+
+nax_tests \
+  decode_resident::olala::tests::olala_linear_precision_synthetic \
+  decode_resident::olala::moe::tests::olala_grouped_experts_synthetic
+
+nax_tests \
+  decode_resident::olala::mamba::scan_tests::olala_mamba_tiled_scan_synthetic \
+  decode_resident::olala::session_tests::olala_session_reorg_matches_bits_synthetic \
+  metal_backend::tests::attention_online::tiled_attention_ring_window_and_softcap_synthetic
+```
+
+Check the shared linear-attention backend separately. The Qwen prefill
+oracle must print maximum gaps for both hv32 and hv48. The alignment test
+must run without a skip message. MTP verification exercises the sequential
+capture, replay and tree paths.
+
+```sh
+nax_tests \
+  metal_backend::tests::gated_delta_nax_matches_naive_oracle \
+  metal_backend::tests::gated_delta_nax_unsupported_shape_or_pipeline_falls_back \
+  metal_backend::prefill::tests::prefill_resident_aligned_prefix_matches_cold_nax_linear \
+  metal_backend::tests::linear_attn_gated_delta_dk128_tg4_matches_scalar_threadgroups \
+  metal_backend::tests::linear_attn_gated_delta_seq_dk128_matches_step_loop \
+  metal_backend::tests::linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states \
+  metal_backend::tests::linear_attn_tree_kernels_match_chain_per_path \
+  metal_backend::tests::rows_exact_linear_block \
+  metal_backend::tests::rows_exact_linear_stages \
+  decoder::tests::mtp_fixed_depths_match_ar_synthetic
+```
+
 ## Development before sealing
 
 The downstream request uses `chat_template_kwargs={"reasoning_effort":"none"}`,
