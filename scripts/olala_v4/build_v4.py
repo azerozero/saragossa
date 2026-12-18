@@ -21,9 +21,9 @@ import sys
 import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (ARMS, CHUNK, DOMAINS, MODEL, PINS, REVISION, STRATA, VOCAB, arm_env, digest,
-                    encoded, ids_bytes, layout, manifest, parse, protocol, require, resolved_levers,
-                    seal, sha, unseal, validate_ids)
+from common import (ARMS, CHUNK, DOMAINS, MODEL, PINS, REVISION, STRATA, TAIL_CHUNK, VOCAB,
+                    arm_env, digest, encoded, ids_bytes, layout, manifest, parse, protocol,
+                    require, resolved_levers, seal, sha, unseal, validate_ids)
 from downstream_v4 import make_tasks
 from power_v4 import design
 
@@ -142,6 +142,8 @@ def read_calibration(path, pilot):
     key = digest(encoded(plan))
     require(plan["split"] == "calibration" and key == data["manifest_sha256"],
             "wrong calibration manifest")
+    require(encoded(plan.get("tail_chunk")) == encoded(TAIL_CHUNK),
+            "wrong calibration tail_chunk")
     used = {mark for case in plan["prompts"].values() for mark in case["fingerprints"]}
     require(all(used.isdisjoint(p["fingerprints"]) for p in pilot["prompts"].values()),
             "pilot reuses calibration sources")

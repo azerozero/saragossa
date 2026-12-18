@@ -8,6 +8,8 @@ number of positions even at EOS. Only T chooses greedy tokens.
 """
 
 import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
+from functools import partial
 import inspect
 import os
 from pathlib import Path
@@ -18,8 +20,9 @@ import time
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import (MODEL, PINS, REVISION, VERSIONS, checked, digest, encoded,
-                    ids_bytes, manifest, parse, require, sha, validate_ids, verify_model)
+from common import (MODEL, PINS, REVISION, TAIL_CHUNK, TORCH_THREADS, VERSIONS, checked,
+                    digest, encoded, ids_bytes, manifest, parse, require, sha, validate_ids,
+                    verify_model)
 
 TORCH_FILE = "torch-tf-logits.f32"
 ENV = {
@@ -28,6 +31,31 @@ ENV = {
     "OLALA_TORCH_MAMBA3": "1", "OLALA_TORCH_MOE": "1", "OLALA_ATTN_IMPL": "eager",
     "OLALA_MAMBA3_VARLEN": "1",
 }
+
+
+def _mamba_tail(forward, hidden_states, cache_params, **kwargs):
+    """Run the pinned mixer's own cached decode, including all four states."""
+    import torch
+
+    # Its q_len > 1 path always starts from zero, even though it increments
+    # past_length. Only the single-token branch consumes the previous state.
+    outputs = [forward(token, cache_params=cache_params)[0]
+               for token in hidden_states.split(1, dim=1)]
+    return torch.cat(outputs, dim=1), None, None
+
+
+@contextmanager
+def cached_mamba_tail(model):
+    """Adapt only this call's Mamba mixers. Attention and MoE stay batched."""
+    with ExitStack() as stack:
+        for kind, layer in zip(model.config.layers_config, model.model.layers, strict=True):
+            if kind == "M":
+                mixer = layer.mixer
+                require(type(mixer).__name__ == "OlalaMamba3MimoFast" and
+                        "forward" not in vars(mixer), "unexpected Mamba mixer")
+                mixer.forward = partial(_mamba_tail, mixer.forward)
+                stack.callback(delattr, mixer, "forward")
+        yield
 
 
 def load_step(model_dir, dtype):
@@ -39,7 +67,8 @@ def load_step(model_dir, dtype):
 
     versions = {m.__name__: str(m.__version__) for m in (torch, transformers, safetensors, np)}
     require(versions == VERSIONS, f"unqualified environment: {versions}")
-    torch.set_num_threads(4)
+    # Thread count is part of the frozen CPU reduction order and shard identity.
+    torch.set_num_threads(TORCH_THREADS)
     torch.set_float32_matmul_precision("highest")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -60,9 +89,11 @@ def load_step(model_dir, dtype):
     @torch.inference_mode()
     def step(ids, offset, cache):
         positions = torch.arange(offset, offset + len(ids), dtype=torch.long, device="cpu")
-        out = model(input_ids=torch.tensor([ids], dtype=torch.long, device="cpu"),
-                    position_ids=positions[None, :], cache_position=positions,
-                    past_key_values=cache, use_cache=True, logits_to_keep=1)
+        multi_tail = cache is not None and len(ids) > 1
+        with cached_mamba_tail(model) if multi_tail else nullcontext():
+            out = model(input_ids=torch.tensor([ids], dtype=torch.long, device="cpu"),
+                        position_ids=positions[None, :], cache_position=positions,
+                        past_key_values=cache, use_cache=True, logits_to_keep=1)
         state = out.past_key_values
         require(state is not None and (cache is None or state is cache) and
                 state.past_length == [offset + len(ids)] * model.config.num_hidden_layers,
@@ -72,13 +103,15 @@ def load_step(model_dir, dtype):
     return step
 
 
-def rows_for(step, prompt, forced, rows, bound, vocab):
+def rows_for(step, prompt, forced, rows, bound, vocab, *, tail_chunk=TAIL_CHUNK):
     """No recurrent reset after the first call, including an unscored long tail."""
     n = min(len(prompt), bound)
     require(n >= 2 and (forced is None or len(forced) == rows - 1), "invalid prefill or tail")
+    require(1 <= tail_chunk <= TAIL_CHUNK and len(prompt) + rows - 1 <= 32768,
+            "tail exceeds the v4 attention budget")
     logits, cache = step(prompt[:n], 0, None)
-    for pos in range(n, len(prompt)):
-        logits, cache = step([prompt[pos]], pos, cache)
+    for pos in range(n, len(prompt), tail_chunk):
+        logits, cache = step(prompt[pos:pos + tail_chunk], pos, cache)
     for i in range(rows):
         if i:
             logits, cache = step([token], len(prompt) + i - 1, cache)
@@ -104,9 +137,12 @@ def read_logits(path, ids, rows, vocab, dtype, expected):
 
 
 def identity(case, manifest_sha, bound, dtype):
-    return dict(source="pytorch", revision=REVISION, tf32=False, versions=VERSIONS,
+    meta = dict(source="pytorch", revision=REVISION, tf32=False, versions=VERSIONS,
                 prefill_tokens=min(len(case["prompt"]), bound), manifest_sha256=manifest_sha,
-                env=ENV, pins=PINS, compute_dtype=dtype, threads=4)
+                env=ENV, pins=PINS, compute_dtype=dtype, threads=TORCH_THREADS)
+    if len(case["prompt"]) > bound:
+        meta["tail_chunk"] = TAIL_CHUNK
+    return meta
 
 
 def read_shard(folder, case, manifest_sha, bound, vocab, truth_ids=None):

@@ -81,7 +81,7 @@ class Calibration(unittest.TestCase):
             w = np.array([[1e9, 1., -1e9, 1.], [.5, 0, 0, 0], [-1., 0, 0, 0]], np.float32)
             return f.linear(np.ones(4, np.float32), w), offset + len(ids)
 
-        a = dict(prompt=[1, 0, 2], forced=[], stratum="v3-greedy", rows=3, subset="floors")
+        a = dict(prompt=[1, 0, 2, 1], forced=[], stratum="v3-greedy", rows=3, subset="floors")
         b = dict(a, forced=[1, 2], subset="margin", stratum="code-independent")
         plan = dict(prompts={"a": a, "b": b}, prefill=2, vocab=3)
         args = self.root, self.root, plan, "plan"
@@ -90,8 +90,8 @@ class Calibration(unittest.TestCase):
         with patch.object(cal, "estimates", side_effect=InterruptedError), self.assertRaises(InterruptedError):
             cal.run(*args)
         self.assertFalse((self.root / "calibration.json").exists())
-        self.assertEqual(calls, 2 * [([1, 0], 0), ([2], 2), ([0], 3), ([0], 4)] +
-                         2 * [([1, 0], 0), ([2], 2), ([1], 3), ([2], 4)])
+        self.assertEqual(calls, 2 * [([1, 0], 0), ([2, 1], 2), ([0], 4), ([0], 5)] +
+                         2 * [([1, 0], 0), ([2, 1], 2), ([1], 4), ([2], 5)])
         self.assertIs(f.linear, linear)
         with self.assertRaisesRegex(ValueError, "stale"):
             cal.run(*args[:-1], "different")
@@ -131,6 +131,7 @@ class Calibration(unittest.TestCase):
             cal.prepare(args)
         sources.write_bytes(b"\n".join(map(c.encoded, rows)))
         plan, key = cal.prepare(args)
+        self.assertEqual(plan["tail_chunk"], c.TAIL_CHUNK)
         self.assertEqual(cal.prepare(args)[1], key)
         self.assertEqual(c.unseal(args.out / "manifest.json"), plan)
         long = [p for p in plan["prompts"].values() if p["forced"]]
@@ -145,6 +146,8 @@ class Calibration(unittest.TestCase):
         sha = c.seal(path, dict(manifest_sha256=key, mean_floor=.1, p99_floor=.2, margin=.3))
         frozen, selected = build.read_calibration(path, pilot)
         self.assertEqual((frozen["sha256"], selected), (sha, key))
+        with patch.object(build, "TAIL_CHUNK", 1), self.assertRaisesRegex(ValueError, "tail_chunk"):
+            build.read_calibration(path, pilot)
         with self.assertRaisesRegex(ValueError, "reuses calibration"):
             build.read_calibration(path, dict(prompts={"reused": long[0]}))
         path.write_bytes(path.read_bytes() + b" ")

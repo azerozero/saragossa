@@ -19,6 +19,7 @@ import downstream_v4 as downstream
 import export_v4 as export
 import judge_v4 as judge
 import power_v4 as power
+import probe_tail
 import replay_v4 as replay
 
 
@@ -44,12 +45,81 @@ class Artifacts(unittest.TestCase):
 
         self.case.update(stratum="code-independent", forced=[2, 1])
         self.assertEqual(export.export_one(*self.args, observe), "exported")
-        self.assertEqual(seen, [([1, 2], 0, None), ([1], 2, 2), ([2], 3, 3),
+        self.assertEqual(seen, [([1, 2], 0, None), ([1, 2], 2, 2),
                                 ([2], 4, 4), ([1], 5, 5)])
         self.assertEqual(export.export_one(*self.args, None), "verified")
         self.assertEqual((self.dest / "seq.ids").read_bytes(), b"1,2,1,2,2,1")
         self.assertEqual((self.dest / export.TORCH_FILE).read_bytes(),
                          np.array([[3., 1., -1.]] * 3, dtype="<f4").tobytes())
+
+    def test_tail_boundaries_cache_and_scored_rows(self):
+        bound, chunk = 4, c.TAIL_CHUNK
+        for tail in (0, 1, chunk, 2 * chunk + 3):
+            prompt = list(range(bound + tail))
+            seen = []
+
+            def observe(ids, offset, cache):
+                self.assertEqual(cache, offset or None)
+                seen.append((offset, ids))
+                end = offset + len(ids)
+                return np.array([end, 0., -1.]), end
+
+            rows = list(export.rows_for(observe, prompt, [2, 1], 3, bound, 3))
+            expected = [(0, prompt[:bound])]
+            expected.extend((p, prompt[p:p + chunk]) for p in range(bound, len(prompt), chunk))
+            self.assertEqual(seen, expected + [(len(prompt), [2]), (len(prompt) + 1, [1])])
+            self.assertEqual([r[0] for r, _ in rows], [len(prompt) + i for i in range(3)])
+            self.assertEqual([tok for _, tok in rows], [2, 1, 0])
+
+    def test_short_identity_unchanged_and_old_long_shard_rejected(self):
+        for bound in (4, 8):
+            self.assertNotIn("tail_chunk", export.identity(self.case, "manifest", bound, "f32"))
+        export.export_one(*self.args, step)
+        path = self.dest / (export.TORCH_FILE + ".json")
+        meta = c.parse(path.read_bytes())
+        self.assertEqual(meta.pop("tail_chunk"), c.TAIL_CHUNK)
+        path.write_bytes(c.encoded(meta))
+        with self.assertRaisesRegex(ValueError, "tail_chunk"):
+            export.export_one(*self.args, None)
+
+    def test_mamba_only_uses_cached_steps_and_restores_forward_on_error(self):
+        class OlalaMamba3MimoFast:
+            def forward(self, token, cache_params):
+                cache_params.append(token)
+                return sum(cache_params), None, None
+
+        mixer, attention = OlalaMamba3MimoFast(), object()
+        layers = [SimpleNamespace(mixer=m) for m in (mixer, attention)]
+        model = SimpleNamespace(config=SimpleNamespace(layers_config="MV"),
+                                model=SimpleNamespace(layers=layers))
+        fake = SimpleNamespace(cat=lambda rows, dim: rows)
+        states = SimpleNamespace(split=lambda size, dim: [2, 3, 4])
+        cache = [1]
+        with patch.dict(sys.modules, {"torch": fake}), self.assertRaises(InterruptedError):
+            with export.cached_mamba_tail(model):
+                result, _, _ = mixer.forward(hidden_states=states, cache_params=cache)
+                self.assertEqual(result, [3, 6, 10])
+                self.assertEqual(cache, [1, 2, 3, 4])
+                raise InterruptedError
+        self.assertNotIn("forward", vars(mixer))
+
+    def test_probe_compares_aligned_logits_after_fresh_prefills(self):
+        starts = []
+
+        def fake(ids, offset, cache):
+            if not offset:
+                starts.append(cache)
+            end = offset + len(ids)
+            return np.array([1., float(offset > 0 and len(ids) > 1), -1.]), end
+
+        prompt = [0] * (2 + c.TAIL_CHUNK + 1)
+        report = probe_tail.compare(fake, prompt, 2, 3)
+        self.assertEqual(starts, [None, None])
+        first, last = report["boundaries"]
+        self.assertEqual(first["tokens"], len(prompt) - 1)
+        self.assertEqual(first["max_abs"], 1.)
+        self.assertGreater(first["kl_single_to_chunked"], 0.)
+        self.assertEqual(last, dict(tokens=len(prompt), max_abs=0., kl_single_to_chunked=0.))
 
     def test_greedy_frozen_across_controls(self):
         export.export_one(*self.args, step)
@@ -85,7 +155,7 @@ class Artifacts(unittest.TestCase):
         meta = c.parse(path.read_bytes())
         for key, value in [("ids_sha256", "bad"), ("tf32", 0), ("rows", 2), ("vocab", 4),
                            ("compute_dtype", "bf16"), ("revision", "other"), ("sha256", ""),
-                           ("manifest_sha256", "new"), ("prefill_tokens", 4)]:
+                           ("manifest_sha256", "new"), ("prefill_tokens", 4), ("tail_chunk", 1)]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 path.write_bytes(c.encoded(dict(meta, **{key: value})))
                 export.export_one(*self.args, None)
@@ -332,8 +402,9 @@ class Pipeline(unittest.TestCase):
     def test_frozen_protocol_and_development_levers(self):
         self.assertEqual(set(self.m["arms"]), {"E", "X"})
         protocol = self.m["protocol"]
+        self.assertEqual(protocol["tail_chunk"], c.TAIL_CHUNK)
         self.assertEqual(c.digest(c.encoded(protocol)),
-                         "c263dde8f37139b7cc1ac6819e33baf1e577d1173bdd2ca70ac6197d5fbec1cd")
+                         "2d3bf6d4975608fa0da5a8613bb17bb9cdb3b369274a89b8d8e46e7c9696b630")
         scripts = Path(c.__file__).parent.glob("*.py")
         self.assertEqual(protocol["scripts"], {p.name: c.sha(p) for p in scripts
                                                if not p.name.startswith("test_")})
@@ -563,6 +634,23 @@ class Pipeline(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "protocol|identity"):
                 c.manifest(bad)
 
+    def test_only_the_pinned_short_pilot_can_reuse_old_dumps(self):
+        old = c.protocol()
+        del old["tail_chunk"]
+        del old["scripts"]["probe_tail.py"]
+        old["scripts"]["export_v4.py"] = "0" * 64
+        pilot = dict(self.m, protocol=old, prefill=256)
+        path = self.root / "manifest.json"
+        key = c.seal(path, pilot)
+        with self.assertRaisesRegex(ValueError, "protocol"):
+            c.manifest(self.root)
+        with patch.object(c, "PRE_TAIL_PROTOCOL", c.digest(c.encoded(old))):
+            self.assertEqual(c.manifest(self.root), (pilot, key))
+            self.assertFalse(c.matching_protocol(dict(pilot, prefill=255)))
+            self.assertFalse(c.matching_protocol(dict(pilot, split="sealed")))
+            with patch.object(c, "CHUNK", 128):
+                self.assertFalse(c.matching_protocol(pilot))
+
     def test_pilot_resume_and_strict_identity(self):
         args = self.synthetic_replays("E", "X2")
         resume = SimpleNamespace(corpus=args.corpus, truth=args.truth, binary=self.args.replay_bin,
@@ -602,7 +690,8 @@ class Pipeline(unittest.TestCase):
     def test_complete_replay_and_corruption(self):
         root, m, key = self.root, self.m, self.key
         args = self.synthetic_replays("E", "X")
-        plan = dict(split="calibration", prompts={"other": dict(fingerprints=["unused"])})
+        plan = dict(split="calibration", tail_chunk=c.TAIL_CHUNK,
+                    prompts={"other": dict(fingerprints=["unused"])})
         cal_key = c.seal(root / "manifest.json", plan)
         args.calibration = root / "calibration.json"
         sha = c.seal(args.calibration, dict(mean_floor=.001, p99_floor=.001, margin=.01,

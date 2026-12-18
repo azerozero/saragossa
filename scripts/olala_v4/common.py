@@ -50,6 +50,14 @@ DEV_ARMS = {
 PRECISE_ARMS = {"X", "Xp", "X1p", "X2p"}
 GEMM_LEVERS = ("linear", "grouped_experts")
 CHUNK = 256
+# Independent of the Metal chunk. At 32k keys a [1,48,256,32768] f32
+# score tensor is 1.5 GiB. Eager softcap can hold three at once, plus
+# 2 * 48 * 32768 * 128 * 4 bytes for expanded K/V (6 GiB total before
+# masks and casts, excluding the persistent cache). 1024 would need
+# 6 GiB per score tensor alone. The original 4096 prefill is unchanged.
+TAIL_CHUNK = 256
+TORCH_THREADS = 4
+PRE_TAIL_PROTOCOL = "c263dde8f37139b7cc1ac6819e33baf1e577d1173bdd2ca70ac6197d5fbec1cd"
 DRAWS = 10_000
 BOOT_SEED = 20261213
 EXCESS = math.log(1.001)
@@ -152,8 +160,24 @@ def protocol():
     return dict(draws=DRAWS, bootstrap_seed=BOOT_SEED, strata=list(STRATA),
                 weighting="equal strata, equal prompts within stratum",
                 excess=EXCESS, absolute=ABSOLUTE, loss=LOSS, guard_factor=2,
-                chunk=CHUNK, quant=0, state_mode="upstream", scripts=scripts,
+                chunk=CHUNK, tail_chunk=TAIL_CHUNK, quant=0, state_mode="upstream", scripts=scripts,
                 resolved={arm: resolved_levers(arm, "sealed") for arm in ARMS})
+
+
+def matching_protocol(m):
+    current, frozen = protocol(), m["protocol"]
+    if encoded(frozen) == encoded(current):
+        return True
+    # Keep the original manifest digest (also in T, E, X and power). Only
+    # the immediately preceding pilot with no tail can reuse its dumps.
+    if (m["split"] != "pilot" or digest(encoded(frozen)) != PRE_TAIL_PROTOCOL or
+            any(len(p["prompt"]) > m["prefill"] for p in m["prompts"].values())):
+        return False
+    del current["tail_chunk"]
+    del current["scripts"]["probe_tail.py"]
+    for name in ("common.py", "export_v4.py", "calibrate_v4.py", "build_v4.py"):
+        current["scripts"][name] = frozen["scripts"][name]
+    return encoded(current) == encoded(frozen)
 
 
 def manifest(root):
@@ -161,7 +185,7 @@ def manifest(root):
     m = unseal(path)
     require(m["format"] == "olala-v4" and m["revision"] == REVISION and
             m["vocab"] == VOCAB and m["arms"] == ARMS and m["pins"] == PINS and
-            encoded(m["protocol"]) == encoded(protocol()), "wrong v4 model, lever set or protocol")
+            matching_protocol(m), "wrong v4 model, lever set or protocol")
     binaries = m.get("binaries")
     require(isinstance(binaries, dict) and binaries.keys() == {"replay", "serve"} and
             all(isinstance(h, str) and len(h) == 64 and set(h) <= set("0123456789abcdef")
