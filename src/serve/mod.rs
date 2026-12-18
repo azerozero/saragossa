@@ -39,7 +39,8 @@
 //! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 MiB): body bytes read or
 //!   queued.
 //!
-//! SIGHUP re-reads the profile (`--profile`/`--config`, `--set` included) and
+//! Without a profile, SIGHUP logs a warning and keeps serving. Otherwise it
+//! re-reads the profile (`--profile`/`--config`, `--set` included) and
 //! applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
 //! `serve.max_tok_s`, `serve.gpu_share`, `serve.idle_unload_secs` and the
 //! `[[models]]` list; any other change or an unreadable model path is rejected
@@ -183,10 +184,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     #[cfg(unix)]
     relay::configure(&mut raw_args, &profile.serve).map_err(boxed_error)?;
     let mut args = ServeArgs::parse_with(&profile, raw_args.clone()).map_err(boxed_error)?;
-    // Without a profile, SIGHUP keeps its default effect (process exit).
-    if config_path.is_some() {
-        reload::watch(config_path, sets, raw_args, profile);
-    }
+    reload::watch(config_path, sets, raw_args, profile);
     if let Some(root) = &args.prefix_ssd.directory {
         saragossa::decoder::configure_prefix_disk_cache(
             root,

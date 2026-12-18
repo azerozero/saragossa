@@ -1,5 +1,6 @@
-//! SIGUSR2 relay of `saragossa serve` without a model: no connection refused
-//! during the switch, old process terminated; a child failure has no effect.
+//! Signal handling in `saragossa serve` without a model: SIGHUP without a
+//! profile keeps serving. SIGUSR2 hands over without refusing connections,
+//! and the old process exits only after a successful relay.
 //! Tests synchronize on events (log lines, process exit, completed requests),
 //! never on a fixed wait.
 #![cfg(all(unix, feature = "serve"))]
@@ -60,6 +61,7 @@ fn spawn_serve(
         .args(["--model", "t=/nonexistent", "--backend", "cpu"])
         .args(["--set", "serve.drain_timeout_secs=60"])
         .args(extra)
+        .env_remove("SARAGOSSA_CONFIG")
         .env("SARAGOSSA_LISTEN_FDS", listen)
         // NOTE: otherwise a relay child orphaned after a failure would keep
         // cargo's output open, and the test would never finish.
@@ -182,6 +184,25 @@ fn health_clients(
         })
         .collect();
     (clients, ok, failed)
+}
+
+#[test]
+fn sighup_without_profile_keeps_serving() {
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (child, port, rx) = serve(&[]);
+    let server = Server(child);
+    for _ in 0..2 {
+        signal("-HUP", server.0.id());
+        wait_line(&rx, "reload refused: no profile loaded, nothing to reload");
+        assert!(health(port), "serve stopped answering after SIGHUP");
+    }
 }
 
 #[test]

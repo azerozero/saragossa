@@ -9,7 +9,7 @@ use std::str;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::FileTypeExt;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -143,12 +143,8 @@ pub(super) fn serve_unix(
         }
         None => {
             prepare_socket_path(path)?;
-            let listener = UnixListener::bind(path)
-                .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?;
-            let permissions = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(path, permissions)
-                .map_err(|e| ServeError::io(format!("chmod 0600 {}", path.display()), e))?;
-            listener
+            bind_unix(path)
+                .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?
         }
     };
     eprintln!(
@@ -205,6 +201,30 @@ pub(super) fn configure_unix_stream(
     stream
         .set_write_timeout(Some(read_timeout))
         .map_err(|e| ServeError::io("set write timeout socket Unix", e))
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn replace_umask(mask: libc::mode_t) -> libc::mode_t {
+    // SAFETY: umask takes and returns a mode by value and retains no references.
+    unsafe { libc::umask(mask) }
+}
+
+/// Create the socket as 0600. A chmod after bind would leave a window for
+/// other users to connect before the unauthenticated listener is restricted.
+#[cfg(unix)]
+fn bind_unix(path: &Path) -> std::io::Result<UnixListener> {
+    struct RestoreUmask(libc::mode_t);
+    impl Drop for RestoreUmask {
+        fn drop(&mut self) {
+            replace_umask(self.0);
+        }
+    }
+
+    // The mask is process-wide. Limit it to the single startup bind, before
+    // dispatch starts accepting requests, and restore it even on failure.
+    let _restore = RestoreUmask(replace_umask(0o177));
+    UnixListener::bind(path)
 }
 
 #[cfg(unix)]
@@ -2135,6 +2155,42 @@ mod tests {
             Some(timeout)
         );
         drop(client);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bind_is_private_and_restores_umask() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Isolate the process-wide mask from the other tests.
+        const CHILD: &str = "SARAGOSSA_TEST_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "serve::http::tests::unix_bind_is_private_and_restores_umask",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("serve.sock");
+        replace_umask(0);
+        let listener = bind_unix(&path)?;
+        assert_eq!(replace_umask(0o027), 0);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(listener.local_addr()?.as_pathname(), Some(path.as_path()));
+        assert!(bind_unix(&path).is_err());
+        assert_eq!(replace_umask(0), 0o027);
+        Ok(())
     }
 
     #[cfg(unix)]
