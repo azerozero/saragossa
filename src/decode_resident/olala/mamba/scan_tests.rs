@@ -15,6 +15,19 @@ fn layout() -> Result<Layout> {
 }
 
 #[test]
+fn tiled_scan_requires_four_simd_groups() -> Result<()> {
+    check_tiled_pipeline(32, 128)?;
+    check_tiled_pipeline(32, 1024)?;
+    for (width, limit) in [(16, 128), (64, 256), (32, 127)] {
+        assert!(matches!(
+            check_tiled_pipeline(width, limit),
+            Err(InferError::Metal(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn olala_tiled_scan_routing() -> Result<()> {
     let lay = layout()?;
     for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::REDUCTIONS] {

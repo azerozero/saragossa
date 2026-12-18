@@ -26,8 +26,8 @@ use super::{
 #[cfg(test)]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
-    commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
-    MetalLinearWeightBuffers, StatefulScan,
+    checked_mamba_scan_steps, commit_and_wait, post_dispatch_barrier, read_f32_buffer,
+    EncoderEndGuard, MetalExecutor, MetalLinearWeightBuffers,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaConfig, OlalaLayerKind};
@@ -623,6 +623,15 @@ impl Layout {
     }
 }
 
+fn check_tiled_pipeline(width: u64, max_threads: u64) -> Result<()> {
+    if width != 32 || max_threads < 128 {
+        return Err(InferError::Metal(format!(
+            "Olala tiled scan requires SIMD width 32 and at least 128 threads per threadgroup, got {width} and {max_threads}"
+        )));
+    }
+    Ok(())
+}
+
 /// Resident M layer: f32 weights and states.
 struct MLayer {
     proj: MetalLinearWeightBuffers,
@@ -804,9 +813,11 @@ impl OlalaMambaMetal {
                 include_str!("mamba_scan.metal"),
                 ["olala_m_scan_tiled"],
             )?;
-            (pipeline.thread_execution_width() == 32
-                && pipeline.max_total_threads_per_threadgroup() >= 128)
-                .then_some(pipeline)
+            check_tiled_pipeline(
+                pipeline.thread_execution_width(),
+                pipeline.max_total_threads_per_threadgroup(),
+            )?;
+            Some(pipeline)
         } else {
             None
         };
@@ -1127,7 +1138,8 @@ impl OlalaMambaMetal {
         } else {
             (&kernels.state, lay.p, lay.n)
         };
-        let scan = StatefulScan::new(rows, [lay.heads, lay.p, lay.n], &state.ssm, &scratch.inner)?;
+        let steps =
+            checked_mamba_scan_steps(rows, [lay.heads, lay.p, lay.n], &state.ssm, &scratch.inner)?;
         encoder.set_compute_pipeline_state(pipeline);
         bind(
             encoder,
@@ -1143,14 +1155,15 @@ impl OlalaMambaMetal {
                 &state.mimo_z,
                 &state.mimo_out,
                 &state.d,
+                &state.ssm,
+                &scratch.inner,
             ],
         );
-        scan.bind(encoder, 11, 11, 12);
         set_value(encoder, 13, &lay.dims(usize::from(state.pos > 0)));
         set_value(
             encoder,
             14,
-            &[scan.steps, lay.stride as u32, lay.heads as u32, 0],
+            &[steps, lay.stride as u32, lay.heads as u32, 0],
         );
         dispatch(encoder, (groups, lay.heads), threads);
         if rows > 1 {

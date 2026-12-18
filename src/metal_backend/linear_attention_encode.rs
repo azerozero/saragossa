@@ -27,58 +27,28 @@ pub(crate) fn linear_nax_hv32_calls() -> usize {
 
 const LINEAR_ATTN_TG_WIDTH: u64 = 32;
 
-/// One contiguous chunk of a recurrent f32 scan. Each workgroup owns
-/// disjoint rows of `[heads, values, keys]` from the first read to the last
-/// write. The next dispatch consumes that final state in place. Only the
-/// valid `[steps, heads, values]` outputs are written, including a partial tile.
-/// Model-specific history (e.g. Mamba's last k and x) travels separately.
-pub(crate) struct StatefulScan<'a> {
-    state: &'a BufferRef,
-    output: &'a BufferRef,
-    pub(crate) steps: u32,
-}
-
-impl<'a> StatefulScan<'a> {
-    pub(crate) fn new(
-        steps: usize,
-        [heads, values, keys]: [usize; 3],
-        state: &'a BufferRef,
-        output: &'a BufferRef,
-    ) -> Result<Self> {
-        let width = checked_len(heads, values, "scan width")?;
-        let state_len = checked_len(width, keys, "scan state")?;
-        let output_len = checked_len(steps, width, "scan output")?;
-        if state_len == 0
-            || output_len == 0
-            || state.length() < byte_len::<f32>(state_len)?
-            || output.length() < byte_len::<f32>(output_len)?
-            || std::ptr::eq(state, output)
-        {
-            return Err(InferError::Dimension(format!(
-                "invalid scan buffers for {steps} steps, state [{heads}, {values}, {keys}]"
-            )));
-        }
-        Ok(Self {
-            state,
-            output,
-            steps: checked_u32(steps, "scan steps")?,
-        })
+/// Mamba writes one contiguous f32 output per step and updates the
+/// disjoint state in place. Qwen's gated delta has its own buffer ABI.
+pub(crate) fn checked_mamba_scan_steps(
+    steps: usize,
+    [heads, values, keys]: [usize; 3],
+    state: &BufferRef,
+    output: &BufferRef,
+) -> Result<u32> {
+    let width = checked_len(heads, values, "scan width")?;
+    let state_len = checked_len(width, keys, "scan state")?;
+    let output_len = checked_len(steps, width, "scan output")?;
+    if state_len == 0
+        || output_len == 0
+        || state.length() < byte_len::<f32>(state_len)?
+        || output.length() < byte_len::<f32>(output_len)?
+        || std::ptr::eq(state, output)
+    {
+        return Err(InferError::Dimension(format!(
+            "invalid scan buffers for {steps} steps, state [{heads}, {values}, {keys}]"
+        )));
     }
-
-    /// NAX has separate read and write slots. Mamba uses one read/write slot.
-    pub(crate) fn bind(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        state_in: u64,
-        state_out: u64,
-        y: u64,
-    ) {
-        encoder.set_buffer(state_in, Some(self.state), 0);
-        if state_out != state_in {
-            encoder.set_buffer(state_out, Some(self.state), 0);
-        }
-        encoder.set_buffer(y, Some(self.output), 0);
-    }
+    checked_u32(steps, "scan steps")
 }
 
 /// Layout of the inputs of the batched conv/norms/gates kernel: stride (in
@@ -697,12 +667,6 @@ impl MetalExecutor {
         };
         let key_dim = spec.num_key_heads * spec.key_head_dim;
         let conv_dim = 2 * key_dim + spec.num_value_heads * spec.value_head_dim;
-        let scan = StatefulScan::new(
-            steps,
-            [spec.num_value_heads, spec.value_head_dim, spec.key_head_dim],
-            ssm_state_buffer,
-            y_buffer,
-        )?;
         let steps = checked_i32_bytes(steps, "gated delta NAX T")?;
         let v_ld = checked_i32_bytes(conv_dim, "gated delta NAX v_ld")?;
         encoder.set_compute_pipeline_state(pso);
@@ -713,9 +677,11 @@ impl MetalExecutor {
             Some(conv_out_buffer),
             byte_offset_f32(2 * key_dim, "gated delta NAX v offset")?,
         );
-        scan.bind(encoder, 3, 7, 6);
+        encoder.set_buffer(3, Some(ssm_state_buffer), 0);
         encoder.set_buffer(4, Some(decay_buffer), 0);
         encoder.set_buffer(5, Some(beta_buffer), 0);
+        encoder.set_buffer(6, Some(y_buffer), 0);
+        encoder.set_buffer(7, Some(ssm_state_buffer), 0);
         encoder.set_bytes(8, 4, (&steps as *const i32).cast());
         // Without a state cache (constant 200 is wrong): 9-11 are never read.
         for index in 9..12 {

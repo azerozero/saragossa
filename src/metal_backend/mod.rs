@@ -76,8 +76,8 @@ mod memory;
 mod state_snapshot;
 pub(crate) use state_snapshot::LinearSnapshotLayout;
 mod linear_attention_encode;
+pub(crate) use linear_attention_encode::checked_mamba_scan_steps;
 pub(super) use linear_attention_encode::LinearAttnBatchLayout;
-pub(crate) use linear_attention_encode::StatefulScan;
 mod lm_head;
 mod matmul;
 #[cfg(feature = "decision")]
