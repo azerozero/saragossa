@@ -4,7 +4,7 @@
 use super::*;
 use crate::metal_backend::matmul_linear::LinearNaxInput;
 use crate::metal_backend::matmul_u8::{U8TiledPlan, U8TiledWeight, U8_PIPELINES};
-use crate::runtime_flags::{with_qwen4_prefill_fast, with_qwen4_u8_flags};
+use crate::runtime_flags::{with_qwen4_prefill_fast, with_qwen4_u8_flags, TiledPrecision};
 
 const ROW_PATTERNS: usize = 7;
 const GUARD: u32 = 0x7fc0_dead;
@@ -446,12 +446,12 @@ fn qwen4_u8_g0_flags_and_scratch() -> Result<()> {
             )?);
             let mut prepared = LinearNaxInput::new(&shared_input, m, gate.k);
             for (case, output) in [(&gate, &gate_out), (&up, &up_out)] {
-                assert!(executor.encode_linear_by_quant_shape_prepared(
+                assert!(executor.encode_linear_by_quant_shape_with_precision(
                     guard.encoder(),
                     &mut prepared,
                     &case.weight,
                     output,
-                    true,
+                    Some(TiledPrecision::Fast),
                 )?);
             }
             assert!(executor.encode_linear_by_quant_shape(

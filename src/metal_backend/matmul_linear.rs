@@ -428,12 +428,12 @@ impl MetalExecutor {
         output: &BufferRef,
         approximate: bool,
     ) -> Result<bool> {
-        self.encode_linear_by_quant_shape_prepared(
+        self.encode_linear_by_quant_shape_with_precision(
             encoder,
             &mut LinearNaxInput::new(input, rows, in_dim),
             weight,
             output,
-            approximate,
+            approximate.then_some(TiledPrecision::Fast),
         )
     }
 
@@ -447,12 +447,12 @@ impl MetalExecutor {
         output: &BufferRef,
         approximate: bool,
     ) -> Result<usize> {
-        if self.encode_linear_by_quant_shape_prepared(
+        if self.encode_linear_by_quant_shape_with_precision(
             encoder,
             input,
             weight,
             output,
-            approximate,
+            approximate.then_some(TiledPrecision::Fast),
         )? {
             return Ok(self.linear_weight_out_dim(weight));
         }
@@ -477,25 +477,7 @@ impl MetalExecutor {
     }
 
     /// A declined projection leaves the prepared input untouched.
-    pub(crate) fn encode_linear_by_quant_shape_prepared(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        input: &mut LinearNaxInput<'_>,
-        weight: &MetalLinearWeightBuffers,
-        output: &BufferRef,
-        approximate: bool,
-    ) -> Result<bool> {
-        self.encode_linear_by_quant_shape_with_precision(
-            encoder,
-            input,
-            weight,
-            output,
-            approximate.then_some(TiledPrecision::Fast),
-        )
-    }
-
-    /// The precision belongs to the caller. Legacy projections, including
-    /// Flash-Next, use the single-plane wrapper above regardless of Olala flags.
+    /// Callers select precision explicitly, independent of Olala flags.
     pub(crate) fn encode_linear_by_quant_shape_with_precision(
         &self,
         encoder: &ComputeCommandEncoderRef,
@@ -802,12 +784,12 @@ mod tests {
             executor.linear_by_quant_shape_scratch_keys(&weight, rows, true, &mut keys);
             assert!(keys.is_empty(), "{label}: requested unused scratch");
             assert!(
-                !executor.encode_linear_by_quant_shape_prepared(
+                !executor.encode_linear_by_quant_shape_with_precision(
                     guard.encoder(),
                     &mut prepared,
                     &weight,
                     &output,
-                    true,
+                    Some(TiledPrecision::Fast),
                 )?,
                 "{label}: must return to the caller's fallback"
             );
@@ -833,12 +815,12 @@ mod tests {
             let mut keys = std::collections::HashSet::new();
             executor.linear_by_quant_shape_scratch_keys(&weight, rows, true, &mut keys);
             assert!(keys.is_empty());
-            assert!(!executor.encode_linear_by_quant_shape_prepared(
+            assert!(!executor.encode_linear_by_quant_shape_with_precision(
                 guard.encoder(),
                 &mut prepared,
                 &weight,
                 &output,
-                true,
+                Some(TiledPrecision::Fast),
             )?);
         }
         let short_input =

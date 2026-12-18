@@ -28,8 +28,8 @@ const STEEL_ATTN_BK: usize = 32;
 const STEEL_ATTN_BD: usize = 64;
 const STEEL_CAUSAL_ATTN_D256_BQ: usize = 32;
 const STEEL_CAUSAL_ATTN_D256_BK: usize = 64;
-const STEEL_SINK_ATTN_D128_BQ: usize = 32;
-const STEEL_SINK_ATTN_D128_BK: usize = 16;
+const STEEL_ONLINE_BQ: usize = 32;
+const STEEL_ONLINE_BK: usize = 16;
 const STEEL_SINK_ATTN_D128_BD: usize = 128;
 
 /// Instantiation of the causal NAX: Metal name, Q/K tiles, simdgroups
@@ -1667,8 +1667,8 @@ impl MetalExecutor {
         }) {
             let params = steel_attn_params(
                 spec,
-                STEEL_SINK_ATTN_D128_BQ,
-                STEEL_SINK_ATTN_D128_BK,
+                STEEL_ONLINE_BQ,
+                STEEL_ONLINE_BK,
                 kv_rows,
                 "steel sinks d128 attention",
             )?;
@@ -1689,7 +1689,7 @@ impl MetalExecutor {
             encoder.dispatch_thread_groups(
                 MTLSize::new(
                     checked_nsuint(
-                        spec.seq.div_ceil(STEEL_SINK_ATTN_D128_BQ),
+                        spec.seq.div_ceil(STEEL_ONLINE_BQ),
                         "steel sinks d128 NQ",
                     )?,
                     checked_nsuint(spec.q_heads, "steel sinks d128 heads")?,

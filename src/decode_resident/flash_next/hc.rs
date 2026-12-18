@@ -15,6 +15,7 @@ use super::{dispatch_1d, set_value};
 use crate::metal_backend::{
     post_dispatch_barrier, LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers,
 };
+use crate::runtime_flags::TiledPrecision;
 use crate::Result;
 
 /// GPU weights of a hyper-connection.
@@ -642,12 +643,12 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
     let mut normed = LinearNaxInput::with_bf16(&scratch.normed, rows, width, mirror);
-    let down_chunks = if executor.encode_linear_by_quant_shape_prepared(
+    let down_chunks = if executor.encode_linear_by_quant_shape_with_precision(
         encoder,
         &mut normed,
         &weights.down,
         &scratch.down_partial,
-        fast,
+        fast.then_some(TiledPrecision::Fast),
     )? {
         1
     } else {
@@ -742,12 +743,12 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
         // injection outputs, then restore the partial-sum ABI for combine.
         let projected = if fast && dims.lowrank >= dims.hc {
             match weights.inject_linear(dims) {
-                Some(weight) => executor.encode_linear_by_quant_shape_prepared(
+                Some(weight) => executor.encode_linear_by_quant_shape_with_precision(
                     encoder,
                     &mut normed,
                     &weight,
                     &scratch.low,
-                    fast,
+                    fast.then_some(TiledPrecision::Fast),
                 )?,
                 None => false,
             }

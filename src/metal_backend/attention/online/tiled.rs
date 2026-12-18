@@ -159,8 +159,8 @@ impl TiledAttention {
         } else {
             (
                 &self.steel,
-                STEEL_SINK_ATTN_D128_BQ,
-                STEEL_SINK_ATTN_D128_BK,
+                STEEL_ONLINE_BQ,
+                STEEL_ONLINE_BK,
                 0,
             )
         };
