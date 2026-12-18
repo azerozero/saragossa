@@ -124,7 +124,9 @@ fn shared_ssd_two_sessions_and_restart() {
         let mut engine = tiny();
         engine.llm = llm;
         engine
-            .complete_streaming(chat("private private"), 3, Some("B"), &guard, &mut |_| Ok(()))
+            .complete_streaming(chat("private private"), 3, Some("B"), &guard, &mut |_| {
+                Ok(())
+            })
             .unwrap()
     })
     .join()

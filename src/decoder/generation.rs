@@ -3474,12 +3474,11 @@ impl CausalDecoder {
         if let Some(boundary) = PrefixDiskSession::split(prompt) {
             self.ensure_prompt_within_prefill_cap(prompt.len())?;
             // Only the final row of the complete request may emit a token.
-            let (cache, last, history, reused) = self
-                .prefill_cache_state_with_mtp_history_split(
-                    &prompt[..boundary],
-                    &mut |_| Ok(true),
-                    false,
-                )?;
+            let (cache, last, history, reused) = self.prefill_cache_state_with_mtp_history_split(
+                &prompt[..boundary],
+                &mut |_| Ok(true),
+                false,
+            )?;
             let (cache, last, history, _) = self.extend_mtp_entry(
                 (cache, last),
                 history,

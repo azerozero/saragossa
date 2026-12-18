@@ -723,7 +723,10 @@ fn shared_ssd_covers_only_the_authorized_tokens() {
     if let Some(store) = store() {
         let disk = store.disk.lock().unwrap();
         assert!(!disk.entries.is_empty());
-        assert!(disk.entries.iter().all(|entry| entry.tokens == prefix.len()));
+        assert!(disk
+            .entries
+            .iter()
+            .all(|entry| entry.tokens == prefix.len()));
     }
 }
 
