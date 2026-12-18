@@ -47,9 +47,10 @@ system memory): about +16 GB per chain (62.8 → 78.9 → 94.7 GB, cut-off at
   diarization and the TTS codec is shared between engines (the decode arenas
   already have their own). The 27 Nov ablation (below) points instead to a GPU
   shared in time, dominated by the TTS.
-- Disabled from N > 1: the decoder's internal prefix cache, the TTS prefill
-  memo, batches; `--prefix-cache-ssd-dir` is rejected; streamed STT is
-  serialized across engines.
+- With N > 1 the decoder's internal prefix cache, the TTS prefill memo and
+  batches are disabled. Streamed STT is serialized across engines. Engines
+  can share the [opt-in SSD store](../serve-prefix-ssd.md) and its single
+  writer under the same memory guard.
 
 ## Ablation at N=6 (27 Nov 2026)
 
