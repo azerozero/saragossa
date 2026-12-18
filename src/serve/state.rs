@@ -46,6 +46,7 @@ use super::warmup;
 use crate::RuntimeKind;
 
 mod qwen4;
+mod shared_prefix;
 
 /// Inference response ready to serialize as OpenAI.
 #[derive(Debug)]
@@ -1364,8 +1365,8 @@ impl LoadedModel {
         session_key: Option<&str>,
         memory_guard: &MemoryGuard,
     ) -> ServeResult<ServedCompletion> {
-        let _disk_session = saragossa::decoder::PrefixDiskSession::enter(session_key);
         let prepared = self.prepare(&request, max_tokens)?;
+        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key)?;
         let PreparedRequest {
             tokens: prompt_tokens_ids,
             options,
@@ -1473,8 +1474,8 @@ impl LoadedModel {
         memory_guard: &MemoryGuard,
         on_event: &mut impl FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
     ) -> ServeResult<ServedCompletion> {
-        let _disk_session = saragossa::decoder::PrefixDiskSession::enter(session_key);
         let prepared = self.prepare(&request, max_tokens)?;
+        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key)?;
         let PreparedRequest {
             tokens: prompt_tokens_ids,
             options,
@@ -2074,9 +2075,6 @@ impl LoadedModel {
         // NOTE: a single boundary is remembered per prompt, the last complete one.
         // A snapshot per block shared the KV Arc with the live state: each extension
         // copied the whole prefix, i.e. O(n^2) retained (~65 GiB at 16k).
-        // NOTE: a common prefix shorter than the served prompt (shared system
-        // prompt) is only reused if it was served alone; add a declared boundary
-        // (end of the system message) if that case matters.
         let mut state = if let Some(state) = persistent {
             self.extend_persistent_prefix(root, &tokens[..full_block_tokens], state, memory_guard)?
         } else if let Some(hit) = hit {
@@ -2102,9 +2100,23 @@ impl LoadedModel {
             }
             state
         } else if full_block_tokens > 0 {
+            let blocks = &tokens[..full_block_tokens];
+            let boundary = saragossa::decoder::PrefixDiskSession::shared_boundary(blocks);
+            // The uncached API still runs the disk hooks. Freeze the shared
+            // state before extending it with any private rows.
+            let split = if boundary > minimum {
+                boundary
+            } else {
+                full_block_tokens
+            };
+            let mut state = self
+                .llm
+                .decoder
+                .prefill_prompt_state_uncached(&blocks[..split])?;
             self.llm
                 .decoder
-                .prefill_prompt_state_uncached(&tokens[..full_block_tokens])?
+                .extend_prompt_state(&mut state, &blocks[split..])?;
+            state
         } else {
             let state = self.llm.decoder.prefill_prompt_state_uncached(tokens)?;
             return Ok((state, 0, started.elapsed()));

@@ -603,7 +603,7 @@ pub(super) struct WireMessage {
 }
 
 impl WireMessage {
-    fn content_text(&self) -> String {
+    pub(super) fn content_text(&self) -> String {
         match &self.content {
             Some(Value::String(text)) => text.clone(),
             Some(Value::Array(items)) => items
