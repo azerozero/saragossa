@@ -98,11 +98,11 @@ impl OlalaFast {
     pub(crate) const ALL: Self = Self {
         weights: true,
         reorg: true,
-        linear: Some(TiledPrecision::DEFAULT_LINEAR),
+        linear: Some(TiledPrecision::DEFAULT),
         attention: true,
         attention_tiled: Some(TiledPrecision::DEFAULT),
         scan: true,
-        grouped_experts: Some(TiledPrecision::DEFAULT_GROUPED),
+        grouped_experts: Some(TiledPrecision::DEFAULT),
         ..Self::REDUCTIONS
     };
     /// The original reductions bundle, including the Mamba and prefill paths.
@@ -142,7 +142,7 @@ impl OlalaFast {
     /// Isolate the prefill projection change against the shipping default.
     #[cfg(test)]
     const DEFAULT_LINEAR: Self = Self {
-        linear: Some(TiledPrecision::DEFAULT_LINEAR),
+        linear: Some(TiledPrecision::DEFAULT),
         ..Self::DEFAULT
     };
 
@@ -173,17 +173,18 @@ impl OlalaFast {
     /// `SARAGOSSA_OLALA_EXACT=1` overrides the forced list and all opt-ins.
     pub(crate) fn from_flags() -> Self {
         use crate::runtime_flags as flags;
+        let switches = flags::olala_fast_switches();
         Self::resolve(
             flags::olala_exact_kernels(),
             flags::olala_fast_levers(),
             Self {
                 linear: flags::olala_fast_linear(),
-                attention: flags::olala_fast_attention(),
+                attention: switches.attention,
                 attention_tiled: flags::olala_fast_attention_tiled(),
-                scan: flags::olala_fast_scan(),
-                geodesic: flags::olala_fast_geodesic(),
-                router: flags::olala_fast_router(),
-                experts: flags::olala_fast_experts(),
+                scan: switches.scan,
+                geodesic: switches.geodesic,
+                router: switches.router,
+                experts: switches.experts,
                 grouped_experts: flags::olala_fast_grouped_experts(),
                 ..Self::EXACT
             },
@@ -195,21 +196,32 @@ impl OlalaFast {
             return Self::EXACT;
         }
         let base = if let Some(list) = levers {
-            let has = |name: &str| list.split(',').any(|part| part.trim() == name);
-            let reductions = has("reductions");
-            Self {
-                weights: has("weights"),
-                reorg: has("reorg"),
-                linear: has("linear").then_some(TiledPrecision::DEFAULT_LINEAR),
-                attention: has("attention"),
-                attention_tiled: has("attention_tiled").then_some(TiledPrecision::DEFAULT),
-                scan: has("scan"),
-                reductions,
-                geodesic: reductions || has("geodesic"),
-                router: reductions || has("router"),
-                experts: reductions || has("experts"),
-                grouped_experts: has("grouped_experts").then_some(TiledPrecision::DEFAULT_GROUPED),
+            let mut base = Self::EXACT;
+            for name in list.split(',').map(str::trim) {
+                match name {
+                    "" => {}
+                    "weights" => base.weights = true,
+                    "reorg" => base.reorg = true,
+                    "linear" => base.linear = Some(TiledPrecision::DEFAULT),
+                    "attention" => base.attention = true,
+                    "attention_tiled" => base.attention_tiled = Some(TiledPrecision::DEFAULT),
+                    "scan" => base.scan = true,
+                    "reductions" => {
+                        base.reductions = true;
+                        base.geodesic = true;
+                        base.router = true;
+                        base.experts = true;
+                    }
+                    "geodesic" => base.geodesic = true,
+                    "router" => base.router = true,
+                    "experts" => base.experts = true,
+                    "grouped_experts" => base.grouped_experts = Some(TiledPrecision::DEFAULT),
+                    _ => {
+                        eprintln!("saragossa: ignoring unknown SARAGOSSA_OLALA_FAST lever {name:?}")
+                    }
+                }
             }
+            base
         } else {
             Self::DEFAULT
         };
@@ -1412,6 +1424,10 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
     assert_eq!(Fast::resolve(false, None, Fast::EXACT), Fast::DEFAULT);
     assert_eq!(Fast::resolve(false, Some(""), Fast::EXACT), Fast::EXACT);
     assert_eq!(Fast::resolve(false, all, Fast::EXACT), Fast::ALL);
+    assert_eq!(
+        Fast::resolve(false, Some("weights, lienar, ,reorg,weights"), Fast::EXACT),
+        Fast::DEFAULT
+    );
     assert_eq!(Fast::resolve(true, all, Fast::ALL), Fast::EXACT);
     for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
         let gemms = Fast {
@@ -1452,7 +1468,7 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
         (
             "grouped_experts",
             Fast {
-                grouped_experts: Some(TiledPrecision::DEFAULT_GROUPED),
+                grouped_experts: Some(TiledPrecision::DEFAULT),
                 ..Fast::DEFAULT
             },
         ),

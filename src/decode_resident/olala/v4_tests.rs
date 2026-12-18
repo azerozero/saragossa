@@ -13,7 +13,7 @@ use crate::runtime_flags::{env_var, TiledPrecision};
 use crate::MemoryGuard;
 
 /// Check the actual binary's fields, including any independently integrated
-/// levers. The production flag parser intentionally ignores unknown names.
+/// levers. The production parser warns and skips unknown names.
 fn validate_levers(list: &str, fast: OlalaFast) -> TestResult {
     let resolved = serde_json::to_value(fast)?;
     let fields = resolved.as_object().ok_or("expected OlalaFast fields")?;

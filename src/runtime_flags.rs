@@ -2778,19 +2778,7 @@ pub(crate) fn olala_fast_levers() -> Option<&'static str> {
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_linear() -> Option<TiledPrecision> {
     static LINEAR: OnceLock<Option<TiledPrecision>> = OnceLock::new();
-    *LINEAR.get_or_init(|| {
-        TiledPrecision::read(
-            "SARAGOSSA_OLALA_FAST_LINEAR",
-            TiledPrecision::DEFAULT_LINEAR,
-        )
-    })
-}
-
-/// Add online attention to the selected Olala levers, unless exact.
-#[cfg(gpu_metal)]
-pub(crate) fn olala_fast_attention() -> bool {
-    static ATTENTION: OnceLock<bool> = OnceLock::new();
-    *ATTENTION.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false))
+    *LINEAR.get_or_init(|| TiledPrecision::read("SARAGOSSA_OLALA_FAST_LINEAR"))
 }
 
 /// Precision of the left operand in a tiled NAX product.
@@ -2807,29 +2795,36 @@ impl TiledPrecision {
     /// Precise costs 1.2x fast on V.2 at 4096 rows (50 vs 42 ms) and keeps
     /// the KL smoke mean at or below 3.8e-4, against 1.0e-2 for fast.
     /// The lever itself remains off by default.
+    ///
+    /// Both Olala GEMMs remain opt-in. Splitting both inputs costs about
+    /// 9% at 4096 prefill tokens (3030 to 2748 tok/s). Explicit fast keeps
+    /// the single-plane variant available for pilot comparisons.
     pub(crate) const DEFAULT: Self = Self::Precise;
 
-    // Both Olala GEMMs remain opt-in. Splitting both inputs costs about
-    // 9% at 4096 prefill tokens (3030 to 2748 tok/s). Explicit fast keeps
-    // the single-plane variant available for pilot comparisons.
-    pub(crate) const DEFAULT_LINEAR: Self = Self::Precise;
-    pub(crate) const DEFAULT_GROUPED: Self = Self::Precise;
-
+    // Each flag reads its value and emits any warning once, inside its OnceLock.
     #[cfg(gpu_metal)]
-    fn read(name: &str, default: Self) -> Option<Self> {
-        env_var(name)
-            .as_deref()
-            .and_then(|v| Self::parse(v, default))
+    fn read(name: &str) -> Option<Self> {
+        let value = env_var(name)?;
+        Self::parse(&value).unwrap_or_else(|()| {
+            eprintln!(
+                "saragossa: {name}={value:?} unknown (fast|precise|1|true|on|0|false|off), ignoring override"
+            );
+            None
+        })
     }
 
-    fn parse(value: &str, default: Self) -> Option<Self> {
+    fn parse(value: &str) -> Result<Option<Self>, ()> {
         let value = value.trim();
         if value.eq_ignore_ascii_case("precise") {
-            Some(Self::Precise)
+            Ok(Some(Self::Precise))
         } else if value.eq_ignore_ascii_case("fast") {
-            Some(Self::Fast)
+            Ok(Some(Self::Fast))
+        } else if value.is_empty() {
+            Ok(None)
         } else {
-            (env_flag_value(value) == Some(true)).then_some(default)
+            env_flag_value(value)
+                .map(|enabled| enabled.then_some(Self::DEFAULT))
+                .ok_or(())
         }
     }
 }
@@ -2839,67 +2834,98 @@ impl TiledPrecision {
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_attention_tiled() -> Option<TiledPrecision> {
     static TILED: OnceLock<Option<TiledPrecision>> = OnceLock::new();
-    *TILED.get_or_init(|| {
-        TiledPrecision::read(
-            "SARAGOSSA_OLALA_FAST_ATTENTION_TILED",
-            TiledPrecision::DEFAULT,
-        )
-    })
+    *TILED.get_or_init(|| TiledPrecision::read("SARAGOSSA_OLALA_FAST_ATTENTION_TILED"))
 }
 
 #[test]
 fn olala_tiled_precision_preserves_boolean_switch() {
     use TiledPrecision as P;
-    for default in [P::DEFAULT, P::DEFAULT_LINEAR, P::DEFAULT_GROUPED] {
-        for value in ["1", " ON ", "true"] {
-            assert_eq!(P::parse(value, default), Some(P::Precise));
-        }
-        for value in ["0", "false", "off", "", "invalid"] {
-            assert_eq!(P::parse(value, default), None);
-        }
-        assert_eq!(P::parse("fast", default), Some(P::Fast));
-        assert_eq!(P::parse(" Precise ", default), Some(P::Precise));
+    for value in ["1", " ON ", "true"] {
+        assert_eq!(P::parse(value), Ok(Some(P::Precise)));
     }
+    for value in ["0", "false", "off", "", "  "] {
+        assert_eq!(P::parse(value), Ok(None));
+    }
+    for value in ["invalid", "precsie", "2"] {
+        assert_eq!(P::parse(value), Err(()));
+    }
+    assert_eq!(P::parse("fast"), Ok(Some(P::Fast)));
+    assert_eq!(P::parse(" Precise "), Ok(Some(P::Precise)));
 }
 
-/// Tiled rank-4 Mamba prefill, unless exact.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_scan() -> bool {
-    static SCAN: OnceLock<bool> = OnceLock::new();
-    *SCAN.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_SCAN", false))
+#[test]
+fn olala_tiled_precision_warns_once_per_flag() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_OLALA_PRECISION_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        for _ in 0..2 {
+            assert_eq!(olala_fast_linear(), None);
+            assert_eq!(olala_fast_attention_tiled(), None);
+            assert_eq!(olala_fast_grouped_experts(), None);
+        }
+        return Ok(());
+    }
+
+    // Isolate both the environment and the cached values from concurrent tests.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "runtime_flags::olala_tiled_precision_warns_once_per_flag",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("SARAGOSSA_OLALA_FAST_LINEAR", "precsie")
+        .env("SARAGOSSA_OLALA_FAST_ATTENTION_TILED", "off")
+        .env("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS", "invalid")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("SARAGOSSA_OLALA_FAST_LINEAR=").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS=")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("SARAGOSSA_OLALA_FAST_ATTENTION_TILED="),
+        "{stderr}"
+    );
+    Ok(())
 }
 
-/// Compensated single-row geodesic reductions, unless exact.
+/// Independent boolean opt-ins, all overridden by exact mode.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_geodesic() -> bool {
-    static GEODESIC: OnceLock<bool> = OnceLock::new();
-    *GEODESIC.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_GEODESIC", false))
+pub(crate) struct OlalaSwitches {
+    pub(crate) attention: bool,
+    pub(crate) scan: bool,
+    pub(crate) geodesic: bool,
+    pub(crate) router: bool,
+    pub(crate) experts: bool,
 }
 
-/// Compensated single-row router dots, unless exact.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_router() -> bool {
-    static ROUTER: OnceLock<bool> = OnceLock::new();
-    *ROUTER.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ROUTER", false))
-}
-
-/// Single-row SIMD products for routed experts, unless exact.
-#[cfg(gpu_metal)]
-pub(crate) fn olala_fast_experts() -> bool {
-    static EXPERTS: OnceLock<bool> = OnceLock::new();
-    *EXPERTS.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_EXPERTS", false))
+pub(crate) fn olala_fast_switches() -> &'static OlalaSwitches {
+    static SWITCHES: OnceLock<OlalaSwitches> = OnceLock::new();
+    SWITCHES.get_or_init(|| OlalaSwitches {
+        attention: env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false),
+        scan: env_flag("SARAGOSSA_OLALA_FAST_SCAN", false),
+        geodesic: env_flag("SARAGOSSA_OLALA_FAST_GEODESIC", false),
+        router: env_flag("SARAGOSSA_OLALA_FAST_ROUTER", false),
+        experts: env_flag("SARAGOSSA_OLALA_FAST_EXPERTS", false),
+    })
 }
 
 /// Grouped NAX products for bf16 routed experts during prefill, unless exact.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_grouped_experts() -> Option<TiledPrecision> {
     static GROUPED_EXPERTS: OnceLock<Option<TiledPrecision>> = OnceLock::new();
-    *GROUPED_EXPERTS.get_or_init(|| {
-        TiledPrecision::read(
-            "SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS",
-            TiledPrecision::DEFAULT_GROUPED,
-        )
-    })
+    *GROUPED_EXPERTS.get_or_init(|| TiledPrecision::read("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS"))
 }
 
 /// At most this many tokens per command buffer of the Olala prefill

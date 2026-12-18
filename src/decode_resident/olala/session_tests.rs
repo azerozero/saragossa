@@ -1193,8 +1193,7 @@ fn assert_attention_route(gpu: &OlalaSession, fast: OlalaFast) {
 #[test]
 #[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
 fn olala_session_linear_kl_smoke_real() {
-    let precision =
-        crate::runtime_flags::olala_fast_linear().unwrap_or(TiledPrecision::DEFAULT_LINEAR);
+    let precision = crate::runtime_flags::olala_fast_linear().unwrap_or(TiledPrecision::DEFAULT);
     lever_kl_smoke(
         OlalaFast {
             linear: Some(precision),
@@ -1216,8 +1215,8 @@ fn olala_session_attention_kl_smoke_real() {
 #[test]
 #[ignore = "NAX GPU, real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
 fn olala_session_grouped_experts_kl_smoke_real() {
-    let precision = crate::runtime_flags::olala_fast_grouped_experts()
-        .unwrap_or(TiledPrecision::DEFAULT_GROUPED);
+    let precision =
+        crate::runtime_flags::olala_fast_grouped_experts().unwrap_or(TiledPrecision::DEFAULT);
     lever_kl_smoke(
         OlalaFast {
             grouped_experts: Some(precision),
