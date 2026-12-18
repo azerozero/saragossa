@@ -18,6 +18,7 @@ import common as c
 import downstream_v4 as downstream
 import export_v4 as export
 import judge_v4 as judge
+import long_dev_v4 as long_dev
 import power_v4 as power
 import probe_tail
 import replay_v4 as replay
@@ -312,6 +313,42 @@ class Corpus(unittest.TestCase):
         self.assertFalse(failed["downstream_pass"])
         self.assertEqual(failed["loss_ub95"], 1.)
 
+    def test_downstream_format_and_legacy_exclusions(self):
+        tasks = downstream.make_tasks(200, 20261217, set())
+        self.assertEqual(tasks, downstream.make_tasks(200, 20261217, set()))
+        seen = set()
+        for t in tasks.values():
+            request = t["request"]
+            self.assertEqual(request["chat_template_kwargs"], {"reasoning_effort": "none"})
+            self.assertEqual((request["temperature"], request["seed"], request["max_tokens"],
+                              request["stream"]), (0, 0, 128, False))
+            user = request["messages"][-1]
+            self.assertEqual(user["role"], "user")
+            legacy = dict(request, messages=[user], chat_template_kwargs={"enable_thinking": False})
+            seen.add(downstream.task_key(legacy))
+            if t["kind"] == "tools":
+                self.assertEqual(len(request["messages"]), 1)
+                answer = t["answer"]
+                fn = dict(name="reserve", arguments=c.encoded(answer["arguments"]).decode())
+                call = dict(type="function", id="call_0", function=fn)
+                message = dict(role="assistant", content=None, tool_calls=[call])
+                choice = dict(finish_reason="tool_calls", message=message)
+                result = downstream.visible(dict(model="olala", choices=[choice]))
+                self.assertTrue(downstream.grade(t, result))
+                self.assertFalse(downstream.grade(t, dict(result, content="Called.")))
+                args = answer["arguments"]
+                fn["arguments"] = c.encoded(dict(args, quantity=str(args["quantity"]))).decode()
+                self.assertFalse(downstream.grade(t, result))
+            else:
+                self.assertEqual(request["messages"][0]["role"], "developer")
+                answer = t["answer"]
+                # Never recover a substring, a repeated answer, or a truncated answer.
+                for text in (f"R1={answer}", answer * 2, f"Wait, the answer is {answer}."):
+                    self.assertFalse(downstream.grade(t, dict(content=text, calls=[], finish="stop")))
+                self.assertFalse(downstream.grade(t, dict(content=answer, calls=[], finish="length")))
+        fresh = downstream.make_tasks(200, 20261217, seen)
+        self.assertTrue(seen.isdisjoint(downstream.task_key(t["request"]) for t in fresh.values()))
+
 
 class Pipeline(unittest.TestCase):
     """Use the production readers across a complete miniature eight-stratum pilot."""
@@ -406,7 +443,7 @@ class Pipeline(unittest.TestCase):
                                                         plain_through=4096, decode=1))
         self.assertNotIn("tail_chunk", protocol)
         self.assertEqual(c.digest(c.encoded(protocol)),
-                         "e234b7e04b9887ff766504e3b3a7a7d4308edf60367fc6a6c0ab2302e2e13576")
+                         "9db170809217f134fffe2a6b9d174a8593de5a2d6c3a26194c2f3c5c2d0878ca")
         scripts = Path(c.__file__).parent.glob("*.py")
         self.assertEqual(protocol["scripts"], {p.name: c.sha(p) for p in scripts
                                                if not p.name.startswith("test_")})
@@ -494,8 +531,13 @@ class Pipeline(unittest.TestCase):
         def rust(cmd, env, check):
             folder = Path(env["SARAGOSSA_OLALA_DIAG_OUT"])
             name = Path(env["SARAGOSSA_OLALA_DIAG_IDS"]).parent.name
+            case = m["prompts"][name]
             raw = (truth / name / export.TORCH_FILE).read_bytes()
             fast = env["SARAGOSSA_OLALA_FAST"]
+            if name == "long-margin-code" and fast == c.ARMS["X"]:
+                changed = np.frombuffer(raw, dtype="<f4").copy().reshape(-1, 64)
+                changed[:, -1] -= 1
+                raw = changed.tobytes()
             if fast == c.DEV_ARMS["X1"] and env["SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS"] == "fast":
                 raw = np.frombuffer(raw, dtype="<f4")[::-1].tobytes()
             (folder / judge.METAL_FILE).write_bytes(raw)
@@ -503,19 +545,21 @@ class Pipeline(unittest.TestCase):
             flags["attention_tiled"] = env.get("SARAGOSSA_OLALA_FAST_ATTENTION_TILED")
             for lever in ("linear", "grouped_experts"):
                 flags[lever] = env.get("SARAGOSSA_OLALA_FAST_" + lever.upper())
-            counter = dict(linear_nax=216 if flags["linear"] else 0,
-                           linear_precise=216 if flags["linear"] == "precise" else 0,
-                           grouped_precise=72 if flags["grouped_experts"] == "precise" else 0,
-                           tiled_scan=29 if flags["scan"] else 0,
-                           grouped_products=72 if flags["grouped_experts"] else 0,
+            chunks, tail = divmod(len(case["prompt"]), 256)
+            multi, linear = chunks + (tail >= 2), chunks + (tail >= 32)
+            counter = dict(linear_nax=216 * linear if flags["linear"] else 0,
+                           linear_precise=216 * linear if flags["linear"] == "precise" else 0,
+                           grouped_precise=72 * multi if flags["grouped_experts"] == "precise" else 0,
+                           tiled_scan=29 * multi if flags["scan"] else 0,
+                           grouped_products=72 * multi if flags["grouped_experts"] else 0,
                            tiled_attention_steel=0,
-                           tiled_attention_nax=7 if flags["attention_tiled"] else 0)
+                           tiled_attention_nax=7 * multi if flags["attention_tiled"] else 0)
             meta = dict(source="saragossa", fast=fast, resolved=dict(flags, reductions=False),
                         state_mode="upstream", quant=0, chunk=256, dispatches=counter,
                         prefill_dispatches=counter, decode_dispatches=dict.fromkeys(counter, 0),
-                        rows=128, vocab=64, compute_dtype="f32", sha256=c.digest(raw),
+                        rows=case["rows"], vocab=64, compute_dtype="f32", sha256=c.digest(raw),
                         ids_sha256=c.sha(truth / name / "seq.ids"),
-                        ids_len=len(m["prompts"][name]["prompt"]) + 127)
+                        ids_len=len(case["prompt"]) + case["rows"] - 1)
             (folder / (judge.METAL_FILE + ".json")).write_bytes(c.encoded(meta))
 
         with patch.object(replay, "verify_model"), patch.object(replay.subprocess, "run", rust):
@@ -525,6 +569,84 @@ class Pipeline(unittest.TestCase):
         return SimpleNamespace(corpus=self.args.out, truth=truth, exact=root / "E",
                                candidate=root / arms[-1], candidate_arm=arms[-1],
                                upstream=None, fork=None, report=root / "kl", force=False)
+
+    def test_long_development_from_calibration_through_power(self):
+        root, pilot, pilot_key = self.root, self.m, self.key
+        self.enterContext(patch.object(long_dev, "VOCAB", 64))
+        self.enterContext(patch.object(long_dev, "V3_SHA", build.V3_SHA))
+        cal = root / "cal"
+        (cal / "samples").mkdir(parents=True)
+        prompts = {f"v3-{i:03d}": dict(fingerprints=[f"v3-{i}"]) for i in range(113)}
+        for i, (name, (s, p, r)) in enumerate(c.long_layout().items()):
+            prompts[name] = dict(prompt=[50 + i] * p, forced=[1] * (r - 1), stratum=s, rows=r,
+                                 subset=name.split("-")[1], fingerprints=[name])
+        plan = dict(format="olala-v4", split="calibration", revision=c.REVISION, pins=c.PINS,
+                    vocab=64, v3_sha256=build.V3_SHA, sources_sha256=pilot["sources_sha256"],
+                    tf32=False, versions=c.VERSIONS, env=export.ENV, threads=c.TORCH_THREADS,
+                    prefill=c.PLAIN_LIMIT, torch_prefill=c.torch_prefill(), method=long_dev.METHOD,
+                    prompts=prompts, tasks={})
+        cal_key = c.seal(cal / "manifest.json", plan)
+        samples = {}
+        for name, case in prompts.items():
+            sample = dict(name=name, manifest_sha256=cal_key)
+            if name.startswith("long-"):
+                sample.update(subset=case["subset"],
+                              ids_sha256=c.digest(c.ids_bytes(case["prompt"] + case["forced"])),
+                              truth_sha256=c.digest(np.arange(64, dtype="<f4").tobytes() * case["rows"]))
+            samples[name] = sample
+            c.seal(cal / "samples" / f"{name}.json", sample)
+        c.seal(cal / "calibration.json", dict(manifest_sha256=cal_key, method=long_dev.METHOD,
+               samples_sha256=c.digest(c.encoded(samples)), mean_floor=.01, p99_floor=.02, margin=1.))
+        corpus = root / "long"
+        long_dev.prepare(cal, self.args.out, corpus)
+        self.m, self.key = c.manifest(corpus)
+        self.assertEqual(self.m["calibration_manifest_sha256"], cal_key)
+        self.assertEqual(len(self.m["prompts"]), 8)
+        self.assertEqual(sum(p["rows"] for p in self.m["prompts"].values()), 2816)
+        with self.assertRaisesRegex(ValueError, "no downstream"):
+            downstream.run(SimpleNamespace(corpus=corpus))
+        with self.assertRaisesRegex(ValueError, "pilot"):
+            replay.replay(SimpleNamespace(corpus=corpus, arm="Xp"))
+        with self.assertRaisesRegex(ValueError, "incomplete strata"):
+            c.validate_manifest(dict(self.m, prompts=prompts))
+        case = self.m["prompts"]["long-floors-chat"]
+        with self.assertRaisesRegex(ValueError, "T differs"):
+            export.export_one(root / "bad", case, self.key, c.PLAIN_LIMIT, 64,
+                              lambda *args: (np.zeros(64), 1))
+        self.assertFalse((root / "bad").exists())
+        self.args.out = corpus
+        args = self.synthetic_replays("E", "X")
+        self.assertTrue(judge.judge(args))
+        report = c.unseal(args.report)
+        self.assertNotIn("kl_pass", report)
+        self.assertEqual(report["split"], "long-dev")
+        self.assertNotIn("mean_pass", report["prompts"]["long-margin-code"])
+        self.assertEqual(report["prompts"]["long-margin-code"]["prompt_tokens"], 31745)
+        # A single nonzero difference contributes 1/8 even on a 1,024-row case.
+        diff = report["prompts"]["long-margin-code"]["X"]["mean"]
+        self.assertEqual(report["prompts"]["long-margin-code"]["excess"], diff)
+        stats = report["long_dev"]
+        self.assertAlmostEqual(stats["delta"], diff / 8)
+        self.assertAlmostEqual(stats["paired_sd"], diff / np.sqrt(8))
+        self.assertGreater(stats["paired_sd"], .005)
+        opts = SimpleNamespace(min_paired_sd=.005, min_absolute_sd=.005, delta=.0002,
+                               absolute=.002, min_discordance=.05, loss=0., long_dev=(corpus, args.report))
+        pair = dict(E=dict(mean=.001), X=dict(mean=.001))
+        short = dict(split="pilot", manifest_sha256=pilot_key, calibration=report["calibration"],
+                     prompts=dict.fromkeys(pilot["prompts"], pair))
+        scores = dict(split="pilot", manifest_sha256=pilot_key,
+                      tasks=dict.fromkeys(pilot["tasks"], dict(E=True, X=True)))
+        design = power.pilot_design(short, scores, pilot, pilot_key, opts)
+        self.assertEqual(design["paired_sd"], stats["paired_sd"])
+        self.assertEqual(design["absolute_sd"], stats["absolute_sd"])
+        self.assertEqual(design["long_dev"]["report_sha256"], c.sha(args.report))
+        self.assertGreater(design["prompts"], 256)
+        for bad_key, bad_cal in (("bad", report["calibration"]), (pilot_key, {})):
+            with self.assertRaisesRegex(ValueError, "wrong long development"):
+                power.long_stats(corpus, args.report, pilot, bad_key, bad_cal)
+        (cal / "samples/long-margin-code.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "changed artifact"):
+            long_dev.prepare(cal, root / "pilot", root / "other")
 
     def test_pilot_candidates_and_report_replacement(self):
         args = self.synthetic_replays("E", *c.DEV_ARMS)

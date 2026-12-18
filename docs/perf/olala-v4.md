@@ -24,9 +24,9 @@ The protocol, calibration plan and long PyTorch sidecars also pin
 `torch_prefill` to
 `{"mode":"full","plain_through":4096,"query_block":512,"decode":1}`.
 Short prompts retain the original eager code and sidecar fields. The
-reader accepts the two pinned former pilot protocols only when every
-prompt fit its original first call. Old long shards and calibration
-samples cannot be resumed under this protocol.
+compatibility check for two retired prefill schedules covers only short
+pilots with unchanged unrelated scripts. It cannot carry an earlier
+downstream protocol into a new pilot.
 
 Above 4,096 tokens, the exporter replaces only the pinned module's
 `eager_attention_forward` during prefill. The V mixer still projects and
@@ -96,7 +96,7 @@ in one session call. Its sidecar adds `source` ("saragossa"), `fast`
 
 ## Registered arms
 
-Both splits use upstream state, 256-token chunks, unquantized weights and
+All splits use upstream state, 256-token chunks, unquantized weights and
 `reductions` off. E keeps the shipping default `weights,reorg`. X is the
 pilot's Xp and adds
 `linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`.
@@ -116,6 +116,35 @@ pilot and rerun E and X after changing any of these files. Earlier
 manifests can still be supplied to `--exclude`.
 Development arms, including Xp, X1p and X2p, are pilot-only. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
+
+## Development before sealing
+
+The downstream request uses `chat_template_kwargs={"reasoning_effort":"none"}`,
+greedy decoding, seed zero and 128 generated tokens. Serve renders the same
+empty analysis channel for the older `enable_thinking=false` spelling.
+The saved pilot contains parsed content and calls. It cannot establish
+which raw channel contained the extra prose. Only `final` text is visible
+now. Unframed text, unknown headers and broken tool XML cannot become an
+answer. The grader ignores `reasoning_content`.
+
+A fixed developer instruction specifies the non-tool answer format.
+Arithmetic and code require the exact decimal string. Extraction requires
+the exact eight-character hexadecimal value. Strip outer whitespace only,
+require a normal stop and reject any calls. Tools require one `reserve`
+call, matching typed arguments, no visible text and a `tool_calls` finish.
+Truncation always fails. With the pinned tokenizer, the longest expected
+replies in the 200-task pilot took 10, 7, 13 and 58 tokens respectively,
+including channel framing, formatted tool XML and end of turn.
+Inspect `by_kind` for correct counts and finish reasons before using power.
+Changing request options or the developer instruction preserves exclusions
+by the underlying user task.
+
+Use fresh directories for the short pilot and
+[long development run](../../scripts/olala_v4/CALIBRATION.md#long-context-paired-variance).
+Rebuild the server and short manifest, export T, replay E and X, judge
+with the frozen calibration, rerun both downstream arms and recompute
+power. All these artifacts bind the manifest digest. Keep the existing
+calibration and replay executable when the numerical paths are unchanged.
 
 ## Dispatch checks
 

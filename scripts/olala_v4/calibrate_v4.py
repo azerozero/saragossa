@@ -26,19 +26,13 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_v4 as build
-from common import (MODEL, PINS, PLAIN_LIMIT, REVISION, TORCH_THREADS, VERSIONS, VOCAB, digest,
+from common import (LONG, MODEL, PINS, PLAIN_LIMIT, REVISION, TORCH_THREADS, VERSIONS, VOCAB, digest,
                     encoded, ids_bytes, parse, require, seal, sha, torch_prefill, unseal, validate_ids)
 from export_v4 import ENV, export_one, load_step, read_shard, rows_for
 from fetch_sources_v4 import visible
 from judge_v4 import logp
 
 
-# One additional independent document per domain and subset. The last
-# scored prefix of the longest case in each subset is exactly 32,768.
-LONG = {
-    "floors": {"prose": 31745, "code": 8192, "chat": 4096, "tools": 4096},
-    "margin": {"code": 31745, "prose": 4096, "tools": 8192, "chat": 4096},
-}
 METHOD = "pytorch-cpu-f32-linear-split-k-halves-v1"
 
 

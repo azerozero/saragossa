@@ -122,6 +122,8 @@ pub(super) fn validate_request(
     args: &ServeArgs,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> ServeResult<()> {
+    // This path bypasses the common renderer. Reject Olala-only keywords here too.
+    request.enable_thinking()?;
     if args.engines > 1 {
         return Err(unsupported("--engines > 1"));
     }

@@ -25,6 +25,11 @@ VERSIONS = {"torch": "2.15.0", "transformers": "5.8.0", "safetensors": "0.8.0", 
 VOCAB = 151936
 DOMAINS = ("prose", "code", "chat", "tools")
 STRATA = tuple(f"{d}-{s}" for d in DOMAINS for s in ("independent", "greedy"))
+# Independent development documents shared with the two calibration subsets.
+LONG = {
+    "floors": {"prose": 31745, "code": 8192, "chat": 4096, "tools": 4096},
+    "margin": {"code": 31745, "prose": 4096, "tools": 8192, "chat": 4096},
+}
 ARMS = {
     "E": "weights,reorg",
     "X": "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled",
@@ -187,20 +192,39 @@ def matching_protocol(m):
     return encoded(current) == encoded(frozen)
 
 
+def is_digest(value):
+    return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+
+def long_layout():
+    return {f"long-{subset}-{domain}": (f"{domain}-independent", p, 1024 if p == 31745 else 128)
+            for subset, lengths in LONG.items() for domain, p in lengths.items()}
+
+
 def manifest(root):
-    path = root / "manifest.json"
-    m = unseal(path)
+    m = unseal(root / "manifest.json")
+    validate_manifest(m)
+    return m, digest(encoded(m))
+
+
+def validate_manifest(m):
     require(m["format"] == "olala-v4" and m["revision"] == REVISION and
             m["vocab"] == VOCAB and m["arms"] == ARMS and m["pins"] == PINS and
             matching_protocol(m), "wrong v4 model, lever set or protocol")
     binaries = m.get("binaries")
     require(isinstance(binaries, dict) and binaries.keys() == {"replay", "serve"} and
-            all(isinstance(h, str) and len(h) == 64 and set(h) <= set("0123456789abcdef")
-                for h in binaries.values()), "invalid replay or server identity")
-    n = m["per_stratum"]
-    require(type(n) is int and n >= 2 and type(m["prefill"]) is int and m["prefill"] == PLAIN_LIMIT,
-            "invalid prompt count or plain eager limit")
-    require(m["split"] in ("pilot", "sealed"), "unknown split")
+            all(map(is_digest, binaries.values())), "invalid replay or server identity")
+    require(type(m["prefill"]) is int and m["prefill"] == PLAIN_LIMIT, "invalid plain eager limit")
+    require(m["split"] in ("pilot", "sealed", "long-dev"), "unknown split")
+    if m["split"] == "long-dev":
+        require(m["tasks"] == {} and m["power"] is None and
+                all(map(is_digest, (m["pilot_sha256"], m["calibration_manifest_sha256"],
+                                    m["calibration"]["sha256"]))), "invalid long development plan")
+        expected = long_layout()
+    else:
+        n = m["per_stratum"]
+        require(type(n) is int and n >= 2, "invalid prompt count")
+        expected = {f"{s}-{i:04d}": (s, p, r) for s in STRATA for i, (p, r) in enumerate(layout(n))}
     if m["split"] == "sealed":
         require(n >= 32 and n * 8 >= m["power"]["prompts"] and
                 len(m["tasks"]) >= m["power"]["tasks"] and
@@ -209,20 +233,21 @@ def manifest(root):
         x = m["calibration"][key]
         require(type(x) in (float, int) and math.isfinite(x) and x >= 0 and
                 (m["split"] == "pilot" or x > 0), f"invalid {key}")
-    require(len(m["prompts"]) == len(STRATA) * n, "incomplete strata")
+    require(m["prompts"].keys() == expected.keys(), "incomplete strata")
     seen, sources = set(), set()
-    for stratum in STRATA:
-        for i, (p, r) in enumerate(layout(n)):
-            case = m["prompts"][f"{stratum}-{i:04d}"]
-            require(case["stratum"] == stratum and case["rows"] == r, "wrong stratum or rows")
-            validate_ids(case["prompt"], p, VOCAB)
-            validate_ids(case["forced"], r - 1 if stratum.endswith("independent") else 0, VOCAB)
-            key = tuple(case["prompt"])
-            require(key not in seen, "duplicate prompt")
-            seen.add(key)
-            require(not sources.intersection(case["fingerprints"]), "duplicate source")
-            sources.update(case["fingerprints"])
-    return m, digest(encoded(m))
+    for name, (stratum, p, r) in expected.items():
+        case = m["prompts"][name]
+        require(case["stratum"] == stratum and case["rows"] == r, "wrong stratum or rows")
+        if m["split"] == "long-dev":
+            require(case["subset"] == name.split("-")[1] and case["fingerprints"] and
+                    is_digest(case.get("truth_sha256")), "invalid long development case")
+        validate_ids(case["prompt"], p, VOCAB)
+        validate_ids(case["forced"], r - 1 if stratum.endswith("independent") else 0, VOCAB)
+        key = tuple(case["prompt"])
+        require(key not in seen, "duplicate prompt")
+        seen.add(key)
+        require(not sources.intersection(case["fingerprints"]), "duplicate source")
+        sources.update(case["fingerprints"])
 
 
 def arm_levers(arm, split):

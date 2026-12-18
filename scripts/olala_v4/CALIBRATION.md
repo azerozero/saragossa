@@ -94,6 +94,41 @@ python -I -B judge_v4.py "$P" "$PT" "$PE" "$PX" "$REPORT" --calibration "$CAL/ca
 Include both `--calibration "$CAL/calibration.json"` and `--exclude "$CAL"`
 when building a powered hold-out. A sealed judge always uses its manifest.
 
+## Long-context paired variance
+
+Use the fresh short pilot corpus `$P`, its calibrated judge report `$REPORT`,
+its paired `$DOWNSTREAM` report, and the same replay executable `$R`.
+Run these steps sequentially under the campaign lock. Use a fresh directory
+`$L` outside the checkout. The builder reads the frozen calibration plan
+and verifies the sample checksums. It selects only the eight independent
+documents in the table above. No new documents are drawn.
+
+```sh
+python -I -B long_dev_v4.py "$CAL" "$P" "$L/corpus"
+python -I -B export_v4.py "$L/corpus" "$L/T"
+python -I -B replay_v4.py "$L/corpus" "$L/T" "$R" E "$L/E"
+python -I -B replay_v4.py "$L/corpus" "$L/T" "$R" X "$L/X"
+python -I -B judge_v4.py "$L/corpus" "$L/T" "$L/E" "$L/X" "$L/kl.json"
+python -I -B power_v4.py "$P" "$REPORT" "$DOWNSTREAM" "$L/power.json" \
+  --long-dev "$L/corpus" "$L/kl.json" --min-paired-sd .005 --delta .0002 \
+  --min-absolute-sd .005 --absolute .002 --min-discordance .05 --loss 0
+```
+
+The samples retain T hashes and scalar observations. Re-export the
+2,816 full-vocabulary rows. Each regenerated f32 shard must match the
+original T hash before publication or reuse. Allow about 4.8 GiB for T,
+E and X together. A long run accepts only E/X, has no downstream tasks
+and produces no KL verdict. Its prompts contributed to the calibration.
+Excluding the parent calibration also excludes every long prompt.
+
+`long_dev.paired_sd` is the sample standard deviation (divisor 7) of the
+eight within-prompt differences, mean KL(T ‖ X) minus mean KL(T ‖ E).
+Each prompt has one vote. `absolute_sd` uses the eight X means. Treat both
+as noisy development estimates. The power command above uses the largest
+of each short SD, long SD and planning floor. It keeps the stated effect
+assumptions and records the two estimates and input hashes. Check the
+resulting prompt and task counts before freezing the design.
+
 ## Export the fork control
 
 The original server goldens retain only the top 20 log probabilities.

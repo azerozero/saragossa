@@ -7,6 +7,7 @@ gates first. Only the graded answer and tool calls are retained.
 """
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 import http.client
 from pathlib import Path
@@ -48,12 +49,26 @@ def task(kind, rng):
             "parameters": {"type": "object", "properties": properties,
                            "required": list(properties), "additionalProperties": False}}}]
         answer = {"name": "reserve", "arguments": {"item": item, "quantity": count}}
-    request = dict(model="olala", messages=[{"role": "user", "content": text}],
-                   temperature=0, max_tokens=128, stream=False,
-                   chat_template_kwargs={"enable_thinking": False})
+    # Closing analysis alone did not prevent explanations in visible output.
+    # Specify the answer form without giving the model a worked example.
+    messages = []
+    if not tools:
+        form = ("exactly eight uppercase hexadecimal characters" if kind == "extraction"
+                else "one decimal integer")
+        messages.append(dict(role="developer", content=(
+            f"Your entire response must be {form}. Omit labels, calculations, explanations "
+            "and formatting. End the turn immediately after the value.")))
+    messages.append(dict(role="user", content=text))
+    request = dict(model="olala", messages=messages, temperature=0, seed=0,
+                   max_tokens=128, stream=False, chat_template_kwargs={"reasoning_effort": "none"})
     if tools:
         request["tools"] = tools
     return dict(kind=kind, request=request, answer=answer)
+
+
+def task_key(request):
+    """Keep earlier pilots excluded across changes to the generation envelope."""
+    return digest(encoded([m for m in request["messages"] if m["role"] == "user"]))
 
 
 def make_tasks(n, seed, excluded):
@@ -65,8 +80,8 @@ def make_tasks(n, seed, excluded):
         kind = KINDS[i % 4]
         for _ in range(1000):
             t = task(kind, rng)
-            key = digest(encoded(t["request"]))
-            if key not in seen:
+            key = task_key(t["request"])
+            if key not in seen and digest(encoded(t["request"])) not in seen:
                 seen.add(key)
                 tasks[f"{kind}-{i // 4:05d}"] = t
                 break
@@ -161,13 +176,21 @@ def evaluate(tasks, results):
     require(set(groups) == set(KINDS) and len({groups.count(k) for k in KINDS}) == 1,
             "incomplete downstream strata")
     (e, x, loss, discordance), upper = bootstrap(sample, groups)
-    return dict(tasks=scores, accuracy_E=e, accuracy_X=x, loss=loss, loss_ub95=upper[2],
+    by_kind = {}
+    for kind in KINDS:
+        names = [name for name, t in tasks.items() if t["kind"] == kind]
+        by_kind[kind] = {
+            arm: dict(correct=sum(scores[name][arm] for name in names),
+                      finishes=dict(Counter(results[arm][name]["finish"] for name in names)))
+            for arm in ("E", "X")}
+    return dict(tasks=scores, by_kind=by_kind, accuracy_E=e, accuracy_X=x, loss=loss, loss_ub95=upper[2],
                 discordance=discordance, downstream_pass=upper[2] <= LOSS,
                 draws=DRAWS, bootstrap_seed=BOOT_SEED)
 
 
 def run(args):
     m, key = manifest(args.corpus)
+    require(m["split"] in ("pilot", "sealed"), "no downstream tasks for long development")
     require(sha(args.binary) == m["binaries"]["serve"], "wrong server binary")
     sealed = m["split"] == "sealed"
     if sealed:

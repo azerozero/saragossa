@@ -506,12 +506,13 @@ reinterpreted as u64 in two's complement; absent or null defaults to `0`),
 `stop` and `max_tokens` / `max_completion_tokens`. Unseeded sampling stays
 reproducible.
 
-- `chat_template_kwargs`: only `{"enable_thinking": false}` is accepted, by
-  Qwen ChatML and Gemma 4. Native rendering disables thinking; Qwen inserts an
-  empty `<think>` block. `true` is refused (HTTP 400): native rendering does not
-  reproduce the checkpoint template with thinking on.
-  Flint and Gemma 3 have no switch and refuse any explicit value. Any other
-  key is refused rather than silently ignored.
+- Qwen ChatML, Gemma 4 and Olala accept `{"enable_thinking": false}` in
+  `chat_template_kwargs`. Qwen inserts an empty `<think>` block. Olala also
+  accepts `{"reasoning_effort": "none"}` in its place. Either form closes
+  Olala's analysis channel in the prompt. Only `final` text appears in
+  `message.content`. Analysis and tool calls use `reasoning_content` and
+  `tool_calls` respectively. The server rejects `true`, mixed switches and
+  unknown keys. Flint and Gemma 3 refuse any explicit switch.
 - `stream_options: {"include_usage": true}`: like the OpenAI API, a final
   chunk with `"choices": []` and `usage` precedes `data: [DONE]`; all preceding
   chunks carry `"usage": null`. Null or empty options are tolerated, including

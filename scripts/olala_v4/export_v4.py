@@ -211,6 +211,8 @@ def read_shard(folder, case, manifest_sha, bound, vocab, truth_ids=None):
                 f"{folder}: invalid greedy continuation")
     else:
         require(ids[len(prompt):] == case["forced"], f"{folder}: wrong independent text")
+        if "truth_sha256" in case:
+            require(meta["sha256"] == case["truth_sha256"], f"{folder}: T differs from calibration")
     return ids, logits, meta
 
 

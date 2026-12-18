@@ -779,7 +779,7 @@ impl ServeState {
             .iter()
             .map(|tool| tool.json.clone())
             .collect();
-        let effort = (request.enable_thinking()? == Some(false)).then_some("none");
+        let effort = request.olala_reasoning_effort()?;
         let options = GenerationOptions {
             stop_token_ids: Vec::new(),
             stop_sequences: Vec::new(),

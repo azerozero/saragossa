@@ -6,6 +6,7 @@
 FORK/<case>/fork-tf-logits.f32 uses the same little-endian f32 format
 and .json keys as Metal, source "llama.cpp", compute_dtype "bf16".
 Controls are descriptive only. Both are required for a sealed report.
+Long development reports estimate prompt-level variance without a gate verdict.
 Pilot ablations use their actual name throughout the report, including K_X1
 etc. Only X can supply the E/X observations used by power_v4.
 """
@@ -143,7 +144,8 @@ def write_report(path, report, force):
         return
     if path.exists():
         previous = unseal(path)
-        require("kl_pass" in previous and "prompts" in previous, f"not a judge report: {path}")
+        require(("kl_pass" in previous or "long_dev" in previous) and "prompts" in previous,
+                f"not a judge report: {path}")
     # Finish validation and stage both files before replacing either one.
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         staged = Path(tmp) / "report"
@@ -161,7 +163,7 @@ def judge(args):
     if getattr(args, "calibration", None):
         from build_v4 import read_calibration
 
-        require(not sealed, "cannot override sealed calibration")
+        require(m["split"] == "pilot", "cannot override sealed or long development calibration")
         calibration, _ = read_calibration(args.calibration, m)
         m = dict(m, calibration=calibration)
     complete = bool(args.upstream and args.fork)
@@ -190,9 +192,19 @@ def judge(args):
                                                   *params, "bf16", {"source": "llama.cpp"})
             hashes["fork"] = control["sha256"]
         result = measure(truth, arrays, m["calibration"], candidate)
+        if m["split"] == "long-dev":
+            del result["mean_pass"], result["p99_pass"]
+            result.update(prompt_tokens=len(case["prompt"]), rows=case["rows"],
+                          excess=result["X"]["mean"] - result["E"]["mean"])
         prompts[name] = dict(result, stratum=case["stratum"], ids_sha256=meta["ids_sha256"],
                              sha256=hashes, dispatches=dispatches)
-    report = gates(prompts, candidate)
+    if m["split"] == "long-dev":
+        from power_v4 import prompt_stats
+
+        # These prompts contributed to calibration. Never issue a gate verdict on them.
+        report = dict(long_dev=prompt_stats(prompts))
+    else:
+        report = gates(prompts, candidate)
     if candidate in DEV_ARMS:
         report.update(candidate_arm=candidate, candidate_levers=fast)
         if candidate in PRECISE_ARMS:

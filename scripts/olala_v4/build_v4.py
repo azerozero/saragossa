@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (ARMS, CHUNK, DOMAINS, MODEL, PINS, PLAIN_LIMIT, REVISION, STRATA, VOCAB,
                     arm_env, digest, encoded, ids_bytes, layout, manifest, parse, protocol,
                     require, resolved_levers, seal, sha, torch_prefill, unseal, validate_ids)
-from downstream_v4 import make_tasks
+from downstream_v4 import make_tasks, task_key
 from power_v4 import design
 
 V3_SHA = "866b872646d6c04269967c273cd6310158a613db1fafafb94519828515323b7c"
@@ -69,7 +69,7 @@ def exclusions(v3, previous, tokenizer):
         for case in m["prompts"].values():
             used.update(case["fingerprints"])
             ids.add(tuple(case["prompt"]))
-        tasks.update(digest(encoded(t["request"])) for t in m["tasks"].values())
+        tasks.update(task_key(t["request"]) for t in m["tasks"].values())
     return ids, used, tasks
 
 
@@ -190,6 +190,12 @@ def freeze(args):
         n, tasks = power["prompts"] // len(STRATA), power["tasks"]
         calibration, cal_key = read_calibration(args.calibration, pilot)
         require(any(k == cal_key for _, k in previous), "missing --exclude for the calibration manifest")
+        if "long_dev" in power:
+            long = power["long_dev"]
+            require(long["calibration_manifest_sha256"] == cal_key and
+                    long["calibration_sha256"] == calibration["sha256"] and
+                    power["paired_sd"] >= long["paired_sd"] and power["absolute_sd"] >= long["absolute_sd"],
+                    "power used a different calibration or ignored long development variance")
     tokenizer = Tokenizer.from_file(str(args.model / "tokenizer.json"))
     ids, used, prior_tasks = exclusions(args.v3, [m for m, _ in previous], tokenizer)
     sources_sha = sha(args.sources)
