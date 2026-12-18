@@ -10,23 +10,72 @@ use std::sync::{
 use std::time::{Instant, SystemTime};
 
 static STORE: OnceLock<Store> = OnceLock::new();
+
+#[derive(Default)]
+struct Scope {
+    session: String,
+    prefix: Vec<usize>,
+}
+
 thread_local! {
-    static SESSION: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static SESSION: std::cell::RefCell<Scope> = const {
+        std::cell::RefCell::new(Scope { session: String::new(), prefix: Vec::new() })
+    };
 }
 
 /// Isolates a request's persistent snapshots by session hash.
 pub struct PrefixDiskSession {
-    previous: String,
+    previous: Scope,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl PrefixDiskSession {
     /// Enters the session; no network value is used as a path.
     pub fn enter(session: Option<&str>) -> Self {
-        let hash = storage::digest(session.unwrap_or_default().as_bytes());
+        Self::enter_with_prefix(session, &[])
+    }
+
+    /// Authorizes exactly the independently rendered system/tool prefix for
+    /// this request. A shared store rejects every other snapshot, including
+    /// calls on threads without a guard. Ordinary stores ignore the prefix.
+    pub fn enter_with_prefix(session: Option<&str>, prefix: &[usize]) -> Self {
+        let scope = Scope {
+            session: storage::digest(session.unwrap_or_default().as_bytes()),
+            prefix: if Self::sharing() {
+                prefix.to_vec()
+            } else {
+                Vec::new()
+            },
+        };
         Self {
-            previous: SESSION.replace(hash),
+            previous: SESSION.replace(scope),
             _thread: std::marker::PhantomData,
         }
+    }
+
+    /// Whether this process was configured for system/tool snapshots only.
+    pub fn sharing() -> bool {
+        store().is_some_and(|store| store.shared_namespace.is_some())
+    }
+
+    /// Exact authorized boundary in this prompt, or zero for a private prompt.
+    pub fn shared_boundary(prompt: &[usize]) -> usize {
+        SESSION.with(|scope| {
+            let scope = scope.borrow();
+            if prompt.starts_with(&scope.prefix) {
+                scope.prefix.len()
+            } else {
+                0
+            }
+        })
+    }
+
+    pub(crate) fn split(prompt: &[usize]) -> Option<usize> {
+        let boundary = Self::shared_boundary(prompt);
+        (boundary > 0 && boundary < prompt.len()).then_some(boundary)
+    }
+
+    pub(crate) fn allows(prompt: &[usize]) -> bool {
+        !Self::sharing() || (!prompt.is_empty() && Self::shared_boundary(prompt) == prompt.len())
     }
 }
 impl Drop for PrefixDiskSession {
@@ -41,7 +90,27 @@ impl Drop for PrefixDiskSession {
 /// # Errors
 /// Rejects a zero budget, a shared directory or a second initialization.
 pub fn configure_prefix_disk_cache(root: &Path, budget: u64, priority_tokens: usize) -> Result<()> {
-    let store = Store::open(root, budget, priority_tokens)?;
+    configure_serve_prefix_disk_cache(root, budget, priority_tokens, MemoryGuard::serve(), None)
+}
+
+/// Installs one store for all engines, with their shared allocation guard.
+/// A namespace must be a server-derived digest bound to the tenant. When
+/// present, only prefixes authorized by [`PrefixDiskSession::enter_with_prefix`]
+/// can be read or published, even by implicit decoder snapshot hooks.
+///
+/// # Errors
+/// Rejects invalid storage settings or a second initialization.
+pub fn configure_serve_prefix_disk_cache(
+    root: &Path,
+    budget: u64,
+    priority_tokens: usize,
+    memory_guard: MemoryGuard,
+    shared_namespace: Option<[u8; 32]>,
+) -> Result<()> {
+    let mut store = Store::open(root, budget, priority_tokens)?;
+    store.memory_guard = memory_guard;
+    store.shared_namespace =
+        shared_namespace.map(|digest| format!("shared-v1:{}", crate::hex(digest)));
     STORE
         .set(store)
         .map_err(|_| invalid("SSD cache already initialized"))
@@ -73,7 +142,9 @@ pub(super) fn store() -> Option<&'static Store> {
     STORE.get()
 }
 pub(super) fn session() -> String {
-    SESSION.with(|session| session.borrow().clone())
+    store()
+        .and_then(|store| store.shared_namespace.clone())
+        .unwrap_or_else(|| SESSION.with(|scope| scope.borrow().session.clone()))
 }
 
 pub(super) struct Payload {
@@ -153,6 +224,7 @@ struct Entry {
 }
 pub(super) struct Store {
     pub(super) root: PathBuf,
+    shared_namespace: Option<String>,
     pub(super) budget: u64,
     priority_tokens: usize,
     staging_limit: u64,
@@ -318,6 +390,7 @@ impl Store {
         )?;
         Ok(Self {
             root,
+            shared_namespace: None,
             budget,
             priority_tokens,
             staging_limit,
@@ -460,6 +533,17 @@ impl Store {
             .entries
             .iter()
             .position(|entry| entry.path == request.root)?;
+        // The serialized rows and the decoded allocation can overlap. Reserve
+        // both before reading blobs, against the other engines' allocations.
+        // Pressure is transient and must never invalidate a healthy entry.
+        let bytes = disk.entries[index].bytes.saturating_mul(2);
+        let _memory = match self.memory_guard.reserve_allocation(bytes) {
+            Ok(memory) => memory,
+            Err(error) => {
+                eprintln!("prefix_ssd read_deferred: {error}");
+                return None;
+            }
+        };
         let start = Instant::now();
         let result = tree_bytes(&request.root).and_then(|bytes| {
             if bytes > self.budget {

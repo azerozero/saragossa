@@ -3374,6 +3374,13 @@ impl CausalDecoder {
         // NOTE: the ceiling comes before any GPU computation, including the prefill of
         // the aligned anchor and the extension of a prefix cache entry.
         self.ensure_prompt_within_prefill_cap(prompt.len())?;
+        if let Some(boundary) = PrefixDiskSession::split(prompt) {
+            let (cache, final_state, reused) =
+                self.prefill_cache_state_snapshot_mode(&prompt[..boundary], mode)?;
+            let mut state = CausalDecoderPromptState::new(cache, final_state);
+            self.extend_prompt_state(&mut state, &prompt[boundary..])?;
+            return Ok((state.cache, state.final_state, reused));
+        }
         let snapshot = self.snapshot_request(prompt, mode)?;
         if super::persistent_prefix_enabled() && prefix_cache_enabled() {
             if let Some(((cache, final_state), reused)) = self.prefix_cache_get(prompt)? {
@@ -3464,6 +3471,25 @@ impl CausalDecoder {
         prompt: &[usize],
         on_final_state: &mut dyn FnMut(&Tensor) -> Result<bool>,
     ) -> Result<(CausalDecoderCache, Tensor, LayerKvCache, usize)> {
+        if let Some(boundary) = PrefixDiskSession::split(prompt) {
+            self.ensure_prompt_within_prefill_cap(prompt.len())?;
+            // Only the final row of the complete request may emit a token.
+            let (cache, last, history, reused) = self
+                .prefill_cache_state_with_mtp_history_split(
+                    &prompt[..boundary],
+                    &mut |_| Ok(true),
+                    false,
+                )?;
+            let (cache, last, history, _) = self.extend_mtp_entry(
+                (cache, last),
+                history,
+                None,
+                prompt,
+                boundary,
+                on_final_state,
+            )?;
+            return Ok((cache, last, history, reused));
+        }
         self.prefill_cache_state_with_mtp_history_split(prompt, on_final_state, true)
     }
 
@@ -4278,18 +4304,20 @@ impl CausalDecoder {
         keep_rows: usize,
         drafter: Option<&DFlashDraft>,
     ) -> Result<(CausalDecoderCache, Tensor, Arc<Tensor>, usize)> {
+        let shared = PrefixDiskSession::split(prompt);
+        let snapshot_prompt = &prompt[..shared.unwrap_or(prompt.len())];
         let snapshot = if crate::runtime_flags::state_snapshot_dir().is_some()
             || super::persistent_prefix_enabled()
         {
             self.snapshot_request_dflash(
-                prompt,
+                snapshot_prompt,
                 SnapshotMode::Dflash(format!("{layer_ids:?}:{keep_rows}")),
                 drafter,
             )?
         } else {
             None
         };
-        if super::persistent_prefix_enabled() && prefix_cache_enabled() {
+        if shared.is_none() && super::persistent_prefix_enabled() && prefix_cache_enabled() {
             if let Some(hit) = self.prefix_cache_get_with_captures(prompt, layer_ids, keep_rows)? {
                 let history = self.prefix_cache.lock().ok().and_then(|cache| {
                     cache
@@ -4316,7 +4344,19 @@ impl CausalDecoder {
                 if captures.layer_ids == layer_ids
                     && (!self.dflash_switch_needs_history() || state.history.is_some())
                 {
-                    let pair = (state.cache, state.final_state);
+                    let mut pair = (state.cache, state.final_state);
+                    if let Some(boundary) = shared {
+                        let (captures, _) = self.extend_capture_entry(
+                            &mut pair,
+                            captures,
+                            state.history,
+                            prompt,
+                            boundary,
+                            layer_ids,
+                            keep_rows,
+                        )?;
+                        return Ok((pair.0, pair.1, captures.hidden, captures.from));
+                    }
                     if prefix_cache_enabled() {
                         self.prefix_cache_put(
                             prompt,
@@ -4352,9 +4392,11 @@ impl CausalDecoder {
         // Read once: `dflash_switch_min` rereads the environment at each
         // call, the seed must see the same decision as the prefill.
         let needs_history = self.dflash_switch_needs_history();
-        let anchor = prefix_cache_enabled()
-            .then(|| self.prefix_anchor(prompt.len(), 0))
-            .flatten();
+        let anchor = shared.or_else(|| {
+            prefix_cache_enabled()
+                .then(|| self.prefix_anchor(prompt.len(), 0))
+                .flatten()
+        });
         let head = &prompt[..anchor.unwrap_or(prompt.len())];
         // Seed on GPU during the prefill (like committed MTP): the CPU seed
         // from the normed states of all positions cost +5.7 % of
@@ -4400,6 +4442,15 @@ impl CausalDecoder {
         if prefix_cache_enabled() {
             self.prefix_cache_put(head, &state, mtp_history.as_ref(), Some(&captures))?;
         }
+        if shared.is_some() {
+            self.snapshot_save(
+                &snapshot,
+                &state.0,
+                &state.1,
+                mtp_history.as_ref(),
+                Some(&captures),
+            );
+        }
         if let Some(anchor) = anchor {
             (captures, mtp_history) = self.extend_capture_entry(
                 &mut state,
@@ -4419,13 +4470,15 @@ impl CausalDecoder {
                 started.elapsed().as_millis()
             );
         }
-        self.snapshot_save(
-            &snapshot,
-            &state.0,
-            &state.1,
-            mtp_history.as_ref(),
-            Some(&captures),
-        );
+        if shared.is_none() {
+            self.snapshot_save(
+                &snapshot,
+                &state.0,
+                &state.1,
+                mtp_history.as_ref(),
+                Some(&captures),
+            );
+        }
         Ok((state.0, state.1, captures.hidden, captures.from))
     }
 
@@ -4588,6 +4641,9 @@ impl CausalDecoder {
             Option<PrefixCaptures>,
         )>,
     > {
+        if !PrefixDiskSession::allows(prompt) {
+            return Ok(None);
+        }
         #[cfg(gpu_metal)]
         let cheap_extend = self.prefix_extend_as_cheap_as_cold(prompt.len());
         // An extension only restarts from an aligned entry, followed by at least
@@ -4926,6 +4982,13 @@ impl CausalDecoder {
         captures: Option<&PrefixCaptures>,
         supersede: bool,
     ) -> Result<()> {
+        // A shared disk hit can extend without the decoder's RAM cache. Never
+        // publish a private extension, or re-enable that cache across engines.
+        if PrefixDiskSession::sharing()
+            && (!prefix_cache_enabled() || !PrefixDiskSession::allows(prompt))
+        {
+            return Ok(());
+        }
         let capacity = prefix_cache_capacity()?;
         if capacity == 0 {
             return Ok(());

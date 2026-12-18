@@ -477,6 +477,11 @@ impl CausalDecoder {
         if crate::runtime_flags::state_snapshot_warmup() {
             return Ok(None);
         }
+        if !persistent::PrefixDiskSession::allows(prompt)
+            || (positions.is_some() && persistent::PrefixDiskSession::sharing())
+        {
+            return Ok(None);
+        }
         let Some(root) = persistent::store()
             .map(|store| store.root.as_path())
             .or_else(crate::runtime_flags::state_snapshot_dir)
@@ -753,6 +758,10 @@ impl CausalDecoder {
         let Some(request) = request else {
             return;
         };
+        if persistent::PrefixDiskSession::sharing() && cache.position != request.key.tokens {
+            eprintln!("prefix_ssd refused: state position differs from the authorized boundary");
+            return;
+        }
         if position_digest(cache.vision_positions.as_ref(), cache.position)
             .ok()
             .as_ref()
@@ -902,6 +911,13 @@ impl CausalDecoder {
         let Some(store) = persistent::store() else {
             return Ok(None);
         };
+        if persistent::PrefixDiskSession::sharing() {
+            let length = persistent::PrefixDiskSession::shared_boundary(tokens);
+            if length <= minimum || !length.is_multiple_of(block.max(1)) {
+                return Ok(None);
+            }
+            return Ok(self.snapshot_load(&self.snapshot_request(&tokens[..length], mode)?));
+        }
         for length in store.boundaries(tokens.len(), block, minimum) {
             let request = self.snapshot_request(&tokens[..length], mode.clone())?;
             if let Some(state) = self.snapshot_load(&request) {

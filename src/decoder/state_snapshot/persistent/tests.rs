@@ -574,6 +574,159 @@ fn process_restart_uses_persistent_hooks() {
     process_oracle(false);
 }
 
+fn shared_phase(phase: &str) -> PathBuf {
+    let root = PathBuf::from(std::env::var_os("SSD_TEST_ROOT").unwrap());
+    crate::runtime_flags::disable_shared_model_caches();
+    if phase != "baseline" {
+        configure_serve_prefix_disk_cache(
+            &root.join("cache"),
+            64 << 20,
+            0,
+            MemoryGuard::serve(),
+            Some([7; 32]),
+        )
+        .unwrap();
+    }
+    root
+}
+
+#[cfg(gpu_metal)]
+#[test]
+#[ignore = "requires a Metal device and the GPU lock, synthetic MTP weights"]
+fn shared_ssd_metal_mtp_matches_cold_after_restart() {
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::shared_ssd_metal_mtp_matches_cold_after_restart";
+    let Ok(phase) = std::env::var("SSD_TEST_PHASE") else {
+        return run_phases(NAME, true, &["baseline", "publish", "restart"]);
+    };
+    let root = shared_phase(&phase);
+    let (model, mut prompt) = crate::decoder::tests::mtp_seed_synthetic_model().unwrap();
+    let model =
+        model.with_snapshot_sources(SnapshotSources::capture([root.join("weights").as_path()]));
+    let prefix = 1024;
+    prompt.extend((0..100).map(|i| (i * 13 + 5) % 97));
+    let generate = |session: &str| {
+        let _scope = PrefixDiskSession::enter_with_prefix(Some(session), &prompt[..prefix]);
+        crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || {
+            model.generate_greedy_mtp_batched_with_options(
+                &prompt,
+                24,
+                &GenerationOptions::default(),
+                2,
+            )
+        })
+        .unwrap()
+    };
+    let output = generate(if phase == "publish" { "A" } else { "B" });
+    assert_eq!(output.tokens.len(), 24);
+    assert_eq!(
+        output.stats.reused_prefix_tokens,
+        if phase == "restart" { prefix } else { 0 }
+    );
+    let oracle = root.join("cold.json");
+    if phase == "baseline" {
+        fs::write(oracle, serde_json::to_vec(&output.tokens).unwrap()).unwrap();
+    } else {
+        let expected: Vec<usize> = serde_json::from_slice(&fs::read(oracle).unwrap()).unwrap();
+        assert_eq!(output.tokens, expected);
+        wait(store().unwrap());
+        if phase == "publish" {
+            let warm = generate("B");
+            assert_eq!(warm.stats.reused_prefix_tokens, prefix);
+            assert_eq!(warm.tokens, expected);
+        }
+    }
+}
+
+#[test]
+fn shared_ssd_covers_only_the_authorized_tokens() {
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::shared_ssd_covers_only_the_authorized_tokens";
+    let Ok(phase) = std::env::var("SSD_TEST_PHASE") else {
+        return run_phases(NAME, false, &["baseline", "cold", "restart"]);
+    };
+    let root = shared_phase(&phase);
+    let mut model = CausalDecoder::from_tensors(
+        crate::decoder::tests::test_weights(),
+        CausalDecoderConfig::default(),
+    )
+    .unwrap();
+    super::super::tests::with_tiny_mtp(&mut model).unwrap();
+    let model =
+        model.with_snapshot_sources(SnapshotSources::capture([root.join("weights").as_path()]));
+    let prefix = [0, 1, 2, 0];
+    let prompt = [0, 1, 2, 0, 2, 1];
+    let _scope = PrefixDiskSession::enter_with_prefix(Some(&phase), &prefix);
+    if phase != "baseline" {
+        let allowed = |tokens: &[usize]| {
+            model
+                .snapshot_request(tokens, SnapshotMode::Ar)
+                .unwrap()
+                .is_some()
+        };
+        for private in [&prompt[..], &prefix[..3], &[0, 1, 2, 1]] {
+            assert!(!allowed(private));
+        }
+        {
+            let _nested = PrefixDiskSession::enter(None);
+            assert!(!allowed(&prefix));
+        }
+        assert!(allowed(&prefix));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(!allowed(&prefix));
+                let other = [0, 1, 2, 1];
+                let _guard = PrefixDiskSession::enter_with_prefix(Some("other"), &other);
+                assert!(allowed(&other));
+                assert!(!allowed(&prefix));
+            });
+        });
+        assert!(allowed(&prefix));
+    }
+    let mut calls = 0;
+    let (cache, last, history, reused) = model
+        .prefill_cache_state_with_mtp_history(&prompt, &mut |_| {
+            calls += 1;
+            Ok(true)
+        })
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(reused, if phase == "restart" { prefix.len() } else { 0 });
+    let bytes = mtp_state_bytes(&cache, &last, &history);
+    if phase == "baseline" {
+        fs::write(root.join("oracle"), bytes).unwrap();
+    } else {
+        assert_eq!(bytes, fs::read(root.join("oracle")).unwrap());
+        wait(store().unwrap());
+    }
+    #[cfg(feature = "devtools")]
+    {
+        super::super::HITS.set(0);
+        let (_, last, hidden, from) = model
+            .prefill_cache_state_with_layer_capture_cached(&prompt, &[0], 4, None)
+            .unwrap();
+        assert_eq!(from, 2);
+        let bits: Vec<u8> = hidden
+            .data()
+            .iter()
+            .chain(last.data())
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        assert_eq!(super::super::HITS.get(), usize::from(phase == "restart"));
+        if phase == "baseline" {
+            fs::write(root.join("captures"), bits).unwrap();
+        } else {
+            assert_eq!(bits, fs::read(root.join("captures")).unwrap());
+            wait(store().unwrap());
+        }
+    }
+    if let Some(store) = store() {
+        let disk = store.disk.lock().unwrap();
+        assert!(!disk.entries.is_empty());
+        assert!(disk.entries.iter().all(|entry| entry.tokens == prefix.len()));
+    }
+}
+
 #[test]
 #[cfg(feature = "devtools")]
 fn process_restart_dflash_preserves_captures() {
@@ -838,6 +991,30 @@ fn staging_limits_and_memory_guard_refuse_before_copy() {
     assert!(store.admit_staging(&request, disk, ram).is_err());
     assert!(!request.root.exists());
     assert!(!store.busy.load(Ordering::Acquire));
+}
+
+#[test]
+fn shared_guard_defers_reads_without_evicting_the_entry() {
+    let root = private_dir();
+    let mut store = Store::open(root.path(), 1 << 20, 0).unwrap();
+    let (model, request, state) = fixture(&store, 1);
+    publish(&store, &request, payload(&model, &request, &state));
+    let guard = MemoryGuard::from_limits(
+        true,
+        crate::memory_guard::MemoryLimits {
+            static_cap: Some(1 << 20),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        Arc::new(|| Some(0)),
+    );
+    store.memory_guard = guard.clone();
+    let engine = guard.reserve_allocation(1 << 20).unwrap();
+    assert!(store.read(&model, &request).is_none());
+    assert!(request.root.exists());
+    drop(engine);
+    assert!(store.read(&model, &request).is_some());
 }
 
 #[test]
