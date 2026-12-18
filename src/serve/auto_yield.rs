@@ -87,7 +87,13 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Publishes the configured share (launch, SIGHUP); while yielding, the low share stays.
+/// Read both values under the same lock as the yield controller.
+pub(super) fn shares() -> (u8, u8) {
+    let state = lock();
+    (state.configured, saragossa::gpu_share())
+}
+
+/// Publishes the configured share (launch, SIGHUP, menu); while yielding, the low share stays.
 pub(super) fn set_configured(share: u8) {
     let mut state = lock();
     state.configured = share;

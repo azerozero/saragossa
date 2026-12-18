@@ -57,6 +57,10 @@
 //! repeated or non-numeric `Content-Length`, the ambiguous framing answers 400.
 
 #[cfg(feature = "serve")]
+mod admin;
+#[cfg(feature = "serve")]
+mod admin_protocol;
+#[cfg(feature = "serve")]
 mod anthropic;
 #[cfg(feature = "serve")]
 mod args;
@@ -183,6 +187,9 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     #[cfg(unix)]
     relay::configure(&mut raw_args, &profile.serve).map_err(boxed_error)?;
     let mut args = ServeArgs::parse_with(&profile, raw_args.clone()).map_err(boxed_error)?;
+    let admin_profile = args
+        .admin
+        .then(|| admin::profile_name(config_path.as_deref()));
     // Without a profile, SIGHUP keeps its default effect (process exit).
     if config_path.is_some() {
         reload::watch(config_path, sets, raw_args, profile);
@@ -259,7 +266,8 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             .map_err(boxed_error)?;
         http::serve_tcp(&addr, api_key, &mut state, args.read_timeout).map_err(boxed_error)
     } else {
-        http::serve_unix(&args.socket, &mut state, args.read_timeout).map_err(boxed_error)
+        http::serve_unix(&args.socket, &mut state, args.read_timeout, admin_profile)
+            .map_err(boxed_error)
     }
 }
 

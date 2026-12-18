@@ -1,0 +1,298 @@
+//! AppKit stays on the main thread. The worker does all socket and process I/O.
+
+use std::cell::{Cell, RefCell};
+use std::io;
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::ProtocolObject;
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
+    NSVariableStatusItemLength,
+};
+use objc2_foundation::{
+    ns_string, MainThreadMarker, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
+    NSString, NSTimer,
+};
+
+use crate::supervisor::{Action, Supervisor, View, PROFILES, SHARES};
+
+struct MenuState {
+    commands: Sender<Action>,
+    replies: Receiver<View>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    pending: Cell<usize>,
+    open: Cell<bool>,
+    view: RefCell<View>,
+    headline: Retained<NSMenuItem>,
+    detail: Retained<NSMenuItem>,
+    actions: RefCell<Vec<(Retained<NSMenuItem>, Action)>>,
+}
+
+define_class!(
+    // SAFETY: NSObject permits subclassing and all AppKit references remain on the main thread.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = MenuState]
+    struct Delegate;
+
+    // SAFETY: NSObjectProtocol has no additional requirements.
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    // SAFETY: AppKit calls these NSMenuDelegate methods on the main thread with a live menu.
+    unsafe impl NSMenuDelegate for Delegate {
+        #[unsafe(method(menuWillOpen:))]
+        fn opened(&self, _: &NSMenu) {
+            self.ivars().open.set(true);
+            self.request(Action::Refresh);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn closed(&self, _: &NSMenu) {
+            self.ivars().open.set(false);
+            if self.ivars().pending.get() == 0 {
+                self.schedule(self.ivars().view.borrow().interval(false));
+            }
+        }
+    }
+
+    impl Delegate {
+        #[unsafe(method(selectAction:))]
+        fn select(&self, sender: &NSMenuItem) {
+            let action = self.ivars().actions.borrow().get(sender.tag() as usize).map(|(_, action)| *action);
+            if let Some(action) = action {
+                self.request(action);
+            }
+        }
+
+        #[unsafe(method(tick:))]
+        fn tick(&self, _: &NSTimer) {
+            let state = self.ivars();
+            if state.pending.get() == 0 {
+                self.request(Action::Refresh);
+                return;
+            }
+            while state.pending.get() != 0 {
+                match state.replies.try_recv() {
+                    Ok(view) => {
+                        state.pending.set(state.pending.get() - 1);
+                        state.view.replace(view);
+                    }
+                    Err(TryRecvError::Empty) => {
+                        self.schedule(0.05);
+                        return;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        state.headline.setTitle(ns_string!("Server worker unavailable"));
+                        return;
+                    }
+                }
+            }
+            let view = state.view.borrow();
+            self.render(&view);
+            self.schedule(view.interval(state.open.get()));
+        }
+    }
+);
+
+impl Delegate {
+    fn request(&self, action: Action) {
+        let state = self.ivars();
+        if action == Action::Refresh && state.pending.get() != 0 {
+            return;
+        }
+        if state.commands.send(action).is_ok() {
+            state.pending.set(state.pending.get() + 1);
+            // Wait briefly for this exchange only. No UI wakeups between polls.
+            self.schedule(0.03);
+        }
+    }
+
+    fn schedule(&self, seconds: f64) {
+        if let Some(timer) = self.ivars().timer.take() {
+            timer.invalidate();
+        }
+        // SAFETY: the one-shot timer retains this delegate and calls tick: with a live
+        // NSTimer on the main loop, including while AppKit is tracking the menu.
+        let timer = unsafe {
+            let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                seconds,
+                self,
+                sel!(tick:),
+                None,
+                false,
+            );
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+            timer
+        };
+        self.ivars().timer.replace(Some(timer));
+    }
+
+    fn item(&self, menu: &NSMenu, title: &str, action: Action) {
+        let item = NSMenuItem::new(self.mtm());
+        item.setTitle(&NSString::from_str(title));
+        let mut actions = self.ivars().actions.borrow_mut();
+        item.setTag(actions.len() as isize);
+        // SAFETY: the delegate outlives the menu and selectAction: accepts a menu item.
+        unsafe {
+            item.setTarget(Some(self));
+            item.setAction(Some(sel!(selectAction:)));
+        }
+        menu.addItem(&item);
+        actions.push((item, action));
+    }
+
+    fn submenu(&self, menu: &NSMenu, title: &str) -> Retained<NSMenu> {
+        let parent = NSMenuItem::new(self.mtm());
+        let child = NSMenu::new(self.mtm());
+        child.setAutoenablesItems(false);
+        parent.setTitle(&NSString::from_str(title));
+        parent.setSubmenu(Some(&child));
+        menu.addItem(&parent);
+        child
+    }
+
+    fn install(&self, menu: &NSMenu, app: &NSApplication) {
+        let mtm = self.mtm();
+        menu.setAutoenablesItems(false);
+        menu.setDelegate(Some(ProtocolObject::from_ref(self)));
+        for row in [&self.ivars().headline, &self.ivars().detail] {
+            row.setEnabled(false);
+            menu.addItem(row);
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let gpu = self.submenu(menu, "GPU Share");
+        for share in SHARES {
+            self.item(&gpu, &format!("{share}%"), Action::Share(share));
+        }
+        let profile = self.submenu(menu, "Profile (Restart)");
+        for preset in PROFILES {
+            self.item(&profile, preset, Action::Profile(preset));
+        }
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        self.item(menu, "Start", Action::Start);
+        self.item(menu, "Stop", Action::Stop);
+        self.item(menu, "Restart", Action::Restart);
+        self.item(menu, "Open Configuration…", Action::OpenConfig);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let quit = NSMenuItem::new(mtm);
+        quit.setTitle(ns_string!("Quit Saragossa Menu"));
+        quit.setKeyEquivalent(ns_string!("q"));
+        // SAFETY: the shared application lives for the process and implements terminate:.
+        unsafe {
+            quit.setTarget(Some(app));
+            quit.setAction(Some(sel!(terminate:)));
+        }
+        menu.addItem(&quit);
+        self.render(&View::default());
+        self.request(Action::Refresh);
+    }
+
+    fn render(&self, view: &View) {
+        let status = view.status.as_ref();
+        let (headline, detail) = if let Some(s) = status {
+            let model = s.loaded_model.as_deref().unwrap_or("No model loaded");
+            let title = match &s.last_generation {
+                Some(last) => {
+                    let rate = last.tok_s.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
+                    let label = if Some(&last.model) == s.loaded_model.as_ref() {
+                        model.to_owned()
+                    } else {
+                        format!("{model} · Last: {}", last.model)
+                    };
+                    format!("{label} · {rate} tok/s · {}", last.badge)
+                }
+                None => model.to_owned(),
+            };
+            let ownership = if view.owned { "" } else { " · Read-only" };
+            (
+                title,
+                format!(
+                    "{} · GPU {}% ({}% effective){ownership}",
+                    s.profile, s.gpu_share.requested, s.gpu_share.effective
+                ),
+            )
+        } else if view.owned {
+            ("Starting serve…".into(), String::new())
+        } else if view.can_start {
+            (
+                "Serve stopped".into(),
+                "Start to load the configuration".into(),
+            )
+        } else {
+            ("Serve unavailable".into(), String::new())
+        };
+        self.ivars()
+            .headline
+            .setTitle(&NSString::from_str(&headline));
+        self.ivars().detail.setTitle(&NSString::from_str(
+            view.message.as_deref().unwrap_or(&detail),
+        ));
+        for (item, action) in self.ivars().actions.borrow().iter() {
+            let (enabled, checked) = match *action {
+                Action::Share(value) => (
+                    view.owned && status.is_some(),
+                    status.is_some_and(|s| s.gpu_share.requested == value),
+                ),
+                Action::Profile(profile) => (
+                    view.owned && status.is_some(),
+                    status.is_some_and(|s| s.profile == profile),
+                ),
+                Action::Start => (view.can_start, false),
+                Action::Stop | Action::Restart => (view.owned, false),
+                Action::OpenConfig => (true, false),
+                Action::Refresh => continue,
+            };
+            item.setEnabled(enabled);
+            item.setState(isize::from(checked));
+        }
+    }
+}
+
+pub fn run(mut supervisor: Supervisor) -> io::Result<()> {
+    let mtm = MainThreadMarker::new().ok_or_else(|| io::Error::other("expected main thread"))?;
+    let (commands, inbox) = channel();
+    let (outbox, replies) = channel();
+    std::thread::Builder::new()
+        .name("menu-worker".into())
+        .spawn(move || {
+            for action in inbox {
+                if outbox.send(supervisor.update(action)).is_err() {
+                    break;
+                }
+            }
+        })?;
+    autoreleasepool(|_| {
+        let app = NSApplication::sharedApplication(mtm);
+        if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+            return Err(io::Error::other(
+                "could not set accessory activation policy",
+            ));
+        }
+        let status =
+            NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        let button = status
+            .button(mtm)
+            .ok_or_else(|| io::Error::other("missing status button"))?;
+        button.setTitle(ns_string!("Saragossa"));
+        let menu = NSMenu::new(mtm);
+        let this = Delegate::alloc(mtm).set_ivars(MenuState {
+            commands,
+            replies,
+            timer: RefCell::default(),
+            pending: Cell::new(0),
+            open: Cell::new(false),
+            view: RefCell::default(),
+            headline: NSMenuItem::new(mtm),
+            detail: NSMenuItem::new(mtm),
+            actions: RefCell::default(),
+        });
+        // SAFETY: all ivars are initialized. NSObject init consumes this allocation exactly once.
+        let delegate: Retained<Delegate> = unsafe { msg_send![super(this), init] };
+        delegate.install(&menu, &app);
+        status.setMenu(Some(&menu));
+        app.run();
+        Ok(())
+    })
+}

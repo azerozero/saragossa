@@ -833,10 +833,18 @@ impl ServeState {
         if !start_sent {
             on_event(CompletionStreamEvent::Start(&start(&model)))?;
         }
-        self.models[index]
-            .status
-            .metrics
-            .record(prompt_tokens, out.tokens.len(), Some("ar"), None);
+        let timings = GenerationTimings {
+            prefill: out.prefill,
+            decode: out.decode,
+            decode_tokens: out.tokens.len(),
+        };
+        self.models[index].status.metrics.record(
+            prompt_tokens,
+            out.tokens.len(),
+            Some("ar"),
+            None,
+            timings,
+        );
         Ok(ServedCompletion {
             model,
             finish_reason: if out.stopped { "stop" } else { "length" },
@@ -844,11 +852,7 @@ impl ServeState {
             usage: Usage::new(prompt_tokens, out.tokens.len()),
             prompt_tokens,
             reused_prefix_tokens: 0,
-            timings: GenerationTimings {
-                prefill: out.prefill,
-                decode: out.decode,
-                decode_tokens: out.tokens.len(),
-            },
+            timings,
             total: started.elapsed(),
             logprobs: None,
             content: out.text,
@@ -1710,6 +1714,7 @@ impl LoadedModel {
             output.tokens.len(),
             Some(speculative_decode_path(path.speculative.as_ref())),
             path.speculative.as_ref(),
+            output.timings,
         );
         Ok(ServedCompletion {
             model: self.id.clone(),
@@ -2724,7 +2729,7 @@ mod tests {
         busy.models[0].last_used = 7;
         busy.models[0].status.set_loaded(true);
         let metrics = Arc::clone(&busy.models[0].status.metrics);
-        metrics.record(2, 3, Some("ar"), None);
+        metrics.record(2, 3, Some("ar"), None, Default::default());
 
         // The busy engine skips B and retains its original slot when A returns.
         let replacement = [cfg("a", "/y/a")];
@@ -2740,7 +2745,10 @@ mod tests {
             &metrics,
             &state.status().metrics(&args.models[0])
         ));
-        busy.models[0].status.metrics.record(5, 7, Some("ar"), None);
+        busy.models[0]
+            .status
+            .metrics
+            .record(5, 7, Some("ar"), None, Default::default());
 
         let snapshot = state.status().snapshot();
         let model = &snapshot["models"][0];

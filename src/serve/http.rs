@@ -9,7 +9,7 @@ use std::str;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -126,6 +126,7 @@ pub(super) fn serve_unix(
     path: &Path,
     state: &mut ServeState,
     read_timeout: Duration,
+    admin_profile: Option<&'static str>,
 ) -> ServeResult<()> {
     let listener = match super::relay::inherited()? {
         Some(fd) => {
@@ -155,7 +156,8 @@ pub(super) fn serve_unix(
         "saragossa serve Unix socket listening on {} (0600)",
         path.display()
     );
-    let front = Front::new(None, state.model_ids());
+    let mut front = Front::new(None, state.model_ids());
+    front.admin_profile = admin_profile;
     dispatch::serve(state, front, read_timeout, move |dispatcher| {
         use std::os::fd::AsRawFd;
         let fd = listener.as_raw_fd();
@@ -179,6 +181,7 @@ pub(super) fn serve_unix(
     _path: &Path,
     _state: &mut ServeState,
     _read_timeout: Duration,
+    _admin_profile: Option<&'static str>,
 ) -> ServeResult<()> {
     Err(ServeError::args(
         "Unix socket transport unavailable; use --port and --api-key for TCP",
@@ -210,8 +213,23 @@ pub(super) fn configure_unix_stream(
 #[cfg(unix)]
 fn prepare_socket_path(path: &Path) -> ServeResult<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path)
-            .map_err(|e| ServeError::io(format!("remove stale socket {}", path.display()), e)),
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            // A second launcher must never unlink a live server or a replacement socket.
+            if let Err(error) = UnixStream::connect(path) {
+                if error.kind() == std::io::ErrorKind::ConnectionRefused
+                    && fs::symlink_metadata(path)
+                        .is_ok_and(|now| now.dev() == metadata.dev() && now.ino() == metadata.ino())
+                {
+                    return fs::remove_file(path).map_err(|e| {
+                        ServeError::io(format!("remove stale socket {}", path.display()), e)
+                    });
+                }
+            }
+            Err(ServeError::args(format!(
+                "socket {} is in use",
+                path.display()
+            )))
+        }
         Ok(_) => Err(ServeError::args(format!(
             "{} already exists and is not a socket",
             path.display()
@@ -1004,6 +1022,7 @@ fn reason_phrase(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         501 => "Not Implemented",
         500 => "Internal Server Error",
@@ -1409,6 +1428,20 @@ mod tests {
     use super::super::args::ServeArgs;
     use super::super::state::ServeState;
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_keeps_a_live_listener_and_cleans_up_after_exit() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("live.sock");
+        let listener = UnixListener::bind(&path)?;
+        assert!(prepare_socket_path(&path).is_err());
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(listener);
+        prepare_socket_path(&path).expect("invariant: stale socket");
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn memory_guard_refusal_is_a_503_not_a_500() {
@@ -2063,8 +2096,9 @@ mod tests {
                 accepted: 2,
                 ..Default::default()
             }),
+            Default::default(),
         );
-        metrics.record(5, 1, Some("ar"), None);
+        metrics.record(5, 1, Some("ar"), None, Default::default());
         front.connections.store(3, Ordering::Relaxed);
         front.waiting.store(2, Ordering::Relaxed);
         let status = get(&request, 200);

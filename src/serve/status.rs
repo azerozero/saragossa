@@ -7,12 +7,14 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use super::admin_protocol;
 use super::args::{ServeArgs, ServeModelConfig};
 
 pub(super) struct Status {
     started: Instant,
     models: Mutex<Vec<Model>>,
     non_chat_configured: AtomicBool,
+    pub(super) active: Arc<AtomicUsize>,
 }
 
 impl Default for Status {
@@ -21,6 +23,7 @@ impl Default for Status {
             started: Instant::now(),
             models: Mutex::default(),
             non_chat_configured: AtomicBool::default(),
+            active: Arc::default(),
         }
     }
 }
@@ -46,6 +49,8 @@ struct CompletionMetrics {
     generated_tokens: u64,
     #[serde(skip)]
     speculation: Option<&'static str>,
+    #[serde(skip)]
+    last: Option<(Instant, Option<f64>)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     speculative: Option<SpeculativeMetrics>,
 }
@@ -97,6 +102,7 @@ impl ModelMetrics {
         generated: usize,
         path: Option<&'static str>,
         speculative: Option<&saragossa::SpeculativeStats>,
+        timings: saragossa::GenerationTimings,
     ) {
         let mut counters = self.completions.lock().unwrap_or_else(|e| e.into_inner());
         counters.requests = counters.requests.saturating_add(1);
@@ -104,6 +110,9 @@ impl ModelMetrics {
         counters.generated_tokens = counters.generated_tokens.saturating_add(generated as u64);
         if path.is_some() {
             counters.speculation = path;
+            let rate = (!timings.decode.is_zero() && timings.decode_tokens > 0)
+                .then(|| timings.decode_tokens as f64 / timings.decode.as_secs_f64());
+            counters.last = Some((Instant::now(), rate));
         }
         if let Some(stats) = speculative {
             let total = counters.speculative.get_or_insert_with(Default::default);
@@ -114,6 +123,53 @@ impl ModelMetrics {
 }
 
 impl Status {
+    /// Only read published counters. Never ask an engine to inspect its weights.
+    pub(super) fn admin_snapshot(&self, profile: &str) -> admin_protocol::Status {
+        let models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loaded = None;
+        let mut latest = None;
+        for model in models.iter() {
+            let counters = model
+                .metrics
+                .completions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let id = &model.config.id;
+            let finished = counters.last.map(|(at, _)| at);
+            if model.metrics.loaded.load(Ordering::Relaxed) > 0
+                && loaded.is_none_or(|(at, _)| finished > at)
+            {
+                loaded = Some((finished, id));
+            }
+            if let Some((at, rate)) = counters.last {
+                if latest.is_none_or(|(previous, _, _, _)| at > previous) {
+                    latest = Some((at, id, rate, counters.speculation));
+                }
+            }
+        }
+        let (requested, effective) = super::auto_yield::shares();
+        admin_protocol::Status {
+            pid: std::process::id(),
+            profile: profile.to_owned(),
+            active: self.active.load(Ordering::Relaxed) > 0,
+            gpu_share: admin_protocol::GpuShare {
+                requested,
+                effective,
+            },
+            loaded_model: loaded.map(|(_, id)| id.clone()),
+            last_generation: latest.map(|(_, id, tok_s, path)| admin_protocol::Generation {
+                model: id.clone(),
+                tok_s,
+                badge: match path {
+                    Some("dflash") => "DFlash",
+                    Some("mtp") => "MTP",
+                    _ => "AR",
+                }
+                .to_owned(),
+            }),
+        }
+    }
+
     pub(super) fn configure_launch(&self, args: &ServeArgs) {
         // These modalities load lazily and their configuration is not hot-reloaded.
         self.non_chat_configured.store(

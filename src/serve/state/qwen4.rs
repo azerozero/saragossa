@@ -112,6 +112,7 @@ impl ServeState {
             completion.usage.completion_tokens(),
             (max_tokens > 0).then_some(path),
             None,
+            completion.timings,
         );
         self.enforce_memory_budget(0, Some(index))?;
         Ok(completion)

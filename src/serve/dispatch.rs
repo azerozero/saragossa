@@ -44,6 +44,7 @@ use super::state::ServeState;
 
 /// Connection-thread context; shared snapshots never borrow the engine state.
 pub(super) struct Front {
+    pub(super) admin_profile: Option<&'static str>,
     pub(super) api_key: Option<String>,
     pub(super) model_ids: Vec<String>,
     pub(super) status: Arc<super::status::Status>,
@@ -58,6 +59,7 @@ pub(super) struct Front {
 impl Front {
     pub(super) fn new(api_key: Option<String>, model_ids: Vec<String>) -> Self {
         Self {
+            admin_profile: None,
             api_key,
             model_ids,
             status: Arc::default(),
@@ -72,6 +74,11 @@ impl Front {
 
 /// Served socket: TCP or Unix.
 pub(super) trait ServeStream: Read + Write + Send + 'static {
+    /// Only a Unix socket with verified kernel credentials can opt in.
+    fn admin_peer(&self) -> bool {
+        false
+    }
+
     /// Applies the read and write timeouts.
     fn configure(&self, read_timeout: Duration) -> ServeResult<()>;
 
@@ -111,6 +118,10 @@ impl ServeStream for TcpStream {
 
 #[cfg(unix)]
 impl ServeStream for UnixStream {
+    fn admin_peer(&self) -> bool {
+        super::admin::same_user(self)
+    }
+
     fn configure(&self, read_timeout: Duration) -> ServeResult<()> {
         configure_unix_stream(self, read_timeout)
     }
@@ -840,6 +851,7 @@ const PANIC_MESSAGE: &str = "internal engine error, models reloaded on the next 
 /// it happened. The loaded weights are then dropped (lazy reload)
 /// because the GPU and decoder state is uncertain; the server stays alive.
 fn guarded(state: &mut ServeState, work: impl FnOnce(&mut ServeState)) -> bool {
+    let _active = Reservation::acquire(&state.status().active, 1, usize::MAX);
     // NOTE: AssertUnwindSafe is sound here because the possibly
     // inconsistent state is invalidated before any reuse.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut *state)));
@@ -930,6 +942,15 @@ impl<S: ServeStream> Connection<S> {
         else {
             return Ok(());
         };
+        if request.route().starts_with("/admin/") || request.route() == "/admin" {
+            return super::admin::handle(
+                &mut stream,
+                &self.front,
+                &mut request,
+                content_length,
+                deadline,
+            );
+        }
         if let Some(result) = route_front(&mut stream, &self.front, &request) {
             return reply_on_error(&mut stream, result);
         }
@@ -1651,6 +1672,90 @@ mod tests {
         assert!(value["error"]["message"]
             .as_str()
             .is_some_and(|message| message.contains("inference queue full")));
+    }
+
+    #[test]
+    fn admin_refuses_tcp_even_with_a_valid_bearer() {
+        let (mut dispatcher, rx) = dispatcher_with(Some("test"), 4, usize::MAX, 1);
+        let head = b"GET /admin/status HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n";
+        assert!(response(connect(&dispatcher, head)).starts_with("HTTP/1.1 404"));
+        // Even a misconfigured TCP front cannot grant the Unix capability.
+        let mut front = Front::new(Some("test".into()), Vec::new());
+        front.admin_profile = Some("exact");
+        dispatcher.front = Arc::new(front);
+        for request in [head.as_slice(), b"POST /admin/gpu_share HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 12\r\n\r\n"] {
+            assert!(response(connect(&dispatcher, request)).starts_with("HTTP/1.1 403"));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn admin_unix_validates_share_and_bypasses_the_engine() {
+        use std::os::unix::net::UnixListener;
+        let _serial = super::super::reload::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (template, _) = dispatcher(8, 1);
+        let (jobs, rx) = sync_channel(1);
+        let mut dispatcher = Dispatcher {
+            front: template.front,
+            jobs,
+            lanes: Lanes::none(),
+            connections: template.connections,
+            inflight_bytes: template.inflight_bytes,
+            waiting: template.waiting,
+            limits: template.limits,
+        };
+        let directory = tempfile::tempdir().expect("invariant: temp directory");
+        let path = directory.path().join("admin.sock");
+        let listener = UnixListener::bind(&path).expect("invariant: test socket");
+        let request = |dispatcher: &Dispatcher<UnixStream>, body: Option<&str>| {
+            let mut client = UnixStream::connect(&path).expect("invariant: local connection");
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("invariant: timeout");
+            let (server, _) = listener.accept().expect("invariant: connected");
+            if let Some(body) = body {
+                write!(
+                    client,
+                    "POST /admin/gpu_share HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("invariant: write request");
+            } else {
+                client
+                    .write_all(b"GET /admin/status HTTP/1.1\r\n\r\n")
+                    .expect("invariant: write probe");
+            }
+            dispatcher.dispatch(server);
+            let mut reply = String::new();
+            client
+                .read_to_string(&mut reply)
+                .expect("invariant: local reply");
+            reply
+        };
+        assert!(request(&dispatcher, None).starts_with("HTTP/1.1 404"));
+        let mut front = Front::new(None, Vec::new());
+        front.admin_profile = Some("low-mem");
+        dispatcher.front = Arc::new(front);
+        let original = super::super::auto_yield::shares().0;
+        let probe = request(&dispatcher, None);
+        assert_eq!(json_body(&probe)["profile"], "low-mem", "{probe}");
+        for body in [
+            r#"{"value":9}"#,
+            r#"{"value":101}"#,
+            r#"{"value":50.5}"#,
+            r#"{"value":50,"extra":1}"#,
+        ] {
+            assert!(request(&dispatcher, Some(body)).starts_with("HTTP/1.1 400"));
+        }
+        assert_eq!(super::super::auto_yield::shares().0, original);
+        for share in [10, 50, 100, original] {
+            let reply = request(&dispatcher, Some(&format!(r#"{{"value":{share}}}"#)));
+            assert_eq!(json_body(&reply)["gpu_share"]["requested"], share);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

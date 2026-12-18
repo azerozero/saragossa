@@ -27,6 +27,8 @@ pub(super) struct ServeArgs {
     pub(super) port: Option<u16>,
     /// Socket Unix locale.
     pub(super) socket: PathBuf,
+    /// Opt in to same-user control on the Unix listener.
+    pub(super) admin: bool,
     /// Optional bearer token for the TCP transport.
     pub(super) api_key: Option<String>,
     /// Registry of the exposed models.
@@ -133,6 +135,7 @@ impl ServeArgs {
         let mut host = DEFAULT_HOST.to_string();
         let mut port = None;
         let mut socket = PathBuf::from(DEFAULT_SOCKET);
+        let mut admin = false;
         let mut api_key =
             saragossa::runtime_flags::env_var_exact(API_KEY_ENV).filter(|value| !value.is_empty());
         let mut models = Vec::new();
@@ -219,6 +222,7 @@ impl ServeArgs {
                     )
                 }
                 "--socket" => socket = next_value(&mut iter, "--socket")?.into(),
+                "--admin" => admin = true,
                 "--api-key" | "--bearer-token" => {
                     api_key = Some(next_value(&mut iter, "--api-key")?)
                 }
@@ -394,11 +398,17 @@ impl ServeArgs {
                 "--prefix-cache-ssd-dir is incompatible with --engines > 1 (cache shared by the engines)",
             ));
         }
+        if admin && port.is_some() {
+            return Err(ServeError::args(
+                "--admin requires a Unix socket and cannot use --port",
+            ));
+        }
         validate_tcp_args(&host, port, api_key.as_deref())?;
         Ok(Self {
             host,
             port,
             socket,
+            admin,
             api_key,
             models,
             stt_model,
@@ -522,12 +532,13 @@ pub(super) fn help_text() -> String {
         }
     }
     format!(
-        "Usage: saragossa serve [--socket PATH] [--port {DEFAULT_PORT}] [--host IP] \\
+        "Usage: saragossa serve [--socket PATH] [--admin] [--port {DEFAULT_PORT}] [--host IP] \\
          [--api-key TOKEN (deprecated, use SARAGOSSA_API_KEY)] [--model ID=DIR|ID=ORG/REPO|DIR|ORG/REPO]... \\
          [--model-27b DIR] [--model-35b DIR] \\
          {modality_options}[--backend cpu|metal] [--preload] [--max-tok-s R] [--gpu-share 10-100] [--auto-yield] [--power default|quiet|auto|guarded] [--power-temp-c C] [--power-watts W] [--idle-unload-secs N] [--engines N] [--responses-store-mib N] [--profile NAME|FILE] [--set section.key=value]...\n\
          Profiles: exact, fast, low-mem, throughput or a TOML file (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI > --set > env > TOML > preset > default. SIGHUP reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. See `saragossa config print`.\n\
          Speculation: --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*; DFlash requires a loadable drafter). Qwen4 DFlash requires --draft-model PATH and temperature 0.\n\
+         Administration (opt-in): --admin enables same-user GET /admin/status and POST /admin/gpu_share on the Unix socket only.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
          --prefix-cache-ssd-priority-tokens 4096 (0 disables priority).\n\
@@ -1147,6 +1158,14 @@ mod tests {
         assert_eq!(model.path, temp.path());
         assert_eq!(model.hf_repo, None);
         Ok(())
+    }
+
+    #[test]
+    fn admin_is_opt_in_and_incompatible_with_tcp() {
+        assert!(!ServeArgs::parse([]).expect("invariant: default args").admin);
+        let args = ["--admin", "--port", "8090", "--api-key", "test"];
+        let error = ServeArgs::parse(args.map(String::from)).expect_err("no admin on TCP");
+        assert!(error.to_string().contains("--admin requires a Unix socket"));
     }
 
     #[test]
