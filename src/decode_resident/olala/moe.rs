@@ -235,7 +235,7 @@ struct Scratch {
     ids: Buffer,
     /// `[k]` weights then the router margin.
     weights: Buffer,
-    /// Slot-major f32, or compact expert-major bf16 for both NAX products.
+    /// Slot-major f32, or compact expert-major bf16 (fast) / f32 (precise).
     h: Buffer,
     routed_latent: Buffer,
     routed: Buffer,
@@ -243,12 +243,22 @@ struct Scratch {
     shared: Buffer,
     /// `[E]` logits then `[E]` router σ, for the diagnosis of flips.
     trace: Buffer,
-    /// `[E + 1]` bounds of each expert in `slots`, or the NAX tile plan.
+    /// `[E + 1]` bounds of each expert in `slots` when bm is zero.
     offsets: Buffer,
+    /// For bm > 0, the tile count followed by (expert, begin, end) triples.
+    tile_plan: Option<Buffer>,
     /// `[rows·k]` pairs `t·k + j` sorted by expert.
     slots: Buffer,
     /// `[rows·k, latent]` output products of each pair.
     partial: Buffer,
+}
+
+impl Scratch {
+    fn tile_plan(&self) -> &Buffer {
+        self.tile_plan
+            .as_ref()
+            .expect("invariant: grouped NAX reserves its tile plan before pipeline selection")
+    }
 }
 
 /// Dimensions of the MoE.
@@ -405,11 +415,8 @@ impl Dims {
         rows: usize,
         requested: Option<TiledPrecision>,
         available: impl FnOnce(TiledPrecision) -> bool,
-    ) -> (usize, Option<TiledPrecision>) {
-        let mut words = self.experts + 1;
-        if requested.is_some() {
-            words = words.max(1 + 3 * self.max_tiles(rows));
-        }
+    ) -> (Option<usize>, Option<TiledPrecision>) {
+        let words = requested.map(|_| 1 + 3 * self.max_tiles(rows));
         (words, requested.filter(|&p| available(p)))
     }
 
@@ -591,7 +598,8 @@ impl OlalaMoeMetal {
             shared_h: buffer(dims.shared_inter),
             shared: buffer(dims.hidden),
             trace: buffer(2 * dims.experts),
-            offsets: f32_buffer(&executor, &vec![0.0; plan_words]),
+            offsets: f32_buffer(&executor, &vec![0.0; dims.experts + 1]),
+            tile_plan: plan_words.map(|words| f32_buffer(&executor, &vec![0.0; words])),
             slots: buffer(dims.top_k),
             partial: buffer(dims.top_k * dims.latent),
         };
@@ -879,6 +887,8 @@ impl OlalaMoeMetal {
         gather: bool,
     ) {
         let (d, s) = (self.dims, &self.scratch);
+        debug_assert!(w.affine.is_none());
+        debug_assert!(w.bf16);
         let precision = self
             .fast
             .grouped_experts
@@ -893,7 +903,7 @@ impl OlalaMoeMetal {
             (scatter, &s.h, &w.w_out, &s.partial, d.inter, d.latent)
         };
         encoder.set_compute_pipeline_state(kernel);
-        bind(encoder, &[x, weight, &s.offsets, &s.slots, y]);
+        bind(encoder, &[x, weight, s.tile_plan(), &s.slots, y]);
         set_value(encoder, 5, &[k as u32, n as u32, d.top_k as u32, 0]);
         dispatch(encoder, (n / 32, d.max_tiles(rows)), 32);
         #[cfg(test)]
@@ -921,10 +931,6 @@ impl OlalaMoeMetal {
         ) {
             self.encode_group(encoder, rows, path);
         }
-        if path == ExpertDispatch::GroupedNax {
-            self.encode_nax_product(encoder, w, rows, true);
-            return;
-        }
         if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.affine) {
             let q = &qs[usize::from(a.in_bits == 8)];
             if path == ExpertDispatch::GroupedSeq {
@@ -946,6 +952,10 @@ impl OlalaMoeMetal {
                 encoder.set_buffer(6, Some(&a.in_biases), 0);
                 dispatch(encoder, ((rows * d.top_k * d.inter).div_ceil(256), 1), 256);
             }
+            return;
+        }
+        if path == ExpertDispatch::GroupedNax {
+            self.encode_nax_product(encoder, w, rows, true);
             return;
         }
         let variant = usize::from(w.bf16);
@@ -1051,16 +1061,16 @@ impl OlalaMoeMetal {
         dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
     }
 
-    /// (row, rank) pairs grouped by expert in `offsets`/`slots`.
+    /// Group (row, rank) pairs in `slots` and emit the selected index layout.
     fn encode_group(&self, encoder: &ComputeCommandEncoderRef, rows: usize, path: ExpertDispatch) {
         let (d, s) = (self.dims, &self.scratch);
         encoder.set_compute_pipeline_state(&self.kernels.group);
-        bind(encoder, &[&s.ids, &s.offsets, &s.slots]);
-        let bm = if path == ExpertDispatch::GroupedNax {
-            MOE_COOP_TILE_M
+        let (index, bm) = if path == ExpertDispatch::GroupedNax {
+            (s.tile_plan(), MOE_COOP_TILE_M)
         } else {
-            0
+            (&s.offsets, 0)
         };
+        bind(encoder, &[&s.ids, index, &s.slots]);
         set_value(
             encoder,
             3,

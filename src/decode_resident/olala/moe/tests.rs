@@ -16,10 +16,10 @@ fn synthetic_expert_dims() -> Dims {
 fn grouped_plan_without_nax_keeps_tile_capacity() {
     let d = synthetic_expert_dims();
     let rows = d.experts;
-    assert_eq!(d.grouped_plan(rows, None, |_| false), (38, None));
+    assert_eq!(d.grouped_plan(rows, None, |_| false), (None, None));
     for mode in [TiledPrecision::Fast, TiledPrecision::Precise] {
         let (words, grouped_experts) = d.grouped_plan(rows, Some(mode), |_| false);
-        assert_eq!((words, grouped_experts), (145, None));
+        assert_eq!((words, grouped_experts), (Some(145), None));
         let fallback = OlalaFast {
             grouped_experts,
             ..OlalaFast::DEFAULT
@@ -30,7 +30,7 @@ fn grouped_plan_without_nax_keeps_tile_capacity() {
         );
         assert_eq!(
             d.grouped_plan(rows, Some(mode), |_| true),
-            (145, Some(mode))
+            (Some(145), Some(mode))
         );
     }
 }
@@ -90,13 +90,14 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
 
     // Check the actual GPU plan even on macOS 15, where MPP is absent.
     let plan_words = 1 + 3 * d.max_tiles(rows);
-    assert!(moe.scratch.offsets.length() >= (plan_words * size_of::<u32>()) as u64);
+    assert_eq!(moe.scratch.offsets.length(), ((d.experts + 1) * size_of::<u32>()) as u64);
+    assert!(moe.scratch.tile_plan().length() >= (plan_words * size_of::<u32>()) as u64);
     let cb = queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
     moe.encode_group(guard.encoder(), rows, ExpertDispatch::GroupedNax);
     guard.end();
     commit_and_wait(cb)?;
-    let plan = read_u32_buffer(&moe.scratch.offsets, plan_words)?;
+    let plan = read_u32_buffer(moe.scratch.tile_plan(), plan_words)?;
     assert_eq!(plan[0], 42);
     let mut slots = read_u32_buffer(&moe.scratch.slots, ids.len())?;
     let mut cursor = 0;
