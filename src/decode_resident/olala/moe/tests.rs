@@ -45,12 +45,14 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
     let d = synthetic_expert_dims();
     let rows = d.experts;
     let executor = MetalExecutor::new()?;
+    assert_eq!(executor.grouped_relu2_cached_for_test(), [false, false]);
     let fast = OlalaFast {
         grouped_experts: Some(TiledPrecision::Fast),
         ..OlalaFast::DEFAULT
     };
     let kernels = Kernels::new(&executor, fast, false)?;
     let mut moe = OlalaMoeMetal::from_layers(executor, kernels, d, 1.0, vec![], rows, fast);
+    assert_eq!(moe.executor.grouped_relu2_cached_for_test(), [true, false]);
     let candidate = moe.fast;
     let nax = candidate.grouped_experts.is_some();
     let precise = OlalaFast {
@@ -63,6 +65,7 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
             .is_some(),
         nax
     );
+    assert_eq!(moe.executor.grouped_relu2_cached_for_test(), [true, true]);
     assert!(
         nax || !moe
             .executor

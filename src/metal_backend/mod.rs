@@ -566,10 +566,12 @@ pub struct MetalExecutor {
     #[cfg(test)]
     na_gemm_coop_qb_grouped: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_gather: Option<ComputePipelineState>,
+    /// Retain the same library (including runtime overrides) for lazy Olala pipelines.
+    na_library: Option<metal::Library>,
     /// Gather + ReLU² and scatter share a compact bf16 intermediate.
-    na_grouped_relu2: Option<[ComputePipelineState; 2]>,
+    na_grouped_relu2: OnceLock<Option<[ComputePipelineState; 2]>>,
     /// Split inputs with a compact f32 intermediate.
-    na_grouped_relu2_precise: Option<[ComputePipelineState; 2]>,
+    na_grouped_relu2_precise: OnceLock<Option<[ComputePipelineState; 2]>>,
     na_gemm_coop_qb_grouped_gate_up_swiglu: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_gate_up_swiglu_u4: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_scatter: Option<ComputePipelineState>,
