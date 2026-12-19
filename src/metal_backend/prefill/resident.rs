@@ -2168,6 +2168,7 @@ impl MetalExecutor {
                                 top_k,
                                 false,
                                 false,
+                                None,
                                 #[cfg(feature = "devtools")]
                                 None,
                             )
@@ -2188,6 +2189,7 @@ impl MetalExecutor {
                                 hidden_dim,
                                 &weights,
                                 top_k,
+                                None,
                             )
                         },
                     )

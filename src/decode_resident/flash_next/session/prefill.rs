@@ -146,8 +146,9 @@ pub(super) struct RowBuffers {
     qsa_rows: QsaRowsScratch,
 }
 
-/// Upper bound of the executor's lazy row scratch (MoE, DeltaNet, exact NA
-/// pieces) per prefill row.
+/// Upper bound per row for lazy scratch, including the session's MoE and
+/// DeltaNet leases and the executor's exact NA pieces. Budget a cold pool
+/// even on growth because the previous allocation survives until replacement.
 // ponytail: measured bound, not derived: the peak footprint grew by 0.9 MB per
 // row from 256 to 1024 rows (Qwen4-35B-A3B, 4096 and 32768 tokens), row
 // buffers included. Derive it from the executor if another model needs more.
@@ -249,8 +250,8 @@ impl FlashNextSession {
             self.weights.ple.ple_dim,
             self.ple_state.bytes.length(),
         ));
-        // The executor keeps one allocation per label and length across layers
-        // and chunks. A one-row tail goes through replay.
+        // The extra FAST matmul and grouping buffers still use exact cache
+        // keys. Budget both lengths here. A one-row tail goes through replay.
         let mut scratch = std::collections::HashSet::new();
         with_fast_matmuls(true, || {
             for batch in [rows, tokens % rows].into_iter().filter(|&n| n >= 2) {
@@ -934,6 +935,10 @@ impl FlashNextSession {
     ) -> Result<usize> {
         let c = &self.ckpt.config;
         let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
+        // Each layer finishes reading its scratch before the next writes it.
+        // The session keeps the storage through commit_and_wait_with, so only
+        // a completed chunk can give way to a different row count.
+        let prefill = is_row_prefill(rows, verify.is_some());
         let fast = fast_prefill_projections(rows, verify.is_some());
         let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
@@ -1074,6 +1079,7 @@ impl FlashNextSession {
                                     captures.as_deref(),
                                     self.linear_spec,
                                     self.linear_dims,
+                                    prefill.then_some(&mut self.prefill_scratch),
                                     #[cfg(feature = "devtools")]
                                     stages.as_mut().map(|hook| hook as &mut _),
                                 )
@@ -1306,6 +1312,7 @@ impl FlashNextSession {
                     top_k,
                     fast && crate::runtime_flags::moe_verify_tail_level() != 0,
                     fast,
+                    prefill.then_some(&mut self.prefill_scratch),
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
@@ -1322,6 +1329,7 @@ impl FlashNextSession {
                     hidden,
                     &layer.moe,
                     top_k,
+                    prefill.then_some(&mut self.prefill_scratch),
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
@@ -1451,10 +1459,16 @@ impl FlashNextSession {
     }
 }
 
+// The same encoder serves verification. Neither its rollback rows nor
+// single-token replay participate in the prefill scratch lifetime.
+fn is_row_prefill(rows: usize, verifying: bool) -> bool {
+    !verifying && rows >= 2
+}
+
 // NOTE: The same row encoder serves speculative verification. The flag alone
 // must never open approximate projections for that caller or a decode row.
 fn fast_prefill_projections(rows: usize, verifying: bool) -> bool {
-    !verifying && rows >= 2 && crate::runtime_flags::qwen4_prefill_fast()
+    is_row_prefill(rows, verifying) && crate::runtime_flags::qwen4_prefill_fast()
 }
 
 mod mtp;

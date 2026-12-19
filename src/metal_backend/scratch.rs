@@ -41,6 +41,17 @@ impl<T> Default for ScratchPool<T> {
 }
 
 impl<T> ScratchPool<T> {
+    fn lease_with<E>(
+        &mut self,
+        label: &'static str,
+        storage: MTLResourceOptions,
+        [rows, width]: [usize; 2],
+        allocate: impl FnOnce(u64) -> Result<T>,
+    ) -> Result<ScratchLease<T>> {
+        let bytes = byte_len::<E>(checked_len(rows, width, label)?)?;
+        self.acquire(label, storage, bytes, || allocate(bytes))
+    }
+
     fn acquire(
         &mut self,
         label: &'static str,
@@ -81,6 +92,13 @@ impl<T> ScratchPool<T> {
     pub(crate) fn allocations(&self) -> usize {
         self.allocations
     }
+
+    #[cfg(test)]
+    pub(crate) fn capacity_bytes(&self, label: &'static str, storage: MTLResourceOptions) -> u64 {
+        self.slots
+            .get(&(label, storage))
+            .map_or(0, |slot| slot.bytes)
+    }
 }
 
 impl ScratchPool {
@@ -91,12 +109,77 @@ impl ScratchPool {
         device: &Device,
         label: &'static str,
         storage: MTLResourceOptions,
-        [rows, width]: [usize; 2],
+        shape: [usize; 2],
     ) -> Result<ScratchLease> {
-        let bytes = byte_len::<E>(checked_len(rows, width, label)?)?;
-        self.acquire(label, storage, bytes, || {
-            checked_buffer(device, bytes, storage)
+        self.lease_with::<E>(label, storage, shape, |bytes| {
+            let buffer = checked_buffer(device, bytes, storage)?;
+            // These allocations bypass the executor's cache counters.
+            if crate::runtime_flags::trace_gpu_alloc_enabled() {
+                eprintln!("scratch_pool_alloc label={label} shape={shape:?} bytes={bytes}");
+            }
+            Ok(buffer)
         })
+    }
+}
+
+/// Keep the lease live through the last binding. A plain handle is enough
+/// for the executor cache or a view of an already leased full projection.
+pub(super) enum RowBuffer {
+    Handle(Buffer),
+    Lease(ScratchLease),
+}
+
+impl std::ops::Deref for RowBuffer {
+    type Target = Buffer;
+
+    fn deref(&self) -> &Buffer {
+        match self {
+            Self::Handle(buffer) => buffer,
+            Self::Lease(lease) => lease,
+        }
+    }
+}
+
+/// Only serial row encoders with their own session can opt into capacity
+/// reuse. Other callers keep the executor's exact keys and stream namespace.
+pub(super) struct RowScratch<'a> {
+    pub(super) executor: &'a MetalExecutor,
+    pub(super) pool: Option<&'a mut ScratchPool>,
+}
+
+impl RowScratch<'_> {
+    /// Active shape is `[rows, width]` or `[rows * top_k, width]` for expert slots.
+    pub(super) fn f32(&mut self, shape: [usize; 2], label: &'static str) -> Result<RowBuffer> {
+        self.buffer::<f32>(shape, label, MetalExecutor::private_f32_buffer)
+    }
+
+    /// Each `[row, rank]` selects one expert by its u32 index.
+    pub(super) fn u32(&mut self, shape: [usize; 2], label: &'static str) -> Result<RowBuffer> {
+        self.buffer::<u32>(shape, label, MetalExecutor::private_u32_buffer)
+    }
+
+    fn buffer<E>(
+        &mut self,
+        shape: [usize; 2],
+        label: &'static str,
+        cached: impl FnOnce(&MetalExecutor, usize, &'static str) -> Result<Buffer>,
+    ) -> Result<RowBuffer> {
+        match &mut self.pool {
+            Some(pool) => pool
+                .lease::<E>(
+                    self.executor.device(),
+                    label,
+                    scratch_resource_options(),
+                    shape,
+                )
+                .map(RowBuffer::Lease),
+            None => cached(
+                self.executor,
+                checked_len(shape[0], shape[1], label)?,
+                label,
+            )
+            .map(RowBuffer::Handle),
+        }
     }
 }
 
@@ -106,6 +189,34 @@ mod lease_tests {
 
     const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
     const PRIVATE: MTLResourceOptions = MTLResourceOptions::StorageModePrivate;
+
+    #[test]
+    fn prefill_roles_keep_only_the_largest_active_span() -> Result<()> {
+        let mut pool = ScratchPool::default();
+        let top_k = 8;
+        for rows in [2048, 17] {
+            let ids =
+                pool.lease_with::<u32>("moe_shared_rows_indices", PRIVATE, [rows, top_k], Ok)?;
+            assert_eq!(*ids, (2048 * top_k * size_of::<u32>()) as u64);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_row_shapes_cannot_replace_a_warm_slot() -> Result<()> {
+        let mut pool = ScratchPool::default();
+        let role = "moe_shared_rows_down";
+        drop(pool.lease_with::<f32>(role, SHARED, [8, 16], Ok)?);
+        for shape in [[0, 16], [8, 0], [usize::MAX, 2], [1, usize::MAX]] {
+            assert!(pool.lease_with::<f32>(role, SHARED, shape, Ok).is_err());
+        }
+        assert_eq!(
+            *pool.lease_with::<f32>(role, SHARED, [2, 16], Ok)?,
+            8 * 16 * 4
+        );
+        assert_eq!(pool.allocations(), 1);
+        Ok(())
+    }
 
     #[test]
     fn ragged_chunks_reuse_capacity_and_retire_smaller_shapes() -> Result<()> {

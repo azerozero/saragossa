@@ -2071,6 +2071,7 @@ impl DecodeResidentState {
                 captures,
                 spec,
                 res_dims,
+                None,
                 #[cfg(feature = "devtools")]
                 None,
             )?;
@@ -2145,6 +2146,7 @@ impl DecodeResidentState {
             hidden,
             moe,
             top_k,
+            None,
             #[cfg(feature = "devtools")]
             None,
         )
@@ -2259,6 +2261,7 @@ impl DecodeResidentState {
                 captures,
                 spec,
                 res_dims,
+                None,
                 #[cfg(feature = "devtools")]
                 None,
             )?;
@@ -2306,6 +2309,7 @@ impl DecodeResidentState {
             captures,
             spec,
             res_dims,
+            None,
             #[cfg(feature = "devtools")]
             None,
         )?;

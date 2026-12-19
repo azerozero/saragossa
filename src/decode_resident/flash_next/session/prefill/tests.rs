@@ -90,6 +90,109 @@ fn default_prefill_rows_reach_the_exact_na() {
     }
 }
 
+/// Compare each chunk layout with itself because changing the row count can
+/// switch GEMM kernels. Only the single-chunk oracle never reuses a full
+/// chunk's storage for a shorter tail.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_prefill_scratch_reuse_matches_cold_rows_bitwise() -> Result<()> {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or_else(|| InferError::Config("SARAGOSSA_QWEN4EXP_DIR is required".into()))?;
+    for fast in [false, true] {
+        crate::runtime_flags::with_qwen4_prefill_fast(fast, || -> Result<()> {
+            let open = || {
+                let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+                ckpt.config.mtp_layers = 0;
+                FlashNextSession::open(ckpt, 40, Some(crate::memory_guard::process_memory_guard()))
+            };
+            let prompt: Vec<_> = (1..=35).collect();
+            let run = |session: &mut FlashNextSession, rows| -> Result<_> {
+                session.reset()?;
+                session.prefill_with_rows(&prompt, rows)?;
+                assert_eq!(session.guarded_chunk_rows, rows);
+                let state = session.state_digest()?;
+                let step = session.step(36, true, true)?;
+                let logits: Vec<_> = step
+                    .logits
+                    .expect("invariant: requested logits")
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                Ok((
+                    state,
+                    step.routing.expect("invariant: requested routes"),
+                    logits,
+                ))
+            };
+            // Drop the cold session before loading another copy of the weights.
+            let single = run(&mut open()?, prompt.len())?;
+            let mut session = open()?;
+            let ragged = run(&mut session, 32)?;
+            let initial = session.prefill_scratch.allocations();
+            assert!(initial > 0);
+            session.reset()?;
+            session.prefill_with_rows(&[37; 40], 40)?;
+            assert_eq!(session.guarded_chunk_rows, 40);
+            let grown = session.prefill_scratch.allocations();
+            assert!(grown > initial);
+            for (rows, cold) in [(32, ragged), (prompt.len(), single)] {
+                let warm = run(&mut session, rows)?;
+                assert_eq!(session.prefill_scratch.allocations(), grown);
+                assert!(
+                    cold.0 == warm.0,
+                    "prefill state differs, fast={fast}, rows={rows}"
+                );
+                assert_eq!(
+                    cold.1, warm.1,
+                    "next-token routes differ, fast={fast}, rows={rows}"
+                );
+                assert!(
+                    cold.2 == warm.2,
+                    "next-token logits differ, fast={fast}, rows={rows}"
+                );
+            }
+            // Catch a fallback to exact keys in either encoder even when the
+            // other one still grows and reuses the session pool.
+            let storage = crate::runtime_flags::metal_flags::scratch_resource_options();
+            let c = &session.ckpt.config;
+            for (role, width) in [
+                ("linear_attn_rows_gated", session.linear_dims.value_dim),
+                ("moe_shared_rows_indices", c.top_k),
+                ("moe_shared_rows_down", c.top_k * c.hidden),
+            ] {
+                assert_eq!(
+                    session.prefill_scratch.capacity_bytes(role, storage),
+                    (40 * width * 4) as u64,
+                    "{role}, fast={fast}"
+                );
+            }
+            // A single fallback layer needs the gather buffers for the session.
+            let uses_gather = !prefill_coop_enabled(fast)
+                || session
+                    .weights
+                    .layers
+                    .iter()
+                    .any(|layer| !session.executor.shared_rows_coop_ready(&layer.moe));
+            for role in [
+                "moe_shared_rows_gate",
+                "moe_shared_rows_up",
+                "moe_shared_rows_hidden",
+            ] {
+                assert_eq!(
+                    session.prefill_scratch.capacity_bytes(role, storage) > 0,
+                    uses_gather,
+                    "{role}, fast={fast}"
+                );
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Exercises checkpoint-backed staging and the production chunk/replay loop.
 /// Run explicitly for both E4M3 and affine n-gram checkpoints. Missing weights,
 /// Metal, pipeline compilation and execution errors all fail on Apple Silicon.

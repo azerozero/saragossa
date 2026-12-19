@@ -866,6 +866,7 @@ impl MetalExecutor {
                 hidden_dim,
                 &moe_shared,
                 top_k,
+                None,
             )?;
             encoder_guard.end();
             set_commit_label("fa_layer_nocoop");

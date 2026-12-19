@@ -293,6 +293,7 @@ impl MetalExecutor {
         in_dim: usize,
         weights: &MetalMoeSharedWeights,
         top_k: usize,
+        mut pool: Option<&mut ScratchPool>,
     ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(
@@ -321,14 +322,9 @@ impl MetalExecutor {
         let shared_inter_dim = shape.shared_inter_dim;
         trace_dispatch_path("moe_shared_rows", rows, out_dim, in_dim);
         let total_topk = checked_len(rows, top_k, "moe shared rows topk total")?;
-        let scratch = self.allocate_moe_shared_rows_scratch(
-            rows,
-            top_k,
-            expert_count,
-            inter_dim,
-            out_dim,
-            shared_inter_dim,
-        )?;
+        let scratch =
+            self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool.as_deref_mut())?;
+        let gather = self.allocate_moe_gather_rows_scratch(total_topk, inter_dim, pool)?;
 
         let router_out_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -361,9 +357,9 @@ impl MetalExecutor {
             rows,
             stacked: &weights.stacked,
             indices: &scratch.indices,
-            gate: &scratch.gate,
-            up: &scratch.up,
-            hidden: &scratch.hidden,
+            gate: &gather.gate,
+            up: &gather.up,
+            hidden: &gather.hidden,
             down: &scratch.down,
             slots: total_topk,
             inter_dim,
@@ -428,6 +424,7 @@ impl MetalExecutor {
         in_dim: usize,
         weights: &MetalMoeSharedWeights,
         top_k: usize,
+        mut pool: Option<&mut ScratchPool>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let level = crate::runtime_flags::moe_verify_tail_level();
@@ -444,6 +441,7 @@ impl MetalExecutor {
                 in_dim,
                 weights,
                 top_k,
+                pool,
             );
         }
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
@@ -453,14 +451,9 @@ impl MetalExecutor {
         let shared_inter_dim = shape.shared_inter_dim;
         trace_dispatch_path("moe_shared_verify_rows", rows, out_dim, in_dim);
         let total_topk = checked_len(rows, top_k, "moe shared verify rows topk total")?;
-        let scratch = self.allocate_moe_shared_rows_scratch(
-            rows,
-            top_k,
-            expert_count,
-            inter_dim,
-            out_dim,
-            shared_inter_dim,
-        )?;
+        let scratch =
+            self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool.as_deref_mut())?;
+        let gather = self.allocate_moe_gather_rows_scratch(total_topk, inter_dim, pool)?;
 
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
@@ -498,9 +491,9 @@ impl MetalExecutor {
                 rows,
                 stacked: &weights.stacked,
                 indices: &scratch.indices,
-                gate: &scratch.gate,
-                up: &scratch.up,
-                hidden: &scratch.hidden,
+                gate: &gather.gate,
+                up: &gather.up,
+                hidden: &gather.hidden,
                 down: &scratch.down,
                 slots: total_topk,
                 inter_dim,
@@ -543,9 +536,9 @@ impl MetalExecutor {
             rows,
             stacked: &weights.stacked,
             indices: &scratch.indices,
-            gate: &scratch.gate,
-            up: &scratch.up,
-            hidden: &scratch.hidden,
+            gate: &gather.gate,
+            up: &gather.up,
+            hidden: &gather.hidden,
             down: &scratch.down,
             slots: total_topk,
             inter_dim,
@@ -595,7 +588,7 @@ impl MetalExecutor {
                 &scratch.indices,
                 order,
                 total_topk,
-                &scratch.hidden,
+                &gather.hidden,
             )?,
             None => false,
         };
@@ -607,9 +600,9 @@ impl MetalExecutor {
             self.encode_swiglu(
                 encoder,
                 owned_buffers,
-                &scratch.gate,
-                &scratch.up,
-                &scratch.hidden,
+                &gather.gate,
+                &gather.up,
+                &gather.hidden,
                 checked_len(total_topk, inter_dim, "moe shared verify rows swiglu")?,
             )?;
         }
@@ -664,9 +657,9 @@ impl MetalExecutor {
             rows,
             stacked: &weights.stacked,
             indices: &scratch.indices,
-            gate: &scratch.gate,
-            up: &scratch.up,
-            hidden: &scratch.hidden,
+            gate: &gather.gate,
+            up: &gather.up,
+            hidden: &gather.hidden,
             down: &scratch.down,
             slots: total_topk,
             inter_dim,
@@ -675,7 +668,7 @@ impl MetalExecutor {
         let ordered_down = match &order {
             Some(order) => self.encode_gather_matmul_ordered(
                 encoder,
-                &scratch.hidden,
+                &gather.hidden,
                 total_topk,
                 &weights.stacked.down,
                 &scratch.indices,
