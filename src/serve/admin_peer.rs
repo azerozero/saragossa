@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 
 #[expect(unsafe_code, reason = "read the process effective UID")]
-pub(super) fn require_same_user(stream: &UnixStream) -> io::Result<()> {
+pub(crate) fn require_same_user(stream: &UnixStream) -> io::Result<()> {
     // SAFETY: geteuid takes no arguments and returns a value.
     let uid = unsafe { libc::geteuid() };
     check_uid(peer_uid(stream.as_raw_fd()), uid)

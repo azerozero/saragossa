@@ -65,7 +65,8 @@ vision = []
 denoise = ["dep:rustfft", "dep:hound"]
 embed = []
 serve = []
-menubar = ["dep:toml_edit", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+mcp = ["serve", "dep:toml_edit", "dep:rustix"]
+menubar = ["mcp", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 decision = []
 metal = ["dep:metal", "dep:block", "dep:objc"]
 devtools = []
@@ -121,6 +122,8 @@ libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Preserve comments when editing the menu configuration.
 toml_edit = { version = "0.25", optional = true }
+# Pass an authenticated admin connection to the menu that owns the child.
+rustix = { version = "1", optional = true, features = ["net", "process"] }
 objc2 = { version = "0.6", optional = true, default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, features = [
     "std", "NSApplication", "NSButton", "NSCell", "NSControl", "NSMenu", "NSMenuItem",

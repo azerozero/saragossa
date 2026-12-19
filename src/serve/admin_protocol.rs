@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 /// Whole HTTP exchanges, including the response headers.
 pub const MAX_REPLY: usize = 16 * 1024;
 pub const MAX_METRICS: usize = 256 * 1024;
+#[cfg(all(feature = "mcp", target_os = "macos"))]
+pub const MAX_MENU: usize = 64 * 1024;
 
 /// Built-in names shared with the standalone menu. The server tests these against PRESETS.
 pub const PROFILES: [&str; 4] = ["exact", "fast", "low-mem", "throughput"];

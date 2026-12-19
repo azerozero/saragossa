@@ -5,11 +5,11 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::admin_protocol::{SetShare, Status, MAX_METRICS, MAX_REPLY};
+use super::admin_protocol::{SetShare, Status, MAX_METRICS, MAX_REPLY};
 
 const TIMEOUT: Duration = Duration::from_millis(750);
 
-fn connect(socket: &Path) -> io::Result<Option<UnixStream>> {
+pub(super) fn connect(socket: &Path) -> io::Result<Option<UnixStream>> {
     match UnixStream::connect(socket) {
         Ok(stream) => Ok(Some(stream)),
         Err(error)
@@ -63,28 +63,42 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
 
 pub fn metrics(socket: &Path) -> io::Result<String> {
     let stream = connect(socket)?.ok_or_else(|| io::Error::other("serve is not running"))?;
-    let (stream, peer) = request(stream, "GET /metrics", "")?;
+    let (stream, peer) = request(stream, "GET /metrics", "", TIMEOUT)?;
     read_body(stream, MAX_METRICS, Some(peer))
 }
 
 fn exchange(stream: UnixStream, route: &str, body: &str) -> io::Result<Status> {
-    let (stream, peer) = request(stream, route, body)?;
+    let (stream, peer) = request(stream, route, body, TIMEOUT)?;
     read_reply(stream, peer)
 }
 
-fn request(mut stream: UnixStream, route: &str, body: &str) -> io::Result<(UnixStream, u32)> {
+pub(super) fn request(
+    mut stream: UnixStream,
+    route: &str,
+    body: &str,
+    timeout: Duration,
+) -> io::Result<(UnixStream, u32)> {
     // The listener may have changed since the last poll. Check before writing any bytes.
-    crate::admin_peer::require_same_user(&stream)?;
+    super::admin_peer::require_same_user(&stream)?;
     let peer = peer_pid(&stream)?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     // Darwin can reject socket options once the peer has sent its reply and closed.
-    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_read_timeout(Some(timeout))?;
     write!(stream, "{route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
     Ok((stream, peer))
 }
 
 fn read_body(mut stream: impl Read, limit: usize, metrics_peer: Option<u32>) -> io::Result<String> {
-    let deadline = Instant::now() + TIMEOUT;
+    read_bounded(&mut stream, limit, metrics_peer, TIMEOUT)
+}
+
+pub(super) fn read_bounded(
+    mut stream: impl Read,
+    limit: usize,
+    expected_pid: Option<u32>,
+    timeout: Duration,
+) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut buffer = [0; 1024];
     loop {
@@ -110,6 +124,11 @@ fn read_body(mut stream: impl Read, limit: usize, metrics_peer: Option<u32>) -> 
         .and_then(|line| line.split_once(' '))
         .and_then(|(code, _)| code.parse::<u16>().ok())
         .ok_or_else(invalid)?;
+    if code == 403 {
+        return Err(io::Error::other(
+            "admin refused (HTTP 403), restart and edits require the original launching menu",
+        ));
+    }
     if code != 200 {
         return Err(io::Error::other(format!(
             "admin unavailable (HTTP {code}), check serve --admin"
@@ -127,7 +146,7 @@ fn read_body(mut stream: impl Read, limit: usize, metrics_peer: Option<u32>) -> 
     {
         return Err(invalid());
     }
-    if let Some(peer) = metrics_peer {
+    if let Some(peer) = expected_pid {
         let mut pids = head
             .lines()
             .filter_map(|line| line.split_once(':'))
@@ -138,7 +157,7 @@ fn read_body(mut stream: impl Read, limit: usize, metrics_peer: Option<u32>) -> 
             != Some(peer)
             || pids.next().is_some()
         {
-            return Err(io::Error::other("metrics PID does not match socket peer"));
+            return Err(io::Error::other("response PID does not match socket peer"));
         }
     }
     Ok(body.to_owned())

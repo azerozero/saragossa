@@ -96,6 +96,22 @@ pub(super) fn handle<S: ServeStream>(
     if !stream.admin_peer() {
         return send_error(stream, 403, "same-user Unix socket required");
     }
+    #[cfg(all(feature = "mcp", target_os = "macos"))]
+    if request.method == "POST" && request.route() == "/admin/menu" {
+        if length > super::admin_protocol::MAX_MENU {
+            stream.discard_admin_body();
+            return send_error(stream, 413, "menu request too large");
+        }
+        read_or_reject(stream, |s| read_body(s, request, length, deadline))?;
+        if let Some(socket) = stream.menu_stream() {
+            if forward_to_menu(socket, &request.body).is_ok() {
+                // The menu now owns a duplicate of this connection. It can reply
+                // even after stopping us to launch a replacement.
+                return Ok(());
+            }
+        }
+        return send_error(stream, 403, "the launching menu is unavailable");
+    }
     if length > MAX_ADMIN_BODY {
         stream.discard_admin_body();
         return send_error(stream, 413, "admin request too large");
@@ -128,6 +144,53 @@ pub(super) fn handle<S: ServeStream>(
     let body = serde_json::to_vec(&front.status.admin_snapshot(profile))
         .map_err(|e| ServeError::Http(e.to_string()))?;
     respond(stream, "application/json; charset=utf-8", &body, MAX_REPLY)
+}
+
+#[cfg(all(feature = "mcp", target_os = "macos"))]
+fn forward_to_menu(socket: &std::os::unix::net::UnixStream, body: &[u8]) -> std::io::Result<()> {
+    use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+    use std::io::{self, IoSlice, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Mutex;
+
+    // Only the original child inherits this private socket pair on stdin.
+    // Serialize the length + descriptor and body across connection threads.
+    static BUSY: Mutex<()> = Mutex::new(());
+    let refused = || io::Error::other("no launching menu");
+    let parent = rustix::process::getppid().ok_or_else(refused)?;
+    if std::env::var("SARAGOSSA_MENU_PARENT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        != Some(parent.as_raw_pid())
+    {
+        return Err(refused());
+    }
+    let _guard = BUSY.try_lock().map_err(|_| refused())?;
+    let mut pipe = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    pipe.set_write_timeout(Some(std::time::Duration::from_millis(750)))?;
+    let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    let fds = [socket.as_fd()];
+    if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
+        return Err(refused());
+    }
+    let size = (body.len() as u32).to_be_bytes();
+    let sent = sendmsg(
+        &pipe,
+        &[IoSlice::new(&size)],
+        &mut control,
+        SendFlags::empty(),
+    )?;
+    if sent == 0 {
+        return Err(refused());
+    }
+    pipe.write_all(&size[sent..])
+        .and_then(|()| pipe.write_all(body))
+        .inspect_err(|_| {
+            // A partial frame must never consume the next command as its tail.
+            let _ = pipe.shutdown(std::net::Shutdown::Both);
+        })
 }
 
 fn respond(

@@ -397,14 +397,18 @@ impl Delegate {
     unsafe_code,
     reason = "initialize the AppKit delegate after setting its ivars"
 )]
-pub fn run(mut supervisor: Supervisor) -> io::Result<()> {
+pub fn run(supervisor: Supervisor) -> io::Result<()> {
     let mtm = MainThreadMarker::new().ok_or_else(|| io::Error::other("expected main thread"))?;
     let (commands, inbox) = channel();
     let (outbox, replies) = channel();
+    let owner = supervisor.shared();
     std::thread::Builder::new()
         .name("menu-worker".into())
         .spawn(move || {
             for (action, edit) in inbox {
+                let Ok(mut supervisor) = owner.lock() else {
+                    break;
+                };
                 let view = match edit {
                     Some(change) => supervisor.edit(change),
                     None => supervisor.update(action),

@@ -74,6 +74,11 @@ impl Front {
 
 /// Served socket: TCP or Unix.
 pub(super) trait ServeStream: Read + Write + Send + 'static {
+    #[cfg(all(feature = "mcp", target_os = "macos"))]
+    fn menu_stream(&self) -> Option<&UnixStream> {
+        None
+    }
+
     /// Only a Unix socket with verified kernel credentials can opt in.
     fn admin_peer(&self) -> bool {
         false
@@ -121,6 +126,11 @@ impl ServeStream for TcpStream {
 
 #[cfg(unix)]
 impl ServeStream for UnixStream {
+    #[cfg(all(feature = "mcp", target_os = "macos"))]
+    fn menu_stream(&self) -> Option<&UnixStream> {
+        Some(self)
+    }
+
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     fn admin_peer(&self) -> bool {
         super::admin_peer::require_same_user(self).is_ok()
@@ -1706,7 +1716,7 @@ mod tests {
         let mut front = Front::new(Some("test".into()), Vec::new());
         front.admin_profile = Some("exact");
         dispatcher.front = Arc::new(front);
-        for request in [head.as_slice(), b"GET /metrics HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n", b"POST /admin/gpu_share HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 12\r\n\r\n"] {
+        for request in [head.as_slice(), b"POST /admin/menu HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 0\r\n\r\n", b"GET /metrics HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n", b"POST /admin/gpu_share HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 12\r\n\r\n"] {
             assert!(response(connect(&dispatcher, request)).starts_with("HTTP/1.1 403"));
         }
         assert!(rx.try_recv().is_err());

@@ -31,6 +31,7 @@ path = "/path/to/another/model"
 Use `saragossa-menu --config PATH --socket PATH` for a different file and
 default control socket. Without `listen`, the menu uses that socket for
 both inference and control. Its default is `/tmp/saragossa-serve.sock`.
+The same build includes [stdio tools for Claude Code](mcp.md).
 
 - **Models** shows each registered alias. A grey row means its weights
   are unloaded. Loaded rows include the latest decode rate, AR, MTP or
@@ -175,7 +176,9 @@ curl --unix-socket "$socket" http://localhost/metrics
 
 The endpoint emits Prometheus text 0.0.4. The menu caps the entire status
 reply at 16 KiB and metrics at 256 KiB. Both endpoints cap request bodies
-at 128 bytes. No metric includes a model directory, prompt or token.
+at 128 bytes. The separate `POST /admin/menu` handoff accepts up to 64 KiB
+on the same authenticated Unix socket when built with MCP on macOS.
+No metric includes a model directory, prompt or token.
 The server omits unobserved values. All series use the `saragossa_` prefix.
 
 | Metric | Meaning |

@@ -2,17 +2,22 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use crate::config::{Change, Config, Document, Edit};
+use crate::config::{control_path, require_bearer, Change, Document, Edit};
 
 use crate::admin_protocol::{Status, PROFILES};
 use crate::client;
+#[path = "supervisor/handoff.rs"]
+mod handoff;
+#[path = "supervisor/remote.rs"]
+mod remote;
 
 const ACTIVE_POLL_SECONDS: f64 = 2.0;
 const IDLE_POLL_SECONDS: f64 = 20.0;
@@ -145,6 +150,8 @@ impl View {
 }
 
 pub struct Supervisor {
+    owner: Weak<Mutex<Self>>,
+    session: Arc<()>,
     binary: PathBuf,
     socket: PathBuf,
     default_socket: PathBuf,
@@ -158,27 +165,6 @@ pub struct Supervisor {
     had_status: bool,
 }
 
-fn require_bearer() -> io::Result<()> {
-    if crate::exact::env_var_exact("SARAGOSSA_API_KEY").is_some_and(|s| !s.is_empty()) {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "TCP requires SARAGOSSA_API_KEY in the menu environment",
-        ))
-    }
-}
-
-fn control_path(config: &Config, default: &std::path::Path) -> PathBuf {
-    config
-        .listen
-        .as_deref()
-        .map(std::path::Path::new)
-        .filter(|p| p.is_absolute())
-        .unwrap_or(default)
-        .to_owned()
-}
-
 impl Supervisor {
     pub fn new(binary: PathBuf, socket: PathBuf, config: PathBuf) -> Self {
         let default_socket = socket;
@@ -187,6 +173,8 @@ impl Supervisor {
             .map(|doc| control_path(&doc.config, &default_socket))
             .unwrap_or_else(|| default_socket.clone());
         Self {
+            owner: Weak::new(),
+            session: Arc::new(()),
             default_socket,
             binary,
             socket,
@@ -337,6 +325,7 @@ impl Supervisor {
         };
         // Validate configuration and open the log before interrupting the child.
         let (mut launch, socket) = self.command(profile)?;
+        let session = self.attach_menu(&mut launch)?;
         if socket != self.socket && client::status(&socket)?.is_some() {
             return Err(io::Error::other("Another server owns the requested socket"));
         }
@@ -347,6 +336,7 @@ impl Supervisor {
             }
         }
         self.child = Some(launch.spawn()?);
+        self.session = session;
         self.socket = socket;
         self.child_log_rotated = false;
         self.profile = profile;
@@ -462,33 +452,13 @@ impl Supervisor {
             ));
         }
         let restart = matches!(change.edit, Edit::Listen(_));
-        if let Edit::Listen(value) = &change.edit {
-            if change.document.config.models.is_empty() {
-                return Err(io::Error::other("Add a model first"));
-            }
-            if let Ok(addr) = value.trim().parse::<SocketAddr>() {
-                require_bearer()?;
-                // The current child already owns its own address. Probe a new
-                // one before changing the file or sending the child SIGTERM.
-                if status
-                    .as_ref()
-                    .is_some_and(|s| s.listen.parse() != Ok(addr))
-                {
-                    TcpListener::bind(addr).map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("Cannot listen on {addr}: {error}"),
-                        )
-                    })?;
-                }
-            }
-        }
-        let config = change.document.save(&self.config, &change.edit)?;
+        let config = change.save(&self.config, status.as_ref())?;
         let Some(child) = &self.child else {
             self.socket = control_path(&config, &self.default_socket);
             return Ok(());
         };
         if restart {
+            self.share = status.map(|s| s.gpu_share.requested);
             return self.apply(Action::Restart);
         }
         // SAFETY: this worker owns the unreaped child. Its positive PID cannot be reused.
@@ -565,4 +535,5 @@ impl Supervisor {
 }
 
 #[cfg(test)]
+#[path = "supervisor/tests.rs"]
 mod tests;

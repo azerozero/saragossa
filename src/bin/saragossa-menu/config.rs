@@ -3,14 +3,14 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
-use crate::admin_protocol::PROFILES;
+use super::admin_protocol::{Status, PROFILES};
 
 const LIMIT: u64 = 1024 * 1024;
 
@@ -22,7 +22,7 @@ pub struct Config {
     pub models: Vec<Model>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub id: String,
@@ -33,6 +33,7 @@ pub enum Edit {
     Listen(String),
     Model(Option<usize>, Model),
     Remove(usize),
+    Models(Vec<Model>),
 }
 
 #[derive(Clone)]
@@ -45,6 +46,80 @@ pub struct Change {
     pub document: Document,
     pub edit: Edit,
     pub pid: Option<u32>,
+}
+
+/// Only these arguments can cross the boundary to the process owner.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Control {
+    RestartWithProfile { profile: String },
+    SetListen { listen: String },
+    SetModels { models: Vec<Model> },
+}
+
+impl Control {
+    pub fn change(self, document: Document, pid: Option<u32>) -> io::Result<Change> {
+        let edit = match self {
+            Self::SetListen { listen } => Edit::Listen(listen),
+            Self::SetModels { models } => Edit::Models(models),
+            Self::RestartWithProfile { .. } => {
+                return Err(invalid("Restart requires a running menu child"))
+            }
+        };
+        Ok(Change {
+            document,
+            pid,
+            edit,
+        })
+    }
+}
+
+pub fn require_bearer() -> io::Result<()> {
+    if super::exact::env_var_exact("SARAGOSSA_API_KEY").is_some_and(|s| !s.is_empty()) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TCP requires SARAGOSSA_API_KEY in the menu environment",
+        ))
+    }
+}
+
+pub fn control_path(config: &Config, default: &std::path::Path) -> PathBuf {
+    config
+        .listen
+        .as_deref()
+        .map(std::path::Path::new)
+        .filter(|p| p.is_absolute())
+        .unwrap_or(default)
+        .to_owned()
+}
+
+impl Change {
+    pub fn save(&self, path: &Path, status: Option<&Status>) -> io::Result<Config> {
+        if self.pid != status.map(|s| s.pid) {
+            return Err(io::Error::other("Server changed. Reopen the editor."));
+        }
+        if let Edit::Listen(value) = &self.edit {
+            if self.document.config.models.is_empty() {
+                return Err(io::Error::other("Add a model first"));
+            }
+            if let Ok(addr) = value.trim().parse::<SocketAddr>() {
+                require_bearer()?;
+                // The current child already owns its own address. Probe a new
+                // one before changing the file or sending the child SIGTERM.
+                if status.is_some_and(|s| s.listen.parse() != Ok(addr)) {
+                    TcpListener::bind(addr).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Cannot listen on {addr}: {error}"),
+                        )
+                    })?;
+                }
+            }
+        }
+        self.document.save(path, &self.edit)
+    }
 }
 
 fn read(path: &Path, for_save: bool) -> io::Result<Option<String>> {
@@ -159,20 +234,19 @@ impl Document {
         self.save_with_sync(path, edit, fs::File::sync_all)
     }
 
-    fn save_with_sync(
-        &self,
-        path: &Path,
-        edit: &Edit,
-        sync_directory: impl FnOnce(&fs::File) -> io::Result<()>,
-    ) -> io::Result<Config> {
-        let mut doc = self
-            .source
-            .as_deref()
-            .unwrap_or("")
-            .parse::<DocumentMut>()
-            .map_err(|_| io::Error::other("Invalid TOML"))?;
+    fn apply(&self, doc: &mut DocumentMut, edit: &Edit) -> io::Result<()> {
         match edit {
             Edit::Listen(address) => set(doc.as_table_mut(), "listen", address.trim()),
+            Edit::Models(models) => {
+                // Apply the entire list in memory. Validate and rename the file only once.
+                for (i, model) in models.iter().enumerate() {
+                    let index = (i < self.config.models.len()).then_some(i);
+                    self.apply(doc, &Edit::Model(index, model.clone()))?;
+                }
+                for i in (models.len()..self.config.models.len()).rev() {
+                    self.apply(doc, &Edit::Remove(i))?;
+                }
+            }
             edit => {
                 if !doc.contains_key("models") {
                     doc["models"] = Item::ArrayOfTables(ArrayOfTables::new());
@@ -200,10 +274,31 @@ impl Document {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn save_with_sync(
+        &self,
+        path: &Path,
+        edit: &Edit,
+        sync_directory: impl FnOnce(&fs::File) -> io::Result<()>,
+    ) -> io::Result<Config> {
+        let mut doc = self
+            .source
+            .as_deref()
+            .unwrap_or("")
+            .parse::<DocumentMut>()
+            .map_err(|_| io::Error::other("Invalid TOML"))?;
+        self.apply(&mut doc, edit)?;
         let text = doc.to_string();
         let config = Config::parse(&text)?;
         config.validate()?;
-        if let Edit::Model(_, model) = edit {
+        let edited = match edit {
+            Edit::Model(_, model) => std::slice::from_ref(model),
+            Edit::Models(models) => models.as_slice(),
+            _ => &[],
+        };
+        for model in edited {
             if !Path::new(model.path.trim()).join("config.json").is_file() {
                 return Err(invalid(
                     "Choose a model directory containing a config.json file",

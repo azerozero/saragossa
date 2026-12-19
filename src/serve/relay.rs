@@ -507,6 +507,12 @@ fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult
         fds.push(*fd);
     }
     let mut command = Command::new(binary);
+    #[cfg(all(feature = "mcp", target_os = "macos"))]
+    if std::env::var_os("SARAGOSSA_MENU_PARENT").is_some() {
+        command
+            .env_remove("SARAGOSSA_MENU_PARENT")
+            .stdin(std::process::Stdio::null());
+    }
     command
         .args(without_api_key(std::env::args_os().skip(1)))
         .env(LISTEN_FDS_ENV, listen)

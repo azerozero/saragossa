@@ -286,3 +286,60 @@ fn relay_keeps_the_same_tcp_and_admin_listeners() -> io::Result<()> {
     assert!(tcp(addr, "/admin/status")?.starts_with("HTTP/1.1 404"));
     Ok(())
 }
+
+#[cfg(all(feature = "mcp", target_os = "macos"))]
+#[path = "../src/bin/saragossa-menu/supervisor/handoff.rs"]
+mod handoff;
+
+#[cfg(all(feature = "mcp", target_os = "macos"))]
+#[test]
+fn only_a_menu_child_can_handoff_the_authenticated_connection() -> io::Result<()> {
+    use std::os::fd::OwnedFd;
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("control.sock");
+    let file = dir.path().join("menu.toml");
+    fs::write(&file, "[[models]]\nid='chat'\npath='/nonexistent'\n")?;
+    let call = |body: &str| {
+        client::request(
+            UnixStream::connect(&socket)?,
+            "POST /admin/menu",
+            body,
+            Duration::from_secs(3),
+        )
+    };
+    let body = r#"{"restart_with_profile":{"profile":"fast"}}"#;
+    {
+        let mut external = start(&socket, &file)?;
+        wait_for(&mut external, &socket, |_| true)?;
+        let (mut stream, _) = call(body)?;
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw)?;
+        assert!(raw.starts_with("HTTP/1.1 403"), "{raw}");
+    }
+    let (mut pipe, child) = UnixStream::pair()?;
+    pipe.set_read_timeout(Some(Duration::from_secs(3)))?;
+    let mut server = Server(
+        serve_command(&socket, &file)
+            .env("SARAGOSSA_MENU_PARENT", std::process::id().to_string())
+            .stdin(Stdio::from(OwnedFd::from(child)))
+            .spawn()?,
+    );
+    wait_for(&mut server, &socket, |_| true)?;
+    let (stream, pid) = call(body)?;
+    let (mut connection, received) = handoff::receive(&mut pipe)?;
+    assert_eq!(received, body.as_bytes());
+    assert_eq!(pid, server.0.id());
+    // The launcher must still be able to answer after reaping the original process.
+    server.0.kill()?;
+    server.0.wait()?;
+    write!(
+        connection,
+        "HTTP/1.1 200 OK\r\nX-Saragossa-Pid: {pid}\r\nContent-Length: 2\r\n\r\nok"
+    )?;
+    drop(connection);
+    assert_eq!(
+        client::read_bounded(stream, 1024, Some(pid), Duration::from_secs(3))?,
+        "ok"
+    );
+    Ok(())
+}
