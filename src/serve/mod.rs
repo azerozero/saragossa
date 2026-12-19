@@ -39,7 +39,9 @@
 //! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 MiB): body bytes read or
 //!   queued.
 //!
-//! SIGHUP re-reads the profile (`--profile`/`--config`, `--set` included) and
+//! Without a profile, SIGHUP drains connections and exits unless the
+//! launcher ignored it. With a profile, even under `nohup`, SIGHUP
+//! re-reads the profile (`--profile`/`--config`, `--set` included) and
 //! applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
 //! `serve.max_tok_s`, `serve.gpu_share`, `serve.idle_unload_secs` and the
 //! `[[models]]` list; any other change or an unreadable model path is rejected
@@ -55,6 +57,15 @@
 //! Outside duplex denoising (`enhance`), the parser accepts `Content-Length`
 //! bodies. `Transfer-Encoding` alone answers 501; with `Content-Length`, or a
 //! repeated or non-numeric `Content-Length`, the ambiguous framing answers 400.
+
+// A hangup can close stderr while the engine is still serving requests.
+// Keep each line together and let a failed write leave the request alone.
+macro_rules! serve_log {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
 
 #[cfg(feature = "serve")]
 mod admin;
@@ -155,7 +166,7 @@ fn take_config_args(
             // the environment, which the SIGUSR2 relay passes on to the child.
             "--api-key" | "--bearer-token" => {
                 let key = iter.next().ok_or_else(missing)?;
-                eprintln!(
+                serve_log!(
                     "saragossa serve: --api-key is deprecated (visible in `ps`), use SARAGOSSA_API_KEY"
                 );
                 // NOTE: `set_var` is only sound because this code runs at startup,
@@ -191,10 +202,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let mut args = ServeArgs::parse_with(&profile, raw_args.clone()).map_err(boxed_error)?;
     let admin_profile = (args.admin || args.admin_socket.is_some())
         .then(|| admin::profile_name(config_path.as_deref()));
-    // Without a profile or registry, SIGHUP keeps its default effect (process exit).
-    if config_path.is_some() || args.models_file {
-        reload::watch(config_path, sets, raw_args, profile);
-    }
+    reload::watch(config_path, sets, raw_args, profile);
     if let Some(root) = &args.prefix_ssd.directory {
         saragossa::decoder::configure_prefix_disk_cache(
             root,
@@ -233,7 +241,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     saragossa::force_resident_full_linear_decode();
     if args.engines > 1 {
         saragossa::runtime_flags::disable_shared_model_caches();
-        eprintln!(
+        serve_log!(
             "saragossa serve engines={}: decoder prefix cache and TTS prefill memo disabled (shared across engines)",
             args.engines
         );
@@ -255,7 +263,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     }
     if let Some(addr) = args.tcp_addr() {
         if args.tcp_exposed() {
-            eprintln!(
+            serve_log!(
                 "saragossa serve: listening on the network at {addr} over plain HTTP (bearer required); \
                  expose it through an HTTPS proxy (tailscale serve, Caddy)"
             );

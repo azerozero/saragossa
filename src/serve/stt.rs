@@ -361,7 +361,7 @@ fn write_transcription_sse<S: Write>(
         Ok(())
     })();
     if let Err(error) = result {
-        eprintln!("saragossa serve STT stream interrompu: {error}");
+        serve_log!("saragossa serve STT stream interrompu: {error}");
         let error = super::http::thermal_pause_error(&error)
             .unwrap_or_else(|| json!({"message": error.to_string()}));
         let frame = sse_event(&json!({"type": "error", "error": error}))?;

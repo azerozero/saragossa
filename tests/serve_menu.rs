@@ -188,6 +188,7 @@ fn relay_child_leaves_pending_admin_requests_to_the_parent_until_handover() -> i
     fs::write(&file, "[[models]]\nid = 'chat'\npath = '/nonexistent'\n")?;
     let tcp = TcpListener::bind("127.0.0.1:0")?;
     let admin = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     admin.set_nonblocking(true)?;
     let (mut parent, child) = UnixStream::pair()?;
     let fds = [tcp.as_raw_fd(), admin.as_raw_fd(), child.as_raw_fd()];

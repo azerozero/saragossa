@@ -295,10 +295,10 @@ fn tick(
         let share = controller.push(external);
         if share != before {
             match external {
-                Some(external) => eprintln!(
+                Some(external) => serve_log!(
                     "saragossa serve auto-yield: share {share} % (external GPU {external:.0} %)"
                 ),
-                None => eprintln!(
+                None => serve_log!(
                     "saragossa serve auto-yield: share {share} % (GPU measurement unavailable)"
                 ),
             }
@@ -307,7 +307,7 @@ fn tick(
     let flipped = step(config, controller.share, since_input);
     if let Some(yielding) = flipped {
         *controller = Controller::new(config.share);
-        eprintln!(
+        serve_log!(
             "saragossa serve auto-yield: {}",
             if yielding {
                 "yielding the GPU"
@@ -323,7 +323,7 @@ fn tick(
 pub(super) fn spawn(config: AutoYield) {
     #[cfg(target_os = "macos")]
     if config.adaptive {
-        eprintln!(
+        serve_log!(
             "saragossa serve auto-yield: adaptive, 10 to 50 % while another process uses \
              the GPU (>= {BUSY} %), configured share otherwise"
         );
@@ -340,15 +340,15 @@ pub(super) fn spawn(config: AutoYield) {
                     let share = adaptive.push(external);
                     if apply_adaptive(share) {
                         match (share, external) {
-                            (None, _) => eprintln!(
+                            (None, _) => serve_log!(
                                 "saragossa serve auto-yield: configured share restored \
                                  (GPU idle)"
                             ),
-                            (Some(share), Some(external)) => eprintln!(
+                            (Some(share), Some(external)) => serve_log!(
                                 "saragossa serve auto-yield: share {share} % \
                                  (external GPU {external:.0} %)"
                             ),
-                            (Some(share), None) => eprintln!(
+                            (Some(share), None) => serve_log!(
                                 "saragossa serve auto-yield: share {share} % \
                                  (GPU measurement unavailable)"
                             ),
@@ -357,13 +357,13 @@ pub(super) fn spawn(config: AutoYield) {
                 }
             });
         if let Err(error) = spawned {
-            eprintln!("saragossa serve auto-yield: thread not started: {error}");
+            serve_log!("saragossa serve auto-yield: thread not started: {error}");
         }
         return;
     }
     #[cfg(target_os = "macos")]
     {
-        eprintln!(
+        serve_log!(
             "saragossa serve auto-yield: share {} % {}on user input, back after {} s idle",
             config.share,
             if config.dynamic {
@@ -389,13 +389,13 @@ pub(super) fn spawn(config: AutoYield) {
                 }
             });
         if let Err(error) = spawned {
-            eprintln!("saragossa serve auto-yield: thread not started: {error}");
+            serve_log!("saragossa serve auto-yield: thread not started: {error}");
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = config;
-        eprintln!("saragossa serve auto-yield: ignored outside macOS");
+        serve_log!("saragossa serve auto-yield: ignored outside macOS");
     }
 }
 

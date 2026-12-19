@@ -47,20 +47,20 @@ pub(super) fn resolve_models(args: &mut ServeArgs) -> ServeResult<()> {
                     ServeError::args(format!("resolving model {}: {error}", model.id))
                 })?,
             };
-            eprintln!(
+            serve_log!(
                 "saragossa serve model registered alias={} path={} source=local",
                 model.id,
                 model.path.display()
             );
             continue;
         };
-        eprintln!(
+        serve_log!(
             "saragossa serve Hugging Face resolution alias={} repo={repo}",
             model.id
         );
         let resolved = hf_resolve::resolve_model(&repo)
             .map_err(|error| ServeError::args(format!("resolving HF model {repo}: {error}")))?;
-        eprintln!(
+        serve_log!(
             "saragossa serve HF model resolved alias={} repo={repo} path={}",
             model.id,
             resolved.display()

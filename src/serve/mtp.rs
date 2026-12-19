@@ -28,7 +28,7 @@ pub(crate) fn require_olala_ar() -> saragossa::Result<()> {
                 .into(),
         ));
     }
-    eprintln!("saragossa speculation: off (Olala uses autoregressive decoding)");
+    serve_log!("saragossa speculation: off (Olala uses autoregressive decoding)");
     Ok(())
 }
 
@@ -51,9 +51,9 @@ pub(crate) fn require_dflash_path(mtp_active: bool) -> saragossa::Result<()> {
         } else {
             "requested"
         };
-        eprintln!("saragossa speculation: off ({reason})");
+        serve_log!("saragossa speculation: off ({reason})");
     } else if !cfg!(all(gpu_metal, feature = "devtools")) {
-        eprintln!("saragossa speculation: mtp (dflash: requires Metal and devtools)");
+        serve_log!("saragossa speculation: mtp (dflash: requires Metal and devtools)");
     }
     Ok(())
 }
@@ -83,11 +83,11 @@ pub(crate) fn active_for(assets: &ModelAssets, backend: crate::RuntimeKind) -> b
                 .as_ref()
                 .map_or_else(String::new, |path| format!("sidecar {}", path.display()))
         };
-        eprintln!("saragossa MTP: {head} (speculative decoding)");
+        serve_log!("saragossa MTP: {head} (speculative decoding)");
         return true;
     };
     let dflash = saragossa::runtime_flags::dflash_draft_dir().is_some();
-    eprintln!(
+    serve_log!(
         "saragossa MTP inactive model_dir={} reason={reason}{} : AR decode{}",
         assets.model_dir.display(),
         if dflash {

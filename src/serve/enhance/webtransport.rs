@@ -126,7 +126,7 @@ pub(super) async fn listen(
                         let conn = deadline(incoming.accept().map_err(error)?).await?;
                         session(conn, front).await
                     }.await;
-                    if let Err(e) = result { eprintln!("{e}"); }
+                    if let Err(e) = result { serve_log!("{e}"); }
                 });
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {},
@@ -143,7 +143,7 @@ pub(super) async fn listen(
                             *info = Some(identity.info);
                         }
                     }
-                    Err(e) => eprintln!("renouvellement certificat: {e}"),
+                    Err(e) => serve_log!("renouvellement certificat: {e}"),
                 }
                 rotation.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_secs(12 * 86400));
             }

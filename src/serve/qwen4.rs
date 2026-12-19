@@ -333,7 +333,7 @@ mod metal {
             // Preload must upload weights and allocate a session, just like
             // the first request. Larger valid requests can still grow it.
             loaded.reserve(initial_capacity, None)?;
-            eprintln!("saragossa speculation: {}", loaded.mode.decode_path());
+            serve_log!("saragossa speculation: {}", loaded.mode.decode_path());
             Ok(loaded)
         }
 

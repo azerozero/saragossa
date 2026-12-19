@@ -68,7 +68,7 @@ impl ServeState {
                 .status
                 .publish(loaded.memory.0, loaded.memory.1);
             self.models[index].qwen4 = Some(Box::new(loaded));
-            eprintln!(
+            serve_log!(
                 "saragossa serve loaded model={} family=qwen4 in_ms={}",
                 self.models[index].id,
                 started.elapsed().as_millis()

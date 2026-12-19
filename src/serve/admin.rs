@@ -58,14 +58,14 @@ fn serve_local(
         let mut stream = match accepted {
             Ok(stream) => stream,
             Err(error) => {
-                eprintln!("saragossa serve: admin accept: {error}");
+                serve_log!("saragossa serve: admin accept: {error}");
                 // Avoid a tight loop if the process has run out of descriptors.
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
         };
         if let Err(error) = local_request(&mut stream, front) {
-            eprintln!("saragossa serve: local admin: {error}");
+            serve_log!("saragossa serve: local admin: {error}");
         }
     }
 }
