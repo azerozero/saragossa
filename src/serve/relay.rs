@@ -13,7 +13,7 @@
 //! stopped. If the child exits before being ready, the parent carries on and
 //! logs it.
 //!
-//! The enhance listeners follow in the same variable (`7,h2=9,wt=10`).
+//! The admin and enhance listeners follow in the same variable (`7,admin=8,h2=9,wt=10`).
 //! HTTP/2: the parent stops accepting, sends GOAWAY on its connections and
 //! waits for them to finish. QUIC: parent and child share the UDP socket; the
 //! child reads it only after its "ready" announcement, and from that
@@ -53,17 +53,21 @@ const READY_TIMEOUT: Duration = Duration::from_secs(600);
 
 static DRAINING: AtomicBool = AtomicBool::new(false);
 static CONFIG: OnceLock<Config> = OnceLock::new();
-/// Enhance listeners to pass on in addition to the main listener.
+/// Named listeners to pass on in addition to the main listener.
 static SHARED: Mutex<Vec<(&'static str, RawFd)>> = Mutex::new(Vec::new());
-/// Inherited enhance listeners, not yet adopted.
+/// Inherited named listeners, not yet adopted.
 static INHERITED: Mutex<Vec<(String, RawFd)>> = Mutex::new(Vec::new());
 /// Parent to wait for in a sequential relay, 0 otherwise.
 static PREDECESSOR: AtomicU32 = AtomicU32::new(0);
 static DEFERRED_PRELOAD: AtomicBool = AtomicBool::new(false);
 /// True once the "ready" byte is written (or, outside a relay, at the first `ready`).
 static ANNOUNCED: AtomicBool = AtomicBool::new(false);
-/// Enhance listeners that can be passed on, and their socket type.
-const NAMED: [(&str, libc::c_int); 2] = [("h2", libc::SOCK_STREAM), ("wt", libc::SOCK_DGRAM)];
+/// Listeners that can be passed on, and their socket type.
+const NAMED: [(&str, libc::c_int); 3] = [
+    ("admin", libc::SOCK_STREAM),
+    ("h2", libc::SOCK_STREAM),
+    ("wt", libc::SOCK_DGRAM),
+];
 
 struct Config {
     binary: PathBuf,
@@ -209,14 +213,13 @@ pub(super) fn begin_drain() {
     saragossa::runtime_flags::duty_wake();
 }
 
-/// Registers an enhance listener to pass on to the next relay.
-#[cfg(any(feature = "h2", feature = "webtransport"))]
+/// Registers a named listener to pass on to the next relay.
 pub(super) fn share(name: &'static str, fd: RawFd) {
     lock(&SHARED).push((name, fd));
 }
 
 /// Listening socket inherited from a relaying parent; `None` outside a relay.
-/// The caller checks that it listens on the expected address. Named enhance
+/// The caller checks that it listens on the expected address. Named
 /// listeners are set aside for [`inherited_named`].
 pub(super) fn inherited() -> ServeResult<Option<OwnedFd>> {
     let Ok(value) = std::env::var(LISTEN_FDS_ENV) else {
@@ -242,7 +245,7 @@ pub(super) fn inherited() -> ServeResult<Option<OwnedFd>> {
     adopt(main, libc::SOCK_STREAM, "listening").map(Some)
 }
 
-/// Inherited enhance listener: name, fd and socket type.
+/// Inherited listener: name, fd and socket type.
 type Named = (&'static str, RawFd, libc::c_int);
 
 /// Splits `main[,name=fd]...`: known and unique names, unique fds, distinct
@@ -277,9 +280,8 @@ pub(super) fn announced() -> bool {
     ANNOUNCED.load(Ordering::Relaxed)
 }
 
-/// Inherited enhance listener `name`, of type `kind` (`SOCK_STREAM` or
+/// Inherited listener `name`, of type `kind` (`SOCK_STREAM` or
 /// `SOCK_DGRAM`); `None` if it was not passed on.
-#[cfg(any(feature = "h2", feature = "webtransport"))]
 pub(super) fn inherited_named(name: &str, kind: libc::c_int) -> ServeResult<Option<OwnedFd>> {
     let mut named = lock(&INHERITED);
     let Some(at) = named.iter().position(|(n, _)| n == name) else {
@@ -574,13 +576,20 @@ mod tests {
 
     #[test]
     fn listen_fds_rejects_duplicates_and_unknown_names() {
-        let (main, named) = parse_listen("3,h2=8,wt=9", Some(14)).expect("valide");
+        let (main, named) = parse_listen("3,admin=7,h2=8,wt=9", Some(14)).expect("valide");
         assert_eq!(main, 3);
         assert_eq!(
             named,
-            vec![("h2", 8, libc::SOCK_STREAM), ("wt", 9, libc::SOCK_DGRAM)]
+            vec![
+                ("admin", 7, libc::SOCK_STREAM),
+                ("h2", 8, libc::SOCK_STREAM),
+                ("wt", 9, libc::SOCK_DGRAM),
+            ]
         );
         for bad in [
+            "3,admin=3",
+            "3,admin=7,admin=8",
+            "3,admin=7,h2=7",
             "3,h2=3",
             "3,h2=8,wt=8",
             "3,h2=8,h2=9",

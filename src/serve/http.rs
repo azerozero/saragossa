@@ -65,7 +65,11 @@ pub(super) fn serve_tcp(
     };
     #[cfg(not(unix))]
     let listener = bind_tcp(addr)?;
-    eprintln!("saragossa serve TCP listening on http://{addr}/v1");
+    let bound = listener
+        .local_addr()
+        .map_err(|e| ServeError::io("TCP listener address", e))?;
+    state.status().set_listen(bound.to_string());
+    eprintln!("saragossa serve TCP listening on http://{bound}/v1");
     eprintln!("saragossa serve TCP bearer auth enabled");
     let front = Front::new(Some(api_key.to_string()), state.model_ids());
     #[cfg(unix)]
@@ -74,7 +78,8 @@ pub(super) fn serve_tcp(
         local.admin_profile = Some(profile);
         local.status = state.status();
         local.waiting = front.waiting.clone();
-        super::admin::listen(bind_unix(path)?, local)?;
+        let inherited = super::relay::inherited_named("admin", libc::SOCK_STREAM)?;
+        super::admin::listen(unix_listener(path, inherited)?, local)?;
     }
     #[cfg(not(unix))]
     let _ = admin;
@@ -122,7 +127,10 @@ fn adopt_tcp(listener: TcpListener, addr: &str) -> ServeResult<TcpListener> {
         .to_socket_addrs()
         .map_err(|e| ServeError::io(format!("resolving {addr}"), e))?;
     let mut wanted = wanted;
-    if wanted.any(|candidate| candidate == local) {
+    // Port zero asks the kernel to choose a port on the first bind only.
+    if wanted.any(|candidate| {
+        candidate == local || (candidate.port() == 0 && candidate.ip() == local.ip())
+    }) {
         Ok(listener)
     } else {
         Err(ServeError::args(format!(
@@ -132,7 +140,23 @@ fn adopt_tcp(listener: TcpListener, addr: &str) -> ServeResult<TcpListener> {
 }
 
 #[cfg(unix)]
-fn bind_unix(path: &Path) -> ServeResult<UnixListener> {
+fn unix_listener(
+    path: &Path,
+    inherited: Option<std::os::fd::OwnedFd>,
+) -> ServeResult<UnixListener> {
+    if let Some(fd) = inherited {
+        let listener = UnixListener::from(fd);
+        let local = listener
+            .local_addr()
+            .map_err(|e| ServeError::io("inherited socket address", e))?;
+        if local.as_pathname() != Some(path) {
+            return Err(ServeError::args(format!(
+                "inherited socket on {local:?}, expected on {}",
+                path.display()
+            )));
+        }
+        return Ok(listener);
+    }
     prepare_socket_path(path)?;
     let listener = UnixListener::bind(path)
         .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?;
@@ -149,22 +173,8 @@ pub(super) fn serve_unix(
     read_timeout: Duration,
     admin_profile: Option<&'static str>,
 ) -> ServeResult<()> {
-    let listener = match super::relay::inherited()? {
-        Some(fd) => {
-            let listener = UnixListener::from(fd);
-            let local = listener
-                .local_addr()
-                .map_err(|e| ServeError::io("inherited socket address", e))?;
-            if local.as_pathname() != Some(path) {
-                return Err(ServeError::args(format!(
-                    "inherited socket on {local:?}, expected on {}",
-                    path.display()
-                )));
-            }
-            listener
-        }
-        None => bind_unix(path)?,
-    };
+    let listener = unix_listener(path, super::relay::inherited()?)?;
+    state.status().set_listen(path.display().to_string());
     eprintln!(
         "saragossa serve Unix socket listening on {} (0600)",
         path.display()
@@ -1443,6 +1453,25 @@ mod tests {
     use super::super::args::ServeArgs;
     use super::super::state::ServeState;
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_listeners_must_match_the_requested_endpoint() -> std::io::Result<()> {
+        let tcp = TcpListener::bind("127.0.0.1:0")?;
+        assert!(adopt_tcp(tcp.try_clone()?, "127.0.0.2:0").is_err());
+        assert!(adopt_tcp(tcp.try_clone()?, "127.0.0.1:0").is_ok());
+        let mut different = tcp.local_addr()?;
+        different.set_port(if different.port() == 1 { 2 } else { 1 });
+        assert!(adopt_tcp(tcp, &different.to_string()).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("admin.sock");
+        let other = dir.path().join("other.sock");
+        let listener = UnixListener::bind(&original)?;
+        assert!(unix_listener(&other, Some(listener.into())).is_err());
+        assert!(!other.exists());
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

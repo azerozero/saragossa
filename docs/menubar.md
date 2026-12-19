@@ -9,7 +9,8 @@ cargo build --release --features menubar --bins
 ```
 
 Choose **Configuration → Add Model…**, enter a unique ID and an absolute
-local directory, then choose **Start**. The menu saves
+local directory containing a `config.json` file, then choose **Start**.
+Add the first model before editing the listen address. The menu saves
 `~/.config/saragossa/menu.toml`. **Open Configuration…** still opens the
 file in a text editor, including when a syntax error prevents a form from
 opening. A minimal file looks like this.
@@ -38,14 +39,20 @@ both inference and control. Its default is `/tmp/saragossa-serve.sock`.
 - **Copy Address** copies the inference endpoint shown in the menu.
 - **Configuration → Listen Address… ↻** accepts an absolute Unix socket
   path or an IP and port such as `127.0.0.1:8081` or `[::1]:8081`.
-  **Save & Restart ↻** interrupts a running child. With a Unix path,
+  **Save & Restart ↻** tests a new TCP address before saving or stopping
+  the running child. If the bind fails, the file and server stay unchanged.
+  The test releases the port, so another process can still claim it before
+  the replacement starts. With a Unix path,
   administration follows that path. With TCP the menu keeps its default
   control socket and passes `--admin-socket PATH` separately. Set
   `SARAGOSSA_API_KEY` in the menu environment before using TCP. The menu
   never writes the token to the file or command line. Non-loopback IPs
   expose the API over plain HTTP. Use a protected network or TLS proxy.
 - **Add Model…** and **Edit or Remove Model** update `[[models]]` entries.
-  Keep at least one entry. When stopped, changes apply on the next start.
+  The form checks for a `config.json` file before saving a model path and
+  keeps your input when validation fails. Confirm **Remove** to unregister
+  an alias. Its files stay on disk. Keep at least one entry.
+  When stopped, changes apply on the next start.
   While running, the menu sends SIGHUP to its own child. Each directory
   must contain a readable `config.json`. The current request finishes
   before the engine applies the changes. A refusal leaves the previous
@@ -53,7 +60,10 @@ both inference and control. Its default is `/tmp/saragossa-serve.sock`.
   saved entry and try again.
 - The forms edit only `listen`, model IDs and paths. They preserve comments
   and other settings, check for intervening edits and replace the file
-  atomically with mode 0600. The launcher reads the preset from `extends`
+  atomically with mode 0600. The launcher can read a symlink, but the
+  forms only replace regular files with a single link. To edit a linked
+  configuration, use **Open Configuration…** or point `--config` at the
+  original file. The launcher reads the preset from `extends`
   and passes `--profile PRESET --models-file PATH`. Other profile sections
   in this menu file are preserved and ignored. The model file is the sole
   registry and cannot be combined with CLI or profile model entries.
@@ -103,6 +113,8 @@ Combining `--admin` with `--port` fails at startup. A TCP server can opt
 into a separate Unix listener with `--admin-socket PATH`. That socket
 accepts only administration and metrics. The TCP port never serves them,
 even with a valid bearer. The Unix socket has mode 0600.
+On SIGUSR2 the replacement inherits both listeners. With `--port 0`,
+`/admin/status` reports the port chosen by the kernel.
 The server refuses to unlink a live socket. It removes a stale socket
 only after a refused connection and a second check of its device and inode.
 The server checks the peer's effective UID on every admin request
@@ -166,14 +178,14 @@ reply at 16 KiB and metrics at 256 KiB. Both endpoints cap request bodies
 at 128 bytes. No metric includes a model directory, prompt or token.
 The server omits unobserved values. All series use the `saragossa_` prefix.
 
-| Gauge | Meaning |
+| Metric | Meaning |
 | --- | --- |
 | `active_requests`, `queued_requests` | Engine work in progress and waiting jobs across the process |
 | `gpu_share_requested_percent`, `gpu_share_effective_percent` | Requested and current GPU duty cycles |
 | `model_loaded`, `model_active_requests` | Residency (0 or 1) and active generation requests per model |
 | `model_memory_bytes`, `model_kv_bytes` | Total estimate and its KV component per model |
 | `prefill_tokens_per_second`, `decode_tokens_per_second` | Latest fresh prompt and decode rates per model |
-| `ttft_seconds` | Per-model time from generation start to the first token, excluding queue and model load. Nearest-rank quantiles 0.5 and 0.95 cover the last 128 observed completions. |
+| `ttft_seconds` | Per-model summary of time to first token, excluding queue and model load. Batched requests use prefill duration as an estimate. Nearest-rank quantiles 0.5 and 0.95 cover the last 128 observed completions. |
 | `speculation_acceptance_ratio` | Accepted divided by proposed draft tokens per model, cumulative where the decoder reports counts |
 
 Memory counts shared weights once per alias and adds each engine's caches.
@@ -189,7 +201,8 @@ cache sharing, quantization and memory pressure.
    configuration twice and verify edits survive. With invalid TOML, choose
    **Start** and reopen the menu. Check the diagnostic remains visible
    until you choose another action. For a CPU-only smoke test,
-   register a nonexistent absolute directory and send no inference requests.
+   use a temporary directory with only `{}` in `config.json` and send no
+   inference requests.
 2. Select a profile while stopped. Check that the server waits for **Start**.
    Start it and verify the PID, profile and unloaded state with GET.
    Check the log permissions with `ls -l`. Try all four shares and confirm
@@ -218,8 +231,14 @@ cache sharing, quantization and memory pressure.
    Check the grey rows and unchanged PID. Verify comments and unrelated
    keys survive. Change the file externally while a form is open and check
    that Save reports a conflict. Try a directory without `config.json`
-   and verify the reload error and unchanged live registry.
+   and verify the form keeps both fields and the file stays unchanged.
+   Cancel a removal and check the alias remains. Confirm it and verify
+   only the registry entry disappears.
 8. Change the socket with **Listen Address… ↻** and check the new PID and
    copied address. With a test bearer in the menu environment, switch to
    loopback TCP. Verify that only the control socket returns status and
-   metrics. Compare **Ouvrir le monitoring** with the curl output above.
+   metrics. Try another port already in use and check the error, unchanged
+   PID and unchanged TOML. Compare **Ouvrir le monitoring** with the curl
+   output above.
+9. Launch with a symlink to the configuration. Check **Start** works
+   and a form save explains the link restriction without replacing it.

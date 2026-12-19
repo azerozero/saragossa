@@ -268,11 +268,12 @@ impl Status {
         }
     }
 
+    /// Publish the bound endpoint, including the port assigned for `--port 0`.
+    pub(super) fn set_listen(&self, address: String) {
+        let _ = self.listen.set(address);
+    }
+
     pub(super) fn configure_launch(&self, args: &ServeArgs) {
-        let _ = self.listen.set(
-            args.tcp_addr()
-                .unwrap_or_else(|| args.socket.display().to_string()),
-        );
         // These modalities load lazily and their configuration is not hot-reloaded.
         self.non_chat_configured.store(
             args.stt_model.is_some() || args.tts_model.is_some() || args.embed_model.is_some(),

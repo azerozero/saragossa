@@ -24,18 +24,47 @@ pub(super) fn profile_name(source: Option<&str>) -> &'static str {
 /// inference dispatcher or bearer credential on this listener.
 #[cfg(unix)]
 pub(super) fn listen(listener: std::os::unix::net::UnixListener, front: Front) -> ServeResult<()> {
+    use std::os::fd::AsRawFd;
+
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| ServeError::io("nonblocking admin listener", e))?;
+    let fd = listener.as_raw_fd();
+    super::relay::share("admin", fd);
     std::thread::Builder::new()
         .name("serve-local-admin".into())
         .spawn(move || {
-            for incoming in listener.incoming() {
-                let Ok(mut stream) = incoming else { break };
-                if let Err(error) = local_request(&mut stream, &front) {
-                    eprintln!("saragossa serve: local admin: {error}");
-                }
-            }
+            let incoming = super::relay::incoming(fd, || {
+                let (stream, _) = listener.accept()?;
+                // Darwin inherits the listener's nonblocking flag on accept.
+                stream.set_nonblocking(false)?;
+                Ok(stream)
+            });
+            serve_local(incoming, &front);
         })
         .map_err(|e| ServeError::io("admin listener", e))?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn serve_local(
+    incoming: impl Iterator<Item = std::io::Result<std::os::unix::net::UnixStream>>,
+    front: &Front,
+) {
+    for accepted in incoming {
+        let mut stream = match accepted {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("saragossa serve: admin accept: {error}");
+                // Avoid a tight loop if the process has run out of descriptors.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+        };
+        if let Err(error) = local_request(&mut stream, front) {
+            eprintln!("saragossa serve: local admin: {error}");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -132,6 +161,22 @@ mod tests {
         status::{ModelLoad, Status},
     };
     use super::*;
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn admin_accept_recovers_after_a_transient_error() -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let (mut client, server) = std::os::unix::net::UnixStream::pair()?;
+        client.write_all(b"GET /admin/status HTTP/1.1\r\nHost: localhost\r\n\r\n")?;
+        let error = std::io::Error::from_raw_os_error(libc::EMFILE);
+        let mut front = Front::new(None, Vec::new());
+        front.admin_profile = Some("exact");
+        serve_local([Err(error), Ok(server)].into_iter(), &front);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply)?;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        Ok(())
+    }
 
     #[test]
     fn menu_profiles_match_engine_presets() {

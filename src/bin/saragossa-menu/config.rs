@@ -47,21 +47,30 @@ pub struct Change {
     pub pid: Option<u32>,
 }
 
-fn read(path: &Path) -> io::Result<Option<String>> {
+fn read(path: &Path, for_save: bool) -> io::Result<Option<String>> {
+    let linked = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Cannot edit this configuration. Use a regular file without symbolic or hard links.",
+        )
+    };
+    // Launchers may read a symlink. An atomic save would replace the link itself.
+    let flags = if for_save { libc::O_NOFOLLOW } else { 0 };
     let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(flags | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if for_save && e.raw_os_error() == Some(libc::ELOOP) => return Err(linked()),
         Err(e) => return Err(e),
     };
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(io::Error::other(
-            "Expected a regular configuration file with one link",
-        ));
+    if for_save {
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(linked());
+        }
     }
     let mut source = String::new();
     file.take(LIMIT + 1).read_to_string(&mut source)?;
@@ -69,6 +78,10 @@ fn read(path: &Path) -> io::Result<Option<String>> {
         return Err(io::Error::other("Configuration exceeds 1 MiB"));
     }
     Ok(Some(source))
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 impl Config {
@@ -84,11 +97,13 @@ impl Config {
     }
 
     pub fn validate(&self) -> io::Result<()> {
+        if self.models.is_empty() {
+            return Err(io::Error::other("Add a model first"));
+        }
         if self
             .extends
             .as_ref()
             .is_some_and(|p| !PROFILES.contains(&p.as_str()))
-            || self.models.is_empty()
         {
             return Err(io::Error::other("Check profile and model entries"));
         }
@@ -104,7 +119,7 @@ impl Config {
                     .any(char::is_control)
                 || !ids.insert(model.id.trim())
             {
-                return Err(io::Error::other("Check model paths and unique IDs"));
+                return Err(invalid("Check model paths and unique IDs"));
             }
         }
         if let Some(listen) = &self.listen {
@@ -114,7 +129,7 @@ impl Config {
                         .parse::<SocketAddr>()
                         .is_ok_and(|addr| addr.port() != 0))
             {
-                return Err(io::Error::other("Enter an absolute socket path or IP:port"));
+                return Err(invalid("Enter an absolute socket path or IP:port"));
             }
         }
         Ok(())
@@ -134,12 +149,12 @@ fn set(table: &mut Table, key: &str, text: &str) {
 
 impl Document {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let source = read(path)?;
+        let source = read(path, false)?;
         let config = Config::parse(source.as_deref().unwrap_or(""))?;
         Ok(Self { source, config })
     }
 
-    pub fn save(self, path: &Path, edit: Edit) -> io::Result<Config> {
+    pub fn save(&self, path: &Path, edit: &Edit) -> io::Result<Config> {
         let mut doc = self
             .source
             .as_deref()
@@ -159,7 +174,7 @@ impl Document {
                 match edit {
                     Edit::Model(index, model) => {
                         let table = if let Some(index) = index {
-                            models.get_mut(index).ok_or_else(missing)?
+                            models.get_mut(*index).ok_or_else(missing)?
                         } else {
                             let index = models.len();
                             models.push(Table::new());
@@ -168,8 +183,8 @@ impl Document {
                         set(table, "id", model.id.trim());
                         set(table, "path", model.path.trim());
                     }
-                    Edit::Remove(index) if index < models.len() => {
-                        models.remove(index);
+                    Edit::Remove(index) if *index < models.len() => {
+                        models.remove(*index);
                     }
                     _ => return Err(missing()),
                 }
@@ -178,6 +193,13 @@ impl Document {
         let text = doc.to_string();
         let config = Config::parse(&text)?;
         config.validate()?;
+        if let Edit::Model(_, model) = edit {
+            if !Path::new(model.path.trim()).join("config.json").is_file() {
+                return Err(invalid(
+                    "Choose a model directory containing a config.json file",
+                ));
+            }
+        }
         if text.len() as u64 > LIMIT {
             return Err(io::Error::other("Configuration exceeds 1 MiB"));
         }
@@ -186,17 +208,44 @@ impl Document {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        temp.write_all(text.as_bytes())?;
-        temp.as_file().sync_all()?;
-        if self.source != read(path)? {
-            return Err(io::Error::other(
-                "Configuration changed. Reopen the editor.",
-            ));
+        let directory = fs::File::open(parent)?;
+        let (temp, mut file) = private_temp(parent)?;
+        let result = (|| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            if self.source != read(path, true)? {
+                return Err(io::Error::other(
+                    "Configuration changed. Reopen the editor.",
+                ));
+            }
+            fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
         }
-        temp.persist(path)?;
+        result?;
+        directory.sync_all()?;
         Ok(config)
     }
+}
+
+fn private_temp(parent: &Path) -> io::Result<(std::path::PathBuf, fs::File)> {
+    for attempt in 0..32 {
+        let path = parent.join(format!(".saragossa-{}-{attempt}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other(
+        "Could not create a private configuration file",
+    ))
 }
 
 #[cfg(test)]
@@ -224,12 +273,15 @@ name = "keep me"
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("menu.toml");
         fs::write(&path, SOURCE)?;
-        let save = |edit| Document::open(&path)?.save(&path, edit);
+        let save = |edit| Document::open(&path)?.save(&path, &edit);
         let config = save(Edit::Listen("[::1]:8080".into()))?;
         assert_eq!(config.listen.as_deref(), Some("[::1]:8080"));
+        let model_dir = dir.path().join("c #\"quoted\"");
+        fs::create_dir(&model_dir)?;
+        fs::write(model_dir.join("config.json"), "{}")?;
         let model = Model {
             id: "c".into(),
-            path: "/c #\"quoted\"".into(),
+            path: model_dir.display().to_string(),
         };
         let config = save(Edit::Model(Some(0), model.clone()))?;
         assert_eq!(config.models[0].path, model.path);
@@ -254,7 +306,7 @@ name = "keep me"
                 None,
                 Model {
                     id: "d".into(),
-                    path: "/d".into()
+                    path: model.path
                 }
             ))?
             .models
@@ -283,16 +335,76 @@ name = "keep me"
             Edit::Model(Some(1), Model::default()),
             Edit::Remove(3),
         ] {
-            assert!(Document::open(&path)?.save(&path, edit).is_err());
+            assert!(Document::open(&path)?.save(&path, &edit).is_err());
             assert_eq!(fs::read_to_string(&path)?, SOURCE);
         }
         let doc = Document::open(&path)?;
         fs::write(&path, "# another writer")?;
-        assert!(doc.save(&path, Edit::Remove(0)).is_err());
+        assert!(doc.save(&path, &Edit::Remove(0)).is_err());
         assert_eq!(fs::read_to_string(&path)?, "# another writer");
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(path, &link)?;
-        assert!(Document::open(&link).is_err());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn linked_files_are_readable_but_saves_never_replace_them() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("menu.toml");
+        fs::write(&path, SOURCE)?;
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&path, &link)?;
+        let edit = Edit::Remove(0);
+        let refused = |file: &Path| -> io::Result<()> {
+            let doc = Document::open(file)?;
+            assert_eq!(doc.config.models.len(), 2);
+            let error = doc.save(file, &edit).err().expect("invariant: linked file");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("symbolic or hard links"));
+            assert_eq!(fs::read_to_string(file)?, SOURCE);
+            Ok(())
+        };
+        refused(&link)?;
+        assert!(link.is_symlink());
+        fs::hard_link(&path, dir.path().join("hard.toml"))?;
+        refused(&path)?;
+        assert_eq!(fs::metadata(&path)?.nlink(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn model_metadata_must_be_a_file_before_save() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("menu.toml");
+        fs::write(&path, SOURCE)?;
+        let doc = Document::open(&path)?;
+        for index in [None, Some(0)] {
+            let model = Model {
+                id: "new".into(),
+                path: dir.path().display().to_string(),
+            };
+            let result = doc.save(&path, &Edit::Model(index, model));
+            let error = result.err().expect("invariant: no metadata file");
+            assert!(error.to_string().contains("config.json"));
+            assert_eq!(fs::read_to_string(&path)?, SOURCE);
+            if index.is_none() {
+                fs::create_dir(dir.path().join("config.json"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn save_skips_existing_temporary_names() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("menu.toml");
+        fs::write(&path, SOURCE)?;
+        let other = dir
+            .path()
+            .join(format!(".saragossa-{}-0.tmp", std::process::id()));
+        fs::write(&other, "keep")?;
+        Document::open(&path)?.save(&path, &Edit::Remove(0))?;
+        assert_eq!(fs::read_to_string(other)?, "keep");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
         Ok(())
     }
 }

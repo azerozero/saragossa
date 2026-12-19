@@ -316,6 +316,36 @@ fn command_validates_configuration_and_preserves_arguments() -> io::Result<()> {
 }
 
 #[test]
+fn start_follows_a_config_symlink_but_the_editor_refuses_to_replace_it() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    let original = dir.path().join("original.toml");
+    fs::write(&original, VALID)?;
+    std::os::unix::fs::symlink(&original, &menu.config)?;
+    menu.binary = dir.path().join("fake-serve");
+    fs::write(
+        &menu.binary,
+        "#!/bin/sh\nfor arg do last=$arg; done\ncat \"$last\" >&2\n",
+    )?;
+    fs::set_permissions(&menu.binary, fs::Permissions::from_mode(0o700))?;
+    menu.apply(Action::Start)?;
+    let mut child = menu.child.take().expect("invariant: fake serve started");
+    assert!(child.wait()?.success());
+    assert_eq!(fs::read_to_string(menu.log_path())?, VALID);
+    let view = menu.edit(Change {
+        document: Document::open(&menu.config)?,
+        edit: Edit::Listen("/tmp/other.sock".into()),
+        pid: None,
+    });
+    assert!(view
+        .message
+        .is_some_and(|s| s.contains("symbolic or hard links")));
+    assert!(menu.config.is_symlink());
+    assert_eq!(fs::read_to_string(original)?, VALID);
+    Ok(())
+}
+
+#[test]
 fn launch_rotates_one_private_log_only_at_the_limit() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut menu = supervisor(&dir)?;
@@ -535,11 +565,12 @@ fn registry_edits_signal_the_owned_child_and_listen_edits_replace_it() -> io::Re
     let mut menu = supervisor(&dir)?;
     fs::write(&menu.config, VALID)?;
     let pid = start_fake_server(&mut menu)?;
+    fs::write(dir.path().join("config.json"), "{}")?;
     let model = crate::config::Model {
         id: "another".into(),
-        path: "/nonexistent/b".into(),
+        path: dir.path().display().to_string(),
     };
-    menu.save(Change {
+    menu.save(&Change {
         document: Document::open(&menu.config)?,
         edit: Edit::Model(None, model),
         pid: Some(pid),
@@ -553,7 +584,7 @@ fn registry_edits_signal_the_owned_child_and_listen_edits_replace_it() -> io::Re
     }
     let next = dir.path().join("other.sock");
     menu.binary = "/usr/bin/true".into();
-    menu.save(Change {
+    menu.save(&Change {
         document: Document::open(&menu.config)?,
         edit: Edit::Listen(next.display().to_string()),
         pid: Some(pid),
@@ -596,9 +627,10 @@ fn edits_while_stopped_choose_the_next_socket_and_never_start_serve() -> io::Res
     let dir = tempfile::tempdir()?;
     let mut menu = supervisor(&dir)?;
     let socket = dir.path().join("new.sock");
+    fs::write(dir.path().join("config.json"), "{}")?;
     let model = crate::config::Model {
         id: "demo".into(),
-        path: "/nonexistent/demo".into(),
+        path: dir.path().display().to_string(),
     };
     let change = Change {
         document: Document::open(&menu.config)?,
@@ -624,7 +656,102 @@ fn edits_while_stopped_choose_the_next_socket_and_never_start_serve() -> io::Res
         edit: Edit::Listen("/tmp/not-applied.sock".into()),
         pid: Some(1),
     };
-    assert!(menu.save(change).is_err());
+    assert!(menu.save(&change).is_err());
     assert_eq!(menu.socket, socket);
     Ok(())
+}
+
+#[test]
+fn first_listen_edit_explains_the_missing_model_without_creating_a_file() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    let change = menu
+        .update(Action::Refresh)
+        .begin_edit(Action::EditListen)
+        .expect("invariant: new document");
+    let view = menu.edit(change);
+    assert_eq!(view.message.as_deref(), Some("Add a model first"));
+    assert!(view.can_start && view.retry.is_none());
+    assert!(!menu.config.exists());
+    Ok(())
+}
+
+#[test]
+fn validation_returns_the_unsaved_input_with_its_original_revision() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    fs::write(&menu.config, VALID)?;
+    let mut change = menu
+        .update(Action::Refresh)
+        .begin_edit(Action::EditModel(Some(0)))
+        .expect("invariant: first model");
+    let path = dir.path().display().to_string();
+    change.edit = Edit::Model(
+        Some(0),
+        crate::config::Model {
+            id: " my model ".into(),
+            path: path.clone(),
+        },
+    );
+    let view = menu.edit(change);
+    assert!(view.message.is_some_and(|s| s.contains("config.json")));
+    let retry = view.retry.expect("invariant: retry with original draft");
+    assert!(
+        matches!(&retry.edit, Edit::Model(Some(0), m) if m.id == " my model " && m.path == path)
+    );
+    assert_eq!(fs::read_to_string(&menu.config)?, VALID);
+    fs::write(dir.path().join("config.json"), "{}")?;
+    let newer = format!("# newer\n{VALID}");
+    fs::write(&menu.config, &newer)?;
+    let view = menu.edit(retry);
+    assert!(view
+        .message
+        .is_some_and(|s| s.contains("Configuration changed")));
+    assert!(view.retry.is_none());
+    assert_eq!(fs::read_to_string(&menu.config)?, newer);
+    Ok(())
+}
+
+#[test]
+fn tcp_edits_check_credentials_and_bind_before_replacing_a_live_child() -> io::Result<()> {
+    // Isolate both environments from other tests and from the developer's key.
+    const CASE: &str = "SARAGOSSA_MENU_TEST_TCP_EDIT";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in ["missing-key", "busy-port"] {
+            let mut test = Command::new(std::env::current_exe()?);
+            test.args(["--exact", "supervisor::tests::tcp_edits_check_credentials_and_bind_before_replacing_a_live_child"])
+                .env(CASE, case)
+                .env_remove("SARAGOSSA_API_KEY");
+            if case == "busy-port" {
+                test.env("SARAGOSSA_API_KEY", "local-test");
+            }
+            assert!(test.status()?.success(), "{case}");
+        }
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    fs::write(&menu.config, VALID)?;
+    let occupied = TcpListener::bind("127.0.0.1:0")?;
+    let address = occupied.local_addr()?.to_string();
+    let pid = start_fake_server(&mut menu)?;
+    let view = menu.edit(Change {
+        document: Document::open(&menu.config)?,
+        edit: Edit::Listen(address.clone()),
+        pid: Some(pid),
+    });
+    let error = view.message.expect("invariant: edit refused");
+    if case == "missing-key" {
+        assert!(error.contains("SARAGOSSA_API_KEY"), "{error}");
+    } else {
+        assert!(
+            error.contains(&format!("Cannot listen on {address}")),
+            "{error}"
+        );
+    }
+    assert!(matches!(view.retry.map(|c| c.edit), Some(Edit::Listen(s)) if s == address));
+    assert_eq!(fs::read_to_string(&menu.config)?, VALID);
+    assert!(view.owned);
+    assert_eq!(view.status.map(|s| s.pid), Some(pid));
+    menu.stop()
 }

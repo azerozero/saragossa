@@ -80,7 +80,7 @@ impl Status {
         gauge("prefill_tokens_per_second", |r| r.prefill);
         gauge("decode_tokens_per_second", |r| r.model.tok_s);
         gauge("speculation_acceptance_ratio", |r| r.acceptance);
-        out.push_str("# TYPE saragossa_ttft_seconds gauge\n");
+        out.push_str("# TYPE saragossa_ttft_seconds summary\n");
         for row in rows {
             if let Some((p50, p95)) = row.ttft {
                 for (q, value) in [("0.5", p50), ("0.95", p95)] {
@@ -150,6 +150,7 @@ mod tests {
         assert!(text.ends_with('\n') && !text.contains("private"));
         assert!(!text.contains("NaN") && !text.contains("Inf"));
         for line in [
+            "# TYPE saragossa_ttft_seconds summary",
             r#"saragossa_model_loaded{model="idle"} 0"#,
             r#"saragossa_model_active_requests{model="a\"\\\nb"} 2"#,
             r#"saragossa_model_memory_bytes{model="a\"\\\nb"} 1808"#,

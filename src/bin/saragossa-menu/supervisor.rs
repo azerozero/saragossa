@@ -2,6 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
@@ -42,6 +43,7 @@ pub struct View {
     pub status: Option<Status>,
     pub listen: String,
     pub document: Option<Document>,
+    pub retry: Option<Change>,
     pub owned: bool,
     pub can_start: bool,
     pub message: Option<String>,
@@ -49,6 +51,33 @@ pub struct View {
 }
 
 impl View {
+    pub fn begin_edit(&self, action: Action) -> Option<Change> {
+        let document = self.document.as_ref()?;
+        let edit = match action {
+            Action::EditListen => Edit::Listen(
+                document
+                    .config
+                    .listen
+                    .as_ref()
+                    .unwrap_or(&self.listen)
+                    .clone(),
+            ),
+            Action::EditModel(index) => Edit::Model(
+                index,
+                match index {
+                    Some(i) => document.config.models.get(i)?.clone(),
+                    None => Default::default(),
+                },
+            ),
+            _ => return None,
+        };
+        Some(Change {
+            document: document.clone(),
+            pid: self.status.as_ref().map(|s| s.pid),
+            edit,
+        })
+    }
+
     pub fn title(&self) -> &'static str {
         if self.message.is_some() {
             "Saragossa · Error"
@@ -133,7 +162,8 @@ fn require_bearer() -> io::Result<()> {
     if crate::exact::env_var_exact("SARAGOSSA_API_KEY").is_some_and(|s| !s.is_empty()) {
         Ok(())
     } else {
-        Err(io::Error::other(
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "TCP requires SARAGOSSA_API_KEY in the menu environment",
         ))
     }
@@ -177,8 +207,15 @@ impl Supervisor {
     }
 
     pub fn edit(&mut self, change: Change) -> View {
-        let saved = self.save(change);
-        self.report(Action::OpenConfig, saved)
+        let saved = self.save(&change);
+        let retry = saved
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput);
+        let mut view = self.report(Action::OpenConfig, saved);
+        if retry && !matches!(change.edit, Edit::Remove(_)) {
+            view.retry = Some(change);
+        }
+        view
     }
 
     fn report(&mut self, action: Action, applied: io::Result<()>) -> View {
@@ -415,9 +452,10 @@ impl Supervisor {
     }
 
     #[expect(unsafe_code, reason = "signal only the child owned by this worker")]
-    fn save(&mut self, change: Change) -> io::Result<()> {
+    fn save(&mut self, change: &Change) -> io::Result<()> {
         self.reap()?;
-        let running = client::status(&self.socket)?.map(|s| s.pid);
+        let status = client::status(&self.socket)?;
+        let running = status.as_ref().map(|s| s.pid);
         if running != change.pid || running != self.child.as_ref().map(Child::id) {
             return Err(io::Error::other(
                 "Server changed or external. Reopen the menu.",
@@ -425,11 +463,27 @@ impl Supervisor {
         }
         let restart = matches!(change.edit, Edit::Listen(_));
         if let Edit::Listen(value) = &change.edit {
-            if value.trim().parse::<std::net::SocketAddr>().is_ok() {
+            if change.document.config.models.is_empty() {
+                return Err(io::Error::other("Add a model first"));
+            }
+            if let Ok(addr) = value.trim().parse::<SocketAddr>() {
                 require_bearer()?;
+                // The current child already owns its own address. Probe a new
+                // one before changing the file or sending the child SIGTERM.
+                if status
+                    .as_ref()
+                    .is_some_and(|s| s.listen.parse() != Ok(addr))
+                {
+                    TcpListener::bind(addr).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Cannot listen on {addr}: {error}"),
+                        )
+                    })?;
+                }
             }
         }
-        let config = change.document.save(&self.config, change.edit)?;
+        let config = change.document.save(&self.config, &change.edit)?;
         let Some(child) = &self.child else {
             self.socket = control_path(&config, &self.default_socket);
             return Ok(());
@@ -459,7 +513,7 @@ impl Supervisor {
         if let Some(addr) = config
             .listen
             .as_deref()
-            .and_then(|v| v.parse::<std::net::SocketAddr>().ok())
+            .and_then(|v| v.parse::<SocketAddr>().ok())
         {
             require_bearer()?;
             launch

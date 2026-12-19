@@ -2,13 +2,12 @@
 
 use objc2::MainThreadOnly;
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertThirdButtonReturn, NSApplication, NSPasteboard,
-    NSTextField, NSView,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertThirdButtonReturn,
+    NSApplication, NSPasteboard, NSTextField, NSView,
 };
 use objc2_foundation::{ns_string, MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
-use crate::config::{Config, Edit, Model};
-use crate::supervisor::Action;
+use crate::config::{Change, Edit, Model};
 
 pub(super) fn copy(value: &str) {
     let board = NSPasteboard::generalPasteboard();
@@ -19,13 +18,9 @@ pub(super) fn copy(value: &str) {
     );
 }
 
-pub(super) fn dialog(
-    mtm: MainThreadMarker,
-    action: Action,
-    config: &Config,
-    listen: &str,
-    running: bool,
-) -> Option<Edit> {
+pub(super) fn dialog(mtm: MainThreadMarker, change: &Change, error: Option<&str>) -> Option<Edit> {
+    let running = change.pid.is_some();
+    let config = &change.document.config;
     let alert = NSAlert::new(mtm);
     let frame = |y, height| NSRect::new(NSPoint::new(0.0, y), NSSize::new(420.0, height));
     let field = |y, placeholder: &str, value: &str| {
@@ -35,14 +30,14 @@ pub(super) fn dialog(
         input
     };
     NSApplication::sharedApplication(mtm).activate();
-    if action == Action::EditListen {
+    if let Edit::Listen(listen) = &change.edit {
         alert.setMessageText(ns_string!("Listen Address ↻"));
-        alert.setInformativeText(ns_string!("Enter an absolute socket path or IP:port. TCP requires SARAGOSSA_API_KEY. A non-loopback IP exposes the API over plain HTTP."));
-        let address = field(
-            0.0,
-            "/path/to/serve.sock or 127.0.0.1:8081",
-            config.listen.as_deref().unwrap_or(listen),
-        );
+        let hint = error
+            .unwrap_or("Enter an absolute socket path or IP:port. TCP requires SARAGOSSA_API_KEY.");
+        alert.setInformativeText(&NSString::from_str(&format!(
+            "{hint}\nA non-loopback IP exposes the API over plain HTTP."
+        )));
+        let address = field(0.0, "/path/to/serve.sock or 127.0.0.1:8081", listen);
         alert.setAccessoryView(Some(&address));
         alert.addButtonWithTitle(if running {
             ns_string!("Save & Restart ↻")
@@ -53,19 +48,17 @@ pub(super) fn dialog(
         return (alert.runModal() == NSAlertFirstButtonReturn)
             .then(|| Edit::Listen(address.stringValue().to_string()));
     }
-    let Action::EditModel(index) = action else {
+    let Edit::Model(index, model) = &change.edit else {
         return None;
-    };
-    let model = match index {
-        Some(i) => config.models.get(i)?.clone(),
-        None => Model::default(),
     };
     alert.setMessageText(if index.is_some() {
         ns_string!("Edit Model")
     } else {
         ns_string!("Add Model")
     });
-    alert.setInformativeText(ns_string!("Enter a unique ID and a local model directory. Live reload requires config.json in each directory."));
+    alert.setInformativeText(&NSString::from_str(error.unwrap_or(
+        "Enter a unique ID and a local model directory containing config.json.",
+    )));
     let panel = NSView::initWithFrame(NSView::alloc(mtm), frame(0.0, 58.0));
     let id = field(34.0, "Model ID", &model.id);
     let path = field(0.0, "Model directory", &model.path);
@@ -81,17 +74,32 @@ pub(super) fn dialog(
     if index.is_some() && config.models.len() > 1 {
         alert.addButtonWithTitle(ns_string!("Remove"));
     }
-    let result = alert.runModal();
-    if result == NSAlertThirdButtonReturn {
-        return index.map(Edit::Remove);
+    loop {
+        match alert.runModal() {
+            button if button == NSAlertFirstButtonReturn => {
+                return Some(Edit::Model(
+                    *index,
+                    Model {
+                        id: id.stringValue().to_string(),
+                        path: path.stringValue().to_string(),
+                    },
+                ))
+            }
+            button if button == NSAlertThirdButtonReturn => {
+                let i = (*index)?;
+                let name = &config.models.get(i)?.id;
+                let confirm = NSAlert::new(mtm);
+                confirm.setMessageText(&NSString::from_str(&format!(
+                    "Remove {name} from the configuration?"
+                )));
+                confirm.setInformativeText(ns_string!("The model files will stay on disk."));
+                confirm.addButtonWithTitle(ns_string!("Cancel"));
+                confirm.addButtonWithTitle(ns_string!("Remove"));
+                if confirm.runModal() == NSAlertSecondButtonReturn {
+                    return Some(Edit::Remove(i));
+                }
+            }
+            _ => return None,
+        }
     }
-    (result == NSAlertFirstButtonReturn).then(|| {
-        Edit::Model(
-            index,
-            Model {
-                id: id.stringValue().to_string(),
-                path: path.stringValue().to_string(),
-            },
-        )
-    })
 }

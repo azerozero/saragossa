@@ -106,9 +106,15 @@ define_class!(
                     }
                 }
             }
+            let retry = state.view.borrow_mut().retry.take();
             let view = state.view.borrow();
             self.render(&view);
             self.schedule(view.interval(state.open.get()));
+            if let Some(change) = retry {
+                let message = view.message.clone();
+                drop(view);
+                self.edit(change, message.as_deref());
+            }
         }
     }
 );
@@ -144,30 +150,19 @@ impl Delegate {
             Action::EditListen | Action::EditModel(_) => {
                 // AppKit runs a nested event loop during the alert. Release the
                 // view borrow before entering it and check the revision on save.
-                let (document, pid, listen) = {
-                    let view = state.view.borrow();
-                    (
-                        view.document.clone(),
-                        view.status.as_ref().map(|s| s.pid),
-                        view.listen.clone(),
-                    )
-                };
-                if let Some(document) = document {
-                    if let Some(edit) =
-                        editor::dialog(self.mtm(), action, &document.config, &listen, pid.is_some())
-                    {
-                        self.send(
-                            action,
-                            Some(Change {
-                                document,
-                                pid,
-                                edit,
-                            }),
-                        );
-                    }
+                let change = state.view.borrow().begin_edit(action);
+                if let Some(change) = change {
+                    self.edit(change, None);
                 }
             }
             _ => self.request(action),
+        }
+    }
+
+    fn edit(&self, mut change: Change, message: Option<&str>) {
+        if let Some(edit) = editor::dialog(self.mtm(), &change, message) {
+            change.edit = edit;
+            self.send(Action::OpenConfig, Some(change));
         }
     }
 
