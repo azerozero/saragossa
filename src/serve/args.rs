@@ -427,7 +427,9 @@ impl ServeArgs {
         super::qwen4::validate_engines(&models, engines)?;
         prefix_ssd.bytes()?;
         if prefix_ssd.directory.is_none() && profile.serve.prefix_ssd == Some(true) {
-            prefix_ssd.directory = Some(default_ssd_directory()?);
+            prefix_ssd.directory = Some(default_ssd_directory(
+                saragossa::runtime_flags::env_var_os_exact,
+            )?);
         }
         if prefix_ssd.directory.is_some() {
             qwen4_unsupported_option = Some("SSD caching");
@@ -505,9 +507,9 @@ impl ServeArgs {
     }
 }
 
-fn default_ssd_directory() -> ServeResult<PathBuf> {
+fn default_ssd_directory(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> ServeResult<PathBuf> {
     let absolute = |name| {
-        saragossa::runtime_flags::env_var_os_exact(name)
+        env(name)
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };
@@ -1335,6 +1337,35 @@ mod tests {
 #[cfg(test)]
 mod ssd_tests {
     use super::*;
+
+    #[test]
+    fn default_ssd_directory_requires_an_absolute_cache_or_home() {
+        let resolve = |xdg: Option<&str>, home: Option<&str>| {
+            default_ssd_directory(|name| match name {
+                "XDG_CACHE_HOME" => xdg.map(Into::into),
+                "HOME" => home.map(Into::into),
+                _ => None,
+            })
+        };
+        let home = std::env::temp_dir().join("home");
+        let cache = std::env::temp_dir().join("custom");
+        let suffix = "saragossa/prefix-ssd";
+        assert_eq!(
+            resolve(cache.to_str(), home.to_str()).unwrap(),
+            cache.join(suffix)
+        );
+        assert_eq!(resolve(cache.to_str(), None).unwrap(), cache.join(suffix));
+        let fallback = home.join(if cfg!(target_os = "macos") {
+            "Library/Caches"
+        } else {
+            ".cache"
+        });
+        for xdg in [None, Some(""), Some("relative")] {
+            assert_eq!(resolve(xdg, home.to_str()).unwrap(), fallback.join(suffix));
+            assert!(resolve(xdg, None).is_err());
+            assert!(resolve(xdg, Some("relative")).is_err());
+        }
+    }
 
     #[test]
     fn shared_ssd_is_explicit_and_scoped_by_tenant() {
