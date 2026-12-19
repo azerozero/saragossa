@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Built-in names shared with the standalone menu. The server tests these against PRESETS.
+pub const PROFILES: [&str; 4] = ["exact", "fast", "low-mem", "throughput"];
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Status {
     pub pid: u32,

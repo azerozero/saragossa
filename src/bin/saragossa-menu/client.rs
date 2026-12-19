@@ -10,9 +10,9 @@ use crate::admin_protocol::{SetShare, Status};
 const TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_REPLY: usize = 16 * 1024;
 
-pub fn status(socket: &Path) -> io::Result<Option<Status>> {
+fn connect(socket: &Path) -> io::Result<Option<UnixStream>> {
     match UnixStream::connect(socket) {
-        Ok(stream) => exchange(stream, "GET /admin/status", "").map(Some),
+        Ok(stream) => Ok(Some(stream)),
         Err(error)
             if matches!(
                 error.kind(),
@@ -25,16 +25,19 @@ pub fn status(socket: &Path) -> io::Result<Option<Status>> {
     }
 }
 
-pub fn set_share(socket: &Path, child: u32, value: u8) -> io::Result<Status> {
-    let stream = UnixStream::connect(socket)?;
-    // Check this connection, not a PID from a previous poll. The socket may have changed.
-    if peer_pid(&stream)? != child {
-        return Err(io::Error::other("external server is read-only"));
-    }
+pub fn status(socket: &Path) -> io::Result<Option<Status>> {
+    connect(socket)?
+        .map(|stream| exchange(stream, "GET /admin/status", ""))
+        .transpose()
+}
+
+pub fn set_share(socket: &Path, value: u8) -> io::Result<Status> {
+    let stream = connect(socket)?.ok_or_else(|| io::Error::other("serve is not running"))?;
     let body = serde_json::to_string(&SetShare { value })?;
     exchange(stream, "POST /admin/gpu_share", &body)
 }
 
+#[expect(unsafe_code, reason = "check the response PID against LOCAL_PEERPID")]
 fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     use std::os::fd::AsRawFd;
     let mut pid: libc::pid_t = 0;
@@ -60,6 +63,8 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 fn exchange(mut stream: UnixStream, route: &str, body: &str) -> io::Result<Status> {
+    // The listener may have changed since the last poll. Check before writing any bytes.
+    crate::admin_peer::require_same_user(&stream)?;
     let peer = peer_pid(&stream)?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     // Darwin can reject socket options once the peer has sent its reply and closed.
@@ -68,7 +73,7 @@ fn exchange(mut stream: UnixStream, route: &str, body: &str) -> io::Result<Statu
     read_reply(stream, peer)
 }
 
-fn read_reply(mut stream: UnixStream, peer: u32) -> io::Result<Status> {
+fn read_reply(mut stream: impl Read, peer: u32) -> io::Result<Status> {
     let deadline = Instant::now() + TIMEOUT;
     let mut bytes = Vec::new();
     let mut buffer = [0; 1024];
@@ -90,8 +95,15 @@ fn read_reply(mut stream: UnixStream, peer: u32) -> io::Result<Status> {
         .map_err(|_| invalid())?
         .split_once("\r\n\r\n")
         .ok_or_else(invalid)?;
-    if !head.starts_with("HTTP/1.1 200 ") {
-        return Err(io::Error::other("admin unavailable, check serve --admin"));
+    let code = head
+        .strip_prefix("HTTP/1.1 ")
+        .and_then(|line| line.split_once(' '))
+        .and_then(|(code, _)| code.parse::<u16>().ok())
+        .ok_or_else(invalid)?;
+    if code != 200 {
+        return Err(io::Error::other(format!(
+            "admin unavailable (HTTP {code}), check serve --admin"
+        )));
     }
     let mut lengths = head
         .lines()
@@ -115,82 +127,43 @@ fn read_reply(mut stream: UnixStream, peer: u32) -> io::Result<Status> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixListener;
+
+    fn padded_reply(size: usize) -> String {
+        let body = r#"{"pid":42,"profile":"exact","active":false,"gpu_share":{"requested":25,"effective":25}}"#;
+        // Pad the headers so both sides of the limit are otherwise valid replies.
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Pad: ",
+            body.len()
+        );
+        let padding = " ".repeat(size - head.len() - 4 - body.len());
+        format!("{head}{padding}\r\n\r\n{body}")
+    }
 
     #[test]
-    fn fake_server_checks_probe_and_live_share() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("menu.sock");
-        assert!(status(&path)?.is_none());
-        let listener = UnixListener::bind(&path)?;
-        let pid = std::process::id();
-        let server = std::thread::spawn(move || -> io::Result<()> {
-            for (route, expected) in [
-                ("GET /admin/status", ""),
-                ("POST /admin/gpu_share", r#"{"value":25}"#),
-            ] {
-                let (mut socket, _) = listener.accept()?;
-                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-                let mut raw = Vec::new();
-                while !raw.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    socket.read_exact(&mut byte)?;
-                    raw.push(byte[0]);
-                }
-                let head = String::from_utf8_lossy(&raw);
-                assert!(head.starts_with(&format!("{route} HTTP/1.1\r\n")));
-                assert!(head.contains(&format!("Content-Length: {}\r\n", expected.len())));
-                let mut body = vec![0; expected.len()];
-                socket.read_exact(&mut body)?;
-                assert_eq!(body, expected.as_bytes());
-                let json = serde_json::json!({
-                    "pid":pid,"profile":"exact","active":true,"loaded_model":"chat",
-                    "gpu_share":{"requested":25,"effective":20},
-                    "last_generation":{"model":"chat","tok_s":42.5,"badge":"MTP"}
-                })
-                .to_string();
-                write!(
-                    socket,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}",
-                    json.len()
-                )?;
-            }
-            Ok(())
-        });
-        let snapshot = status(&path)?.expect("invariant: fake server is listening");
-        assert_eq!(snapshot.loaded_model.as_deref(), Some("chat"));
-        assert_eq!(set_share(&path, pid, 25)?.gpu_share.effective, 20);
-        server.join().expect("invariant: fake server finished")?;
+    fn reply_limit_includes_headers_and_body() -> io::Result<()> {
+        assert_eq!(MAX_REPLY, 16 * 1024);
+        assert_eq!(read_reply(padded_reply(MAX_REPLY).as_bytes(), 42)?.pid, 42);
+        let error =
+            read_reply(padded_reply(MAX_REPLY + 1).as_bytes(), 42).expect_err("oversized reply");
+        assert_eq!(error.to_string(), "oversized admin response");
         Ok(())
     }
 
     #[test]
-    fn replaced_peer_gets_no_write() -> io::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("menu.sock");
-        let listener = UnixListener::bind(&path)?;
-        assert!(set_share(&path, 0, 100).is_err());
-        let (mut peer, _) = listener.accept()?;
-        assert_eq!(peer.read(&mut [0])?, 0);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_refusal_truncation_and_oversized_responses() -> io::Result<()> {
-        for raw in [
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}".to_string(),
-            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}".to_string(),
-            "x".repeat(MAX_REPLY + 1),
+    fn reports_refusal_truncation_and_mismatched_pid() {
+        for (raw, expected) in [
+            (
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}",
+                "HTTP 404",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}",
+                "invalid admin response",
+            ),
+            (&padded_reply(512), "PID does not match socket peer"),
         ] {
-            let (client, mut server) = UnixStream::pair()?;
-            // A payload above the limit also exceeds the macOS socket buffer.
-            client.set_read_timeout(Some(TIMEOUT))?;
-            server.set_write_timeout(Some(TIMEOUT))?;
-            let writer = std::thread::spawn(move || server.write_all(raw.as_bytes()));
-            let error = read_reply(client, std::process::id()).expect_err("invalid reply");
-            writer.join().expect("invariant: fake writer finished")?;
-            assert_eq!(error.kind(), io::ErrorKind::Other);
+            let error = read_reply(raw.as_bytes(), 43).expect_err("invalid reply");
+            assert!(error.to_string().contains(expected), "{error}");
         }
-        Ok(())
     }
 }

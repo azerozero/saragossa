@@ -58,6 +58,8 @@
 
 #[cfg(feature = "serve")]
 mod admin;
+#[cfg(all(feature = "serve", any(target_vendor = "apple", target_os = "linux")))]
+mod admin_peer;
 #[cfg(feature = "serve")]
 mod admin_protocol;
 #[cfg(feature = "serve")]

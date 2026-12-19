@@ -68,7 +68,7 @@ const WINDOW: usize = 5;
 const BUSY: f64 = 15.0;
 
 struct State {
-    /// Share from launch or the last SIGHUP.
+    /// Share from launch, SIGHUP or the most recent admin request.
     configured: u8,
     /// Low share, 100 while yielding is off.
     low: u8,
@@ -93,14 +93,30 @@ pub(super) fn shares() -> (u8, u8) {
     (state.configured, saragossa::gpu_share())
 }
 
-/// Publishes the configured share (launch, SIGHUP, menu); while yielding, the low share stays.
+/// Only launch and profile reload may initialize the global Rayon pool.
 pub(super) fn set_configured(share: u8) {
     let mut state = lock();
-    state.configured = share;
     if state.yielding {
-        saragossa::set_gpu_duty_share(share.min(state.low));
+        state.set_duty(share);
     } else {
+        state.configured = share;
         saragossa::set_gpu_share(share);
+    }
+}
+
+/// A transient menu selection must never size the process-wide CPU pool.
+pub(super) fn set_live_share(share: u8) {
+    lock().set_duty(share);
+}
+
+impl State {
+    fn set_duty(&mut self, share: u8) {
+        self.configured = share;
+        saragossa::set_gpu_duty_share(if self.yielding {
+            share.min(self.low)
+        } else {
+            share
+        });
     }
 }
 
@@ -516,13 +532,14 @@ mod tests {
         // SIGHUP while yielding: the new share is recorded, the low share stays.
         set_configured(90);
         assert_eq!(saragossa::gpu_share(), 25);
-        set_configured(20);
+        set_live_share(20);
         assert_eq!(
             saragossa::gpu_share(),
             20,
             "never above the configured share"
         );
-        set_configured(90);
+        set_live_share(90);
+        assert_eq!(shares(), (90, 25));
         assert_eq!(step(config, 25, secs(60)), Some(false));
         assert_eq!(saragossa::gpu_share(), 90);
         assert_eq!(step(config, 25, secs(4)), Some(true), "new input");

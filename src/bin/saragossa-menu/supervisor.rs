@@ -2,17 +2,22 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::{admin_protocol::Status, client};
+use crate::admin_protocol::{Status, PROFILES};
+use crate::client;
 
-pub const PROFILES: [&str; 4] = ["exact", "fast", "low-mem", "throughput"];
+const ACTIVE_POLL_SECONDS: f64 = 2.0;
+const IDLE_POLL_SECONDS: f64 = 20.0;
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_POLL: Duration = Duration::from_millis(25);
+const PRIVATE_MODE: u32 = 0o600;
 pub const SHARES: [u8; 4] = [25, 50, 75, 100];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -32,14 +37,47 @@ pub struct View {
     pub owned: bool,
     pub can_start: bool,
     pub message: Option<String>,
+    pub selected_profile: Option<&'static str>,
 }
 
 impl View {
+    pub fn title(&self) -> &'static str {
+        if self.message.is_some() {
+            "Saragossa · Error"
+        } else if let Some(status) = &self.status {
+            if status.active {
+                "Saragossa · Active"
+            } else {
+                "Saragossa · Idle"
+            }
+        } else if self.owned {
+            "Saragossa · Starting"
+        } else if self.can_start {
+            "Saragossa · Stopped"
+        } else {
+            "Saragossa…"
+        }
+    }
+
+    pub fn can_select_profile(&self) -> bool {
+        self.can_start || (self.owned && self.status.is_some())
+    }
+
+    pub fn enabled(&self, action: Action) -> bool {
+        match action {
+            Action::Share(_) => self.status.is_some(),
+            Action::Profile(_) => self.can_select_profile(),
+            Action::Start => self.can_start,
+            Action::Stop | Action::Restart => self.owned,
+            Action::OpenConfig | Action::Refresh => true,
+        }
+    }
+
     pub fn interval(&self, menu_open: bool) -> f64 {
         if menu_open || self.status.as_ref().map_or(self.owned, |s| s.active) {
-            2.0
+            ACTIVE_POLL_SECONDS
         } else {
-            20.0
+            IDLE_POLL_SECONDS
         }
     }
 }
@@ -64,7 +102,8 @@ pub struct Supervisor {
     config: PathBuf,
     child: Option<Child>,
     profile: Option<&'static str>,
-    message: Option<String>,
+    share: Option<u8>,
+    stop_requested: bool,
 }
 
 impl Supervisor {
@@ -75,28 +114,20 @@ impl Supervisor {
             config,
             child: None,
             profile: None,
-            message: None,
+            share: None,
+            stop_requested: false,
         }
     }
 
     pub fn update(&mut self, action: Action) -> View {
-        if action != Action::Refresh {
-            self.message = self.apply(action).err().map(|error| error.to_string());
-        }
-        let mut view = View::default();
-        if let Some(child) = &mut self.child {
-            match child.try_wait() {
-                Ok(Some(exit)) => {
-                    self.message = Some(format!("Serve exited ({exit})"));
-                    self.child = None;
-                }
-                Ok(None) => view.owned = true,
-                Err(error) => {
-                    view.message = Some(error.to_string());
-                    return view;
-                }
-            }
-        }
+        // Errors belong to this update only. A successful poll restores the normal view.
+        let result = self.apply(action).and(self.reap());
+        let mut view = View {
+            owned: self.child.is_some(),
+            message: result.err().map(|error| error.to_string()),
+            selected_profile: self.profile,
+            ..View::default()
+        };
         match client::status(&self.socket) {
             Ok(Some(status)) => {
                 view.owned = self
@@ -106,68 +137,133 @@ impl Supervisor {
                 view.status = Some(status);
             }
             Ok(None) => view.can_start = !view.owned,
-            Err(error) => view.message = Some(error.to_string()),
-        }
-        if self.message.is_some() {
-            view.message.clone_from(&self.message);
+            Err(error) if view.message.is_none() => view.message = Some(error.to_string()),
+            Err(_) => {}
         }
         view
     }
 
     fn apply(&mut self, action: Action) -> io::Result<()> {
         match action {
-            Action::Refresh => Ok(()),
-            Action::OpenConfig => self.open_config(),
+            Action::Refresh => return Ok(()),
+            Action::OpenConfig => return self.open_config(),
             Action::Share(value) => {
-                let pid = self.running_child()?.id();
-                client::set_share(&self.socket, pid, value)?;
-                Ok(())
+                let status = client::set_share(&self.socket, value)?;
+                self.share = Some(status.gpu_share.requested);
+                return Ok(());
             }
-            Action::Stop => self.stop(),
-            Action::Start | Action::Restart | Action::Profile(_) => {
-                let profile = match action {
-                    Action::Profile(preset) => Some(preset),
-                    _ => self.profile,
-                };
-                // Reject a bad configuration before interrupting the current process.
-                let mut launch = self.command(profile)?;
-                if action != Action::Start {
-                    self.stop()?;
+            Action::Start if self.child.is_some() => {
+                return Err(io::Error::other("serve is already running"))
+            }
+            Action::Profile(preset) if !PROFILES.contains(&preset) => {
+                return Err(io::Error::other("unknown profile"))
+            }
+            _ => {}
+        }
+
+        if self.child.is_none() {
+            if client::status(&self.socket)?.is_some() {
+                return Err(io::Error::other("serve was started outside this menu"));
+            }
+            match action {
+                Action::Profile(preset) => {
+                    self.profile = Some(preset);
+                    return Ok(());
                 }
-                if self.child.is_some() || client::status(&self.socket)?.is_some() {
-                    return Err(io::Error::other("server already running"));
+                Action::Stop | Action::Restart => {
+                    return Err(io::Error::other("serve is not running"))
                 }
-                self.child = Some(launch.spawn()?);
-                self.profile = profile;
-                Ok(())
+                _ => {}
             }
         }
-    }
-
-    fn running_child(&mut self) -> io::Result<&mut Child> {
-        if let Some(child) = &mut self.child {
-            if child.try_wait()?.is_none() {
-                return Ok(child);
+        if action == Action::Stop {
+            return self.stop();
+        }
+        let profile = match action {
+            Action::Profile(preset) => Some(preset),
+            _ => self.profile,
+        };
+        // Validate configuration and open the log before interrupting the child.
+        let mut launch = self.command(profile)?;
+        if self.child.is_some() {
+            self.stop()?;
+            if client::status(&self.socket)?.is_some() {
+                return Err(io::Error::other("serve is already running"));
             }
         }
-        Err(io::Error::other("external server is read-only"))
+        self.child = Some(launch.spawn()?);
+        self.profile = profile;
+        Ok(())
     }
 
+    fn reap(&mut self) -> io::Result<()> {
+        let Some(child) = &mut self.child else {
+            return Ok(());
+        };
+        let Some(exit) = child.try_wait()? else {
+            return Ok(());
+        };
+        self.child = None;
+        if std::mem::take(&mut self.stop_requested)
+            && (exit.success() || exit.signal() == Some(libc::SIGTERM))
+        {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "Serve exited ({exit}), see {}",
+            self.log_path().display()
+        )))
+    }
+
+    #[expect(unsafe_code, reason = "send SIGTERM to the unreaped child")]
     fn stop(&mut self) -> io::Result<()> {
-        let child = self.running_child()?;
+        let child = self
+            .child
+            .as_mut()
+            .ok_or_else(|| io::Error::other("serve is not running"))?;
+        if child.try_wait()?.is_some() {
+            return Err(io::Error::other("serve is not running"));
+        }
         // SAFETY: this worker alone reaps the child. Its positive PID cannot be reused until then.
         if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while child.try_wait()?.is_none() {
+        self.stop_requested = true;
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        loop {
+            self.reap()?;
+            if self.child.is_none() {
+                return Ok(());
+            }
             if Instant::now() >= deadline {
                 return Err(io::Error::other("still waiting for serve to stop"));
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(STOP_POLL);
         }
-        self.child = None;
-        Ok(())
+    }
+
+    fn log_path(&self) -> PathBuf {
+        let mut path = self.config.as_os_str().to_owned();
+        path.push(".log");
+        path.into()
+    }
+
+    fn log(&self) -> io::Result<fs::File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(PRIVATE_MODE)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.log_path())?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(io::Error::other(
+                "serve log must be a regular file with a single link",
+            ));
+        }
+        // mode() only applies on creation. Tighten preexisting logs through the same fd.
+        file.set_permissions(fs::Permissions::from_mode(PRIVATE_MODE))?;
+        Ok(file)
     }
 
     fn command(&self, selected: Option<&str>) -> io::Result<Command> {
@@ -178,8 +274,15 @@ impl Supervisor {
                 error
             }
         })?;
-        let config: Config = toml::from_str(&text)
-            .map_err(|_| io::Error::other("check menu TOML and [[models]]"))?;
+        let config: Config = toml::from_str(&text).map_err(|error: toml::de::Error| {
+            // Keep the location and diagnostic on one menu line, without echoing the file.
+            let rendered = error.to_string();
+            let location = rendered.lines().next().unwrap_or("TOML parse error");
+            io::Error::other(format!(
+                "{location} · {}",
+                error.message().replace('\n', " ")
+            ))
+        })?;
         let profile = selected.or(config.extends.as_deref()).unwrap_or("exact");
         if !PROFILES.contains(&profile) || config.models.is_empty() {
             return Err(io::Error::other("check profile and model entries"));
@@ -191,6 +294,9 @@ impl Supervisor {
         launch
             .args(["serve", "--admin", "--profile", profile, "--socket"])
             .arg(&self.socket);
+        if let Some(share) = self.share {
+            launch.arg("--gpu-share").arg(share.to_string());
+        }
         for model in config.models {
             if model.id.trim().is_empty() || model.id.contains('=') || model.path.trim().is_empty()
             {
@@ -205,7 +311,7 @@ impl Supervisor {
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(self.log()?);
         Ok(launch)
     }
 
@@ -213,7 +319,7 @@ impl Supervisor {
         if let Some(dir) = self.config.parent() {
             fs::create_dir_all(dir)?;
         }
-        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(&self.config) {
+        match OpenOptions::new().create_new(true).write(true).mode(PRIVATE_MODE).open(&self.config) {
             Ok(mut file) => file.write_all(b"extends = \"exact\"\n\n[[models]]\nid = \"chat\"\npath = \"\" # Enter the model directory, then save and start serve.\n")?,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -231,54 +337,4 @@ impl Supervisor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn external_instance_cannot_be_controlled() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let config = dir.path().join("menu.toml");
-        fs::write(&config, "[[models]]\nid = 'chat'\npath = '/no weights'\n")?;
-        let mut server =
-            Supervisor::new(std::env::current_exe()?, dir.path().join("socket"), config);
-        for action in [
-            Action::Stop,
-            Action::Restart,
-            Action::Profile("fast"),
-            Action::Share(25),
-        ] {
-            let error = server.apply(action).expect_err("no child handle");
-            assert!(error.to_string().contains("read-only"));
-        }
-        let command = server.command(Some("throughput"))?;
-        assert_eq!(
-            command.get_args().take(5).collect::<Vec<_>>(),
-            ["serve", "--admin", "--profile", "throughput", "--socket"]
-        );
-        assert_eq!(
-            command.get_args().last(),
-            Some(std::ffi::OsStr::new("chat=/no weights"))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_restart_preserves_child_until_explicit_stop() -> io::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let config = dir.path().join("menu.toml");
-        fs::write(&config, "invalid")?;
-        let mut server =
-            Supervisor::new(std::env::current_exe()?, dir.path().join("socket"), config);
-        server.child = Some(Command::new("/bin/sleep").arg("3").spawn()?);
-        assert!(server.apply(Action::Restart).is_err());
-        let view = server.update(Action::Refresh);
-        assert!(view.owned && !view.can_start);
-        assert_eq!(view.interval(false), 2.0);
-        server.apply(Action::Stop)?;
-        let view = server.update(Action::Refresh);
-        assert!(view.can_start && !view.owned);
-        assert_eq!(view.interval(false), 20.0);
-        assert_eq!(view.interval(true), 2.0);
-        Ok(())
-    }
-}
+mod tests;

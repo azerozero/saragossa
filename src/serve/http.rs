@@ -1024,6 +1024,7 @@ fn reason_phrase(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         501 => "Not Implemented",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -1185,6 +1186,10 @@ impl HttpRequest {
         self.endpoint == Route::Enhance
     }
 
+    pub(super) fn is_admin(&self) -> bool {
+        self.route().starts_with("/admin/") || self.route() == "/admin"
+    }
+
     /// Engine route resolved when reading.
     pub(super) fn endpoint(&self) -> Route {
         self.endpoint
@@ -1269,26 +1274,23 @@ pub(super) fn read_head<S: Read>(
     } else {
         content_length(&headers)?
     };
-    if !enhance && content_length > MAX_BODY_BYTES {
+    let request = HttpRequest {
+        method,
+        path,
+        endpoint,
+        headers,
+        body: buffer[header_end + 4..].to_vec(),
+    };
+    // Admin checks credentials first and applies its own smaller limit before reading.
+    if !enhance && !request.is_admin() && content_length > MAX_BODY_BYTES {
         return Err(ServeError::BodyTooLarge {
-            anthropic: is_anthropic_route(path.split('?').next().unwrap_or_default()),
+            anthropic: is_anthropic_route(request.route()),
         });
     }
-    let body = buffer[header_end + 4..].to_vec();
-    Ok(Some((
-        HttpRequest {
-            method,
-            path,
-            endpoint,
-            headers,
-            body,
-        },
-        content_length,
-    )))
+    Ok(Some((request, content_length)))
 }
 
-/// Completes the body announced by `Content-Length` (already bounded by
-/// [`read_head`]).
+/// Completes the body bounded by [`read_head`] or the admin handler.
 pub(super) fn read_body<S: Read>(
     stream: &mut S,
     request: &mut HttpRequest,

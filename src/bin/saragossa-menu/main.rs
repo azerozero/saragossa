@@ -1,5 +1,10 @@
 //! AppKit accessory for a local serve process. No engine initialization or model access.
 
+#![deny(unsafe_code)]
+
+#[cfg(target_os = "macos")]
+#[path = "../../serve/admin_peer.rs"]
+mod admin_peer;
 #[cfg(target_os = "macos")]
 #[path = "../../serve/admin_protocol.rs"]
 mod admin_protocol;

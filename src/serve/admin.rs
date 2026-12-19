@@ -2,89 +2,22 @@
 
 use std::time::Instant;
 
-use super::admin_protocol::SetShare;
+use super::admin_protocol::{SetShare, PROFILES};
 use super::dispatch::{Front, ServeStream};
 use super::error::ServeResult;
 use super::http::{read_body, read_or_reject, send_error, send_json, HttpRequest};
+
+const MAX_ADMIN_BODY: usize = 128;
 
 /// Never expose the local path of a custom profile.
 pub(super) fn profile_name(source: Option<&str>) -> &'static str {
     let Some(source) = source else {
         return "default";
     };
-    saragossa::runtime_flags::PRESETS
-        .iter()
-        .find_map(|&(name, _)| (name == source).then_some(name))
+    PROFILES
+        .into_iter()
+        .find(|&name| name == source)
         .unwrap_or("custom")
-}
-
-#[cfg(unix)]
-#[allow(unsafe_code)]
-pub(super) fn same_user(stream: &std::os::unix::net::UnixStream) -> bool {
-    use std::os::fd::AsRawFd;
-
-    // SAFETY: geteuid takes no arguments and returns a value, never a borrowed pointer.
-    let uid = unsafe { libc::geteuid() };
-    authorized(peer_uid(stream.as_raw_fd()), uid)
-}
-
-#[cfg(unix)]
-fn authorized(peer: Option<libc::uid_t>, uid: libc::uid_t) -> bool {
-    peer == Some(uid)
-}
-
-#[cfg(any(
-    target_vendor = "apple",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-#[allow(unsafe_code)]
-fn peer_uid(fd: libc::c_int) -> Option<libc::uid_t> {
-    let (mut uid, mut gid) = (0, 0);
-    // SAFETY: the caller holds the stream open and both aligned outputs live through the call.
-    let result = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
-    (result == 0).then_some(uid)
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-#[allow(unsafe_code)]
-fn peer_uid(fd: libc::c_int) -> Option<libc::uid_t> {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let size = size_of::<libc::ucred>() as libc::socklen_t;
-    let mut len = size;
-    // SAFETY: fd is borrowed from a live stream. The buffer is aligned and holds len bytes.
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            std::ptr::from_mut(&mut cred).cast(),
-            &mut len,
-        )
-    };
-    (result == 0 && len == size).then_some(cred.uid)
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_vendor = "apple",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "linux",
-        target_os = "android"
-    ))
-))]
-fn peer_uid(_: libc::c_int) -> Option<libc::uid_t> {
-    None
 }
 
 pub(super) fn handle<S: ServeStream>(
@@ -100,12 +33,12 @@ pub(super) fn handle<S: ServeStream>(
     if !stream.admin_peer() {
         return send_error(stream, 403, "same-user Unix socket required");
     }
+    if length > MAX_ADMIN_BODY {
+        return send_error(stream, 413, "admin request too large");
+    }
     match (request.method.as_str(), request.route()) {
         ("GET", "/admin/status") => {}
         ("POST", "/admin/gpu_share") => {
-            if length > 128 {
-                return send_error(stream, 400, "GPU share request too large");
-            }
             read_or_reject(stream, |s| read_body(s, request, length, deadline))?;
             let Ok(SetShare {
                 value: value @ 10..=100,
@@ -113,7 +46,7 @@ pub(super) fn handle<S: ServeStream>(
             else {
                 return send_error(stream, 400, "expected an integer value from 10 to 100");
             };
-            super::auto_yield::set_configured(value);
+            super::auto_yield::set_live_share(value);
         }
         _ => return send_error(stream, 404, "unknown endpoint"),
     }
@@ -133,12 +66,12 @@ mod tests {
     };
     use super::*;
 
-    #[cfg(unix)]
     #[test]
-    fn foreign_and_unavailable_credentials_are_refused() {
-        assert!(authorized(Some(501), 501));
-        assert!(!authorized(Some(502), 501));
-        assert!(!authorized(None, 0));
+    fn menu_profiles_match_engine_presets() {
+        assert_eq!(
+            PROFILES,
+            saragossa::runtime_flags::PRESETS.map(|(name, _)| name)
+        );
     }
 
     #[test]

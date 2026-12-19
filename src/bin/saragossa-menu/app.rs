@@ -9,14 +9,18 @@ use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
-    NSVariableStatusItemLength,
+    NSStatusBarButton, NSVariableStatusItemLength,
 };
 use objc2_foundation::{
     ns_string, MainThreadMarker, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes,
     NSString, NSTimer,
 };
 
-use crate::supervisor::{Action, Supervisor, View, PROFILES, SHARES};
+use crate::admin_protocol::PROFILES;
+use crate::supervisor::{Action, Supervisor, View, SHARES};
+
+const INITIAL_REPLY_DELAY: f64 = 0.03;
+const RETRY_REPLY_DELAY: f64 = 0.05;
 
 struct MenuState {
     commands: Sender<Action>,
@@ -25,8 +29,10 @@ struct MenuState {
     pending: Cell<usize>,
     open: Cell<bool>,
     view: RefCell<View>,
+    button: Retained<NSStatusBarButton>,
     headline: Retained<NSMenuItem>,
     detail: Retained<NSMenuItem>,
+    profile: Retained<NSMenuItem>,
     actions: RefCell<Vec<(Retained<NSMenuItem>, Action)>>,
 }
 
@@ -80,11 +86,11 @@ define_class!(
                         state.view.replace(view);
                     }
                     Err(TryRecvError::Empty) => {
-                        self.schedule(0.05);
+                        self.schedule(RETRY_REPLY_DELAY);
                         return;
                     }
                     Err(TryRecvError::Disconnected) => {
-                        state.headline.setTitle(ns_string!("Server worker unavailable"));
+                        self.worker_unavailable();
                         return;
                     }
                 }
@@ -97,6 +103,25 @@ define_class!(
 );
 
 impl Delegate {
+    fn worker_unavailable(&self) {
+        let state = self.ivars();
+        if let Some(timer) = state.timer.take() {
+            timer.invalidate();
+        }
+        state.pending.set(0);
+        state.button.setTitle(ns_string!("Saragossa · Error"));
+        state
+            .headline
+            .setTitle(ns_string!("Server worker unavailable"));
+        state
+            .detail
+            .setTitle(ns_string!("Quit and reopen Saragossa Menu"));
+        state.profile.setEnabled(false);
+        for (item, _) in state.actions.borrow().iter() {
+            item.setEnabled(false);
+        }
+    }
+
     fn request(&self, action: Action) {
         let state = self.ivars();
         if action == Action::Refresh && state.pending.get() != 0 {
@@ -105,10 +130,13 @@ impl Delegate {
         if state.commands.send(action).is_ok() {
             state.pending.set(state.pending.get() + 1);
             // Wait briefly for this exchange only. No UI wakeups between polls.
-            self.schedule(0.03);
+            self.schedule(INITIAL_REPLY_DELAY);
+        } else {
+            self.worker_unavailable();
         }
     }
 
+    #[expect(unsafe_code, reason = "schedule the delegate's one-shot AppKit timer")]
     fn schedule(&self, seconds: f64) {
         if let Some(timer) = self.ivars().timer.take() {
             timer.invalidate();
@@ -129,6 +157,7 @@ impl Delegate {
         self.ivars().timer.replace(Some(timer));
     }
 
+    #[expect(unsafe_code, reason = "bind the delegate selector to a menu item")]
     fn item(&self, menu: &NSMenu, title: &str, action: Action) {
         let item = NSMenuItem::new(self.mtm());
         item.setTitle(&NSString::from_str(title));
@@ -143,16 +172,7 @@ impl Delegate {
         actions.push((item, action));
     }
 
-    fn submenu(&self, menu: &NSMenu, title: &str) -> Retained<NSMenu> {
-        let parent = NSMenuItem::new(self.mtm());
-        let child = NSMenu::new(self.mtm());
-        child.setAutoenablesItems(false);
-        parent.setTitle(&NSString::from_str(title));
-        parent.setSubmenu(Some(&child));
-        menu.addItem(&parent);
-        child
-    }
-
+    #[expect(unsafe_code, reason = "bind Quit to the application selector")]
     fn install(&self, menu: &NSMenu, app: &NSApplication) {
         let mtm = self.mtm();
         menu.setAutoenablesItems(false);
@@ -162,11 +182,14 @@ impl Delegate {
             menu.addItem(row);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let gpu = self.submenu(menu, "GPU Share");
         for share in SHARES {
-            self.item(&gpu, &format!("{share}%"), Action::Share(share));
+            self.item(menu, &format!("GPU {share}%"), Action::Share(share));
         }
-        let profile = self.submenu(menu, "Profile (Restart)");
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let profile = NSMenu::new(mtm);
+        profile.setAutoenablesItems(false);
+        self.ivars().profile.setSubmenu(Some(&profile));
+        menu.addItem(&self.ivars().profile);
         for preset in PROFILES {
             self.item(&profile, preset, Action::Profile(preset));
         }
@@ -190,6 +213,15 @@ impl Delegate {
     }
 
     fn render(&self, view: &View) {
+        self.ivars()
+            .button
+            .setTitle(&NSString::from_str(view.title()));
+        self.ivars().profile.setTitle(if view.can_start {
+            ns_string!("Profile for Next Start")
+        } else {
+            ns_string!("Profile (Restart)")
+        });
+        self.ivars().profile.setEnabled(view.can_select_profile());
         let status = view.status.as_ref();
         let (headline, detail) = if let Some(s) = status {
             let model = s.loaded_model.as_deref().unwrap_or("No model loaded");
@@ -205,7 +237,7 @@ impl Delegate {
                 }
                 None => model.to_owned(),
             };
-            let ownership = if view.owned { "" } else { " · Read-only" };
+            let ownership = if view.owned { "" } else { " · External" };
             (
                 title,
                 format!(
@@ -218,7 +250,10 @@ impl Delegate {
         } else if view.can_start {
             (
                 "Serve stopped".into(),
-                "Start to load the configuration".into(),
+                view.selected_profile.map_or_else(
+                    || "Start to load the configuration".into(),
+                    |profile| format!("Next profile · {profile}"),
+                ),
             )
         } else {
             ("Serve unavailable".into(), String::new())
@@ -230,26 +265,24 @@ impl Delegate {
             view.message.as_deref().unwrap_or(&detail),
         ));
         for (item, action) in self.ivars().actions.borrow().iter() {
-            let (enabled, checked) = match *action {
-                Action::Share(value) => (
-                    view.owned && status.is_some(),
-                    status.is_some_and(|s| s.gpu_share.requested == value),
-                ),
-                Action::Profile(profile) => (
-                    view.owned && status.is_some(),
-                    status.is_some_and(|s| s.profile == profile),
-                ),
-                Action::Start => (view.can_start, false),
-                Action::Stop | Action::Restart => (view.owned, false),
-                Action::OpenConfig => (true, false),
-                Action::Refresh => continue,
+            let checked = match *action {
+                Action::Share(value) => status.is_some_and(|s| s.gpu_share.requested == value),
+                Action::Profile(profile) => status
+                    .map_or(view.selected_profile == Some(profile), |s| {
+                        s.profile == profile
+                    }),
+                _ => false,
             };
-            item.setEnabled(enabled);
+            item.setEnabled(view.enabled(*action));
             item.setState(isize::from(checked));
         }
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "initialize the AppKit delegate after setting its ivars"
+)]
 pub fn run(mut supervisor: Supervisor) -> io::Result<()> {
     let mtm = MainThreadMarker::new().ok_or_else(|| io::Error::other("expected main thread"))?;
     let (commands, inbox) = channel();
@@ -275,7 +308,6 @@ pub fn run(mut supervisor: Supervisor) -> io::Result<()> {
         let button = status
             .button(mtm)
             .ok_or_else(|| io::Error::other("missing status button"))?;
-        button.setTitle(ns_string!("Saragossa"));
         let menu = NSMenu::new(mtm);
         let this = Delegate::alloc(mtm).set_ivars(MenuState {
             commands,
@@ -284,8 +316,10 @@ pub fn run(mut supervisor: Supervisor) -> io::Result<()> {
             pending: Cell::new(0),
             open: Cell::new(false),
             view: RefCell::default(),
+            button,
             headline: NSMenuItem::new(mtm),
             detail: NSMenuItem::new(mtm),
+            profile: NSMenuItem::new(mtm),
             actions: RefCell::default(),
         });
         // SAFETY: all ivars are initialized. NSObject init consumes this allocation exactly once.

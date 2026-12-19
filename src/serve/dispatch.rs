@@ -118,8 +118,9 @@ impl ServeStream for TcpStream {
 
 #[cfg(unix)]
 impl ServeStream for UnixStream {
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     fn admin_peer(&self) -> bool {
-        super::admin::same_user(self)
+        super::admin_peer::require_same_user(self).is_ok()
     }
 
     fn configure(&self, read_timeout: Duration) -> ServeResult<()> {
@@ -942,7 +943,7 @@ impl<S: ServeStream> Connection<S> {
         else {
             return Ok(());
         };
-        if request.route().starts_with("/admin/") || request.route() == "/admin" {
+        if request.is_admin() {
             return super::admin::handle(
                 &mut stream,
                 &self.front,
@@ -1158,7 +1159,7 @@ mod tests {
     }
 
     /// Waits until all connection threads have returned.
-    fn settle(dispatcher: &Dispatcher<TcpStream>) {
+    fn settle<S>(dispatcher: &Dispatcher<S>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while dispatcher.connections.load(Ordering::Acquire) > 0 {
             assert!(Instant::now() < deadline, "connection threads blocked");
@@ -1343,7 +1344,12 @@ mod tests {
             .expect("invariant: valid arguments");
         let mut state = ServeState::new(&args);
         assert!(!guarded(&mut state, |_| panic!("injected panic")));
-        assert!(guarded(&mut state, |_| {}));
+        let status = state.status();
+        assert!(!status.admin_snapshot("exact").active);
+        assert!(guarded(&mut state, |_| {
+            assert!(status.admin_snapshot("exact").active);
+        }));
+        assert!(!status.admin_snapshot("exact").active);
     }
 
     #[test]
@@ -1693,9 +1699,27 @@ mod tests {
     #[test]
     fn admin_unix_validates_share_and_bypasses_the_engine() {
         use std::os::unix::net::UnixListener;
-        let _serial = super::super::reload::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // A preinitialized global pool would hide an accidental build_global on POST.
+        const CHILD: &str = "SARAGOSSA_TEST_ADMIN_COLD_RAYON";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("invariant: test binary"),
+            )
+            .args([
+                "--exact",
+                "serve::dispatch::tests::admin_unix_validates_share_and_bypasses_the_engine",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("invariant: isolated admin test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let (template, _) = dispatcher(8, 1);
         let (jobs, rx) = sync_channel(1);
         let mut dispatcher = Dispatcher {
@@ -1710,24 +1734,15 @@ mod tests {
         let directory = tempfile::tempdir().expect("invariant: temp directory");
         let path = directory.path().join("admin.sock");
         let listener = UnixListener::bind(&path).expect("invariant: test socket");
-        let request = |dispatcher: &Dispatcher<UnixStream>, body: Option<&str>| {
+        let exchange = |dispatcher: &Dispatcher<UnixStream>, raw: &str| {
             let mut client = UnixStream::connect(&path).expect("invariant: local connection");
             client
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("invariant: timeout");
             let (server, _) = listener.accept().expect("invariant: connected");
-            if let Some(body) = body {
-                write!(
-                    client,
-                    "POST /admin/gpu_share HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                )
+            client
+                .write_all(raw.as_bytes())
                 .expect("invariant: write request");
-            } else {
-                client
-                    .write_all(b"GET /admin/status HTTP/1.1\r\n\r\n")
-                    .expect("invariant: write probe");
-            }
             dispatcher.dispatch(server);
             let mut reply = String::new();
             client
@@ -1735,26 +1750,72 @@ mod tests {
                 .expect("invariant: local reply");
             reply
         };
-        assert!(request(&dispatcher, None).starts_with("HTTP/1.1 404"));
+        let probe = |dispatcher: &Dispatcher<UnixStream>| {
+            exchange(dispatcher, "GET /admin/status HTTP/1.1\r\n\r\n")
+        };
+        assert!(probe(&dispatcher).starts_with("HTTP/1.1 404"));
+        let args = ServeArgs::parse(["--model", "a=/x/a", "--backend", "cpu"].map(String::from))
+            .expect("invariant: valid arguments");
+        let mut state = ServeState::new(&args);
         let mut front = Front::new(None, Vec::new());
         front.admin_profile = Some("low-mem");
+        front.status = state.status();
         dispatcher.front = Arc::new(front);
         let original = super::super::auto_yield::shares().0;
-        let probe = request(&dispatcher, None);
-        assert_eq!(json_body(&probe)["profile"], "low-mem", "{probe}");
+        let post = |body: &str, length: usize| {
+            exchange(
+                &dispatcher,
+                &format!(
+                    "POST /admin/gpu_share HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{body}"
+                ),
+            )
+        };
+        let reply = probe(&dispatcher);
+        assert_eq!(json_body(&reply)["profile"], "low-mem", "{reply}");
         for body in [
             r#"{"value":9}"#,
             r#"{"value":101}"#,
             r#"{"value":50.5}"#,
             r#"{"value":50,"extra":1}"#,
         ] {
-            assert!(request(&dispatcher, Some(body)).starts_with("HTTP/1.1 400"));
+            assert!(post(body, body.len()).starts_with("HTTP/1.1 400"));
+        }
+        for length in [129, 16 * 1024 * 1024 + 1] {
+            assert!(post("", length).starts_with("HTTP/1.1 413 Payload Too Large"));
         }
         assert_eq!(super::super::auto_yield::shares().0, original);
-        for share in [10, 50, 100, original] {
-            let reply = request(&dispatcher, Some(&format!(r#"{{"value":{share}}}"#)));
+
+        let (mut client, server) = UnixStream::pair().expect("invariant: local socket pair");
+        client.write_all(CHAT).expect("invariant: queue a chat job");
+        dispatcher.dispatch(server);
+        settle(&dispatcher);
+        assert_eq!(dispatcher.waiting.load(Ordering::Acquire), 1);
+        let set_share = |share| {
+            let body = format!(r#"{{"value":{share}}}"#);
+            let reply = post(&body, body.len());
+            assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
             assert_eq!(json_body(&reply)["gpu_share"]["requested"], share);
+        };
+        assert!(guarded(&mut state, |_| {
+            let reply = probe(&dispatcher);
+            assert_eq!(json_body(&reply)["active"], true, "{reply}");
+            set_share(25);
+            set_share(100);
+        }));
+        assert_eq!(json_body(&probe(&dispatcher))["active"], false);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build_global()
+            .expect("invariant: the admin route left Rayon uninitialized");
+        let threads = rayon::current_num_threads();
+        for share in [25, 100, 10, 50, original] {
+            set_share(share);
+            assert_eq!(rayon::current_num_threads(), threads);
         }
+        assert_eq!(
+            http_route(rx.try_recv().expect("invariant: chat job")),
+            "/v1/chat/completions"
+        );
         assert!(rx.try_recv().is_err());
     }
 
