@@ -1369,7 +1369,35 @@ mod ssd_tests {
 
     #[test]
     fn shared_ssd_is_explicit_and_scoped_by_tenant() {
-        with_env("SARAGOSSA_SERVE_PREFIX_SSD_DIR", "", || {
+        // HOME also affects unrelated tests that do not take ENV_LOCK.
+        let Some(root) = std::env::var_os("SSD_ARGS_FIXTURE") else {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            for prefix in ["SARAGOSSA", "RETI"] {
+                for setting in ["DIR", "GIB", "PRIORITY_TOKENS"] {
+                    child.env_remove(format!("{prefix}_SERVE_PREFIX_SSD_{setting}"));
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "serve::args::ssd_tests::shared_ssd_is_explicit_and_scoped_by_tenant",
+                    "--nocapture",
+                ])
+                .env("SSD_ARGS_FIXTURE", dir.path())
+                .env("HOME", dir.path().join("home"))
+                .env("XDG_CACHE_HOME", dir.path().join("xdg"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        };
+        {
             let args = ServeArgs::parse([]).unwrap();
             assert!(args.prefix_ssd.directory.is_none());
             assert!(args.prefix_ssd_namespace.is_none());
@@ -1377,12 +1405,10 @@ mod ssd_tests {
             assert!(ServeArgs::parse(share.map(String::from)).is_err());
             let profile = Profile::parse("[serve]\nprefix_ssd = true").unwrap();
             let args = ServeArgs::parse_with(&profile, share.map(String::from)).unwrap();
-            assert!(args
-                .prefix_ssd
-                .directory
-                .as_ref()
-                .unwrap()
-                .ends_with("saragossa/prefix-ssd"));
+            assert_eq!(
+                args.prefix_ssd.directory,
+                Some(PathBuf::from(root).join("xdg/saragossa/prefix-ssd"))
+            );
             assert_eq!(args.prefix_ssd.bytes().unwrap(), 32 << 30);
             assert!(args.prefix_ssd_namespace.is_some());
             let args = ServeArgs::parse_with(
@@ -1392,7 +1418,7 @@ mod ssd_tests {
             .unwrap();
             assert_eq!(args.prefix_ssd.directory, Some("/custom".into()));
             assert!(args.prefix_ssd_namespace.is_none());
-        });
+        }
         let socket = Path::new("/server");
         let key = ssd_namespace("team", Some("one"), socket).unwrap();
         assert_ne!(key, ssd_namespace("team", Some("two"), socket).unwrap());

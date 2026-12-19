@@ -896,6 +896,29 @@ fn shared_ssd_evicts_the_oldest_boundary_under_a_smaller_budget() {
     let disk = store.disk.lock().unwrap();
     assert_eq!(disk.entries.len(), if phase == "publish" { 2 } else { 1 });
     assert!(disk.entries.iter().map(|entry| entry.bytes).sum::<u64>() <= budget);
+    if phase == "shrink" {
+        let previous = disk.entries[0].path.clone();
+        drop(disk);
+        // The one-entry budget is smaller than the staging estimate's fixed
+        // manifest allowance. Give the worker the already serialized entry
+        // to exercise eviction during publication, without a large fixture.
+        let prefix = [0, 1];
+        let state = model.prefill_prompt_state_uncached(&prefix).unwrap();
+        let _scope = PrefixDiskSession::enter_with_prefix(Some("D"), &prefix);
+        let request = model
+            .snapshot_request(&prefix, SnapshotMode::Ar)
+            .unwrap()
+            .unwrap();
+        assert_ne!(previous, request.root);
+        publish(store, &request, payload(&model, &request, &state));
+        assert!(!previous.exists());
+        let _reader = PrefixDiskSession::enter_with_prefix(Some("E"), &prefix);
+        assert!(model.load_persistent_prompt(&prefix).unwrap().is_some());
+        let disk = store.disk.lock().unwrap();
+        assert_eq!(disk.entries.len(), 1);
+        assert_eq!(disk.entries[0].path, request.root);
+        assert!(disk.entries[0].bytes <= budget);
+    }
 }
 
 #[test]
