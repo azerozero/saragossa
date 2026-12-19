@@ -30,8 +30,8 @@ use crate::metal_backend::{
     at_encoder_stage, commit_and_wait, read_f32_buffer, EncoderEndGuard, EncoderStageHook,
 };
 use crate::metal_backend::{
-    post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers, ScratchLease, ScratchPool,
-    StatefulScan,
+    post_dispatch_barrier, rope::RowRotation, MetalExecutor, MetalLinearWeightBuffers, RowRmsNorm,
+    ScratchLease, ScratchPool, StatefulScan,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaConfig, OlalaLayerKind};
@@ -1014,49 +1014,42 @@ impl OlalaMambaMetal {
         )?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
-        encoder.set_compute_pipeline_state(&kernels.bc_norm);
-        bind(
-            encoder,
-            &[&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc],
-        );
-        set_value(
-            encoder,
-            4,
-            &[
-                lay.n as u32,
-                lay.rank as u32,
-                lay.dyn_off as u32,
-                lay.stride as u32,
-            ],
-        );
-        set_value(encoder, 5, eps);
-        dispatch(encoder, (2 * lay.rank, rows), lay.n);
-        let split = *split;
-        if split {
-            encoder.set_compute_pipeline_state(&kernels.angle);
-            bind(
-                encoder,
-                &[
-                    &scratch.proj,
-                    &state.dt_bias,
-                    &state.angle,
-                    &scratch.angles_t,
-                ],
-            );
-            set_value(encoder, 4, &lay.dims(lay.angles));
-            set_value(
-                encoder,
-                5,
-                &[
-                    rows as u32,
-                    lay.dyn_off as u32,
-                    lay.stride as u32,
-                    lay.heads as u32,
-                ],
-            );
-            dispatch(encoder, (lay.heads, 1), lay.angles.max(1));
+        RowRmsNorm::Paired {
+            rank: lay.rank,
+            offset: lay.dyn_off,
         }
-        encoder.set_compute_pipeline_state(if split {
+        .encode(
+            executor,
+            encoder,
+            &kernels.bc_norm,
+            [rows, lay.stride, lay.n],
+            [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc],
+            *eps,
+            None,
+        )?;
+        let dims = lay.dims(lay.angles);
+        let row_dims = [
+            rows as u32,
+            lay.dyn_off as u32,
+            lay.stride as u32,
+            lay.heads as u32,
+        ];
+        let rotation = RowRotation::accumulated(
+            encoder,
+            rows,
+            [lay.heads, lay.n, lay.angles],
+            &state.angle,
+            split.then_some(&scratch.angles_t),
+            |angle, staged| {
+                encoder.set_compute_pipeline_state(&kernels.angle);
+                bind(encoder, &[&scratch.proj, &state.dt_bias]);
+                encoder.set_buffer(2, Some(angle), 0);
+                encoder.set_buffer(3, Some(staged), 0);
+                set_value(encoder, 4, &dims);
+                set_value(encoder, 5, &row_dims);
+            },
+        )?;
+        encoder.set_compute_pipeline_state(if *split {
             &kernels.head_rows
         } else {
             &kernels.head
@@ -1069,29 +1062,15 @@ impl OlalaMambaMetal {
                 &state.b_bias,
                 &state.c_bias,
                 &state.dt_bias,
-                if split {
-                    &scratch.angles_t
-                } else {
-                    &state.angle
-                },
-                &scratch.coef,
-                &scratch.q,
-                k_rows,
-                x_rows,
             ],
         );
-        set_value(encoder, 10, &lay.dims(lay.angles));
-        set_value(
-            encoder,
-            11,
-            &[
-                rows as u32,
-                lay.dyn_off as u32,
-                lay.stride as u32,
-                lay.heads as u32,
-            ],
-        );
-        dispatch(encoder, (lay.heads, if split { rows } else { 1 }), lay.n);
+        encoder.set_buffer(6, Some(&scratch.coef), 0);
+        encoder.set_buffer(7, Some(&scratch.q), 0);
+        encoder.set_buffer(8, Some(k_rows), 0);
+        encoder.set_buffer(9, Some(x_rows), 0);
+        set_value(encoder, 10, &dims);
+        set_value(encoder, 11, &row_dims);
+        rotation.apply(encoder, 5);
         #[cfg(test)]
         let mut encoder = at_encoder_stage(encoder, &mut stages, "M.2 scan")?;
         let tiled = kernels.tiled.as_ref().filter(|_| rows > 1);
@@ -1169,6 +1148,111 @@ impl OlalaMambaMetal {
             self.fast_linear.then_some(self.rows),
         )?;
         state.pos += rows;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod row_norm_tests {
+    use super::*;
+    use crate::metal_backend::{capture_dispatch_paths, read_u16_buffer};
+    use crate::quantization::{bf16_bits, bf16_round};
+    use crate::qwen4_exp::math::rms_norm_1p;
+
+    // Two rows of [Q0, Q1, B, C, padding]. Powers of two make the inverse
+    // RMS exact. The two gains land on opposite ties before scaling.
+    const INPUT: [f32; 18] = [
+        1., -1., 2., 2., -2., 2., 4., -4., 77., -2., 2., 4., -4., 4., -4., -1., -1., 88.,
+    ];
+    const GAIN: [f32; 2] = [1. / 256., 3. / 256.];
+    const C_GAIN: [f32; 2] = [0.5, -0.25];
+    const HEAD_SCALE: [f32; 2] = [1., 1.5];
+    const ROW_SCALE: [f32; 2] = [1., 0.75];
+    const Q: [u16; 8] = [
+        0x3f80, 0xbf82, 0x3fc1, 0x3fc2, 0xbf41, 0x3f42, 0x3f91, 0xbf92,
+    ];
+    const BC: [f32; 8] = [
+        -257. / 256.,
+        259. / 256.,
+        1.5,
+        -0.75,
+        257. / 256.,
+        -259. / 256.,
+        -1.5,
+        -0.75,
+    ];
+
+    #[test]
+    fn olala_row_norm_rounding_golden() {
+        let mut q = Vec::new();
+        let mut bc = Vec::new();
+        for (row, scale) in INPUT.chunks_exact(9).zip(ROW_SCALE) {
+            for (head, h) in row[..4].chunks_exact(2).zip(HEAD_SCALE) {
+                let norm = rms_norm_1p(head, 2, 2, &GAIN, 0.);
+                q.extend(norm.iter().map(|x| bf16_bits(x * (h * scale))));
+            }
+            bc.extend(rms_norm_1p(&row[4..6], 2, 2, &GAIN, 0.));
+            bc.extend(rms_norm_1p(&row[6..8], 2, 2, &C_GAIN, 0.));
+        }
+        assert_eq!(q, Q);
+        assert_eq!(bc, BC);
+        assert_ne!(bf16_bits(bf16_round(BC[4]) * HEAD_SCALE[1]), Q[2]);
+    }
+
+    #[test]
+    #[ignore = "Metal GPU, synthetic rows"]
+    fn olala_row_norm_mirror_bits_synthetic() -> Result<()> {
+        let executor = MetalExecutor::new()?;
+        let queue = executor.device().new_command_queue();
+        let [q] = pipelines(&executor, super::super::SOURCE, ["olala_q_prep"])?;
+        let [bc] = pipelines(&executor, SOURCE, ["olala_m_bc_norm"])?;
+        let input = f32_buffer(&executor, &INPUT);
+        let gain = f32_buffer(&executor, &GAIN);
+        let scaled = RowRmsNorm::ScaledBf16 {
+            heads: 2,
+            row_scale: &ROW_SCALE,
+        };
+        let paired = RowRmsNorm::Paired { rank: 1, offset: 4 };
+        let rounded = Q.map(|b| f32::from_bits(u32::from(b) << 16));
+        for (op, pipeline, aux, expected) in
+            [(scaled, q, HEAD_SCALE, rounded), (paired, bc, C_GAIN, BC)]
+        {
+            let aux = f32_buffer(&executor, &aux);
+            for enabled in [false, true] {
+                let out = f32_buffer(&executor, &[42.; 9]);
+                let mirror = f32_buffer(&executor, &[0.; 5]);
+                let cb = queue.new_command_buffer();
+                let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+                let paths = capture_dispatch_paths(|| {
+                    op.encode(
+                        &executor,
+                        guard.encoder(),
+                        &pipeline,
+                        [2, 9, 2],
+                        [&input, &gain, &aux, &out],
+                        0.,
+                        enabled.then_some(&mirror),
+                    )
+                })?;
+                guard.end();
+                commit_and_wait(cb)?;
+                let got = read_f32_buffer(&out, 9)?;
+                assert_eq!(
+                    got[..8].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    expected.map(f32::to_bits)
+                );
+                assert_eq!(got[8], 42.);
+                let bits = read_u16_buffer(&mirror, 10)?;
+                if enabled {
+                    assert_eq!(paths, ["f32_to_bf16 M=8 N=1 K=0"]);
+                    assert_eq!(&bits[..8], &expected.map(bf16_bits));
+                    assert_eq!(&bits[8..], &[0; 2]);
+                } else {
+                    assert!(paths.is_empty());
+                    assert_eq!(bits, [0; 10]);
+                }
+            }
+        }
         Ok(())
     }
 }

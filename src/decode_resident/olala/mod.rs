@@ -235,7 +235,6 @@ use std::sync::Arc;
 
 use metal::{
     Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions,
-    MTLSize,
 };
 
 use super::kernels::compile_kernels;
@@ -244,9 +243,9 @@ use crate::metal_backend::{
     at_encoder_stage, commit_and_wait, read_f32_buffer, EncoderEndGuard, EncoderStageHook,
 };
 use crate::metal_backend::{
-    post_dispatch_barrier, DifferentialOutput, LinearNaxInput, MetalExecutor,
-    MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec, ScratchLease, ScratchPool,
-    TiledAttention,
+    dispatch_row_groups as dispatch, post_dispatch_barrier, DifferentialOutput, LinearNaxInput,
+    MetalExecutor, MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec, RowRmsNorm,
+    ScratchLease, ScratchPool, TiledAttention,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
@@ -936,15 +935,6 @@ fn set_value<T>(encoder: &ComputeCommandEncoderRef, index: u64, value: &T) {
     );
 }
 
-fn dispatch(encoder: &ComputeCommandEncoderRef, groups: (usize, usize), threads: usize) {
-    crate::metal_backend::profile_dispatch();
-    encoder.dispatch_thread_groups(
-        MTLSize::new(groups.0 as u64, groups.1 as u64, 1),
-        MTLSize::new(threads as u64, 1, 1),
-    );
-    post_dispatch_barrier(encoder);
-}
-
 /// Single-layer CPU oracle harness. Keep transfers outside the resident path.
 #[cfg(test)]
 fn mixer_rows(
@@ -1279,34 +1269,24 @@ impl OlalaAttnMetal {
         )?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.1 prep")?;
-        encoder.set_compute_pipeline_state(&kernels.q_prep);
-        bind(
+        // Q is already rounded after scaling. K stays fused with the shift
+        // below so the raw history never passes through a bf16 store.
+        RowRmsNorm::ScaledBf16 {
+            heads: lay.heads,
+            row_scale: &log_pos,
+        }
+        .encode(
+            executor,
             encoder,
-            &[&scratch.proj, &state.q_norm, &state.scaler, &scratch.q],
-        );
-        set_value(
-            encoder,
-            4,
-            &[lay.d as u32, lay.stride as u32, lay.heads as u32],
-        );
-        set_value(encoder, 5, &self.eps);
-        encoder.set_bytes(
-            6,
-            std::mem::size_of_val(log_pos.as_slice()) as u64,
-            log_pos.as_ptr().cast(),
-        );
-        dispatch(encoder, (lay.heads, rows), lay.d);
+            &kernels.q_prep,
+            [rows, lay.stride, lay.d],
+            [&scratch.proj, &state.q_norm, &state.scaler, &scratch.q],
+            self.eps,
+            None,
+        )?;
         encoder.set_compute_pipeline_state(&kernels.kv_prep);
-        bind(
-            encoder,
-            &[
-                &scratch.proj,
-                &state.k_norm,
-                &state.prev,
-                &state.keys,
-                &state.values,
-            ],
-        );
+        encoder.set_buffer(0, Some(&scratch.proj), 0);
+        encoder.set_buffer(2, Some(&state.prev), 0);
         set_value(
             encoder,
             5,
@@ -1328,19 +1308,14 @@ impl OlalaAttnMetal {
             ],
         );
         set_value(encoder, 7, &[lay.shift_k as u32, lay.shift_v as u32]);
-        set_value(encoder, 8, &self.eps);
-        set_value(
-            encoder,
-            9,
-            &[
-                rows as u32,
-                (pos % ring) as u32,
-                ring as u32,
-                lay.stride as u32,
-            ],
-        );
         encoder.set_buffer(10, Some(&scratch.last), 0);
-        dispatch(encoder, (lay.kv, 2 * rows), lay.d);
+        RowRmsNorm::encode_kv_ring(
+            encoder,
+            [rows, lay.kv, lay.d],
+            [pos % ring, ring, lay.stride],
+            [&state.k_norm, &state.keys, &state.values],
+            self.eps,
+        )?;
         if rows > 1 {
             executor.encode_copy(encoder, &scratch.last, &state.prev, 2 * lay.kv * lay.d)?;
             post_dispatch_barrier(encoder);
@@ -1418,6 +1393,49 @@ impl OlalaAttnMetal {
         state.pos += rows;
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic rows"]
+fn olala_kv_row_norm_ring_bits_synthetic() -> Result<()> {
+    use crate::metal_backend::read_u16_buffer;
+
+    let executor = MetalExecutor::new()?;
+    let [pipeline] = pipelines(&executor, SOURCE, ["olala_kv_prep"])?;
+    let buf = |data: &[f32]| f32_buffer(&executor, data);
+    // [A_k, B_k, A_v, B_v, shift_k, shift_v]. Zero logits mix the two
+    // raw rows equally. The last raw K is deliberately far from its norm.
+    let proj = buf(&[
+        1., 3., -3., 1., 1., -1., 0., 0., 1., 1., 7., 1., 3., 3., 0., 0.,
+    ]);
+    let prev = buf(&[1., -1., 129. / 128., -131. / 128.]);
+    let gain = buf(&[1. / 256., 3. / 256.]);
+    let (keys, values, last) = (buf(&[0.; 3]), buf(&[0.; 3]), buf(&[0.; 4]));
+    let queue = executor.device().new_command_queue();
+    let cb = queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    let encoder = guard.encoder();
+    encoder.set_compute_pipeline_state(&pipeline);
+    encoder.set_buffer(0, Some(&proj), 0);
+    encoder.set_buffer(2, Some(&prev), 0);
+    set_value(encoder, 5, &[1u32, 1, 2, 1]);
+    set_value(encoder, 6, &[0u32, 1, 3, 4]);
+    set_value(encoder, 7, &[6u32, 7]);
+    encoder.set_buffer(10, Some(&last), 0);
+    RowRmsNorm::encode_kv_ring(encoder, [2, 1, 2], [2, 3, 8], [&gain, &keys, &values], 0.)?;
+    guard.end();
+    commit_and_wait(cb)?;
+    // Wrap 2 → 0, leaving slot 1 untouched. Only K receives the gain.
+    assert_eq!(
+        read_u16_buffer(&keys, 6)?,
+        [0x3f80, 0x3f82, 0, 0, 0x3f80, 0xbf82]
+    );
+    assert_eq!(
+        read_u16_buffer(&values, 6)?,
+        [0x4000, 0x3f80, 0, 0, 0x3f80, 0xbf82]
+    );
+    assert_eq!(read_f32_buffer(&last, 4)?, [1., 7., 3., 3.]);
+    Ok(())
 }
 
 #[test]

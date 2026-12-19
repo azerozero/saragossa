@@ -6,6 +6,210 @@ use super::*;
 mod online;
 pub(crate) use online::{DifferentialOutput, OnlineAttention, OnlineAttentionSpec, TiledAttention};
 
+pub(super) fn require_rows<T>(
+    buffer: &BufferRef,
+    rows: usize,
+    width: usize,
+    label: &'static str,
+) -> Result<()> {
+    let bytes = byte_len::<T>(checked_len(rows, width, label)?)?;
+    if buffer.length() < bytes {
+        return Err(InferError::Shape(format!(
+            "{label} needs {bytes} bytes, got {}",
+            buffer.length()
+        )));
+    }
+    Ok(())
+}
+
+/// One barrier per dispatch, including the angle pass before a parallel rotation.
+pub(crate) fn dispatch_row_groups(
+    encoder: &ComputeCommandEncoderRef,
+    groups: (usize, usize),
+    threads: usize,
+) {
+    profile_dispatch();
+    encoder.dispatch_thread_groups(
+        MTLSize::new(groups.0 as u64, groups.1 as u64, 1),
+        MTLSize::new(threads as u64, 1, 1),
+    );
+    post_dispatch_barrier(encoder);
+}
+
+/// Sequential RMSNorm with gain `1 + w`. The two fused epilogues share the
+/// same slots for input, gain, auxiliary vector, packed f32 output and epsilon.
+/// A separate bf16 mirror never changes the precision of that output.
+#[derive(Clone, Copy)]
+pub(crate) enum RowRmsNorm<'a> {
+    /// Leading `[heads, D]`, rounded to bf16 in f32 *after* head and row scaling.
+    ScaledBf16 { heads: usize, row_scale: &'a [f32] },
+    /// Two adjacent `[rank, D]` banks at a column offset, each with its own
+    /// gain. Keep both in f32 through bias addition and rotation.
+    Paired { rank: usize, offset: usize },
+}
+
+struct RowNormPlan<'a> {
+    row_scale: Option<&'a [f32]>,
+    groups: usize,
+    aux_len: usize,
+    dims: [u32; 4],
+    width: usize,
+}
+
+impl RowNormPlan<'_> {
+    fn dimensions(&self) -> &[u32] {
+        // The scaled kernel takes a uint3, the paired kernel a uint4.
+        if self.row_scale.is_some() {
+            &self.dims[..3]
+        } else {
+            &self.dims
+        }
+    }
+
+    fn mirror_len(&self, rows: usize, bytes: u64) -> Result<usize> {
+        let n = checked_len(rows, self.width, "row norm mirror")?;
+        checked_u32(n, "row norm mirror elements")?;
+        if bytes < byte_len::<u16>(n)? {
+            return Err(InferError::Shape("short row norm mirror".into()));
+        }
+        Ok(n)
+    }
+}
+
+impl<'a> RowRmsNorm<'a> {
+    /// Finish a fused KV append. The caller binds the projection and any
+    /// history needed to construct a head. Even groups normalize K after
+    /// mixing, odd groups store V directly. Both stores round into the
+    /// bf16 ring `[ring, heads, D]`, with no intervening f32 readback.
+    pub(crate) fn encode_kv_ring(
+        encoder: &ComputeCommandEncoderRef,
+        [rows, heads, dim]: [usize; 3],
+        [slot, ring, stride]: [usize; 3],
+        [gain, keys, values]: [&BufferRef; 3],
+        eps: f32,
+    ) -> Result<()> {
+        let width = checked_len(heads, dim, "KV row")?;
+        if rows == 0 || rows > ring || slot >= ring || stride == 0 || width == 0 || dim > 1024 {
+            return Err(InferError::Shape("invalid KV norm rows".into()));
+        }
+        // The kernel adds the row before taking the ring modulus, and
+        // indexes the adjacent raw K and V rows with a uint.
+        checked_u32(slot.saturating_add(rows - 1), "last KV slot")?;
+        checked_u32(checked_len(2, width, "raw KV")?, "raw KV")?;
+        let groups_y = checked_len(2, rows, "KV groups")?;
+        checked_u32(groups_y, "KV groups")?;
+        let layout = [
+            checked_u32(rows, "KV rows")?,
+            checked_u32(slot, "KV slot")?,
+            checked_u32(ring, "KV ring")?,
+            checked_u32(stride, "KV stride")?,
+        ];
+        require_rows::<f32>(gain, 1, dim, "K gain")?;
+        require_rows::<u16>(keys, ring, width, "K ring")?;
+        require_rows::<u16>(values, ring, width, "V ring")?;
+        encoder.set_buffer(1, Some(gain), 0);
+        encoder.set_buffer(3, Some(keys), 0);
+        encoder.set_buffer(4, Some(values), 0);
+        set_f32_bytes(encoder, 8, &[eps], "K epsilon")?;
+        set_u32_bytes(encoder, 9, &layout, "KV rows")?;
+        dispatch_row_groups(encoder, (heads, groups_y), dim);
+        Ok(())
+    }
+
+    /// Input `[rows, stride]` → output `[rows, groups, D]`. The row stride
+    /// includes any columns following the normalized slice.
+    fn plan(self, [rows, stride, d]: [usize; 3]) -> Result<RowNormPlan<'a>> {
+        let dim = checked_u32(d, "row norm dimension")?;
+        let pitch = checked_u32(stride, "row norm stride")?;
+        checked_u32(rows, "row norm rows")?;
+        let (groups, offset, aux_len, dims, row_scale) = match self {
+            Self::ScaledBf16 { heads, row_scale } => {
+                // Metal inline constants are limited to 4 KiB per binding.
+                if row_scale.len() != rows || std::mem::size_of_val(row_scale) > 4096 {
+                    return Err(InferError::Shape("invalid inline row scales".into()));
+                }
+                let h = checked_u32(heads, "row norm heads")?;
+                (heads, 0, heads, [dim, pitch, h, 0], Some(row_scale))
+            }
+            Self::Paired { rank, offset } => {
+                let r = checked_u32(rank, "row norm rank")?;
+                let start = checked_u32(offset, "row norm offset")?;
+                (
+                    checked_len(2, rank, "paired groups")?,
+                    offset,
+                    d,
+                    [dim, r, start, pitch],
+                    None,
+                )
+            }
+        };
+        let width = checked_len(groups, d, "row norm width")?;
+        if rows == 0 || width == 0 || d > 1024 || width > stride.saturating_sub(offset) {
+            return Err(InferError::Shape(format!(
+                "invalid row norm [{rows}, {groups}, {d}] at {offset} in stride {stride}"
+            )));
+        }
+        Ok(RowNormPlan {
+            groups,
+            aux_len,
+            dims,
+            width,
+            row_scale,
+        })
+    }
+
+    /// `aux` is the per-head scale for scaled rows or the second gain for
+    /// paired rows. Keep the caller's pipeline: the SIMD RMSNorm reduction
+    /// would change the bits before the next projection.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit fused pipeline, row buffers and shape"
+    )]
+    pub(crate) fn encode(
+        self,
+        executor: &MetalExecutor,
+        encoder: &ComputeCommandEncoderRef,
+        pipeline: &ComputePipelineState,
+        [rows, stride, d]: [usize; 3],
+        [input, gain, aux, output]: [&BufferRef; 4],
+        eps: f32,
+        mirror: Option<&BufferRef>,
+    ) -> Result<()> {
+        let plan = self.plan([rows, stride, d])?;
+        require_rows::<f32>(input, rows, stride, "row norm input")?;
+        require_rows::<f32>(gain, 1, d, "row norm gain")?;
+        require_rows::<f32>(aux, 1, plan.aux_len, "row norm auxiliary")?;
+        require_rows::<f32>(output, rows, plan.width, "row norm output")?;
+        let mirror = if let Some(dst) = mirror {
+            if [input, gain, aux, output]
+                .into_iter()
+                .any(|b| std::ptr::eq(dst, b))
+            {
+                return Err(InferError::Shape(
+                    "row norm mirror aliases an f32 buffer".into(),
+                ));
+            }
+            Some((dst, plan.mirror_len(rows, dst.length())?))
+        } else {
+            None
+        };
+        encoder.set_compute_pipeline_state(pipeline);
+        for (index, buffer) in [input, gain, aux, output].into_iter().enumerate() {
+            encoder.set_buffer(index as u64, Some(buffer), 0);
+        }
+        set_u32_bytes(encoder, 4, plan.dimensions(), "row norm dims")?;
+        set_f32_bytes(encoder, 5, &[eps], "row norm epsilon")?;
+        if let Some(row_scale) = plan.row_scale {
+            set_f32_bytes(encoder, 6, row_scale, "row norm scales")?;
+        }
+        dispatch_row_groups(encoder, (plan.groups, rows), d);
+        if let Some((dst, len)) = mirror {
+            executor.encode_f32_to_bf16(encoder, output, dst, len)?;
+        }
+        Ok(())
+    }
+}
+
 // Local to the encoding thread: no false positive from a parallel oracle.
 #[cfg(test)]
 thread_local! {
@@ -1202,7 +1406,6 @@ impl MetalExecutor {
         ];
         let frequencies = self.rope_frequencies(spec.rope_theta, spec.rope_frequency_dim)?;
         encoder.set_compute_pipeline_state(&self.rms_norm_rope_heads_f32);
-        encoder.set_buffer(5, Some(&frequencies), 0);
         encoder.set_buffer(0, Some(input_buffer), 0);
         encoder.set_buffer(1, Some(weight_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
@@ -1218,16 +1421,13 @@ impl MetalExecutor {
             ],
             "rms_rope_params",
         )?;
-        profile_dispatch();
-        encoder.dispatch_thread_groups(
-            MTLSize::new(
-                checked_nsuint(heads, "rope heads")?,
-                checked_nsuint(spec.seq, "rope seq")?,
-                1,
-            ),
-            MTLSize::new(FULL_ATTN_PREFILL_TG_WIDTH, 1, 1),
-        );
-        post_dispatch_barrier(encoder);
+        rope::RowRotation::frequencies(
+            &frequencies,
+            heads,
+            spec.seq,
+            FULL_ATTN_PREFILL_TG_WIDTH as usize,
+        )
+        .apply(encoder, 5);
         Ok(())
     }
 
@@ -1271,7 +1471,6 @@ impl MetalExecutor {
         ];
         let frequencies = self.rope_frequencies(spec.rope_theta, spec.rope_frequency_dim)?;
         encoder.set_compute_pipeline_state(&self.rms_norm_mrope_heads_f32);
-        encoder.set_buffer(5, Some(&frequencies), 0);
         encoder.set_buffer(0, Some(input_buffer), 0);
         encoder.set_buffer(1, Some(weight_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
@@ -1287,16 +1486,13 @@ impl MetalExecutor {
             ],
             "rms_rope_params",
         )?;
-        profile_dispatch();
-        encoder.dispatch_thread_groups(
-            MTLSize::new(
-                checked_nsuint(heads, "rope heads")?,
-                checked_nsuint(spec.seq, "rope seq")?,
-                1,
-            ),
-            MTLSize::new(FULL_ATTN_PREFILL_TG_WIDTH, 1, 1),
-        );
-        post_dispatch_barrier(encoder);
+        rope::RowRotation::frequencies(
+            &frequencies,
+            heads,
+            spec.seq,
+            FULL_ATTN_PREFILL_TG_WIDTH as usize,
+        )
+        .apply(encoder, 5);
         Ok(())
     }
 
@@ -2212,4 +2408,37 @@ pub(super) fn causal_prefill_scale_params(spec: PrefillAttentionSpec) -> Result<
     }
     let custom = f32::from(spec.attn_scalar != spec.head_dim as f32);
     Ok([spec.attn_scalar.sqrt().recip(), custom])
+}
+
+#[test]
+fn row_norm_projection_layout_golden() -> Result<()> {
+    let scales = [0.0, 0.75, 1.5];
+    let q = RowRmsNorm::ScaledBf16 {
+        heads: 48,
+        row_scale: &scales,
+    };
+    let plan = q.plan([3, 11908, 128])?;
+    assert_eq!(plan.dimensions(), [128, 11908, 48]);
+    assert_eq!((plan.groups, plan.aux_len, plan.width), (48, 48, 6144));
+    assert_eq!(plan.row_scale, Some(scales.as_slice()));
+    assert!(q.plan([2, 11908, 128]).is_err());
+    assert!(q.plan([3, 6143, 128]).is_err());
+
+    // Distinct B and C gains, with a suffix of unnormalized angles.
+    let bc = RowRmsNorm::Paired {
+        rank: 4,
+        offset: 6288,
+    };
+    let plan = bc.plan([3, 7344, 128])?;
+    assert_eq!(plan.dimensions(), [128, 4, 6288, 7344]);
+    assert_eq!((plan.groups, plan.aux_len, plan.width), (8, 128, 1024));
+    assert_eq!(plan.row_scale, None);
+    assert_eq!(plan.mirror_len(3, 6144)?, 3072);
+    assert_eq!(plan.mirror_len(3, 256 * 2048)?, 3072);
+    assert!(plan.mirror_len(3, 6143).is_err());
+    assert!(plan.mirror_len(u32::MAX as usize, u64::MAX).is_err());
+    assert!(bc.plan([3, 7311, 128]).is_err());
+    assert!(bc.plan([0, 7344, 128]).is_err());
+    assert!(bc.plan([1, usize::MAX, 128]).is_err());
+    Ok(())
 }
