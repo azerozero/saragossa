@@ -144,6 +144,7 @@ pub(crate) use self::prefill::{with_router_capture, RouterCapture};
 mod profiling;
 pub(crate) mod rope;
 mod scratch;
+pub(crate) use scratch::{ScratchLease, ScratchLifetime, ScratchPool};
 // Foundation of the sparse K/V: only its tests use it before A2 (outside
 // `checked_buffer`, the shared checked allocation).
 mod bf16_encode;

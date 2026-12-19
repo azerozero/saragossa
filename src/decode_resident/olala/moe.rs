@@ -18,12 +18,16 @@
 //! The independent grouped bf16 prefill path keeps the router and final
 //! weighted sum intact. Only its two expert products use NAX.
 
+use std::sync::Arc;
+
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, weights, OlalaFast};
+#[cfg(test)]
+use crate::metal_backend::read_f32_buffer;
 use crate::metal_backend::{
-    compile_library, pipeline, read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers,
-    MOE_COOP_TILE_M,
+    compile_library, pipeline, MetalExecutor, MetalLinearWeightBuffers, ScratchLease,
+    ScratchLifetime, ScratchPool, MOE_COOP_TILE_M,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaConfig};
@@ -1298,27 +1302,27 @@ struct Layer {
     geo: [(f32, f32); 2],
 }
 
-/// Intermediates shared by the layers.
-struct Scratch {
-    mid: Buffer,
-    latent: Buffer,
-    ids: Buffer,
+/// One tail, including all of its optional profiling steps.
+pub(super) struct Scratch {
+    mid: ScratchLease,
+    latent: ScratchLease,
+    ids: ScratchLease,
     /// `[k]` weights then the router margin.
-    weights: Buffer,
+    weights: ScratchLease,
     /// Slot-major f32, or compact expert-major bf16 for both NAX products.
-    h: Buffer,
-    routed_latent: Buffer,
-    routed: Buffer,
-    shared_h: Buffer,
-    shared: Buffer,
+    h: ScratchLease,
+    routed_latent: ScratchLease,
+    routed: ScratchLease,
+    shared_h: ScratchLease,
+    shared: ScratchLease,
     /// `[E]` logits then `[E]` router σ, for the diagnosis of flips.
-    trace: Buffer,
+    trace: ScratchLease,
     /// `[E + 1]` bounds of each expert in `slots`, or the NAX tile plan.
-    offsets: Buffer,
+    offsets: ScratchLease,
     /// `[rows·k]` pairs `t·k + j` sorted by expert.
-    slots: Buffer,
+    slots: ScratchLease,
     /// `[rows·k, latent]` output products of each pair.
-    partial: Buffer,
+    partial: ScratchLease,
 }
 
 /// Dimensions of the MoE.
@@ -1345,12 +1349,12 @@ enum ExpertDispatch {
 
 /// Geodesics and MoE of Olala on Metal.
 pub(super) struct OlalaMoeMetal {
-    executor: MetalExecutor,
+    executor: Arc<MetalExecutor>,
     kernels: Kernels,
     dims: Dims,
     scale: f32,
     layers: Vec<Layer>,
-    scratch: Scratch,
+    plan_words: usize,
     /// Maximum rows per pass.
     rows: usize,
     fast: OlalaFast,
@@ -1552,11 +1556,15 @@ impl OlalaMoeMetal {
     /// # Errors
     ///
     /// Returns an error on a config, read or Metal compilation failure.
-    pub(super) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
+    pub(super) fn new(
+        executor: Arc<MetalExecutor>,
+        reference: &OlalaReference,
+        rows: usize,
+        fast: OlalaFast,
+    ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let dims = Dims::new(c)?;
-        let executor = MetalExecutor::new()?;
         let kernels = Kernels::new(&executor, fast, ckpt.quant_bits().is_some())?;
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
@@ -1620,7 +1628,7 @@ impl OlalaMoeMetal {
     }
 
     fn from_layers(
-        executor: MetalExecutor,
+        executor: Arc<MetalExecutor>,
         kernels: Kernels,
         dims: Dims,
         scale: f32,
@@ -1633,29 +1641,13 @@ impl OlalaMoeMetal {
             plan_words = plan_words.max(1 + 3 * dims.max_tiles(rows));
             fast.grouped_experts = executor.grouped_relu2_pipelines().is_some();
         }
-        let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; rows * len]);
-        let scratch = Scratch {
-            mid: buffer(dims.hidden),
-            latent: buffer(dims.latent),
-            ids: buffer(dims.top_k),
-            weights: buffer(dims.top_k + 1),
-            h: buffer(dims.top_k * dims.inter),
-            routed_latent: buffer(dims.latent),
-            routed: buffer(dims.hidden),
-            shared_h: buffer(dims.shared_inter),
-            shared: buffer(dims.hidden),
-            trace: buffer(2 * dims.experts),
-            offsets: f32_buffer(&executor, &vec![0.0; plan_words]),
-            slots: buffer(dims.top_k),
-            partial: buffer(dims.top_k * dims.latent),
-        };
         Self {
             executor,
             kernels,
             dims,
             scale,
             layers,
-            scratch,
+            plan_words,
             rows,
             fast,
             #[cfg(test)]
@@ -1667,6 +1659,40 @@ impl OlalaMoeMetal {
             #[cfg(test)]
             route_capture: None,
         }
+    }
+
+    pub(super) fn scratch(&self, pool: &mut ScratchPool) -> Result<Scratch> {
+        let d = self.dims;
+        let mut buffer = |label, width| {
+            pool.lease::<u32>(
+                self.executor.device(),
+                ScratchLifetime::Layer,
+                label,
+                MTLResourceOptions::StorageModeShared,
+                [self.rows, width],
+            )
+        };
+        Ok(Scratch {
+            mid: buffer("moe.mid", d.hidden)?,
+            latent: buffer("moe.latent", d.latent)?,
+            ids: buffer("moe.ids", d.top_k)?,
+            weights: buffer("moe.weights", d.top_k + 1)?,
+            h: buffer("moe.h", d.top_k * d.inter)?,
+            routed_latent: buffer("moe.routed_latent", d.latent)?,
+            routed: buffer("moe.routed", d.hidden)?,
+            shared_h: buffer("moe.shared_h", d.shared_inter)?,
+            shared: buffer("moe.shared", d.hidden)?,
+            trace: buffer("moe.trace", 2 * d.experts)?,
+            slots: buffer("moe.slots", d.top_k)?,
+            partial: buffer("moe.partial", d.top_k * d.latent)?,
+            offsets: pool.lease::<u32>(
+                self.executor.device(),
+                ScratchLifetime::Layer,
+                "moe.offsets",
+                MTLResourceOptions::StorageModeShared,
+                [1, self.plan_words],
+            )?,
+        })
     }
 
     #[cfg(test)]
@@ -1692,6 +1718,7 @@ impl OlalaMoeMetal {
     #[cfg(test)]
     fn record_routes(
         &self,
+        scratch: &Scratch,
         encoder: &ComputeCommandEncoderRef,
         layer: usize,
         rows: usize,
@@ -1703,8 +1730,8 @@ impl OlalaMoeMetal {
         let base = layer * capture.tokens * (2 * k + 1);
         // Copy raw halves so even small integer IDs never pass through f32.
         for (src, offset, width) in [
-            (&self.scratch.ids, base, k),
-            (&self.scratch.weights, base + capture.tokens * k, k + 1),
+            (&scratch.ids, base, k),
+            (&scratch.weights, base + capture.tokens * k, k + 1),
         ] {
             self.executor.encode_copy_u16_with_offsets(
                 encoder,
@@ -1727,15 +1754,12 @@ impl OlalaMoeMetal {
     /// # Errors
     ///
     /// Returns an error if a buffer is unreadable.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    pub(super) fn route(&self) -> Result<(Vec<usize>, f32)> {
+    #[cfg(test)]
+    pub(super) fn route(&self, scratch: &Scratch) -> Result<(Vec<usize>, f32)> {
         let k = self.dims.top_k;
         // The u32 indices read back as f32 keep their bits.
-        let ids = read_f32_buffer(&self.scratch.ids, k)?;
-        let weights = read_f32_buffer(&self.scratch.weights, k + 1)?;
+        let ids = read_f32_buffer(&scratch.ids, k)?;
+        let weights = read_f32_buffer(&scratch.weights, k + 1)?;
         Ok((
             ids.iter().map(|v| v.to_bits() as usize).collect(),
             weights[k],
@@ -1745,12 +1769,12 @@ impl OlalaMoeMetal {
     /// Router input (output of the first geodesic), logits and σ of the
     /// last encoded block, to diagnose a routing flip.
     #[cfg(test)]
-    pub(super) fn router_trace(&self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    pub(super) fn router_trace(&self, scratch: &Scratch) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         let e = self.dims.experts;
-        let mut trace = read_f32_buffer(&self.scratch.trace, 2 * e)?;
+        let mut trace = read_f32_buffer(&scratch.trace, 2 * e)?;
         let sigma = trace.split_off(e);
         Ok((
-            read_f32_buffer(&self.scratch.mid, self.dims.hidden)?,
+            read_f32_buffer(&scratch.mid, self.dims.hidden)?,
             trace,
             sigma,
         ))
@@ -1806,13 +1830,11 @@ impl OlalaMoeMetal {
         &self,
         encoder: &ComputeCommandEncoderRef,
         layer: usize,
-        x: &Buffer,
-        y: &Buffer,
-        out: &Buffer,
+        [x, y, out]: [&Buffer; 3],
+        s: &Scratch,
         rows: usize,
     ) -> Result<()> {
         let d = self.dims;
-        let s = &self.scratch;
         if rows == 0 || rows > self.rows {
             return Err(InferError::Shape(format!(
                 "olala Metal: {rows} rows for a capacity of {}",
@@ -1827,10 +1849,10 @@ impl OlalaMoeMetal {
             self.encode_geodesic(encoder, [x, y, y, &s.mid], false, w.geo[0], layer, rows);
         }
         if self.step(1) {
-            self.encode_router(encoder, w, rows);
+            self.encode_router(s, encoder, w, rows);
             #[cfg(test)]
             if let Some(capture) = &self.route_capture {
-                self.record_routes(encoder, layer, rows, capture)?;
+                self.record_routes(s, encoder, layer, rows, capture)?;
             }
         }
         let matmul =
@@ -1848,7 +1870,7 @@ impl OlalaMoeMetal {
         if self.step(2) {
             matmul(&s.mid, d.hidden, &w.down, &s.latent)?;
         }
-        self.encode_experts(encoder, &w.experts, rows);
+        self.encode_experts(s, encoder, &w.experts, rows);
         if self.step(5) {
             matmul(&s.routed_latent, d.latent, &w.up, &s.routed)?;
         }
@@ -1875,8 +1897,14 @@ impl OlalaMoeMetal {
 
     /// Router: chosen experts `ids`, weights and margin `weights`, logits and σ
     /// in `trace` (fast, exact reorganized or exact).
-    fn encode_router(&self, encoder: &ComputeCommandEncoderRef, w: &Layer, rows: usize) {
-        let (d, s) = (self.dims, &self.scratch);
+    fn encode_router(
+        &self,
+        s: &Scratch,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Layer,
+        rows: usize,
+    ) {
+        let d = self.dims;
         let dims = [d.hidden as u32, d.experts as u32, d.top_k as u32];
         let kernels = self.kernels.for_rows(rows);
         encoder.set_compute_pipeline_state(&kernels.router);
@@ -1905,7 +1933,13 @@ impl OlalaMoeMetal {
         dispatch(encoder, (rows, 1), 32);
     }
 
-    fn encode_experts(&self, encoder: &ComputeCommandEncoderRef, w: &Experts, rows: usize) {
+    fn encode_experts(
+        &self,
+        s: &Scratch,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Experts,
+        rows: usize,
+    ) {
         let experts = self.dims.expert_dispatch(rows, w.bf16, self.fast);
         #[cfg(test)]
         let experts = if self.force_grouped_prefill && rows > 1 {
@@ -1914,10 +1948,10 @@ impl OlalaMoeMetal {
             experts
         };
         if self.step(3) {
-            self.encode_experts_in(encoder, w, rows, experts);
+            self.encode_experts_in(s, encoder, w, rows, experts);
         }
         if self.step(4) {
-            self.encode_experts_out(encoder, w, rows, experts);
+            self.encode_experts_out(s, encoder, w, rows, experts);
         }
     }
 
@@ -1925,12 +1959,13 @@ impl OlalaMoeMetal {
     /// order in f32 partials for the usual deterministic, weighted combine.
     fn encode_nax_product(
         &self,
+        s: &Scratch,
         encoder: &ComputeCommandEncoderRef,
         w: &Experts,
         rows: usize,
         gather: bool,
     ) {
-        let (d, s) = (self.dims, &self.scratch);
+        let d = self.dims;
         let [relu2, scatter] = self
             .executor
             .grouped_relu2_pipelines()
@@ -1952,20 +1987,21 @@ impl OlalaMoeMetal {
     /// per row (one simdgroup per output in fast mode, one thread otherwise).
     fn encode_experts_in(
         &self,
+        s: &Scratch,
         encoder: &ComputeCommandEncoderRef,
         w: &Experts,
         rows: usize,
         path: ExpertDispatch,
     ) {
-        let (d, s) = (self.dims, &self.scratch);
+        let d = self.dims;
         if matches!(
             path,
             ExpertDispatch::GroupedSeq | ExpertDispatch::GroupedSimd | ExpertDispatch::GroupedNax
         ) {
-            self.encode_group(encoder, rows, path);
+            self.encode_group(s, encoder, rows, path);
         }
         if path == ExpertDispatch::GroupedNax {
-            self.encode_nax_product(encoder, w, rows, true);
+            self.encode_nax_product(s, encoder, w, rows, true);
             return;
         }
         if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.affine) {
@@ -2026,12 +2062,13 @@ impl OlalaMoeMetal {
     /// exact reorganized by `(t, j, c)`, or per row.
     fn encode_experts_out(
         &self,
+        s: &Scratch,
         encoder: &ComputeCommandEncoderRef,
         w: &Experts,
         rows: usize,
         path: ExpertDispatch,
     ) {
-        let (d, s) = (self.dims, &self.scratch);
+        let d = self.dims;
         let variant = usize::from(w.bf16);
         if path != ExpertDispatch::Direct {
             if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.affine) {
@@ -2056,7 +2093,7 @@ impl OlalaMoeMetal {
                     dispatch(encoder, ((rows * d.top_k * d.latent).div_ceil(256), 1), 256);
                 }
             } else if path == ExpertDispatch::GroupedNax {
-                self.encode_nax_product(encoder, w, rows, false);
+                self.encode_nax_product(s, encoder, w, rows, false);
             } else if path == ExpertDispatch::GroupedSeq {
                 encoder.set_compute_pipeline_state(&self.kernels.expert_out_seq[variant]);
                 bind(encoder, &[&s.h, &w.w_out, &s.offsets, &s.slots, &s.partial]);
@@ -2095,8 +2132,14 @@ impl OlalaMoeMetal {
     }
 
     /// (row, rank) pairs grouped by expert in `offsets`/`slots`.
-    fn encode_group(&self, encoder: &ComputeCommandEncoderRef, rows: usize, path: ExpertDispatch) {
-        let (d, s) = (self.dims, &self.scratch);
+    fn encode_group(
+        &self,
+        s: &Scratch,
+        encoder: &ComputeCommandEncoderRef,
+        rows: usize,
+        path: ExpertDispatch,
+    ) {
+        let d = self.dims;
         encoder.set_compute_pipeline_state(&self.kernels.group);
         bind(encoder, &[&s.ids, &s.offsets, &s.slots]);
         let bm = if path == ExpertDispatch::GroupedNax {
@@ -2146,7 +2189,8 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
         ..OlalaFast::DEFAULT
     };
     let kernels = Kernels::new(&executor, fast, false)?;
-    let mut moe = OlalaMoeMetal::from_layers(executor, kernels, d, 1.0, vec![], rows, fast);
+    let mut moe = OlalaMoeMetal::from_layers(executor.into(), kernels, d, 1.0, vec![], rows, fast);
+    let scratch = moe.scratch(&mut ScratchPool::default())?;
     let candidate = moe.fast;
     let nax = candidate.grouped_experts;
     assert!(
@@ -2171,17 +2215,17 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
         scores.extend((0..6).map(|j| (1 + (t + j) % 7) as f32 / 16.0));
         scores.push(-100.0); // Poison the margin column.
     }
-    moe.scratch.ids = f32_buffer(&moe.executor, bytemuck::cast_slice(&ids));
-    moe.scratch.weights = f32_buffer(&moe.executor, &scores);
+    crate::metal_backend::write_f32_buffer(&scratch.ids, bytemuck::cast_slice(&ids))?;
+    crate::metal_backend::write_f32_buffer(&scratch.weights, &scores)?;
 
     // Check the actual GPU plan even on macOS 15, where MPP is absent.
     let cb = queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-    moe.encode_group(guard.encoder(), rows, ExpertDispatch::GroupedNax);
+    moe.encode_group(&scratch, guard.encoder(), rows, ExpertDispatch::GroupedNax);
     guard.end();
     commit_and_wait(cb)?;
-    let plan = read_u32_buffer(&moe.scratch.offsets, 1 + 3 * d.max_tiles(rows))?;
-    let mut slots = read_u32_buffer(&moe.scratch.slots, ids.len())?;
+    let plan = read_u32_buffer(&scratch.offsets, 1 + 3 * d.max_tiles(rows))?;
+    let mut slots = read_u32_buffer(&scratch.slots, ids.len())?;
     let mut cursor = 0;
     for tile in plan[1..].chunks_exact(3).take(plan[0] as usize) {
         let (e, begin, end) = (tile[0], tile[1] as usize, tile[2] as usize);
@@ -2225,15 +2269,15 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
                 }
             })
             .collect();
-        moe.scratch.latent = f32_buffer(&moe.executor, &x);
+        crate::metal_backend::write_f32_buffer(&scratch.latent, &x)?;
         let mut run = |mode| -> Result<_> {
             moe.fast = mode;
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-            moe.encode_experts(guard.encoder(), &w, rows);
+            moe.encode_experts(&scratch, guard.encoder(), &w, rows);
             guard.end();
             commit_and_wait(cb)?;
-            read_f32_buffer(&moe.scratch.routed_latent, rows * d.latent)
+            read_f32_buffer(&scratch.routed_latent, rows * d.latent)
         };
         let got = run(candidate)?;
         let want = run(OlalaFast::EXACT)?;

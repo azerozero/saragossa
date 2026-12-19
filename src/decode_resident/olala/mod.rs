@@ -231,6 +231,8 @@ use block::OlalaBlocksMetal;
 #[cfg(test)]
 use mamba::OlalaMambaMetal;
 
+use std::sync::Arc;
+
 use metal::{
     Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions,
     MTLSize,
@@ -238,15 +240,19 @@ use metal::{
 
 use super::kernels::compile_kernels;
 #[cfg(test)]
-use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
-    commit_and_wait, post_dispatch_barrier, read_f32_buffer, DifferentialOutput, EncoderEndGuard,
-    LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec,
-    TiledAttention,
+    at_encoder_stage, commit_and_wait, read_f32_buffer, EncoderEndGuard, EncoderStageHook,
+};
+use crate::metal_backend::{
+    post_dispatch_barrier, DifferentialOutput, LinearNaxInput, MetalExecutor,
+    MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec, ScratchLease, ScratchLifetime,
+    ScratchPool, TiledAttention,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
-use crate::{InferError, Result, Tensor};
+#[cfg(test)]
+use crate::Tensor;
+use crate::{InferError, Result};
 
 const SOURCE: &str = r#"
 #include <metal_stdlib>
@@ -579,7 +585,7 @@ struct Kernels {
 enum Attention {
     Ordered {
         pipeline: ComputePipelineState,
-        scores: Buffer,
+        score_words: usize,
     },
     Online(OnlineAttention),
 }
@@ -673,20 +679,14 @@ struct VLayer {
     pos: usize,
 }
 
-/// Intermediates shared by the layers.
+/// Held until the last projection of a single mixer.
 struct Scratch {
-    proj: Buffer,
-    q: Buffer,
-    ctx: Buffer,
-    gated: Buffer,
-    /// `[2, kv·d]`: raw K/V of the last token of a chunk, before copy
-    /// to `VLayer::prev`.
-    last: Buffer,
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    y: Buffer,
+    proj: ScratchLease,
+    q: ScratchLease,
+    ctx: ScratchLease,
+    gated: ScratchLease,
+    last: ScratchLease,
+    scores: Option<ScratchLease>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -713,11 +713,7 @@ fn tiled_prefill(fast: OlalaFast, d: usize, group: usize, rows: usize) -> Option
 
 /// Olala V layers on Metal, for hybrid decode.
 pub(crate) struct OlalaAttnMetal {
-    executor: MetalExecutor,
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
+    executor: Arc<MetalExecutor>,
     queue: CommandQueue,
     kernels: Kernels,
     layout: Layout,
@@ -733,7 +729,6 @@ pub(crate) struct OlalaAttnMetal {
     fast_linear: bool,
     /// One entry per model layer, `Some` for the V layers.
     layers: Vec<Option<VLayer>>,
-    scratch: Scratch,
 }
 
 fn f32_buffer(executor: &MetalExecutor, data: &[f32]) -> Buffer {
@@ -886,7 +881,7 @@ fn linear(
     fast_capacity: Option<usize>,
 ) -> Result<()> {
     if let Some(capacity) = fast_capacity.filter(|_| rows > 1) {
-        // Each Olala executor lives across prompts. Key its lazy scratch by
+        // The session executor lives across prompts. Key its lazy scratch by
         // session capacity even when the first prefill is a short chunk.
         let mut input = LinearNaxInput::with_row_capacity(x, rows, in_dim, capacity);
         // The shared selector masks dense M/N tails and declines unsupported
@@ -948,6 +943,43 @@ fn dispatch(encoder: &ComputeCommandEncoderRef, groups: (usize, usize), threads:
     post_dispatch_barrier(encoder);
 }
 
+/// Single-layer CPU oracle harness. Keep transfers outside the resident path.
+#[cfg(test)]
+fn mixer_rows(
+    executor: &MetalExecutor,
+    hidden: usize,
+    x: &Tensor,
+    mut encode: impl FnMut(&ComputeCommandEncoderRef, &Buffer, &Buffer) -> Result<()>,
+) -> Result<Tensor> {
+    let (tokens, width) = x.as_matrix()?;
+    if width != hidden {
+        return Err(InferError::Shape(format!("olala Metal: width {width}")));
+    }
+    let queue = executor.device().new_command_queue();
+    let mut pool = ScratchPool::default();
+    let mut buffer = |label| {
+        pool.lease::<f32>(
+            executor.device(),
+            ScratchLifetime::Layer,
+            label,
+            MTLResourceOptions::StorageModeShared,
+            [1, hidden],
+        )
+    };
+    let (input, y) = (buffer("mixer.x")?, buffer("mixer.y")?);
+    let mut out = Vec::with_capacity(tokens * width);
+    for row in x.data().chunks_exact(width) {
+        crate::metal_backend::write_f32_buffer(&input, row)?;
+        let cb = queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        encode(guard.encoder(), &input, &y)?;
+        guard.end();
+        commit_and_wait(cb)?;
+        out.extend(read_f32_buffer(&y, width)?);
+    }
+    Tensor::from_vec(vec![tokens, width], out)
+}
+
 impl OlalaAttnMetal {
     /// Loads the V layers of `reference` onto the GPU for passes of at most
     /// `rows` tokens (1 to [`MAX_ROWS`]), KV ring of `W + rows` rows.
@@ -957,12 +989,21 @@ impl OlalaAttnMetal {
     /// # Errors
     ///
     /// Returns a config, read or Metal compilation error.
+    #[cfg(test)]
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
+        Self::with_executor(Arc::new(MetalExecutor::new()?), reference, rows, fast)
+    }
+
+    fn with_executor(
+        executor: Arc<MetalExecutor>,
+        reference: &OlalaReference,
+        rows: usize,
+        fast: OlalaFast,
+    ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c)?;
         let ring = c.window + rows;
-        let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
         let kv_bytes = (ring * layout.kv * layout.d * 2) as u64;
         let [q_prep, kv_prep, exact, reorg] = pipelines(
@@ -997,11 +1038,7 @@ impl OlalaAttnMetal {
                 } else {
                     exact
                 },
-                scores: crate::metal_backend::checked_buffer(
-                    executor.device(),
-                    4 * scores_len(layout.heads, ring, ordered_rows) as u64,
-                    MTLResourceOptions::StorageModePrivate,
-                )?,
+                score_words: scores_len(layout.heads, ring, ordered_rows),
             },
         };
         let kernels = Kernels {
@@ -1078,20 +1115,6 @@ impl OlalaAttnMetal {
                 pos: 0,
             }));
         }
-        let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
-        let private = |len: usize| {
-            executor
-                .device()
-                .new_buffer(4 * len as u64, MTLResourceOptions::StorageModePrivate)
-        };
-        let scratch = Scratch {
-            proj: private(rows * layout.stride),
-            q: private(rows * layout.heads * layout.d),
-            ctx: private(rows * layout.heads * layout.d),
-            gated: private(rows * layout.gated()),
-            last: private(2 * layout.kv * layout.d),
-            y: buffer(layout.hidden),
-        };
         Ok(Self {
             executor,
             queue,
@@ -1105,7 +1128,31 @@ impl OlalaAttnMetal {
             softcap: c.softcap,
             fast_linear: fast.linear,
             layers,
-            scratch,
+        })
+    }
+
+    fn scratch(&self, pool: &mut ScratchPool) -> Result<Scratch> {
+        let lay = self.layout;
+        let mut private = |label, rows, width| {
+            pool.lease::<f32>(
+                self.executor.device(),
+                ScratchLifetime::Layer,
+                label,
+                MTLResourceOptions::StorageModePrivate,
+                [rows, width],
+            )
+        };
+        let scores = match &self.kernels.attention {
+            Attention::Ordered { score_words, .. } => Some(private("v.scores", 1, *score_words)?),
+            Attention::Online(_) => None,
+        };
+        Ok(Scratch {
+            proj: private("mixer.proj", self.rows, lay.stride)?,
+            q: private("mixer.q", self.rows, lay.heads * lay.d)?,
+            ctx: private("v.ctx", self.rows, lay.heads * lay.d)?,
+            gated: private("v.gated", self.rows, lay.gated())?,
+            last: private("v.last", 1, 2 * lay.kv * lay.d)?,
+            scores,
         })
     }
 
@@ -1116,20 +1163,15 @@ impl OlalaAttnMetal {
     ///
     /// Returns an error if `layer` is not a V layer, on shape or
     /// Metal failure.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
+    #[cfg(test)]
     pub(crate) fn mixer(&mut self, layer: usize, x: &Tensor) -> Result<Tensor> {
-        let (tokens, width) = x.as_matrix()?;
-        if width != self.layout.hidden {
-            return Err(InferError::Shape(format!("olala Metal: width {width}")));
-        }
-        let mut out = Vec::with_capacity(tokens * width);
-        for row in x.data().chunks_exact(width) {
-            out.extend(self.step(layer, row)?);
-        }
-        Tensor::from_vec(vec![tokens, width], out)
+        let scratch = self.scratch(&mut ScratchPool::default())?;
+        mixer_rows(
+            &self.executor.clone(),
+            self.layout.hidden,
+            x,
+            |e, input, y| self.encode(e, layer, [input, y], &scratch, 1, None),
+        )
     }
 
     /// Restarts from position 0: the ring is rewritten before being read and the
@@ -1180,32 +1222,6 @@ impl OlalaAttnMetal {
         matches!(self.layers.get(layer), Some(Some(_)))
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
-        // ponytail: one input buffer per step; the full block goes through
-        // `OlalaBlocksMetal` without readback.
-        let x_buf = f32_buffer(&self.executor, x);
-        let command_buffer = self.queue.new_command_buffer().to_owned();
-        let encoder = command_buffer.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
-        let y = self.scratch.y.clone();
-        self.encode(
-            encoder,
-            layer,
-            &x_buf,
-            &y,
-            1,
-            #[cfg(test)]
-            None,
-        )?;
-        guard.end();
-        commit_and_wait(&command_buffer)?;
-        read_f32_buffer(&y, self.layout.hidden)
-    }
-
     /// Encodes the mixer of V layer `layer` on `rows` tokens, `x`
     /// `[rows, hidden]` → `y` `[rows, hidden]`, and advances the position by that much.
     /// The whole chunk writes K/V before attention. Ordered kernels replay
@@ -1216,12 +1232,12 @@ impl OlalaAttnMetal {
     /// Returns an error if `layer` is not a V layer, if `rows` exceeds
     /// the capacity, on a position outside u32 or on encoding.
     #[cfg_attr(not(test), allow(clippy::needless_lifetimes))]
-    pub(super) fn encode<'a>(
+    fn encode<'a>(
         &mut self,
         encoder: &'a ComputeCommandEncoderRef,
         layer: usize,
-        x_buf: &Buffer,
-        y: &Buffer,
+        [x_buf, y]: [&Buffer; 2],
+        scratch: &Scratch,
         rows: usize,
         #[cfg(test)] mut stages: Option<&mut EncoderStageHook<'a, '_>>,
     ) -> Result<()> {
@@ -1236,7 +1252,6 @@ impl OlalaAttnMetal {
         let Self {
             executor,
             kernels,
-            scratch,
             layers,
             ..
         } = self;
@@ -1341,7 +1356,17 @@ impl OlalaAttnMetal {
             (Attention::Online(op), None) => {
                 op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx)?
             }
-            (Attention::Ordered { pipeline, scores }, None) => {
+            (
+                Attention::Ordered {
+                    pipeline,
+                    score_words,
+                },
+                None,
+            ) => {
+                let scores = scratch
+                    .scores
+                    .as_ref()
+                    .ok_or_else(|| InferError::Metal("missing ordered attention scratch".into()))?;
                 encoder.set_compute_pipeline_state(pipeline);
                 bind(
                     encoder,
@@ -1351,7 +1376,7 @@ impl OlalaAttnMetal {
                 // Row sub-passes: the `[heads, width]` score row of
                 // each token fits in the budget, width = visible positions
                 // of the last token of the sub-pass.
-                let budget = scores.length() as usize / 4;
+                let budget = *score_words;
                 let visible = |t: usize| (pos + t).min(window) + 1;
                 let mut t0 = 0;
                 while t0 < rows {

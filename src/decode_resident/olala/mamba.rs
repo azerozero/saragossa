@@ -18,20 +18,26 @@
 //! do not apply: this is a trapezoidal rank-`R` update with the previous
 //! token's term and pair rotation.
 
-use metal::{Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState};
+use std::sync::Arc;
+
+use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{
     bind, dispatch, f32_buffer, fused_affine, linear, pipelines, set_value, weights, OlalaFast,
 };
 #[cfg(test)]
-use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
-    commit_and_wait, post_dispatch_barrier, read_f32_buffer, EncoderEndGuard, MetalExecutor,
-    MetalLinearWeightBuffers, StatefulScan,
+    at_encoder_stage, commit_and_wait, read_f32_buffer, EncoderEndGuard, EncoderStageHook,
+};
+use crate::metal_backend::{
+    post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers, ScratchLease, ScratchLifetime,
+    ScratchPool, StatefulScan,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaConfig, OlalaLayerKind};
-use crate::{InferError, Result, Tensor};
+#[cfg(test)]
+use crate::Tensor;
+use crate::{InferError, Result};
 
 #[cfg(test)]
 mod scan_tests;
@@ -646,23 +652,16 @@ struct MLayer {
     pos: usize,
 }
 
-/// Intermediates shared by the layers, `rows` rows.
-struct Scratch {
-    proj: Buffer,
-    bc: Buffer,
-    coef: Buffer,
-    q: Buffer,
-    /// `k` `[rows, H, R, N]` and `x` `[rows, H, P]` of one chunk.
-    k: Buffer,
-    x: Buffer,
-    inner: Buffer,
-    /// `[rows, H, angles]`: cumulative angle of each row (fast mode).
-    angles_t: Buffer,
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    y: Buffer,
+/// Held until the last projection of a single mixer.
+pub(super) struct Scratch {
+    proj: ScratchLease,
+    q: ScratchLease,
+    bc: ScratchLease,
+    coef: ScratchLease,
+    k: ScratchLease,
+    x: ScratchLease,
+    inner: ScratchLease,
+    angles_t: ScratchLease,
 }
 
 /// Pipeline compiled for the general scan, and the optional SIMD override.
@@ -678,18 +677,13 @@ pub(super) fn scan_kernels(fast: OlalaFast, n: usize) -> (&'static str, bool) {
 
 /// Olala M layers on Metal, for the hybrid decode.
 pub(crate) struct OlalaMambaMetal {
-    executor: MetalExecutor,
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    queue: CommandQueue,
+    executor: Arc<MetalExecutor>,
+
     kernels: Kernels,
     layout: Layout,
     eps: f32,
     /// One entry per model layer, `Some` for the M layers.
     layers: Vec<Option<MLayer>>,
-    scratch: Scratch,
     /// Maximum tokens per pass.
     rows: usize,
     fast_linear: bool,
@@ -710,11 +704,20 @@ impl OlalaMambaMetal {
     /// # Errors
     ///
     /// Returns a config, read or Metal compilation error.
+    #[cfg(test)]
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
+        Self::with_executor(Arc::new(MetalExecutor::new()?), reference, rows, fast)
+    }
+
+    pub(super) fn with_executor(
+        executor: Arc<MetalExecutor>,
+        reference: &OlalaReference,
+        rows: usize,
+        fast: OlalaFast,
+    ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c)?;
-        let executor = MetalExecutor::new()?;
         let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for (index, kind) in c.layer_kinds.iter().enumerate() {
@@ -775,14 +778,13 @@ impl OlalaMambaMetal {
     }
 
     fn from_layers(
-        executor: MetalExecutor,
+        executor: Arc<MetalExecutor>,
         layout: Layout,
         eps: f32,
         rows: usize,
         fast: OlalaFast,
         layers: Vec<Option<MLayer>>,
     ) -> Result<Self> {
-        let queue = executor.device().new_command_queue();
         let (state_name, simd) = scan_kernels(fast, layout.n);
         let [bc_norm, head, state, round, angle, head_rows, state_simd] = pipelines(
             &executor,
@@ -820,32 +822,12 @@ impl OlalaMambaMetal {
             state_simd,
             tiled,
         };
-        let private = |len: usize| {
-            executor.device().new_buffer(
-                (4 * rows * len) as u64,
-                metal::MTLResourceOptions::StorageModePrivate,
-            )
-        };
-        let k_len = layout.heads * layout.rank * layout.n;
-        let scratch = Scratch {
-            proj: private(layout.stride),
-            bc: private(2 * layout.rank * layout.n),
-            coef: private(3 * layout.heads),
-            q: private(k_len),
-            k: private(k_len),
-            x: private(layout.inner()),
-            inner: private(layout.inner()),
-            angles_t: private(layout.heads * layout.angles),
-            y: f32_buffer(&executor, &vec![0.0; layout.hidden]),
-        };
         Ok(Self {
             executor,
-            queue,
             kernels,
             layout,
             eps,
             layers,
-            scratch,
             rows,
             simd,
             #[cfg(test)]
@@ -919,12 +901,38 @@ impl OlalaMambaMetal {
     }
 
     /// True if `layer` is a loaded M layer.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
+    #[cfg(test)]
     pub(crate) fn is_mamba(&self, layer: usize) -> bool {
         matches!(self.layers.get(layer), Some(Some(_)))
+    }
+
+    pub(super) fn scratch_widths(&self) -> [usize; 2] {
+        let l = self.layout;
+        [l.stride, l.heads * l.rank * l.n]
+    }
+
+    pub(super) fn scratch(&self, pool: &mut ScratchPool) -> Result<Scratch> {
+        let lay = self.layout;
+        let mut private = |label, rows, width| {
+            pool.lease::<f32>(
+                self.executor.device(),
+                ScratchLifetime::Layer,
+                label,
+                MTLResourceOptions::StorageModePrivate,
+                [rows, width],
+            )
+        };
+        let [stride, k_len] = self.scratch_widths();
+        Ok(Scratch {
+            proj: private("mixer.proj", self.rows, stride)?,
+            q: private("mixer.q", self.rows, k_len)?,
+            bc: private("m.bc", self.rows, 2 * lay.rank * lay.n)?,
+            coef: private("m.coef", self.rows, 3 * lay.heads)?,
+            k: private("m.k", self.rows, k_len)?,
+            x: private("m.x", self.rows, lay.inner())?,
+            inner: private("m.inner", self.rows, lay.inner())?,
+            angles_t: private("m.angles", self.rows, (lay.heads * lay.angles).max(1))?,
+        })
     }
 
     /// Mixer of M layer `layer` on `x` `[T, hidden]` (prefill played token by
@@ -934,46 +942,15 @@ impl OlalaMambaMetal {
     ///
     /// Returns an error if `layer` is not an M layer, on a shape mismatch or a
     /// Metal failure.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
+    #[cfg(test)]
     pub(crate) fn mixer(&mut self, layer: usize, x: &Tensor) -> Result<Tensor> {
-        let (tokens, width) = x.as_matrix()?;
-        if width != self.layout.hidden {
-            return Err(InferError::Shape(format!("olala Metal: width {width}")));
-        }
-        let mut out = Vec::with_capacity(tokens * width);
-        for row in x.data().chunks_exact(width) {
-            out.extend(self.step(layer, row)?);
-        }
-        Tensor::from_vec(vec![tokens, width], out)
-    }
-
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    fn step(&mut self, layer: usize, x: &[f32]) -> Result<Vec<f32>> {
-        // ponytail: one input buffer per step, like the V layers. The full block
-        // goes through `OlalaBlocksMetal` without a re-read.
-        let x_buf = f32_buffer(&self.executor, x);
-        let command_buffer = self.queue.new_command_buffer().to_owned();
-        let encoder = command_buffer.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
-        let y = self.scratch.y.clone();
-        self.encode(
-            encoder,
-            layer,
-            &x_buf,
-            &y,
-            1,
-            #[cfg(test)]
-            None,
-        )?;
-        guard.end();
-        commit_and_wait(&command_buffer)?;
-        read_f32_buffer(&y, self.layout.hidden)
+        let scratch = self.scratch(&mut ScratchPool::default())?;
+        super::mixer_rows(
+            &self.executor.clone(),
+            self.layout.hidden,
+            x,
+            |e, input, y| self.encode(e, layer, [input, y], &scratch, 1, None),
+        )
     }
 
     /// Encodes the mixer of M layer `layer` over `rows` tokens, `x`
@@ -990,8 +967,8 @@ impl OlalaMambaMetal {
         &mut self,
         encoder: &'a ComputeCommandEncoderRef,
         layer: usize,
-        x_buf: &Buffer,
-        y: &Buffer,
+        [x_buf, y]: [&Buffer; 2],
+        scratch: &Scratch,
         rows: usize,
         #[cfg(test)] mut stages: Option<&mut EncoderStageHook<'a, '_>>,
     ) -> Result<()> {
@@ -1005,7 +982,6 @@ impl OlalaMambaMetal {
         let Self {
             executor,
             kernels,
-            scratch,
             layers,
             eps,
             simd,
@@ -1019,10 +995,10 @@ impl OlalaMambaMetal {
         let (last, prev) = ((state.pos + rows + 1) % 2, (state.pos + 1) % 2);
         // One token writes `k`/`x` directly into the state. A chunk goes through
         // the scratch, with the last row copied after the recurrence.
-        let (k_rows, x_rows) = if rows == 1 {
-            (state.k[last].clone(), state.x[last].clone())
+        let (k_rows, x_rows): (&Buffer, &Buffer) = if rows == 1 {
+            (&state.k[last], &state.x[last])
         } else {
-            (scratch.k.clone(), scratch.x.clone())
+            (&scratch.k, &scratch.x)
         };
         linear(
             executor,
@@ -1097,8 +1073,8 @@ impl OlalaMambaMetal {
                 },
                 &scratch.coef,
                 &scratch.q,
-                &k_rows,
-                &x_rows,
+                k_rows,
+                x_rows,
             ],
         );
         set_value(encoder, 10, &lay.dims(lay.angles));
@@ -1135,8 +1111,8 @@ impl OlalaMambaMetal {
                 &scratch.proj,
                 &scratch.coef,
                 &scratch.q,
-                &k_rows,
-                &x_rows,
+                k_rows,
+                x_rows,
                 &state.k[prev],
                 &state.x[prev],
                 &state.mimo_x,
