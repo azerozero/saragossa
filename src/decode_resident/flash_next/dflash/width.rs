@@ -53,9 +53,10 @@ impl Width {
             Self::Eight => tokens,
             Self::Four => &tokens[..short],
             Self::Adaptive | Self::LegacyAdaptive => {
-                if gaps.len() != tokens.len() || gaps.len() >= FULL_ROWS {
+                if gaps.len() != tokens.len() {
                     return &tokens[..short];
                 }
+                debug_assert!(tokens.len() < FULL_ROWS);
                 &tokens[..best_count(gaps, self == Self::LegacyAdaptive)]
             }
         }

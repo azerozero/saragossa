@@ -271,6 +271,8 @@ The conditional match estimate is `sigmoid(-1.1605558 + 0.7841223 × gap)`,
 using the top-two score gap after the selector transition. Set
 `SARAGOSSA_QWEN4_DFLASH_CALIBRATED=0` to restore the original DF04 adaptive
 rule (four or eight rows, `sigmoid(gap / 2)`). Fixed widths ignore this flag.
+If any gap is negative or nonfinite, or the gap and proposal counts differ,
+both adaptive rules fall back to four rows (fewer near the output limit).
 The original rule beat fixed eight by 25.9% on code and prose and 24.5% on
 math on a held-out 4096-token corpus in English, French and Chinese. All six
 ABBA blocks agreed on the direction and produced identical token IDs.

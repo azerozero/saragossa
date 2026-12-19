@@ -93,7 +93,12 @@ fn check_dflash_greedy_matches_ar_128_tokens() -> Result<()> {
         session.set_dflash_readback(true)?;
         // AR keeps the sequential target kernels; the fast path uses row verification.
         let ar = super::super::speculative::generate_ar(&mut session, &prompt, 128, &[])?;
-        for width in [Width::Eight, Width::Four, Width::Adaptive] {
+        for width in [
+            Width::Eight,
+            Width::Four,
+            Width::Adaptive,
+            Width::LegacyAdaptive,
+        ] {
             let options = || Options {
                 width,
                 ..Options::default()
@@ -478,7 +483,12 @@ fn check_dflash_resident_candidates() -> Result<()> {
             if count == 7 {
                 full.clone_from(&expected.tokens);
             }
-            for policy in [Width::Eight, Width::Four, Width::Adaptive] {
+            for policy in [
+                Width::Eight,
+                Width::Four,
+                Width::Adaptive,
+                Width::LegacyAdaptive,
+            ] {
                 let prefix = policy.prefix(&actual, &gaps);
                 assert_eq!(
                     prefix,
