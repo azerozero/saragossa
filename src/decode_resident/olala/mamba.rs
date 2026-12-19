@@ -1019,13 +1019,11 @@ impl OlalaMambaMetal {
             offset: lay.dyn_off,
         }
         .encode(
-            executor,
             encoder,
             &kernels.bc_norm,
             [rows, lay.stride, lay.n],
             [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc],
             *eps,
-            None,
         )?;
         let dims = lay.dims(lay.angles);
         let row_dims = [
@@ -1155,7 +1153,7 @@ impl OlalaMambaMetal {
 #[cfg(test)]
 mod row_norm_tests {
     use super::*;
-    use crate::metal_backend::{capture_dispatch_paths, read_u16_buffer};
+    use crate::metal_backend::read_u32_buffer;
     use crate::quantization::{bf16_bits, bf16_round};
     use crate::qwen4_exp::math::rms_norm_1p;
 
@@ -1201,7 +1199,7 @@ mod row_norm_tests {
 
     #[test]
     #[ignore = "Metal GPU, synthetic rows"]
-    fn olala_row_norm_mirror_bits_synthetic() -> Result<()> {
+    fn olala_row_norm_output_bits_synthetic() -> Result<()> {
         let executor = MetalExecutor::new()?;
         let queue = executor.device().new_command_queue();
         let [q] = pipelines(&executor, super::super::SOURCE, ["olala_q_prep"])?;
@@ -1218,40 +1216,21 @@ mod row_norm_tests {
             [(scaled, q, HEAD_SCALE, rounded), (paired, bc, C_GAIN, BC)]
         {
             let aux = f32_buffer(&executor, &aux);
-            for enabled in [false, true] {
-                let out = f32_buffer(&executor, &[42.; 9]);
-                let mirror = f32_buffer(&executor, &[0.; 5]);
-                let cb = queue.new_command_buffer();
-                let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-                let paths = capture_dispatch_paths(|| {
-                    op.encode(
-                        &executor,
-                        guard.encoder(),
-                        &pipeline,
-                        [2, 9, 2],
-                        [&input, &gain, &aux, &out],
-                        0.,
-                        enabled.then_some(&mirror),
-                    )
-                })?;
-                guard.end();
-                commit_and_wait(cb)?;
-                let got = read_f32_buffer(&out, 9)?;
-                assert_eq!(
-                    got[..8].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-                    expected.map(f32::to_bits)
-                );
-                assert_eq!(got[8], 42.);
-                let bits = read_u16_buffer(&mirror, 10)?;
-                if enabled {
-                    assert_eq!(paths, ["f32_to_bf16 M=8 N=1 K=0"]);
-                    assert_eq!(&bits[..8], &expected.map(bf16_bits));
-                    assert_eq!(&bits[8..], &[0; 2]);
-                } else {
-                    assert!(paths.is_empty());
-                    assert_eq!(bits, [0; 10]);
-                }
-            }
+            let out = f32_buffer(&executor, &[42.; 9]);
+            let cb = queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            op.encode(
+                guard.encoder(),
+                &pipeline,
+                [2, 9, 2],
+                [&input, &gain, &aux, &out],
+                0.,
+            )?;
+            guard.end();
+            commit_and_wait(cb)?;
+            let got = read_u32_buffer(&out, 9)?;
+            assert_eq!(got[..8], expected.map(f32::to_bits));
+            assert_eq!(got[8], 42_f32.to_bits());
         }
         Ok(())
     }

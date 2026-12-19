@@ -36,9 +36,33 @@ pub(crate) fn dispatch_row_groups(
     post_dispatch_barrier(encoder);
 }
 
-/// Sequential RMSNorm with gain `1 + w`. The two fused epilogues share the
-/// same slots for input, gain, auxiliary vector, packed f32 output and epsilon.
-/// A separate bf16 mirror never changes the precision of that output.
+/// Check a bf16 KV ring `[ring, heads, D]` and return its checked row dimensions.
+pub(crate) fn check_kv_ring(
+    [heads, dim]: [usize; 2],
+    [rows, slot, ring, stride]: [usize; 4],
+    [gain, keys, values]: [&BufferRef; 3],
+) -> Result<[u32; 4]> {
+    let width = checked_len(heads, dim, "KV row")?;
+    if rows == 0 || rows > ring || slot >= ring || stride == 0 || width == 0 || dim > 1024 {
+        return Err(InferError::Shape("invalid KV norm rows".into()));
+    }
+    // The kernel adds the row before taking the ring modulus, and
+    // indexes the adjacent raw K and V rows with a uint.
+    checked_u32(slot.saturating_add(rows - 1), "last KV slot")?;
+    checked_u32(checked_len(2, width, "raw KV")?, "raw KV")?;
+    checked_u32(checked_len(2, rows, "KV groups")?, "KV groups")?;
+    require_rows::<f32>(gain, 1, dim, "K gain")?;
+    require_rows::<u16>(keys, ring, width, "K ring")?;
+    require_rows::<u16>(values, ring, width, "V ring")?;
+    Ok([
+        checked_u32(rows, "KV rows")?,
+        checked_u32(slot, "KV slot")?,
+        checked_u32(ring, "KV ring")?,
+        checked_u32(stride, "KV stride")?,
+    ])
+}
+
+/// Sequential RMSNorm with gain `1 + w` and packed f32 output.
 #[derive(Clone, Copy)]
 pub(crate) enum RowRmsNorm<'a> {
     /// Leading `[heads, D]`, rounded to bf16 in f32 *after* head and row scaling.
@@ -65,57 +89,9 @@ impl RowNormPlan<'_> {
             &self.dims
         }
     }
-
-    fn mirror_len(&self, rows: usize, bytes: u64) -> Result<usize> {
-        let n = checked_len(rows, self.width, "row norm mirror")?;
-        checked_u32(n, "row norm mirror elements")?;
-        if bytes < byte_len::<u16>(n)? {
-            return Err(InferError::Shape("short row norm mirror".into()));
-        }
-        Ok(n)
-    }
 }
 
 impl<'a> RowRmsNorm<'a> {
-    /// Finish a fused KV append. The caller binds the projection and any
-    /// history needed to construct a head. Even groups normalize K after
-    /// mixing, odd groups store V directly. Both stores round into the
-    /// bf16 ring `[ring, heads, D]`, with no intervening f32 readback.
-    pub(crate) fn encode_kv_ring(
-        encoder: &ComputeCommandEncoderRef,
-        [rows, heads, dim]: [usize; 3],
-        [slot, ring, stride]: [usize; 3],
-        [gain, keys, values]: [&BufferRef; 3],
-        eps: f32,
-    ) -> Result<()> {
-        let width = checked_len(heads, dim, "KV row")?;
-        if rows == 0 || rows > ring || slot >= ring || stride == 0 || width == 0 || dim > 1024 {
-            return Err(InferError::Shape("invalid KV norm rows".into()));
-        }
-        // The kernel adds the row before taking the ring modulus, and
-        // indexes the adjacent raw K and V rows with a uint.
-        checked_u32(slot.saturating_add(rows - 1), "last KV slot")?;
-        checked_u32(checked_len(2, width, "raw KV")?, "raw KV")?;
-        let groups_y = checked_len(2, rows, "KV groups")?;
-        checked_u32(groups_y, "KV groups")?;
-        let layout = [
-            checked_u32(rows, "KV rows")?,
-            checked_u32(slot, "KV slot")?,
-            checked_u32(ring, "KV ring")?,
-            checked_u32(stride, "KV stride")?,
-        ];
-        require_rows::<f32>(gain, 1, dim, "K gain")?;
-        require_rows::<u16>(keys, ring, width, "K ring")?;
-        require_rows::<u16>(values, ring, width, "V ring")?;
-        encoder.set_buffer(1, Some(gain), 0);
-        encoder.set_buffer(3, Some(keys), 0);
-        encoder.set_buffer(4, Some(values), 0);
-        set_f32_bytes(encoder, 8, &[eps], "K epsilon")?;
-        set_u32_bytes(encoder, 9, &layout, "KV rows")?;
-        dispatch_row_groups(encoder, (heads, groups_y), dim);
-        Ok(())
-    }
-
     /// Input `[rows, stride]` → output `[rows, groups, D]`. The row stride
     /// includes any columns following the normalized slice.
     fn plan(self, [rows, stride, d]: [usize; 3]) -> Result<RowNormPlan<'a>> {
@@ -158,41 +134,25 @@ impl<'a> RowRmsNorm<'a> {
         })
     }
 
-    /// `aux` is the per-head scale for scaled rows or the second gain for
-    /// paired rows. Keep the caller's pipeline: the SIMD RMSNorm reduction
-    /// would change the bits before the next projection.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "explicit fused pipeline, row buffers and shape"
-    )]
+    /// Bind input `[rows, stride]` at slot 0, gain at 1, per-head scale
+    /// (scaled) or second gain (paired) at 2, and packed f32 output at 3.
+    /// Slot 4 holds `[D, stride, heads]` or `[D, rank, offset, stride]`,
+    /// slot 5 holds epsilon and only scaled rows bind row scales at 6.
+    /// Keep the caller's pipeline because a SIMD reduction would change
+    /// the bits before the next projection.
     pub(crate) fn encode(
         self,
-        executor: &MetalExecutor,
         encoder: &ComputeCommandEncoderRef,
         pipeline: &ComputePipelineState,
         [rows, stride, d]: [usize; 3],
         [input, gain, aux, output]: [&BufferRef; 4],
         eps: f32,
-        mirror: Option<&BufferRef>,
     ) -> Result<()> {
         let plan = self.plan([rows, stride, d])?;
         require_rows::<f32>(input, rows, stride, "row norm input")?;
         require_rows::<f32>(gain, 1, d, "row norm gain")?;
         require_rows::<f32>(aux, 1, plan.aux_len, "row norm auxiliary")?;
         require_rows::<f32>(output, rows, plan.width, "row norm output")?;
-        let mirror = if let Some(dst) = mirror {
-            if [input, gain, aux, output]
-                .into_iter()
-                .any(|b| std::ptr::eq(dst, b))
-            {
-                return Err(InferError::Shape(
-                    "row norm mirror aliases an f32 buffer".into(),
-                ));
-            }
-            Some((dst, plan.mirror_len(rows, dst.length())?))
-        } else {
-            None
-        };
         encoder.set_compute_pipeline_state(pipeline);
         for (index, buffer) in [input, gain, aux, output].into_iter().enumerate() {
             encoder.set_buffer(index as u64, Some(buffer), 0);
@@ -203,9 +163,6 @@ impl<'a> RowRmsNorm<'a> {
             set_f32_bytes(encoder, 6, row_scale, "row norm scales")?;
         }
         dispatch_row_groups(encoder, (plan.groups, rows), d);
-        if let Some((dst, len)) = mirror {
-            executor.encode_f32_to_bf16(encoder, output, dst, len)?;
-        }
         Ok(())
     }
 }
@@ -2433,10 +2390,6 @@ fn row_norm_projection_layout_golden() -> Result<()> {
     assert_eq!(plan.dimensions(), [128, 4, 6288, 7344]);
     assert_eq!((plan.groups, plan.aux_len, plan.width), (8, 128, 1024));
     assert_eq!(plan.row_scale, None);
-    assert_eq!(plan.mirror_len(3, 6144)?, 3072);
-    assert_eq!(plan.mirror_len(3, 256 * 2048)?, 3072);
-    assert!(plan.mirror_len(3, 6143).is_err());
-    assert!(plan.mirror_len(u32::MAX as usize, u64::MAX).is_err());
     assert!(bc.plan([3, 7311, 128]).is_err());
     assert!(bc.plan([0, 7344, 128]).is_err());
     assert!(bc.plan([1, usize::MAX, 128]).is_err());

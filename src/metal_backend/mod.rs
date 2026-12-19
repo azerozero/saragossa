@@ -50,8 +50,8 @@ const U6_QMM_BATCH_TILE: usize = 8;
 
 mod attention;
 pub(crate) use attention::{
-    dispatch_row_groups, DifferentialOutput, OnlineAttention, OnlineAttentionSpec, RowRmsNorm,
-    TiledAttention,
+    check_kv_ring, dispatch_row_groups, DifferentialOutput, OnlineAttention, OnlineAttentionSpec,
+    RowRmsNorm, TiledAttention,
 };
 mod attention_checks;
 mod micro;

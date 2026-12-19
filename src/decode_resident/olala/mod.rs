@@ -243,9 +243,9 @@ use crate::metal_backend::{
     at_encoder_stage, commit_and_wait, read_f32_buffer, EncoderEndGuard, EncoderStageHook,
 };
 use crate::metal_backend::{
-    dispatch_row_groups as dispatch, post_dispatch_barrier, DifferentialOutput, LinearNaxInput,
-    MetalExecutor, MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec, RowRmsNorm,
-    ScratchLease, ScratchPool, TiledAttention,
+    check_kv_ring, dispatch_row_groups as dispatch, post_dispatch_barrier, DifferentialOutput,
+    LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec,
+    RowRmsNorm, ScratchLease, ScratchPool, TiledAttention,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
@@ -935,6 +935,30 @@ fn set_value<T>(encoder: &ComputeCommandEncoderRef, index: u64, value: &T) {
     );
 }
 
+/// Bind `olala_kv_prep` in full. Even groups normalize K after the shift,
+/// odd groups store V directly. Both round into the bf16 ring.
+fn encode_kv_ring(
+    encoder: &ComputeCommandEncoderRef,
+    [proj, gain, prev, keys, values, last]: [&Buffer; 6],
+    dims: [u32; 4],
+    tpa: [u32; 4],
+    shift: [u32; 2],
+    eps: f32,
+    rows: [usize; 4],
+) -> Result<()> {
+    let (heads, dim) = (dims[0] as usize, dims[2] as usize);
+    let layout = check_kv_ring([heads, dim], rows, [gain, keys, values])?;
+    bind(encoder, &[proj, gain, prev, keys, values]);
+    set_value(encoder, 5, &dims);
+    set_value(encoder, 6, &tpa);
+    set_value(encoder, 7, &shift);
+    set_value(encoder, 8, &eps);
+    set_value(encoder, 9, &layout);
+    encoder.set_buffer(10, Some(last), 0);
+    dispatch(encoder, (heads, 2 * rows[0]), dim);
+    Ok(())
+}
+
 /// Single-layer CPU oracle harness. Keep transfers outside the resident path.
 #[cfg(test)]
 fn mixer_rows(
@@ -1276,45 +1300,38 @@ impl OlalaAttnMetal {
             row_scale: &log_pos,
         }
         .encode(
-            executor,
             encoder,
             &kernels.q_prep,
             [rows, lay.stride, lay.d],
             [&scratch.proj, &state.q_norm, &state.scaler, &scratch.q],
             self.eps,
-            None,
         )?;
         encoder.set_compute_pipeline_state(&kernels.kv_prep);
-        encoder.set_buffer(0, Some(&scratch.proj), 0);
-        encoder.set_buffer(2, Some(&state.prev), 0);
-        set_value(
+        encode_kv_ring(
             encoder,
-            5,
-            &[
+            [
+                &scratch.proj,
+                &state.k_norm,
+                &state.prev,
+                &state.keys,
+                &state.values,
+                &scratch.last,
+            ],
+            [
                 lay.kv as u32,
                 lay.rank as u32,
                 lay.d as u32,
                 u32::from(pos > 0),
             ],
-        );
-        set_value(
-            encoder,
-            6,
-            &[
+            [
                 lay.a_k as u32,
                 lay.b_k as u32,
                 lay.a_v as u32,
                 lay.b_v as u32,
             ],
-        );
-        set_value(encoder, 7, &[lay.shift_k as u32, lay.shift_v as u32]);
-        encoder.set_buffer(10, Some(&scratch.last), 0);
-        RowRmsNorm::encode_kv_ring(
-            encoder,
-            [rows, lay.kv, lay.d],
-            [pos % ring, ring, lay.stride],
-            [&state.k_norm, &state.keys, &state.values],
+            [lay.shift_k as u32, lay.shift_v as u32],
             self.eps,
+            [rows, pos % ring, ring, lay.stride],
         )?;
         if rows > 1 {
             executor.encode_copy(encoder, &scratch.last, &state.prev, 2 * lay.kv * lay.d)?;
@@ -1416,13 +1433,15 @@ fn olala_kv_row_norm_ring_bits_synthetic() -> Result<()> {
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
     let encoder = guard.encoder();
     encoder.set_compute_pipeline_state(&pipeline);
-    encoder.set_buffer(0, Some(&proj), 0);
-    encoder.set_buffer(2, Some(&prev), 0);
-    set_value(encoder, 5, &[1u32, 1, 2, 1]);
-    set_value(encoder, 6, &[0u32, 1, 3, 4]);
-    set_value(encoder, 7, &[6u32, 7]);
-    encoder.set_buffer(10, Some(&last), 0);
-    RowRmsNorm::encode_kv_ring(encoder, [2, 1, 2], [2, 3, 8], [&gain, &keys, &values], 0.)?;
+    encode_kv_ring(
+        encoder,
+        [&proj, &gain, &prev, &keys, &values, &last],
+        [1, 1, 2, 1],
+        [0, 1, 3, 4],
+        [6, 7],
+        0.,
+        [2, 2, 3, 8],
+    )?;
     guard.end();
     commit_and_wait(cb)?;
     // Wrap 2 → 0, leaving slot 1 untouched. Only K receives the gain.
