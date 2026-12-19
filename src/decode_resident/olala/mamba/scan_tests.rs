@@ -5,6 +5,7 @@ use super::*;
 use crate::linear_attention::tests::DeterministicF32;
 use crate::metal_backend::{write_f32_buffer, write_f32_buffer_at};
 use crate::qwen4_exp::math::relative_error;
+use crate::test_support::SCAN_CHUNKS;
 
 fn layout() -> Result<Layout> {
     let (reference, _) = crate::olala_ref::tests::mini();
@@ -204,10 +205,7 @@ fn check_state(gpu: &OlalaMambaMetal, want: &[(String, Vec<u32>)]) -> Result<()>
 #[test]
 #[ignore = "Metal GPU, synthetic rank-4 Mamba weights"]
 fn olala_mamba_tiled_scan_synthetic() -> Result<()> {
-    // Both sides of the time tile, the gated-delta tile and the default
-    // command-buffer boundary. Odd/even chunks exercise both parity slots.
-    let chunks = [3, 4, 5, 1, 2, 7, 15, 16, 17, 255, 256, 257, 1];
-    let rows = chunks.iter().sum();
+    let rows = SCAN_CHUNKS.iter().sum();
     let lay = layout()?;
     let input = DeterministicF32::new(0x517e).fill(rows * lay.hidden, -1.0, 1.0);
     let mut exact = synthetic_layer(lay, rows, OlalaFast::EXACT)?;
@@ -226,7 +224,7 @@ fn olala_mamba_tiled_scan_synthetic() -> Result<()> {
         gpu.reset();
     }
     let mut start = 0;
-    for len in chunks {
+    for &len in SCAN_CHUNKS {
         let end = start + len;
         let part = &input[start * lay.hidden..end * lay.hidden];
         let oracle = run(&mut exact, part)?;

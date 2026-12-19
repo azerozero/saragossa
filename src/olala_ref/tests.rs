@@ -200,7 +200,7 @@ fn mini_layers_logits_and_greedy_match_modeling() {
     assert_eq!(greedy, golden.ids("greedy_ids"));
 }
 
-fn mini_config() -> serde_json::Value {
+pub(super) fn mini_config() -> serde_json::Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini/config.json");
     serde_json::from_slice(&std::fs::read(path).expect("invariant: config"))
         .expect("invariant: json")

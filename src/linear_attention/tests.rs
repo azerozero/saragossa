@@ -2,6 +2,7 @@
 //! (`naive_gdn_reference`) shared with `metal_backend/tests.rs`.
 
 use super::*;
+use crate::test_support::{assert_scan_composes, SCAN_CHUNKS};
 use crate::LinearWeight;
 use proptest::prelude::*;
 
@@ -366,6 +367,65 @@ fn gated_delta_matches_naive_oracle_across_lengths_and_gqa_heads() -> Result<()>
         }
     }
     Ok(())
+}
+
+#[test]
+fn gated_delta_scan_initial_and_final_state() -> Result<()> {
+    // k selects the decayed first column [2, -4]. Half the residual
+    // [6, 0] - [2, -4] adds 2 to both rows, leaving column two decayed.
+    let mut cache = LinearAttentionCache {
+        ssm_shape: Some((1, 2, 2)),
+        ssm: vec![4., 6., -8., 2.],
+        ..Default::default()
+    };
+    let half = Tensor::from_vec([1, 1], vec![0.5])?;
+    let y = gated_delta(
+        &Tensor::from_vec([1, 2], vec![1., 2.])?,
+        &Tensor::from_vec([1, 2], vec![1., 0.])?,
+        &Tensor::from_vec([1, 2], vec![6., 0.])?,
+        &half,
+        &half,
+        test_config(),
+        &mut cache,
+    )?;
+    assert_eq!(cache.ssm, [4., 3., -2., 1.]);
+    assert_eq!(y.data(), [10., 0.]);
+    Ok(())
+}
+
+// CPU oracle only. `gated_delta_nax_matches_naive_oracle` checks the Metal
+// bindings against independent outputs and final state on a supported GPU.
+#[test]
+fn gated_delta_scan_composes_from_nonzero_state() -> Result<()> {
+    let config = LinearAttentionConfig {
+        num_value_heads: 2,
+        key_head_dim: 3,
+        ..test_config()
+    };
+    let inputs = synthetic_gdn_inputs(config, SCAN_CHUNKS.iter().sum(), 0x5ca1);
+    let mut initial = LinearAttentionCache::default();
+    ensure_ssm_cache(config, &mut initial)?;
+    initial.ssm = DeterministicF32::new(0x5ca2).fill(initial.ssm.len(), -1., 1.);
+    assert_scan_composes(
+        initial,
+        config.value_dim()?,
+        |range, state| {
+            let rows = |data: &[f32], width: usize| {
+                let part = &data[range.start * width..range.end * width];
+                Tensor::from_vec([range.len(), width], part.to_vec())
+            };
+            gated_delta(
+                &rows(&inputs.q, config.key_dim()?)?,
+                &rows(&inputs.k, config.key_dim()?)?,
+                &rows(&inputs.v, config.value_dim()?)?,
+                &rows(&inputs.g, config.num_value_heads)?,
+                &rows(&inputs.beta, config.num_value_heads)?,
+                config,
+                state,
+            )
+        },
+        |state| state.ssm.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+    )
 }
 
 proptest! {

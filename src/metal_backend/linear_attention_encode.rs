@@ -27,11 +27,19 @@ pub(crate) fn linear_nax_hv32_calls() -> usize {
 
 const LINEAR_ATTN_TG_WIDTH: u64 = 32;
 
-/// One contiguous chunk of a recurrent f32 scan. Each workgroup owns
-/// disjoint rows of `[heads, values, keys]` from the first read to the last
-/// write. The next dispatch consumes that final state in place. Only the
-/// valid `[steps, heads, values]` outputs are written, including a partial tile.
-/// Model-specific history (e.g. Mamba's last k and x) travels separately.
+/// One nonempty chunk of a stateful f32 scan. The caller supplies the initial
+/// SSM `[heads, values, keys]` and receives the final SSM in the same buffer.
+/// Each workgroup owns disjoint state rows until writeback. Only the valid
+/// `[steps, heads, values]` outputs are written, including a partial tile.
+///
+/// For adjacent row ranges A and B, feed the final state of A into B.
+/// Concatenating the outputs must reproduce a scan of A+B, including its
+/// final state. Exact scans preserve every bit. Reassociated kernels such
+/// as gated-delta NAX retain their own numerical tolerances.
+///
+/// Gated delta needs only the SSM after input preparation. Mamba must also
+/// carry its unreduced angle and previous k/x across the same boundary.
+/// Rounding that history is a cache policy outside the scan.
 pub(crate) struct StatefulScan<'a> {
     state: &'a BufferRef,
     output: &'a BufferRef,
@@ -65,12 +73,12 @@ impl<'a> StatefulScan<'a> {
         })
     }
 
-    /// NAX has separate read and write slots. Mamba uses one read/write slot.
-    pub(crate) fn bind(
+    /// NAX has separate initial/final slots, while Mamba uses one read/write
+    /// slot. Both must leave the next chunk's input in the original storage.
+    pub(crate) fn bind_in_place(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        state_in: u64,
-        state_out: u64,
+        [state_in, state_out]: [u64; 2],
         y: u64,
     ) {
         encoder.set_buffer(state_in, Some(self.state), 0);
@@ -713,7 +721,7 @@ impl MetalExecutor {
             Some(conv_out_buffer),
             byte_offset_f32(2 * key_dim, "gated delta NAX v offset")?,
         );
-        scan.bind(encoder, 3, 7, 6);
+        scan.bind_in_place(encoder, [3, 7], 6);
         encoder.set_buffer(4, Some(decay_buffer), 0);
         encoder.set_buffer(5, Some(beta_buffer), 0);
         encoder.set_bytes(8, 4, (&steps as *const i32).cast());
