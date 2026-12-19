@@ -585,11 +585,12 @@ enum Attention {
     Ordered {
         pipeline: ComputePipelineState,
         score_words: usize,
+        scale_cap: [f32; 2],
     },
     Online(OnlineAttention),
 }
 
-/// Dimensions and offsets of the fused projection `[rows, hidden]`:
+/// Column offsets in the fused projection `[rows, stride]` in this order
 /// `q | A_k | B_k | A_v | B_v | shift_k | shift_v | λ | gate`.
 #[derive(Clone, Copy, Debug)]
 struct Layout {
@@ -598,17 +599,10 @@ struct Layout {
     kv: usize,
     rank: usize,
     d: usize,
-    a_k: usize,
-    b_k: usize,
-    a_v: usize,
-    b_v: usize,
-    shift_k: usize,
-    shift_v: usize,
+    tpa: [u32; 4],
+    shift: [u32; 2],
     lambda: usize,
     gate: usize,
-    rows: usize,
-    /// Width of a projection row (`rows`; no padding
-    /// since the NAX GEMM was removed).
     stride: usize,
 }
 
@@ -628,8 +622,8 @@ impl Layout {
         let shift_v = shift_k + kv;
         let lambda = shift_v + kv;
         let gate = lambda + kv;
-        let rows = gate + kv * (heads / kv - 1) * d;
-        if u32::try_from(rows.max(c.window)).is_err() {
+        let stride = gate + kv * (heads / kv - 1) * d;
+        if u32::try_from(stride.max(c.window)).is_err() {
             return Err(InferError::Config(
                 "olala Metal: dimensions exceed u32".into(),
             ));
@@ -640,16 +634,11 @@ impl Layout {
             kv,
             rank,
             d,
-            a_k,
-            b_k,
-            a_v,
-            b_v,
-            shift_k,
-            shift_v,
+            tpa: [a_k, b_k, a_v, b_v].map(|i| i as u32),
+            shift: [shift_k, shift_v].map(|i| i as u32),
             lambda,
             gate,
-            rows,
-            stride: rows,
+            stride,
         })
     }
 
@@ -725,14 +714,20 @@ pub(crate) struct OlalaAttnMetal {
     /// Maximum tokens per pass.
     rows: usize,
     eps: f32,
-    softmax_scale: f32,
-    softcap: f32,
     fast_linear: bool,
     /// One entry per model layer, `Some` for the V layers.
     layers: Vec<Option<VLayer>>,
 }
 
-fn f32_buffer(executor: &MetalExecutor, data: &[f32]) -> Buffer {
+/// A lossless upload must preserve signed zero and every retained bit.
+fn exact_bf16(data: &[f32]) -> Option<Vec<u16>> {
+    data.iter()
+        .all(|v| v.to_bits() & 0xffff == 0)
+        .then(|| data.iter().map(|v| (v.to_bits() >> 16) as u16).collect())
+}
+
+/// Copy the native f32, bf16 or packed u32 representation without conversion.
+fn upload<T: bytemuck::Pod>(executor: &MetalExecutor, data: &[T]) -> Buffer {
     executor.device().new_buffer_with_data(
         data.as_ptr().cast(),
         std::mem::size_of_val(data) as u64,
@@ -740,110 +735,75 @@ fn f32_buffer(executor: &MetalExecutor, data: &[f32]) -> Buffer {
     )
 }
 
-fn dense(
+/// Check the backing slices before uploading them without padding. Each row
+/// needs one scale and one bias per group, independent of the code width.
+fn affine_layout(a: &OlalaAffine, rows: usize, cols: usize) -> Result<(usize, usize)> {
+    if (a.rows, a.cols) != (rows, cols) {
+        return Err(InferError::Shape(format!(
+            "olala Metal: affine [{}, {}] for weights [{rows}, {cols}]",
+            a.rows, a.cols
+        )));
+    }
+    let (packed_cols, groups) = (a.packed_cols(), a.groups());
+    let params = rows.checked_mul(groups);
+    if rows.checked_mul(packed_cols) != Some(a.packed.len())
+        || params != Some(a.scales.len())
+        || params != Some(a.biases.len())
+    {
+        return Err(InferError::Shape(format!(
+            "olala Metal: {}-bit affine [{rows}, {cols}] has {} packed words, {} scales and {} biases",
+            a.bits, a.packed.len(), a.scales.len(), a.biases.len()
+        )));
+    }
+    Ok((packed_cols, groups))
+}
+
+/// Weight `[N, K]` for `X[rows, K] → Y[rows, N]`. The shared selector masks
+/// ragged tiles, so the projection stride is always the checkpoint width N.
+fn weights(
     executor: &MetalExecutor,
     rows: usize,
     cols: usize,
     data: &[f32],
+    fast: bool,
+    affine: Option<&OlalaAffine>,
 ) -> Result<MetalLinearWeightBuffers> {
+    use crate::qwen_loader::olala::OLALA_GROUP_SIZE;
+    if let Some(a) = affine.filter(|_| fast) {
+        let (packed_cols, groups) = affine_layout(a, rows, cols)?;
+        return Ok(MetalLinearWeightBuffers::AffineQuantized {
+            packed: upload(executor, &a.packed),
+            packed_offset: 0,
+            scales: upload(executor, &a.scales),
+            scales_offset: 0,
+            biases: upload(executor, &a.biases),
+            biases_offset: 0,
+            out_dim: rows,
+            in_dim: cols,
+            packed_cols,
+            group_size: OLALA_GROUP_SIZE,
+            bits: a.bits,
+            groups,
+        });
+    }
     if data.len() != rows * cols {
         return Err(InferError::Shape(format!(
             "olala Metal: weights [{rows}, {cols}] of {} values",
             data.len()
         )));
     }
-    Ok(MetalLinearWeightBuffers::Dense {
-        rhs: f32_buffer(executor, data),
-        rhs_bf16: None,
-        out_dim: rows,
-        in_dim: cols,
-    })
-}
-
-/// Weights `[rows, cols]` of a matmul, rows padded with zeros up to
-/// `stride`: bf16 in fast mode if every value is exactly bf16 (lossless
-/// read, bf16 qmv of [`linear`]), f32 otherwise.
-fn weights(
-    executor: &MetalExecutor,
-    rows: usize,
-    stride: usize,
-    cols: usize,
-    data: &[f32],
-    fast: bool,
-    affine: Option<&OlalaAffine>,
-) -> Result<MetalLinearWeightBuffers> {
-    if let Some(affine) = affine.filter(|_| fast) {
-        return affine_weights(executor, rows, stride, cols, affine);
-    }
-    if data.len() != rows * cols || stride < rows {
-        return Err(InferError::Shape(format!(
-            "olala Metal: weights [{rows}, {cols}] of {} values",
-            data.len()
-        )));
-    }
-    let mut padded;
-    let data = if stride > rows {
-        padded = data.to_vec();
-        padded.resize(stride * cols, 0.0);
-        padded.as_slice()
-    } else {
-        data
-    };
-    match fast.then(|| moe::exact_bf16(data)).flatten() {
-        Some(bits) => Ok(MetalLinearWeightBuffers::DenseBf16 {
-            rhs: executor.device().new_buffer_with_data(
-                bits.as_ptr().cast(),
-                std::mem::size_of_val(bits.as_slice()) as u64,
-                MTLResourceOptions::StorageModeShared,
-            ),
-            out_dim: stride,
+    Ok(match fast.then(|| exact_bf16(data)).flatten() {
+        Some(bits) => MetalLinearWeightBuffers::DenseBf16 {
+            rhs: upload(executor, &bits),
+            out_dim: rows,
             in_dim: cols,
-        }),
-        None => dense(executor, stride, cols, data),
-    }
-}
-
-/// Affine u4/u8 gs64 weights of a matmul, zero rows up to `stride`, read by
-/// the Qwen affine kernels (`encode_matmul_weight_buffers`).
-fn affine_weights(
-    executor: &MetalExecutor,
-    rows: usize,
-    stride: usize,
-    cols: usize,
-    affine: &OlalaAffine,
-) -> Result<MetalLinearWeightBuffers> {
-    if affine.rows != rows || affine.cols != cols {
-        return Err(InferError::Shape(format!(
-            "olala Metal: affine [{}, {}] for weights [{rows}, {cols}]",
-            affine.rows, affine.cols
-        )));
-    }
-    let padded = OlalaAffine::concat(&[affine], stride)?;
-    let raw = |bytes: &[u8]| {
-        executor.device().new_buffer_with_data(
-            bytes.as_ptr().cast(),
-            bytes.len() as u64,
-            MTLResourceOptions::StorageModeShared,
-        )
-    };
-    let (packed, scales, biases) = (
-        bytemuck::cast_slice(&padded.packed),
-        bytemuck::cast_slice(&padded.scales),
-        bytemuck::cast_slice(&padded.biases),
-    );
-    Ok(MetalLinearWeightBuffers::AffineQuantized {
-        packed: raw(packed),
-        packed_offset: 0,
-        scales: raw(scales),
-        scales_offset: 0,
-        biases: raw(biases),
-        biases_offset: 0,
-        out_dim: stride,
-        in_dim: cols,
-        packed_cols: padded.packed_cols(),
-        group_size: crate::qwen_loader::olala::OLALA_GROUP_SIZE,
-        bits: padded.bits,
-        groups: padded.groups(),
+        },
+        None => MetalLinearWeightBuffers::Dense {
+            rhs: upload(executor, data),
+            rhs_bf16: None,
+            out_dim: rows,
+            in_dim: cols,
+        },
     })
 }
 
@@ -870,43 +830,88 @@ fn fused_affine(ckpt: &OlalaCheckpoint, names: &[String]) -> Result<Option<Olala
     OlalaAffine::concat(&refs, rows).map(Some)
 }
 
-/// Olala's exact bf16 fallback must use the same QMV arithmetic as decode.
-/// The generic resident bf16 fallback can itself select an approximate GEMM.
-fn linear(
+/// V, M and the MoE tail project the same active rows. The NAX scratch
+/// cache must keep its session capacity even when the first chunk is short.
+struct Projections<'a> {
+    executor: &'a MetalExecutor,
+    rows: usize,
+    fast_capacity: Option<usize>,
+}
+
+impl<'a> Projections<'a> {
+    /// # Errors
+    ///
+    /// Returns a shape error if `rows` is zero or exceeds the session capacity.
+    fn new(executor: &'a MetalExecutor, rows: usize, capacity: usize, fast: bool) -> Result<Self> {
+        if rows == 0 || rows > capacity {
+            return Err(InferError::Shape(format!(
+                "olala Metal: {rows} rows for a capacity of {capacity}"
+            )));
+        }
+        Ok(Self {
+            executor,
+            rows,
+            fast_capacity: (fast && rows > 1).then_some(capacity),
+        })
+    }
+
+    /// `X[rows, K] × W[N, K]ᵀ → Y[rows, N]`. Each input needs its own
+    /// preparation because the preceding projection may reuse the same scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the dimensions or buffer spans are invalid, or if
+    /// the backend cannot prepare or encode the projection.
+    fn encode(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        k: usize,
+        weight: &MetalLinearWeightBuffers,
+        y: &Buffer,
+    ) -> Result<()> {
+        let (executor, rows) = (self.executor, self.rows);
+        if let Some(capacity) = self.fast_capacity {
+            let mut input = LinearNaxInput::with_row_capacity(x, rows, k, capacity);
+            if executor
+                .encode_linear_by_quant_shape_prepared(encoder, &mut input, weight, y, true)?
+            {
+                post_dispatch_barrier(encoder);
+                return Ok(());
+            }
+            executor.validate_linear_fallback_buffers(x, rows, k, weight, y)?;
+        }
+        // The generic bf16 fallback can select an approximate GEMM. Olala
+        // needs decode's QMV reduction order on every declined prefill row.
+        match weight {
+            MetalLinearWeightBuffers::DenseBf16 {
+                rhs,
+                out_dim,
+                in_dim,
+            } if *in_dim == k => {
+                executor.encode_dense_qmv_rhs_bf16(encoder, x, rhs, y, rows, *out_dim, k)?;
+            }
+            _ => {
+                executor.encode_matmul_weight_buffers(encoder, x, rows, k, weight, y, true)?;
+            }
+        }
+        post_dispatch_barrier(encoder);
+        Ok(())
+    }
+}
+
+/// Copy the last row of `[rows, width]` to `[width]`. Requires `rows > 1`
+/// because callers use a single row in place. The caller places the barrier
+/// after the whole group of copies (both factors for Mamba, one for the head).
+fn copy_last_row(
     executor: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,
     x: &Buffer,
-    [rows, in_dim]: [usize; 2],
-    weight: &MetalLinearWeightBuffers,
     out: &Buffer,
-    fast_capacity: Option<usize>,
+    [rows, width]: [usize; 2],
 ) -> Result<()> {
-    if let Some(capacity) = fast_capacity.filter(|_| rows > 1) {
-        // The session executor lives across prompts. Key its lazy scratch by
-        // session capacity even when the first prefill is a short chunk.
-        let mut input = LinearNaxInput::with_row_capacity(x, rows, in_dim, capacity);
-        // The shared selector masks dense M/N tails and declines unsupported
-        // affine tiles without encoding a conversion or changing the stride.
-        if executor.encode_linear_by_quant_shape_prepared(encoder, &mut input, weight, out, true)? {
-            post_dispatch_barrier(encoder);
-            return Ok(());
-        }
-        executor.validate_linear_fallback_buffers(x, rows, in_dim, weight, out)?;
-    }
-    match weight {
-        MetalLinearWeightBuffers::DenseBf16 {
-            rhs,
-            out_dim,
-            in_dim: weight_in,
-        } if *weight_in == in_dim => {
-            executor.encode_dense_qmv_rhs_bf16(encoder, x, rhs, out, rows, *out_dim, in_dim)?;
-        }
-        _ => {
-            executor.encode_matmul_weight_buffers(encoder, x, rows, in_dim, weight, out, true)?;
-        }
-    }
-    post_dispatch_barrier(encoder);
-    Ok(())
+    let offset = (rows - 1) * width * std::mem::size_of::<f32>();
+    executor.encode_copy_with_offsets(encoder, x, offset as u64, out, 0, width)
 }
 
 /// Binds `buffers` to indices 0, 1, 2… of `encoder`.
@@ -959,7 +964,70 @@ fn encode_kv_ring(
     Ok(())
 }
 
-/// Single-layer CPU oracle harness. Keep transfers outside the resident path.
+impl Kernels {
+    /// Q and context are `[rows, heads, D]`. Tiling only applies to
+    /// multi-row chunks. A singleton tail uses the decode kernel.
+    fn encode_attention(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        state: &VLayer,
+        scratch: &Scratch,
+        lay: Layout,
+        rows: usize,
+        [window, ring]: [usize; 2],
+    ) -> Result<()> {
+        let pos = state.pos;
+        let kv = [state.keys.as_ref(), state.values.as_ref()];
+        if let Some(op) = self.tiled.as_ref().filter(|_| rows > 1) {
+            return op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx);
+        }
+        let (pipeline, budget, scale_cap) = match &self.attention {
+            Attention::Online(op) => {
+                return op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx)
+            }
+            Attention::Ordered {
+                pipeline,
+                score_words,
+                scale_cap,
+            } => (pipeline, *score_words, scale_cap),
+        };
+        let scores = scratch
+            .scores
+            .as_ref()
+            .ok_or_else(|| InferError::Metal("missing ordered attention scratch".into()))?;
+        encoder.set_compute_pipeline_state(pipeline);
+        bind(
+            encoder,
+            &[&scratch.q, &state.keys, &state.values, scores, &scratch.ctx],
+        );
+        set_value(encoder, 7, scale_cap);
+        // All rows of a sub-pass use the last row's visible width. Keep
+        // the same greedy boundaries so the dispatch count stays fixed.
+        let visible = |t: usize| (pos + t).min(window) + 1;
+        let mut t0 = 0;
+        while t0 < rows {
+            let mut t1 = t0 + 1;
+            while t1 < rows && (t1 + 1 - t0) * lay.heads * visible(t1) <= budget {
+                t1 += 1;
+            }
+            set_value(
+                encoder,
+                5,
+                &[lay.heads, lay.kv, lay.d, t0].map(|v| v as u32),
+            );
+            set_value(
+                encoder,
+                6,
+                &[pos, window, ring, visible(t1 - 1)].map(|v| v as u32),
+            );
+            dispatch(encoder, (lay.heads, t1 - t0), 256);
+            t0 = t1;
+        }
+        Ok(())
+    }
+}
+
+/// The single-layer oracle reads back each row after resident submission.
 #[cfg(test)]
 fn mixer_rows(
     executor: &MetalExecutor,
@@ -985,11 +1053,9 @@ fn mixer_rows(
     let mut out = Vec::with_capacity(tokens * width);
     for row in x.data().chunks_exact(width) {
         crate::metal_backend::write_f32_buffer(&input, row)?;
-        let cb = queue.new_command_buffer();
-        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-        encode(guard.encoder(), &input, &y)?;
-        guard.end();
-        commit_and_wait(cb)?;
+        block::Execution::submit(&queue, None, |pass| {
+            pass.stage("mixer", |e| encode(e, &input, &y))
+        })?;
         out.extend(read_f32_buffer(&y, width)?);
     }
     Tensor::from_vec(vec![tokens, width], out)
@@ -1054,6 +1120,7 @@ impl OlalaAttnMetal {
                     exact
                 },
                 score_words: scores_len(layout.heads, ring, ordered_rows),
+                scale_cap: [c.softmax_scale, c.softcap],
             },
         };
         let kernels = Kernels {
@@ -1077,7 +1144,7 @@ impl OlalaAttnMetal {
             let l = format!("model.layers.{index}.");
             let w = reference.attn_weights(&format!("{l}mixer."))?;
             let gate = ckpt.matrix(&format!("{l}gate_proj.weight"))?;
-            let mut fused = Vec::with_capacity(layout.rows * layout.hidden);
+            let mut fused = Vec::with_capacity(layout.stride * layout.hidden);
             for part in [
                 &w.c_q, &w.a_k, &w.b_k, &w.a_v, &w.b_v, &w.shift_k, &w.shift_v, &w.lambda, &gate,
             ] {
@@ -1101,7 +1168,6 @@ impl OlalaAttnMetal {
             layers.push(Some(VLayer {
                 proj: weights(
                     &executor,
-                    layout.rows,
                     layout.stride,
                     layout.hidden,
                     &fused,
@@ -1111,22 +1177,21 @@ impl OlalaAttnMetal {
                 mixer_proj: weights(
                     &executor,
                     layout.hidden,
-                    layout.hidden,
                     layout.gated(),
                     mixer.data(),
                     fast.weights,
                     ckpt.affine(&format!("{l}mixer_proj.weight"))?.as_deref(),
                 )?,
-                q_norm: f32_buffer(&executor, &w.q_norm),
-                k_norm: f32_buffer(&executor, &w.k_norm),
-                scaler: f32_buffer(&executor, &w.scaler),
+                q_norm: upload(&executor, &w.q_norm),
+                k_norm: upload(&executor, &w.k_norm),
+                scaler: upload(&executor, &w.scaler),
                 keys: executor
                     .device()
                     .new_buffer(kv_bytes, MTLResourceOptions::StorageModePrivate),
                 values: executor
                     .device()
                     .new_buffer(kv_bytes, MTLResourceOptions::StorageModePrivate),
-                prev: f32_buffer(&executor, &vec![0.0; 2 * layout.kv * layout.d]),
+                prev: upload::<f32>(&executor, &vec![0.0; 2 * layout.kv * layout.d]),
                 pos: 0,
             }));
         }
@@ -1139,8 +1204,6 @@ impl OlalaAttnMetal {
             ring,
             rows,
             eps: c.norm_eps,
-            softmax_scale: c.softmax_scale,
-            softcap: c.softcap,
             fast_linear: fast.linear,
             layers,
         })
@@ -1257,40 +1320,23 @@ impl OlalaAttnMetal {
     ) -> Result<()> {
         let lay = self.layout;
         let (window, ring) = (self.window, self.ring);
-        if rows == 0 || rows > self.rows {
-            return Err(InferError::Shape(format!(
-                "olala Metal: {rows} rows for a capacity of {}",
-                self.rows
-            )));
-        }
-        let Self {
-            executor,
-            kernels,
-            layers,
-            ..
-        } = self;
-        let state = layers
+        let linear = Projections::new(&self.executor, rows, self.rows, self.fast_linear)?;
+        let kernels = &self.kernels;
+        let state = self
+            .layers
             .get_mut(layer)
             .and_then(Option::as_mut)
             .ok_or_else(|| {
                 InferError::Config(format!("olala Metal: layer {layer} is not a V layer"))
             })?;
         let pos = state.pos;
-        let pos_u32 = u32::try_from(pos + rows)
-            .map(|end| end - rows as u32)
+        // Ordered attention binds every position as a uint, including the final row.
+        u32::try_from(pos + rows)
             .map_err(|_| InferError::Config("olala Metal: position exceeds u32".into()))?;
         let log_pos: Vec<f32> = (pos..pos + rows)
             .map(|p| ((p + 1).min(window) as f32).ln())
             .collect();
-        linear(
-            executor,
-            encoder,
-            x_buf,
-            [rows, lay.hidden],
-            &state.proj,
-            &scratch.proj,
-            self.fast_linear.then_some(self.rows),
-        )?;
+        linear.encode(encoder, x_buf, lay.hidden, &state.proj, &scratch.proj)?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.1 prep")?;
         // Q is already rounded after scaling. K stays fused with the shift
@@ -1323,74 +1369,19 @@ impl OlalaAttnMetal {
                 lay.d as u32,
                 u32::from(pos > 0),
             ],
-            [
-                lay.a_k as u32,
-                lay.b_k as u32,
-                lay.a_v as u32,
-                lay.b_v as u32,
-            ],
-            [lay.shift_k as u32, lay.shift_v as u32],
+            lay.tpa,
+            lay.shift,
             self.eps,
             [rows, pos % ring, ring, lay.stride],
         )?;
         if rows > 1 {
-            executor.encode_copy(encoder, &scratch.last, &state.prev, 2 * lay.kv * lay.d)?;
+            self.executor
+                .encode_copy(encoder, &scratch.last, &state.prev, 2 * lay.kv * lay.d)?;
             post_dispatch_barrier(encoder);
         }
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.2 attention")?;
-        let kv = [state.keys.as_ref(), state.values.as_ref()];
-        match (
-            &kernels.attention,
-            kernels.tiled.as_ref().filter(|_| rows > 1),
-        ) {
-            (_, Some(op)) => op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx)?,
-            (Attention::Online(op), None) => {
-                op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx)?
-            }
-            (
-                Attention::Ordered {
-                    pipeline,
-                    score_words,
-                },
-                None,
-            ) => {
-                let scores = scratch
-                    .scores
-                    .as_ref()
-                    .ok_or_else(|| InferError::Metal("missing ordered attention scratch".into()))?;
-                encoder.set_compute_pipeline_state(pipeline);
-                bind(
-                    encoder,
-                    &[&scratch.q, &state.keys, &state.values, scores, &scratch.ctx],
-                );
-                set_value(encoder, 7, &[self.softmax_scale, self.softcap]);
-                // Row sub-passes: the `[heads, width]` score row of
-                // each token fits in the budget, width = visible positions
-                // of the last token of the sub-pass.
-                let budget = *score_words;
-                let visible = |t: usize| (pos + t).min(window) + 1;
-                let mut t0 = 0;
-                while t0 < rows {
-                    let mut t1 = t0 + 1;
-                    while t1 < rows && (t1 + 1 - t0) * lay.heads * visible(t1) <= budget {
-                        t1 += 1;
-                    }
-                    set_value(
-                        encoder,
-                        5,
-                        &[lay.heads as u32, lay.kv as u32, lay.d as u32, t0 as u32],
-                    );
-                    set_value(
-                        encoder,
-                        6,
-                        &[pos_u32, window as u32, ring as u32, visible(t1 - 1) as u32],
-                    );
-                    dispatch(encoder, (lay.heads, t1 - t0), 256);
-                    t0 = t1;
-                }
-            }
-        }
+        kernels.encode_attention(encoder, state, scratch, lay, rows, [window, ring])?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.3 diff_gate")?;
         kernels
@@ -1398,15 +1389,7 @@ impl OlalaAttnMetal {
             .encode(encoder, rows, &scratch.ctx, &scratch.proj, &scratch.gated)?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.4 out_proj")?;
-        linear(
-            executor,
-            encoder,
-            &scratch.gated,
-            [rows, lay.gated()],
-            &state.mixer_proj,
-            y,
-            self.fast_linear.then_some(self.rows),
-        )?;
+        linear.encode(encoder, &scratch.gated, lay.gated(), &state.mixer_proj, y)?;
         state.pos += rows;
         Ok(())
     }
@@ -1419,7 +1402,7 @@ fn olala_kv_row_norm_ring_bits_synthetic() -> Result<()> {
 
     let executor = MetalExecutor::new()?;
     let [pipeline] = pipelines(&executor, SOURCE, ["olala_kv_prep"])?;
-    let buf = |data: &[f32]| f32_buffer(&executor, data);
+    let buf = |data: &[f32]| upload(&executor, data);
     // [A_k, B_k, A_v, B_v, shift_k, shift_v]. Zero logits mix the two
     // raw rows equally. The last raw K is deliberately far from its norm.
     let proj = buf(&[
@@ -1545,6 +1528,41 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
             ..Fast::DEFAULT_LINEAR
         }
     );
+}
+
+/// Shape tests only need the JSON. Opening the checkpoint would also
+/// read the tensor inventory and couple routing tests to weight files.
+#[cfg(test)]
+fn shape_config() -> Result<OlalaConfig> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/olala_mini/config.json");
+    let raw = std::fs::read(path).expect("invariant: mini configuration");
+    OlalaConfig::from_json(&serde_json::from_slice(&raw).expect("invariant: valid mini JSON"))
+}
+
+#[test]
+fn olala_fused_projection_layout() -> Result<()> {
+    let mut c = shape_config()?;
+    c.hidden = 1536;
+    c.heads = 48;
+    c.signal_heads = 36;
+    c.head_dim = 128;
+    c.tpa_rank = 4;
+    let v = Layout::new(&c)?;
+    assert_eq!(v.tpa, [6144, 6192, 6704, 6752]);
+    assert_eq!(v.shift, [7264, 7276]);
+    assert_eq!(
+        [v.lambda, v.gate, v.stride, v.gated()],
+        [7288, 7300, 11908, 4608]
+    );
+    Ok(())
+}
+
+#[test]
+fn olala_bf16_upload_is_lossless_or_declined() {
+    let values = [0.0, -0.0, 1.0, -2.0];
+    assert_eq!(exact_bf16(&values), Some(vec![0, 0x8000, 0x3f80, 0xc000]));
+    assert_eq!(exact_bf16(&[1., f32::from_bits(0x3f80_0001)]), None);
 }
 
 #[test]

@@ -7,9 +7,9 @@ use crate::metal_backend::{write_f32_buffer, write_f32_buffer_at};
 use crate::qwen4_exp::math::relative_error;
 use crate::test_support::SCAN_CHUNKS;
 
-fn layout() -> Result<Layout> {
-    let (reference, _) = crate::olala_ref::tests::mini();
-    let mut c = reference.checkpoint().config.clone();
+fn layout(hidden: usize) -> Result<Layout> {
+    let mut c = super::super::shape_config()?;
+    c.hidden = hidden;
     c.mamba_headdim = 64;
     c.mamba_state = 128;
     Layout::new(&c)
@@ -17,7 +17,8 @@ fn layout() -> Result<Layout> {
 
 #[test]
 fn olala_tiled_scan_routing() -> Result<()> {
-    let lay = layout()?;
+    let lay = layout(1536)?;
+    assert_eq!([lay.dyn_off, lay.stride, lay.inner()], [6288, 7344, 3072]);
     for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::REDUCTIONS] {
         assert!(!lay.tiled_scan(mode, 256));
     }
@@ -47,11 +48,11 @@ fn synthetic_layer(lay: Layout, rows: usize, fast: OlalaFast) -> Result<OlalaMam
         for (i, row) in data.chunks_exact_mut(input).enumerate() {
             row[(i * 37 + i / input) % input] = rng.next_in(-1.0, 1.0);
         }
-        super::super::dense(&executor, out, input, &data)
+        weights(&executor, out, input, &data, false, None)
     };
-    let proj = projection(lay.rows, lay.hidden)?;
+    let proj = projection(lay.stride, lay.hidden)?;
     let mixer_proj = projection(lay.hidden, lay.inner())?;
-    let mut random = |len| f32_buffer(&executor, &rng.fill(len, -0.75, 0.75));
+    let mut random = |len| upload(&executor, &rng.fill(len, -0.75, 0.75));
     let keys = lay.heads * lay.rank * lay.n;
     let layer = MLayer {
         proj,
@@ -65,8 +66,8 @@ fn synthetic_layer(lay: Layout, rows: usize, fast: OlalaFast) -> Result<OlalaMam
         mimo_x: random(lay.inner() * lay.rank),
         mimo_z: random(lay.inner() * lay.rank),
         mimo_out: random(lay.inner() * lay.rank),
-        ssm: f32_buffer(&executor, &vec![0.0; lay.inner() * lay.n]),
-        angle: f32_buffer(&executor, &vec![0.0; lay.heads * lay.angles]),
+        ssm: upload::<f32>(&executor, &vec![0.0; lay.inner() * lay.n]),
+        angle: upload::<f32>(&executor, &vec![0.0; lay.heads * lay.angles]),
         // Stale data must be ignored at absolute position zero.
         k: [random(keys), random(keys)],
         x: [random(lay.inner()), random(lay.inner())],
@@ -77,8 +78,8 @@ fn synthetic_layer(lay: Layout, rows: usize, fast: OlalaFast) -> Result<OlalaMam
 
 fn encode_rows(gpu: &mut OlalaMambaMetal, input: &[f32], scratch: &Scratch) -> Result<()> {
     let rows = input.len() / gpu.layout.hidden;
-    let x = f32_buffer(&gpu.executor, input);
-    let y = f32_buffer(&gpu.executor, &vec![0.0; input.len()]);
+    let x = upload(&gpu.executor, input);
+    let y = upload::<f32>(&gpu.executor, &vec![0.0; input.len()]);
     let queue = gpu.executor.device().new_command_queue();
     let cb = queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
@@ -101,14 +102,13 @@ fn olala_row_rotation_staged_matches_fused_bits_synthetic() -> Result<()> {
         rank: 2,
         angles: 2,
         dyn_off: 38, // H * (2P + 3)
-        rows: 72,    // dyn_off + 2RN + angles
-        stride: 72,
+        stride: 72,  // dyn_off + 2RN + angles
     };
     let input = DeterministicF32::new(0x517e).fill(rows * lay.hidden, -1.0, 1.0);
     let rotate = |split| -> Result<_> {
         // Keep projection and scan kernels identical. Only head preparation changes.
         let mut gpu = synthetic_layer(lay, rows, OlalaFast::EXACT)?;
-        gpu.split = split;
+        gpu.kernels.split = split;
         let angle = gpu.layers[0]
             .as_ref()
             .expect("invariant: one synthetic M layer")
@@ -206,7 +206,7 @@ fn check_state(gpu: &OlalaMambaMetal, want: &[(String, Vec<u32>)]) -> Result<()>
 #[ignore = "Metal GPU, synthetic rank-4 Mamba weights"]
 fn olala_mamba_tiled_scan_synthetic() -> Result<()> {
     let rows = SCAN_CHUNKS.iter().sum();
-    let lay = layout()?;
+    let lay = layout(64)?;
     let input = DeterministicF32::new(0x517e).fill(rows * lay.hidden, -1.0, 1.0);
     let mut exact = synthetic_layer(lay, rows, OlalaFast::EXACT)?;
     let mut tiled = synthetic_layer(lay, rows, OlalaFast::DEFAULT_SCAN)?;
