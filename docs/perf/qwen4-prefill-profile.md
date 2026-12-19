@@ -12,6 +12,9 @@ main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
 q="$HOME/.local/share/saragossa/campagnes/2026-12-09/qwen4-35b"
 model="$main/models/Qwen4-35B-A3B-oQ4e-mtp"
 bin="${CARGO_TARGET_DIR:-$PWD/target}/release/saragossa"
+python3 -I -B "$main/tools/gpulock.py" run --owner q4-seed --prio 25 -- \
+  cargo build --release
+test -x "$bin"
 out=$(mktemp -d)
 echo "$out"
 unset SARAGOSSA_QWEN4_DFLASH_DIR SARAGOSSA_CONFIG
@@ -23,7 +26,8 @@ for n in 4096 32768; do
           SARAGOSSA_QWEN4_PREFILL_FAST=1 SARAGOSSA_QWEN4_PREFILL_ROWS=2048 \
           SARAGOSSA_QWEN4_MTP_SEED_STATE_ONLY=1 SARAGOSSA_QWEN4_MTP_SEED_BATCHED=1 \
       "$bin" qwen4-greedy "$model" --backend metal --timings --max-tokens 128 \
-        --input-ids "@$q/bench/p$n.ids" --mtp-depth "${arm##*-}"
+        --input-ids "@$q/bench/p$n.ids" --mtp-depth "${arm##*-}" \
+      || echo "invalid run: $n-$arm (rerun this length)" >&2
   done
 done
 grep -E '^(qwen4_prefill_profile |\{.*"prefill_s")' "$out"/*-[ab]*.err
