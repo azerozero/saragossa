@@ -4,9 +4,10 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -36,8 +37,9 @@ impl Drop for Server {
     }
 }
 
-fn start(socket: &Path, file: &Path) -> io::Result<Server> {
-    Command::new(env!("CARGO_BIN_EXE_saragossa"))
+fn serve_command(socket: &Path, file: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saragossa"));
+    command
         .env_clear()
         .env("SARAGOSSA_API_KEY", "local-test")
         .args([
@@ -55,9 +57,12 @@ fn start(socket: &Path, file: &Path) -> io::Result<Server> {
         .arg(file)
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .map(Server)
+        .stdout(Stdio::null());
+    command
+}
+
+fn start(socket: &Path, file: &Path) -> io::Result<Server> {
+    serve_command(socket, file).spawn().map(Server)
 }
 
 fn address(status: &Value) -> SocketAddr {
@@ -176,6 +181,57 @@ fn admin_socket_stays_private_and_registry_reloads_without_restart() -> io::Resu
 }
 
 #[test]
+fn relay_child_leaves_pending_admin_requests_to_the_parent_until_handover() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("control.sock");
+    let file = dir.path().join("menu.toml");
+    fs::write(&file, "[[models]]\nid = 'chat'\npath = '/nonexistent'\n")?;
+    let tcp = TcpListener::bind("127.0.0.1:0")?;
+    let admin = UnixListener::bind(&socket)?;
+    admin.set_nonblocking(true)?;
+    let (mut parent, child) = UnixStream::pair()?;
+    let fds = [tcp.as_raw_fd(), admin.as_raw_fd(), child.as_raw_fd()];
+    let mut command = serve_command(&socket, &file);
+    command
+        .env(
+            "SARAGOSSA_LISTEN_FDS",
+            format!("{},admin={}", fds[0], fds[1]),
+        )
+        .env("SARAGOSSA_RELAY_READY_FD", fds[2].to_string());
+    // SAFETY: all three sockets live through spawn. Only async-signal-safe
+    // fcntl runs on the child's copies between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    // Queue a request before the child can even adopt the admin listener.
+    let poll = UnixStream::connect(&socket)?;
+    let server = Server(command.spawn()?);
+    drop(child);
+    parent.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut ready = [0];
+    parent.read_exact(&mut ready)?;
+    assert_eq!(ready, [b'1']);
+    // The parent can still take the queued connection, even if the child
+    // has finished all its startup work and sent the ready byte.
+    let (pending, _) = admin.accept()?;
+    drop((pending, poll, admin));
+    drop(parent);
+    let reply = unix(&socket, "/admin/status")?;
+    assert!(
+        reply.contains(&format!("X-Saragossa-Pid: {}\r\n", server.0.id())),
+        "{reply}"
+    );
+    Ok(())
+}
+
+#[test]
 fn relay_keeps_the_same_tcp_and_admin_listeners() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("relay.sock");
@@ -185,13 +241,23 @@ fn relay_keeps_the_same_tcp_and_admin_listeners() -> io::Result<()> {
     let before = wait_for(&mut server, &socket, |_| true)?;
     let addr = address(&before);
     let inode = fs::metadata(&socket)?.ino();
-    // The TCP accept loop starts after the signal handler is installed.
+    // A later health reply proves the parent accepted the idle connection.
+    // Keep it draining while we check which process answers the menu.
+    let idle = TcpStream::connect(addr)?;
     assert!(tcp(addr, "/health")?.starts_with("HTTP/1.1 200"));
     assert!(Command::new("/bin/kill")
         .arg("-USR2")
         .arg(server.0.id().to_string())
         .status()?
         .success());
+    let successor = wait_for(&mut server, &socket, |s| s["pid"] != before["pid"])?;
+    for _ in 0..5 {
+        let status = wait_for(&mut server, &socket, |_| true)?;
+        assert_eq!(status["pid"], successor["pid"]);
+    }
+    // The default drain timeout is 30 s. Closing the last request should
+    // release the parent well before that deadline.
+    drop(idle);
     let deadline = Instant::now() + Duration::from_secs(10);
     while server.0.try_wait()?.is_none() {
         assert!(Instant::now() < deadline, "relay parent did not exit");
@@ -203,7 +269,7 @@ fn relay_keeps_the_same_tcp_and_admin_listeners() -> io::Result<()> {
         .split_once("\r\n\r\n")
         .expect("invariant: HTTP response");
     let after: Value = serde_json::from_str(body)?;
-    assert_ne!(after["pid"], before["pid"]);
+    assert_eq!(after["pid"], successor["pid"]);
     assert_eq!(address(&after), addr);
     assert_eq!(fs::metadata(&socket)?.ino(), inode);
     assert!(unix(&socket, "/metrics")?.contains(&format!("X-Saragossa-Pid: {}\r\n", after["pid"])));

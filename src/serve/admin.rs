@@ -34,6 +34,9 @@ pub(super) fn listen(listener: std::os::unix::net::UnixListener, front: Front) -
     std::thread::Builder::new()
         .name("serve-local-admin".into())
         .spawn(move || {
+            // Register the fd before relay::watch, but leave queued polls to the
+            // parent until the TCP listener is ready to take over.
+            super::relay::wait_for_ready();
             let incoming = super::relay::incoming(fd, || {
                 let (stream, _) = listener.accept()?;
                 // Darwin inherits the listener's nonblocking flag on accept.

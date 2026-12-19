@@ -60,8 +60,8 @@ static INHERITED: Mutex<Vec<(String, RawFd)>> = Mutex::new(Vec::new());
 /// Parent to wait for in a sequential relay, 0 otherwise.
 static PREDECESSOR: AtomicU32 = AtomicU32::new(0);
 static DEFERRED_PRELOAD: AtomicBool = AtomicBool::new(false);
-/// True once the "ready" byte is written (or, outside a relay, at the first `ready`).
-static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+/// Released by `ready` once the shared listeners may start serving requests.
+static ANNOUNCED: OnceLock<()> = OnceLock::new();
 /// Listeners that can be passed on, and their socket type.
 const NAMED: [(&str, libc::c_int); 3] = [
     ("admin", libc::SOCK_STREAM),
@@ -277,7 +277,12 @@ fn parse_listen(value: &str, ready: Option<RawFd>) -> Option<(RawFd, Vec<Named>)
 /// sockets without stealing the parent's datagrams.
 #[cfg(feature = "webtransport")]
 pub(super) fn announced() -> bool {
-    ANNOUNCED.load(Ordering::Relaxed)
+    ANNOUNCED.get().is_some()
+}
+
+/// Block a dedicated listener thread without polling during startup.
+pub(super) fn wait_for_ready() {
+    ANNOUNCED.wait();
 }
 
 /// Inherited listener `name`, of type `kind` (`SOCK_STREAM` or
@@ -335,18 +340,29 @@ pub(super) fn ready() -> ServeResult<()> {
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
     }
     let Some(fd) = env_fd(READY_FD_ENV)? else {
-        ANNOUNCED.store(true, Ordering::Relaxed);
+        let _ = ANNOUNCED.set(());
         return Ok(());
     };
     // SAFETY: end of the pair passed by the parent for this sole use; it is
     // closed on drop, after the byte.
     let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
     std::env::remove_var(READY_FD_ENV);
-    let written = stream
+    stream
         .write_all(b"1")
-        .map_err(|e| ServeError::io("relay ready signal", e));
-    ANNOUNCED.store(true, Ordering::Relaxed);
-    written
+        .map_err(|e| ServeError::io("relay ready signal", e))?;
+    if lock(&SHARED).iter().any(|(name, _)| *name == "admin") {
+        // The parent closes its end after disabling accept. Wait for that
+        // transition so consecutive status polls cannot switch back to it.
+        // Once announced, keep serving even if a foreign launcher holds the fd.
+        if let Err(error) = stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .and_then(|()| stream.read(&mut [0]))
+        {
+            eprintln!("saragossa serve relay: waiting for parent drain: {error}");
+        }
+    }
+    let _ = ANNOUNCED.set(());
+    Ok(())
 }
 
 /// Integer socket option of `fd`, `None` if the call fails.
@@ -442,9 +458,6 @@ pub(super) fn watch(listener: RawFd) {
         }
         match hand_over(&config.binary, listener, sequential) {
             Ok(pid) => {
-                // NOTE: before the log line, which announces that this process
-                // no longer accepts new connections.
-                begin_drain();
                 eprintln!(
                     "saragossa serve relay: child pid {pid} ready, draining (max {}s)",
                     config.drain.as_secs()
@@ -522,7 +535,11 @@ fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult
         .map_err(io_error("ready signal timeout"))?;
     let mut byte = [0u8; 1];
     match parent_end.read(&mut byte) {
-        Ok(1) => Ok(child.id()),
+        Ok(1) => {
+            // Closing parent_end acknowledges the handover to the admin listener.
+            begin_drain();
+            Ok(child.id())
+        }
         outcome => {
             // NOTE: the child is not ready; it is stopped if it is still alive.
             let _ = child.kill();

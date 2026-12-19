@@ -66,11 +66,12 @@ fn read(path: &Path, for_save: bool) -> io::Result<Option<String>> {
         Err(e) if for_save && e.raw_os_error() == Some(libc::ELOOP) => return Err(linked()),
         Err(e) => return Err(e),
     };
-    if for_save {
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(linked());
-        }
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("Configuration must be a regular file"));
+    }
+    if for_save && meta.nlink() != 1 {
+        return Err(linked());
     }
     let mut source = String::new();
     file.take(LIMIT + 1).read_to_string(&mut source)?;
@@ -155,6 +156,15 @@ impl Document {
     }
 
     pub fn save(&self, path: &Path, edit: &Edit) -> io::Result<Config> {
+        self.save_with_sync(path, edit, fs::File::sync_all)
+    }
+
+    fn save_with_sync(
+        &self,
+        path: &Path,
+        edit: &Edit,
+        sync_directory: impl FnOnce(&fs::File) -> io::Result<()>,
+    ) -> io::Result<Config> {
         let mut doc = self
             .source
             .as_deref()
@@ -224,7 +234,13 @@ impl Document {
             let _ = fs::remove_file(temp);
         }
         result?;
-        directory.sync_all()?;
+        // The new file is already visible. The supervisor must still reload or restart.
+        if let Err(error) = sync_directory(&directory) {
+            let _ = writeln!(
+                io::stderr(),
+                "saragossa-menu: configuration saved, directory sync failed: {error}"
+            );
+        }
         Ok(config)
     }
 }
@@ -344,6 +360,33 @@ name = "keep me"
         assert_eq!(fs::read_to_string(&path)?, "# another writer");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn directory_sync_failure_after_rename_still_returns_the_saved_config() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("menu.toml");
+        fs::write(&path, SOURCE)?;
+        let mut synced = false;
+        let config =
+            Document::open(&path)?.save_with_sync(&path, &Edit::Remove(0), |directory| {
+                assert!(directory.metadata()?.is_dir());
+                assert_eq!(Document::open(&path)?.config.models[0].id, "b");
+                synced = true;
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            })?;
+        assert!(synced);
+        assert_eq!(config.models.len(), 1);
+        assert_eq!(config.models[0].id, "b");
+        Ok(())
+    }
+
+    #[test]
+    fn reading_a_device_is_refused_even_when_it_looks_empty() {
+        let error = Document::open(Path::new("/dev/null"))
+            .err()
+            .expect("invariant: character device");
+        assert!(error.to_string().contains("regular file"));
     }
 
     #[test]

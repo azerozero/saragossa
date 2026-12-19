@@ -3,7 +3,13 @@ use super::*;
 use std::io::Read;
 use std::os::unix::net::UnixListener;
 
-fn reply(listener: &UnixListener, route: &str, expected: &str, active: bool) -> io::Result<()> {
+fn reply(
+    listener: &UnixListener,
+    route: &str,
+    expected: &str,
+    active: bool,
+    listen: &str,
+) -> io::Result<()> {
     let (mut socket, _) = listener.accept()?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut raw = Vec::new();
@@ -22,7 +28,7 @@ fn reply(listener: &UnixListener, route: &str, expected: &str, active: bool) -> 
         "pid":std::process::id(),"profile":"exact","active":active,"loaded_model":"chat",
         "gpu_share":{"requested":25,"effective":20},
         "last_generation":{"model":"chat","tok_s":42.5,"badge":"MTP"},
-        "listen":"127.0.0.1:8081",
+        "listen":listen,
         "models":[
             {"name":"chat","loaded":true,"tok_s":42.5,"badge":"MTP","memory_bytes":3145728,"kv_bytes":1048576,"active_requests":2},
             {"name":"other","loaded":false,"memory_bytes":0,"kv_bytes":0,"active_requests":0}
@@ -62,7 +68,7 @@ fn external_server_accepts_shares_but_never_grants_process_control() -> io::Resu
             ("GET /admin/status", ""),
         ]);
         for (index, (route, expected)) in requests.enumerate() {
-            reply(&listener, route, expected, index != 0)?;
+            reply(&listener, route, expected, index != 0, "127.0.0.1:8081")?;
         }
         Ok(())
     });
@@ -488,9 +494,11 @@ fn live_child_keeps_restart_error_across_refreshes() -> io::Result<()> {
         let receipt = PathBuf::from(&path).with_extension("hup");
         // The socket peer must have the child's PID. Exit on EOF if the parent test fails.
         let listener = UnixListener::bind(path)?;
+        let tcp = TcpListener::bind("127.0.0.1:0")?;
+        let listen = tcp.local_addr()?.to_string();
         std::thread::spawn(move || -> io::Result<()> {
             loop {
-                reply(&listener, "GET /admin/status", "", false)?;
+                reply(&listener, "GET /admin/status", "", false, &listen)?;
                 if RELOADED.swap(false, Ordering::Relaxed) {
                     fs::write(&receipt, b"reloaded")?;
                 }
@@ -714,27 +722,39 @@ fn validation_returns_the_unsaved_input_with_its_original_revision() -> io::Resu
 
 #[test]
 fn tcp_edits_check_credentials_and_bind_before_replacing_a_live_child() -> io::Result<()> {
-    // Isolate both environments from other tests and from the developer's key.
+    // Isolate each environment from other tests and from the developer's key.
     const CASE: &str = "SARAGOSSA_MENU_TEST_TCP_EDIT";
     let Ok(case) = std::env::var(CASE) else {
-        for case in ["missing-key", "busy-port"] {
+        for case in ["missing-key", "busy-port", "same-address", "free-port"] {
             let mut test = Command::new(std::env::current_exe()?);
-            test.args(["--exact", "supervisor::tests::tcp_edits_check_credentials_and_bind_before_replacing_a_live_child"])
-                .env(CASE, case)
-                .env_remove("SARAGOSSA_API_KEY");
-            if case == "busy-port" {
+            test.args([
+                "--exact",
+                "supervisor::tests::tcp_edits_check_credentials_and_bind_before_replacing_a_live_child",
+            ])
+            .env(CASE, case)
+            .env_remove("SARAGOSSA_API_KEY");
+            if case != "missing-key" {
                 test.env("SARAGOSSA_API_KEY", "local-test");
             }
-            assert!(test.status()?.success(), "{case}");
+            let output = test.output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{case}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         return Ok(());
     };
     let dir = tempfile::tempdir()?;
     let mut menu = supervisor(&dir)?;
     fs::write(&menu.config, VALID)?;
+    let pid = start_fake_server(&mut menu)?;
+    if matches!(case.as_str(), "same-address" | "free-port") {
+        return check_tcp_restart(&mut menu, pid, case == "same-address");
+    }
     let occupied = TcpListener::bind("127.0.0.1:0")?;
     let address = occupied.local_addr()?.to_string();
-    let pid = start_fake_server(&mut menu)?;
     let view = menu.edit(Change {
         document: Document::open(&menu.config)?,
         edit: Edit::Listen(address.clone()),
@@ -754,4 +774,61 @@ fn tcp_edits_check_credentials_and_bind_before_replacing_a_live_child() -> io::R
     assert!(view.owned);
     assert_eq!(view.status.map(|s| s.pid), Some(pid));
     menu.stop()
+}
+
+fn check_tcp_restart(menu: &mut Supervisor, pid: u32, same_address: bool) -> io::Result<()> {
+    let live = client::status(&menu.socket)?
+        .expect("invariant: fake server is listening")
+        .listen;
+    // A probe of the child's own address would fail while it is running.
+    assert_eq!(
+        TcpListener::bind(&live).expect_err("live port").kind(),
+        io::ErrorKind::AddrInUse
+    );
+    menu.binary = menu.config.with_file_name("fake-serve");
+    fs::write(&menu.binary, "#!/bin/sh\necho \"$@\" >&2\n")?;
+    fs::set_permissions(&menu.binary, fs::Permissions::from_mode(0o700))?;
+    let document = Document::open(&menu.config)?;
+    let mut attempts = 0;
+    let address = loop {
+        let address = if same_address {
+            live.clone()
+        } else {
+            TcpListener::bind("127.0.0.1:0")?.local_addr()?.to_string()
+        };
+        let result = menu.save(&Change {
+            document: document.clone(),
+            edit: Edit::Listen(address.clone()),
+            pid: Some(pid),
+        });
+        // Another process may have claimed this ephemeral port before the probe.
+        attempts += 1;
+        if !same_address
+            && attempts < 3
+            && result
+                .as_ref()
+                .is_err_and(|e| e.to_string().starts_with("Cannot listen on"))
+        {
+            continue;
+        }
+        result?;
+        break address;
+    };
+    let mut replacement = menu.child.take().expect("invariant: replacement launched");
+    assert_ne!(replacement.id(), pid);
+    assert!(replacement.wait()?.success());
+    assert_eq!(
+        Document::open(&menu.config)?.config.listen.as_ref(),
+        Some(&address)
+    );
+    let port = address
+        .parse::<SocketAddr>()
+        .expect("invariant: TCP address")
+        .port();
+    let args = fs::read_to_string(menu.log_path())?;
+    assert!(
+        args.contains(&format!("--host 127.0.0.1 --port {port} ")),
+        "{args}"
+    );
+    Ok(())
 }
