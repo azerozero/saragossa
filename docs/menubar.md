@@ -47,8 +47,9 @@ The same build includes [stdio tools for Claude Code](mcp.md).
   administration follows that path. With TCP the menu keeps its default
   control socket and passes `--admin-socket PATH` separately. Set
   `SARAGOSSA_API_KEY` in the menu environment before using TCP. The menu
-  never writes the token to the file or command line. Non-loopback IPs
-  expose the API over plain HTTP. Use a protected network or TLS proxy.
+  never writes the token to the file or command line. Only the menu can
+  set a non-loopback IP through these controls. This exposes the API over
+  plain HTTP. Use a protected network or TLS proxy.
 - **Add Model…** and **Edit or Remove Model** update `[[models]]` entries.
   The form checks for a `config.json` file before saving a model path and
   keeps your input when validation fails. Confirm **Remove** to unregister
@@ -68,7 +69,7 @@ The same build includes [stdio tools for Claude Code](mcp.md).
   and passes `--profile PRESET --models-file PATH`. Other profile sections
   in this menu file are preserved and ignored. The model file is the sole
   registry and cannot be combined with CLI or profile model entries.
-  Use absolute paths to avoid resolving a remote reference at launch.
+  Both the menu and MCP require absolute model paths.
 
 The menu bar title shows the server state or an error. Open the menu for
 details. An error stays visible until you choose another action or the

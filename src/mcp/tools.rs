@@ -25,8 +25,8 @@ pub(super) fn catalog() -> Vec<Value> {
         tool("metrics", "Summarize local Prometheus samples, including TTFT and queue depth.", json!({})),
         tool("set_gpu_share", "Change live GPU duty cycle in percent.", json!({"value":{"type":"integer","minimum":10,"maximum":100}})),
         tool("restart_with_profile", "Interrupt and restart only a running menu child with a preset.", json!({"profile":{"type":"string","enum":PROFILES}})),
-        tool("set_listen", "Save an absolute Unix path or IP:port. Restarts a menu child. Non-loopback TCP exposes inference.", json!({"listen":{"type":"string"}})),
-        tool("set_models", "Replace the full registry and request a reload. Omitted aliases are removed. Use local model directories.", json!({"models":{"type":"array","minItems":1,
+        tool("set_listen", "Save an absolute Unix socket path or loopback IP:port. Restarts a menu child.", json!({"listen":{"type":"string"}})),
+        tool("set_models", "Replace the full registry and request a reload. Omitted aliases are removed. Use absolute paths to local model directories.", json!({"models":{"type":"array","minItems":1,
             "items":{"type":"object","properties":{"id":{"type":"string"},"path":{"type":"string"}},"required":["id","path"],"additionalProperties":false}}})),
     ]
 }

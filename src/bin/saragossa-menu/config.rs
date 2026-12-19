@@ -52,9 +52,32 @@ pub struct Change {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Control {
-    RestartWithProfile { profile: String },
-    SetListen { listen: String },
-    SetModels { models: Vec<Model> },
+    RestartWithProfile {
+        profile: String,
+    },
+    SetListen {
+        #[serde(deserialize_with = "local_listen")]
+        listen: String,
+    },
+    SetModels {
+        models: Vec<Model>,
+    },
+}
+
+// Check both stdio input and the handoff to the launcher. AppKit edits bypass Control.
+fn local_listen<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let listen = String::deserialize(input)?;
+    let address = listen.trim();
+    if !Path::new(address).is_absolute()
+        && !address
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback())
+    {
+        return Err(serde::de::Error::custom(
+            "MCP requires an absolute Unix socket path or a loopback IP:port",
+        ));
+    }
+    Ok(listen)
 }
 
 impl Control {
@@ -185,9 +208,11 @@ impl Config {
         }
         let mut ids = std::collections::HashSet::new();
         for model in &self.models {
+            if !Path::new(&model.path).is_absolute() {
+                return Err(invalid("Enter an absolute model path"));
+            }
             if model.id.trim().is_empty()
                 || model.id.contains('=')
-                || model.path.trim().is_empty()
                 || model
                     .id
                     .chars()

@@ -286,6 +286,7 @@ fn command_validates_configuration_and_preserves_arguments() -> io::Result<()> {
         VALID.replace("chat", " "),
         VALID.replace("chat", "a=b"),
         VALID.replace("/no weights", ""),
+        VALID.replace("/no weights", "relative/model"),
     ] {
         fs::write(&menu.config, &text)?;
         assert!(menu.command(None).is_err(), "{text}");
@@ -726,7 +727,13 @@ fn tcp_edits_check_credentials_and_bind_before_replacing_a_live_child() -> io::R
     // Isolate each environment from other tests and from the developer's key.
     const CASE: &str = "SARAGOSSA_MENU_TEST_TCP_EDIT";
     let Ok(case) = std::env::var(CASE) else {
-        for case in ["missing-key", "busy-port", "same-address", "free-port"] {
+        for case in [
+            "missing-key",
+            "busy-port",
+            "same-address",
+            "free-port",
+            "lan",
+        ] {
             let mut test = Command::new(std::env::current_exe()?);
             test.args([
                 "--exact",
@@ -750,6 +757,19 @@ fn tcp_edits_check_credentials_and_bind_before_replacing_a_live_child() -> io::R
     let dir = tempfile::tempdir()?;
     let mut menu = supervisor(&dir)?;
     fs::write(&menu.config, VALID)?;
+    if case == "lan" {
+        let address = "192.168.1.25:8081";
+        menu.save(&Change {
+            document: Document::open(&menu.config)?,
+            edit: Edit::Listen(address.into()),
+            pid: None,
+        })?;
+        assert_eq!(
+            Document::open(&menu.config)?.config.listen.as_deref(),
+            Some(address)
+        );
+        return Ok(());
+    }
     let pid = start_fake_server(&mut menu)?;
     if matches!(case.as_str(), "same-address" | "free-port") {
         return check_tcp_restart(&mut menu, pid, case == "same-address");

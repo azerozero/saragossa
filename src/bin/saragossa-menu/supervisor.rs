@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::config::{control_path, require_bearer, Change, Document, Edit};
@@ -151,7 +151,7 @@ impl View {
 
 pub struct Supervisor {
     owner: Weak<Mutex<Self>>,
-    session: Arc<()>,
+    session: Arc<OnceLock<u32>>,
     binary: PathBuf,
     socket: PathBuf,
     default_socket: PathBuf,
@@ -174,7 +174,7 @@ impl Supervisor {
             .unwrap_or_else(|| default_socket.clone());
         Self {
             owner: Weak::new(),
-            session: Arc::new(()),
+            session: Arc::default(),
             default_socket,
             binary,
             socket,
@@ -335,7 +335,11 @@ impl Supervisor {
                 return Err(io::Error::other("serve is already running"));
             }
         }
-        self.child = Some(launch.spawn()?);
+        let child = launch.spawn()?;
+        session
+            .set(child.id())
+            .expect("invariant: fresh session for each launch");
+        self.child = Some(child);
         self.session = session;
         self.socket = socket;
         self.child_log_rotated = false;

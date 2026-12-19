@@ -29,8 +29,14 @@ const PING: &str = r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
 const LIST: &str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#;
 
 fn run(dir: &Path, input: &str) -> io::Result<Vec<Value>> {
+    run_with_env(dir, input, &[])
+}
+
+fn run_with_env(dir: &Path, input: &str, env: &[(&str, &str)]) -> io::Result<Vec<Value>> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_saragossa"))
         .env_clear()
+        .envs(env.iter().copied())
+        .current_dir(dir)
         .args(["mcp", "--socket"])
         .arg(dir.join("admin.sock"))
         .arg("--config")
@@ -85,6 +91,72 @@ fn success(reply: &Value) -> Value {
 
 fn refused(reply: &Value) {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
+}
+
+#[test]
+fn negotiate_supported_versions_and_recover_from_invalid_initialize() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for (requested, expected) in [
+        ("2025-06-18", "2025-06-18"),
+        ("2025-11-25", "2025-11-25"),
+        ("2025-03-26", "2025-11-25"),
+    ] {
+        let init = INIT.replace("2025-11-25", requested);
+        let invalid = init.replace(r#""capabilities":{}"#, r#""capabilities":[]"#);
+        let unknown = r#"{"jsonrpc":"2.0","id":27,"method":"unknown"}"#;
+        let r = run(
+            dir.path(),
+            &format!("{invalid}\n{init}\n{init}\n{READY}\n{unknown}\n"),
+        )?;
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[0]["error"]["code"], -32602);
+        assert_eq!(r[1]["result"]["protocolVersion"], expected);
+        assert_eq!(r[2]["error"]["code"], -32600);
+        assert_eq!(r[3]["error"]["code"], -32601);
+        assert_eq!(r[3]["id"], 27);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_requests_echo_only_usable_ids_and_ignore_client_responses() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let frames = r#"{"jsonrpc":"2.0","id":1,"result":{}}
+{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"unknown"}}
+{"jsonrpc":"1.0","id":"old","method":"ping"}
+{"jsonrpc":"2.0","id":42,"method":false}
+{"jsonrpc":"2.0","id":3,"method":"ping","result":{}}
+{"jsonrpc":"2.0","id":null,"method":"ping"}
+{"jsonrpc":"2.0","id":false,"method":"ping"}
+{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#;
+    let replies = run(dir.path(), &format!("\n \t\r\n{frames}\n{PING}\n"))?;
+    assert_eq!(replies.len(), 7, "{replies:?}");
+    for (reply, id) in replies.iter().zip([
+        json!("old"),
+        json!(42),
+        json!(3),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    ]) {
+        assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        assert_eq!(reply.get("id"), Some(&id));
+    }
+    assert_eq!(replies[6], json!({"jsonrpc":"2.0","id":9,"result":{}}));
+    Ok(())
+}
+
+#[test]
+fn line_limit_excludes_the_newline_and_drains_only_the_oversized_frame() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let exact = format!("{PING}{}", " ".repeat(65_536 - PING.len()));
+    assert_eq!(exact.len(), 65_536);
+    let replies = run(dir.path(), &format!("{exact}\n{exact} \n{PING}\n"))?;
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0], json!({"jsonrpc":"2.0","id":9,"result":{}}));
+    assert_eq!(replies[1]["error"]["code"], -32600);
+    assert_eq!(replies[2], replies[0]);
+    Ok(())
 }
 
 #[test]
@@ -238,6 +310,45 @@ fn each_tool_uses_the_authenticated_socket_and_rejects_bad_replies() -> io::Resu
 }
 
 #[test]
+fn set_listen_only_saves_loopback_tcp_even_with_a_key() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("menu.toml");
+    fs::write(&file, "[[models]]\nid='one'\npath='/one'\n")?;
+    for (listen, allowed) in [
+        ("127.0.0.1:8081", true),
+        ("0.0.0.0:8081", false),
+        (" 192.168.1.25:8081 ", false),
+        ("[::]:8081", false),
+        ("[::1]:8081", true),
+    ] {
+        let before = fs::read(&file)?;
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"set_listen","arguments":{"listen":listen}}});
+        let replies = run_with_env(
+            dir.path(),
+            &format!("{INIT}\n{READY}\n{request}\n"),
+            &[("SARAGOSSA_API_KEY", "local-test")],
+        )?;
+        assert_eq!(replies.len(), 2);
+        let reply = &replies[1];
+        if allowed {
+            assert_eq!(success(reply)["action"], "saved_for_next_start");
+            assert_eq!(
+                config::Document::open(&file)?.config.listen.as_deref(),
+                Some(listen)
+            );
+        } else {
+            refused(reply);
+            assert!(reply["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("loopback")));
+            assert_eq!(fs::read(&file)?, before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn stopped_edits_are_atomic_restricted_and_never_launch() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("menu.toml");
@@ -278,6 +389,11 @@ fn stopped_edits_are_atomic_restricted_and_never_launch() -> io::Result<()> {
         &[
             ("set_models", json!({"models":[model,model]})),
             ("set_models", json!({"models":[]})),
+            // The subprocess works in this directory, where config.json exists.
+            (
+                "set_models",
+                json!({"models":[{"id":"relative","path":"."}]}),
+            ),
             (
                 "set_models",
                 json!({"models":[{"id":"x","path":path,"extra":1}]}),

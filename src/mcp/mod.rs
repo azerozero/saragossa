@@ -50,6 +50,8 @@ fn serve(
         let reply = if line.last() != Some(&b'\n') && line.len() > admin_protocol::MAX_MENU {
             input.skip_until(b'\n')?;
             error(&Value::Null, -32600, "Request exceeds 64 KiB")
+        } else if line.trim_ascii().is_empty() {
+            continue;
         } else {
             match serde_json::from_slice(&line) {
                 Ok(message) => {
@@ -67,18 +69,22 @@ fn serve(
 }
 
 fn dispatch(backend: &mut tools::Backend, phase: &mut Phase, message: Value) -> Option<Value> {
-    let invalid = || Some(error(&Value::Null, -32600, "Invalid request"));
+    let response = message.get("result").is_some() || message.get("error").is_some();
+    if response && message.get("method").is_none() {
+        return None;
+    }
+    let id = message
+        .get("id")
+        .filter(|id| id.is_string() || id.is_i64() || id.is_u64());
+    let invalid = || Some(error(id.unwrap_or(&Value::Null), -32600, "Invalid request"));
     let Some(method) = message["method"].as_str() else {
         return invalid();
     };
-    if message["jsonrpc"] != "2.0"
-        || message.get("result").is_some()
-        || message.get("error").is_some()
-    {
+    if message["jsonrpc"] != "2.0" || response || (message.get("id").is_some() && id.is_none()) {
         return invalid();
     }
     let params = message.get("params");
-    let Some(id) = message.get("id") else {
+    let Some(id) = id else {
         // Never execute a tool sent as a notification.
         if method == "notifications/initialized"
             && *phase == Phase::Negotiated
@@ -88,9 +94,6 @@ fn dispatch(backend: &mut tools::Backend, phase: &mut Phase, message: Value) -> 
         }
         return None;
     };
-    if !id.is_string() && !id.is_i64() && !id.is_u64() {
-        return invalid();
-    }
     let bad_params = || Some(error(id, -32602, "Invalid params"));
     if params.is_some_and(|p| !p.is_object()) {
         return bad_params();
@@ -109,7 +112,7 @@ fn dispatch(backend: &mut tools::Backend, phase: &mut Phase, message: Value) -> 
                 return bad_params();
             }
             let negotiated = match version {
-                "2025-03-26" | "2025-06-18" => version,
+                "2025-06-18" | "2025-11-25" => version,
                 _ => "2025-11-25",
             };
             *phase = Phase::Negotiated;

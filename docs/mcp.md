@@ -42,14 +42,16 @@ are marked read-only and the remaining four are marked destructive.
 | `set_gpu_share` | `{"value":50}` | Live snapshot after setting an integer percentage from 10 through 100 |
 | `restart_with_profile` | `{"profile":"fast"}` | Launch a replacement with `exact`, `fast`, `low-mem` or `throughput`. Interrupts active work. Leaves `extends` unchanged. |
 | `set_models` | `{"models":[{"id":"chat","path":"/path/to/model"}]}` | Replace the **entire** registry. Omitted aliases disappear. Model files stay on disk. Request SIGHUP when running. |
-| `set_listen` | `{"listen":"/tmp/saragossa-serve.sock"}` | Save an absolute Unix path or IP and port. Restart the menu child when running. |
+| `set_listen` | `{"listen":"/tmp/saragossa-serve.sock"}` | Save an absolute Unix socket path or loopback IP and port. Restart the menu child when running. |
 
 With no listener, the two configuration tools save for the next start.
 They use the menu's atomic 0600 editor and validation. Keep at least one
-unique ID and use local directories containing `config.json`. Set the
-models before the address. TCP requires `SARAGOSSA_API_KEY` in the process
-that saves the address and in the launcher. A non-loopback address makes
-the inference API reachable over plain HTTP. MCP always uses stdio.
+unique ID and use absolute paths to local directories containing
+`config.json`. Set the models before the address. TCP requires
+`SARAGOSSA_API_KEY` in the process that saves the address and in the
+launcher. MCP accepts loopback addresses such as `127.0.0.1:8081` and
+`[::1]:8081`. Only the menu can choose a non-loopback address, which
+exposes the inference API over plain HTTP. MCP always uses stdio.
 
 With a running server, the launcher edits its own configuration. A
 separately started server with Unix administration enabled permits the
@@ -68,8 +70,10 @@ the saved file. The previous registry can still be active.
 The synchronous JSON-RPC handler uses the existing JSON library for
 [MCP initialization](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle),
 ping, tool discovery and calls. This small [stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-surface needs no MCP runtime or network listener. Send one UTF-8 message
-per line, up to 64 KiB excluding the newline. Oversized lines are drained.
+surface needs no MCP runtime or network listener. It supports protocol
+versions `2025-06-18` and `2025-11-25` without batching. Send one UTF-8
+message per line, up to 64 KiB excluding the newline. The server ignores
+blank lines and drains oversized lines.
 Only protocol replies go to stdout. Tool failures set `isError`.
 
 The menu and MCP use the same Unix client, peer UID check and response
