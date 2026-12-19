@@ -87,6 +87,13 @@ pub(crate) fn qwen4_verify_batched_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_VERIFY_BATCHED", true))
 }
 
+/// Report one wall, wait and GPU breakdown per Qwen4 AR or FAST MTP prefill.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_prefill_profile() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_PROFILE", false))
+}
+
 /// Opt-in non-exact projections and grouped routed experts in Flash-Next row prefill.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_prefill_fast() -> bool {

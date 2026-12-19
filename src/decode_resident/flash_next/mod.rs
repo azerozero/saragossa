@@ -14,6 +14,7 @@ mod index_topk;
 mod kernels;
 mod ple;
 mod prefill_kernels;
+mod prefill_profile;
 #[cfg(feature = "devtools")]
 mod profile;
 #[cfg(all(test, feature = "devtools"))]

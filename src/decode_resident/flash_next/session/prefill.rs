@@ -22,14 +22,15 @@ use super::super::hc::{
 use super::super::ple::{
     encode_ple_at, encode_ple_rows, stage_rows, stage_rows_batch, PleRowsScratch,
 };
+use super::super::prefill_profile::{Phase, PrefillProfile, PrefillTimings};
 use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
 #[cfg(all(test, feature = "devtools"))]
 use crate::metal_backend::row_trace;
 use crate::metal_backend::{
-    commit_and_wait_with, post_dispatch_barrier, with_fast_matmuls,
-    MetalLinearAttnResidentPairWeights, MetalLinearWeightBuffers,
+    post_dispatch_barrier, with_fast_matmuls, MetalLinearAttnResidentPairWeights,
+    MetalLinearWeightBuffers,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpConfig;
@@ -73,8 +74,8 @@ const DEFAULT_FAST_PREFILL_ROWS: usize = 2048;
 
 /// A completed chunk's pre-mixer residuals, base index and row count. Called
 /// outside the row matmul scope; must finish before the GPU buffer is reused.
-type ResidualVisitor<'a> =
-    dyn FnMut(&mut FlashNextSession, usize, usize, ChunkOutput<'_>) -> Result<()> + 'a;
+type ResidualVisitor<'a, P> =
+    dyn FnMut(&mut FlashNextSession, usize, usize, ChunkOutput<'_>, &mut P) -> Result<()> + 'a;
 
 struct ChunkOutput<'a> {
     residuals: &'a BufferRef,
@@ -478,7 +479,13 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::prefill`].
     pub(crate) fn prefill_with_rows(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
-        self.prefill_with_residuals(tokens, rows, None)
+        if crate::runtime_flags::qwen4_prefill_profile() {
+            PrefillTimings::run("ar", tokens.len(), |profile| {
+                self.prefill_with_residuals(tokens, rows, None, profile)
+            })
+        } else {
+            self.prefill_with_residuals(tokens, rows, None, &mut ())
+        }
     }
 
     /// Prefills all but the last prompt token and seeds the MTP history with
@@ -504,6 +511,34 @@ impl FlashNextSession {
         &mut self,
         prompt: &[usize],
         rows: usize,
+        #[cfg(test)] observe_seed: Option<&mut SeedVisitor<'_>>,
+    ) -> Result<()> {
+        if crate::runtime_flags::qwen4_prefill_profile() {
+            PrefillTimings::run("mtp", prompt.len().saturating_sub(1), |profile| {
+                self.prefill_mtp_profiled(
+                    prompt,
+                    rows,
+                    profile,
+                    #[cfg(test)]
+                    observe_seed,
+                )
+            })
+        } else {
+            self.prefill_mtp_profiled(
+                prompt,
+                rows,
+                &mut (),
+                #[cfg(test)]
+                observe_seed,
+            )
+        }
+    }
+
+    fn prefill_mtp_profiled<P: PrefillProfile>(
+        &mut self,
+        prompt: &[usize],
+        rows: usize,
+        profile: &mut P,
         #[cfg(test)] mut observe_seed: Option<&mut SeedVisitor<'_>>,
     ) -> Result<()> {
         self.refuse_poisoned()?;
@@ -525,15 +560,18 @@ impl FlashNextSession {
         let result = self.prefill_with_residuals(
             prefix,
             rows,
-            Some(&mut |session, base, count, output| {
+            Some(&mut |session, base, count, output, profile: &mut P| {
                 let tokens = &prompt[base + 1..base + count + 1];
-                session.mtp_seed_chunk(output.residuals, tokens, output.spare)?;
+                profile.span(Phase::Seed, |profile| {
+                    session.mtp_seed_chunk(output.residuals, tokens, output.spare, profile)
+                })?;
                 #[cfg(test)]
                 if let Some(observe) = observe_seed.as_deref_mut() {
                     observe(session, output.residuals, tokens)?;
                 }
                 Ok(())
             }),
+            profile,
         );
         if result.is_err() {
             // The trunk may have committed a whole chunk while only a prefix
@@ -565,12 +603,13 @@ impl FlashNextSession {
         let result = self.prefill_with_residuals(
             tokens,
             rows,
-            Some(&mut |session, _, rows, output| {
+            Some(&mut |session, _, rows, output, _| {
                 let taps = output
                     .taps
                     .ok_or_else(|| InferError::Metal("DFlash prompt taps missing".into()))?;
                 visit(session, rows, taps)
             }),
+            &mut (),
         );
         // The target may have advanced farther than its capture consumer.
         if result.is_err() {
@@ -579,11 +618,12 @@ impl FlashNextSession {
         result
     }
 
-    fn prefill_with_residuals(
+    fn prefill_with_residuals<P: PrefillProfile>(
         &mut self,
         tokens: &[usize],
         rows: usize,
-        mut visit: Option<&mut ResidualVisitor<'_>>,
+        mut visit: Option<&mut ResidualVisitor<'_, P>>,
+        profile: &mut P,
     ) -> Result<()> {
         let seed = visit.is_some();
         let embedding_bytes = (self.ckpt.config.hidden * std::mem::size_of::<f32>()) as u64;
@@ -599,15 +639,16 @@ impl FlashNextSession {
             }
         };
         if rows <= 1 {
+            profile.rows(1);
             if seed {
                 crate::memory_guard::process_memory_guard()
                     .check_allocation(extra_bytes(1))
                     .map_err(InferError::MemoryGuard)?;
             }
             for (j, &token) in tokens.iter().enumerate() {
-                self.replay(token)?;
+                self.replay_profiled(token, profile)?;
                 if let Some(visit) = visit.as_deref_mut() {
-                    self.visit_replayed_residual(j, visit)?;
+                    self.visit_replayed_residual(j, visit, profile)?;
                 }
             }
             return Ok(());
@@ -616,6 +657,7 @@ impl FlashNextSession {
         // exact NA applies (chunks of 32 rows or more), within K2.
         let rows =
             self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len(), extra_bytes)?;
+        profile.rows(rows);
         #[cfg(test)]
         {
             self.guarded_chunk_rows = rows;
@@ -630,9 +672,9 @@ impl FlashNextSession {
         }
         for (i, chunk) in chunks.iter().enumerate() {
             if chunk.len() == 1 {
-                self.replay(chunk[0])?;
+                self.replay_profiled(chunk[0], profile)?;
                 if let Some(visit) = visit.as_deref_mut() {
-                    self.visit_replayed_residual(i * rows, visit)?;
+                    self.visit_replayed_residual(i * rows, visit, profile)?;
                 }
                 continue;
             }
@@ -640,39 +682,50 @@ impl FlashNextSession {
                 .get(i + 1)
                 .filter(|next| next.len() > 1)
                 .map(|next| (*next, (i + 1) % 2));
-            let cur = self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next)?;
+            let cur = self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next, profile)?;
             if let Some(visit) = visit.as_deref_mut() {
-                visit(
-                    self,
-                    i * rows,
-                    chunk.len(),
-                    ChunkOutput {
-                        residuals: &buffers.h[cur],
-                        taps: buffers.dflash_taps.as_ref(),
-                        spare: Some((&buffers, &buffers.h[1 - cur])),
-                    },
-                )?;
+                profile.span(Phase::Residual, |profile| {
+                    visit(
+                        self,
+                        i * rows,
+                        chunk.len(),
+                        ChunkOutput {
+                            residuals: &buffers.h[cur],
+                            taps: buffers.dflash_taps.as_ref(),
+                            spare: Some((&buffers, &buffers.h[1 - cur])),
+                        },
+                        profile,
+                    )
+                })?;
             }
         }
         Ok(())
     }
 
-    fn visit_replayed_residual(&mut self, j: usize, visit: &mut ResidualVisitor<'_>) -> Result<()> {
-        // Each layer swaps twice (attention, MoE); PLE alone swaps once.
-        // replay leaves this pre-mixer residual intact, as does mtp_seed_chunk.
-        let cur = usize::from(self.ckpt.config.ple_layer < self.weights.layers.len());
-        let h = self.h[cur].clone();
-        let taps = self.dflash_taps.as_ref().map(|taps| taps.buffer.clone());
-        visit(
-            self,
-            j,
-            1,
-            ChunkOutput {
-                residuals: &h,
-                taps: taps.as_ref(),
-                spare: None,
-            },
-        )
+    fn visit_replayed_residual<P: PrefillProfile>(
+        &mut self,
+        j: usize,
+        visit: &mut ResidualVisitor<'_, P>,
+        profile: &mut P,
+    ) -> Result<()> {
+        profile.span(Phase::Residual, |profile| {
+            // Each layer swaps twice (attention, MoE); PLE alone swaps once.
+            // replay leaves this pre-mixer residual intact, as does mtp_seed_chunk.
+            let cur = usize::from(self.ckpt.config.ple_layer < self.weights.layers.len());
+            let h = self.h[cur].clone();
+            let taps = self.dflash_taps.as_ref().map(|taps| taps.buffer.clone());
+            visit(
+                self,
+                j,
+                1,
+                ChunkOutput {
+                    residuals: &h,
+                    taps: taps.as_ref(),
+                    spare: None,
+                },
+                profile,
+            )
+        })
     }
 
     /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE
@@ -728,6 +781,7 @@ impl FlashNextSession {
         tokens: &[usize],
         context: &mut NgramContext,
         next: Option<(&[usize], usize)>,
+        profile: &mut impl PrefillProfile,
     ) -> Result<usize> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -804,7 +858,7 @@ impl FlashNextSession {
                 }
                 true
             };
-            commit_and_wait_with(command_buffer, &mut stage_next)
+            profile.submit(command_buffer, Some(&mut stage_next))
         };
         if let Err(error) = committed {
             self.poisoned = true;
