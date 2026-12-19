@@ -358,6 +358,30 @@ fn restart_reports_the_rotated_log_for_a_crashed_child() -> io::Result<()> {
 }
 
 #[test]
+fn replacement_crash_reports_the_current_log_after_rotation() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    fs::write(&menu.config, VALID)?;
+    menu.binary = dir.path().join("fake-serve");
+    fs::write(&menu.binary, "#!/bin/sh\necho replacement >&2\nexit 42\n")?;
+    fs::set_permissions(&menu.binary, fs::Permissions::from_mode(0o700))?;
+    menu.log()?.set_len(LOG_LIMIT)?;
+    menu.child = Some(waiting_child()?);
+    menu.apply(Action::Restart)?;
+    assert_eq!(fs::metadata(menu.rotated_log_path())?.len(), LOG_LIMIT);
+    let child = menu
+        .child
+        .as_mut()
+        .expect("invariant: replacement launched");
+    assert_eq!(child.wait()?.code(), Some(42));
+    let view = menu.update(Action::Refresh);
+    let error = view.message.expect("invariant: replacement exited");
+    assert!(error.ends_with(&format!("see {}", menu.log_path().display())));
+    assert_eq!(fs::read_to_string(menu.log_path())?, "replacement\n");
+    Ok(())
+}
+
+#[test]
 fn restart_and_profile_pass_the_share_and_append_private_stderr() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut menu = supervisor(&dir)?;
@@ -424,6 +448,7 @@ fn live_child_keeps_restart_error_across_refreshes() -> io::Result<()> {
         .env(SOCKET, &menu.socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()?;
     let pid = child.id();
     menu.child = Some(child);
