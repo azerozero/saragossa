@@ -389,6 +389,21 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    // The menu handoff (`/admin/menu`) decodes the same `Control` as stdio MCP.
+    #[test]
+    fn handoff_control_refuses_non_loopback_listen() {
+        for listen in [
+            "0.0.0.0:8081",
+            "[::ffff:127.0.0.1]:8081",
+            "192.168.1.25:8081",
+        ] {
+            let body = serde_json::json!({"set_listen": {"listen": listen}});
+            assert!(serde_json::from_value::<Control>(body).is_err(), "{listen}");
+        }
+        let body = serde_json::json!({"set_listen": {"listen": "127.0.0.1:8081"}});
+        assert!(serde_json::from_value::<Control>(body).is_ok());
+    }
+
     const SOURCE: &str = r#"# Keep this file
 extends = 'fast'
 listen = '/tmp/first.sock' # endpoint

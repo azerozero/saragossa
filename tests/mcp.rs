@@ -320,6 +320,9 @@ fn set_listen_only_saves_loopback_tcp_even_with_a_key() -> io::Result<()> {
         (" 192.168.1.25:8081 ", false),
         ("[::]:8081", false),
         ("[::1]:8081", true),
+        // IPv4-mapped addresses are not IPv6 loopback, even for 127.0.0.1.
+        ("[::ffff:127.0.0.1]:8081", false),
+        ("[::ffff:192.168.1.25]:8081", false),
     ] {
         let before = fs::read(&file)?;
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
