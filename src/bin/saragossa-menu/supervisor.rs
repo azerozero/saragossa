@@ -103,10 +103,12 @@ pub struct Supervisor {
     socket: PathBuf,
     config: PathBuf,
     child: Option<Child>,
-    stop_timeout: Duration,
+    child_log_rotated: bool,
+    wait_for_exit: fn(&mut Child, Duration) -> io::Result<Option<ExitStatus>>,
     profile: Option<&'static str>,
     share: Option<u8>,
     message: Option<String>,
+    had_status: bool,
 }
 
 impl Supervisor {
@@ -116,10 +118,12 @@ impl Supervisor {
             socket,
             config,
             child: None,
-            stop_timeout: STOP_TIMEOUT,
+            child_log_rotated: false,
+            wait_for_exit: Self::wait_for_exit,
             profile: None,
             share: None,
             message: None,
+            had_status: false,
         }
     }
 
@@ -128,10 +132,12 @@ impl Supervisor {
         // A failed command can be a symptom of a child crash. Report the exit first.
         let result = self.reap().and(applied);
         let status = client::status(&self.socket);
-        // Opening the menu also refreshes. Only a live snapshot clears an old error.
-        if action != Action::Refresh || matches!(status, Ok(Some(_))) {
+        // A failed restart can leave the old server answering every menu refresh.
+        let has_status = matches!(status, Ok(Some(_)));
+        if action != Action::Refresh || (has_status && !self.had_status) {
             self.message = None;
         }
+        self.had_status = has_status;
         if let Err(error) = result {
             self.message = Some(error.to_string());
         }
@@ -206,6 +212,7 @@ impl Supervisor {
             }
         }
         self.child = Some(launch.spawn()?);
+        self.child_log_rotated = false;
         self.profile = profile;
         Ok(())
     }
@@ -222,10 +229,12 @@ impl Supervisor {
     }
 
     fn exit_error(&self, exit: ExitStatus) -> io::Error {
-        io::Error::other(format!(
-            "Serve exited ({exit}), see {}",
-            self.log_path().display()
-        ))
+        let path = if self.child_log_rotated {
+            self.rotated_log_path()
+        } else {
+            self.log_path()
+        };
+        io::Error::other(format!("Serve exited ({exit}), see {}", path.display()))
     }
 
     #[expect(unsafe_code, reason = "send SIGTERM to the unreaped child")]
@@ -239,11 +248,11 @@ impl Supervisor {
         if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        let (exit, forced) = match Self::wait_for_exit(child, self.stop_timeout)? {
+        let (exit, forced) = match (self.wait_for_exit)(child, STOP_TIMEOUT)? {
             Some(exit) => (exit, false),
             None => {
                 child.kill()?;
-                let exit = Self::wait_for_exit(child, KILL_TIMEOUT)?
+                let exit = (self.wait_for_exit)(child, KILL_TIMEOUT)?
                     .ok_or_else(|| io::Error::other("serve did not exit after SIGKILL"))?;
                 (exit, true)
             }
@@ -276,13 +285,19 @@ impl Supervisor {
         path.into()
     }
 
-    fn log(&self) -> io::Result<fs::File> {
-        let file = OpenOptions::new()
+    fn rotated_log_path(&self) -> PathBuf {
+        self.log_path().with_extension("log.1")
+    }
+
+    fn log(&mut self) -> io::Result<fs::File> {
+        let path = self.log_path();
+        let mut options = OpenOptions::new();
+        options
             .create(true)
             .append(true)
             .mode(PRIVATE_MODE)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.log_path())?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = options.open(&path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.nlink() != 1 {
             return Err(io::Error::other(
@@ -291,13 +306,16 @@ impl Supervisor {
         }
         // mode() only applies on creation. Tighten preexisting logs through the same fd.
         file.set_permissions(fs::Permissions::from_mode(PRIVATE_MODE))?;
-        if metadata.len() >= LOG_LIMIT {
-            file.set_len(0)?;
+        if metadata.len() < LOG_LIMIT {
+            return Ok(file);
         }
-        Ok(file)
+        // Restart prepares the log before stop() can report the old child's exit.
+        fs::rename(&path, self.rotated_log_path())?;
+        self.child_log_rotated = self.child.is_some();
+        options.create_new(true).open(path)
     }
 
-    fn command(&self, selected: Option<&str>) -> io::Result<Command> {
+    fn command(&mut self, selected: Option<&str>) -> io::Result<Command> {
         let text = fs::read_to_string(&self.config).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 io::Error::other("Open Configuration to add a model")

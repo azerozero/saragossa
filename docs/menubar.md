@@ -27,14 +27,18 @@ launcher passes each entry as `--model ID=PATH`. Use a local absolute path
 to avoid resolving a remote model reference.
 
 The menu bar title shows the server state or an error. Open the menu for
-details. The error stays visible until you choose another action or a
-subsequent poll returns a server status. Opening the menu while the server
-is stopped keeps the error visible. If the configuration fails to parse,
-the menu shows the TOML diagnostic with its line and column.
+details. An error stays visible until you choose another action or the
+server starts returning a status after a poll without one. If a restart
+fails because of invalid TOML, the menu keeps showing the line and column
+even while the original server responds to polls. Reopening the menu
+preserves the diagnostic.
+
 The launcher appends server stderr to the configuration path with `.log`
 added (by default `~/.config/saragossa/menu.toml.log`, mode 0600). When
-preparing a launch, it clears the log if it has reached 1 MiB. The log
-can grow beyond that size during a session.
+preparing a launch, it renames a log of at least 1 MiB to `.log.1`,
+replacing the previous backup, and opens a new private log. The old
+process can still write its final diagnostics to the backup. The log can
+grow beyond 1 MiB during a session.
 
 - **GPU 25%**, **GPU 50%**, **GPU 75%** and **GPU 100%** change the GPU
   duty cycle immediately on any same-user server with admin enabled.
@@ -118,8 +122,10 @@ inference work.
 3. Choose 25%, switch profiles, then restart. Verify a new PID each time
    with the expected preset and 25% requested. Break the TOML and check
    that restart preserves the old PID and reports the line and column.
-   Check that the next successful poll clears the error. Repair the file.
-   Stop, start and quit the menu. GET should still work.
+   Reopen the menu and wait through another poll. The error should remain
+   visible. Repair the file and choose **Restart**. Check that the error
+   clears and the PID changes. Stop, start and quit the menu. GET should
+   still work.
 4. Reopen the menu. Change the share on the external server and verify it
    with GET. Check that Start, Stop, Restart and profile selection are
    disabled. Close the menu and stop the test server separately. Repeat
