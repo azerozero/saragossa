@@ -59,13 +59,18 @@ Qwen ChatML, Gemma 4 and Flint have independent preamble renderers. Other
 templates skip persistence in shared mode. The model's length ceiling always
 applies to the full prompt. Before a split, the K/V guard counts all rows
 outside the usable RAM prefix, including the private suffix. For example,
-65,536 resident tokens followed by 300 new ones require 300 rows. A cold
-request requires all 65,836 rows. An SSD read also needs memory to rebuild
-its state. AR keeps session-local RAM blocks and can extend a shorter block
-to publish the approved boundary before processing private rows. A single
-engine retains the decoder's longest compatible RAM prefix, including
-private turns. Only the approved boundary can reach disk. As in ordinary
-mode, the decoder RAM cache operates within one trust domain across sessions.
+65,536 resident tokens followed by 300 new ones require 300 rows if the
+prefix stays in place. A cold request requires all 65,836 rows. Metal
+checks the extension again while holding the buffer claims. If a reserve
+is exhausted or busy, a new full-attention buffer needs all 65,836 rows
+at the destination precision while the original is still live. The check
+excludes unused growth reserve, scratch and mirrors. An SSD read also needs
+memory to rebuild its state. AR keeps session-local RAM blocks and can
+extend a shorter block to publish the approved boundary before processing
+private rows. A single engine retains the decoder's longest compatible RAM
+prefix, including private turns. Only the approved boundary can reach disk.
+The decoder RAM cache operates within one trust domain across sessions,
+as it does in ordinary mode.
 
 MTP and DFlash skip sharing when resident extension is unavailable, including
 Gemma 4 and `SARAGOSSA_RUST_PREFILL_RESIDENT=0`. Shared committed MTP seeds
@@ -214,12 +219,14 @@ isolation across threads and restarts, greedy output, MTP history, DFlash
 captures and memory admission. The ignored Metal oracles compare 24 greedy
 ids in the decoder and 24 tokens of decoded text through the server's
 `complete` path. Both use a cold reference, two sessions and a restart,
-with 1,024 shared tokens and the decoder RAM cache disabled.
+with 1,024 shared tokens and the decoder RAM cache disabled. A third Metal
+test enables that cache and checks admission with competing RAM entries,
+the per-op break-even rule and a prefix that outgrows its reserve.
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \
   nice -n 10 env CARGO_BUILD_JOBS=2 cargo test --features metal,devtools \
-  --lib --bin saragossa shared_ssd_metal_mtp -- --ignored --test-threads=1
+  --lib --bin saragossa shared_ssd_metal -- --ignored --test-threads=1
 python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \
   nice -n 10 env CARGO_BUILD_JOBS=2 cargo build --release --bin saragossa
 python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \

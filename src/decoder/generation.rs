@@ -3419,8 +3419,10 @@ impl CausalDecoder {
 
     /// Checks the new K/V rows before extending a RAM hit or loading a split
     /// prompt. The process footprint already includes the resident rows. Each
-    /// resident Metal extension checks for additional copies under its actual
-    /// buffer claims, including extensions from serve's session blocks.
+    /// resident Metal extension checks for additional copies, including those
+    /// from serve's session blocks. In-place reuse needs one matching view per
+    /// buffer from offset zero and a claim on the spare capacity
+    /// (`src/decoder/kv_rows.rs:277–288`, `src/metal_backend/prefill/resident.rs:201–243`).
     ///
     /// # Errors
     /// Rejects an allocation above the remaining memory budget.

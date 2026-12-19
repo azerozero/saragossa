@@ -25,8 +25,15 @@ same review. The existing goldens and their tolerances stay frozen.
   token IDs must match the request exactly. Private extensions stay out of
   the shared snapshot even when a shorter RAM block seeds publication.
 - **SSD-2 — admission**. The model ceiling covers the entire request. The
-  K/V guard counts the prompt rows still to allocate after compatible RAM
-  reuse, including private rows and any DFlash to MTP continuation. Published
+  K/V guard counts all rows beyond the usable RAM hit, including private
+  rows and any DFlash to MTP continuation. Before allocating extension K/V,
+  Metal holds the in-place claims and checks the combined cost across layers.
+  Skipping the copy requires one matching view per buffer from offset zero
+  and a claim on enough spare capacity (`src/decoder/kv_rows.rs:277–288`,
+  `src/metal_backend/prefill/resident.rs:201–243`, allocation check at
+  line 744, copy bypass at line 891).
+  A copied layer includes the live prefix and suffix at the destination
+  precision, bounded by the buffer capacity for sliding sinks. Published
   entries share one disk budget across engines.
 - **SSD-3 — replay**. For the same greedy request, cross-session and
   post-restart reuse must preserve cold output. Only a compatible snapshot
