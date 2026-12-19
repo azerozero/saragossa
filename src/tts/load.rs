@@ -493,7 +493,7 @@ fn load_generation_config(path: &Path) -> Result<Option<super::config::TtsGenera
         Err(InferError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             static WARN_MISSING: std::sync::Once = std::sync::Once::new();
             WARN_MISSING.call_once(|| {
-                eprintln!("saragossa TTS: generation_config.json missing; falling back to the historical greedy generation");
+                stderrln!("saragossa TTS: generation_config.json missing; falling back to the historical greedy generation");
             });
             return Ok(None);
         }

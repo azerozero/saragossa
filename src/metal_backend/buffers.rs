@@ -184,7 +184,7 @@ impl MetalExecutor {
                 Ok(weights) => Some(weights),
                 Err(InferError::Dimension(error)) => {
                     if crate::runtime_flags::trace_resident_enabled() {
-                        eprintln!("linear-attn resident full concat: fallback ({error})");
+                        stderrln!("linear-attn resident full concat: fallback ({error})");
                     }
                     None
                 }
@@ -1005,7 +1005,7 @@ impl MetalExecutor {
             MTLResourceOptions::StorageModeShared,
         )?;
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
-            eprintln!(
+            stderrln!(
                 "uncached_alloc label={label} len={len} element=f32 bytes={}",
                 buffer.length()
             );
@@ -1029,7 +1029,7 @@ impl MetalExecutor {
             MTLResourceOptions::StorageModeShared,
         )?;
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
-            eprintln!(
+            stderrln!(
                 "uncached_alloc label={label} len={len} element=bf16 bytes={}",
                 buffer.length()
             );
@@ -1054,7 +1054,7 @@ impl MetalExecutor {
             MTLResourceOptions::StorageModeShared,
         )?;
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
-            eprintln!(
+            stderrln!(
                 "uncached_alloc label={label} len={len} element=u32 bytes={}",
                 buffer.length()
             );
@@ -1159,7 +1159,7 @@ impl MetalExecutor {
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
             // One line per fresh allocation (never per hit): this is what
             // lets us break down the footprint of a long prefill per buffer.
-            eprintln!(
+            stderrln!(
                 "scratch_alloc label={label} len={len} element={element:?} bytes={} total_bytes={} entries={}",
                 buffer.length(),
                 buffers.total_bytes,
@@ -1265,7 +1265,7 @@ impl MetalExecutor {
         }
 
         if crate::runtime_flags::trace_gpu_alloc_enabled() {
-            eprintln!(
+            stderrln!(
                 "scratch_cache_trim namespace={namespace} cap_bytes={cap_bytes} \
                  before_entries={before_entries} before_bytes={before_bytes} \
                  volatile_entries={volatile_entries} evicted_entries={evicted_entries} \
@@ -1302,7 +1302,7 @@ impl Drop for ScratchBufferScope<'_> {
             .executor
             .release_scratch_namespace(self.namespace, self.engine)
         {
-            eprintln!(
+            stderrln!(
                 "scratch_cache_trim namespace={} error={error}",
                 self.namespace
             );
@@ -1333,7 +1333,7 @@ fn trace_linear_attn_pair(label: &str, pair: &MetalLinearAttnResidentPairWeights
             return;
         }
     }
-    eprintln!("{message}");
+    stderrln!("{message}");
 }
 
 fn trace_moe_shared_weights(weights: &MetalMoeSharedWeights) {
@@ -1356,7 +1356,7 @@ fn trace_moe_shared_weights(weights: &MetalMoeSharedWeights) {
             return;
         }
     }
-    eprintln!("{message}");
+    stderrln!("{message}");
 }
 
 fn describe_stacked_affine_buffers(weight: &StackedAffineBuffers) -> String {

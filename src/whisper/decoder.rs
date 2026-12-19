@@ -241,7 +241,7 @@ impl WhisperDecoder {
                     }
                 };
                 if crate::runtime_flags::env_var_os("SARAGOSSA_STT_TIMING").is_some() {
-                    eprintln!("[dec] kv cross: {} us", t_kv.elapsed().as_micros());
+                    stderrln!("[dec] kv cross: {} us", t_kv.elapsed().as_micros());
                 }
                 Some(ResidentDecode { metal, dec, kv })
             }
@@ -827,7 +827,7 @@ impl WhisperModel {
         let t_enc = std::time::Instant::now();
         let audio_features = self.encoder.encode_samples(samples, runtime)?;
         if timing {
-            eprintln!("[stt] encode: {} ms", t_enc.elapsed().as_millis());
+            stderrln!("[stt] encode: {} ms", t_enc.elapsed().as_millis());
         }
         Ok(audio_features)
     }
@@ -1008,7 +1008,7 @@ impl WhisperModel {
             }
         };
         if timing {
-            eprintln!(
+            stderrln!(
                 "[stt] decode: {} ms ({} tokens)",
                 t_dec.elapsed().as_millis(),
                 generated.len()

@@ -650,7 +650,7 @@ impl MetalExecutor {
             && kv_bf16_readable
             && bf16_min_rows.is_some_and(|min_rows| spec.seq >= min_rows);
         if trace_prefill_enabled() {
-            eprintln!(
+            stderrln!(
                 "prefill layout rows={rows} chunk_rows={chunk_rows} chunks={chunk_count} kv_bf16_store={bf16_store}"
             );
         }
@@ -1364,7 +1364,7 @@ impl MetalExecutor {
             ensure_completed(command_buffer.status())?;
             if let Some(timing) = kernel_timing.as_ref() {
                 if let Err(error) = timing.dump_report() {
-                    eprintln!("gpu_timestamps report_error={error}");
+                    stderrln!("gpu_timestamps report_error={error}");
                 }
             }
             wait_started.map(|started| started.elapsed())
@@ -1560,7 +1560,7 @@ impl MetalExecutor {
             section_profile.add("readback", started.elapsed().as_micros(), 0);
         }
         if let Some(total_started) = total_started {
-            eprintln!(
+            stderrln!(
                 "prefill_resident profile encode_us={} wait_us={} read_us={} total_us={}",
                 encode_elapsed.map_or(0, |elapsed| elapsed.as_micros()),
                 wait_elapsed.map_or(0, |elapsed| elapsed.as_micros()),
@@ -1571,7 +1571,7 @@ impl MetalExecutor {
         if let Some(profile_total_started) = profile_total_started {
             let conversion_shapes = take_prefill_f32_to_bf16_shapes();
             self.profile_f32_to_bf16_conversions(&mut section_profile, &conversion_shapes)?;
-            eprintln!(
+            stderrln!(
                 "prefill_section_run seq={} layers={} total_wall_us={}",
                 spec.seq,
                 layers.len(),

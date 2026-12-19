@@ -677,7 +677,7 @@ impl RowsKernels {
         }
         let nax = RowsNax::compile(&self.device, head_dim, self.tree)?;
         if nax.is_none() {
-            eprintln!("row-wise NAX attention d{head_dim} unavailable: 2-pass fallback");
+            stderrln!("row-wise NAX attention d{head_dim} unavailable: 2-pass fallback");
         }
         Ok(cell.get_or_init(|| nax).as_ref())
     }

@@ -103,7 +103,7 @@ pub fn router() -> Option<&'static EmbedRouter> {
             let dir = crate::runtime_flags::spec_route_embed_dir()?;
             EmbedRouter::load(&dir)
                 .map_err(|error| {
-                    eprintln!("embedding routing disabled ({}): {error}", dir.display());
+                    stderrln!("embedding routing disabled ({}): {error}", dir.display());
                 })
                 .ok()
         })

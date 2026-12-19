@@ -510,7 +510,7 @@ impl LinearAttention {
                 Ok(output) => return Ok(output),
                 Err(error) => {
                     if trace_linear_attn_enabled() {
-                        eprintln!("linear-attn resident batch gpu fallback: {error}");
+                        stderrln!("linear-attn resident batch gpu fallback: {error}");
                     }
                 }
             }
@@ -572,7 +572,7 @@ impl LinearAttention {
                     Err(error) => {
                         cache.metal = None;
                         if trace_linear_attn_enabled() {
-                            eprintln!("linear-attn resident gpu fallback: {error}");
+                            stderrln!("linear-attn resident gpu fallback: {error}");
                         }
                     }
                 }
@@ -708,7 +708,7 @@ impl LinearAttention {
                 Ok([qkv, z, b, a]) => return Ok((qkv, z, b, a)),
                 Err(error) => {
                     if trace_linear_attn_enabled() {
-                        eprintln!("linear-attn project4 gpu fallback: {error}");
+                        stderrln!("linear-attn project4 gpu fallback: {error}");
                     }
                 }
             }

@@ -48,7 +48,7 @@ impl TtsModel {
             |ctx| ctx.mode.label(),
         );
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: start mode={mode} requested_max_frames={requested_max_frames} effective_max_frames={effective_max_frames} hard_cap={CLONE_GENERATION_HARD_CAP} temp={} top_k={} top_p={} rep_penalty={} seed={}",
                 params.temperature,
                 params.top_k,
@@ -62,7 +62,7 @@ impl TtsModel {
         let prepared = self.prepare_inputs(text)?;
         if trace {
             let ref_frames = self.clone_ctx.as_ref().map_or(0, |ctx| ctx.ref_codes.len());
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: prepared input_rows={} trailing_rows={} ref_frames={} elapsed_ms={}",
                 prepared.input.shape()[0],
                 prepared.trailing.shape()[0],
@@ -86,7 +86,7 @@ impl TtsModel {
 
         let hidden = self.hidden_dim()?;
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: prefill start hidden={hidden} groups={n_groups} eos={eos} vocab={vocab} suppress_start={suppress_start}"
             );
         }
@@ -94,7 +94,7 @@ impl TtsModel {
         let (mut talker_cache, mut final_state) = self.prefill_talker(&prepared.input)?;
         super::memory::checkpoint("prefill", &[("kv_cpu", talker_cache.estimated_cpu_bytes())]);
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: prefill done elapsed_ms={}",
                 prefill_started.elapsed().as_millis()
             );
@@ -104,7 +104,7 @@ impl TtsModel {
             .setup_resident_decode_from_prefill(&mut talker_cache, effective_max_frames)?;
         let talker_fused = talker_resident && self.enable_talker_fused_layers(&mut talker_cache)?;
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: talker resident={talker_resident} fused={talker_fused}"
             );
         }
@@ -121,7 +121,7 @@ impl TtsModel {
         self.talker.trace_tts_memory("talker_buffers");
         self.code_predictor.trace_tts_memory("cp_buffers");
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: cp resident={}",
                 cp_resident_cache.is_some()
             );
@@ -136,7 +136,7 @@ impl TtsModel {
             _ => None,
         };
         if trace {
-            eprintln!("qwen3-tts rust diag: cp fused={}", cp_fused.is_some());
+            stderrln!("qwen3-tts rust diag: cp fused={}", cp_fused.is_some());
         }
 
         let mut stop_reason = TtsStopReason::Cap;
@@ -169,12 +169,12 @@ impl TtsModel {
                 )
             })?;
             if trace {
-                eprintln!("qwen3-tts rust diag: frame={step} cb0={tok0}");
+                stderrln!("qwen3-tts rust diag: frame={step} cb0={tok0}");
             }
             if tok0 == eos {
                 stop_reason = TtsStopReason::Eos;
                 if trace {
-                    eprintln!(
+                    stderrln!(
                         "qwen3-tts rust diag: eos frame={step} generated_frames={}",
                         generated.len()
                     );
@@ -239,7 +239,7 @@ impl TtsModel {
                 let last = generated
                     .last()
                     .ok_or_else(|| InferError::Dimension("frame TTS manquante".to_string()))?;
-                eprintln!(
+                stderrln!(
                     "qwen3-tts rust diag: frame={step} done generated_frames={} trailing_idx={} codes={last:?}",
                     generated.len(),
                     trailing_idx
@@ -247,7 +247,7 @@ impl TtsModel {
             }
             if repeat_frame_stop_tripped(repeat_run, repeat_stop) {
                 stop_reason = TtsStopReason::Repeat;
-                eprintln!(
+                stderrln!(
                     "qwen3-tts rust diag: stop repeat_frame run={repeat_run} threshold={repeat_stop} generated_frames={}",
                     generated.len()
                 );
@@ -255,7 +255,7 @@ impl TtsModel {
             }
         }
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: stop generated_frames={} reached_cap={} reason={} requested_max_frames={} effective_max_frames={effective_max_frames}",
                 generated.len(),
                 stop_reason == TtsStopReason::Cap,
@@ -543,7 +543,7 @@ impl TtsModel {
             .map_or("voicedesign", |ctx| ctx.mode.label());
         let effective_max_frames = self.greedy_frame_cap(max_frames);
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: start mode={mode} requested_max_frames={max_frames} effective_max_frames={effective_max_frames} hard_cap={CLONE_GENERATION_HARD_CAP}"
             );
         }
@@ -552,7 +552,7 @@ impl TtsModel {
         let prepared = self.prepare_inputs(text)?;
         if trace {
             let ref_frames = self.clone_ctx.as_ref().map_or(0, |ctx| ctx.ref_codes.len());
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: prepared input_rows={} trailing_rows={} ref_frames={} elapsed_ms={}",
                 prepared.input.shape()[0],
                 prepared.trailing.shape()[0],
@@ -576,7 +576,7 @@ impl TtsModel {
 
         let hidden = self.hidden_dim()?;
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: prefill start hidden={hidden} groups={n_groups} eos={eos} vocab={vocab} suppress_start={suppress_start}"
             );
         }
@@ -584,7 +584,7 @@ impl TtsModel {
         let (mut talker_cache, mut final_state) = self.prefill_talker(&prepared.input)?;
         super::memory::checkpoint("prefill", &[("kv_cpu", talker_cache.estimated_cpu_bytes())]);
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: prefill done elapsed_ms={}",
                 prefill_started.elapsed().as_millis()
             );
@@ -597,7 +597,7 @@ impl TtsModel {
             .setup_resident_decode_from_prefill(&mut talker_cache, effective_max_frames)?;
         let talker_fused = talker_resident && self.enable_talker_fused_layers(&mut talker_cache)?;
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: talker resident={talker_resident} fused={talker_fused}"
             );
         }
@@ -616,7 +616,7 @@ impl TtsModel {
         self.talker.trace_tts_memory("talker_buffers");
         self.code_predictor.trace_tts_memory("cp_buffers");
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: cp resident={}",
                 cp_resident_cache.is_some()
             );
@@ -638,12 +638,12 @@ impl TtsModel {
                 self.talker_cb0(&final_state, suppress_start, eos, &suppress)
             })?;
             if trace {
-                eprintln!("qwen3-tts rust diag: frame={step} cb0={tok0}");
+                stderrln!("qwen3-tts rust diag: frame={step} cb0={tok0}");
             }
             if tok0 == eos {
                 stop_reason = TtsStopReason::Eos;
                 if trace {
-                    eprintln!(
+                    stderrln!(
                         "qwen3-tts rust diag: eos frame={step} generated_frames={}",
                         generated.len()
                     );
@@ -702,7 +702,7 @@ impl TtsModel {
                 let last = generated
                     .last()
                     .ok_or_else(|| InferError::Dimension("frame TTS manquante".to_string()))?;
-                eprintln!(
+                stderrln!(
                     "qwen3-tts rust diag: frame={step} done generated_frames={} trailing_idx={} codes={last:?}",
                     generated.len(),
                     trailing_idx
@@ -710,7 +710,7 @@ impl TtsModel {
             }
             if repeat_frame_stop_tripped(repeat_run, repeat_stop) {
                 stop_reason = TtsStopReason::Repeat;
-                eprintln!(
+                stderrln!(
                     "qwen3-tts rust diag: stop repeat_frame run={repeat_run} threshold={repeat_stop} generated_frames={}",
                     generated.len()
                 );
@@ -718,7 +718,7 @@ impl TtsModel {
             }
         }
         if trace {
-            eprintln!(
+            stderrln!(
                 "qwen3-tts rust diag: stop generated_frames={} reached_cap={} reason={} requested_max_frames={} effective_max_frames={effective_max_frames}",
                 generated.len(),
                 stop_reason == TtsStopReason::Cap,

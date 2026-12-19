@@ -1148,7 +1148,7 @@ fn trace_moe_stack_resolution(
         .layer_index
         .map_or_else(|| "na".to_string(), |index| index.to_string());
     let cache = if cache_hit { "hit" } else { "miss" };
-    eprintln!(
+    stderrln!(
         "moe_drop_trace phase={} layer={layer} cache={cache} expert_ids=0..{} \
          weight_ids={:?} \
          gate_packed_ptr={:p} gate_packed_bytes={} \

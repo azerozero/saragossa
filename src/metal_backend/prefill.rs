@@ -355,11 +355,11 @@ impl PrefillSectionProfile {
             } else {
                 0.0
             };
-            eprintln!(
+            stderrln!(
                 "prefill_section label={label} count={count} encode_us={encode_us} wait_us={wait_us} total_us={section_total_us} pct={pct:.1}"
             );
         }
-        eprintln!("prefill_section_total total_us={total_us}");
+        stderrln!("prefill_section_total total_us={total_us}");
     }
 }
 

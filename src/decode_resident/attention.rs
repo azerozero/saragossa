@@ -66,11 +66,11 @@ impl DecodeResidentState {
             // go unnoticed outside the trace.
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                eprintln!("SARAGOSSA_RUST_KV_QUANT ignored ({reason}): resident KV in bf16");
+                stderrln!("SARAGOSSA_RUST_KV_QUANT ignored ({reason}): resident KV in bf16");
             });
         }
         if crate::runtime_flags::trace_resident_enabled() {
-            eprintln!(
+            stderrln!(
                 "resident full-attn kv format={format:?} (kv_bf16={kv_bf16}, requested {requested:?}{})",
                 refusal.map_or(String::new(), |reason| format!(", fallback: {reason}"))
             );
@@ -742,7 +742,7 @@ impl FullAttentionMetalState {
         if crate::runtime_flags::kv_quant_format().is_quantized() {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
-                eprintln!("SARAGOSSA_RUST_KV_QUANT ignored (sink layers): resident KV dense");
+                stderrln!("SARAGOSSA_RUST_KV_QUANT ignored (sink layers): resident KV dense");
             });
         }
         self.sinks = Some(AttentionSinks {
