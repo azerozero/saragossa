@@ -56,12 +56,16 @@ messages are excluded. The normal content, model and mode checks still
 apply. No client-supplied token count or marker is trusted.
 
 Qwen ChatML, Gemma 4 and Flint have independent preamble renderers. Other
-templates skip persistence in shared mode. The K/V memory check covers the
-entire prompt before a split, including the private suffix. AR keeps
-session-local RAM blocks. A single engine retains the decoder's longest
-matching RAM prefix, including private turns. Only the approved boundary
-can reach disk. As in ordinary mode, the decoder RAM cache operates within
-one trust domain across sessions.
+templates skip persistence in shared mode. The model's length ceiling always
+applies to the full prompt. Before a split, the K/V guard counts all rows
+outside the usable RAM prefix, including the private suffix. For example,
+65,536 resident tokens followed by 300 new ones require 300 rows. A cold
+request requires all 65,836 rows. An SSD read also needs memory to rebuild
+its state. AR keeps session-local RAM blocks and can extend a shorter block
+to publish the approved boundary before processing private rows. A single
+engine retains the decoder's longest compatible RAM prefix, including
+private turns. Only the approved boundary can reach disk. As in ordinary
+mode, the decoder RAM cache operates within one trust domain across sessions.
 
 MTP and DFlash skip sharing when resident extension is unavailable, including
 Gemma 4 and `SARAGOSSA_RUST_PREFILL_RESIDENT=0`. Shared committed MTP seeds
@@ -74,8 +78,11 @@ persistence of full prompts and blocks.
 
 All engines use one index, one writer and one disk budget. Each successful
 read builds independent state. A busy index falls back to prefill. The
-writer and reader use a separate SSD memory guard with one engine. A read
-reserves the serialized size until the state has been rebuilt. With multiple
+writer and reader use a separate SSD memory guard with one engine. Earlier
+single-engine builds checked the disk budget on read without reserving RAM.
+Reads now reserve **1× the serialized size** until reconstruction finishes.
+Under memory pressure this can defer a read that previously went ahead.
+The reservation is released before returning the state. With multiple
 engines, both use the engines' common guard and reads reserve twice the
 serialized size to cover overlapping copies. Readers pin their entries
 without holding the index lock during reconstruction. A refused
@@ -202,15 +209,17 @@ Metal buffers are rebuilt by the existing snapshot reader.
 
 ### Shared prefixes
 
-The CPU oracles exercise authorization, isolation across threads and restarts,
-greedy output, MTP history, DFlash captures and memory refusal. The ignored
-Metal oracle compares 24 greedy ids to cold generation across two sessions
-and a restart, with 1,024 shared tokens and the decoder RAM cache disabled.
+The CPU oracles exercise authorization, block rounding, publication and eviction,
+isolation across threads and restarts, greedy output, MTP history, DFlash
+captures and memory admission. The ignored Metal oracles compare 24 greedy
+ids in the decoder and 24 tokens of decoded text through the server's
+`complete` path. Both use a cold reference, two sessions and a restart,
+with 1,024 shared tokens and the decoder RAM cache disabled.
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \
-  nice -n 10 env CARGO_BUILD_JOBS=2 cargo test --all-features --lib \
-  shared_ssd_metal_mtp_matches_cold_after_restart -- --ignored --nocapture
+  nice -n 10 env CARGO_BUILD_JOBS=2 cargo test --features metal,devtools \
+  --lib --bin saragossa shared_ssd_metal_mtp -- --ignored --test-threads=1
 python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \
   nice -n 10 env CARGO_BUILD_JOBS=2 cargo build --release --bin saragossa
 python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \

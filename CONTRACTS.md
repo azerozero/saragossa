@@ -17,6 +17,22 @@ same review. The existing goldens and their tolerances stay frozen.
   goldens and drift criteria. A successful compilation does not demonstrate
   numerical parity.
 
+## Shared SSD prefix cache
+
+- **SSD-1 — isolation**. Sharing requires explicit opt-in. Within the server's
+  tenant and namespace, only complete blocks of the independently tokenized
+  leading system messages and active tool declarations may reach disk. The
+  token IDs must match the request exactly. Private extensions stay out of
+  the shared snapshot even when a shorter RAM block seeds publication.
+- **SSD-2 — admission**. The model ceiling covers the entire request. The
+  K/V guard counts the prompt rows still to allocate after compatible RAM
+  reuse, including private rows and any DFlash to MTP continuation. Published
+  entries share one disk budget across engines.
+- **SSD-3 — replay**. For the same greedy request, cross-session and
+  post-restart reuse must preserve cold output. Only a compatible snapshot
+  may count as a hit. Unavailable resident extension disables MTP and
+  DFlash sharing.
+
 ## Whisper speech recognition
 
 - **STT-1 — coverage**: `WhisperModel::transcribe` processes all 16 kHz mono
