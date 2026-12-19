@@ -22,7 +22,7 @@ use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
     commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer, LinearAttentionMetalState,
-    LinearAttentionStepSpec, LinearAttnResidentDims, MetalExecutor,
+    LinearAttentionStepSpec, LinearAttnResidentDims, MetalExecutor, ScratchPool,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
@@ -291,6 +291,8 @@ pub(crate) struct FlashNextSession {
     index: Buffer,
     capture: Buffer,
     dflash_taps: Option<DFlashTapCapture>,
+    /// Keep one high-water mark per row role across chunks and session resets.
+    prefill_scratch: ScratchPool,
     hc_scratch: HcScratch,
     ple_scratch: PleScratch,
     qsa_scratch: QsaScratch,
@@ -679,6 +681,7 @@ impl FlashNextSession {
                 .new_buffer(4, MTLResourceOptions::StorageModeShared),
             capture: zeros(&executor, c.layer_kinds.len() * width),
             dflash_taps: None,
+            prefill_scratch: ScratchPool::default(),
             hc_scratch: HcScratch {
                 normed: zeros(&executor, width),
                 low: zeros(&executor, c.hc_lowrank),

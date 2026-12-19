@@ -556,6 +556,7 @@ impl MetalExecutor {
                 in_dim,
                 &weights,
                 top_k,
+                None,
             )?;
             encoder_guard.end();
             commit_and_wait(command_buffer)?;

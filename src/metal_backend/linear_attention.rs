@@ -2795,6 +2795,7 @@ impl MetalExecutor {
         captures: Option<&[LinearAttentionMetalState]>,
         spec: LinearAttentionStepSpec,
         dims: LinearAttnResidentDims,
+        pool: Option<&mut ScratchPool>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         if rows == 0 {
@@ -2862,18 +2863,22 @@ impl MetalExecutor {
             value_dim,
             key_dim,
         } = dims;
+        let mut scratch = RowScratch {
+            executor: self,
+            pool,
+        };
         enum PairOutput {
             // `offset`: byte offset of the pair within the row (non-zero
             // only for beta/gate read from the full projection).
             Concat {
-                buffer: Buffer,
+                buffer: RowBuffer,
                 stride: usize,
                 offset: u64,
             },
             Split {
-                first: Buffer,
+                first: RowBuffer,
                 first_stride: usize,
-                second: Buffer,
+                second: RowBuffer,
                 second_stride: usize,
             },
         }
@@ -2926,10 +2931,7 @@ impl MetalExecutor {
             self.private_f32_buffer(spec.num_value_heads, "linear_attn_rows_decay")?;
         let y_buffer = self.private_f32_buffer(value_dim, "linear_attn_rows_y")?;
         let gated_row_buffer = self.private_f32_buffer(value_dim, "linear_attn_rows_gated_row")?;
-        let gated_batch_buffer = self.private_f32_buffer(
-            checked_len(rows, value_dim, "linear-attn rows gated")?,
-            "linear_attn_rows_gated",
-        )?;
+        let gated_batch_buffer = scratch.f32([rows, value_dim], "linear_attn_rows_gated")?;
 
         let qkv_z_concat_len = conv_dim
             .checked_add(value_dim)
@@ -2965,10 +2967,7 @@ impl MetalExecutor {
                     .ok_or_else(|| {
                         InferError::Dimension("linear-attn full in_proj overflows".to_string())
                     })?;
-                let buffer = self.private_f32_buffer(
-                    checked_len(rows, stride, "linear-attn rows in_proj complet")?,
-                    "linear_attn_rows_in_proj_full",
-                )?;
+                let buffer = scratch.f32([rows, stride], "linear_attn_rows_in_proj_full")?;
                 let projected = self.encode_prefill_projection_buffers(
                     encoder,
                     matmul_input,
@@ -2987,19 +2986,18 @@ impl MetalExecutor {
             }
             None => None,
         };
+        // Both views of a full projection borrow its capacity for the entire
+        // scan. Only the Metal handles are cloned, the lease stays here.
         let qkv_z = if let Some((buffer, stride)) = &full_projection {
             PairOutput::Concat {
-                buffer: buffer.clone(),
+                buffer: RowBuffer::Handle(Buffer::clone(buffer)),
                 stride: *stride,
                 offset: 0,
             }
         } else {
             match &weights.qkv_z {
                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
-                    let buffer = self.private_f32_buffer(
-                        checked_len(rows, qkv_z_concat_len, "linear-attn rows qkv+z")?,
-                        "linear_attn_rows_qkv_z",
-                    )?;
+                    let buffer = scratch.f32([rows, qkv_z_concat_len], "linear_attn_rows_qkv_z")?;
                     self.encode_prefill_projection_buffers(
                         encoder,
                         matmul_input,
@@ -3016,14 +3014,8 @@ impl MetalExecutor {
                     }
                 }
                 MetalLinearAttnResidentPairWeights::Split { first, second } => {
-                    let qkv_buffer = self.private_f32_buffer(
-                        checked_len(rows, conv_dim, "linear-attn rows qkv")?,
-                        "linear_attn_rows_qkv",
-                    )?;
-                    let z_buffer = self.private_f32_buffer(
-                        checked_len(rows, value_dim, "linear-attn rows z")?,
-                        "linear_attn_rows_z",
-                    )?;
+                    let qkv_buffer = scratch.f32([rows, conv_dim], "linear_attn_rows_qkv")?;
+                    let z_buffer = scratch.f32([rows, value_dim], "linear_attn_rows_z")?;
                     self.encode_prefill_projection_buffers(
                         encoder,
                         matmul_input,
@@ -3054,15 +3046,15 @@ impl MetalExecutor {
 
         let beta_gate = if let Some((buffer, stride)) = &full_projection {
             PairOutput::Concat {
-                buffer: buffer.clone(),
+                buffer: RowBuffer::Handle(Buffer::clone(buffer)),
                 stride: *stride,
                 offset: byte_offset_f32(qkv_z_concat_len, "linear-attn rows beta offset")?,
             }
         } else {
             match &weights.beta_gate {
                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
-                    let buffer = self.private_f32_buffer(
-                        checked_len(rows, beta_gate_concat_len, "linear-attn rows beta+gate")?,
+                    let buffer = scratch.f32(
+                        [rows, beta_gate_concat_len],
                         "linear_attn_rows_beta_gate_input",
                     )?;
                     self.encode_matmul_weight_buffers(
@@ -3081,14 +3073,10 @@ impl MetalExecutor {
                     }
                 }
                 MetalLinearAttnResidentPairWeights::Split { first, second } => {
-                    let beta_input_buffer = self.private_f32_buffer(
-                        checked_len(rows, spec.num_value_heads, "linear-attn rows beta input")?,
-                        "linear_attn_rows_beta_input",
-                    )?;
-                    let gate_input_buffer = self.private_f32_buffer(
-                        checked_len(rows, spec.num_value_heads, "linear-attn rows gate input")?,
-                        "linear_attn_rows_gate_input",
-                    )?;
+                    let beta_input_buffer =
+                        scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_beta_input")?;
+                    let gate_input_buffer =
+                        scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_gate_input")?;
                     self.encode_matmul_weight_buffers(
                         encoder,
                         matmul_input,
@@ -3178,30 +3166,14 @@ impl MetalExecutor {
                     },
                 ),
             };
-            let conv_out_rows = self.private_f32_buffer(
-                checked_len(rows, conv_dim, "linear-attn rows conv_out")?,
-                "linear_attn_rows_conv_out_batch",
-            )?;
-            let q_norm_rows = self.private_f32_buffer(
-                checked_len(rows, key_dim, "linear-attn rows q_norm")?,
-                "linear_attn_rows_q_norm_batch",
-            )?;
-            let k_norm_rows = self.private_f32_buffer(
-                checked_len(rows, key_dim, "linear-attn rows k_norm")?,
-                "linear_attn_rows_k_norm_batch",
-            )?;
-            let beta_rows = self.private_f32_buffer(
-                checked_len(rows, spec.num_value_heads, "linear-attn rows beta")?,
-                "linear_attn_rows_beta_batch",
-            )?;
-            let decay_rows = self.private_f32_buffer(
-                checked_len(rows, spec.num_value_heads, "linear-attn rows decay")?,
-                "linear_attn_rows_decay_batch",
-            )?;
-            let y_rows = self.private_f32_buffer(
-                checked_len(rows, value_dim, "linear-attn rows y")?,
-                "linear_attn_rows_y_batch",
-            )?;
+            let conv_out_rows = scratch.f32([rows, conv_dim], "linear_attn_rows_conv_out_batch")?;
+            let q_norm_rows = scratch.f32([rows, key_dim], "linear_attn_rows_q_norm_batch")?;
+            let k_norm_rows = scratch.f32([rows, key_dim], "linear_attn_rows_k_norm_batch")?;
+            let beta_rows =
+                scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_beta_batch")?;
+            let decay_rows =
+                scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_decay_batch")?;
+            let y_rows = scratch.f32([rows, value_dim], "linear_attn_rows_y_batch")?;
             if let (Some((captures, data)), Some(tree)) = (&tree_captures, &tree) {
                 #[cfg(feature = "devtools")]
                 let encoder =
