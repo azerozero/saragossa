@@ -4,6 +4,8 @@ use super::*;
 use saragossa::decoder::PrefixDiskSession;
 
 #[cfg(test)]
+mod mtp_tests;
+#[cfg(test)]
 mod tests;
 
 impl LoadedModel {
