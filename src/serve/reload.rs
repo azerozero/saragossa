@@ -1,4 +1,5 @@
-//! SIGHUP reloads a profile. Without one it drains the server unless ignored at launch.
+//! SIGHUP reloads the profile or model registry. With neither source it
+//! drains the server unless ignored at launch.
 //!
 //! Hot: `serve.read_timeout_secs` (new connections), `serve.max_tokens_cap`
 //! (next request), `serve.idle_unload_secs` (next idle wait of the engine),
@@ -183,15 +184,15 @@ fn readable_dir(path: &Path) -> std::io::Result<()> {
 /// New profile, changed keys, ids of removed and added models.
 type Reloaded = (Profile, Vec<&'static str>, (Vec<String>, Vec<String>));
 
-/// Re-reads the profile and publishes the hot keys; an error means nothing changed.
+/// Re-reads the optional profile and registry before publishing any changes.
 fn reload(
-    source: &str,
+    source: Option<&str>,
     sets: &[String],
     cli: &[String],
     current: &Profile,
     current_models: &[ServeModelConfig],
 ) -> Result<Reloaded, String> {
-    let next = Resolved::resolve(Some(source), sets)
+    let next = Resolved::resolve(source, sets)
         .map_err(|e| e.to_string())?
         .profile;
     let changed = current.changed_keys(&next);
@@ -282,7 +283,7 @@ static RAISED: AtomicU64 = AtomicU64::new(0);
 static DRAIN_ON_HANGUP: AtomicBool = AtomicBool::new(false);
 
 /// A shutdown request stays latched so the relay can see it even before
-/// the signal thread wakes up. Profile reloads still consume their bit.
+/// the signal thread wakes up. Reloads still consume their bit.
 #[cfg(unix)]
 pub(super) fn hangup_pending() -> bool {
     DRAIN_ON_HANGUP.load(Ordering::Relaxed)
@@ -331,23 +332,30 @@ fn ignores_sighup() -> bool {
 /// A hangup can leave stderr attached to a dead terminal. Log best-effort
 /// so a failed write cannot stop the watcher or interrupt shutdown.
 #[cfg(unix)]
-pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>, profile: Profile) {
-    // A configured server explicitly uses SIGHUP for reloads, even under nohup.
-    if source.is_none() && ignores_sighup() {
+pub(super) fn watch(
+    source: Option<String>,
+    models_file: bool,
+    sets: Vec<String>,
+    cli: Vec<String>,
+    profile: Profile,
+) {
+    // Either source explicitly requests reloads, even under nohup.
+    let drain_on_hangup = source.is_none() && !models_file;
+    if drain_on_hangup && ignores_sighup() {
         return;
     }
-    DRAIN_ON_HANGUP.store(source.is_none(), Ordering::Relaxed);
+    DRAIN_ON_HANGUP.store(drain_on_hangup, Ordering::Relaxed);
     trap(libc::SIGHUP);
     std::thread::spawn(move || {
         let mut current = profile;
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let Some(source) = source.as_deref() else {
+            if drain_on_hangup {
                 if hangup_pending() {
-                    super::relay::hangup_and_exit();
+                    return super::relay::hangup_and_exit();
                 }
                 continue;
-            };
+            }
             if !take(libc::SIGHUP) {
                 continue;
             }
@@ -355,10 +363,10 @@ pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>,
                 serve_log!("saragossa serve: reload refused: launch in progress");
                 continue;
             };
-            match reload(source, &sets, &cli, &current, &models) {
+            match reload(source.as_deref(), &sets, &cli, &current, &models) {
                 Ok((next, changed, (removed, added))) => {
                     serve_log!(
-                        "saragossa serve: profile reloaded, changed keys {changed:?}, models removed {removed:?} added {added:?}"
+                        "saragossa serve: configuration reloaded, changed keys {changed:?}, models removed {removed:?} added {added:?}"
                     );
                     RELOAD_FAILED.store(false, Ordering::Relaxed);
                     current = next;
@@ -375,7 +383,7 @@ pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>,
 }
 
 #[cfg(not(unix))]
-pub(super) fn watch(_: Option<String>, _: Vec<String>, _: Vec<String>, _: Profile) {}
+pub(super) fn watch(_: Option<String>, _: bool, _: Vec<String>, _: Vec<String>, _: Profile) {}
 
 #[cfg(test)]
 mod tests {
@@ -405,7 +413,7 @@ mod tests {
         assert_eq!(max_tokens_cap(4096), 4096);
 
         write("[serve]\nqueue = 4\nmax_tokens_cap = 50\nread_timeout_secs = 7\n");
-        let (next, changed, _) = reload(&path, &[], &[], &current, &[]).expect("chaud");
+        let (next, changed, _) = reload(Some(&path), &[], &[], &current, &[]).expect("chaud");
         assert_eq!(changed, ["serve.read_timeout_secs", "serve.max_tokens_cap"]);
         assert_eq!(max_tokens_cap(4096), 50);
         assert_eq!(
@@ -414,12 +422,12 @@ mod tests {
         );
 
         write("[serve]\nqueue = 9\nmax_tokens_cap = 10\n");
-        let error = reload(&path, &[], &[], &next, &[]).expect_err("froid");
+        let error = reload(Some(&path), &[], &[], &next, &[]).expect_err("froid");
         assert!(error.contains("serve.queue"), "{error}");
         assert_eq!(max_tokens_cap(4096), 50, "refusal has no partial effect");
 
         write("[serve\n");
-        assert!(reload(&path, &[], &[], &next, &[]).is_err());
+        assert!(reload(Some(&path), &[], &[], &next, &[]).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -458,10 +466,10 @@ mod tests {
         let path = file.to_str().expect("utf8").to_string();
         let write = |text: &str| std::fs::write(&file, text).expect("write");
         write("[serve]\nidle_unload_secs = 60\n");
-        let (second, _, _) = reload(&path, &[], &[], &Profile::default(), &[]).expect("60");
+        let (second, _, _) = reload(Some(&path), &[], &[], &Profile::default(), &[]).expect("60");
         assert_eq!(idle_unload_secs(), 60);
         write("[serve]\n");
-        reload(&path, &[], &[], &second, &[]).expect("0");
+        reload(Some(&path), &[], &[], &second, &[]).expect("0");
         assert_eq!(idle_unload_secs(), 0, "60 then 0: the new profile wins");
     }
 
@@ -483,13 +491,13 @@ mod tests {
         let write = |text: &str| std::fs::write(&file, text).expect("write");
         let rate = || saragossa::decode_max_tokens_per_s().map(f64::round);
         write("[serve]\nmax_tok_s = 20.0\ngpu_share = 50\n");
-        let (first, _, _) = reload(&path, &[], &[], &Profile::default(), &[]).expect("1");
+        let (first, _, _) = reload(Some(&path), &[], &[], &Profile::default(), &[]).expect("1");
         assert_eq!((rate(), saragossa::gpu_share()), (Some(20.0), 50));
         write("[serve]\nmax_tok_s = 30.0\ngpu_share = 60\n");
-        let (second, _, _) = reload(&path, &[], &[], &first, &[]).expect("2");
+        let (second, _, _) = reload(Some(&path), &[], &[], &first, &[]).expect("2");
         assert_eq!((rate(), saragossa::gpu_share()), (Some(30.0), 60));
         write("[serve]\n");
-        let (third, _, _) = reload(&path, &[], &[], &second, &[]).expect("3");
+        let (third, _, _) = reload(Some(&path), &[], &[], &second, &[]).expect("3");
         assert_eq!(
             (rate(), saragossa::gpu_share()),
             (None, 100),
@@ -498,10 +506,10 @@ mod tests {
         // The CLI pins both, the environment pins max_tok_s.
         write("[serve]\nmax_tok_s = 30.0\ngpu_share = 60\n");
         let cli = ["--gpu-share", "40", "--max-tok-s", "10"].map(String::from);
-        reload(&path, &[], &cli, &third, &[]).expect("CLI");
+        reload(Some(&path), &[], &cli, &third, &[]).expect("CLI");
         assert_eq!((rate(), saragossa::gpu_share()), (Some(10.0), 40));
         super::super::args::with_env("SARAGOSSA_RUST_MAX_TOK_S", "15", || {
-            reload(&path, &[], &[], &third, &[]).expect("env");
+            reload(Some(&path), &[], &[], &third, &[]).expect("env");
         });
         assert_eq!(rate(), Some(15.0));
         let _ = std::fs::remove_dir_all(dir);
@@ -549,7 +557,7 @@ mod tests {
         )
         .unwrap();
         let error = reload(
-            file.to_str().expect("utf8"),
+            Some(file.to_str().expect("utf8")),
             &[],
             &[],
             &Profile::default(),
@@ -600,7 +608,7 @@ mod tests {
         );
         let current = Profile::parse("[serve]\nmax_tok_s = 20.0\n").unwrap();
         std::fs::write(&file, format!("[serve]\nmax_tok_s = 20.0\n{models}")).unwrap();
-        let path = file.to_str().expect("utf8");
+        let path = Some(file.to_str().expect("utf8"));
         let error = reload(path, &[], &[], &current, &[]).unwrap_err();
         assert!(
             error.contains("Qwen4") && error.contains("token-rate"),
@@ -652,7 +660,7 @@ mod tests {
             "RETI_RUST_IDLE_UNLOAD_SECS",
         ] {
             super::super::args::with_env(name, "7", || {
-                reload(&path, &[], &[], &Profile::default(), &[]).expect(name);
+                reload(Some(&path), &[], &[], &Profile::default(), &[]).expect(name);
             });
             assert_eq!(
                 idle_unload_secs(),
@@ -708,14 +716,15 @@ mod tests {
 
         // Atomic error: an unreadable path also blocks the valid addition.
         write(toml(&[("a", &a), ("c", &b), ("d", &dir.join("absent"))]));
-        let error = reload(&path, &[], &[], &current, &start).expect_err("refus");
+        let error = reload(Some(&path), &[], &[], &current, &start).expect_err("refus");
         assert!(error.contains("model d"), "{error}");
         assert!(take_pending_models().is_none());
         assert_eq!(model_ids(&[]), ["a", "b"], "previous state kept");
 
         // Removal of b: /v1/models drops it right away, the engine applies it afterwards.
         write(toml(&[("a", &a)]));
-        let (_, _, (removed, added)) = reload(&path, &[], &[], &current, &start).expect("retrait");
+        let (_, _, (removed, added)) =
+            reload(Some(&path), &[], &[], &current, &start).expect("retrait");
         assert_eq!((removed, added), (vec!["b".to_string()], vec![]));
         assert_eq!(model_ids(&[]), ["a", "b"], "published by the engine only");
         let pending = take_pending_models().expect("liste en attente");
@@ -728,10 +737,10 @@ mod tests {
         let launch = [start[0].clone(), picked.clone()];
         write(String::new());
         let bare = Resolved::resolve(Some(&path), &[]).expect("profil").profile;
-        reload(&path, &[], &[], &bare, &launch).expect("sans [[models]]");
+        reload(Some(&path), &[], &[], &bare, &launch).expect("sans [[models]]");
         assert!(take_pending_models().is_none(), "list intact");
         write(toml(&[("b", &b)]));
-        reload(&path, &[], &[], &bare, &launch).expect("avec [[models]]");
+        reload(Some(&path), &[], &[], &bare, &launch).expect("avec [[models]]");
         let ids: Vec<_> = take_pending_models()
             .expect("liste")
             .into_iter()

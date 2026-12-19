@@ -264,8 +264,12 @@ pub(super) fn draining() -> bool {
 }
 
 /// A hangup can win the race with the relay thread for the ready byte.
-fn begin_drain() {
+/// Only the winner starts a drain timer.
+fn begin_drain() -> bool {
     let mut pending = lock(&PENDING_CHILD);
+    if draining() {
+        return false;
+    }
     if let Some(successor) = pending.as_mut() {
         // The last connection can let main exit as soon as DRAINING is set.
         // Reap only an unready child. A ready one owns the listener already.
@@ -277,6 +281,7 @@ fn begin_drain() {
         // the handover now so a ready admin listener need not time out.
         let _ = successor.ready.shutdown(std::net::Shutdown::Write);
     }
+    true
 }
 
 /// Publish while holding PENDING_CHILD, before the child can observe EOF.
@@ -285,9 +290,10 @@ fn publish_drain() {
     saragossa::runtime_flags::duty_wake();
 }
 
-pub(super) fn hangup_and_exit() -> ! {
-    begin_drain();
-    exit_after_drain("SIGHUP without a profile")
+pub(super) fn hangup_and_exit() {
+    if begin_drain() {
+        exit_after_drain("SIGHUP without a reloadable source")
+    }
 }
 
 /// The main thread returns when the last connection finishes. The signal
@@ -680,10 +686,12 @@ mod tests {
         let _serial = lock(&super::super::duty::TEST_LOCK);
         let _reset = ResetDrain;
         let epoch = saragossa::runtime_flags::duty_wake_epoch();
-        super::super::duty::assert_wakes(begin_drain, || {
-            saragossa::runtime_flags::duty_wake_epoch() != epoch
-        });
+        super::super::duty::assert_wakes(
+            || assert!(begin_drain()),
+            || saragossa::runtime_flags::duty_wake_epoch() != epoch,
+        );
         assert!(draining());
+        assert!(!begin_drain(), "a second hangup must not restart the timer");
         // A drain that began during a GPU buffer must also skip its later pause.
         let _duty = super::super::duty::watch(|| false);
         assert!(saragossa::runtime_flags::duty_request_interrupted());
@@ -722,7 +730,7 @@ mod tests {
                 ready: Arc::clone(&parent),
             });
             // The hangup takes the slot before hand_over can read the byte.
-            begin_drain();
+            assert!(begin_drain());
 
             drop(stdin);
             let mut status = 0;

@@ -39,13 +39,13 @@
 //! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 MiB): body bytes read or
 //!   queued.
 //!
-//! Without a profile, SIGHUP drains connections and exits unless the
-//! launcher ignored it. With a profile, even under `nohup`, SIGHUP
-//! re-reads the profile (`--profile`/`--config`, `--set` included) and
-//! applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
+//! SIGHUP re-reads the profile (`--profile`/`--config`, `--set` included)
+//! and the `--models-file` registry, even under `nohup`. Without either
+//! source it drains connections and exits unless the launcher ignored it.
+//! A reload applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
 //! `serve.max_tok_s`, `serve.gpu_share`, `serve.idle_unload_secs` and the
-//! `[[models]]` list; any other change or an unreadable model path is rejected
-//! as a whole (see `reload`). `--auto-yield` (opt-in, macOS) lowers `gpu_share`
+//! `[[models]]` list. Any other change or an unreadable model path blocks
+//! the whole reload (see `reload`). `--auto-yield` (opt-in, macOS) lowers `gpu_share`
 //! while the user is working on the Mac (see `auto_yield`). `--background-model
 //! ID` (opt-in) throttles that model's requests during real-time work (see
 //! `priority`).
@@ -202,7 +202,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let mut args = ServeArgs::parse_with(&profile, raw_args.clone()).map_err(boxed_error)?;
     let admin_profile = (args.admin || args.admin_socket.is_some())
         .then(|| admin::profile_name(config_path.as_deref()));
-    reload::watch(config_path, sets, raw_args, profile);
+    reload::watch(config_path, args.models_file, sets, raw_args, profile);
     if let Some(root) = &args.prefix_ssd.directory {
         saragossa::decoder::configure_prefix_disk_cache(
             root,
