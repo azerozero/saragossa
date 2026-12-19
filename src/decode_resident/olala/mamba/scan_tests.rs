@@ -71,10 +71,7 @@ fn synthetic_layer(lay: Layout, rows: usize, fast: OlalaFast) -> Result<OlalaMam
         x: [random(lay.inner()), random(lay.inner())],
         pos: 0,
     };
-    let mut gpu = OlalaMambaMetal::from_layers(executor, lay, 1e-6, rows, fast, vec![Some(layer)])?;
-    // Observe M.2 directly, before the lossy projection down to hidden.
-    gpu.scratch.inner = f32_buffer(&gpu.executor, &vec![0.0; (rows + 3) * lay.inner()]);
-    Ok(gpu)
+    OlalaMambaMetal::from_layers(executor.into(), lay, 1e-6, rows, fast, vec![Some(layer)])
 }
 
 fn run(gpu: &mut OlalaMambaMetal, input: &[f32]) -> Result<Vec<f32>> {
@@ -83,19 +80,29 @@ fn run(gpu: &mut OlalaMambaMetal, input: &[f32]) -> Result<Vec<f32>> {
     let x = f32_buffer(&gpu.executor, input);
     let y = f32_buffer(&gpu.executor, &vec![0.0; input.len()]);
     let len = rows * lay.inner();
-    // A masked tail must leave the following three rows untouched.
-    write_f32_buffer_at(
-        &gpu.scratch.inner,
-        0,
-        &vec![f32::NAN; len + 3 * lay.inner()],
+    // Observe M.2 directly, before the lossy projection down to hidden.
+    let mut pool = ScratchPool::default();
+    let mut scratch = gpu.scratch(&mut pool)?;
+    scratch.inner = pool.lease::<f32>(
+        gpu.executor.device(),
+        "scan.readback",
+        MTLResourceOptions::StorageModeShared,
+        [rows + 3, lay.inner()],
     )?;
-    let cb = gpu.queue.new_command_buffer().to_owned();
+    // A masked tail must leave the following three rows untouched.
+    write_f32_buffer_at(&scratch.inner, 0, &vec![f32::NAN; len + 3 * lay.inner()])?;
+    let cb = gpu
+        .executor
+        .device()
+        .new_command_queue()
+        .new_command_buffer()
+        .to_owned();
     let encoder = cb.new_compute_command_encoder();
     let guard = EncoderEndGuard::new(encoder);
-    gpu.encode(encoder, 0, &x, &y, rows, None)?;
+    gpu.encode(encoder, 0, [&x, &y], &scratch, rows, None)?;
     guard.end();
     commit_and_wait(&cb)?;
-    let mut out = read_f32_buffer(&gpu.scratch.inner, len + 3 * lay.inner())?;
+    let mut out = read_f32_buffer(&scratch.inner, len + 3 * lay.inner())?;
     assert!(out[len..].iter().all(|v| v.is_nan()), "tail at {rows}");
     out.truncate(len);
     assert!(out.iter().all(|v| v.is_finite()));
