@@ -22,8 +22,7 @@ use metal::{Buffer, MTLResourceOptions, NSRange};
 #[cfg(test)]
 use super::block::Timings;
 use super::block::{Execution, OlalaBlocksMetal};
-use super::moe::exact_bf16;
-use super::OlalaFast;
+use super::{copy_last_row, exact_bf16, upload, OlalaFast};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_u32_buffer, MetalLinearWeightBuffers,
     ScratchLease, MAX_SAMPLER_TOP_K,
@@ -170,22 +169,16 @@ impl OlalaSession {
             ))
             .map_err(InferError::MemoryGuard)?;
         let c = &ckpt.config;
-        let bf16 = |name: &str| -> Result<Vec<u16>> {
-            exact_bf16(&ckpt.floats(name)?)
-                .ok_or_else(|| InferError::Config(format!("olala session: {name} bf16 expected")))
-        };
         let blocks = OlalaBlocksMetal::new(reference, chunk, fast)?;
-        let device = blocks.v.executor.device().clone();
-        let raw = |data: &[u16]| {
-            device.new_buffer_with_data(
-                data.as_ptr().cast(),
-                std::mem::size_of_val(data) as u64,
-                MTLResourceOptions::StorageModeShared,
-            )
+        let bf16 = |name: &str| -> Result<Buffer> {
+            let bits = exact_bf16(&ckpt.floats(name)?).ok_or_else(|| {
+                InferError::Config(format!("olala session: {name} bf16 expected"))
+            })?;
+            Ok(upload(&blocks.v.executor, &bits))
         };
-        let embed = raw(&bf16("model.embedding.weight")?);
+        let embed = bf16("model.embedding.weight")?;
         let lm_head = MetalLinearWeightBuffers::DenseBf16 {
-            rhs: raw(&bf16("lm_head.weight")?),
+            rhs: bf16("lm_head.weight")?,
             out_dim: c.vocab,
             in_dim: c.hidden,
         };
@@ -451,13 +444,12 @@ impl OlalaSession {
         }
         let executor = &self.blocks.v.executor;
         let hidden = if rows > 1 {
-            executor.encode_copy_with_offsets(
+            copy_last_row(
+                executor,
                 encoder,
                 hidden,
-                ((rows - 1) * self.hidden * 4) as u64,
                 &request.last,
-                0,
-                self.hidden,
+                [rows, self.hidden],
             )?;
             post_dispatch_barrier(encoder);
             &*request.last
@@ -567,7 +559,13 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
                 expected,
                 "{mode:?}, chunk {chunk}"
             );
-            Ok((logits, gpu.blocks.moe.take_routes()?, gpu.snapshot()?))
+            let routes = gpu.blocks.moe.take_routes()?;
+            let config = &reference.checkpoint().config;
+            assert_eq!(
+                routes.len(),
+                ids.len() * config.layer_kinds.len() * (2 * config.top_k + 1)
+            );
+            Ok((logits, routes, gpu.snapshot()?))
         };
         let single = replay(1)?;
         for chunk in [33, 8, 7, 3, 1] {
@@ -601,15 +599,31 @@ fn olala_session_profile_reconciles_synthetic() -> Result<()> {
                 mode,
             )
         };
-        let (mut plain, mut profiled) = (open()?, open()?);
+        let (mut plain, mut profiled, mut traced) = (open()?, open()?, open()?);
         // Cross the mini KV window with a ragged chunk, then decode.
         for call in [&ids[..11], &ids[11..12]] {
-            let mut acc = std::collections::BTreeMap::new();
+            let mut acc = Timings::new();
+            // Trace mode submits whole mixers and tails. A second router
+            // replay would either duplicate the capture or advance state.
+            let mut whole = Timings::new();
+            traced.blocks.trace_routes = Some(Vec::new());
+            traced.blocks.moe.capture_routes(call.len());
+            plain.blocks.moe.capture_routes(call.len());
+            let token = plain.next_token(call, None)?;
+            assert_eq!(profiled.profile(call, &mut acc)?, token);
+            assert_eq!(traced.profile(call, &mut whole)?, token);
             assert_eq!(
-                profiled.profile(call, &mut acc)?,
-                plain.next_token(call, None)?
+                traced.blocks.moe.take_routes()?,
+                plain.blocks.moe.take_routes()?,
+                "{mode:?}"
             );
-            assert_eq!(profiled.snapshot()?, plain.snapshot()?, "{mode:?}");
+            let state = plain.snapshot()?;
+            assert_eq!(profiled.snapshot()?, state, "{mode:?}");
+            assert_eq!(traced.snapshot()?, state, "{mode:?}");
+            assert_eq!(
+                whole.keys().copied().collect::<Vec<_>>(),
+                ["M", "MoE", "V", "embed", "lm_head"]
+            );
             assert_eq!(acc.contains_key("M.3 state copy"), call.len() > 1);
             assert_eq!(
                 acc["M"],

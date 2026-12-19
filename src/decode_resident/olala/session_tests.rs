@@ -1555,9 +1555,10 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
         assert_eq!(digest, exact, "{name}, chunks {chunk}: logits or states");
         assert_eq!(routes, exact_routes, "{name}, chunks {chunk}: routes");
     }
-    // Both paths share the differential gate. Check for common drift only
-    // on the reference inputs. Avoid rereading 13 GB when the digest agrees.
+    // Both paths share the differential gate. Check for common drift only on
+    // the reference inputs. Avoid rereading 13 GB when both digests agree.
     const BF16_EXACT: u64 = 0xa69a_ce60_dacc_1a50;
+    const BF16_ROUTES: u64 = 0xf125_a04f_196f_bc4f;
     let checkpoint = reference.checkpoint();
     if crate::metal_backend::tests::bitwise_reference_gpu()
         && !checkpoint
@@ -1565,13 +1566,14 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
             .any(|(name, _)| checkpoint.is_quantized(name))
     {
         assert!(
-            exact == BF16_EXACT
+            (exact, exact_routes) == (BF16_EXACT, BF16_ROUTES)
                 || !bits_inputs_match(
                     &env_dir("SARAGOSSA_OLALA_DIR"),
                     &env_dir("SARAGOSSA_OLALA_GREEDY"),
                     BF16_INPUTS_SHA256,
                 )?,
-            "bf16 exact fingerprint: {exact:016x}, expected {BF16_EXACT:016x}"
+            "bf16 exact fingerprints (logits/state, routes): ({exact:016x}, {exact_routes:016x}), \
+             expected ({BF16_EXACT:016x}, {BF16_ROUTES:016x})"
         );
     }
     Ok(())

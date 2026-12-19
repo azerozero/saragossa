@@ -23,7 +23,8 @@ use std::sync::Arc;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{
-    bind, dispatch, f32_buffer, fused_affine, linear, pipelines, set_value, weights, OlalaFast,
+    bind, copy_last_row, dispatch, fused_affine, pipelines, set_value, upload, weights, OlalaFast,
+    Projections,
 };
 #[cfg(test)]
 use crate::metal_backend::{
@@ -553,7 +554,10 @@ struct Kernels {
     round: ComputePipelineState,
     angle: ComputePipelineState,
     head_rows: ComputePipelineState,
-    state_simd: ComputePipelineState,
+    /// (threadgroups along P, threads per group) for the pipeline in `state`, SIMD or exact.
+    state_grid: (usize, usize),
+    /// A separate angle pass makes the per-row head work independent.
+    split: bool,
     tiled: Option<ComputePipelineState>,
 }
 
@@ -568,9 +572,7 @@ struct Layout {
     angles: usize,
     /// Start of `in_proj_dyn` in the projection.
     dyn_off: usize,
-    rows: usize,
-    /// Width of one projection row (`rows`; no padding since the NAX GEMM
-    /// was removed).
+    /// Number of columns after fusing the two input projections.
     stride: usize,
 }
 
@@ -596,8 +598,8 @@ impl Layout {
             )));
         }
         let dyn_off = c.in_proj_width();
-        let rows = dyn_off + c.in_proj_dyn_width();
-        if u32::try_from(rows.max(heads * p * n)).is_err() {
+        let stride = dyn_off + c.in_proj_dyn_width();
+        if u32::try_from(stride.max(heads * p * n)).is_err() {
             return Err(InferError::Config(
                 "olala Metal: dimensions out of u32 range".into(),
             ));
@@ -610,8 +612,7 @@ impl Layout {
             rank,
             angles,
             dyn_off,
-            rows,
-            stride: rows,
+            stride,
         })
     }
 
@@ -684,10 +685,70 @@ pub(super) fn scan_kernels(fast: OlalaFast, n: usize) -> (&'static str, bool) {
     }
 }
 
+impl Kernels {
+    /// B/C stay in f32 through bias and rotation. A single token writes
+    /// directly to the next factor slot, a chunk to its `[rows, H, R, N]`
+    /// keys and `[rows, H, P]` inputs.
+    fn encode_heads(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        state: &MLayer,
+        scratch: &Scratch,
+        lay: Layout,
+        steps: u32,
+        [k_rows, x_rows]: [&Buffer; 2],
+    ) -> Result<()> {
+        let dims = lay.dims(lay.angles);
+        let row_dims = [
+            steps,
+            lay.dyn_off as u32,
+            lay.stride as u32,
+            lay.heads as u32,
+        ];
+        let rotation = RowRotation::accumulated(
+            encoder,
+            steps as usize,
+            [lay.heads, lay.n, lay.angles],
+            &state.angle,
+            self.split.then_some(&scratch.angles_t),
+            |angle, staged| {
+                encoder.set_compute_pipeline_state(&self.angle);
+                bind(encoder, &[&scratch.proj, &state.dt_bias]);
+                encoder.set_buffer(2, Some(angle), 0);
+                encoder.set_buffer(3, Some(staged), 0);
+                set_value(encoder, 4, &dims);
+                set_value(encoder, 5, &row_dims);
+            },
+        )?;
+        encoder.set_compute_pipeline_state(if self.split {
+            &self.head_rows
+        } else {
+            &self.head
+        });
+        bind(
+            encoder,
+            &[
+                &scratch.proj,
+                &scratch.bc,
+                &state.b_bias,
+                &state.c_bias,
+                &state.dt_bias,
+            ],
+        );
+        encoder.set_buffer(6, Some(&scratch.coef), 0);
+        encoder.set_buffer(7, Some(&scratch.q), 0);
+        encoder.set_buffer(8, Some(k_rows), 0);
+        encoder.set_buffer(9, Some(x_rows), 0);
+        set_value(encoder, 10, &dims);
+        set_value(encoder, 11, &row_dims);
+        rotation.apply(encoder, 5);
+        Ok(())
+    }
+}
+
 /// Olala M layers on Metal, for the hybrid decode.
 pub(crate) struct OlalaMambaMetal {
     executor: Arc<MetalExecutor>,
-
     kernels: Kernels,
     layout: Layout,
     eps: f32,
@@ -696,13 +757,8 @@ pub(crate) struct OlalaMambaMetal {
     /// Maximum tokens per pass.
     rows: usize,
     fast_linear: bool,
-    /// MIMO output reduced per simdgroup instead of by the exact kernel.
-    simd: bool,
     #[cfg(test)]
     pub(super) tiled_dispatches: usize,
-    /// Per-head preparation in two dispatches (rows in parallel),
-    /// bit-identical.
-    split: bool,
 }
 
 impl OlalaMambaMetal {
@@ -727,7 +783,7 @@ impl OlalaMambaMetal {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let layout = Layout::new(c)?;
-        let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; len]);
+        let buffer = |len: usize| upload::<f32>(&executor, &vec![0.0; len]);
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for (index, kind) in c.layer_kinds.iter().enumerate() {
             if *kind != OlalaLayerKind::Mamba {
@@ -736,15 +792,14 @@ impl OlalaMambaMetal {
             }
             let l = format!("model.layers.{index}.");
             let w = reference.mamba_weights(&format!("{l}mixer."))?;
-            let mut fused = Vec::with_capacity(layout.rows * layout.hidden);
+            let mut fused = Vec::with_capacity(layout.stride * layout.hidden);
             fused.extend_from_slice(w.in_proj.data());
             fused.extend_from_slice(w.in_proj_dyn.data());
             let mixer = ckpt.matrix(&format!("{l}mixer_proj.weight"))?;
-            let f = |v: &[f32]| f32_buffer(&executor, v);
+            let f = |v: &[f32]| upload(&executor, v);
             layers.push(Some(MLayer {
                 proj: weights(
                     &executor,
-                    layout.rows,
                     layout.stride,
                     layout.hidden,
                     &fused,
@@ -760,7 +815,6 @@ impl OlalaMambaMetal {
                 )?,
                 mixer_proj: weights(
                     &executor,
-                    layout.hidden,
                     layout.hidden,
                     layout.inner(),
                     mixer.data(),
@@ -821,6 +875,13 @@ impl OlalaMambaMetal {
         } else {
             None
         };
+        // The general scan geometry depends only on the loaded head shape.
+        // Tiled prefill can still override it for multi-row chunks.
+        let (state, state_grid) = if simd {
+            (state_simd, (layout.p.div_ceil(8), 256))
+        } else {
+            (state, (layout.p, layout.n))
+        };
         let kernels = Kernels {
             bc_norm,
             head,
@@ -828,7 +889,8 @@ impl OlalaMambaMetal {
             round,
             angle,
             head_rows,
-            state_simd,
+            state_grid,
+            split: fast.reductions || fast.reorg,
             tiled,
         };
         Ok(Self {
@@ -838,10 +900,8 @@ impl OlalaMambaMetal {
             eps,
             layers,
             rows,
-            simd,
             #[cfg(test)]
             tiled_dispatches: 0,
-            split: fast.reductions || fast.reorg,
             fast_linear: fast.linear,
         })
     }
@@ -984,22 +1044,10 @@ impl OlalaMambaMetal {
         #[cfg(test)] mut stages: Option<&mut EncoderStageHook<'a, '_>>,
     ) -> Result<()> {
         let lay = self.layout;
-        if rows == 0 || rows > self.rows {
-            return Err(InferError::Shape(format!(
-                "olala Metal: {rows} rows for a capacity of {}",
-                self.rows
-            )));
-        }
-        let Self {
-            executor,
-            kernels,
-            layers,
-            eps,
-            simd,
-            split,
-            ..
-        } = self;
-        let state = layers
+        let linear = Projections::new(&self.executor, rows, self.rows, self.fast_linear)?;
+        let kernels = &self.kernels;
+        let state = self
+            .layers
             .get_mut(layer)
             .and_then(Option::as_mut)
             .ok_or_else(|| InferError::Config(format!("olala Metal: layer {layer} is not M")))?;
@@ -1014,15 +1062,7 @@ impl OlalaMambaMetal {
         } else {
             (&scratch.k, &scratch.x)
         };
-        linear(
-            executor,
-            encoder,
-            x_buf,
-            [rows, lay.hidden],
-            &state.proj,
-            &scratch.proj,
-            self.fast_linear.then_some(self.rows),
-        )?;
+        linear.encode(encoder, x_buf, lay.hidden, &state.proj, &scratch.proj)?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
         RowRmsNorm::Paired {
@@ -1034,52 +1074,9 @@ impl OlalaMambaMetal {
             &kernels.bc_norm,
             [rows, lay.stride, lay.n],
             [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc],
-            *eps,
+            self.eps,
         )?;
-        let dims = lay.dims(lay.angles);
-        let row_dims = [
-            scan.steps,
-            lay.dyn_off as u32,
-            lay.stride as u32,
-            lay.heads as u32,
-        ];
-        let rotation = RowRotation::accumulated(
-            encoder,
-            rows,
-            [lay.heads, lay.n, lay.angles],
-            &state.angle,
-            split.then_some(&scratch.angles_t),
-            |angle, staged| {
-                encoder.set_compute_pipeline_state(&kernels.angle);
-                bind(encoder, &[&scratch.proj, &state.dt_bias]);
-                encoder.set_buffer(2, Some(angle), 0);
-                encoder.set_buffer(3, Some(staged), 0);
-                set_value(encoder, 4, &dims);
-                set_value(encoder, 5, &row_dims);
-            },
-        )?;
-        encoder.set_compute_pipeline_state(if *split {
-            &kernels.head_rows
-        } else {
-            &kernels.head
-        });
-        bind(
-            encoder,
-            &[
-                &scratch.proj,
-                &scratch.bc,
-                &state.b_bias,
-                &state.c_bias,
-                &state.dt_bias,
-            ],
-        );
-        encoder.set_buffer(6, Some(&scratch.coef), 0);
-        encoder.set_buffer(7, Some(&scratch.q), 0);
-        encoder.set_buffer(8, Some(k_rows), 0);
-        encoder.set_buffer(9, Some(x_rows), 0);
-        set_value(encoder, 10, &dims);
-        set_value(encoder, 11, &row_dims);
-        rotation.apply(encoder, 5);
+        kernels.encode_heads(encoder, state, scratch, lay, scan.steps, [k_rows, x_rows])?;
         #[cfg(test)]
         let mut encoder = at_encoder_stage(encoder, &mut stages, "M.2 scan")?;
         let tiled = kernels.tiled.as_ref().filter(|_| rows > 1);
@@ -1089,10 +1086,9 @@ impl OlalaMambaMetal {
                 self.tiled_dispatches += 1;
             }
             (pipeline, lay.p / 8, 128)
-        } else if *simd {
-            (&kernels.state_simd, lay.p.div_ceil(8), 256)
         } else {
-            (&kernels.state, lay.p, lay.n)
+            let (groups, threads) = kernels.state_grid;
+            (&kernels.state, groups, threads)
         };
         encoder.set_compute_pipeline_state(pipeline);
         bind(
@@ -1124,37 +1120,17 @@ impl OlalaMambaMetal {
             {
                 encoder = at_encoder_stage(encoder, &mut stages, "M.3 state copy")?;
             }
-            let k_len = lay.heads * lay.rank * lay.n;
-            let tail = |len: usize| ((rows - 1) * len * 4) as u64;
-            executor.encode_copy_with_offsets(
-                encoder,
-                &scratch.k,
-                tail(k_len),
-                &state.k[last],
-                0,
-                k_len,
-            )?;
-            executor.encode_copy_with_offsets(
-                encoder,
-                &scratch.x,
-                tail(lay.inner()),
-                &state.x[last],
-                0,
-                lay.inner(),
-            )?;
+            for (src, dst, width) in [
+                (k_rows, &state.k[last], lay.heads * lay.rank * lay.n),
+                (x_rows, &state.x[last], lay.inner()),
+            ] {
+                copy_last_row(&self.executor, encoder, src, dst, [rows, width])?;
+            }
             post_dispatch_barrier(encoder);
         }
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "M.4 out_proj")?;
-        linear(
-            executor,
-            encoder,
-            &scratch.inner,
-            [rows, lay.inner()],
-            &state.mixer_proj,
-            y,
-            self.fast_linear.then_some(self.rows),
-        )?;
+        linear.encode(encoder, &scratch.inner, lay.inner(), &state.mixer_proj, y)?;
         state.pos = end;
         Ok(())
     }
@@ -1214,8 +1190,8 @@ mod row_norm_tests {
         let queue = executor.device().new_command_queue();
         let [q] = pipelines(&executor, super::super::SOURCE, ["olala_q_prep"])?;
         let [bc] = pipelines(&executor, SOURCE, ["olala_m_bc_norm"])?;
-        let input = f32_buffer(&executor, &INPUT);
-        let gain = f32_buffer(&executor, &GAIN);
+        let input = upload(&executor, &INPUT);
+        let gain = upload(&executor, &GAIN);
         let scaled = RowRmsNorm::ScaledBf16 {
             heads: 2,
             row_scale: &ROW_SCALE,
@@ -1225,8 +1201,8 @@ mod row_norm_tests {
         for (op, pipeline, aux, expected) in
             [(scaled, q, HEAD_SCALE, rounded), (paired, bc, C_GAIN, BC)]
         {
-            let aux = f32_buffer(&executor, &aux);
-            let out = f32_buffer(&executor, &[42.; 9]);
+            let aux = upload(&executor, &aux);
+            let out = upload::<f32>(&executor, &[42.; 9]);
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
             op.encode(
