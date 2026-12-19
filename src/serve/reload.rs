@@ -189,7 +189,7 @@ fn reload(
     current: &Profile,
     current_models: &[ServeModelConfig],
 ) -> Result<Reloaded, String> {
-    if source.is_none() {
+    if source.is_none() && !cli.iter().any(|arg| arg == "--models-file") {
         return Err("no profile loaded, nothing to reload".to_string());
     }
     let next = Resolved::resolve(source, sets)
@@ -207,7 +207,9 @@ fn reload(
     // Base: the launch list (CLI, prompt, TOML); without `[[models]]` in the
     // profile nothing changes. Otherwise the models from the previous TOML are
     // replaced by those of the new one, and those from the CLI or the prompt stay.
-    let models = if next.models.is_empty() {
+    let models = if args.models_file {
+        args.models.clone()
+    } else if next.models.is_empty() {
         current_models.to_vec()
     } else {
         let mut list: Vec<ServeModelConfig> = current_models
@@ -267,6 +269,12 @@ fn reload(
     Ok((next, changed, diff))
 }
 
+static RELOAD_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn failed() -> bool {
+    RELOAD_FAILED.load(Ordering::Relaxed)
+}
+
 // One bit per raised signal number that has not been consumed yet.
 #[cfg(unix)]
 static RAISED: AtomicU64 = AtomicU64::new(0);
@@ -316,11 +324,15 @@ pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>,
                     eprintln!(
                         "saragossa serve: profile reloaded, changed keys {changed:?}, models removed {removed:?} added {added:?}"
                     );
+                    RELOAD_FAILED.store(false, Ordering::Relaxed);
                     current = next;
                 }
-                Err(message) => eprintln!(
-                    "saragossa serve: warning: reload refused: {message}; keeping old configuration"
-                ),
+                Err(message) => {
+                    RELOAD_FAILED.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "saragossa serve: warning: reload refused: {message}; keeping old configuration"
+                    );
+                }
             }
         }
     });

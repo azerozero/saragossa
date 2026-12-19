@@ -5,10 +5,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::admin_protocol::{SetShare, Status};
+use crate::admin_protocol::{SetShare, Status, MAX_METRICS, MAX_REPLY};
 
 const TIMEOUT: Duration = Duration::from_millis(750);
-const MAX_REPLY: usize = 16 * 1024;
 
 fn connect(socket: &Path) -> io::Result<Option<UnixStream>> {
     match UnixStream::connect(socket) {
@@ -62,7 +61,18 @@ fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     Ok(pid as u32)
 }
 
-fn exchange(mut stream: UnixStream, route: &str, body: &str) -> io::Result<Status> {
+pub fn metrics(socket: &Path) -> io::Result<String> {
+    let stream = connect(socket)?.ok_or_else(|| io::Error::other("serve is not running"))?;
+    let (stream, peer) = request(stream, "GET /metrics", "")?;
+    read_body(stream, MAX_METRICS, Some(peer))
+}
+
+fn exchange(stream: UnixStream, route: &str, body: &str) -> io::Result<Status> {
+    let (stream, peer) = request(stream, route, body)?;
+    read_reply(stream, peer)
+}
+
+fn request(mut stream: UnixStream, route: &str, body: &str) -> io::Result<(UnixStream, u32)> {
     // The listener may have changed since the last poll. Check before writing any bytes.
     crate::admin_peer::require_same_user(&stream)?;
     let peer = peer_pid(&stream)?;
@@ -70,10 +80,10 @@ fn exchange(mut stream: UnixStream, route: &str, body: &str) -> io::Result<Statu
     // Darwin can reject socket options once the peer has sent its reply and closed.
     stream.set_read_timeout(Some(TIMEOUT))?;
     write!(stream, "{route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())?;
-    read_reply(stream, peer)
+    Ok((stream, peer))
 }
 
-fn read_reply(mut stream: impl Read, peer: u32) -> io::Result<Status> {
+fn read_body(mut stream: impl Read, limit: usize, metrics_peer: Option<u32>) -> io::Result<String> {
     let deadline = Instant::now() + TIMEOUT;
     let mut bytes = Vec::new();
     let mut buffer = [0; 1024];
@@ -85,13 +95,13 @@ fn read_reply(mut stream: impl Read, peer: u32) -> io::Result<Status> {
         if n == 0 {
             break;
         }
-        if bytes.len() + n > MAX_REPLY {
+        if bytes.len() + n > limit {
             return Err(io::Error::other("oversized admin response"));
         }
         bytes.extend_from_slice(&buffer[..n]);
     }
     let invalid = || io::Error::other("invalid admin response");
-    let (head, json) = std::str::from_utf8(&bytes)
+    let (head, body) = std::str::from_utf8(&bytes)
         .map_err(|_| invalid())?
         .split_once("\r\n\r\n")
         .ok_or_else(invalid)?;
@@ -112,12 +122,30 @@ fn read_reply(mut stream: impl Read, peer: u32) -> io::Result<Status> {
     if lengths
         .next()
         .and_then(|(_, n)| n.trim().parse::<usize>().ok())
-        != Some(json.len())
+        != Some(body.len())
         || lengths.next().is_some()
     {
         return Err(invalid());
     }
-    let status: Status = serde_json::from_str(json)?;
+    if let Some(peer) = metrics_peer {
+        let mut pids = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.eq_ignore_ascii_case("x-saragossa-pid"));
+        if pids
+            .next()
+            .and_then(|(_, value)| value.trim().parse::<u32>().ok())
+            != Some(peer)
+            || pids.next().is_some()
+        {
+            return Err(io::Error::other("metrics PID does not match socket peer"));
+        }
+    }
+    Ok(body.to_owned())
+}
+
+fn read_reply(stream: impl Read, peer: u32) -> io::Result<Status> {
+    let status: Status = serde_json::from_str(&read_body(stream, MAX_REPLY, None)?)?;
     if status.pid != peer {
         return Err(io::Error::other("server PID does not match socket peer"));
     }
@@ -165,5 +193,48 @@ mod tests {
             let error = read_reply(raw.as_bytes(), 43).expect_err("invalid reply");
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    #[test]
+    fn metrics_reject_missing_duplicate_or_foreign_peer_and_oversize() -> io::Result<()> {
+        for header in [
+            "",
+            "X-Saragossa-Pid: 43\r\n",
+            "X-Saragossa-Pid: 42\r\nX-Saragossa-Pid: 42\r\n",
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{header}Content-Length: 2\r\n\r\nok");
+            assert!(read_body(raw.as_bytes(), MAX_METRICS, Some(42)).is_err());
+        }
+        let huge = vec![b'a'; MAX_METRICS + 1];
+        assert_eq!(
+            read_body(huge.as_slice(), MAX_METRICS, Some(42))
+                .expect_err("oversize")
+                .to_string(),
+            "oversized admin response"
+        );
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("metrics.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        let server = std::thread::spawn(move || -> io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(TIMEOUT))?;
+            let mut raw = Vec::new();
+            while !raw.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte)?;
+                raw.push(byte[0]);
+            }
+            assert!(raw.starts_with(b"GET /metrics HTTP/1.1\r\n"));
+            let body = "saragossa_active_requests 2\n";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-Saragossa-Pid: {}\r\nContent-Length: {}\r\n\r\n{body}",
+                std::process::id(),
+                body.len()
+            )
+        });
+        assert_eq!(metrics(&path)?, "saragossa_active_requests 2\n");
+        server.join().expect("invariant: fake server finished")?;
+        Ok(())
     }
 }

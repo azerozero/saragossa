@@ -2,10 +2,10 @@
 
 use std::time::Instant;
 
-use super::admin_protocol::{SetShare, PROFILES};
+use super::admin_protocol::{SetShare, MAX_METRICS, MAX_REPLY, PROFILES};
 use super::dispatch::{Front, ServeStream};
-use super::error::ServeResult;
-use super::http::{read_body, read_or_reject, send_error, send_json, HttpRequest};
+use super::error::{ServeError, ServeResult};
+use super::http::{read_body, read_or_reject, send_error, write_headers, HttpRequest};
 
 const MAX_ADMIN_BODY: usize = 128;
 
@@ -18,6 +18,37 @@ pub(super) fn profile_name(source: Option<&str>) -> &'static str {
         .into_iter()
         .find(|&name| name == source)
         .unwrap_or("custom")
+}
+
+/// Separate socket for a TCP inference server. There is deliberately no
+/// inference dispatcher or bearer credential on this listener.
+#[cfg(unix)]
+pub(super) fn listen(listener: std::os::unix::net::UnixListener, front: Front) -> ServeResult<()> {
+    std::thread::Builder::new()
+        .name("serve-local-admin".into())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else { break };
+                if let Err(error) = local_request(&mut stream, &front) {
+                    eprintln!("saragossa serve: local admin: {error}");
+                }
+            }
+        })
+        .map_err(|e| ServeError::io("admin listener", e))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn local_request(stream: &mut std::os::unix::net::UnixStream, front: &Front) -> ServeResult<()> {
+    let timeout = std::time::Duration::from_millis(750);
+    stream.configure(timeout)?;
+    let deadline = Instant::now() + timeout;
+    if let Some((mut request, length)) =
+        read_or_reject(stream, |s| super::http::read_head(s, deadline))?
+    {
+        handle(stream, front, &mut request, length, deadline)?;
+    }
+    Ok(())
 }
 
 pub(super) fn handle<S: ServeStream>(
@@ -38,6 +69,17 @@ pub(super) fn handle<S: ServeStream>(
         return send_error(stream, 413, "admin request too large");
     }
     match (request.method.as_str(), request.route()) {
+        ("GET", "/metrics") => {
+            let text = front
+                .status
+                .prometheus(front.waiting.load(std::sync::atomic::Ordering::Acquire));
+            return respond(
+                stream,
+                "text/plain; version=0.0.4; charset=utf-8",
+                text.as_bytes(),
+                MAX_METRICS,
+            );
+        }
         ("GET", "/admin/status") => {}
         ("POST", "/admin/gpu_share") => {
             read_or_reject(stream, |s| read_body(s, request, length, deadline))?;
@@ -51,12 +93,36 @@ pub(super) fn handle<S: ServeStream>(
         }
         _ => return send_error(stream, 404, "unknown endpoint"),
     }
-    send_json(
+    let body = serde_json::to_vec(&front.status.admin_snapshot(profile))
+        .map_err(|e| ServeError::Http(e.to_string()))?;
+    respond(stream, "application/json; charset=utf-8", &body, MAX_REPLY)
+}
+
+fn respond(
+    stream: &mut impl ServeStream,
+    content_type: &str,
+    body: &[u8],
+    limit: usize,
+) -> ServeResult<()> {
+    // Leave room for the headers in the client's bounded exchange.
+    if body.len() > limit - 512 {
+        return send_error(stream, 503, "admin snapshot too large");
+    }
+    write_headers(
         stream,
         200,
-        &front.status.admin_snapshot(profile),
-        vec![("Cache-Control", "no-store".into())],
-    )
+        "OK",
+        content_type,
+        Some(body.len()),
+        vec![
+            ("Cache-Control", "no-store".into()),
+            ("X-Saragossa-Pid", std::process::id().to_string()),
+        ],
+    )?;
+    stream
+        .write_all(body)
+        .and_then(|()| stream.flush())
+        .map_err(|e| ServeError::io("writing admin response", e))
 }
 
 #[cfg(test)]
@@ -93,9 +159,12 @@ mod tests {
                 5,
                 Some(path),
                 None,
-                saragossa::GenerationTimings {
-                    decode: std::time::Duration::from_millis(250),
-                    decode_tokens: 4,
+                super::super::status::Observation {
+                    timings: saragossa::GenerationTimings {
+                        decode: std::time::Duration::from_millis(250),
+                        decode_tokens: 4,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             );

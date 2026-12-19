@@ -794,6 +794,12 @@ fn take_batch<T, U>(
 
 /// Runs a batch of eligible jobs of the same model.
 fn run_batch<S: ServeStream>(batch: Vec<HttpJob<S>>, state: &mut ServeState) {
+    // guarded() counts the first request. The rest are also in flight.
+    let _additional = Reservation::acquire(
+        &state.status().active,
+        batch.len().saturating_sub(1),
+        usize::MAX,
+    );
     let mut jobs: Vec<(S, HttpRequest, Reservation)> = batch
         .into_iter()
         .map(|job| {
@@ -1700,7 +1706,7 @@ mod tests {
         let mut front = Front::new(Some("test".into()), Vec::new());
         front.admin_profile = Some("exact");
         dispatcher.front = Arc::new(front);
-        for request in [head.as_slice(), b"POST /admin/gpu_share HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 12\r\n\r\n"] {
+        for request in [head.as_slice(), b"GET /metrics HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n", b"POST /admin/gpu_share HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 12\r\n\r\n"] {
             assert!(response(connect(&dispatcher, request)).starts_with("HTTP/1.1 403"));
         }
         assert!(rx.try_recv().is_err());
@@ -1764,12 +1770,17 @@ mod tests {
         let probe = |dispatcher: &Dispatcher<UnixStream>| {
             exchange(dispatcher, "GET /admin/status HTTP/1.1\r\n\r\n")
         };
+        let scrape = |dispatcher: &Dispatcher<UnixStream>| {
+            exchange(dispatcher, "GET /metrics HTTP/1.1\r\n\r\n")
+        };
         assert!(probe(&dispatcher).starts_with("HTTP/1.1 404"));
+        assert!(scrape(&dispatcher).starts_with("HTTP/1.1 404"));
         let args = ServeArgs::parse(["--model", "a=/x/a", "--backend", "cpu"].map(String::from))
             .expect("invariant: valid arguments");
         let mut state = ServeState::new(&args);
         let mut front = Front::new(None, Vec::new());
         front.admin_profile = Some("low-mem");
+        front.waiting = dispatcher.waiting.clone();
         front.status = state.status();
         dispatcher.front = Arc::new(front);
         let original = super::super::auto_yield::shares().0;
@@ -1783,6 +1794,11 @@ mod tests {
         };
         let reply = probe(&dispatcher);
         assert_eq!(json_body(&reply)["profile"], "low-mem", "{reply}");
+        assert!(exchange(
+            &dispatcher,
+            "GET /metrics HTTP/1.1\r\nContent-Length: 129\r\n\r\n"
+        )
+        .starts_with("HTTP/1.1 413"));
         for body in [
             r#"{"value":9}"#,
             r#"{"value":101}"#,
@@ -1814,6 +1830,15 @@ mod tests {
             let reply = probe(&dispatcher);
             assert_eq!(json_body(&reply)["active"], true, "{reply}");
             set_share(25);
+            let metrics = scrape(&dispatcher);
+            assert!(metrics.contains("Content-Type: text/plain; version=0.0.4"));
+            for line in [
+                "saragossa_active_requests 1",
+                "saragossa_queued_requests 1",
+                "saragossa_gpu_share_requested_percent 25",
+            ] {
+                assert!(metrics.lines().any(|l| l == line), "{metrics}");
+            }
             set_share(100);
         }));
         assert_eq!(json_body(&probe(&dispatcher))["active"], false);

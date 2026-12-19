@@ -64,8 +64,10 @@ impl ServeState {
                 capacity,
                 mode,
             )?;
+            self.models[index]
+                .status
+                .publish(loaded.memory.0, loaded.memory.1);
             self.models[index].qwen4 = Some(Box::new(loaded));
-            self.models[index].status.set_loaded(true);
             eprintln!(
                 "saragossa serve loaded model={} family=qwen4 in_ms={}",
                 self.models[index].id,
@@ -104,15 +106,24 @@ impl ServeState {
             .as_mut()
             .ok_or_else(|| ServeError::args("Qwen4 model missing after loading"))?;
         let result = loaded.complete(request, max_tokens, &self.memory_guard, on_event);
-        let is_loaded = loaded.is_loaded();
-        self.models[index].status.set_loaded(is_loaded);
+        let first_token = loaded.first_token;
+        let (weights, kv) = loaded.memory;
+        if loaded.is_loaded() {
+            self.models[index].status.publish(weights, kv);
+        } else {
+            self.models[index].status.set_loaded(false);
+        }
         let (completion, path) = result?;
         self.models[index].status.metrics.record(
             completion.prompt_tokens,
             completion.usage.completion_tokens(),
             (max_tokens > 0).then_some(path),
             None,
-            completion.timings,
+            Observation {
+                timings: completion.timings,
+                reused: 0,
+                first_token,
+            },
         );
         self.enforce_memory_budget(0, Some(index))?;
         Ok(completion)

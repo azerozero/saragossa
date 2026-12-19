@@ -809,6 +809,7 @@ impl CausalDecoder {
             prefill,
             max_new_tokens,
             options,
+            None,
             true,
             |_| true,
             Some(prompt),
@@ -850,6 +851,7 @@ impl CausalDecoder {
             prefill,
             max_new_tokens,
             options,
+            None,
             false,
             on_token,
             Some(prompt),
@@ -873,10 +875,37 @@ impl CausalDecoder {
             prefill,
             max_new_tokens,
             options,
+            None,
             true,
             |_| true,
             None,
         )
+    }
+
+    /// Keeps the non-streaming pipeline and timestamps the first sampled token.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if generation from the supplied state fails.
+    pub fn generate_from_prompt_state_observed(
+        &self,
+        state: CausalDecoderPromptState,
+        prefill: Duration,
+        max_new_tokens: usize,
+        options: &GenerationOptions,
+    ) -> Result<(GenerationOutput, Option<Instant>)> {
+        let mut first = None;
+        let output = self.generate_greedy_timed_from_prompt_state_inner(
+            state,
+            prefill,
+            max_new_tokens,
+            options,
+            Some(&mut first),
+            true,
+            |_| true,
+            None,
+        )?;
+        Ok((output, first))
     }
 
     /// Generates from a pre-filled state, calling `on_token` per token.
@@ -899,6 +928,7 @@ impl CausalDecoder {
             prefill,
             max_new_tokens,
             options,
+            None,
             false,
             on_token,
             None,
@@ -915,6 +945,7 @@ impl CausalDecoder {
         prefill: Duration,
         max_new_tokens: usize,
         options: &GenerationOptions,
+        first: Option<&mut Option<Instant>>,
         allow_pipelined: bool,
         on_token: impl FnMut(usize) -> bool,
         prompt: Option<&[usize]>,
@@ -939,6 +970,7 @@ impl CausalDecoder {
             prefill,
             max_new_tokens,
             options,
+            first,
             allow_pipelined,
             on_token,
             prompt,
@@ -956,6 +988,7 @@ impl CausalDecoder {
         prefill: Duration,
         max_new_tokens: usize,
         options: &GenerationOptions,
+        first: Option<&mut Option<Instant>>,
         allow_pipelined: bool,
         mut on_token: impl FnMut(usize) -> bool,
         prompt: Option<&[usize]>,
@@ -999,6 +1032,9 @@ impl CausalDecoder {
         let mut decode = Duration::ZERO;
         let mut decode_tokens = 0_usize;
         let mut token = self.sample_token_from_state(&final_state, options, &mut sampler)?;
+        if let Some(first) = first {
+            *first = Some(Instant::now());
+        }
         // N-gram lookup without MTP head (`SARAGOSSA_RUST_LOOKUP_GREEDY`, opt-in):
         // it needs the prompt, absent from pre-filled states.
         #[cfg(gpu_metal)]
@@ -5582,7 +5618,7 @@ impl CausalDecoder {
     }
 
     /// K/V (bf16 lower bound) of a cold prefill of `tokens` tokens.
-    pub(in crate::decoder) fn cold_prefill_kv_bytes(&self, tokens: usize) -> u64 {
+    pub fn cold_prefill_kv_bytes(&self, tokens: usize) -> u64 {
         let layers = self
             .plan
             .layers

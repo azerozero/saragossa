@@ -518,12 +518,8 @@ fn record_snapshot_ablation(name: &str, value: &str) {
     }
 }
 
-/// Reads only the requested name, with no alias or warning.
-///
-/// Preserves the contract of settings that never accepted a legacy prefix.
-pub fn env_var_exact(name: &str) -> Option<String> {
-    std::env::var(name).ok()
-}
+mod exact;
+pub use exact::env_var_exact;
 
 /// `OsString` form of [`env_var_exact`]: the exact name only, no alias.
 pub fn env_var_os_exact(name: &str) -> Option<std::ffi::OsString> {

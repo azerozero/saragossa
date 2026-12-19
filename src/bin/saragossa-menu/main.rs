@@ -13,6 +13,11 @@ mod app;
 #[cfg(target_os = "macos")]
 mod client;
 #[cfg(target_os = "macos")]
+mod config;
+#[cfg(target_os = "macos")]
+#[path = "../../runtime_flags/exact.rs"]
+mod exact;
+#[cfg(target_os = "macos")]
 mod supervisor;
 
 #[cfg(target_os = "macos")]

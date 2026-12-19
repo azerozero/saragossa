@@ -17,13 +17,15 @@ use objc2_foundation::{
 };
 
 use crate::admin_protocol::PROFILES;
+use crate::config::Change;
+mod editor;
 use crate::supervisor::{Action, Supervisor, View, SHARES};
 
 const INITIAL_REPLY_DELAY: f64 = 0.03;
 const RETRY_REPLY_DELAY: f64 = 0.05;
 
 struct MenuState {
-    commands: Sender<Action>,
+    commands: Sender<(Action, Option<Change>)>,
     replies: Receiver<View>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     pending: Cell<usize>,
@@ -33,6 +35,10 @@ struct MenuState {
     headline: Retained<NSMenuItem>,
     detail: Retained<NSMenuItem>,
     profile: Retained<NSMenuItem>,
+    models: Retained<NSMenu>,
+    edit_models: Retained<NSMenu>,
+    model_rows: RefCell<Vec<(String, bool)>>,
+    edit_rows: RefCell<Vec<(String, bool)>>,
     actions: RefCell<Vec<(Retained<NSMenuItem>, Action)>>,
 }
 
@@ -68,8 +74,13 @@ define_class!(
         fn select(&self, sender: &NSMenuItem) {
             let action = self.ivars().actions.borrow().get(sender.tag() as usize).map(|(_, action)| *action);
             if let Some(action) = action {
-                self.request(action);
+                self.select_action(action);
             }
+        }
+
+        #[unsafe(method(editModel:))]
+        fn edit_model(&self, sender: &NSMenuItem) {
+            self.select_action(Action::EditModel(Some(sender.tag() as usize)));
         }
 
         #[unsafe(method(tick:))]
@@ -117,17 +128,59 @@ impl Delegate {
             .detail
             .setTitle(ns_string!("Quit and reopen Saragossa Menu"));
         state.profile.setEnabled(false);
+        state.edit_models.removeAllItems();
         for (item, _) in state.actions.borrow().iter() {
             item.setEnabled(false);
         }
     }
 
+    fn select_action(&self, action: Action) {
+        let state = self.ivars();
+        if !state.view.borrow().enabled(action) {
+            return;
+        }
+        match action {
+            Action::CopyListen => editor::copy(&state.view.borrow().listen),
+            Action::EditListen | Action::EditModel(_) => {
+                // AppKit runs a nested event loop during the alert. Release the
+                // view borrow before entering it and check the revision on save.
+                let (document, pid, listen) = {
+                    let view = state.view.borrow();
+                    (
+                        view.document.clone(),
+                        view.status.as_ref().map(|s| s.pid),
+                        view.listen.clone(),
+                    )
+                };
+                if let Some(document) = document {
+                    if let Some(edit) =
+                        editor::dialog(self.mtm(), action, &document.config, &listen, pid.is_some())
+                    {
+                        self.send(
+                            action,
+                            Some(Change {
+                                document,
+                                pid,
+                                edit,
+                            }),
+                        );
+                    }
+                }
+            }
+            _ => self.request(action),
+        }
+    }
+
     fn request(&self, action: Action) {
+        self.send(action, None);
+    }
+
+    fn send(&self, action: Action, edit: Option<Change>) {
         let state = self.ivars();
         if action == Action::Refresh && state.pending.get() != 0 {
             return;
         }
-        if state.commands.send(action).is_ok() {
+        if state.commands.send((action, edit)).is_ok() {
             state.pending.set(state.pending.get() + 1);
             // Wait briefly for this exchange only. No UI wakeups between polls.
             self.schedule(INITIAL_REPLY_DELAY);
@@ -181,6 +234,13 @@ impl Delegate {
             row.setEnabled(false);
             menu.addItem(row);
         }
+        let models = NSMenuItem::new(mtm);
+        models.setTitle(ns_string!("Models"));
+        models.setSubmenu(Some(&self.ivars().models));
+        self.ivars().models.setAutoenablesItems(false);
+        menu.addItem(&models);
+        self.item(menu, "Copy Address", Action::CopyListen);
+        self.item(menu, "Ouvrir le monitoring", Action::Monitoring);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         for share in SHARES {
             self.item(menu, &format!("GPU {share}%"), Action::Share(share));
@@ -197,7 +257,21 @@ impl Delegate {
         self.item(menu, "Start", Action::Start);
         self.item(menu, "Stop", Action::Stop);
         self.item(menu, "Restart", Action::Restart);
-        self.item(menu, "Open Configuration…", Action::OpenConfig);
+        let config = NSMenu::new(mtm);
+        config.setAutoenablesItems(false);
+        let settings = NSMenuItem::new(mtm);
+        settings.setTitle(ns_string!("Configuration"));
+        settings.setSubmenu(Some(&config));
+        menu.addItem(&settings);
+        self.item(&config, "Listen Address… ↻", Action::EditListen);
+        self.item(&config, "Add Model…", Action::EditModel(None));
+        let edit = NSMenuItem::new(mtm);
+        edit.setTitle(ns_string!("Edit or Remove Model"));
+        edit.setSubmenu(Some(&self.ivars().edit_models));
+        self.ivars().edit_models.setAutoenablesItems(false);
+        config.addItem(&edit);
+        config.addItem(&NSMenuItem::separatorItem(mtm));
+        self.item(&config, "Open Configuration…", Action::OpenConfig);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let quit = NSMenuItem::new(mtm);
         quit.setTitle(ns_string!("Quit Saragossa Menu"));
@@ -212,7 +286,45 @@ impl Delegate {
         self.request(Action::Refresh);
     }
 
+    #[expect(unsafe_code, reason = "bind the model editor to its menu item")]
+    fn rows(&self, rows: Vec<(String, bool)>, edit: bool) {
+        let state = self.ivars();
+        let (menu, previous) = if edit {
+            (&state.edit_models, &state.edit_rows)
+        } else {
+            (&state.models, &state.model_rows)
+        };
+        if *previous.borrow() == rows {
+            return;
+        }
+        menu.removeAllItems();
+        for (index, (title, enabled)) in rows.iter().enumerate() {
+            let item = NSMenuItem::new(self.mtm());
+            item.setTitle(&NSString::from_str(title));
+            item.setEnabled(*enabled);
+            if edit {
+                item.setTag(index as isize);
+                // SAFETY: this delegate lives as long as the menu and editModel: takes its sender.
+                unsafe {
+                    item.setTarget(Some(self));
+                    item.setAction(Some(sel!(editModel:)));
+                }
+            }
+            menu.addItem(&item);
+        }
+        previous.replace(rows);
+    }
+
     fn render(&self, view: &View) {
+        self.rows(view.model_rows(), false);
+        let editable = view.enabled(Action::EditModel(None));
+        let edits = view
+            .document
+            .iter()
+            .flat_map(|d| &d.config.models)
+            .map(|m| (format!("{}…", m.id), editable))
+            .collect();
+        self.rows(edits, true);
         self.ivars()
             .button
             .setTitle(&NSString::from_str(view.title()));
@@ -271,6 +383,13 @@ impl Delegate {
                     .map_or(view.selected_profile == Some(profile), |s| {
                         s.profile == profile
                     }),
+                Action::CopyListen => {
+                    item.setTitle(&NSString::from_str(&format!(
+                        "Copy Address · {}",
+                        view.listen
+                    )));
+                    false
+                }
                 _ => false,
             };
             item.setEnabled(view.enabled(*action));
@@ -290,8 +409,12 @@ pub fn run(mut supervisor: Supervisor) -> io::Result<()> {
     std::thread::Builder::new()
         .name("menu-worker".into())
         .spawn(move || {
-            for action in inbox {
-                if outbox.send(supervisor.update(action)).is_err() {
+            for (action, edit) in inbox {
+                let view = match edit {
+                    Some(change) => supervisor.edit(change),
+                    None => supervisor.update(action),
+                };
+                if outbox.send(view).is_err() {
                     break;
                 }
             }
@@ -320,6 +443,10 @@ pub fn run(mut supervisor: Supervisor) -> io::Result<()> {
             headline: NSMenuItem::new(mtm),
             detail: NSMenuItem::new(mtm),
             profile: NSMenuItem::new(mtm),
+            models: NSMenu::new(mtm),
+            edit_models: NSMenu::new(mtm),
+            model_rows: RefCell::default(),
+            edit_rows: RefCell::default(),
             actions: RefCell::default(),
         });
         // SAFETY: all ivars are initialized. NSObject init consumes this allocation exactly once.

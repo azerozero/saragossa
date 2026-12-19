@@ -189,11 +189,10 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     #[cfg(unix)]
     relay::configure(&mut raw_args, &profile.serve).map_err(boxed_error)?;
     let mut args = ServeArgs::parse_with(&profile, raw_args.clone()).map_err(boxed_error)?;
-    let admin_profile = args
-        .admin
+    let admin_profile = (args.admin || args.admin_socket.is_some())
         .then(|| admin::profile_name(config_path.as_deref()));
-    // Without a profile, SIGHUP keeps its default effect (process exit).
-    if config_path.is_some() {
+    // Without a profile or registry, SIGHUP keeps its default effect (process exit).
+    if config_path.is_some() || args.models_file {
         reload::watch(config_path, sets, raw_args, profile);
     }
     if let Some(root) = &args.prefix_ssd.directory {
@@ -266,7 +265,14 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             .as_deref()
             .ok_or_else(|| error::ServeError::args("TCP requires a bearer token"))
             .map_err(boxed_error)?;
-        http::serve_tcp(&addr, api_key, &mut state, args.read_timeout).map_err(boxed_error)
+        http::serve_tcp(
+            &addr,
+            api_key,
+            &mut state,
+            args.read_timeout,
+            args.admin_socket.as_deref().zip(admin_profile),
+        )
+        .map_err(boxed_error)
     } else {
         http::serve_unix(&args.socket, &mut state, args.read_timeout, admin_profile)
             .map_err(boxed_error)

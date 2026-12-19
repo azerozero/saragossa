@@ -8,23 +8,56 @@ cargo build --release --features menubar --bins
 ./target/release/saragossa-menu
 ```
 
-Choose **Open Configuration…** to create or open
-`~/.config/saragossa/menu.toml` in your text editor. Enter a local model
-directory, save the file, then choose **Start**. The launcher accepts this
-subset of the [profile format](design/configuration.md).
+Choose **Configuration → Add Model…**, enter a unique ID and an absolute
+local directory, then choose **Start**. The menu saves
+`~/.config/saragossa/menu.toml`. **Open Configuration…** still opens the
+file in a text editor, including when a syntax error prevents a form from
+opening. A minimal file looks like this.
 
 ```toml
 extends = "exact"
+listen = "/tmp/saragossa-serve.sock"
 
 [[models]]
 id = "chat"
 path = "/path/to/model"
+
+[[models]]
+id = "code"
+path = "/path/to/another/model"
 ```
 
-Use `saragossa-menu --config PATH --socket PATH` to override the menu file
-and Unix socket. The socket defaults to `/tmp/saragossa-serve.sock`. The
-launcher passes each entry as `--model ID=PATH`. Use a local absolute path
-to avoid resolving a remote model reference.
+Use `saragossa-menu --config PATH --socket PATH` for a different file and
+default control socket. Without `listen`, the menu uses that socket for
+both inference and control. Its default is `/tmp/saragossa-serve.sock`.
+
+- **Models** shows each registered alias. A grey row means its weights
+  are unloaded. Loaded rows include the latest decode rate, AR, MTP or
+  DFlash, estimated memory including KV, and active generation requests.
+  A dash means no observation yet.
+- **Copy Address** copies the inference endpoint shown in the menu.
+- **Configuration → Listen Address… ↻** accepts an absolute Unix socket
+  path or an IP and port such as `127.0.0.1:8081` or `[::1]:8081`.
+  **Save & Restart ↻** interrupts a running child. With a Unix path,
+  administration follows that path. With TCP the menu keeps its default
+  control socket and passes `--admin-socket PATH` separately. Set
+  `SARAGOSSA_API_KEY` in the menu environment before using TCP. The menu
+  never writes the token to the file or command line. Non-loopback IPs
+  expose the API over plain HTTP. Use a protected network or TLS proxy.
+- **Add Model…** and **Edit or Remove Model** update `[[models]]` entries.
+  Keep at least one entry. When stopped, changes apply on the next start.
+  While running, the menu sends SIGHUP to its own child. Each directory
+  must contain a readable `config.json`. The current request finishes
+  before the engine applies the changes. A refusal leaves the previous
+  registry active and reports an error on the next poll. Correct the
+  saved entry and try again.
+- The forms edit only `listen`, model IDs and paths. They preserve comments
+  and other settings, check for intervening edits and replace the file
+  atomically with mode 0600. The launcher reads the preset from `extends`
+  and passes `--profile PRESET --models-file PATH`. Other profile sections
+  in this menu file are preserved and ignored. The model file is the sole
+  registry and cannot be combined with CLI or profile model entries.
+  Use absolute paths to avoid resolving a remote reference at launch.
 
 The menu bar title shows the server state or an error. Open the menu for
 details. An error stays visible until you choose another action or the
@@ -59,14 +92,17 @@ grow beyond 1 MiB during a session.
   `--gpu-share` can also limit the new process's CPU pool.
 - **Quit Saragossa Menu** leaves the server running. Reopening the menu
   marks that instance **External**. You can still change its GPU share.
-  Start, Stop, Restart and profile changes are disabled for an external
-  server. Only the original launcher holds its child handle.
+  Start, Stop, Restart, profile changes and both forms are disabled for
+  an external server. Only the original launcher holds its child handle.
 
 ## Unix administration
 
 To monitor a separately started server, add `--admin` to its `serve`
-command and use the same socket. Without this flag the routes return 404.
-Combining it with `--port` fails at startup. The socket has mode 0600.
+command and use the same socket. Without opt-in the routes return 404.
+Combining `--admin` with `--port` fails at startup. A TCP server can opt
+into a separate Unix listener with `--admin-socket PATH`. That socket
+accepts only administration and metrics. The TCP port never serves them,
+even with a valid bearer. The Unix socket has mode 0600.
 The server refuses to unlink a live socket. It removes a stale socket
 only after a refused connection and a second check of its device and inode.
 The server checks the peer's effective UID on every admin request
@@ -100,12 +136,51 @@ inference work.
 {
   "pid": 1234,
   "profile": "exact",
+  "listen": "/tmp/saragossa-serve.sock",
+  "reload_failed": false,
   "active": false,
+  "models": [
+    { "name": "chat", "loaded": true, "tok_s": 42.5, "badge": "MTP",
+      "memory_bytes": 2147483648, "kv_bytes": 1048576, "active_requests": 0 },
+    { "name": "code", "loaded": false, "tok_s": null, "badge": null,
+      "memory_bytes": 0, "kv_bytes": 0, "active_requests": 0 }
+  ],
   "gpu_share": { "requested": 50, "effective": 25 },
   "loaded_model": "chat",
   "last_generation": { "model": "chat", "tok_s": 42.5, "badge": "MTP" }
 }
 ```
+
+## Monitoring
+
+**Ouvrir le monitoring** opens a point-in-time Prometheus text snapshot in
+TextEdit. Reopen it for a fresh reading. To scrape directly, use the same
+Unix socket and UID as for status.
+
+```sh
+curl --unix-socket "$socket" http://localhost/metrics
+```
+
+The endpoint emits Prometheus text 0.0.4. The menu caps the entire status
+reply at 16 KiB and metrics at 256 KiB. Both endpoints cap request bodies
+at 128 bytes. No metric includes a model directory, prompt or token.
+The server omits unobserved values. All series use the `saragossa_` prefix.
+
+| Gauge | Meaning |
+| --- | --- |
+| `active_requests`, `queued_requests` | Engine work in progress and waiting jobs across the process |
+| `gpu_share_requested_percent`, `gpu_share_effective_percent` | Requested and current GPU duty cycles |
+| `model_loaded`, `model_active_requests` | Residency (0 or 1) and active generation requests per model |
+| `model_memory_bytes`, `model_kv_bytes` | Total estimate and its KV component per model |
+| `prefill_tokens_per_second`, `decode_tokens_per_second` | Latest fresh prompt and decode rates per model |
+| `ttft_seconds` | Per-model time from generation start to the first token, excluding queue and model load. Nearest-rank quantiles 0.5 and 0.95 cover the last 128 observed completions. |
+| `speculation_acceptance_ratio` | Accepted divided by proposed draft tokens per model, cumulative where the decoder reports counts |
+
+Memory counts shared weights once per alias and adds each engine's caches.
+The generic decoder publishes retained prefix state plus a bf16 estimate
+for active prompts. Olala and Flash-Next use allocated KV dimensions.
+Estimates can differ from process footprint due to scratch buffers,
+cache sharing, quantization and memory pressure.
 
 ## Manual checks
 
@@ -137,3 +212,14 @@ inference work.
 6. When inference is available, repeat with a real generation. Check
    that share changes work mid-stream and that the final rate and
    AR, MTP or DFlash badge match the decode path.
+
+7. Use two temporary directories containing only a readable `config.json`
+   with `{}`. Start with one alias, then add, rename and remove the second.
+   Check the grey rows and unchanged PID. Verify comments and unrelated
+   keys survive. Change the file externally while a form is open and check
+   that Save reports a conflict. Try a directory without `config.json`
+   and verify the reload error and unchanged live registry.
+8. Change the socket with **Listen Address… ↻** and check the new PID and
+   copied address. With a test bearer in the menu environment, switch to
+   loopback TCP. Verify that only the control socket returns status and
+   metrics. Compare **Ouvrir le monitoring** with the curl output above.

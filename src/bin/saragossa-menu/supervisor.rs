@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use crate::config::{Change, Config, Document, Edit};
 
 use crate::admin_protocol::{Status, PROFILES};
 use crate::client;
@@ -31,11 +31,17 @@ pub enum Action {
     Profile(&'static str),
     Share(u8),
     OpenConfig,
+    CopyListen,
+    EditListen,
+    EditModel(Option<usize>),
+    Monitoring,
 }
 
 #[derive(Default)]
 pub struct View {
     pub status: Option<Status>,
+    pub listen: String,
+    pub document: Option<Document>,
     pub owned: bool,
     pub can_start: bool,
     pub message: Option<String>,
@@ -61,13 +67,38 @@ impl View {
         }
     }
 
+    pub fn model_rows(&self) -> Vec<(String, bool)> {
+        if let Some(status) = &self.status {
+            return status.models.iter().map(|model| {
+                let active = model.active_requests;
+                if !model.loaded {
+                    return (format!("{} · Unloaded · {active} active", model.name), false);
+                }
+                let rate = model.tok_s.map_or_else(|| "—".into(), |n| format!("{n:.1}"));
+                let badge = model.badge.as_deref().unwrap_or("—");
+                let mib = model.memory_bytes as f64 / 1048576.0;
+                let kv = model.kv_bytes as f64 / 1048576.0;
+                (format!("{} · {rate} tok/s · {badge} · ≈{mib:.0} MiB ({kv:.0} KV) · {active} active", model.name), true)
+            }).collect();
+        }
+        self.document
+            .iter()
+            .flat_map(|doc| &doc.config.models)
+            .map(|model| (format!("{} · Unloaded", model.id), false))
+            .collect()
+    }
+
     pub fn can_select_profile(&self) -> bool {
         self.can_start || (self.owned && self.status.is_some())
     }
 
     pub fn enabled(&self, action: Action) -> bool {
         match action {
-            Action::Share(_) => self.status.is_some(),
+            Action::Share(_) | Action::Monitoring => self.status.is_some(),
+            Action::CopyListen => !self.listen.is_empty(),
+            Action::EditListen | Action::EditModel(_) => {
+                self.document.is_some() && self.can_select_profile()
+            }
             Action::Profile(_) => self.can_select_profile(),
             Action::Start => self.can_start,
             Action::Stop | Action::Restart => self.owned,
@@ -84,23 +115,10 @@ impl View {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    extends: Option<String>,
-    models: Vec<Model>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Model {
-    id: String,
-    path: String,
-}
-
 pub struct Supervisor {
     binary: PathBuf,
     socket: PathBuf,
+    default_socket: PathBuf,
     config: PathBuf,
     child: Option<Child>,
     child_log_rotated: bool,
@@ -111,9 +129,35 @@ pub struct Supervisor {
     had_status: bool,
 }
 
+fn require_bearer() -> io::Result<()> {
+    if crate::exact::env_var_exact("SARAGOSSA_API_KEY").is_some_and(|s| !s.is_empty()) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "TCP requires SARAGOSSA_API_KEY in the menu environment",
+        ))
+    }
+}
+
+fn control_path(config: &Config, default: &std::path::Path) -> PathBuf {
+    config
+        .listen
+        .as_deref()
+        .map(std::path::Path::new)
+        .filter(|p| p.is_absolute())
+        .unwrap_or(default)
+        .to_owned()
+}
+
 impl Supervisor {
     pub fn new(binary: PathBuf, socket: PathBuf, config: PathBuf) -> Self {
+        let default_socket = socket;
+        let socket = Document::open(&config)
+            .ok()
+            .map(|doc| control_path(&doc.config, &default_socket))
+            .unwrap_or_else(|| default_socket.clone());
         Self {
+            default_socket,
             binary,
             socket,
             config,
@@ -129,6 +173,15 @@ impl Supervisor {
 
     pub fn update(&mut self, action: Action) -> View {
         let applied = self.apply(action);
+        self.report(action, applied)
+    }
+
+    pub fn edit(&mut self, change: Change) -> View {
+        let saved = self.save(change);
+        self.report(Action::OpenConfig, saved)
+    }
+
+    fn report(&mut self, action: Action, applied: io::Result<()>) -> View {
         // A failed command can be a symptom of a child crash. Report the exit first.
         let result = self.reap().and(applied);
         let status = client::status(&self.socket);
@@ -142,6 +195,8 @@ impl Supervisor {
             self.message = Some(error.to_string());
         }
         let mut view = View {
+            listen: self.socket.display().to_string(),
+            document: Document::open(&self.config).ok(),
             owned: self.child.is_some(),
             selected_profile: self.profile,
             ..View::default()
@@ -152,20 +207,60 @@ impl Supervisor {
                     .child
                     .as_ref()
                     .is_some_and(|child| child.id() == status.pid);
+                if !status.listen.is_empty() {
+                    view.listen.clone_from(&status.listen);
+                }
+                if status.reload_failed && self.message.is_none() {
+                    view.message = Some("Reload refused · check the serve log".into());
+                }
                 view.status = Some(status);
             }
-            Ok(None) => view.can_start = !view.owned,
+            Ok(None) => {
+                view.can_start = !view.owned;
+                if view.can_start {
+                    if let Some(listen) = view
+                        .document
+                        .as_ref()
+                        .and_then(|d| d.config.listen.as_ref())
+                    {
+                        view.listen.clone_from(listen);
+                    }
+                }
+            }
             Err(error) => {
                 self.message.get_or_insert_with(|| error.to_string());
             }
         }
-        view.message.clone_from(&self.message);
+        if self.message.is_some() {
+            view.message.clone_from(&self.message);
+        }
         view
     }
 
     fn apply(&mut self, action: Action) -> io::Result<()> {
         match action {
-            Action::Refresh => return Ok(()),
+            Action::Refresh | Action::CopyListen | Action::EditListen | Action::EditModel(_) => {
+                return Ok(())
+            }
+            Action::Monitoring => {
+                let text = client::metrics(&self.socket)?;
+                let mut open = Command::new("/usr/bin/open")
+                    .arg("-f")
+                    .stdin(Stdio::piped())
+                    .spawn()?;
+                let result = open
+                    .stdin
+                    .take()
+                    .ok_or_else(|| io::Error::other("Missing input pipe"))?
+                    .write_all(text.as_bytes());
+                let exit = open.wait()?;
+                result?;
+                return if exit.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("Could not open monitoring"))
+                };
+            }
             Action::OpenConfig => return self.open_config(),
             Action::Share(value) => {
                 let status = client::set_share(&self.socket, value)?;
@@ -204,14 +299,18 @@ impl Supervisor {
             _ => self.profile,
         };
         // Validate configuration and open the log before interrupting the child.
-        let mut launch = self.command(profile)?;
+        let (mut launch, socket) = self.command(profile)?;
+        if socket != self.socket && client::status(&socket)?.is_some() {
+            return Err(io::Error::other("Another server owns the requested socket"));
+        }
         if self.child.is_some() {
             self.stop()?;
-            if client::status(&self.socket)?.is_some() {
+            if client::status(&socket)?.is_some() {
                 return Err(io::Error::other("serve is already running"));
             }
         }
         self.child = Some(launch.spawn()?);
+        self.socket = socket;
         self.child_log_rotated = false;
         self.profile = profile;
         Ok(())
@@ -315,55 +414,79 @@ impl Supervisor {
         options.create_new(true).open(path)
     }
 
-    fn command(&mut self, selected: Option<&str>) -> io::Result<Command> {
-        let text = fs::read_to_string(&self.config).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                io::Error::other("Open Configuration to add a model")
-            } else {
-                error
+    #[expect(unsafe_code, reason = "signal only the child owned by this worker")]
+    fn save(&mut self, change: Change) -> io::Result<()> {
+        self.reap()?;
+        let running = client::status(&self.socket)?.map(|s| s.pid);
+        if running != change.pid || running != self.child.as_ref().map(Child::id) {
+            return Err(io::Error::other(
+                "Server changed or external. Reopen the menu.",
+            ));
+        }
+        let restart = matches!(change.edit, Edit::Listen(_));
+        if let Edit::Listen(value) = &change.edit {
+            if value.trim().parse::<std::net::SocketAddr>().is_ok() {
+                require_bearer()?;
             }
-        })?;
-        let config: Config = toml::from_str(&text).map_err(|error: toml::de::Error| {
-            // Keep the location and diagnostic on one menu line, without echoing the file.
-            let rendered = error.to_string();
-            let location = rendered.lines().next().unwrap_or("TOML parse error");
-            io::Error::other(format!(
-                "{location} · {}",
-                error.message().replace('\n', " ")
-            ))
-        })?;
+        }
+        let config = change.document.save(&self.config, change.edit)?;
+        let Some(child) = &self.child else {
+            self.socket = control_path(&config, &self.default_socket);
+            return Ok(());
+        };
+        if restart {
+            return self.apply(Action::Restart);
+        }
+        // SAFETY: this worker owns the unreaped child. Its positive PID cannot be reused.
+        if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, selected: Option<&str>) -> io::Result<(Command, PathBuf)> {
+        let config = Document::open(&self.config)?.config;
+        config.validate()?;
+        let socket = control_path(&config, &self.default_socket);
         let profile = selected.or(config.extends.as_deref()).unwrap_or("exact");
-        if !PROFILES.contains(&profile) || config.models.is_empty() {
+        if !PROFILES.contains(&profile) {
             return Err(io::Error::other("check profile and model entries"));
         }
         if !self.binary.is_file() {
             return Err(io::Error::other("install saragossa next to saragossa-menu"));
         }
         let mut launch = Command::new(&self.binary);
-        launch
-            .args(["serve", "--admin", "--profile", profile, "--socket"])
-            .arg(&self.socket);
+        if let Some(addr) = config
+            .listen
+            .as_deref()
+            .and_then(|v| v.parse::<std::net::SocketAddr>().ok())
+        {
+            require_bearer()?;
+            launch
+                .args(["serve", "--profile", profile, "--admin-socket"])
+                .arg(&socket)
+                .arg("--host")
+                .arg(addr.ip().to_string())
+                .arg("--port")
+                .arg(addr.port().to_string());
+        } else {
+            launch
+                .args(["serve", "--admin", "--profile", profile, "--socket"])
+                .arg(&socket);
+        }
         if let Some(share) = self.share {
             launch
                 .arg("--gpu-share")
                 .arg(share.clamp(10, 100).to_string());
         }
-        for model in config.models {
-            if model.id.trim().is_empty() || model.id.contains('=') || model.path.trim().is_empty()
-            {
-                return Err(io::Error::other("check model id and path"));
-            }
-            launch
-                .arg("--model")
-                .arg(format!("{}={}", model.id, model.path));
-        }
+        launch.arg("--models-file").arg(self.config.canonicalize()?);
         // Keep serve independent of the menu's terminal and lifetime.
         launch
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(self.log()?);
-        Ok(launch)
+        Ok((launch, socket))
     }
 
     fn open_config(&self) -> io::Result<()> {

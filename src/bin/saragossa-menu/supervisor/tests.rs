@@ -21,7 +21,12 @@ fn reply(listener: &UnixListener, route: &str, expected: &str, active: bool) -> 
     let json = serde_json::json!({
         "pid":std::process::id(),"profile":"exact","active":active,"loaded_model":"chat",
         "gpu_share":{"requested":25,"effective":20},
-        "last_generation":{"model":"chat","tok_s":42.5,"badge":"MTP"}
+        "last_generation":{"model":"chat","tok_s":42.5,"badge":"MTP"},
+        "listen":"127.0.0.1:8081",
+        "models":[
+            {"name":"chat","loaded":true,"tok_s":42.5,"badge":"MTP","memory_bytes":3145728,"kv_bytes":1048576,"active_requests":2},
+            {"name":"other","loaded":false,"memory_bytes":0,"kv_bytes":0,"active_requests":0}
+        ]
     })
     .to_string();
     write!(
@@ -63,6 +68,13 @@ fn external_server_accepts_shares_but_never_grants_process_control() -> io::Resu
     });
     let idle = menu.update(Action::Refresh);
     assert_eq!(idle.title(), "Saragossa · Idle");
+    assert_eq!(idle.listen, "127.0.0.1:8081");
+    assert!(idle.enabled(Action::Monitoring) && idle.enabled(Action::CopyListen));
+    assert!(!idle.enabled(Action::EditListen) && !idle.enabled(Action::EditModel(Some(0))));
+    let rows = idle.model_rows();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].1 && !rows[1].1);
+    assert!(rows[0].0.contains("42.5 tok/s · MTP") && rows[0].0.contains("2 active"));
     assert_eq!(idle.interval(false), IDLE_POLL_SECONDS);
     // The status fetched during a failed action must leave the new error visible.
     let failed = menu.update(Action::Profile("invalid"));
@@ -127,7 +139,7 @@ fn stopped_error_survives_menu_open_until_a_new_action() -> io::Result<()> {
     assert_eq!(view.selected_profile, Some("fast"));
     assert!(view.can_start && menu.child.is_none());
     fs::write(&menu.config, VALID)?;
-    let command = menu.command(menu.profile)?;
+    let (command, _) = menu.command(menu.profile)?;
     assert_eq!(
         command.get_args().nth(3),
         Some(std::ffi::OsStr::new("fast"))
@@ -263,7 +275,7 @@ fn command_validates_configuration_and_preserves_arguments() -> io::Result<()> {
     for text in [
         "models = []".to_owned(),
         format!("extends = 'other'\n{VALID}"),
-        format!("unexpected = 1\n{VALID}"),
+        format!("listen = 'invalid'\n{VALID}"),
         VALID.replace("chat", " "),
         VALID.replace("chat", "a=b"),
         VALID.replace("/no weights", ""),
@@ -274,24 +286,26 @@ fn command_validates_configuration_and_preserves_arguments() -> io::Result<()> {
     assert!(!menu.log_path().exists());
     fs::write(&menu.config, format!("extends = 'low-mem'\n{VALID}"))?;
     assert!(menu.command(Some("invalid")).is_err());
-    let command = menu.command(None)?;
+    let (command, _) = menu.command(None)?;
     assert_eq!(
         command.get_args().nth(3),
         Some(std::ffi::OsStr::new("low-mem"))
     );
     assert!(!command.get_args().any(|arg| arg == "--gpu-share"));
-    let command = menu.command(Some("throughput"))?;
+    assert!(command.get_args().any(|arg| arg == "--models-file"));
+    assert!(!command.get_args().any(|arg| arg == "--model"));
+    let (command, _) = menu.command(Some("throughput"))?;
     assert_eq!(
         command.get_args().take(5).collect::<Vec<_>>(),
         ["serve", "--admin", "--profile", "throughput", "--socket"]
     );
     assert_eq!(
         command.get_args().last(),
-        Some(std::ffi::OsStr::new("chat=/no weights"))
+        Some(menu.config.canonicalize()?.as_os_str())
     );
     for (remembered, expected) in [(0, "10"), (75, "75"), (255, "100")] {
         menu.share = Some(remembered);
-        let launch = menu.command(None)?;
+        let (launch, _) = menu.command(None)?;
         let mut args = launch.get_args();
         assert!(args.any(|arg| arg == "--gpu-share"));
         assert_eq!(args.next(), Some(std::ffi::OsStr::new(expected)));
@@ -422,15 +436,34 @@ fn log_does_not_follow_links() -> io::Result<()> {
     Ok(())
 }
 
+const SOCKET: &str = "SARAGOSSA_MENU_TEST_SOCKET";
+
 #[test]
+#[expect(unsafe_code, reason = "trap SIGHUP in the isolated fake server")]
 fn live_child_keeps_restart_error_across_refreshes() -> io::Result<()> {
-    const SOCKET: &str = "SARAGOSSA_MENU_TEST_SOCKET";
     if let Some(path) = std::env::var_os(SOCKET) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RELOADED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn on_hup(_: libc::c_int) {
+            RELOADED.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: this test child owns the handler for its lifetime. Only a
+        // lock-free atomic store runs in the signal context.
+        unsafe {
+            libc::signal(
+                libc::SIGHUP,
+                on_hup as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+        }
+        let receipt = PathBuf::from(&path).with_extension("hup");
         // The socket peer must have the child's PID. Exit on EOF if the parent test fails.
         let listener = UnixListener::bind(path)?;
         std::thread::spawn(move || -> io::Result<()> {
             loop {
                 reply(&listener, "GET /admin/status", "", false)?;
+                if RELOADED.swap(false, Ordering::Relaxed) {
+                    fs::write(&receipt, b"reloaded")?;
+                }
             }
         });
         io::copy(&mut io::stdin(), &mut io::sink())?;
@@ -440,6 +473,32 @@ fn live_child_keeps_restart_error_across_refreshes() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut menu = supervisor(&dir)?;
     fs::write(&menu.config, "[[models]]\nid = \n")?;
+    let pid = start_fake_server(&mut menu)?;
+    let failed = menu.update(Action::Restart);
+    let error = failed.message.expect("invariant: malformed TOML");
+    assert!(error.contains("line 2, column 6"), "{error}");
+    for _ in 0..2 {
+        let view = menu.update(Action::Refresh);
+        assert!(view.owned);
+        assert_eq!(view.status.as_ref().map(|s| s.pid), Some(pid));
+        assert_eq!(view.message.as_deref(), Some(error.as_str()));
+        assert_eq!(view.title(), "Saragossa · Error");
+    }
+    // Simulate one poll without a listener, then restore the same endpoint.
+    let socket = std::mem::replace(&mut menu.socket, dir.path().join("missing"));
+    let unavailable = menu.update(Action::Refresh);
+    assert!(unavailable.status.is_none());
+    assert_eq!(unavailable.message, Some(error));
+    menu.socket = socket;
+    let recovered = menu.update(Action::Refresh);
+    assert!(recovered.owned && recovered.message.is_none());
+    assert_eq!(recovered.title(), "Saragossa · Idle");
+    let stopped = menu.update(Action::Stop);
+    assert!(stopped.can_start && stopped.message.is_none());
+    Ok(())
+}
+
+fn start_fake_server(menu: &mut Supervisor) -> io::Result<u32> {
     let child = Command::new(&menu.binary)
         .args([
             "--exact",
@@ -467,27 +526,42 @@ fn live_child_keeps_restart_error_across_refreshes() -> io::Result<()> {
         );
         std::thread::sleep(STOP_POLL);
     }
-    let failed = menu.update(Action::Restart);
-    let error = failed.message.expect("invariant: malformed TOML");
-    assert!(error.contains("line 2, column 6"), "{error}");
-    for _ in 0..2 {
+    Ok(pid)
+}
+
+#[test]
+fn registry_edits_signal_the_owned_child_and_listen_edits_replace_it() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    fs::write(&menu.config, VALID)?;
+    let pid = start_fake_server(&mut menu)?;
+    let model = crate::config::Model {
+        id: "another".into(),
+        path: "/nonexistent/b".into(),
+    };
+    menu.save(Change {
+        document: Document::open(&menu.config)?,
+        edit: Edit::Model(None, model),
+        pid: Some(pid),
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !menu.socket.with_extension("hup").exists() {
         let view = menu.update(Action::Refresh);
-        assert!(view.owned);
         assert_eq!(view.status.as_ref().map(|s| s.pid), Some(pid));
-        assert_eq!(view.message.as_deref(), Some(error.as_str()));
-        assert_eq!(view.title(), "Saragossa · Error");
+        assert!(Instant::now() < deadline, "missing SIGHUP");
+        std::thread::sleep(STOP_POLL);
     }
-    // Simulate one poll without a listener, then restore the same endpoint.
-    let socket = std::mem::replace(&mut menu.socket, dir.path().join("missing"));
-    let unavailable = menu.update(Action::Refresh);
-    assert!(unavailable.status.is_none());
-    assert_eq!(unavailable.message, Some(error));
-    menu.socket = socket;
-    let recovered = menu.update(Action::Refresh);
-    assert!(recovered.owned && recovered.message.is_none());
-    assert_eq!(recovered.title(), "Saragossa · Idle");
-    let stopped = menu.update(Action::Stop);
-    assert!(stopped.can_start && stopped.message.is_none());
+    let next = dir.path().join("other.sock");
+    menu.binary = "/usr/bin/true".into();
+    menu.save(Change {
+        document: Document::open(&menu.config)?,
+        edit: Edit::Listen(next.display().to_string()),
+        pid: Some(pid),
+    })?;
+    assert_eq!(menu.socket, next);
+    let mut replacement = menu.child.take().expect("invariant: replacement launched");
+    assert_ne!(replacement.id(), pid);
+    assert!(replacement.wait()?.success());
     Ok(())
 }
 
@@ -514,5 +588,43 @@ fn malformed_restart_preserves_child_until_explicit_stop() -> io::Result<()> {
     assert!(view.can_start && !view.owned && view.message.is_none());
     assert_eq!(view.interval(false), 20.0);
     assert_eq!(view.interval(true), 2.0);
+    Ok(())
+}
+
+#[test]
+fn edits_while_stopped_choose_the_next_socket_and_never_start_serve() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    let socket = dir.path().join("new.sock");
+    let model = crate::config::Model {
+        id: "demo".into(),
+        path: "/nonexistent/demo".into(),
+    };
+    let change = Change {
+        document: Document::open(&menu.config)?,
+        edit: Edit::Model(None, model),
+        pid: None,
+    };
+    let view = menu.edit(change);
+    assert!(view.can_start && view.message.is_none());
+    assert_eq!(view.model_rows(), vec![("demo · Unloaded".into(), false)]);
+    let change = Change {
+        document: Document::open(&menu.config)?,
+        edit: Edit::Listen(socket.display().to_string()),
+        pid: None,
+    };
+    let view = menu.edit(change);
+    assert!(view.can_start && !view.owned);
+    assert_eq!(view.listen, socket.display().to_string());
+    let (command, path) = menu.command(None)?;
+    assert_eq!(path, socket);
+    assert!(command.get_args().any(|s| s == socket.as_os_str()));
+    let change = Change {
+        document: Document::open(&menu.config)?,
+        edit: Edit::Listen("/tmp/not-applied.sock".into()),
+        pid: Some(1),
+    };
+    assert!(menu.save(change).is_err());
+    assert_eq!(menu.socket, socket);
     Ok(())
 }

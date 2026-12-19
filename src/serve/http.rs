@@ -56,6 +56,7 @@ pub(super) fn serve_tcp(
     api_key: &str,
     state: &mut ServeState,
     read_timeout: Duration,
+    admin: Option<(&Path, &'static str)>,
 ) -> ServeResult<()> {
     #[cfg(unix)]
     let listener = match super::relay::inherited()? {
@@ -67,6 +68,16 @@ pub(super) fn serve_tcp(
     eprintln!("saragossa serve TCP listening on http://{addr}/v1");
     eprintln!("saragossa serve TCP bearer auth enabled");
     let front = Front::new(Some(api_key.to_string()), state.model_ids());
+    #[cfg(unix)]
+    if let Some((path, profile)) = admin {
+        let mut local = Front::new(None, Vec::new());
+        local.admin_profile = Some(profile);
+        local.status = state.status();
+        local.waiting = front.waiting.clone();
+        super::admin::listen(bind_unix(path)?, local)?;
+    }
+    #[cfg(not(unix))]
+    let _ = admin;
     dispatch::serve(state, front, read_timeout, move |dispatcher| {
         // NOTE: without TCP_NODELAY, Nagle and the delayed ACK batch the small
         // SSE events of a stream; a failure to set the option leaves the default.
@@ -120,6 +131,16 @@ fn adopt_tcp(listener: TcpListener, addr: &str) -> ServeResult<TcpListener> {
     }
 }
 
+#[cfg(unix)]
+fn bind_unix(path: &Path) -> ServeResult<UnixListener> {
+    prepare_socket_path(path)?;
+    let listener = UnixListener::bind(path)
+        .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| ServeError::io(format!("chmod 0600 {}", path.display()), e))?;
+    Ok(listener)
+}
+
 /// Serves HTTP on a Unix socket with owner-only permissions.
 #[cfg(unix)]
 pub(super) fn serve_unix(
@@ -142,15 +163,7 @@ pub(super) fn serve_unix(
             }
             listener
         }
-        None => {
-            prepare_socket_path(path)?;
-            let listener = UnixListener::bind(path)
-                .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?;
-            let permissions = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(path, permissions)
-                .map_err(|e| ServeError::io(format!("chmod 0600 {}", path.display()), e))?;
-            listener
-        }
+        None => bind_unix(path)?,
     };
     eprintln!(
         "saragossa serve Unix socket listening on {} (0600)",
@@ -1187,7 +1200,7 @@ impl HttpRequest {
     }
 
     pub(super) fn is_admin(&self) -> bool {
-        self.route().starts_with("/admin/") || self.route() == "/admin"
+        self.route().starts_with("/admin/") || matches!(self.route(), "/admin" | "/metrics")
     }
 
     /// Engine route resolved when reading.
