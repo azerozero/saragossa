@@ -1223,6 +1223,55 @@ fn staging_limits_and_memory_guard_refuse_before_copy() {
 }
 
 #[test]
+fn concurrent_reads_pin_the_same_publication_without_blocking_eviction() {
+    let root = private_dir();
+    let mut store = Store::open(root.path(), 1 << 20, 0).unwrap();
+    let (model, first, state) = fixture(&store, 1);
+    let (_, second, _) = fixture(&store, 2);
+    publish(&store, &first, payload(&model, &first, &state));
+    publish(&store, &second, payload(&model, &second, &state));
+    let budget = tree_bytes(&first.root).unwrap();
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(Some(resume));
+    // Stop the first reader just after lookup. A second reader and an
+    // eviction must both make progress before the first read resumes.
+    store.read_copies = CONCURRENT_READ_COPIES;
+    store.memory_guard = MemoryGuard::from_limits(
+        true,
+        crate::memory_guard::MemoryLimits {
+            static_cap: Some(1 << 20),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        Arc::new(move || {
+            let first = resume.lock().unwrap().take();
+            if let Some(resume) = first {
+                entered.send(()).unwrap();
+                resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+            Some(0)
+        }),
+    );
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| store.read(&model, &first).is_some());
+        ready
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let evicted = store
+            .disk
+            .try_lock()
+            .is_ok_and(|mut disk| disk.evict(budget, 0, false).is_ok() && !second.root.exists());
+        let hit = store.read(&model, &first).is_some();
+        release.send(()).unwrap();
+        assert!(reader.join().unwrap() && hit && evicted);
+    });
+}
+
+#[test]
 fn single_engine_reads_an_entry_larger_than_half_the_available_memory() {
     let root = private_dir();
     let mut store = Store::open(root.path(), 1 << 20, 0).unwrap();
