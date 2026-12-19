@@ -427,6 +427,17 @@ fn run_phases(name: &str, ignored: bool, phases: &[&str]) {
         if *phase == "switch" {
             command.env("SARAGOSSA_RUST_DFLASH_SWITCH_MIN", "1");
         }
+        if *phase == "metal-ram" {
+            command
+                .env("SARAGOSSA_RUST_PREFIX_CACHE", "1")
+                .env("SARAGOSSA_RUST_PREFIX_CACHE_CAP", "4")
+                .env("SARAGOSSA_RUST_PREFIX_CACHE_BYTES", "67108864")
+                .env("SARAGOSSA_RUST_PREFIX_ALIGN", "64")
+                .env("SARAGOSSA_RUST_PREFILL_RESIDENT", "1")
+                .env("SARAGOSSA_RUST_PREFILL_KV_SHARED", "1")
+                .env("SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT_MIN", "32")
+                .env("SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT", "0");
+        }
         let output = command
             .env("SSD_TEST_ROOT", root.path())
             .env("SSD_TEST_PHASE", phase)
@@ -594,6 +605,19 @@ fn shared_phase(phase: &str) -> PathBuf {
     root
 }
 
+fn fixed_budget(bytes: u64) -> MemoryGuard {
+    MemoryGuard::from_limits(
+        true,
+        crate::memory_guard::MemoryLimits {
+            static_cap: Some(bytes),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        Arc::new(|| Some(0)),
+    )
+}
+
 #[test]
 fn shared_ssd_rejects_long_private_suffix_before_prefill() {
     const NAME: &str =
@@ -617,16 +641,7 @@ fn shared_ssd_rejects_long_private_suffix_before_prefill() {
     let budget = model.cold_prefill_kv_bytes(prefix.len());
     let required = model.cold_prefill_kv_bytes(prompt.len());
     assert!(required > budget && budget > 0);
-    let model = model.with_memory_guard(MemoryGuard::from_limits(
-        true,
-        crate::memory_guard::MemoryLimits {
-            static_cap: Some(budget),
-            host_memory: None,
-            headroom_bytes: 0,
-            metal_cap: None,
-        },
-        Arc::new(|| Some(0)),
-    ));
+    let model = model.with_memory_guard(fixed_budget(budget));
     let refused = |error| {
         assert!(matches!(error, Some(InferError::MemoryGuard(e)) if e.requested == required));
     };
@@ -667,16 +682,7 @@ fn shared_ssd_charges_only_new_kv_rows() {
     let limited = |rows| {
         let budget = model.cold_prefill_kv_bytes(rows);
         assert!(budget > 0);
-        model.clone().with_memory_guard(MemoryGuard::from_limits(
-            true,
-            crate::memory_guard::MemoryLimits {
-                static_cap: Some(budget),
-                host_memory: None,
-                headroom_bytes: 0,
-                metal_cap: None,
-            },
-            Arc::new(|| Some(0)),
-        ))
+        model.clone().with_memory_guard(fixed_budget(budget))
     };
     const RESIDENT: usize = 65_536;
     let prompt = vec![1; RESIDENT + 300];
@@ -943,6 +949,97 @@ fn shared_ssd_authorization_properties() {
             prop_assert_eq!(PrefixDiskSession::allows(tokens), exact);
             prop_assert_eq!(PrefixDiskSession::split(tokens), split.then_some(prefix.len()));
         }
+    });
+}
+
+#[cfg(gpu_metal)]
+#[test]
+#[ignore = "requires a Metal device and the GPU lock, synthetic RAM admission"]
+fn shared_ssd_metal_ram_admission() {
+    const NAME: &str = "decoder::state_snapshot::persistent::tests::shared_ssd_metal_ram_admission";
+    if std::env::var_os("SSD_TEST_PHASE").is_none() {
+        return run_phases(NAME, true, &["metal-ram"]);
+    }
+    let root = PathBuf::from(std::env::var_os("SSD_TEST_ROOT").unwrap());
+    configure_serve_prefix_disk_cache(&root.join("cache"), 64 << 20, 0, None, Some([7; 32]))
+        .unwrap();
+    let (model, tokens) = crate::decoder::tests::mtp_seed_synthetic_model().unwrap();
+    let model =
+        model.with_snapshot_sources(SnapshotSources::capture([root.join("weights").as_path()]));
+    assert!(crate::runtime_flags::prefix_cache_enabled());
+    assert!(model.prefix_extend_as_cheap_as_cold(577));
+    assert_eq!(model.prefix_resume_align(), Some((64, 64)));
+    let kv = |rows| model.cold_prefill_kv_bytes(rows);
+    let seed = |len| {
+        let _scope = PrefixDiskSession::enter(None);
+        let state = model.prefill_prompt_state_uncached(&tokens[..len]).unwrap();
+        model
+            .prefix_cache_put(
+                &tokens[..len],
+                &(state.cache, state.final_state),
+                None,
+                None,
+            )
+            .unwrap();
+    };
+    let run = |decoder: &CausalDecoder, len, budget| {
+        decoder
+            .clone()
+            .with_memory_guard(fixed_budget(budget))
+            .prefill_cache_state_reused(&tokens[..len])
+    };
+    let refused = |error, bytes| {
+        assert!(matches!(error, Some(InferError::MemoryGuard(e)) if e.requested == bytes));
+    };
+    // Force f32 on both Steel and NAX. Its in-place reserve is 256 rows.
+    crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || {
+        {
+            let _scope = PrefixDiskSession::enter_with_prefix(None, &tokens[..256]);
+            // Descending insertion keeps all three entries. 576 leaves too
+            // short a tail, 513 is misaligned, 512 can extend in place.
+            for len in [576, 513, 512] {
+                seed(len);
+            }
+            let entries = model
+                .prefix_cache
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .map(|entry| entry.tokens.len())
+                .collect::<Vec<_>>();
+            assert_eq!(entries, [512, 513, 576]);
+            refused(run(&model, 577, kv(65) - 1).err(), kv(65));
+            let (warm, last, reused) = run(&model, 577, kv(65)).unwrap();
+            assert_eq!(reused, 512);
+            let cold = model.prefill_prompt_state_uncached(&tokens[..577]).unwrap();
+            assert_eq!(warm.layer_kv_for_test(0), cold.cache.layer_kv_for_test(0));
+            assert_eq!(last.data(), cold.final_state.data());
+        }
+        {
+            // An exact boundary hit followed by 384 rows exhausts the
+            // reserve. Its f32 copy must fit while the original is live.
+            model.clear_prefix_cache();
+            seed(512);
+            let _scope = PrefixDiskSession::enter_with_prefix(None, &tokens[..512]);
+            let copied = 2 * kv(896);
+            refused(run(&model, 896, copied - 1).err(), copied);
+            assert_eq!(run(&model, 896, copied).unwrap().2, 512);
+            wait(store().unwrap());
+            assert_eq!(super::super::HITS.get(), 0);
+        }
+        // Without alignment or the row arena, suffixes below the resident
+        // prefill threshold are eligible up to one eighth of the prompt.
+        let mut per_op = model.clone();
+        per_op.prefix_align = None;
+        assert!(!per_op.prefix_extend_resident_available());
+        let _scope = PrefixDiskSession::enter_with_prefix(None, &tokens[..64]);
+        model.clear_prefix_cache();
+        seed(111);
+        refused(run(&per_op, 128, kv(17)).err(), kv(128));
+        seed(112);
+        refused(run(&per_op, 128, kv(16) - 1).err(), kv(16));
+        assert_eq!(run(&per_op, 128, kv(16)).unwrap().2, 112);
     });
 }
 

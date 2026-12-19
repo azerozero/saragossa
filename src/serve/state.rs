@@ -2064,7 +2064,8 @@ impl LoadedModel {
             });
         let shared = self.llm.decoder.shared_prefill_split(tokens)?;
         if shared.is_some() {
-            // The break-even threshold is not a resident allocation.
+            // Only a usable block discounts rows here. Each extension below
+            // also checks any prefix copy before allocating Metal K/V buffers.
             let resident = hit.as_ref().map_or(0, |hit| hit.tokens);
             self.llm
                 .decoder

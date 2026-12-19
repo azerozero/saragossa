@@ -3258,6 +3258,10 @@ impl CausalDecoder {
         let prefix = crate::metal_backend::PrefillResidentPrefix {
             rows: start,
             layers: prefix_layers,
+            copy_guard: self
+                .memory_guard
+                .as_ref()
+                .filter(|_| PrefixDiskSession::sharing()),
         };
         let (final_hidden, layer_states, captures) = metal.qwen_moe_prefill_resident_from(
             self.prefill_input(suffix, hidden.as_ref()),
@@ -3414,7 +3418,9 @@ impl CausalDecoder {
     }
 
     /// Checks the new K/V rows before extending a RAM hit or loading a split
-    /// prompt. The process footprint already includes the resident rows.
+    /// prompt. The process footprint already includes the resident rows. Each
+    /// resident Metal extension checks for additional copies under its actual
+    /// buffer claims, including extensions from serve's session blocks.
     ///
     /// # Errors
     /// Rejects an allocation above the remaining memory budget.
@@ -5782,7 +5788,8 @@ impl CausalDecoder {
     /// Under memory guard, rejects the cold prefill of `tokens` tokens whose
     /// K/V (bf16 lower bound) exceeds the remaining budget: an explicit
     /// error rather than swap or the process dying in the middle of the prefill.
-    /// A shared prefill includes the private suffix and excludes RAM hits.
+    /// A shared prefill includes the private suffix. The Metal backend also
+    /// checks the transient K/V when it cannot extend a RAM hit in place.
     fn ensure_cold_prefill_kv_fits(&self, tokens: usize) -> Result<()> {
         if let Some(guard) = self.memory_guard.as_ref() {
             guard

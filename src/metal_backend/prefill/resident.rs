@@ -675,14 +675,8 @@ impl MetalExecutor {
         } else {
             PREFILL_KV_RESERVE_ROWS
         };
-        // GPU copies of the shared segments of the prefix, encoded before the
-        // first chunk: a CPU write into the new buffer paid one
-        // page fault per 16 KiB.
-        let mut prefix_copies = Vec::new();
-        let mut layer_cache_buffers = Vec::with_capacity(layers.len());
-        for (layer_index, layer) in layers.iter().enumerate() {
-            let (_, kv_dim, layer_shape) =
-                self.resident_prefill_layer_shape(layer, layer_index, spec, hidden_dim)?;
+        let plan_kv = |layer_index: usize, kv_dim: usize| -> Result<_> {
+            let layer = &layers[layer_index];
             let prefix_layer = prefix.map(|prefix| &prefix.layers[layer_index]);
             // Sliding sink layer: K/V bounded to the window, with no reserve
             // or in-place extension; the prefix only contributes its tail.
@@ -692,32 +686,94 @@ impl MetalExecutor {
                 }
                 _ => None,
             };
-            let cache = match (window_keep, prefix_layer, &layer_shape.attention) {
+            let window = if let Some(keep) = window_keep {
+                let prefix_rows = start.min(keep);
+                let capacity = keep
+                    .checked_mul(2)
+                    .and_then(|rows| rows.checked_add(chunk_rows))
+                    .ok_or_else(|| InferError::Shape("windowed K/V overflows".to_string()))?
+                    .min(prefix_rows + rows);
+                Some(PrefillWindowKv {
+                    keep,
+                    capacity,
+                    base: Cell::new(start - prefix_rows),
+                })
+            } else {
+                None
+            };
+            let reuse = match prefix_layer {
+                Some(PrefillResidentPrefixLayer::Full {
+                    key,
+                    value,
+                    in_place,
+                    base: 0,
+                }) if window.is_none() => prefix_kv_in_place(
+                    in_place.as_ref(),
+                    key,
+                    value,
+                    spec.seq,
+                    (kv_dim, bf16_store),
+                )?,
+                _ => None,
+            };
+            Ok((window, reuse))
+        };
+        // Only guarded extensions need a prepass. Hold every successful claim
+        // through publication: capacity alone can race with another extension.
+        let mut plans = Vec::new();
+        if let Some(guard) = prefix.and_then(|prefix| prefix.copy_guard) {
+            let mut extension_bytes = 0u64;
+            plans.reserve(layers.len());
+            for (index, layer) in layers.iter().enumerate() {
+                let attn = layer.attention_spec;
+                let kv_dim = checked_len(attn.kv_heads, attn.head_dim, "resident extension K/V")?;
+                let (window, reuse) = plan_kv(index, kv_dim)?;
+                if matches!(layer.attention, PrefillAttentionLayer::Full { .. }) {
+                    // Fresh buffers hold the whole sequence (bounded for
+                    // sinks). Unwritten growth reserve stays untouched.
+                    let fresh = reuse
+                        .is_none()
+                        .then(|| window.as_ref().map_or(spec.seq, |w| w.capacity));
+                    extension_bytes = extension_bytes.saturating_add(
+                        crate::memory_guard::extension_kv_bytes(rows, kv_dim, fresh, bf16_store),
+                    );
+                }
+                plans.push((window, reuse));
+            }
+            guard
+                .check_allocation(extension_bytes)
+                .map_err(InferError::MemoryGuard)?;
+        }
+        let mut plans = plans.into_iter();
+        // GPU copies of the shared segments of the prefix, encoded before the
+        // first chunk: a CPU write into the new buffer paid one
+        // page fault per 16 KiB.
+        let mut prefix_copies = Vec::new();
+        let mut layer_cache_buffers = Vec::with_capacity(layers.len());
+        for (layer_index, layer) in layers.iter().enumerate() {
+            let (_, kv_dim, layer_shape) =
+                self.resident_prefill_layer_shape(layer, layer_index, spec, hidden_dim)?;
+            let prefix_layer = prefix.map(|prefix| &prefix.layers[layer_index]);
+            let (window, reuse) = match plans.next() {
+                Some(plan) => plan,
+                None => plan_kv(layer_index, kv_dim)?,
+            };
+            let cache = match (window, prefix_layer, &layer_shape.attention) {
                 (
-                    Some(keep),
+                    Some(plan),
                     None | Some(PrefillResidentPrefixLayer::Full { .. }),
                     PrefillResidentAttentionShape::Full { .. },
                 ) => {
-                    let prefix_rows = start.min(keep);
-                    let capacity = keep
-                        .checked_mul(2)
-                        .and_then(|rows| rows.checked_add(chunk_rows))
-                        .ok_or_else(|| InferError::Shape("windowed K/V overflows".to_string()))?
-                        .min(prefix_rows + rows);
                     let mut cache = self.allocate_prefill_resident_layer_cache(
                         &layer_shape,
-                        capacity,
+                        plan.capacity,
                         kv_dim,
                         false,
                         bf16_store,
                         None,
                     )?;
                     if let PrefillResidentLayerCacheBuffer::Full { window, .. } = &mut cache {
-                        *window = Some(PrefillWindowKv {
-                            keep,
-                            capacity,
-                            base: Cell::new(start - prefix_rows),
-                        });
+                        *window = Some(plan);
                     }
                     cache
                 }
@@ -742,21 +798,12 @@ impl MetalExecutor {
                         Some(PrefillResidentPrefixLayer::Full {
                             key,
                             value,
-                            in_place,
                             base: 0,
+                            ..
                         }),
                         PrefillResidentAttentionShape::Full { .. },
                     ) => {
-                        // Reserve held (claim) until the new rows are read back or
-                        // published, at the end of the function.
-                        let (in_place, reuse) = prefix_kv_in_place(
-                            in_place.as_ref(),
-                            key,
-                            value,
-                            spec.seq,
-                            (kv_dim, bf16_store),
-                        )?
-                        .unzip();
+                        let (in_place, reuse) = reuse.unzip();
                         // Prefix copied into a new buffer: if it is already entirely
                         // bf16, the buffer takes the reserve of a cold prefill and
                         // replaces the cache prefix (whole view, adoptable and
