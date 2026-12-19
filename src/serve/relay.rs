@@ -640,15 +640,18 @@ fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult
 mod tests {
     use super::*;
 
+    struct ResetDrain;
+
+    impl Drop for ResetDrain {
+        fn drop(&mut self) {
+            DRAINING.store(false, Ordering::Relaxed);
+            *lock(&PENDING_CHILD) = None;
+        }
+    }
+
     fn assert_drain_wakes() {
         let _serial = lock(&super::super::duty::TEST_LOCK);
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                DRAINING.store(false, Ordering::Relaxed);
-            }
-        }
-        let _reset = Reset;
+        let _reset = ResetDrain;
         let epoch = saragossa::runtime_flags::duty_wake_epoch();
         super::super::duty::assert_wakes(begin_drain, || {
             saragossa::runtime_flags::duty_wake_epoch() != epoch
@@ -665,28 +668,52 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_claiming_the_child_first_respects_a_queued_ready_byte() {
+    #[allow(
+        unsafe_code,
+        reason = "wait for the child after begin_drain takes its handle"
+    )]
+    fn hangup_first_reaps_only_an_unready_relay_child() {
+        let _serial = lock(&super::super::duty::TEST_LOCK);
         for ready in [false, true] {
+            let _reset = ResetDrain;
             let (parent, mut peer) = UnixStream::pair().expect("relay pair");
             parent.set_nonblocking(true).expect("non-blocking socket");
-            // Keep the child alive until wait closes its stdin or shutdown kills it.
-            let child = Command::new("cat")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .expect("start child");
-            let mut pending = PendingChild {
-                child,
-                ready: Arc::new(parent),
-            };
             if ready {
                 peer.write_all(b"1").expect("ready byte");
                 drop(peer);
-                wait_ready(&pending.ready).expect("relay thread woke");
+                wait_ready(&parent).expect("relay thread woke");
             }
-            // Shutdown takes the lock before the woken relay thread can do so.
-            pending.cancel_if_unready();
-            let status = pending.child.wait().expect("child exit");
-            assert_eq!(status.success(), ready, "ready={ready}, status={status}");
+            // Hold stdin separately so dropping the Child cannot make cat exit.
+            let mut child = Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("start child");
+            let pid = child.id() as libc::pid_t;
+            let stdin = child.stdin.take().expect("piped stdin");
+            *lock(&PENDING_CHILD) = Some(PendingChild {
+                child,
+                ready: Arc::new(parent),
+            });
+            // The hangup takes the slot before hand_over can read the byte.
+            begin_drain();
+
+            drop(stdin);
+            let mut status = 0;
+            // SAFETY: pid identifies our child and status is a live, writable
+            // c_int. An unready child was already reaped by begin_drain.
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if ready {
+                assert_eq!(waited, pid, "drain reaped the ready child");
+                assert_eq!(status, 0, "ready child did not exit cleanly on EOF");
+            } else {
+                assert_eq!(waited, -1, "drain did not reap the unready child");
+                assert_eq!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+            }
+            assert!(draining());
+            assert!(lock(&PENDING_CHILD).is_none());
         }
     }
 

@@ -380,15 +380,17 @@ fn sighup_cancels_a_relay_before_the_child_is_ready() {
     let (mut server, port, rx) =
         serve(&["--upgrade-binary", binary.to_str().expect("binary path")]);
     signal("-USR2", server.0.id());
-    let pid = parse_child_pid(&wait_line(&rx, "pending child pid")).expect("pending pid");
+    let child = RelayChild::from_line(&wait_line(&rx, "pending child pid")).expect("pending pid");
     signal("-HUP", server.0.id());
     assert!(server.wait_exit().success());
     // SAFETY: signal zero checks existence without sending a signal.
-    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+    assert_eq!(unsafe { libc::kill(child.0, 0) }, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ESRCH)
     );
+    // The parent reaped the child. Its PID can now be reused.
+    std::mem::forget(child);
     wait_refused(port);
 }
 
