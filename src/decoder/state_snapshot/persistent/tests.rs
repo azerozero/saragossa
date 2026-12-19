@@ -582,7 +582,7 @@ fn shared_phase(phase: &str) -> PathBuf {
             &root.join("cache"),
             64 << 20,
             0,
-            MemoryGuard::serve(),
+            Some(MemoryGuard::serve()),
             Some([7; 32]),
         )
         .unwrap();
@@ -997,6 +997,39 @@ fn staging_limits_and_memory_guard_refuse_before_copy() {
 }
 
 #[test]
+fn single_engine_reads_an_entry_larger_than_half_the_available_memory() {
+    let root = private_dir();
+    let mut store = Store::open(root.path(), 1 << 20, 0).unwrap();
+    let (model, mut request, _) = fixture(&store, 1);
+    let prompt = [1; 128];
+    request.key.tokens = prompt.len();
+    let state = model.prefill_prompt_state_uncached(&prompt).unwrap();
+    publish(&store, &request, payload(&model, &request, &state));
+    let bytes = tree_bytes(&request.root).unwrap();
+    let index = Arc::clone(&store.disk);
+    store.memory_guard = MemoryGuard::from_limits(
+        true,
+        crate::memory_guard::MemoryLimits {
+            static_cap: Some(bytes),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        Arc::new(move || {
+            // Even the allocation probe must run outside the index lock.
+            assert!(index.try_lock().is_ok());
+            Some(0)
+        }),
+    );
+    let restored = store.read(&model, &request).unwrap();
+    assert_eq!(restored.cache.position, prompt.len());
+    assert_eq!(store.memory_guard.projection(0).unwrap().reserved, 0);
+    store.read_copies = CONCURRENT_READ_COPIES;
+    assert!(store.read(&model, &request).is_none());
+    assert!(request.root.exists());
+}
+
+#[test]
 fn shared_guard_defers_reads_without_evicting_the_entry() {
     let root = private_dir();
     let mut store = Store::open(root.path(), 1 << 20, 0).unwrap();
@@ -1013,6 +1046,7 @@ fn shared_guard_defers_reads_without_evicting_the_entry() {
         Arc::new(|| Some(0)),
     );
     store.memory_guard = guard.clone();
+    store.read_copies = CONCURRENT_READ_COPIES;
     let engine = guard.reserve_allocation(1 << 20).unwrap();
     assert!(store.read(&model, &request).is_none());
     assert!(request.root.exists());
@@ -1327,6 +1361,7 @@ fn repeated_persistent_hits_do_not_copy_refused_states() {
             store.disk.lock().unwrap().write_failed = true;
         } else if failure == "priority" {
             store.disk.lock().unwrap().entries.push(Entry {
+                readers: Arc::default(),
                 path: store.root.join("protected"),
                 tokens: 1,
                 bytes: store.budget,

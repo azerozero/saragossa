@@ -98,7 +98,7 @@ fn shared_ssd_two_sessions_and_restart() {
         &root.join("cache"),
         64 << 20,
         0,
-        guard.clone(),
+        Some(guard.clone()),
         Some(namespace),
     )
     .unwrap();

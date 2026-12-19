@@ -203,7 +203,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             root,
             args.prefix_ssd.bytes()?,
             args.prefix_ssd.priority_tokens,
-            shared.weights.memory_guard.clone(),
+            (args.engines > 1).then(|| shared.weights.memory_guard.clone()),
             args.prefix_ssd_namespace,
         )?;
     }

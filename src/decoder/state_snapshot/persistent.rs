@@ -90,10 +90,11 @@ impl Drop for PrefixDiskSession {
 /// # Errors
 /// Rejects a zero budget, a shared directory or a second initialization.
 pub fn configure_prefix_disk_cache(root: &Path, budget: u64, priority_tokens: usize) -> Result<()> {
-    configure_serve_prefix_disk_cache(root, budget, priority_tokens, MemoryGuard::serve(), None)
+    configure_serve_prefix_disk_cache(root, budget, priority_tokens, None, None)
 }
 
-/// Installs one store for all engines, with their shared allocation guard.
+/// Installs one store for all engines. Pass their common allocation guard
+/// only for concurrent engines. A single engine keeps its own SSD guard.
 /// A namespace must be a server-derived digest bound to the tenant. When
 /// present, only prefixes authorized by [`PrefixDiskSession::enter_with_prefix`]
 /// can be read or published, even by implicit decoder snapshot hooks.
@@ -104,11 +105,14 @@ pub fn configure_serve_prefix_disk_cache(
     root: &Path,
     budget: u64,
     priority_tokens: usize,
-    memory_guard: MemoryGuard,
+    concurrent_guard: Option<MemoryGuard>,
     shared_namespace: Option<[u8; 32]>,
 ) -> Result<()> {
     let mut store = Store::open(root, budget, priority_tokens)?;
-    store.memory_guard = memory_guard;
+    if let Some(guard) = concurrent_guard {
+        store.memory_guard = guard;
+        store.read_copies = CONCURRENT_READ_COPIES;
+    }
     store.shared_namespace =
         shared_namespace.map(|digest| format!("shared-v1:{}", crate::hex(digest)));
     STORE
@@ -216,6 +220,8 @@ impl Drop for Permit {
 }
 
 struct Entry {
+    // Readers pin the publication while the index is unlocked.
+    readers: Arc<()>,
     path: PathBuf,
     tokens: usize,
     bytes: u64,
@@ -229,11 +235,14 @@ pub(super) struct Store {
     priority_tokens: usize,
     staging_limit: u64,
     memory_guard: crate::memory_guard::MemoryGuard,
+    read_copies: u64,
     busy: Arc<AtomicBool>,
     tx: Option<mpsc::SyncSender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
     disk: Arc<Mutex<Disk>>,
 }
+// Concurrent engines can overlap serialized rows and the decoded state.
+const CONCURRENT_READ_COPIES: u64 = 2;
 const REFUSAL_CAPACITY: usize = 1024;
 const REFUSAL_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -340,6 +349,7 @@ impl Store {
                 .modified()
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             disk.entries.push(Entry {
+                readers: Arc::default(),
                 tokens: header.key.tokens,
                 priority: path.join("priority").is_file(),
                 path,
@@ -395,6 +405,7 @@ impl Store {
             priority_tokens,
             staging_limit,
             memory_guard: crate::memory_guard::MemoryGuard::serve(),
+            read_copies: 1,
             busy: Arc::new(AtomicBool::new(false)),
             tx: Some(tx),
             worker: Some(worker),
@@ -528,16 +539,18 @@ impl Store {
     }
     pub(super) fn read(&self, model: &CausalDecoder, request: &Request) -> Option<State> {
         // A write never makes the engine wait; this pass restarts cold.
-        let mut disk = self.disk.try_lock().ok()?;
-        let index = disk
-            .entries
-            .iter()
-            .position(|entry| entry.path == request.root)?;
-        // The serialized rows and the decoded allocation can overlap. Reserve
-        // both before reading blobs, against the other engines' allocations.
-        // Pressure is transient and must never invalidate a healthy entry.
-        let bytes = disk.entries[index].bytes.saturating_mul(2);
-        let _memory = match self.memory_guard.reserve_allocation(bytes) {
+        let (reader, bytes) = {
+            let disk = self.disk.try_lock().ok()?;
+            let entry = disk
+                .entries
+                .iter()
+                .find(|entry| entry.path == request.root)?;
+            (Arc::clone(&entry.readers), entry.bytes)
+        };
+        let memory = match self
+            .memory_guard
+            .reserve_allocation(bytes.saturating_mul(self.read_copies))
+        {
             Ok(memory) => memory,
             Err(error) => {
                 eprintln!("prefix_ssd read_deferred: {error}");
@@ -545,18 +558,28 @@ impl Store {
             }
         };
         let start = Instant::now();
-        let result = tree_bytes(&request.root).and_then(|bytes| {
-            if bytes > self.budget {
-                return Err(invalid("SSD entry grew beyond the budget"));
+        let result = tree_bytes(&request.root).and_then(|actual| {
+            if actual > bytes || actual > self.budget {
+                return Err(invalid("SSD entry grew beyond the reserved size"));
             }
             verify_manifest(&request.root).and_then(|_| model.snapshot_read(request))
         });
+        drop(memory);
         match result {
             Ok(state) => {
-                disk.entries[index].used = SystemTime::now();
+                let used = SystemTime::now();
+                if let Ok(mut disk) = self.disk.try_lock() {
+                    if let Some(entry) = disk
+                        .entries
+                        .iter_mut()
+                        .find(|entry| Arc::ptr_eq(&entry.readers, &reader))
+                    {
+                        entry.used = used;
+                    }
+                }
                 let manifest = request.root.join("manifest.json");
                 if let Ok(file) = OpenOptions::new().write(true).open(&manifest) {
-                    let _ = file.set_modified(disk.entries[index].used);
+                    let _ = file.set_modified(used);
                 }
                 stderrln!(
                     "prefix_ssd hit tokens={} reload_ms={:.3}",
@@ -573,6 +596,13 @@ impl Store {
                     stderrln!("prefix_ssd read_deferred: {error}");
                     return None;
                 }
+                // Another reader may already have rejected this publication.
+                // Never remove a replacement with the same content address.
+                let mut disk = self.disk.try_lock().ok()?;
+                let index = disk
+                    .entries
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(&entry.readers, &reader))?;
                 if let Err(cleanup) = remove(&disk.entries[index].path) {
                     // The bytes stay counted if the disk refuses the removal.
                     stderrln!("prefix_ssd cleanup_refused: {cleanup}");
@@ -634,15 +664,16 @@ impl Disk {
             .saturating_add(incoming)
             > budget
         {
-            if self
+            let victim = self
                 .entries
-                .first()
-                .is_none_or(|entry| incoming > 0 && entry.priority && !priority)
-            {
+                .iter()
+                .position(|entry| Arc::strong_count(&entry.readers) == 1)
+                .ok_or_else(|| invalid("SSD entries in use"))?;
+            if incoming > 0 && self.entries[victim].priority && !priority {
                 return Err(invalid("budget reserved for priority prefixes"));
             }
-            remove(&self.entries[0].path)?;
-            self.entries.remove(0);
+            remove(&self.entries[victim].path)?;
+            self.entries.remove(victim);
         }
         Ok(())
     }
@@ -703,6 +734,7 @@ impl Disk {
             return result;
         }
         self.entries.push(Entry {
+            readers: Arc::default(),
             path,
             tokens: job.tokens,
             bytes,

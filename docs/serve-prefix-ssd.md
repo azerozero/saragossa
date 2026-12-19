@@ -65,8 +65,11 @@ persistence of full prompts and blocks.
 
 All engines use one index, one writer and one disk budget. Each successful
 read builds independent state. A busy index falls back to prefill. The
-writer and reader reserve memory against the engines' common guard. Reads
-reserve twice the serialized size to cover temporary copies. A refused
+writer and reader use a separate SSD memory guard with one engine. A read
+reserves the serialized size until the state has been rebuilt. With multiple
+engines, both use the engines' common guard and reads reserve twice the
+serialized size to cover overlapping copies. Readers pin their entries
+without holding the index lock during reconstruction. A refused
 reservation leaves the entry available for a later request. Multiple
 engines still disable the decoder's internal RAM cache, TTS prefill memo
 and batching. The exclusive lock still prohibits a second server process.
