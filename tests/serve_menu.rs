@@ -219,7 +219,9 @@ fn relay_child_leaves_pending_admin_requests_to_the_parent_until_handover() -> i
     parent.read_exact(&mut ready)?;
     assert_eq!(ready, [b'1']);
     // The parent can still take the queued connection, even if the child
-    // has finished all its startup work and sent the ready byte.
+    // has finished all its startup work and sent the ready byte. The pause
+    // gives a child that ignored the parent's close a chance to steal it.
+    std::thread::sleep(Duration::from_millis(300));
     let (pending, _) = admin.accept()?;
     drop((pending, poll, admin));
     drop(parent);
