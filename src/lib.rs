@@ -7,6 +7,9 @@
 // Tests keep `unwrap()`, exempted by `cfg_attr(test, …)`.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+#[macro_use]
+mod diagnostic;
+
 pub mod activation;
 pub mod assets;
 #[cfg(any(feature = "stt", feature = "diar"))]

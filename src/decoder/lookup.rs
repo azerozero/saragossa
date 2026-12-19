@@ -164,7 +164,7 @@ impl Drop for NgramLookup {
             } else {
                 "ngram"
             };
-            eprintln!(
+            stderrln!(
                 "lookup_stats source={source} verifies={verifies} proposed={proposed} accepted={accepted}"
             );
         }

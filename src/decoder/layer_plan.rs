@@ -51,7 +51,7 @@ impl ModelPlan {
             .iter()
             .filter(|layer| layer.resident.no_rope)
             .count();
-        eprintln!(
+        stderrln!(
             "model_plan layers={} full={} linear={} sliding={} nope={} sinks={} fingerprint={}",
             self.layers.len(),
             full,

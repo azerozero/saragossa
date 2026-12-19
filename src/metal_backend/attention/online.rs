@@ -88,22 +88,6 @@ impl OnlineAttentionSpec {
     }
 }
 
-fn require_rows<T>(
-    buffer: &BufferRef,
-    rows: usize,
-    width: usize,
-    label: &'static str,
-) -> Result<()> {
-    let bytes = byte_len::<T>(checked_len(rows, width, label)?)?;
-    if buffer.length() < bytes {
-        return Err(InferError::Shape(format!(
-            "{label} needs {bytes} bytes, got {}",
-            buffer.length()
-        )));
-    }
-    Ok(())
-}
-
 /// One instance per serial encoder stream, shared across layers. Split-K
 /// scratch is bounded by the head geometry, independent of context length.
 pub(crate) struct OnlineAttention {

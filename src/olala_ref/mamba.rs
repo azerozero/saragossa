@@ -20,6 +20,9 @@ use crate::qwen4_exp::math::{linear, rms_norm_1p, sigmoid, silu};
 use crate::qwen_loader::olala::OlalaConfig;
 use crate::{Result, Tensor};
 
+#[cfg(test)]
+mod scan_tests;
+
 /// State of one head: accumulated angle, SSM state `[P, N]`, factors `(k [R·N],
 /// x [P])` of the last token (absent before the first).
 #[derive(Clone)]

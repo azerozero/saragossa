@@ -189,7 +189,7 @@ pub(crate) fn spawn(config: PowerConfig) {
         return;
     }
     if !saragossa::runtime_flags::power_quiet_enabled() {
-        eprintln!("saragossa power: SARAGOSSA_RUST_POWER_QUIET=0, quiet mode ignored");
+        stderrln!("saragossa power: SARAGOSSA_RUST_POWER_QUIET=0, quiet mode ignored");
         return;
     }
     #[cfg(gpu_metal)]
@@ -202,11 +202,11 @@ pub(crate) fn spawn(config: PowerConfig) {
             .name("power-quiet".into())
             .spawn(move || sensors::run(config));
         if let Err(error) = spawned {
-            eprintln!("saragossa power: thread not started: {error}");
+            stderrln!("saragossa power: thread not started: {error}");
         }
     }
     #[cfg(not(gpu_metal))]
-    eprintln!("saragossa power: ignored outside Metal");
+    stderrln!("saragossa power: ignored outside Metal");
 }
 
 #[cfg(gpu_metal)]
@@ -408,7 +408,7 @@ mod sensors {
             return;
         }
         match &smc {
-            Some(smc) => eprintln!(
+            Some(smc) => stderrln!(
                 "saragossa power: mode {:?}, GPU <= {} °C, system <= {:?} W ({} GPU sensors, {} fans)",
                 config.mode,
                 config.temp_c,
@@ -416,7 +416,7 @@ mod sensors {
                 smc.gpu_keys.len(),
                 smc.fan_keys.len()
             ),
-            None => eprintln!(
+            None => stderrln!(
                 "saragossa power: SMC illisible, part fixe {} %",
                 super::FALLBACK_SHARE
             ),
@@ -434,7 +434,7 @@ mod sensors {
             saragossa::runtime_flags::set_power_share(share);
             if logged.is_none_or(|last| last.abs_diff(share) >= 10) {
                 let reading = smc.as_ref().map(Smc::reading).unwrap_or_default();
-                eprintln!(
+                stderrln!(
                     "saragossa power: share {share} % (GPU {:?} °C, system {:?} W, fans {:?} rpm)",
                     reading.temp_c.map(|t| t.round()),
                     reading.watts.map(|w| w.round()),
@@ -507,7 +507,7 @@ mod sensors {
             saragossa::thermal_guard::publish(decision.paused, sampled);
             last_sampled = Some(sampled);
             if previous != Some(decision) {
-                eprintln!("saragossa power guarded: paused={} share={} target={} GPU_max={max_temp:?} state={state:?}", decision.paused, decision.share, config.temp_c);
+                stderrln!("saragossa power guarded: paused={} share={} target={} GPU_max={max_temp:?} state={state:?}", decision.paused, decision.share, config.temp_c);
                 previous = Some(decision);
             }
             std::thread::sleep(Duration::from_secs(1));

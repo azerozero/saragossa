@@ -50,7 +50,8 @@ const U6_QMM_BATCH_TILE: usize = 8;
 
 mod attention;
 pub(crate) use attention::{
-    DifferentialOutput, OnlineAttention, OnlineAttentionSpec, TiledAttention,
+    check_kv_ring, dispatch_row_groups, DifferentialOutput, OnlineAttention, OnlineAttentionSpec,
+    RowRmsNorm, TiledAttention,
 };
 mod attention_checks;
 mod micro;
@@ -76,8 +77,8 @@ mod memory;
 mod state_snapshot;
 pub(crate) use state_snapshot::LinearSnapshotLayout;
 mod linear_attention_encode;
-pub(crate) use linear_attention_encode::checked_mamba_scan_steps;
 pub(super) use linear_attention_encode::LinearAttnBatchLayout;
+pub(crate) use linear_attention_encode::StatefulScan;
 mod lm_head;
 mod matmul;
 #[cfg(feature = "decision")]
@@ -144,6 +145,7 @@ pub(crate) use self::prefill::{with_router_capture, RouterCapture};
 mod profiling;
 pub(crate) mod rope;
 mod scratch;
+pub(crate) use scratch::{ScratchLease, ScratchPool};
 // Foundation of the sparse K/V: only its tests use it before A2 (outside
 // `checked_buffer`, the shared checked allocation).
 mod bf16_encode;

@@ -116,7 +116,7 @@ fn read_runtime_kernel(root: &Path, names: &[&str]) -> Result<String> {
                 path: path.clone(),
                 source,
             })?;
-            eprintln!(
+            stderrln!(
                 "source runtime : {} (md5 {:x})",
                 path.display(),
                 md5::compute(&bytes)
@@ -164,7 +164,7 @@ pub(super) fn na_pipeline(
 fn warn_na_once(message: &str) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
-        eprintln!("saragossa: {message}; affected NA GEMMs disabled (f32 fallback)");
+        stderrln!("saragossa: {message}; affected NA GEMMs disabled (f32 fallback)");
     });
 }
 
@@ -356,7 +356,7 @@ pub(super) fn compile_nax_function(
 #[cfg(gpu_metal)]
 fn trace_steel_compile_error(kernel: &str, stage: &str, message: &str) {
     if crate::runtime_flags::trace_prefill_enabled() {
-        eprintln!("{kernel} {stage}: {message}");
+        stderrln!("{kernel} {stage}: {message}");
     }
 }
 
@@ -818,7 +818,7 @@ impl MetalExecutor {
                 attention::NAX_CAUSAL_ATTN_D128,
             );
             if pipeline.is_none() {
-                eprintln!("NAX d128 prefill attention unavailable: falling back to naive");
+                stderrln!("NAX d128 prefill attention unavailable: falling back to naive");
             }
             pipeline
         } else {
@@ -832,7 +832,7 @@ impl MetalExecutor {
                     attention::NaxCausalAttnShape::from_flags(),
                 );
                 if pipeline.is_none() {
-                    eprintln!("NAX prefill attention unavailable: falling back to Steel f32");
+                    stderrln!("NAX prefill attention unavailable: falling back to Steel f32");
                 }
                 pipeline
             } else {
@@ -847,7 +847,7 @@ impl MetalExecutor {
                     false,
                 );
                 if pipeline.is_none() {
-                    eprintln!(
+                    stderrln!(
                         "NAX prefill attention with sinks unavailable: falling back to Steel d128"
                     );
                 }
@@ -864,7 +864,7 @@ impl MetalExecutor {
                     true,
                 );
                 if pipeline.is_none() {
-                    eprintln!(
+                    stderrln!(
                         "windowed NAX prefill attention unavailable: falling back to naive bf16"
                     );
                 }
@@ -948,7 +948,7 @@ impl MetalExecutor {
                 GATED_DELTA_NAX_HK16_HV48,
             );
             if pipeline.is_none() {
-                eprintln!("NAX gated delta unavailable: falling back to chunk-delta");
+                stderrln!("NAX gated delta unavailable: falling back to chunk-delta");
             }
             pipeline
         } else {
@@ -961,7 +961,7 @@ impl MetalExecutor {
                 GATED_DELTA_NAX_HK16_HV32,
             );
             if pipeline.is_none() {
-                eprintln!("NAX hv32 gated delta unavailable: falling back to sequential");
+                stderrln!("NAX hv32 gated delta unavailable: falling back to sequential");
             }
             pipeline
         } else {

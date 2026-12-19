@@ -116,7 +116,7 @@ struct MtpStepProfile {
 impl MtpStepProfile {
     fn report(&self, generated: usize, verifications: usize) {
         let denom = generated.max(1) as f64;
-        eprintln!(
+        stderrln!(
             "mtp_step_profile generated={generated} verifications={verifications} \
              note=per_generated_token"
         );
@@ -133,7 +133,7 @@ impl MtpStepProfile {
         if bucket.calls == 0 {
             return;
         }
-        eprintln!(
+        stderrln!(
             "mtp_step_profile label={label} calls={} wall_ms={:.3} wait_ms={:.3} \
              read_ms={:.3} cmd_buffers={} dispatches={} cb_per_tok={:.3} \
              dispatch_per_tok={:.3}",
@@ -348,7 +348,7 @@ impl DecodeProfiler {
         let encode_us = (total_us - wait_us - read_us).max(0.0);
         let cb = cb1.saturating_sub(cb0) as f64 / n;
         let dispatches = dispatch1.saturating_sub(dispatch0) as f64 / n;
-        eprintln!(
+        stderrln!(
             "decode profile total_us={total_us:.0} encode_us={encode_us:.0} wait_us={wait_us:.0} read_us={read_us:.0} cmd_buffers/tok={cb:.1} dispatches/tok={dispatches:.1}",
         );
         if let Some(site0) = &self.site_snapshot {
@@ -364,7 +364,7 @@ impl DecodeProfiler {
             deltas.sort_by(|(_, left), (_, right)| right.cmp(left));
             for (site, count) in deltas.into_iter().take(16) {
                 let per_token = count as f64 / n;
-                eprintln!(
+                stderrln!(
                     "decode dispatch_site per_tok={per_token:.1} count={count} at {}:{}:{}",
                     compact_source_path(site.file),
                     site.line,
@@ -385,7 +385,7 @@ impl DecodeProfiler {
             deltas.sort_by(|(_, left), (_, right)| right.cmp(left));
             for (shape, count) in deltas.into_iter().take(20) {
                 let per_token = count as f64 / n;
-                eprintln!(
+                stderrln!(
                     "decode dispatch_shape per_tok={per_token:.1} count={count} kind={} batch={} lhs_rows={} topk={} in_dim={} out_dim={} group_size={} bits={}",
                     shape.kind,
                     shape.batch,
@@ -406,9 +406,9 @@ impl DecodeProfiler {
             return;
         };
         if let Some(report) = arena.state.gpu_timer().and_then(GpuSectionTimer::report) {
-            eprintln!("{report}");
+            stderrln!("{report}");
             if let Some(micro) = decoder.profile_moe_and_overhead(arena.state.queue()) {
-                eprintln!("{micro}");
+                stderrln!("{micro}");
             }
         }
     }
@@ -421,8 +421,8 @@ impl DecodeProfiler {
             return;
         };
         match metal.profile_topk_softmax_kernel(256, 8, 4096) {
-            Ok(report) => eprintln!("{report}"),
-            Err(error) => eprintln!("topk microbench error: {error}"),
+            Ok(report) => stderrln!("{report}"),
+            Err(error) => stderrln!("topk microbench error: {error}"),
         }
     }
 }
@@ -1498,7 +1498,7 @@ impl CausalDecoder {
                 mtp_history_cache.as_ref(),
             )?;
             if let Some(t) = t_setup {
-                eprintln!(
+                stderrln!(
                     "mtp_setup setup_resident_full_us={} applied={use_resident_full}",
                     t.elapsed().as_micros()
                 );
@@ -3492,7 +3492,7 @@ impl CausalDecoder {
                     prompt.len(),
                 ));
             }
-            eprintln!("state_snapshot refused: MTP history absent; normal prefill");
+            stderrln!("state_snapshot refused: MTP history absent; normal prefill");
         }
         if prefix_cache_enabled() {
             // After a restart or a RAM eviction, an agent's next turn
@@ -3627,7 +3627,7 @@ impl CausalDecoder {
             }
         };
         if let Some(t) = t_main {
-            eprintln!("mtp_setup prefill_main_us={}", t.elapsed().as_micros());
+            stderrln!("mtp_setup prefill_main_us={}", t.elapsed().as_micros());
         }
         if !on_final_state(&final_state)? {
             return Ok((cache, final_state, LayerKvCache::default(), 0));
@@ -3662,7 +3662,7 @@ impl CausalDecoder {
             )?;
         }
         if let Some(t) = t_history {
-            eprintln!(
+            stderrln!(
                 "mtp_setup prefill_mtp_history_us={} steps={seeded}",
                 t.elapsed().as_micros()
             );
@@ -4171,7 +4171,7 @@ impl CausalDecoder {
             return Ok(None);
         }
         if crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false) {
-            eprintln!(
+            stderrln!(
                 "dflash_prefill hit cached_len={cached_len} prompt={} captures_from={}",
                 prompt.len(),
                 captures.from
@@ -4315,7 +4315,7 @@ impl CausalDecoder {
                     return Ok((pair.0, pair.1, captures.hidden, captures.from));
                 }
             }
-            eprintln!("state_snapshot refused: DFlash captures or history absent; normal prefill");
+            stderrln!("state_snapshot refused: DFlash captures or history absent; normal prefill");
         }
         let profile = crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false);
         let started = Instant::now();
@@ -4326,7 +4326,7 @@ impl CausalDecoder {
         if snapshot.is_none() && prefix_cache_enabled() {
             if let Some(hit) = self.prefix_cache_get_with_captures(prompt, layer_ids, keep_rows)? {
                 if profile {
-                    eprintln!(
+                    stderrln!(
                         "dflash_prefill source=prefix_cache prompt={} from={} ms={}",
                         prompt.len(),
                         hit.3,
@@ -4399,7 +4399,7 @@ impl CausalDecoder {
             )?;
         }
         if profile {
-            eprintln!(
+            stderrln!(
                 "dflash_prefill source=full prompt={} from={} ms={}",
                 prompt.len(),
                 captures.from,
@@ -4691,7 +4691,7 @@ impl CausalDecoder {
                 #[cfg(test)]
                 record_prefix_extend(suffix.len(), true);
                 if trace_prefill_enabled() {
-                    eprintln!(
+                    stderrln!(
                         "prefix_extend rows={} path=prefill_resident ms={}",
                         suffix.len(),
                         started.elapsed().as_millis()
@@ -4755,7 +4755,7 @@ impl CausalDecoder {
             self.release_suffix_arena(cache, base_len)?;
         }
         if trace {
-            eprintln!(
+            stderrln!(
                 "prefix_extend rows={} resident={resident} setup_ms={} forward_ms={} readback_ms={}",
                 suffix.len(),
                 setup_elapsed.as_millis(),
@@ -5437,7 +5437,7 @@ impl CausalDecoder {
         {
             let max_tokens = crate::runtime_flags::prefill_resident_gemma4_max_tokens();
             if prefill_resident_gemma4_enabled() && trace_prefill_enabled() {
-                eprintln!(
+                stderrln!(
                     "resident prefill Gemma 4 ineligible: tokens={} > \
                          SARAGOSSA_RUST_PREFILL_RESIDENT_GEMMA4_MAX_TOKENS={max_tokens}; per-op",
                     prompt.len()
@@ -5533,7 +5533,7 @@ impl CausalDecoder {
             Err(error) => {
                 crate::thermal_guard::check_fallback(&error)?;
                 if trace_prefill_enabled() {
-                    eprintln!("resident prefill fallback: {error}");
+                    stderrln!("resident prefill fallback: {error}");
                 }
                 Ok(None)
             }
@@ -5662,7 +5662,7 @@ impl CausalDecoder {
                 .unwrap_or(MAX_TOKENS)
                 .clamp(MIN_TOKENS, MAX_TOKENS);
             if trace_prefill_enabled() {
-                eprintln!(
+                stderrln!(
                     "flint_prefill_cap working_set={} weights={weights} bytes_per_token={bytes_per_token} fixed_bytes={fixed_bytes} cap={cap}",
                     device.recommended_max_working_set_size()
                 );
@@ -5681,7 +5681,7 @@ impl CausalDecoder {
         if self.config.metal_unsupported_reason().is_some()
             && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
-            eprintln!(
+            stderrln!(
                 "saragossa: flint Metal prefill unavailable ({reason}): falling back to the \
                  CPU prefill, about 500 times slower"
             );
@@ -5991,7 +5991,7 @@ pub(super) fn carry_captures(
     #[cfg(feature = "devtools")]
     if let (Some(prefix), Some(suffix), Some((_, rows))) = (prefix, suffix, keep) {
         return stitch_captures(prefix, suffix, cached_len, prompt_len, rows)
-            .map_err(|error| eprintln!("DFlash captures dropped at the extension: {error}"))
+            .map_err(|error| stderrln!("DFlash captures dropped at the extension: {error}"))
             .ok();
     }
     #[cfg(not(feature = "devtools"))]

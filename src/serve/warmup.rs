@@ -19,7 +19,7 @@ pub(super) fn best_effort(
 ) -> ServeResult<()> {
     match warmup() {
         Err(ServeError::Inference(saragossa::InferError::ThermalPaused)) => {
-            eprintln!(
+            serve_log!(
                 "saragossa serve warning: warmup model={model_id} skipped: {}; continuing without warmup",
                 saragossa::InferError::ThermalPaused
             );
@@ -77,7 +77,7 @@ pub(super) fn decoder(
         let _ = decoder.prefill_cache_uncached(tokens)?;
         Ok(())
     })?;
-    eprintln!(
+    serve_log!(
         "saragossa serve warmup model={model_id} passes={} prompt_tokens={} elapsed_ms={}",
         report.passes,
         report.prompt_tokens,
@@ -126,7 +126,7 @@ pub(super) fn mtp_decoder(
         &options,
         super::mtp::max_draft_tokens(),
     )?;
-    eprintln!(
+    serve_log!(
         "saragossa serve warmup MTP model={model_id} tokens={MTP_WARMUP_TOKENS} elapsed_ms={}",
         started.elapsed().as_millis()
     );

@@ -88,7 +88,7 @@ impl Dispatches {
             .tiled
             .as_ref()
             .map_or((0, 0), |op| op.dispatches());
-        // The linear counter is thread-local across all three executors.
+        // The linear counter is thread-local to the shared executor.
         // The optional tiled and grouped kernels own their session counters.
         Self {
             linear_nax: blocks.v.executor.linear_by_quant_shape_dispatches(),

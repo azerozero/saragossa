@@ -573,9 +573,10 @@ impl CausalDecoder {
         })?;
         Self::compare_mtp_kv_buffer_bits("keys", mtp.kv.keys(), oracle.keys(), cells)?;
         Self::compare_mtp_kv_buffer_bits("values", mtp.kv.values(), oracle.values(), cells)?;
-        eprintln!(
+        stderrln!(
             "mtp_append_kv_oracle bit_equal=true rows={} cells={}",
-            expected_len, cells
+            expected_len,
+            cells
         );
         mtp.append_oracle_len = 0;
         Ok(())
@@ -2862,7 +2863,7 @@ impl TourTraceExt for Option<TourTrace> {
             .0
             .saturating_sub(tour.cb0);
         let [append, head, full, linear] = tour.segments_gpu_ns.map(|ns| ns as f64 / 1e3);
-        eprintln!(
+        stderrln!(
             "mtp_tour pos={position} rows={committed_rows} gap_us={gap:.0} enc_us={:.0} \
              wait_us={:.0} gpu_us={:.0} post_us={:.0} restore_us={:.0} restore_gpu_us={:.0} \
              cbs={cbs} seg_gpu_us={append:.0},{head:.0},{full:.0},{linear:.0}",

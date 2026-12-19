@@ -852,6 +852,7 @@ impl MetalExecutor {
         top_k: usize,
         use_verify_row_topk: bool,
         fast_router: bool,
+        pool: Option<&mut ScratchPool>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
@@ -862,14 +863,7 @@ impl MetalExecutor {
         let hidden = in_dim;
         trace_dispatch_path("moe_shared_rows_coop", rows, out_dim, in_dim);
         let total = checked_len(rows, top_k, "moe coop total")?;
-        let scratch = self.allocate_moe_shared_rows_scratch(
-            rows,
-            top_k,
-            experts,
-            inter,
-            out_dim,
-            shared_inter,
-        )?;
+        let scratch = self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool)?;
 
         let skip_gemm = crate::runtime_flags::moe_coop_skip_gemm();
         let tile_m = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm);
@@ -1174,6 +1168,7 @@ impl MetalExecutor {
             top_k,
             false,
             false,
+            None,
             #[cfg(feature = "devtools")]
             None,
         )?;

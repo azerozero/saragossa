@@ -403,7 +403,7 @@ where
         all_samples.extend_from_slice(&pcm);
     }
     if profile {
-        eprintln!(
+        stderrln!(
             "perf tts.internal.stream_codec first_lot={} frames={} samples={} codec_calls={} codec_ms={:.3} first_codec_ms={:.3} first_emit_ms={:.3} first_emit_frames={} final_flush_ms={:.3} total_ms={:.3}",
             first_lot,
             codes.len(),
@@ -514,7 +514,7 @@ where
             .map_err(|_| InferError::Metal("TTS codec thread panicked".to_string()))?;
         let generated = outcome?;
         if profile {
-            eprintln!(
+            stderrln!(
                 "perf tts.internal.stream_codec overlap=1 first_lot={} frames={} samples={} codec_calls={} codec_ms={:.3} first_codec_ms={:.3} first_emit_ms={:.3} total_ms={:.3}",
                 first_lot,
                 generated.codes.len(),

@@ -12,9 +12,9 @@
 //!   top-2 margin is under 0.51 nat. Only the dense affine matmuls change the
 //!   order of sums there; thresholds are the v2/v3 ones of the bf16 levers.
 
-use metal::{Buffer, MTLResourceOptions};
+use metal::Buffer;
 
-use super::{bind, dispatch, moe, pipelines, quant, set_value};
+use super::{bind, dispatch, moe, pipelines, quant, set_value, upload as buffer};
 use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
 use crate::qwen_loader::olala::{quantize_rows, OlalaAffine};
 
@@ -34,15 +34,6 @@ fn values(n: usize, seed: u64) -> Vec<f32> {
             }
         })
         .collect()
-}
-
-fn buffer<T: bytemuck::Pod>(executor: &MetalExecutor, data: &[T]) -> Buffer {
-    let bytes: &[u8] = bytemuck::cast_slice(data);
-    executor.device().new_buffer_with_data(
-        bytes.as_ptr().cast(),
-        bytes.len().max(4) as u64,
-        MTLResourceOptions::StorageModeShared,
-    )
 }
 
 /// Runs one dispatch of `pipeline` over `buffers` (bound from 0), `dims` at
@@ -79,6 +70,40 @@ fn bits_of(buffer: &Buffer, len: usize) -> Vec<u32> {
         .iter()
         .map(|v| v.to_bits())
         .collect()
+}
+
+#[test]
+fn affine_projection_rejects_mismatched_buffer_lengths() -> crate::Result<()> {
+    // Three rows of two groups each. Only the packed stride depends on bits.
+    for bits in [4, 8] {
+        let layout = |words, scales, biases| {
+            let a = OlalaAffine {
+                rows: 3,
+                cols: 128,
+                bits,
+                packed: vec![0; words],
+                scales: vec![0; scales],
+                biases: vec![0; biases],
+            };
+            super::affine_layout(&a, 3, 128)
+        };
+        let words = 3 * 128 * bits / 32;
+        assert_eq!(layout(words, 6, 6)?, (4 * bits, 2));
+        for (p, s, b) in [
+            (words - 1, 6, 6),
+            (words + 1, 6, 6),
+            (words, 5, 6),
+            (words, 7, 6),
+            (words, 6, 5),
+            (words, 6, 7),
+        ] {
+            assert!(
+                matches!(layout(p, s, b), Err(crate::InferError::Shape(_))),
+                "{bits} bits, {p} packed words, {s} scales, {b} biases"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -132,7 +157,7 @@ fn olala_linear_ragged_tiles_synthetic() -> crate::Result<()> {
                 for (j, row) in data.chunks_exact_mut(k).enumerate() {
                     row[k - 1] = value(j);
                 }
-                super::weights(&executor, n, n, k, &data, true, None)?
+                super::weights(&executor, n, k, &data, true, None)?
             } else {
                 let groups = k / 64;
                 let affine = OlalaAffine {
@@ -145,21 +170,19 @@ fn olala_linear_ragged_tiles_synthetic() -> crate::Result<()> {
                         .map(|g| bf16_bits(value(g / groups)))
                         .collect(),
                 };
-                super::affine_weights(&executor, n, n, k, &affine)?
+                super::weights(&executor, n, k, &[], true, Some(&affine))?
             };
             let capacity = 64 * n.next_multiple_of(64);
             let out = buffer(&executor, &vec![-1.0_f32; capacity]);
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
             let before = executor.linear_by_quant_shape_dispatches();
-            super::linear(
-                &executor,
+            super::Projections::new(&executor, rows, 64, Some(super::TiledPrecision::Fast))?.encode(
                 guard.encoder(),
                 &input,
-                [rows, k],
+                k,
                 &weight,
                 &out,
-                Some((super::TiledPrecision::Fast, 64)),
             )?;
             guard.end();
             commit_and_wait(cb)?;

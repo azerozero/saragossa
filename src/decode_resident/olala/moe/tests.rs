@@ -51,7 +51,8 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
         ..OlalaFast::DEFAULT
     };
     let kernels = Kernels::new(&executor, fast, false)?;
-    let mut moe = OlalaMoeMetal::from_layers(executor, kernels, d, 1.0, vec![], rows, fast);
+    let mut moe = OlalaMoeMetal::from_layers(executor.into(), kernels, d, 1.0, vec![], rows, fast);
+    let scratch = moe.scratch(&mut ScratchPool::default())?;
     assert_eq!(moe.executor.grouped_relu2_cached_for_test(), [true, false]);
     let candidate = moe.fast;
     let nax = candidate.grouped_experts.is_some();
@@ -88,24 +89,24 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
         scores.extend((0..6).map(|j| (1 + (t + j) % 7) as f32 / 16.0));
         scores.push(-100.0); // Poison the margin column.
     }
-    moe.scratch.ids = f32_buffer(&moe.executor, bytemuck::cast_slice(&ids));
-    moe.scratch.weights = f32_buffer(&moe.executor, &scores);
+    crate::metal_backend::write_f32_buffer(&scratch.ids, bytemuck::cast_slice(&ids))?;
+    crate::metal_backend::write_f32_buffer(&scratch.weights, &scores)?;
 
     // Check the actual GPU plan even on macOS 15, where MPP is absent.
     let plan_words = 1 + 3 * d.max_tiles(rows);
     assert_eq!(
-        moe.scratch.offsets.length(),
+        scratch.offsets.length(),
         ((d.experts + 1) * size_of::<u32>()) as u64
     );
-    assert!(moe.scratch.tile_plan().length() >= (plan_words * size_of::<u32>()) as u64);
+    assert!(scratch.group_index(ExpertDispatch::GroupedNax).length() >= (plan_words * size_of::<u32>()) as u64);
     let cb = queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-    moe.encode_group(guard.encoder(), rows, ExpertDispatch::GroupedNax);
+    moe.encode_group(&scratch, guard.encoder(), rows, ExpertDispatch::GroupedNax);
     guard.end();
     commit_and_wait(cb)?;
-    let plan = read_u32_buffer(moe.scratch.tile_plan(), plan_words)?;
+    let plan = read_u32_buffer(scratch.group_index(ExpertDispatch::GroupedNax), plan_words)?;
     assert_eq!(plan[0], 42);
-    let mut slots = read_u32_buffer(&moe.scratch.slots, ids.len())?;
+    let mut slots = read_u32_buffer(&scratch.slots, ids.len())?;
     let mut cursor = 0;
     for tile in plan[1..].chunks_exact(3).take(plan[0] as usize) {
         let (e, begin, end) = (tile[0], tile[1] as usize, tile[2] as usize);
@@ -149,15 +150,15 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
                 }
             })
             .collect();
-        moe.scratch.latent = f32_buffer(&moe.executor, &x);
+        crate::metal_backend::write_f32_buffer(&scratch.latent, &x)?;
         let mut run = |mode| -> Result<_> {
             moe.fast = mode;
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-            moe.encode_experts(guard.encoder(), &w, rows);
+            moe.encode_experts(&scratch, guard.encoder(), &w, rows);
             guard.end();
             commit_and_wait(cb)?;
-            read_f32_buffer(&moe.scratch.routed_latent, rows * d.latent)
+            read_f32_buffer(&scratch.routed_latent, rows * d.latent)
         };
         let got = run(candidate)?;
         let split = run(precise)?;
@@ -211,7 +212,7 @@ fn olala_router_compensated_margin_synthetic() -> Result<()> {
         gate[expert * 64 + channel] = residual;
         gate[expert * 64 + 1] = -16.0;
     }
-    let buffer = |data: &[f32]| f32_buffer(&executor, data);
+    let buffer = |data: &[f32]| upload(&executor, data);
     let (x, gate) = (buffer(&[1.0; 64]), buffer(&gate));
     let bias = buffer(&[3.0 * ulp, 0.0, 0.0]);
     let (trace, ids, weights) = (buffer(&[0.0; 6]), buffer(&[0.0; 2]), buffer(&[0.0; 3]));

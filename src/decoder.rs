@@ -1649,7 +1649,7 @@ fn purge_prefix_cache(cache: &Mutex<PrefixCache>) -> PurgeOutcome {
     let mut cache = match cache.lock() {
         Ok(cache) => cache,
         Err(poisoned) => {
-            eprintln!("warn: saragossa: prefix cache poisoned, recovering for purge");
+            stderrln!("warn: saragossa: prefix cache poisoned, recovering for purge");
             poisoned.into_inner()
         }
     };
@@ -1709,7 +1709,7 @@ impl GpuAllocTrace<'_> {
         let (scratch_entries, scratch_bytes) = match executor.scratch_buffer_stats() {
             Ok(stats) => stats,
             Err(error) => {
-                eprintln!("gpu_alloc_trace event=error error={error}");
+                stderrln!("gpu_alloc_trace event=error error={error}");
                 return None;
             }
         };
@@ -1723,7 +1723,7 @@ impl GpuAllocTrace<'_> {
     fn log(&self, event: &str, snapshot: GpuAllocSnapshot) {
         const MIB: f64 = 1_048_576.0;
         let delta_mb = (snapshot.allocated_bytes as f64 - self.before.allocated_bytes as f64) / MIB;
-        eprintln!(
+        stderrln!(
             "gpu_alloc_trace scope={} id={} event={event} allocated_bytes={} \
              allocated_mb={:.1} delta_mb={delta_mb:.1} scratch_entries={} \
              scratch_bytes={} scratch_mb={:.1}",
@@ -2766,7 +2766,7 @@ impl CausalDecoder {
         let release_embedding =
             self.embed_tokens.metal_release_byte_exact() && cpu_embedding == metal_embedding;
         if !release_embedding {
-            eprintln!(
+            stderrln!(
                 "cpu_weights_release embedding kept: Metal gather not byte-identical to the CPU"
             );
         }
@@ -2796,7 +2796,7 @@ impl CausalDecoder {
             .map(|(weight_id, _)| *weight_id)
             .collect::<std::collections::HashSet<_>>()
             .len();
-        eprintln!(
+        stderrln!(
             "cpu_weights_released mode=incremental bytes={bytes} payloads={} unique_weights={unique_weights}",
             released.len()
         );
@@ -2999,11 +2999,11 @@ impl CausalDecoder {
             Some(_)
                 if !required && !crate::devtools::dflash_beats_mtp(found.forced, dense_bf16) =>
             {
-                eprintln!("saragossa {}", crate::devtools::DFLASH_SKIPPED_NOTE);
+                stderrln!("saragossa {}", crate::devtools::DFLASH_SKIPPED_NOTE);
                 "dflash: MTP is faster on this target"
             }
             Some(dir) => {
-                eprintln!("saragossa {}", found.note);
+                stderrln!("saragossa {}", found.note);
                 if found.forced {
                     self.load_dflash_draft_dir(&assets.config, dir)?;
                 } else {
@@ -3014,14 +3014,14 @@ impl CausalDecoder {
                     });
                     if let Some((dir, ())) = loaded {
                         if Some(dir) != found.dir.as_deref() {
-                            eprintln!("saragossa DFlash: fallback drafter {}", dir.display());
+                            stderrln!("saragossa DFlash: fallback drafter {}", dir.display());
                         }
                     }
                 }
                 "dflash: no loadable drafter found"
             }
             None => {
-                eprintln!("saragossa {}", found.note);
+                stderrln!("saragossa {}", found.note);
                 if env
                     .as_deref()
                     .is_some_and(crate::runtime_flags::dflash_draft_dir_is_off)
@@ -3033,7 +3033,7 @@ impl CausalDecoder {
             }
         };
         if self.dflash_draft().is_some() {
-            eprintln!("saragossa speculation: dflash");
+            stderrln!("saragossa speculation: dflash");
         } else if required {
             return Err(InferError::Config(format!(
                 "speculation mode dflash requires a loadable drafter ({fallback}); \
@@ -3041,7 +3041,7 @@ impl CausalDecoder {
                  or select --speculation auto to allow fallback"
             )));
         } else {
-            eprintln!("saragossa speculation: mtp ({fallback})");
+            stderrln!("saragossa speculation: mtp ({fallback})");
         }
         Ok(self)
     }

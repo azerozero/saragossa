@@ -15,6 +15,42 @@ pub(crate) fn metal_executor() -> crate::Result<Option<crate::MetalExecutor>> {
     }
 }
 
+/// Odd and even lengths exercise both Mamba factor slots. Cross the 4- and
+/// 16-row tile sizes and the 256-row prefill boundary, then decode one row.
+pub(crate) const SCAN_CHUNKS: &[usize] = &[3, 4, 5, 1, 2, 7, 15, 16, 17, 255, 256, 257, 1];
+
+/// Check only the CPU oracles. Compare `[rows, width]` and the entire
+/// carry at every boundary, since a later write can hide a lost state term.
+pub(crate) fn assert_scan_composes<S: Clone, Bits: Eq + std::fmt::Debug>(
+    initial: S,
+    width: usize,
+    scan: impl Fn(std::ops::Range<usize>, &mut S) -> crate::Result<crate::Tensor>,
+    state_bits: impl Fn(&S) -> Bits,
+) -> crate::Result<()> {
+    let mut carried = initial.clone();
+    let mut joined = Vec::new();
+    let mut start = 0;
+    for &rows in SCAN_CHUNKS {
+        let end = start + rows;
+        let part = scan(start..end, &mut carried)?;
+        assert_eq!(part.shape(), [rows, width]);
+        joined.extend(part.data().iter().map(|x| x.to_bits()));
+
+        let mut whole = initial.clone();
+        let prefix = scan(0..end, &mut whole)?;
+        assert_eq!(prefix.shape(), [end, width]);
+        let expected: Vec<_> = prefix.data().iter().map(|x| x.to_bits()).collect();
+        assert_eq!(joined, expected, "output through row {end}");
+        assert_eq!(
+            state_bits(&carried),
+            state_bits(&whole),
+            "state after {end} rows"
+        );
+        start = end;
+    }
+    Ok(())
+}
+
 use std::ffi::{OsStr, OsString};
 use std::sync::{Mutex, MutexGuard};
 

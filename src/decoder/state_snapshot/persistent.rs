@@ -306,12 +306,12 @@ impl Store {
                                     .and_then(|mut disk| disk.write(&worker_root, budget, &job))
                             });
                         match result {
-                            Ok(()) => eprintln!(
+                            Ok(()) => stderrln!(
                                 "prefix_ssd written bytes={} write_ms={:.3}",
                                 job.payload.bytes(),
                                 start.elapsed().as_secs_f64() * 1000.0
                             ),
-                            Err(error) => eprintln!("prefix_ssd write_refused: {error}"),
+                            Err(error) => stderrln!("prefix_ssd write_refused: {error}"),
                         }
                     }
                 }),
@@ -407,7 +407,7 @@ impl Store {
             return true;
         }
         if let Some(reason) = disk.refusal(&request.root, Instant::now()) {
-            eprintln!("prefix_ssd skipped memo={reason}");
+            stderrln!("prefix_ssd skipped memo={reason}");
             return true;
         }
         false
@@ -474,7 +474,7 @@ impl Store {
                 if let Ok(file) = OpenOptions::new().write(true).open(&manifest) {
                     let _ = file.set_modified(disk.entries[index].used);
                 }
-                eprintln!(
+                stderrln!(
                     "prefix_ssd hit tokens={} reload_ms={:.3}",
                     request.key.tokens,
                     start.elapsed().as_secs_f64() * 1000.0
@@ -486,16 +486,16 @@ impl Store {
                 // a corruption; a missing file makes the entry unusable.
                 // Keeping the entry counted allows a resume after recovery.
                 if !invalidates_entry(&error) {
-                    eprintln!("prefix_ssd read_deferred: {error}");
+                    stderrln!("prefix_ssd read_deferred: {error}");
                     return None;
                 }
                 if let Err(cleanup) = remove(&disk.entries[index].path) {
                     // The bytes stay counted if the disk refuses the removal.
-                    eprintln!("prefix_ssd cleanup_refused: {cleanup}");
+                    stderrln!("prefix_ssd cleanup_refused: {cleanup}");
                 } else {
                     disk.entries.remove(index);
                 }
-                eprintln!("prefix_ssd rejected: {error}");
+                stderrln!("prefix_ssd rejected: {error}");
                 None
             }
         }
@@ -675,7 +675,7 @@ fn discard_startup_entry(path: &Path) {
     // An unusable leftover must not prevent the server from starting.
     // The caller excludes it from the index even if its cleanup is refused.
     if let Err(error) = remove(path) {
-        eprintln!("prefix_ssd cleanup_refused: {error}");
+        stderrln!("prefix_ssd cleanup_refused: {error}");
     }
 }
 fn remove(path: &Path) -> Result<()> {

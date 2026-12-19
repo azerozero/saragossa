@@ -180,7 +180,7 @@ pub(in crate::serve) fn start(
                             "h2",
                             std::os::fd::AsRawFd::as_raw_fd(&listener),
                         );
-                        eprintln!("enhance h2c: {}", listener.local_addr().map_err(error)?);
+                        serve_log!("enhance h2c: {}", listener.local_addr().map_err(error)?);
                         listeners.push(tokio::spawn(super::h2::listen(
                             listener,
                             Arc::clone(&front),
@@ -212,7 +212,7 @@ pub(in crate::serve) fn start(
                         #[cfg(unix)]
                         super::super::relay::share("wt", std::os::fd::AsRawFd::as_raw_fd(&socket));
                         let endpoint = super::webtransport::bind(socket, &front, adopted)?;
-                        eprintln!(
+                        serve_log!(
                             "enhance WebTransport: {}",
                             endpoint.local_addr().map_err(error)?
                         );

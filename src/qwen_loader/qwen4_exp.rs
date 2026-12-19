@@ -1313,7 +1313,7 @@ impl Qwen4ExpCheckpoint {
         let ranges = match self.ngram_file_ranges() {
             Ok(ranges) => ranges,
             Err(error) => {
-                eprintln!("qwen4 n-gram prefetch skipped: {error}");
+                stderrln!("qwen4 n-gram prefetch skipped: {error}");
                 return None;
             }
         };
@@ -1347,7 +1347,7 @@ impl Qwen4ExpCheckpoint {
                 thread: Some(thread),
             }),
             Err(error) => {
-                eprintln!("qwen4 n-gram prefetch not started: {error}");
+                stderrln!("qwen4 n-gram prefetch not started: {error}");
                 None
             }
         }

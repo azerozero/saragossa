@@ -2,6 +2,9 @@
 
 #![deny(unsafe_code)]
 
+#[macro_use]
+mod diagnostic;
+
 #[cfg(feature = "serve")]
 mod bench_serve;
 mod config_cmd;
@@ -96,7 +99,7 @@ fn main() -> ExitCode {
     let result = run();
     let status = cli_exit_code(&result);
     if let Err(error) = result {
-        eprintln!("saragossa: {error}");
+        stderrln!("saragossa: {error}");
     }
     status
 }

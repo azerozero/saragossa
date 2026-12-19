@@ -54,7 +54,7 @@ impl PrefillKernelTiming {
         match Self::new(device, layers) {
             Ok(timing) => Some(timing),
             Err(error) => {
-                eprintln!("gpu_timestamps unavailable: {error}");
+                stderrln!("gpu_timestamps unavailable: {error}");
                 None
             }
         }
@@ -76,7 +76,7 @@ impl PrefillKernelTiming {
         {
             SamplingMode::DispatchBoundary
         } else if device.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary) {
-            eprintln!(
+            stderrln!(
                 "gpu_timestamps dispatch_boundary=unsupported; fallback=stage_boundary \
                  overhead=high attribution=not_representative"
             );
@@ -109,7 +109,7 @@ impl PrefillKernelTiming {
             byte_len::<u64>(sample_count)?,
             MTLResourceOptions::StorageModeShared,
         );
-        eprintln!(
+        stderrln!(
             "gpu_timestamps active: counter_set={} mode={mode:?} samples={sample_count}",
             counter_set.name()
         );
@@ -211,12 +211,12 @@ impl PrefillKernelTiming {
         }
         let denominator = rows.values().map(|row| row.total_ns).sum::<u128>();
         if denominator == 0 {
-            eprintln!("gpu_timestamps no_valid_samples=1");
+            stderrln!("gpu_timestamps no_valid_samples=1");
             return Ok(());
         }
         let mut sorted = rows.into_iter().collect::<Vec<_>>();
         sorted.sort_by_key(|(_, row)| std::cmp::Reverse(row.total_ns));
-        eprintln!(
+        stderrln!(
             "gpu_timestamps summary mode={:?} samples={} used_pairs={} dropped_sections={} total_ms={:.3}",
             self.mode,
             self.next_sample,
@@ -227,7 +227,7 @@ impl PrefillKernelTiming {
         for (label, accum) in sorted {
             let total_ms = accum.total_ns as f64 / 1.0e6;
             let pct = accum.total_ns as f64 * 100.0 / denominator as f64;
-            eprintln!(
+            stderrln!(
                 "gpu_timestamps label={label} calls={} total_ms={total_ms:.3} pct={pct:.2}",
                 accum.calls
             );

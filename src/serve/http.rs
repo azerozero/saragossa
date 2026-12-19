@@ -64,8 +64,8 @@ pub(super) fn serve_tcp(
     };
     #[cfg(not(unix))]
     let listener = bind_tcp(addr)?;
-    eprintln!("saragossa serve TCP listening on http://{addr}/v1");
-    eprintln!("saragossa serve TCP bearer auth enabled");
+    serve_log!("saragossa serve TCP listening on http://{addr}/v1");
+    serve_log!("saragossa serve TCP bearer auth enabled");
     let front = Front::new(Some(api_key.to_string()), state.model_ids());
     dispatch::serve(state, front, read_timeout, move |dispatcher| {
         // NOTE: without TCP_NODELAY, Nagle and the delayed ACK batch the small
@@ -120,6 +120,37 @@ fn adopt_tcp(listener: TcpListener, addr: &str) -> ServeResult<TcpListener> {
     }
 }
 
+/// Check the socket path as well as the address. Unix clients need no bearer
+/// token, and the descriptor's mode need not match the filesystem entry.
+#[cfg(unix)]
+fn adopt_unix(listener: UnixListener, path: &Path) -> ServeResult<UnixListener> {
+    let local = listener
+        .local_addr()
+        .map_err(|e| ServeError::io("inherited socket address", e))?;
+    if local.as_pathname() != Some(path) {
+        return Err(ServeError::args(format!(
+            "inherited socket on {local:?}, expected on {}",
+            path.display()
+        )));
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| ServeError::io(format!("stat inherited socket {}", path.display()), e))?;
+    if !metadata.file_type().is_socket() {
+        return Err(ServeError::args(format!(
+            "inherited path {} is not a socket",
+            path.display()
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(ServeError::args(format!(
+            "inherited socket {} has mode {mode:04o}, expected 0600",
+            path.display()
+        )));
+    }
+    Ok(listener)
+}
+
 /// Serves HTTP on a Unix socket with owner-only permissions.
 #[cfg(unix)]
 pub(super) fn serve_unix(
@@ -128,30 +159,14 @@ pub(super) fn serve_unix(
     read_timeout: Duration,
 ) -> ServeResult<()> {
     let listener = match super::relay::inherited()? {
-        Some(fd) => {
-            let listener = UnixListener::from(fd);
-            let local = listener
-                .local_addr()
-                .map_err(|e| ServeError::io("inherited socket address", e))?;
-            if local.as_pathname() != Some(path) {
-                return Err(ServeError::args(format!(
-                    "inherited socket on {local:?}, expected on {}",
-                    path.display()
-                )));
-            }
-            listener
-        }
+        Some(fd) => adopt_unix(UnixListener::from(fd), path)?,
         None => {
             prepare_socket_path(path)?;
-            let listener = UnixListener::bind(path)
-                .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?;
-            let permissions = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(path, permissions)
-                .map_err(|e| ServeError::io(format!("chmod 0600 {}", path.display()), e))?;
-            listener
+            bind_unix(path)
+                .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?
         }
     };
-    eprintln!(
+    serve_log!(
         "saragossa serve Unix socket listening on {} (0600)",
         path.display()
     );
@@ -205,6 +220,30 @@ pub(super) fn configure_unix_stream(
     stream
         .set_write_timeout(Some(read_timeout))
         .map_err(|e| ServeError::io("set write timeout socket Unix", e))
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "std has no wrapper for the process umask")]
+fn replace_umask(mask: libc::mode_t) -> libc::mode_t {
+    // SAFETY: umask takes and returns a mode by value and retains no references.
+    unsafe { libc::umask(mask) }
+}
+
+/// Create the socket as 0600. A chmod after bind would leave a window for
+/// other users to connect before the unauthenticated listener is restricted.
+#[cfg(unix)]
+fn bind_unix(path: &Path) -> std::io::Result<UnixListener> {
+    struct RestoreUmask(libc::mode_t);
+    impl Drop for RestoreUmask {
+        fn drop(&mut self) {
+            replace_umask(self.0);
+        }
+    }
+
+    // The mask is process-wide. Background threads already running at this
+    // point create no files before dispatch. Restore it even if bind fails.
+    let _restore = RestoreUmask(replace_umask(0o177));
+    UnixListener::bind(path)
 }
 
 #[cfg(unix)]
@@ -643,7 +682,7 @@ pub(super) fn handle_batch<S: Write>(state: &mut ServeState, jobs: &mut [(&mut S
     for (index, outcome) in slots.into_iter().zip(outcomes) {
         if let Err(error) = outcome {
             let (stream, request) = &mut jobs[index];
-            eprintln!("saragossa serve request error: {error}");
+            serve_log!("saragossa serve request error: {error}");
             let _ = send_failure(*stream, &error, is_anthropic_route(request.route()));
         }
     }
@@ -652,7 +691,7 @@ pub(super) fn handle_batch<S: Write>(state: &mut ServeState, jobs: &mut [(&mut S
     for index in solo {
         let (stream, request) = &mut jobs[index];
         if let Err(error) = handle_job(*stream, state, request) {
-            eprintln!("saragossa serve request error: {error}");
+            serve_log!("saragossa serve request error: {error}");
         }
     }
 }
@@ -807,7 +846,7 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
         let completion = match result {
             Ok(completion) => completion,
             Err(error) if self.started => {
-                eprintln!("saragossa serve stream interrompu: {error}");
+                serve_log!("saragossa serve stream interrompu: {error}");
                 if let Some(error) = thermal_pause_error(&error) {
                     // Headers already went out: a disconnected client must not
                     // make the caller append a second HTTP response.
@@ -2135,6 +2174,40 @@ mod tests {
             Some(timeout)
         );
         drop(client);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_bind_is_private_and_restores_umask() -> std::io::Result<()> {
+        // Isolate the process-wide mask from the other tests.
+        const CHILD: &str = "SARAGOSSA_TEST_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "serve::http::tests::unix_bind_is_private_and_restores_umask",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("serve.sock");
+        replace_umask(0);
+        let listener = bind_unix(&path)?;
+        assert_eq!(replace_umask(0o027), 0);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(listener.local_addr()?.as_pathname(), Some(path.as_path()));
+        assert!(bind_unix(&path).is_err());
+        assert_eq!(replace_umask(0), 0o027);
+        Ok(())
     }
 
     #[cfg(unix)]

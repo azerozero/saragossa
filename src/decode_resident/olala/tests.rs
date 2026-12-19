@@ -650,49 +650,42 @@ fn olala_blocks_metal_chain_routes_real() {
 }
 
 #[test]
-#[ignore = "Metal 4 GPU, synthetic bf16 weights"]
+#[ignore = "Metal GPU, synthetic bf16 weights with NAX or QMV fallback"]
 fn olala_linear_precision_synthetic() -> crate::Result<()> {
-    use super::{f32_buffer, linear, weights, TiledPrecision};
+    use super::{upload, weights, Projections, TiledPrecision};
     use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
     use crate::olala_ref::tests::gemm::{relative_l2, rhs, samples};
 
     let executor = MetalExecutor::new()?;
     let queue = executor.device().new_command_queue();
+    let nax = executor.linear_nax_test_pipelines_available();
     let (rows, k) = (65, 384);
     let x = samples(rows * k, 17);
-    let input = f32_buffer(&executor, &x);
+    let input = upload(&executor, &x);
     for n in [64, 68] {
         let w = rhs(n * k, 37);
-        let weight = weights(&executor, n, n, k, &w, true, None)?;
+        let weight = weights(&executor, n, k, &w, true, None)?;
         let run = |precision: Option<TiledPrecision>| -> crate::Result<_> {
-            let out = f32_buffer(&executor, &vec![-99.0; 128 * n]);
+            let out = upload(&executor, &vec![-99.0; 128 * n]);
             let before = executor.linear_by_quant_shape_dispatches();
             let split = executor.linear_precise_dispatches();
             let casts = executor.linear_by_quant_shape_lhs_conversions();
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-            linear(
-                &executor,
-                guard.encoder(),
-                &input,
-                [rows, k],
-                &weight,
-                &out,
-                precision.map(|p| (p, 128)),
-            )?;
+            Projections::new(&executor, rows, 128, precision)?.encode(guard.encoder(), &input, k, &weight, &out)?;
             guard.end();
             commit_and_wait(cb)?;
             assert_eq!(
                 executor.linear_by_quant_shape_dispatches() - before,
-                usize::from(precision.is_some())
+                usize::from(nax && precision.is_some())
             );
             assert_eq!(
                 executor.linear_precise_dispatches() - split,
-                usize::from(precision == Some(TiledPrecision::Precise))
+                usize::from(nax && precision == Some(TiledPrecision::Precise))
             );
             assert_eq!(
                 executor.linear_by_quant_shape_lhs_conversions() - casts,
-                usize::from(precision == Some(TiledPrecision::Fast))
+                usize::from(nax && precision == Some(TiledPrecision::Fast))
             );
             let mut got = read_f32_buffer(&out, 128 * n)?;
             assert!(got[rows * n..].iter().all(|&v| v == -99.0));
@@ -703,6 +696,10 @@ fn olala_linear_precision_synthetic() -> crate::Result<()> {
         let fast = relative_l2(&run(Some(TiledPrecision::Fast))?, &want);
         let split = relative_l2(&run(Some(TiledPrecision::Precise))?, &want);
         eprintln!("linear N={n} relative L2 vs exact: fast={fast:.3e}, precise={split:.3e}");
+        if !nax {
+            assert_eq!((fast, split), (0.0, 0.0), "N={n}, QMV fallback");
+            continue;
+        }
         assert!(fast < 0.005, "N={n}, fast={fast:.3e}");
         assert!(split < 3e-5, "N={n}, split={split:.3e}");
         assert!(

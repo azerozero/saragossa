@@ -278,7 +278,7 @@ impl ServeState {
             return;
         };
         if let Some(id) = self.evict_lru_model(None) {
-            eprintln!("saragossa serve evicted model={id} reason=voie-audio");
+            serve_log!("saragossa serve evicted model={id} reason=voie-audio");
         }
         evictions.acknowledge(upto);
     }
@@ -430,7 +430,7 @@ impl ServeState {
             })
             .collect();
         for slot in old {
-            eprintln!(
+            serve_log!(
                 "saragossa serve removed model={} loaded={}",
                 slot.id,
                 slot.is_occupied()
@@ -658,7 +658,7 @@ impl ServeState {
             }
         }
         if let Err(error) = self.enforce_memory_budget(0, Some(index)) {
-            eprintln!("saragossa serve batch memory guard after batch: {error}");
+            serve_log!("saragossa serve batch memory guard after batch: {error}");
         }
         let results = results
             .into_iter()
@@ -745,7 +745,7 @@ impl ServeState {
             })?;
             self.models[index].olala = Some(Box::new(chat));
             self.models[index].status.set_loaded(true);
-            eprintln!(
+            serve_log!(
                 "saragossa serve loaded model={} family=olala in_ms={}",
                 self.models[index].id,
                 started.elapsed().as_millis()
@@ -890,7 +890,7 @@ impl ServeState {
             load_shared_llm(&slot.id, &slot.path, slot.backend, &weights.memory_guard)
         })?;
         self.models[index].attach(llm);
-        eprintln!(
+        serve_log!(
             "saragossa serve loaded model={} in_ms={}",
             self.models[index].id,
             started.elapsed().as_millis()
@@ -954,7 +954,7 @@ impl ServeState {
         let freed = before
             .zip(process_footprint_bytes())
             .map(|(before, after)| before.saturating_sub(after));
-        eprintln!(
+        serve_log!(
             "saragossa serve unloaded idle_secs={secs} in_ms={} freed_bytes={freed:?}",
             started.elapsed().as_millis()
         );
@@ -1009,9 +1009,10 @@ impl ServeState {
             .map(|(index, _)| index)?;
         let loaded = self.models[index].loaded.as_mut()?;
         let bytes = loaded.evict_prefix_block()?;
-        eprintln!(
+        serve_log!(
             "saragossa serve evicted prefix block model={} bytes={}",
-            self.models[index].id, bytes
+            self.models[index].id,
+            bytes
         );
         Some(bytes)
     }
@@ -1035,7 +1036,7 @@ impl ServeState {
             self.models[index].olala = None;
             self.models[index].qwen4 = None;
         }
-        eprintln!("saragossa serve evicted model={id} reason=lru-memory");
+        serve_log!("saragossa serve evicted model={id} reason=lru-memory");
         Some(id)
     }
 
@@ -1171,7 +1172,7 @@ fn load_shared_llm(
     backend: RuntimeKind,
     memory_guard: &MemoryGuard,
 ) -> ServeResult<SharedLlm> {
-    eprintln!(
+    serve_log!(
         "saragossa serve loading model={} path={}",
         id,
         path.display()
@@ -1189,7 +1190,7 @@ fn load_shared_llm(
             ))
         })?;
         decoder = decoder.with_mtp_weights(&assets.mtp)?;
-        eprintln!(
+        serve_log!(
             "saragossa serve MTP actif model={} sidecar={} max_draft={}",
             id,
             path.display(),
@@ -1201,7 +1202,7 @@ fn load_shared_llm(
     if mtp_active {
         decoder = decoder.with_dflash_draft_auto(&assets)?;
         if let Some(draft) = decoder.dflash_draft() {
-            eprintln!(
+            serve_log!(
                 "saragossa serve drafter DFlash actif model={} block_size={} quant_bits={:?}",
                 id,
                 draft.info.block_size,
@@ -1688,7 +1689,7 @@ impl LoadedModel {
             prepared.max_tokens,
             completed_json_object,
         );
-        eprintln!(
+        serve_log!(
             "saragossa serve completion model={} prompt_tokens={} completion_tokens={} prefill_ms={} decode_ms={} total_ms={} reused_prefix_tokens={} prefix_cache={} decode_path={}{}{} footprint_bytes={} prefix_cache_bytes={}{}",
             self.id,
             prompt_tokens,
@@ -1821,7 +1822,7 @@ impl LoadedModel {
             Ok(steps) => *steps,
             Err(_) => 0,
         };
-        eprintln!(
+        serve_log!(
             "saragossa serve batch model={} streams={} multi_steps={} total_ms={}{}",
             self.id,
             streams.len(),
@@ -2157,7 +2158,7 @@ impl LoadedModel {
         );
         while memory_guard.projection_over_limit(additional).is_some() {
             if self.prefix_cache.evict_lru_block().is_none() {
-                eprintln!(
+                serve_log!(
                     "saragossa serve prefix-cache skip model={} reason=oom-guard tokens={tokens}",
                     self.id
                 );

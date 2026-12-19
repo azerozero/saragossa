@@ -18,14 +18,18 @@
 //! The independent grouped bf16 prefill path keeps the router and final
 //! weighted sum intact. Only its two expert products use NAX.
 
+use std::sync::Arc;
+
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{
-    bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, weights, OlalaFast,
-    TiledPrecision,
+    bind, dispatch, exact_bf16, pipelines, quant, set_value, upload, weights, OlalaFast,
+    Projections, TiledPrecision,
 };
+#[cfg(test)]
+use crate::metal_backend::read_f32_buffer;
 use crate::metal_backend::{
-    compile_library, pipeline, read_f32_buffer, MetalExecutor, MetalLinearWeightBuffers,
+    compile_library, pipeline, MetalExecutor, MetalLinearWeightBuffers, ScratchLease, ScratchPool,
     MOE_COOP_TILE_M,
 };
 use crate::olala_ref::OlalaReference;
@@ -228,36 +232,38 @@ struct Layer {
     geo: [(f32, f32); 2],
 }
 
-/// Intermediates shared by the layers.
-struct Scratch {
-    mid: Buffer,
-    latent: Buffer,
-    ids: Buffer,
+/// One tail, including all of its optional profiling steps.
+pub(super) struct Scratch {
+    mid: ScratchLease,
+    latent: ScratchLease,
+    ids: ScratchLease,
     /// `[k]` weights then the router margin.
-    weights: Buffer,
+    weights: ScratchLease,
     /// Slot-major f32, or compact expert-major bf16 (fast) / f32 (precise).
-    h: Buffer,
-    routed_latent: Buffer,
-    routed: Buffer,
-    shared_h: Buffer,
-    shared: Buffer,
+    h: ScratchLease,
+    routed_latent: ScratchLease,
+    routed: ScratchLease,
+    shared_h: ScratchLease,
+    shared: ScratchLease,
     /// `[E]` logits then `[E]` router σ, for the diagnosis of flips.
-    trace: Buffer,
-    /// `[E + 1]` bounds of each expert in `slots` when bm is zero.
-    offsets: Buffer,
-    /// For bm > 0, the tile count followed by (expert, begin, end) triples.
-    tile_plan: Option<Buffer>,
+    trace: ScratchLease,
+    /// `[E + 1]` bounds of each expert in `slots`.
+    offsets: ScratchLease,
+    /// Tile count followed by (expert, begin, end) triples for NAX.
+    tile_plan: Option<ScratchLease>,
     /// `[rows·k]` pairs `t·k + j` sorted by expert.
-    slots: Buffer,
+    slots: ScratchLease,
     /// `[rows·k, latent]` output products of each pair.
-    partial: Buffer,
+    partial: ScratchLease,
 }
 
 impl Scratch {
-    fn tile_plan(&self) -> &Buffer {
-        self.tile_plan
-            .as_ref()
-            .expect("invariant: grouped NAX reserves its tile plan before pipeline selection")
+    fn group_index(&self, path: ExpertDispatch) -> &Buffer {
+        if path == ExpertDispatch::GroupedNax {
+            self.tile_plan.as_ref().expect("invariant: grouped NAX reserves its tile plan before pipeline selection")
+        } else {
+            &self.offsets
+        }
     }
 }
 
@@ -283,14 +289,23 @@ enum ExpertDispatch {
     GroupedNax,
 }
 
+impl ExpertDispatch {
+    fn grouped(self) -> bool {
+        matches!(
+            self,
+            Self::GroupedSeq | Self::GroupedSimd | Self::GroupedNax
+        )
+    }
+}
+
 /// Geodesics and MoE of Olala on Metal.
 pub(super) struct OlalaMoeMetal {
-    executor: MetalExecutor,
+    executor: Arc<MetalExecutor>,
     kernels: Kernels,
     dims: Dims,
     scale: f32,
     layers: Vec<Layer>,
-    scratch: Scratch,
+    plan_words: Option<usize>,
     /// Maximum rows per pass.
     rows: usize,
     fast: OlalaFast,
@@ -320,31 +335,17 @@ struct RouteCapture {
     position: std::cell::Cell<usize>,
 }
 
-/// Converts to bf16 if every value is exactly so.
-pub(super) fn exact_bf16(data: &[f32]) -> Option<Vec<u16>> {
-    data.iter()
-        .all(|v| v.to_bits() & 0xffff == 0)
-        .then(|| data.iter().map(|v| (v.to_bits() >> 16) as u16).collect())
-}
-
 fn experts_buffers(executor: &MetalExecutor, w_in: &[f32], w_out: &[f32]) -> Experts {
-    let raw = |data: &[u16]| {
-        executor.device().new_buffer_with_data(
-            data.as_ptr().cast(),
-            std::mem::size_of_val(data) as u64,
-            MTLResourceOptions::StorageModeShared,
-        )
-    };
     match (exact_bf16(w_in), exact_bf16(w_out)) {
         (Some(a), Some(b)) => Experts {
-            w_in: raw(&a),
-            w_out: raw(&b),
+            w_in: upload(executor, &a),
+            w_out: upload(executor, &b),
             bf16: true,
             affine: None,
         },
         _ => Experts {
-            w_in: f32_buffer(executor, w_in),
-            w_out: f32_buffer(executor, w_out),
+            w_in: upload(executor, w_in),
+            w_out: upload(executor, w_out),
             bf16: false,
             affine: None,
         },
@@ -352,24 +353,17 @@ fn experts_buffers(executor: &MetalExecutor, w_in: &[f32], w_out: &[f32]) -> Exp
 }
 
 fn affine_experts(executor: &MetalExecutor, w_in: &OlalaAffine, w_out: &OlalaAffine) -> Experts {
-    let raw = |bytes: &[u8]| {
-        executor.device().new_buffer_with_data(
-            bytes.as_ptr().cast(),
-            bytes.len() as u64,
-            MTLResourceOptions::StorageModeShared,
-        )
-    };
     Experts {
-        w_in: raw(bytemuck::cast_slice(&w_in.packed)),
-        w_out: raw(bytemuck::cast_slice(&w_out.packed)),
+        w_in: upload(executor, &w_in.packed),
+        w_out: upload(executor, &w_out.packed),
         bf16: false,
         affine: Some(AffineScales {
             in_bits: w_in.bits,
             out_bits: w_out.bits,
-            in_scales: raw(bytemuck::cast_slice(&w_in.scales)),
-            in_biases: raw(bytemuck::cast_slice(&w_in.biases)),
-            out_scales: raw(bytemuck::cast_slice(&w_out.scales)),
-            out_biases: raw(bytemuck::cast_slice(&w_out.biases)),
+            in_scales: upload(executor, &w_in.scales),
+            in_biases: upload(executor, &w_in.biases),
+            out_scales: upload(executor, &w_out.scales),
+            out_biases: upload(executor, &w_out.biases),
         }),
     }
 }
@@ -399,6 +393,22 @@ impl Dims {
             self.top_k as u32,
             rows as u32,
         ]
+    }
+
+    /// Sequential tiles and NAX take `[K, N, top_k, 0]`. The slot and
+    /// grouped SIMD kernels always take `[latent, inter, top_k, rows]`,
+    /// including on the way back from inter to latent.
+    fn product_dims(self, path: ExpertDispatch, rows: usize, gather: bool) -> [u32; 4] {
+        match path {
+            ExpertDispatch::GroupedSeq | ExpertDispatch::GroupedNax => {
+                let mut dims = self.moe(0);
+                if !gather {
+                    dims.swap(0, 1);
+                }
+                dims
+            }
+            _ => self.moe(rows),
+        }
     }
 
     /// Each active expert contributes at most 15 unused lanes in its
@@ -506,11 +516,15 @@ impl OlalaMoeMetal {
     /// # Errors
     ///
     /// Returns an error on a config, read or Metal compilation failure.
-    pub(super) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
+    pub(super) fn new(
+        executor: Arc<MetalExecutor>,
+        reference: &OlalaReference,
+        rows: usize,
+        fast: OlalaFast,
+    ) -> Result<Self> {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let dims = Dims::new(c)?;
-        let executor = MetalExecutor::new()?;
         let kernels = Kernels::new(&executor, fast, ckpt.quant_bits().is_some())?;
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
@@ -522,7 +536,6 @@ impl OlalaMoeMetal {
                 let name = format!("{m}{n}.weight");
                 weights(
                     &executor,
-                    rows,
                     rows,
                     cols,
                     mat(n)?.data(),
@@ -549,8 +562,8 @@ impl OlalaMoeMetal {
                 }
             };
             layers.push(Layer {
-                gate: f32_buffer(&executor, mat("moe_gate")?.data()),
-                expert_bias: f32_buffer(&executor, &ckpt.floats(&format!("{m}expert_bias"))?),
+                gate: upload(&executor, mat("moe_gate")?.data()),
+                expert_bias: upload(&executor, &ckpt.floats(&format!("{m}expert_bias"))?),
                 down: dense(dims.latent, dims.hidden, "down_proj")?,
                 up: dense(dims.hidden, dims.latent, "up_proj")?,
                 fc_1: dense(dims.shared_inter, dims.hidden, "shared_experts.fc_1")?,
@@ -574,7 +587,7 @@ impl OlalaMoeMetal {
     }
 
     fn from_layers(
-        executor: MetalExecutor,
+        executor: Arc<MetalExecutor>,
         kernels: Kernels,
         dims: Dims,
         scale: f32,
@@ -586,30 +599,13 @@ impl OlalaMoeMetal {
             executor.grouped_relu2_pipelines(p).is_some()
         });
         fast.grouped_experts = grouped;
-        let buffer = |len: usize| f32_buffer(&executor, &vec![0.0; rows * len]);
-        let scratch = Scratch {
-            mid: buffer(dims.hidden),
-            latent: buffer(dims.latent),
-            ids: buffer(dims.top_k),
-            weights: buffer(dims.top_k + 1),
-            h: buffer(dims.top_k * dims.inter),
-            routed_latent: buffer(dims.latent),
-            routed: buffer(dims.hidden),
-            shared_h: buffer(dims.shared_inter),
-            shared: buffer(dims.hidden),
-            trace: buffer(2 * dims.experts),
-            offsets: f32_buffer(&executor, &vec![0.0; dims.experts + 1]),
-            tile_plan: plan_words.map(|words| f32_buffer(&executor, &vec![0.0; words])),
-            slots: buffer(dims.top_k),
-            partial: buffer(dims.top_k * dims.latent),
-        };
         Self {
             executor,
             kernels,
             dims,
             scale,
             layers,
-            scratch,
+            plan_words,
             rows,
             fast,
             #[cfg(test)]
@@ -625,11 +621,49 @@ impl OlalaMoeMetal {
         }
     }
 
+    pub(super) fn scratch(&self, pool: &mut ScratchPool) -> Result<Scratch> {
+        let d = self.dims;
+        let mut buffer = |label, width| {
+            pool.lease::<u32>(
+                self.executor.device(),
+                label,
+                MTLResourceOptions::StorageModeShared,
+                [self.rows, width],
+            )
+        };
+        Ok(Scratch {
+            mid: buffer("moe.mid", d.hidden)?,
+            latent: buffer("moe.latent", d.latent)?,
+            ids: buffer("moe.ids", d.top_k)?,
+            weights: buffer("moe.weights", d.top_k + 1)?,
+            h: buffer("moe.h", d.top_k * d.inter)?,
+            routed_latent: buffer("moe.routed_latent", d.latent)?,
+            routed: buffer("moe.routed", d.hidden)?,
+            shared_h: buffer("moe.shared_h", d.shared_inter)?,
+            shared: buffer("moe.shared", d.hidden)?,
+            trace: buffer("moe.trace", 2 * d.experts)?,
+            slots: buffer("moe.slots", d.top_k)?,
+            partial: buffer("moe.partial", d.top_k * d.latent)?,
+            offsets: pool.lease::<u32>(
+                self.executor.device(),
+                "moe.offsets",
+                MTLResourceOptions::StorageModeShared,
+                [1, d.experts + 1],
+            )?,
+            tile_plan: self.plan_words.map(|words| pool.lease::<u32>(
+                self.executor.device(),
+                "moe.tile_plan",
+                MTLResourceOptions::StorageModeShared,
+                [1, words],
+            )).transpose()?,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn capture_routes(&mut self, tokens: usize) {
         let words = self.layers.len() * tokens * (2 * self.dims.top_k + 1);
         self.route_capture = Some(RouteCapture {
-            bits: f32_buffer(&self.executor, &vec![0.0; words]),
+            bits: upload(&self.executor, &vec![0.0_f32; words]),
             tokens,
             position: std::cell::Cell::new(0),
         });
@@ -648,6 +682,7 @@ impl OlalaMoeMetal {
     #[cfg(test)]
     fn record_routes(
         &self,
+        scratch: &Scratch,
         encoder: &ComputeCommandEncoderRef,
         layer: usize,
         rows: usize,
@@ -659,8 +694,8 @@ impl OlalaMoeMetal {
         let base = layer * capture.tokens * (2 * k + 1);
         // Copy raw halves so even small integer IDs never pass through f32.
         for (src, offset, width) in [
-            (&self.scratch.ids, base, k),
-            (&self.scratch.weights, base + capture.tokens * k, k + 1),
+            (&scratch.ids, base, k),
+            (&scratch.weights, base + capture.tokens * k, k + 1),
         ] {
             self.executor.encode_copy_u16_with_offsets(
                 encoder,
@@ -683,15 +718,12 @@ impl OlalaMoeMetal {
     /// # Errors
     ///
     /// Returns an error if a buffer is unreadable.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    pub(super) fn route(&self) -> Result<(Vec<usize>, f32)> {
+    #[cfg(test)]
+    pub(super) fn route(&self, scratch: &Scratch) -> Result<(Vec<usize>, f32)> {
         let k = self.dims.top_k;
         // The u32 indices read back as f32 keep their bits.
-        let ids = read_f32_buffer(&self.scratch.ids, k)?;
-        let weights = read_f32_buffer(&self.scratch.weights, k + 1)?;
+        let ids = read_f32_buffer(&scratch.ids, k)?;
+        let weights = read_f32_buffer(&scratch.weights, k + 1)?;
         Ok((
             ids.iter().map(|v| v.to_bits() as usize).collect(),
             weights[k],
@@ -701,12 +733,12 @@ impl OlalaMoeMetal {
     /// Router input (output of the first geodesic), logits and σ of the
     /// last encoded block, to diagnose a routing flip.
     #[cfg(test)]
-    pub(super) fn router_trace(&self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+    pub(super) fn router_trace(&self, scratch: &Scratch) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
         let e = self.dims.experts;
-        let mut trace = read_f32_buffer(&self.scratch.trace, 2 * e)?;
+        let mut trace = read_f32_buffer(&scratch.trace, 2 * e)?;
         let sigma = trace.split_off(e);
         Ok((
-            read_f32_buffer(&self.scratch.mid, self.dims.hidden)?,
+            read_f32_buffer(&scratch.mid, self.dims.hidden)?,
             trace,
             sigma,
         ))
@@ -762,19 +794,12 @@ impl OlalaMoeMetal {
         &self,
         encoder: &ComputeCommandEncoderRef,
         layer: usize,
-        x: &Buffer,
-        y: &Buffer,
-        out: &Buffer,
+        [x, y, out]: [&Buffer; 3],
+        s: &Scratch,
         rows: usize,
     ) -> Result<()> {
         let d = self.dims;
-        let s = &self.scratch;
-        if rows == 0 || rows > self.rows {
-            return Err(InferError::Shape(format!(
-                "olala Metal: {rows} rows for a capacity of {}",
-                self.rows
-            )));
-        }
+        let linear = Projections::new(&self.executor, rows, self.rows, self.fast.linear)?;
         let w = self
             .layers
             .get(layer)
@@ -783,38 +808,26 @@ impl OlalaMoeMetal {
             self.encode_geodesic(encoder, [x, y, y, &s.mid], false, w.geo[0], layer, rows);
         }
         if self.step(1) {
-            self.encode_router(encoder, w, rows);
+            self.encode_router(s, encoder, w, rows);
             #[cfg(test)]
             if let Some(capture) = &self.route_capture {
-                self.record_routes(encoder, layer, rows, capture)?;
+                self.record_routes(s, encoder, layer, rows, capture)?;
             }
         }
-        let matmul =
-            |input: &Buffer, in_dim: usize, weight: &MetalLinearWeightBuffers, output: &Buffer| {
-                linear(
-                    &self.executor,
-                    encoder,
-                    input,
-                    [rows, in_dim],
-                    weight,
-                    output,
-                    self.fast.linear.map(|p| (p, self.rows)),
-                )
-            };
         if self.step(2) {
-            matmul(&s.mid, d.hidden, &w.down, &s.latent)?;
+            linear.encode(encoder, &s.mid, d.hidden, &w.down, &s.latent)?;
         }
-        self.encode_experts(encoder, &w.experts, rows);
+        self.encode_experts(s, encoder, &w.experts, rows);
         if self.step(5) {
-            matmul(&s.routed_latent, d.latent, &w.up, &s.routed)?;
+            linear.encode(encoder, &s.routed_latent, d.latent, &w.up, &s.routed)?;
         }
         if self.step(6) {
-            matmul(&s.mid, d.hidden, &w.fc_1, &s.shared_h)?;
+            linear.encode(encoder, &s.mid, d.hidden, &w.fc_1, &s.shared_h)?;
             encoder.set_compute_pipeline_state(&self.kernels.relu2);
             bind(encoder, &[&s.shared_h]);
             set_value(encoder, 1, &((rows * d.shared_inter) as u32));
             dispatch(encoder, ((rows * d.shared_inter).div_ceil(256), 1), 256);
-            matmul(&s.shared_h, d.shared_inter, &w.fc_2, &s.shared)?;
+            linear.encode(encoder, &s.shared_h, d.shared_inter, &w.fc_2, &s.shared)?;
         }
         if self.step(7) {
             self.encode_geodesic(
@@ -831,8 +844,14 @@ impl OlalaMoeMetal {
 
     /// Router: chosen experts `ids`, weights and margin `weights`, logits and σ
     /// in `trace` (fast, exact reorganized or exact).
-    fn encode_router(&self, encoder: &ComputeCommandEncoderRef, w: &Layer, rows: usize) {
-        let (d, s) = (self.dims, &self.scratch);
+    fn encode_router(
+        &self,
+        s: &Scratch,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Layer,
+        rows: usize,
+    ) {
+        let d = self.dims;
         let dims = [d.hidden as u32, d.experts as u32, d.top_k as u32];
         let kernels = self.kernels.for_rows(rows);
         encoder.set_compute_pipeline_state(&kernels.router);
@@ -861,216 +880,173 @@ impl OlalaMoeMetal {
         dispatch(encoder, (rows, 1), 32);
     }
 
-    fn encode_experts(&self, encoder: &ComputeCommandEncoderRef, w: &Experts, rows: usize) {
-        let experts = self.dims.expert_dispatch(rows, w.bf16, self.fast);
+    fn encode_experts(
+        &self,
+        s: &Scratch,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Experts,
+        rows: usize,
+    ) {
+        let d = self.dims;
+        let path = d.expert_dispatch(rows, w.bf16, self.fast);
         #[cfg(test)]
-        let experts = if self.force_grouped_prefill && rows > 1 {
+        let path = if self.force_grouped_prefill && rows > 1 {
             ExpertDispatch::GroupedSeq
         } else {
-            experts
+            path
         };
         if self.step(3) {
-            self.encode_experts_in(encoder, w, rows, experts);
+            if path.grouped() {
+                self.encode_group(s, encoder, rows, path);
+            }
+            self.encode_product(s, encoder, w, rows, path, true);
         }
-        if self.step(4) {
-            self.encode_experts_out(encoder, w, rows, experts);
+        if !self.step(4) {
+            return;
         }
+        if path == ExpertDispatch::Direct {
+            // Only the direct output folds the weighted sum into the dot products.
+            let kernels = self.kernels.for_rows(rows);
+            let per_group = if kernels.plan.simd_experts { 8 } else { 256 };
+            encoder.set_compute_pipeline_state(&kernels.expert_out[usize::from(w.bf16)]);
+            bind(
+                encoder,
+                &[&s.h, &w.w_out, &s.ids, &s.weights, &s.routed_latent],
+            );
+            set_value(encoder, 5, &d.moe(rows));
+            dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
+            return;
+        }
+        self.encode_product(s, encoder, w, rows, path, false);
+        encoder.set_compute_pipeline_state(&self.kernels.combine);
+        bind(encoder, &[&s.partial, &s.weights, &s.routed_latent]);
+        set_value(encoder, 3, &d.moe(rows));
+        dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
     }
 
-    /// The grouped input writes compact H (bf16 fast, f32 precise). The output restores slot
-    /// order in f32 partials for the usual deterministic, weighted combine.
-    fn encode_nax_product(
+    /// The two products swap K and N. The first gathers `[rows, latent]`
+    /// into `[rows·top_k, inter]`, the second restores slot order in f32
+    /// `[rows·top_k, latent]`. NAX keeps H in compact expert-major order.
+    fn encode_product(
         &self,
+        s: &Scratch,
         encoder: &ComputeCommandEncoderRef,
         w: &Experts,
         rows: usize,
+        path: ExpertDispatch,
         gather: bool,
     ) {
-        let (d, s) = (self.dims, &self.scratch);
-        debug_assert!(w.affine.is_none());
-        debug_assert!(w.bf16);
-        let precision = self
-            .fast
-            .grouped_experts
-            .expect("invariant: grouped NAX dispatch has a precision");
-        let [relu2, scatter] = self
-            .executor
-            .grouped_relu2_pipelines(precision)
-            .expect("invariant: from_layers disables grouped experts without both pipelines");
-        let (kernel, x, weight, y, k, n) = if gather {
-            (relu2, &s.latent, &w.w_in, &s.h, d.latent, d.inter)
+        use ExpertDispatch::{Direct, GroupedNax, GroupedSeq, GroupedSimd, Parts};
+
+        let d = self.dims;
+        let kernels = &self.kernels;
+        let variant = usize::from(w.bf16);
+        let (x, weight, y, n) = if gather {
+            (&s.latent, &w.w_in, &s.h, d.inter)
         } else {
-            (scatter, &s.h, &w.w_out, &s.partial, d.inter, d.latent)
+            (&s.h, &w.w_out, &s.partial, d.latent)
         };
-        encoder.set_compute_pipeline_state(kernel);
-        bind(encoder, &[x, weight, s.tile_plan(), &s.slots, y]);
-        set_value(encoder, 5, &[k as u32, n as u32, d.top_k as u32, 0]);
-        dispatch(encoder, (n / 32, d.max_tiles(rows)), 32);
-        #[cfg(test)]
-        {
-            self.grouped_products.set(self.grouped_products.get() + 1);
-            if precision == TiledPrecision::Precise {
-                self.grouped_precise.set(self.grouped_precise.get() + 1);
-            }
-        }
-    }
-
-    /// Input of the chosen experts `h`: grouped by expert, or
-    /// per row (one simdgroup per output in fast mode, one thread otherwise).
-    fn encode_experts_in(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        w: &Experts,
-        rows: usize,
-        path: ExpertDispatch,
-    ) {
-        let (d, s) = (self.dims, &self.scratch);
-        if matches!(
-            path,
-            ExpertDispatch::GroupedSeq | ExpertDispatch::GroupedSimd | ExpertDispatch::GroupedNax
-        ) {
-            self.encode_group(encoder, rows, path);
-        }
-        if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.affine) {
-            let q = &qs[usize::from(a.in_bits == 8)];
-            if path == ExpertDispatch::GroupedSeq {
-                encoder.set_compute_pipeline_state(&q.expert_in_seq);
-                bind(encoder, &[&s.latent, &w.w_in, &s.offsets, &s.slots, &s.h]);
-                set_value(
-                    encoder,
-                    5,
-                    &[d.latent as u32, d.inter as u32, d.top_k as u32, 0],
-                );
-                encoder.set_buffer(6, Some(&a.in_scales), 0);
-                encoder.set_buffer(7, Some(&a.in_biases), 0);
-                dispatch(encoder, (d.experts, d.inter.div_ceil(128)), 128);
-            } else {
-                encoder.set_compute_pipeline_state(&q.expert_in);
-                bind(encoder, &[&s.latent, &w.w_in, &s.ids, &s.h]);
-                set_value(encoder, 4, &d.moe(rows));
-                encoder.set_buffer(5, Some(&a.in_scales), 0);
-                encoder.set_buffer(6, Some(&a.in_biases), 0);
-                dispatch(encoder, ((rows * d.top_k * d.inter).div_ceil(256), 1), 256);
-            }
-            return;
-        }
-        if path == ExpertDispatch::GroupedNax {
-            self.encode_nax_product(encoder, w, rows, true);
-            return;
-        }
-        let variant = usize::from(w.bf16);
-        if path == ExpertDispatch::GroupedSeq {
-            encoder.set_compute_pipeline_state(&self.kernels.expert_in_seq[variant]);
-            bind(encoder, &[&s.latent, &w.w_in, &s.offsets, &s.slots, &s.h]);
-            set_value(
-                encoder,
-                5,
-                &[d.latent as u32, d.inter as u32, d.top_k as u32, 0],
-            );
-            dispatch(encoder, (d.experts, d.inter.div_ceil(128)), 128);
-            return;
-        }
-        if path == ExpertDispatch::GroupedSimd {
-            encoder.set_compute_pipeline_state(&self.kernels.expert_in_grouped[variant]);
-            bind(encoder, &[&s.latent, &w.w_in, &s.offsets, &s.slots, &s.h]);
-            set_value(encoder, 5, &d.moe(rows));
-            dispatch(encoder, (d.experts, d.inter.div_ceil(8)), 256);
-            return;
-        }
-        let kernels = self.kernels.for_rows(rows);
-        let per_group = if kernels.plan.simd_experts { 8 } else { 256 };
-        encoder.set_compute_pipeline_state(&kernels.expert_in[variant]);
-        bind(encoder, &[&s.latent, &w.w_in, &s.ids, &s.h]);
-        set_value(encoder, 4, &d.moe(rows));
-        dispatch(
-            encoder,
-            ((rows * d.top_k * d.inter).div_ceil(per_group), 1),
-            256,
-        );
-    }
-
-    /// Output of the experts, weighted sum in `routed_latent`: grouped,
-    /// exact reorganized by `(t, j, c)`, or per row.
-    fn encode_experts_out(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        w: &Experts,
-        rows: usize,
-        path: ExpertDispatch,
-    ) {
-        let (d, s) = (self.dims, &self.scratch);
-        let variant = usize::from(w.bf16);
-        if path != ExpertDispatch::Direct {
-            if let (Some(qs), Some(a)) = (&self.kernels.quant, &w.affine) {
-                let q = &qs[usize::from(a.out_bits == 8)];
-                if path == ExpertDispatch::GroupedSeq {
-                    encoder.set_compute_pipeline_state(&q.expert_out_seq);
-                    bind(encoder, &[&s.h, &w.w_out, &s.offsets, &s.slots, &s.partial]);
-                    set_value(
-                        encoder,
-                        5,
-                        &[d.inter as u32, d.latent as u32, d.top_k as u32, 0],
-                    );
-                    encoder.set_buffer(6, Some(&a.out_scales), 0);
-                    encoder.set_buffer(7, Some(&a.out_biases), 0);
-                    dispatch(encoder, (d.experts, d.latent.div_ceil(128)), 128);
+        // Packed experts use the same activation layout and grid as the
+        // sequential dense kernels. Only their trailing bindings differ.
+        let affine = kernels
+            .quant
+            .as_ref()
+            .zip(w.affine.as_ref())
+            .map(|(qs, a)| {
+                let (bits, scales, biases) = if gather {
+                    (a.in_bits, &a.in_scales, &a.in_biases)
                 } else {
-                    encoder.set_compute_pipeline_state(&q.expert_out_parts);
-                    bind(encoder, &[&s.h, &w.w_out, &s.ids, &s.partial]);
-                    set_value(encoder, 4, &d.moe(rows));
-                    encoder.set_buffer(5, Some(&a.out_scales), 0);
-                    encoder.set_buffer(6, Some(&a.out_biases), 0);
-                    dispatch(encoder, ((rows * d.top_k * d.latent).div_ceil(256), 1), 256);
-                }
-            } else if path == ExpertDispatch::GroupedNax {
-                self.encode_nax_product(encoder, w, rows, false);
-            } else if path == ExpertDispatch::GroupedSeq {
-                encoder.set_compute_pipeline_state(&self.kernels.expert_out_seq[variant]);
-                bind(encoder, &[&s.h, &w.w_out, &s.offsets, &s.slots, &s.partial]);
-                set_value(
-                    encoder,
-                    5,
-                    &[d.inter as u32, d.latent as u32, d.top_k as u32, 0],
+                    (a.out_bits, &a.out_scales, &a.out_biases)
+                };
+                (&qs[usize::from(bits == 8)], scales, biases)
+            });
+        // Only Parts and GroupedSeq have kernels that unpack affine codes
+        // and consume the trailing scale and bias buffers.
+        debug_assert!(affine.is_none() || matches!(path, Parts | GroupedSeq));
+        let (pipeline, groups, threads) = match path {
+            GroupedNax => {
+                let precision = self.fast.grouped_experts.expect("invariant: grouped NAX dispatch has a precision");
+                let [relu2, scatter] = self.executor.grouped_relu2_pipelines(precision).expect(
+                    "invariant: from_layers disables grouped experts without both pipelines",
                 );
-                dispatch(encoder, (d.experts, d.latent.div_ceil(128)), 128);
-            } else if path == ExpertDispatch::GroupedSimd {
-                encoder.set_compute_pipeline_state(&self.kernels.expert_out_grouped[variant]);
-                bind(encoder, &[&s.h, &w.w_out, &s.offsets, &s.slots, &s.partial]);
-                set_value(encoder, 5, &d.moe(rows));
-                dispatch(encoder, (d.experts, d.latent.div_ceil(8)), 256);
-            } else {
-                encoder.set_compute_pipeline_state(&self.kernels.expert_out_parts[variant]);
-                bind(encoder, &[&s.h, &w.w_out, &s.ids, &s.partial]);
-                set_value(encoder, 4, &d.moe(rows));
-                dispatch(encoder, ((rows * d.top_k * d.latent).div_ceil(256), 1), 256);
+                #[cfg(test)]
+                {
+                    self.grouped_products.set(self.grouped_products.get() + 1);
+                    if precision == TiledPrecision::Precise {
+                        self.grouped_precise.set(self.grouped_precise.get() + 1);
+                    }
+                }
+                (
+                    if gather { relu2 } else { scatter },
+                    (n / 32, d.max_tiles(rows)),
+                    32,
+                )
             }
-            encoder.set_compute_pipeline_state(&self.kernels.combine);
-            bind(encoder, &[&s.partial, &s.weights, &s.routed_latent]);
-            set_value(encoder, 3, &d.moe(rows));
-            dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
-            return;
+            GroupedSeq => {
+                let pipeline = match (affine, gather) {
+                    (Some((q, ..)), true) => &q.expert_in_seq,
+                    (Some((q, ..)), false) => &q.expert_out_seq,
+                    (None, true) => &kernels.expert_in_seq[variant],
+                    (None, false) => &kernels.expert_out_seq[variant],
+                };
+                (pipeline, (d.experts, n.div_ceil(128)), 128)
+            }
+            GroupedSimd => {
+                let pipeline = if gather {
+                    &kernels.expert_in_grouped[variant]
+                } else {
+                    &kernels.expert_out_grouped[variant]
+                };
+                (pipeline, (d.experts, n.div_ceil(8)), 256)
+            }
+            Direct | Parts => {
+                let row = kernels.for_rows(rows);
+                let pipeline = match (affine, gather) {
+                    (Some((q, ..)), true) => &q.expert_in,
+                    (Some((q, ..)), false) => &q.expert_out_parts,
+                    (None, true) => &row.expert_in[variant],
+                    (None, false) => &kernels.expert_out_parts[variant],
+                };
+                let per_group = if gather && row.plan.simd_experts {
+                    8
+                } else {
+                    256
+                };
+                (pipeline, ((rows * d.top_k * n).div_ceil(per_group), 1), 256)
+            }
+        };
+        encoder.set_compute_pipeline_state(pipeline);
+        let at = if path.grouped() {
+            bind(encoder, &[x, weight, s.group_index(path), &s.slots, y]);
+            5
+        } else {
+            bind(encoder, &[x, weight, &s.ids, y]);
+            4
+        };
+        set_value(encoder, at, &d.product_dims(path, rows, gather));
+        if let Some((_, scales, biases)) = affine {
+            encoder.set_buffer(at + 1, Some(scales), 0);
+            encoder.set_buffer(at + 2, Some(biases), 0);
         }
-        let kernels = self.kernels.for_rows(rows);
-        let per_group = if kernels.plan.simd_experts { 8 } else { 256 };
-        encoder.set_compute_pipeline_state(&kernels.expert_out[variant]);
-        bind(
-            encoder,
-            &[&s.h, &w.w_out, &s.ids, &s.weights, &s.routed_latent],
-        );
-        set_value(encoder, 5, &d.moe(rows));
-        dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
+        dispatch(encoder, groups, threads);
     }
 
-    /// Group (row, rank) pairs in `slots` and emit the selected index layout.
-    fn encode_group(&self, encoder: &ComputeCommandEncoderRef, rows: usize, path: ExpertDispatch) {
-        let (d, s) = (self.dims, &self.scratch);
+    /// (row, rank) pairs grouped by expert with offsets or a tile plan.
+    fn encode_group(
+        &self,
+        s: &Scratch,
+        encoder: &ComputeCommandEncoderRef,
+        rows: usize,
+        path: ExpertDispatch,
+    ) {
+        let d = self.dims;
         encoder.set_compute_pipeline_state(&self.kernels.group);
-        let (index, bm) = if path == ExpertDispatch::GroupedNax {
-            (s.tile_plan(), MOE_COOP_TILE_M)
+        bind(encoder, &[&s.ids, s.group_index(path), &s.slots]);
+        let bm = if path == ExpertDispatch::GroupedNax {
+            MOE_COOP_TILE_M
         } else {
-            (&s.offsets, 0)
+            0
         };
-        bind(encoder, &[&s.ids, index, &s.slots]);
         set_value(
             encoder,
             3,

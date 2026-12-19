@@ -32,6 +32,7 @@ fn golden_synthetic_embedder_cpu() {
 #[test]
 fn embeddings_http_cpu_matches_synthetic_golden() {
     use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
@@ -71,6 +72,11 @@ fn embeddings_http_cpu_matches_synthetic_golden() {
         assert!(Instant::now() < deadline, "server startup timed out");
         std::thread::sleep(Duration::from_millis(20));
     }
+    let mode = std::fs::metadata(&socket)
+        .expect("socket metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
     for (input, count) in [
         (serde_json::json!("bleu"), 1),
         (serde_json::json!(["bleu", "rouge"]), 2),

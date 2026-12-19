@@ -811,12 +811,12 @@ fn read_memory_pressure_level() -> Result<MemoryPressureLevel, ()> {
 
 #[cfg(target_os = "macos")]
 fn log_info(args: fmt::Arguments<'_>) {
-    eprintln!("info: saragossa memory_guard: {args}");
+    stderrln!("info: saragossa memory_guard: {args}");
 }
 
 #[cfg(not(target_os = "linux"))]
 fn log_warn(args: fmt::Arguments<'_>) {
-    eprintln!("warn: saragossa memory_guard: {args}");
+    stderrln!("warn: saragossa memory_guard: {args}");
 }
 
 #[cfg(test)]

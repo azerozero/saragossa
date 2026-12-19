@@ -1,4 +1,4 @@
-//! SIGHUP reload of the limits that are safe to change live, and of the model list.
+//! SIGHUP reloads a profile. Without one it drains the server unless ignored at launch.
 //!
 //! Hot: `serve.read_timeout_secs` (new connections), `serve.max_tokens_cap`
 //! (next request), `serve.idle_unload_secs` (next idle wait of the engine),
@@ -16,6 +16,8 @@
 //! The CLI keeps its priority: the options are parsed again with the new profile.
 
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -183,16 +185,13 @@ type Reloaded = (Profile, Vec<&'static str>, (Vec<String>, Vec<String>));
 
 /// Re-reads the profile and publishes the hot keys; an error means nothing changed.
 fn reload(
-    source: Option<&str>,
+    source: &str,
     sets: &[String],
     cli: &[String],
     current: &Profile,
     current_models: &[ServeModelConfig],
 ) -> Result<Reloaded, String> {
-    if source.is_none() {
-        return Err("no profile loaded, nothing to reload".to_string());
-    }
-    let next = Resolved::resolve(source, sets)
+    let next = Resolved::resolve(Some(source), sets)
         .map_err(|e| e.to_string())?
         .profile;
     let changed = current.changed_keys(&next);
@@ -272,6 +271,17 @@ fn reload(
 static RAISED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
+static DRAIN_ON_HANGUP: AtomicBool = AtomicBool::new(false);
+
+/// A shutdown request stays latched so the relay can see it even before
+/// the signal thread wakes up. Profile reloads still consume their bit.
+#[cfg(unix)]
+pub(super) fn hangup_pending() -> bool {
+    DRAIN_ON_HANGUP.load(Ordering::Relaxed)
+        && RAISED.load(Ordering::Relaxed) & (1 << libc::SIGHUP) != 0
+}
+
+#[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
     // NOTE: a lock-free atomic RMW, the handler's only operation.
     RAISED.fetch_or(1 << signal, Ordering::Relaxed);
@@ -296,31 +306,66 @@ pub(super) fn take(signal: libc::c_int) -> bool {
     RAISED.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) != 0
 }
 
-/// Installs the SIGHUP handler and its reload thread.
+/// Query before installing a handler so even a concurrent hangup stays
+/// ignored when the launcher (for example, nohup) requested SIG_IGN.
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "query the inherited Unix signal disposition")]
+fn ignores_sighup() -> bool {
+    let mut previous = std::mem::MaybeUninit::uninit();
+    // SAFETY: a null action leaves SIGHUP unchanged. On success sigaction
+    // has initialized the correctly sized and aligned output buffer.
+    unsafe {
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), previous.as_mut_ptr()) == 0
+            && previous.assume_init().sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// A hangup can leave stderr attached to a dead terminal. Log best-effort
+/// so a failed write cannot stop the watcher or interrupt shutdown.
 #[cfg(unix)]
 pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>, profile: Profile) {
+    use std::io::{stderr, Write};
+
+    // A configured server explicitly uses SIGHUP for reloads, even under nohup.
+    if source.is_none() && ignores_sighup() {
+        return;
+    }
+    DRAIN_ON_HANGUP.store(source.is_none(), Ordering::Relaxed);
     trap(libc::SIGHUP);
     std::thread::spawn(move || {
         let mut current = profile;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let Some(source) = source.as_deref() else {
+                if hangup_pending() {
+                    super::relay::drain_and_exit("SIGHUP without a profile");
+                }
+                continue;
+            };
             if !take(libc::SIGHUP) {
                 continue;
             }
             let Some(models) = effective_models() else {
-                eprintln!("saragossa serve: reload refused: launch in progress");
+                let _ = writeln!(
+                    stderr(),
+                    "saragossa serve: reload refused: launch in progress"
+                );
                 continue;
             };
-            match reload(source.as_deref(), &sets, &cli, &current, &models) {
+            match reload(source, &sets, &cli, &current, &models) {
                 Ok((next, changed, (removed, added))) => {
-                    eprintln!(
+                    let _ = writeln!(
+                        stderr(),
                         "saragossa serve: profile reloaded, changed keys {changed:?}, models removed {removed:?} added {added:?}"
                     );
                     current = next;
                 }
-                Err(message) => eprintln!(
-                    "saragossa serve: warning: reload refused: {message}; keeping old configuration"
-                ),
+                Err(message) => {
+                    let _ = writeln!(
+                        stderr(),
+                        "saragossa serve: warning: reload refused: {message}; keeping old configuration"
+                    );
+                }
             }
         }
     });
@@ -357,7 +402,7 @@ mod tests {
         assert_eq!(max_tokens_cap(4096), 4096);
 
         write("[serve]\nqueue = 4\nmax_tokens_cap = 50\nread_timeout_secs = 7\n");
-        let (next, changed, _) = reload(Some(&path), &[], &[], &current, &[]).expect("chaud");
+        let (next, changed, _) = reload(&path, &[], &[], &current, &[]).expect("chaud");
         assert_eq!(changed, ["serve.read_timeout_secs", "serve.max_tokens_cap"]);
         assert_eq!(max_tokens_cap(4096), 50);
         assert_eq!(
@@ -366,13 +411,12 @@ mod tests {
         );
 
         write("[serve]\nqueue = 9\nmax_tokens_cap = 10\n");
-        let error = reload(Some(&path), &[], &[], &next, &[]).expect_err("froid");
+        let error = reload(&path, &[], &[], &next, &[]).expect_err("froid");
         assert!(error.contains("serve.queue"), "{error}");
         assert_eq!(max_tokens_cap(4096), 50, "refusal has no partial effect");
 
         write("[serve\n");
-        assert!(reload(Some(&path), &[], &[], &next, &[]).is_err());
-        assert!(reload(None, &[], &[], &next, &[]).is_err());
+        assert!(reload(&path, &[], &[], &next, &[]).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -411,10 +455,10 @@ mod tests {
         let path = file.to_str().expect("utf8").to_string();
         let write = |text: &str| std::fs::write(&file, text).expect("write");
         write("[serve]\nidle_unload_secs = 60\n");
-        let (second, _, _) = reload(Some(&path), &[], &[], &Profile::default(), &[]).expect("60");
+        let (second, _, _) = reload(&path, &[], &[], &Profile::default(), &[]).expect("60");
         assert_eq!(idle_unload_secs(), 60);
         write("[serve]\n");
-        reload(Some(&path), &[], &[], &second, &[]).expect("0");
+        reload(&path, &[], &[], &second, &[]).expect("0");
         assert_eq!(idle_unload_secs(), 0, "60 then 0: the new profile wins");
     }
 
@@ -436,13 +480,13 @@ mod tests {
         let write = |text: &str| std::fs::write(&file, text).expect("write");
         let rate = || saragossa::decode_max_tokens_per_s().map(f64::round);
         write("[serve]\nmax_tok_s = 20.0\ngpu_share = 50\n");
-        let (first, _, _) = reload(Some(&path), &[], &[], &Profile::default(), &[]).expect("1");
+        let (first, _, _) = reload(&path, &[], &[], &Profile::default(), &[]).expect("1");
         assert_eq!((rate(), saragossa::gpu_share()), (Some(20.0), 50));
         write("[serve]\nmax_tok_s = 30.0\ngpu_share = 60\n");
-        let (second, _, _) = reload(Some(&path), &[], &[], &first, &[]).expect("2");
+        let (second, _, _) = reload(&path, &[], &[], &first, &[]).expect("2");
         assert_eq!((rate(), saragossa::gpu_share()), (Some(30.0), 60));
         write("[serve]\n");
-        let (third, _, _) = reload(Some(&path), &[], &[], &second, &[]).expect("3");
+        let (third, _, _) = reload(&path, &[], &[], &second, &[]).expect("3");
         assert_eq!(
             (rate(), saragossa::gpu_share()),
             (None, 100),
@@ -451,10 +495,10 @@ mod tests {
         // The CLI pins both, the environment pins max_tok_s.
         write("[serve]\nmax_tok_s = 30.0\ngpu_share = 60\n");
         let cli = ["--gpu-share", "40", "--max-tok-s", "10"].map(String::from);
-        reload(Some(&path), &[], &cli, &third, &[]).expect("CLI");
+        reload(&path, &[], &cli, &third, &[]).expect("CLI");
         assert_eq!((rate(), saragossa::gpu_share()), (Some(10.0), 40));
         super::super::args::with_env("SARAGOSSA_RUST_MAX_TOK_S", "15", || {
-            reload(Some(&path), &[], &[], &third, &[]).expect("env");
+            reload(&path, &[], &[], &third, &[]).expect("env");
         });
         assert_eq!(rate(), Some(15.0));
         let _ = std::fs::remove_dir_all(dir);
@@ -502,7 +546,7 @@ mod tests {
         )
         .unwrap();
         let error = reload(
-            file.to_str(),
+            file.to_str().expect("utf8"),
             &[],
             &[],
             &Profile::default(),
@@ -553,7 +597,8 @@ mod tests {
         );
         let current = Profile::parse("[serve]\nmax_tok_s = 20.0\n").unwrap();
         std::fs::write(&file, format!("[serve]\nmax_tok_s = 20.0\n{models}")).unwrap();
-        let error = reload(file.to_str(), &[], &[], &current, &[]).unwrap_err();
+        let path = file.to_str().expect("utf8");
+        let error = reload(path, &[], &[], &current, &[]).unwrap_err();
         assert!(
             error.contains("Qwen4") && error.contains("token-rate"),
             "{error}"
@@ -563,11 +608,11 @@ mod tests {
         // Removing the TOML limit still leaves CLI or environment limits active.
         std::fs::write(&file, &models).unwrap();
         let cli = ["--max-tok-s", "10"].map(String::from);
-        let error = reload(file.to_str(), &[], &cli, &current, &[]).unwrap_err();
+        let error = reload(path, &[], &cli, &current, &[]).unwrap_err();
         assert!(error.contains("token-rate"), "{error}");
         for name in ["SARAGOSSA_RUST_MAX_TOK_S", "RETI_RUST_MAX_TOK_S"] {
             super::super::args::with_env(name, "15", || {
-                let error = reload(file.to_str(), &[], &[], &current, &[]).unwrap_err();
+                let error = reload(path, &[], &[], &current, &[]).unwrap_err();
                 assert!(error.contains("token-rate"), "{name}: {error}");
             });
         }
@@ -579,7 +624,7 @@ mod tests {
         assert!(lock(&PENDING).is_none());
 
         // With no pinned limit, removing it and adding Qwen4 is valid atomically.
-        reload(file.to_str(), &[], &[], &current, &[]).unwrap();
+        reload(path, &[], &[], &current, &[]).unwrap();
         assert_eq!(saragossa::decode_max_tokens_per_s(), None);
         assert_eq!(lock(&PENDING).as_ref().unwrap()[0].id, "qwen4");
     }
@@ -604,7 +649,7 @@ mod tests {
             "RETI_RUST_IDLE_UNLOAD_SECS",
         ] {
             super::super::args::with_env(name, "7", || {
-                reload(Some(&path), &[], &[], &Profile::default(), &[]).expect(name);
+                reload(&path, &[], &[], &Profile::default(), &[]).expect(name);
             });
             assert_eq!(
                 idle_unload_secs(),
@@ -660,15 +705,14 @@ mod tests {
 
         // Atomic error: an unreadable path also blocks the valid addition.
         write(toml(&[("a", &a), ("c", &b), ("d", &dir.join("absent"))]));
-        let error = reload(Some(&path), &[], &[], &current, &start).expect_err("refus");
+        let error = reload(&path, &[], &[], &current, &start).expect_err("refus");
         assert!(error.contains("model d"), "{error}");
         assert!(take_pending_models().is_none());
         assert_eq!(model_ids(&[]), ["a", "b"], "previous state kept");
 
         // Removal of b: /v1/models drops it right away, the engine applies it afterwards.
         write(toml(&[("a", &a)]));
-        let (_, _, (removed, added)) =
-            reload(Some(&path), &[], &[], &current, &start).expect("retrait");
+        let (_, _, (removed, added)) = reload(&path, &[], &[], &current, &start).expect("retrait");
         assert_eq!((removed, added), (vec!["b".to_string()], vec![]));
         assert_eq!(model_ids(&[]), ["a", "b"], "published by the engine only");
         let pending = take_pending_models().expect("liste en attente");
@@ -681,10 +725,10 @@ mod tests {
         let launch = [start[0].clone(), picked.clone()];
         write(String::new());
         let bare = Resolved::resolve(Some(&path), &[]).expect("profil").profile;
-        reload(Some(&path), &[], &[], &bare, &launch).expect("sans [[models]]");
+        reload(&path, &[], &[], &bare, &launch).expect("sans [[models]]");
         assert!(take_pending_models().is_none(), "list intact");
         write(toml(&[("b", &b)]));
-        reload(Some(&path), &[], &[], &bare, &launch).expect("avec [[models]]");
+        reload(&path, &[], &[], &bare, &launch).expect("avec [[models]]");
         let ids: Vec<_> = take_pending_models()
             .expect("liste")
             .into_iter()

@@ -19,12 +19,13 @@
 
 use metal::{Buffer, MTLResourceOptions, NSRange};
 
-use super::block::OlalaBlocksMetal;
-use super::moe::exact_bf16;
-use super::{f32_buffer, OlalaFast};
+#[cfg(test)]
+use super::block::Timings;
+use super::block::{Execution, OlalaBlocksMetal};
+use super::{copy_last_row, exact_bf16, upload, OlalaFast};
 use crate::metal_backend::{
-    commit_and_wait, post_dispatch_barrier, read_u32_buffer, EncoderEndGuard,
-    MetalLinearWeightBuffers, MAX_SAMPLER_TOP_K,
+    commit_and_wait, post_dispatch_barrier, read_u32_buffer, MetalLinearWeightBuffers,
+    ScratchLease, MAX_SAMPLER_TOP_K,
 };
 use crate::olala_ref::OlalaReference;
 use crate::{InferError, MemoryGuard, Result};
@@ -88,10 +89,20 @@ impl OlalaSampling {
 }
 
 /// Output of the last token of a call.
+#[derive(Clone, Copy)]
 enum Head {
     Token(Option<(OlalaSampling, u64)>),
     #[cfg(test)]
     Logits,
+}
+
+/// Held across chunk submissions, including the final GPU readback.
+struct Request {
+    head: Head,
+    prefill: bool,
+    last: ScratchLease,
+    output: ScratchLease,
+    owned: Vec<Buffer>,
 }
 
 /// Resident Olala generation session on Metal.
@@ -100,13 +111,6 @@ pub(crate) struct OlalaSession {
     /// `[vocab, hidden]` bf16.
     embed: Buffer,
     lm_head: MetalLinearWeightBuffers,
-    /// Embeddings `[chunk, hidden]`.
-    input: Buffer,
-    /// Final residual of the last token of a chunk, input of lm_head.
-    last: Buffer,
-    index: Buffer,
-    #[cfg(test)]
-    logits: Buffer,
     hidden: usize,
     vocab: usize,
     mode: OlalaStateMode,
@@ -165,42 +169,25 @@ impl OlalaSession {
             ))
             .map_err(InferError::MemoryGuard)?;
         let c = &ckpt.config;
-        let bf16 = |name: &str| -> Result<Vec<u16>> {
-            exact_bf16(&ckpt.floats(name)?)
-                .ok_or_else(|| InferError::Config(format!("olala session: {name} bf16 expected")))
-        };
         let blocks = OlalaBlocksMetal::new(reference, chunk, fast)?;
-        let device = blocks.v.executor.device().clone();
-        let raw = |data: &[u16]| {
-            device.new_buffer_with_data(
-                data.as_ptr().cast(),
-                std::mem::size_of_val(data) as u64,
-                MTLResourceOptions::StorageModeShared,
-            )
+        let bf16 = |name: &str| -> Result<Buffer> {
+            let bits = exact_bf16(&ckpt.floats(name)?).ok_or_else(|| {
+                InferError::Config(format!("olala session: {name} bf16 expected"))
+            })?;
+            Ok(upload(&blocks.v.executor, &bits))
         };
-        let embed = raw(&bf16("model.embedding.weight")?);
+        let embed = bf16("model.embedding.weight")?;
         let lm_head = MetalLinearWeightBuffers::DenseBf16 {
-            rhs: raw(&bf16("lm_head.weight")?),
+            rhs: bf16("lm_head.weight")?,
             out_dim: c.vocab,
             in_dim: c.hidden,
         };
-        let executor = &blocks.v.executor;
-        let input = f32_buffer(executor, &vec![0.0; chunk * c.hidden]);
-        let last = f32_buffer(executor, &vec![0.0; c.hidden]);
-        let index = device.new_buffer(4, MTLResourceOptions::StorageModeShared);
-        #[cfg(test)]
-        let logits = f32_buffer(executor, &vec![0.0; c.vocab]);
         // The GPU holds its own copies of the affine tensors.
         ckpt.clear_quant_cache();
         Ok(Self {
             blocks,
             embed,
             lm_head,
-            input,
-            last,
-            index,
-            #[cfg(test)]
-            logits,
             hidden: c.hidden,
             vocab: c.vocab,
             mode,
@@ -222,7 +209,7 @@ impl OlalaSession {
     ///
     /// Returns an error if the reset command buffer fails.
     pub(crate) fn reset(&mut self) -> Result<()> {
-        let command_buffer = self.blocks.queue.new_command_buffer().to_owned();
+        let command_buffer = self.blocks.v.queue.new_command_buffer().to_owned();
         let blit = command_buffer.new_blit_command_encoder();
         for buffer in self.blocks.m.reset_buffers() {
             blit.fill_buffer(buffer, NSRange::new(0, buffer.length()), 0);
@@ -250,8 +237,17 @@ impl OlalaSession {
     ) -> Result<usize> {
         let sampling =
             sampling.map(|(s, draw)| (s, crate::sampling::rng_state_for_draw(s.seed, draw)));
-        self.run(ids, Head::Token(sampling))?;
-        let id = read_u32_buffer(&self.index, 1)?
+        let output = self.run(
+            ids,
+            Head::Token(sampling),
+            #[cfg(test)]
+            None,
+        )?;
+        Self::read_token(&output)
+    }
+
+    fn read_token(output: &Buffer) -> Result<usize> {
+        let id = read_u32_buffer(output, 1)?
             .first()
             .copied()
             .ok_or_else(|| InferError::Metal("olala session: empty index".into()))?;
@@ -265,8 +261,8 @@ impl OlalaSession {
     /// Same errors as [`Self::next_token`].
     #[cfg(test)]
     pub(crate) fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
-        self.run(ids, Head::Logits)?;
-        crate::metal_backend::read_f32_buffer(&self.logits, self.vocab)
+        let output = self.run(ids, Head::Logits, None)?;
+        crate::metal_backend::read_f32_buffer(&output, self.vocab)
     }
 
     /// Generates at most `max_tokens` tokens after `prompt`, reusing the
@@ -308,7 +304,12 @@ impl OlalaSession {
 
     /// Validates `ids` and the sampler before any dispatch, then plays the call;
     /// an error mid-call leaves the session dirty.
-    fn run(&mut self, ids: &[usize], head: Head) -> Result<()> {
+    fn run(
+        &mut self,
+        ids: &[usize],
+        head: Head,
+        #[cfg(test)] timings: Option<&mut Timings>,
+    ) -> Result<ScratchLease> {
         if self.dirty {
             return Err(InferError::Config(
                 "olala session: inconsistent state after an error, reset required".into(),
@@ -332,7 +333,12 @@ impl OlalaSession {
         if let Head::Token(Some((sampling, _))) = &head {
             sampling.check()?;
         }
-        let result = self.play(&checked, head);
+        let result = self.play(
+            &checked,
+            head,
+            #[cfg(test)]
+            timings,
+        );
         if result.is_ok() {
             self.tokens.extend_from_slice(ids);
         } else {
@@ -342,27 +348,63 @@ impl OlalaSession {
         result
     }
 
-    fn play(&mut self, ids: &[u32], head: Head) -> Result<()> {
-        let prefill = ids.len() > 1;
+    fn play(
+        &mut self,
+        ids: &[u32],
+        head: Head,
+        #[cfg(test)] mut timings: Option<&mut Timings>,
+    ) -> Result<ScratchLease> {
+        let queue = self.blocks.v.queue.clone();
+        let mut buffer = |label, width| {
+            self.blocks.pool.lease::<u32>(
+                self.blocks.v.executor.device(),
+                label,
+                MTLResourceOptions::StorageModeShared,
+                [1, width],
+            )
+        };
+        let mut request = Request {
+            head,
+            prefill: ids.len() > 1,
+            last: buffer("head.last", self.hidden)?,
+            output: match head {
+                Head::Token(_) => buffer("head.index", 1)?,
+                #[cfg(test)]
+                Head::Logits => buffer("head.logits", self.vocab)?,
+            },
+            owned: Vec::new(),
+        };
+
         let mut parts = ids.chunks(self.chunk).peekable();
-        let mut head = Some(head);
         while let Some(part) = parts.next() {
-            let last = if parts.peek().is_none() {
-                head.take().map(|h| (h, prefill))
-            } else {
-                None
-            };
-            self.pass(part, last)?;
+            let io = self.blocks.residuals()?;
+            Execution::submit(
+                &queue,
+                #[cfg(test)]
+                timings.as_deref_mut(),
+                |pass| {
+                    pass.stage("embed", |e| {
+                        self.blocks.moe.encode_embed(e, &self.embed, part, &io[0]);
+                        Ok(())
+                    })?;
+                    let hidden = self.blocks.encode_layers(pass, &io, part.len())?;
+                    if parts.peek().is_none() {
+                        pass.stage("lm_head", |e| {
+                            self.encode_head(e, hidden, part.len(), &mut request)
+                        })?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
-        Ok(())
+        Ok(request.output)
     }
 
     /// Plays the following calls in chunks of at most `chunk` tokens (bounded
     /// by the session capacity; 1: token by token).
     #[cfg(test)]
     pub(crate) fn set_chunk(&mut self, chunk: usize) {
-        let capacity = self.input.length() as usize / (4 * self.hidden);
-        self.chunk = chunk.clamp(1, capacity);
+        self.chunk = chunk.clamp(1, self.blocks.v.rows);
     }
 
     /// Adds `ids` greedily like [`Self::next_token`], one command buffer
@@ -370,61 +412,9 @@ impl OlalaSession {
     /// `MoE`, `lm_head`). Dotted mixer steps sum to their parent. Route tracing
     /// keeps whole mixers and tails. The result is that of `next_token`.
     #[cfg(test)]
-    pub(crate) fn profile(
-        &mut self,
-        ids: &[usize],
-        acc: &mut std::collections::BTreeMap<&'static str, u64>,
-    ) -> Result<usize> {
-        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
-        let prefill = ids.len() > 1;
-        let parts: Vec<&[u32]> = ids.chunks(self.chunk).collect();
-        let input = self.input.clone();
-        for (index, part) in parts.iter().enumerate() {
-            let rows = part.len();
-            let embed = self.embed.clone();
-            *acc.entry("embed").or_default() += self.blocks.timed(|s, e| {
-                s.moe.encode_embed(e, &embed, part, &input);
-                Ok(())
-            })?;
-            let mut hidden = self.blocks.profile_layers(
-                &input,
-                rows,
-                acc,
-                self.blocks.trace_routes.is_none(),
-            )?;
-            if index + 1 < parts.len() {
-                continue;
-            }
-            let (last, width, mode) = (self.last.clone(), self.hidden, self.mode);
-            let (lm_head, index_buf) = (&self.lm_head, &self.index);
-            *acc.entry("lm_head").or_default() += self.blocks.timed(|s, e| {
-                if mode == OlalaStateMode::Upstream {
-                    s.m.encode_round(e, prefill);
-                }
-                if rows > 1 {
-                    s.v.executor.encode_copy_with_offsets(
-                        e,
-                        &hidden,
-                        ((rows - 1) * width * 4) as u64,
-                        &last,
-                        0,
-                        width,
-                    )?;
-                    post_dispatch_barrier(e);
-                    hidden = last.clone();
-                }
-                let mut owned = Vec::new();
-                s.v.executor.encode_lm_head_argmax_buffers(
-                    e, &mut owned, &hidden, lm_head, index_buf, width,
-                )
-            })?;
-        }
-        self.tokens.extend(ids.iter().map(|&id| id as usize));
-        let id = read_u32_buffer(&self.index, 1)?
-            .first()
-            .copied()
-            .ok_or_else(|| InferError::Metal("olala session: empty index".into()))?;
-        Ok(id as usize)
+    pub(crate) fn profile(&mut self, ids: &[usize], acc: &mut Timings) -> Result<usize> {
+        let output = self.run(ids, Head::Token(None), Some(acc))?;
+        Self::read_token(&output)
     }
 
     /// Recurrent states and visible KV, bits per layer (V then M).
@@ -442,91 +432,157 @@ impl OlalaSession {
         self.tokens.clear();
     }
 
-    /// One chunk of `ids` (at most `chunk` tokens) in a command buffer;
-    /// `last` = `(output, prefill)` at the last chunk of the call.
-    fn pass(&mut self, ids: &[u32], last: Option<(Head, bool)>) -> Result<()> {
-        let command_buffer = self.blocks.queue.new_command_buffer().to_owned();
-        let encoder = command_buffer.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
-        let mut owned = Vec::new();
-        let input = self.input.clone();
-        let rows = ids.len();
-        self.blocks
-            .moe
-            .encode_embed(encoder, &self.embed, ids, &input);
-        let mut hidden = self.blocks.encode_layers(encoder, &input, rows)?;
-        if let Some((head, prefill)) = last {
-            if self.mode == OlalaStateMode::Upstream {
-                self.blocks.m.encode_round(encoder, prefill);
-            }
-            let executor = &self.blocks.v.executor;
-            if rows > 1 {
-                executor.encode_copy_with_offsets(
-                    encoder,
-                    &hidden,
-                    ((rows - 1) * self.hidden * 4) as u64,
-                    &self.last,
-                    0,
-                    self.hidden,
-                )?;
-                post_dispatch_barrier(encoder);
-                hidden = self.last.clone();
-            }
-            match head {
-                Head::Token(None) => executor.encode_lm_head_argmax_buffers(
-                    encoder,
-                    &mut owned,
-                    &hidden,
-                    &self.lm_head,
-                    &self.index,
-                    self.hidden,
-                )?,
-                Head::Token(Some((s, rng_state))) => {
-                    if s.top_k == 0 && s.top_p >= 1.0 {
-                        executor.encode_lm_head_sample_gumbel_buffers(
-                            encoder,
-                            &hidden,
-                            &self.lm_head,
-                            &self.index,
-                            self.hidden,
-                            s.temperature,
-                            rng_state,
-                            None,
-                        )?;
-                    } else {
-                        let top_k = s.gpu_top_k();
-                        executor.encode_lm_head_sample_topk_topp_buffers(
-                            encoder,
-                            &mut owned,
-                            &hidden,
-                            &self.lm_head,
-                            &self.index,
-                            self.hidden,
-                            s.temperature,
-                            s.top_p,
-                            top_k,
-                            rng_state,
-                            None,
-                        )?;
-                    }
-                }
-                #[cfg(test)]
-                Head::Logits => {
-                    executor.encode_lm_head_logits_readback_buffers(
+    fn encode_head(
+        &self,
+        encoder: &metal::ComputeCommandEncoderRef,
+        hidden: &Buffer,
+        rows: usize,
+        request: &mut Request,
+    ) -> Result<()> {
+        if self.mode == OlalaStateMode::Upstream {
+            self.blocks.m.encode_round(encoder, request.prefill);
+        }
+        let executor = &self.blocks.v.executor;
+        let hidden = if rows > 1 {
+            copy_last_row(
+                executor,
+                encoder,
+                hidden,
+                &request.last,
+                [rows, self.hidden],
+            )?;
+            post_dispatch_barrier(encoder);
+            &*request.last
+        } else {
+            hidden
+        };
+        match request.head {
+            Head::Token(None) => executor.encode_lm_head_argmax_buffers(
+                encoder,
+                &mut request.owned,
+                hidden,
+                &self.lm_head,
+                &request.output,
+                self.hidden,
+            )?,
+            Head::Token(Some((s, rng_state))) => {
+                if s.top_k == 0 && s.top_p >= 1.0 {
+                    executor.encode_lm_head_sample_gumbel_buffers(
                         encoder,
-                        &hidden,
+                        hidden,
                         &self.lm_head,
+                        &request.output,
                         self.hidden,
-                        &self.logits,
+                        s.temperature,
+                        rng_state,
+                        None,
+                    )?;
+                } else {
+                    let top_k = s.gpu_top_k();
+                    executor.encode_lm_head_sample_topk_topp_buffers(
+                        encoder,
+                        &mut request.owned,
+                        hidden,
+                        &self.lm_head,
+                        &request.output,
+                        self.hidden,
+                        s.temperature,
+                        s.top_p,
+                        top_k,
+                        rng_state,
+                        None,
                     )?;
                 }
             }
+            #[cfg(test)]
+            Head::Logits => {
+                executor.encode_lm_head_logits_readback_buffers(
+                    encoder,
+                    hidden,
+                    &self.lm_head,
+                    self.hidden,
+                    &request.output,
+                )?;
+            }
         }
-        guard.end();
-        commit_and_wait(&command_buffer)?;
-        drop(owned);
         Ok(())
     }
+}
+
+/// Count only Olala pool allocations. The model, persistent states, route
+/// capture and the backend's own projection cache are independent owners.
+#[test]
+#[ignore = "Metal GPU, synthetic weights"]
+fn olala_session_scratch_reuse_synthetic() -> Result<()> {
+    use metal::foreign_types::ForeignTypeRef;
+
+    let (reference, golden) = crate::olala_ref::tests::mini();
+    // Cross the 32-row NAX threshold and leave a single-row prefill tail.
+    let ids: Vec<_> = golden.ids("ids").into_iter().cycle().take(35).collect();
+    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::ALL] {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            33,
+            mode,
+        )?;
+        let ordered = matches!(
+            gpu.blocks.v.kernels.attention,
+            super::Attention::Ordered { .. }
+        );
+        // 2 residuals + 1 mixer output + 8 M (including shared proj and q)
+        // + 3 V-only + 13 MoE + 2 head (last, logits). Ordered V adds
+        // scores. Grouped experts reserve a separate NAX tile plan.
+        let expected = 29 + ordered as usize + usize::from(mode.grouped_experts.is_some());
+        assert_eq!(
+            gpu.blocks.pool.allocations(),
+            expected - 2,
+            "at load: {mode:?}"
+        );
+        {
+            let io = gpu.blocks.residuals()?;
+            let y = gpu.blocks.mixer_output()?;
+            assert_ne!(io[0].as_ptr(), io[1].as_ptr());
+            assert_ne!(io[0].as_ptr(), y.as_ptr());
+            assert_ne!(io[1].as_ptr(), y.as_ptr());
+        }
+        let mut replay = |chunk| -> Result<_> {
+            gpu.reset()?;
+            gpu.set_chunk(chunk);
+            gpu.blocks.moe.capture_routes(ids.len());
+            let mut logits = Vec::new();
+            for call in [&ids[..ids.len() - 1], &ids[ids.len() - 1..]] {
+                logits.extend(gpu.logits(call)?.into_iter().map(f32::to_bits));
+            }
+            assert_eq!(
+                gpu.blocks.pool.allocations(),
+                expected,
+                "{mode:?}, chunk {chunk}"
+            );
+            let routes = gpu.blocks.moe.take_routes()?;
+            let config = &reference.checkpoint().config;
+            assert_eq!(
+                routes.len(),
+                ids.len() * config.layer_kinds.len() * (2 * config.top_k + 1)
+            );
+            Ok((logits, routes, gpu.snapshot()?))
+        };
+        let single = replay(1)?;
+        for chunk in [33, 8, 7, 3, 1] {
+            let bits = replay(chunk)?;
+            // ALL changes reduction order with chunk size. Replay the same
+            // shape there, and require cross-chunk identity on exact paths.
+            if mode == OlalaFast::ALL && chunk != 1 {
+                assert_eq!(bits, replay(chunk)?, "{mode:?}, chunk {chunk}");
+            } else {
+                assert_eq!(bits, single, "{mode:?}, chunk {chunk}");
+            }
+        }
+        gpu.next_token(&ids[..1], None)?;
+        assert_eq!(gpu.blocks.pool.allocations(), expected + 1, "head.index");
+    }
+    Ok(())
 }
 
 #[test]
@@ -544,15 +600,31 @@ fn olala_session_profile_reconciles_synthetic() -> Result<()> {
                 mode,
             )
         };
-        let (mut plain, mut profiled) = (open()?, open()?);
+        let (mut plain, mut profiled, mut traced) = (open()?, open()?, open()?);
         // Cross the mini KV window with a ragged chunk, then decode.
         for call in [&ids[..11], &ids[11..12]] {
-            let mut acc = std::collections::BTreeMap::new();
+            let mut acc = Timings::new();
+            // Trace mode submits whole mixers and tails. A second router
+            // replay would either duplicate the capture or advance state.
+            let mut whole = Timings::new();
+            traced.blocks.trace_routes = Some(Vec::new());
+            traced.blocks.moe.capture_routes(call.len());
+            plain.blocks.moe.capture_routes(call.len());
+            let token = plain.next_token(call, None)?;
+            assert_eq!(profiled.profile(call, &mut acc)?, token);
+            assert_eq!(traced.profile(call, &mut whole)?, token);
             assert_eq!(
-                profiled.profile(call, &mut acc)?,
-                plain.next_token(call, None)?
+                traced.blocks.moe.take_routes()?,
+                plain.blocks.moe.take_routes()?,
+                "{mode:?}"
             );
-            assert_eq!(profiled.snapshot()?, plain.snapshot()?, "{mode:?}");
+            let state = plain.snapshot()?;
+            assert_eq!(profiled.snapshot()?, state, "{mode:?}");
+            assert_eq!(traced.snapshot()?, state, "{mode:?}");
+            assert_eq!(
+                whole.keys().copied().collect::<Vec<_>>(),
+                ["M", "MoE", "V", "embed", "lm_head"]
+            );
             assert_eq!(acc.contains_key("M.3 state copy"), call.len() > 1);
             assert_eq!(
                 acc["M"],
@@ -607,7 +679,6 @@ fn olala_projection_routing_golden_real() -> Result<()> {
             let paths = crate::metal_backend::capture_dispatch_paths(|| {
                 gpu.next_token(&vec![0; rows], None).map(drop)
             })?;
-            // The thread-local counter covers all three executors.
             let dispatches = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
             let layers = &reference.checkpoint().config.layer_kinds;
             assert_eq!(dispatches, if nax { 6 * layers.len() } else { 0 });
