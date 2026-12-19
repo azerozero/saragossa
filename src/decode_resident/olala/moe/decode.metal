@@ -303,7 +303,7 @@ kernel void olala_decode_finish(
     constant float4& geo [[buffer(8)]],
     constant uint& bf16 [[buffer(9)]],
     uint group [[threadgroup_position_in_grid]],
-    uint3 grid [[threadgroups_per_grid]],
+    uint grid [[threadgroups_per_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -324,7 +324,7 @@ kernel void olala_decode_finish(
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (tid == 0u) {
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-        last = uint(atomic_fetch_add_explicit(arrivals, 1u, memory_order_relaxed) == grid.x - 1u);
+        last = uint(atomic_fetch_add_explicit(arrivals, 1u, memory_order_relaxed) == grid - 1u);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (last == 0u) {
