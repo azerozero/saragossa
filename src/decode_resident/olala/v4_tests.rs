@@ -29,7 +29,9 @@ fn validate_levers(list: &str, fast: OlalaFast) -> TestResult {
         // The legacy bundle also switches on the three decode reductions.
         let bundled = names.contains("reductions")
             && matches!(name.as_str(), "geodesic" | "router" | "experts");
-        if value.as_bool() != Some(bundled || names.contains(name.as_str())) {
+        // `attention_tiled` is an optional precision: off is `null`, on is its name.
+        let on = value.as_bool().unwrap_or(!value.is_null());
+        if on != (bundled || names.contains(name.as_str())) {
             return Err(format!("Olala lever override: {list:?} resolved to {fast:?}").into());
         }
     }
