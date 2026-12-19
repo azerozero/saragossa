@@ -2052,7 +2052,7 @@ impl LoadedModel {
         let root = BlockHash::for_session(session_key);
         let hit = self
             .prefix_cache
-            .match_prefix(root, tokens)
+            .match_prefix(root, &tokens[..full_block_tokens])
             .filter(|hit| cheap_extend || hit.tokens.saturating_mul(2) >= full_block_tokens);
         let minimum = hit
             .as_ref()
@@ -2063,6 +2063,14 @@ impl LoadedModel {
                 full_block_tokens.div_ceil(2).saturating_sub(1)
             });
         let shared = self.llm.decoder.shared_prefill_split(tokens)?;
+        if shared.is_some() {
+            // The break-even threshold is not a resident allocation.
+            let resident = hit.as_ref().map_or(0, |hit| hit.tokens);
+            self.llm
+                .decoder
+                .ensure_prefill_kv_fits(tokens.len(), resident)?;
+        }
+        let split = shared_prefix::block_split(shared, minimum, full_block_tokens);
         let persistent = self.llm.decoder.load_persistent_prefix(
             &tokens[..full_block_tokens],
             block_tokens,
@@ -2088,9 +2096,21 @@ impl LoadedModel {
             self.llm
                 .decoder
                 .restore_prompt_state_metal(&mut state, metal)?;
+            // A shorter session block can seed a still-unpublished shared
+            // boundary. Freeze it before private rows enter the live state.
+            let mut covered = hit.tokens;
+            if let Some(boundary) = split.filter(|&end| end < full_block_tokens) {
+                self.llm
+                    .decoder
+                    .extend_prompt_state(&mut state, &tokens[covered..boundary])?;
+                self.llm
+                    .decoder
+                    .persist_prompt(&tokens[..boundary], &state)?;
+                covered = boundary;
+            }
             self.llm
                 .decoder
-                .extend_prompt_state(&mut state, &tokens[hit.tokens..full_block_tokens])?;
+                .extend_prompt_state(&mut state, &tokens[covered..full_block_tokens])?;
             // Extension that copied the whole K/V into a fresh buffer: the session's
             // blocks holding the old buffer would retain a second full copy of the
             // conversation on every turn. Removed before the memory guard, so that
@@ -2104,9 +2124,7 @@ impl LoadedModel {
             let blocks = &tokens[..full_block_tokens];
             // The uncached API still runs the disk hooks. Freeze the shared
             // state before extending it with any private rows.
-            let split = shared
-                .filter(|&boundary| boundary > minimum && boundary <= full_block_tokens)
-                .unwrap_or(full_block_tokens);
+            let split = split.unwrap_or(full_block_tokens);
             let mut state = self
                 .llm
                 .decoder

@@ -57,9 +57,22 @@ impl LoadedModel {
         if !tokens.starts_with(&preamble) {
             return Ok(None);
         }
-        let length = preamble.len().min(tokens.len().saturating_sub(tail)) / block * block;
-        Ok((length > 0 && length < tokens.len()).then_some(length))
+        Ok(shared_block_len(preamble.len(), tokens.len(), block, tail))
     }
+}
+
+fn shared_block_len(preamble: usize, prompt: usize, block: usize, tail: usize) -> Option<usize> {
+    let length = preamble.min(prompt.saturating_sub(tail)) / block * block;
+    (length > 0 && preamble < prompt).then_some(length)
+}
+
+/// Only split where an eligible shared block adds to the current RAM hit.
+pub(super) fn block_split(
+    shared: Option<usize>,
+    minimum: usize,
+    full_blocks: usize,
+) -> Option<usize> {
+    shared.filter(|&boundary| boundary > minimum && boundary <= full_blocks)
 }
 
 fn render_preamble(

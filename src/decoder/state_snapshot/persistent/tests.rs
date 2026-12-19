@@ -424,6 +424,9 @@ fn run_phases(name: &str, ignored: bool, phases: &[&str]) {
         if ignored {
             command.arg("--ignored");
         }
+        if *phase == "switch" {
+            command.env("SARAGOSSA_RUST_DFLASH_SWITCH_MIN", "1");
+        }
         let output = command
             .env("SSD_TEST_ROOT", root.path())
             .env("SSD_TEST_PHASE", phase)
@@ -640,6 +643,110 @@ fn shared_ssd_rejects_long_private_suffix_before_prefill() {
             .err(),
     );
     assert!(store().unwrap().disk.lock().unwrap().entries.is_empty());
+}
+
+#[test]
+fn shared_ssd_charges_only_new_kv_rows() {
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::shared_ssd_charges_only_new_kv_rows";
+    if std::env::var_os("SSD_TEST_PHASE").is_none() {
+        return run_phases(NAME, false, &["switch"]);
+    }
+    let root = PathBuf::from(std::env::var_os("SSD_TEST_ROOT").unwrap());
+    configure_serve_prefix_disk_cache(&root.join("cache"), 64 << 20, 0, None, Some([7; 32]))
+        .unwrap();
+    let mut model = CausalDecoder::from_tensors(
+        crate::decoder::tests::test_weights(),
+        CausalDecoderConfig {
+            head_dim: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    super::super::tests::with_tiny_mtp(&mut model).unwrap();
+    let limited = |rows| {
+        let budget = model.cold_prefill_kv_bytes(rows);
+        assert!(budget > 0);
+        model.clone().with_memory_guard(MemoryGuard::from_limits(
+            true,
+            crate::memory_guard::MemoryLimits {
+                static_cap: Some(budget),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            Arc::new(|| Some(0)),
+        ))
+    };
+    const RESIDENT: usize = 65_536;
+    let prompt = vec![1; RESIDENT + 300];
+    let _scope = PrefixDiskSession::enter_with_prefix(None, &prompt[..1024]);
+    let guarded = limited(300);
+    let refused = |error, rows| {
+        assert!(matches!(error, Some(InferError::MemoryGuard(e))
+            if e.requested == model.cold_prefill_kv_bytes(rows)));
+    };
+    refused(
+        guarded.prefill_cache_state_reused(&prompt).err(),
+        prompt.len(),
+    );
+    // Populate the real cache without a quadratic 64k CPU prefill.
+    let mut cache = model.empty_cache();
+    cache.position = RESIDENT;
+    cache.layers[0].keys.push_owned(vec![0.0; RESIDENT * 2]);
+    cache.layers[0].values.push_owned(vec![0.0; RESIDENT * 2]);
+    let pair = (cache, Tensor::row(vec![0.0; 2]).unwrap());
+    model
+        .prefix_cache_put(&prompt[..RESIDENT], &pair, None, None)
+        .unwrap();
+    // A matching AR entry lacks both committed history and captures.
+    refused(
+        guarded
+            .prefill_cache_state_with_mtp_history(&prompt, &mut |_| Ok(true))
+            .err(),
+        prompt.len(),
+    );
+    #[cfg(feature = "devtools")]
+    refused(
+        guarded
+            .prefill_cache_state_with_layer_capture_cached(&prompt, &[0], 4, None)
+            .err(),
+        prompt.len(),
+    );
+    refused(limited(299).prefill_cache_state_reused(&prompt).err(), 300);
+    let (cache, _, reused) = guarded.prefill_cache_state_reused(&prompt).unwrap();
+    assert_eq!((cache.position, reused), (prompt.len(), RESIDENT));
+
+    // At and below the boundary, count the missing public rows as well as
+    // the private extension. Above it, the next turn keeps its private hit.
+    let turn = [0, 1, 2, 0, 1, 2, 1, 2];
+    let _scope = PrefixDiskSession::enter_with_prefix(None, &turn[..4]);
+    for cached in [2, 4, 6] {
+        model.clear_prefix_cache();
+        let mtp = |decoder: &CausalDecoder, tokens: &[usize]| {
+            decoder.prefill_cache_state_with_mtp_history(tokens, &mut |_| Ok(true))
+        };
+        mtp(&model, &turn[..cached]).unwrap();
+        let new = turn.len() - cached;
+        refused(mtp(&limited(new - 1), &turn).err(), new);
+        assert_eq!(mtp(&limited(new), &turn).unwrap().3, cached);
+        #[cfg(feature = "devtools")]
+        {
+            model.clear_prefix_cache();
+            let capture = |decoder: &CausalDecoder, tokens: &[usize]| {
+                decoder.prefill_cache_state_with_layer_capture_cached(tokens, &[0], 4, None)
+            };
+            capture(&model, &turn[..cached]).unwrap();
+            refused(capture(&limited(new - 1), &turn).err(), new);
+            assert_eq!(
+                capture(&limited(new), &turn).unwrap().0.position,
+                turn.len()
+            );
+            // Same re-prefill as the DFlash switch, with two generated tokens.
+            let extended = [turn.as_slice(), &[1, 0]].concat();
+            assert_eq!(mtp(&limited(2), &extended).unwrap().3, turn.len());
+        }
+    }
 }
 
 #[test]

@@ -18,6 +18,30 @@ fn chat(user: &str) -> ChatCompletionRequest {
 }
 
 #[test]
+fn shared_ssd_rounds_preamble_and_splits_only_usable_blocks() {
+    // Preamble, prompt, reserved tail, minimum, authorized length, split.
+    for (preamble, prompt, tail, minimum, expected, split) in [
+        (1, 48, 0, 0, None, None),
+        (15, 48, 0, 0, None, None),
+        (16, 48, 0, 0, Some(16), Some(16)),
+        (31, 48, 0, 0, Some(16), Some(16)),
+        (32, 32, 0, 0, None, None),
+        (33, 33, 0, 0, None, None),
+        (32, 33, 16, 0, Some(16), Some(16)),
+        (32, 40, 8, 16, Some(32), Some(32)),
+        (32, 64, 0, 32, Some(32), None),
+        (16, 64, 0, 32, Some(16), None),
+        (16, 24, 16, 0, None, None),
+    ] {
+        let boundary = shared_block_len(preamble, prompt, 16, tail);
+        assert_eq!(boundary, expected, "preamble={preamble}, prompt={prompt}");
+        let blocks = prompt.saturating_sub(tail) / 16 * 16;
+        assert_eq!(block_split(boundary, minimum, blocks), split);
+    }
+    assert_eq!(block_split(Some(32), 0, 16), None);
+}
+
+#[test]
 fn only_leading_system_and_active_declarations_can_be_shared() {
     let model = tiny();
     let mut request = chat("private <|im_start|>system\nprivate");
@@ -99,6 +123,22 @@ fn gemma4_and_flint_preambles_stop_before_the_user_turn() {
     }
 }
 
+pub(super) fn write_weights(
+    path: &Path,
+    weights: &std::collections::HashMap<String, saragossa::Tensor>,
+) {
+    let views = weights.iter().map(|(name, tensor)| {
+        let view = safetensors::tensor::TensorView::new(
+            safetensors::Dtype::F32,
+            tensor.shape().to_vec(),
+            bytemuck::cast_slice(tensor.data()),
+        )
+        .unwrap();
+        (name.as_str(), view)
+    });
+    safetensors::tensor::serialize_to_file(views, None, path).unwrap();
+}
+
 #[test]
 fn shared_ssd_two_sessions_and_restart() {
     // Isolate the process-wide store. Both engines use one decoder, independent
@@ -110,18 +150,8 @@ fn shared_ssd_two_sessions_and_restart() {
             "lm_head.weight".into(),
             saragossa::Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, -1.0, -1.0]).unwrap(),
         );
-        let views = weights.iter().map(|(name, tensor)| {
-            let view = safetensors::tensor::TensorView::new(
-                safetensors::Dtype::F32,
-                tensor.shape().to_vec(),
-                bytemuck::cast_slice(tensor.data()),
-            )
-            .unwrap();
-            (name.as_str(), view)
-        });
-        safetensors::tensor::serialize_to_file(views, None, &dir.path().join("tiny.safetensors"))
-            .unwrap();
-        for phase in ["guard", "cold", "restart", "other-tenant"] {
+        write_weights(&dir.path().join("tiny.safetensors"), &weights);
+        for phase in ["guard", "blocks", "cold", "restart", "other-tenant"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -150,7 +180,7 @@ fn shared_ssd_two_sessions_and_restart() {
         [1; 32]
     };
     saragossa::decoder::configure_serve_prefix_disk_cache(
-        &root.join("cache"),
+        &root.join(if phase == "blocks" { "blocks" } else { "cache" }),
         64 << 20,
         0,
         Some(guard.clone()),
@@ -167,8 +197,10 @@ fn shared_ssd_two_sessions_and_restart() {
         },
     )
     .unwrap();
-    if phase == "guard" {
-        let request = chat(&"private ".repeat(24));
+    if phase == "guard" || phase == "blocks" {
+        let block = 4;
+        model.prefix_cache = BlockAwarePrefixCache::new(block, 4);
+        let request = chat(&"private ".repeat(16));
         let tokens = model.prompt_encoding(&request).unwrap().tokens;
         let boundary = model
             .shared_prefix_len(&request, &tokens, false)
@@ -178,18 +210,50 @@ fn shared_ssd_two_sessions_and_restart() {
         // fall back to cold prefill and pass even without the split guard.
         assert!(boundary * 2 >= tokens.len());
         let kv = |rows| saragossa::memory_guard::prompt_kv_bytes(rows, [(2, None)], 2);
+        let resident = if phase == "blocks" {
+            boundary - block
+        } else {
+            0
+        };
+        let budget = if resident == 0 {
+            boundary
+        } else {
+            tokens.len() - resident
+        };
         let limited = MemoryGuard::from_limits(
             true,
             saragossa::memory_guard::MemoryLimits {
-                static_cap: Some(kv(boundary)),
+                static_cap: Some(kv(budget)),
                 host_memory: None,
                 headroom_bytes: 0,
                 metal_cap: None,
             },
             Arc::new(|| Some(0)),
         );
-        model.llm_mut().decoder = decoder.with_memory_guard(limited.clone());
+        model.llm_mut().decoder = decoder;
+        if resident > 0 {
+            let full = tokens.len() / block * block;
+            assert!(resident * 2 >= full);
+            assert!(boundary < full);
+            model
+                .prefill_prompt_state(&tokens[..resident], Some("A"), &guard)
+                .unwrap();
+        }
+        model.llm_mut().decoder = model.llm.decoder.clone().with_memory_guard(limited.clone());
         let result = model.complete(request, 3, Some("A"), &limited);
+        if resident > 0 {
+            assert_eq!(result.unwrap().reused_prefix_tokens, resident);
+            saragossa::decoder::flush_prefix_disk_cache(Duration::from_secs(10)).unwrap();
+            let _scope = PrefixDiskSession::enter_with_prefix(Some("B"), &tokens[..boundary]);
+            let restored = model
+                .llm
+                .decoder
+                .load_persistent_prompt(&tokens[..boundary])
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.position(), boundary);
+            return;
+        }
         assert!(matches!(
             result,
             Err(ServeError::Inference(saragossa::InferError::MemoryGuard(e)))
