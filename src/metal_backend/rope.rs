@@ -65,7 +65,8 @@ impl<'a> RowRotation<'a> {
                 return Err(InferError::Shape("rotation scratch aliases state".into()));
             }
             bind_accumulate(state, staged);
-            dispatch_row_groups(encoder, (heads, 1), pairs);
+            // A zero-width threadgroup is a Metal assertion; keep the old one-thread floor.
+            dispatch_row_groups(encoder, (heads, 1), pairs.max(1));
             staged
         } else {
             state
