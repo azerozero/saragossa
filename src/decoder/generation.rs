@@ -3466,7 +3466,8 @@ impl CausalDecoder {
         probe: RamProbe,
     ) -> Result<(CausalDecoderCache, Tensor, usize)> {
         let snapshot = self.snapshot_request(prompt, mode)?;
-        if super::persistent_prefix_enabled() && prefix_cache_enabled() {
+        let ram_first = super::persistent_prefix_enabled() && prefix_cache_enabled();
+        if ram_first {
             if let Some(((cache, final_state), reused)) = self.prefix_cache_get(prompt, probe)? {
                 self.snapshot_save(&snapshot, &cache, &final_state, None, None);
                 return Ok((cache, final_state, reused));
@@ -3487,7 +3488,9 @@ impl CausalDecoder {
         if prompt.is_empty() {
             return Err(InferError::Dimension("empty prompt token".to_string()));
         }
-        if prefix_cache_enabled() {
+        // Only ordinary file snapshots take precedence over RAM. A persistent
+        // miss has already admitted the full target and populated no entry.
+        if !ram_first && prefix_cache_enabled() {
             if let Some(((cache, final_state), reused)) = self.prefix_cache_get(prompt, probe)? {
                 self.snapshot_save(&snapshot, &cache, &final_state, None, None);
                 return Ok((cache, final_state, reused));
@@ -3641,7 +3644,9 @@ impl CausalDecoder {
             }
             stderrln!("state_snapshot refused: MTP history absent; normal prefill");
         }
-        if prefix_cache_enabled() {
+        // Shared snapshots authorize exactly the boundary just probed. Only
+        // ordinary requests can load a shorter entry and retry in RAM.
+        if matches!(probe, RamProbe::Ordinary) && prefix_cache_enabled() {
             // After a restart or a RAM eviction, an agent's next turn
             // extends the prompt: its exact key is never on SSD. The
             // longest aligned boundary goes through the RAM cache, which
