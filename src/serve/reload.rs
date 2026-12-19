@@ -1,4 +1,4 @@
-//! Unless ignored at launch, SIGHUP drains an unconfigured server or reloads a profile.
+//! SIGHUP reloads a profile. Without one it drains the server unless ignored at launch.
 //!
 //! Hot: `serve.read_timeout_secs` (new connections), `serve.max_tokens_cap`
 //! (next request), `serve.idle_unload_secs` (next idle wait of the engine),
@@ -326,7 +326,8 @@ fn ignores_sighup() -> bool {
 pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>, profile: Profile) {
     use std::io::{stderr, Write};
 
-    if ignores_sighup() {
+    // A configured server explicitly uses SIGHUP for reloads, even under nohup.
+    if source.is_none() && ignores_sighup() {
         return;
     }
     DRAIN_ON_HANGUP.store(source.is_none(), Ordering::Relaxed);

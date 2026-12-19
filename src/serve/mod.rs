@@ -39,8 +39,8 @@
 //! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 MiB): body bytes read or
 //!   queued.
 //!
-//! An inherited SIG_IGN for SIGHUP is preserved. When handled, SIGHUP
-//! drains connections and exits without a profile. Otherwise it
+//! Without a profile, SIGHUP drains connections and exits unless the
+//! launcher ignored it. With a profile, even under `nohup`, SIGHUP
 //! re-reads the profile (`--profile`/`--config`, `--set` included) and
 //! applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
 //! `serve.max_tok_s`, `serve.gpu_share`, `serve.idle_unload_secs` and the
@@ -160,7 +160,7 @@ fn take_config_args(
             // the environment, which the SIGUSR2 relay passes on to the child.
             "--api-key" | "--bearer-token" => {
                 let key = iter.next().ok_or_else(missing)?;
-                eprintln!(
+                serve_log!(
                     "saragossa serve: --api-key is deprecated (visible in `ps`), use SARAGOSSA_API_KEY"
                 );
                 // NOTE: `set_var` is only sound because this code runs at startup,
@@ -233,7 +233,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     saragossa::force_resident_full_linear_decode();
     if args.engines > 1 {
         saragossa::runtime_flags::disable_shared_model_caches();
-        eprintln!(
+        serve_log!(
             "saragossa serve engines={}: decoder prefix cache and TTS prefill memo disabled (shared across engines)",
             args.engines
         );
@@ -255,7 +255,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     }
     if let Some(addr) = args.tcp_addr() {
         if args.tcp_exposed() {
-            eprintln!(
+            serve_log!(
                 "saragossa serve: listening on the network at {addr} over plain HTTP (bearer required); \
                  expose it through an HTTPS proxy (tailscale serve, Caddy)"
             );

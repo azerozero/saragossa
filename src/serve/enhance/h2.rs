@@ -28,7 +28,7 @@ pub(super) async fn listen(
                     Ok(accepted) => accepted,
                     Err(e) => {
                         // NOTE: EMFILE and ECONNABORTED are transient, the listener survives.
-                        eprintln!("enhance h2c accept: {e}");
+                        serve_log!("enhance h2c accept: {e}");
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         continue;
                     }
@@ -41,7 +41,7 @@ pub(super) async fn listen(
                 let drain = connection_drain.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
-                    if let Err(e) = connection(socket, front, drain).await { eprintln!("{e}"); }
+                    if let Err(e) = connection(socket, front, drain).await { serve_log!("{e}"); }
                 });
             }
             _ = tasks.join_next(), if !tasks.is_empty() => {}
@@ -92,7 +92,7 @@ pub(super) async fn connection(
         let front = Arc::clone(&front);
         tasks.spawn(async move {
             if let Err(e) = request_stream(request, response, front).await {
-                eprintln!("{e}");
+                serve_log!("{e}");
             }
         });
     }

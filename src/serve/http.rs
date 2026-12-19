@@ -64,8 +64,8 @@ pub(super) fn serve_tcp(
     };
     #[cfg(not(unix))]
     let listener = bind_tcp(addr)?;
-    eprintln!("saragossa serve TCP listening on http://{addr}/v1");
-    eprintln!("saragossa serve TCP bearer auth enabled");
+    serve_log!("saragossa serve TCP listening on http://{addr}/v1");
+    serve_log!("saragossa serve TCP bearer auth enabled");
     let front = Front::new(Some(api_key.to_string()), state.model_ids());
     dispatch::serve(state, front, read_timeout, move |dispatcher| {
         // NOTE: without TCP_NODELAY, Nagle and the delayed ACK batch the small
@@ -166,7 +166,7 @@ pub(super) fn serve_unix(
                 .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?
         }
     };
-    eprintln!(
+    serve_log!(
         "saragossa serve Unix socket listening on {} (0600)",
         path.display()
     );

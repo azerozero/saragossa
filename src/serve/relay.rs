@@ -35,8 +35,8 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use saragossa::memory_guard::{process_footprint_bytes, MemoryGuard};
 use saragossa::runtime_flags::ServeSection;
@@ -54,7 +54,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(600);
 static DRAINING: AtomicBool = AtomicBool::new(false);
 /// Serializes spawn and the ready decision with shutdown. Never hold this
 /// lock while waiting for the child's ready byte.
-static PENDING_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+static PENDING_CHILD: Mutex<Option<PendingChild>> = Mutex::new(None);
 static CONFIG: OnceLock<Config> = OnceLock::new();
 /// Enhance listeners to pass on in addition to the main listener.
 static SHARED: Mutex<Vec<(&'static str, RawFd)>> = Mutex::new(Vec::new());
@@ -73,6 +73,59 @@ struct Config {
     drain: Duration,
     /// `None` : auto.
     sequential: Option<bool>,
+}
+
+struct PendingChild {
+    child: Child,
+    ready: Arc<UnixStream>,
+}
+
+impl PendingChild {
+    /// Only the thread that takes the pending child reads the byte. The read
+    /// must never block a shutdown, even if the child is still starting up.
+    fn read_ready(&self) -> io::Result<()> {
+        self.ready.as_ref().read_exact(&mut [0])
+    }
+
+    fn cancel_if_unready(&mut self) {
+        if self.read_ready().is_ok() {
+            return;
+        }
+        if let Err(error) = self.child.kill().and_then(|()| self.child.wait()) {
+            serve_log!(
+                "saragossa serve: could not stop relay child {}: {error}",
+                self.child.id()
+            );
+        }
+    }
+}
+
+/// Wait outside the lock without consuming the byte. A concurrent hangup can
+/// claim the child first and make the same decision from the same socket.
+#[allow(unsafe_code, reason = "wait for readiness without reading the socket")]
+fn wait_ready(stream: &UnixStream) -> io::Result<()> {
+    let mut poll = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let start = Instant::now();
+    loop {
+        let remaining = READY_TIMEOUT.saturating_sub(start.elapsed());
+        // SAFETY: stream owns the fd and poll is one live, writable pollfd
+        // throughout the call. The ten-minute limit fits in a c_int in ms.
+        let result = unsafe { libc::poll(&mut poll, 1, remaining.as_millis() as libc::c_int) };
+        if result > 0 {
+            return Ok(());
+        }
+        if result == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -121,7 +174,7 @@ pub(super) fn configure(args: &mut Vec<String>, serve: &ServeSection) -> ServeRe
                 .map_err(|_| ServeError::args(format!("{SEQUENTIAL_ENV}={pid} invalide")))?;
             PREDECESSOR.store(pid, Ordering::Relaxed);
         } else {
-            eprintln!("saragossa serve relay: {SEQUENTIAL_ENV} ignored outside a relay");
+            serve_log!("saragossa serve relay: {SEQUENTIAL_ENV} ignored outside a relay");
         }
     }
     let _ = CONFIG.set(Config {
@@ -169,7 +222,7 @@ fn close_undeclared_sockets() {
         if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
             continue;
         }
-        eprintln!("saragossa serve relay: undeclared inherited socket (fd {fd}), closed");
+        serve_log!("saragossa serve relay: undeclared inherited socket (fd {fd}), closed");
         // SAFETY: inherited socket without FD_CLOEXEC or declaration: no code
         // in this process owns it, and it is closed only once.
         unsafe { libc::close(fd) };
@@ -191,13 +244,13 @@ pub(super) fn await_predecessor() -> bool {
     if parent == 0 {
         return false;
     }
-    eprintln!("saragossa serve sequential relay: engine waiting for parent {parent} to exit");
+    serve_log!("saragossa serve sequential relay: engine waiting for parent {parent} to exit");
     // NOTE: the parent exits after its drain timeout at the latest; the child
     // is then reparented.
     while std::os::unix::process::parent_id() == parent {
         std::thread::sleep(Duration::from_millis(50));
     }
-    eprintln!("saragossa serve sequential relay: parent {parent} exited, engine active");
+    serve_log!("saragossa serve sequential relay: parent {parent} exited, engine active");
     DEFERRED_PRELOAD.load(Ordering::Relaxed)
 }
 
@@ -209,15 +262,10 @@ pub(super) fn draining() -> bool {
 /// Stops accepting work and wakes duty sleeps.
 fn begin_drain() {
     let mut pending = lock(&PENDING_CHILD);
-    if let Some(mut child) = pending.take() {
+    if let Some(mut successor) = pending.take() {
         // The last connection can let main exit as soon as DRAINING is set.
-        // Reap the pending child first so it cannot keep the listener alive.
-        if let Err(error) = child.kill().and_then(|()| child.wait()) {
-            serve_log!(
-                "saragossa serve: could not stop relay child {}: {error}",
-                child.id()
-            );
-        }
+        // Reap only an unready child. A ready one owns the listener already.
+        successor.cancel_if_unready();
     }
     DRAINING.store(true, Ordering::Relaxed);
     drop(pending);
@@ -352,7 +400,7 @@ fn adopt(fd: RawFd, kind: libc::c_int, label: &str) -> ServeResult<OwnedFd> {
             io::Error::last_os_error(),
         ));
     }
-    eprintln!("saragossa serve relay: inherited {label} socket (fd {fd})");
+    serve_log!("saragossa serve relay: inherited {label} socket (fd {fd})");
     Ok(owned)
 }
 
@@ -364,7 +412,7 @@ fn adopt(fd: RawFd, kind: libc::c_int, label: &str) -> ServeResult<OwnedFd> {
 #[allow(unsafe_code)]
 pub(super) fn ready() -> ServeResult<()> {
     for (name, fd) in lock(&INHERITED).drain(..) {
-        eprintln!("saragossa serve relay: unused inherited {name} socket, closed");
+        serve_log!("saragossa serve relay: unused inherited {name} socket, closed");
         // SAFETY: fd validated and passed by the parent, never adopted here;
         // removed from the list, it is closed only once.
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
@@ -462,7 +510,11 @@ pub(super) fn watch(listener: RawFd) {
     super::reload::trap(libc::SIGUSR2);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(250));
-        if !super::reload::take(libc::SIGUSR2) || draining() {
+        if !super::reload::take(libc::SIGUSR2) {
+            continue;
+        }
+        if draining() {
+            serve_log!("saragossa serve relay ignored: already draining");
             continue;
         }
         let Some(config) = CONFIG.get() else {
@@ -519,7 +571,8 @@ fn without_api_key(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::f
 #[allow(unsafe_code)]
 fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult<Option<u32>> {
     let io_error = |context: &'static str| move |e| ServeError::io(context, e);
-    let (mut parent_end, child_end) = UnixStream::pair().map_err(io_error("relay pair"))?;
+    let (parent_end, child_end) = UnixStream::pair().map_err(io_error("relay pair"))?;
+    let parent_end = Arc::new(parent_end);
     let ready = child_end.as_raw_fd();
     let mut fds = vec![listener, ready];
     let mut listen = listener.to_string();
@@ -549,40 +602,38 @@ fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult
         });
     }
     parent_end
-        .set_read_timeout(Some(READY_TIMEOUT))
-        .map_err(io_error("ready signal timeout"))?;
+        .set_nonblocking(true)
+        .map_err(io_error("non-blocking relay socket"))?;
     {
         let mut pending = lock(&PENDING_CHILD);
         if draining() || super::reload::hangup_pending() {
             return Ok(None);
         }
-        *pending = Some(command.spawn().map_err(io_error("relay binary launch"))?);
+        *pending = Some(PendingChild {
+            child: command.spawn().map_err(io_error("relay binary launch"))?,
+            ready: Arc::clone(&parent_end),
+        });
     }
     // Without the parent's copy, the child's exit reads as an end of stream.
     drop(child_end);
-    let mut byte = [0u8; 1];
-    let outcome = parent_end.read(&mut byte);
+    let waited = wait_ready(&parent_end);
     let mut pending = lock(&PENDING_CHILD);
-    if super::reload::hangup_pending() {
-        // The hangup thread owns cancellation, even if the byte arrived
-        // between signal delivery and the next poll of the signal flags.
-        return Ok(None);
-    }
-    let Some(mut child) = pending.take() else {
+    let Some(successor) = pending.take() else {
+        // The hangup thread has already decided whether to keep the child.
         return Ok(None);
     };
-    match outcome {
-        Ok(1) => Ok(Some(child.id())),
-        outcome => {
-            // NOTE: the child is not ready; it is stopped if it is still alive.
-            let _ = child.kill();
-            let status = child.wait().map_err(io_error("waiting for the child"))?;
-            Err(ServeError::args(format!(
-                "child {} exited before being ready ({status}, read {outcome:?})",
-                child.id()
-            )))
-        }
+    // A byte queued even at the timeout boundary completes the handover.
+    if let Err(error) = successor.read_ready() {
+        let mut child = successor.child;
+        let _ = child.kill();
+        let status = child.wait().map_err(io_error("waiting for the child"))?;
+        return Err(ServeError::args(format!(
+            "child {} exited before being ready ({status}, {})",
+            child.id(),
+            waited.err().unwrap_or(error)
+        )));
     }
+    Ok(Some(successor.child.id()))
 }
 
 #[cfg(test)]
@@ -611,6 +662,32 @@ mod tests {
     #[test]
     fn relay_ready_drain_wakes_duty_sleep() {
         assert_drain_wakes();
+    }
+
+    #[test]
+    fn shutdown_claiming_the_child_first_respects_a_queued_ready_byte() {
+        for ready in [false, true] {
+            let (parent, mut peer) = UnixStream::pair().expect("relay pair");
+            parent.set_nonblocking(true).expect("non-blocking socket");
+            // Keep the child alive until wait closes its stdin or shutdown kills it.
+            let child = Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("start child");
+            let mut pending = PendingChild {
+                child,
+                ready: Arc::new(parent),
+            };
+            if ready {
+                peer.write_all(b"1").expect("ready byte");
+                drop(peer);
+                wait_ready(&pending.ready).expect("relay thread woke");
+            }
+            // Shutdown takes the lock before the woken relay thread can do so.
+            pending.cancel_if_unready();
+            let status = pending.child.wait().expect("child exit");
+            assert_eq!(status.success(), ready, "ready={ready}, status={status}");
+        }
     }
 
     #[test]

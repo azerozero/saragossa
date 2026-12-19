@@ -1,8 +1,8 @@
 //! Signal handling in `saragossa serve` without weights: SIGHUP reloads a
 //! profile or drains and exits. SIGUSR2 hands over without refusing connections,
 //! and the old process exits only after a successful relay.
-//! Tests synchronize on events (log lines, process exit, completed requests),
-//! never on a fixed wait.
+//! Tests synchronize on log lines, process exit and completed requests. Short
+//! observation windows check that an ignored signal or queued request stays quiet.
 #![cfg(all(unix, feature = "serve"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -195,8 +195,26 @@ fn wait_line(rx: &mpsc::Receiver<String>, needle: &str) -> String {
     }
 }
 
-fn child_pid(rx: &mpsc::Receiver<String>) -> u32 {
-    parse_child_pid(&wait_line(rx, "ready, draining")).expect("child pid")
+/// Relay successors are grandchildren, so we have no Child handle to wait on.
+/// Stop them even if a later assertion unwinds the test.
+struct RelayChild(libc::pid_t);
+
+impl RelayChild {
+    fn from_line(line: &str) -> Option<Self> {
+        let pid = libc::pid_t::try_from(parse_child_pid(line)?).ok()?;
+        (pid > 1).then_some(Self(pid))
+    }
+
+    fn ready(rx: &mpsc::Receiver<String>) -> Self {
+        Self::from_line(&wait_line(rx, "ready, draining")).expect("child pid")
+    }
+}
+
+impl Drop for RelayChild {
+    fn drop(&mut self) {
+        // SAFETY: the positive PID from the test server targets only its child.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
 }
 
 fn parse_child_pid(line: &str) -> Option<u32> {
@@ -290,6 +308,21 @@ fn sighup_without_profile_drains_then_exits() {
 }
 
 #[test]
+fn sigusr2_during_sighup_drain_keeps_the_listener_closed() {
+    let (mut server, port, rx) = serve(&[]);
+    let idle = TcpStream::connect(("127.0.0.1", port)).expect("idle connection");
+    assert!(health(port));
+    signal("-HUP", server.0.id());
+    wait_line(&rx, "accept stopped");
+    wait_refused(port);
+    signal("-USR2", server.0.id());
+    wait_line(&rx, "relay ignored: already draining");
+    wait_refused(port);
+    drop(idle);
+    assert!(server.wait_exit().success());
+}
+
+#[test]
 fn sighup_without_profile_bounds_the_drain() {
     let (mut server, port, rx) = serve(&["--set", "serve.drain_timeout_secs=1"]);
     let _idle = TcpStream::connect(("127.0.0.1", port)).expect("idle connection");
@@ -360,7 +393,57 @@ fn sighup_cancels_a_relay_before_the_child_is_ready() {
 }
 
 #[test]
+fn sighup_keeps_a_ready_child_before_the_parent_finishes_handover() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let binary = dir.path().join("upgrade");
+    let target = dir.path().join("upgrade.server");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_saragossa"), target)
+        .expect("link server binary");
+    // Freeze the parent before the successor writes its byte. Only the
+    // successor can answer /health while the parent is stopped.
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+kill -STOP "$PPID" || exit 1
+echo "starting child pid $$" >&2
+exec "$0.server" "$@"
+"#,
+    )
+    .expect("write upgrade binary");
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+        .expect("make upgrade binary executable");
+    let (mut old, port, rx) = serve(&[
+        "--upgrade-binary",
+        binary.to_str().expect("binary path"),
+        "--set",
+        "serve.relay_mode=parallel",
+    ]);
+    let idle = TcpStream::connect(("127.0.0.1", port)).expect("idle connection");
+    assert!(health(port));
+    signal("-USR2", old.0.id());
+    let _child = RelayChild::from_line(&wait_line(&rx, "starting child pid")).expect("child pid");
+    assert!(health(port), "successor did not start accepting");
+    // Both the hangup and the ready byte await the parent when it resumes.
+    signal("-HUP", old.0.id());
+    signal("-CONT", old.0.id());
+    wait_line(&rx, "accept stopped");
+    assert!(old.0.try_wait().expect("parent status").is_none());
+    drop(idle);
+    assert!(old.wait_exit().success());
+    assert!(health(port), "hangup killed the ready successor");
+}
+
+#[test]
 fn sighup_with_profile_keeps_reloading_after_stderr_closes() {
+    check_profile_reload(libc::SIG_DFL);
+}
+
+#[test]
+fn sighup_ignored_at_exec_still_reloads_a_profile() {
+    check_profile_reload(libc::SIG_IGN);
+}
+
+fn check_profile_reload(sighup: libc::sighandler_t) {
     let dir = tempfile::tempdir().expect("temporary directory");
     let socket = dir.path().join("serve.sock");
     let profile = dir.path().join("serve.toml");
@@ -372,7 +455,7 @@ fn sighup_with_profile_keeps_reloading_after_stderr_closes() {
     };
     write_profile("initial");
     let mut server = Server(
-        server_command(libc::SIG_DFL)
+        server_command(sighup)
             .args(["serve", "--backend", "cpu", "--socket"])
             .arg(&socket)
             .arg("--config")
@@ -454,7 +537,7 @@ fn relay_hands_over_without_refusing_connections() {
     let (clients, ok, failed) = health_clients(port, &stop);
     wait_served(&ok, 0, "clients idle before the relay");
     signal("-USR2", old.0.id());
-    let new_pid = child_pid(&rx);
+    let child = RelayChild::ready(&rx);
     // NOTE: drain at 60 s: exiting before 10 s proves the parent was not
     // stuck in an accept taken by the child.
     assert!(old.wait_exit().success());
@@ -464,15 +547,13 @@ fn relay_hands_over_without_refusing_connections() {
     for client in clients {
         client.join().expect("client");
     }
-    let alive = health(port);
-    signal("-TERM", new_pid);
     assert_eq!(failed.load(Ordering::Relaxed), 0, "connections refused");
     assert!(
         ok.load(Ordering::Relaxed) > served_before,
         "the new process does not serve"
     );
-    assert!(alive);
-    assert_ne!(new_pid, old.0.id());
+    assert!(health(port));
+    assert_ne!(child.0 as u32, old.0.id());
 }
 
 /// A connection accepted by the parent during the relay `fork` reaches the
@@ -528,17 +609,17 @@ fn sequential_relay_queues_until_parent_exits() {
     // After "accept stopped" the parent accepts no more: the next request is
     // necessarily with the child (otherwise the parent would serve it itself).
     // The two lines come from two threads, in any order.
-    let (mut new_pid, mut stopped) = (None, false);
-    while new_pid.is_none() || !stopped {
+    let (mut child, mut stopped) = (None, false);
+    while child.is_none() || !stopped {
         let line = rx
             .recv_timeout(Duration::from_secs(30))
             .expect("relay or accept stop missing");
         stopped |= line.contains("relay: accept stopped");
         if line.contains("ready, draining") {
-            new_pid = parse_child_pid(&line);
+            child = RelayChild::from_line(&line);
         }
     }
-    let new_pid = new_pid.expect("child pid");
+    let _child = child.expect("child pid");
     let mut chat = TcpStream::connect(("127.0.0.1", port)).expect("chat connection");
     let body = r#"{"model":"t","messages":[{"role":"user","content":"x"}]}"#;
     write!(
@@ -567,7 +648,6 @@ fn sequential_relay_queues_until_parent_exits() {
     for client in clients {
         client.join().expect("client");
     }
-    signal("-TERM", new_pid);
     assert!(parent_alive, "parent exited before the test released it");
     assert!(
         early.is_err(),
@@ -637,7 +717,7 @@ fn relay_with_h2_refuses_nothing() {
     signal("-USR2", old.0.id());
     #[cfg(feature = "webtransport")]
     wait_line(&rx, "inherited wt socket");
-    let new_pid = child_pid(&rx);
+    let _child = RelayChild::ready(&rx);
     assert!(old.wait_exit().success());
     let served_before = h2_ok.load(Ordering::Relaxed);
     wait_served(&h2_ok, served_before, "the child does not serve h2");
@@ -647,7 +727,6 @@ fn relay_with_h2_refuses_nothing() {
     }
     let _ = check.send(());
     let goaway = held.join().expect("held connection");
-    signal("-TERM", new_pid);
     assert_eq!(
         failed.load(Ordering::Relaxed),
         0,
