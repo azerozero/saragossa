@@ -1,5 +1,5 @@
-//! Signal handling in `saragossa serve` without a model: SIGHUP without a
-//! profile keeps serving. SIGUSR2 hands over without refusing connections,
+//! Signal handling in `saragossa serve` without weights: SIGHUP reloads a
+//! profile or drains and exits. SIGUSR2 hands over without refusing connections,
 //! and the old process exits only after a successful relay.
 //! Tests synchronize on events (log lines, process exit, completed requests),
 //! never on a fixed wait.
@@ -7,6 +7,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -29,8 +32,6 @@ fn spawn_serve(
     enhance: bool,
     stray: Vec<std::os::fd::OwnedFd>,
 ) -> (Child, u16, Option<u16>, mpsc::Receiver<String>) {
-    use std::os::fd::{AsRawFd, OwnedFd};
-    use std::os::unix::process::CommandExt;
     let bind = || std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
     let main = bind();
     let port = main.local_addr().expect("address").port();
@@ -55,33 +56,17 @@ fn spawn_serve(
         }
     }
     owned.extend(stray);
-    let fds: Vec<i32> = owned.iter().map(AsRawFd::as_raw_fd).collect();
     command
         .args(["serve", "--port", &port.to_string(), "--api-key", "k"])
         .args(["--model", "t=/nonexistent", "--backend", "cpu"])
         .args(["--set", "serve.drain_timeout_secs=60"])
         .args(extra)
         .env_remove("SARAGOSSA_CONFIG")
-        .env("SARAGOSSA_LISTEN_FDS", listen)
         // NOTE: otherwise a relay child orphaned after a failure would keep
         // cargo's output open, and the test would never finish.
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    // SAFETY: between fork and exec only `fcntl` (async-signal-safe) clears
-    // FD_CLOEXEC on the passed sockets, on an already allocated vector.
-    unsafe {
-        command.pre_exec(move || {
-            for &fd in &fds {
-                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().expect("spawn");
-    // NOTE: the test drops its copies; serve keeps the sockets.
-    drop(owned);
+    let mut child = spawn_inherited(command, listen, owned);
     let (lines, rx) = mpsc::channel();
     let stderr = child.stderr.take().expect("stderr");
     thread::spawn(move || {
@@ -102,14 +87,47 @@ fn spawn_serve(
     (child, port, h2_port, rx)
 }
 
+fn spawn_inherited(mut command: Command, listen: String, owned: Vec<OwnedFd>) -> Child {
+    use std::os::unix::process::CommandExt;
+    let fds: Vec<i32> = owned.iter().map(AsRawFd::as_raw_fd).collect();
+    command.env("SARAGOSSA_LISTEN_FDS", listen);
+    // SAFETY: between fork and exec only `fcntl` (async-signal-safe) clears
+    // FD_CLOEXEC on the passed sockets, on an already allocated vector.
+    unsafe {
+        command.pre_exec(move || {
+            for &fd in &fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    // The test drops its copies after spawn. Only serve keeps the sockets.
+    command.spawn().expect("spawn")
+}
+
 fn health(port: u16) -> bool {
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+    let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) else {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut reply = String::new();
+    get_ok(stream, "/health")
+}
+
+fn unix_get_ok(socket: &std::path::Path, route: &str) -> bool {
+    let Ok(stream) = UnixStream::connect(socket) else {
+        return false;
+    };
     stream
-        .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    get_ok(stream, route)
+}
+
+fn get_ok(mut stream: impl Read + Write, route: &str) -> bool {
+    let mut reply = String::new();
+    write!(stream, "GET {route} HTTP/1.1\r\nHost: x\r\n\r\n")
         .and_then(|()| stream.read_to_string(&mut reply))
         .is_ok()
         && reply.starts_with("HTTP/1.1 200")
@@ -186,23 +204,136 @@ fn health_clients(
     (clients, ok, failed)
 }
 
-#[test]
-fn sighup_without_profile_keeps_serving() {
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
+}
 
+#[test]
+fn sighup_without_profile_drains_then_exits() {
     let (child, port, rx) = serve(&[]);
-    let server = Server(child);
-    for _ in 0..2 {
+    let mut server = Server(child);
+    let mut pending = TcpStream::connect(("127.0.0.1", port)).expect("connection");
+    pending
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    pending
+        .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n")
+        .expect("partial request");
+    // A later connection has been accepted, so the first one is in flight.
+    assert!(health(port));
+    signal("-HUP", server.0.id());
+    wait_line(&rx, "accept stopped");
+    pending.write_all(b"\r\n").expect("complete request");
+    let mut reply = String::new();
+    pending
+        .read_to_string(&mut reply)
+        .expect("drained response");
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    wait_exit(&mut server.0, Duration::from_secs(10));
+    assert!(server.0.wait().expect("exit status").success());
+}
+
+#[test]
+fn sighup_without_profile_bounds_the_drain() {
+    let (child, port, rx) = serve(&["--set", "serve.drain_timeout_secs=1"]);
+    let mut server = Server(child);
+    let _idle = TcpStream::connect(("127.0.0.1", port)).expect("idle connection");
+    assert!(health(port));
+    signal("-HUP", server.0.id());
+    wait_exit(&mut server.0, Duration::from_secs(10));
+    wait_line(&rx, "drain timeout reached");
+    assert!(server.0.wait().expect("exit status").success());
+}
+
+#[test]
+fn sighup_with_profile_keeps_reloading_after_stderr_closes() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let socket = dir.path().join("serve.sock");
+    let profile = dir.path().join("serve.toml");
+    // Model discovery only needs readable metadata. No weights are loaded.
+    std::fs::write(dir.path().join("config.json"), "{}").expect("metadata");
+    let write_profile = |id: &str| {
+        let text = format!("[[models]]\nid = \"{id}\"\npath = {:?}\n", dir.path());
+        std::fs::write(&profile, text).expect("profile");
+    };
+    write_profile("initial");
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_saragossa"))
+            .args(["serve", "--backend", "cpu", "--socket"])
+            .arg(&socket)
+            .arg("--config")
+            .arg(&profile)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn"),
+    );
+    let wait_model = |id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let route = format!("/v1/models/{id}");
+        while !unix_get_ok(&socket, &route) {
+            assert!(Instant::now() < deadline, "missing model {id}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait_model("initial");
+    assert_eq!(
+        std::fs::metadata(&socket)
+            .expect("socket")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    drop(server.0.stderr.take());
+    for id in ["second", "third"] {
+        write_profile(id);
         signal("-HUP", server.0.id());
-        wait_line(&rx, "reload refused: no profile loaded, nothing to reload");
-        assert!(health(port), "serve stopped answering after SIGHUP");
+        wait_model(id);
     }
+}
+
+#[test]
+fn inherited_unix_socket_must_be_private() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("serve.sock");
+    let listener = UnixListener::bind(&path).expect("bind");
+    let launch = |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_saragossa"));
+        command
+            .args(["serve", "--backend", "cpu", "--model", "t=/nonexistent"])
+            .arg("--socket")
+            .arg(&path)
+            .env_remove("SARAGOSSA_CONFIG")
+            .stderr(Stdio::piped());
+        let inherited = listener.try_clone().expect("copy listener");
+        let listen = inherited.as_raw_fd().to_string();
+        Server(spawn_inherited(command, listen, vec![inherited.into()]))
+    };
+    let mut server = launch(0o660);
+    wait_exit(&mut server.0, Duration::from_secs(10));
+    assert!(!server.0.wait().expect("exit status").success());
+    let mut log = String::new();
+    server
+        .0
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut log)
+        .expect("log");
+    assert!(log.contains("mode 0660"), "{log}");
+    assert!(!log.contains("listening on"), "{log}");
+
+    let mut server = launch(0o600);
+    assert!(unix_get_ok(&path, "/health"));
+    drop(server.0.stderr.take());
+    signal("-HUP", server.0.id());
+    wait_exit(&mut server.0, Duration::from_secs(10));
+    assert!(server.0.wait().expect("exit status").success());
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::str;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -120,6 +120,37 @@ fn adopt_tcp(listener: TcpListener, addr: &str) -> ServeResult<TcpListener> {
     }
 }
 
+/// Check the socket path as well as the address. Unix clients need no bearer
+/// token, and the descriptor's mode need not match the filesystem entry.
+#[cfg(unix)]
+fn adopt_unix(listener: UnixListener, path: &Path) -> ServeResult<UnixListener> {
+    let local = listener
+        .local_addr()
+        .map_err(|e| ServeError::io("inherited socket address", e))?;
+    if local.as_pathname() != Some(path) {
+        return Err(ServeError::args(format!(
+            "inherited socket on {local:?}, expected on {}",
+            path.display()
+        )));
+    }
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|e| ServeError::io(format!("stat inherited socket {}", path.display()), e))?;
+    if !metadata.file_type().is_socket() {
+        return Err(ServeError::args(format!(
+            "inherited path {} is not a socket",
+            path.display()
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(ServeError::args(format!(
+            "inherited socket {} has mode {mode:04o}, expected 0600",
+            path.display()
+        )));
+    }
+    Ok(listener)
+}
+
 /// Serves HTTP on a Unix socket with owner-only permissions.
 #[cfg(unix)]
 pub(super) fn serve_unix(
@@ -128,19 +159,7 @@ pub(super) fn serve_unix(
     read_timeout: Duration,
 ) -> ServeResult<()> {
     let listener = match super::relay::inherited()? {
-        Some(fd) => {
-            let listener = UnixListener::from(fd);
-            let local = listener
-                .local_addr()
-                .map_err(|e| ServeError::io("inherited socket address", e))?;
-            if local.as_pathname() != Some(path) {
-                return Err(ServeError::args(format!(
-                    "inherited socket on {local:?}, expected on {}",
-                    path.display()
-                )));
-            }
-            listener
-        }
+        Some(fd) => adopt_unix(UnixListener::from(fd), path)?,
         None => {
             prepare_socket_path(path)?;
             bind_unix(path)
@@ -204,7 +223,7 @@ pub(super) fn configure_unix_stream(
 }
 
 #[cfg(unix)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, reason = "std has no wrapper for the process umask")]
 fn replace_umask(mask: libc::mode_t) -> libc::mode_t {
     // SAFETY: umask takes and returns a mode by value and retains no references.
     unsafe { libc::umask(mask) }
@@ -221,8 +240,8 @@ fn bind_unix(path: &Path) -> std::io::Result<UnixListener> {
         }
     }
 
-    // The mask is process-wide. Limit it to the single startup bind, before
-    // dispatch starts accepting requests, and restore it even on failure.
+    // The mask is process-wide. Background threads already running at this
+    // point create no files before dispatch. Restore it even if bind fails.
     let _restore = RestoreUmask(replace_umask(0o177));
     UnixListener::bind(path)
 }
@@ -2160,8 +2179,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_bind_is_private_and_restores_umask() -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         // Isolate the process-wide mask from the other tests.
         const CHILD: &str = "SARAGOSSA_TEST_UMASK_CHILD";
         if std::env::var_os(CHILD).is_none() {

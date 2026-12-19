@@ -164,7 +164,7 @@ pub struct ServeSection {
     pub power_temp_c: Option<f64>,
     /// Equivalent of `--power-watts`: average system power cap.
     pub power_watts: Option<f64>,
-    /// Max time to drain the old process after a SIGUSR2 relay.
+    /// Max drain time after a SIGUSR2 relay or a SIGHUP without a profile.
     pub drain_timeout_secs: Option<u64>,
     /// SIGUSR2 relay: `auto` (default), `parallel` or `sequential`.
     pub relay_mode: Option<String>,

@@ -198,15 +198,37 @@ pub(super) fn await_predecessor() -> bool {
     DEFERRED_PRELOAD.load(Ordering::Relaxed)
 }
 
-/// True once the child is ready: this process must accept nothing more.
+/// A hangup or a successful handover stops all listeners.
 pub(super) fn draining() -> bool {
     DRAINING.load(Ordering::Relaxed)
 }
 
-/// Stops accepting work and wakes duty sleeps once the relay successor is ready.
-pub(super) fn begin_drain() {
+/// Stops accepting work and wakes duty sleeps.
+fn begin_drain() {
     DRAINING.store(true, Ordering::Relaxed);
     saragossa::runtime_flags::duty_wake();
+}
+
+/// The main thread returns when the last connection finishes. The signal
+/// thread enforces the same upper bound for a hangup and a relay.
+pub(super) fn drain_and_exit(reason: &str) -> ! {
+    let timeout = CONFIG
+        .get()
+        .expect("invariant: relay configured before signal handlers")
+        .drain;
+    // Publish before logging so observers know we have stopped accepting.
+    begin_drain();
+    let _ = writeln!(
+        io::stderr(),
+        "saragossa serve {reason}, draining (max {}s)",
+        timeout.as_secs()
+    );
+    std::thread::sleep(timeout);
+    let _ = writeln!(
+        io::stderr(),
+        "saragossa serve: drain timeout reached, exiting"
+    );
+    std::process::exit(0);
 }
 
 /// Registers an enhance listener to pass on to the next relay.
@@ -392,7 +414,7 @@ pub(super) fn incoming<S>(
 ) -> impl Iterator<Item = io::Result<S>> {
     std::iter::from_fn(move || loop {
         if DRAINING.load(Ordering::Relaxed) {
-            eprintln!("saragossa serve relay: accept stopped");
+            let _ = writeln!(io::stderr(), "saragossa serve relay: accept stopped");
             return None;
         }
         let mut poll = libc::pollfd {
@@ -425,33 +447,31 @@ pub(super) fn watch(listener: RawFd) {
     super::reload::trap(libc::SIGUSR2);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(250));
-        if !super::reload::take(libc::SIGUSR2) {
+        if !super::reload::take(libc::SIGUSR2) || draining() {
             continue;
         }
         let Some(config) = CONFIG.get() else {
-            eprintln!("saragossa serve relay refused: not configured");
+            let _ = writeln!(
+                io::stderr(),
+                "saragossa serve relay refused: not configured"
+            );
             continue;
         };
         let sequential = config.sequential.unwrap_or_else(over_budget);
         if sequential {
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "saragossa serve sequential relay: the child will wait for this process to exit"
             );
         }
         match hand_over(&config.binary, listener, sequential) {
-            Ok(pid) => {
-                // NOTE: before the log line, which announces that this process
-                // no longer accepts new connections.
-                begin_drain();
-                eprintln!(
-                    "saragossa serve relay: child pid {pid} ready, draining (max {}s)",
-                    config.drain.as_secs()
+            Ok(pid) => drain_and_exit(&format!("relay: child pid {pid} ready")),
+            Err(error) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "saragossa serve relay failed, service kept: {error}"
                 );
-                std::thread::sleep(config.drain);
-                eprintln!("saragossa serve relay: drain timeout reached, exiting");
-                std::process::exit(0);
             }
-            Err(error) => eprintln!("saragossa serve relay failed, service kept: {error}"),
         }
     });
 }

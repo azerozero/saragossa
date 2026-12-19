@@ -216,6 +216,9 @@ jobs:
         run: cargo test --locked --lib --no-default-features --features devtools
       - name: CPU transport tests
         run: cargo test --locked --bin saragossa --no-default-features --features devtools,serve,stt,tts,embed "serve::"
+      - name: Unix signal and relay tests
+        if: runner.os == 'Linux'
+        run: cargo test --locked --test serve_relay --no-default-features --features devtools,serve,stt,tts,embed
 
   msrv:
     needs: [changes]

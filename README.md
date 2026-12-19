@@ -633,10 +633,10 @@ cost over its history nor an RTF below 1.
 and its origin. To keep the Mac usable during inference, `--gpu-share`,
 `--auto-yield`, `--power quiet|auto` (fan-quiet mode) and `--background-model`
 (priority classes) lower the GPU duty cycle without changing output tokens.
-`--idle-unload-secs` frees memory when idle, SIGHUP reloads the hot keys and the
-model list, SIGUSR2 hands the socket to a new binary without downtime. All of
-this is described in [docs/design/configuration.md](docs/design/configuration.md)
-(French).
+`--idle-unload-secs` frees memory when idle. On Unix, SIGHUP reloads the hot
+keys and model list when a profile is configured. Without a profile, it drains
+connections and exits. SIGUSR2 hands the socket to a new binary without
+downtime. See [configuration](docs/design/configuration.md) for details.
 
 ## CPU builds on Linux and Windows
 

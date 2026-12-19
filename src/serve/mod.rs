@@ -39,7 +39,7 @@
 //! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 MiB): body bytes read or
 //!   queued.
 //!
-//! Without a profile, SIGHUP logs a warning and keeps serving. Otherwise it
+//! Without a profile, SIGHUP drains connections and exits. Otherwise it
 //! re-reads the profile (`--profile`/`--config`, `--set` included) and
 //! applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
 //! `serve.max_tok_s`, `serve.gpu_share`, `serve.idle_unload_secs` and the

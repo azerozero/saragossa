@@ -430,7 +430,10 @@ impl ServeState {
             })
             .collect();
         for slot in old {
-            eprintln!(
+            // SIGHUP can disconnect stderr before the engine applies the list.
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
                 "saragossa serve removed model={} loaded={}",
                 slot.id,
                 slot.is_occupied()
