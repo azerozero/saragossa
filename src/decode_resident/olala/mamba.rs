@@ -30,8 +30,8 @@ use crate::metal_backend::{
     at_encoder_stage, commit_and_wait, read_f32_buffer, EncoderEndGuard, EncoderStageHook,
 };
 use crate::metal_backend::{
-    post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers, ScratchLease, ScratchLifetime,
-    ScratchPool, StatefulScan,
+    post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers, ScratchLease, ScratchPool,
+    StatefulScan,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaConfig, OlalaLayerKind};
@@ -658,9 +658,12 @@ pub(super) struct Scratch {
     q: ScratchLease,
     bc: ScratchLease,
     coef: ScratchLease,
+    /// `[rows, H, R, N]` keys for the chunk.
     k: ScratchLease,
+    /// `[rows, H, P]` inputs for the chunk.
     x: ScratchLease,
     inner: ScratchLease,
+    /// `[rows, H, angles]` cumulative angles for the fast per-row kernel.
     angles_t: ScratchLease,
 }
 
@@ -916,7 +919,6 @@ impl OlalaMambaMetal {
         let mut private = |label, rows, width| {
             pool.lease::<f32>(
                 self.executor.device(),
-                ScratchLifetime::Layer,
                 label,
                 MTLResourceOptions::StorageModePrivate,
                 [rows, width],
@@ -931,6 +933,7 @@ impl OlalaMambaMetal {
             k: private("m.k", self.rows, k_len)?,
             x: private("m.x", self.rows, lay.inner())?,
             inner: private("m.inner", self.rows, lay.inner())?,
+            // The kernel still needs a nonempty binding when there are no angles.
             angles_t: private("m.angles", self.rows, (lay.heads * lay.angles).max(1))?,
         })
     }

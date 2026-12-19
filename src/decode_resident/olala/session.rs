@@ -26,7 +26,7 @@ use super::moe::exact_bf16;
 use super::OlalaFast;
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_u32_buffer, MetalLinearWeightBuffers,
-    ScratchLease, ScratchLifetime, MAX_SAMPLER_TOP_K,
+    ScratchLease, MAX_SAMPLER_TOP_K,
 };
 use crate::olala_ref::OlalaReference;
 use crate::{InferError, MemoryGuard, Result};
@@ -365,7 +365,6 @@ impl OlalaSession {
         let mut buffer = |label, width| {
             self.blocks.pool.lease::<u32>(
                 self.blocks.v.executor.device(),
-                ScratchLifetime::Request,
                 label,
                 MTLResourceOptions::StorageModeShared,
                 [1, width],
@@ -523,33 +522,66 @@ impl OlalaSession {
 #[test]
 #[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_scratch_reuse_synthetic() -> Result<()> {
+    use metal::foreign_types::ForeignTypeRef;
+
     let (reference, golden) = crate::olala_ref::tests::mini();
-    let ids = golden.ids("ids");
-    let mut gpu = OlalaSession::with_chunk(
-        &reference,
-        OlalaStateMode::Upstream,
-        &MemoryGuard::disabled(),
-        8,
-        OlalaFast::EXACT,
-    )?;
-    let mut oracle = None;
-    for chunk in [1, 8, 7, 3, 1] {
-        gpu.reset()?;
-        gpu.set_chunk(chunk);
-        gpu.blocks.moe.capture_routes(ids.len());
-        let mut logits = Vec::new();
-        for call in [&ids[..ids.len() - 1], &ids[ids.len() - 1..]] {
-            logits.extend(gpu.logits(call)?.into_iter().map(f32::to_bits));
+    // Cross the 32-row NAX threshold and leave a single-row prefill tail.
+    let ids: Vec<_> = golden.ids("ids").into_iter().cycle().take(35).collect();
+    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::ALL] {
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            33,
+            mode,
+        )?;
+        let ordered = matches!(
+            gpu.blocks.v.kernels.attention,
+            super::Attention::Ordered { .. }
+        );
+        // 2 residuals + 1 mixer output + 8 M (including shared proj and q)
+        // + 3 V-only + 13 MoE + 2 head (last, logits). Only ordered V adds scores.
+        let expected = 29 + ordered as usize;
+        assert_eq!(
+            gpu.blocks.pool.allocations(),
+            expected - 2,
+            "at load: {mode:?}"
+        );
+        {
+            let io = gpu.blocks.residuals()?;
+            let y = gpu.blocks.mixer_output()?;
+            assert_ne!(io[0].as_ptr(), io[1].as_ptr());
+            assert_ne!(io[0].as_ptr(), y.as_ptr());
+            assert_ne!(io[1].as_ptr(), y.as_ptr());
         }
-        let bits = (logits, gpu.blocks.moe.take_routes()?, gpu.snapshot()?);
-        if let Some(expected) = &oracle {
-            assert_eq!(&bits, expected, "chunk {chunk}");
-        } else {
-            oracle = Some(bits);
+        let mut replay = |chunk| -> Result<_> {
+            gpu.reset()?;
+            gpu.set_chunk(chunk);
+            gpu.blocks.moe.capture_routes(ids.len());
+            let mut logits = Vec::new();
+            for call in [&ids[..ids.len() - 1], &ids[ids.len() - 1..]] {
+                logits.extend(gpu.logits(call)?.into_iter().map(f32::to_bits));
+            }
+            assert_eq!(
+                gpu.blocks.pool.allocations(),
+                expected,
+                "{mode:?}, chunk {chunk}"
+            );
+            Ok((logits, gpu.blocks.moe.take_routes()?, gpu.snapshot()?))
+        };
+        let single = replay(1)?;
+        for chunk in [33, 8, 7, 3, 1] {
+            let bits = replay(chunk)?;
+            // ALL changes reduction order with chunk size. Replay the same
+            // shape there, and require cross-chunk identity on exact paths.
+            if mode == OlalaFast::ALL && chunk != 1 {
+                assert_eq!(bits, replay(chunk)?, "{mode:?}, chunk {chunk}");
+            } else {
+                assert_eq!(bits, single, "{mode:?}, chunk {chunk}");
+            }
         }
-        // Two head buffers, two residuals, mixer output, eight M and
-        // four V-only roles (Q and projection shared), thirteen MoE.
-        assert_eq!(gpu.blocks.pool.allocations(), 2 + 2 + 1 + 8 + 4 + 13);
+        gpu.next_token(&ids[..1], None)?;
+        assert_eq!(gpu.blocks.pool.allocations(), expected + 1, "head.index");
     }
     Ok(())
 }

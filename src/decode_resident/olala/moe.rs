@@ -26,8 +26,8 @@ use super::{bind, dispatch, f32_buffer, linear, pipelines, quant, set_value, wei
 #[cfg(test)]
 use crate::metal_backend::read_f32_buffer;
 use crate::metal_backend::{
-    compile_library, pipeline, MetalExecutor, MetalLinearWeightBuffers, ScratchLease,
-    ScratchLifetime, ScratchPool, MOE_COOP_TILE_M,
+    compile_library, pipeline, MetalExecutor, MetalLinearWeightBuffers, ScratchLease, ScratchPool,
+    MOE_COOP_TILE_M,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaConfig};
@@ -1666,7 +1666,6 @@ impl OlalaMoeMetal {
         let mut buffer = |label, width| {
             pool.lease::<u32>(
                 self.executor.device(),
-                ScratchLifetime::Layer,
                 label,
                 MTLResourceOptions::StorageModeShared,
                 [self.rows, width],
@@ -1687,7 +1686,6 @@ impl OlalaMoeMetal {
             partial: buffer("moe.partial", d.top_k * d.latent)?,
             offsets: pool.lease::<u32>(
                 self.executor.device(),
-                ScratchLifetime::Layer,
                 "moe.offsets",
                 MTLResourceOptions::StorageModeShared,
                 [1, self.plan_words],

@@ -245,8 +245,8 @@ use crate::metal_backend::{
 };
 use crate::metal_backend::{
     post_dispatch_barrier, DifferentialOutput, LinearNaxInput, MetalExecutor,
-    MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec, ScratchLease, ScratchLifetime,
-    ScratchPool, TiledAttention,
+    MetalLinearWeightBuffers, OnlineAttention, OnlineAttentionSpec, ScratchLease, ScratchPool,
+    TiledAttention,
 };
 use crate::olala_ref::OlalaReference;
 use crate::qwen_loader::olala::{OlalaAffine, OlalaCheckpoint, OlalaConfig, OlalaLayerKind};
@@ -685,6 +685,8 @@ struct Scratch {
     q: ScratchLease,
     ctx: ScratchLease,
     gated: ScratchLease,
+    /// `[2, kv·d]` raw K/V of the last row, staged while the first row
+    /// still reads `VLayer::prev`.
     last: ScratchLease,
     scores: Option<ScratchLease>,
 }
@@ -960,7 +962,6 @@ fn mixer_rows(
     let mut buffer = |label| {
         pool.lease::<f32>(
             executor.device(),
-            ScratchLifetime::Layer,
             label,
             MTLResourceOptions::StorageModeShared,
             [1, hidden],
@@ -1136,7 +1137,6 @@ impl OlalaAttnMetal {
         let mut private = |label, rows, width| {
             pool.lease::<f32>(
                 self.executor.device(),
-                ScratchLifetime::Layer,
                 label,
                 MTLResourceOptions::StorageModePrivate,
                 [rows, width],

@@ -3,26 +3,15 @@
 use super::*;
 use std::sync::Arc;
 
-/// Last consumer of a temporary in a serial command stream. Request results
-/// survive readback, chunk buffers survive submission, and layer temporaries
-/// may be reused by the next layer in the same ordered encoder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScratchLifetime {
-    Request,
-    Chunk,
-    Layer,
-}
-
 struct Slot<T> {
     bytes: u64,
-    lifetime: ScratchLifetime,
     value: Arc<T>,
 }
 
 /// One pool per session/stream, never shared across concurrent encoders.
 /// A label names a physical role, independent of the current tensor shape.
-/// Only grow between completed submissions. The old allocation is retired
-/// on successful replacement, never on a failed allocation.
+/// A lease never carries contents across a re-lease. Pre-reserving the
+/// largest span keeps one allocation per role and storage mode.
 pub(crate) struct ScratchPool<T = Buffer> {
     slots: HashMap<(&'static str, MTLResourceOptions), Slot<T>>,
     #[cfg(test)]
@@ -54,7 +43,6 @@ impl<T> Default for ScratchPool<T> {
 impl<T> ScratchPool<T> {
     fn acquire(
         &mut self,
-        lifetime: ScratchLifetime,
         label: &'static str,
         storage: MTLResourceOptions,
         bytes: u64,
@@ -65,10 +53,9 @@ impl<T> ScratchPool<T> {
         }
         let key = (label, storage);
         if let Some(slot) = self.slots.get(&key) {
-            if slot.lifetime != lifetime || Arc::strong_count(&slot.value) != 1 {
+            if Arc::strong_count(&slot.value) != 1 {
                 return Err(InferError::Metal(format!(
-                    "conflicting scratch lease: {label} ({:?} -> {lifetime:?})",
-                    slot.lifetime
+                    "conflicting scratch lease: {label}"
                 )));
             }
             if slot.bytes >= bytes {
@@ -80,7 +67,6 @@ impl<T> ScratchPool<T> {
             key,
             Slot {
                 bytes,
-                lifetime,
                 value: Arc::clone(&value),
             },
         );
@@ -103,13 +89,12 @@ impl ScratchPool {
     pub(crate) fn lease<E>(
         &mut self,
         device: &Device,
-        lifetime: ScratchLifetime,
         label: &'static str,
         storage: MTLResourceOptions,
         [rows, width]: [usize; 2],
     ) -> Result<ScratchLease> {
         let bytes = byte_len::<E>(checked_len(rows, width, label)?)?;
-        self.acquire(lifetime, label, storage, bytes, || {
+        self.acquire(label, storage, bytes, || {
             checked_buffer(device, bytes, storage)
         })
     }
@@ -118,7 +103,6 @@ impl ScratchPool {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
-    use ScratchLifetime::*;
 
     const SHARED: MTLResourceOptions = MTLResourceOptions::StorageModeShared;
     const PRIVATE: MTLResourceOptions = MTLResourceOptions::StorageModePrivate;
@@ -126,9 +110,9 @@ mod lease_tests {
     #[test]
     fn ragged_chunks_reuse_capacity_and_retire_smaller_shapes() -> Result<()> {
         let mut pool = ScratchPool::default();
-        let old = Arc::downgrade(&pool.acquire(Chunk, "x", PRIVATE, 16, || Ok(16))?.0);
+        let old = Arc::downgrade(&pool.acquire("x", PRIVATE, 16, || Ok(16))?.0);
         for n in [2048, 2047, 1, 16, 2048] {
-            let x = pool.acquire(Chunk, "x", PRIVATE, n, || Ok(n))?;
+            let x = pool.acquire("x", PRIVATE, n, || Ok(n))?;
             assert_eq!(*x, 2048);
             assert!(old.upgrade().is_none());
         }
@@ -138,24 +122,38 @@ mod lease_tests {
     }
 
     #[test]
+    fn mamba_reuses_the_projection_grown_by_attention() -> Result<()> {
+        let mut pool = ScratchPool::default();
+        let label = "mixer.proj";
+        let old = Arc::downgrade(&pool.acquire(label, PRIVATE, 16, || Ok(()))?.0);
+        let v = pool.acquire(label, PRIVATE, 64, || Ok(()))?;
+        let grown = Arc::downgrade(&v.0);
+        drop(v);
+        let m = pool.acquire(label, PRIVATE, 32, || Ok(()))?;
+        assert!(old.upgrade().is_none());
+        assert!(grown.ptr_eq(&Arc::downgrade(&m.0)));
+        assert_eq!(pool.allocations(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn live_leases_never_alias_even_on_growth() -> Result<()> {
         let mut pool = ScratchPool::default();
-        let result = pool.acquire(Request, "id", SHARED, 4, || Ok(1))?;
+        let result = pool.acquire("id", SHARED, 4, || Ok(1))?;
         for _ in 0..2 {
-            let input = pool.acquire(Chunk, "input", SHARED, 4, || Ok(2))?;
+            let input = pool.acquire("input", SHARED, 4, || Ok(2))?;
             for _ in 0..3 {
-                let layer = pool.acquire(Layer, "y", SHARED, 4, || Ok(3))?;
-                let private = pool.acquire(Layer, "y", PRIVATE, 4, || Ok(4))?;
+                let layer = pool.acquire("y", SHARED, 4, || Ok(3))?;
+                let private = pool.acquire("y", PRIVATE, 4, || Ok(4))?;
                 assert_eq!((*result, *input, *layer, *private), (1, 2, 3, 4));
-                for (life, label) in [(Request, "id"), (Chunk, "input"), (Layer, "y")] {
+                for label in ["id", "input", "y"] {
                     for bytes in [4, 8] {
-                        assert!(pool.acquire(life, label, SHARED, bytes, || Ok(0)).is_err());
+                        assert!(pool.acquire(label, SHARED, bytes, || Ok(0)).is_err());
                     }
                 }
             }
         }
         assert_eq!(pool.allocations(), 4);
-        assert!(pool.acquire(Chunk, "y", SHARED, 4, || Ok(0)).is_err());
         Ok(())
     }
 
@@ -163,12 +161,12 @@ mod lease_tests {
     fn sessions_isolate_identical_roles_and_keep_live_storage() -> Result<()> {
         let mut a = ScratchPool::default();
         let mut b = ScratchPool::default();
-        let x = a.acquire(Layer, "mixer.q", PRIVATE, 128, || Ok(()))?;
-        let y = b.acquire(Layer, "mixer.q", PRIVATE, 128, || Ok(()))?;
+        let x = a.acquire("mixer.q", PRIVATE, 128, || Ok(()))?;
+        let y = b.acquire("mixer.q", PRIVATE, 128, || Ok(()))?;
         assert!(!Arc::ptr_eq(&x.0, &y.0));
         let old = Arc::downgrade(&x.0);
         drop(x);
-        let short = a.acquire(Layer, "mixer.q", PRIVATE, 64, || Ok(()))?;
+        let short = a.acquire("mixer.q", PRIVATE, 64, || Ok(()))?;
         assert!(old.ptr_eq(&Arc::downgrade(&short.0)));
         drop(a);
         assert!(old.upgrade().is_some());
@@ -181,17 +179,15 @@ mod lease_tests {
     fn early_return_releases_leases_and_failed_growth_keeps_capacity() -> Result<()> {
         let mut pool = ScratchPool::default();
         let failed = (|| -> Result<()> {
-            let _x = pool.acquire(Layer, "x", PRIVATE, 16, || Ok(42))?;
-            pool.acquire(Layer, "empty", PRIVATE, 0, || Ok(0))?;
+            let _x = pool.acquire("x", PRIVATE, 16, || Ok(42))?;
+            pool.acquire("empty", PRIVATE, 0, || Ok(0))?;
             Ok(())
         })();
         assert!(failed.is_err());
         assert!(pool
-            .acquire(Layer, "x", PRIVATE, 32, || Err(InferError::Metal(
-                "full".into()
-            )))
+            .acquire("x", PRIVATE, 32, || Err(InferError::Metal("full".into())))
             .is_err());
-        assert_eq!(*pool.acquire(Layer, "x", PRIVATE, 16, || Ok(0))?, 42);
+        assert_eq!(*pool.acquire("x", PRIVATE, 16, || Ok(0))?, 42);
         assert_eq!(pool.allocations(), 1);
         Ok(())
     }

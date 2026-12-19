@@ -85,7 +85,6 @@ fn run(gpu: &mut OlalaMambaMetal, input: &[f32]) -> Result<Vec<f32>> {
     let mut scratch = gpu.scratch(&mut pool)?;
     scratch.inner = pool.lease::<f32>(
         gpu.executor.device(),
-        ScratchLifetime::Layer,
         "scan.readback",
         MTLResourceOptions::StorageModeShared,
         [rows + 3, lay.inner()],
