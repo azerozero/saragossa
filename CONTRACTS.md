@@ -28,13 +28,16 @@ same review. The existing goldens and their tolerances stay frozen.
   K/V guard counts all rows beyond the usable RAM hit, including private
   rows and any DFlash to MTP continuation. Before allocating extension K/V,
   Metal holds the in-place claims and checks the combined cost across layers.
-  Skipping the copy requires one matching view per buffer from offset zero
-  and a claim on enough spare capacity (`src/decoder/kv_rows.rs:277–288`,
-  `src/metal_backend/prefill/resident.rs:201–243`, allocation check at
-  line 744, copy bypass at line 891).
-  A copied layer includes the live prefix and suffix at the destination
-  precision, bounded by the buffer capacity for sliding sinks. Published
-  entries share one disk budget across engines.
+  `KvRows::sole_shared_buffer` requires a single view from offset zero.
+  `prefix_kv_in_place` verifies buffer identity, precision and capacity,
+  then claims the reserve with `InPlaceClaim::try_after`.
+  `qwen_moe_prefill_resident_with_mtp` checks the sum of `extension_kv_bytes`
+  before allocation and skips the prefix copy for claimed buffers. In place,
+  each new K or V value costs 2 bytes for a shared bf16 view or 4 bytes for
+  the f32 write plus 4 for its owned CPU readback. A copied layer includes
+  the live prefix and suffix at the destination precision, bounded by the
+  buffer capacity for sliding sinks. Published entries share one disk budget
+  across engines.
 - **SSD-3 — replay**. For the same greedy request, cross-session and
   post-restart reuse must preserve cold output. Only a compatible snapshot
   may count as a hit. Unavailable resident extension disables MTP and

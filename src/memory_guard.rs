@@ -618,9 +618,10 @@ pub fn prompt_kv_bytes(
         .fold(0_u64, u64::saturating_add)
 }
 
-/// Live K/V bytes for one layer of a resident extension. In-place claims keep
-/// the usual bf16 admission floor for the suffix. A fresh destination must fit
-/// the copied prefix and new rows together, at the actual storage precision.
+/// Live K/V bytes for one layer of a resident extension. A fresh destination
+/// holds the copied prefix and suffix at the storage precision. In place,
+/// bf16 publishes a shared view, while f32 keeps both the newly written
+/// reserve and its owned CPU readback live after the claim is released.
 #[cfg(any(gpu_metal, test))]
 pub(crate) fn extension_kv_bytes(
     suffix: usize,
@@ -628,10 +629,10 @@ pub(crate) fn extension_kv_bytes(
     fresh_rows: Option<usize>,
     bf16_store: bool,
 ) -> u64 {
-    let width = if fresh_rows.is_some() && !bf16_store {
-        4
-    } else {
-        2
+    let width = match (fresh_rows, bf16_store) {
+        (_, true) => size_of::<u16>(),
+        (Some(_), false) => size_of::<f32>(),
+        (None, false) => 2 * size_of::<f32>(),
     };
     prompt_kv_bytes(fresh_rows.unwrap_or(suffix), [(kv_dim, None)], width)
 }
@@ -971,7 +972,9 @@ mod tests {
         let dim = 512;
         let bytes = |fresh, bf16| extension_kv_bytes(300, dim, fresh, bf16);
         assert_eq!(bytes(None, true), 300 * 512 * 4);
-        assert_eq!(bytes(None, false), 300 * 512 * 4);
+        // K and V each have 4 bytes in the reserve and 4 in the readback.
+        assert_eq!(bytes(None, false), 300 * 512 * 2 * (4 + 4));
+        assert_eq!(extension_kv_bytes(usize::MAX, dim, None, false), u64::MAX);
         assert_eq!(bytes(Some(total), true), 65_836 * 512 * 4);
         assert_eq!(bytes(Some(total), false), 65_836 * 512 * 8);
         // A sliding layer only materializes its bounded destination.

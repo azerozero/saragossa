@@ -61,9 +61,11 @@ applies to the full prompt. Before a split, the K/V guard counts all rows
 outside the usable RAM prefix, including the private suffix. For example,
 65,536 resident tokens followed by 300 new ones require 300 rows if the
 prefix stays in place. A cold request requires all 65,836 rows. Metal
-checks the extension again while holding the buffer claims. If a reserve
-is exhausted or busy, a new full-attention buffer needs all 65,836 rows
-at the destination precision while the original is still live. The check
+checks the extension again while holding the buffer claims. An in-place
+bf16 extension shares the new rows. In f32, the guard counts both the
+new rows in the reserve and their CPU readback, 8 bytes per K or V value.
+If the reserve is exhausted or busy, a new full-attention buffer needs all
+65,836 rows at the destination precision while the original is still live. The check
 excludes unused growth reserve, scratch and mirrors. An SSD read also needs
 memory to rebuild its state. AR keeps session-local RAM blocks and can
 extend a shorter block to publish the approved boundary before processing

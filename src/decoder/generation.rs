@@ -3419,10 +3419,10 @@ impl CausalDecoder {
 
     /// Checks the new K/V rows before extending a RAM hit or loading a split
     /// prompt. The process footprint already includes the resident rows. Each
-    /// resident Metal extension checks for additional copies, including those
-    /// from serve's session blocks. In-place reuse needs one matching view per
-    /// buffer from offset zero and a claim on the spare capacity
-    /// (`src/decoder/kv_rows.rs:277–288`, `src/metal_backend/prefill/resident.rs:201–243`).
+    /// resident Metal extension checks the live K/V cost, including extensions
+    /// of serve's session blocks. `KvRows::sole_shared_buffer` requires one view
+    /// from offset zero. `prefix_kv_in_place` verifies the buffers and claims
+    /// their spare capacity before `extension_kv_bytes` counts the new rows.
     ///
     /// # Errors
     /// Rejects an allocation above the remaining memory budget.
@@ -5791,7 +5791,7 @@ impl CausalDecoder {
     /// K/V (bf16 lower bound) exceeds the remaining budget: an explicit
     /// error rather than swap or the process dying in the middle of the prefill.
     /// A shared prefill includes the private suffix. The Metal backend also
-    /// checks the transient K/V when it cannot extend a RAM hit in place.
+    /// checks the storage precision, in-place readback and any prefix copy.
     fn ensure_cold_prefill_kv_fits(&self, tokens: usize) -> Result<()> {
         if let Some(guard) = self.memory_guard.as_ref() {
             guard

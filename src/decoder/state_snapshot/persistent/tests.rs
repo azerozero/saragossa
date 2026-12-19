@@ -1010,7 +1010,10 @@ fn shared_ssd_metal_ram_admission() {
                 .collect::<Vec<_>>();
             assert_eq!(entries, [512, 513, 576]);
             refused(run(&model, 577, kv(65) - 1).err(), kv(65));
-            let (warm, last, reused) = run(&model, 577, kv(65)).unwrap();
+            // The second check covers f32 writes and the owned f32 readback.
+            let in_place = 4 * kv(65);
+            refused(run(&model, 577, in_place - 1).err(), in_place);
+            let (warm, last, reused) = run(&model, 577, in_place).unwrap();
             assert_eq!(reused, 512);
             let cold = model.prefill_prompt_state_uncached(&tokens[..577]).unwrap();
             assert_eq!(warm.layer_kv_for_test(0), cold.cache.layer_kv_for_test(0));
