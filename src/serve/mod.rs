@@ -58,13 +58,10 @@
 //! bodies. `Transfer-Encoding` alone answers 501; with `Content-Length`, or a
 //! repeated or non-numeric `Content-Length`, the ambiguous framing answers 400.
 
-// A hangup can close stderr while the engine is still serving requests.
-// Keep each line together and let a failed write leave the request alone.
 macro_rules! serve_log {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
+    ($($arg:tt)*) => {
+        stderrln!($($arg)*)
+    };
 }
 
 #[cfg(feature = "serve")]

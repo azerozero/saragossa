@@ -577,7 +577,7 @@ impl MetalExecutor {
             && self.qmm2_eligible_weight(&weights.shared_up_proj)
             && self.qmm2_eligible_weight(&weights.shared_down_proj);
         if !eligible && crate::runtime_flags::env_flag("SARAGOSSA_RUST_TRACE_MOE", false) {
-            eprintln!(
+            stderrln!(
                 "MoE shared duo qmm2 eligibility: {}; {}; {}; {}",
                 self.qmm2_eligible_weight_report("router", &weights.router),
                 self.qmm2_eligible_weight_report("shared_gate_proj", &weights.shared_gate_proj),

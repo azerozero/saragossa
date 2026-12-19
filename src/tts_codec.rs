@@ -157,7 +157,7 @@ impl TtsCodec {
             match crate::tts_codec_gpu::CodecGpu::new(&weights, &cfg) {
                 Ok(gpu) => Some(gpu),
                 Err(error) => {
-                    eprintln!("GPU codec unavailable, falling back to CPU: {error}");
+                    stderrln!("GPU codec unavailable, falling back to CPU: {error}");
                     None
                 }
             }

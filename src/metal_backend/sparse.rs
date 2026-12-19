@@ -546,7 +546,7 @@ impl Drop for PoolState {
         // heap is never freed, even when the pool goes away.
         let leaked = self.ledger.take_leaked_heaps();
         if !leaked.is_empty() {
-            eprintln!(
+            stderrln!(
                 "saragossa: sparse K/V pool destroyed, {} heaps kept (lost tiles)",
                 leaked.len()
             );
@@ -948,7 +948,7 @@ impl SparseKvBuffer {
         drop(state);
         self.tiles.clear();
         std::mem::forget(self.buffer.clone());
-        eprintln!("saragossa: sparse K/V buffer leaked ({reason}, {tiles} tiles): never recycled");
+        stderrln!("saragossa: sparse K/V buffer leaked ({reason}, {tiles} tiles): never recycled");
     }
 }
 

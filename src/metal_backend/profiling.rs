@@ -239,6 +239,6 @@ pub(crate) fn trace_dispatch_path(kernel: &str, batch: usize, out_dim: usize, in
         }
     });
     if crate::runtime_flags::trace_dispatch_path_enabled() {
-        eprintln!("[dispatch_path] {kernel} M={batch} N={out_dim} K={in_dim}");
+        stderrln!("[dispatch_path] {kernel} M={batch} N={out_dim} K={in_dim}");
     }
 }

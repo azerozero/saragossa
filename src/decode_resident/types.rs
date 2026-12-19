@@ -215,7 +215,7 @@ impl GpuSectionTimer {
     /// (decode stays the unchanged single-command-buffer resident path).
     pub(crate) fn try_new() -> Option<Self> {
         crate::runtime_flags::gpu_counters_enabled().then_some(())?;
-        eprintln!("gpu sections: active (AR and MTP D2 cycle segmented, CPU timing)");
+        stderrln!("gpu sections: active (AR and MTP D2 cycle segmented, CPU timing)");
         Some(Self::default())
     }
 

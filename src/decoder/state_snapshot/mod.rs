@@ -486,7 +486,7 @@ impl CausalDecoder {
         let sources = match self.snapshot_sources.verified() {
             Ok(sources) => sources,
             Err(error) => {
-                eprintln!("state_snapshot refused: {error}; normal prefill, no write");
+                stderrln!("state_snapshot refused: {error}; normal prefill, no write");
                 return Ok(None);
             }
         };
@@ -582,7 +582,7 @@ impl CausalDecoder {
                         .push_str(&format!(";draft={:?};quant={:?}", draft.info, draft.quant));
                 }
                 Err(error) => {
-                    eprintln!("state_snapshot refused: {error}; normal prefill, no write");
+                    stderrln!("state_snapshot refused: {error}; normal prefill, no write");
                     return Ok(None);
                 }
             }
@@ -617,9 +617,10 @@ impl CausalDecoder {
             Ok(state) => {
                 #[cfg(test)]
                 HITS.set(HITS.get() + 1);
-                eprintln!(
+                stderrln!(
                     "state_snapshot hit mode={} tokens={} (prefill skipped)",
-                    request.key.mode, request.key.tokens
+                    request.key.mode,
+                    request.key.tokens
                 );
                 Some(state)
             }
@@ -627,14 +628,15 @@ impl CausalDecoder {
                 if path == request.root.join("manifest.json")
                     && source.kind() == std::io::ErrorKind::NotFound =>
             {
-                eprintln!(
+                stderrln!(
                     "state_snapshot missing mode={} tokens={}",
-                    request.key.mode, request.key.tokens
+                    request.key.mode,
+                    request.key.tokens
                 );
                 None
             }
             Err(error) => {
-                eprintln!("state_snapshot refused: {error}; normal prefill");
+                stderrln!("state_snapshot refused: {error}; normal prefill");
                 None
             }
         }
@@ -756,7 +758,7 @@ impl CausalDecoder {
             .as_ref()
             != Some(&request.key.position_sha256)
         {
-            eprintln!("state_snapshot refused: positional context differs from the key");
+            stderrln!("state_snapshot refused: positional context differs from the key");
             return;
         }
         let store = persistent::store().filter(|store| request.root.starts_with(&store.root));
@@ -766,7 +768,7 @@ impl CausalDecoder {
                 return;
             }
             let Some(permit) = store.reserve() else {
-                eprintln!("prefix_ssd skipped reason=writer_busy");
+                stderrln!("prefix_ssd skipped reason=writer_busy");
                 return;
             };
             let (disk_bytes, ram_bytes) = staging_estimate(cache, final_state, history, captures);
@@ -774,7 +776,7 @@ impl CausalDecoder {
                 Ok(memory) => reservation = Some(memory),
                 Err(error) => {
                     store.refuse(request, &error.to_string());
-                    eprintln!("prefix_ssd skipped before_copy: {error}");
+                    stderrln!("prefix_ssd skipped before_copy: {error}");
                     return;
                 }
             }
@@ -837,9 +839,10 @@ impl CausalDecoder {
                 );
             }
             writer.publish(&manifest)?;
-            eprintln!(
+            stderrln!(
                 "state_snapshot written mode={} tokens={}",
-                request.key.mode, cache.position
+                request.key.mode,
+                cache.position
             );
             Ok(())
         })();
@@ -847,7 +850,7 @@ impl CausalDecoder {
             if let Some(store) = store {
                 store.refuse(request, &error.to_string());
             }
-            eprintln!("state_snapshot refused: {error}; no write");
+            stderrln!("state_snapshot refused: {error}; no write");
         }
     }
 }

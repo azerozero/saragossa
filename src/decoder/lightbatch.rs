@@ -91,7 +91,7 @@ fn report_expert_stats() {
         return;
     };
     if stats.samples == 0 {
-        eprintln!(
+        stderrln!(
             "lightbatch expert_stats: no samples (MoE duo step not exercised — \
              check SARAGOSSA_RUST_LIGHTBATCH_MOE2 and duo mode)"
         );
@@ -99,7 +99,7 @@ fn report_expert_stats() {
     }
     let mean = stats.sum_distinct as f64 / stats.samples as f64;
     let top_k = stats.top_k as f64;
-    eprintln!(
+    stderrln!(
         "lightbatch expert_stats: steps={} moe_layers={} top_k={} n2_mean={:.2} \
          (distinct/layer, bounds [{}..{}]) overlap_mean={:.2} \
          ideal_dedup_routed_traffic={:.3}x (vs 2x current per-stream)",
@@ -120,7 +120,7 @@ fn report_expert_stats() {
         .map(|(n, count)| format!("{n}:{count}"))
         .collect::<Vec<_>>()
         .join(" ");
-    eprintln!("lightbatch expert_stats n2 histogram: {histogram}");
+    stderrln!("lightbatch expert_stats n2 histogram: {histogram}");
     let per_layer = stats
         .per_layer
         .iter()
@@ -135,7 +135,7 @@ fn report_expert_stats() {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    eprintln!("lightbatch expert_stats per layer: {per_layer}");
+    stderrln!("lightbatch expert_stats per layer: {per_layer}");
 }
 
 /// Profile of a light-batch run: one sample per encoded decode step.
@@ -392,7 +392,7 @@ impl CausalDecoder {
         let _ = multi;
         #[cfg(gpu_metal)]
         if trace_lightbatch_enabled() {
-            eprintln!(
+            stderrln!(
                 "lightbatch: mode={} (flux={})",
                 if duo_ok {
                     "duo-qmm2"

@@ -684,7 +684,7 @@ impl CausalDecoder {
                 .map(|&i| format!("{i}:{:.6}", row[i]))
                 .collect::<Vec<_>>()
                 .join(" ");
-            eprintln!("oracle_logit_topk pos={position} {top}");
+            stderrln!("oracle_logit_topk pos={position} {top}");
         }
         drop(final_normed);
         *cache_position += 1;

@@ -334,7 +334,7 @@ impl DecodeResidentState {
         if crate::runtime_flags::trace_lightbatch_enabled() {
             static TRACED: OnceLock<()> = OnceLock::new();
             TRACED.get_or_init(|| {
-                eprintln!(
+                stderrln!(
                     "lightbatch: tail MoE {}",
                     if moe_duo {
                         "duo (router+shared qmm2)"

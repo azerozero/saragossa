@@ -447,7 +447,7 @@ fn legacy_alias(name: &str) -> Option<String> {
 /// per name, to avoid polluting a decode loop.
 fn warn_legacy_env_once(legacy: &str, canonical: &str) {
     if claim_legacy_warning(legacy) {
-        eprintln!(
+        stderrln!(
             "saragossa: {legacy} is deprecated, use {canonical} (the fallback will be removed)"
         );
     }
@@ -820,7 +820,7 @@ pub(super) fn mtp_history_policy() -> MtpHistoryPolicy {
                 // for the operator. We warn, without panicking: this flag is read at
                 // startup of a measurement binary, not in a hot loop.
                 other => {
-                    eprintln!(
+                    stderrln!(
                         "SARAGOSSA_RUST_MTP_HISTORY: valeur inconnue {other:?} \
                          (attendu committed|full|cycle|reset) — repli sur committed"
                     );
@@ -1907,7 +1907,7 @@ pub(crate) fn verify_skip(part: &str) -> bool {
                     })
                     .unwrap_or_default();
                 if !parts.is_empty() {
-                    eprintln!(
+                    stderrln!(
                         "SARAGOSSA_RUST_VERIFY_SKIP={parts:?}: ablation active, outputs are wrong"
                     );
                 }
@@ -3484,7 +3484,7 @@ pub(crate) fn kv_quant_format() -> crate::decode_resident::KvFormat {
             return crate::decode_resident::KvFormat::Bf16;
         };
         parse_kv_quant(&value).unwrap_or_else(|| {
-            eprintln!(
+            stderrln!(
                 "saragossa: SARAGOSSA_RUST_KV_QUANT={value:?} unknown (bf16|8|k8v4|4), using bf16 KV"
             );
             crate::decode_resident::KvFormat::Bf16
@@ -3815,7 +3815,7 @@ pub(super) fn print_layer_profile(
     let Some(tail) = tail else {
         return;
     };
-    eprintln!(
+    stderrln!(
         "profile_layer norm_us={} attention_us={} tail_us={} total_us={}",
         norm.as_micros(),
         attention.as_micros(),

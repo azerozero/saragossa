@@ -142,7 +142,7 @@ pub(super) fn validate_headers(
         // An unused tower must neither block text nor repeat the diagnostic.
         static WARNING: std::sync::Once = std::sync::Once::new();
         WARNING.call_once(|| {
-            eprintln!("warning: VISION=0, vision tower ignored: {error}");
+            stderrln!("warning: VISION=0, vision tower ignored: {error}");
         });
     }
     Ok(())

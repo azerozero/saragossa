@@ -81,7 +81,7 @@ impl Source {
             content_sha256,
         };
         source.verify()?;
-        eprintln!(
+        stderrln!(
             "state_snapshot hash_ms={:.3} bytes={}",
             started.elapsed().as_secs_f64() * 1000.0,
             source.stamp.bytes
