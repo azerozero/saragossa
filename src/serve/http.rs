@@ -682,7 +682,7 @@ pub(super) fn handle_batch<S: Write>(state: &mut ServeState, jobs: &mut [(&mut S
     for (index, outcome) in slots.into_iter().zip(outcomes) {
         if let Err(error) = outcome {
             let (stream, request) = &mut jobs[index];
-            eprintln!("saragossa serve request error: {error}");
+            serve_log!("saragossa serve request error: {error}");
             let _ = send_failure(*stream, &error, is_anthropic_route(request.route()));
         }
     }
@@ -691,7 +691,7 @@ pub(super) fn handle_batch<S: Write>(state: &mut ServeState, jobs: &mut [(&mut S
     for index in solo {
         let (stream, request) = &mut jobs[index];
         if let Err(error) = handle_job(*stream, state, request) {
-            eprintln!("saragossa serve request error: {error}");
+            serve_log!("saragossa serve request error: {error}");
         }
     }
 }
@@ -846,7 +846,7 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
         let completion = match result {
             Ok(completion) => completion,
             Err(error) if self.started => {
-                eprintln!("saragossa serve stream interrompu: {error}");
+                serve_log!("saragossa serve stream interrompu: {error}");
                 if let Some(error) = thermal_pause_error(&error) {
                     // Headers already went out: a disconnected client must not
                     // make the caller append a second HTTP response.

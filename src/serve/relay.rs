@@ -11,7 +11,7 @@
 //! latest after `serve.drain_timeout_secs` (30 s, like `read_timeout_secs`):
 //! a longer stream is cut. A child that does not report ready within 10 min is
 //! stopped. If the child exits before being ready, the parent carries on and
-//! logs it.
+//! logs it. A shutdown hangup cancels a child that has yet to report ready.
 //!
 //! The enhance listeners follow in the same variable (`7,h2=9,wt=10`).
 //! HTTP/2: the parent stops accepting, sends GOAWAY on its connections and
@@ -33,7 +33,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -52,6 +52,9 @@ const DEFAULT_DRAIN_SECS: u64 = 30;
 const READY_TIMEOUT: Duration = Duration::from_secs(600);
 
 static DRAINING: AtomicBool = AtomicBool::new(false);
+/// Serializes spawn and the ready decision with shutdown. Never hold this
+/// lock while waiting for the child's ready byte.
+static PENDING_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 static CONFIG: OnceLock<Config> = OnceLock::new();
 /// Enhance listeners to pass on in addition to the main listener.
 static SHARED: Mutex<Vec<(&'static str, RawFd)>> = Mutex::new(Vec::new());
@@ -205,7 +208,19 @@ pub(super) fn draining() -> bool {
 
 /// Stops accepting work and wakes duty sleeps.
 fn begin_drain() {
+    let mut pending = lock(&PENDING_CHILD);
+    if let Some(mut child) = pending.take() {
+        // The last connection can let main exit as soon as DRAINING is set.
+        // Reap the pending child first so it cannot keep the listener alive.
+        if let Err(error) = child.kill().and_then(|()| child.wait()) {
+            serve_log!(
+                "saragossa serve: could not stop relay child {}: {error}",
+                child.id()
+            );
+        }
+    }
     DRAINING.store(true, Ordering::Relaxed);
+    drop(pending);
     saragossa::runtime_flags::duty_wake();
 }
 
@@ -465,7 +480,8 @@ pub(super) fn watch(listener: RawFd) {
             );
         }
         match hand_over(&config.binary, listener, sequential) {
-            Ok(pid) => drain_and_exit(&format!("relay: child pid {pid} ready")),
+            Ok(Some(pid)) => drain_and_exit(&format!("relay: child pid {pid} ready")),
+            Ok(None) => return,
             Err(error) => {
                 let _ = writeln!(
                     io::stderr(),
@@ -499,9 +515,9 @@ fn without_api_key(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::f
     kept
 }
 
-/// Starts the child and waits for its "ready" byte; returns its pid.
+/// Returns the ready child's pid, or None if a hangup cancelled the relay.
 #[allow(unsafe_code)]
-fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult<u32> {
+fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult<Option<u32>> {
     let io_error = |context: &'static str| move |e| ServeError::io(context, e);
     let (mut parent_end, child_end) = UnixStream::pair().map_err(io_error("relay pair"))?;
     let ready = child_end.as_raw_fd();
@@ -532,15 +548,31 @@ fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult
             Ok(())
         });
     }
-    let mut child = command.spawn().map_err(io_error("relay binary launch"))?;
-    // Without the parent's copy, the child's exit reads as an end of stream.
-    drop(child_end);
     parent_end
         .set_read_timeout(Some(READY_TIMEOUT))
         .map_err(io_error("ready signal timeout"))?;
+    {
+        let mut pending = lock(&PENDING_CHILD);
+        if draining() || super::reload::hangup_pending() {
+            return Ok(None);
+        }
+        *pending = Some(command.spawn().map_err(io_error("relay binary launch"))?);
+    }
+    // Without the parent's copy, the child's exit reads as an end of stream.
+    drop(child_end);
     let mut byte = [0u8; 1];
-    match parent_end.read(&mut byte) {
-        Ok(1) => Ok(child.id()),
+    let outcome = parent_end.read(&mut byte);
+    let mut pending = lock(&PENDING_CHILD);
+    if super::reload::hangup_pending() {
+        // The hangup thread owns cancellation, even if the byte arrived
+        // between signal delivery and the next poll of the signal flags.
+        return Ok(None);
+    }
+    let Some(mut child) = pending.take() else {
+        return Ok(None);
+    };
+    match outcome {
+        Ok(1) => Ok(Some(child.id())),
         outcome => {
             // NOTE: the child is not ready; it is stopped if it is still alive.
             let _ = child.kill();

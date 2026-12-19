@@ -39,7 +39,8 @@
 //! - `SARAGOSSA_SERVE_MAX_INFLIGHT_BYTES` (256 MiB): body bytes read or
 //!   queued.
 //!
-//! Without a profile, SIGHUP drains connections and exits. Otherwise it
+//! An inherited SIG_IGN for SIGHUP is preserved. When handled, SIGHUP
+//! drains connections and exits without a profile. Otherwise it
 //! re-reads the profile (`--profile`/`--config`, `--set` included) and
 //! applies only `serve.read_timeout_secs`, `serve.max_tokens_cap`,
 //! `serve.max_tok_s`, `serve.gpu_share`, `serve.idle_unload_secs` and the
@@ -56,6 +57,15 @@
 //! Outside duplex denoising (`enhance`), the parser accepts `Content-Length`
 //! bodies. `Transfer-Encoding` alone answers 501; with `Content-Length`, or a
 //! repeated or non-numeric `Content-Length`, the ambiguous framing answers 400.
+
+// A hangup can close stderr while the engine is still serving requests.
+// Keep each line together and let a failed write leave the request alone.
+macro_rules! serve_log {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
 
 #[cfg(feature = "serve")]
 mod anthropic;

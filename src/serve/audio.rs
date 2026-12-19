@@ -345,7 +345,7 @@ impl AudioState {
         // The Metal executor lives with the model: `ForwardRuntime::metal`
         // borrows it on each transcription.
         let loaded = self.shared.get_or_load("stt", &path, || {
-            eprintln!("saragossa serve loading STT model path={}", path.display());
+            serve_log!("saragossa serve loading STT model path={}", path.display());
             AudioModel::load(WhisperModel::from_model_dir(&path)?, backend)
         })?;
         self.stt.model = Some(Arc::clone(&loaded));
@@ -378,7 +378,7 @@ impl AudioState {
                 }
                 let backend = self.backend;
                 let loaded = self.shared.get_or_load("diar", &path, || {
-                    eprintln!(
+                    serve_log!(
                         "saragossa serve loading diarization model path={}",
                         path.display()
                     );
@@ -414,7 +414,7 @@ impl AudioState {
             )));
         }
         let model = self.shared.get_or_load("tts", &path, || {
-            eprintln!("saragossa serve loading TTS model path={}", path.display());
+            serve_log!("saragossa serve loading TTS model path={}", path.display());
             Ok(TtsModel::load_local(&path)?)
         })?;
         self.tts.model = Some(Arc::clone(&model));
@@ -457,7 +457,7 @@ impl SpeechSynthesis for AudioState {
                 // of a previous request. An invalid default remains an error.
                 model.with_request_voice(None, seed, || ())?;
                 self.tts.voice = None;
-                eprintln!("saragossa serve TTS: {cause} ; falling back to serena");
+                serve_log!("saragossa serve TTS: {cause} ; falling back to serena");
                 Ok(Some(requested.to_owned()))
             }
         }
@@ -820,7 +820,7 @@ fn send_speech_stream<S: Write>(
     if let Err(error) = result {
         // A response may have started, even if writing the headers failed.
         // Closing without a terminal chunk signals truncation; no second HTTP response.
-        eprintln!("saragossa serve audio stream interrompu: {error}");
+        serve_log!("saragossa serve audio stream interrompu: {error}");
     }
     Ok(())
 }

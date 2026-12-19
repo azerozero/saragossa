@@ -1,4 +1,4 @@
-//! SIGHUP drains an unconfigured server or reloads a profile's hot keys and model list.
+//! Unless ignored at launch, SIGHUP drains an unconfigured server or reloads a profile.
 //!
 //! Hot: `serve.read_timeout_secs` (new connections), `serve.max_tokens_cap`
 //! (next request), `serve.idle_unload_secs` (next idle wait of the engine),
@@ -16,6 +16,8 @@
 //! The CLI keeps its priority: the options are parsed again with the new profile.
 
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -269,6 +271,17 @@ fn reload(
 static RAISED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
+static DRAIN_ON_HANGUP: AtomicBool = AtomicBool::new(false);
+
+/// A shutdown request stays latched so the relay can see it even before
+/// the signal thread wakes up. Profile reloads still consume their bit.
+#[cfg(unix)]
+pub(super) fn hangup_pending() -> bool {
+    DRAIN_ON_HANGUP.load(Ordering::Relaxed)
+        && RAISED.load(Ordering::Relaxed) & (1 << libc::SIGHUP) != 0
+}
+
+#[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
     // NOTE: a lock-free atomic RMW, the handler's only operation.
     RAISED.fetch_or(1 << signal, Ordering::Relaxed);
@@ -293,23 +306,44 @@ pub(super) fn take(signal: libc::c_int) -> bool {
     RAISED.fetch_and(!(1 << signal), Ordering::Relaxed) & (1 << signal) != 0
 }
 
+/// Query before installing a handler so even a concurrent hangup stays
+/// ignored when the launcher (for example, nohup) requested SIG_IGN.
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "query the inherited Unix signal disposition")]
+fn ignores_sighup() -> bool {
+    let mut previous = std::mem::MaybeUninit::uninit();
+    // SAFETY: a null action leaves SIGHUP unchanged. On success sigaction
+    // has initialized the correctly sized and aligned output buffer.
+    unsafe {
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), previous.as_mut_ptr()) == 0
+            && previous.assume_init().sa_sigaction == libc::SIG_IGN
+    }
+}
+
 /// A hangup can leave stderr attached to a dead terminal. Log best-effort
 /// so a failed write cannot stop the watcher or interrupt shutdown.
 #[cfg(unix)]
 pub(super) fn watch(source: Option<String>, sets: Vec<String>, cli: Vec<String>, profile: Profile) {
     use std::io::{stderr, Write};
 
+    if ignores_sighup() {
+        return;
+    }
+    DRAIN_ON_HANGUP.store(source.is_none(), Ordering::Relaxed);
     trap(libc::SIGHUP);
     std::thread::spawn(move || {
         let mut current = profile;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            let Some(source) = source.as_deref() else {
+                if hangup_pending() {
+                    super::relay::drain_and_exit("SIGHUP without a profile");
+                }
+                continue;
+            };
             if !take(libc::SIGHUP) {
                 continue;
             }
-            let Some(source) = source.as_deref() else {
-                super::relay::drain_and_exit("SIGHUP without a profile");
-            };
             let Some(models) = effective_models() else {
                 let _ = writeln!(
                     stderr(),

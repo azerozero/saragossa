@@ -350,7 +350,7 @@ impl<'a> StreamingTextDetokenizer<'a> {
 impl Drop for StreamingTextDetokenizer<'_> {
     fn drop(&mut self) {
         if self.degraded {
-            eprintln!(
+            serve_log!(
                 "saragossa serve detokenizer fallback_decodes={} generated_tokens={}",
                 self.fallback_decodes,
                 self.generated.len()

@@ -211,7 +211,7 @@ impl<S: ServeStream> Dispatcher<S> {
     fn dispatch(&self, mut stream: S) {
         if let Err(error) = stream.configure(super::reload::read_timeout(self.limits.read_timeout))
         {
-            eprintln!("saragossa serve request error: {error}");
+            serve_log!("saragossa serve request error: {error}");
             return;
         }
         let Some(slot) = Reservation::acquire(&self.connections, 1, self.limits.max_connections)
@@ -237,12 +237,12 @@ impl<S: ServeStream> Dispatcher<S> {
                 // panic costs only this connection.
                 let _slot = slot;
                 if let Err(error) = connection.handle(stream) {
-                    eprintln!("saragossa serve request error: {error}");
+                    serve_log!("saragossa serve request error: {error}");
                 }
             });
         // NOTE: a spawn failure drops the closure, hence the slot and the socket.
         if let Err(error) = spawned {
-            eprintln!("saragossa serve request error: connection thread: {error}");
+            serve_log!("saragossa serve request error: connection thread: {error}");
         }
     }
 }
@@ -315,7 +315,7 @@ where
         if let Err(error) = state.preload() {
             // NOTE: the parent is gone; refusing to serve would cut the
             // service, requests then reload on demand.
-            eprintln!("saragossa serve relay: deferred preload failed: {error}");
+            serve_log!("saragossa serve relay: deferred preload failed: {error}");
         }
     }
     if engines == 1 {
@@ -331,7 +331,7 @@ where
                 )
             })
             .collect::<ServeResult<Vec<_>>>()?;
-        eprintln!("saragossa serve engines={engines} (shared weights)");
+        serve_log!("saragossa serve engines={engines} (shared weights)");
         run_engine(&*queue, state, max_streams);
         // Queue closed: the other engines finish their current job.
         for worker in workers {
@@ -451,7 +451,7 @@ fn spawn_lanes_with<S: ServeStream>(
         )?);
         *slot = Some(tx);
         engine += 1;
-        eprintln!("saragossa serve dedicated {name} lane");
+        serve_log!("saragossa serve dedicated {name} lane");
     }
     Ok((lanes, workers))
 }
@@ -474,7 +474,7 @@ fn spawn_engine<S: ServeStream>(
                 run_engine(&queue, &mut state, 1);
             }));
             if outcome.is_err() {
-                eprintln!("saragossa serve {name} panic outside a request, stopping");
+                serve_log!("saragossa serve {name} panic outside a request, stopping");
                 std::process::exit(101);
             }
         })
@@ -569,7 +569,7 @@ fn spawn_enhance_reaper(front: std::sync::Weak<Front>) -> ServeResult<thread::Jo
             while let Some(front) = front.upgrade() {
                 let secs = super::reload::idle_unload_secs();
                 if front.enhance.unload_idle(secs, Instant::now) {
-                    eprintln!("saragossa serve unloaded enhance idle_secs={secs}");
+                    serve_log!("saragossa serve unloaded enhance idle_secs={secs}");
                 }
                 drop(front);
                 thread::sleep(Duration::from_millis(250));
@@ -850,10 +850,10 @@ fn guarded(state: &mut ServeState, work: impl FnOnce(&mut ServeState)) -> bool {
     // on the others, with locks possibly poisoned; we do not reuse them,
     // the process stops (the supervisor restarts it).
     if state.engines() > 1 {
-        eprintln!("saragossa serve panic of a shared-weights engine, stopping");
+        serve_log!("saragossa serve panic of a shared-weights engine, stopping");
         std::process::exit(101);
     }
-    eprintln!("saragossa serve engine panic contained, models invalidated");
+    serve_log!("saragossa serve engine panic contained, models invalidated");
     // A Drop that itself panics must not kill the engine.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.invalidate_models()));
     false
@@ -881,7 +881,7 @@ fn run_job<S: ServeStream>(job: Job<S>, state: &mut ServeState) {
     let mut sent = Sent::new(&mut stream);
     let ok = guarded(state, |state| {
         if let Err(error) = handle_job(&mut sent, state, &request) {
-            eprintln!("saragossa serve request error: {error}");
+            serve_log!("saragossa serve request error: {error}");
         }
     });
     // The STT turn moves on to the next chunk, served or not.

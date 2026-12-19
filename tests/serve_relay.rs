@@ -10,16 +10,41 @@ use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::{Child, Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// Starts `serve` over TCP; returns the process, the port and its stderr lines.
-fn serve(extra: &[&str]) -> (Child, u16, mpsc::Receiver<String>) {
-    let (child, port, _, rx) = spawn_serve(extra, false, Vec::new());
-    (child, port, rx)
+fn serve(extra: &[&str]) -> (Server, u16, mpsc::Receiver<String>) {
+    let (server, port, _, rx) = spawn_serve(extra, false, Vec::new());
+    (server, port, rx)
+}
+
+fn server_command(sighup: libc::sighandler_t) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saragossa"));
+    command
+        .env_remove("SARAGOSSA_CONFIG")
+        .env_remove("SARAGOSSA_API_KEY")
+        .env_remove("SARAGOSSA_LISTEN_FDS")
+        .env_remove("SARAGOSSA_RELAY_READY_FD")
+        .env_remove("SARAGOSSA_RELAY_SEQUENTIAL")
+        // A relay child must never hold cargo's output open.
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: only the forked child changes its disposition before exec.
+    // signal is async-signal-safe and the disposition is SIG_DFL or SIG_IGN.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::signal(libc::SIGHUP, sighup) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
 }
 
 /// Starts `serve` on sockets bound by the test and passed as a relay would
@@ -31,17 +56,17 @@ fn spawn_serve(
     extra: &[&str],
     enhance: bool,
     stray: Vec<std::os::fd::OwnedFd>,
-) -> (Child, u16, Option<u16>, mpsc::Receiver<String>) {
+) -> (Server, u16, Option<u16>, mpsc::Receiver<String>) {
     let bind = || std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
     let main = bind();
     let port = main.local_addr().expect("address").port();
     let mut listen = main.as_raw_fd().to_string();
     let mut owned: Vec<OwnedFd> = vec![main.into()];
-    let mut command = Command::new(env!("CARGO_BIN_EXE_saragossa"));
+    let mut command = server_command(libc::SIG_DFL);
     let mut h2_port = None;
     if enhance {
         let h2 = bind();
-        let addr = h2.local_addr().expect("adresse h2");
+        let addr = h2.local_addr().expect("h2 address");
         h2_port = Some(addr.port());
         command.env("SARAGOSSA_ENHANCE_H2_ADDR", addr.to_string());
         listen.push_str(&format!(",h2={}", h2.as_raw_fd()));
@@ -49,7 +74,7 @@ fn spawn_serve(
         #[cfg(feature = "webtransport")]
         {
             let wt = std::net::UdpSocket::bind("127.0.0.1:0").expect("socket wt");
-            let addr = wt.local_addr().expect("adresse wt");
+            let addr = wt.local_addr().expect("WebTransport address");
             command.env("SARAGOSSA_ENHANCE_WEBTRANSPORT_ADDR", addr.to_string());
             listen.push_str(&format!(",wt={}", wt.as_raw_fd()));
             owned.push(wt.into());
@@ -60,15 +85,10 @@ fn spawn_serve(
         .args(["serve", "--port", &port.to_string(), "--api-key", "k"])
         .args(["--model", "t=/nonexistent", "--backend", "cpu"])
         .args(["--set", "serve.drain_timeout_secs=60"])
-        .args(extra)
-        .env_remove("SARAGOSSA_CONFIG")
-        // NOTE: otherwise a relay child orphaned after a failure would keep
-        // cargo's output open, and the test would never finish.
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = spawn_inherited(command, listen, owned);
+        .args(extra);
+    let mut server = spawn_inherited(command, listen, owned);
     let (lines, rx) = mpsc::channel();
-    let stderr = child.stderr.take().expect("stderr");
+    let stderr = server.0.stderr.take().expect("stderr");
     thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             eprintln!("[serve] {line}");
@@ -79,16 +99,15 @@ fn spawn_serve(
     while !health(port) {
         assert!(Instant::now() < deadline, "serve is not answering");
         assert!(
-            child.try_wait().expect("try_wait").is_none(),
+            server.0.try_wait().expect("try_wait").is_none(),
             "serve exited at startup"
         );
         thread::sleep(Duration::from_millis(50));
     }
-    (child, port, h2_port, rx)
+    (server, port, h2_port, rx)
 }
 
-fn spawn_inherited(mut command: Command, listen: String, owned: Vec<OwnedFd>) -> Child {
-    use std::os::unix::process::CommandExt;
+fn spawn_inherited(mut command: Command, listen: String, owned: Vec<OwnedFd>) -> Server {
     let fds: Vec<i32> = owned.iter().map(AsRawFd::as_raw_fd).collect();
     command.env("SARAGOSSA_LISTEN_FDS", listen);
     // SAFETY: between fork and exec only `fcntl` (async-signal-safe) clears
@@ -104,7 +123,7 @@ fn spawn_inherited(mut command: Command, listen: String, owned: Vec<OwnedFd>) ->
         });
     }
     // The test drops its copies after spawn. Only serve keeps the sockets.
-    command.spawn().expect("spawn")
+    Server(command.spawn().expect("spawn"))
 }
 
 fn health(port: u16) -> bool {
@@ -112,25 +131,49 @@ fn health(port: u16) -> bool {
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    get_ok(stream, "/health")
+    get_status(stream, "/health") == Some(200)
 }
 
-fn unix_get_ok(socket: &std::path::Path, route: &str) -> bool {
-    let Ok(stream) = UnixStream::connect(socket) else {
-        return false;
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
-    get_ok(stream, route)
+fn wait_unix_status(socket: &std::path::Path, route: &str, expected: u16) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "expected HTTP {expected} for {route}");
+        if let Ok(stream) = UnixStream::connect(socket) {
+            stream
+                .set_read_timeout(Some(remaining.min(Duration::from_secs(5))))
+                .expect("read timeout");
+            if get_status(stream, route) == Some(expected) {
+                return;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
-fn get_ok(mut stream: impl Read + Write, route: &str) -> bool {
+fn get_status(mut stream: impl Read + Write, route: &str) -> Option<u16> {
     let mut reply = String::new();
-    write!(stream, "GET {route} HTTP/1.1\r\nHost: x\r\n\r\n")
-        .and_then(|()| stream.read_to_string(&mut reply))
-        .is_ok()
-        && reply.starts_with("HTTP/1.1 200")
+    write!(stream, "GET {route} HTTP/1.1\r\nHost: x\r\n\r\n").ok()?;
+    stream.read_to_string(&mut reply).ok()?;
+    reply
+        .strip_prefix("HTTP/1.1 ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn wait_refused(port: u16) {
+    let addr = ([127, 0, 0, 1], port).into();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => return,
+            Err(error) => panic!("unexpected connect error: {error}"),
+            Ok(_) => assert!(Instant::now() < deadline, "listener still open after drain"),
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn signal(name: &str, pid: u32) {
@@ -161,14 +204,6 @@ fn parse_child_pid(line: &str) -> Option<u32> {
         .nth(1)
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|pid| pid.parse().ok())
-}
-
-fn wait_exit(child: &mut Child, within: Duration) {
-    let deadline = Instant::now() + within;
-    while child.try_wait().expect("try_wait").is_none() {
-        assert!(Instant::now() < deadline, "the old process does not exit");
-        thread::sleep(Duration::from_millis(50));
-    }
 }
 
 /// Waits until `counter` exceeds `beyond`: requests have completed since.
@@ -205,6 +240,23 @@ fn health_clients(
 }
 
 struct Server(Child);
+
+impl Server {
+    fn wait_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.0.try_wait().expect("server exit status") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server did not exit within 10 seconds"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -214,8 +266,7 @@ impl Drop for Server {
 
 #[test]
 fn sighup_without_profile_drains_then_exits() {
-    let (child, port, rx) = serve(&[]);
-    let mut server = Server(child);
+    let (mut server, port, rx) = serve(&[]);
     let mut pending = TcpStream::connect(("127.0.0.1", port)).expect("connection");
     pending
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -227,26 +278,85 @@ fn sighup_without_profile_drains_then_exits() {
     assert!(health(port));
     signal("-HUP", server.0.id());
     wait_line(&rx, "accept stopped");
+    // The listener must close while the accepted request is still in flight.
+    wait_refused(port);
     pending.write_all(b"\r\n").expect("complete request");
     let mut reply = String::new();
     pending
         .read_to_string(&mut reply)
         .expect("drained response");
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    wait_exit(&mut server.0, Duration::from_secs(10));
-    assert!(server.0.wait().expect("exit status").success());
+    assert!(server.wait_exit().success());
 }
 
 #[test]
 fn sighup_without_profile_bounds_the_drain() {
-    let (child, port, rx) = serve(&["--set", "serve.drain_timeout_secs=1"]);
-    let mut server = Server(child);
+    let (mut server, port, rx) = serve(&["--set", "serve.drain_timeout_secs=1"]);
     let _idle = TcpStream::connect(("127.0.0.1", port)).expect("idle connection");
     assert!(health(port));
     signal("-HUP", server.0.id());
-    wait_exit(&mut server.0, Duration::from_secs(10));
+    assert!(server.wait_exit().success());
     wait_line(&rx, "drain timeout reached");
-    assert!(server.0.wait().expect("exit status").success());
+}
+
+#[test]
+fn sighup_ignored_at_exec_keeps_serving_without_a_profile() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let socket = dir.path().join("serve.sock");
+    let mut server = Server(
+        server_command(libc::SIG_IGN)
+            .args([
+                "serve",
+                "--backend",
+                "cpu",
+                "--model",
+                "t=/nonexistent",
+                "--socket",
+            ])
+            .arg(&socket)
+            .spawn()
+            .expect("spawn with SIGHUP ignored"),
+    );
+    wait_unix_status(&socket, "/health", 200);
+    signal("-HUP", server.0.id());
+    // Keep checking health across several 250 ms signal polling intervals.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        assert!(server.0.try_wait().expect("exit status").is_none());
+        let stream = UnixStream::connect(&socket).expect("still accepting after SIGHUP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        assert_eq!(get_status(stream, "/health"), Some(200));
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn sighup_cancels_a_relay_before_the_child_is_ready() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let binary = dir.path().join("pending");
+    // Keep the inherited listener open without sending the ready byte.
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\necho \"pending child pid $$\" >&2\nexec sleep 20\n",
+    )
+    .expect("write upgrade binary");
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+        .expect("make upgrade binary executable");
+    let (mut server, port, rx) =
+        serve(&["--upgrade-binary", binary.to_str().expect("binary path")]);
+    signal("-USR2", server.0.id());
+    let pid = parse_child_pid(&wait_line(&rx, "pending child pid")).expect("pending pid");
+    signal("-HUP", server.0.id());
+    assert!(server.wait_exit().success());
+    // SAFETY: signal zero checks existence without sending a signal.
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    wait_refused(port);
 }
 
 #[test]
@@ -262,24 +372,15 @@ fn sighup_with_profile_keeps_reloading_after_stderr_closes() {
     };
     write_profile("initial");
     let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_saragossa"))
+        server_command(libc::SIG_DFL)
             .args(["serve", "--backend", "cpu", "--socket"])
             .arg(&socket)
             .arg("--config")
             .arg(&profile)
-            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn"),
     );
-    let wait_model = |id: &str| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let route = format!("/v1/models/{id}");
-        while !unix_get_ok(&socket, &route) {
-            assert!(Instant::now() < deadline, "missing model {id}");
-            thread::sleep(Duration::from_millis(25));
-        }
-    };
-    wait_model("initial");
+    wait_unix_status(&socket, "/v1/models/initial", 200);
     assert_eq!(
         std::fs::metadata(&socket)
             .expect("socket")
@@ -289,10 +390,24 @@ fn sighup_with_profile_keeps_reloading_after_stderr_closes() {
         0o600
     );
     drop(server.0.stderr.take());
-    for id in ["second", "third"] {
+    // An invalid body exercises error logging on the engine thread without
+    // opening any weights. The engine must still apply both reloads below.
+    let mut stream = UnixStream::connect(&socket).expect("chat connection");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    stream
+        .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n{")
+        .expect("malformed chat request");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("error response");
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+
+    for (old, id) in [("initial", "second"), ("second", "third")] {
         write_profile(id);
         signal("-HUP", server.0.id());
-        wait_model(id);
+        wait_unix_status(&socket, &format!("/v1/models/{id}"), 200);
+        wait_unix_status(&socket, &format!("/v1/models/{old}"), 404);
     }
 }
 
@@ -303,20 +418,17 @@ fn inherited_unix_socket_must_be_private() {
     let listener = UnixListener::bind(&path).expect("bind");
     let launch = |mode| {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_saragossa"));
+        let mut command = server_command(libc::SIG_DFL);
         command
             .args(["serve", "--backend", "cpu", "--model", "t=/nonexistent"])
             .arg("--socket")
-            .arg(&path)
-            .env_remove("SARAGOSSA_CONFIG")
-            .stderr(Stdio::piped());
+            .arg(&path);
         let inherited = listener.try_clone().expect("copy listener");
         let listen = inherited.as_raw_fd().to_string();
-        Server(spawn_inherited(command, listen, vec![inherited.into()]))
+        spawn_inherited(command, listen, vec![inherited.into()])
     };
     let mut server = launch(0o660);
-    wait_exit(&mut server.0, Duration::from_secs(10));
-    assert!(!server.0.wait().expect("exit status").success());
+    assert!(!server.wait_exit().success());
     let mut log = String::new();
     server
         .0
@@ -329,11 +441,10 @@ fn inherited_unix_socket_must_be_private() {
     assert!(!log.contains("listening on"), "{log}");
 
     let mut server = launch(0o600);
-    assert!(unix_get_ok(&path, "/health"));
+    wait_unix_status(&path, "/health", 200);
     drop(server.0.stderr.take());
     signal("-HUP", server.0.id());
-    wait_exit(&mut server.0, Duration::from_secs(10));
-    assert!(server.0.wait().expect("exit status").success());
+    assert!(server.wait_exit().success());
 }
 
 #[test]
@@ -342,11 +453,11 @@ fn relay_hands_over_without_refusing_connections() {
     let stop = Arc::new(AtomicBool::new(false));
     let (clients, ok, failed) = health_clients(port, &stop);
     wait_served(&ok, 0, "clients idle before the relay");
-    signal("-USR2", old.id());
+    signal("-USR2", old.0.id());
     let new_pid = child_pid(&rx);
     // NOTE: drain at 60 s: exiting before 10 s proves the parent was not
     // stuck in an accept taken by the child.
-    wait_exit(&mut old, Duration::from_secs(10));
+    assert!(old.wait_exit().success());
     let served_before = ok.load(Ordering::Relaxed);
     wait_served(&ok, served_before, "the new process does not serve");
     stop.store(true, Ordering::Relaxed);
@@ -361,7 +472,7 @@ fn relay_hands_over_without_refusing_connections() {
         "the new process does not serve"
     );
     assert!(alive);
-    assert_ne!(new_pid, old.id());
+    assert_ne!(new_pid, old.0.id());
 }
 
 /// A connection accepted by the parent during the relay `fork` reaches the
@@ -373,26 +484,22 @@ fn undeclared_inherited_socket_is_closed() {
     let mut client =
         TcpStream::connect(listener.local_addr().expect("address")).expect("connection");
     let (accepted, _) = listener.accept().expect("accept");
-    let (mut server, _, _, rx) = spawn_serve(&[], false, vec![accepted.into()]);
+    let (_server, _, _, rx) = spawn_serve(&[], false, vec![accepted.into()]);
     wait_line(&rx, "undeclared");
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     let read = client.read(&mut [0u8; 1]);
-    let _ = server.kill();
-    let _ = server.wait();
     assert_eq!(read.expect("end of stream expected"), 0);
 }
 
 #[test]
 fn failed_child_keeps_parent_serving() {
     let (mut server, port, rx) = serve(&["--upgrade-binary", "/usr/bin/false"]);
-    signal("-USR2", server.id());
+    signal("-USR2", server.0.id());
     wait_line(&rx, "service kept");
-    let still_running = server.try_wait().expect("try_wait").is_none();
+    let still_running = server.0.try_wait().expect("try_wait").is_none();
     let alive = health(port);
-    let _ = server.kill();
-    let _ = server.wait();
     assert!(still_running && alive);
 }
 
@@ -416,7 +523,7 @@ fn sequential_relay_queues_until_parent_exits() {
     assert!(health(port), "idle parent");
     let stop = Arc::new(AtomicBool::new(false));
     let (clients, _ok, failed) = health_clients(port, &stop);
-    signal("-USR2", old.id());
+    signal("-USR2", old.0.id());
     wait_line(&rx, "sequential relay: the child will wait");
     // After "accept stopped" the parent accepts no more: the next request is
     // necessarily with the child (otherwise the parent would serve it itself).
@@ -446,12 +553,12 @@ fn sequential_relay_queues_until_parent_exits() {
         .expect("timeout");
     let mut early = [0u8; 1];
     let early = chat.read(&mut early);
-    let parent_alive = old.try_wait().expect("try_wait").is_none();
+    let parent_alive = old.0.try_wait().expect("try_wait").is_none();
     // The parent exits once its last connection is closed; the queued request
     // is then served by the child.
     drop(idle);
     wait_line(&rx, "exited, engine active");
-    wait_exit(&mut old, Duration::from_secs(10));
+    assert!(old.wait_exit().success());
     chat.set_read_timeout(Some(Duration::from_secs(30)))
         .expect("timeout");
     let mut reply = String::new();
@@ -477,7 +584,7 @@ fn sequential_relay_queues_until_parent_exits() {
 #[test]
 fn relay_with_h2_refuses_nothing() {
     let (mut old, port, h2_port, rx) = spawn_serve(&[], true, Vec::new());
-    let h2_port = h2_port.expect("port h2");
+    let h2_port = h2_port.expect("h2 port");
     // h2 connection held by the parent, driven on its own thread to answer the
     // GOAWAY PING in two steps.
     let (connected, connected_rx) = mpsc::channel();
@@ -490,8 +597,8 @@ fn relay_with_h2_refuses_nothing() {
         runtime.block_on(async move {
             let tcp = tokio::net::TcpStream::connect(("127.0.0.1", h2_port))
                 .await
-                .expect("connexion h2");
-            let (mut client, conn) = h2::client::handshake(tcp).await.expect("handshake h2");
+                .expect("h2 connection");
+            let (mut client, conn) = h2::client::handshake(tcp).await.expect("h2 handshake");
             let conn = tokio::spawn(conn);
             connected.send(()).expect("signal");
             let _ = check_rx.await;
@@ -505,7 +612,7 @@ fn relay_with_h2_refuses_nothing() {
     });
     connected_rx
         .recv_timeout(Duration::from_secs(10))
-        .expect("connexion h2 tenue");
+        .expect("held h2 connection");
     let stop = Arc::new(AtomicBool::new(false));
     let (mut clients, _ok, failed) = health_clients(port, &stop);
     let (h2_ok, h2_failed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -527,11 +634,11 @@ fn relay_with_h2_refuses_nothing() {
         }));
     }
     wait_served(&h2_ok, 0, "h2 clients idle before the relay");
-    signal("-USR2", old.id());
+    signal("-USR2", old.0.id());
     #[cfg(feature = "webtransport")]
     wait_line(&rx, "inherited wt socket");
     let new_pid = child_pid(&rx);
-    wait_exit(&mut old, Duration::from_secs(10));
+    assert!(old.wait_exit().success());
     let served_before = h2_ok.load(Ordering::Relaxed);
     wait_served(&h2_ok, served_before, "the child does not serve h2");
     stop.store(true, Ordering::Relaxed);
@@ -539,7 +646,7 @@ fn relay_with_h2_refuses_nothing() {
         client.join().expect("client");
     }
     let _ = check.send(());
-    let goaway = held.join().expect("connexion tenue");
+    let goaway = held.join().expect("held connection");
     signal("-TERM", new_pid);
     assert_eq!(
         failed.load(Ordering::Relaxed),

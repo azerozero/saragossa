@@ -82,7 +82,7 @@ impl EmbeddingsState {
             )));
         }
         let model = self.shared.get_or_load("embed", &path, || {
-            eprintln!(
+            serve_log!(
                 "saragossa serve loading embeddings model path={}",
                 path.display()
             );
