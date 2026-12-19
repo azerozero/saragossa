@@ -27,10 +27,14 @@ launcher passes each entry as `--model ID=PATH`. Use a local absolute path
 to avoid resolving a remote model reference.
 
 The menu bar title shows the server state or an error. Open the menu for
-details. A successful poll clears the error. If the configuration fails
-to parse, the menu shows the TOML diagnostic with its line and column.
+details. The error stays visible until you choose another action or a
+subsequent poll returns a server status. Opening the menu while the server
+is stopped keeps the error visible. If the configuration fails to parse,
+the menu shows the TOML diagnostic with its line and column.
 The launcher appends server stderr to the configuration path with `.log`
-added (by default `~/.config/saragossa/menu.toml.log`, mode 0600).
+added (by default `~/.config/saragossa/menu.toml.log`, mode 0600). When
+preparing a launch, it clears the log if it has reached 1 MiB. The log
+can grow beyond that size during a session.
 
 - **GPU 25%**, **GPU 50%**, **GPU 75%** and **GPU 100%** change the GPU
   duty cycle immediately on any same-user server with admin enabled.
@@ -40,8 +44,12 @@ added (by default `~/.config/saragossa/menu.toml.log`, mode 0600).
   `throughput` while stopped. **Start** launches the server. With a
   running child, **Profile (Restart)** applies the new preset immediately.
   The initial preset comes from `extends` and defaults to `exact`.
-- **Stop** sends SIGTERM to the child. **Restart** rereads the model list
-  first. Either action can interrupt a generation. The menu remembers
+- **Stop** sends SIGTERM to the child. After 10 seconds, the menu sends
+  SIGKILL and waits up to 2 more seconds for the child to exit. **Restart**
+  and profile changes validate the configuration first, then use the same
+  stop sequence. The menu launches the replacement only after confirming
+  the old process has exited. It reports an error if the stop fails.
+  These actions can interrupt a generation. The menu remembers
   the last preset and share selected in this session and passes them as
   `--profile` and `--gpu-share` on subsequent launches. At launch,
   `--gpu-share` can also limit the new process's CPU pool.
@@ -61,6 +69,12 @@ The server checks the peer's effective UID on every admin request
 (`getpeereid` on macOS, `SO_PEERCRED` on Linux). The menu checks the
 server UID before sending each request and verifies that the response
 PID matches the connected peer.
+
+Another local user can occupy the default socket path in `/tmp` before
+the server starts. The UID checks prevent the menu from sending requests
+to that user, but the occupied path can still block startup. On a shared
+Mac, use `--socket` with a path inside a directory you own with mode 0700.
+Use the same path for the menu and any separately launched server.
 
 ```sh
 socket=/tmp/saragossa-serve.sock
@@ -93,7 +107,9 @@ inference work.
 
 1. Use a disposable directory and pass distinct `--config` and `--socket`
    paths inside it. Check the menu appears without a Dock icon. Open the
-   configuration twice and verify edits survive. For a CPU-only smoke test,
+   configuration twice and verify edits survive. With invalid TOML, choose
+   **Start** and reopen the menu. Check the diagnostic remains visible
+   until you choose another action. For a CPU-only smoke test,
    register a nonexistent absolute directory and send no inference requests.
 2. Select a profile while stopped. Check that the server waits for **Start**.
    Start it and verify the PID, profile and unloaded state with GET.

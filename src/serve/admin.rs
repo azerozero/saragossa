@@ -34,6 +34,7 @@ pub(super) fn handle<S: ServeStream>(
         return send_error(stream, 403, "same-user Unix socket required");
     }
     if length > MAX_ADMIN_BODY {
+        stream.discard_admin_body();
         return send_error(stream, 413, "admin request too large");
     }
     match (request.method.as_str(), request.route()) {

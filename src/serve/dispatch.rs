@@ -79,6 +79,9 @@ pub(super) trait ServeStream: Read + Write + Send + 'static {
         false
     }
 
+    /// Stop accepting a rejected admin body while keeping the reply half open.
+    fn discard_admin_body(&mut self) {}
+
     /// Applies the read and write timeouts.
     fn configure(&self, read_timeout: Duration) -> ServeResult<()>;
 
@@ -121,6 +124,14 @@ impl ServeStream for UnixStream {
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
     fn admin_peer(&self) -> bool {
         super::admin_peer::require_same_user(self).is_ok()
+    }
+
+    fn discard_admin_body(&mut self) {
+        // Some kernels keep queued bytes after SHUT_RD. Leaving them unread can
+        // reset the connection on close and hide the 413 from the client.
+        if self.shutdown(std::net::Shutdown::Read).is_ok() {
+            let _ = io::copy(self, &mut io::sink());
+        }
     }
 
     fn configure(&self, read_timeout: Duration) -> ServeResult<()> {
@@ -1783,6 +1794,9 @@ mod tests {
         for length in [129, 16 * 1024 * 1024 + 1] {
             assert!(post("", length).starts_with("HTTP/1.1 413 Payload Too Large"));
         }
+        // Leave bytes queued beyond the header reader's first chunk.
+        let oversized = " ".repeat(4096);
+        assert!(post(&oversized, oversized.len()).starts_with("HTTP/1.1 413 Payload Too Large"));
         assert_eq!(super::super::auto_yield::shares().0, original);
 
         let (mut client, server) = UnixStream::pair().expect("invariant: local socket pair");

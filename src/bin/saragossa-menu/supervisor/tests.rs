@@ -14,6 +14,7 @@ fn external_server_accepts_shares_but_never_grants_process_control() -> io::Resu
     );
     let stopped = menu.update(Action::Refresh);
     assert!(stopped.can_start && stopped.status.is_none());
+    assert!(menu.update(Action::Stop).message.is_some());
     let controls = [
         Action::Start,
         Action::Stop,
@@ -23,8 +24,9 @@ fn external_server_accepts_shares_but_never_grants_process_control() -> io::Resu
     let listener = UnixListener::bind(&path)?;
     let pid = std::process::id();
     let server = std::thread::spawn(move || -> io::Result<()> {
-        let probes = std::iter::repeat_n(("GET /admin/status", ""), 1 + controls.len());
-        for (route, expected) in probes.chain([("POST /admin/gpu_share", r#"{"value":25}"#)]) {
+        let probes = std::iter::repeat_n(("GET /admin/status", ""), 3 + controls.len());
+        let requests = probes.chain([("POST /admin/gpu_share", r#"{"value":25}"#)]);
+        for (index, (route, expected)) in requests.enumerate() {
             let (mut socket, _) = listener.accept()?;
             socket.set_read_timeout(Some(Duration::from_secs(2)))?;
             let mut raw = Vec::new();
@@ -40,7 +42,7 @@ fn external_server_accepts_shares_but_never_grants_process_control() -> io::Resu
             socket.read_exact(&mut body)?;
             assert_eq!(body, expected.as_bytes());
             let json = serde_json::json!({
-                "pid":pid,"profile":"exact","active":true,"loaded_model":"chat",
+                "pid":pid,"profile":"exact","active":index != 0,"loaded_model":"chat",
                 "gpu_share":{"requested":25,"effective":20},
                 "last_generation":{"model":"chat","tok_s":42.5,"badge":"MTP"}
             })
@@ -53,7 +55,15 @@ fn external_server_accepts_shares_but_never_grants_process_control() -> io::Resu
         }
         Ok(())
     });
+    let idle = menu.update(Action::Refresh);
+    assert_eq!(idle.title(), "Saragossa · Idle");
+    assert_eq!(idle.interval(false), IDLE_POLL_SECONDS);
+    // The status fetched during a failed action must leave the new error visible.
+    let failed = menu.update(Action::Profile("invalid"));
+    assert!(failed.status.is_some());
+    assert_eq!(failed.message.as_deref(), Some("unknown profile"));
     let view = menu.update(Action::Refresh);
+    assert!(view.message.is_none());
     assert!(!view.owned && view.enabled(Action::Share(25)));
     assert_eq!(view.title(), "Saragossa · Active");
     let snapshot = view
@@ -90,7 +100,7 @@ fn waiting_child() -> io::Result<Child> {
 }
 
 #[test]
-fn stopped_profile_is_selected_without_launching_and_errors_clear() -> io::Result<()> {
+fn stopped_error_survives_menu_open_until_a_new_action() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut menu = supervisor(&dir)?;
     for action in [Action::Stop, Action::Restart, Action::Share(25)] {
@@ -99,10 +109,13 @@ fn stopped_profile_is_selected_without_launching_and_errors_clear() -> io::Resul
         assert_eq!(view.title(), "Saragossa · Error");
     }
     let view = menu.update(Action::Refresh);
-    assert!(view.message.is_none() && view.enabled(Action::Profile("fast")));
+    assert_eq!(view.message.as_deref(), Some("serve is not running"));
+    assert!(view.enabled(Action::Profile("fast")));
     assert!(!view.enabled(Action::Share(25)));
-    assert_eq!(view.title(), "Saragossa · Stopped");
+    assert_eq!(view.title(), "Saragossa · Error");
     let view = menu.update(Action::Profile("fast"));
+    assert!(view.message.is_none());
+    assert_eq!(view.title(), "Saragossa · Stopped");
     assert_eq!(view.selected_profile, Some("fast"));
     assert!(view.can_start && menu.child.is_none());
     fs::write(&menu.config, VALID)?;
@@ -111,6 +124,82 @@ fn stopped_profile_is_selected_without_launching_and_errors_clear() -> io::Resul
         command.get_args().nth(3),
         Some(std::ffi::OsStr::new("fast"))
     );
+    Ok(())
+}
+
+#[test]
+fn unexpected_exit_takes_priority_over_a_failed_action() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    for action in [Action::Refresh, Action::Share(25)] {
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 42"]).spawn()?;
+        assert_eq!(child.wait()?.code(), Some(42));
+        menu.child = Some(child);
+        let view = menu.update(action);
+        assert!(view.can_start && !view.owned && menu.child.is_none());
+        let message = view.message.expect("invariant: unexpected exit");
+        assert!(
+            message.contains("Serve exited (exit status: 42)"),
+            "{message}"
+        );
+        assert!(message.contains("menu.toml.log"));
+        assert_eq!(menu.update(Action::Refresh).message, Some(message));
+    }
+    Ok(())
+}
+
+fn child_with_term_trap(handler: &str) -> io::Result<Child> {
+    // Signal readiness only once the trap is installed. A shell builtin keeps
+    // the child waiting on our pipe without leaving a subprocess behind.
+    let mut child = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"trap "$1" TERM; printf x; read -r line"#,
+            "serve",
+            handler,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut ready = [0];
+    child
+        .stdout
+        .take()
+        .expect("invariant: piped stdout")
+        .read_exact(&mut ready)?;
+    assert_eq!(ready, [b'x']);
+    Ok(child)
+}
+
+#[test]
+fn timeout_forces_exit_and_still_launches_the_replacement() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    fs::write(&menu.config, VALID)?;
+    menu.binary = "/usr/bin/true".into();
+    menu.stop_timeout = STOP_POLL;
+    for action in [Action::Restart, Action::Profile("fast")] {
+        menu.child = Some(child_with_term_trap("")?);
+        let started = Instant::now();
+        menu.apply(action)?;
+        assert!(started.elapsed() >= menu.stop_timeout);
+        let mut replacement = menu.child.take().expect("invariant: replacement launched");
+        assert!(replacement.wait()?.success());
+    }
+    assert_eq!(menu.profile, Some("fast"));
+    Ok(())
+}
+
+#[test]
+fn stop_reports_a_signal_the_supervisor_did_not_send() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut menu = supervisor(&dir)?;
+    menu.child = Some(child_with_term_trap("kill -KILL $$")?);
+    let view = menu.update(Action::Stop);
+    assert!(view.can_start && !view.owned);
+    let error = view.message.expect("invariant: unexpected SIGKILL");
+    assert!(error.contains("signal: 9"), "{error}");
+    assert_eq!(menu.update(Action::Refresh).message, Some(error));
     Ok(())
 }
 
@@ -148,8 +237,31 @@ fn command_validates_configuration_and_preserves_arguments() -> io::Result<()> {
         command.get_args().last(),
         Some(std::ffi::OsStr::new("chat=/no weights"))
     );
+    for (remembered, expected) in [(0, "10"), (75, "75"), (255, "100")] {
+        menu.share = Some(remembered);
+        let launch = menu.command(None)?;
+        let mut args = launch.get_args();
+        assert!(args.any(|arg| arg == "--gpu-share"));
+        assert_eq!(args.next(), Some(std::ffi::OsStr::new(expected)));
+    }
     menu.binary = dir.path().join("missing");
     assert!(menu.command(None).is_err());
+    Ok(())
+}
+
+#[test]
+fn launch_truncates_logs_only_at_the_limit() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let menu = supervisor(&dir)?;
+    fs::write(&menu.config, VALID)?;
+    let log = menu.log()?;
+    log.set_len(LOG_LIMIT - 1)?;
+    menu.command(None)?;
+    assert_eq!(log.metadata()?.len(), LOG_LIMIT - 1);
+    log.set_len(LOG_LIMIT)?;
+    menu.command(None)?;
+    assert_eq!(log.metadata()?.len(), 0);
+    assert_eq!(log.metadata()?.mode() & 0o777, PRIVATE_MODE);
     Ok(())
 }
 
@@ -202,6 +314,7 @@ fn malformed_restart_preserves_child_until_explicit_stop() -> io::Result<()> {
     fs::write(&menu.config, invalid)?;
     let diagnostic = toml::from_str::<toml::Table>(invalid).expect_err("missing value");
     menu.child = Some(waiting_child()?);
+    assert_eq!(menu.update(Action::Refresh).title(), "Saragossa · Starting");
     let view = menu.update(Action::Restart);
     let error = view.message.expect("invariant: malformed TOML");
     assert!(
@@ -209,7 +322,8 @@ fn malformed_restart_preserves_child_until_explicit_stop() -> io::Result<()> {
         "{error}"
     );
     let view = menu.update(Action::Refresh);
-    assert!(view.owned && !view.can_start && view.message.is_none());
+    assert!(view.owned && !view.can_start);
+    assert_eq!(view.message.as_deref(), Some(error.as_str()));
     assert_eq!(view.interval(false), 2.0);
     let view = menu.update(Action::Stop);
     assert!(view.can_start && !view.owned && view.message.is_none());

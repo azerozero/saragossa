@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -15,8 +15,10 @@ use crate::client;
 
 const ACTIVE_POLL_SECONDS: f64 = 2.0;
 const IDLE_POLL_SECONDS: f64 = 20.0;
-const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_POLL: Duration = Duration::from_millis(25);
+const LOG_LIMIT: u64 = 1024 * 1024;
 const PRIVATE_MODE: u32 = 0o600;
 pub const SHARES: [u8; 4] = [25, 50, 75, 100];
 
@@ -101,9 +103,10 @@ pub struct Supervisor {
     socket: PathBuf,
     config: PathBuf,
     child: Option<Child>,
+    stop_timeout: Duration,
     profile: Option<&'static str>,
     share: Option<u8>,
-    stop_requested: bool,
+    message: Option<String>,
 }
 
 impl Supervisor {
@@ -113,22 +116,31 @@ impl Supervisor {
             socket,
             config,
             child: None,
+            stop_timeout: STOP_TIMEOUT,
             profile: None,
             share: None,
-            stop_requested: false,
+            message: None,
         }
     }
 
     pub fn update(&mut self, action: Action) -> View {
-        // Errors belong to this update only. A successful poll restores the normal view.
-        let result = self.apply(action).and(self.reap());
+        let applied = self.apply(action);
+        // A failed command can be a symptom of a child crash. Report the exit first.
+        let result = self.reap().and(applied);
+        let status = client::status(&self.socket);
+        // Opening the menu also refreshes. Only a live snapshot clears an old error.
+        if action != Action::Refresh || matches!(status, Ok(Some(_))) {
+            self.message = None;
+        }
+        if let Err(error) = result {
+            self.message = Some(error.to_string());
+        }
         let mut view = View {
             owned: self.child.is_some(),
-            message: result.err().map(|error| error.to_string()),
             selected_profile: self.profile,
             ..View::default()
         };
-        match client::status(&self.socket) {
+        match status {
             Ok(Some(status)) => {
                 view.owned = self
                     .child
@@ -137,9 +149,11 @@ impl Supervisor {
                 view.status = Some(status);
             }
             Ok(None) => view.can_start = !view.owned,
-            Err(error) if view.message.is_none() => view.message = Some(error.to_string()),
-            Err(_) => {}
+            Err(error) => {
+                self.message.get_or_insert_with(|| error.to_string());
+            }
         }
+        view.message.clone_from(&self.message);
         view
     }
 
@@ -204,39 +218,53 @@ impl Supervisor {
             return Ok(());
         };
         self.child = None;
-        if std::mem::take(&mut self.stop_requested)
-            && (exit.success() || exit.signal() == Some(libc::SIGTERM))
-        {
-            return Ok(());
-        }
-        Err(io::Error::other(format!(
+        Err(self.exit_error(exit))
+    }
+
+    fn exit_error(&self, exit: ExitStatus) -> io::Error {
+        io::Error::other(format!(
             "Serve exited ({exit}), see {}",
             self.log_path().display()
-        )))
+        ))
     }
 
     #[expect(unsafe_code, reason = "send SIGTERM to the unreaped child")]
     fn stop(&mut self) -> io::Result<()> {
+        self.reap()?;
         let child = self
             .child
             .as_mut()
             .ok_or_else(|| io::Error::other("serve is not running"))?;
-        if child.try_wait()?.is_some() {
-            return Err(io::Error::other("serve is not running"));
-        }
         // SAFETY: this worker alone reaps the child. Its positive PID cannot be reused until then.
         if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        self.stop_requested = true;
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        loop {
-            self.reap()?;
-            if self.child.is_none() {
-                return Ok(());
+        let (exit, forced) = match Self::wait_for_exit(child, self.stop_timeout)? {
+            Some(exit) => (exit, false),
+            None => {
+                child.kill()?;
+                let exit = Self::wait_for_exit(child, KILL_TIMEOUT)?
+                    .ok_or_else(|| io::Error::other("serve did not exit after SIGKILL"))?;
+                (exit, true)
             }
-            if Instant::now() >= deadline {
-                return Err(io::Error::other("still waiting for serve to stop"));
+        };
+        self.child = None;
+        if exit.success()
+            || exit.signal() == Some(libc::SIGTERM)
+            || (forced && exit.signal() == Some(libc::SIGKILL))
+        {
+            Ok(())
+        } else {
+            Err(self.exit_error(exit))
+        }
+    }
+
+    fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let exit = child.try_wait()?;
+            if exit.is_some() || Instant::now() >= deadline {
+                return Ok(exit);
             }
             std::thread::sleep(STOP_POLL);
         }
@@ -263,6 +291,9 @@ impl Supervisor {
         }
         // mode() only applies on creation. Tighten preexisting logs through the same fd.
         file.set_permissions(fs::Permissions::from_mode(PRIVATE_MODE))?;
+        if metadata.len() >= LOG_LIMIT {
+            file.set_len(0)?;
+        }
         Ok(file)
     }
 
@@ -295,7 +326,9 @@ impl Supervisor {
             .args(["serve", "--admin", "--profile", profile, "--socket"])
             .arg(&self.socket);
         if let Some(share) = self.share {
-            launch.arg("--gpu-share").arg(share.to_string());
+            launch
+                .arg("--gpu-share")
+                .arg(share.clamp(10, 100).to_string());
         }
         for model in config.models {
             if model.id.trim().is_empty() || model.id.contains('=') || model.path.trim().is_empty()
