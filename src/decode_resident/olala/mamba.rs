@@ -933,7 +933,7 @@ impl OlalaMambaMetal {
             k: private("m.k", self.rows, k_len)?,
             x: private("m.x", self.rows, lay.inner())?,
             inner: private("m.inner", self.rows, lay.inner())?,
-            // The kernel still needs a nonempty binding when there are no angles.
+            // The scratch pool rejects empty leases; one word stands in when there are no angles.
             angles_t: private("m.angles", self.rows, (lay.heads * lay.angles).max(1))?,
         })
     }
