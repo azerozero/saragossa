@@ -56,10 +56,19 @@ messages are excluded. The normal content, model and mode checks still
 apply. No client-supplied token count or marker is trusted.
 
 Qwen ChatML, Gemma 4 and Flint have independent preamble renderers. Other
-templates skip persistence in shared mode. AR keeps session-local RAM
-blocks. The decoder only admits approved boundaries into its internal
-prefix cache in this mode. Committed MTP extends history and DFlash extends
-captures from that boundary. Batches do not install a per-request prefix.
+templates skip persistence in shared mode. The K/V memory check covers the
+entire prompt before a split, including the private suffix. AR keeps
+session-local RAM blocks. A single engine retains the decoder's longest
+matching RAM prefix, including private turns. Only the approved boundary
+can reach disk. As in ordinary mode, the decoder RAM cache operates within
+one trust domain across sessions.
+
+MTP and DFlash skip sharing when resident extension is unavailable, including
+Gemma 4 and `SARAGOSSA_RUST_PREFILL_RESIDENT=0`. Shared committed MTP seeds
+use f32 so requests with different private lengths can reuse one entry.
+The suffix uses the request's own history precision. DFlash checks RAM for
+the boundary and its captures before reading the SSD. Batches do not install
+a per-request prefix.
 Ordinary SSD mode without `--prefix-cache-ssd-share` retains session-based
 persistence of full prompts and blocks.
 

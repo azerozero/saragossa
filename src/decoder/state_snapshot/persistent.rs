@@ -549,7 +549,7 @@ impl Store {
         {
             Ok(memory) => memory,
             Err(error) => {
-                eprintln!("prefix_ssd read_deferred: {error}");
+                stderrln!("prefix_ssd read_deferred: {error}");
                 return None;
             }
         };

@@ -643,6 +643,98 @@ fn shared_ssd_rejects_long_private_suffix_before_prefill() {
 }
 
 #[test]
+fn shared_ssd_keeps_private_turns_in_single_engine_ram() {
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::shared_ssd_keeps_private_turns_in_single_engine_ram";
+    if std::env::var_os("SSD_TEST_PHASE").is_none() {
+        return run_phases(NAME, false, &["ram"]);
+    }
+    let root = PathBuf::from(std::env::var_os("SSD_TEST_ROOT").unwrap());
+    configure_serve_prefix_disk_cache(&root.join("cache"), 64 << 20, 0, None, Some([7; 32]))
+        .unwrap();
+    let mut model = CausalDecoder::from_tensors(
+        crate::decoder::tests::test_weights(),
+        CausalDecoderConfig::default(),
+    )
+    .unwrap();
+    super::super::tests::with_tiny_mtp(&mut model).unwrap();
+    let model =
+        model.with_snapshot_sources(SnapshotSources::capture([root.join("weights").as_path()]));
+    let prefix = [0, 1, 2, 0];
+    let turn = [0, 1, 2, 0, 2, 1];
+    let next = [0, 1, 2, 0, 2, 1, 0, 1];
+    let store = store().unwrap();
+    {
+        let _scope = PrefixDiskSession::enter(Some("private"));
+        assert_eq!(model.prefill_cache_state_reused(&turn).unwrap().2, 0);
+        assert_eq!(
+            model.prefill_cache_state_reused(&next).unwrap().2,
+            turn.len()
+        );
+        wait(store);
+        assert!(store.disk.lock().unwrap().entries.is_empty());
+        model.clear_prefix_cache();
+    }
+    let _scope = PrefixDiskSession::enter_with_prefix(Some("A"), &prefix);
+    let mtp = |tokens: &[usize]| {
+        model
+            .prefill_cache_state_with_mtp_history(tokens, &mut |_| Ok(true))
+            .unwrap()
+    };
+    let key = || {
+        model
+            .snapshot_request(&prefix, SnapshotMode::MtpCommitted)
+            .unwrap()
+            .unwrap()
+            .root
+    };
+    let original = key();
+    crate::decoder::mtp_history::with_storage(Some(32768), || {
+        assert_eq!(key(), original);
+        assert_eq!(mtp(&turn).3, 0);
+        assert_eq!(crate::decoder::mtp_history::bf16_capacity(), Some(32768));
+    });
+    wait(store);
+    assert_eq!(mtp(&next).3, turn.len());
+    assert!(original.is_dir());
+    model.clear_prefix_cache();
+    let _other = PrefixDiskSession::enter_with_prefix(Some("B"), &prefix);
+    assert_eq!(mtp(&next).3, prefix.len());
+    #[cfg(feature = "devtools")]
+    {
+        model.clear_prefix_cache();
+        let capture = |tokens: &[usize]| {
+            let (_, last, hidden, from) = model
+                .prefill_cache_state_with_layer_capture_cached(tokens, &[0], 4, None)
+                .unwrap();
+            (last.data().to_vec(), hidden.data().to_vec(), from)
+        };
+        let a = capture(&turn);
+        wait(store);
+        assert!(model
+            .prefix_cache_get_with_captures(&prefix, &[0], 4)
+            .unwrap()
+            .is_some());
+        let different_tail = [0, 1, 2, 0, 1, 2, 0];
+        super::super::HITS.set(0);
+        let b = capture(&different_tail);
+        assert_eq!(super::super::HITS.get(), 0, "RAM boundary precedes SSD");
+        assert_ne!(a, b);
+        model.clear_prefix_cache();
+        assert_eq!(capture(&different_tail), b);
+        assert_eq!(super::super::HITS.get(), 1);
+    }
+    wait(store);
+    assert!(store
+        .disk
+        .lock()
+        .unwrap()
+        .entries
+        .iter()
+        .all(|entry| entry.tokens == prefix.len()));
+}
+
+#[test]
 fn shared_ssd_evicts_the_oldest_boundary_under_a_smaller_budget() {
     const NAME: &str =
         "decoder::state_snapshot::persistent::tests::shared_ssd_evicts_the_oldest_boundary_under_a_smaller_budget";

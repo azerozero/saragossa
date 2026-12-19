@@ -3380,6 +3380,19 @@ impl CausalDecoder {
         Ok(split)
     }
 
+    // A previous turn can cover more than the shared disk boundary. Only
+    // probe the full request in that case, so a shorter RAM entry cannot
+    // bypass publication or restoration of the shared prefix.
+    fn has_longer_ram_prefix(&self, prompt: &[usize], boundary: usize) -> bool {
+        prefix_cache_enabled()
+            && self.prefix_cache.lock().is_ok_and(|cache| {
+                cache
+                    .entries
+                    .iter()
+                    .any(|entry| entry.tokens.len() > boundary && prompt.starts_with(&entry.tokens))
+            })
+    }
+
     fn prefill_cache_state_snapshot_mode(
         &self,
         prompt: &[usize],
@@ -3389,11 +3402,20 @@ impl CausalDecoder {
         // the aligned anchor and the extension of a prefix cache entry.
         self.ensure_prompt_within_prefill_cap(prompt.len())?;
         if let Some(boundary) = self.shared_prefill_split(prompt)? {
+            if self.has_longer_ram_prefix(prompt, boundary) {
+                if let Some(((cache, last), reused)) = self.prefix_cache_get(prompt)? {
+                    return Ok((cache, last, reused));
+                }
+            }
             let (cache, final_state, reused) =
                 self.prefill_cache_state_snapshot_mode(&prompt[..boundary], mode)?;
             let mut state = CausalDecoderPromptState::new(cache, final_state);
             self.extend_prompt_state(&mut state, &prompt[boundary..])?;
-            return Ok((state.cache, state.final_state, reused));
+            let pair = (state.cache, state.final_state);
+            if prefix_cache_enabled() {
+                self.prefix_cache_put_with(prompt, &pair, None, None, false)?;
+            }
+            return Ok((pair.0, pair.1, reused));
         }
         let snapshot = self.snapshot_request(prompt, mode)?;
         if super::persistent_prefix_enabled() && prefix_cache_enabled() {
@@ -3486,12 +3508,21 @@ impl CausalDecoder {
         on_final_state: &mut dyn FnMut(&Tensor) -> Result<bool>,
     ) -> Result<(CausalDecoderCache, Tensor, LayerKvCache, usize)> {
         if let Some(boundary) = self.shared_prefill_split(prompt)? {
+            if self.has_longer_ram_prefix(prompt, boundary) {
+                if let Some(hit) = self.prefix_cache_get_with_mtp_history(prompt, on_final_state)? {
+                    return Ok(hit);
+                }
+            }
             // Only the final row of the complete request may emit a token.
-            let (cache, last, history, reused) = self.prefill_cache_state_with_mtp_history_split(
-                &prompt[..boundary],
-                &mut |_| Ok(true),
-                false,
-            )?;
+            // A shared seed must also be readable by a shorter f32 request.
+            // Restore the caller's storage contract for the private suffix.
+            let (cache, last, history, reused) = super::mtp_history::with_storage(None, || {
+                self.prefill_cache_state_with_mtp_history_split(
+                    &prompt[..boundary],
+                    &mut |_| Ok(true),
+                    false,
+                )
+            })?;
             let (cache, last, history, _) = self.extend_mtp_entry(
                 (cache, last),
                 history,
@@ -4317,99 +4348,97 @@ impl CausalDecoder {
         drafter: Option<&DFlashDraft>,
     ) -> Result<(CausalDecoderCache, Tensor, Arc<Tensor>, usize)> {
         let shared = self.shared_prefill_split(prompt)?;
-        let snapshot_prompt = &prompt[..shared.unwrap_or(prompt.len())];
+        if shared.is_some_and(|boundary| self.has_longer_ram_prefix(prompt, boundary)) {
+            if let Some(hit) = self.prefix_cache_get_with_captures(prompt, layer_ids, keep_rows)? {
+                return Ok(hit);
+            }
+        }
+        let target = &prompt[..shared.unwrap_or(prompt.len())];
         let snapshot = if crate::runtime_flags::state_snapshot_dir().is_some()
             || super::persistent_prefix_enabled()
         {
             self.snapshot_request_dflash(
-                snapshot_prompt,
+                target,
                 SnapshotMode::Dflash(format!("{layer_ids:?}:{keep_rows}")),
                 drafter,
             )?
         } else {
             None
         };
-        if shared.is_none() && super::persistent_prefix_enabled() && prefix_cache_enabled() {
-            if let Some(hit) = self.prefix_cache_get_with_captures(prompt, layer_ids, keep_rows)? {
+        // Keep the switch decision stable from the cache lookup through seeding.
+        let needs_history = self.dflash_switch_needs_history();
+        // RAM hits, disk hits and cold prefills all reach the same boundary.
+        // Publish before extending, while the state still excludes private rows.
+        let finish = |mut pair: (CausalDecoderCache, Tensor),
+                      mut captures: PrefixCaptures,
+                      history: Option<LayerKvCache>,
+                      publish: bool|
+         -> Result<_> {
+            if publish && (!needs_history || history.is_some()) {
+                self.snapshot_save(
+                    &snapshot,
+                    &pair.0,
+                    &pair.1,
+                    history.as_ref(),
+                    Some(&captures),
+                );
+            }
+            if let Some(boundary) = shared {
+                (captures, _) = self.extend_capture_entry(
+                    &mut pair, captures, history, prompt, boundary, layer_ids, keep_rows,
+                )?;
+            }
+            Ok((pair.0, pair.1, captures.hidden, captures.from))
+        };
+        let profile = crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false);
+        let started = Instant::now();
+        if prefix_cache_enabled() && (super::persistent_prefix_enabled() || snapshot.is_none()) {
+            if let Some(hit) = self.prefix_cache_get_with_captures(target, layer_ids, keep_rows)? {
+                if profile {
+                    stderrln!(
+                        "dflash_prefill source=prefix_cache prompt={} from={} ms={}",
+                        target.len(),
+                        hit.3,
+                        started.elapsed().as_millis()
+                    );
+                }
+                if snapshot.is_none() && shared.is_none() {
+                    return Ok(hit);
+                }
                 let history = self.prefix_cache.lock().ok().and_then(|cache| {
                     cache
                         .entries
                         .iter()
-                        .find(|entry| entry.tokens == prompt)
+                        .find(|entry| entry.tokens == target)
                         .and_then(|entry| entry.mtp_history.clone())
                 });
-                if !self.dflash_switch_needs_history() || history.is_some() {
-                    let captures = PrefixCaptures::new(layer_ids, hit.3, Arc::clone(&hit.2));
-                    self.snapshot_save(
-                        &snapshot,
-                        &hit.0,
-                        &hit.1,
-                        history.as_ref(),
-                        Some(&captures),
-                    );
+                if shared.is_none() || !needs_history || history.is_some() {
+                    let captures = PrefixCaptures::new(layer_ids, hit.3, hit.2);
+                    return finish((hit.0, hit.1), captures, history, true);
                 }
-                return Ok(hit);
             }
         }
         if let Some(state) = self.snapshot_load(&snapshot) {
             if let Some(captures) = state.captures {
-                if captures.layer_ids == layer_ids
-                    && (!self.dflash_switch_needs_history() || state.history.is_some())
-                {
-                    let mut pair = (state.cache, state.final_state);
-                    if let Some(boundary) = shared {
-                        let (captures, _) = self.extend_capture_entry(
-                            &mut pair,
-                            captures,
-                            state.history,
-                            prompt,
-                            boundary,
-                            layer_ids,
-                            keep_rows,
-                        )?;
-                        return Ok((pair.0, pair.1, captures.hidden, captures.from));
-                    }
+                if captures.layer_ids == layer_ids && (!needs_history || state.history.is_some()) {
+                    let pair = (state.cache, state.final_state);
                     if prefix_cache_enabled() {
                         self.prefix_cache_put(
-                            prompt,
+                            target,
                             &pair,
                             state.history.as_ref(),
                             Some(&captures),
                         )?;
                     }
-                    return Ok((pair.0, pair.1, captures.hidden, captures.from));
+                    return finish(pair, captures, state.history, false);
                 }
             }
             stderrln!("state_snapshot refused: DFlash captures or history absent; normal prefill");
         }
-        let profile = crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false);
-        let started = Instant::now();
-        // NOTE: reading the prefix cache returns the captures but not its
-        // MTP history: a full prefill guarantees a complete DFlash publication.
-        // After a disk hit, reinserting this history too enables prefix extensions
-        // and the switch to MTP outside instant mode.
-        if snapshot.is_none() && prefix_cache_enabled() {
-            if let Some(hit) = self.prefix_cache_get_with_captures(prompt, layer_ids, keep_rows)? {
-                if profile {
-                    stderrln!(
-                        "dflash_prefill source=prefix_cache prompt={} from={} ms={}",
-                        prompt.len(),
-                        hit.3,
-                        started.elapsed().as_millis()
-                    );
-                }
-                return Ok(hit);
-            }
-        }
-        // Read once: `dflash_switch_min` rereads the environment at each
-        // call, the seed must see the same decision as the prefill.
-        let needs_history = self.dflash_switch_needs_history();
-        let anchor = shared.or_else(|| {
-            prefix_cache_enabled()
-                .then(|| self.prefix_anchor(prompt.len(), 0))
-                .flatten()
-        });
-        let head = &prompt[..anchor.unwrap_or(prompt.len())];
+        let anchor = (shared.is_none() && prefix_cache_enabled())
+            .then(|| self.prefix_anchor(target.len(), 0))
+            .flatten();
+        let head = &target[..anchor.unwrap_or(target.len())];
         // Seed on GPU during the prefill (like committed MTP): the CPU seed
         // from the normed states of all positions cost +5.7 % of
         // prefill at 32k (16 November).
@@ -4454,21 +4483,12 @@ impl CausalDecoder {
         if prefix_cache_enabled() {
             self.prefix_cache_put(head, &state, mtp_history.as_ref(), Some(&captures))?;
         }
-        if shared.is_some() {
-            self.snapshot_save(
-                &snapshot,
-                &state.0,
-                &state.1,
-                mtp_history.as_ref(),
-                Some(&captures),
-            );
-        }
         if let Some(anchor) = anchor {
             (captures, mtp_history) = self.extend_capture_entry(
                 &mut state,
                 captures,
                 mtp_history,
-                prompt,
+                target,
                 anchor,
                 layer_ids,
                 keep_rows,
@@ -4477,21 +4497,12 @@ impl CausalDecoder {
         if profile {
             stderrln!(
                 "dflash_prefill source=full prompt={} from={} ms={}",
-                prompt.len(),
+                target.len(),
                 captures.from,
                 started.elapsed().as_millis()
             );
         }
-        if shared.is_none() {
-            self.snapshot_save(
-                &snapshot,
-                &state.0,
-                &state.1,
-                mtp_history.as_ref(),
-                Some(&captures),
-            );
-        }
-        Ok((state.0, state.1, captures.hidden, captures.from))
+        finish(state, captures, mtp_history, true)
     }
 
     /// Committed variant of [`Self::prefix_cache_get`]: requires an entry with
@@ -4653,9 +4664,6 @@ impl CausalDecoder {
             Option<PrefixCaptures>,
         )>,
     > {
-        if !PrefixDiskSession::allows(prompt) {
-            return Ok(None);
-        }
         #[cfg(gpu_metal)]
         let cheap_extend = self.prefix_extend_as_cheap_as_cold(prompt.len());
         // An extension only restarts from an aligned entry, followed by at least
@@ -4994,11 +5002,9 @@ impl CausalDecoder {
         captures: Option<&PrefixCaptures>,
         supersede: bool,
     ) -> Result<()> {
-        // A shared disk hit can extend without the decoder's RAM cache. Never
-        // publish a private extension, or re-enable that cache across engines.
-        if PrefixDiskSession::sharing()
-            && (!prefix_cache_enabled() || !PrefixDiskSession::allows(prompt))
-        {
+        // A shared disk hit can extend even with the decoder RAM cache off.
+        // The disk authorization check belongs only to snapshot_request.
+        if PrefixDiskSession::sharing() && !prefix_cache_enabled() {
             return Ok(());
         }
         let capacity = prefix_cache_capacity()?;

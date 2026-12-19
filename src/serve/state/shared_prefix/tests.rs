@@ -168,10 +168,20 @@ fn shared_ssd_two_sessions_and_restart() {
     )
     .unwrap();
     if phase == "guard" {
+        let request = chat(&"private ".repeat(24));
+        let tokens = model.prompt_encoding(&request).unwrap().tokens;
+        let boundary = model
+            .shared_prefix_len(&request, &tokens, false)
+            .unwrap()
+            .unwrap();
+        // Keep the prefix eligible for CPU extension. A shorter one would
+        // fall back to cold prefill and pass even without the split guard.
+        assert!(boundary * 2 >= tokens.len());
+        let kv = |rows| saragossa::memory_guard::prompt_kv_bytes(rows, [(2, None)], 2);
         let limited = MemoryGuard::from_limits(
             true,
             saragossa::memory_guard::MemoryLimits {
-                static_cap: Some(1024),
+                static_cap: Some(kv(boundary)),
                 host_memory: None,
                 headroom_bytes: 0,
                 metal_cap: None,
@@ -179,10 +189,11 @@ fn shared_ssd_two_sessions_and_restart() {
             Arc::new(|| Some(0)),
         );
         model.llm_mut().decoder = decoder.with_memory_guard(limited.clone());
-        let result = model.complete(chat(&"private ".repeat(1024)), 3, Some("A"), &limited);
+        let result = model.complete(request, 3, Some("A"), &limited);
         assert!(matches!(
             result,
-            Err(ServeError::Inference(saragossa::InferError::MemoryGuard(_)))
+            Err(ServeError::Inference(saragossa::InferError::MemoryGuard(e)))
+                if e.requested == kv(tokens.len())
         ));
         return;
     }
@@ -194,7 +205,8 @@ fn shared_ssd_two_sessions_and_restart() {
         .unwrap()
         .unwrap();
     assert!(boundary > 0);
-    let first = model.complete(request, 3, Some("A"), &guard).unwrap();
+    let session = if phase == "restart" { "B" } else { "A" };
+    let first = model.complete(request, 3, Some(session), &guard).unwrap();
     assert_eq!(
         first.reused_prefix_tokens,
         if phase == "restart" { boundary } else { 0 }

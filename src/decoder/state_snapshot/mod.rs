@@ -505,7 +505,10 @@ impl CausalDecoder {
             Self::resident_kv_bf16(false, prompt.len()),
             crate::runtime_flags::kv_quant_format(),
             crate::runtime_flags::prefill_kv_bf16_store_enabled(),
-            super::mtp_history::bf16_capacity().is_some()
+            // Shared prefixes use an f32 seed regardless of the private
+            // request's length, sampling mode and decode reserve.
+            !persistent::PrefixDiskSession::sharing()
+                && super::mtp_history::bf16_capacity().is_some()
         );
         #[cfg(not(gpu_metal))]
         let kv_dtype = "f32".to_string();
@@ -759,7 +762,15 @@ impl CausalDecoder {
             return;
         };
         if persistent::PrefixDiskSession::sharing() && cache.position != request.key.tokens {
-            eprintln!("prefix_ssd refused: state position differs from the authorized boundary");
+            stderrln!("prefix_ssd refused: state position differs from the authorized boundary");
+            return;
+        }
+        // A RAM entry may carry history from a private bf16 extension. It
+        // cannot be published under the shared f32 storage contract.
+        if persistent::PrefixDiskSession::sharing()
+            && history.is_some_and(|h| h.keys.has_bf16() || h.values.has_bf16())
+        {
+            stderrln!("prefix_ssd refused: shared history requires f32");
             return;
         }
         if position_digest(cache.vision_positions.as_ref(), cache.position)
