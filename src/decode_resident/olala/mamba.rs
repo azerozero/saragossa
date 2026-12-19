@@ -14,9 +14,9 @@
 //!
 //! The states (angle, SSM, last `k` and last `x`) stay exact f32, like
 //! `OlalaCache::exact`. The last `k`/`x` alternates between two buffers by
-//! position parity. The existing recurrences (gated delta, linear attention)
-//! do not apply: this is a trapezoidal rank-`R` update with the previous
-//! token's term and pair rotation.
+//! position parity. [`StatefulScan`] shares the chunk boundary with gated
+//! delta. The trapezoidal rank-`R` update needs the previous token's factors
+//! even on the first row of a continuation.
 
 use std::sync::Arc;
 
@@ -652,6 +652,12 @@ struct MLayer {
     pos: usize,
 }
 
+/// At a boundary after `pos` rows the previous token occupies slot
+/// `(pos - 1) % 2`. At zero the kernel ignores this slot, even after reset.
+fn factor_slot(pos: usize) -> usize {
+    1 - pos % 2
+}
+
 /// Held until the last projection of a single mixer.
 pub(super) struct Scratch {
     proj: ScratchLease,
@@ -849,7 +855,7 @@ impl OlalaMambaMetal {
         let total = k_len.max(lay.inner()).max(a_len);
         encoder.set_compute_pipeline_state(&self.kernels.round);
         for state in self.layers.iter().flatten().filter(|s| s.pos > 0) {
-            let last = (state.pos + 1) % 2;
+            let last = factor_slot(state.pos);
             bind(encoder, &[&state.k[last], &state.x[last], &state.angle]);
             set_value(
                 encoder,
@@ -886,7 +892,7 @@ impl OlalaMambaMetal {
         let mut out = Vec::new();
         for (index, layer) in self.layers.iter().enumerate() {
             let Some(l) = layer else { continue };
-            let last = (l.pos + 1) % 2;
+            let last = factor_slot(l.pos);
             for (what, buffer, len) in [
                 ("ssm", &l.ssm, lay.inner() * lay.n),
                 ("angle", &l.angle, lay.heads * lay.angles),
@@ -964,7 +970,9 @@ impl OlalaMambaMetal {
     /// # Errors
     ///
     /// Returns an error if `layer` is not an M layer, if `rows` exceeds the
-    /// capacity, or on an encoding failure.
+    /// capacity, or on an encoding failure. On `Err` the caller must drop the
+    /// command buffer. Later steps can fail after encoding state updates
+    /// but before advancing `pos`.
     #[cfg_attr(not(test), allow(clippy::needless_lifetimes))]
     pub(super) fn encode<'a>(
         &mut self,
@@ -995,7 +1003,10 @@ impl OlalaMambaMetal {
             .get_mut(layer)
             .and_then(Option::as_mut)
             .ok_or_else(|| InferError::Config(format!("olala Metal: layer {layer} is not M")))?;
-        let (last, prev) = ((state.pos + rows + 1) % 2, (state.pos + 1) % 2);
+        // Validate the scan buffers before head preparation encodes the angle update.
+        let scan = StatefulScan::new(rows, [lay.heads, lay.p, lay.n], &state.ssm, &scratch.inner)?;
+        let end = state.pos + rows;
+        let (prev, last) = (factor_slot(state.pos), factor_slot(end));
         // One token writes `k`/`x` directly into the state. A chunk goes through
         // the scratch, with the last row copied after the recurrence.
         let (k_rows, x_rows): (&Buffer, &Buffer) = if rows == 1 {
@@ -1027,7 +1038,7 @@ impl OlalaMambaMetal {
         )?;
         let dims = lay.dims(lay.angles);
         let row_dims = [
-            rows as u32,
+            scan.steps,
             lay.dyn_off as u32,
             lay.stride as u32,
             lay.heads as u32,
@@ -1083,7 +1094,6 @@ impl OlalaMambaMetal {
         } else {
             (&kernels.state, lay.p, lay.n)
         };
-        let scan = StatefulScan::new(rows, [lay.heads, lay.p, lay.n], &state.ssm, &scratch.inner)?;
         encoder.set_compute_pipeline_state(pipeline);
         bind(
             encoder,
@@ -1101,7 +1111,7 @@ impl OlalaMambaMetal {
                 &state.d,
             ],
         );
-        scan.bind(encoder, 11, 11, 12);
+        scan.bind_in_place(encoder, [11, 11], 12);
         set_value(encoder, 13, &lay.dims(usize::from(state.pos > 0)));
         set_value(
             encoder,
@@ -1145,7 +1155,7 @@ impl OlalaMambaMetal {
             y,
             self.fast_linear.then_some(self.rows),
         )?;
-        state.pos += rows;
+        state.pos = end;
         Ok(())
     }
 }
