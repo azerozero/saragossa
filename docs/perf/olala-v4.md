@@ -1,4 +1,60 @@
-# Olala v4 replay files
+# Olala Xp defaults and v4 replay
+
+## Serving decision
+
+The maintainer chose Xp as the bf16 default for `run` and `serve` on
+2026-12-19. This was a product decision. The sealed v4 primary analysis
+confirmed non-inferiority. Mean excess KL for X over E was **−4 × 10⁻⁶**
+against a margin of **1 × 10⁻³** (rounded), with **z = 3.2**.
+
+The per-prompt 2× guards failed in both directions. Each column counts
+prompts exceeding that guard. A prompt can fail both.
+
+| Direction | Mean KL | p99 KL |
+|---|---:|---:|
+| X against E | 7 | 3 |
+| E against X | 5 | 1 |
+
+Under the null, the estimated probability of at least one guard failure
+was about 99.99%. Diagnostics identified no faulty lever. The guard
+failures stand and the full v4 criteria remain unmet. V5 was not run.
+It would have required an estimated 8.6 GPU days. Long-chat coverage
+was 19/44.
+
+## Select the kernel path
+
+With the Olala flags unset, bf16 sessions use the list stored in `xp` below.
+Set `model` to the Olala checkpoint directory before running the example.
+Projection GEMM, grouped expert GEMM and tiled attention use `precise`.
+The legacy `reductions` bundle and `moe_decode` remain off.
+
+```sh
+xp=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled
+# Opt into fused single-token MoE decode on top of Xp.
+SARAGOSSA_OLALA_FAST="$xp,moe_decode" saragossa run "$model"
+```
+
+- For the exact kernel oracle, use `--profile exact` on `run` or `serve`,
+  or set `SARAGOSSA_OLALA_EXACT=1`. The preset sets
+  `acceleration.olala_exact=true`. For that key, `--set` wins over the
+  environment, which wins over the preset. When true it overrides the
+  list and all individual switches. The upstream cache rounding policy
+  and checkpoint quantization are separate from this kernel choice.
+- `SARAGOSSA_OLALA_FAST` **replaces** the entire list. An explicitly
+  empty value (`SARAGOSSA_OLALA_FAST=''`) selects the oracle when all
+  individual switches are unset.
+  `SARAGOSSA_OLALA_FAST=weights,reorg` selects E, the previous default.
+  Packed u4/u8 checkpoints retain E by default because their expert
+  kernels require exact-order reductions.
+- Individual `SARAGOSSA_OLALA_FAST_*` switches add to the selected list.
+  `ATTENTION`, `GEODESIC`, `ROUTER`, `EXPERTS` and `SCAN` are booleans.
+  `LINEAR`, `GROUPED_EXPERTS` and `ATTENTION_TILED` accept `fast` or
+  `precise` and override precision. A true switch selects `precise`.
+  False or empty switches leave the list unchanged. To remove a lever,
+  set the full list without it and unset its switch. Restart the process
+  after changing these settings.
+
+## Replay files
 
 One invocation per case, as in the Qwen4 teacher-forcing harness. Export
 `seq.ids` as decimal IDs separated by commas. Hash the canonical ASCII
@@ -97,14 +153,14 @@ in one session call. Its sidecar adds `source` ("saragossa"), `fast`
 ## Registered arms
 
 All splits use upstream state, 256-token chunks, unquantized weights and
-`reductions` off. E keeps the shipping default `weights,reorg`. X is the
+`reductions` off. E keeps the previous default `weights,reorg`. X is the
 pilot's Xp and adds
 `linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`.
 The three precision fields in `resolved` are `null` for E and `"precise"`
 for X. The other fields are booleans.
 
-The two Olala GEMMs remain opt-in. Enabling either with a boolean or the
-lever list selects split bf16 activations. Explicit `fast` selects a
+Both GEMMs in Xp use split bf16 activations. A true switch or a lever
+list entry selects that same precision. Explicit `fast` selects a
 single plane. At 4096 tokens the two precise GEMMs together reduced
 measured prefill throughput from 3030 to 2748 tok/s (about 9%).
 
@@ -114,7 +170,8 @@ chunk and quantization and records the actual script, replay and server
 SHA-256 hashes. Apart from the short-pilot exception above, build a fresh
 pilot and rerun E and X after changing any of these files. Earlier
 manifests can still be supplied to `--exclude`.
-Development arms, including Xp, X1p and X2p, are pilot-only. All launches
+The pilot labels Xp, X1p and X2p are development-only. Sealed manifests
+use X for the Xp configuration. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
 
 ## Single-token MoE experiment

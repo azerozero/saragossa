@@ -22,8 +22,9 @@ weight format, so the default does not change.
   bf16 min-max.
 - Dense matmuls use the Qwen affine kernels. The routed experts use four new
   kernels (`src/decode_resident/olala/quant.rs`) that mirror the exact-order kernels
-  of the default (decode in, decode out parts, grouped prefill in and out). These
-  kernels require the default levers (`reorg` without `reductions`).
+  of the E baseline (decode in, decode out parts, grouped prefill in and out).
+  Packed u4/u8 sessions keep `weights,reorg` by default. They require
+  `reorg` with `experts` and `reductions` off. See the [bf16 decision](olala-v4.md).
 
 ## Oracles
 
