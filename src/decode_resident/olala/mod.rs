@@ -10,27 +10,17 @@
 //! sequential sums, split FMA contraction, bf16 roundings of `q`/`k`/`v`
 //! and of the attention output at the same places.
 //!
-//! These exact kernels remain the oracle (`SARAGOSSA_OLALA_EXACT=1`). The default
-//! ([`OlalaFast::DEFAULT`]) takes the dense bf16 weights through the bf16 qmv and
-//! reorganizations, bit-identical to the exact path. The earlier online softmax
-//! and tree sums missed the v3 tolerances (see `corpus_tests.rs`). Online
-//! attention (`SARAGOSSA_OLALA_FAST_ATTENTION=1`), tiled multi-row attention
-//! (`SARAGOSSA_OLALA_FAST_ATTENTION_TILED=fast` or `precise`) and approximate NAX prefill
-//! projections (`SARAGOSSA_OLALA_FAST_LINEAR=1`) remain opt-in.
-//! `SARAGOSSA_OLALA_FAST_SCAN=1` tiles the rank-4 Mamba prefill and
-//! changes only its output reductions. Decode keeps its selected kernel.
-//! The single-row MoE switches `SARAGOSSA_OLALA_FAST_GEODESIC`,
-//! `SARAGOSSA_OLALA_FAST_ROUTER` and `SARAGOSSA_OLALA_FAST_EXPERTS` isolate
-//! the two geodesics, gate logits and routed products respectively. Even
-//! compensated sums change the f32 order and need Olala v4 qualification.
-//! The expert switch requires unpacked f32 or bf16 expert matrices.
-//! The `moe_decode` list entry fuses the whole single-token tail, including
-//! both compensated geodesics and the router. It changes the expert sum
-//! order and never applies to a chunk of a multi-token prompt.
-//! `SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS=1` independently enables grouped
-//! NAX prefill for bf16 experts. Both GEMM switches default to `precise`
-//! when enabled, splitting f32 activations into two bf16 planes. Select
-//! `fast` for one plane. The weighted expert sum stays in f32.
+//! The bf16 session defaults to Xp ([`OlalaFast::DEFAULT`]). It uses split
+//! bf16 NAX projections and grouped experts, online decode attention, precise
+//! tiled attention and a tiled rank-4 Mamba scan. The compensated geodesics
+//! and router and the SIMD expert reductions apply only to single rows.
+//! See `docs/perf/olala-v4.md` for the decision and the failed prompt guards.
+//!
+//! `SARAGOSSA_OLALA_EXACT=1` selects the oracle. `SARAGOSSA_OLALA_FAST`
+//! replaces the lever list. The legacy `reductions` bundle and fused
+//! `moe_decode` are opt-in. Fusion never applies to a multi-token prompt,
+//! even if its last chunk is one row. Packed checkpoints use the exact-order
+//! `weights,reorg` baseline because SIMD experts require unpacked weights.
 //!
 //! The M layers (Mamba-3 MIMO) go through [`mamba::OlalaMambaMetal`], the
 //! geodesics and the MoE through [`moe::OlalaMoeMetal`];
@@ -120,12 +110,21 @@ impl OlalaFast {
         experts: true,
         ..Self::EXACT
     };
-    /// Default levers: the fastest configuration that meets the
-    /// v3 tolerances of the corpus (`corpus_tests.rs`): bf16 weights through the
-    /// bf16 qmv and reorganizations, both bit-identical to the exact
-    /// kernels; online attention and tree sums fail v3 and stay
-    /// off by default (`SARAGOSSA_OLALA_FAST`).
+    /// Xp, the registered v4 X arm. Leave multi-row tree sums and
+    /// the experimental fused decode off.
     pub(crate) const DEFAULT: Self = Self {
+        linear: Some(TiledPrecision::Precise),
+        attention: true,
+        geodesic: true,
+        router: true,
+        experts: true,
+        scan: true,
+        grouped_experts: Some(TiledPrecision::Precise),
+        attention_tiled: Some(TiledPrecision::Precise),
+        ..Self::BASELINE
+    };
+    /// Registered v4 E arm and the default for packed affine checkpoints.
+    const BASELINE: Self = Self {
         weights: true,
         reorg: true,
         ..Self::EXACT
@@ -146,30 +145,30 @@ impl OlalaFast {
         reorg: false,
     };
 
-    /// Isolate the prefill projection change against the shipping default.
+    /// Isolate the prefill projection change against the E baseline.
     #[cfg(test)]
-    const DEFAULT_LINEAR: Self = Self {
+    const BASELINE_LINEAR: Self = Self {
         linear: Some(TiledPrecision::DEFAULT),
-        ..Self::DEFAULT
+        ..Self::BASELINE
     };
 
-    /// Isolate the online attention change against the shipping default.
+    /// Isolate the online attention change against the E baseline.
     #[cfg(test)]
-    const DEFAULT_ATTENTION: Self = Self {
+    const BASELINE_ATTENTION: Self = Self {
         attention: true,
-        ..Self::DEFAULT
+        ..Self::BASELINE
     };
 
     #[cfg(test)]
-    const DEFAULT_ATTENTION_TILED: Self = Self {
+    const BASELINE_ATTENTION_TILED: Self = Self {
         attention_tiled: Some(TiledPrecision::DEFAULT),
-        ..Self::DEFAULT
+        ..Self::BASELINE
     };
 
     #[cfg(test)]
-    const DEFAULT_SCAN: Self = Self {
+    const BASELINE_SCAN: Self = Self {
         scan: true,
-        ..Self::DEFAULT
+        ..Self::BASELINE
     };
 
     /// Packed experts have only exact-order, reorganized kernels.
@@ -178,10 +177,17 @@ impl OlalaFast {
     }
 
     /// `SARAGOSSA_OLALA_EXACT=1` overrides the forced list and all opt-ins.
-    pub(crate) fn from_flags() -> Self {
+    /// Packed experts cannot use Xp's single-row SIMD products. Preserve
+    /// their exact-order path unless the caller supplies an explicit list.
+    pub(crate) fn from_flags(quantized: bool) -> Self {
         use crate::runtime_flags as flags;
         let switches = flags::olala_fast_switches();
-        Self::resolve(
+        let default = if quantized {
+            Self::BASELINE
+        } else {
+            Self::DEFAULT
+        };
+        default.resolve(
             flags::olala_exact_kernels(),
             flags::olala_fast_levers(),
             Self {
@@ -198,7 +204,7 @@ impl OlalaFast {
         )
     }
 
-    fn resolve(exact: bool, levers: Option<&str>, opt: Self) -> Self {
+    fn resolve(self, exact: bool, levers: Option<&str>, opt: Self) -> Self {
         if exact {
             return Self::EXACT;
         }
@@ -231,7 +237,7 @@ impl OlalaFast {
             }
             base
         } else {
-            Self::DEFAULT
+            self
         };
         Self {
             linear: opt.linear.or(base.linear),
@@ -863,7 +869,12 @@ impl<'a> Projections<'a> {
     /// # Errors
     ///
     /// Returns a shape error if `rows` is zero or exceeds the session capacity.
-    fn new(executor: &'a MetalExecutor, rows: usize, capacity: usize, precision: Option<TiledPrecision>) -> Result<Self> {
+    fn new(
+        executor: &'a MetalExecutor,
+        rows: usize,
+        capacity: usize,
+        precision: Option<TiledPrecision>,
+    ) -> Result<Self> {
         if rows == 0 || rows > capacity {
             return Err(InferError::Shape(format!(
                 "olala Metal: {rows} rows for a capacity of {capacity}"
@@ -894,9 +905,13 @@ impl<'a> Projections<'a> {
         let (executor, rows) = (self.executor, self.rows);
         if let Some((precision, capacity)) = self.nax {
             let mut input = LinearNaxInput::with_row_capacity(x, rows, k, capacity);
-            if executor
-                .encode_linear_by_quant_shape_with_precision(encoder, &mut input, weight, y, Some(precision))?
-            {
+            if executor.encode_linear_by_quant_shape_with_precision(
+                encoder,
+                &mut input,
+                weight,
+                y,
+                Some(precision),
+            )? {
                 post_dispatch_barrier(encoder);
                 return Ok(());
             }
@@ -1468,23 +1483,29 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
     let all = Some(
         "weights, attention, attention_tiled, reductions, reorg, linear, scan, grouped_experts",
     );
-    assert_eq!(Fast::resolve(false, None, Fast::EXACT), Fast::DEFAULT);
-    assert_eq!(Fast::resolve(false, Some(""), Fast::EXACT), Fast::EXACT);
-    assert_eq!(Fast::resolve(false, all, Fast::EXACT), Fast::ALL);
     assert_eq!(
-        Fast::resolve(false, Some("weights, lienar, ,reorg,weights"), Fast::EXACT),
+        Fast::DEFAULT.resolve(false, None, Fast::EXACT),
         Fast::DEFAULT
     );
-    assert_eq!(Fast::resolve(true, all, Fast::ALL), Fast::EXACT);
+    assert_eq!(
+        Fast::DEFAULT.resolve(false, Some(""), Fast::EXACT),
+        Fast::EXACT
+    );
+    assert_eq!(Fast::DEFAULT.resolve(false, all, Fast::EXACT), Fast::ALL);
+    assert_eq!(
+        Fast::DEFAULT.resolve(false, Some("weights, lienar, ,reorg,weights"), Fast::EXACT),
+        Fast::BASELINE
+    );
+    assert_eq!(Fast::DEFAULT.resolve(true, all, Fast::ALL), Fast::EXACT);
     let fused = Some("weights,reorg,moe_decode");
     assert_eq!(
-        Fast::resolve(false, fused, Fast::EXACT),
+        Fast::DEFAULT.resolve(false, fused, Fast::EXACT),
         Fast {
             moe_decode: true,
-            ..Fast::DEFAULT
+            ..Fast::BASELINE
         }
     );
-    assert_eq!(Fast::resolve(true, fused, Fast::ALL), Fast::EXACT);
+    assert_eq!(Fast::DEFAULT.resolve(true, fused, Fast::ALL), Fast::EXACT);
     for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
         let gemms = Fast {
             linear: Some(precision),
@@ -1492,61 +1513,61 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
             ..Fast::EXACT
         };
         assert_eq!(
-            Fast::resolve(false, Some("linear,grouped_experts"), gemms),
+            Fast::DEFAULT.resolve(false, Some("linear,grouped_experts"), gemms),
             gemms
         );
-        assert_eq!(Fast::resolve(true, all, gemms), Fast::EXACT);
+        assert_eq!(Fast::DEFAULT.resolve(true, all, gemms), Fast::EXACT);
         let opt = Fast {
             attention_tiled: Some(precision),
             ..Fast::EXACT
         };
-        let mode = Fast::resolve(false, Some("weights,reorg,attention_tiled"), opt);
+        let mode = Fast::DEFAULT.resolve(false, Some("weights,reorg,attention_tiled"), opt);
         assert_eq!(
             mode,
             Fast {
                 attention_tiled: Some(precision),
-                ..Fast::DEFAULT
+                ..Fast::BASELINE
             }
         );
         assert_eq!(tiled_prefill(mode, 128, 4, 256), Some(precision));
         assert_eq!(tiled_prefill(mode, 128, 4, 1), None);
-        assert_eq!(Fast::resolve(true, all, opt), Fast::EXACT);
+        assert_eq!(Fast::DEFAULT.resolve(true, all, opt), Fast::EXACT);
     }
     assert_eq!(
-        Fast::resolve(false, Some("reductions"), Fast::EXACT),
+        Fast::DEFAULT.resolve(false, Some("reductions"), Fast::EXACT),
         Fast::REDUCTIONS
     );
     for (name, opt) in [
-        ("linear", Fast::DEFAULT_LINEAR),
-        ("attention", Fast::DEFAULT_ATTENTION),
-        ("attention_tiled", Fast::DEFAULT_ATTENTION_TILED),
-        ("scan", Fast::DEFAULT_SCAN),
+        ("linear", Fast::BASELINE_LINEAR),
+        ("attention", Fast::BASELINE_ATTENTION),
+        ("attention_tiled", Fast::BASELINE_ATTENTION_TILED),
+        ("scan", Fast::BASELINE_SCAN),
         (
             "grouped_experts",
             Fast {
                 grouped_experts: Some(TiledPrecision::DEFAULT),
-                ..Fast::DEFAULT
+                ..Fast::BASELINE
             },
         ),
         (
             "geodesic",
             Fast {
                 geodesic: true,
-                ..Fast::DEFAULT
+                ..Fast::BASELINE
             },
         ),
         (
             "router",
             Fast {
                 router: true,
-                ..Fast::DEFAULT
+                ..Fast::BASELINE
             },
         ),
         (
             "experts",
             Fast {
                 experts: true,
-                ..Fast::DEFAULT
+                ..Fast::BASELINE
             },
         ),
     ] {
@@ -1555,21 +1576,24 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
             reorg: false,
             ..opt
         };
-        assert_eq!(Fast::resolve(false, Some(name), Fast::EXACT), alone);
-        assert_eq!(Fast::resolve(false, None, alone), opt);
-        assert_eq!(Fast::resolve(false, Some("weights,reorg"), alone), opt);
-        assert_eq!(Fast::resolve(true, None, alone), Fast::EXACT);
+        assert_eq!(Fast::DEFAULT.resolve(false, Some(name), Fast::EXACT), alone);
+        assert_eq!(Fast::DEFAULT.resolve(false, None, alone), Fast::DEFAULT);
+        assert_eq!(
+            Fast::DEFAULT.resolve(false, Some("weights,reorg"), alone),
+            opt
+        );
+        assert_eq!(Fast::DEFAULT.resolve(true, None, alone), Fast::EXACT);
     }
     assert_eq!(
-        Fast::resolve(
+        Fast::DEFAULT.resolve(
             false,
             Some("weights, reorg, router, experts"),
-            Fast::DEFAULT_LINEAR
+            Fast::BASELINE_LINEAR
         ),
         Fast {
             router: true,
             experts: true,
-            ..Fast::DEFAULT_LINEAR
+            ..Fast::BASELINE_LINEAR
         }
     );
 }
@@ -1616,20 +1640,21 @@ fn olala_mixer_kernel_routing_golden() {
     for (mode, scan, attention) in [
         (OlalaFast::EXACT, ("olala_m_state", false), SoftcapBf16),
         (
-            OlalaFast::DEFAULT,
+            OlalaFast::BASELINE,
             ("olala_m_state_reorg", false),
             SoftcapReorg,
         ),
         (
-            OlalaFast::DEFAULT_ATTENTION,
+            OlalaFast::BASELINE_ATTENTION,
             ("olala_m_state_reorg", false),
             Online,
         ),
         (
-            OlalaFast::DEFAULT_ATTENTION_TILED,
+            OlalaFast::BASELINE_ATTENTION_TILED,
             ("olala_m_state_reorg", false),
             SoftcapReorg,
         ),
+        (OlalaFast::DEFAULT, ("olala_m_state_reorg", false), Online),
         (OlalaFast::ALL, ("olala_m_state_fast", true), Online),
     ] {
         assert_eq!(mamba::scan_kernels(mode, 128), scan);
@@ -1643,7 +1668,7 @@ fn olala_mixer_kernel_routing_golden() {
         ("olala_m_state_fast", false)
     );
     assert_eq!(
-        mamba::scan_kernels(OlalaFast::DEFAULT, 6),
+        mamba::scan_kernels(OlalaFast::BASELINE, 6),
         ("olala_m_state", false)
     );
     assert_eq!(attention_kernel(OlalaFast::ALL, 256, 32), SoftcapReorg);

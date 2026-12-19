@@ -148,7 +148,7 @@ impl OlalaChannels {
                 {
                     static DROPPED: std::sync::Once = std::sync::Once::new();
                     DROPPED.call_once(|| {
-                        eprintln!("saragossa: Olala dropped text outside a recognized channel");
+                        stderrln!("saragossa: Olala dropped text outside a recognized channel");
                     });
                 }
             }

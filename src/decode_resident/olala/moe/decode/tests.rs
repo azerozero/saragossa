@@ -102,24 +102,13 @@ fn olala_moe_decode_dispatches_synthetic() -> Result<()> {
     };
     let fast = OlalaFast {
         moe_decode: true,
-        geodesic: true,
-        router: true,
-        experts: true,
         ..OlalaFast::DEFAULT
     };
     let executor = MetalExecutor::new()?;
     let kernels = Kernels::new(&executor, fast, false)?;
     let queue = executor.device().new_command_queue();
-    let dense = |rows, cols, seed| {
-        weights(
-            &executor,
-            rows,
-            cols,
-            &rhs(rows * cols, seed),
-            true,
-            None,
-        )
-    };
+    let dense =
+        |rows, cols, seed| weights(&executor, rows, cols, &rhs(rows * cols, seed), true, None);
     let x = upload(&executor, &samples(d.hidden, 101));
     let y = upload(&executor, &samples(d.hidden, 102));
     // Five guaranteed choices in reverse ID order. The sixth and seventh
@@ -144,7 +133,8 @@ fn olala_moe_decode_dispatches_synthetic() -> Result<()> {
         experts: experts_buffers(&executor, &rhs(len, 37), &rhs(len, 41)),
         geo: [(0.8, 0.02), (0.7, -0.01)],
     };
-    let mut moe = OlalaMoeMetal::from_layers(executor.into(), kernels, d, 2.45, vec![layer], 1, fast);
+    let mut moe =
+        OlalaMoeMetal::from_layers(executor.into(), kernels, d, 2.45, vec![layer], 1, fast);
     let scratch = moe.scratch(&mut ScratchPool::default())?;
     let _trace = Guard::set(Case::default(), true)?;
     let run = |moe: &OlalaMoeMetal, expected| -> Result<_> {

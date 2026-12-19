@@ -377,7 +377,9 @@ impl OlalaBlocksMetal {
         let mut hidden = Vec::with_capacity(count * self.hidden);
         for row in rows {
             write_f32_buffer(&io[0], row)?;
-            let out = Execution::submit(&queue, None, |pass| self.encode_layers(pass, &io, Pass::Decode))?;
+            let out = Execution::submit(&queue, None, |pass| {
+                self.encode_layers(pass, &io, Pass::Decode)
+            })?;
             hidden.extend(read_f32_buffer(out, self.hidden)?);
         }
         Tensor::from_vec(vec![count, self.hidden], hidden)

@@ -12,8 +12,8 @@
 //! `up_proj` and shared expert matmuls (GPU reduction). `exp`, `sqrt`, `sin`, `cos`
 //! and the divisions of the geodesic and the router are correctly rounded,
 //! like the CPU libm, so that the input and the router σ are those of the
-//! reference bit for bit on the exact paths. Single-row opt-ins use compensated
-//! geodesic and gate dots, or SIMD expert products. They leave multi-row
+//! reference bit for bit on the exact paths. Xp uses compensated
+//! single-row geodesic and gate dots and SIMD expert products. They leave multi-row
 //! prefill and Mamba alone. The older `reductions` bundle also changes both.
 //! The independent grouped bf16 prefill path keeps the router and final
 //! weighted sum intact. Only its two expert products use NAX.
@@ -293,7 +293,9 @@ pub(super) struct Scratch {
 impl Scratch {
     fn group_index(&self, path: ExpertDispatch) -> &Buffer {
         if path == ExpertDispatch::GroupedNax {
-            self.tile_plan.as_ref().expect("invariant: grouped NAX reserves its tile plan before pipeline selection")
+            self.tile_plan
+                .as_ref()
+                .expect("invariant: grouped NAX reserves its tile plan before pipeline selection")
         } else {
             &self.offsets
         }
@@ -688,12 +690,17 @@ impl OlalaMoeMetal {
                 MTLResourceOptions::StorageModeShared,
                 [1, d.experts + 1],
             )?,
-            tile_plan: self.plan_words.map(|words| pool.lease::<u32>(
-                self.executor.device(),
-                "moe.tile_plan",
-                MTLResourceOptions::StorageModeShared,
-                [1, words],
-            )).transpose()?,
+            tile_plan: self
+                .plan_words
+                .map(|words| {
+                    pool.lease::<u32>(
+                        self.executor.device(),
+                        "moe.tile_plan",
+                        MTLResourceOptions::StorageModeShared,
+                        [1, words],
+                    )
+                })
+                .transpose()?,
         })
     }
 
@@ -1007,7 +1014,10 @@ impl OlalaMoeMetal {
         debug_assert!(affine.is_none() || matches!(path, Parts | GroupedSeq));
         let (pipeline, groups, threads) = match path {
             GroupedNax => {
-                let precision = self.fast.grouped_experts.expect("invariant: grouped NAX dispatch has a precision");
+                let precision = self
+                    .fast
+                    .grouped_experts
+                    .expect("invariant: grouped NAX dispatch has a precision");
                 let [relu2, scatter] = self.executor.grouped_relu2_pipelines(precision).expect(
                     "invariant: from_layers disables grouped experts without both pipelines",
                 );

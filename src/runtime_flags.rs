@@ -2742,8 +2742,8 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
 
 /// Exact Olala kernels (`SARAGOSSA_OLALA_EXACT=1`): f32 weights, sequential
 /// sums and f32 order of the CPU reference, bit-identical token
-/// by token; oracle of the fast kernels (default), held to
-/// pre-registered tolerances.
+/// by token. The exact profile sets this flag. It overrides every Olala
+/// lever, including the fused decode experiment.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_exact_kernels() -> bool {
     static EXACT: OnceLock<bool> = OnceLock::new();
@@ -2765,7 +2765,8 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
 
 /// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,moe_decode,scan,grouped_experts,attention_tiled`)
 /// and the legacy `reductions` bundle.
-/// An empty list disables all levers. An unset list selects the session default.
+/// Unset selects Xp for bf16 and `weights,reorg` for packed checkpoints.
+/// An empty list starts from exact. Individual switches can still add levers.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_levers() -> Option<&'static str> {
     static LEVERS: OnceLock<Option<String>> = OnceLock::new();
@@ -2794,9 +2795,8 @@ pub(crate) enum TiledPrecision {
 impl TiledPrecision {
     /// Precise costs 1.2x fast on V.2 at 4096 rows (50 vs 42 ms) and keeps
     /// the KL smoke mean at or below 3.8e-4, against 1.0e-2 for fast.
-    /// The lever itself remains off by default.
-    ///
-    /// Both Olala GEMMs remain opt-in. Splitting both inputs costs about
+    /// Xp uses precise tiled attention and both precise GEMMs. Splitting
+    /// both projection and grouped expert inputs costs about
     /// 9% at 4096 prefill tokens (3030 to 2748 tok/s). Explicit fast keeps
     /// the single-plane variant available for pilot comparisons.
     pub(crate) const DEFAULT: Self = Self::Precise;
@@ -2899,7 +2899,7 @@ fn olala_tiled_precision_warns_once_per_flag() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Independent boolean opt-ins, all overridden by exact mode.
+/// Additive boolean switches, all overridden by exact mode.
 #[cfg(gpu_metal)]
 pub(crate) struct OlalaSwitches {
     pub(crate) attention: bool,

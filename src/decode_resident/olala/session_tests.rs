@@ -1,5 +1,8 @@
 //! Resident Olala session against the CPU reference and the llama.cpp fork.
 //!
+//! The v1 and v2 results below refer to the defaults on 30 Nov 2026.
+//! See `docs/perf/olala-v4.md` for the December switch from E to Xp.
+//!
 //! Tolerances pre-registered on 30 Nov 2026, before any comparison. The
 //! session encodes the same kernels as the all-GPU blocks already validated
 //! (`tests.rs`), plus the normalized embedding (sequential sum, correctly
@@ -48,9 +51,9 @@
 //! token by token; 64 and 1024 slightly lower; decode unchanged.
 //!
 //! v1/v2 history (30 Nov 2026), superseded by the v3 verdict of
-//! `corpus_tests.rs`, which sets the current default.
+//! `corpus_tests.rs`, which pins the historical E baseline. See `docs/perf/olala-v4.md` for Xp.
 //!
-//! Fast kernels (default, `SARAGOSSA_OLALA_EXACT=1` restores the exact kernels
+//! Fast kernels (historical default, `SARAGOSSA_OLALA_EXACT=1` restores the exact kernels
 //! above, oracle), tolerances pre-registered on 30 Nov 2026 before any
 //! comparison. The fast kernels break bit identity: dense bf16 weights
 //! (exact on the real checkpoint, `exact_bf16`) in NAX hi + lo GEMM at
@@ -120,14 +123,14 @@
 //! 1.75e-3); the other seven scenarios and token by token pass (max
 //! KL 2.4e-5, mean <= 8.4e-6, identical argmax). Decision fixed before
 //! going on: each lever alone is judged against the unchanged v2 thresholds, same
-//! scenarios; only the levers that pass form [`OlalaFast::DEFAULT`],
-//! the others stay available but off by default.
+//! scenarios; only the levers that pass enter the historical baseline,
+//! the other levers stayed available for experiments.
 //!
 //! v2 verdict per lever (30 Nov 2026, seven scenarios, chunks and token by
 //! token): bf16 weights **met** (300 prefill: max KL 2.8e-4, mean
 //! 2.7e-5); attention (mean 1.006e-4) and reductions (1.027e-4) **not
 //! met**, at the 300 prefill only; all other scenarios pass.
-//! Default: bf16 weights, attention and reductions off by default.
+//! The v2 default enabled bf16 weights and left attention and reductions off.
 //!
 //! Reorganizations (`reorg`), tolerance pre-registered on 30 Nov 2026 before
 //! any comparison: bit identity, no gap tolerated. Router logits
@@ -680,7 +683,7 @@ fn olala_tiled_smoke_checks_each_scenario_mean() {
 /// Levers `configs` against exact kernels over `scenarios` (upstream mode),
 /// in chunks of `chunk` then token by token, and noise floor of the upstream
 /// states; prints the verdict of each configuration and requires
-/// [`OlalaFast::DEFAULT`] to pass (it must be in `configs`).
+/// [`OlalaFast::BASELINE`] to pass (it must be in `configs`).
 fn fast_vs_exact(
     reference: &OlalaReference,
     scenarios: &[Vec<Vec<usize>>],
@@ -723,12 +726,15 @@ fn fast_vs_exact(
         eprintln!("verdict {name}: {} failures", failures.len());
         verdicts.push((config, failures));
     }
+    assert!(verdicts
+        .iter()
+        .any(|(config, _)| *config == OlalaFast::BASELINE));
     let failures: Vec<&String> = verdicts
         .iter()
-        .filter(|(config, _)| *config == OlalaFast::DEFAULT)
+        .filter(|(config, _)| *config == OlalaFast::BASELINE)
         .flat_map(|(_, f)| f)
         .collect();
-    assert!(failures.is_empty(), "default: {failures:#?}");
+    assert!(failures.is_empty(), "E baseline: {failures:#?}");
 }
 
 #[test]
@@ -754,7 +760,7 @@ fn olala_online_attention_session_synthetic() -> crate::Result<()> {
         Ok(logits)
     };
     let want = run(OlalaFast::EXACT)?;
-    let got = run(OlalaFast::DEFAULT_ATTENTION)?;
+    let got = run(OlalaFast::BASELINE_ATTENTION)?;
     let failures = drift("online attention", &want, &got, Tol::PerCall);
     assert!(failures.is_empty(), "{failures:?}");
     Ok(())
@@ -794,7 +800,7 @@ fn olala_session_attention_tiled_matches_exact_synthetic() -> crate::Result<()> 
             Ok(logits)
         };
         let want = run(OlalaFast::EXACT)?;
-        let got = run(OlalaFast::DEFAULT_ATTENTION_TILED)?;
+        let got = run(OlalaFast::BASELINE_ATTENTION_TILED)?;
         let failures = drift("tiled attention", &want, &got, Tol::PerCall);
         assert!(failures.is_empty(), "chunk {chunk}: {failures:?}");
     }
@@ -812,7 +818,11 @@ fn olala_session_fast_matches_exact_synthetic() {
         &length_scenarios(&ids, &[1, 15, 17, 300], 3),
         16,
         Tol::PerCall,
-        &[("all", OlalaFast::ALL), ("default", OlalaFast::DEFAULT)],
+        &[
+            ("all", OlalaFast::ALL),
+            ("E", OlalaFast::BASELINE),
+            ("Xp", OlalaFast::DEFAULT),
+        ],
     );
 }
 
@@ -839,7 +849,8 @@ fn olala_session_fast_matches_exact_real() {
             ("attention", only(false, true)),
             ("reductions", OlalaFast::REDUCTIONS),
             ("all", OlalaFast::ALL),
-            ("default", OlalaFast::DEFAULT),
+            ("E", OlalaFast::BASELINE),
+            ("Xp", OlalaFast::DEFAULT),
         ],
     );
 }
@@ -1017,7 +1028,7 @@ fn report_expert_tiles(routes: &[u32], tokens: usize, k: usize, experts: usize, 
 }
 
 /// Diagnostic KL(exact || candidate) on three 512-token prefixes,
-/// each followed by eight teacher-forced tokens. Only v4 can qualify a default.
+/// each followed by eight teacher-forced tokens. This is an isolated diagnostic.
 fn lever_kl_smoke(candidate: OlalaFast, label: &str) {
     const CHUNK: usize = 256;
     // The development corpus includes several lengths of the same text.
@@ -1197,19 +1208,16 @@ fn olala_session_linear_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast {
             linear: Some(precision),
-            ..OlalaFast::DEFAULT
+            ..OlalaFast::BASELINE
         },
-        &format!("default + linear ({precision:?}) against exact"),
+        &format!("E + linear ({precision:?}) against exact"),
     );
 }
 
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
 fn olala_session_attention_kl_smoke_real() {
-    lever_kl_smoke(
-        OlalaFast::DEFAULT_ATTENTION,
-        "default + attention against exact",
-    );
+    lever_kl_smoke(OlalaFast::BASELINE_ATTENTION, "E + attention against exact");
 }
 
 #[test]
@@ -1220,9 +1228,9 @@ fn olala_session_grouped_experts_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast {
             grouped_experts: Some(precision),
-            ..OlalaFast::DEFAULT
+            ..OlalaFast::BASELINE
         },
-        &format!("default + grouped experts ({precision:?}) against exact"),
+        &format!("E + grouped experts ({precision:?}) against exact"),
     );
 }
 
@@ -1236,16 +1244,16 @@ fn olala_session_attention_tiled_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast {
             attention_tiled: Some(precision),
-            ..OlalaFast::DEFAULT
+            ..OlalaFast::BASELINE
         },
-        &format!("default + tiled attention ({precision:?}) against exact"),
+        &format!("E + tiled attention ({precision:?}) against exact"),
     );
 }
 
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_CORPUS"]
 fn olala_session_scan_kl_smoke_real() {
-    lever_kl_smoke(OlalaFast::DEFAULT_SCAN, "default + scan against exact");
+    lever_kl_smoke(OlalaFast::BASELINE_SCAN, "E + scan against exact");
 }
 
 #[test]
@@ -1254,9 +1262,9 @@ fn olala_session_geodesic_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast {
             geodesic: true,
-            ..OlalaFast::DEFAULT
+            ..OlalaFast::BASELINE
         },
-        "default + geodesic against exact",
+        "E + geodesic against exact",
     );
 }
 
@@ -1266,9 +1274,9 @@ fn olala_session_router_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast {
             router: true,
-            ..OlalaFast::DEFAULT
+            ..OlalaFast::BASELINE
         },
-        "default + router against exact",
+        "E + router against exact",
     );
 }
 
@@ -1278,9 +1286,9 @@ fn olala_session_experts_kl_smoke_real() {
     lever_kl_smoke(
         OlalaFast {
             experts: true,
-            ..OlalaFast::DEFAULT
+            ..OlalaFast::BASELINE
         },
-        "default + experts against exact",
+        "E + experts against exact",
     );
 }
 
@@ -1317,7 +1325,7 @@ fn olala_session_fast_levers_real() {
             },
         ),
         ("reductions", OlalaFast::REDUCTIONS),
-        ("default + linear", OlalaFast::DEFAULT_LINEAR),
+        ("E + linear", OlalaFast::BASELINE_LINEAR),
         ("all", OlalaFast::ALL),
     ] {
         let got = scenario_logits(&mut open(fast), &scenarios, 256);
@@ -1372,16 +1380,20 @@ fn olala_session_fast_route_flips_real() {
 /// Measurement without threshold: GPU budget per stage (embed, V, M, MoE, lm_head), one
 /// command buffer per stage, of the prefill then of 32 decode tokens after a
 /// context of 512 then 4096 tokens. The grouped control differs from
-/// default only in the prefill dispatch of MoE.3 and MoE.4.
+/// E only in the prefill dispatch of MoE.3 and MoE.4.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_segment_profile_real() {
-    segment_profile(&[
-        ("exact", OlalaFast::EXACT, false),
-        ("default", OlalaFast::DEFAULT, false),
-        ("default-grouped", OlalaFast::DEFAULT, true),
-        ("all", OlalaFast::ALL, false),
-    ]);
+    segment_profile(
+        &real_reference(),
+        &[
+            ("exact", OlalaFast::EXACT, false),
+            ("E", OlalaFast::BASELINE, false),
+            ("Xp", OlalaFast::DEFAULT, false),
+            ("E-grouped", OlalaFast::BASELINE, true),
+            ("all", OlalaFast::ALL, false),
+        ],
+    );
 }
 
 /// Run a single arm through the same flags as a serving session, so that
@@ -1389,13 +1401,13 @@ fn olala_session_segment_profile_real() {
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; measurement"]
 fn olala_session_configured_profile_real() {
-    let fast = OlalaFast::from_flags();
+    let reference = real_reference();
+    let fast = OlalaFast::from_flags(reference.checkpoint().quant_bits().is_some());
     eprintln!("configured: {fast:?}");
-    segment_profile(&[("configured", fast, false)]);
+    segment_profile(&reference, &[("configured", fast, false)]);
 }
 
-fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
-    let reference = real_reference();
+fn segment_profile(reference: &OlalaReference, configs: &[(&str, OlalaFast, bool)]) {
     let text = real_text();
     let decode = 32;
     let show = |what: &str, acc: &std::collections::BTreeMap<&'static str, u64>, per: f64| {
@@ -1422,7 +1434,7 @@ fn segment_profile(configs: &[(&str, OlalaFast, bool)]) {
     };
     for &(name, fast, grouped) in configs {
         let mut gpu = OlalaSession::with_chunk(
-            &reference,
+            reference,
             OlalaStateMode::Upstream,
             &MemoryGuard::disabled(),
             crate::runtime_flags::olala_prefill_chunk_tokens(),
@@ -1540,7 +1552,8 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
     let mut digests = Vec::new();
     for (name, fast) in [
         ("exact", OlalaFast::EXACT),
-        ("default", OlalaFast::DEFAULT),
+        ("E", OlalaFast::BASELINE),
+        ("Xp", OlalaFast::DEFAULT),
         (
             "weights",
             OlalaFast {
@@ -1558,7 +1571,7 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
             fast,
         )
         .expect("invariant: Olala session");
-        let control = (fast == OlalaFast::DEFAULT).then_some(("default-grouped", 256, true));
+        let control = (fast == OlalaFast::BASELINE).then_some(("E-grouped", 256, true));
         for (name, chunk, grouped) in [(name, 256, false), (name, 1, false)]
             .into_iter()
             .chain(control)
@@ -1569,12 +1582,26 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
             let routes = fingerprint(&gpu.blocks.moe.take_routes().expect("invariant: routes"));
             eprintln!("fingerprint {name}, chunks {chunk}: {digest:016x}");
             eprintln!("routes {name}, chunks {chunk}: {routes:016x}");
-            if fast != OlalaFast::ALL {
+            if fast == OlalaFast::DEFAULT {
+                // Xp changes summation order across chunk sizes. Repeat the
+                // same shape to catch stale scratch or route capture state.
+                gpu.blocks.moe.capture_routes(tokens);
+                assert_eq!(
+                    fingerprint(&play_bits(&mut gpu, &calls, chunk)),
+                    digest,
+                    "Xp chunks {chunk}: logits or states"
+                );
+                assert_eq!(
+                    fingerprint(&gpu.blocks.moe.take_routes().expect("invariant: routes")),
+                    routes,
+                    "Xp chunks {chunk}: routes"
+                );
+            } else if fast != OlalaFast::ALL {
                 digests.push((name, chunk, digest, routes));
             }
         }
     }
-    // The default and the weights lever must stay bit-identical to exact
+    // E and the weights lever must stay bit-identical to exact
     // (chunks of 256 and token by token). NOTE: the bf16 qmv accumulates
     // continuously and the fast f32 qmv by sub-sums of 512 blocks: the source
     // order differs, the observed identity likely comes from the
@@ -1634,7 +1661,7 @@ fn olala_session_decode_throughput_real() {
             next = gpu.next_token(&[next], None).expect("invariant: decode");
         }
         let elapsed = started.elapsed().as_secs_f64();
-        if OlalaFast::from_flags().moe_decode {
+        if OlalaFast::from_flags(reference.checkpoint().quant_bits().is_some()).moe_decode {
             let tails = gpu.blocks.moe.fused_tails.get() - tails_before;
             let expected = decode * reference.checkpoint().config.layer_kinds.len();
             eprintln!("context {context} decode: {tails}/{expected} fused MoE tails");

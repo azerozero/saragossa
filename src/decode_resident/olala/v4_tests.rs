@@ -55,7 +55,7 @@ struct Arm {
 
 fn configuration() -> TestResult<Arm> {
     let list = env_var("SARAGOSSA_OLALA_FAST").ok_or("set SARAGOSSA_OLALA_FAST explicitly")?;
-    let fast = OlalaFast::from_flags();
+    let fast = OlalaFast::from_flags(false);
     validate_levers(&list, fast)?;
     let chunk = env_var("SARAGOSSA_OLALA_PREFILL_CHUNK")
         .map(|s| s.parse::<usize>())
@@ -209,17 +209,103 @@ fn olala_v4_check_levers() -> TestResult {
 const X: &str =
     "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled";
 
+/// Exercise the production reader in fresh processes so each OnceLock sees
+/// only one configuration. No checkpoint or Metal device is needed.
+#[test]
+fn olala_xp_defaults_and_exact_overrides() -> TestResult {
+    const CHILD: &str = "SARAGOSSA_TEST_XP_CASE";
+    if let Ok(case) = std::env::var(CHILD) {
+        if case == "profile" {
+            assert!(crate::runtime_flags::Resolved::resolve(Some("exact"), &[])?.install());
+        }
+        let dense = OlalaFast::from_flags(false);
+        let packed = OlalaFast::from_flags(true);
+        match case.as_str() {
+            "unset" => {
+                validate_levers(X, dense)?;
+                assert_eq!(dense, OlalaFast::DEFAULT);
+                assert_eq!(packed, OlalaFast::BASELINE);
+                assert!(packed.affine_kernels());
+            }
+            "fused" => {
+                assert_eq!(
+                    dense,
+                    OlalaFast {
+                        moe_decode: true,
+                        ..OlalaFast::DEFAULT
+                    }
+                );
+            }
+            "precision" => {
+                assert_eq!(
+                    dense,
+                    OlalaFast {
+                        linear: Some(TiledPrecision::Fast),
+                        ..OlalaFast::DEFAULT
+                    }
+                );
+            }
+            "empty" | "profile" | "exact" => {
+                assert_eq!(dense, OlalaFast::EXACT);
+                assert_eq!(packed, OlalaFast::EXACT);
+            }
+            _ => return Err(format!("unknown case {case}").into()),
+        }
+        return Ok(());
+    }
+
+    for case in ["unset", "empty", "profile", "exact", "fused", "precision"] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"SARAGOSSA_OLALA_")
+                || key.as_encoded_bytes().starts_with(b"RETI_OLALA_")
+            {
+                child.env_remove(key);
+            }
+        }
+        child.env(CHILD, case);
+        if case == "empty" {
+            child.env("SARAGOSSA_OLALA_FAST", "");
+        } else if case == "precision" {
+            child
+                .env("SARAGOSSA_OLALA_FAST_LINEAR", "fast")
+                .env("SARAGOSSA_OLALA_FAST_ATTENTION", "0");
+        } else if case != "unset" {
+            child.env("SARAGOSSA_OLALA_FAST", format!("{X},moe_decode"));
+        }
+        if case == "exact" {
+            child
+                .env("SARAGOSSA_OLALA_EXACT", "1")
+                .env("SARAGOSSA_OLALA_FAST_LINEAR", "fast");
+        }
+        let output = child
+            .args([
+                "--exact",
+                "decode_resident::olala::v4_tests::olala_xp_defaults_and_exact_overrides",
+            ])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{case}: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
     let base = X
         .strip_suffix(",attention_tiled")
         .ok_or("missing tiled lever")?;
-    let untiled = OlalaFast::resolve(false, Some(base), OlalaFast::EXACT);
+    let untiled = OlalaFast::DEFAULT.resolve(false, Some(base), OlalaFast::EXACT);
     validate_levers(base, untiled)?;
     assert!(serde_json::to_value(untiled)?["attention_tiled"].is_null());
 
-    let candidate = OlalaFast::resolve(false, Some(X), OlalaFast::EXACT);
+    let candidate = OlalaFast::DEFAULT.resolve(false, Some(X), OlalaFast::EXACT);
     validate_levers(X, candidate)?;
+    assert_eq!(candidate, OlalaFast::DEFAULT);
     assert_eq!(
         candidate,
         OlalaFast {
@@ -244,13 +330,17 @@ fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
 
 #[test]
 fn v4_refuses_unknown_or_overridden_levers() -> TestResult {
-    validate_levers("weights,reorg", OlalaFast::DEFAULT)?;
+    validate_levers("weights,reorg", OlalaFast::BASELINE)?;
     validate_levers("", OlalaFast::EXACT)?;
     let list = format!("{X},moe_decode");
-    let fused = OlalaFast::resolve(false, Some(&list), OlalaFast::EXACT);
+    let fused = OlalaFast::DEFAULT.resolve(false, Some(&list), OlalaFast::EXACT);
     validate_levers(&list, fused)?;
     assert!(validate_levers(X, fused).is_err());
-    assert!(validate_levers(&list, OlalaFast::resolve(false, Some(X), OlalaFast::EXACT)).is_err());
+    assert!(validate_levers(
+        &list,
+        OlalaFast::DEFAULT.resolve(false, Some(X), OlalaFast::EXACT)
+    )
+    .is_err());
     assert!(serde_json::to_value(OlalaFast::DEFAULT)?
         .get("moe_decode")
         .is_none());
@@ -262,7 +352,7 @@ fn v4_refuses_unknown_or_overridden_levers() -> TestResult {
         "weights",
         "",
     ] {
-        assert!(validate_levers(list, OlalaFast::DEFAULT).is_err());
+        assert!(validate_levers(list, OlalaFast::BASELINE).is_err());
     }
     assert!(validate_levers("weights,reorg", OlalaFast::EXACT).is_err());
     Ok(())
@@ -288,7 +378,7 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
         fast: OlalaFast {
             linear: Some(TiledPrecision::Precise),
             grouped_experts: Some(TiledPrecision::Precise),
-            ..OlalaFast::resolve(false, Some(X), OlalaFast::EXACT)
+            ..OlalaFast::DEFAULT.resolve(false, Some(X), OlalaFast::EXACT)
         },
         chunk: 256,
     };

@@ -142,7 +142,7 @@ impl OlalaSession {
             mode,
             guard,
             crate::runtime_flags::olala_prefill_chunk_tokens(),
-            OlalaFast::from_flags(),
+            OlalaFast::from_flags(reference.checkpoint().quant_bits().is_some()),
         )
     }
 
@@ -522,7 +522,12 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
     let (reference, golden) = crate::olala_ref::tests::mini();
     // Cross the 32-row NAX threshold and leave a single-row prefill tail.
     let ids: Vec<_> = golden.ids("ids").into_iter().cycle().take(35).collect();
-    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::ALL] {
+    for mode in [
+        OlalaFast::EXACT,
+        OlalaFast::BASELINE,
+        OlalaFast::DEFAULT,
+        OlalaFast::ALL,
+    ] {
         let mut gpu = OlalaSession::with_chunk(
             &reference,
             OlalaStateMode::Upstream,
@@ -574,9 +579,9 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
         let single = replay(1)?;
         for chunk in [33, 8, 7, 3, 1] {
             let bits = replay(chunk)?;
-            // ALL changes reduction order with chunk size. Replay the same
+            // Xp and ALL change reduction order with chunk size. Replay the same
             // shape there, and require cross-chunk identity on exact paths.
-            if mode == OlalaFast::ALL && chunk != 1 {
+            if matches!(mode, OlalaFast::DEFAULT | OlalaFast::ALL) && chunk != 1 {
                 assert_eq!(bits, replay(chunk)?, "{mode:?}, chunk {chunk}");
             } else {
                 assert_eq!(bits, single, "{mode:?}, chunk {chunk}");
@@ -593,7 +598,12 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
 fn olala_session_profile_reconciles_synthetic() -> Result<()> {
     let (reference, golden) = crate::olala_ref::tests::mini();
     let ids = golden.ids("ids");
-    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::ALL] {
+    for mode in [
+        OlalaFast::EXACT,
+        OlalaFast::BASELINE,
+        OlalaFast::DEFAULT,
+        OlalaFast::ALL,
+    ] {
         let open = || {
             OlalaSession::with_chunk(
                 &reference,
@@ -707,10 +717,11 @@ fn olala_projection_routing_golden_real() -> Result<()> {
     for mode in [
         OlalaFast::EXACT,
         OlalaFast::DEFAULT,
-        OlalaFast::DEFAULT_LINEAR,
+        OlalaFast::BASELINE,
+        OlalaFast::BASELINE_LINEAR,
         OlalaFast {
             linear: Some(super::TiledPrecision::Fast),
-            ..OlalaFast::DEFAULT
+            ..OlalaFast::BASELINE
         },
         OlalaFast::ALL,
     ] {

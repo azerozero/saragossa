@@ -9,7 +9,7 @@
 //! reference (`src/olala_ref/mamba.rs`): sequential sums, split FMA
 //! contraction. The per-head preparation and the SSM state loop over the `T`
 //! tokens in order, one dispatch each: a sequential recurrence with an
-//! initial state, bit-identical to token-by-token decode. The opt-in tiled
+//! initial state, bit-identical to token-by-token decode. The tiled
 //! scan keeps this state order and parallelizes the output dots and gates.
 //!
 //! The states (angle, SSM, last `k` and last `x`) stay exact f32, like

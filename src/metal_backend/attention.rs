@@ -1842,10 +1842,7 @@ impl MetalExecutor {
             profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(
-                    checked_nsuint(
-                        spec.seq.div_ceil(STEEL_ONLINE_BQ),
-                        "steel sinks d128 NQ",
-                    )?,
+                    checked_nsuint(spec.seq.div_ceil(STEEL_ONLINE_BQ), "steel sinks d128 NQ")?,
                     checked_nsuint(spec.q_heads, "steel sinks d128 heads")?,
                     1,
                 ),

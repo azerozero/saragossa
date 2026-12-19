@@ -22,7 +22,7 @@ fn grouped_plan_without_nax_keeps_tile_capacity() {
         assert_eq!((words, grouped_experts), (Some(145), None));
         let fallback = OlalaFast {
             grouped_experts,
-            ..OlalaFast::DEFAULT
+            ..OlalaFast::BASELINE
         };
         assert_eq!(
             d.expert_dispatch(rows, true, fallback),
@@ -48,7 +48,7 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
     assert_eq!(executor.grouped_relu2_cached_for_test(), [false, false]);
     let fast = OlalaFast {
         grouped_experts: Some(TiledPrecision::Fast),
-        ..OlalaFast::DEFAULT
+        ..OlalaFast::BASELINE
     };
     let kernels = Kernels::new(&executor, fast, false)?;
     let mut moe = OlalaMoeMetal::from_layers(executor.into(), kernels, d, 1.0, vec![], rows, fast);
@@ -98,7 +98,10 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
         scratch.offsets.length(),
         ((d.experts + 1) * size_of::<u32>()) as u64
     );
-    assert!(scratch.group_index(ExpertDispatch::GroupedNax).length() >= (plan_words * size_of::<u32>()) as u64);
+    assert!(
+        scratch.group_index(ExpertDispatch::GroupedNax).length()
+            >= (plan_words * size_of::<u32>()) as u64
+    );
     let cb = queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
     moe.encode_group(&scratch, guard.encoder(), rows, ExpertDispatch::GroupedNax);
@@ -279,12 +282,13 @@ fn olala_moe_reductions_are_single_row_and_independent() {
             },
         ),
     ] {
-        let fast = Fast::resolve(false, Some(&format!("weights,reorg,{flag}")), Fast::EXACT);
+        let fast =
+            Fast::DEFAULT.resolve(false, Some(&format!("weights,reorg,{flag}")), Fast::EXACT);
         assert_eq!(RowPlan::new(fast, 1), expected);
         assert_eq!(fast.affine_kernels(), flag != "experts");
         assert_eq!(
             mamba::scan_kernels(fast, 128),
-            mamba::scan_kernels(Fast::DEFAULT, 128)
+            mamba::scan_kernels(Fast::BASELINE, 128)
         );
         for rows in [2, 88, 256, 1024] {
             assert_eq!(RowPlan::new(fast, rows), default);
@@ -292,8 +296,10 @@ fn olala_moe_reductions_are_single_row_and_independent() {
     }
     for rows in [1, 256] {
         assert_eq!(RowPlan::new(Fast::EXACT, rows), exact);
-        assert_eq!(RowPlan::new(Fast::DEFAULT, rows), default);
+        assert_eq!(RowPlan::new(Fast::BASELINE, rows), default);
     }
+    assert_eq!(RowPlan::new(Fast::DEFAULT, 1), all);
+    assert_eq!(RowPlan::new(Fast::DEFAULT, 256), default);
     assert_eq!(RowPlan::new(Fast::ALL, 1), all);
     assert_eq!(
         RowPlan::new(Fast::ALL, 256),
@@ -317,7 +323,7 @@ fn expert_dispatch_by_shape() {
         inter: 768,
         shared_inter: 1536,
     };
-    let default = OlalaFast::DEFAULT;
+    let default = OlalaFast::BASELINE;
     for (rows, expected) in [
         (1, Parts),
         (2, Direct),
@@ -351,6 +357,8 @@ fn expert_dispatch_by_shape() {
             );
         }
     }
+    assert_eq!(d.expert_dispatch(1, true, OlalaFast::DEFAULT), Direct);
+    assert_eq!(d.expert_dispatch(256, true, OlalaFast::DEFAULT), GroupedNax);
     assert_eq!(d.expert_dispatch(1, true, OlalaFast::ALL), Direct);
     assert_eq!(d.expert_dispatch(256, true, OlalaFast::ALL), GroupedNax);
     assert_eq!(d.expert_dispatch(256, false, OlalaFast::ALL), GroupedSimd);

@@ -431,12 +431,7 @@ fn olala_moe_decode_oracle_synthetic() -> Result<()> {
     use super::OlalaFast;
     let (reference, golden) = mini();
     let ids = golden.ids("ids");
-    let base = OlalaFast {
-        geodesic: true,
-        router: true,
-        experts: true,
-        ..OlalaFast::DEFAULT
-    };
+    let base = OlalaFast::DEFAULT;
     let mut current = OlalaBlocksMetal::new(&reference, 1, base)?;
     let mut fused = OlalaBlocksMetal::new(
         &reference,
@@ -732,13 +727,19 @@ fn olala_linear_precision_synthetic() -> crate::Result<()> {
         let w = rhs(n * k, 37);
         let weight = weights(&executor, n, k, &w, true, None)?;
         let run = |precision: Option<TiledPrecision>| -> crate::Result<_> {
-            let out = upload(&executor, &vec![-99.0; 128 * n]);
+            let out = upload(&executor, &vec![-99.0_f32; 128 * n]);
             let before = executor.linear_by_quant_shape_dispatches();
             let split = executor.linear_precise_dispatches();
             let casts = executor.linear_by_quant_shape_lhs_conversions();
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-            Projections::new(&executor, rows, 128, precision)?.encode(guard.encoder(), &input, k, &weight, &out)?;
+            Projections::new(&executor, rows, 128, precision)?.encode(
+                guard.encoder(),
+                &input,
+                k,
+                &weight,
+                &out,
+            )?;
             guard.end();
             commit_and_wait(cb)?;
             assert_eq!(
