@@ -220,16 +220,18 @@ fn shared_ssd_two_sessions_and_restart() {
         } else {
             tokens.len() - resident
         };
-        let limited = MemoryGuard::from_limits(
-            true,
-            saragossa::memory_guard::MemoryLimits {
-                static_cap: Some(kv(budget)),
-                host_memory: None,
-                headroom_bytes: 0,
-                metal_cap: None,
-            },
-            Arc::new(|| Some(0)),
-        );
+        let limited = |bytes| {
+            MemoryGuard::from_limits(
+                true,
+                saragossa::memory_guard::MemoryLimits {
+                    static_cap: Some(bytes),
+                    host_memory: None,
+                    headroom_bytes: 0,
+                    metal_cap: None,
+                },
+                Arc::new(|| Some(0)),
+            )
+        };
         model.llm_mut().decoder = decoder;
         if resident > 0 {
             let full = tokens.len() / block * block;
@@ -238,7 +240,17 @@ fn shared_ssd_two_sessions_and_restart() {
             model
                 .prefill_prompt_state(&tokens[..resident], Some("A"), &guard)
                 .unwrap();
+            // The unpublished block up to the boundary is still missing.
+            // Even one byte below the exact budget must fail before extension.
+            let short = limited(kv(budget) - 1);
+            model.llm_mut().decoder = model.llm.decoder.clone().with_memory_guard(short.clone());
+            assert!(matches!(
+                model.complete(request.clone(), 3, Some("A"), &short),
+                Err(ServeError::Inference(saragossa::InferError::MemoryGuard(e)))
+                    if e.requested == kv(budget)
+            ));
         }
+        let limited = limited(kv(budget));
         model.llm_mut().decoder = model.llm.decoder.clone().with_memory_guard(limited.clone());
         let result = model.complete(request, 3, Some("A"), &limited);
         if resident > 0 {
