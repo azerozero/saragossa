@@ -317,6 +317,14 @@ pub(crate) fn longest_prefix_index<'a>(
     best
 }
 
+/// Below the chunked prefill threshold, recomputing more than half the
+/// prompt in resident rows or an eighth per-op costs more than a cold start.
+#[cfg(any(gpu_metal, test))]
+pub(super) fn prefix_extension_worthwhile(prompt: usize, suffix: usize, row_arena: bool) -> bool {
+    let divisor = if row_arena { 2 } else { 8 };
+    suffix <= prompt / divisor
+}
+
 /// A shared request tries the private continuation first, then the authorized
 /// boundary. Only a usable hit can discount rows from the allocation check.
 #[derive(Clone, Copy)]
@@ -4830,15 +4838,13 @@ impl CausalDecoder {
             if prefill_resident_enabled()
                 && self.forward_runtime().metal_executor().is_some()
                 && !resident_extend
+                && !prefix_extension_worthwhile(
+                    prompt.len(),
+                    suffix,
+                    self.prefix_extend_resident_available(),
+                )
             {
-                let divisor = if self.prefix_extend_resident_available() {
-                    2
-                } else {
-                    8
-                };
-                if suffix * divisor > prompt.len() {
-                    return Ok(None);
-                }
+                return Ok(None);
             }
         }
         let captures = cache.entries[index]

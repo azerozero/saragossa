@@ -427,7 +427,7 @@ fn run_phases(name: &str, ignored: bool, phases: &[&str]) {
         if *phase == "switch" {
             command.env("SARAGOSSA_RUST_DFLASH_SWITCH_MIN", "1");
         }
-        if *phase == "metal-ram" {
+        if matches!(*phase, "ram-per-op" | "ram-rows") {
             command
                 .env("SARAGOSSA_RUST_PREFIX_CACHE", "1")
                 .env("SARAGOSSA_RUST_PREFIX_CACHE_CAP", "4")
@@ -436,7 +436,10 @@ fn run_phases(name: &str, ignored: bool, phases: &[&str]) {
                 .env("SARAGOSSA_RUST_PREFILL_RESIDENT", "1")
                 .env("SARAGOSSA_RUST_PREFILL_KV_SHARED", "1")
                 .env("SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT_MIN", "32")
-                .env("SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT", "0");
+                .env(
+                    "SARAGOSSA_RUST_PREFIX_EXTEND_RESIDENT",
+                    if *phase == "ram-rows" { "1" } else { "0" },
+                );
         }
         let output = command
             .env("SSD_TEST_ROOT", root.path())
@@ -952,14 +955,33 @@ fn shared_ssd_authorization_properties() {
     });
 }
 
+#[test]
+fn shared_ssd_ram_extension_limits() {
+    use crate::decoder::generation::prefix_extension_worthwhile;
+
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::shared_ssd_ram_extension_limits";
+    let Ok(phase) = std::env::var("SSD_TEST_PHASE") else {
+        return run_phases(NAME, false, &["ram-per-op", "ram-rows"]);
+    };
+    // The flag is cached per process. Assume a capable model here and
+    // exercise the actual executor check in shared_ssd_metal_ram_admission.
+    let rows = crate::runtime_flags::prefix_extend_resident_enabled();
+    let limit = if phase == "ram-rows" { 24 } else { 6 };
+    for len in [48, 49] {
+        assert!(prefix_extension_worthwhile(len, limit, rows));
+        assert!(!prefix_extension_worthwhile(len, limit + 1, rows));
+    }
+}
+
 #[cfg(gpu_metal)]
 #[test]
 #[ignore = "requires a Metal device and the GPU lock, synthetic RAM admission"]
 fn shared_ssd_metal_ram_admission() {
     const NAME: &str = "decoder::state_snapshot::persistent::tests::shared_ssd_metal_ram_admission";
-    if std::env::var_os("SSD_TEST_PHASE").is_none() {
-        return run_phases(NAME, true, &["metal-ram"]);
-    }
+    let Ok(phase) = std::env::var("SSD_TEST_PHASE") else {
+        return run_phases(NAME, true, &["ram-per-op", "ram-rows"]);
+    };
     let root = PathBuf::from(std::env::var_os("SSD_TEST_ROOT").unwrap());
     configure_serve_prefix_disk_cache(&root.join("cache"), 64 << 20, 0, None, Some([7; 32]))
         .unwrap();
@@ -991,6 +1013,19 @@ fn shared_ssd_metal_ram_admission() {
     let refused = |error, bytes| {
         assert!(matches!(error, Some(InferError::MemoryGuard(e)) if e.requested == bytes));
     };
+    if phase == "ram-rows" {
+        let mut rows = model.clone();
+        rows.prefix_align = None;
+        assert!(rows.prefix_extend_resident_available());
+        let _scope = PrefixDiskSession::enter_with_prefix(None, &tokens[..8]);
+        // Both suffixes are below the 32-token chunked prefill threshold.
+        // Stop at admission, before the arena needs its own allocation.
+        seed(23);
+        refused(run(&rows, 48, kv(25)).err(), kv(48));
+        seed(24);
+        refused(run(&rows, 48, kv(24) - 1).err(), kv(24));
+        return;
+    }
     // Force f32 on both Steel and NAX. Its in-place reserve is 256 rows.
     crate::metal_backend::with_prefill_kv_layout_override(512, usize::MAX, || {
         {

@@ -223,7 +223,7 @@ ids in the decoder and 24 tokens of decoded text through the server's
 `complete` path. Both use a cold reference, two sessions and a restart,
 with 1,024 shared tokens and the decoder RAM cache disabled. A third Metal
 test enables that cache and checks admission with competing RAM entries,
-the per-op break-even rule and a prefix that outgrows its reserve.
+the resident row and per-op thresholds, and a prefix that outgrows its reserve.
 
 ```sh
 python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \
