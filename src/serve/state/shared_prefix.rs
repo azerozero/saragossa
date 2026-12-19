@@ -12,11 +12,14 @@ impl LoadedModel {
         request: &ChatCompletionRequest,
         tokens: &[usize],
         session: Option<&str>,
+        use_mtp: bool,
     ) -> ServeResult<PrefixDiskSession> {
         if !PrefixDiskSession::sharing() {
             return Ok(PrefixDiskSession::enter(session));
         }
-        let boundary = self.shared_prefix_len(request, tokens)?;
+        let Some(boundary) = self.shared_prefix_len(request, tokens, use_mtp)? else {
+            return Ok(PrefixDiskSession::enter(session));
+        };
         Ok(PrefixDiskSession::enter_with_prefix(
             session,
             &tokens[..boundary],
@@ -27,30 +30,35 @@ impl LoadedModel {
         &self,
         request: &ChatCompletionRequest,
         tokens: &[usize],
-    ) -> ServeResult<usize> {
+        use_mtp: bool,
+    ) -> ServeResult<Option<usize>> {
         let assets = &self.llm.assets;
         let decoder = &self.llm.decoder;
         let resident = decoder.prefix_extend_as_cheap_as_cold(tokens.len());
-        if !prefix_blocks_usable(assets.config.is_flint(), resident) {
-            return Ok(0);
+        // MTP and DFlash must extend through the same resident path as cold
+        // prefill. AR retains its existing break-even rule for row extension.
+        if (use_mtp && !resident) || !prefix_blocks_usable(assets.config.is_flint(), resident) {
+            return Ok(None);
         }
         let block = self.prefix_cache.block_tokens();
         let tail = match decoder.prefix_resume_align().filter(|_| resident) {
             Some((align, tail)) if block.is_multiple_of(align) && block >= tail => tail,
-            Some(_) => return Ok(0),
+            Some(_) => return Ok(None),
             None => 0,
         };
         let Some(rendered) = render_preamble(assets, request)? else {
-            return Ok(0);
+            return Ok(None);
         };
+        // NOTE: re-tokenize the preamble once per shared request. Revisit
+        // only if profiling justifies caching a second tokenization.
         let preamble = encode_full_rendered_prompt(&assets.config, &assets.tokenizer, &rendered)?;
         // Tokenization can merge across the join. Fail closed even if the
         // differing token would have fallen outside the last complete block.
         if !tokens.starts_with(&preamble) {
-            return Ok(0);
+            return Ok(None);
         }
         let length = preamble.len().min(tokens.len().saturating_sub(tail)) / block * block;
-        Ok(if length < tokens.len() { length } else { 0 })
+        Ok((length > 0 && length < tokens.len()).then_some(length))
     }
 }
 

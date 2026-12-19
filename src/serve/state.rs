@@ -1366,7 +1366,8 @@ impl LoadedModel {
         memory_guard: &MemoryGuard,
     ) -> ServeResult<ServedCompletion> {
         let prepared = self.prepare(&request, max_tokens)?;
-        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key)?;
+        let use_mtp = self.routes_mtp(&request, &prepared);
+        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key, use_mtp)?;
         let PreparedRequest {
             tokens: prompt_tokens_ids,
             options,
@@ -1375,7 +1376,6 @@ impl LoadedModel {
         } = &prepared;
         let token_constraint = options.token_constraint.clone();
         let started = Instant::now();
-        let use_mtp = self.routes_mtp(&request, &prepared);
         let mut logprobs = None;
         let (output, reused_prefix_tokens, prefix_cache, speculative) = if use_mtp {
             // NOTE: v1 MTP does its own prefill through the decoder's prefix cache
@@ -1475,7 +1475,8 @@ impl LoadedModel {
         on_event: &mut impl FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
     ) -> ServeResult<ServedCompletion> {
         let prepared = self.prepare(&request, max_tokens)?;
-        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key)?;
+        let use_mtp = self.routes_mtp(&request, &prepared);
+        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key, use_mtp)?;
         let PreparedRequest {
             tokens: prompt_tokens_ids,
             options,
@@ -1485,7 +1486,6 @@ impl LoadedModel {
         let prompt_tokens = prompt_tokens_ids.len();
         let token_constraint = options.token_constraint.clone();
         let started = Instant::now();
-        let use_mtp = self.routes_mtp(&request, &prepared);
         let (prompt_state, mut reused_prefix_tokens, prefill) = if use_mtp {
             (None, 0, Duration::ZERO)
         } else {
@@ -2062,6 +2062,7 @@ impl LoadedModel {
             } else {
                 full_block_tokens.div_ceil(2).saturating_sub(1)
             });
+        let shared = self.llm.decoder.shared_prefill_split(tokens)?;
         let persistent = self.llm.decoder.load_persistent_prefix(
             &tokens[..full_block_tokens],
             block_tokens,
@@ -2101,14 +2102,11 @@ impl LoadedModel {
             state
         } else if full_block_tokens > 0 {
             let blocks = &tokens[..full_block_tokens];
-            let boundary = saragossa::decoder::PrefixDiskSession::shared_boundary(blocks);
             // The uncached API still runs the disk hooks. Freeze the shared
             // state before extending it with any private rows.
-            let split = if boundary > minimum {
-                boundary
-            } else {
-                full_block_tokens
-            };
+            let split = shared
+                .filter(|&boundary| boundary > minimum && boundary <= full_block_tokens)
+                .unwrap_or(full_block_tokens);
             let mut state = self
                 .llm
                 .decoder

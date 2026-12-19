@@ -3366,6 +3366,20 @@ impl CausalDecoder {
         self.prefill_cache_state_snapshot_mode(prompt, SnapshotMode::Ar)
     }
 
+    /// Returns the authorized split after checking the complete prompt.
+    /// The prefix prefill alone cannot account for the private extension.
+    ///
+    /// # Errors
+    /// Rejects requests above the model ceiling or the K/V memory budget.
+    pub fn shared_prefill_split(&self, prompt: &[usize]) -> Result<Option<usize>> {
+        let split = PrefixDiskSession::split(prompt);
+        if split.is_some() {
+            self.ensure_prompt_within_prefill_cap(prompt.len())?;
+            self.ensure_cold_prefill_kv_fits(prompt.len())?;
+        }
+        Ok(split)
+    }
+
     fn prefill_cache_state_snapshot_mode(
         &self,
         prompt: &[usize],
@@ -3374,7 +3388,7 @@ impl CausalDecoder {
         // NOTE: the ceiling comes before any GPU computation, including the prefill of
         // the aligned anchor and the extension of a prefix cache entry.
         self.ensure_prompt_within_prefill_cap(prompt.len())?;
-        if let Some(boundary) = PrefixDiskSession::split(prompt) {
+        if let Some(boundary) = self.shared_prefill_split(prompt)? {
             let (cache, final_state, reused) =
                 self.prefill_cache_state_snapshot_mode(&prompt[..boundary], mode)?;
             let mut state = CausalDecoderPromptState::new(cache, final_state);
@@ -3471,8 +3485,7 @@ impl CausalDecoder {
         prompt: &[usize],
         on_final_state: &mut dyn FnMut(&Tensor) -> Result<bool>,
     ) -> Result<(CausalDecoderCache, Tensor, LayerKvCache, usize)> {
-        if let Some(boundary) = PrefixDiskSession::split(prompt) {
-            self.ensure_prompt_within_prefill_cap(prompt.len())?;
+        if let Some(boundary) = self.shared_prefill_split(prompt)? {
             // Only the final row of the complete request may emit a token.
             let (cache, last, history, reused) = self.prefill_cache_state_with_mtp_history_split(
                 &prompt[..boundary],
@@ -4303,7 +4316,7 @@ impl CausalDecoder {
         keep_rows: usize,
         drafter: Option<&DFlashDraft>,
     ) -> Result<(CausalDecoderCache, Tensor, Arc<Tensor>, usize)> {
-        let shared = PrefixDiskSession::split(prompt);
+        let shared = self.shared_prefill_split(prompt)?;
         let snapshot_prompt = &prompt[..shared.unwrap_or(prompt.len())];
         let snapshot = if crate::runtime_flags::state_snapshot_dir().is_some()
             || super::persistent_prefix_enabled()
@@ -5645,9 +5658,8 @@ impl CausalDecoder {
     /// Under memory guard, rejects the cold prefill of `tokens` tokens whose
     /// K/V (bf16 lower bound) exceeds the remaining budget: an explicit
     /// error rather than swap or the process dying in the middle of the prefill.
-    /// Called only where these tokens are really allocated (cold
-    /// prefill, after resolving the prefix cache): a hit or an extended
-    /// suffix does not recount the prefix already in the footprint.
+    /// A shared prefill checks the complete length before allocating either
+    /// part. Ordinary cold prefill checks only the rows it will allocate.
     fn ensure_cold_prefill_kv_fits(&self, tokens: usize) -> Result<()> {
         if let Some(guard) = self.memory_guard.as_ref() {
             guard

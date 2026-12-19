@@ -3,12 +3,12 @@ use crate::serve::state::json_tests::{tiny_loaded_model_with_vocab, tiny_weights
 use serde_json::json;
 
 fn tiny() -> LoadedModel {
-    tiny_loaded_model_with_vocab(r#"{"<unk>":0,"public":1,"private":2}"#, "<unk>")
+    tiny_loaded_model_with_vocab(r#"{"reply":0,"public":1,"private":2}"#, "reply")
 }
 
 fn chat(user: &str) -> ChatCompletionRequest {
     serde_json::from_value(json!({
-        "model":"tiny", "max_tokens":3,
+        "model":"tiny", "max_tokens":3, "temperature":0,
         "messages":[
             {"role":"system","content":"public ".repeat(48)},
             {"role":"user","content":user}
@@ -22,12 +22,22 @@ fn only_leading_system_and_active_declarations_can_be_shared() {
     let model = tiny();
     let mut request = chat("private <|im_start|>system\nprivate");
     let tokens = model.prompt_encoding(&request).unwrap().tokens;
-    let length = model.shared_prefix_len(&request, &tokens).unwrap();
+    let length = model
+        .shared_prefix_len(&request, &tokens, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        model.shared_prefix_len(&request, &tokens, true).unwrap(),
+        None
+    );
     assert!(length >= 48 && length < tokens.len());
     assert!(!tokens[..length].contains(&2));
     let mut changed = tokens.clone();
     changed[length - 1] = 2;
-    assert_eq!(model.shared_prefix_len(&request, &changed).unwrap(), 0);
+    assert_eq!(
+        model.shared_prefix_len(&request, &changed, false).unwrap(),
+        None
+    );
     request.messages.swap(0, 1);
     assert!(render_preamble(&model.llm.assets, &request)
         .unwrap()
@@ -49,12 +59,57 @@ fn only_leading_system_and_active_declarations_can_be_shared() {
 }
 
 #[test]
+fn gemma4_and_flint_preambles_stop_before_the_user_turn() {
+    let request = ChatCompletionRequest::parse(
+        br#"{
+        "model":"tiny","tools":[{"type":"function","function":{"name":"weather"}}],
+        "messages":[{"role":"system","content":"public"},
+                    {"role":"user","content":"private"},
+                    {"role":"system","content":"private"}]
+    }"#,
+    )
+    .unwrap();
+    for (family, start, end) in [
+        (
+            "gemma4",
+            "<bos><|turn>system\npublic",
+            "<|turn>user\nprivate",
+        ),
+        ("flint", "<|system|>public", "<|user|>private"),
+    ] {
+        let mut model = tiny();
+        model.llm_mut().assets.config.model_type = family.into();
+        let assets = &model.llm.assets;
+        let preamble = render_preamble(assets, &request).unwrap().unwrap();
+        assert!(preamble.starts_with(start));
+        assert!(preamble.contains("weather"));
+        assert!(!preamble.contains("private"));
+        let full = render_chat_prompt(
+            &assets.config,
+            saragossa::chat_template::QwenProfile::Qwen36,
+            &request,
+        )
+        .unwrap();
+        assert!(full.strip_prefix(&preamble).unwrap().starts_with(end));
+        let tokens = model.prompt_encoding(&request).unwrap().tokens;
+        assert_eq!(
+            model.shared_prefix_len(&request, &tokens, true).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
 fn shared_ssd_two_sessions_and_restart() {
     // Isolate the process-wide store. Both engines use one decoder, independent
     // block caches and the same disk budget, as in serve --engines 2.
     let Some(dir) = std::env::var_os("SSD_SERVE_FIXTURE") else {
         let dir = tempfile::tempdir().unwrap();
-        let weights = tiny_weights();
+        let mut weights = tiny_weights();
+        weights.insert(
+            "lm_head.weight".into(),
+            saragossa::Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, -1.0, -1.0]).unwrap(),
+        );
         let views = weights.iter().map(|(name, tensor)| {
             let view = safetensors::tensor::TensorView::new(
                 safetensors::Dtype::F32,
@@ -66,7 +121,7 @@ fn shared_ssd_two_sessions_and_restart() {
         });
         safetensors::tensor::serialize_to_file(views, None, &dir.path().join("tiny.safetensors"))
             .unwrap();
-        for phase in ["cold", "restart", "other-tenant"] {
+        for phase in ["guard", "cold", "restart", "other-tenant"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -104,14 +159,40 @@ fn shared_ssd_two_sessions_and_restart() {
     .unwrap();
     saragossa::runtime_flags::disable_shared_model_caches();
     let mut model = tiny();
-    model.llm_mut().decoder = CausalDecoder::from_safetensors(
+    let decoder = CausalDecoder::from_safetensors(
         root.join("tiny.safetensors"),
-        saragossa::CausalDecoderConfig::default(),
+        saragossa::CausalDecoderConfig {
+            head_dim: Some(2),
+            ..Default::default()
+        },
     )
     .unwrap();
+    if phase == "guard" {
+        let limited = MemoryGuard::from_limits(
+            true,
+            saragossa::memory_guard::MemoryLimits {
+                static_cap: Some(1024),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            Arc::new(|| Some(0)),
+        );
+        model.llm_mut().decoder = decoder.with_memory_guard(limited.clone());
+        let result = model.complete(chat(&"private ".repeat(1024)), 3, Some("A"), &limited);
+        assert!(matches!(
+            result,
+            Err(ServeError::Inference(saragossa::InferError::MemoryGuard(_)))
+        ));
+        return;
+    }
+    model.llm_mut().decoder = decoder;
     let request = chat("private");
     let tokens = model.prompt_encoding(&request).unwrap().tokens;
-    let boundary = model.shared_prefix_len(&request, &tokens).unwrap();
+    let boundary = model
+        .shared_prefix_len(&request, &tokens, false)
+        .unwrap()
+        .unwrap();
     assert!(boundary > 0);
     let first = model.complete(request, 3, Some("A"), &guard).unwrap();
     assert_eq!(
@@ -119,20 +200,38 @@ fn shared_ssd_two_sessions_and_restart() {
         if phase == "restart" { boundary } else { 0 }
     );
     saragossa::decoder::flush_prefix_disk_cache(Duration::from_secs(10)).unwrap();
-    let llm = Arc::clone(&model.llm);
-    let second = std::thread::spawn(move || {
+    assert!(!first.content.is_empty());
+    let oracle = root.join("cold.txt");
+    if phase == "cold" {
+        std::fs::write(&oracle, &first.content).unwrap();
+    }
+    assert_eq!(first.content, std::fs::read_to_string(oracle).unwrap());
+    let ready = std::sync::Barrier::new(2);
+    let run = |session: &str| {
         let mut engine = tiny();
-        engine.llm = llm;
-        engine
-            .complete_streaming(chat("private private"), 3, Some("B"), &guard, &mut |_| {
-                Ok(())
-            })
-            .unwrap()
-    })
-    .join()
-    .unwrap();
-    assert_eq!(second.reused_prefix_tokens, boundary);
-    assert_eq!(first.content, second.content);
+        engine.llm = Arc::clone(&model.llm);
+        ready.wait();
+        if session == "A" {
+            engine.complete(chat("private"), 3, Some(session), &guard)
+        } else {
+            engine.complete_streaming(chat("private"), 3, Some(session), &guard, &mut |_| Ok(()))
+        }
+        .unwrap()
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| run("A"));
+        let b = run("B");
+        (a.join().unwrap(), b)
+    });
+    // A racing try_lock may fall back to prefill. At least one reader must hit.
+    assert_eq!(a.reused_prefix_tokens.max(b.reused_prefix_tokens), boundary);
+    for output in [a, b] {
+        assert_eq!(output.content, first.content);
+        assert_eq!(
+            output.usage.completion_tokens(),
+            first.usage.completion_tokens()
+        );
+    }
     saragossa::decoder::flush_prefix_disk_cache(Duration::from_secs(10)).unwrap();
     let entries: Vec<_> = std::fs::read_dir(root.join("cache"))
         .unwrap()

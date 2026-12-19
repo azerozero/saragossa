@@ -436,6 +436,7 @@ fn run_phases(name: &str, ignored: bool, phases: &[&str]) {
             "{phase}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 }
 
@@ -588,6 +589,139 @@ fn shared_phase(phase: &str) -> PathBuf {
         .unwrap();
     }
     root
+}
+
+#[test]
+fn shared_ssd_rejects_long_private_suffix_before_prefill() {
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::shared_ssd_rejects_long_private_suffix_before_prefill";
+    let Ok(phase) = std::env::var("SSD_TEST_PHASE") else {
+        return run_phases(NAME, false, &["guard"]);
+    };
+    let root = shared_phase(&phase);
+    let model = CausalDecoder::from_tensors(
+        crate::decoder::tests::test_weights(),
+        CausalDecoderConfig {
+            head_dim: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .with_snapshot_sources(SnapshotSources::capture([root.join("weights").as_path()]));
+    let prompt = [1; 4096];
+    let prefix = &prompt[..4];
+    let _scope = PrefixDiskSession::enter_with_prefix(None, prefix);
+    let budget = model.cold_prefill_kv_bytes(prefix.len());
+    let required = model.cold_prefill_kv_bytes(prompt.len());
+    assert!(required > budget && budget > 0);
+    let model = model.with_memory_guard(MemoryGuard::from_limits(
+        true,
+        crate::memory_guard::MemoryLimits {
+            static_cap: Some(budget),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        Arc::new(|| Some(0)),
+    ));
+    let refused = |error| {
+        assert!(matches!(error, Some(InferError::MemoryGuard(e)) if e.requested == required));
+    };
+    refused(model.prefill_cache_state_reused(&prompt).err());
+    refused(
+        model
+            .prefill_cache_state_with_mtp_history(&prompt, &mut |_| Ok(true))
+            .err(),
+    );
+    #[cfg(feature = "devtools")]
+    refused(
+        model
+            .prefill_cache_state_with_layer_capture_cached(&prompt, &[0], 4, None)
+            .err(),
+    );
+    assert!(store().unwrap().disk.lock().unwrap().entries.is_empty());
+}
+
+#[test]
+fn shared_ssd_evicts_the_oldest_boundary_under_a_smaller_budget() {
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::shared_ssd_evicts_the_oldest_boundary_under_a_smaller_budget";
+    let Ok(phase) = std::env::var("SSD_TEST_PHASE") else {
+        return run_phases(NAME, false, &["publish", "shrink"]);
+    };
+    let root = PathBuf::from(std::env::var_os("SSD_TEST_ROOT").unwrap());
+    let cache = root.join("cache");
+    let budget = if phase == "publish" {
+        64 << 20
+    } else {
+        fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .map(|path| tree_bytes(&path).unwrap())
+            .max()
+            .unwrap()
+    };
+    configure_serve_prefix_disk_cache(&cache, budget, 0, None, Some([7; 32])).unwrap();
+    let store = store().unwrap();
+    let model = CausalDecoder::from_tensors(
+        crate::decoder::tests::test_weights(),
+        CausalDecoderConfig::default(),
+    )
+    .unwrap()
+    .with_snapshot_sources(SnapshotSources::capture([root.join("weights").as_path()]));
+    for (session, prefix) in [("A", [0, 1]), ("B", [1, 2])] {
+        let _scope = PrefixDiskSession::enter_with_prefix(Some(session), &prefix);
+        if phase == "publish" {
+            model.prefill_prompt_state_uncached(&prefix).unwrap();
+            wait(store);
+            let request = model
+                .snapshot_request(&prefix, SnapshotMode::Ar)
+                .unwrap()
+                .unwrap();
+            assert!(request.root.exists());
+            if session == "A" {
+                File::open(request.root.join("manifest.json"))
+                    .unwrap()
+                    .set_modified(SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+        } else {
+            let _other = PrefixDiskSession::enter_with_prefix(Some("C"), &prefix);
+            assert_eq!(
+                model.load_persistent_prompt(&prefix).unwrap().is_some(),
+                session == "B"
+            );
+        }
+    }
+    let disk = store.disk.lock().unwrap();
+    assert_eq!(disk.entries.len(), if phase == "publish" { 2 } else { 1 });
+    assert!(disk.entries.iter().map(|entry| entry.bytes).sum::<u64>() <= budget);
+}
+
+#[test]
+fn shared_ssd_authorization_properties() {
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::shared_ssd_authorization_properties";
+    let Ok(phase) = std::env::var("SSD_TEST_PHASE") else {
+        return run_phases(NAME, false, &["properties"]);
+    };
+    shared_phase(&phase);
+    use proptest::prelude::*;
+    proptest!(|(
+        prefix in prop::collection::vec(0usize..8, 0..64),
+        tail in prop::collection::vec(0usize..8, 0..64),
+        other in prop::collection::vec(0usize..8, 0..64),
+    )| {
+        let _scope = PrefixDiskSession::enter_with_prefix(None, &prefix);
+        let extended = [prefix.as_slice(), tail.as_slice()].concat();
+        for tokens in [&prefix, &extended, &other] {
+            let exact = !prefix.is_empty() && *tokens == prefix;
+            let split = !prefix.is_empty() && tokens.len() > prefix.len() && tokens.starts_with(&prefix);
+            prop_assert_eq!(PrefixDiskSession::allows(tokens), exact);
+            prop_assert_eq!(PrefixDiskSession::split(tokens), split.then_some(prefix.len()));
+        }
+    });
 }
 
 #[cfg(gpu_metal)]

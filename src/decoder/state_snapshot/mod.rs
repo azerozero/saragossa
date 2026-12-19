@@ -912,7 +912,9 @@ impl CausalDecoder {
             return Ok(None);
         };
         if persistent::PrefixDiskSession::sharing() {
-            let length = persistent::PrefixDiskSession::shared_boundary(tokens);
+            let Some(length) = persistent::PrefixDiskSession::shared_boundary(tokens) else {
+                return Ok(None);
+            };
             if length <= minimum || !length.is_multiple_of(block.max(1)) {
                 return Ok(None);
             }

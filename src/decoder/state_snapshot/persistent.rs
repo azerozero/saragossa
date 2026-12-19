@@ -57,25 +57,21 @@ impl PrefixDiskSession {
         store().is_some_and(|store| store.shared_namespace.is_some())
     }
 
-    /// Exact authorized boundary in this prompt, or zero for a private prompt.
-    pub fn shared_boundary(prompt: &[usize]) -> usize {
+    /// Exact authorized boundary, including the prefix itself.
+    pub(crate) fn shared_boundary(prompt: &[usize]) -> Option<usize> {
         SESSION.with(|scope| {
             let scope = scope.borrow();
-            if prompt.starts_with(&scope.prefix) {
-                scope.prefix.len()
-            } else {
-                0
-            }
+            (!scope.prefix.is_empty() && prompt.starts_with(&scope.prefix))
+                .then_some(scope.prefix.len())
         })
     }
 
     pub(crate) fn split(prompt: &[usize]) -> Option<usize> {
-        let boundary = Self::shared_boundary(prompt);
-        (boundary > 0 && boundary < prompt.len()).then_some(boundary)
+        Self::shared_boundary(prompt).filter(|&boundary| boundary < prompt.len())
     }
 
     pub(crate) fn allows(prompt: &[usize]) -> bool {
-        !Self::sharing() || (!prompt.is_empty() && Self::shared_boundary(prompt) == prompt.len())
+        !Self::sharing() || Self::shared_boundary(prompt) == Some(prompt.len())
     }
 }
 impl Drop for PrefixDiskSession {
