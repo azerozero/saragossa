@@ -42,7 +42,7 @@ fn load<T: Send + Sync + 'static>(
         ))
     })?;
     shared.get_or_load(kind, path, || {
-        eprintln!(
+        serve_log!(
             "saragossa serve loading {kind} model path={}",
             path.display()
         );

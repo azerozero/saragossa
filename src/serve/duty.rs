@@ -27,7 +27,7 @@ pub(super) fn watch_http<'a, S: ServeStream>(
         .filter_map(|stream| match stream.try_clone_stream() {
             Ok(stream) => Some(stream),
             Err(error) => {
-                eprintln!("saragossa serve: cannot watch duty disconnect: {error}");
+                serve_log!("saragossa serve: cannot watch duty disconnect: {error}");
                 None
             }
         })

@@ -23,7 +23,7 @@ pub(super) fn configure(models: Vec<String>, share: u8) {
         return;
     }
     saragossa::runtime_flags::set_background_share(share);
-    eprintln!(
+    serve_log!(
         "saragossa serve priorities: background={} share {share} % during realtime",
         models.join(",")
     );
