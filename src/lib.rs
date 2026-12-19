@@ -29,6 +29,10 @@ pub mod devtools;
 #[cfg(any(gpu_metal, feature = "devtools"))]
 #[path = "devtools/dflash.rs"]
 pub mod dflash;
+// Exercise the selector on CPU-only builds too.
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "decode_resident/flash_next/dflash/width.rs"]
+mod dflash_width;
 #[cfg(feature = "diar")]
 pub mod diarization;
 pub mod embedding;

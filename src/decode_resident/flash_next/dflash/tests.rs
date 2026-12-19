@@ -353,7 +353,7 @@ fn check_dflash_rejection_every_prefix() -> Result<()> {
                 // Force adaptive truncation from eight to four and exercise the
                 // long choice at every budget, varying the rejected suffix.
                 let (available, gap) = if width == 4 {
-                    (FULL_ROWS, 0.0)
+                    (FULL_ROWS, 2.0)
                 } else {
                     (width, 20.0)
                 };
