@@ -9,7 +9,7 @@ use std::str;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
@@ -56,6 +56,7 @@ pub(super) fn serve_tcp(
     api_key: &str,
     state: &mut ServeState,
     read_timeout: Duration,
+    admin: Option<(&Path, &'static str)>,
 ) -> ServeResult<()> {
     #[cfg(unix)]
     let listener = match super::relay::inherited()? {
@@ -64,9 +65,24 @@ pub(super) fn serve_tcp(
     };
     #[cfg(not(unix))]
     let listener = bind_tcp(addr)?;
-    serve_log!("saragossa serve TCP listening on http://{addr}/v1");
+    let bound = listener
+        .local_addr()
+        .map_err(|e| ServeError::io("TCP listener address", e))?;
+    state.status().set_listen(bound.to_string());
+    serve_log!("saragossa serve TCP listening on http://{bound}/v1");
     serve_log!("saragossa serve TCP bearer auth enabled");
     let front = Front::new(Some(api_key.to_string()), state.model_ids());
+    #[cfg(unix)]
+    if let Some((path, profile)) = admin {
+        let mut local = Front::new(None, Vec::new());
+        local.admin_profile = Some(profile);
+        local.status = state.status();
+        local.waiting = front.waiting.clone();
+        let inherited = super::relay::inherited_named("admin", libc::SOCK_STREAM)?;
+        super::admin::listen(unix_listener(path, inherited)?, local)?;
+    }
+    #[cfg(not(unix))]
+    let _ = admin;
     dispatch::serve(state, front, read_timeout, move |dispatcher| {
         // NOTE: without TCP_NODELAY, Nagle and the delayed ACK batch the small
         // SSE events of a stream; a failure to set the option leaves the default.
@@ -111,13 +127,29 @@ fn adopt_tcp(listener: TcpListener, addr: &str) -> ServeResult<TcpListener> {
         .to_socket_addrs()
         .map_err(|e| ServeError::io(format!("resolving {addr}"), e))?;
     let mut wanted = wanted;
-    if wanted.any(|candidate| candidate == local) {
+    // Port zero asks the kernel to choose a port on the first bind only.
+    if wanted.any(|candidate| {
+        candidate == local || (candidate.port() == 0 && candidate.ip() == local.ip())
+    }) {
         Ok(listener)
     } else {
         Err(ServeError::args(format!(
             "inherited socket on {local}, expected on {addr}"
         )))
     }
+}
+
+/// Both the main and the admin listener accept requests without a bearer token.
+#[cfg(unix)]
+fn unix_listener(
+    path: &Path,
+    inherited: Option<std::os::fd::OwnedFd>,
+) -> ServeResult<UnixListener> {
+    if let Some(fd) = inherited {
+        return adopt_unix(UnixListener::from(fd), path);
+    }
+    prepare_socket_path(path)?;
+    bind_unix(path).map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))
 }
 
 /// Check the socket path as well as the address. Unix clients need no bearer
@@ -157,20 +189,16 @@ pub(super) fn serve_unix(
     path: &Path,
     state: &mut ServeState,
     read_timeout: Duration,
+    admin_profile: Option<&'static str>,
 ) -> ServeResult<()> {
-    let listener = match super::relay::inherited()? {
-        Some(fd) => adopt_unix(UnixListener::from(fd), path)?,
-        None => {
-            prepare_socket_path(path)?;
-            bind_unix(path)
-                .map_err(|e| ServeError::io(format!("bind socket {}", path.display()), e))?
-        }
-    };
+    let listener = unix_listener(path, super::relay::inherited()?)?;
+    state.status().set_listen(path.display().to_string());
     serve_log!(
         "saragossa serve Unix socket listening on {} (0600)",
         path.display()
     );
-    let front = Front::new(None, state.model_ids());
+    let mut front = Front::new(None, state.model_ids());
+    front.admin_profile = admin_profile;
     dispatch::serve(state, front, read_timeout, move |dispatcher| {
         use std::os::fd::AsRawFd;
         let fd = listener.as_raw_fd();
@@ -194,6 +222,7 @@ pub(super) fn serve_unix(
     _path: &Path,
     _state: &mut ServeState,
     _read_timeout: Duration,
+    _admin_profile: Option<&'static str>,
 ) -> ServeResult<()> {
     Err(ServeError::args(
         "Unix socket transport unavailable; use --port and --api-key for TCP",
@@ -249,8 +278,23 @@ fn bind_unix(path: &Path) -> std::io::Result<UnixListener> {
 #[cfg(unix)]
 fn prepare_socket_path(path: &Path) -> ServeResult<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path)
-            .map_err(|e| ServeError::io(format!("remove stale socket {}", path.display()), e)),
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            // A second launcher must never unlink a live server or a replacement socket.
+            if let Err(error) = UnixStream::connect(path) {
+                if error.kind() == std::io::ErrorKind::ConnectionRefused
+                    && fs::symlink_metadata(path)
+                        .is_ok_and(|now| now.dev() == metadata.dev() && now.ino() == metadata.ino())
+                {
+                    return fs::remove_file(path).map_err(|e| {
+                        ServeError::io(format!("remove stale socket {}", path.display()), e)
+                    });
+                }
+            }
+            Err(ServeError::args(format!(
+                "socket {} is in use",
+                path.display()
+            )))
+        }
         Ok(_) => Err(ServeError::args(format!(
             "{} already exists and is not a socket",
             path.display()
@@ -1043,7 +1087,9 @@ fn reason_phrase(status: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         501 => "Not Implemented",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
@@ -1205,6 +1251,10 @@ impl HttpRequest {
         self.endpoint == Route::Enhance
     }
 
+    pub(super) fn is_admin(&self) -> bool {
+        self.route().starts_with("/admin/") || matches!(self.route(), "/admin" | "/metrics")
+    }
+
     /// Engine route resolved when reading.
     pub(super) fn endpoint(&self) -> Route {
         self.endpoint
@@ -1289,26 +1339,23 @@ pub(super) fn read_head<S: Read>(
     } else {
         content_length(&headers)?
     };
-    if !enhance && content_length > MAX_BODY_BYTES {
+    let request = HttpRequest {
+        method,
+        path,
+        endpoint,
+        headers,
+        body: buffer[header_end + 4..].to_vec(),
+    };
+    // Admin checks credentials first and applies its own smaller limit before reading.
+    if !enhance && !request.is_admin() && content_length > MAX_BODY_BYTES {
         return Err(ServeError::BodyTooLarge {
-            anthropic: is_anthropic_route(path.split('?').next().unwrap_or_default()),
+            anthropic: is_anthropic_route(request.route()),
         });
     }
-    let body = buffer[header_end + 4..].to_vec();
-    Ok(Some((
-        HttpRequest {
-            method,
-            path,
-            endpoint,
-            headers,
-            body,
-        },
-        content_length,
-    )))
+    Ok(Some((request, content_length)))
 }
 
-/// Completes the body announced by `Content-Length` (already bounded by
-/// [`read_head`]).
+/// Completes the body bounded by [`read_head`] or the admin handler.
 pub(super) fn read_body<S: Read>(
     stream: &mut S,
     request: &mut HttpRequest,
@@ -1448,6 +1495,49 @@ mod tests {
     use super::super::args::ServeArgs;
     use super::super::state::ServeState;
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_listeners_must_match_the_requested_endpoint() -> std::io::Result<()> {
+        let tcp = TcpListener::bind("127.0.0.1:0")?;
+        assert!(adopt_tcp(tcp.try_clone()?, "127.0.0.2:0").is_err());
+        assert!(adopt_tcp(tcp.try_clone()?, "127.0.0.1:0").is_ok());
+        let mut different = tcp.local_addr()?;
+        different.set_port(if different.port() == 1 { 2 } else { 1 });
+        assert!(adopt_tcp(tcp, &different.to_string()).is_err());
+
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("admin.sock");
+        let other = dir.path().join("other.sock");
+        let listener = UnixListener::bind(&original)?;
+        assert!(unix_listener(&other, Some(listener.into())).is_err());
+        assert!(!other.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_keeps_a_live_listener_and_cleans_up_after_exit() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("live.sock");
+        let listener = UnixListener::bind(&path)?;
+        assert!(prepare_socket_path(&path).is_err());
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(listener);
+        // A concurrent fork can briefly keep the listener alive after drop.
+        // Only exercise stale cleanup once the kernel refuses connections.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while UnixStream::connect(&path).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "listener still accepting after drop"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        prepare_socket_path(&path).expect("invariant: stale socket");
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn memory_guard_refusal_is_a_503_not_a_500() {
@@ -2102,8 +2192,9 @@ mod tests {
                 accepted: 2,
                 ..Default::default()
             }),
+            Default::default(),
         );
-        metrics.record(5, 1, Some("ar"), None);
+        metrics.record(5, 1, Some("ar"), None, Default::default());
         front.connections.store(3, Ordering::Relaxed);
         front.waiting.store(2, Ordering::Relaxed);
         let status = get(&request, 200);

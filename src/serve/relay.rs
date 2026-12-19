@@ -13,7 +13,7 @@
 //! stopped. If the child exits before being ready, the parent carries on and
 //! logs it. A shutdown hangup cancels a child that has yet to report ready.
 //!
-//! The enhance listeners follow in the same variable (`7,h2=9,wt=10`).
+//! The admin and enhance listeners follow in the same variable (`7,admin=8,h2=9,wt=10`).
 //! HTTP/2: the parent stops accepting, sends GOAWAY on its connections and
 //! waits for them to finish. QUIC: parent and child share the UDP socket; the
 //! child reads it only after its "ready" announcement, and from that
@@ -56,17 +56,21 @@ static DRAINING: AtomicBool = AtomicBool::new(false);
 /// lock while waiting for the child's ready byte.
 static PENDING_CHILD: Mutex<Option<PendingChild>> = Mutex::new(None);
 static CONFIG: OnceLock<Config> = OnceLock::new();
-/// Enhance listeners to pass on in addition to the main listener.
+/// Named listeners to pass on in addition to the main listener.
 static SHARED: Mutex<Vec<(&'static str, RawFd)>> = Mutex::new(Vec::new());
-/// Inherited enhance listeners, not yet adopted.
+/// Inherited named listeners, not yet adopted.
 static INHERITED: Mutex<Vec<(String, RawFd)>> = Mutex::new(Vec::new());
 /// Parent to wait for in a sequential relay, 0 otherwise.
 static PREDECESSOR: AtomicU32 = AtomicU32::new(0);
 static DEFERRED_PRELOAD: AtomicBool = AtomicBool::new(false);
-/// True once the "ready" byte is written (or, outside a relay, at the first `ready`).
-static ANNOUNCED: AtomicBool = AtomicBool::new(false);
-/// Enhance listeners that can be passed on, and their socket type.
-const NAMED: [(&str, libc::c_int); 2] = [("h2", libc::SOCK_STREAM), ("wt", libc::SOCK_DGRAM)];
+/// Released by `ready` once the shared listeners may start serving requests.
+static ANNOUNCED: OnceLock<()> = OnceLock::new();
+/// Listeners that can be passed on, and their socket type.
+const NAMED: [(&str, libc::c_int); 3] = [
+    ("admin", libc::SOCK_STREAM),
+    ("h2", libc::SOCK_STREAM),
+    ("wt", libc::SOCK_DGRAM),
+];
 
 struct Config {
     binary: PathBuf,
@@ -259,49 +263,62 @@ pub(super) fn draining() -> bool {
     DRAINING.load(Ordering::Relaxed)
 }
 
-/// Stops accepting work and wakes duty sleeps.
-fn begin_drain() {
+/// A hangup can win the race with the relay thread for the ready byte.
+/// Only the winner starts a drain timer.
+fn begin_drain() -> bool {
     let mut pending = lock(&PENDING_CHILD);
-    if let Some(mut successor) = pending.take() {
+    if draining() {
+        return false;
+    }
+    if let Some(successor) = pending.as_mut() {
         // The last connection can let main exit as soon as DRAINING is set.
         // Reap only an unready child. A ready one owns the listener already.
         successor.cancel_if_unready();
     }
+    publish_drain();
+    if let Some(successor) = pending.take() {
+        // The relay thread may still hold the socket in poll. Acknowledge
+        // the handover now so a ready admin listener need not time out.
+        let _ = successor.ready.shutdown(std::net::Shutdown::Write);
+    }
+    true
+}
+
+/// Publish while holding PENDING_CHILD, before the child can observe EOF.
+fn publish_drain() {
     DRAINING.store(true, Ordering::Relaxed);
-    drop(pending);
     saragossa::runtime_flags::duty_wake();
+}
+
+pub(super) fn hangup_and_exit() {
+    if begin_drain() {
+        exit_after_drain("SIGHUP without a reloadable source")
+    }
 }
 
 /// The main thread returns when the last connection finishes. The signal
 /// thread enforces the same upper bound for a hangup and a relay.
-pub(super) fn drain_and_exit(reason: &str) -> ! {
+fn exit_after_drain(reason: &str) -> ! {
     let timeout = CONFIG
         .get()
         .expect("invariant: relay configured before signal handlers")
         .drain;
-    // Publish before logging so observers know we have stopped accepting.
-    begin_drain();
-    let _ = writeln!(
-        io::stderr(),
+    serve_log!(
         "saragossa serve {reason}, draining (max {}s)",
         timeout.as_secs()
     );
     std::thread::sleep(timeout);
-    let _ = writeln!(
-        io::stderr(),
-        "saragossa serve: drain timeout reached, exiting"
-    );
+    serve_log!("saragossa serve: drain timeout reached, exiting");
     std::process::exit(0);
 }
 
-/// Registers an enhance listener to pass on to the next relay.
-#[cfg(any(feature = "h2", feature = "webtransport"))]
+/// Registers a named listener to pass on to the next relay.
 pub(super) fn share(name: &'static str, fd: RawFd) {
     lock(&SHARED).push((name, fd));
 }
 
 /// Listening socket inherited from a relaying parent; `None` outside a relay.
-/// The caller checks that it listens on the expected address. Named enhance
+/// The caller checks that it listens on the expected address. Named
 /// listeners are set aside for [`inherited_named`].
 pub(super) fn inherited() -> ServeResult<Option<OwnedFd>> {
     let Ok(value) = std::env::var(LISTEN_FDS_ENV) else {
@@ -327,7 +344,7 @@ pub(super) fn inherited() -> ServeResult<Option<OwnedFd>> {
     adopt(main, libc::SOCK_STREAM, "listening").map(Some)
 }
 
-/// Inherited enhance listener: name, fd and socket type.
+/// Inherited listener: name, fd and socket type.
 type Named = (&'static str, RawFd, libc::c_int);
 
 /// Splits `main[,name=fd]...`: known and unique names, unique fds, distinct
@@ -359,12 +376,16 @@ fn parse_listen(value: &str, ready: Option<RawFd>) -> Option<(RawFd, Vec<Named>)
 /// sockets without stealing the parent's datagrams.
 #[cfg(feature = "webtransport")]
 pub(super) fn announced() -> bool {
-    ANNOUNCED.load(Ordering::Relaxed)
+    ANNOUNCED.get().is_some()
 }
 
-/// Inherited enhance listener `name`, of type `kind` (`SOCK_STREAM` or
+/// Block a dedicated listener thread without polling during startup.
+pub(super) fn wait_for_ready() {
+    ANNOUNCED.wait();
+}
+
+/// Inherited listener `name`, of type `kind` (`SOCK_STREAM` or
 /// `SOCK_DGRAM`); `None` if it was not passed on.
-#[cfg(any(feature = "h2", feature = "webtransport"))]
 pub(super) fn inherited_named(name: &str, kind: libc::c_int) -> ServeResult<Option<OwnedFd>> {
     let mut named = lock(&INHERITED);
     let Some(at) = named.iter().position(|(n, _)| n == name) else {
@@ -418,18 +439,29 @@ pub(super) fn ready() -> ServeResult<()> {
         drop(unsafe { OwnedFd::from_raw_fd(fd) });
     }
     let Some(fd) = env_fd(READY_FD_ENV)? else {
-        ANNOUNCED.store(true, Ordering::Relaxed);
+        let _ = ANNOUNCED.set(());
         return Ok(());
     };
     // SAFETY: end of the pair passed by the parent for this sole use; it is
     // closed on drop, after the byte.
     let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
     std::env::remove_var(READY_FD_ENV);
-    let written = stream
+    stream
         .write_all(b"1")
-        .map_err(|e| ServeError::io("relay ready signal", e));
-    ANNOUNCED.store(true, Ordering::Relaxed);
-    written
+        .map_err(|e| ServeError::io("relay ready signal", e))?;
+    if lock(&SHARED).iter().any(|(name, _)| *name == "admin") {
+        // The parent closes its end after disabling accept. Wait for that
+        // transition so consecutive status polls cannot switch back to it.
+        // Once announced, keep serving even if a foreign launcher holds the fd.
+        if let Err(error) = stream
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .and_then(|()| stream.read(&mut [0]))
+        {
+            serve_log!("saragossa serve relay: waiting for parent drain: {error}");
+        }
+    }
+    let _ = ANNOUNCED.set(());
+    Ok(())
 }
 
 /// Integer socket option of `fd`, `None` if the call fails.
@@ -477,7 +509,7 @@ pub(super) fn incoming<S>(
 ) -> impl Iterator<Item = io::Result<S>> {
     std::iter::from_fn(move || loop {
         if DRAINING.load(Ordering::Relaxed) {
-            let _ = writeln!(io::stderr(), "saragossa serve relay: accept stopped");
+            serve_log!("saragossa serve relay: accept stopped");
             return None;
         }
         let mut poll = libc::pollfd {
@@ -518,27 +550,20 @@ pub(super) fn watch(listener: RawFd) {
             continue;
         }
         let Some(config) = CONFIG.get() else {
-            let _ = writeln!(
-                io::stderr(),
-                "saragossa serve relay refused: not configured"
-            );
+            serve_log!("saragossa serve relay refused: not configured");
             continue;
         };
         let sequential = config.sequential.unwrap_or_else(over_budget);
         if sequential {
-            let _ = writeln!(
-                io::stderr(),
+            serve_log!(
                 "saragossa serve sequential relay: the child will wait for this process to exit"
             );
         }
         match hand_over(&config.binary, listener, sequential) {
-            Ok(Some(pid)) => drain_and_exit(&format!("relay: child pid {pid} ready")),
+            Ok(Some(pid)) => exit_after_drain(&format!("relay: child pid {pid} ready")),
             Ok(None) => return,
             Err(error) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "saragossa serve relay failed, service kept: {error}"
-                );
+                serve_log!("saragossa serve relay failed, service kept: {error}");
             }
         }
     });
@@ -581,6 +606,12 @@ fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult
         fds.push(*fd);
     }
     let mut command = Command::new(binary);
+    #[cfg(all(feature = "mcp", target_os = "macos"))]
+    if std::env::var_os("SARAGOSSA_MENU_PARENT").is_some() {
+        command
+            .env_remove("SARAGOSSA_MENU_PARENT")
+            .stdin(std::process::Stdio::null());
+    }
     command
         .args(without_api_key(std::env::args_os().skip(1)))
         .env(LISTEN_FDS_ENV, listen)
@@ -633,6 +664,8 @@ fn hand_over(binary: &PathBuf, listener: RawFd, sequential: bool) -> ServeResult
             waited.err().unwrap_or(error)
         )));
     }
+    // Dropping parent_end releases the child's admin listener.
+    publish_drain();
     Ok(Some(successor.child.id()))
 }
 
@@ -653,10 +686,12 @@ mod tests {
         let _serial = lock(&super::super::duty::TEST_LOCK);
         let _reset = ResetDrain;
         let epoch = saragossa::runtime_flags::duty_wake_epoch();
-        super::super::duty::assert_wakes(begin_drain, || {
-            saragossa::runtime_flags::duty_wake_epoch() != epoch
-        });
+        super::super::duty::assert_wakes(
+            || assert!(begin_drain()),
+            || saragossa::runtime_flags::duty_wake_epoch() != epoch,
+        );
         assert!(draining());
+        assert!(!begin_drain(), "a second hangup must not restart the timer");
         // A drain that began during a GPU buffer must also skip its later pause.
         let _duty = super::super::duty::watch(|| false);
         assert!(saragossa::runtime_flags::duty_request_interrupted());
@@ -677,10 +712,10 @@ mod tests {
         for ready in [false, true] {
             let _reset = ResetDrain;
             let (parent, mut peer) = UnixStream::pair().expect("relay pair");
+            let parent = Arc::new(parent);
             parent.set_nonblocking(true).expect("non-blocking socket");
             if ready {
                 peer.write_all(b"1").expect("ready byte");
-                drop(peer);
                 wait_ready(&parent).expect("relay thread woke");
             }
             // Hold stdin separately so dropping the Child cannot make cat exit.
@@ -692,10 +727,10 @@ mod tests {
             let stdin = child.stdin.take().expect("piped stdin");
             *lock(&PENDING_CHILD) = Some(PendingChild {
                 child,
-                ready: Arc::new(parent),
+                ready: Arc::clone(&parent),
             });
             // The hangup takes the slot before hand_over can read the byte.
-            begin_drain();
+            assert!(begin_drain());
 
             drop(stdin);
             let mut status = 0;
@@ -705,6 +740,10 @@ mod tests {
             if ready {
                 assert_eq!(waited, pid, "drain reaped the ready child");
                 assert_eq!(status, 0, "ready child did not exit cleanly on EOF");
+                // The polling thread still owns parent, but the admin
+                // listener must already be free to take over.
+                peer.set_nonblocking(true).expect("non-blocking peer");
+                assert_eq!(peer.read(&mut [0]).expect("handover acknowledged"), 0);
             } else {
                 assert_eq!(waited, -1, "drain did not reap the unready child");
                 assert_eq!(
@@ -730,13 +769,20 @@ mod tests {
 
     #[test]
     fn listen_fds_rejects_duplicates_and_unknown_names() {
-        let (main, named) = parse_listen("3,h2=8,wt=9", Some(14)).expect("valide");
+        let (main, named) = parse_listen("3,admin=7,h2=8,wt=9", Some(14)).expect("valide");
         assert_eq!(main, 3);
         assert_eq!(
             named,
-            vec![("h2", 8, libc::SOCK_STREAM), ("wt", 9, libc::SOCK_DGRAM)]
+            vec![
+                ("admin", 7, libc::SOCK_STREAM),
+                ("h2", 8, libc::SOCK_STREAM),
+                ("wt", 9, libc::SOCK_DGRAM),
+            ]
         );
         for bad in [
+            "3,admin=3",
+            "3,admin=7,admin=8",
+            "3,admin=7,h2=7",
             "3,h2=3",
             "3,h2=8,wt=8",
             "3,h2=8,h2=9",

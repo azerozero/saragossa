@@ -246,6 +246,7 @@ mod engine {
         tokenizer: RustTokenizer,
         stop: Vec<usize>,
         max_context: usize,
+        kv_bytes: u64,
     }
 
     fn sampling(options: &GenerationOptions) -> Option<OlalaSampling> {
@@ -270,6 +271,14 @@ mod engine {
                 ckpt = ckpt.with_quant_bits(bits)?;
             }
             let max_context = ckpt.config.max_positions;
+            let config = &ckpt.config;
+            let attention = config
+                .layer_kinds
+                .iter()
+                .filter(|kind| **kind == crate::qwen_loader::olala::OlalaLayerKind::Attention)
+                .count();
+            let rows = config.window + crate::runtime_flags::olala_prefill_chunk_tokens();
+            let kv_bytes = (attention * rows * config.noise_heads() * config.head_dim * 4) as u64;
             let eos = usize::try_from(ckpt.config.eos)
                 .map_err(|_| InferError::Config("olala: eos_token_id out of range".into()))?;
             let reference = OlalaReference::new(ckpt);
@@ -286,7 +295,13 @@ mod engine {
                 tokenizer,
                 stop,
                 max_context,
+                kv_bytes,
             })
+        }
+
+        /// Bytes held by all bf16 K/V rings, including the prefill reserve.
+        pub fn kv_bytes(&self) -> u64 {
+            self.kv_bytes
         }
 
         /// Maximum prompt + generation context (`max_position_embeddings`

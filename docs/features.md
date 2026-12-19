@@ -19,10 +19,12 @@ their entry points and their dependencies.
 | `decision` | Decision heads, classifiers, `/v1/decide` and `/v1/systemone` routes | None |
 | `ws` | `serve` WebSocket: `/v1/realtime` and `/v1/audio/enhance/ws` | `dep:sha1_smol`, `dep:base64` |
 
-Two features stay out of `default`, for the streaming denoising described in
-[voice-isolation.md](voice-isolation.md): `h2` (HTTP/2 h2c listener) and
-`webtransport` (HTTP/3 WebTransport, Rust 1.88 or later). `/v1/realtime` also
-requires `stt` and `tts`.
+Three features stay out of `default`. The [macOS menu](menubar.md) uses
+`menubar` to build the separate `saragossa-menu` binary with `objc2`,
+`objc2-app-kit` and `objc2-foundation` on macOS. The server's opt-in Unix
+administration routes only require `serve`. For [streaming denoising](voice-isolation.md),
+`h2` adds an HTTP/2 h2c listener and `webtransport` adds HTTP/3 WebTransport
+(Rust 1.88 or later). `/v1/realtime` also requires `stt` and `tts`.
 
 The speculative embedding classifier requires `decision` **and** `embed`.
 Without it, the LLM core's heuristic routing stays available. `serve` enables

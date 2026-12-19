@@ -1,5 +1,6 @@
 //! Signal handling in `saragossa serve` without weights: SIGHUP reloads a
-//! profile or drains and exits. SIGUSR2 hands over without refusing connections,
+//! profile or model registry, or drains and exits if neither is configured.
+//! SIGUSR2 hands over without refusing connections,
 //! and the old process exits only after a successful relay.
 //! Tests synchronize on log lines, process exit and completed requests. Short
 //! observation windows check that an ignored signal or queued request stays quiet.
@@ -308,6 +309,68 @@ fn sighup_without_profile_drains_then_exits() {
 }
 
 #[test]
+fn sighup_closes_the_admin_listener_while_tcp_drains() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let socket = dir.path().join("admin.sock");
+    let (mut server, port, rx) = serve(&["--admin-socket", socket.to_str().expect("path")]);
+    wait_unix_status(&socket, "/admin/status", 200);
+    let idle = TcpStream::connect(("127.0.0.1", port)).expect("idle connection");
+    assert!(health(port));
+    signal("-HUP", server.0.id());
+    wait_line(&rx, "SIGHUP without a reloadable source, draining");
+    wait_refused(port);
+    // Both listeners must close before the last TCP request finishes.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match UnixStream::connect(&socket) {
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+            Err(error) => panic!("unexpected admin connect error: {error}"),
+            Ok(_) => assert!(Instant::now() < deadline, "admin listener still open"),
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(server.0.try_wait().expect("parent status").is_none());
+    drop(idle);
+    assert!(server.wait_exit().success());
+}
+
+#[test]
+fn sighup_during_relay_drain_leaves_admin_to_the_ready_child() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let socket = dir.path().join("admin.sock");
+    let (mut old, port, rx) = serve(&["--admin-socket", socket.to_str().expect("path")]);
+    let idle = TcpStream::connect(("127.0.0.1", port)).expect("idle connection");
+    assert!(health(port));
+    signal("-USR2", old.0.id());
+    let child = RelayChild::ready(&rx);
+    signal("-HUP", old.0.id());
+    // Let several 250 ms signal polls pass while the parent is still draining.
+    thread::sleep(Duration::from_millis(750));
+    for line in rx.try_iter() {
+        assert!(!line.contains(", draining ("), "second drain: {line}");
+    }
+    let check_admin = || {
+        let mut stream = UnixStream::connect(&socket).expect("admin connection");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        stream
+            .write_all(b"GET /admin/status HTTP/1.1\r\nHost: x\r\n\r\n")
+            .expect("status request");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("status reply");
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.contains(&format!("X-Saragossa-Pid: {}\r\n", child.0)));
+    };
+    check_admin();
+    assert!(old.0.try_wait().expect("parent status").is_none());
+    drop(idle);
+    assert!(old.wait_exit().success());
+    check_admin();
+    assert!(health(port));
+}
+
+#[test]
 fn sigusr2_during_sighup_drain_keeps_the_listener_closed() {
     let (mut server, port, rx) = serve(&[]);
     let idle = TcpStream::connect(("127.0.0.1", port)).expect("idle connection");
@@ -437,31 +500,41 @@ exec "$0.server" "$@"
 
 #[test]
 fn sighup_with_profile_keeps_reloading_after_stderr_closes() {
-    check_profile_reload(libc::SIG_DFL);
+    check_model_reload("--config", libc::SIG_DFL);
 }
 
 #[test]
 fn sighup_ignored_at_exec_still_reloads_a_profile() {
-    check_profile_reload(libc::SIG_IGN);
+    check_model_reload("--config", libc::SIG_IGN);
 }
 
-fn check_profile_reload(sighup: libc::sighandler_t) {
+#[test]
+fn sighup_reloads_models_file_without_a_profile() {
+    check_model_reload("--models-file", libc::SIG_DFL);
+}
+
+#[test]
+fn sighup_ignored_at_exec_still_reloads_models_file_without_a_profile() {
+    check_model_reload("--models-file", libc::SIG_IGN);
+}
+
+fn check_model_reload(source_flag: &str, sighup: libc::sighandler_t) {
     let dir = tempfile::tempdir().expect("temporary directory");
     let socket = dir.path().join("serve.sock");
-    let profile = dir.path().join("serve.toml");
+    let file = dir.path().join("serve.toml");
     // Model discovery only needs readable metadata. No weights are loaded.
     std::fs::write(dir.path().join("config.json"), "{}").expect("metadata");
-    let write_profile = |id: &str| {
+    let write_models = |id: &str| {
         let text = format!("[[models]]\nid = \"{id}\"\npath = {:?}\n", dir.path());
-        std::fs::write(&profile, text).expect("profile");
+        std::fs::write(&file, text).expect("write model list");
     };
-    write_profile("initial");
+    write_models("initial");
     let mut server = Server(
         server_command(sighup)
             .args(["serve", "--backend", "cpu", "--socket"])
             .arg(&socket)
-            .arg("--config")
-            .arg(&profile)
+            .arg(source_flag)
+            .arg(&file)
             .spawn()
             .expect("spawn"),
     );
@@ -489,10 +562,11 @@ fn check_profile_reload(sighup: libc::sighandler_t) {
     assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
 
     for (old, id) in [("initial", "second"), ("second", "third")] {
-        write_profile(id);
+        write_models(id);
         signal("-HUP", server.0.id());
         wait_unix_status(&socket, &format!("/v1/models/{id}"), 200);
         wait_unix_status(&socket, &format!("/v1/models/{old}"), 404);
+        assert!(server.0.try_wait().expect("server status").is_none());
     }
 }
 
@@ -530,6 +604,32 @@ fn inherited_unix_socket_must_be_private() {
     drop(server.0.stderr.take());
     signal("-HUP", server.0.id());
     assert!(server.wait_exit().success());
+}
+
+#[test]
+fn inherited_admin_socket_must_be_private() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("admin.sock");
+    let admin = UnixListener::bind(&path).expect("bind admin");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).expect("chmod");
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").expect("bind TCP");
+    let mut command = server_command(libc::SIG_DFL);
+    command
+        .args(["serve", "--backend", "cpu", "--model", "t=/nonexistent"])
+        .args(["--port", "0", "--api-key", "k", "--admin-socket"])
+        .arg(&path);
+    let listen = format!("{},admin={}", tcp.as_raw_fd(), admin.as_raw_fd());
+    let mut server = spawn_inherited(command, listen, vec![tcp.into(), admin.into()]);
+    assert!(!server.wait_exit().success());
+    let mut log = String::new();
+    server
+        .0
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut log)
+        .expect("log");
+    assert!(log.contains("admin.sock has mode 0660"), "{log}");
 }
 
 #[test]
