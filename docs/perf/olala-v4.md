@@ -107,15 +107,20 @@ rtk proxy python3 -I -B tools/gpulock.py run --owner olala-chunk --prio 25 -- \
   "${session}::olala_session_xp_chunk_smoke_real"
 ```
 
-TODO: Record the paired Xp means and both fingerprints from the GPU run
-above. Each logits/state and route pair must repeat at its own chunk size.
+Measured on an M5 (bf16 checkpoint, 2a578a79). Each pair repeats at its
+own chunk size, and Xp gives the same bits at 256 and 1024 rows, so the
+1024-row default adds no drift.
 
 | Prompt tokens | Chunk rows | Mean KL(exact‖Xp) | Logits/state | Routes |
 |---:|---:|---:|---|---|
-| 600 | 256 | TODO | TODO | TODO |
-| 600 | 1024 | TODO | TODO | TODO |
-| 1025 | 256 | TODO | TODO | TODO |
-| 1025 | 1024 | TODO | TODO | TODO |
+| 600 | 256 | 5.085e-6 | `8d7f532761d3974c` | `b7ae6826250c619a` |
+| 600 | 1024 | 5.085e-6 | `8d7f532761d3974c` | `b7ae6826250c619a` |
+| 1025 | 256 | 2.053e-7 | `875e2d1a3a7853bf` | `e2611250d2b01c36` |
+| 1025 | 1024 | 2.053e-7 | `875e2d1a3a7853bf` | `e2611250d2b01c36` |
+
+Prefill at 4096 context with `olala_session_decode_throughput_real`, two
+crossed passes per size: 128 rows 1985 tok/s, 256 rows 2746 tok/s, 512 rows
+3392 tok/s, 1024 rows 3710 tok/s. Decode stays at about 92 tok/s.
 
 ## Replay files
 
