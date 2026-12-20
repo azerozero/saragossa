@@ -597,18 +597,30 @@ fn olala_session_chunked_prefill_matches_token_by_token_real() {
 #[test]
 #[ignore = "bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_session_chunked_prefill_1024_matches_token_by_token_real() -> crate::Result<()> {
-    let text: Vec<_> = real_text().into_iter().cycle().take(2049 + 2).collect();
-    let scenarios = length_scenarios(&text, &[1025, 2049], 2);
+    const PREFIX: usize = 7;
+    let text: Vec<_> = real_text()
+        .into_iter()
+        .cycle()
+        .take(PREFIX + 2049 + 2)
+        .collect();
     let guard = MemoryGuard::process();
     for fast in [OlalaFast::EXACT, OlalaFast::BASELINE] {
         let mut ckpt = OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))?;
         assert!(!ckpt
             .tensor_shapes()
             .any(|(name, _)| ckpt.is_quantized(name)));
-        // Keep the native window for exact. Shorten only E's in-memory
-        // lookback so token 2049 wraps its window + 1024 KV ring.
-        if fast == OlalaFast::BASELINE {
+        // Offset E's full chunks so the second one crosses the ring end.
+        let prefix = if fast == OlalaFast::BASELINE {
             ckpt.config.window = 1024;
+            PREFIX
+        } else {
+            0
+        };
+        let mut scenarios = length_scenarios(&text[prefix..], &[1025, 2049], 2);
+        if prefix > 0 {
+            for calls in &mut scenarios {
+                calls.insert(0, text[..prefix].to_vec());
+            }
         }
         let reference = OlalaReference::new(ckpt);
         let mut gpu =
@@ -626,9 +638,21 @@ fn olala_session_chunked_prefill_1024_matches_token_by_token_real() -> crate::Re
         let failures = if fast == OlalaFast::EXACT {
             chunked_vs_token(&mut gpu, &scenarios, &[1024])
         } else {
-            // E uses Direct at 256 rows and GroupedSeq at 1024.
             assert_eq!(v.ring, 2048);
-            chunked_vs_token(&mut gpu, &scenarios, &[256, 1024])
+            let layers = v.layers.len();
+            let failures = chunked_vs_token(&mut gpu, &scenarios, &[256, 1024]);
+            assert_eq!(gpu.blocks.v.max_wrapping_rows, 1024);
+            let full_passes = |rows: usize| {
+                layers
+                    * scenarios
+                        .iter()
+                        .flatten()
+                        .map(|ids| ids.len() / rows)
+                        .sum::<usize>()
+            };
+            assert_eq!(gpu.blocks.moe.direct_256.get(), full_passes(256));
+            assert_eq!(gpu.blocks.moe.grouped_seq_1024.get(), full_passes(1024));
+            failures
         };
         assert!(failures.is_empty(), "{fast:?}: {failures:#?}");
     }

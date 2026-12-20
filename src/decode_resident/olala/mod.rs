@@ -786,6 +786,9 @@ pub(crate) struct OlalaAttnMetal {
     ring: usize,
     /// Maximum tokens per pass.
     rows: usize,
+    /// Largest pass that wrote K/V on both sides of the ring boundary.
+    #[cfg(test)]
+    max_wrapping_rows: usize,
     eps: f32,
     fast_linear: Option<TiledPrecision>,
     /// One entry per model layer, `Some` for the V layers.
@@ -1290,6 +1293,8 @@ impl OlalaAttnMetal {
             window: c.window,
             ring,
             rows,
+            #[cfg(test)]
+            max_wrapping_rows: 0,
             eps: c.norm_eps,
             fast_linear: fast.linear,
             layers,
@@ -1469,6 +1474,10 @@ impl OlalaAttnMetal {
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.2 attention")?;
         kernels.encode_attention(encoder, state, scratch, lay, rows, [window, ring])?;
+        #[cfg(test)]
+        if pos % ring + rows > ring {
+            self.max_wrapping_rows = self.max_wrapping_rows.max(rows);
+        }
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.3 diff_gate")?;
         kernels

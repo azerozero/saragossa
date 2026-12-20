@@ -357,6 +357,11 @@ pub(super) struct OlalaMoeMetal {
     pub(super) grouped_products: std::cell::Cell<usize>,
     #[cfg(test)]
     pub(super) grouped_precise: std::cell::Cell<usize>,
+    /// Count full bf16 passes separately from short prefixes and tails.
+    #[cfg(test)]
+    pub(super) direct_256: std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) grouped_seq_1024: std::cell::Cell<usize>,
     /// Full fused tails encoded, excluding isolated stage replays.
     #[cfg(test)]
     pub(super) fused_tails: std::cell::Cell<usize>,
@@ -657,6 +662,10 @@ impl OlalaMoeMetal {
             grouped_products: std::cell::Cell::new(0),
             #[cfg(test)]
             grouped_precise: std::cell::Cell::new(0),
+            #[cfg(test)]
+            direct_256: std::cell::Cell::new(0),
+            #[cfg(test)]
+            grouped_seq_1024: std::cell::Cell::new(0),
             #[cfg(test)]
             fused_tails: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -967,9 +976,17 @@ impl OlalaMoeMetal {
             );
             set_value(encoder, 5, &d.moe(rows));
             dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
+            #[cfg(test)]
+            if w.bf16 && rows == 256 {
+                self.direct_256.set(self.direct_256.get() + 1);
+            }
             return;
         }
         self.encode_product(s, encoder, w, rows, path, false);
+        #[cfg(test)]
+        if w.bf16 && rows == 1024 && path == ExpertDispatch::GroupedSeq {
+            self.grouped_seq_1024.set(self.grouped_seq_1024.get() + 1);
+        }
         encoder.set_compute_pipeline_state(&self.kernels.combine);
         bind(encoder, &[&s.partial, &s.weights, &s.routed_latent]);
         set_value(encoder, 3, &d.moe(rows));
