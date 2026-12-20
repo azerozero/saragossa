@@ -889,7 +889,7 @@ impl ServeState {
             let slot = &self.models[index];
             load_shared_llm(&slot.id, &slot.path, slot.backend, &weights.memory_guard)
         })?;
-        self.models[index].attach(llm);
+        self.models[index].attach(llm)?;
         serve_log!(
             "saragossa serve loaded model={} in_ms={}",
             self.models[index].id,
@@ -1162,16 +1162,17 @@ impl ModelSlot {
     }
 
     /// Attaches loaded or shared weights to the slot; fresh caches.
-    fn attach(&mut self, llm: Arc<SharedLlm>) {
+    fn attach(&mut self, llm: Arc<SharedLlm>) -> ServeResult<()> {
         self.loaded = Some(LoadedModel {
             id: self.id.clone(),
             metrics: Arc::clone(&self.status.metrics),
             llm,
             json_token_catalog: OnceLock::new(),
             schema_token_catalog: OnceLock::new(),
-            prefix_cache: BlockAwarePrefixCache::from_runtime_flags(),
+            prefix_cache: BlockAwarePrefixCache::from_runtime_flags()?,
         });
         self.status.set_loaded(true);
+        Ok(())
     }
 }
 

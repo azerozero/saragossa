@@ -234,7 +234,7 @@ pub(crate) fn run_doctor(args: impl IntoIterator<Item = String>) -> CliResult<()
         return Ok(());
     };
     let machine = MachineInfo::collect();
-    let settings = diagnostic_settings();
+    let settings = diagnostic_settings()?;
     let mut report = DoctorReport {
         models: Vec::new(),
         checks: machine.checks(),

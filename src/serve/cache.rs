@@ -105,15 +105,15 @@ pub(super) struct BlockAwarePrefixCache {
 
 impl BlockAwarePrefixCache {
     /// Builds the cache from the runtime flags.
-    #[must_use]
-    pub(super) fn from_runtime_flags() -> Self {
+    pub(super) fn from_runtime_flags() -> saragossa::Result<Self> {
+        let max_bytes = serve_prefix_cache_bytes()?;
         let mut cache = Self::with_blocks_per_session(
             serve_prefix_block_tokens(),
             serve_prefix_cache_blocks(),
             serve_prefix_blocks_per_session(),
         );
-        cache.max_bytes = serve_prefix_cache_bytes();
-        cache
+        cache.max_bytes = max_bytes;
+        Ok(cache)
     }
 
     /// Builds a fixed-capacity cache.

@@ -4679,7 +4679,7 @@ fn resident_bf16_qwen_weights(
 #[test]
 fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
     if !prefix_cache_enabled()
-        || prefix_cache_capacity() < 2
+        || prefix_cache_capacity()? < 2
         || !crate::runtime_flags::prefill_kv_shared_enabled()
     {
         return Ok(());
@@ -4847,7 +4847,7 @@ fn prefix_cache_aligned_hits_match_cold_prefill_dense_bf16() -> Result<()> {
 
 #[cfg(gpu_metal)]
 fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
-    if !prefix_cache_enabled() || prefix_cache_capacity() < 2 {
+    if !prefix_cache_enabled() || prefix_cache_capacity()? < 2 {
         return Ok(());
     }
     const VOCAB: usize = 97;

@@ -31,8 +31,10 @@ pub struct MetalSettings {
 }
 
 /// Reads the runtime accessors, including their defaults and effective overrides.
-#[must_use]
-pub fn diagnostic_settings() -> DiagnosticSettings {
+///
+/// # Errors
+/// Returns a configuration error for an invalid decoder prefix cache capacity.
+pub fn diagnostic_settings() -> crate::Result<DiagnosticSettings> {
     #[cfg(gpu_metal)]
     let metal = Some(MetalSettings {
         qmm_na: super::metal_flags::qmm_na_enabled(),
@@ -45,11 +47,11 @@ pub fn diagnostic_settings() -> DiagnosticSettings {
     });
     #[cfg(not(gpu_metal))]
     let metal = None;
-    DiagnosticSettings {
+    Ok(DiagnosticSettings {
         metal,
         prefix_cache: super::prefix_cache_enabled(),
-        prefix_cache_capacity: super::prefix_cache_capacity(),
-    }
+        prefix_cache_capacity: super::prefix_cache_capacity()?,
+    })
 }
 
 #[cfg(test)]
@@ -57,12 +59,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diagnostics_use_runtime_accessors_without_loading_a_backend() {
-        let settings = diagnostic_settings();
+    fn diagnostics_use_runtime_accessors_without_loading_a_backend() -> crate::Result<()> {
+        let settings = diagnostic_settings()?;
         assert_eq!(settings.prefix_cache, super::super::prefix_cache_enabled());
         assert_eq!(
             settings.prefix_cache_capacity,
-            super::super::prefix_cache_capacity()
+            super::super::prefix_cache_capacity()?
         );
         #[cfg(gpu_metal)]
         {
@@ -92,5 +94,6 @@ mod tests {
         }
         #[cfg(not(gpu_metal))]
         assert!(settings.metal.is_none());
+        Ok(())
     }
 }

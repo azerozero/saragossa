@@ -4926,7 +4926,8 @@ impl CausalDecoder {
         captures: Option<&PrefixCaptures>,
         supersede: bool,
     ) -> Result<()> {
-        let capacity = prefix_cache_capacity();
+        let capacity = prefix_cache_capacity()?;
+        let max_bytes = crate::runtime_flags::prefix_cache_max_bytes()?;
         if capacity == 0 {
             return Ok(());
         }
@@ -4965,7 +4966,7 @@ impl CausalDecoder {
             },
         );
         cache.entries.truncate(capacity);
-        cache.enforce_byte_cap(crate::runtime_flags::prefix_cache_max_bytes());
+        cache.enforce_byte_cap(max_bytes);
         Ok(())
     }
 

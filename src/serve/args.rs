@@ -208,18 +208,6 @@ impl ServeArgs {
         .find(|name| flags::env_var(name).is_some())
         .map(|name| flags::env_flag(name, false));
         let mut qwen4_prefix_bytes_cli = None;
-        let qwen4_prefix_bytes_env = [
-            "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
-            "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
-        ]
-        .into_iter()
-        .find_map(|name| flags::env_var_os(name).map(|value| (name, value)));
-        let block_cap = flags::env_var("SARAGOSSA_RUST_PREFIX_CACHE_CAP")
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(usize::MAX);
-        let qwen4_prefix_blocks = flags::serve_prefix_cache_blocks()
-            .min(flags::serve_prefix_blocks_per_session())
-            .min(block_cap);
         // invariant: `Profile::validate` bounds `serve.engines` to 1..=16.
         // Validated after the CLI: `--engines` wins over an invalid environment value.
         let engines_env = saragossa::runtime_flags::env_var("SARAGOSSA_SERVE_ENGINES");
@@ -401,18 +389,16 @@ impl ServeArgs {
                 other => return Err(ServeError::args(format!("unknown serve argument: {other}"))),
             }
         }
-        let qwen4_prefix_bytes = match (qwen4_prefix_bytes_cli, qwen4_prefix_bytes_env) {
-            (Some(bytes), _) => bytes,
-            (None, Some((name, value))) => value
-                .to_str()
-                .and_then(|v| v.trim().parse().ok())
-                .ok_or_else(|| {
-                    ServeError::args(format!("invalid Qwen4 prefix byte cap in {name}"))
-                })?,
-            (None, None) => profile
-                .serve
-                .prefix_cache_bytes
-                .map_or_else(flags::serve_prefix_cache_bytes, |bytes| bytes as usize),
+        let limit = |name| flags::prefix_cache_limit(name).map_err(ServeError::args);
+        let qwen4_prefix_blocks = flags::serve_prefix_cache_blocks()
+            .min(flags::serve_prefix_blocks_per_session())
+            .min(limit("SARAGOSSA_RUST_PREFIX_CACHE_CAP")?.unwrap_or(usize::MAX));
+        let qwen4_prefix_bytes = match qwen4_prefix_bytes_cli {
+            Some(bytes) => bytes,
+            None => limit("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES")?
+                .or(limit("SARAGOSSA_RUST_PREFIX_CACHE_BYTES")?)
+                .or(profile.serve.prefix_cache_bytes.map(|bytes| bytes as usize))
+                .unwrap_or(flags::DEFAULT_PREFIX_CACHE_BYTES),
         };
         let engines = match (engines_cli, engines_env) {
             (Some(engines), _) => engines,
@@ -897,22 +883,44 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_prefix_byte_cap_rejects_malformed_values_unless_overridden() {
+    fn prefix_cache_caps_reject_malformed_values_and_ignore_blanks() {
+        let profile = Profile::parse("[serve]\nprefix_cache_bytes = 4096\n").unwrap();
         let cli = |value: &str| {
             ServeArgs::parse(["--qwen4-prefix-cache-bytes", value].map(String::from))
                 .map(|args| args.qwen4_prefix_bytes)
         };
         assert!(cli("bad").is_err());
+        let cap = "SARAGOSSA_RUST_PREFIX_CACHE_CAP";
         for name in [
             "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
             "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
+            cap,
         ] {
-            with_env(name, "bad", || {
-                assert!(ServeArgs::parse([]).is_err_and(|e| e.to_string().contains(name)));
-                assert_eq!(cli("1024").unwrap(), 1024);
-            });
+            for value in ["bad", "-1", "18446744073709551616"] {
+                with_env(name, value, || {
+                    let error = ServeArgs::parse([]).unwrap_err().to_string();
+                    assert!(error.contains(name) && !error.contains("Qwen4"), "{error}");
+                    if name == cap {
+                        assert!(cli("1024").is_err());
+                    } else {
+                        assert_eq!(cli("1024").unwrap(), 1024);
+                    }
+                });
+            }
+            for blank in ["", "  \t"] {
+                with_env(name, blank, || {
+                    let args = ServeArgs::parse_with(&profile, []).unwrap();
+                    assert_eq!(args.qwen4_prefix_bytes, 4096);
+                    assert!(args.qwen4_prefix_blocks > 0);
+                });
+            }
             with_env(name, " 0 ", || {
-                assert_eq!(ServeArgs::parse([]).unwrap().qwen4_prefix_bytes, 0);
+                let args = ServeArgs::parse([]).unwrap();
+                if name == cap {
+                    assert_eq!(args.qwen4_prefix_blocks, 0);
+                } else {
+                    assert_eq!(args.qwen4_prefix_bytes, 0);
+                }
             });
         }
     }
