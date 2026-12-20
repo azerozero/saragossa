@@ -179,8 +179,16 @@ const KL_TOL: f64 = 1.0e-4;
 /// Relative error of the logits at each call.
 const LOGITS_TOL: f64 = 5.0e-2;
 
+/// Prefix reuse, error recovery and throughput follow the serving defaults and overrides.
 fn session(reference: &OlalaReference, mode: OlalaStateMode) -> OlalaSession {
     OlalaSession::new(reference, mode, &MemoryGuard::disabled()).expect("invariant: Olala session")
+}
+
+/// Keep the partition used for the CPU comparisons and fork goldens.
+fn historical_session(reference: &OlalaReference, mode: OlalaStateMode) -> OlalaSession {
+    let fast = OlalaFast::from_flags(reference.checkpoint().quant_bits().is_some());
+    OlalaSession::with_chunk(reference, mode, &MemoryGuard::disabled(), 256, fast)
+        .expect("invariant: Olala session")
 }
 
 fn cpu_logits(reference: &OlalaReference, cache: &mut OlalaCache, ids: &[usize]) -> Vec<f32> {
@@ -249,7 +257,7 @@ fn check_synthetic(mode: OlalaStateMode) {
     let c = reference.checkpoint().config.clone();
     let chunks = synthetic_chunks(300, c.vocab);
     assert!(c.window + 1 < 300 / 30, "KV ring too large for the test");
-    let mut gpu = session(&reference, mode);
+    let mut gpu = historical_session(&reference, mode);
     let (failures, first) = compare(&reference, &mut gpu, mode, &chunks);
     assert_eq!(gpu.position(), 300);
     gpu.reset().expect("invariant: reset");
@@ -511,7 +519,7 @@ fn olala_session_upstream_matches_cpu_reference_real() {
         &reference,
         OlalaStateMode::Upstream,
         &MemoryGuard::disabled(),
-        crate::runtime_flags::olala_prefill_chunk_tokens(),
+        256,
         OlalaFast::BASELINE,
     )
     .expect("invariant: Olala session");
@@ -544,7 +552,7 @@ fn llamacpp_cases() -> Vec<(String, Vec<usize>, Vec<usize>)> {
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_session_greedy_matches_llamacpp_real() {
     let reference = real_reference();
-    let mut gpu = session(&reference, OlalaStateMode::Upstream);
+    let mut gpu = historical_session(&reference, OlalaStateMode::Upstream);
     let mut failures = Vec::new();
     for (name, prompt, want) in llamacpp_cases() {
         gpu.reset().expect("invariant: reset");
@@ -586,6 +594,71 @@ fn olala_session_chunked_prefill_matches_token_by_token_real() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+#[test]
+#[ignore = "bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
+fn olala_session_chunked_prefill_1024_matches_token_by_token_real() -> crate::Result<()> {
+    const PREFIX: usize = 7;
+    let text: Vec<_> = real_text()
+        .into_iter()
+        .cycle()
+        .take(PREFIX + 2049 + 2)
+        .collect();
+    let guard = MemoryGuard::process();
+    for fast in [OlalaFast::EXACT, OlalaFast::BASELINE] {
+        let mut ckpt = OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))?;
+        assert!(!ckpt
+            .tensor_shapes()
+            .any(|(name, _)| ckpt.is_quantized(name)));
+        // Offset E's full chunks so the second one crosses the ring end.
+        let prefix = if fast == OlalaFast::BASELINE {
+            ckpt.config.window = 1024;
+            PREFIX
+        } else {
+            0
+        };
+        let mut scenarios = length_scenarios(&text[prefix..], &[1025, 2049], 2);
+        if prefix > 0 {
+            for calls in &mut scenarios {
+                calls.insert(0, text[..prefix].to_vec());
+            }
+        }
+        let reference = OlalaReference::new(ckpt);
+        let mut gpu =
+            OlalaSession::with_chunk(&reference, OlalaStateMode::Upstream, &guard, 1024, fast)?;
+        // Even the first full chunk must split the ordered attention pass.
+        let v = &gpu.blocks.v;
+        assert_eq!(v.rows, 1024);
+        assert_attention_route(&gpu, fast);
+        assert!(matches!(
+            v.kernels.attention,
+            super::Attention::Ordered { score_words, .. }
+                if v.rows * v.layout.heads * v.rows > score_words
+        ));
+        eprintln!("bit oracle {fast:?}, window={}, ring={}", v.window, v.ring);
+        let failures = if fast == OlalaFast::EXACT {
+            chunked_vs_token(&mut gpu, &scenarios, &[1024])
+        } else {
+            assert_eq!(v.ring, 2048);
+            let layers = v.layers.len();
+            let failures = chunked_vs_token(&mut gpu, &scenarios, &[256, 1024]);
+            assert_eq!(gpu.blocks.v.max_wrapping_rows, 1024);
+            let full_passes = |rows: usize| {
+                layers
+                    * scenarios
+                        .iter()
+                        .flatten()
+                        .map(|ids| ids.len() / rows)
+                        .sum::<usize>()
+            };
+            assert_eq!(gpu.blocks.moe.direct_256.get(), full_passes(256));
+            assert_eq!(gpu.blocks.moe.grouped_seq_1024.get(), full_passes(1024));
+            failures
+        };
+        assert!(failures.is_empty(), "{fast:?}: {failures:#?}");
+    }
+    Ok(())
+}
+
 /// Logits of each call of each scenario (session reset before
 /// each scenario, chunks of `chunk`).
 fn scenario_logits(
@@ -620,6 +693,8 @@ enum Tol {
     Routing,
 }
 
+/// Maximum mean KL per scenario for the precise prefill smokes.
+const KL_MEAN_TOL_PRECISE: f64 = 1.0e-3;
 /// Maximum KL per call (v2).
 const KL_CALL_TOL_V2: f64 = 5.0e-3;
 /// Maximum mean KL of a scenario (v2).
@@ -654,7 +729,7 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
         );
         let failed = match tol {
             Tol::None => false,
-            Tol::PreciseSmoke => !mean.is_finite() || mean > 1.0e-3,
+            Tol::PreciseSmoke => !mean.is_finite() || mean > KL_MEAN_TOL_PRECISE,
             Tol::PerCall => rel >= LOGITS_TOL || worst >= KL_TOL || !flips.is_empty(),
             Tol::Routing => {
                 worst >= KL_CALL_TOL_V2
@@ -1394,6 +1469,8 @@ fn olala_session_fast_route_flips_real() {
 fn olala_session_segment_profile_real() {
     segment_profile(
         &real_reference(),
+        // Preserve the historical E Direct versus forced grouped comparison.
+        256,
         &[
             ("exact", OlalaFast::EXACT, false),
             ("E", OlalaFast::BASELINE, false),
@@ -1412,10 +1489,15 @@ fn olala_session_configured_profile_real() {
     let reference = real_reference();
     let fast = OlalaFast::from_flags(reference.checkpoint().quant_bits().is_some());
     eprintln!("configured: {fast:?}");
-    segment_profile(&reference, &[("configured", fast, false)]);
+    // The configured profile follows the serving chunk, including overrides.
+    segment_profile(
+        &reference,
+        crate::runtime_flags::olala_prefill_chunk_tokens(),
+        &[("configured", fast, false)],
+    );
 }
 
-fn segment_profile(reference: &OlalaReference, configs: &[(&str, OlalaFast, bool)]) {
+fn segment_profile(reference: &OlalaReference, chunk: usize, configs: &[(&str, OlalaFast, bool)]) {
     let text = real_text();
     let decode = 32;
     let show = |what: &str, acc: &std::collections::BTreeMap<&'static str, u64>, per: f64| {
@@ -1445,7 +1527,7 @@ fn segment_profile(reference: &OlalaReference, configs: &[(&str, OlalaFast, bool
             reference,
             OlalaStateMode::Upstream,
             &MemoryGuard::disabled(),
-            crate::runtime_flags::olala_prefill_chunk_tokens(),
+            chunk,
             fast,
         )
         .expect("invariant: Olala session");
@@ -1539,19 +1621,19 @@ fn olala_bits_fingerprint_requires_reference_inputs() -> std::io::Result<()> {
     Ok(())
 }
 
+fn fingerprint(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Keep the historical logits and state fingerprint, and check every
 /// layer's expert IDs, weights and margins separately. Replay the former
 /// grouped default on the same 256 + 256 + 88 rows and eight decode calls.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; fingerprint"]
 fn olala_session_bits_digest_real() -> std::io::Result<()> {
-    use std::hash::{Hash, Hasher};
-    fn fingerprint(value: &impl Hash) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        value.hash(&mut hasher);
-        hasher.finish()
-    }
-
     let reference = real_reference();
     let text: Vec<usize> = real_text().into_iter().cycle().take(700).collect();
     let mut calls = vec![text[..600].to_vec()];
@@ -1639,6 +1721,120 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
             "bf16 exact fingerprints (logits/state, routes): ({exact:016x}, {exact_routes:016x}), \
              expected ({BF16_EXACT:016x}, {BF16_ROUTES:016x})"
         );
+    }
+    Ok(())
+}
+
+/// The isolated precise levers can already exceed the target at 256 rows.
+/// In that case allow at most 10% more drift than Xp on the same prompt.
+fn xp_chunk_kl_ok(mean_256: f64, mean_1024: f64) -> bool {
+    mean_256.is_finite()
+        && mean_1024.is_finite()
+        && (mean_1024 <= KL_MEAN_TOL_PRECISE || mean_1024 <= 1.10 * mean_256)
+}
+
+#[test]
+fn olala_xp_chunk_kl_checks_absolute_and_relative_limits() {
+    assert!(xp_chunk_kl_ok(0.0, 1.0e-3));
+    assert!(!xp_chunk_kl_ok(0.0, 1.01e-3));
+    assert!(xp_chunk_kl_ok(2.0e-3, 2.2e-3));
+    assert!(!xp_chunk_kl_ok(2.0e-3, 2.21e-3));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!xp_chunk_kl_ok(bad, 0.0));
+        assert!(!xp_chunk_kl_ok(0.0, bad));
+    }
+}
+
+/// Replay Xp twice and measure each scenario against exact at the same capacity.
+fn xp_chunk_means(
+    reference: &OlalaReference,
+    scenarios: &[Vec<Vec<usize>>],
+    chunk: usize,
+) -> crate::Result<Vec<f64>> {
+    let guard = MemoryGuard::process();
+    let open =
+        |fast| OlalaSession::with_chunk(reference, OlalaStateMode::Upstream, &guard, chunk, fast);
+    let exact = scenario_logits(&mut open(OlalaFast::EXACT)?, scenarios, chunk);
+    let mut gpu = open(OlalaFast::XP)?;
+    assert_attention_route(&gpu, OlalaFast::XP);
+    let mut means = Vec::new();
+    for (calls, want) in scenarios.iter().zip(exact) {
+        let prompt = calls[0].len();
+        let linear_before = gpu.blocks.v.executor.linear_precise_dispatches();
+        let grouped_before = gpu.blocks.moe.grouped_precise.get();
+        let mut replay = || -> crate::Result<_> {
+            gpu.blocks
+                .moe
+                .capture_routes(calls.iter().map(Vec::len).sum());
+            let bits = play_bits(&mut gpu, calls, chunk);
+            let routes = gpu.blocks.moe.take_routes()?;
+            Ok((fingerprint(&bits), fingerprint(&routes), bits.0))
+        };
+        let (digest, routes, logits) = replay()?;
+        let (again, again_routes, _) = replay()?;
+        assert_eq!(
+            (digest, routes),
+            (again, again_routes),
+            "prompt={prompt} chunk={chunk}"
+        );
+        // A fallback to exact-order products would understate Xp drift.
+        // Both replays must use the precise products on every eligible chunk.
+        let layers = reference.checkpoint().config.layer_kinds.len();
+        let products = |min_rows| {
+            2 * layers
+                * calls[0]
+                    .chunks(chunk)
+                    .filter(|c| c.len() >= min_rows)
+                    .count()
+        };
+        assert_eq!(
+            gpu.blocks.v.executor.linear_precise_dispatches() - linear_before,
+            6 * products(32)
+        );
+        assert_eq!(
+            gpu.blocks.moe.grouped_precise.get() - grouped_before,
+            2 * products(2)
+        );
+        let gaps: Vec<_> = want
+            .iter()
+            .zip(&logits)
+            .map(|(a, b)| kl(a, bytemuck::cast_slice(b)))
+            .collect();
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        eprintln!(
+            "Xp prompt={prompt} chunk={chunk} fingerprint={digest:016x} routes={routes:016x} \
+             KL(exact||Xp)={gaps:?} mean={mean:.6e}"
+        );
+        assert!(mean.is_finite(), "prompt={prompt} chunk={chunk}");
+        means.push(mean);
+    }
+    Ok(means)
+}
+
+/// Check the historical prompt and a full chunk with a one-token tail.
+/// Score the last prefill row and eight forced decode calls per prompt.
+#[test]
+#[ignore = "bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
+fn olala_session_xp_chunk_smoke_real() -> crate::Result<()> {
+    let reference = real_reference();
+    assert!(reference.checkpoint().quant_bits().is_none());
+    let text: Vec<_> = real_text().into_iter().cycle().take(1025 + 8).collect();
+    let scenarios = length_scenarios(&text, &[600, 1025], 8);
+    let baseline = xp_chunk_means(&reference, &scenarios, 256)?;
+    let candidate = xp_chunk_means(&reference, &scenarios, 1024)?;
+    for (i, calls) in scenarios.iter().enumerate() {
+        let prompt = calls[0].len();
+        let (mean_256, mean_1024) = (baseline[i], candidate[i]);
+        eprintln!("Xp prompt={prompt} mean KL(exact||Xp) 256={mean_256:.6e} 1024={mean_1024:.6e}");
+        assert!(
+            xp_chunk_kl_ok(mean_256, mean_1024),
+            "prompt={prompt} 256={mean_256} 1024={mean_1024}"
+        );
+    }
+    // Keep optional fingerprint sweeps without letting an override skip the gate.
+    let chunk = crate::runtime_flags::olala_prefill_chunk_tokens();
+    if !matches!(chunk, 256 | 1024) {
+        xp_chunk_means(&reference, &scenarios, chunk)?;
     }
     Ok(())
 }

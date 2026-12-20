@@ -60,7 +60,7 @@ fn configuration() -> TestResult<Arm> {
     let chunk = env_var("SARAGOSSA_OLALA_PREFILL_CHUNK")
         .map(|s| s.parse::<usize>())
         .transpose()?
-        .unwrap_or(256);
+        .unwrap_or(crate::runtime_flags::OLALA_PREFILL_DEFAULT);
     if !(1..=MAX_ROWS).contains(&chunk) {
         return Err(format!("invalid prefill chunk {chunk}").into());
     }
