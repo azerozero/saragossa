@@ -675,6 +675,12 @@ pub fn qwen4_dflash_oracle() -> bool {
 #[cfg(gpu_metal)]
 pub(crate) const QWEN4_DFLASH_WIDTH_ENV: &str = "SARAGOSSA_QWEN4_DFLASH_WIDTH";
 
+/// Set to 0 to restore the DF04 adaptive four/eight-row selector.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn qwen4_dflash_calibrated() -> bool {
+    env_flag("SARAGOSSA_QWEN4_DFLASH_CALIBRATED", true)
+}
+
 /// Append selector margins and target acceptance for offline calibration.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dflash_calib_path() -> Option<std::path::PathBuf> {

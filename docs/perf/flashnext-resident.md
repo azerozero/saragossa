@@ -260,17 +260,23 @@ For Qwen4 `run` and `serve` with `--speculation dflash`, or for
 `qwen4-greedy` with `SARAGOSSA_QWEN4_DFLASH_DIR`, set
 `SARAGOSSA_QWEN4_DFLASH_WIDTH` to `adaptive` (default), `8` or `4`. The width
 includes the anchor. Fixed four drafts up to three tokens. Adaptive drafts
-up to seven, then compares the expected committed tokens per millisecond for
-four and eight rows. Both estimates include the full proposal. Every mode
-caps the block at the remaining output budget and reserves one prediction
-for the replacement or bonus. The target checks only the chosen prefix.
+up to seven, then chooses the prefix with the most expected committed tokens
+per millisecond among widths 2 through 8. The cycle cost includes 5.76 ms
+for proposal, rollback and append plus `11.3 + 2.26 × width` ms for verification.
+Every mode caps the block at the remaining output budget and reserves one
+prediction for the replacement or bonus. Only the target decides which
+proposals match. A single remaining output needs just the anchor.
 
-The initial rule uses the top-two score gap after the selector transition
-to estimate each conditional match probability. The temperature (2.0) was
-fitted on a calibration split only. On a held-out 4096-token corpus (code,
-prose and math in English, French and Chinese; six ABBA blocks, identical
-token IDs), adaptive beat fixed eight by 25.9% on code and prose and 24.5%
-on math, with every block in the same direction.
+The conditional match estimate is `sigmoid(-1.1605558 + 0.7841223 × gap)`,
+using the top-two score gap after the selector transition. Set
+`SARAGOSSA_QWEN4_DFLASH_CALIBRATED=0` to restore the original DF04 adaptive
+rule (four or eight rows, `sigmoid(gap / 2)`). Fixed widths ignore this flag.
+If any gap is negative or nonfinite, or the gap and proposal counts differ,
+both adaptive rules fall back to four rows (fewer near the output limit).
+The original rule beat fixed eight by 25.9% on code and prose and 24.5% on
+math on a held-out 4096-token corpus in English, French and Chinese. All six
+ABBA blocks agreed on the direction and produced identical token IDs.
+
 For offline calibration, run fixed eight (`8`) on calibration prompts with
 `SARAGOSSA_QWEN4_DFLASH_CALIB=/path/to/cycles.jsonl`. Each completed cycle
 appends one JSON object with the one-based `cycle`, all drafted `gaps` in
@@ -279,6 +285,12 @@ cycle has empty gaps. When `accepted == width - 1`, agreement beyond that
 prefix is unknown. Use separate files for each arm and unset the trace
 for speed measurements. Cycle numbers restart with each request. Only
 `qwen4-greedy` supports the sequential oracle (`SARAGOSSA_QWEN4_DFLASH_ORACLE=1`).
+
+Run `python3 -I -B tools/flashnext/fit_dflash_width.py /path/to/cycles.jsonl`
+to refit and replay full-width cycles. On 849 DF04 cycles, leave-one-request-out
+replay improved 17 of 18 requests over the original rule, with a geometric
+mean gain of 5.02%. Replay holds cycle boundaries fixed. Live throughput and token
+identity require a separate paired measurement.
 
 ### DFlash cycle phases
 
