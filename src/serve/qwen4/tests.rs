@@ -229,6 +229,30 @@ fn ssd_is_rejected_and_a_profile_budget_alone_does_not_opt_in() {
 }
 
 #[test]
+fn qwen4_prefix_options_hash_the_effective_session_and_disable_anonymous_reuse() {
+    use sha2::{Digest, Sha256};
+
+    let mut args = args();
+    args.qwen4_prefix_cache = Some(true);
+    args.qwen4_prefix_blocks = 3;
+    args.qwen4_prefix_bytes = 9000;
+    let named = request(json!({"user": " beta "}));
+    let alpha: [u8; 32] = Sha256::digest(b"alpha").into();
+    let beta: [u8; 32] = Sha256::digest(b"beta").into();
+    assert_eq!(
+        prefix_settings(&named, &args, Some(" alpha ")),
+        (alpha, 3, 9000)
+    );
+    assert_eq!(prefix_settings(&named, &args, Some(" ")), (beta, 3, 9000));
+    for header in [None, Some(" ")] {
+        assert_eq!(
+            prefix_settings(&request(json!({})), &args, header),
+            ([0; 32], 0, 0)
+        );
+    }
+}
+
+#[test]
 fn qwen4_prefix_options_require_a_named_session_and_respect_limits() {
     let mut args = args();
     args.qwen4_prefix_cache = None;

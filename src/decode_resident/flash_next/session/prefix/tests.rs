@@ -101,6 +101,7 @@ fn identity(mtp: bool) -> Result<()> {
         let tokens = ids(len);
         let last = tokens[len - 1];
         session.configure_prefix_cache([0; 32], 0, 0);
+        assert!(session.prefix.is_none());
         prompt(&mut session, &tokens, mtp, 0)?;
         let cold = continuation(&mut session, last, mtp)?;
         let mut other = tokens.clone();

@@ -2,10 +2,10 @@
 //! stay in place. All mutable rings and recurrent states are snapshotted.
 
 use super::{zeros, Buffer, FlashNextSession, LinearAttentionMetalState, SessionCheckpoint};
-use crate::qwen4_generation::prefix::History;
+use crate::qwen4_generation::prefix::{configure_prefix_cache, History};
 use crate::qwen4_generation::PREFIX_CHUNK_ROWS;
 use crate::{InferError, Result};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 
 #[cfg(test)]
 mod tests;
@@ -111,26 +111,24 @@ impl FlashNextSession {
         limit: usize,
         budget: usize,
     ) {
-        if limit == 0 || budget == 0 || self.dflash_taps.is_some() {
-            self.prefix = None;
-            return;
-        }
         // The loaded weights are immutable and history cannot leave their
         // owning session. Include the serving namespace and kernel policy too.
-        let mut key = Sha256::new();
-        key.update(scope);
-        key.update(format!("{:?}", self.ckpt.config));
-        key.update(self.executor.snapshot_kernel_profile());
-        key.update([
-            crate::runtime_flags::qwen4_prefill_fast() as u8,
-            crate::runtime_flags::qwen4_mtp_seed_batched() as u8,
-            crate::runtime_flags::qwen4_mtp_seed_state_only() as u8,
-        ]);
-        let key = key.finalize().into();
-        match self.prefix.as_mut() {
-            Some(history) => history.configure(key, limit, budget),
-            None => self.prefix = Some(History::new(key, limit, budget)),
-        }
+        configure_prefix_cache(
+            &mut self.prefix,
+            scope,
+            limit,
+            budget,
+            self.dflash_taps.is_some(),
+            |key| {
+                key.update(format!("{:?}", self.ckpt.config));
+                key.update(self.executor.snapshot_kernel_profile());
+                key.update([
+                    crate::runtime_flags::qwen4_prefill_fast() as u8,
+                    crate::runtime_flags::qwen4_mtp_seed_batched() as u8,
+                    crate::runtime_flags::qwen4_mtp_seed_state_only() as u8,
+                ]);
+            },
+        );
     }
 
     pub(in crate::decode_resident::flash_next) fn prefix_bytes(&self) -> usize {

@@ -104,17 +104,8 @@ impl ServeState {
             .qwen4
             .as_mut()
             .ok_or_else(|| ServeError::args("Qwen4 model missing after loading"))?;
-        let session = request.session_key(session_key);
-        let (blocks, budget) =
-            super::super::qwen4::prefix_limits(request, &self.args, session.as_deref());
-        let root = BlockHash::for_session(session.as_deref()).bytes();
-        let result = loaded.complete(
-            request,
-            max_tokens,
-            (root, blocks, budget),
-            &self.memory_guard,
-            on_event,
-        );
+        let prefix = super::super::qwen4::prefix_settings(request, &self.args, session_key);
+        let result = loaded.complete(request, max_tokens, prefix, &self.memory_guard, on_event);
         let is_loaded = loaded.is_loaded();
         self.models[index].status.set_loaded(is_loaded);
         let (completion, path) = result?;

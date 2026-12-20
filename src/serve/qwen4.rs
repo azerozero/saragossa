@@ -97,10 +97,23 @@ const UNSUPPORTED_ENV: &[(&str, &str)] = &[
     ("SARAGOSSA_RUST_DFLASH_TREE", "DFlash"),
 ];
 
+/// Derive both the scope and the limits from the same normalized session.
+#[cfg(any(test, gpu_metal))]
+pub(super) fn prefix_settings(
+    request: &ChatCompletionRequest,
+    args: &ServeArgs,
+    header: Option<&str>,
+) -> ([u8; 32], usize, usize) {
+    let session = request.session_key(header);
+    let root = super::cache::BlockHash::for_session(session.as_deref());
+    let (blocks, budget) = prefix_limits(request, args, session.as_deref());
+    (root.bytes(), blocks, budget)
+}
+
 /// A request may opt out or lower the byte cap. An explicit server off
 /// switch wins over a client opt-in. Anonymous requests have no shared root.
 #[cfg(any(test, gpu_metal))]
-pub(super) fn prefix_limits(
+fn prefix_limits(
     request: &ChatCompletionRequest,
     args: &ServeArgs,
     session_key: Option<&str>,

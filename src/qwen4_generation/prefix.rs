@@ -3,6 +3,7 @@
 
 use super::PREFIX_CHUNK_ROWS;
 use crate::decoder::longest_prefix_index;
+use sha2::{Digest, Sha256};
 
 struct Entry<T> {
     tokens: Box<[usize]>,
@@ -17,8 +18,31 @@ pub(crate) struct History<T> {
     budget: usize,
 }
 
+/// Drop the entire branch on opt-out. Only active sessions need a fingerprint.
+pub(crate) fn configure_prefix_cache<T>(
+    prefix: &mut Option<History<T>>,
+    scope: [u8; 32],
+    limit: usize,
+    budget: usize,
+    dflash: bool,
+    hash_policy: impl FnOnce(&mut Sha256),
+) {
+    if limit == 0 || budget == 0 || dflash {
+        *prefix = None;
+        return;
+    }
+    let mut key = Sha256::new();
+    key.update(scope);
+    hash_policy(&mut key);
+    let key = key.finalize().into();
+    match prefix {
+        Some(history) => history.configure(key, limit, budget),
+        None => *prefix = Some(History::new(key, limit, budget)),
+    }
+}
+
 impl<T> History<T> {
-    pub(crate) fn new(fingerprint: [u8; 32], limit: usize, budget: usize) -> Self {
+    fn new(fingerprint: [u8; 32], limit: usize, budget: usize) -> Self {
         Self {
             fingerprint,
             entries: Vec::new(),
@@ -27,7 +51,7 @@ impl<T> History<T> {
         }
     }
 
-    pub(crate) fn configure(&mut self, fingerprint: [u8; 32], limit: usize, budget: usize) {
+    fn configure(&mut self, fingerprint: [u8; 32], limit: usize, budget: usize) {
         if self.fingerprint != fingerprint {
             self.entries.clear();
             self.fingerprint = fingerprint;
@@ -127,28 +151,37 @@ mod tests {
     }
 
     #[test]
-    fn switching_sessions_or_going_anonymous_purges_the_branch() {
+    fn configure_prefix_cache_scopes_history_and_drops_it_for_anonymous_requests() {
         let ids = vec![1; N];
-        let a = [1; 32];
-        let b = [2; 32];
-        let mut cache = History::new(a, 2, usize::MAX);
-        save(&mut cache, &ids);
-        cache.configure(a, 2, usize::MAX);
-        assert_eq!(cache.rewind(&ids), Some(&N));
+        let a = Sha256::digest(b"alpha").into();
+        let b = Sha256::digest(b"beta").into();
+        let mut prefix = None;
+        let named = |prefix: &mut Option<History<usize>>, scope, policy| {
+            configure_prefix_cache(prefix, scope, 2, usize::MAX, false, |key| {
+                key.update([policy]);
+            });
+        };
+        named(&mut prefix, a, 1);
+        let expected: [u8; 32] = Sha256::new()
+            .chain_update(a)
+            .chain_update([1])
+            .finalize()
+            .into();
+        assert_eq!(prefix.as_ref().unwrap().fingerprint, expected);
+        save(prefix.as_mut().unwrap(), &ids);
+        named(&mut prefix, a, 1);
+        assert_eq!(prefix.as_mut().unwrap().rewind(&ids), Some(&N));
+        for (scope, policy) in [(b, 1), (a, 1), (a, 2)] {
+            named(&mut prefix, scope, policy);
+            let history = prefix.as_mut().unwrap();
+            assert_eq!(history.rewind(&ids), None);
+            save(history, &ids);
+        }
 
-        cache.configure(b, 2, usize::MAX);
-        assert_eq!(cache.rewind(&ids), None);
-        save(&mut cache, &ids);
-        cache.configure(a, 2, usize::MAX);
-        assert_eq!(cache.rewind(&ids), None);
-
-        save(&mut cache, &ids);
-        // Anonymous requests disable storage, even for an identical prompt.
-        cache.configure([0; 32], 0, 0);
-        save(&mut cache, &ids);
-        assert_eq!(cache.bytes(), 0);
-        cache.configure(a, 2, usize::MAX);
-        assert_eq!(cache.rewind(&ids), None);
+        configure_prefix_cache(&mut prefix, [0; 32], 0, 0, false, |_| unreachable!());
+        assert!(prefix.is_none());
+        named(&mut prefix, a, 2);
+        assert_eq!(prefix.as_mut().unwrap().rewind(&ids), None);
     }
 
     #[test]
