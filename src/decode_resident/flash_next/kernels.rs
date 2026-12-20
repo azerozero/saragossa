@@ -1197,6 +1197,8 @@ pub(crate) struct FlashNextKernels {
     pub(super) norm_rope_rows: ComputePipelineState,
     pub(super) index_pool_rows: ComputePipelineState,
     pub(super) index_scores_rows: ComputePipelineState,
+    /// Compiled only when tiled sparse prefill scores are requested.
+    pub(super) index_scores_batch: Option<ComputePipelineState>,
     pub(super) index_topk_rows: ComputePipelineState,
     pub(super) attention_indexed: ComputePipelineState,
     /// Absent when staging is disabled; the reference pipeline stays available.
@@ -1336,6 +1338,28 @@ impl FlashNextKernels {
             norm_rope_rows: next()?,
             index_pool_rows: next()?,
             index_scores_rows: next()?,
+            index_scores_batch: if crate::runtime_flags::qwen4_qsa_batch_enabled() {
+                let pipeline = compile_kernels(
+                    device,
+                    include_str!("qsa_scores.metal"),
+                    &["flash_next_index_scores_batch_d128_f32"],
+                    false,
+                )?
+                .pop()
+                .ok_or_else(|| {
+                    crate::InferError::Metal("pipeline index_scores_batch absent".into())
+                })?;
+                if pipeline.thread_execution_width() != 32
+                    || pipeline.max_total_threads_per_threadgroup() < 256
+                {
+                    return Err(crate::InferError::Metal(
+                        "Flash-Next batched QSA scores require 32 lanes and 256 threads".into(),
+                    ));
+                }
+                Some(pipeline)
+            } else {
+                None
+            },
             index_topk_rows: next()?,
             qmv_u8_splitk_rows_ob: next()?,
             index_topk_decode_hist: next()?,
