@@ -224,9 +224,14 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
             "unset" => {
                 validate_levers(X, dense)?;
                 assert_eq!(dense, OlalaFast::DEFAULT);
+                assert_eq!(
+                    serde_json::to_value(dense)?,
+                    serde_json::to_value(OlalaFast::XP)?
+                );
                 assert_eq!(packed, OlalaFast::BASELINE);
                 assert!(packed.affine_kernels());
             }
+            "xp" => assert_eq!(dense, OlalaFast::XP),
             "fused" => {
                 assert_eq!(
                     dense,
@@ -246,7 +251,9 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
                     dense,
                     OlalaFast {
                         linear: Some(TiledPrecision::Fast),
-                        ..OlalaFast::DEFAULT
+                        default_scan: true,
+                        default_attention_tiled: true,
+                        ..OlalaFast::XP
                     }
                 );
             }
@@ -261,6 +268,7 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
 
     for case in [
         "unset",
+        "xp",
         "empty",
         "profile",
         "exact",
@@ -280,6 +288,8 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
         child.env(CHILD, case);
         if case == "empty" {
             child.env("SARAGOSSA_OLALA_FAST", "");
+        } else if case == "xp" {
+            child.env("SARAGOSSA_OLALA_FAST", X);
         } else if case == "linear-switch" {
             child.env("SARAGOSSA_OLALA_FAST_LINEAR", "1");
         } else if case == "linear-list" {
@@ -317,17 +327,13 @@ fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
     let base = X
         .strip_suffix(",attention_tiled")
         .ok_or("missing tiled lever")?;
-    let untiled = OlalaFast::DEFAULT.resolve(false, Some(base), OlalaFast::EXACT);
+    let untiled = OlalaFast::EXACT.resolve(false, Some(base), OlalaFast::EXACT);
     validate_levers(base, untiled)?;
     assert!(serde_json::to_value(untiled)?["attention_tiled"].is_null());
 
-    let candidate = OlalaFast::DEFAULT.resolve(false, Some(X), OlalaFast::EXACT);
+    let candidate = OlalaFast::EXACT.resolve(false, Some(X), OlalaFast::EXACT);
     validate_levers(X, candidate)?;
     assert_eq!(candidate, OlalaFast::XP);
-    assert_eq!(
-        serde_json::to_value(candidate)?,
-        serde_json::to_value(OlalaFast::DEFAULT)?
-    );
     assert_eq!(
         candidate,
         OlalaFast {
@@ -355,15 +361,11 @@ fn v4_refuses_unknown_or_overridden_levers() -> TestResult {
     validate_levers("weights,reorg", OlalaFast::BASELINE)?;
     validate_levers("", OlalaFast::EXACT)?;
     let list = format!("{X},moe_decode");
-    let fused = OlalaFast::DEFAULT.resolve(false, Some(&list), OlalaFast::EXACT);
+    let fused = OlalaFast::EXACT.resolve(false, Some(&list), OlalaFast::EXACT);
     validate_levers(&list, fused)?;
     assert!(validate_levers(X, fused).is_err());
-    assert!(validate_levers(
-        &list,
-        OlalaFast::DEFAULT.resolve(false, Some(X), OlalaFast::EXACT)
-    )
-    .is_err());
-    assert!(serde_json::to_value(OlalaFast::DEFAULT)?
+    assert!(validate_levers(&list, OlalaFast::XP).is_err());
+    assert!(serde_json::to_value(OlalaFast::XP)?
         .get("moe_decode")
         .is_none());
     for list in [
@@ -397,11 +399,7 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
     };
     let arm = Arm {
         list: X.into(),
-        fast: OlalaFast {
-            linear: Some(TiledPrecision::Precise),
-            grouped_experts: Some(TiledPrecision::Precise),
-            ..OlalaFast::DEFAULT.resolve(false, Some(X), OlalaFast::EXACT)
-        },
+        fast: OlalaFast::XP,
         chunk: 256,
     };
     validate_levers(X, arm.fast)?;

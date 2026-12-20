@@ -35,7 +35,7 @@ fn olala_tiled_scan_routing() -> Result<()> {
     for mode in [OlalaFast::EXACT, OlalaFast::BASELINE, OlalaFast::REDUCTIONS] {
         assert!(!lay.tiled_scan(mode, 256));
     }
-    for mode in [OlalaFast::BASELINE_SCAN, OlalaFast::DEFAULT, OlalaFast::ALL] {
+    for mode in [OlalaFast::BASELINE_SCAN, OlalaFast::XP, OlalaFast::ALL] {
         assert!(!lay.tiled_scan(mode, 1));
         for rows in [2, 3, 4, 5, 255, 256, 257] {
             assert!(lay.tiled_scan(mode, rows));

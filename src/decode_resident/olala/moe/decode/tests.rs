@@ -102,7 +102,7 @@ fn olala_moe_decode_dispatches_synthetic() -> Result<()> {
     };
     let fast = OlalaFast {
         moe_decode: true,
-        ..OlalaFast::DEFAULT
+        ..OlalaFast::XP
     };
     let executor = MetalExecutor::new()?;
     let kernels = Kernels::new(&executor, fast, false)?;

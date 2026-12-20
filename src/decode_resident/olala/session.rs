@@ -525,7 +525,7 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
     for mode in [
         OlalaFast::EXACT,
         OlalaFast::BASELINE,
-        OlalaFast::DEFAULT,
+        OlalaFast::XP,
         OlalaFast::ALL,
     ] {
         let mut gpu = OlalaSession::with_chunk(
@@ -581,7 +581,7 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
             let bits = replay(chunk)?;
             // Xp and ALL change reduction order with chunk size. Replay the same
             // shape there, and require cross-chunk identity on exact paths.
-            if matches!(mode, OlalaFast::DEFAULT | OlalaFast::ALL) && chunk != 1 {
+            if matches!(mode, OlalaFast::XP | OlalaFast::ALL) && chunk != 1 {
                 assert_eq!(bits, replay(chunk)?, "{mode:?}, chunk {chunk}");
             } else {
                 assert_eq!(bits, single, "{mode:?}, chunk {chunk}");
@@ -601,7 +601,7 @@ fn olala_session_profile_reconciles_synthetic() -> Result<()> {
     for mode in [
         OlalaFast::EXACT,
         OlalaFast::BASELINE,
-        OlalaFast::DEFAULT,
+        OlalaFast::XP,
         OlalaFast::ALL,
     ] {
         let open = || {
@@ -675,7 +675,7 @@ fn olala_moe_decode_prefill_synthetic() -> Result<()> {
             8,
             OlalaFast {
                 moe_decode,
-                ..OlalaFast::DEFAULT
+                ..OlalaFast::XP
             },
         )
     };
@@ -716,7 +716,7 @@ fn olala_projection_routing_golden_real() -> Result<()> {
     let reference = OlalaReference::new(OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))?);
     for mode in [
         OlalaFast::EXACT,
-        OlalaFast::DEFAULT,
+        OlalaFast::XP,
         OlalaFast::BASELINE,
         OlalaFast::BASELINE_LINEAR,
         OlalaFast {

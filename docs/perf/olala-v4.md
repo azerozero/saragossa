@@ -28,9 +28,10 @@ Set `model` to the Olala checkpoint directory before running the example.
 Projection GEMM, grouped expert GEMM and tiled attention use `precise`.
 The legacy `reductions` bundle and `moe_decode` remain off.
 
-If the default tiled scan or tiled attention cannot initialize, the engine
-warns once per affected lever and uses E for that prefill operation.
-Requesting the lever explicitly by list or switch makes the error fatal.
+If the default tiled scan cannot initialize, prefill uses the E scan.
+If default tiled attention cannot initialize, prefill uses the same online
+attention as decode. The engine warns once per affected lever. Requesting
+that lever explicitly by list or switch makes the error fatal.
 
 ```sh
 xp=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled
@@ -165,8 +166,8 @@ pilot's Xp and adds
 The three precision fields in `resolved` are `null` for E and `"precise"`
 for X. The other fields are booleans.
 
-Xp has no pinned digest yet. Claude will pin one digest per chunk size
-after the GPU run.
+Xp has no pinned digest yet.
+One digest per chunk size will be pinned after the GPU run.
 
 Both GEMMs in Xp use split bf16 activations. A true switch or a lever
 list entry selects that same precision. Explicit `fast` selects a

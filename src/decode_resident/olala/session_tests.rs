@@ -821,7 +821,7 @@ fn olala_session_fast_matches_exact_synthetic() {
         &[
             ("all", OlalaFast::ALL),
             ("E", OlalaFast::BASELINE),
-            ("Xp", OlalaFast::DEFAULT),
+            ("Xp", OlalaFast::XP),
         ],
     );
 }
@@ -850,7 +850,7 @@ fn olala_session_fast_matches_exact_real() {
             ("reductions", OlalaFast::REDUCTIONS),
             ("all", OlalaFast::ALL),
             ("E", OlalaFast::BASELINE),
-            ("Xp", OlalaFast::DEFAULT),
+            ("Xp", OlalaFast::XP),
         ],
     );
 }
@@ -1389,7 +1389,7 @@ fn olala_session_segment_profile_real() {
         &[
             ("exact", OlalaFast::EXACT, false),
             ("E", OlalaFast::BASELINE, false),
-            ("Xp", OlalaFast::DEFAULT, false),
+            ("Xp", OlalaFast::XP, false),
             ("E-grouped", OlalaFast::BASELINE, true),
             ("all", OlalaFast::ALL, false),
         ],
@@ -1553,7 +1553,7 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
     for (name, fast) in [
         ("exact", OlalaFast::EXACT),
         ("E", OlalaFast::BASELINE),
-        ("Xp", OlalaFast::DEFAULT),
+        ("Xp", OlalaFast::XP),
         (
             "weights",
             OlalaFast {
@@ -1582,7 +1582,7 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
             let routes = fingerprint(&gpu.blocks.moe.take_routes().expect("invariant: routes"));
             eprintln!("fingerprint {name}, chunks {chunk}: {digest:016x}");
             eprintln!("routes {name}, chunks {chunk}: {routes:016x}");
-            if fast == OlalaFast::DEFAULT {
+            if fast == OlalaFast::XP {
                 // Xp changes summation order across chunk sizes. Repeat the
                 // same shape to catch stale scratch or route capture state.
                 gpu.blocks.moe.capture_routes(tokens);
