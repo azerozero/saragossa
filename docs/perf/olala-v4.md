@@ -28,6 +28,10 @@ Set `model` to the Olala checkpoint directory before running the example.
 Projection GEMM, grouped expert GEMM and tiled attention use `precise`.
 The legacy `reductions` bundle and `moe_decode` remain off.
 
+If the default tiled scan or tiled attention cannot initialize, the engine
+warns once per affected lever and uses E for that prefill operation.
+Requesting the lever explicitly by list or switch makes the error fatal.
+
 ```sh
 xp=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled
 # Opt into fused single-token MoE decode on top of Xp.
@@ -50,6 +54,8 @@ SARAGOSSA_OLALA_FAST="$xp,moe_decode" saragossa run "$model"
   `ATTENTION`, `GEODESIC`, `ROUTER`, `EXPERTS` and `SCAN` are booleans.
   `LINEAR`, `GROUPED_EXPERTS` and `ATTENTION_TILED` accept `fast` or
   `precise` and override precision. A true switch selects `precise`.
+  On packed u4/u8 checkpoints, `linear` always selects the `fast` path
+  because split projections require bf16 weights.
   False or empty switches leave the list unchanged. To remove a lever,
   set the full list without it and unset its switch. Restart the process
   after changing these settings.
@@ -158,6 +164,9 @@ pilot's Xp and adds
 `linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`.
 The three precision fields in `resolved` are `null` for E and `"precise"`
 for X. The other fields are booleans.
+
+Xp has no pinned digest yet. Claude will pin one digest per chunk size
+after the GPU run.
 
 Both GEMMs in Xp use split bf16 activations. A true switch or a lever
 list entry selects that same precision. Explicit `fast` selects a

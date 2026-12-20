@@ -24,7 +24,7 @@ use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceO
 
 use super::{
     bind, copy_last_row, dispatch, fused_affine, pipelines, set_value, upload, weights, OlalaFast,
-    Projections,
+    Projections, TiledLever,
 };
 #[cfg(test)]
 use crate::metal_backend::{
@@ -770,6 +770,19 @@ fn check_tiled_pipeline(width: u64, max_threads: u64) -> Result<()> {
     Ok(())
 }
 
+fn tiled_pipeline(executor: &MetalExecutor) -> Result<ComputePipelineState> {
+    let [pipeline] = pipelines(
+        executor,
+        include_str!("mamba_scan.metal"),
+        ["olala_m_scan_tiled"],
+    )?;
+    check_tiled_pipeline(
+        pipeline.thread_execution_width(),
+        pipeline.max_total_threads_per_threadgroup(),
+    )?;
+    Ok(pipeline)
+}
+
 impl OlalaMambaMetal {
     /// Loads the M layers of `reference` onto the GPU, f32 weights
     /// (exact bf16 if `fast`, see [`super::weights`]), intermediates for
@@ -871,18 +884,9 @@ impl OlalaMambaMetal {
                 "olala_m_state_simd",
             ],
         )?;
-        // Keep the new source out of exact/default compilation entirely.
+        // Keep the tiled source out of exact and E compilation.
         let tiled = if layout.tiled_scan(fast, rows) {
-            let [pipeline] = pipelines(
-                &executor,
-                include_str!("mamba_scan.metal"),
-                ["olala_m_scan_tiled"],
-            )?;
-            check_tiled_pipeline(
-                pipeline.thread_execution_width(),
-                pipeline.max_total_threads_per_threadgroup(),
-            )?;
-            Some(pipeline)
+            fast.tiled_kernel(TiledLever::Scan, tiled_pipeline(&executor))?
         } else {
             None
         };

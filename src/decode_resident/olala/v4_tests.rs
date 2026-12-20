@@ -232,9 +232,14 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
                     dense,
                     OlalaFast {
                         moe_decode: true,
-                        ..OlalaFast::DEFAULT
+                        ..OlalaFast::XP
                     }
                 );
+            }
+            "linear-switch" | "linear-list" => {
+                assert_eq!(dense.linear, Some(TiledPrecision::Precise));
+                assert_eq!(packed.linear, Some(TiledPrecision::Fast));
+                assert!(packed.affine_kernels());
             }
             "precision" => {
                 assert_eq!(
@@ -254,7 +259,16 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
         return Ok(());
     }
 
-    for case in ["unset", "empty", "profile", "exact", "fused", "precision"] {
+    for case in [
+        "unset",
+        "empty",
+        "profile",
+        "exact",
+        "fused",
+        "precision",
+        "linear-switch",
+        "linear-list",
+    ] {
         let mut child = std::process::Command::new(std::env::current_exe()?);
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"SARAGOSSA_OLALA_")
@@ -266,6 +280,10 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
         child.env(CHILD, case);
         if case == "empty" {
             child.env("SARAGOSSA_OLALA_FAST", "");
+        } else if case == "linear-switch" {
+            child.env("SARAGOSSA_OLALA_FAST_LINEAR", "1");
+        } else if case == "linear-list" {
+            child.env("SARAGOSSA_OLALA_FAST", "weights,reorg,linear");
         } else if case == "precision" {
             child
                 .env("SARAGOSSA_OLALA_FAST_LINEAR", "fast")
@@ -305,7 +323,11 @@ fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
 
     let candidate = OlalaFast::DEFAULT.resolve(false, Some(X), OlalaFast::EXACT);
     validate_levers(X, candidate)?;
-    assert_eq!(candidate, OlalaFast::DEFAULT);
+    assert_eq!(candidate, OlalaFast::XP);
+    assert_eq!(
+        serde_json::to_value(candidate)?,
+        serde_json::to_value(OlalaFast::DEFAULT)?
+    );
     assert_eq!(
         candidate,
         OlalaFast {

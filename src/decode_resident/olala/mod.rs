@@ -62,6 +62,11 @@ pub(crate) struct OlalaFast {
     pub(crate) attention_tiled: Option<TiledPrecision>,
     /// Tiled rank-4 Mamba prefill with SIMD output dots.
     pub(crate) scan: bool,
+    /// Only inherited Xp levers may fall back. Keep origin out of v4 manifests.
+    #[cfg_attr(test, serde(skip))]
+    default_scan: bool,
+    #[cfg_attr(test, serde(skip))]
+    default_attention_tiled: bool,
     /// Multi-row MoE tree sums and grouped experts, plus MIMO output.
     /// The `reductions` list entry also enables all three single-row levers.
     pub(crate) reductions: bool,
@@ -110,9 +115,15 @@ impl OlalaFast {
         experts: true,
         ..Self::EXACT
     };
+    /// Serving defaults may fall back independently if a tiled kernel fails.
+    pub(crate) const DEFAULT: Self = Self {
+        default_scan: true,
+        default_attention_tiled: true,
+        ..Self::XP
+    };
     /// Xp, the registered v4 X arm. Leave multi-row tree sums and
     /// the experimental fused decode off.
-    pub(crate) const DEFAULT: Self = Self {
+    const XP: Self = Self {
         linear: Some(TiledPrecision::Precise),
         attention: true,
         geodesic: true,
@@ -136,6 +147,8 @@ impl OlalaFast {
         attention: false,
         attention_tiled: None,
         scan: false,
+        default_scan: false,
+        default_attention_tiled: false,
         reductions: false,
         geodesic: false,
         router: false,
@@ -187,7 +200,7 @@ impl OlalaFast {
         } else {
             Self::DEFAULT
         };
-        default.resolve(
+        let mut fast = default.resolve(
             flags::olala_exact_kernels(),
             flags::olala_fast_levers(),
             Self {
@@ -201,7 +214,13 @@ impl OlalaFast {
                 grouped_experts: flags::olala_fast_grouped_experts(),
                 ..Self::EXACT
             },
-        )
+        );
+        // Split NAX is bf16-only. Packed projections use the original fast
+        // selector, which can dispatch tiled u8 or decline the projection.
+        if quantized && fast.linear == Some(TiledPrecision::Precise) {
+            fast.linear = Some(TiledPrecision::Fast);
+        }
+        fast
     }
 
     fn resolve(self, exact: bool, levers: Option<&str>, opt: Self) -> Self {
@@ -244,6 +263,8 @@ impl OlalaFast {
             attention: opt.attention || base.attention,
             attention_tiled: opt.attention_tiled.or(base.attention_tiled),
             scan: opt.scan || base.scan,
+            default_scan: base.default_scan && !opt.scan,
+            default_attention_tiled: base.default_attention_tiled && opt.attention_tiled.is_none(),
             geodesic: opt.geodesic || base.geodesic,
             router: opt.router || base.router,
             experts: opt.experts || base.experts,
@@ -251,6 +272,33 @@ impl OlalaFast {
             ..base
         }
     }
+
+    fn tiled_kernel<T>(self, lever: TiledLever, result: Result<T>) -> Result<Option<T>> {
+        static SCAN: Once = Once::new();
+        static ATTENTION: Once = Once::new();
+        let (inherited, name, warned) = match lever {
+            TiledLever::Scan => (self.default_scan, "scan", &SCAN),
+            TiledLever::Attention => (self.default_attention_tiled, "attention_tiled", &ATTENTION),
+        };
+        match result {
+            Ok(kernel) => Ok(Some(kernel)),
+            Err(error) if inherited => {
+                warned.call_once(|| {
+                    stderrln!(
+                        "saragossa: Olala {name} unavailable ({error}), using E for this lever"
+                    );
+                });
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TiledLever {
+    Scan,
+    Attention,
 }
 
 #[cfg(test)]
@@ -258,7 +306,7 @@ use block::OlalaBlocksMetal;
 #[cfg(test)]
 use mamba::OlalaMambaMetal;
 
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use metal::{
     Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions,
@@ -613,6 +661,8 @@ enum Attention {
         pipeline: ComputePipelineState,
         score_words: usize,
         scale_cap: [f32; 2],
+        /// A failed tiled prefill must not change the independent decode lever.
+        online_decode: Option<OnlineAttention>,
     },
     Online(OnlineAttention),
 }
@@ -1025,7 +1075,13 @@ impl Kernels {
                 pipeline,
                 score_words,
                 scale_cap,
-            } => (pipeline, *score_words, scale_cap),
+                online_decode,
+            } => {
+                if let Some(op) = online_decode.as_ref().filter(|_| rows == 1) {
+                    return op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx);
+                }
+                (pipeline, *score_words, scale_cap)
+            }
         };
         let scores = scratch
             .scores
@@ -1142,21 +1198,33 @@ impl OlalaAttnMetal {
             scale: c.softmax_scale,
             softcap: Some(c.softcap),
         };
-        let tiled = tiled_prefill(fast, layout.d, layout.group(), rows)
-            .map(|precision| TiledAttention::new(&executor, spec, precision))
+        let precision = tiled_prefill(fast, layout.d, layout.group(), rows);
+        let tiled = if let Some(precision) = precision {
+            fast.tiled_kernel(
+                TiledLever::Attention,
+                TiledAttention::new(&executor, spec, precision),
+            )?
+        } else {
+            None
+        };
+        let fallback = precision.is_some() && tiled.is_none();
+        let kind = attention_kernel(fast, layout.d, layout.group());
+        let online = (kind == AttentionKernel::Online)
+            .then(|| OnlineAttention::new(&executor, spec))
             .transpose()?;
         // With tiled prefill only singleton tails and decode need scores.
         let ordered_rows = if tiled.is_some() { 1 } else { rows };
-        let attention = match attention_kernel(fast, layout.d, layout.group()) {
-            AttentionKernel::Online => Attention::Online(OnlineAttention::new(&executor, spec)?),
-            kind => Attention::Ordered {
-                pipeline: if kind == AttentionKernel::SoftcapReorg {
+        let attention = match online {
+            Some(op) if !fallback => Attention::Online(op),
+            online_decode => Attention::Ordered {
+                pipeline: if fallback || kind == AttentionKernel::SoftcapReorg {
                     reorg
                 } else {
                     exact
                 },
                 score_words: scores_len(layout.heads, ring, ordered_rows),
                 scale_cap: [c.softmax_scale, c.softcap],
+                online_decode,
             },
         };
         let kernels = Kernels {
@@ -1577,7 +1645,14 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
             ..opt
         };
         assert_eq!(Fast::DEFAULT.resolve(false, Some(name), Fast::EXACT), alone);
-        assert_eq!(Fast::DEFAULT.resolve(false, None, alone), Fast::DEFAULT);
+        assert_eq!(
+            Fast::DEFAULT.resolve(false, None, alone),
+            Fast {
+                default_scan: name != "scan",
+                default_attention_tiled: name != "attention_tiled",
+                ..Fast::DEFAULT
+            }
+        );
         assert_eq!(
             Fast::DEFAULT.resolve(false, Some("weights,reorg"), alone),
             opt
@@ -1596,6 +1671,32 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
             ..Fast::BASELINE_LINEAR
         }
     );
+}
+
+#[test]
+fn olala_tiled_fallback_only_for_inherited_levers() -> Result<()> {
+    use OlalaFast as Fast;
+    use TiledLever::{Attention, Scan};
+
+    for (list, switches, scan, attention) in [
+        (None, Fast::EXACT, true, true),
+        (None, Fast::BASELINE_SCAN, false, true),
+        (None, Fast::BASELINE_ATTENTION_TILED, true, false),
+        (Some("scan,attention_tiled"), Fast::EXACT, false, false),
+    ] {
+        let fast = Fast::DEFAULT.resolve(false, list, switches);
+        for (lever, inherited) in [(Scan, scan), (Attention, attention)] {
+            assert_eq!(fast.tiled_kernel(lever, Ok(42))?, Some(42));
+            let failure = Err::<(), _>(InferError::Metal("unavailable".into()));
+            let result = fast.tiled_kernel(lever, failure);
+            if inherited {
+                assert_eq!(result?, None);
+            } else {
+                assert!(matches!(result, Err(InferError::Metal(_))));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Shape tests only need the JSON. Opening the checkpoint would also

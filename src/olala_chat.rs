@@ -145,7 +145,7 @@ impl OlalaChannels {
             Cursor::Between => {
                 // Warn once across streaming deltas without exposing generated text.
                 #[cfg(debug_assertions)]
-                {
+                if !text.trim().is_empty() {
                     static DROPPED: std::sync::Once = std::sync::Once::new();
                     DROPPED.call_once(|| {
                         stderrln!("saragossa: Olala dropped text outside a recognized channel");
