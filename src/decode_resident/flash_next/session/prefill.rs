@@ -355,7 +355,7 @@ impl FlashNextSession {
     ) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
         loop {
-            // ponytail: each eviction repeats the scratch estimate for the same
+            // NOTE: Each eviction repeats the scratch estimate for the same
             // row count. Cache it per size if guard retries show up in profiles.
             let bytes = self
                 .row_prefill_bytes(rows, tokens)?
