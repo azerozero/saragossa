@@ -76,6 +76,47 @@ layers. Tiled attention reads the rings directly. It does not allocate
 a full score matrix. The memory guard already budgets 1024 rows even
 when a smaller chunk is requested.
 
+### Check the 1024-row default
+
+The bit-exact test compares logits and session state after 1025 and 2049
+prompt tokens, each followed by two decode calls. Exact keeps the native
+window. E uses a test-only 1024-token lookback so token 2049 wraps the
+2048-row KV ring. Both arms split ordered attention across multiple
+passes. E also compares 256-row Direct and 1024-row GroupedSeq expert
+products against token-by-token replay.
+
+The Xp smoke measures mean KL(exact‖Xp) separately for each prompt, using
+the same chunk size for exact and Xp. Each mean includes the last prefill
+row and eight forced decode calls. Both Xp replays must use the expected
+number of precise linear and grouped expert products. The target is
+**mean KL ≤ 1e-3**. The isolated precise linear and grouped expert smokes
+already reached 1.2e-3 and 5.7e-3 at 256 rows. Above the target, the
+1024-row mean must be at most 1.10 times the 256-row Xp mean.
+
+Export `SARAGOSSA_OLALA_DIR` (bf16 checkpoint) and `SARAGOSSA_OLALA_GREEDY`
+(the four-prompt `greedy.json`). Run from the checkout root on a NAX Mac.
+
+```sh
+session=decode_resident::olala::session_tests
+rtk proxy python3 -I -B tools/gpulock.py run --owner olala-chunk --prio 25 -- \
+  nice -n 10 env CARGO_BUILD_JOBS=2 SARAGOSSA_OLALA_QUANT=0 \
+  SARAGOSSA_OLALA_PREFILL_CHUNK=1024 \
+  cargo test --locked --release --all-features --lib -- \
+  --ignored --exact --nocapture --test-threads=1 \
+  "${session}::olala_session_chunked_prefill_1024_matches_token_by_token_real" \
+  "${session}::olala_session_xp_chunk_smoke_real"
+```
+
+TODO: Record the paired Xp means and both fingerprints from the GPU run
+above. Each logits/state and route pair must repeat at its own chunk size.
+
+| Prompt tokens | Chunk rows | Mean KL(exact‖Xp) | Logits/state | Routes |
+|---:|---:|---:|---|---|
+| 600 | 256 | TODO | TODO | TODO |
+| 600 | 1024 | TODO | TODO | TODO |
+| 1025 | 256 | TODO | TODO | TODO |
+| 1025 | 1024 | TODO | TODO | TODO |
+
 ## Replay files
 
 One invocation per case, as in the Qwen4 teacher-forcing harness. Export
@@ -182,12 +223,11 @@ pilot's Xp and adds
 The three precision fields in `resolved` are `null` for E and `"precise"`
 for X. The other fields are booleans.
 
-Xp has no pinned digest yet. `olala_session_bits_digest_real` keeps the
-historical chunks of 1 and 256. Run `olala_session_xp_chunk_smoke_real`
-in a fresh process for each chunk size to collect logits/state and route
-fingerprints on 600 and 1025 prompt tokens plus eight forced tokens.
-The test checks repeatability and prints KL against exact. Pin each pair
-by prompt length and chunk size because Xp can change reduction order.
+`olala_session_bits_digest_real` keeps the historical chunks of 1 and 256.
+The [Xp smoke](#check-the-1024-row-default) always compares 256 and 1024
+rows in one process. A different `SARAGOSSA_OLALA_PREFILL_CHUNK` adds a
+third replay for fingerprints. Pin each pair by prompt length and chunk
+size because Xp can change reduction order.
 
 Both GEMMs in Xp use split bf16 activations. A true switch or a lever
 list entry selects that same precision. Explicit `fast` selects a
@@ -396,13 +436,18 @@ The judge checks all seven counters in `dispatches`, `prefill_dispatches`
 and `decode_dispatches`. E and every decode have zero accelerated dispatches.
 For each chunk of X prefill the expected counts are
 
-| Counter | 1 row | 2–31 rows | 32–256 rows |
+| Counter | 1 row | 2–31 rows | 32–1024 rows |
 |---|---:|---:|---:|
 | `linear_nax` and `linear_precise`, each | 0 | 0 | 216 |
 | `grouped_products` and `grouped_precise`, each | 0 | 72 | 72 |
 | `tiled_scan` | 0 | 29 | 29 |
 | `tiled_attention_nax` | 0 | 7 | 7 |
 | `tiled_attention_steel` | 0 | 0 | 0 |
+
+The registered judge still uses 256-row chunks. The same counts per chunk
+apply to the 1024-row serving default. A 4096-token prompt now has four
+full chunks, giving 864 dispatches per linear counter, 288 per grouped
+counter, 116 scans and 28 NAX attention dispatches.
 
 The sealed prompts fit the 32768-token KV window. Pilot runs can split
 the seven attention dispatches between Steel and NAX. `projection_paths`

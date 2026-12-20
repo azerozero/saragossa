@@ -296,14 +296,9 @@ fn reference() -> OlalaReference {
 }
 
 fn open(reference: &OlalaReference, mode: OlalaStateMode, fast: OlalaFast) -> OlalaSession {
-    OlalaSession::with_chunk(
-        reference,
-        mode,
-        &MemoryGuard::disabled(),
-        crate::runtime_flags::olala_prefill_chunk_tokens(),
-        fast,
-    )
-    .expect("invariant: session Olala")
+    // Keep the v3 floor, lever statistics and quantization comparisons at 256 rows.
+    OlalaSession::with_chunk(reference, mode, &MemoryGuard::disabled(), 256, fast)
+        .expect("invariant: session Olala")
 }
 
 /// Log-distributions of the exact kernels (upstream mode) at each step of each

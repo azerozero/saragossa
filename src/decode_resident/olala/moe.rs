@@ -498,7 +498,10 @@ impl Dims {
         // olala_expert_grouped_seq stages 128 x 32 weights and pays two
         // barriers per K tile for up to eight slots. Below one full tile
         // per expert on average, skip grouping, staging and the separate
-        // combine for bf16. At 256 rows Olala averages 256 * 6 / 256 = 6.
+        // combine for bf16. With six slots per row and 256 experts, E
+        // averages six slots per expert at 256 rows (Direct) and 24 at
+        // 1024 (GroupedSeq). The 1024-row E cost is unmeasured because
+        // Xp is the bf16 default and selects GroupedNax above.
         // This is a shape estimate, with no router readback. Both paths
         // accumulate in increasing K, then in ascending expert order.
         const SLOTS_PER_TILE: usize = 8;
