@@ -1,5 +1,16 @@
 use super::*;
 
+// Both final channel tiles are short and fewer than eight SIMD groups
+// have slices to sum in either reduction.
+const SHORT_TAIL: Dims = Dims {
+    hidden: 68,
+    experts: 256,
+    top_k: 6,
+    latent: 36,
+    inter: 32,
+    shared_inter: 48,
+};
+
 /// Mirror the eight SIMD groups and the pairwise tree in olala_decode_reduce.
 fn reduce_slices(parts: impl Iterator<Item = f32>) -> f32 {
     let mut sums = [0.0; 8];
@@ -76,17 +87,9 @@ fn olala_moe_decode_grid_guards() {
     assert_eq!(d.activation_rows(1, true), [12, 96]);
     assert_eq!(d.activation_rows(1, false), [1, 1]);
     assert_eq!(d.activation_rows(1024, true), [1024, 1024]);
-    // Both final channel tiles are short and the two slice counts are
-    // smaller than a full set of eight SIMD groups.
-    let small = Dims {
-        hidden: 68,
-        latent: 36,
-        inter: 32,
-        shared_inter: 48,
-        ..d
-    };
-    assert_eq!(small.fused_grid(Pass::Decode), Some([37, 9, 5, 9]));
-    assert_eq!(small.activation_rows(1, true), [2, 5]);
+    assert_eq!(SHORT_TAIL.fused_grid(Pass::Decode), Some([37, 9, 5, 9]));
+    assert_eq!(SHORT_TAIL.slice_counts(), [6, 3]);
+    assert_eq!(SHORT_TAIL.activation_rows(1, true), [2, 5]);
     for rows in [1, 2, 256, 1024] {
         assert_eq!(d.fused_grid(Pass::new(rows, true)), None);
     }
@@ -107,12 +110,25 @@ fn olala_moe_decode_grid_guards() {
     }
 }
 
-/// Exercise the production hidden and latent widths and all 256 gate
-/// rows. Use three routed slices to limit the synthetic weight allocation.
+/// Exercise both production widths and short channel tiles with all 256 gate rows.
 #[cfg(feature = "devtools")]
 #[test]
 #[ignore = "Metal GPU, synthetic Olala expert slices and dispatch counts"]
 fn olala_moe_decode_dispatches_synthetic() -> Result<()> {
+    // Limit synthetic weights to three slices per routed expert.
+    check_decode_dispatches(Dims {
+        hidden: 1536,
+        experts: 256,
+        top_k: 6,
+        latent: 384,
+        inter: 96,
+        shared_inter: 1536,
+    })?;
+    check_decode_dispatches(SHORT_TAIL)
+}
+
+#[cfg(feature = "devtools")]
+fn check_decode_dispatches(d: Dims) -> Result<()> {
     use super::super::{experts_buffers, upload, weights, Kernels, OlalaFast, ScratchPool};
     use crate::metal_backend::{
         commit_and_wait, decode_profile_thread_dispatches, read_f32_buffer, EncoderEndGuard,
@@ -120,14 +136,6 @@ fn olala_moe_decode_dispatches_synthetic() -> Result<()> {
     use crate::olala_ref::tests::gemm::{relative_l2, rhs, samples};
     use crate::runtime_flags::pairwise::{Case, Guard};
 
-    let d = Dims {
-        hidden: 1536,
-        experts: 256,
-        top_k: 6,
-        latent: 384,
-        inter: 96,
-        shared_inter: 1536,
-    };
     let fast = OlalaFast {
         moe_decode: true,
         ..OlalaFast::XP

@@ -41,9 +41,9 @@ impl Dims {
         ]
     }
 
-    /// A routed activation row holds top_k * inter floats. Decode needs
-    /// that many times latent / ROUTED_SLICE for its partials, and likewise
-    /// for the shared expert. Reuse prefill capacity whenever it suffices.
+    /// Fused decode needs room for slice partials in both activation buffers.
+    /// - `routed_rows * top_k * inter >= top_k * (inter / ROUTED_SLICE) * latent`
+    /// - `shared_rows * shared_inter >= (shared_inter / SHARED_SLICE) * hidden`
     pub(super) fn activation_rows(self, rows: usize, fused: bool) -> [usize; 2] {
         if !fused || self.fused_grid(Pass::Decode).is_none() {
             return [rows; 2];
