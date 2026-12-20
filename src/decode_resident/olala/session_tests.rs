@@ -506,7 +506,15 @@ fn olala_session_upstream_matches_cpu_reference_real() {
     .ids("ids");
     let mut chunks = vec![ids[..16].to_vec(), ids[16..20].to_vec()];
     chunks.extend(ids[20..].iter().map(|&t| vec![t]));
-    let mut gpu = session(&reference, OlalaStateMode::Upstream);
+    // CPU parity holds for the E dispatch set; Xp is judged by KL, not by this tolerance.
+    let mut gpu = OlalaSession::with_chunk(
+        &reference,
+        OlalaStateMode::Upstream,
+        &MemoryGuard::disabled(),
+        crate::runtime_flags::olala_prefill_chunk_tokens(),
+        OlalaFast::BASELINE,
+    )
+    .expect("invariant: Olala session");
     let (failures, _) = compare(&reference, &mut gpu, OlalaStateMode::Upstream, &chunks);
     assert!(failures.is_empty(), "{failures:?}");
 }
