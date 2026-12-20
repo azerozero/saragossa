@@ -22,8 +22,9 @@ use super::prefill_profile::PrefillProfile;
 use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
-    commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer, LinearAttentionMetalState,
-    LinearAttentionStepSpec, LinearAttnResidentDims, MetalExecutor, ScratchPool,
+    checked_buffer, commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer,
+    EncoderEndGuard, LinearAttentionMetalState, LinearAttentionStepSpec, LinearAttnResidentDims,
+    MetalExecutor, ScratchPool,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
@@ -1840,6 +1841,20 @@ impl FlashNextSession {
             + self.ple_state.ring.length()
     }
 
+    fn checkpoint_buffer(&self, bytes: u64) -> Result<Buffer> {
+        checked_buffer(
+            self.executor.device(),
+            bytes,
+            MTLResourceOptions::StorageModeShared,
+        )
+    }
+
+    fn snapshot_ring(&self, source: &Buffer) -> Result<Buffer> {
+        let copy = self.checkpoint_buffer(source.length())?;
+        self.copy_f32(source, &copy, (source.length() / 4) as usize)?;
+        Ok(copy)
+    }
+
     /// Resume point at the current position: DeltaNet states, KV lengths,
     /// ring and PLE context. The KV and pooled keys of earlier positions
     /// are not copied: the resume is valid as long as the
@@ -1875,18 +1890,12 @@ impl FlashNextSession {
                 LayerState::Linear(_) => None,
             })
             .collect();
-        let ring_len = (self.ple_state.ring.length() / 4) as usize;
-        let ple_ring = zeros(&self.executor, ring_len);
-        self.copy_f32(&self.ple_state.ring, &ple_ring, ring_len)?;
+        let ple_ring = self.snapshot_ring(&self.ple_state.ring)?;
         let indexer_raw = self
             .states
             .iter()
             .map(|state| match state {
-                LayerState::Full(full) => {
-                    let len = (full.1.raw.length() / 4) as usize;
-                    let copy = zeros(&self.executor, len);
-                    self.copy_f32(&full.1.raw, &copy, len).map(|()| Some(copy))
-                }
+                LayerState::Full(full) => self.snapshot_ring(&full.1.raw).map(Some),
                 LayerState::Linear(_) => Ok(None),
             })
             .collect::<Result<_>>()?;
@@ -1965,9 +1974,10 @@ impl FlashNextSession {
     fn copy_f32(&self, src: &Buffer, dst: &Buffer, len: usize) -> Result<()> {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(encoder);
         self.executor
             .encode_copy_with_offsets(encoder, src, 0, dst, 0, len)?;
-        encoder.end_encoding();
+        guard.end();
         commit_and_wait(command_buffer)
     }
 

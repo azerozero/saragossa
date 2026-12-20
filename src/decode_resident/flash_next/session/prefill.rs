@@ -355,6 +355,8 @@ impl FlashNextSession {
     ) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
         loop {
+            // ponytail: each eviction repeats the scratch estimate for the same
+            // row count. Cache it per size if guard retries show up in profiles.
             let bytes = self
                 .row_prefill_bytes(rows, tokens)?
                 .saturating_add(extra_bytes(rows));
@@ -709,10 +711,17 @@ impl FlashNextSession {
                 })?;
             }
             if self.prefix.is_some() && rows == DEFAULT_FAST_PREFILL_ROWS && chunk.len() == rows {
-                self.save_prefix(
+                if let Err(error) = self.save_prefix(
                     &tokens[..self.position],
                     mtp_prompt.map(|_| &*buffers.h[cur]),
-                )?;
+                ) {
+                    // A failed save drops the detached history. The live rows
+                    // are still valid, so finish the prompt without checkpoints.
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        stderrln!("warning: Qwen4 prefix checkpoint failed, continuing without cache: {error}");
+                    });
+                }
             }
         }
         Ok(())

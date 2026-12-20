@@ -236,10 +236,10 @@ impl FlashNextSession {
                         return Err(InferError::Config("misaligned MTP prefix history".into()));
                     }
                     *len -= 1;
-                    let h = zeros(&self.executor, width);
+                    let stride = (width * size_of::<f32>()) as u64;
+                    let h = self.checkpoint_buffer(stride)?;
                     let command = self.queue.new_command_buffer();
                     let blit = command.new_blit_command_encoder();
-                    let stride = (width * size_of::<f32>()) as u64;
                     blit.copy_from_buffer(
                         source,
                         (PREFIX_CHUNK_ROWS - 1) as u64 * stride,

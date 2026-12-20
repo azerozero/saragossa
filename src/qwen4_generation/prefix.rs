@@ -87,22 +87,21 @@ impl<T> History<T> {
             || bytes > self.budget
             || tokens.is_empty()
             || !tokens.len().is_multiple_of(PREFIX_CHUNK_ROWS)
+            || !admit(bytes)
         {
             return Ok(());
         }
         while self.entries.len() >= self.limit || self.bytes() > self.budget - bytes {
             self.entries.pop();
         }
-        if admit(bytes) {
-            self.entries.insert(
-                0,
-                Entry {
-                    point: snapshot()?,
-                    tokens: tokens.into(),
-                    bytes,
-                },
-            );
-        }
+        self.entries.insert(
+            0,
+            Entry {
+                point: snapshot()?,
+                tokens: tokens.into(),
+                bytes,
+            },
+        );
         Ok(())
     }
 }
@@ -116,6 +115,40 @@ mod tests {
         cache
             .capture(ids, 1024, |_| true, || Ok::<_, ()>(ids.len()))
             .unwrap();
+    }
+
+    #[test]
+    fn denied_capture_keeps_the_last_checkpoint() {
+        let ids = vec![1; 2 * N];
+        let mut cache = History::new([1; 32], 1, usize::MAX);
+        save(&mut cache, &ids[..N]);
+        cache.capture(&ids, 1024, |_| false, || Err(())).unwrap();
+        assert_eq!(cache.rewind(&ids), Some(&N));
+    }
+
+    #[test]
+    fn switching_sessions_or_going_anonymous_purges_the_branch() {
+        let ids = vec![1; N];
+        let a = [1; 32];
+        let b = [2; 32];
+        let mut cache = History::new(a, 2, usize::MAX);
+        save(&mut cache, &ids);
+        cache.configure(a, 2, usize::MAX);
+        assert_eq!(cache.rewind(&ids), Some(&N));
+
+        cache.configure(b, 2, usize::MAX);
+        assert_eq!(cache.rewind(&ids), None);
+        save(&mut cache, &ids);
+        cache.configure(a, 2, usize::MAX);
+        assert_eq!(cache.rewind(&ids), None);
+
+        save(&mut cache, &ids);
+        // Anonymous requests disable storage, even for an identical prompt.
+        cache.configure([0; 32], 0, 0);
+        save(&mut cache, &ids);
+        assert_eq!(cache.bytes(), 0);
+        cache.configure(a, 2, usize::MAX);
+        assert_eq!(cache.rewind(&ids), None);
     }
 
     #[test]
