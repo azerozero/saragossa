@@ -316,9 +316,9 @@ and applicable development estimates). The first look has one observation
 per stratum. A within-stratum bootstrap there would have zero variance.
 Set M = log(1.001), SE = σ/√n, Z = (M − D)/SE and information time t = n/N.
 
-* **Binding futility** ends the run if D − Φ⁻¹(.95) SE > M at an interim.
+- **Binding futility** ends the run if D − Φ⁻¹(.95) SE > M at an interim.
   The one-sided lower bound is nominal. Futility spends no efficacy alpha.
-* **Efficacy** uses one-sided α = .05 and the
+- **Efficacy** uses one-sided α = .05 and the
   [Lan–DeMets O’Brien–Fleming spending function](https://keaven.github.io/gsd-tech-manual/spendfn.html)
   A(t) = 2 Φ(−Φ⁻¹(.975)/√t). For each look solve for b such that the
   null probability of a **first** upper crossing there is A(t) − A(t_prev).
@@ -329,7 +329,7 @@ Set M = log(1.001), SE = σ/√n, Z = (M − D)/SE and information time t = n/N.
   spending underflows. Cross when D + b SE ≤ M. Each report includes
   the index, tier, information, cumulative and incremental spend, z cuts,
   observed bounds and decision.
-* The canonical calculation assumes independent Gaussian prompt
+- The canonical calculation assumes independent Gaussian prompt
   differences, common drift and the planning variance. Alpha control
   is model-based. Length order can change the mean or variance. An early
   efficacy stop describes the observed prefix and never clears the full
