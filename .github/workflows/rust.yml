@@ -62,6 +62,19 @@ jobs:
             echo "::notice::CODECOV_TOKEN missing: coverage is indicative, upload disabled."
           fi
 
+  olala-v4:
+    name: Olala v4 offline tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run pilot fixtures with NumPy
+        run: |
+          python -m venv "$RUNNER_TEMP/olala"
+          source "$RUNNER_TEMP/olala/bin/activate"
+          python -m pip install --only-binary=:all: numpy==2.5.5
+          python -I -m unittest discover -s scripts/olala_v4 -p 'test_*.py'
+
   prek:
     name: Quality gate (prek)
     runs-on: ubuntu-latest

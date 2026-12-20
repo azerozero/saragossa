@@ -112,6 +112,7 @@ fn synthetic_ignored() -> BTreeSet<String> {
 fn workflow_names() -> BTreeSet<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/gpu-synthetic.yml");
     let text = std::fs::read_to_string(path).expect("invariant: workflow present");
+    let mut paths = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut inside = false;
     for line in text.lines() {
@@ -121,6 +122,7 @@ fn workflow_names() -> BTreeSet<String> {
         } else if t == ")" {
             inside = false;
         } else if inside && t.contains("::") {
+            assert!(paths.insert(t), "duplicate synthetic test in workflow: {t}");
             names.insert(t.rsplit("::").next().unwrap_or(t).to_string());
         }
     }

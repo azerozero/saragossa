@@ -6,7 +6,7 @@ use std::sync::Arc;
 use metal::{Buffer, CommandQueueRef, ComputeCommandEncoderRef, MTLResourceOptions};
 
 use super::mamba::OlalaMambaMetal;
-use super::moe::{self, OlalaMoeMetal};
+use super::moe::{self, OlalaMoeMetal, Pass};
 use super::{OlalaAttnMetal, OlalaFast};
 use crate::metal_backend::{
     commit_and_wait, EncoderEndGuard, MetalExecutor, ScratchLease, ScratchPool,
@@ -183,14 +183,14 @@ impl OlalaBlocksMetal {
         &mut self,
         pass: &mut Execution<'_>,
         io: &'a [ScratchLease; 2],
-        rows: usize,
+        chunk: Pass,
     ) -> Result<&'a Buffer> {
         let [mut src, mut dst] = [&io[0], &io[1]];
         for layer in 0..self.v.layers.len() {
             let y = self.mixer_output()?;
-            self.mixer(pass, layer, [src, &y], rows)?;
+            self.mixer(pass, layer, [src, &y], chunk.rows())?;
             let scratch = self.moe.scratch(&mut self.pool)?;
-            self.tail(pass, layer, [src, &y, dst], rows, &scratch)?;
+            self.tail(pass, layer, [src, &y, dst], chunk, &scratch)?;
             std::mem::swap(&mut src, &mut dst);
         }
         Ok(src)
@@ -266,10 +266,10 @@ impl OlalaBlocksMetal {
         pass: &mut Execution<'_>,
         layer: usize,
         io: [&Buffer; 3],
-        rows: usize,
+        chunk: Pass,
         scratch: &moe::Scratch,
     ) -> Result<()> {
-        let encode = |e: &ComputeCommandEncoderRef| self.moe.encode(e, layer, io, scratch, rows);
+        let encode = |e: &ComputeCommandEncoderRef| self.moe.encode(e, layer, io, scratch, chunk);
         #[cfg(test)]
         if matches!(pass, Execution::Profile(..)) && self.trace_routes.is_none() {
             // Measure the stateless substeps separately from the whole tail.
@@ -283,7 +283,8 @@ impl OlalaBlocksMetal {
                 "MoE.6 shared",
                 "MoE.7 geodesic",
             ];
-            for (k, name) in STEPS.into_iter().enumerate() {
+            let labels = self.moe.fused_steps(chunk, layer).unwrap_or(&STEPS);
+            for (k, &name) in labels.iter().enumerate() {
                 self.moe.only.set(Some(k as u32));
                 let result = pass.stage(name, encode);
                 self.moe.only.set(None);
@@ -347,7 +348,7 @@ impl OlalaBlocksMetal {
                 if supplied.is_none() {
                     self.mixer(pass, layer, [&input, &y], 1)?;
                 }
-                self.tail(pass, layer, [&input, &y, &out], 1, &scratch)
+                self.tail(pass, layer, [&input, &y, &out], Pass::Decode, &scratch)
             })?;
             let (route, margin) = self.moe.route(&scratch)?;
             hidden.extend(read_f32_buffer(&out, self.hidden)?);
@@ -376,7 +377,9 @@ impl OlalaBlocksMetal {
         let mut hidden = Vec::with_capacity(count * self.hidden);
         for row in rows {
             write_f32_buffer(&io[0], row)?;
-            let out = Execution::submit(&queue, None, |pass| self.encode_layers(pass, &io, 1))?;
+            let out = Execution::submit(&queue, None, |pass| {
+                self.encode_layers(pass, &io, Pass::Decode)
+            })?;
             hidden.extend(read_f32_buffer(out, self.hidden)?);
         }
         Tensor::from_vec(vec![count, self.hidden], hidden)

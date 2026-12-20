@@ -1,6 +1,6 @@
 # Olala tiled prefill precision
 
-Tiled attention stays opt-in. Set `SARAGOSSA_OLALA_FAST_ATTENTION_TILED`
+The [Xp bf16 default](olala-v4.md) includes precise tiled attention. Set `SARAGOSSA_OLALA_FAST_ATTENTION_TILED`
 to `precise` for split softmax weights or `fast` for the original NAX product.
 The boolean shorthand `1` and the `attention_tiled` entry in
 `SARAGOSSA_OLALA_FAST` select `TiledPrecision::DEFAULT`, which is `Precise`:
@@ -93,7 +93,7 @@ reciprocal sum and dividing by it recovers each effective P. Compare the
 printed gaps against f32, bf16 and split P. The real smoke isolates tiled
 prefill against exact over three 512-token prefixes and eight forced tokens
 each. The precise run requires mean KL ≤ 1e-3 **per scenario**. Check max KL
-and route flips separately. Only the full corpus can qualify a serving default.
+and route flips separately. See the [v4 decision](olala-v4.md) for the full results.
 
 For the cost decision, compare median V.2 prefill time at 4096 with 112 NAX
 dispatches in each arm. The original 42.482 ms gives a provisional ceiling

@@ -75,10 +75,7 @@ impl OlalaParser {
         if (done && !self.tools.is_empty()) || self.tools.contains("</toolcalls>") {
             let raw = std::mem::take(&mut self.tools);
             let calls = saragossa::olala_chat::parse_olala_tool_calls(&raw);
-            // Unreadable `tools` channel: rendered as content rather than lost.
-            if calls.is_empty() {
-                content_event(&mut events, raw);
-            }
+            // Malformed tool XML must never become assistant content.
             for call in calls {
                 if self.calls >= self.max_calls {
                     break;

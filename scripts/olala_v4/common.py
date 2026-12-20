@@ -25,10 +25,42 @@ VERSIONS = {"torch": "2.15.0", "transformers": "5.8.0", "safetensors": "0.8.0", 
 VOCAB = 151936
 DOMAINS = ("prose", "code", "chat", "tools")
 STRATA = tuple(f"{d}-{s}" for d in DOMAINS for s in ("independent", "greedy"))
+# Independent development documents shared with the two calibration subsets.
+LONG = {
+    "floors": {"prose": 31745, "code": 8192, "chat": 4096, "tools": 4096},
+    "margin": {"code": 31745, "prose": 4096, "tools": 8192, "chat": 4096},
+}
 ARMS = {
     "E": "weights,reorg",
-    "X": "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts",
+    "X": "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled",
 }
+
+
+def _without(*removed):
+    return ",".join(name for name in ARMS["X"].split(",") if name not in removed)
+
+
+# Only E and X are preregistered. Keep the original fast ablations on
+# pilots, even though enabled Olala GEMMs now default to precise.
+DEV_ARMS = {
+    "X1": _without("linear"),
+    "X2": _without("linear", "grouped_experts"),
+    "X3": _without("linear", "grouped_experts", "scan"),
+    "Xa": _without("attention_tiled"),
+    "Xd": _without("geodesic", "router", "experts"),
+    "Xp": ARMS["X"],
+    "X1p": _without("linear"),           # X2 + precise grouped experts
+    "X2p": _without("grouped_experts"),  # X2 + precise linear
+}
+PRECISE_ARMS = {"X", "Xp", "X1p", "X2p"}
+GEMM_LEVERS = ("linear", "grouped_experts")
+CHUNK = 256
+PLAIN_LIMIT = 4096
+QUERY_BLOCK = 512  # Independent of Metal. At 32k keys each f32 score tensor is 3 GiB.
+CONTEXT = 32768
+TORCH_THREADS = 4
+PRE_TAIL_PROTOCOL = "c263dde8f37139b7cc1ac6819e33baf1e577d1173bdd2ca70ac6197d5fbec1cd"
+HYBRID_PROTOCOL = "2d3bf6d4975608fa0da5a8613bb17bb9cdb3b369274a89b8d8e46e7c9696b630"
 DRAWS = 10_000
 BOOT_SEED = 20261213
 EXCESS = math.log(1.001)
@@ -124,25 +156,75 @@ def layout(n):
     return short[:-8] + [(2048, 128)] * 4 + [(4096, 128)] * 2 + [(8192, 128), (31745, 1024)]
 
 
+def torch_prefill():
+    return dict(mode="full", plain_through=PLAIN_LIMIT, query_block=QUERY_BLOCK, decode=1)
+
+
 def protocol():
+    """Pin the actual scripts and resolved E/X variants for both splits."""
+    folder = Path(__file__).parent
+    scripts = {p.name: sha(p) for p in folder.glob("*.py") if not p.name.startswith("test_")}
     return dict(draws=DRAWS, bootstrap_seed=BOOT_SEED, strata=list(STRATA),
                 weighting="equal strata, equal prompts within stratum",
                 excess=EXCESS, absolute=ABSOLUTE, loss=LOSS, guard_factor=2,
-                chunk=256, quant=0, state_mode="upstream",
-                scripts={p.name: sha(p) for p in Path(__file__).parent.glob("*.py")
-                         if not p.name.startswith("test_")})
+                chunk=CHUNK, torch_prefill=torch_prefill(), quant=0, state_mode="upstream", scripts=scripts,
+                resolved={arm: resolved_levers(arm, "sealed") for arm in ARMS})
+
+
+def matching_protocol(m):
+    current, frozen = protocol(), m["protocol"]
+    if encoded(frozen) == encoded(current):
+        return True
+    # Keep the digest in T, E, X and power only for pinned pilots that
+    # never entered either of the retired tail paths.
+    previous = digest(encoded(frozen))
+    if (m["split"] != "pilot" or previous not in (PRE_TAIL_PROTOCOL, HYBRID_PROTOCOL) or
+            any(len(p["prompt"]) > m["prefill"] for p in m["prompts"].values())):
+        return False
+    del current["torch_prefill"]
+    if previous == PRE_TAIL_PROTOCOL:
+        del current["scripts"]["probe_tail.py"]
+    else:
+        current["tail_chunk"] = 256
+        current["scripts"]["probe_tail.py"] = frozen["scripts"]["probe_tail.py"]
+    for name in ("common.py", "export_v4.py", "calibrate_v4.py", "build_v4.py"):
+        current["scripts"][name] = frozen["scripts"][name]
+    return encoded(current) == encoded(frozen)
+
+
+def is_digest(value):
+    return isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef")
+
+
+def long_layout():
+    return {f"long-{subset}-{domain}": (f"{domain}-independent", p, 1024 if p == 31745 else 128)
+            for subset, lengths in LONG.items() for domain, p in lengths.items()}
 
 
 def manifest(root):
-    path = root / "manifest.json"
-    m = unseal(path)
+    m = unseal(root / "manifest.json")
+    validate_manifest(m)
+    return m, digest(encoded(m))
+
+
+def validate_manifest(m):
     require(m["format"] == "olala-v4" and m["revision"] == REVISION and
             m["vocab"] == VOCAB and m["arms"] == ARMS and m["pins"] == PINS and
-            m["protocol"] == protocol(), "wrong v4 model, lever set or protocol")
-    n = m["per_stratum"]
-    require(type(n) is int and n >= 2 and type(m["prefill"]) is int and 2 <= m["prefill"] <= 4096,
-            "invalid prompt count or prefill bound")
-    require(m["split"] in ("pilot", "sealed"), "unknown split")
+            matching_protocol(m), "wrong v4 model, lever set or protocol")
+    binaries = m.get("binaries")
+    require(isinstance(binaries, dict) and binaries.keys() == {"replay", "serve"} and
+            all(map(is_digest, binaries.values())), "invalid replay or server identity")
+    require(type(m["prefill"]) is int and m["prefill"] == PLAIN_LIMIT, "invalid plain eager limit")
+    require(m["split"] in ("pilot", "sealed", "long-dev"), "unknown split")
+    if m["split"] == "long-dev":
+        require(m["tasks"] == {} and m["power"] is None and
+                all(map(is_digest, (m["pilot_sha256"], m["calibration_manifest_sha256"],
+                                    m["calibration"]["sha256"]))), "invalid long development plan")
+        expected = long_layout()
+    else:
+        n = m["per_stratum"]
+        require(type(n) is int and n >= 2, "invalid prompt count")
+        expected = {f"{s}-{i:04d}": (s, p, r) for s in STRATA for i, (p, r) in enumerate(layout(n))}
     if m["split"] == "sealed":
         require(n >= 32 and n * 8 >= m["power"]["prompts"] and
                 len(m["tasks"]) >= m["power"]["tasks"] and
@@ -151,26 +233,53 @@ def manifest(root):
         x = m["calibration"][key]
         require(type(x) in (float, int) and math.isfinite(x) and x >= 0 and
                 (m["split"] == "pilot" or x > 0), f"invalid {key}")
-    require(len(m["prompts"]) == len(STRATA) * n, "incomplete strata")
+    require(m["prompts"].keys() == expected.keys(), "incomplete strata")
     seen, sources = set(), set()
-    for stratum in STRATA:
-        for i, (p, r) in enumerate(layout(n)):
-            case = m["prompts"][f"{stratum}-{i:04d}"]
-            require(case["stratum"] == stratum and case["rows"] == r, "wrong stratum or rows")
-            validate_ids(case["prompt"], p, VOCAB)
-            validate_ids(case["forced"], r - 1 if stratum.endswith("independent") else 0, VOCAB)
-            key = tuple(case["prompt"])
-            require(key not in seen, "duplicate prompt")
-            seen.add(key)
-            require(not sources.intersection(case["fingerprints"]), "duplicate source")
-            sources.update(case["fingerprints"])
-    return m, digest(encoded(m))
+    for name, (stratum, p, r) in expected.items():
+        case = m["prompts"][name]
+        require(case["stratum"] == stratum and case["rows"] == r, "wrong stratum or rows")
+        if m["split"] == "long-dev":
+            require(case["subset"] == name.split("-")[1] and case["fingerprints"] and
+                    is_digest(case.get("truth_sha256")), "invalid long development case")
+        validate_ids(case["prompt"], p, VOCAB)
+        validate_ids(case["forced"], r - 1 if stratum.endswith("independent") else 0, VOCAB)
+        key = tuple(case["prompt"])
+        require(key not in seen, "duplicate prompt")
+        seen.add(key)
+        require(not sources.intersection(case["fingerprints"]), "duplicate source")
+        sources.update(case["fingerprints"])
 
 
-def arm_env(arm):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SARAGOSSA_")}
-    return dict(env, SARAGOSSA_OLALA_FAST=ARMS[arm], SARAGOSSA_OLALA_QUANT="0",
-                SARAGOSSA_OLALA_EXACT="0", SARAGOSSA_OLALA_PREFILL_CHUNK="256")
+def arm_levers(arm, split):
+    if arm in ARMS:
+        return ARMS[arm]
+    require(arm in DEV_ARMS, f"unknown arm: {arm}")
+    require(split == "pilot", f"{arm} is only allowed on a pilot manifest")
+    return DEV_ARMS[arm]
+
+
+def gemm_modes(arm, enabled):
+    mode = "precise" if arm in PRECISE_ARMS else "fast"
+    return {name: mode if name in enabled else None for name in GEMM_LEVERS}
+
+
+def resolved_levers(arm, split):
+    enabled = arm_levers(arm, split).split(",")
+    flags = {name: name in enabled for name in ARMS["X"].split(",")}
+    flags.update(gemm_modes(arm, enabled))
+    flags["attention_tiled"] = "precise" if "attention_tiled" in enabled else None
+    flags["reductions"] = False
+    return flags
+
+
+def arm_env(arm, split="sealed"):
+    fast = arm_levers(arm, split)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SARAGOSSA_", "RETI_"))}
+    for lever, mode in resolved_levers(arm, split).items():
+        if isinstance(mode, str):
+            env["SARAGOSSA_OLALA_FAST_" + lever.upper()] = mode
+    return dict(env, SARAGOSSA_OLALA_FAST=fast, SARAGOSSA_OLALA_QUANT="0",
+                SARAGOSSA_OLALA_EXACT="0", SARAGOSSA_OLALA_PREFILL_CHUNK=str(CHUNK))
 
 
 def bootstrap(values, groups):

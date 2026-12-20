@@ -1,6 +1,6 @@
 //! Affine u4/u8 gs64 Olala routed experts (load-time quantization).
 //!
-//! Each kernel is the exact-order kernel of `moe.rs` it mirrors
+//! Each kernel is the exact-order kernel of `moe.metal` it mirrors
 //! (`olala_expert_in`, `olala_expert_out_parts`, `olala_expert_grouped_seq`)
 //! with the weight read replaced by `code·scale + bias` in f32, contraction
 //! off, the same value as `OlalaAffine::dequantize`. Sums keep their order,
@@ -11,7 +11,7 @@ pub(super) const SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// Same file-scope contraction rule as `moe.rs`: products and sums stay
+// Same file-scope contraction rule as `moe.metal`: products and sums stay
 // separate roundings, as in the f32 kernels these mirror.
 #pragma METAL fp contract(off)
 

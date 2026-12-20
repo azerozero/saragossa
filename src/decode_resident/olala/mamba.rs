@@ -9,7 +9,7 @@
 //! reference (`src/olala_ref/mamba.rs`): sequential sums, split FMA
 //! contraction. The per-head preparation and the SSM state loop over the `T`
 //! tokens in order, one dispatch each: a sequential recurrence with an
-//! initial state, bit-identical to token-by-token decode. The opt-in tiled
+//! initial state, bit-identical to token-by-token decode. The tiled
 //! scan keeps this state order and parallelizes the output dots and gates.
 //!
 //! The states (angle, SSM, last `k` and last `x`) stay exact f32, like
@@ -24,7 +24,7 @@ use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceO
 
 use super::{
     bind, copy_last_row, dispatch, fused_affine, pipelines, set_value, upload, weights, OlalaFast,
-    Projections,
+    Projections, TiledLever,
 };
 #[cfg(test)]
 use crate::metal_backend::{
@@ -756,9 +756,31 @@ pub(crate) struct OlalaMambaMetal {
     layers: Vec<Option<MLayer>>,
     /// Maximum tokens per pass.
     rows: usize,
-    fast_linear: bool,
+    fast_linear: Option<super::TiledPrecision>,
     #[cfg(test)]
     pub(super) tiled_dispatches: usize,
+}
+
+fn check_tiled_pipeline(width: u64, max_threads: u64) -> Result<()> {
+    if width != 32 || max_threads < 128 {
+        return Err(InferError::Metal(format!(
+            "Olala tiled scan requires SIMD width 32 and at least 128 threads per threadgroup, got {width} and {max_threads}"
+        )));
+    }
+    Ok(())
+}
+
+fn tiled_pipeline(executor: &MetalExecutor) -> Result<ComputePipelineState> {
+    let [pipeline] = pipelines(
+        executor,
+        include_str!("mamba_scan.metal"),
+        ["olala_m_scan_tiled"],
+    )?;
+    check_tiled_pipeline(
+        pipeline.thread_execution_width(),
+        pipeline.max_total_threads_per_threadgroup(),
+    )?;
+    Ok(pipeline)
 }
 
 impl OlalaMambaMetal {
@@ -862,16 +884,9 @@ impl OlalaMambaMetal {
                 "olala_m_state_simd",
             ],
         )?;
-        // Keep the new source out of exact/default compilation entirely.
+        // Keep the tiled source out of exact and E compilation.
         let tiled = if layout.tiled_scan(fast, rows) {
-            let [pipeline] = pipelines(
-                &executor,
-                include_str!("mamba_scan.metal"),
-                ["olala_m_scan_tiled"],
-            )?;
-            (pipeline.thread_execution_width() == 32
-                && pipeline.max_total_threads_per_threadgroup() >= 128)
-                .then_some(pipeline)
+            fast.tiled_kernel(TiledLever::Scan, tiled_pipeline(&executor))?
         } else {
             None
         };

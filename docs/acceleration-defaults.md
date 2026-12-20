@@ -53,6 +53,7 @@ separate maximum-token cap remains unchanged.
 
 | Acceleration | Default | Kill switch / opt-in flag | Model families | Validation |
 |---|---|---|---|---|
+| Olala Xp | On for bf16 with precise GEMM and tiled attention. Packed u4/u8 keep `weights,reorg`. | `SARAGOSSA_OLALA_FAST=weights,reorg` restores the previous dispatch set (E). `--profile exact` or `SARAGOSSA_OLALA_EXACT=1` selects the f32 oracle. Append `moe_decode` to an explicit lever list to opt into fused decode. | Olala | [Maintainer decision and v4 guard failures](perf/olala-v4.md) |
 | MTP speculative decode | On when a dense checkpoint has an MTP head; an MoE trunk also needs `SARAGOSSA_RUST_MTP_SIDECAR` pointing at the head | `SARAGOSSA_RUST_MTP_DECODE=0` | Models whose checkpoint ships an MTP head | [mtp-pairwise](perf/mtp-pairwise.md), [flashnext-mtp](perf/flashnext-mtp.md) |
 | DFlash speculative decode | On when a drafter is found (`dflash/` subfolder or HF cache) and the target is dense BF16; otherwise MTP is kept | `SARAGOSSA_RUST_DFLASH_DRAFT_DIR=<dir>` forces a drafter, `=0` or empty turns DFlash off | Dense Qwen with a DFlash 2 drafter | [dflash-auto](dflash-auto.md), [mtp-pairwise](perf/mtp-pairwise.md) |
 | Spec-route (prose to MTP, code to DFlash) | On for greedy requests when a DFlash drafter is loaded | `SARAGOSSA_RUST_SPEC_ROUTE=0` | Same as DFlash | [spec-route](perf/spec-route.md) |

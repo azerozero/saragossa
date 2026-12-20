@@ -22,6 +22,7 @@ use metal::{Buffer, MTLResourceOptions, NSRange};
 #[cfg(test)]
 use super::block::Timings;
 use super::block::{Execution, OlalaBlocksMetal};
+use super::moe::Pass;
 use super::{copy_last_row, exact_bf16, upload, OlalaFast};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_u32_buffer, MetalLinearWeightBuffers,
@@ -141,7 +142,7 @@ impl OlalaSession {
             mode,
             guard,
             crate::runtime_flags::olala_prefill_chunk_tokens(),
-            OlalaFast::from_flags(),
+            OlalaFast::from_flags(reference.checkpoint().quant_bits().is_some()),
         )
     }
 
@@ -387,7 +388,9 @@ impl OlalaSession {
                         self.blocks.moe.encode_embed(e, &self.embed, part, &io[0]);
                         Ok(())
                     })?;
-                    let hidden = self.blocks.encode_layers(pass, &io, part.len())?;
+                    // A one-row tail still belongs to the original prefill call.
+                    let chunk = Pass::new(part.len(), request.prefill);
+                    let hidden = self.blocks.encode_layers(pass, &io, chunk)?;
                     if parts.peek().is_none() {
                         pass.stage("lm_head", |e| {
                             self.encode_head(e, hidden, part.len(), &mut request)
@@ -519,7 +522,12 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
     let (reference, golden) = crate::olala_ref::tests::mini();
     // Cross the 32-row NAX threshold and leave a single-row prefill tail.
     let ids: Vec<_> = golden.ids("ids").into_iter().cycle().take(35).collect();
-    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::ALL] {
+    for mode in [
+        OlalaFast::EXACT,
+        OlalaFast::BASELINE,
+        OlalaFast::XP,
+        OlalaFast::ALL,
+    ] {
         let mut gpu = OlalaSession::with_chunk(
             &reference,
             OlalaStateMode::Upstream,
@@ -532,8 +540,9 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
             super::Attention::Ordered { .. }
         );
         // 2 residuals + 1 mixer output + 8 M (including shared proj and q)
-        // + 3 V-only + 13 MoE + 2 head (last, logits). Only ordered V adds scores.
-        let expected = 29 + ordered as usize;
+        // + 3 V-only + 13 MoE + 2 head (last, logits). Ordered V adds
+        // scores. Grouped experts reserve a separate NAX tile plan.
+        let expected = 29 + ordered as usize + usize::from(mode.grouped_experts.is_some());
         assert_eq!(
             gpu.blocks.pool.allocations(),
             expected - 2,
@@ -570,9 +579,9 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
         let single = replay(1)?;
         for chunk in [33, 8, 7, 3, 1] {
             let bits = replay(chunk)?;
-            // ALL changes reduction order with chunk size. Replay the same
+            // Xp and ALL change reduction order with chunk size. Replay the same
             // shape there, and require cross-chunk identity on exact paths.
-            if mode == OlalaFast::ALL && chunk != 1 {
+            if matches!(mode, OlalaFast::XP | OlalaFast::ALL) && chunk != 1 {
                 assert_eq!(bits, replay(chunk)?, "{mode:?}, chunk {chunk}");
             } else {
                 assert_eq!(bits, single, "{mode:?}, chunk {chunk}");
@@ -589,7 +598,12 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
 fn olala_session_profile_reconciles_synthetic() -> Result<()> {
     let (reference, golden) = crate::olala_ref::tests::mini();
     let ids = golden.ids("ids");
-    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::ALL] {
+    for mode in [
+        OlalaFast::EXACT,
+        OlalaFast::BASELINE,
+        OlalaFast::XP,
+        OlalaFast::ALL,
+    ] {
         let open = || {
             OlalaSession::with_chunk(
                 &reference,
@@ -646,6 +660,52 @@ fn olala_session_profile_reconciles_synthetic() -> Result<()> {
     Ok(())
 }
 
+/// A one-row tail of a multi-row prompt must stay on the original path,
+/// including in the split stage profiler.
+#[test]
+#[ignore = "Metal GPU, synthetic ragged Olala prefill"]
+fn olala_moe_decode_prefill_synthetic() -> Result<()> {
+    let (reference, golden) = crate::olala_ref::tests::mini();
+    let ids = golden.ids("ids");
+    let open = |moe_decode| {
+        OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::disabled(),
+            8,
+            OlalaFast {
+                moe_decode,
+                ..OlalaFast::XP
+            },
+        )
+    };
+    let (mut current, mut fused) = (open(false)?, open(true)?);
+    for chunk in [1, 8] {
+        for session in [&mut current, &mut fused] {
+            session.reset()?;
+            session.set_chunk(chunk);
+        }
+        assert_eq!(current.logits(&ids[..9])?, fused.logits(&ids[..9])?);
+        assert_eq!(current.snapshot()?, fused.snapshot()?);
+        assert_eq!(fused.blocks.moe.fused_tails.get(), 0);
+    }
+    fused.reset()?;
+    let mut acc = std::collections::BTreeMap::new();
+    fused.profile(&ids[..9], &mut acc)?;
+    assert!(acc.contains_key("MoE.7 geodesic"));
+    assert!(!acc.contains_key("MoE.2 up + geodesic"));
+    assert_eq!(fused.blocks.moe.fused_tails.get(), 0);
+    acc.clear();
+    fused.profile(&ids[9..10], &mut acc)?;
+    assert_eq!(acc.keys().filter(|key| key.starts_with("MoE.")).count(), 3);
+    assert!(acc.contains_key("MoE.2 up + geodesic"));
+    assert_eq!(
+        fused.blocks.moe.fused_tails.get(),
+        reference.checkpoint().config.layer_kinds.len()
+    );
+    Ok(())
+}
+
 /// Pin the actual projections on the ordinary, unsplit prefill and decode paths.
 #[test]
 #[ignore = "Metal GPU, bf16 weights: SARAGOSSA_OLALA_DIR"]
@@ -656,8 +716,13 @@ fn olala_projection_routing_golden_real() -> Result<()> {
     let reference = OlalaReference::new(OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))?);
     for mode in [
         OlalaFast::EXACT,
-        OlalaFast::DEFAULT,
-        OlalaFast::DEFAULT_LINEAR,
+        OlalaFast::XP,
+        OlalaFast::BASELINE,
+        OlalaFast::BASELINE_LINEAR,
+        OlalaFast {
+            linear: Some(super::TiledPrecision::Fast),
+            ..OlalaFast::BASELINE
+        },
         OlalaFast::ALL,
     ] {
         let mut gpu = OlalaSession::with_chunk(
@@ -669,7 +734,7 @@ fn olala_projection_routing_golden_real() -> Result<()> {
         )?;
         let available = gpu.blocks.v.executor.linear_nax_test_pipelines_available();
         for rows in [256, 33, 31, 1] {
-            let nax = mode.linear && rows >= 32 && available;
+            let nax = mode.linear.is_some() && rows >= 32 && available;
             let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
             let paths = crate::metal_backend::capture_dispatch_paths(|| {
                 gpu.next_token(&vec![0; rows], None).map(drop)
@@ -700,7 +765,9 @@ fn olala_projection_routing_golden_real() -> Result<()> {
                     (aligned, 1536, 1536),
                     (aligned, 1536, 1536),
                 ] {
-                    let kernel = if nax {
+                    let kernel = if nax && mode.linear == Some(super::TiledPrecision::Precise) {
+                        "gemm_nax_bf16_nt_tiled_x2"
+                    } else if nax {
                         let cast = format!("f32_to_bf16 M={} N=1 K=0", rows * k);
                         assert_eq!(paths.next(), Some(&cast), "{mode:?} layer {layer}");
                         "gemm_nax_bf16_nt"

@@ -423,6 +423,67 @@ fn block_teacher_forced(
     stats
 }
 
+/// Compare both tails on the same CPU mixer outputs. A changed route is
+/// a failure even if its contribution is too small to move the residual.
+#[test]
+#[ignore = "Metal GPU, synthetic Olala block tails"]
+fn olala_moe_decode_oracle_synthetic() -> Result<()> {
+    use super::OlalaFast;
+    let (reference, golden) = mini();
+    let ids = golden.ids("ids");
+    let base = OlalaFast::XP;
+    let mut current = OlalaBlocksMetal::new(&reference, 1, base)?;
+    let mut fused = OlalaBlocksMetal::new(
+        &reference,
+        1,
+        OlalaFast {
+            moe_decode: true,
+            ..base
+        },
+    )?;
+    let mut max_current = 0.0_f64;
+    let mut max_cpu = 0.0_f64;
+    let mut rows = 0;
+    run(&reference, &ids, 1, &mut |layer, x, cpu| {
+        let y = cpu()?;
+        let want = reference.finish_layer(layer, x, &y)?;
+        let old = current.finish(layer, x, &y)?;
+        assert!(fused
+            .moe
+            .fused_steps(super::moe::Pass::Decode, layer)
+            .is_some());
+        let got = fused.finish(layer, x, &y)?;
+        let a = relative_error(got.hidden.data(), old.hidden.data()).0;
+        let b = relative_error(got.hidden.data(), want.hidden.data()).0;
+        assert!(
+            a < FINISH_TOL && b < FINISH_TOL,
+            "row {rows} layer {layer}: relative L2 current={a:.3e}, CPU={b:.3e}"
+        );
+        assert_eq!(
+            got.routes, old.routes,
+            "row {rows} layer {layer}, margin {:?}",
+            old.margins
+        );
+        assert_eq!(
+            got.routes, want.routes,
+            "row {rows} layer {layer}, CPU margin {}",
+            want.route_margin
+        );
+        assert_eq!(got.margins, old.margins);
+        assert_eq!(fused.router_trace()?, current.router_trace()?);
+        max_current = max_current.max(a);
+        max_cpu = max_cpu.max(b);
+        rows += 1;
+        Ok(y)
+    });
+    assert_eq!(
+        rows,
+        ids.len() * reference.checkpoint().config.layer_kinds.len()
+    );
+    eprintln!("MoE decode: {rows} identical routes, max relative L2 current={max_current:.3e}, CPU={max_cpu:.3e}");
+    Ok(())
+}
+
 /// Logits of all positions, all-GPU.
 fn gpu_logits(reference: &OlalaReference, ids: &[usize]) -> Vec<f32> {
     let mut gpu = OlalaBlocksMetal::new(reference, 1, super::OlalaFast::EXACT)
@@ -647,4 +708,71 @@ fn olala_blocks_metal_chain_routes_real() {
             kl(a, m)
         );
     }
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic bf16 weights with NAX or QMV fallback"]
+fn olala_linear_precision_synthetic() -> crate::Result<()> {
+    use super::{upload, weights, Projections, TiledPrecision};
+    use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
+    use crate::olala_ref::tests::gemm::{relative_l2, rhs, samples};
+
+    let executor = MetalExecutor::new()?;
+    let queue = executor.device().new_command_queue();
+    let nax = executor.linear_nax_test_pipelines_available();
+    let (rows, k) = (65, 384);
+    let x = samples(rows * k, 17);
+    let input = upload(&executor, &x);
+    for n in [64, 68] {
+        let w = rhs(n * k, 37);
+        let weight = weights(&executor, n, k, &w, true, None)?;
+        let run = |precision: Option<TiledPrecision>| -> crate::Result<_> {
+            let out = upload(&executor, &vec![-99.0_f32; 128 * n]);
+            let before = executor.linear_by_quant_shape_dispatches();
+            let split = executor.linear_precise_dispatches();
+            let casts = executor.linear_by_quant_shape_lhs_conversions();
+            let cb = queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            Projections::new(&executor, rows, 128, precision)?.encode(
+                guard.encoder(),
+                &input,
+                k,
+                &weight,
+                &out,
+            )?;
+            guard.end();
+            commit_and_wait(cb)?;
+            assert_eq!(
+                executor.linear_by_quant_shape_dispatches() - before,
+                usize::from(nax && precision.is_some())
+            );
+            assert_eq!(
+                executor.linear_precise_dispatches() - split,
+                usize::from(nax && precision == Some(TiledPrecision::Precise))
+            );
+            assert_eq!(
+                executor.linear_by_quant_shape_lhs_conversions() - casts,
+                usize::from(nax && precision == Some(TiledPrecision::Fast))
+            );
+            let mut got = read_f32_buffer(&out, 128 * n)?;
+            assert!(got[rows * n..].iter().all(|&v| v == -99.0));
+            got.truncate(rows * n);
+            Ok(got)
+        };
+        let want = run(None)?;
+        let fast = relative_l2(&run(Some(TiledPrecision::Fast))?, &want);
+        let split = relative_l2(&run(Some(TiledPrecision::Precise))?, &want);
+        eprintln!("linear N={n} relative L2 vs exact: fast={fast:.3e}, precise={split:.3e}");
+        if !nax {
+            assert_eq!((fast, split), (0.0, 0.0), "N={n}, QMV fallback");
+            continue;
+        }
+        assert!(fast < 0.005, "N={n}, fast={fast:.3e}");
+        assert!(split < 3e-5, "N={n}, split={split:.3e}");
+        assert!(
+            split < fast / 50.0,
+            "N={n}, split={split:.3e}, fast={fast:.3e}"
+        );
+    }
+    Ok(())
 }

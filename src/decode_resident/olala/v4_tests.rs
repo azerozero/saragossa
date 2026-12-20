@@ -9,11 +9,11 @@ use serde_json::{json, Value};
 use super::{OlalaFast, OlalaSession, OlalaStateMode, MAX_ROWS};
 use crate::metal_backend::capture_dispatch_paths;
 use crate::olala_ref::tests::v4::{Case, Dump, TestResult};
-use crate::runtime_flags::env_var;
+use crate::runtime_flags::{env_var, TiledPrecision};
 use crate::MemoryGuard;
 
 /// Check the actual binary's fields, including any independently integrated
-/// levers. The production flag parser intentionally ignores unknown names.
+/// levers. The production parser warns and skips unknown names.
 fn validate_levers(list: &str, fast: OlalaFast) -> TestResult {
     let resolved = serde_json::to_value(fast)?;
     let fields = resolved.as_object().ok_or("expected OlalaFast fields")?;
@@ -29,9 +29,18 @@ fn validate_levers(list: &str, fast: OlalaFast) -> TestResult {
         // The legacy bundle also switches on the three decode reductions.
         let bundled = names.contains("reductions")
             && matches!(name.as_str(), "geodesic" | "router" | "experts");
-        // `attention_tiled` is an optional precision: off is `null`, on is its name.
-        let on = value.as_bool().unwrap_or(!value.is_null());
-        if on != (bundled || names.contains(name.as_str())) {
+        let requested = bundled || names.contains(name.as_str());
+        let matches = match name.as_str() {
+            "attention_tiled" => {
+                fast.attention_tiled == requested.then_some(TiledPrecision::Precise)
+            }
+            // Both variants are valid on the pilot. The judge checks the
+            // serialized precision and observed products against the arm.
+            "linear" => fast.linear.is_some() == requested,
+            "grouped_experts" => fast.grouped_experts.is_some() == requested,
+            _ => value.as_bool() == Some(requested),
+        };
+        if !matches {
             return Err(format!("Olala lever override: {list:?} resolved to {fast:?}").into());
         }
     }
@@ -46,7 +55,7 @@ struct Arm {
 
 fn configuration() -> TestResult<Arm> {
     let list = env_var("SARAGOSSA_OLALA_FAST").ok_or("set SARAGOSSA_OLALA_FAST explicitly")?;
-    let fast = OlalaFast::from_flags();
+    let fast = OlalaFast::from_flags(false);
     validate_levers(&list, fast)?;
     let chunk = env_var("SARAGOSSA_OLALA_PREFILL_CHUNK")
         .map(|s| s.parse::<usize>())
@@ -58,30 +67,49 @@ fn configuration() -> TestResult<Arm> {
     Ok(Arm { list, fast, chunk })
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
-struct Dispatches {
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub(super) struct Dispatches {
     linear_nax: usize,
+    linear_precise: usize,
     tiled_scan: usize,
     grouped_products: usize,
+    grouped_precise: usize,
+    tiled_attention_steel: usize,
+    tiled_attention_nax: usize,
 }
 
 impl Dispatches {
-    fn snapshot(session: &OlalaSession) -> Self {
+    pub(super) fn snapshot(session: &OlalaSession) -> Self {
         let blocks = &session.blocks;
-        // The linear counter is thread-local across all three executors.
+        // A single prompt can use both backends when the KV ring wraps.
+        let (tiled_attention_steel, tiled_attention_nax) = blocks
+            .v
+            .kernels
+            .tiled
+            .as_ref()
+            .map_or((0, 0), |op| op.dispatches());
+        // The linear counter is thread-local to the shared executor.
         // The optional tiled and grouped kernels own their session counters.
         Self {
             linear_nax: blocks.v.executor.linear_by_quant_shape_dispatches(),
+            linear_precise: blocks.v.executor.linear_precise_dispatches(),
             tiled_scan: blocks.m.tiled_dispatches,
             grouped_products: blocks.moe.grouped_products.get(),
+            grouped_precise: blocks.moe.grouped_precise.get(),
+            tiled_attention_steel,
+            tiled_attention_nax,
         }
     }
 
-    fn since(self, before: Self) -> Self {
+    pub(super) fn since(self, before: Self) -> Self {
         Self {
             linear_nax: self.linear_nax - before.linear_nax,
+            linear_precise: self.linear_precise - before.linear_precise,
             tiled_scan: self.tiled_scan - before.tiled_scan,
             grouped_products: self.grouped_products - before.grouped_products,
+            grouped_precise: self.grouped_precise - before.grouped_precise,
+            tiled_attention_steel: self.tiled_attention_steel - before.tiled_attention_steel,
+            tiled_attention_nax: self.tiled_attention_nax - before.tiled_attention_nax,
         }
     }
 }
@@ -168,22 +196,187 @@ fn olala_v4_teacher_forced_logits() -> TestResult {
 #[ignore = "preflight SARAGOSSA_OLALA_FAST on the replay binary without opening a device"]
 fn olala_v4_check_levers() -> TestResult {
     let arm = configuration()?;
-    eprintln!("resolved={:?} chunk={}", arm.fast, arm.chunk);
+    println!(
+        "olala_v4_config={}",
+        json!({
+            "resolved": arm.fast, "chunk": arm.chunk,
+            "quant": crate::runtime_flags::olala_quant_bits().unwrap_or(0),
+        })
+    );
+    Ok(())
+}
+
+const X: &str =
+    "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled";
+
+/// Exercise the production reader in fresh processes so each OnceLock sees
+/// only one configuration. No checkpoint or Metal device is needed.
+#[test]
+fn olala_xp_defaults_and_exact_overrides() -> TestResult {
+    const CHILD: &str = "SARAGOSSA_TEST_XP_CASE";
+    if let Ok(case) = std::env::var(CHILD) {
+        if case == "profile" {
+            assert!(crate::runtime_flags::Resolved::resolve(Some("exact"), &[])?.install());
+        }
+        let dense = OlalaFast::from_flags(false);
+        let packed = OlalaFast::from_flags(true);
+        match case.as_str() {
+            "unset" => {
+                validate_levers(X, dense)?;
+                assert_eq!(dense, OlalaFast::DEFAULT);
+                assert_eq!(
+                    serde_json::to_value(dense)?,
+                    serde_json::to_value(OlalaFast::XP)?
+                );
+                assert_eq!(packed, OlalaFast::BASELINE);
+                assert!(packed.affine_kernels());
+            }
+            "xp" => assert_eq!(dense, OlalaFast::XP),
+            "fused" => {
+                assert_eq!(
+                    dense,
+                    OlalaFast {
+                        moe_decode: true,
+                        ..OlalaFast::XP
+                    }
+                );
+            }
+            "linear-switch" | "linear-list" => {
+                assert_eq!(dense.linear, Some(TiledPrecision::Precise));
+                assert_eq!(packed.linear, Some(TiledPrecision::Fast));
+                assert!(packed.affine_kernels());
+            }
+            "precision" => {
+                assert_eq!(
+                    dense,
+                    OlalaFast {
+                        linear: Some(TiledPrecision::Fast),
+                        default_scan: true,
+                        default_attention_tiled: true,
+                        ..OlalaFast::XP
+                    }
+                );
+            }
+            "empty" | "profile" | "exact" => {
+                assert_eq!(dense, OlalaFast::EXACT);
+                assert_eq!(packed, OlalaFast::EXACT);
+            }
+            _ => return Err(format!("unknown case {case}").into()),
+        }
+        return Ok(());
+    }
+
+    for case in [
+        "unset",
+        "xp",
+        "empty",
+        "profile",
+        "exact",
+        "fused",
+        "precision",
+        "linear-switch",
+        "linear-list",
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"SARAGOSSA_OLALA_")
+                || key.as_encoded_bytes().starts_with(b"RETI_OLALA_")
+            {
+                child.env_remove(key);
+            }
+        }
+        child.env(CHILD, case);
+        if case == "empty" {
+            child.env("SARAGOSSA_OLALA_FAST", "");
+        } else if case == "xp" {
+            child.env("SARAGOSSA_OLALA_FAST", X);
+        } else if case == "linear-switch" {
+            child.env("SARAGOSSA_OLALA_FAST_LINEAR", "1");
+        } else if case == "linear-list" {
+            child.env("SARAGOSSA_OLALA_FAST", "weights,reorg,linear");
+        } else if case == "precision" {
+            child
+                .env("SARAGOSSA_OLALA_FAST_LINEAR", "fast")
+                .env("SARAGOSSA_OLALA_FAST_ATTENTION", "0");
+        } else if case != "unset" {
+            child.env("SARAGOSSA_OLALA_FAST", format!("{X},moe_decode"));
+        }
+        if case == "exact" {
+            child
+                .env("SARAGOSSA_OLALA_EXACT", "1")
+                .env("SARAGOSSA_OLALA_FAST_LINEAR", "fast");
+        }
+        let output = child
+            .args([
+                "--exact",
+                "decode_resident::olala::v4_tests::olala_xp_defaults_and_exact_overrides",
+            ])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{case}: {stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
+    let base = X
+        .strip_suffix(",attention_tiled")
+        .ok_or("missing tiled lever")?;
+    let untiled = OlalaFast::EXACT.resolve(false, Some(base), OlalaFast::EXACT);
+    validate_levers(base, untiled)?;
+    assert!(serde_json::to_value(untiled)?["attention_tiled"].is_null());
+
+    let candidate = OlalaFast::EXACT.resolve(false, Some(X), OlalaFast::EXACT);
+    validate_levers(X, candidate)?;
+    assert_eq!(candidate, OlalaFast::XP);
+    assert_eq!(
+        candidate,
+        OlalaFast {
+            reductions: false,
+            ..OlalaFast::ALL
+        }
+    );
+    let resolved = serde_json::to_value(candidate)?;
+    for lever in ["linear", "grouped_experts", "attention_tiled"] {
+        assert_eq!(resolved[lever], "precise");
+    }
+    let fast = OlalaFast {
+        attention_tiled: Some(TiledPrecision::Fast),
+        ..candidate
+    };
+    assert!(validate_levers(X, fast).is_err());
+    assert!(validate_levers(X, untiled).is_err());
+    assert!(validate_levers(base, candidate).is_err());
+    assert!(validate_levers(X, OlalaFast::ALL).is_err());
     Ok(())
 }
 
 #[test]
 fn v4_refuses_unknown_or_overridden_levers() -> TestResult {
-    validate_levers("weights,reorg", OlalaFast::DEFAULT)?;
+    validate_levers("weights,reorg", OlalaFast::BASELINE)?;
     validate_levers("", OlalaFast::EXACT)?;
+    let list = format!("{X},moe_decode");
+    let fused = OlalaFast::EXACT.resolve(false, Some(&list), OlalaFast::EXACT);
+    validate_levers(&list, fused)?;
+    assert!(validate_levers(X, fused).is_err());
+    assert!(validate_levers(&list, OlalaFast::XP).is_err());
+    assert!(serde_json::to_value(OlalaFast::XP)?
+        .get("moe_decode")
+        .is_none());
     for list in [
+        "weights,reorg,moe_decod",
         "weights,reorg,future",
         "weights,weights,reorg",
         "weights,reorg,",
         "weights",
         "",
     ] {
-        assert!(validate_levers(list, OlalaFast::DEFAULT).is_err());
+        assert!(validate_levers(list, OlalaFast::BASELINE).is_err());
     }
     assert!(validate_levers("weights,reorg", OlalaFast::EXACT).is_err());
     Ok(())
@@ -197,20 +390,29 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
     let mut seen = Vec::new();
     let mut counts = Dispatches {
         linear_nax: 17,
+        linear_precise: 8,
         tiled_scan: 3,
         grouped_products: 6,
+        grouped_precise: 4,
+        tiled_attention_steel: 5,
+        tiled_attention_nax: 11,
     };
     let arm = Arm {
-        list: "weights,reorg".into(),
-        fast: OlalaFast::DEFAULT,
+        list: X.into(),
+        fast: OlalaFast::XP,
         chunk: 256,
     };
+    validate_levers(X, arm.fast)?;
     let meta = replay(&case, &mut dump, &arm, counts, |ids| {
         seen.extend_from_slice(ids);
-        counts.linear_nax += ids.len();
         if ids.len() > 1 {
+            counts.linear_nax += ids.len();
+            counts.linear_precise += ids.len();
+            counts.grouped_precise += 2;
             counts.tiled_scan += 1;
             counts.grouped_products += 2;
+            counts.tiled_attention_steel += 2;
+            counts.tiled_attention_nax += 5;
         }
         Ok(Step {
             position: seen.len(),
@@ -220,15 +422,23 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
         })
     })?;
     assert_eq!(seen, [1, 0, 1, 1]);
-    assert_eq!(meta["fast"], "weights,reorg");
+    assert_eq!(meta["fast"], X);
+    assert_eq!(meta["resolved"]["attention_tiled"], "precise");
     assert_eq!(meta["resolved"]["reductions"], false);
+    assert_eq!(meta["resolved"]["linear"], "precise");
+    assert_eq!(meta["resolved"]["grouped_experts"], "precise");
     assert_eq!(
         meta["dispatches"],
-        json!({"linear_nax":4,"tiled_scan":1,"grouped_products":2})
+        json!({"linear_nax":2,"linear_precise":2,"tiled_scan":1,"grouped_products":2,"grouped_precise":2,
+               "tiled_attention_steel":2,"tiled_attention_nax":5})
     );
     assert_eq!(meta["prefill_dispatches"]["linear_nax"], 2);
-    assert_eq!(meta["decode_dispatches"]["linear_nax"], 2);
+    assert_eq!(meta["decode_dispatches"]["linear_nax"], 0);
     assert_eq!(meta["decode_dispatches"]["grouped_products"], 0);
+    for name in ["tiled_attention_steel", "tiled_attention_nax"] {
+        assert_eq!(meta["prefill_dispatches"][name], meta["dispatches"][name]);
+        assert_eq!(meta["decode_dispatches"][name], 0);
+    }
     assert_eq!(meta["projection_paths"]["projection"], 3);
     dump.finish(meta)?;
     let data = std::fs::read(tmp.path().join("metal-tf-logits.f32"))?;

@@ -157,12 +157,7 @@ impl TiledAttention {
                 byte_len::<u16>(cells)?,
             )
         } else {
-            (
-                &self.steel,
-                STEEL_SINK_ATTN_D128_BQ,
-                STEEL_SINK_ATTN_D128_BK,
-                0,
-            )
+            (&self.steel, STEEL_ONLINE_BQ, STEEL_ONLINE_BK, 0)
         };
         let params = steel_attn_layout(
             [rows, span.kv_rows],

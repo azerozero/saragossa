@@ -1,4 +1,67 @@
-# Olala v4 replay files
+# Olala Xp defaults and v4 replay
+
+## Serving decision
+
+The maintainer chose Xp as the bf16 default for `run` and `serve` on
+2026-12-19. This was a product decision. The sealed v4 primary analysis
+confirmed non-inferiority. Mean excess KL for X over E was **−4 × 10⁻⁶**
+against a margin of **1 × 10⁻³** (rounded), with **z = 3.2**.
+
+The per-prompt 2× guards failed in both directions. Each column counts
+prompts exceeding that guard. A prompt can fail both.
+
+| Direction | Mean KL | p99 KL |
+|---|---:|---:|
+| X against E | 7 | 3 |
+| E against X | 5 | 1 |
+
+Under the null, the estimated probability of at least one guard failure
+was about 99.99%. Diagnostics identified no faulty lever. The guard
+failures stand and the full v4 criteria remain unmet. V5 was not run.
+It would have required an estimated 8.6 GPU days. Long-chat coverage
+was 19/44.
+
+## Select the kernel path
+
+With the Olala flags unset, bf16 sessions use the list stored in `xp` below.
+Set `model` to the Olala checkpoint directory before running the example.
+Projection GEMM, grouped expert GEMM and tiled attention use `precise`.
+The legacy `reductions` bundle and `moe_decode` remain off.
+
+If the default tiled scan cannot initialize, prefill uses the E scan.
+If default tiled attention cannot initialize, prefill uses the same online
+attention as decode. The engine warns once per affected lever. Requesting
+that lever explicitly by list or switch makes the error fatal.
+
+```sh
+xp=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled
+# Opt into fused single-token MoE decode on top of Xp.
+SARAGOSSA_OLALA_FAST="$xp,moe_decode" saragossa run "$model"
+```
+
+- For the exact kernel oracle, use `--profile exact` on `run` or `serve`,
+  or set `SARAGOSSA_OLALA_EXACT=1`. The preset sets
+  `acceleration.olala_exact=true`. For that key, `--set` wins over the
+  environment, which wins over the preset. When true it overrides the
+  list and all individual switches. The upstream cache rounding policy
+  and checkpoint quantization are separate from this kernel choice.
+- `SARAGOSSA_OLALA_FAST` **replaces** the entire list. An explicitly
+  empty value (`SARAGOSSA_OLALA_FAST=''`) selects the oracle when all
+  individual switches are unset.
+  `SARAGOSSA_OLALA_FAST=weights,reorg` selects E, the previous default.
+  Packed u4/u8 checkpoints retain E by default because their expert
+  kernels require exact-order reductions.
+- Individual `SARAGOSSA_OLALA_FAST_*` switches add to the selected list.
+  `ATTENTION`, `GEODESIC`, `ROUTER`, `EXPERTS` and `SCAN` are booleans.
+  `LINEAR`, `GROUPED_EXPERTS` and `ATTENTION_TILED` accept `fast` or
+  `precise` and override precision. A true switch selects `precise`.
+  On packed u4/u8 checkpoints, `linear` always selects the `fast` path
+  because split projections require bf16 weights.
+  False or empty switches leave the list unchanged. To remove a lever,
+  set the full list without it and unset its switch. Restart the process
+  after changing these settings.
+
+## Replay files
 
 One invocation per case, as in the Qwen4 teacher-forcing harness. Export
 `seq.ids` as decimal IDs separated by commas. Hash the canonical ASCII
@@ -13,9 +76,66 @@ with a JSON sidecar named by appending `.json`. Required keys are
 `ids_sha256`, `ids_len`, `rows`, `vocab`, `sha256` (raw logits),
 `compute_dtype` (`f32`) and `source`. For T set `source` to `pytorch`,
 `revision` to `94836be2ae9bfd5c7c7e7f68f481c9f14f2ee6ea`, `tf32` to
-false and `prefill_tokens` to the actual first call length (2 through
-min(P, 4096)). Only this first call can contain multiple tokens. Feed
-the rest through the cache one at a time, including unscored prompt tokens.
+false and `prefill_tokens` to P. Require P ≥ 2 and P+R−1 ≤ 32,768.
+Start with an empty cache and consume the entire prompt in one forward.
+Save the returned cache for the R−1 single-token calls, even past EOS.
+
+## PyTorch prefill
+
+The manifest field `prefill` is the plain eager cutoff, fixed at 4,096.
+The protocol, calibration plan and long PyTorch sidecars also pin
+`torch_prefill` to
+`{"mode":"full","plain_through":4096,"query_block":512,"decode":1}`.
+Short prompts retain the original eager code and sidecar fields. The
+compatibility check for two retired prefill schedules covers only short
+pilots with unchanged unrelated scripts. It cannot carry an earlier
+downstream protocol into a new pilot.
+
+Above 4,096 tokens, the exporter replaces only the pinned module's
+`eager_attention_forward` during prefill. The V mixer still projects and
+shifts K/V, scales queries by position, updates the cache once and casts
+Q/K/V to bf16 even for f32 T. Each block uses 512 absolute query rows and
+all keys. The window covers the entire context, so mask j > i before the
+f32 softmax. Keep the upstream scale, tanh softcap, f32 value product and
+output cast. Overlap the last block and copy only new rows to avoid a
+one-row product at 31,745. This keeps the softmax reduction width fixed.
+The arithmetic cost remains quadratic.
+
+At 32,768 tokens a 48-head f32 score tensor takes 3 GiB per block
+(192 GiB unblocked), with up to three live during softcap. The boolean
+mask takes 16 MiB and expanded K/V take 1.5 GiB together. These figures
+exclude weights, cache and other activations. The pinned M/V stack has
+no indexer and builds no other prompt-wide square mask. The PyTorch
+Mamba-3 scan already bounds its pairwise tensors to 64 × 64 positions.
+Its expanded Q and K are linear in length, 3 GiB each at 32k. One prompt
+forms one segment. The scan exports the final angle, SSM, rotated K and
+raw V. A cached one-token call reads and replaces all four. A second
+multi-token call would start that scan from zero.
+
+### Why the cached tail was retired
+
+The 256-token hybrid stepped every Mamba mixer once per token. The code
+uses absolute positions, shifts the raw previous K/V across calls and
+offsets causal rows by the cached key count. No reset or mask offset error
+was apparent. Batching changed the shapes of dense, router and per-expert
+products and the width of attention reductions. Small rounding changes
+can cross bf16 rounding boundaries or change the top-six experts. The
+observed KL reached 4.87e−4 and the largest logit difference reached
+0.344 at 4,608 tokens. The aggregate measurements cannot identify the
+first diverging layer. A full scan also groups Mamba reductions and
+accumulates rotary angles differently from repeated decode steps.
+
+Use the development probe in [CALIBRATION.md](../../scripts/olala_v4/CALIBRATION.md)
+to isolate attention blocking from the change in call boundaries.
+
+On four CPU threads, a synthetic attention check used bf16 Q/K/V with
+48 query heads, 12 KV heads and width 128. At 6,144 tokens all output
+bits matched the pinned eager function (2.84 s blocked, 3.92 s eager).
+At 32,768 tokens a fresh process ran one blocked attention call in 74.13 s
+with peak RSS of 12.74 GiB. These measurements cover random tensors in a
+single attention call. Full-model KL, time and memory require the probe.
+
+## Replay and qualification
 
 Set `SARAGOSSA_OLALA_DIR` to the checkpoint, `SARAGOSSA_OLALA_DIAG_IDS`
 to seq.ids, `SARAGOSSA_OLALA_DIAG_ROWS` to R and `SARAGOSSA_OLALA_DIAG_OUT`
@@ -34,13 +154,236 @@ These checks do not calibrate the paired v4 judge.
 
 The ignored test `olala_v4_teacher_forced_logits` takes the whole prompt
 in one session call. Its sidecar adds `source` ("saragossa"), `fast`
-(comma-separated `SARAGOSSA_OLALA_FAST`), `resolved` (boolean fields),
-`chunk` (256 by default), `state_mode` ("upstream"), `quant` (0) and
-`dispatches` (integer counts `linear_nax`, `tiled_scan`, `grouped_products`).
-The counts are deltas on the ordinary logits path. `prefill_dispatches`
-and `decode_dispatches` split them by phase. `projection_paths` counts
-the actual kernel and shape selections, including fallbacks. Run
-`olala_v4_check_levers` with `--ignored` for a device-free preflight.
-Use one process per lever set. E is `weights,reorg`. X adds
-`linear,attention,geodesic,router,experts,scan,grouped_experts` and leaves
-`reductions` off. A binary missing any requested lever fails before replay.
+(comma-separated `SARAGOSSA_OLALA_FAST`), `resolved`, `chunk` (256 by default),
+`state_mode` ("upstream"), `quant` (0) and `dispatches`.
+
+## Registered arms
+
+All splits use upstream state, 256-token chunks, unquantized weights and
+`reductions` off. E keeps the previous default `weights,reorg`. X is the
+pilot's Xp and adds
+`linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`.
+The three precision fields in `resolved` are `null` for E and `"precise"`
+for X. The other fields are booleans.
+
+Xp has no pinned digest yet.
+One digest per chunk size will be pinned after the GPU run.
+
+Both GEMMs in Xp use split bf16 activations. A true switch or a lever
+list entry selects that same precision. Explicit `fast` selects a
+single plane. At 4096 tokens the two precise GEMMs together reduced
+measured prefill throughput from 3030 to 2748 tok/s (about 9%).
+
+`build_v4.py` runs `olala_v4_check_levers --ignored --nocapture` in a fresh
+process per arm without opening a device. It checks the resolved precision,
+chunk and quantization and records the actual script, replay and server
+SHA-256 hashes. Apart from the short-pilot exception above, build a fresh
+pilot and rerun E and X after changing any of these files. Earlier
+manifests can still be supplied to `--exclude`.
+The pilot labels Xp, X1p and X2p are development-only. Sealed manifests
+use X for the Xp configuration. All launches
+discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
+
+## Single-token MoE experiment
+
+Append `,moe_decode` to the `SARAGOSSA_OLALA_FAST` list for a local
+comparison. Neither registered arm includes it. `SARAGOSSA_OLALA_EXACT=1`
+overrides the list. Multi-token prompts keep their original kernels even
+when the last chunk contains one token.
+
+On eligible dense layers the first dispatch rotates the mixer residual and
+computes the latent projection and compensated gate logits. The second
+selects the experts and accumulates routed and shared ReLU² slices with
+f32 atomics. The third projects back to hidden width and rotates the final
+residual. Atomic addition order can vary between runs. Check route IDs,
+relative L2 and repeatability before drawing conclusions from throughput.
+Packed experts and unsupported shapes retain the existing path. The
+throughput test checks that every requested layer used the fusion.
+
+## Local NAX checks
+
+Run these synthetic tests from the checkout root on a NAX-capable Mac.
+The macOS 15 job exercises the grouping plan and fallback. Both precise
+products need a local run. Keep the two linear relative L2 lines (N = 64
+and 68) and the grouped relative L2 line with the PR results.
+
+```sh
+nax_tests() {
+  test "$#" -gt 0 || return 2
+  rtk proxy python3 -I -B tools/gpulock.py run --owner quality --prio 25 -- \
+    nice -n 10 env CARGO_BUILD_JOBS=2 SARAGOSSA_RUST_GPU_TIMESTAMPS=0 \
+    SARAGOSSA_RUST_PREFILL_LINEAR_NAX=1 SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1 \
+    SARAGOSSA_RUST_PREFIX_ALIGN=64 \
+    cargo test --locked --release --all-features --lib -- \
+    --exact --include-ignored --nocapture --test-threads=1 "$@"
+}
+
+nax_tests \
+  decode_resident::olala::tests::olala_linear_precision_synthetic \
+  decode_resident::olala::moe::tests::olala_grouped_experts_synthetic
+
+nax_tests \
+  decode_resident::olala::mamba::scan_tests::olala_mamba_tiled_scan_synthetic \
+  decode_resident::olala::session_tests::olala_session_reorg_matches_bits_synthetic \
+  metal_backend::tests::attention_online::tiled_attention_ring_window_and_softcap_synthetic
+```
+
+Check the shared linear-attention backend separately. The Qwen prefill
+oracle must print maximum gaps for both hv32 and hv48. The alignment test
+must run without a skip message. MTP verification exercises the sequential
+capture, replay and tree paths.
+
+```sh
+nax_tests \
+  metal_backend::tests::gated_delta_nax_matches_naive_oracle \
+  metal_backend::tests::gated_delta_nax_unsupported_shape_or_pipeline_falls_back \
+  metal_backend::prefill::tests::prefill_resident_aligned_prefix_matches_cold_nax_linear \
+  metal_backend::tests::linear_attn_gated_delta_dk128_tg4_matches_scalar_threadgroups \
+  metal_backend::tests::linear_attn_gated_delta_seq_dk128_matches_step_loop \
+  metal_backend::tests::linear_attn_gated_delta_seq_capture_dk128_matches_step_loop_states \
+  metal_backend::tests::linear_attn_tree_kernels_match_chain_per_path \
+  metal_backend::tests::rows_exact_linear_block \
+  metal_backend::tests::rows_exact_linear_stages \
+  decoder::tests::mtp_fixed_depths_match_ar_synthetic
+```
+
+## Development before sealing
+
+Freeze `reasoning_effort="medium"`, greedy temperature zero, seed zero,
+non-streaming output and a **1,024-token** completion budget. The manifest
+and per-task request digest record the explicit effort. On the wire omit
+`chat_template_kwargs` because this version of serve rejects explicit
+`medium` and renders medium with an open analysis channel by default.
+The server hash and a request-to-template test pin this behaviour.
+Disabling reasoning led to repeated answers and self-corrections in the
+final channel. Read only the parsed final content and structured calls.
+Never parse or save `reasoning_content`.
+
+A fixed developer instruction specifies the non-tool answer format.
+Arithmetic and code require the exact decimal string. Extraction requires
+the exact eight-character hexadecimal value. Strip outer whitespace only,
+require a normal stop and reject any calls. Tools require one `reserve`
+call, matching typed arguments, no visible text and a `tool_calls` finish.
+Truncation always fails, even for an otherwise exact answer. With the pinned tokenizer, the longest expected
+replies in the 200-task pilot took 10, 7, 13 and 58 tokens respectively,
+including channel framing, formatted tool XML and end of turn.
+The medium arithmetic probe used about 120 completion tokens. A budget of
+1,024 allows over eight times that example and leaves room for longer code
+traces and tool syntax. This is a proposed allowance, not a measured p99.
+Inspect `by_kind` for each arm before sealing. Check correct counts,
+finish histograms, length rates and mean, nearest-rank p50/p95/p99 and
+maximum of `usage.completion_tokens` (analysis plus answer). A p99 at
+the cap is censored. With 50 cases per kind the empirical p99 is the
+maximum. Revisit the budget on development data if the tail is censored.
+At 90 decode tokens/s, 3,200 tasks × two arms take 2 h 22 min at a mean
+of 120 tokens, 5 h 03 min at 256, or 20 h 14 min at the cap. Add server
+startup, prefill and request overhead. Use the measured pilot means for
+the operational estimate.
+Changing request options or the developer instruction preserves exclusions
+by the underlying user task.
+
+Use a fresh pilot manifest and downstream directory. Usually export T,
+replay E and X, judge with the frozen calibration and run the
+[long development run](../../scripts/olala_v4/CALIBRATION.md#long-context-paired-variance).
+For the immediately preceding protocol only, `power_v4.py --kl-pilot OLD`
+can reuse its short and long KL summaries. It verifies the old protocol
+digest, unchanged numerical scripts, identical binaries, prompts, task
+identities and answers. It records both pilot digests. Only the new
+manifest can supply downstream scores. No shard is relabelled. Retain the
+frozen calibration, including its exclusion manifest.
+
+## Sealed sequential protocol
+
+Run `sequential_v4.py` for sealed inference and judging. It calls the
+unchanged T exporter with an ordered `--case` list, then runs the upstream
+bf16 control, CPU fork control, E and X with that same list. Complete each
+tier and seal its cumulative analysis before starting the next. Within a
+tier sort by descending prompt length, then case name. No partial look,
+row-level look or extra look on restart is allowed.
+
+| Look | New prompt lengths | New prompts | Cumulative prompts at N = 256 |
+|---|---|---:|---:|
+| 1 | 31,745 (last scored prefix 32,768) | 8 | 8 |
+| 2 | 8,192 | 8 | 16 |
+| 3 | 4,096 | 16 | 32 |
+| 4 | 2,048 and shorter | N − 32 | 256 |
+
+Use one difference per prompt, mean KL(T ‖ X) minus mean KL(T ‖ E).
+Each tier is balanced across the eight domain × continuation strata,
+so the pooled mean D equals the equal-stratum mean. Use the frozen
+planning SD σ of paired differences (maximum of the registered floor
+and applicable development estimates). The first look has one observation
+per stratum. A within-stratum bootstrap there would have zero variance.
+Set M = log(1.001), SE = σ/√n, Z = (M − D)/SE and information time t = n/N.
+
+- **Binding futility** ends the run if D − Φ⁻¹(.95) SE > M at an interim.
+  The one-sided lower bound is nominal. Futility spends no efficacy alpha.
+- **Efficacy** uses one-sided α = .05 and the
+  [Lan–DeMets O’Brien–Fleming spending function](https://keaven.github.io/gsd-tech-manual/spendfn.html)
+  A(t) = 2 Φ(−Φ⁻¹(.975)/√t). For each look solve for b such that the
+  null probability of a **first** upper crossing there is A(t) − A(t_prev).
+  Integrate the surviving canonical normal density with 96-point
+  Gauss–Legendre quadrature, correlation √(t_prev/t). Ignore futility
+  during efficacy calibration. For extreme tails (incremental marginal
+  z ≥ 10) use the conservative marginal cut, disabling a crossing when
+  spending underflows. Cross when D + b SE ≤ M. Each report includes
+  the index, tier, information, cumulative and incremental spend, z cuts,
+  observed bounds and decision.
+- The canonical calculation assumes independent Gaussian prompt
+  differences, common drift and the planning variance. Alpha control
+  is model-based. Length order can change the mean or variance. An early
+  efficacy stop describes the observed prefix and never clears the full
+  protocol. For qualification, continue with `--complete-gates` and require
+  the final adjusted upper bound **and** the original full-mix stratified
+  bootstrap upper bound to clear M. Even after an early crossing all
+  subsequent futility rules bind. Only look 4 evaluates absolute KL,
+  decisive flips and per-prompt mean/p99 guards. Only a passing look 4
+  with both controls and the intact report chain unlocks downstream.
+
+Power planning solves for the standardised final drift d giving 80%
+probability of surviving all three lower boundaries and passing the
+final adjusted z cut under the same Gaussian model. The primary inflation
+is [d/(Φ⁻¹(.95) + Φ⁻¹(.80))]². Recompute information times and inflation
+at the rounded N until the design fits. This targets the sequential
+primary statistic. The additional bootstrap safeguard and other gates can
+reduce the probability of overall qualification. Absolute KL and downstream
+retain their fixed-look sizing. For σ = .005 and expected D = .0002 the
+inflation is about 1.054, giving 255 primary prompts instead of 242 and
+256 after balancing, provided the absolute gate fits. At discordance .05
+and zero expected loss the downstream design remains 3,200 tasks.
+
+From `scripts/olala_v4`, under the campaign lock, run the following after
+freezing the powered corpus `$C`. Keep the output directory outside the
+checkout. At N = 256 the five raw logit streams require about 113 GiB.
+
+```sh
+python -I -B sequential_v4.py "$C" "$R" "$OUT" --lib "$CPU_BUILD/bin"
+python -I -B downstream_v4.py "$C" "$SERVE" "$OUT/downstream" --kl "$OUT/look-4.json"
+```
+
+Run downstream only on status 0. Status 1 denotes futility, a failed final
+gate or an execution error. Check the last sealed report and stderr.
+Status 2 with an efficacy report pauses before the next tier. Repeat the
+first command with `--complete-gates` to qualify the full corpus. On
+interruption repeat the same command. Completed reports are immutable,
+unfinished tiers verify existing shards, and the final judge checks the
+earlier prompt hashes and paired means. A standalone `judge_v4.py`
+report cannot authorise sealed downstream.
+
+## Dispatch checks
+
+The judge checks all seven counters in `dispatches`, `prefill_dispatches`
+and `decode_dispatches`. E and every decode have zero accelerated dispatches.
+For each chunk of X prefill the expected counts are
+
+| Counter | 1 row | 2–31 rows | 32–256 rows |
+|---|---:|---:|---:|
+| `linear_nax` and `linear_precise`, each | 0 | 0 | 216 |
+| `grouped_products` and `grouped_precise`, each | 0 | 72 | 72 |
+| `tiled_scan` | 0 | 29 | 29 |
+| `tiled_attention_nax` | 0 | 7 | 7 |
+| `tiled_attention_steel` | 0 | 0 | 0 |
+
+The sealed prompts fit the 32768-token KV window. Pilot runs can split
+the seven attention dispatches between Steel and NAX. `projection_paths`
+records kernel and shape selections, including fallbacks.

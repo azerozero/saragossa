@@ -535,8 +535,37 @@ fn olala_channels_map_to_reasoning_content_and_tool_calls() {
     let broken = "<|channel_end|><|channel_start|>tools<|content|><toolcalls><call>";
     let out = ToolOutputParser::olala(true).parse(broken);
     assert!(out.tool_calls.is_empty());
-    assert_eq!(out.content, "<toolcalls><call>");
+    assert!(out.content.is_empty());
     let direct = "<|channel_start|>final<|content|>Rome.<|channel_end|>";
     let out = ToolOutputParser::olala(false).parse(direct);
     assert_eq!((out.reasoning, out.content.as_str()), (None, "Rome."));
+}
+
+#[test]
+fn olala_only_final_is_content_even_across_stream_boundaries() {
+    let raw = concat!(
+        "<|channel_start|>analysis<|content|>private<|channel_end|>stray",
+        "<|channel_start|>other<|content|>hidden<|channel_end|>",
+        "<|channel_start|>final<|content|>42<|channel_end|>more",
+        "<|channel_start|>tools<|content|><toolcalls><call id=\"r\">",
+        "<name>reserve</name><arguments>{}</arguments></call></toolcalls><|channel_end|>",
+        "<|channel_start|>fin"
+    );
+    for cut in 0..=raw.len() {
+        let mut parser = ToolOutputParser::olala(true);
+        let mut events = parser.push(&raw[..cut]);
+        events.extend(parser.push(&raw[cut..]));
+        events.extend(parser.finish());
+        let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
+        for event in events {
+            match event {
+                FlintEvent::Content(s) => content.push_str(&s),
+                FlintEvent::Reasoning(s) => reasoning.push_str(&s),
+                FlintEvent::ToolCall(call) => calls.push(call.function.name),
+            }
+        }
+        assert_eq!(content, "42", "cut {cut}");
+        assert_eq!(reasoning, "private");
+        assert_eq!(calls, ["reserve"]);
+    }
 }

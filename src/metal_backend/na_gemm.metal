@@ -1474,7 +1474,9 @@ kernel void gemm_nax_coop_qb_tiled_gs128(device const bfloat* A [[buffer(0)]],
 // prefix scan emits a tile count then (expert, begin, end) triples into plan.
 // Both products use the same compact row p in H. Only the registers are
 // padded: repeat a valid input row for the tail and suppress its stores.
-template <typename X, typename Y, bool GATHER>
+// Precise keeps ReLU² in the existing f32 H allocation. Split both the
+// gathered latent and the compact hidden row before their respective dots.
+template <typename X, typename Y, bool GATHER, bool PRECISE>
 kernel void gemm_nax_grouped_bf16(
     device const X* input [[buffer(0)]],
     device const bfloat* weights [[buffer(1)]],
@@ -1498,13 +1500,19 @@ kernel void gemm_nax_grouped_bf16(
   }
   metal::vec<float,8> c0 = float(0), c1 = float(0);
   for (uint k = 0; k < K; k += 16u) {
-    metal::vec<bfloat,8> a, b0, b1;
-    for (short i = 0; i < 2; ++i)
-      for (short j = 0; j < 4; ++j)
-        a[i * 4 + j] = bfloat(input[src[i] + k + uint(j)]);
+    metal::vec<bfloat,8> a, residual, b0, b1;
+    for (short i = 0; i < 2; ++i) {
+      for (short j = 0; j < 4; ++j) {
+        float x = float(input[src[i] + k + uint(j)]);
+        bfloat hi = bfloat(x);
+        a[i * 4 + j] = hi;
+        if (PRECISE) { residual[i * 4 + j] = bfloat(x - float(hi)); }
+      }
+    }
     NaxFrag::load_a(b0, B + k, int(K));
     NaxFrag::load_a(b1, B + 16u * K + k, int(K));
     NaxFrag::mma(c0, c1, a, b0, b1);
+    if (PRECISE) { NaxFrag::mma(c0, c1, residual, b0, b1); }
   }
   for (short i = 0; i < 2; ++i) {
     if (begin + uint(sc.y) + uint(i) * 8u >= end) { continue; }
@@ -1522,12 +1530,21 @@ kernel void gemm_nax_grouped_bf16(
   }
 }
 template [[host_name("gemm_nax_grouped_bf16_relu2")]]
-kernel void gemm_nax_grouped_bf16<float, bfloat, true>(
+kernel void gemm_nax_grouped_bf16<float, bfloat, true, false>(
     device const float*, device const bfloat*, device const uint*, device const uint*,
     device bfloat*, constant uint4&, uint2);
 template [[host_name("gemm_nax_grouped_bf16_scatter")]]
-kernel void gemm_nax_grouped_bf16<bfloat, float, false>(
+kernel void gemm_nax_grouped_bf16<bfloat, float, false, false>(
     device const bfloat*, device const bfloat*, device const uint*, device const uint*,
+    device float*, constant uint4&, uint2);
+
+template [[host_name("gemm_nax_grouped_bf16_relu2_precise")]]
+kernel void gemm_nax_grouped_bf16<float, float, true, true>(
+    device const float*, device const bfloat*, device const uint*, device const uint*,
+    device float*, constant uint4&, uint2);
+template [[host_name("gemm_nax_grouped_bf16_scatter_precise")]]
+kernel void gemm_nax_grouped_bf16<float, float, false, true>(
+    device const float*, device const bfloat*, device const uint*, device const uint*,
     device float*, constant uint4&, uint2);
 
 // Port of qmm_t_nax brick 7: grouped GEMM + FUSED GATHER (gate/up). Reads A directly

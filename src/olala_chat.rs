@@ -41,20 +41,10 @@ const CHANNEL_END: &str = "<|channel_end|>";
 pub enum OlalaChannel {
     /// Private reasoning (`analysis`).
     Analysis,
-    /// Visible answer (`final`, and any text outside a channel).
+    /// Visible answer (only the `final` channel).
     Final,
     /// Appels d'outils XML (`tools`).
     Tools,
-}
-
-impl OlalaChannel {
-    fn from_name(name: &str) -> Self {
-        match name.trim() {
-            "analysis" => Self::Analysis,
-            "tools" => Self::Tools,
-            _ => Self::Final,
-        }
-    }
 }
 
 enum Cursor {
@@ -127,22 +117,22 @@ impl OlalaChannels {
                 Cursor::In(_) if marker == CHANNEL_START => Cursor::Header,
                 Cursor::In(_) => Cursor::Between,
                 Cursor::Between => Cursor::Header,
-                Cursor::Header => {
-                    Cursor::In(OlalaChannel::from_name(&std::mem::take(&mut self.name)))
-                }
+                Cursor::Header => match std::mem::take(&mut self.name).trim() {
+                    "analysis" => Cursor::In(OlalaChannel::Analysis),
+                    "tools" => Cursor::In(OlalaChannel::Tools),
+                    "final" => Cursor::In(OlalaChannel::Final),
+                    _ => Cursor::Between,
+                },
             };
         }
     }
 
-    /// Flushes the remainder (partial marker included) into the current channel; a
-    /// channel name left open is rendered as the answer.
+    /// Flush text only inside a recognized channel. An unfinished header is
+    /// framing, even when generation stops at the token limit.
     pub fn finish(&mut self) -> Vec<(OlalaChannel, String)> {
         let mut out = Vec::new();
         let text = std::mem::take(&mut self.pending);
         self.emit(text, &mut out);
-        if matches!(self.cursor, Cursor::Header) && !self.name.is_empty() {
-            out.push((OlalaChannel::Final, std::mem::take(&mut self.name)));
-        }
         out
     }
 
@@ -152,8 +142,14 @@ impl OlalaChannels {
         }
         match self.cursor {
             Cursor::In(channel) => out.push((channel, text)),
-            // Text outside a channel: kept as the answer rather than lost.
-            Cursor::Between if !text.trim().is_empty() => out.push((OlalaChannel::Final, text)),
+            // Warn once across streaming deltas without exposing generated text.
+            #[cfg(debug_assertions)]
+            Cursor::Between if !text.trim().is_empty() => {
+                static DROPPED: std::sync::Once = std::sync::Once::new();
+                DROPPED.call_once(|| {
+                    stderrln!("saragossa: Olala dropped text outside a recognized channel");
+                });
+            }
             Cursor::Between => {}
             Cursor::Header => self.name.push_str(&text),
         }
@@ -436,9 +432,23 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_header_is_kept_as_answer() {
+    fn discarded_text_never_enters_a_recognized_channel() {
+        let mut parser = OlalaChannels::default();
+        assert!(parser.push("<|channel_end|>outside").is_empty());
+        assert!(parser
+            .push("<|channel_start|>other<|content|>private")
+            .is_empty());
+        assert_eq!(
+            parser.push("more<|channel_start|>final<|content|>answer"),
+            [(OlalaChannel::Final, "answer".to_owned())]
+        );
+        assert!(parser.finish().is_empty());
+    }
+
+    #[test]
+    fn unfinished_header_is_not_an_answer() {
         let (reasoning, answer, _) = OlalaChannels::split("r<|channel_end|><|channel_start|>fin");
-        assert_eq!((reasoning.as_str(), answer.as_str()), ("r", "fin"));
+        assert_eq!((reasoning.as_str(), answer.as_str()), ("r", ""));
     }
 
     fn by_channel(parts: &[(OlalaChannel, String)]) -> (String, String) {

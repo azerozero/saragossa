@@ -4,6 +4,7 @@
 //! Each projection takes one dispatch and shares the same slot permutation.
 
 use super::*;
+use crate::runtime_flags::TiledPrecision;
 
 /// N columns (and K step) of a tile of the tiled grouped kernels.
 const COOP_TILED_BN: usize = 64;
@@ -97,10 +98,39 @@ fn check_coop_tiled_shape(bits: usize, max_m: usize, n: usize, k: usize) -> Resu
 }
 
 impl MetalExecutor {
+    #[cfg(test)]
+    pub(crate) fn grouped_relu2_cached_for_test(&self) -> [bool; 2] {
+        [
+            self.na_grouped_relu2.get().is_some(),
+            self.na_grouped_relu2_precise.get().is_some(),
+        ]
+    }
+
     /// Both halves must be available before the caller can switch from
-    /// slot-major f32 to expert-major bf16 hidden rows.
-    pub(crate) fn grouped_relu2_pipelines(&self) -> Option<&[ComputePipelineState; 2]> {
-        self.na_grouped_relu2.as_ref()
+    /// slot-major to expert-major hidden rows of the selected width.
+    pub(crate) fn grouped_relu2_pipelines(
+        &self,
+        precision: TiledPrecision,
+    ) -> Option<&[ComputePipelineState; 2]> {
+        let (cache, gather, scatter) = match precision {
+            TiledPrecision::Fast => (
+                &self.na_grouped_relu2,
+                "gemm_nax_grouped_bf16_relu2",
+                "gemm_nax_grouped_bf16_scatter",
+            ),
+            TiledPrecision::Precise => (
+                &self.na_grouped_relu2_precise,
+                "gemm_nax_grouped_bf16_relu2_precise",
+                "gemm_nax_grouped_bf16_scatter_precise",
+            ),
+        };
+        cache
+            .get_or_init(|| {
+                let compile =
+                    |name| pipelines::na_pipeline(&self.device, self.na_library.as_ref(), name);
+                Some([compile(gather)?, compile(scatter)?])
+            })
+            .as_ref()
     }
 
     /// Grouped GEMM + fused GATHER (gate/up): reads f32 `input[token]` via `perm`, no a_padded.

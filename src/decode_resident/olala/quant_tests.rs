@@ -177,13 +177,8 @@ fn olala_linear_ragged_tiles_synthetic() -> crate::Result<()> {
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
             let before = executor.linear_by_quant_shape_dispatches();
-            super::Projections::new(&executor, rows, 64, true)?.encode(
-                guard.encoder(),
-                &input,
-                k,
-                &weight,
-                &out,
-            )?;
+            super::Projections::new(&executor, rows, 64, Some(super::TiledPrecision::Fast))?
+                .encode(guard.encoder(), &input, k, &weight, &out)?;
             guard.end();
             commit_and_wait(cb)?;
             let gemm = bits == 16 || (bits == 8 && n == 1536 && qmm_na_fused_tiled_enabled());
@@ -394,7 +389,7 @@ fn olala_quantized_session_matches_dequantized_exact_real() {
             .map(|ids| gpu.logits(ids).expect("invariant: logits"))
             .collect()
     };
-    let (exact, quant) = (play(OlalaFast::EXACT), play(OlalaFast::DEFAULT));
+    let (exact, quant) = (play(OlalaFast::EXACT), play(OlalaFast::BASELINE));
     let mut kls = Vec::new();
     let mut failures = Vec::new();
     for (call, (e, q)) in exact.iter().zip(&quant).enumerate() {

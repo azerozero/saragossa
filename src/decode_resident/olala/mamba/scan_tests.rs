@@ -16,13 +16,26 @@ fn layout(hidden: usize) -> Result<Layout> {
 }
 
 #[test]
+fn tiled_scan_requires_four_simd_groups() -> Result<()> {
+    check_tiled_pipeline(32, 128)?;
+    check_tiled_pipeline(32, 1024)?;
+    for (width, limit) in [(16, 128), (64, 256), (32, 127)] {
+        assert!(matches!(
+            check_tiled_pipeline(width, limit),
+            Err(InferError::Metal(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn olala_tiled_scan_routing() -> Result<()> {
     let lay = layout(1536)?;
     assert_eq!([lay.dyn_off, lay.stride, lay.inner()], [6288, 7344, 3072]);
-    for mode in [OlalaFast::EXACT, OlalaFast::DEFAULT, OlalaFast::REDUCTIONS] {
+    for mode in [OlalaFast::EXACT, OlalaFast::BASELINE, OlalaFast::REDUCTIONS] {
         assert!(!lay.tiled_scan(mode, 256));
     }
-    for mode in [OlalaFast::DEFAULT_SCAN, OlalaFast::ALL] {
+    for mode in [OlalaFast::BASELINE_SCAN, OlalaFast::XP, OlalaFast::ALL] {
         assert!(!lay.tiled_scan(mode, 1));
         for rows in [2, 3, 4, 5, 255, 256, 257] {
             assert!(lay.tiled_scan(mode, rows));
@@ -209,7 +222,7 @@ fn olala_mamba_tiled_scan_synthetic() -> Result<()> {
     let lay = layout(64)?;
     let input = DeterministicF32::new(0x517e).fill(rows * lay.hidden, -1.0, 1.0);
     let mut exact = synthetic_layer(lay, rows, OlalaFast::EXACT)?;
-    let mut tiled = synthetic_layer(lay, rows, OlalaFast::DEFAULT_SCAN)?;
+    let mut tiled = synthetic_layer(lay, rows, OlalaFast::BASELINE_SCAN)?;
     let want = run(&mut exact, &input)?;
     let final_state = exact.snapshot()?;
     let whole = run(&mut tiled, &input)?;
