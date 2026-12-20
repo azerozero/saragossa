@@ -274,29 +274,45 @@ pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
 /// Under `SARAGOSSA_RUST_DECODE_PROFILE`, counts the command buffer and times the
 /// wait. Outside profiling: strictly the old behavior (commit+wait+ensure).
 pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Result<()> {
+    commit_and_wait_measured::<false>(command_buffer).map(|_| ())
+}
+
+/// Optionally isolate the blocking wait from submission and duty pacing.
+#[inline]
+pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
+    command_buffer: &metal::CommandBufferRef,
+) -> Result<std::time::Duration> {
     use std::sync::atomic::Ordering::Relaxed;
+    let wait = || {
+        let started = MEASURE.then(std::time::Instant::now);
+        command_buffer.wait_until_completed();
+        started.map_or(std::time::Duration::ZERO, |start| start.elapsed())
+    };
     if commit_components_enabled() {
         let label = COMMIT_LABEL.with(std::cell::Cell::get);
         let started = std::time::Instant::now();
         crate::thermal_guard::commit(command_buffer)?;
-        command_buffer.wait_until_completed();
+        let elapsed = wait();
         record_commit_component(label, started.elapsed().as_secs_f64());
         duty_pause(command_buffer);
-        return ensure_completed(command_buffer.status());
+        ensure_completed(command_buffer.status())?;
+        return Ok(elapsed);
     }
-    if decode_profile_enabled() {
+    let elapsed = if decode_profile_enabled() {
         DECODE_PROFILE_CB.fetch_add(1, Relaxed);
         let started = std::time::Instant::now();
         crate::thermal_guard::commit(command_buffer)?;
-        command_buffer.wait_until_completed();
+        let elapsed = wait();
         DECODE_PROFILE_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         DECODE_PROFILE_GPU_NS.fetch_add(command_buffer_gpu_ns(command_buffer), Relaxed);
+        elapsed
     } else {
         crate::thermal_guard::commit(command_buffer)?;
-        command_buffer.wait_until_completed();
-    }
+        wait()
+    };
     duty_pause(command_buffer);
-    ensure_completed(command_buffer.status())
+    ensure_completed(command_buffer.status())?;
+    Ok(elapsed)
 }
 
 // The callback may panic: drain the GPU before the caller releases its leases.
@@ -313,6 +329,15 @@ pub(crate) fn commit_and_wait_with(
     command_buffer: &metal::CommandBufferRef,
     work: &mut dyn FnMut() -> bool,
 ) -> Result<bool> {
+    commit_and_wait_with_measured::<false>(command_buffer, work).map(|(keep_going, _)| keep_going)
+}
+
+/// The overlap callback runs before the wait and is never charged to it.
+#[inline]
+pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
+    command_buffer: &metal::CommandBufferRef,
+    work: &mut dyn FnMut() -> bool,
+) -> Result<(bool, std::time::Duration)> {
     use std::sync::atomic::Ordering::Relaxed;
     let components = commit_components_enabled();
     let started = std::time::Instant::now();
@@ -327,6 +352,11 @@ pub(crate) fn commit_and_wait_with(
     let keep_going = work();
     let wait_started = std::time::Instant::now();
     drop(drain);
+    let elapsed = if MEASURE {
+        wait_started.elapsed()
+    } else {
+        std::time::Duration::ZERO
+    };
     if components {
         record_commit_component(
             COMMIT_LABEL.with(std::cell::Cell::get),
@@ -337,7 +367,7 @@ pub(crate) fn commit_and_wait_with(
     }
     duty_pause(command_buffer);
     ensure_completed(command_buffer.status())?;
-    Ok(keep_going)
+    Ok((keep_going, elapsed))
 }
 
 #[cfg(test)]

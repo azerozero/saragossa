@@ -18,6 +18,7 @@ use super::encoders::{Brick, Encoders};
 use super::hc::{encode_hc_combine, encode_hc_mix, encode_hc_mix_rows, HcDims, HcScratch};
 use super::kernels::FlashNextKernels;
 use super::ple::{encode_ple, encode_rms_norm_1p, stage_rows, PleScratch, PleState};
+use super::prefill_profile::PrefillProfile;
 use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
@@ -2103,7 +2104,7 @@ impl FlashNextSession {
     /// Returns an error if the capacity is reached, on an n-gram read or
     /// on Metal encoding and execution.
     pub(crate) fn step(&mut self, token: usize, logits: bool, layers: bool) -> Result<StepOutput> {
-        self.step_with(token, logits, layers, true, true)
+        self.step_with(token, logits, layers, true, true, &mut ())
     }
 
     /// Replays `token` (context) without final mixer or lm_head: states, KV and
@@ -2113,7 +2114,11 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::step`].
     pub(crate) fn replay(&mut self, token: usize) -> Result<()> {
-        self.step_with(token, false, false, false, false)
+        self.replay_profiled(token, &mut ())
+    }
+
+    fn replay_profiled(&mut self, token: usize, profile: &mut impl PrefillProfile) -> Result<()> {
+        self.step_with(token, false, false, false, false, profile)
             .map(|_| ())
     }
 
@@ -2124,6 +2129,7 @@ impl FlashNextSession {
         layers: bool,
         head: bool,
         qwen4_resident_decode: bool,
+        profile: &mut impl PrefillProfile,
     ) -> Result<StepOutput> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -2235,7 +2241,7 @@ impl FlashNextSession {
         if let Some(profiler) = profiler.as_ref() {
             profiler.encode_resolve(command_buffer);
         }
-        if let Err(error) = commit_and_wait(command_buffer) {
+        if let Err(error) = profile.submit(command_buffer, None) {
             // Partial GPU execution possible: recurrent states and KV uncertain.
             self.poisoned = true;
             return Err(error);

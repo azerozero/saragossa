@@ -107,6 +107,9 @@ pub(crate) use metal_backend::tests::oracle;
 #[cfg(all(test, not(gpu_metal)))]
 #[path = "metal_backend/tests/oracle.rs"]
 pub(crate) mod oracle;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "decode_resident/flash_next/prefill_profile.rs"]
+mod prefill_profile;
 
 pub use activation::{gelu, gelu_tanh, silu};
 pub use assets::{ModelAssets, MtpWeightsInfo};
