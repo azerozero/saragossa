@@ -3614,11 +3614,7 @@ impl MetalExecutor {
             return Ok(());
         }
         let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
-        for &(src, dst, bytes) in copies {
-            blit.copy_from_buffer(src, 0, dst, 0, bytes);
-        }
-        blit.end_encoding();
+        encode_linear_attn_copies(command_buffer, copies);
         commit_and_wait(command_buffer)
     }
 
@@ -3746,7 +3742,7 @@ impl MetalExecutor {
         if layers.is_empty() {
             return Ok(());
         }
-        let mut copies = Vec::with_capacity(layers.len());
+        let mut copies = Vec::with_capacity(2 * layers.len());
         let mut replays = Vec::new();
         for (state, captures) in layers {
             let capture = captures.get(row).ok_or_else(|| {
@@ -3770,6 +3766,7 @@ impl MetalExecutor {
                 ));
             }
             let journal = captures.first().is_some_and(|first| first.ssm_journal);
+            copies.push((&capture.conv, &state.conv, byte_len::<f32>(state.conv_len)?));
             if journal {
                 if captures.len() < 2 || state.ssm_len != captures[0].ssm_len {
                     return Err(InferError::Shape(
@@ -3777,8 +3774,9 @@ impl MetalExecutor {
                     ));
                 }
                 replays.push((*state, &captures[0], &captures[1]));
+            } else {
+                copies.push((&capture.ssm, &state.ssm, linear_ssm_byte_len(state)?));
             }
-            copies.push((*state, capture, !journal));
         }
         // Chain: journal steps `0..=row`, in order.
         let chain_rows = (0..=row)
@@ -3786,10 +3784,10 @@ impl MetalExecutor {
             .collect::<Result<Vec<_>>>()?;
         let command_buffer = self.queue.new_command_buffer();
         if !replays.is_empty() {
-            let encoder = command_buffer.new_compute_command_encoder();
+            let guard = EncoderEndGuard::new(command_buffer.new_compute_command_encoder());
             for (state, initial, journal) in &replays {
                 self.encode_linear_attn_gated_delta_replay_dk128(
-                    encoder,
+                    guard.encoder(),
                     &initial.ssm,
                     &journal.ssm,
                     &state.ssm,
@@ -3798,22 +3796,9 @@ impl MetalExecutor {
                     &chain_rows,
                 )?;
             }
-            encoder.end_encoding();
+            guard.end();
         }
-        let blit = command_buffer.new_blit_command_encoder();
-        for (state, capture, copy_ssm) in copies {
-            blit.copy_from_buffer(
-                &capture.conv,
-                0,
-                &state.conv,
-                0,
-                byte_len::<f32>(state.conv_len)?,
-            );
-            if copy_ssm {
-                blit.copy_from_buffer(&capture.ssm, 0, &state.ssm, 0, linear_ssm_byte_len(state)?);
-            }
-        }
-        blit.end_encoding();
+        encode_linear_attn_copies(command_buffer, &copies);
         commit_and_wait(command_buffer)
     }
 
@@ -3844,6 +3829,7 @@ impl MetalExecutor {
             .iter()
             .map(|&row| checked_u32(row, "restore linear-attn tree row"))
             .collect::<Result<Vec<_>>>()?;
+        let mut copies = Vec::with_capacity(layers.len());
         for (state, captures) in layers {
             if leaf >= captures.len()
                 || !captures.iter().all(|capture| capture.tree)
@@ -3855,12 +3841,17 @@ impl MetalExecutor {
                     captures.len()
                 )));
             }
+            copies.push((
+                &captures[leaf].conv,
+                &state.conv,
+                byte_len::<f32>(state.conv_len)?,
+            ));
         }
         let command_buffer = self.queue.new_command_buffer();
-        let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(command_buffer.new_compute_command_encoder());
         for (state, captures) in layers {
             self.encode_linear_attn_gated_delta_replay_dk128(
-                encoder,
+                guard.encoder(),
                 &state.ssm,
                 &captures[0].ssm,
                 &state.ssm,
@@ -3869,18 +3860,8 @@ impl MetalExecutor {
                 &rows,
             )?;
         }
-        encoder.end_encoding();
-        let blit = command_buffer.new_blit_command_encoder();
-        for (state, captures) in layers {
-            blit.copy_from_buffer(
-                &captures[leaf].conv,
-                0,
-                &state.conv,
-                0,
-                byte_len::<f32>(state.conv_len)?,
-            );
-        }
-        blit.end_encoding();
+        guard.end();
+        encode_linear_attn_copies(command_buffer, &copies);
         commit_and_wait(command_buffer)
     }
 
@@ -3894,6 +3875,17 @@ impl MetalExecutor {
         }
         self.blit_linear_attn_buffers(&copies)
     }
+}
+
+fn encode_linear_attn_copies(
+    command_buffer: &metal::CommandBufferRef,
+    copies: &[(&Buffer, &Buffer, u64)],
+) {
+    let blit = command_buffer.new_blit_command_encoder();
+    for &(src, dst, bytes) in copies {
+        blit.copy_from_buffer(src, 0, dst, 0, bytes);
+    }
+    blit.end_encoding();
 }
 
 fn linear_state_copies<'a>(
