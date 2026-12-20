@@ -90,12 +90,10 @@ kernel void olala_decode_project(
     device float* mid [[buffer(4)]],
     device float* latent [[buffer(5)]],
     device float* trace [[buffer(6)]],
-    device float* routed [[buffer(7)]],
-    device float* shared_out [[buffer(8)]],
-    device uint* arrivals [[buffer(9)]],
-    constant uint4& shape [[buffer(10)]],
-    constant float4& geo [[buffer(11)]],
-    constant uint& bf16 [[buffer(12)]],
+    device uint* arrivals [[buffer(7)]],
+    constant uint4& shape [[buffer(8)]],
+    constant float4& geo [[buffer(9)]],
+    constant uint& bf16 [[buffer(10)]],
     uint group [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
@@ -106,16 +104,8 @@ kernel void olala_decode_project(
     for (uint c = tid; c < n; c += 256u) {
         r.row[c] = y[c];
     }
-    if (group == 0u) {
-        if (tid == 0u) {
-            arrivals[0] = 0u;
-        }
-        for (uint c = tid; c < shape.y; c += 256u) {
-            routed[c] = 0.0f;
-        }
-        for (uint c = tid; c < n; c += 256u) {
-            shared_out[c] = 0.0f;
-        }
+    if (group == 0u && tid == 0u) {
+        arrivals[0] = 0u;
     }
     olala_rotate(x, r, n, geo, tid);
     if (group == 0u) {
@@ -209,12 +199,12 @@ static inline void olala_choose(
     }
 }
 
-// One group owns a slice of the intermediate width. The activation stays
-// local between the two products. Only the f32 output sums are unordered.
+// One group owns a slice of the intermediate width. Keep its activation
+// local and overwrite a unique row of weighted partials on every decode.
 template <uint SLICE, uint CHUNKS>
 static inline void olala_expert_slice(
     device const uchar* w_in, device const uchar* w_out, uint in_bf16, uint out_bf16,
-    threadgroup const float* x, threadgroup float* h, device atomic_float* acc,
+    threadgroup const float* x, threadgroup float* h, device float* dst,
     uint width, uint inter, uint expert, float weight, uint start, uint tid, uint sg, uint lane
 ) {
     const ulong base = ulong(expert) * inter;
@@ -235,7 +225,7 @@ static inline void olala_expert_slice(
                     ((threadgroup const float4*)h)[i / 4u], v);
         }
         const float partial = (v.x + v.y) + (v.z + v.w);
-        atomic_fetch_add_explicit(acc + c, partial * weight, memory_order_relaxed);
+        dst[c] = partial * weight;
     }
 }
 
@@ -248,8 +238,8 @@ kernel void olala_decode_experts(
     device const uchar* w_out [[buffer(5)]],
     device const uchar* fc1 [[buffer(6)]],
     device const uchar* fc2 [[buffer(7)]],
-    device atomic_float* routed [[buffer(8)]],
-    device atomic_float* shared_out [[buffer(9)]],
+    device float* routed_parts [[buffer(8)]],
+    device float* shared_parts [[buffer(9)]],
     device uint* ids [[buffer(10)]],
     device float* weights [[buffer(11)]],
     constant uint4& shape [[buffer(12)]],
@@ -277,15 +267,55 @@ kernel void olala_decode_experts(
                          scale, group / slices, group == 0u, lane);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        olala_expert_slice<32u, 4u>(w_in, w_out, bf16.x, bf16.x, x, h, routed, shape.y, inter.x,
+        olala_expert_slice<32u, 4u>(w_in, w_out, bf16.x, bf16.x, x, h,
+                                    routed_parts + ulong(group) * shape.y, shape.y, inter.x,
                                     route.expert, route.weight, (group % slices) * 32u, tid, sg, lane);
     } else {
         for (uint c = tid; c < shape.x; c += 256u) {
             x[c] = mid[c];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        olala_expert_slice<16u, 16u>(fc1, fc2, bf16.y, bf16.z, x, h, shared_out, shape.x, inter.y,
-                                     0u, 1.0f, (group - routed_groups) * 16u, tid, sg, lane);
+        const uint slice = group - routed_groups;
+        olala_expert_slice<16u, 16u>(fc1, fc2, bf16.y, bf16.z, x, h,
+                                     shared_parts + ulong(slice) * shape.x, shape.x, inter.y,
+                                     0u, 1.0f, slice * 16u, tid, sg, lane);
+    }
+}
+
+// Each group owns 32 adjacent channels. Rows are in (selection rank, slice)
+// order for routed experts and slice order for the shared expert. Each SIMD
+// group reads every eighth row, then a fixed tree combines the eight sums.
+kernel void olala_decode_reduce(
+    device const float* routed_parts [[buffer(0)]],
+    device const float* shared_parts [[buffer(1)]],
+    device float* routed [[buffer(2)]],
+    device float* shared_out [[buffer(3)]],
+    constant uint4& shape [[buffer(4)]],
+    constant uint2& counts [[buffer(5)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float sums[8][32];
+    const uint split = (shape.y + 31u) / 32u;
+    const bool is_routed = group < split;
+    const uint c = (is_routed ? group : group - split) * 32u + lane;
+    const uint width = is_routed ? shape.y : shape.x;
+    const uint count = is_routed ? counts.x : counts.y;
+    device const float* parts = is_routed ? routed_parts : shared_parts;
+    float sum = 0.0f;
+    if (c < width) {
+        for (uint i = sg; i < count; i += 8u) {
+            sum += parts[ulong(i) * width + c];
+        }
+    }
+    sums[sg][lane] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && c < width) {
+        const float a = (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]);
+        const float b = (sums[4][lane] + sums[5][lane]) + (sums[6][lane] + sums[7][lane]);
+        device float* dst = is_routed ? routed : shared_out;
+        dst[c] = a + b;
     }
 }
 

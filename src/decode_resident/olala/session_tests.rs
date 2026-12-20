@@ -1839,6 +1839,113 @@ fn olala_session_xp_chunk_smoke_real() -> crate::Result<()> {
     Ok(())
 }
 
+/// Replay the ordinary path twice between two runs with route capture. Compare raw
+/// words so even signed zero differences in logits or state fail the test.
+fn repeat_fused_decode(
+    gpu: &mut OlalaSession,
+    calls: &[Vec<usize>],
+    chunk: usize,
+    layers: usize,
+) -> crate::Result<Vec<Vec<u32>>> {
+    let tokens = calls.iter().map(Vec::len).sum();
+    let mut replay = |capture| -> crate::Result<_> {
+        let before = gpu.blocks.moe.fused_tails.get();
+        if capture {
+            gpu.blocks.moe.capture_routes(tokens);
+        }
+        let bits = play_bits(gpu, calls, chunk);
+        let tails = gpu.blocks.moe.fused_tails.get() - before;
+        assert_eq!(tails, (calls.len() - 1) * layers, "unexpected fusion count");
+        let routes = if capture {
+            gpu.blocks.moe.take_routes()?
+        } else {
+            Vec::new()
+        };
+        Ok((bits, routes))
+    };
+    let (first, routes) = replay(true)?;
+    for (i, capture) in [false, false, true].into_iter().enumerate() {
+        let (again, trace) = replay(capture)?;
+        assert!(
+            again == first,
+            "repeat {i}: {:?}",
+            bit_diffs("fused", &again, &first)
+        );
+        if capture {
+            assert!(trace == routes, "route IDs, weights or margins changed");
+        }
+    }
+    eprintln!(
+        "MoE prompt={} chunk={chunk} four identical replays, fingerprint={:016x}",
+        calls[0].len(),
+        fingerprint(&first)
+    );
+    Ok(first.0)
+}
+
+#[test]
+#[ignore = "Metal GPU, repeated synthetic Olala decode"]
+fn olala_moe_decode_determinism_synthetic() -> crate::Result<()> {
+    let (reference, golden) = mini();
+    let ids: Vec<_> = golden.ids("ids").into_iter().cycle().take(17).collect();
+    let fast = OlalaFast {
+        moe_decode: true,
+        ..OlalaFast::XP
+    };
+    let mut gpu = OlalaSession::with_chunk(
+        &reference,
+        OlalaStateMode::Upstream,
+        &MemoryGuard::disabled(),
+        8,
+        fast,
+    )?;
+    let layers = reference.checkpoint().config.layer_kinds.len();
+    let calls = length_scenarios(&ids, &[9], 8);
+    repeat_fused_decode(&mut gpu, &calls[0], 8, layers)?;
+    Ok(())
+}
+
+/// Force identical tokens for both arms. Exclude the unchanged last prefill
+/// logit from KL so the measurement covers only fused decode calls.
+#[test]
+#[ignore = "Metal GPU, bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
+fn olala_session_moe_decode_determinism_kl_real() -> crate::Result<()> {
+    let reference = real_reference();
+    assert!(reference.checkpoint().quant_bits().is_none());
+    let layers = reference.checkpoint().config.layer_kinds.len();
+    let chunk = crate::runtime_flags::olala_prefill_chunk_tokens();
+    let guard = MemoryGuard::process();
+    let open =
+        |fast| OlalaSession::with_chunk(&reference, OlalaStateMode::Upstream, &guard, chunk, fast);
+    let text: Vec<_> = real_text().into_iter().cycle().take(4096 + 16).collect();
+    let scenarios = length_scenarios(&text, &[512, 4096], 16);
+    let xp = scenario_logits(&mut open(OlalaFast::XP)?, &scenarios, chunk);
+    let mut gpu = open(OlalaFast {
+        moe_decode: true,
+        ..OlalaFast::XP
+    })?;
+    for (calls, want) in scenarios.iter().zip(xp) {
+        let got = repeat_fused_decode(&mut gpu, calls, chunk, layers)?;
+        assert_eq!(
+            bytemuck::cast_slice::<f32, u32>(&want[0]),
+            got[0],
+            "prefill changed"
+        );
+        let gaps: Vec<_> = want[1..]
+            .iter()
+            .zip(&got[1..])
+            .map(|(a, b)| kl(a, bytemuck::cast_slice(b)))
+            .collect();
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        assert!(mean.is_finite());
+        eprintln!(
+            "prompt={} KL(Xp||fused)={gaps:?} mean={mean:.6e}",
+            calls[0].len()
+        );
+    }
+    Ok(())
+}
+
 /// Measurement without threshold: prefill then greedy decode after a context of 512
 /// then 4096 tokens (`SARAGOSSA_OLALA_PREFILL_CHUNK`: 1 replays the prefill
 /// token by token).

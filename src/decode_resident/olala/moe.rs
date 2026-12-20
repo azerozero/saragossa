@@ -16,7 +16,8 @@
 //! single-row geodesic and gate dots and SIMD expert products. They leave multi-row
 //! prefill and Mamba alone. The older `reductions` bundle also changes both.
 //! The independent grouped bf16 prefill path keeps the router and final
-//! weighted sum intact. Only its two expert products use NAX.
+//! weighted sum intact. Only its two expert products use NAX. Fused decode
+//! reduces weighted slices in a fixed tree over selection ranks.
 
 mod decode;
 
@@ -346,7 +347,7 @@ pub(super) struct OlalaMoeMetal {
     fast: OlalaFast,
     /// Measurement: only step `k` of [`Self::encode`] is encoded (geodesic,
     /// router, down, expert input and output, up, shared expert,
-    /// final geodesic, from 0 to 7, or the three fused stages).
+    /// final geodesic, from 0 to 7, or the four fused stages).
     #[cfg(test)]
     pub(super) only: std::cell::Cell<Option<u32>>,
     /// Replay the former default for the digest and segment profile.
@@ -675,23 +676,27 @@ impl OlalaMoeMetal {
 
     pub(super) fn scratch(&self, pool: &mut ScratchPool) -> Result<Scratch> {
         let d = self.dims;
-        let mut buffer = |label, width| {
+        let mut lease = |label, rows, width| {
             pool.lease::<u32>(
                 self.executor.device(),
                 label,
                 MTLResourceOptions::StorageModeShared,
-                [self.rows, width],
+                [rows, width],
             )
         };
+        let [routed_rows, shared_rows] = d.activation_rows(self.rows, self.kernels.fused.is_some());
+        let h = lease("moe.h", routed_rows, d.top_k * d.inter)?;
+        let shared_h = lease("moe.shared_h", shared_rows, d.shared_inter)?;
+        let mut buffer = |label, width| lease(label, self.rows, width);
         Ok(Scratch {
             mid: buffer("moe.mid", d.hidden)?,
             latent: buffer("moe.latent", d.latent)?,
             ids: buffer("moe.ids", d.top_k)?,
             weights: buffer("moe.weights", d.top_k + 1)?,
-            h: buffer("moe.h", d.top_k * d.inter)?,
+            h,
             routed_latent: buffer("moe.routed_latent", d.latent)?,
             routed: buffer("moe.routed", d.hidden)?,
-            shared_h: buffer("moe.shared_h", d.shared_inter)?,
+            shared_h,
             shared: buffer("moe.shared", d.hidden)?,
             trace: buffer("moe.trace", 2 * d.experts)?,
             slots: buffer("moe.slots", d.top_k)?,
