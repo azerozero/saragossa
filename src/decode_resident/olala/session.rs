@@ -22,8 +22,7 @@ use metal::{Buffer, MTLResourceOptions, NSRange};
 #[cfg(test)]
 use super::block::Timings;
 use super::block::{Execution, OlalaBlocksMetal};
-use super::moe::Pass;
-use super::{copy_last_row, exact_bf16, upload, OlalaFast};
+use super::{copy_last_row, exact_bf16, upload, OlalaFast, Pass};
 use crate::metal_backend::{
     commit_and_wait, post_dispatch_barrier, read_u32_buffer, MetalLinearWeightBuffers,
     ScratchLease, MAX_SAMPLER_TOP_K,
@@ -114,7 +113,6 @@ pub(crate) struct OlalaSession {
     lm_head: MetalLinearWeightBuffers,
     hidden: usize,
     vocab: usize,
-    mode: OlalaStateMode,
     /// Maximum tokens per prefill command buffer.
     chunk: usize,
     /// Tokens already added, to reuse a common prefix.
@@ -170,7 +168,8 @@ impl OlalaSession {
             ))
             .map_err(InferError::MemoryGuard)?;
         let c = &ckpt.config;
-        let blocks = OlalaBlocksMetal::new(reference, chunk, fast)?;
+        let mut blocks = OlalaBlocksMetal::new(reference, chunk, fast)?;
+        blocks.m.mode = mode;
         let bf16 = |name: &str| -> Result<Buffer> {
             let bits = exact_bf16(&ckpt.floats(name)?).ok_or_else(|| {
                 InferError::Config(format!("olala session: {name} bf16 expected"))
@@ -191,7 +190,6 @@ impl OlalaSession {
             lm_head,
             hidden: c.hidden,
             vocab: c.vocab,
-            mode,
             chunk,
             tokens: Vec::new(),
             dirty: false,
@@ -442,9 +440,7 @@ impl OlalaSession {
         rows: usize,
         request: &mut Request,
     ) -> Result<()> {
-        if self.mode == OlalaStateMode::Upstream {
-            self.blocks.m.encode_round(encoder, request.prefill);
-        }
+        self.blocks.m.encode_round(encoder, request.prefill);
         let executor = &self.blocks.v.executor;
         let hidden = if rows > 1 {
             copy_last_row(

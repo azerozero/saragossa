@@ -26,7 +26,7 @@ was 19/44.
 With the Olala flags unset, bf16 sessions use the list stored in `xp` below.
 Set `model` to the Olala checkpoint directory before running the example.
 Projection GEMM, grouped expert GEMM and tiled attention use `precise`.
-The legacy `reductions` bundle and `moe_decode` remain off.
+The legacy `reductions` bundle, `moe_decode` and `mamba_decode` remain off.
 
 If the default tiled scan cannot initialize, prefill uses the E scan.
 If default tiled attention cannot initialize, prefill uses the same online
@@ -37,6 +37,8 @@ that lever explicitly by list or switch makes the error fatal.
 xp=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled
 # Opt into fused single-token MoE decode on top of Xp.
 SARAGOSSA_OLALA_FAST="$xp,moe_decode" saragossa run "$model"
+# Isolate the Mamba mixer on the same baseline.
+SARAGOSSA_OLALA_FAST="$xp,mamba_decode" saragossa run "$model"
 ```
 
 - For the exact kernel oracle, use `--profile exact` on `run` or `serve`,
@@ -248,6 +250,27 @@ manifests can still be supplied to `--exclude`.
 The pilot labels Xp, X1p and X2p are development-only. Sealed manifests
 use X for the Xp configuration. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
+
+## Single-token Mamba experiment
+
+Append `,mamba_decode` to Xp for heads with P=64, N=128, rank 4 and 32
+angles. Each head normalizes and rotates B/C, updates its state, applies
+the skip and gate, and saves the next factors in one dispatch between
+the two projections. Four lanes share each state row and accumulate
+the four output dots in column order. Upstream mode rounds only the
+outgoing K/X to bf16. The angle stays unreduced during decode.
+
+Neither registered arm enables this experiment. Multi-token requests
+keep the existing prefill and cache kernels, including one-row tails.
+Other head shapes and the legacy `reductions` bundle keep their original
+scan. Exact mode overrides the list.
+
+Run the ignored `olala_mamba_decode_oracle_synthetic` and
+`olala_mamba_decode_identity_real` tests before measuring throughput.
+The latter checks Xp logits, states and expert routes after a 1025-token
+prompt and 16 forced steps. If identity fails, `olala_mamba_decode_kl_real`
+measures KL from Xp over 32 forced steps at 512 and 4096 tokens.
+The throughput test checks every requested Mamba dispatch.
 
 ## Single-token MoE experiment
 

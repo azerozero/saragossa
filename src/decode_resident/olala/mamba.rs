@@ -24,7 +24,7 @@ use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceO
 
 use super::{
     bind, copy_last_row, dispatch, fused_affine, pipelines, set_value, upload, weights, OlalaFast,
-    Projections, TiledLever,
+    OlalaStateMode, Pass, Projections, TiledLever,
 };
 #[cfg(test)]
 use crate::metal_backend::{
@@ -40,6 +40,7 @@ use crate::qwen_loader::olala::{OlalaConfig, OlalaLayerKind};
 use crate::Tensor;
 use crate::{InferError, Result};
 
+mod decode;
 #[cfg(test)]
 mod scan_tests;
 
@@ -559,6 +560,7 @@ struct Kernels {
     /// A separate angle pass makes the per-row head work independent.
     split: bool,
     tiled: Option<ComputePipelineState>,
+    decode: Option<decode::Kernel>,
 }
 
 /// Dimensions of the fused projection `[in_proj ; in_proj_dyn]`.
@@ -757,6 +759,10 @@ pub(crate) struct OlalaMambaMetal {
     /// Maximum tokens per pass.
     rows: usize,
     fast_linear: Option<super::TiledPrecision>,
+    /// Only session calls apply upstream boundary rounding.
+    pub(super) mode: OlalaStateMode,
+    #[cfg(test)]
+    pub(super) fused_dispatches: usize,
     #[cfg(test)]
     pub(super) tiled_dispatches: usize,
 }
@@ -907,6 +913,7 @@ impl OlalaMambaMetal {
             state_grid,
             split: fast.reductions || fast.reorg,
             tiled,
+            decode: decode::Kernel::new(&executor, layout, fast)?,
         };
         Ok(Self {
             executor,
@@ -918,12 +925,20 @@ impl OlalaMambaMetal {
             #[cfg(test)]
             tiled_dispatches: 0,
             fast_linear: fast.linear,
+            mode: OlalaStateMode::Exact,
+            #[cfg(test)]
+            fused_dispatches: 0,
         })
     }
 
     /// Rounds the state of all M layers like the upstream cache at the end of
     /// the call: last `k`/`x` to bf16, angle reduced mod 2π if `prefill`.
     pub(super) fn encode_round(&self, encoder: &ComputeCommandEncoderRef, prefill: bool) {
+        // All M layers use the same layout. Fused decode rounds only its
+        // outgoing factors. Even a one-row prefill tail still comes here.
+        if self.mode == OlalaStateMode::Exact || (!prefill && self.kernels.decode.is_some()) {
+            return;
+        }
         let lay = self.layout;
         let k_len = lay.heads * lay.rank * lay.n;
         let a_len = lay.heads * lay.angles;
@@ -1033,7 +1048,7 @@ impl OlalaMambaMetal {
             &self.executor.clone(),
             self.layout.hidden,
             x,
-            |e, input, y| self.encode(e, layer, [input, y], &scratch, 1, None),
+            |e, input, y| self.encode(e, layer, [input, y], &scratch, Pass::Decode, None),
         )
     }
 
@@ -1055,9 +1070,10 @@ impl OlalaMambaMetal {
         layer: usize,
         [x_buf, y]: [&Buffer; 2],
         scratch: &Scratch,
-        rows: usize,
+        pass: Pass,
         #[cfg(test)] mut stages: Option<&mut EncoderStageHook<'a, '_>>,
     ) -> Result<()> {
+        let rows = pass.rows();
         let lay = self.layout;
         let linear = Projections::new(&self.executor, rows, self.rows, self.fast_linear)?;
         let kernels = &self.kernels;
@@ -1069,80 +1085,93 @@ impl OlalaMambaMetal {
         // Validate the scan buffers before head preparation encodes the angle update.
         let scan = StatefulScan::new(rows, [lay.heads, lay.p, lay.n], &state.ssm, &scratch.inner)?;
         let end = state.pos + rows;
-        let (prev, last) = (factor_slot(state.pos), factor_slot(end));
-        // One token writes `k`/`x` directly into the state. A chunk goes through
-        // the scratch, with the last row copied after the recurrence.
-        let (k_rows, x_rows): (&Buffer, &Buffer) = if rows == 1 {
-            (&state.k[last], &state.x[last])
-        } else {
-            (&scratch.k, &scratch.x)
-        };
         linear.encode(encoder, x_buf, lay.hidden, &state.proj, &scratch.proj)?;
-        #[cfg(test)]
-        let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
-        RowRmsNorm::Paired {
-            rank: lay.rank,
-            offset: lay.dyn_off,
-        }
-        .encode(
-            encoder,
-            &kernels.bc_norm,
-            [rows, lay.stride, lay.n],
-            [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc],
-            self.eps,
-        )?;
-        kernels.encode_heads(encoder, state, scratch, lay, scan.steps, [k_rows, x_rows])?;
-        #[cfg(test)]
-        let mut encoder = at_encoder_stage(encoder, &mut stages, "M.2 scan")?;
-        let tiled = kernels.tiled.as_ref().filter(|_| rows > 1);
-        let (pipeline, groups, threads) = if let Some(pipeline) = tiled {
+        let encoder = if let Some(decode) = kernels.decode.as_ref().filter(|_| pass == Pass::Decode)
+        {
+            #[cfg(test)]
+            let encoder = at_encoder_stage(encoder, &mut stages, "M.1 fused decode")?;
+            decode.encode(encoder, state, &scratch.proj, &scan, self.eps, self.mode);
             #[cfg(test)]
             {
-                self.tiled_dispatches += 1;
+                self.fused_dispatches += 1;
             }
-            (pipeline, lay.p / 8, 128)
+            encoder
         } else {
-            let (groups, threads) = kernels.state_grid;
-            (&kernels.state, groups, threads)
-        };
-        encoder.set_compute_pipeline_state(pipeline);
-        bind(
-            encoder,
-            &[
-                &scratch.proj,
-                &scratch.coef,
-                &scratch.q,
-                k_rows,
-                x_rows,
-                &state.k[prev],
-                &state.x[prev],
-                &state.mimo_x,
-                &state.mimo_z,
-                &state.mimo_out,
-                &state.d,
-            ],
-        );
-        scan.bind_in_place(encoder, [11, 11], 12);
-        set_value(encoder, 13, &lay.dims(usize::from(state.pos > 0)));
-        set_value(
-            encoder,
-            14,
-            &[scan.steps, lay.stride as u32, lay.heads as u32, 0],
-        );
-        dispatch(encoder, (groups, lay.heads), threads);
-        if rows > 1 {
+            let (prev, last) = (factor_slot(state.pos), factor_slot(end));
+            // One token writes `k`/`x` directly into the state. A chunk goes through
+            // the scratch, with the last row copied after the recurrence.
+            let (k_rows, x_rows): (&Buffer, &Buffer) = if rows == 1 {
+                (&state.k[last], &state.x[last])
+            } else {
+                (&scratch.k, &scratch.x)
+            };
             #[cfg(test)]
-            {
-                encoder = at_encoder_stage(encoder, &mut stages, "M.3 state copy")?;
+            let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
+            RowRmsNorm::Paired {
+                rank: lay.rank,
+                offset: lay.dyn_off,
             }
-            for (src, dst, width) in [
-                (k_rows, &state.k[last], lay.heads * lay.rank * lay.n),
-                (x_rows, &state.x[last], lay.inner()),
-            ] {
-                copy_last_row(&self.executor, encoder, src, dst, [rows, width])?;
+            .encode(
+                encoder,
+                &kernels.bc_norm,
+                [rows, lay.stride, lay.n],
+                [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc],
+                self.eps,
+            )?;
+            kernels.encode_heads(encoder, state, scratch, lay, scan.steps, [k_rows, x_rows])?;
+            #[cfg(test)]
+            let mut encoder = at_encoder_stage(encoder, &mut stages, "M.2 scan")?;
+            let tiled = kernels.tiled.as_ref().filter(|_| rows > 1);
+            let (pipeline, groups, threads) = if let Some(pipeline) = tiled {
+                #[cfg(test)]
+                {
+                    self.tiled_dispatches += 1;
+                }
+                (pipeline, lay.p / 8, 128)
+            } else {
+                let (groups, threads) = kernels.state_grid;
+                (&kernels.state, groups, threads)
+            };
+            encoder.set_compute_pipeline_state(pipeline);
+            bind(
+                encoder,
+                &[
+                    &scratch.proj,
+                    &scratch.coef,
+                    &scratch.q,
+                    k_rows,
+                    x_rows,
+                    &state.k[prev],
+                    &state.x[prev],
+                    &state.mimo_x,
+                    &state.mimo_z,
+                    &state.mimo_out,
+                    &state.d,
+                ],
+            );
+            scan.bind_in_place(encoder, [11, 11], 12);
+            set_value(encoder, 13, &lay.dims(usize::from(state.pos > 0)));
+            set_value(
+                encoder,
+                14,
+                &[scan.steps, lay.stride as u32, lay.heads as u32, 0],
+            );
+            dispatch(encoder, (groups, lay.heads), threads);
+            if rows > 1 {
+                #[cfg(test)]
+                {
+                    encoder = at_encoder_stage(encoder, &mut stages, "M.3 state copy")?;
+                }
+                for (src, dst, width) in [
+                    (k_rows, &state.k[last], lay.heads * lay.rank * lay.n),
+                    (x_rows, &state.x[last], lay.inner()),
+                ] {
+                    copy_last_row(&self.executor, encoder, src, dst, [rows, width])?;
+                }
+                post_dispatch_barrier(encoder);
             }
-            post_dispatch_barrier(encoder);
-        }
+            encoder
+        };
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "M.4 out_proj")?;
         linear.encode(encoder, &scratch.inner, lay.inner(), &state.mixer_proj, y)?;

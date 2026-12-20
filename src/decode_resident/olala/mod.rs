@@ -18,7 +18,7 @@
 //!
 //! `SARAGOSSA_OLALA_EXACT=1` selects the oracle. `SARAGOSSA_OLALA_FAST`
 //! replaces the lever list. The legacy `reductions` bundle and fused
-//! `moe_decode` are opt-in. Fusion never applies to a multi-token prompt,
+//! `moe_decode` and `mamba_decode` are opt-in. Fusion skips multi-token prompts,
 //! even if its last chunk is one row. Packed checkpoints use the exact-order
 //! `weights,reorg` baseline because SIMD experts require unpacked weights.
 //!
@@ -46,6 +46,31 @@ mod v4_tests;
 
 use crate::runtime_flags::{TiledPrecision, OLALA_PREFILL_MAX_ROWS as MAX_ROWS};
 pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
+
+/// A prefill can end on one row, or even run entirely in chunks of one.
+/// Only a single-token request can use the fused decode kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    Decode,
+    Prefill(usize),
+}
+
+impl Pass {
+    fn new(rows: usize, prefill: bool) -> Self {
+        if rows == 1 && !prefill {
+            Self::Decode
+        } else {
+            Self::Prefill(rows)
+        }
+    }
+
+    fn rows(self) -> usize {
+        match self {
+            Self::Decode => 1,
+            Self::Prefill(rows) => rows,
+        }
+    }
+}
 
 /// Fast-kernel levers, each with its exact oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +104,9 @@ pub(crate) struct OlalaFast {
     /// Omit the inactive experiment from the pinned v4 arm manifests.
     #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
     pub(crate) moe_decode: bool,
+    /// Single-token rank-4 mixer with sequential Xp dots and cache stores.
+    #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
+    pub(crate) mamba_decode: bool,
     /// Multi-row bf16 routed experts on NAX.
     pub(crate) grouped_experts: Option<TiledPrecision>,
     /// Reorganizations bit-identical to the exact kernels: router logits
@@ -153,6 +181,7 @@ impl OlalaFast {
         router: false,
         experts: false,
         moe_decode: false,
+        mamba_decode: false,
         grouped_experts: None,
         reorg: false,
     };
@@ -247,6 +276,7 @@ impl OlalaFast {
                     "router" => base.router = true,
                     "experts" => base.experts = true,
                     "moe_decode" => base.moe_decode = true,
+                    "mamba_decode" => base.mamba_decode = true,
                     "grouped_experts" => base.grouped_experts = Some(TiledPrecision::DEFAULT),
                     _ => {
                         stderrln!("saragossa: ignoring unknown SARAGOSSA_OLALA_FAST lever {name:?}")
@@ -1561,6 +1591,23 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
         }
     );
     assert_eq!(unset.resolve(true, fused, Fast::ALL), Fast::EXACT);
+    let mamba = Some(concat!(
+        "weights,reorg,linear,attention,geodesic,router,experts,scan,",
+        "grouped_experts,attention_tiled,mamba_decode"
+    ));
+    assert_eq!(
+        unset.resolve(false, mamba, Fast::EXACT),
+        Fast {
+            mamba_decode: true,
+            ..Fast::XP
+        }
+    );
+    assert_eq!(unset.resolve(true, mamba, Fast::ALL), Fast::EXACT);
+    assert!(!unset.mamba_decode);
+    assert!(serde_json::to_value(Fast::XP)
+        .expect("invariant: Xp manifest")
+        .get("mamba_decode")
+        .is_none());
     for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
         let gemms = Fast {
             linear: Some(precision),

@@ -170,7 +170,7 @@ use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
 use crate::olala_ref::{OlalaCache, OlalaReference};
 use crate::qwen4_exp::math::relative_error;
-use crate::qwen_loader::olala::OlalaCheckpoint;
+use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaLayerKind};
 use crate::runtime_flags::TiledPrecision;
 use crate::{MemoryGuard, Tensor};
 
@@ -1946,6 +1946,113 @@ fn olala_session_moe_decode_determinism_kl_real() -> crate::Result<()> {
     Ok(())
 }
 
+fn mamba_layers(reference: &OlalaReference) -> usize {
+    let count = reference
+        .checkpoint()
+        .config
+        .layer_kinds
+        .iter()
+        .filter(|&&kind| kind == OlalaLayerKind::Mamba)
+        .count();
+    assert!(count > 0);
+    count
+}
+
+/// One full chunk and a one-row prefill tail, then the same forced tokens.
+/// Drop each session before opening the next one to bound GPU memory.
+#[test]
+#[ignore = "Metal GPU, bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
+fn olala_mamba_decode_identity_real() -> crate::Result<()> {
+    const CHUNK: usize = 1024;
+    const STEPS: usize = 16;
+    let reference = real_reference();
+    assert!(reference.checkpoint().quant_bits().is_none());
+    let tokens = CHUNK + 1 + STEPS;
+    let ids: Vec<_> = real_text().into_iter().cycle().take(tokens).collect();
+    let scenarios = length_scenarios(&ids, &[CHUNK + 1], STEPS);
+    let run = |mamba_decode| -> crate::Result<_> {
+        let fast = OlalaFast {
+            mamba_decode,
+            ..OlalaFast::XP
+        };
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::process(),
+            CHUNK,
+            fast,
+        )?;
+        gpu.blocks.moe.capture_routes(tokens);
+        let bits = play_bits(&mut gpu, &scenarios[0], CHUNK);
+        let routes = gpu.blocks.moe.take_routes()?;
+        let count = gpu.blocks.m.fused_dispatches;
+        assert_eq!(
+            count,
+            usize::from(mamba_decode) * STEPS * mamba_layers(&reference)
+        );
+        eprintln!(
+            "mamba_decode={mamba_decode} fused={count} logits={:016x} states={:016x} routes={:016x}",
+            fingerprint(&bits.0), fingerprint(&bits.1), fingerprint(&routes)
+        );
+        Ok((bits, routes))
+    };
+    let (want, routes) = run(false)?;
+    let (got, actual) = run(true)?;
+    let gaps = bit_diffs("Xp + mamba_decode", &got, &want);
+    assert_eq!(got.1.len(), want.1.len());
+    assert_eq!(actual.len(), routes.len());
+    let first = actual.iter().zip(routes).position(|(&a, b)| a != b);
+    assert!(
+        gaps.is_empty() && first.is_none(),
+        "first route gap {first:?}, {gaps:#?}"
+    );
+    Ok(())
+}
+
+/// Separate diagnostic if identity fails. Exclude the unchanged prefill
+/// logits from KL(Xp || fused) and compare the same 32 decode positions.
+#[test]
+#[ignore = "Metal GPU, bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
+fn olala_mamba_decode_kl_real() -> crate::Result<()> {
+    const CHUNK: usize = 1024;
+    const STEPS: usize = 32;
+    let reference = real_reference();
+    assert!(reference.checkpoint().quant_bits().is_none());
+    let ids: Vec<_> = real_text().into_iter().cycle().take(4096 + STEPS).collect();
+    let scenarios = length_scenarios(&ids, &[512, 4096], STEPS);
+    let run = |mamba_decode| -> crate::Result<_> {
+        let fast = OlalaFast {
+            mamba_decode,
+            ..OlalaFast::XP
+        };
+        let mut gpu = OlalaSession::with_chunk(
+            &reference,
+            OlalaStateMode::Upstream,
+            &MemoryGuard::process(),
+            CHUNK,
+            fast,
+        )?;
+        let mut logits = scenario_logits(&mut gpu, &scenarios, CHUNK);
+        assert_eq!(
+            gpu.blocks.m.fused_dispatches,
+            usize::from(mamba_decode) * scenarios.len() * STEPS * mamba_layers(&reference)
+        );
+        for rows in &mut logits {
+            rows.remove(0);
+            assert!(rows.iter().flatten().all(|v| v.is_finite()));
+        }
+        Ok(logits)
+    };
+    let failures = drift(
+        "Xp vs fused Mamba (512, 4096)",
+        &run(false)?,
+        &run(true)?,
+        Tol::PerCall,
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
 /// Measurement without threshold: prefill then greedy decode after a context of 512
 /// then 4096 tokens (`SARAGOSSA_OLALA_PREFILL_CHUNK`: 1 replays the prefill
 /// token by token).
@@ -1960,6 +2067,7 @@ fn olala_session_decode_throughput_real() {
         gpu.reset().expect("invariant: reset");
         let prompt: Vec<usize> = text.iter().copied().cycle().take(context).collect();
         let tails_before = gpu.blocks.moe.fused_tails.get();
+        let mamba_before = gpu.blocks.m.fused_dispatches;
         let before = Dispatches::snapshot(&gpu);
         let started = std::time::Instant::now();
         let mut next = gpu.next_token(&prompt, None).expect("invariant: prefill");
@@ -1967,12 +2075,23 @@ fn olala_session_decode_throughput_real() {
         let counts = Dispatches::snapshot(&gpu).since(before);
         eprintln!("context {context} prefill: {counts:?}");
         assert_eq!(gpu.blocks.moe.fused_tails.get(), tails_before);
+        assert_eq!(gpu.blocks.m.fused_dispatches, mamba_before);
         let started = std::time::Instant::now();
         for _ in 0..decode {
             next = gpu.next_token(&[next], None).expect("invariant: decode");
         }
         let elapsed = started.elapsed().as_secs_f64();
-        if OlalaFast::from_flags(reference.checkpoint().quant_bits().is_some()).moe_decode {
+        let fast = OlalaFast::from_flags(reference.checkpoint().quant_bits().is_some());
+        if fast.mamba_decode {
+            let fused = gpu.blocks.m.fused_dispatches - mamba_before;
+            let expected = decode * mamba_layers(&reference);
+            eprintln!("context {context} decode: {fused}/{expected} fused Mamba layers");
+            assert_eq!(
+                fused, expected,
+                "requested Mamba decode benchmark fell back"
+            );
+        }
+        if fast.moe_decode {
             let tails = gpu.blocks.moe.fused_tails.get() - tails_before;
             let expected = decode * reference.checkpoint().config.layer_kinds.len();
             eprintln!("context {context} decode: {tails}/{expected} fused MoE tails");
