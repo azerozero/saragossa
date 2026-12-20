@@ -38,6 +38,7 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import client  # noqa: E402
+from client import port_free, wait_port_free  # noqa: E402
 import memwatch  # noqa: E402
 import sensors  # noqa: E402
 from sensors import pmset, power_state, validate_power, thermal, wait_idle  # noqa: E402
@@ -264,25 +265,6 @@ def cooldown(matrix, sampler=None):
         state = thermal(sampler) if sampler is not None else thermal()
     state["waited_s"] = round(time.monotonic() - start, 1)
     return state
-
-
-def port_free(port):
-    """True if the port can be bound without SO_REUSEADDR (TIME_WAIT included)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        try:
-            probe.bind(("127.0.0.1", port))
-        except OSError:
-            return False
-    return True
-
-
-def wait_port_free(port, timeout_s=180):
-    deadline = time.monotonic() + timeout_s
-    while not port_free(port):
-        if time.monotonic() > deadline:
-            return False
-        time.sleep(2)
-    return True
 
 
 def engine_env(extra):

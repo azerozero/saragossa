@@ -199,11 +199,15 @@ argument; the launchers are checked on copies with dummy executables.
 ## Autonomous campaign (one command, one night)
 
 `campaign.py` chains a whole publication campaign on its own and writes only
-raw data; the analysis happens afterwards, outside the night. Stdlib only
-(`python3 -I`), except the prompt cutting, done once with the mlx-lm venv.
+raw data. It uses the Python standard library except for tokenization, which
+runs offline in the mlx-lm venv. The standalone campaign needs no `local.env`.
+It looks for `MODELS` in the main checkout's `models/` and `AI_MODEL` in
+the adjacent `ai_model/`. Set either variable to override these paths, or
+use the full `local.env` described above.
 
 ```sh
-export BENCH_SCRATCH=/path/to/scratch   # contains ext-engines/, gpu.lock, build.lock
+export BENCH_SCRATCH=/path/to/scratch   # contains gpu.lock and build.lock
+export EXT_ENGINES="$HOME/workspace/bench-engines/ext-engines"  # default
 python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit" --dry-run
 python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 ```
@@ -211,7 +215,7 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 - **Startup**: builds `origin/main` in the detached worktree
   `.claude/worktrees/campagne-bin` under `build.lock` (`--saragossa-bin` for
   an existing binary), cuts the prompts of target length 512/4096/16384 tokens (template and nonce
-  included; the effective length is 16,383 for the 16,384 target), computes the SHA-256 of the weights, then writes
+  included, see `prompts` in the freeze for actual lengths), computes the SHA-256 of the weights, then writes
   `freeze.json`: frozen plan, commits, versions, source and settings of each
   engine, binaries, hardware, macOS. `--reps` (3), `--models`, `--configs` and
   `--lengths` restrict the campaign.
@@ -235,15 +239,58 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   measurements with timestamped SSE events, integrity proofs, gates),
   `prompts/<model>.json`, `logs/` (server output), then `summary.json`
   (measurements OK/failed, no conclusion) and `DONE`.
-- **`--dry-run`** (a few seconds): launchable engines (`--version`), weights
-  present, prompts cut, free port, plan and estimated duration in
-  `freeze-dryrun.json`. A missing format is noted as "unsupported" and skipped.
+- **`--dry-run`** checks file presence, executable hashes, Python package
+  metadata, tokenization and port availability. It writes the plan and an
+  estimate in `freeze-dryrun.json`. It never executes a server binary, imports
+  MLX, loads weights or takes a GPU lock. Unavailable rows are marked
+  `unsupported` and skipped. An empty plan exits with code 2.
 
-Engines (in `$BENCH_SCRATCH/ext-engines/<engine>/`, official versions):
-llama.cpp b12359 (= 1.0.0), mlx-lm 0.32.2 (dedicated venv, `mlx-ar`), mlx-vlm 0.8.0
-(dedicated venv, `mlx-mtp` and `mlx-dflash`: drafters prepared in
+Engines under `$EXT_ENGINES` (override with `--engines-dir`) include
+llama.cpp b13368 (v1.2.0-dev, `7b923e60a`), mlx-lm 0.32.2 (`mlx-ar`) and
+mlx-vlm 0.8.5 (transformers 5.27.1). Both venvs use MLX 0.33.0.
+The Qwen3 4-bit `mlx-mtp` and `mlx-dflash` rows use drafters prepared in
 `ext-engines/mlx-vlm/drafters/` by `mlx_vlm.convert` and `mlx_vlm.split_mtp`,
-recipe in `SOURCES`), llmd 20261114.0,
+with the recipe in `SOURCES`. Other supported installations include llmd 20261114.0,
 Ollama 0.40.16 (`ollama serve` started and stopped by the campaign, models created
 from the local GGUFs in an isolated `OLLAMA_MODELS`), mistral.rs 0.9.5.
 The source of each setting is written in `freeze.json`.
+
+### December runs
+
+Build once to interleave all engines. These examples keep the November 28
+cooldown of 90–600 seconds with a 50 °C target. Remove `--dry-run` for the
+measurements. Use a fresh directory when changing the plan or adding weights.
+
+```sh
+cargo build --release --bin saragossa
+rev=$(git rev-parse HEAD)
+python3 -I -B bench/competitors/campaign.py run .tmp/dec-27b --models 27b-4bit \
+  --saragossa-bin target/release/saragossa --saragossa-commit "$rev" \
+  --interleave --cooldown 90 600 50 --dry-run
+python3 -I -B bench/competitors/campaign.py run .tmp/dec-qwen4 --models qwen4-35b-a3b \
+  --saragossa-bin target/release/saragossa --saragossa-commit "$rev" \
+  --interleave --cooldown 90 600 50 --dry-run
+```
+
+`qwen4-35b-a3b` uses `$MODELS/Qwen4-35B-A3B-oQ4e-mtp` (`qwen4_moe`, 40
+layers). Qwen3.8-Flash-Next (`qwen4_exp`, 48 layers) has different weights
+and an incompatible MTP head.
+
+- `sar-ar`, `sar-mtp` and `sar-dflash` use one Metal engine and explicit
+  `serve --speculation` modes. Greedy MTP uses the server default of one
+  draft token. DFlash requires `$MODELS/Qwen4-35B-A3B-DFlash2`.
+- `mlx-vlm-ar` and `mlx-mtp` use the same local checkpoint. The latter
+  passes it again as `--draft-model` for the native MTP splitter. mlx-lm
+  0.32.2 lacks the Qwen4 loader, so `mlx-ar` is unsupported.
+- `llama-ar` and `llama-mtp` look in `$AI_MODEL/Qwen4-35B-A3B-GGUF-bench/`
+  for `Qwen4-35B-A3B-Q4_0-pure.gguf` or `Qwen4-35B-A3B-Q4_0.gguf`, in that
+  order. MTP uses `--spec-type draft-mtp` with the embedded NextN block
+  when present. Otherwise it requires a separate file with the `mtp-`
+  prefix and either suffix. The harness never downloads a model.
+
+The oQ4e export ships a tiktoken vocabulary and a Python chat encoder.
+`qwen4_tokenizer.py` builds a fast tokenizer and a single-user, thinking-off
+Jinja template under the run directory. The mlx-vlm directory contains
+symlinks to the original shards. Keep it local and exclude it from published
+results. The template follows `src/qwen4_tokenizer/chat.rs` for this request
+shape only.
