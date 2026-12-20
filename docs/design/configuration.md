@@ -60,6 +60,33 @@ Speculation settings require a restart. Existing presets retain their decode pol
 - Quiet mode (macOS Metal, opt-in): `--power quiet` (`serve.power`) lowers the GPU share (10 to 90) to keep the average GPU temperature (SMC `Tg*`) under `--power-temp-c` (55) and the average system power (SMC `PSTR`, 5 s) under `--power-watts` (30). `--power auto` only does it on battery. Unreadable sensors set the share to 25. Combined with `--gpu-share` and `--auto-yield` by taking the minimum; `SARAGOSSA_RUST_POWER_QUIET=0` turns it off.
 - Priorities: `--background-model ID` (repeatable, `serve.background_models`) marks a chat model as a background task. During any other GPU request (audio routes, chat on another model), its generation drops to `--background-share N` (`serve.background_share`, 10 to 100, default 10) of the GPU, at minimum with `--gpu-share` and `--auto-yield`. Useful with `--engines` > 1; the tokens do not change. `SARAGOSSA_SERVE_PRIORITY=0` turns it off.
 
+## Flash-Next resident prefix cache
+
+Qwen4 reuse defaults off. Enable it with `serve --qwen4-prefix-cache` or
+`SARAGOSSA_SERVE_PREFIX_CACHE=1`. Send a stable `X-Saragossa-Session` header
+or a `user` value on each request. The header takes precedence. Anonymous
+requests run cold. The response header `x-saragossa-reused-prefix-tokens`
+reports how many prompt rows the engine restored.
+
+The request booleans `prefix_cache` and `cache_prompt` also work in
+`extra_body`. Either can opt in when the server switch is unset. An explicit
+false disables reuse. Set `--qwen4-prefix-cache-bytes N`,
+`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES` or `serve.prefix_cache_bytes` to cap
+checkpoint storage. A request can lower the cap with `prefix_cache_bytes`.
+The default cap is 16 GiB. The smaller of `SARAGOSSA_SERVE_PREFIX_CACHE_BLOCKS`
+and `SARAGOSSA_SERVE_PREFIX_BLOCKS_PER_SESSION` also applies. Zero disables
+storage. The engine evicts the least recently used checkpoint first.
+
+Only complete 2,048-row chunks of AR and FAST MTP prefill are eligible.
+The final prompt token always runs through the first decode step. A 32,768-token
+prompt with 24,576 matching rows therefore needs 8,191 more prefill rows and
+one decode step. Smaller guarded chunks, legacy MTP and DFlash run cold.
+The cache lives inside one loaded model and retains one session branch.
+Changing sessions, switching AR/MTP or unloading the model clears it.
+Rewinding discards later checkpoints before their KV rows can be overwritten.
+Growing a session copies the live KV and pooled keys once if memory permits.
+Otherwise the server reopens the model cold. SSD caching remains unsupported.
+
 ## Frozen settings
 
 These stay frozen for the lifetime of the process: the kernel kill-switches read

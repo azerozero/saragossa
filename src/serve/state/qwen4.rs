@@ -89,6 +89,7 @@ impl ServeState {
         &mut self,
         request: &ChatCompletionRequest,
         max_tokens: usize,
+        session_key: Option<&str>,
         on_event: &mut impl FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
     ) -> ServeResult<ServedCompletion> {
         let index = self
@@ -103,7 +104,17 @@ impl ServeState {
             .qwen4
             .as_mut()
             .ok_or_else(|| ServeError::args("Qwen4 model missing after loading"))?;
-        let result = loaded.complete(request, max_tokens, &self.memory_guard, on_event);
+        let session = request.session_key(session_key);
+        let (blocks, budget) =
+            super::super::qwen4::prefix_limits(request, &self.args, session.as_deref());
+        let root = BlockHash::for_session(session.as_deref()).bytes();
+        let result = loaded.complete(
+            request,
+            max_tokens,
+            (root, blocks, budget),
+            &self.memory_guard,
+            on_event,
+        );
         let is_loaded = loaded.is_loaded();
         self.models[index].status.set_loaded(is_loaded);
         let (completion, path) = result?;
@@ -122,6 +133,7 @@ impl ServeState {
         &mut self,
         _request: &ChatCompletionRequest,
         _max_tokens: usize,
+        _session_key: Option<&str>,
         _on_event: &mut impl FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
     ) -> ServeResult<ServedCompletion> {
         Err(ServeError::InvalidParameter {

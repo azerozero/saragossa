@@ -17,7 +17,8 @@ fn args() -> ServeArgs {
 fn capabilities_fail_before_weights_with_feature_named_400_errors() {
     let args = args();
     for (extra, feature) in [
-        (json!({"prefix_cache": true}), "prefix cache"),
+        (json!({"prefix_cache_unknown": true}), "prefix cache"),
+        (json!({"adapter": "other"}), "adapters"),
         (json!({"prefix_cache_ssd": "/cache"}), "SSD caching"),
         (json!({"light_batch": true}), "light-batch"),
         (json!({"dflash": true}), "DFlash"),
@@ -210,7 +211,7 @@ fn startup_rejects_cli_and_profile_token_rates_for_qwen4_without_weights() {
 }
 
 #[test]
-fn explicit_ssd_and_profile_prefix_options_are_retained_for_request_errors() {
+fn ssd_is_rejected_and_a_profile_budget_alone_does_not_opt_in() {
     for raw in [
         vec!["--prefix-cache-ssd-dir", "/cache"],
         vec!["--prefix-cache-ssd-gib", "2"],
@@ -222,7 +223,58 @@ fn explicit_ssd_and_profile_prefix_options_are_retained_for_request_errors() {
     let profile =
         saragossa::runtime_flags::Profile::parse("[serve]\nprefix_cache_bytes = 1024\n").unwrap();
     let args = ServeArgs::parse_with(&profile, Vec::new()).unwrap();
-    assert_eq!(args.qwen4_unsupported_option, Some("prefix cache"));
+    assert_eq!(args.qwen4_unsupported_option, None);
+    assert_eq!(args.qwen4_prefix_bytes, 1024);
+    assert_eq!(args.qwen4_prefix_cache, None);
+}
+
+#[test]
+fn qwen4_prefix_options_require_a_named_session_and_respect_limits() {
+    let mut args = args();
+    args.qwen4_prefix_cache = None;
+    args.qwen4_prefix_bytes = 9000;
+    args.qwen4_prefix_blocks = 3;
+    let plain = request(json!({}));
+    assert_eq!(prefix_limits(&plain, &args, Some("a")), (0, 0));
+    for fields in [
+        json!({"prefix_cache": true}),
+        json!({"extra_body": {"cache_prompt": true}}),
+    ] {
+        let req = request(fields);
+        validate_request(&req, &args, |_| None).unwrap();
+        assert_eq!(prefix_limits(&req, &args, None), (0, 0));
+        assert_eq!(prefix_limits(&req, &args, Some("a")), (3, 9000));
+        args.qwen4_prefix_cache = Some(false);
+        assert_eq!(prefix_limits(&req, &args, Some("a")), (0, 0));
+        args.qwen4_prefix_cache = None;
+    }
+    let args = ServeArgs::parse(
+        ["--qwen4-prefix-cache", "--qwen4-prefix-cache-bytes", "8192"].map(str::to_owned),
+    )
+    .unwrap();
+    for (fields, bytes) in [
+        (json!({}), 8192),
+        (json!({"prefix_cache_bytes": 10000}), 8192),
+        (json!({"extra_body": {"prefix_cache_bytes": 4096}}), 4096),
+        (json!({"cache_prompt": false}), 0),
+    ] {
+        assert_eq!(prefix_limits(&request(fields), &args, Some("a")).1, bytes);
+    }
+    for invalid in [
+        json!({"prefix_cache": "maybe"}),
+        json!({"prefix_cache_bytes": -1}),
+    ] {
+        assert!(validate_request(&request(invalid), &args, |_| None).is_err());
+    }
+    for (size, valid) in [("2048", true), ("256", false)] {
+        assert_eq!(
+            validate_request(&plain, &args, |name| (name
+                == "SARAGOSSA_SERVE_PREFIX_BLOCK_TOKENS")
+                .then(|| size.into()))
+            .is_ok(),
+            valid
+        );
+    }
 }
 
 #[test]

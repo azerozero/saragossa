@@ -19,6 +19,11 @@ pub(super) struct BlockMedia {
 }
 
 impl BlockHash {
+    #[cfg(gpu_metal)]
+    pub(super) fn bytes(self) -> [u8; 32] {
+        self.0
+    }
+
     /// Returns the root of the chain.
     #[must_use]
     pub(super) fn root() -> Self {

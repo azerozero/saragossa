@@ -75,6 +75,9 @@ pub(super) struct ServeArgs {
     pub(super) responses_store_mib: usize,
     /// Explicit launch features unavailable to Flash-Next; checked before loading.
     pub(super) qwen4_unsupported_option: Option<&'static str>,
+    pub(super) qwen4_prefix_cache: Option<bool>,
+    pub(super) qwen4_prefix_bytes: usize,
+    pub(super) qwen4_prefix_blocks: usize,
 }
 
 /// Model exposed by `saragossa serve`.
@@ -193,11 +196,26 @@ impl ServeArgs {
             watts: profile.serve.power_watts,
         };
         let mut prefix_ssd = saragossa::runtime_flags::ServePrefixSsdOptions::from_env()?;
-        let mut qwen4_unsupported_option = profile
-            .serve
-            .prefix_cache_bytes
-            .filter(|&bytes| bytes > 0)
-            .map(|_| "prefix cache");
+        let mut qwen4_unsupported_option = None;
+        // The generic caches default on. Only an explicit switch opts this
+        // family in. A profile supplying just a budget leaves reuse off.
+        use saragossa::runtime_flags as flags;
+        let mut qwen4_prefix_cache = [
+            "SARAGOSSA_SERVE_PREFIX_CACHE",
+            "SARAGOSSA_RUST_PREFIX_CACHE",
+        ]
+        .into_iter()
+        .find(|name| flags::env_var(name).is_some())
+        .map(|name| flags::env_flag(name, false));
+        let explicit_limit =
+            |name| flags::env_var(name).and_then(|v| v.trim().parse::<usize>().ok());
+        let mut qwen4_prefix_bytes = explicit_limit("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES")
+            .or_else(|| explicit_limit("SARAGOSSA_RUST_PREFIX_CACHE_BYTES"))
+            .or_else(|| profile.serve.prefix_cache_bytes.map(|bytes| bytes as usize))
+            .unwrap_or_else(flags::serve_prefix_cache_bytes);
+        let qwen4_prefix_blocks = flags::serve_prefix_cache_blocks()
+            .min(flags::serve_prefix_blocks_per_session())
+            .min(explicit_limit("SARAGOSSA_RUST_PREFIX_CACHE_CAP").unwrap_or(usize::MAX));
         // invariant: `Profile::validate` bounds `serve.engines` to 1..=16.
         // Validated after the CLI: `--engines` wins over an invalid environment value.
         let engines_env = saragossa::runtime_flags::env_var("SARAGOSSA_SERVE_ENGINES");
@@ -277,6 +295,12 @@ impl ServeArgs {
                 "--backend" | "--runtime" => {
                     backend = RuntimeKind::parse(&next_value(&mut iter, "--backend")?)
                         .map_err(|e| ServeError::args(e.to_string()))?;
+                }
+                "--qwen4-prefix-cache" => qwen4_prefix_cache = Some(true),
+                "--qwen4-prefix-cache-bytes" => {
+                    qwen4_prefix_bytes = next_value(&mut iter, "--qwen4-prefix-cache-bytes")?
+                        .parse()
+                        .map_err(|_| ServeError::args("invalid Qwen4 prefix byte cap"))?;
                 }
                 "--prefix-cache-ssd-dir" => {
                     qwen4_unsupported_option = Some("SSD caching");
@@ -433,6 +457,9 @@ impl ServeArgs {
             background_share,
             responses_store_mib,
             qwen4_unsupported_option,
+            qwen4_prefix_cache,
+            qwen4_prefix_bytes,
+            qwen4_prefix_blocks,
         })
     }
 
@@ -529,6 +556,7 @@ pub(super) fn help_text() -> String {
          Profiles: exact, fast, low-mem, throughput or a TOML file (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI > --set > env > TOML > preset > default. With a profile, SIGHUP works even under nohup. It reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. Without a profile, SIGHUP drains connections for at most serve.drain_timeout_secs and exits unless the launcher ignored SIGHUP. See `saragossa config print`.\n\
          Speculation: --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*; DFlash requires a loadable drafter). Qwen4 DFlash requires --draft-model PATH and temperature 0.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
+         Qwen4: --qwen4-prefix-cache [--qwen4-prefix-cache-bytes N] reuses 2048-row chunks within a named session.\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
          --prefix-cache-ssd-priority-tokens 4096 (0 disables priority).\n\
          Models: repeat --model to expose any supported checkpoint. A bare path \\
