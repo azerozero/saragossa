@@ -19,7 +19,7 @@
 //! indexer keys restored), the trunk keeps what it committed. A GPU error or
 //! a failed restore or snapshot copy invalidates the session:
 //! the original error propagates, restoration is not guaranteed. Any
-//! resume goes through a `reset` (each generation begins with one).
+//! invalidated session must reset before reusing its buffers.
 
 use super::session::{FlashNextSession, MtpInput};
 use crate::{InferError, Result};
@@ -182,11 +182,13 @@ pub(crate) fn generate_speculative(
     if depth == 0 {
         return generate_ar(session, prompt, max_tokens, stop);
     }
-    generate_speculative_streaming(session, prompt, max_tokens, depth, stop, options, |_| true)
+    generate_speculative_streaming(session, prompt, max_tokens, depth, stop, options, |_, _| {
+        true
+    })
 }
 
 /// Calls back only on trunk-verified tokens, stopping immediately on `false`.
-/// A stopped generation is resumed only through the next generation's reset.
+/// A new generation can only resume a committed prompt checkpoint.
 pub(crate) fn generate_speculative_streaming(
     session: &mut FlashNextSession,
     prompt: &[usize],
@@ -194,7 +196,7 @@ pub(crate) fn generate_speculative_streaming(
     depth: usize,
     stop: &[usize],
     options: &SpecOptions<'_>,
-    mut on_token: impl FnMut(usize) -> bool,
+    mut on_token: impl FnMut(usize, usize) -> bool,
 ) -> Result<Generation> {
     if prompt.is_empty() {
         return Err(InferError::Config("empty prompt".to_string()));
@@ -208,12 +210,12 @@ pub(crate) fn generate_speculative_streaming(
     // Zero depth: pure AR, no MTP head. Zero budget: nothing to emit,
     // AR leaves the last prompt token unconsumed.
     if depth == 0 || max_tokens == 0 {
-        return generate_ar_streaming(session, prompt, max_tokens, stop, &mut on_token);
+        return generate_ar_streaming(session, prompt, max_tokens, stop, &mut |id| on_token(id, 0));
     }
     if session.mtp_rows().is_none() {
         return Err(InferError::Config("MTP head missing".to_string()));
     }
-    session.reset()?;
+    session.begin_prompt(true)?;
     let prefill_started = std::time::Instant::now();
     // Prompt: one step per token (one-row verification: residual read back),
     // MTP history of the pairs (h_{j−1}, x_j).
@@ -271,7 +273,7 @@ pub(crate) fn generate_speculative_streaming(
         let y = pending;
         // `pending` comes from the prompt trunk or the preceding accepted
         // verification. Publish it before doing any more speculative work.
-        if !on_token(y) {
+        if !on_token(y, session.reused_prefix_tokens) {
             out.tokens.push(y);
             break;
         }
@@ -444,7 +446,7 @@ pub(crate) fn generate_speculative_streaming(
         let mut cancelled = false;
         for &token in &drafts[..k] {
             out.tokens.push(token);
-            if !on_token(token) {
+            if !on_token(token, session.reused_prefix_tokens) {
                 cancelled = true;
                 break;
             }

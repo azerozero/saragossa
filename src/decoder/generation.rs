@@ -291,12 +291,25 @@ fn longest_prefix_entry_index_where(
     prompt: &[usize],
     usable: impl Fn(usize) -> bool,
 ) -> Option<usize> {
+    longest_prefix_index(
+        entries.iter().map(|entry| entry.tokens.as_slice()),
+        prompt,
+        usable,
+    )
+}
+
+/// Exact token comparison shared by the decoder and resident session caches.
+/// Entries are most-recent first, including ties at the longest usable length.
+pub(crate) fn longest_prefix_index<'a>(
+    entries: impl Iterator<Item = &'a [usize]>,
+    prompt: &[usize],
+    usable: impl Fn(usize) -> bool,
+) -> Option<usize> {
     let mut best = None;
     let mut best_len = 0usize;
-    for (index, entry) in entries.iter().enumerate() {
-        let len = entry.tokens.len();
-        if len > best_len && len <= prompt.len() && usable(len) && prompt.starts_with(&entry.tokens)
-        {
+    for (index, tokens) in entries.enumerate() {
+        let len = tokens.len();
+        if len > best_len && len <= prompt.len() && usable(len) && prompt.starts_with(tokens) {
             best = Some(index);
             best_len = len;
         }

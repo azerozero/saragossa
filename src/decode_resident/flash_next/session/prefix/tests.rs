@@ -1,0 +1,227 @@
+//! Real-weight checks run serially. Only one session owns the weights at a time.
+
+use super::{FlashNextSession, InferError, Result, PREFIX_CHUNK_ROWS as N};
+use crate::decode_resident::flash_next::speculative::{generate_speculative, SpecOptions};
+use crate::qwen4_generation::FlashNextGenerator;
+use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+use crate::GenerationOptions;
+use sha2::{Digest, Sha256};
+
+fn checkpoint(mtp: bool) -> Result<Qwen4ExpCheckpoint> {
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or_else(|| InferError::Config("SARAGOSSA_QWEN4EXP_DIR is required".into()))?;
+    let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+    if mtp {
+        assert_eq!(ckpt.config.mtp_layers, 1, "MTP weights required");
+        assert!(
+            crate::runtime_flags::qwen4_prefill_fast(),
+            "enable FAST MTP prefill"
+        );
+    } else {
+        ckpt.config.mtp_layers = 0;
+    }
+    Ok(ckpt)
+}
+
+fn open(mtp: bool, capacity: usize) -> Result<FlashNextSession> {
+    FlashNextSession::open(
+        checkpoint(mtp)?,
+        capacity,
+        Some(crate::memory_guard::process_memory_guard()),
+    )
+}
+
+fn ids(len: usize) -> Vec<usize> {
+    (0..len).map(|i| (i * 197 + 31) % 32000).collect()
+}
+
+fn prompt(session: &mut FlashNextSession, tokens: &[usize], mtp: bool, hit: usize) -> Result<()> {
+    session.begin_prompt(mtp)?;
+    if mtp {
+        session.prefill_mtp(tokens)?;
+    } else {
+        session.prefill(&tokens[..tokens.len() - 1])?;
+    }
+    assert_eq!(
+        session.guarded_chunk_rows, N,
+        "expected 2048-row cold shape"
+    );
+    assert_eq!(session.reused_prefix_tokens, hit);
+    assert_eq!(session.position(), tokens.len() - 1);
+    Ok(())
+}
+
+#[derive(PartialEq)]
+struct Continuation {
+    logits: Vec<u32>,
+    greedy: Vec<u32>,
+    history: Option<[u8; 32]>,
+}
+
+fn continuation(
+    session: &mut FlashNextSession,
+    mut input: usize,
+    mtp: bool,
+) -> Result<Continuation> {
+    // MTP can change draft acceptance without changing the verified tokens.
+    let history = if mtp {
+        assert_eq!(session.mtp_rows(), Some(session.position()));
+        Some(Sha256::digest(bytemuck::cast_slice(&session.mtp_state_digest()?)).into())
+    } else {
+        None
+    };
+    let mut greedy = Vec::new();
+    let mut logits = Vec::new();
+    for _ in 0..4 {
+        let row = session.step(input, true, false)?;
+        greedy.push(row.argmax);
+        input = row.argmax as usize;
+        logits.extend(
+            row.logits
+                .expect("invariant: requested logits")
+                .into_iter()
+                .map(f32::to_bits),
+        );
+    }
+    Ok(Continuation {
+        logits,
+        greedy,
+        history,
+    })
+}
+
+fn identity(mtp: bool) -> Result<()> {
+    let mut session = open(mtp, 16 * N + 8)?;
+    for (len, shared) in [
+        (2 * N, N),
+        (12 * N, 11 * N),
+        (16 * N, 12 * N),
+        (16 * N + 1, 16 * N),
+    ] {
+        let tokens = ids(len);
+        let last = tokens[len - 1];
+        session.configure_prefix_cache([0; 32], 0, 0);
+        prompt(&mut session, &tokens, mtp, 0)?;
+        let cold = continuation(&mut session, last, mtp)?;
+        let mut other = tokens.clone();
+        // Diverge at the very first suffix token, including the MTP lookahead.
+        other[shared] += 1;
+        session.configure_prefix_cache([1; 32], 20, 4 << 30);
+        prompt(&mut session, &other, mtp, 0)?;
+        session.step(other[len - 1], false, false)?;
+        prompt(&mut session, &tokens, mtp, shared)?;
+        let restored = continuation(&mut session, last, mtp)?;
+        assert_eq!(cold.greedy, restored.greedy, "len={len}, mtp={mtp}");
+        assert_eq!(cold.history, restored.history, "MTP history, len={len}");
+        assert!(
+            cold.logits == restored.logits,
+            "logit bits, len={len}, mtp={mtp}"
+        );
+        if shared == 16 * N {
+            // Evict older entries to isolate the actual additional charge at 32k.
+            session.configure_prefix_cache([1; 32], 1, 4 << 30);
+            eprintln!(
+                "prefix_rows={shared} mtp={mtp} checkpoint_bytes={}",
+                session.prefix_bytes()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal and SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_prefix_identity_ar_4k_24k_32k() -> Result<()> {
+    identity(false)
+}
+
+#[test]
+#[ignore = "Metal and SARAGOSSA_QWEN4EXP_DIR with MTP"]
+fn qwen4_prefix_identity_mtp_4k_24k_32k() -> Result<()> {
+    identity(true)?;
+    let tokens = ids(2 * N + 2);
+    let mut session = open(true, tokens.len() + 8)?;
+    let run = |s: &mut FlashNextSession| {
+        generate_speculative(s, &tokens, 8, 1, &[], &SpecOptions::default())
+    };
+    let cold = run(&mut session)?;
+    session.configure_prefix_cache([1; 32], 4, 1 << 30);
+    run(&mut session)?;
+    assert!(session.grow_prefix_capacity(4 * N, crate::memory_guard::process_memory_guard())?);
+    let hit = run(&mut session)?;
+    assert_eq!(session.reused_prefix_tokens, 2 * N);
+    assert_eq!(cold.tokens, hit.tokens);
+    assert_eq!(cold.accepted, hit.accepted);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal and SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_prefix_identity_eviction_and_middle_mismatch() -> Result<()> {
+    let mut session = open(false, 4 * N + 8)?;
+    let mut tokens = ids(4 * N + 1);
+    session.configure_prefix_cache([1; 32], 8, 1 << 30);
+    prompt(&mut session, &tokens, false, 0)?;
+    tokens[2 * N + 17] += 9;
+    prompt(&mut session, &tokens, false, 2 * N)?;
+    let restored = continuation(&mut session, tokens[4 * N], false)?;
+    // The old third and fourth chunks have been overwritten. Returning to the
+    // old branch must start at the common ancestor again.
+    tokens[2 * N + 17] -= 9;
+    prompt(&mut session, &tokens, false, 2 * N)?;
+    tokens[2 * N + 17] += 9;
+    session.configure_prefix_cache([2; 32], 1, 1 << 30);
+    prompt(&mut session, &tokens, false, 0)?;
+    assert!(continuation(&mut session, tokens[4 * N], false)? == restored);
+    let bytes = session.prefix_bytes();
+    assert!(bytes > 0);
+    prompt(&mut session, &tokens[..2 * N + 1], false, 0)?;
+    let charge = session.prefix_bytes();
+    session.configure_prefix_cache([2; 32], 8, charge - 1);
+    assert_eq!(session.prefix_bytes(), 0);
+    prompt(&mut session, &tokens[..2 * N + 1], false, 0)?;
+    prompt(&mut session, &tokens[..2 * N + 1], false, N)?;
+    session.reset()?;
+    assert_eq!(session.prefix_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal TTFT and SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_prefix_ttft_cold_vs_hit_4k_32k() -> Result<()> {
+    let mut generator = FlashNextGenerator::open(checkpoint(false)?, 16 * N + 1)?;
+    let options = GenerationOptions::default();
+    for (len, shared) in [(2 * N, N), (16 * N, 12 * N)] {
+        let tokens = ids(len);
+        let mut seed = tokens.clone();
+        seed[shared] += 1;
+        generator.configure_prefix_cache([0; 32], 0, 0);
+        generator.generate(&tokens, 1, &options, 0, |_| true)?;
+        for round in 0..3 {
+            generator.configure_prefix_cache([1; 32], 20, 4 << 30);
+            generator.reset()?;
+            generator.generate(&seed, 1, &options, 0, |_| true)?;
+            let mut first = None;
+            for (arm, expected) in [("hit", shared), ("cold", 0)] {
+                if expected == 0 {
+                    generator.reset()?;
+                }
+                let started = std::time::Instant::now();
+                let mut ttft = None;
+                let output =
+                    generator.generate_with_reuse(&tokens, 1, &options, 0, |_, reused| {
+                        ttft = Some(started.elapsed());
+                        assert_eq!(reused, expected);
+                        true
+                    })?;
+                assert_eq!(generator.reused_prefix_tokens(), expected);
+                assert_eq!(first.get_or_insert(output.tokens[0]), &output.tokens[0]);
+                eprintln!(
+                    "rows={len} round={round} arm={arm} reused={expected} ttft_ms={:.3}",
+                    ttft.expect("invariant: first token").as_secs_f64() * 1000.
+                );
+            }
+        }
+    }
+    Ok(())
+}

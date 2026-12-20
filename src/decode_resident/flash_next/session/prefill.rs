@@ -70,7 +70,7 @@ const DEFAULT_PREFILL_ROWS: usize = 1024;
 /// 1.021x at 4096 tokens (6 blocks) and 1.045x at 32768 (2 blocks), FAST
 /// teacher-forced logits byte-equal to 1024 rows on the three G prompts,
 /// peak footprint +1.1 GB at 4096 and +1.3 GB at 32768.
-const DEFAULT_FAST_PREFILL_ROWS: usize = 2048;
+const DEFAULT_FAST_PREFILL_ROWS: usize = crate::qwen4_generation::PREFIX_CHUNK_ROWS;
 
 /// A completed chunk's pre-mixer residuals, base index and row count. Called
 /// outside the row matmul scope; must finish before the GPU buffer is reused.
@@ -104,7 +104,7 @@ fn prefill_coop_enabled(fast: bool) -> bool {
 }
 
 /// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
-fn prefill_rows() -> usize {
+pub(super) fn prefill_rows() -> usize {
     static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let rows = *ROWS.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS").and_then(|v| v.parse().ok())
@@ -348,29 +348,24 @@ impl FlashNextSession {
     /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either,
     /// or a Metal error if the FAST scratch cache is poisoned.
     fn guarded_prefill_rows(
-        &self,
+        &mut self,
         mut rows: usize,
         tokens: usize,
         extra_bytes: impl Fn(usize) -> u64,
     ) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
-        while rows > 16
-            && guard
-                .check_allocation(
-                    self.row_prefill_bytes(rows, tokens)?
-                        .saturating_add(extra_bytes(rows)),
-                )
-                .is_err()
-        {
-            rows /= 2;
+        loop {
+            let bytes = self
+                .row_prefill_bytes(rows, tokens)?
+                .saturating_add(extra_bytes(rows));
+            // Release optional checkpoints before changing the cold shape.
+            match guard.check_allocation(bytes) {
+                Ok(()) => return Ok(rows),
+                Err(_) if self.evict_prefix().is_some() => continue,
+                Err(_) if rows > 16 => rows /= 2,
+                Err(error) => return Err(InferError::MemoryGuard(error)),
+            }
         }
-        guard
-            .check_allocation(
-                self.row_prefill_bytes(rows, tokens)?
-                    .saturating_add(extra_bytes(rows)),
-            )
-            .map_err(InferError::MemoryGuard)?;
-        Ok(rows)
     }
 
     /// Row buffers for a prefill of `rows`-row chunks: under FAST, also the
@@ -481,10 +476,10 @@ impl FlashNextSession {
     pub(crate) fn prefill_with_rows(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
         if crate::runtime_flags::qwen4_prefill_profile() {
             PrefillTimings::run("ar", tokens.len(), |profile| {
-                self.prefill_with_residuals(tokens, rows, None, profile)
+                self.prefill_with_residuals(tokens, rows, None, None, profile)
             })
         } else {
-            self.prefill_with_residuals(tokens, rows, None, &mut ())
+            self.prefill_with_residuals(tokens, rows, None, None, &mut ())
         }
     }
 
@@ -496,7 +491,8 @@ impl FlashNextSession {
     ///
     /// # Errors
     ///
-    /// Returns prefill or MTP errors, an empty prompt or nonempty session error.
+    /// Returns prefill or MTP errors, an empty prompt or unexpected live state.
+    /// A configured history resolves its own reset or restore after admission.
     /// A partial seed invalidates the session; a new generation must reset it.
     pub(crate) fn prefill_mtp(&mut self, prompt: &[usize]) -> Result<()> {
         self.prefill_mtp_with_rows(
@@ -546,7 +542,9 @@ impl FlashNextSession {
         let (_, prefix) = prompt
             .split_last()
             .ok_or_else(|| InferError::Config("empty MTP prompt".to_string()))?;
-        if self.position != 0 || self.mtp_rows() != Some(0) {
+        if self.mtp_rows().is_none()
+            || (self.prefix.is_none() && (self.position != 0 || self.mtp_rows() != Some(0)))
+        {
             return Err(InferError::Config(
                 "MTP prefill requires an empty trunk and MTP history".to_string(),
             ));
@@ -555,11 +553,15 @@ impl FlashNextSession {
             return Err(InferError::Config("invalid MTP prompt".to_string()));
         }
         if prefix.is_empty() {
+            if self.prefix.is_some() {
+                self.reset()?;
+            }
             return Ok(());
         }
         let result = self.prefill_with_residuals(
             prefix,
             rows,
+            Some(prompt),
             Some(&mut |session, base, count, output, profile: &mut P| {
                 let tokens = &prompt[base + 1..base + count + 1];
                 profile.span(Phase::Seed, |profile| {
@@ -603,6 +605,7 @@ impl FlashNextSession {
         let result = self.prefill_with_residuals(
             tokens,
             rows,
+            None,
             Some(&mut |session, _, rows, output, _| {
                 let taps = output
                     .taps
@@ -622,6 +625,7 @@ impl FlashNextSession {
         &mut self,
         tokens: &[usize],
         rows: usize,
+        mtp_prompt: Option<&[usize]>,
         mut visit: Option<&mut ResidualVisitor<'_, P>>,
         profile: &mut P,
     ) -> Result<()> {
@@ -662,8 +666,14 @@ impl FlashNextSession {
         {
             self.guarded_chunk_rows = rows;
         }
+        // Guard the full cold shape first. A smaller guarded chunk can select
+        // different kernels, even when it divides a checkpoint exactly.
+        let reused = self.rewind_prefix(tokens, rows, mtp_prompt)?;
+        if reused > 0 && reused == tokens.len() {
+            return Ok(());
+        }
         let buffers = self.prefill_row_buffers(rows)?;
-        let chunks: Vec<&[usize]> = tokens.chunks(rows).collect();
+        let chunks: Vec<&[usize]> = tokens[reused..].chunks(rows).collect();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
         // (slot i % 2); a single-token chunk (only the last) is a replay.
         let mut context = self.ple_state.context.clone();
@@ -674,7 +684,7 @@ impl FlashNextSession {
             if chunk.len() == 1 {
                 self.replay_profiled(chunk[0], profile)?;
                 if let Some(visit) = visit.as_deref_mut() {
-                    self.visit_replayed_residual(i * rows, visit, profile)?;
+                    self.visit_replayed_residual(reused + i * rows, visit, profile)?;
                 }
                 continue;
             }
@@ -687,7 +697,7 @@ impl FlashNextSession {
                 profile.span(Phase::Residual, |profile| {
                     visit(
                         self,
-                        i * rows,
+                        reused + i * rows,
                         chunk.len(),
                         ChunkOutput {
                             residuals: &buffers.h[cur],
@@ -697,6 +707,12 @@ impl FlashNextSession {
                         profile,
                     )
                 })?;
+            }
+            if self.prefix.is_some() && rows == DEFAULT_FAST_PREFILL_ROWS && chunk.len() == rows {
+                self.save_prefix(
+                    &tokens[..self.position],
+                    mtp_prompt.map(|_| &*buffers.h[cur]),
+                )?;
             }
         }
         Ok(())

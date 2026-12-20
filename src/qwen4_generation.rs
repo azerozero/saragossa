@@ -2,6 +2,12 @@
 
 use crate::{GenerationOptions, InferError, Result};
 
+#[cfg(any(test, gpu_metal))]
+pub(crate) mod prefix;
+
+/// Flash-Next checkpoints cover complete prefill chunks only.
+pub const PREFIX_CHUNK_ROWS: usize = 2048;
+
 #[cfg(gpu_metal)]
 pub use crate::decode_resident::FlashNextGenerator;
 
