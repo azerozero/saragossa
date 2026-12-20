@@ -186,23 +186,6 @@ impl<'a> LinearAttnCoreWeights<'a> {
     reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
-    fn uncached_linear_ssm_buffer(
-        &self,
-        len: usize,
-        bf16: bool,
-        label: &'static str,
-    ) -> Result<metal::Buffer> {
-        if bf16 {
-            if len == 0 {
-                return Err(InferError::Metal(format!("buffer {label} is empty")));
-            }
-            return Ok(self
-                .device
-                .new_buffer(byte_len::<u16>(len)?, MTLResourceOptions::StorageModeShared));
-        }
-        self.uncached_f32_buffer(len, label)
-    }
-
     fn buffer_from_linear_ssm_seed(
         &self,
         seed: &[f32],
@@ -3599,32 +3582,16 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Snapshot (deep copy, blit) of the resident GDN/linear-attn state.
-    ///
-    /// MTP: before a speculative verify batched over M positions, the state is captured
-    /// (`conv` + `ssm`, about 3.27 MB/layer) so it can be replayed J steps after
-    /// partial acceptance (rollback without re-matmul). The blit takes about 0.4 ms for the
-    /// 48 layers (157 MB @ ~400 GB/s) → < 1% overhead.
-    ///
-    /// # Errors
-    ///
-    /// Returns a Metal allocation or submission error.
-    pub(crate) fn snapshot_linear_attn_state(
+    fn allocate_linear_attn_snapshot(
         &self,
         state: &LinearAttentionMetalState,
     ) -> Result<LinearAttentionMetalState> {
         let conv = self.uncached_f32_buffer(state.conv_len, "linear_attn_snapshot_conv")?;
-        let ssm = self.uncached_linear_ssm_buffer(
-            state.ssm_len,
-            state.ssm_bf16,
-            "linear_attn_snapshot_ssm",
-        )?;
-        let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
-        blit.copy_from_buffer(&state.conv, 0, &conv, 0, byte_len::<f32>(state.conv_len)?);
-        blit.copy_from_buffer(&state.ssm, 0, &ssm, 0, linear_ssm_byte_len(state)?);
-        blit.end_encoding();
-        commit_and_wait(command_buffer)?;
+        let ssm = if state.ssm_bf16 {
+            self.uncached_bf16_buffer(state.ssm_len, "linear_attn_snapshot_ssm")?
+        } else {
+            self.uncached_f32_buffer(state.ssm_len, "linear_attn_snapshot_ssm")?
+        };
         Ok(LinearAttentionMetalState {
             conv,
             ssm,
@@ -3641,47 +3608,58 @@ impl MetalExecutor {
         })
     }
 
+    /// Only open the encoder once every allocation and byte count has succeeded.
+    fn blit_linear_attn_buffers(&self, copies: &[(&Buffer, &Buffer, u64)]) -> Result<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let command_buffer = self.queue.new_command_buffer();
+        let blit = command_buffer.new_blit_command_encoder();
+        for &(src, dst, bytes) in copies {
+            blit.copy_from_buffer(src, 0, dst, 0, bytes);
+        }
+        blit.end_encoding();
+        commit_and_wait(command_buffer)
+    }
+
+    /// Snapshot (deep copy, blit) of the resident GDN/linear-attn state.
+    ///
+    /// MTP: before a speculative verify batched over M positions, the state is captured
+    /// (`conv` + `ssm`, about 3.27 MB/layer) so it can be replayed J steps after
+    /// partial acceptance (rollback without re-matmul). The blit takes about 0.4 ms for the
+    /// 48 layers (157 MB @ ~400 GB/s) → < 1% overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Metal allocation or submission error.
+    pub(crate) fn snapshot_linear_attn_state(
+        &self,
+        state: &LinearAttentionMetalState,
+    ) -> Result<LinearAttentionMetalState> {
+        let snapshot = self.allocate_linear_attn_snapshot(state)?;
+        self.blit_linear_attn_buffers(&linear_state_copies(state, &snapshot)?)?;
+        Ok(snapshot)
+    }
+
     pub(crate) fn snapshot_linear_attn_states(
         &self,
         states: &[Option<&LinearAttentionMetalState>],
     ) -> Result<Vec<Option<LinearAttentionMetalState>>> {
-        let mut snapshots = Vec::with_capacity(states.len());
-        let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
-        let mut copied = false;
-        for state in states {
-            let Some(state) = state else {
-                snapshots.push(None);
-                continue;
-            };
-            let conv = self.uncached_f32_buffer(state.conv_len, "linear_attn_snapshot_conv")?;
-            let ssm = self.uncached_linear_ssm_buffer(
-                state.ssm_len,
-                state.ssm_bf16,
-                "linear_attn_snapshot_ssm",
-            )?;
-            blit.copy_from_buffer(&state.conv, 0, &conv, 0, byte_len::<f32>(state.conv_len)?);
-            blit.copy_from_buffer(&state.ssm, 0, &ssm, 0, linear_ssm_byte_len(state)?);
-            copied = true;
-            snapshots.push(Some(LinearAttentionMetalState {
-                conv,
-                ssm,
-                conv_len: state.conv_len,
-                ssm_len: state.ssm_len,
-                conv_dim: state.conv_dim,
-                conv_kernel_dim: state.conv_kernel_dim,
-                num_value_heads: state.num_value_heads,
-                value_head_dim: state.value_head_dim,
-                key_head_dim: state.key_head_dim,
-                ssm_bf16: state.ssm_bf16,
-                ssm_journal: false,
-                tree: false,
-            }));
+        let snapshots = states
+            .iter()
+            .map(|state| {
+                state
+                    .map(|s| self.allocate_linear_attn_snapshot(s))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut copies = Vec::with_capacity(2 * states.len());
+        for (state, snapshot) in states.iter().zip(&snapshots) {
+            if let (Some(state), Some(snapshot)) = (state, snapshot) {
+                copies.extend(linear_state_copies(state, snapshot)?);
+            }
         }
-        blit.end_encoding();
-        if copied {
-            commit_and_wait(command_buffer)?;
-        }
+        self.blit_linear_attn_buffers(&copies)?;
         Ok(snapshots)
     }
 
@@ -3749,33 +3727,7 @@ impl MetalExecutor {
         state: &LinearAttentionMetalState,
         snapshot: &LinearAttentionMetalState,
     ) -> Result<()> {
-        if state.conv_len != snapshot.conv_len
-            || state.ssm_len != snapshot.ssm_len
-            || state.ssm_bf16 != snapshot.ssm_bf16
-        {
-            return Err(InferError::Shape(format!(
-                "restore linear-attn: snapshot conv={}/ssm={}/bf16={} ≠ state conv={}/ssm={}/bf16={}",
-                snapshot.conv_len,
-                snapshot.ssm_len,
-                snapshot.ssm_bf16,
-                state.conv_len,
-                state.ssm_len,
-                state.ssm_bf16
-            )));
-        }
-        let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
-        blit.copy_from_buffer(
-            &snapshot.conv,
-            0,
-            &state.conv,
-            0,
-            byte_len::<f32>(state.conv_len)?,
-        );
-        blit.copy_from_buffer(&snapshot.ssm, 0, &state.ssm, 0, linear_ssm_byte_len(state)?);
-        blit.end_encoding();
-        commit_and_wait(command_buffer)?;
-        Ok(())
+        self.blit_linear_attn_buffers(&linear_state_copies(snapshot, state)?)
     }
 
     /// Restores each linear state to its capture `row` (state after row `row` of
@@ -3936,38 +3888,28 @@ impl MetalExecutor {
         &self,
         pairs: &[(&LinearAttentionMetalState, &LinearAttentionMetalState)],
     ) -> Result<()> {
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
+        let mut copies = Vec::with_capacity(2 * pairs.len());
         for (state, snapshot) in pairs {
-            if state.conv_len != snapshot.conv_len
-                || state.ssm_len != snapshot.ssm_len
-                || state.ssm_bf16 != snapshot.ssm_bf16
-            {
-                return Err(InferError::Shape(format!(
-                    "restore linear-attn batch: snapshot conv={}/ssm={}/bf16={} ≠ state conv={}/ssm={}/bf16={}",
-                    snapshot.conv_len,
-                    snapshot.ssm_len,
-                    snapshot.ssm_bf16,
-                    state.conv_len,
-                    state.ssm_len,
-                    state.ssm_bf16
-                )));
-            }
-            blit.copy_from_buffer(
-                &snapshot.conv,
-                0,
-                &state.conv,
-                0,
-                byte_len::<f32>(state.conv_len)?,
-            );
-            blit.copy_from_buffer(&snapshot.ssm, 0, &state.ssm, 0, linear_ssm_byte_len(state)?);
+            copies.extend(linear_state_copies(snapshot, state)?);
         }
-        blit.end_encoding();
-        commit_and_wait(command_buffer)
+        self.blit_linear_attn_buffers(&copies)
     }
+}
+
+fn linear_state_copies<'a>(
+    src: &'a LinearAttentionMetalState,
+    dst: &'a LinearAttentionMetalState,
+) -> Result<[(&'a Buffer, &'a Buffer, u64); 2]> {
+    if src.conv_len != dst.conv_len || src.ssm_len != dst.ssm_len || src.ssm_bf16 != dst.ssm_bf16 {
+        return Err(InferError::Shape(format!(
+            "copy linear-attn: source conv={}/ssm={}/bf16={} ≠ destination conv={}/ssm={}/bf16={}",
+            src.conv_len, src.ssm_len, src.ssm_bf16, dst.conv_len, dst.ssm_len, dst.ssm_bf16
+        )));
+    }
+    Ok([
+        (&src.conv, &dst.conv, byte_len::<f32>(src.conv_len)?),
+        (&src.ssm, &dst.ssm, linear_ssm_byte_len(src)?),
+    ])
 }
 
 #[cfg(feature = "devtools")]
