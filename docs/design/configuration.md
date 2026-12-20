@@ -63,10 +63,18 @@ Speculation settings require a restart. Existing presets retain their decode pol
 ## Flash-Next resident prefix cache
 
 Qwen4 reuse defaults off. Enable it with `serve --qwen4-prefix-cache` or
-`SARAGOSSA_SERVE_PREFIX_CACHE=1`. Send a stable `X-Saragossa-Session` header
-or a `user` value on each request. The header takes precedence. Anonymous
-requests run cold. The response header `x-saragossa-reused-prefix-tokens`
-reports how many prompt rows the engine restored.
+`SARAGOSSA_SERVE_PREFIX_CACHE=1`. The client chooses the session name with
+the `X-Saragossa-Session` header or the `user` field. The header takes
+precedence. Each engine keeps one branch per loaded model. A request for
+another session or an anonymous request purges that branch and runs cold.
+Returning to the previous name starts cold too.
+
+**Trust model.** Session names provide no authentication. A client that
+knows or guesses the active name can submit a candidate prompt and read
+`x-saragossa-reused-prefix-tokens`. As with the generic cache, the restored
+token count reveals prefix equality. Flash-Next reports matches in blocks
+of 2,048 tokens. For mutually untrusted clients, isolate engines or have a
+trusted proxy assign session names bound to authenticated users.
 
 The request booleans `prefix_cache` and `cache_prompt` also work in
 `extra_body`. Either can opt in when the server switch is unset. An explicit
@@ -81,8 +89,7 @@ Only complete 2,048-row chunks of AR and FAST MTP prefill are eligible.
 The final prompt token always runs through the first decode step. A 32,768-token
 prompt with 24,576 matching rows therefore needs 8,191 more prefill rows and
 one decode step. Smaller guarded chunks, legacy MTP and DFlash run cold.
-The cache lives inside one loaded model and retains one session branch.
-Changing sessions, switching AR/MTP or unloading the model clears it.
+Switching between AR and MTP or unloading the model clears the branch.
 Rewinding discards later checkpoints before their KV rows can be overwritten.
 Growing a session copies the live KV and pooled keys once if memory permits.
 Otherwise the server reopens the model cold. SSD caching remains unsupported.
