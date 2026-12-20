@@ -2941,17 +2941,45 @@ pub(crate) fn olala_fast_grouped_experts() -> Option<TiledPrecision> {
     *GROUPED_EXPERTS.get_or_init(|| TiledPrecision::read("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS"))
 }
 
-/// At most this many tokens per command buffer of the Olala prefill
-/// (`SARAGOSSA_OLALA_PREFILL_CHUNK`, default 256, clamped to [1, 1024]). `1`
-/// replays the prefill token by token, oracle of the chunked prefill.
+/// Embedding IDs (u32) and query log positions (f32) each occupy a
+/// separate Metal inline binding of at most 4 KiB. Admission budgets this cap.
+pub(crate) const OLALA_PREFILL_MAX_ROWS: usize = 4096 / size_of::<u32>();
+
+#[cfg(any(test, gpu_metal))]
+pub(crate) const OLALA_PREFILL_DEFAULT: usize = 1024;
+
+#[cfg(any(test, gpu_metal))]
+fn olala_prefill_chunk_value(value: Option<&str>) -> usize {
+    value
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(OLALA_PREFILL_DEFAULT)
+        .clamp(1, OLALA_PREFILL_MAX_ROWS)
+}
+
+/// Tokens per Olala prefill command buffer (`SARAGOSSA_OLALA_PREFILL_CHUNK`,
+/// default 1024, clamped to [1, 1024]). Use 1 for token-by-token replay.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_prefill_chunk_tokens() -> usize {
     static CHUNK: OnceLock<usize> = OnceLock::new();
     *CHUNK.get_or_init(|| {
-        env_var("SARAGOSSA_OLALA_PREFILL_CHUNK")
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .map_or(256, |chunk| chunk.clamp(1, 1024))
+        olala_prefill_chunk_value(env_var("SARAGOSSA_OLALA_PREFILL_CHUNK").as_deref())
     })
+}
+
+#[test]
+fn olala_prefill_chunk_defaults_and_bounds() {
+    for (value, rows) in [
+        (None, 1024),
+        (Some("invalid"), 1024),
+        (Some("0"), 1),
+        (Some("1"), 1),
+        (Some(" 256 "), 256),
+        (Some("1024"), 1024),
+        (Some("2048"), 1024),
+        (Some("4096"), 1024),
+    ] {
+        assert_eq!(olala_prefill_chunk_value(value), rows, "{value:?}");
+    }
 }
 
 /// Forced cap on the length of a flint prompt, cold prefill or extended

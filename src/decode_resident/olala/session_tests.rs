@@ -1539,19 +1539,19 @@ fn olala_bits_fingerprint_requires_reference_inputs() -> std::io::Result<()> {
     Ok(())
 }
 
+fn fingerprint(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Keep the historical logits and state fingerprint, and check every
 /// layer's expert IDs, weights and margins separately. Replay the former
 /// grouped default on the same 256 + 256 + 88 rows and eight decode calls.
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY; fingerprint"]
 fn olala_session_bits_digest_real() -> std::io::Result<()> {
-    use std::hash::{Hash, Hasher};
-    fn fingerprint(value: &impl Hash) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        value.hash(&mut hasher);
-        hasher.finish()
-    }
-
     let reference = real_reference();
     let text: Vec<usize> = real_text().into_iter().cycle().take(700).collect();
     let mut calls = vec![text[..600].to_vec()];
@@ -1638,6 +1638,48 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
                 )?,
             "bf16 exact fingerprints (logits/state, routes): ({exact:016x}, {exact_routes:016x}), \
              expected ({BF16_EXACT:016x}, {BF16_ROUTES:016x})"
+        );
+    }
+    Ok(())
+}
+
+/// Replay the historical 600-token prompt and a full 1024-row chunk with
+/// a one-token tail. Xp must repeat at each size. KL against exact is
+/// diagnostic because the isolated lever thresholds do not apply to Xp.
+#[test]
+#[ignore = "bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
+fn olala_session_xp_chunk_smoke_real() -> crate::Result<()> {
+    let reference = real_reference();
+    assert!(reference.checkpoint().quant_bits().is_none());
+    let chunk = crate::runtime_flags::olala_prefill_chunk_tokens();
+    let guard = MemoryGuard::process();
+    let open =
+        |fast| OlalaSession::with_chunk(&reference, OlalaStateMode::Upstream, &guard, chunk, fast);
+    let text: Vec<_> = real_text().into_iter().cycle().take(1025 + 8).collect();
+    let scenarios = length_scenarios(&text, &[600, 1025], 8);
+    let exact = scenario_logits(&mut open(OlalaFast::EXACT)?, &scenarios, chunk);
+    let mut gpu = open(OlalaFast::XP)?;
+    for (calls, want) in scenarios.iter().zip(exact) {
+        let mut replay = || -> crate::Result<_> {
+            gpu.blocks
+                .moe
+                .capture_routes(calls.iter().map(Vec::len).sum());
+            let bits = play_bits(&mut gpu, calls, chunk);
+            let routes = gpu.blocks.moe.take_routes()?;
+            Ok((fingerprint(&bits), fingerprint(&routes), bits.0))
+        };
+        let (digest, routes, logits) = replay()?;
+        let (again, again_routes, _) = replay()?;
+        assert_eq!((digest, routes), (again, again_routes));
+        let gaps: Vec<_> = want
+            .iter()
+            .zip(&logits)
+            .map(|(a, b)| kl(a, bytemuck::cast_slice(b)))
+            .collect();
+        assert!(gaps.iter().all(|k| k.is_finite()));
+        eprintln!(
+            "Xp prompt={} chunk={chunk} fingerprint={digest:016x} routes={routes:016x} KL(exact||Xp)={gaps:?}",
+            calls[0].len()
         );
     }
     Ok(())

@@ -44,7 +44,7 @@ mod tests;
 #[cfg(test)]
 mod v4_tests;
 
-use crate::runtime_flags::TiledPrecision;
+use crate::runtime_flags::{TiledPrecision, OLALA_PREFILL_MAX_ROWS as MAX_ROWS};
 pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
 /// Fast-kernel levers, each with its exact oracle.
@@ -634,10 +634,6 @@ kernel void olala_attention_softcap_reorg(
 }
 
 "#;
-
-/// Maximum tokens per pass: `ln(min(pos + 1, W))` of each row goes through
-/// `set_bytes` (4 KiB).
-pub(crate) const MAX_ROWS: usize = 1024;
 
 /// f32 attention scores of a pass: at least one `[heads, ring]` row,
 /// otherwise a fixed budget split into row sub-passes.

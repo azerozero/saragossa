@@ -61,6 +61,21 @@ SARAGOSSA_OLALA_FAST="$xp,moe_decode" saragossa run "$model"
   set the full list without it and unset its switch. Restart the process
   after changing these settings.
 
+## Prefill chunk size
+
+`run` and `serve` process up to **1024 tokens** per Olala prefill command
+buffer by default. Set `SARAGOSSA_OLALA_PREFILL_CHUNK=256` to restore the
+previous size or use `1` for token-by-token replay. The runtime clamps
+numeric overrides to 1–1024. The embedding IDs and the query log positions
+each need four bytes per token in separate 4 KiB Metal inline bindings.
+
+On Olala-v1.0-mini-7A1B with bf16 Xp, moving from 256 to 1024 rows adds
+about 323 MiB of buffer capacity per session, including 31.5 MiB for the
+seven KV rings. The mixers reuse projection and query scratch across
+layers. Tiled attention reads the rings directly. It does not allocate
+a full score matrix. The memory guard already budgets 1024 rows even
+when a smaller chunk is requested.
+
 ## Replay files
 
 One invocation per case, as in the Qwen4 teacher-forcing harness. Export
@@ -154,8 +169,9 @@ These checks do not calibrate the paired v4 judge.
 
 The ignored test `olala_v4_teacher_forced_logits` takes the whole prompt
 in one session call. Its sidecar adds `source` ("saragossa"), `fast`
-(comma-separated `SARAGOSSA_OLALA_FAST`), `resolved`, `chunk` (256 by default),
-`state_mode` ("upstream"), `quant` (0) and `dispatches`.
+(comma-separated `SARAGOSSA_OLALA_FAST`), `resolved`, `chunk` (1024 when unset),
+`state_mode` ("upstream"), `quant` (0) and `dispatches`. The replay rejects
+out-of-range overrides. The registered v4 scripts explicitly set 256.
 
 ## Registered arms
 
@@ -166,8 +182,12 @@ pilot's Xp and adds
 The three precision fields in `resolved` are `null` for E and `"precise"`
 for X. The other fields are booleans.
 
-Xp has no pinned digest yet.
-One digest per chunk size will be pinned after the GPU run.
+Xp has no pinned digest yet. `olala_session_bits_digest_real` keeps the
+historical chunks of 1 and 256. Run `olala_session_xp_chunk_smoke_real`
+in a fresh process for each chunk size to collect logits/state and route
+fingerprints on 600 and 1025 prompt tokens plus eight forced tokens.
+The test checks repeatability and prints KL against exact. Pin each pair
+by prompt length and chunk size because Xp can change reduction order.
 
 Both GEMMs in Xp use split bf16 activations. A true switch or a lever
 list entry selects that same precision. Explicit `fast` selects a

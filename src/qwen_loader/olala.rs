@@ -595,7 +595,7 @@ pub fn resident_bytes_with(ckpt: &OlalaCheckpoint, affine_kernels: bool) -> u64 
         .iter()
         .filter(|k| **k == OlalaLayerKind::Attention)
         .count() as u64;
-    const CHUNK: u64 = 1024;
+    const CHUNK: u64 = crate::runtime_flags::OLALA_PREFILL_MAX_ROWS as u64;
     let kv = 2 * (c.window as u64 + CHUNK) * (c.noise_heads() * c.head_dim) as u64 * 2;
     // Per token of a chunk: projection, q, ctx and V gate (at most
     // 5·heads·head_dim), Mamba projection and q/k/x, block tail.
