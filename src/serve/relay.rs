@@ -537,7 +537,9 @@ pub(super) fn watch(listener: RawFd) {
 
 #[derive(Debug, thiserror::Error)]
 enum RelayError {
-    #[error("upgrade refused: SSD cache locked, restart required")]
+    #[error(
+        "SIGUSR2 upgrade refused: SSD cache locked (cache.lock), service kept, restart required"
+    )]
     SsdCacheLocked,
     #[error("relay failed, service kept: {0}")]
     Handover(#[from] ServeError),

@@ -597,7 +597,7 @@ fn sigusr2_with_ssd_keeps_parent_serving() {
         signal("-USR2", server.0.id());
         assert_eq!(
             wait_line(&rx, "upgrade refused"),
-            "saragossa serve upgrade refused: SSD cache locked, restart required"
+            "saragossa serve SIGUSR2 upgrade refused: SSD cache locked (cache.lock), service kept, restart required"
         );
         assert!(server.0.try_wait().expect("try_wait").is_none());
         assert!(health(port));
