@@ -105,7 +105,7 @@ version = "=1.9.1"
 default-features = false
 
 [dependencies.toktrie]
-version = "=1.9.1"
+version = "=1.11.0"
 
 [target.'cfg(unix)'.dependencies]
 # SIGHUP handling in `serve` (profile reload).
