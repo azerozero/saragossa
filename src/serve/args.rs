@@ -389,17 +389,20 @@ impl ServeArgs {
                 other => return Err(ServeError::args(format!("unknown serve argument: {other}"))),
             }
         }
-        let limit = |name| flags::prefix_cache_limit(name).map_err(ServeError::args);
+        // The generic caches still use their own limits with a Qwen4 override.
+        let limit =
+            |name| flags::prefix_cache_limit(name).map_err(|e| ServeError::args(e.to_string()));
+        let capacity = limit("SARAGOSSA_RUST_PREFIX_CACHE_CAP")?;
+        let decoder_bytes = limit("SARAGOSSA_RUST_PREFIX_CACHE_BYTES")?;
+        let serve_bytes = limit("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES")?;
         let qwen4_prefix_blocks = flags::serve_prefix_cache_blocks()
             .min(flags::serve_prefix_blocks_per_session())
-            .min(limit("SARAGOSSA_RUST_PREFIX_CACHE_CAP")?.unwrap_or(usize::MAX));
-        let qwen4_prefix_bytes = match qwen4_prefix_bytes_cli {
-            Some(bytes) => bytes,
-            None => limit("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES")?
-                .or(limit("SARAGOSSA_RUST_PREFIX_CACHE_BYTES")?)
-                .or(profile.serve.prefix_cache_bytes.map(|bytes| bytes as usize))
-                .unwrap_or(flags::DEFAULT_PREFIX_CACHE_BYTES),
-        };
+            .min(capacity.unwrap_or(usize::MAX));
+        let qwen4_prefix_bytes = qwen4_prefix_bytes_cli
+            .or(serve_bytes)
+            .or(decoder_bytes)
+            .or(profile.serve.prefix_cache_bytes.map(|bytes| bytes as usize))
+            .unwrap_or(flags::DEFAULT_PREFIX_CACHE_BYTES);
         let engines = match (engines_cli, engines_env) {
             (Some(engines), _) => engines,
             (None, Some(value)) => parse_engines(&value)?,
@@ -900,11 +903,8 @@ mod tests {
                 with_env(name, value, || {
                     let error = ServeArgs::parse([]).unwrap_err().to_string();
                     assert!(error.contains(name) && !error.contains("Qwen4"), "{error}");
-                    if name == cap {
-                        assert!(cli("1024").is_err());
-                    } else {
-                        assert_eq!(cli("1024").unwrap(), 1024);
-                    }
+                    let error = cli("1024").unwrap_err().to_string();
+                    assert!(error.contains(name), "{error}");
                 });
             }
             for blank in ["", "  \t"] {
@@ -920,6 +920,7 @@ mod tests {
                     assert_eq!(args.qwen4_prefix_blocks, 0);
                 } else {
                     assert_eq!(args.qwen4_prefix_bytes, 0);
+                    assert_eq!(cli("1024").unwrap(), 1024);
                 }
             });
         }

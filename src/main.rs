@@ -207,6 +207,7 @@ fn run() -> CliResult<()> {
     let resolved = profile_args.resolve()?;
     let mut args = CliArgs::parse_with(&resolved.profile, profile_args.rest)?;
     resolved.install();
+    saragossa::runtime_flags::validate_prefix_cache_limits()?;
     saragossa::initialize_kernel_environment();
     #[cfg(feature = "devtools")]
     if saragossa::runtime_flags::dflash_required()

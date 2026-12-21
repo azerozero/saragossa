@@ -30,25 +30,36 @@ pub struct MetalSettings {
     pub lightbatch_moe2: bool,
 }
 
+impl MetalSettings {
+    /// Read the Metal switches independently of prefix cache configuration.
+    pub fn current() -> Option<Self> {
+        #[cfg(gpu_metal)]
+        {
+            Some(Self {
+                qmm_na: super::metal_flags::qmm_na_enabled(),
+                resident_full: super::decode_resident_full_enabled(),
+                resident_linear: super::decode_resident_full_linear_enabled(),
+                resident_prefill: super::prefill_resident_enabled(),
+                gpu_sampler: super::gpu_sampler_enabled(),
+                lightbatch_qmm2: super::lightbatch_qmm2_enabled(),
+                lightbatch_moe2: super::lightbatch_moe2_enabled(),
+            })
+        }
+        #[cfg(not(gpu_metal))]
+        {
+            None
+        }
+    }
+}
+
 /// Reads the runtime accessors, including their defaults and effective overrides.
 ///
 /// # Errors
-/// Returns a configuration error for an invalid decoder prefix cache capacity.
+/// Returns a configuration error for an invalid prefix cache limit.
 pub fn diagnostic_settings() -> crate::Result<DiagnosticSettings> {
-    #[cfg(gpu_metal)]
-    let metal = Some(MetalSettings {
-        qmm_na: super::metal_flags::qmm_na_enabled(),
-        resident_full: super::decode_resident_full_enabled(),
-        resident_linear: super::decode_resident_full_linear_enabled(),
-        resident_prefill: super::prefill_resident_enabled(),
-        gpu_sampler: super::gpu_sampler_enabled(),
-        lightbatch_qmm2: super::lightbatch_qmm2_enabled(),
-        lightbatch_moe2: super::lightbatch_moe2_enabled(),
-    });
-    #[cfg(not(gpu_metal))]
-    let metal = None;
+    super::validate_prefix_cache_limits()?;
     Ok(DiagnosticSettings {
-        metal,
+        metal: MetalSettings::current(),
         prefix_cache: super::prefix_cache_enabled(),
         prefix_cache_capacity: super::prefix_cache_capacity()?,
     })

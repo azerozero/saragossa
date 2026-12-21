@@ -3588,35 +3588,50 @@ pub(crate) fn dflash_tree_trace_path() -> Option<std::path::PathBuf> {
 ///
 /// # Errors
 /// Rejects non-Unicode, malformed and out-of-range values.
-pub fn prefix_cache_limit(name: &str) -> Result<Option<usize>, String> {
+pub fn prefix_cache_limit(name: &str) -> crate::Result<Option<usize>> {
     environment_sha256();
+    // Validate the environment even when --set supplies the effective limit.
     let value = env_var_os_with(
         name,
-        profile::forced(name),
+        None,
         |key| env_var_os_exact(key).filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty())),
         profile::lookup,
     );
-    value
-        .map(|v| {
-            v.to_str()
-                .and_then(|s| s.trim().parse().ok())
-                .ok_or_else(|| format!("{name}: expected a non-negative integer"))
-        })
-        .transpose()
+    let parse = |v: std::ffi::OsString| {
+        v.to_str()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| {
+                crate::InferError::Config(format!("{name}: expected a non-negative integer"))
+            })
+    };
+    let limit = value.map(parse).transpose()?;
+    match profile::forced(name) {
+        Some(forced) => parse(forced.into()).map(Some),
+        None => Ok(limit),
+    }
 }
 
-fn cached_prefix_limit(
-    slot: &OnceLock<Result<usize, String>>,
-    name: &str,
-    default: usize,
-) -> crate::Result<usize> {
-    slot.get_or_init(|| prefix_cache_limit(name).map(|cap| cap.unwrap_or(default)))
-        .clone()
-        .map_err(crate::InferError::Config)
+fn cached_prefix_limit(slot: &OnceLock<usize>, name: &str, default: usize) -> crate::Result<usize> {
+    if let Some(&limit) = slot.get() {
+        return Ok(limit);
+    }
+    let limit = prefix_cache_limit(name)?.unwrap_or(default);
+    Ok(*slot.get_or_init(|| limit))
+}
+
+/// Validate and freeze all prefix cache limits before loading a model.
+///
+/// # Errors
+/// Returns a configuration error if any limit is malformed or out of range.
+pub fn validate_prefix_cache_limits() -> crate::Result<()> {
+    prefix_cache_capacity()?;
+    prefix_cache_max_bytes()?;
+    serve_prefix_cache_bytes()?;
+    Ok(())
 }
 
 pub(super) fn prefix_cache_capacity() -> crate::Result<usize> {
-    static CAPACITY: OnceLock<Result<usize, String>> = OnceLock::new();
+    static CAPACITY: OnceLock<usize> = OnceLock::new();
     cached_prefix_limit(&CAPACITY, "SARAGOSSA_RUST_PREFIX_CACHE_CAP", 4)
 }
 
@@ -3684,7 +3699,7 @@ pub const DEFAULT_PREFIX_CACHE_BYTES: usize = 16 << 30;
 /// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`): MTP fills this cache, AR the serve
 /// one, i.e. up to 32 GiB of CPU KV on a server that serves both.
 pub(super) fn prefix_cache_max_bytes() -> crate::Result<u64> {
-    static BYTES: OnceLock<Result<usize, String>> = OnceLock::new();
+    static BYTES: OnceLock<usize> = OnceLock::new();
     Ok(cached_prefix_limit(
         &BYTES,
         "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
@@ -3913,7 +3928,7 @@ pub fn serve_prefix_block_tokens() -> usize {
 /// # Errors
 /// Returns a configuration error for an invalid byte cap.
 pub fn serve_prefix_cache_bytes() -> crate::Result<usize> {
-    static BYTES: OnceLock<Result<usize, String>> = OnceLock::new();
+    static BYTES: OnceLock<usize> = OnceLock::new();
     cached_prefix_limit(
         &BYTES,
         "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
@@ -4532,7 +4547,10 @@ mod tests {
                 match value.trim() {
                     "" => assert_eq!(cap.unwrap(), default),
                     "0" => assert_eq!(cap.unwrap(), 0),
-                    _ => assert!(cap.unwrap_err().to_string().contains(name)),
+                    _ => assert!(matches!(
+                        cap,
+                        Err(crate::InferError::Config(message)) if message.contains(name)
+                    )),
                 }
             }
             return Ok(());

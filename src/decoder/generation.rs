@@ -4927,10 +4927,10 @@ impl CausalDecoder {
         supersede: bool,
     ) -> Result<()> {
         let capacity = prefix_cache_capacity()?;
-        let max_bytes = crate::runtime_flags::prefix_cache_max_bytes()?;
         if capacity == 0 {
             return Ok(());
         }
+        let max_bytes = crate::runtime_flags::prefix_cache_max_bytes()?;
         #[cfg(gpu_metal)]
         let linear_metal = self.snapshot_prefix_cache_linear_metal(&state.0)?;
         let mut cache = self
