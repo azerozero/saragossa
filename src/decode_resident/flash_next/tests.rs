@@ -1,5 +1,6 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
+mod hc_decode;
 mod hc_down;
 mod hc_fast;
 mod moe_fast;
@@ -10,7 +11,7 @@ mod qsa_stage;
 use metal::{Buffer, MTLResourceOptions};
 
 use super::attention::{dense_max_visible, encode_qsa, QsaDecodeDims, QsaLayerWeights, QsaScratch};
-use super::hc::{encode_hc_combine, encode_hc_mix, HcDims, HcScratch, HcWeights};
+use super::hc::{encode_hc_combine, encode_hc_mix, HcDecode, HcDims, HcScratch, HcWeights};
 use super::kernels::FlashNextKernels;
 use super::ple::{encode_ple, PleScratch, PleState, PleWeights};
 use super::session::FlashNextSession;
@@ -177,6 +178,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
             dims,
             &h_buf,
             &x_buf,
+            &mut HcDecode::default(),
             #[cfg(feature = "devtools")]
             None,
         )?;
@@ -2535,6 +2537,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
             dims,
             &h,
             &x,
+            &mut HcDecode::default(),
             #[cfg(feature = "devtools")]
             None,
         )
@@ -2549,6 +2552,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
             dims,
             &h,
             &x,
+            &mut HcDecode::default(),
             #[cfg(feature = "devtools")]
             None,
         )

@@ -18,7 +18,10 @@ impl FastPrefillKernels {
     pub(super) fn new(device: &Device) -> Result<Self> {
         let mut pipelines = compile_kernels(
             device,
-            include_str!("prefill_kernels.metal"),
+            concat!(
+                include_str!("prefill_kernels.metal"),
+                include_str!("hc_combine_norm.metal")
+            ),
             &[
                 "flash_next_hc_mix_rows_local_f32",
                 "flash_next_hc_combine_norm_rows_f32",

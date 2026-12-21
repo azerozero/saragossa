@@ -197,6 +197,26 @@ Official gate on 501e922: 46.3 / 46.8 / 46.8 tok/s, i.e. 21.6 ms per token for
 the slowest. CPU preparation (embedding, PLE) 0.2–0.3 ms and encoding 0.46 ms
 per step. Bench memory peak: 76.2 GB.
 
+### Opt-in hyper-connection fusion
+
+Set `SARAGOSSA_QWEN4_HC_DECODE_FUSION=1` before opening the session to
+test single-token trunk decode. The default is off. Row prefill, replay,
+verification and the MTP head keep their existing dispatches.
+
+For streams of up to 4096 values, combine writes the residual and the
+next site's grouped RMSNorm together. The last layer feeds the final
+mixer. PLE changes the residual, so the first mix after PLE always
+normalizes it again. The split-K u8 gs64 down projection and f32
+injection share a grid while retaining separate partial sums. Other
+down projections keep their original dispatches.
+
+The ignored `hc_decode_fusion_` Metal tests compare intermediate bits and
+check the fused dispatch counts. The trunk test needs an MTP checkpoint
+in `SARAGOSSA_QWEN4EXP_DIR` and comma-separated token IDs in the file
+named by `SARAGOSSA_QWEN4_DIAG_IDS`. With 40 layers and one interior PLE
+boundary, the expected savings are 79 norms and 80 injections per token.
+The profile charges each fused norm to the preceding combine.
+
 ### Profile per block
 
 `profile_resident_decode_after_1k_context` (devtools):

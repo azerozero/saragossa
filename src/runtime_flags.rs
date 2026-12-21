@@ -62,6 +62,37 @@ pub(crate) fn qwen4_dec_router_wide() -> bool {
     qwen4_dec_flag(2, "SARAGOSSA_QWEN4_DEC_ROUTER_WIDE", &ENABLED, true)
 }
 
+/// Fuse hyper-connections only on resident, single-token trunk steps.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_decode_fusion() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_HC_DECODE_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        qwen4_hc_decode_fusion_value(env_var("SARAGOSSA_QWEN4_HC_DECODE_FUSION").as_deref())
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_hc_decode_fusion_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(false)
+}
+
+#[test]
+fn qwen4_hc_decode_fusion_requires_opt_in() {
+    for value in [None, Some("0"), Some("invalid")] {
+        assert!(!qwen4_hc_decode_fusion_value(value));
+    }
+    assert!(qwen4_hc_decode_fusion_value(Some("1")));
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_hc_decode_fusion<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_HC_DECODE_TEST_OVERRIDE, enabled, run)
+}
+
 #[cfg(all(test, gpu_metal))]
 thread_local! {
     static QWEN4_DEC_TEST_OVERRIDE: Cell<Option<[bool; 3]>> = const { Cell::new(None) };
@@ -1664,6 +1695,7 @@ thread_local! {
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_BATCH_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static ROPE_APPEND_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static TTS_TALKER_FUSED_KERNELS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
