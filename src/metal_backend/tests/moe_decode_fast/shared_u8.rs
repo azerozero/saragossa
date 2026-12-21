@@ -124,7 +124,7 @@ fn check<const K: usize, const N: usize>(
 }
 
 #[test]
-#[ignore = "Metal bitwise gate, both math modes, run under the GPU lock"]
+#[ignore = "synthetic Metal bitwise gate, both math modes, run under the GPU lock"]
 fn shared_u8_qmv_bitwise() -> Result<()> {
     with_moe_shared_u8(true, || {
         math_modes(|ex| {
@@ -148,7 +148,7 @@ fn shared_u8_qmv_bitwise() -> Result<()> {
 }
 
 #[test]
-#[ignore = "Metal dispatch guards, run under the GPU lock"]
+#[ignore = "synthetic Metal dispatch guards, run under the GPU lock"]
 fn shared_u8_declines_before_writing() -> Result<()> {
     const K: usize = 2048;
     const N: usize = 512;

@@ -171,9 +171,20 @@ fn warn_na_once(message: &str) {
 /// Keep the profile's existing kernels available even if the optional library fails.
 fn optional_shared_u8<T>(
     profile: crate::KernelProfile,
+    fused_gate_up: bool,
     compile: impl FnOnce() -> Result<T>,
 ) -> Option<T> {
     if !flags::moe_shared_u8_enabled() {
+        return None;
+    }
+    if !fused_gate_up {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!(
+                "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8=1 ignored because \
+                 SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0"
+            );
+        });
         return None;
     }
     if !profile.separate_shared_u8_qmv() {
@@ -444,8 +455,11 @@ impl MetalExecutor {
         let qwen4_dec_router_wide_f32 = pipeline(&library, &device, "qwen4_dec_router_wide_f32")?;
         let qwen4_dec_topk8_par_f32 = pipeline(&library, &device, "qwen4_dec_topk8_par_f32")?;
         let qwen4_dec_combine_f32 = pipeline(&library, &device, "qwen4_dec_combine_f32")?;
-        let shared_u8 =
-            optional_shared_u8(kernel_profile, || moe_shared::shared_u8::pipelines(&device));
+        let shared_u8 = optional_shared_u8(
+            kernel_profile,
+            flags::fused_shared_gate_up_enabled(),
+            || moe_shared::shared_u8::pipelines(&device),
+        );
         let dense_gemm_rhs_t_f32 = pipeline(&library, &device, "dense_gemm_rhs_t_f32")?;
         let affine_matmul_rhs_t_u32_f32 =
             pipeline(&library, &device, "affine_matmul_rhs_t_u32_f32")?;
@@ -1322,13 +1336,16 @@ mod compile_options_tests {
             Err::<(), _>(crate::InferError::Metal("shared u8 test failure".into()))
         };
         with_moe_shared_u8(false, || {
-            assert!(optional_shared_u8(standard, &mut fail).is_none());
+            assert!(optional_shared_u8(standard, true, &mut fail).is_none());
         });
         with_moe_shared_u8(true, || {
-            assert!(optional_shared_u8(alternate, &mut fail).is_none());
-            assert!(optional_shared_u8(alternate, &mut fail).is_none());
-            assert!(optional_shared_u8(standard, &mut fail).is_none());
-            assert_eq!(optional_shared_u8(standard, || Ok(42)), Some(42));
+            for _ in 0..2 {
+                assert!(optional_shared_u8(standard, false, &mut fail).is_none());
+            }
+            assert!(optional_shared_u8(alternate, true, &mut fail).is_none());
+            assert!(optional_shared_u8(alternate, true, &mut fail).is_none());
+            assert!(optional_shared_u8(standard, true, &mut fail).is_none());
+            assert_eq!(optional_shared_u8(standard, true, || Ok(42)), Some(42));
         });
         assert_eq!(attempts, 1);
     }
