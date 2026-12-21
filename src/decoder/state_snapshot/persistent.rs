@@ -805,6 +805,13 @@ fn discard_startup_entry(path: &Path) {
     }
 }
 fn remove(path: &Path) -> Result<()> {
+    // The root was canonical at startup. If an ancestor has since become a
+    // link, path-based removal would follow it: keep the entry instead.
+    if let Some(parent) = path.parent() {
+        if io(parent, fs::canonicalize(parent))? != parent {
+            return Err(invalid("SSD cache root moved behind a symlink"));
+        }
+    }
     if io(path, fs::symlink_metadata(path))?.is_dir() {
         io(path, fs::remove_dir_all(path))
     } else {

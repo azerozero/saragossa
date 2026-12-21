@@ -2063,3 +2063,17 @@ fn repeated_persistent_hits_do_not_copy_refused_states() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn remove_refuses_entries_behind_a_moved_root() {
+    let dir = private_dir();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let entry = base.join("real").join("entry-x");
+    std::fs::create_dir_all(entry.join("gen")).unwrap();
+    std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+    assert!(remove(&base.join("link").join("entry-x")).is_err());
+    assert!(entry.join("gen").is_dir());
+    remove(&entry).unwrap();
+    assert!(!entry.exists());
+}
