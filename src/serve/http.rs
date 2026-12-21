@@ -1241,6 +1241,28 @@ pub(super) fn read_request<S: Read>(
     Ok(Some(request))
 }
 
+/// A signal can interrupt a timed socket read, including SIGCONT on Linux.
+/// Retry against the same deadline so neither signals nor slow clients can
+/// keep the connection open indefinitely.
+fn read_request_chunk(
+    stream: &mut impl Read,
+    chunk: &mut [u8],
+    deadline: Instant,
+    context: &'static str,
+) -> ServeResult<usize> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ServeError::Http(
+                "request read timeout exceeded".to_string(),
+            ));
+        }
+        match stream.read(chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result.map_err(|error| ServeError::io(context, error)),
+        }
+    }
+}
+
 /// Reads the headers only: the body stays on the socket so that an
 /// unauthenticated client never makes the server allocate its 16 MiB. The body of the
 /// returned request holds only the bytes already received; the announced length follows.
@@ -1257,16 +1279,7 @@ pub(super) fn read_head<S: Read>(
         if buffer.len() > MAX_HEADER_BYTES {
             return Err(ServeError::Http("headers too large".to_string()));
         }
-        // NOTE: the socket timeout bounds only EACH read; without an absolute
-        // deadline, a drip-feeding client pins the single-threaded server.
-        if Instant::now() >= deadline {
-            return Err(ServeError::Http(
-                "request read timeout exceeded".to_string(),
-            ));
-        }
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|e| ServeError::io("reading HTTP request", e))?;
+        let read = read_request_chunk(stream, &mut chunk, deadline, "reading HTTP request")?;
         if read == 0 {
             if buffer.is_empty() {
                 return Ok(None);
@@ -1318,14 +1331,7 @@ pub(super) fn read_body<S: Read>(
     let mut chunk = [0_u8; 1024];
     let body = &mut request.body;
     while body.len() < content_length {
-        if Instant::now() >= deadline {
-            return Err(ServeError::Http(
-                "request read timeout exceeded".to_string(),
-            ));
-        }
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|e| ServeError::io("lecture body HTTP", e))?;
+        let read = read_request_chunk(stream, &mut chunk, deadline, "lecture body HTTP")?;
         if read == 0 {
             return Err(ServeError::Http("truncated HTTP body".to_string()));
         }
@@ -1687,6 +1693,30 @@ mod tests {
                 assert_eq!(body["error"]["type"], "invalid_request_error");
             }
         }
+    }
+
+    #[test]
+    fn read_request_resumes_interrupted_headers_and_body() {
+        struct InterruptedRequest(usize);
+
+        impl Read for InterruptedRequest {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => b"POST /test HTTP/1.1\r\n".as_slice().read(buf),
+                    2 | 4 => Err(std::io::ErrorKind::Interrupted.into()),
+                    3 => b"Content-Length: 4\r\n\r\nab".as_slice().read(buf),
+                    5 => b"cd".as_slice().read(buf),
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        let request = read_request(&mut InterruptedRequest(0), far_deadline())
+            .expect("interrupted read")
+            .expect("request");
+        assert_eq!(request.route(), "/test");
+        assert_eq!(request.body, b"abcd");
     }
 
     /// Drip-feeding client: one useful byte every 5 ms, never an
