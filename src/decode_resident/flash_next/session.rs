@@ -1637,6 +1637,10 @@ impl FlashNextSession {
 
     /// Accumulated GPU profile, if active.
     #[cfg(feature = "devtools")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the profiling oracles read the profiler")
+    )]
     pub(crate) fn profiler_mut(&mut self) -> Option<&mut super::profile::StepProfiler> {
         self.profiler.as_mut()
     }
