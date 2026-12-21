@@ -5,9 +5,6 @@
 //! consecutive voiced frames, so a click or a breath does not interrupt a
 //! response; it stops after `silence_duration_ms` of silence. The committed
 //! utterance keeps `prefix_padding_ms` of audio before the detected start.
-//!
-//! NOTE: fixed energy threshold, no model and no adaptation to background
-//! noise; switch to a learned VAD (Silero) if false starts show up in noisy rooms.
 
 use super::events::TurnDetection;
 
@@ -18,11 +15,13 @@ pub(super) const MIN_SPEECH_MS: u32 = 250;
 pub(super) const MAX_BUFFER_MS: u64 = 120_000;
 /// Ratio between the hold threshold and the entry threshold.
 const HYSTERESIS: f32 = 0.6;
+/// Two PCM16 steps keep even the lower hold threshold above one step of noise.
+const MIN_RMS: f32 = 2.0 / 32_768.0;
 
 /// Entry RMS for `threshold` (0..1, OpenAI default 0.5 -> 0.02, about
 /// -34 dBFS). The client tunes it through `threshold`.
 pub(super) fn rms_threshold(threshold: f32) -> f32 {
-    threshold * threshold * 0.08
+    (threshold * threshold * 0.08).max(MIN_RMS)
 }
 
 /// VAD transition.
@@ -233,6 +232,40 @@ mod tests {
         assert!(feed(&mut buffer, &signal).is_empty());
         // Outside speech, the buffer keeps only the prefix.
         assert!(buffer.buffered_ms() <= 100 + 30);
+    }
+
+    #[test]
+    fn silence_neither_starts_nor_holds_speech_at_tiny_thresholds() {
+        for threshold in [0.0, 1.0e-6] {
+            let mut buffer = InputBuffer::default();
+            let detection = TurnDetection {
+                threshold,
+                silence_duration_ms: 300,
+                ..TurnDetection::default()
+            };
+            let mut signal = tone(400, 0.0);
+            let quiet = vec![1.0 / 32_768.0; RATE as usize * 300 / 1000];
+            signal.extend_from_slice(&quiet);
+            signal.extend(tone(400, 0.3));
+            signal.extend(quiet);
+            let events = buffer
+                .push(&signal, RATE, Some(detection))
+                .expect("invariant: VAD active");
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    VadEvent::Started {
+                        audio_start_ms: 700
+                    },
+                    VadEvent::Stopped {
+                        audio_end_ms: 1100,
+                        ..
+                    }
+                ]
+            ));
+            assert!(!buffer.in_speech());
+        }
+        assert_eq!(rms_threshold(0.5), 0.02);
     }
 
     #[test]
