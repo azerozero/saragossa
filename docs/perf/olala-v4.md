@@ -258,10 +258,19 @@ when the last chunk contains one token.
 
 On eligible dense layers the first dispatch rotates the mixer residual and
 computes the latent projection and compensated gate logits. The second
-selects the experts and accumulates routed and shared ReLU² slices with
-f32 atomics. The third projects back to hidden width and rotates the final
-residual. Atomic addition order can vary between runs. Check route IDs,
-relative L2 and repeatability before drawing conclusions from throughput.
+selects the experts and writes one weighted f32 row per ReLU² slice into
+the idle activation buffers. Routed rows follow selection rank and slice
+index. Shared rows follow slice index. The third dispatch assigns each
+group 32 channels and combines eight strided sums in a fixed binary tree.
+The fourth projects back to hidden width and rotates the final residual.
+Its integer counter elects the group that applies the rotation. Arrival
+order no longer determines any floating-point sum.
+
+The reduction order differs from Xp. Run the ignored `olala_moe_decode_`
+synthetic tests for route, relative L2 and bitwise replay checks. On a
+bf16 checkpoint, `olala_session_moe_decode_determinism_kl_real` repeats
+each prompt four times, compares logits, state and routes bitwise, and
+reports KL(Xp || fused) over 16 forced decode tokens at 512 and 4096.
 Packed experts and unsupported shapes retain the existing path. The
 throughput test checks that every requested layer used the fusion.
 

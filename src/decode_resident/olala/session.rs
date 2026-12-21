@@ -693,12 +693,14 @@ fn olala_moe_decode_prefill_synthetic() -> Result<()> {
     let mut acc = std::collections::BTreeMap::new();
     fused.profile(&ids[..9], &mut acc)?;
     assert!(acc.contains_key("MoE.7 geodesic"));
-    assert!(!acc.contains_key("MoE.2 up + geodesic"));
+    assert!(!acc.contains_key("MoE.2 reduce slices"));
+    assert!(!acc.contains_key("MoE.3 up + geodesic"));
     assert_eq!(fused.blocks.moe.fused_tails.get(), 0);
     acc.clear();
     fused.profile(&ids[9..10], &mut acc)?;
-    assert_eq!(acc.keys().filter(|key| key.starts_with("MoE.")).count(), 3);
-    assert!(acc.contains_key("MoE.2 up + geodesic"));
+    assert_eq!(acc.keys().filter(|key| key.starts_with("MoE.")).count(), 4);
+    assert!(acc.contains_key("MoE.2 reduce slices"));
+    assert!(acc.contains_key("MoE.3 up + geodesic"));
     assert_eq!(
         fused.blocks.moe.fused_tails.get(),
         reference.checkpoint().config.layer_kinds.len()

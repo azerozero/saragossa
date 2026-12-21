@@ -1,8 +1,28 @@
 use super::*;
 
-/// Isolate the output reduction order on CPU. Keep the same ReLU²
-/// activations on both sides. Forward and reverse arrival are examples,
-/// not bounds on the device's atomic order or its input dot products.
+// Both final channel tiles are short and fewer than eight SIMD groups
+// have slices to sum in either reduction.
+const SHORT_TAIL: Dims = Dims {
+    hidden: 68,
+    experts: 256,
+    top_k: 6,
+    latent: 36,
+    inter: 32,
+    shared_inter: 48,
+};
+
+/// Mirror the eight SIMD groups and the pairwise tree in olala_decode_reduce.
+fn reduce_slices(parts: impl Iterator<Item = f32>) -> f32 {
+    let mut sums = [0.0; 8];
+    for (i, partial) in parts.enumerate() {
+        sums[i % 8] += partial;
+    }
+    let [a, b, c, d, e, f, g, h] = sums;
+    ((a + b) + (c + d)) + ((e + f) + (g + h))
+}
+
+/// Keep the same ReLU² activations for the ordered tree, two possible
+/// arrival orders of the old atomics and the per-expert reference.
 #[test]
 fn olala_moe_decode_slice_drift_cpu() {
     use crate::olala_ref::tests::gemm::{relative_l2, rhs, samples};
@@ -16,6 +36,7 @@ fn olala_moe_decode_slice_drift_cpu() {
         let mut reference = Vec::new();
         let mut forward = Vec::new();
         let mut reverse = Vec::new();
+        let mut ordered = Vec::new();
         for channel in out.chunks_exact(width * slots) {
             let mut partials = Vec::new();
             let mut sum = 0.0;
@@ -41,11 +62,13 @@ fn olala_moe_decode_slice_drift_cpu() {
             reference.push(sum);
             forward.push(partials.iter().sum());
             reverse.push(partials.iter().rev().sum());
+            ordered.push(reduce_slices(partials.into_iter()));
         }
         let a = relative_l2(&forward, &reference);
         let b = relative_l2(&reverse, &reference);
-        eprintln!("CPU MoE {slots} x {width}, slices of {slice}, relative L2 forward={a:.3e}, reverse={b:.3e}");
-        assert!(a < 5e-6 && b < 5e-6);
+        let c = relative_l2(&ordered, &reference);
+        eprintln!("CPU MoE {slots} x {width}, slices of {slice}, relative L2 forward={a:.3e}, reverse={b:.3e}, tree={c:.3e}");
+        assert!(a < 5e-6 && b < 5e-6 && c < 5e-6);
     }
 }
 
@@ -59,7 +82,14 @@ fn olala_moe_decode_grid_guards() {
         inter: 768,
         shared_inter: 1536,
     };
-    assert_eq!(d.fused_grid(Pass::new(1, false)), Some([80, 240, 192]));
+    assert_eq!(d.fused_grid(Pass::new(1, false)), Some([80, 240, 60, 192]));
+    assert_eq!(d.slice_counts(), [144, 96]);
+    assert_eq!(d.activation_rows(1, true), [12, 96]);
+    assert_eq!(d.activation_rows(1, false), [1, 1]);
+    assert_eq!(d.activation_rows(1024, true), [1024, 1024]);
+    assert_eq!(SHORT_TAIL.fused_grid(Pass::Decode), Some([37, 9, 5, 9]));
+    assert_eq!(SHORT_TAIL.slice_counts(), [6, 3]);
+    assert_eq!(SHORT_TAIL.activation_rows(1, true), [2, 5]);
     for rows in [1, 2, 256, 1024] {
         assert_eq!(d.fused_grid(Pass::new(rows, true)), None);
     }
@@ -76,15 +106,29 @@ fn olala_moe_decode_grid_guards() {
         },
     ] {
         assert_eq!(unsupported.fused_grid(Pass::Decode), None);
+        assert_eq!(unsupported.activation_rows(1, true), [1, 1]);
     }
 }
 
-/// Exercise the production hidden and latent widths and all 256 gate
-/// rows. Use three routed slices to limit the synthetic weight allocation.
+/// Exercise both production widths and short channel tiles with all 256 gate rows.
 #[cfg(feature = "devtools")]
 #[test]
 #[ignore = "Metal GPU, synthetic Olala expert slices and dispatch counts"]
 fn olala_moe_decode_dispatches_synthetic() -> Result<()> {
+    // Limit synthetic weights to three slices per routed expert.
+    check_decode_dispatches(Dims {
+        hidden: 1536,
+        experts: 256,
+        top_k: 6,
+        latent: 384,
+        inter: 96,
+        shared_inter: 1536,
+    })?;
+    check_decode_dispatches(SHORT_TAIL)
+}
+
+#[cfg(feature = "devtools")]
+fn check_decode_dispatches(d: Dims) -> Result<()> {
     use super::super::{experts_buffers, upload, weights, Kernels, OlalaFast, ScratchPool};
     use crate::metal_backend::{
         commit_and_wait, decode_profile_thread_dispatches, read_f32_buffer, EncoderEndGuard,
@@ -92,14 +136,6 @@ fn olala_moe_decode_dispatches_synthetic() -> Result<()> {
     use crate::olala_ref::tests::gemm::{relative_l2, rhs, samples};
     use crate::runtime_flags::pairwise::{Case, Guard};
 
-    let d = Dims {
-        hidden: 1536,
-        experts: 256,
-        top_k: 6,
-        latent: 384,
-        inter: 96,
-        shared_inter: 1536,
-    };
     let fast = OlalaFast {
         moe_decode: true,
         ..OlalaFast::XP
@@ -155,19 +191,45 @@ fn olala_moe_decode_dispatches_synthetic() -> Result<()> {
             read_f32_buffer(&out, d.hidden)?,
         ))
     };
-    // Share all weights and scratch across the control and repeats. This
-    // also catches stale sums and a last-group counter that was not reset.
+    // Share all weights and scratch across the control and repeats.
     let fused = moe.kernels.fused.take();
     let control = run(&moe, 11)?;
     moe.kernels.fused = fused;
+    let mut first = None;
     for iteration in 0..8 {
-        let got = run(&moe, 3)?;
+        let got = run(&moe, 4)?;
         assert_eq!(got.0, control.0);
         let routed = relative_l2(&got.1, &control.1);
         let shared = relative_l2(&got.2, &control.2);
         let out = relative_l2(&got.3, &control.3);
-        eprintln!("MoE decode {iteration}, dispatches 11 -> 3, relative L2 routed={routed:.3e}, shared={shared:.3e}, residual={out:.3e}");
+        eprintln!("MoE decode {iteration}, dispatches 11 -> 4, relative L2 routed={routed:.3e}, shared={shared:.3e}, residual={out:.3e}");
         assert!(routed < 5e-6 && shared < 5e-6 && out < 5e-6);
+        let bits: Vec<_> = [&got.0, &got.1, &got.2, &got.3]
+            .into_iter()
+            .flatten()
+            .map(|x| x.to_bits())
+            .collect();
+        if let Some(expected) = &first {
+            assert_eq!(bits, *expected, "repeat {iteration}");
+        } else {
+            first = Some(bits);
+            let [routed, shared] = d.slice_counts();
+            for (buffer, count, output) in [
+                (&scratch.h, routed, &got.1),
+                (&scratch.shared_h, shared, &got.2),
+            ] {
+                let width = output.len();
+                let parts = read_f32_buffer(buffer, count * width)?;
+                for (c, value) in output.iter().enumerate() {
+                    let want = reduce_slices(parts.chunks_exact(width).map(|row| row[c]));
+                    assert_eq!(
+                        value.to_bits(),
+                        want.to_bits(),
+                        "width {width}, channel {c}"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

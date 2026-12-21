@@ -1,5 +1,5 @@
-//! Three single-token dispatches. Keep the existing buffers, including
-//! router diagnostics. No command buffer split or CPU readback is needed.
+//! Four single-token dispatches. The activation buffers hold slice partials
+//! until the ordered reduction. No command buffer split or CPU readback.
 
 use super::{
     bind, compile_library, dispatch, pipeline, set_value, Buffer, ComputeCommandEncoderRef,
@@ -13,6 +13,7 @@ const SHARED_SLICE: usize = 16;
 pub(super) struct Kernels {
     project: ComputePipelineState,
     experts: ComputePipelineState,
+    reduce: ComputePipelineState,
     finish: ComputePipelineState,
 }
 
@@ -26,15 +27,36 @@ impl Kernels {
         Ok(Self {
             project: pipeline(&library, device, "olala_decode_project")?,
             experts: pipeline(&library, device, "olala_decode_experts")?,
+            reduce: pipeline(&library, device, "olala_decode_reduce")?,
             finish: pipeline(&library, device, "olala_decode_finish")?,
         })
     }
 }
 
 impl Dims {
+    fn slice_counts(self) -> [usize; 2] {
+        [
+            self.top_k * (self.inter / ROUTED_SLICE),
+            self.shared_inter / SHARED_SLICE,
+        ]
+    }
+
+    /// Fused decode needs room for slice partials in both activation buffers.
+    /// - `routed_rows * top_k * inter >= top_k * (inter / ROUTED_SLICE) * latent`
+    /// - `shared_rows * shared_inter >= (shared_inter / SHARED_SLICE) * hidden`
+    pub(super) fn activation_rows(self, rows: usize, fused: bool) -> [usize; 2] {
+        if !fused || self.fused_grid(Pass::Decode).is_none() {
+            return [rows; 2];
+        }
+        [
+            rows.max(self.latent.div_ceil(ROUTED_SLICE)),
+            rows.max(self.hidden.div_ceil(SHARED_SLICE)),
+        ]
+    }
+
     /// One SIMD group selects from eight scores per lane. Weight rows
     /// start at a four-element boundary. Slices have no masked columns.
-    fn fused_grid(self, pass: Pass) -> Option<[usize; 3]> {
+    fn fused_grid(self, pass: Pass) -> Option<[usize; 4]> {
         if pass != Pass::Decode
             || !(1..=2048).contains(&self.hidden)
             || !(1..=512).contains(&self.latent)
@@ -53,7 +75,8 @@ impl Dims {
         }
         Some([
             (self.latent + self.experts).div_ceil(8),
-            self.top_k * (self.inter / ROUTED_SLICE) + self.shared_inter / SHARED_SLICE,
+            self.slice_counts().iter().sum(),
+            self.latent.div_ceil(32) + self.hidden.div_ceil(32),
             self.hidden.div_ceil(8),
         ])
     }
@@ -64,7 +87,7 @@ pub(super) struct Plan<'a> {
     layer: &'a Layer,
     matrices: [&'a Buffer; 4],
     bf16: [u32; 4],
-    groups: [usize; 3],
+    groups: [usize; 4],
 }
 
 impl OlalaMoeMetal {
@@ -104,7 +127,8 @@ impl OlalaMoeMetal {
         Some(&[
             "MoE.0 geodesic + down + logits",
             "MoE.1 top-k + routed + shared",
-            "MoE.2 up + geodesic",
+            "MoE.2 reduce slices",
+            "MoE.3 up + geodesic",
         ])
     }
 
@@ -127,28 +151,17 @@ impl OlalaMoeMetal {
         ];
         let geo = |(scale, bias)| [scale, bias, (layer + 1) as f32, std::f32::consts::FRAC_PI_4];
 
-        // The grouping offsets are idle in decode. Their first word is the
-        // last-group counter. Reset it and both atomic sums on every layer.
+        // The grouping offsets are idle in decode. Reset the first word
+        // for the final rotation's last-group counter on every layer.
         if self.step(0) {
             encoder.set_compute_pipeline_state(&plan.kernels.project);
             bind(
                 encoder,
-                &[
-                    x,
-                    y,
-                    down,
-                    &w.gate,
-                    &s.mid,
-                    &s.latent,
-                    &s.trace,
-                    &s.routed_latent,
-                    &s.shared,
-                    &s.offsets,
-                ],
+                &[x, y, down, &w.gate, &s.mid, &s.latent, &s.trace, &s.offsets],
             );
-            set_value(encoder, 10, &shape);
-            set_value(encoder, 11, &geo(w.geo[0]));
-            set_value(encoder, 12, &down_bf16);
+            set_value(encoder, 8, &shape);
+            set_value(encoder, 9, &geo(w.geo[0]));
+            set_value(encoder, 10, &down_bf16);
             dispatch(encoder, (plan.groups[0], 1), 256);
         }
         if self.step(1) {
@@ -164,8 +177,8 @@ impl OlalaMoeMetal {
                     &w.experts.w_out,
                     fc1,
                     fc2,
-                    &s.routed_latent,
-                    &s.shared,
+                    &s.h,
+                    &s.shared_h,
                     &s.ids,
                     &s.weights,
                 ],
@@ -185,6 +198,13 @@ impl OlalaMoeMetal {
             }
         }
         if self.step(2) {
+            encoder.set_compute_pipeline_state(&plan.kernels.reduce);
+            bind(encoder, &[&s.h, &s.shared_h, &s.routed_latent, &s.shared]);
+            set_value(encoder, 4, &shape);
+            set_value(encoder, 5, &d.slice_counts().map(|n| n as u32));
+            dispatch(encoder, (plan.groups[2], 1), 256);
+        }
+        if self.step(3) {
             encoder.set_compute_pipeline_state(&plan.kernels.finish);
             bind(
                 encoder,
@@ -201,7 +221,7 @@ impl OlalaMoeMetal {
             set_value(encoder, 7, &shape);
             set_value(encoder, 8, &geo(w.geo[1]));
             set_value(encoder, 9, &up_bf16);
-            dispatch(encoder, (plan.groups[2], 1), 256);
+            dispatch(encoder, (plan.groups[3], 1), 256);
             #[cfg(test)]
             if self.only.get().is_none() {
                 self.fused_tails.set(self.fused_tails.get() + 1);
