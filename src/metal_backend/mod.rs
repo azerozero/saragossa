@@ -294,7 +294,7 @@ pub struct MetalExecutor {
     qwen4_dec_router_wide_f32: ComputePipelineState,
     qwen4_dec_topk8_par_f32: ComputePipelineState,
     qwen4_dec_combine_f32: ComputePipelineState,
-    shared_u8: Option<[ComputePipelineState; 2]>,
+    shared_u8: Option<moe_shared::shared_u8::Pipelines>,
     dense_gemm_rhs_t_f32: ComputePipelineState,
     affine_matmul_rhs_t_u32_f32: ComputePipelineState,
     affine_qmv_fast_u4_gs64_f32: ComputePipelineState,

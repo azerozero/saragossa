@@ -3,15 +3,24 @@
 use super::*;
 use crate::metal_backend::{matmul_select::AffineMatmulKernel, matmul_u8::U8TiledWeight};
 
-const NAMES: [&str; 2] = ["shared_u8_swiglu_gs64", "shared_u8_swiglu_gs128"];
+const NAMES: [&str; 4] = [
+    "shared_u8_swiglu_gs64",
+    "shared_u8_swiglu_gs128",
+    "shared_u8_swiglu_gs64_wide",
+    "shared_u8_swiglu_gs128_wide",
+];
 
-pub(in crate::metal_backend) fn pipelines(device: &Device) -> Result<[ComputePipelineState; 2]> {
+pub(in crate::metal_backend) type Pipelines = [ComputePipelineState; NAMES.len()];
+
+pub(in crate::metal_backend) fn pipelines(device: &Device) -> Result<Pipelines> {
     // Keep the default library and its compilation cache untouched. Use the
     // same fast-math options as the separate projections and swiglu_f32.
     let lib = compile_library(device, include_str!("shared_u8.metal"), true, "shared u8")?;
     Ok([
         pipeline(&lib, device, NAMES[0])?,
         pipeline(&lib, device, NAMES[1])?,
+        pipeline(&lib, device, NAMES[2])?,
+        pipeline(&lib, device, NAMES[3])?,
     ])
 }
 
@@ -53,8 +62,6 @@ impl MetalExecutor {
             return Ok(false);
         };
         let n = gate.n;
-        let index = usize::from(gate.gs == 128);
-        let pipeline = &pipelines[index];
         if gate.k != in_dim
             || (up.k, up.n, up.gs) != (in_dim, n, gate.gs)
             || !in_dim.is_multiple_of(512)
@@ -63,8 +70,6 @@ impl MetalExecutor {
             || !up.valid_view(rows)
             || self.select_resident_affine_matmul_kernel(rows, in_dim, n, gate.gs, 8, false)
                 != AffineMatmulKernel::FastQmvU8
-            || pipeline.thread_execution_width() != 32
-            || pipeline.max_total_threads_per_threadgroup() < 64
             || self.linear_weight_out_dim(scalar) != 1
             || self.linear_weight_in_dim(scalar) != in_dim
         {
@@ -79,8 +84,29 @@ impl MetalExecutor {
                 "short shared u8 activation buffer".into(),
             ));
         }
-        // A gs128 scalar uses the generic lane-strided dot. Flash-Next
-        // expands its own scalar to f32. Preserve both original dispatches.
+        // Flash-Next expands the scalar to f32. Its single-output reference
+        // uses dense_matmul_rhs_t_f32 with one SIMD group, even at K=2048.
+        let dense: Option<&BufferRef> = match (rows, n, in_dim, scalar) {
+            (1, 512, 2048, MetalLinearWeightBuffers::Dense { rhs, .. }) => {
+                if rhs.length() < byte_len::<f32>(in_dim)? {
+                    return Err(InferError::Dimension("short shared dense gate".into()));
+                }
+                if self.qmv_thread_group_size(&self.dense_matmul_rhs_t_f32) != 32 {
+                    return Ok(false);
+                }
+                Some(rhs)
+            }
+            _ => None,
+        };
+        let index = 2 * usize::from(dense.is_some()) + usize::from(gate.gs == 128);
+        let pipeline = &pipelines[index];
+        if pipeline.thread_execution_width() != 32
+            || pipeline.max_total_threads_per_threadgroup() < 64
+        {
+            return Ok(false);
+        }
+
+        // A gs128 scalar keeps its generic lane-strided dot.
         let single = U8TiledWeight::from_weight(scalar);
         if single.as_ref().is_some_and(|s| !s.valid_view(rows)) {
             return Ok(false);
@@ -90,7 +116,7 @@ impl MetalExecutor {
                 && self.select_resident_affine_matmul_kernel(rows, in_dim, 1, s.gs, 8, false)
                     == AffineMatmulKernel::FastQmvOneU8
         });
-        if single.is_none() {
+        if dense.is_none() && single.is_none() {
             self.encode_matmul_weight_buffers(
                 encoder, input, rows, in_dim, scalar, scalar_out, false,
             )?;
@@ -108,6 +134,7 @@ impl MetalExecutor {
         encoder.set_buffer(10, Some(hidden), 0);
         encoder.set_buffer(11, Some(scalar_out), 0);
         set_u32_bytes(encoder, 12, &dims, "shared_u8_dims")?;
+        encoder.set_buffer(13, Some(dense.unwrap_or(input)), 0);
         profile_dispatch_shape(DispatchProfileShape::matmul(
             NAMES[index],
             rows,
@@ -118,7 +145,13 @@ impl MetalExecutor {
         ));
         trace_dispatch_path(NAMES[index], rows, n, in_dim);
         profile_dispatch();
-        let tiles = n / 4 + usize::from(single.is_some());
+        // Two SIMD groups per tile, one each for gate and up. The wide
+        // grid reserves tile zero for the scalar and one tile per output.
+        let tiles = if dense.is_some() {
+            n + 1
+        } else {
+            n / 4 + usize::from(single.is_some())
+        };
         encoder.dispatch_thread_groups(
             MTLSize::new(rows as u64, tiles as u64, 1),
             MTLSize::new(64, 1, 1),

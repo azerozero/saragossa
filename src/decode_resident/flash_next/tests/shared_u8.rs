@@ -31,6 +31,8 @@ fn assert_fused(paths: &[String], rows: usize, expected: usize, phase: &str) {
         .filter(|p| p.starts_with("shared_u8_swiglu_gs"))
     {
         assert!(path.contains(&shape), "{phase}: unexpected batch in {path}");
+        let wide = path.ends_with(" M=1 N=512 K=2048");
+        assert_eq!(path.contains("_wide "), wide, "{phase}: {path}");
         count += 1;
     }
     assert_eq!(count, expected, "{phase}: shared u8 dispatches");

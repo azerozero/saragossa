@@ -89,6 +89,14 @@ The fusion applies to decode and eligible batches that use separate u8 QMVs.
 Flash-Next verification allows fusion up to 16 rows by default. Two-row QMM2
 and tiled GEMM keep their existing kernels.
 
+For a single token with a dense f32 scalar gate, K = 2048 and N = 512,
+the kernel assigns one gate/up pair to each of 512 threadgroups, up from
+128 groups of four pairs. An extra group computes the independent scalar
+in the same dispatch. Each projection keeps the original lane order, four
+512-element blocks and final SIMD sum. The down projection still runs
+separately because it needs the complete SwiGLU output. Other shapes
+keep the four-pair grid.
+
 Unless `SARAGOSSA_QWEN4_PREFILL_COOP` overrides the choice, Flash-Next uses
 the verification rows path for short prefill chunks with
 `SARAGOSSA_QWEN4_PREFILL_FAST=0`. With FAST on, cooperative MoE keeps separate
@@ -96,8 +104,9 @@ shared projections when available and falls back to the rows path otherwise.
 
 Profiles that select tg128, tg256, dot4 or another shared u8 fusion take
 precedence. The executor warns once on stderr and skips the optional library
-for those profiles. If the library or either pipeline fails to compile, the
-executor warns and continues with separate projections.
+for those profiles or when `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0`. If the
+library or any pipeline fails to compile, the executor warns and continues
+with separate projections.
 
 ## Merged and renamed flags
 

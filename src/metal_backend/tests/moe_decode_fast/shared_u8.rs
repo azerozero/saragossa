@@ -108,8 +108,10 @@ fn check<const K: usize, const N: usize>(
             )?);
             Ok(())
         })?;
-        let name = format!("shared_u8_swiglu_gs{gs} M={rows} N={N} K={K}");
-        if scalar_gs == Some(64) {
+        let wide = (rows, N, K, scalar_gs) == (1, 512, 2048, None);
+        let suffix = if wide { "_wide" } else { "" };
+        let name = format!("shared_u8_swiglu_gs{gs}{suffix} M={rows} N={N} K={K}");
+        if wide || scalar_gs == Some(64) {
             assert_eq!(fused, [name]);
         } else {
             assert_eq!(fused, [one, name]);
@@ -136,6 +138,10 @@ fn shared_u8_qmv_bitwise() -> Result<()> {
                 (128, Some(64)),
                 (128, None),
             ] {
+                if scalar.is_none() {
+                    // The single-output tile must also accept scalar-aligned views.
+                    check::<2048, 512>(ex, gs, scalar, 1, [4, 8, 12])?;
+                }
                 for rows in [1, 3] {
                     check::<2048, 512>(ex, gs, scalar, rows, FLASH_OFFSETS)?;
                     // Three K blocks, N off the 32-column tile and scalar-aligned views.
@@ -157,6 +163,12 @@ fn shared_u8_declines_before_writing() -> Result<()> {
     let gate = weight(N, 128, 43)?;
     let up = weight(N, 128, 131)?;
     let scalar = weight(1, 64, 97)?;
+    let short = MetalLinearWeightBuffers::Dense {
+        rhs: ex.buffer_from_slice(&[0.0f32; 32], "short_scalar")?,
+        rhs_bf16: None,
+        out_dim: 1,
+        in_dim: K,
+    };
     let wrong = weight(N, 64, 131)?;
     let mut invalid = up.clone();
     if let MetalLinearWeightBuffers::AffineQuantized { groups, .. } = &mut invalid {
@@ -168,6 +180,12 @@ fn shared_u8_declines_before_writing() -> Result<()> {
     let cb = ex.queue.new_command_buffer();
     let enc = cb.new_compute_command_encoder();
     let paths = capture_dispatch_paths(|| {
+        with_moe_shared_u8(true, || {
+            assert!(matches!(
+                ex.encode_shared_u8(enc, &x, &gate, &up, &short, &hidden, &s, 1, K),
+                Err(InferError::Dimension(_))
+            ));
+        });
         for (enabled, rows, w) in [
             (false, 1, &up),
             (true, 2, &up),
