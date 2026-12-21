@@ -210,6 +210,45 @@ pub fn parse_olala_tool_calls(text: &str) -> Vec<OlalaToolCall> {
     calls
 }
 
+/// Accumulates exactly the stable text delivered to the chat callback.
+#[cfg(any(gpu_metal, test))]
+struct OlalaText<'a> {
+    tokenizer: &'a crate::RustTokenizer,
+    stream: Option<crate::tokenizer::ByteLevelDecodeStream<'a>>,
+    fallback_ids: Vec<u32>,
+    text: String,
+}
+
+#[cfg(any(gpu_metal, test))]
+impl<'a> OlalaText<'a> {
+    fn new(tokenizer: &'a crate::RustTokenizer) -> Self {
+        Self {
+            tokenizer,
+            // Channel markers are special tokens and belong in the output.
+            stream: tokenizer.byte_level_decode_stream(false),
+            fallback_ids: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    fn push(&mut self, id: u32) -> crate::Result<&str> {
+        let start = self.text.len();
+        if let Some(stream) = &mut self.stream {
+            if let Some(delta) = stream.step(id)? {
+                self.text.push_str(&delta);
+            }
+        } else {
+            // Custom decoders can apply context-dependent whitespace cleanup.
+            self.fallback_ids.push(id);
+            let all = self.tokenizer.decode(&self.fallback_ids, false)?;
+            if !all.ends_with('\u{fffd}') {
+                self.text = all;
+            }
+        }
+        Ok(self.text.get(start..).unwrap_or_default())
+    }
+}
+
 #[cfg(gpu_metal)]
 pub use engine::{OlalaChat, OlalaCompletion};
 
@@ -218,6 +257,7 @@ mod engine {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use super::OlalaText;
     use crate::decode_resident::{OlalaSampling, OlalaSession, OlalaStateMode};
     use crate::olala_ref::OlalaReference;
     use crate::qwen_loader::olala::OlalaCheckpoint;
@@ -338,25 +378,15 @@ mod engine {
             let sampling = sampling(options);
             let started = Instant::now();
             let mut first = None;
-            let mut text = String::new();
-            let mut ids: Vec<u32> = Vec::new();
+            let mut output = OlalaText::new(&self.tokenizer);
             let mut failure = None;
             let stop = self.stop.clone();
-            let tokenizer = &self.tokenizer;
             let tokens = self
                 .session
                 .generate(prompt, max_tokens, &stop, sampling, |token| {
                     first.get_or_insert_with(Instant::now);
-                    ids.push(token as u32);
-                    // NOTE: full decode at every token (O(n²));
-                    // incremental detokenizer if answers get longer.
-                    match tokenizer.decode(&ids, false) {
-                        Ok(all) if !all.ends_with('\u{fffd}') => {
-                            let delta = all.get(text.len()..).unwrap_or("").to_owned();
-                            text = all;
-                            delta.is_empty() || on_text(&delta)
-                        }
-                        Ok(_) => true,
+                    match output.push(token as u32) {
+                        Ok(delta) => delta.is_empty() || on_text(delta),
                         Err(error) => {
                             failure = Some(error);
                             false
@@ -369,7 +399,7 @@ mod engine {
             let stopped = tokens.last().is_some_and(|t| stop.contains(t));
             let first = first.unwrap_or_else(Instant::now);
             Ok(OlalaCompletion {
-                text,
+                text: output.text,
                 tokens,
                 stopped,
                 prefill: first.duration_since(started),
@@ -382,6 +412,43 @@ mod engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_text_keeps_markers_and_waits_for_complete_utf8() -> crate::Result<()> {
+        let tokenizer = crate::RustTokenizer::from_json(
+            "tokenizer.json",
+            &serde_json::json!({
+                "version": "1.0",
+                "added_tokens": [{"id": 0, "content": CHANNEL_END, "special": true,
+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}],
+                "decoder": {"type": "ByteLevel", "add_prefix_space": true,
+                    "trim_offsets": true, "use_regex": true},
+                "model": {"type": "WordLevel", "unk_token": "x",
+                    "vocab": {(CHANNEL_END): 0, "Ġcaf": 1, "Ã": 2, "©": 3, "x": 4}}
+            })
+            .to_string(),
+        )?;
+        let mut output = OlalaText::new(&tokenizer);
+        let mut streamed = String::new();
+        // The last token is an unfinished character at the generation limit.
+        let ids = [4, 0, 1, 2, 3, 2];
+        for (i, &id) in ids.iter().enumerate() {
+            let delta = output.push(id)?;
+            assert!(!delta.contains('\u{fffd}'));
+            if id == 2 {
+                assert!(delta.is_empty());
+            }
+            streamed.push_str(delta);
+            let full = tokenizer.decode(&ids[..=i], false)?;
+            if !full.ends_with('\u{fffd}') {
+                assert_eq!(streamed, full);
+            }
+        }
+        assert_eq!(streamed, "x<|channel_end|> café");
+        assert_eq!(output.text, streamed);
+        assert!(output.fallback_ids.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn channels_split_across_deltas() {
