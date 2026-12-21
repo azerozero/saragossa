@@ -485,7 +485,7 @@ impl ServeState {
         let max_tokens_cap = self.max_tokens_cap();
         let max_tokens = request.validate(max_tokens_cap)?;
         if self.validate_qwen4(&request)? {
-            return self.complete_qwen4(&request, max_tokens, &mut |_| Ok(()));
+            return self.complete_qwen4(&request, max_tokens, session_key, &mut |_| Ok(()));
         }
         if let Some(index) = self.olala_index(&request.model)? {
             return self.complete_olala(index, &request, max_tokens, &mut |_| Ok(()));
@@ -519,7 +519,7 @@ impl ServeState {
         let max_tokens_cap = self.max_tokens_cap();
         let max_tokens = request.validate(max_tokens_cap)?;
         if self.validate_qwen4(&request)? {
-            return self.complete_qwen4(&request, max_tokens, &mut on_event);
+            return self.complete_qwen4(&request, max_tokens, session_key, &mut on_event);
         }
         if let Some(index) = self.olala_index(&request.model)? {
             return self.complete_olala(index, &request, max_tokens, &mut on_event);
@@ -889,7 +889,7 @@ impl ServeState {
             let slot = &self.models[index];
             load_shared_llm(&slot.id, &slot.path, slot.backend, &weights.memory_guard)
         })?;
-        self.models[index].attach(llm);
+        self.models[index].attach(llm)?;
         serve_log!(
             "saragossa serve loaded model={} in_ms={}",
             self.models[index].id,
@@ -998,8 +998,11 @@ impl ServeState {
             .models
             .iter()
             .enumerate()
-            .filter(|(_, model)| model.loaded.is_some())
             .filter(|(_, model)| {
+                #[cfg(gpu_metal)]
+                if let Some(loaded) = &model.qwen4 {
+                    return loaded.prefix_cache_bytes() > 0;
+                }
                 model
                     .loaded
                     .as_ref()
@@ -1007,8 +1010,7 @@ impl ServeState {
             })
             .min_by_key(|(_, model)| model.last_used)
             .map(|(index, _)| index)?;
-        let loaded = self.models[index].loaded.as_mut()?;
-        let bytes = loaded.evict_prefix_block()?;
+        let bytes = self.models[index].evict_prefix_block()?;
         serve_log!(
             "saragossa serve evicted prefix block model={} bytes={}",
             self.models[index].id,
@@ -1099,6 +1101,14 @@ struct ModelSlot {
 }
 
 impl ModelSlot {
+    fn evict_prefix_block(&mut self) -> Option<usize> {
+        #[cfg(gpu_metal)]
+        if let Some(loaded) = &mut self.qwen4 {
+            return loaded.evict_prefix_block();
+        }
+        self.loaded.as_mut()?.evict_prefix_block()
+    }
+
     fn new(model: &ServeModelConfig, backend: RuntimeKind) -> Self {
         Self {
             id: model.id.clone(),
@@ -1152,16 +1162,17 @@ impl ModelSlot {
     }
 
     /// Attaches loaded or shared weights to the slot; fresh caches.
-    fn attach(&mut self, llm: Arc<SharedLlm>) {
+    fn attach(&mut self, llm: Arc<SharedLlm>) -> ServeResult<()> {
         self.loaded = Some(LoadedModel {
             id: self.id.clone(),
             metrics: Arc::clone(&self.status.metrics),
             llm,
             json_token_catalog: OnceLock::new(),
             schema_token_catalog: OnceLock::new(),
-            prefix_cache: BlockAwarePrefixCache::from_runtime_flags(),
+            prefix_cache: BlockAwarePrefixCache::from_runtime_flags()?,
         });
         self.status.set_loaded(true);
+        Ok(())
     }
 }
 

@@ -22,8 +22,9 @@ use super::prefill_profile::PrefillProfile;
 use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
-    commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer, LinearAttentionMetalState,
-    LinearAttentionStepSpec, LinearAttnResidentDims, MetalExecutor, ScratchPool,
+    checked_buffer, commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer,
+    EncoderEndGuard, LinearAttentionMetalState, LinearAttentionStepSpec, LinearAttnResidentDims,
+    MetalExecutor, ScratchPool,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
@@ -42,6 +43,7 @@ macro_rules! step_stage {
 
 pub(super) mod dflash;
 mod prefill;
+mod prefix;
 mod rebuild;
 
 /// Recurrent state or KV cache of a layer.
@@ -263,7 +265,7 @@ struct DFlashTapCapture {
     buffer: Buffer,
 }
 
-/// Flash-Next resident decode of one sequence (<= 2051 tokens).
+/// Flash-Next resident decode of one sequence up to [`MAX_CAPACITY`].
 pub(crate) struct FlashNextSession {
     ckpt: Qwen4ExpCheckpoint,
     executor: MetalExecutor,
@@ -314,6 +316,9 @@ pub(crate) struct FlashNextSession {
     base_checkpoint: Option<u64>,
     /// Id counter for resume points.
     next_checkpoint: std::cell::Cell<u64>,
+    /// Only this session can own references to its append-only KV rows.
+    prefix: Option<crate::qwen4_generation::prefix::History<prefix::PrefixPoint>>,
+    pub(super) reused_prefix_tokens: usize,
     /// Initial (zero) DeltaNet states, for [`Self::reset`].
     initial_linear: Vec<Option<LinearAttentionMetalState>>,
     /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
@@ -555,13 +560,6 @@ fn ple_input_bytes(ckpt: &Qwen4ExpCheckpoint) -> u64 {
     (ckpt.config.ple_dim * element) as u64
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no production entry point yet (serve, step 9): exercised by the oracles"
-    )
-)]
 impl FlashNextSession {
     /// Opens the checkpoint, loads the trunk onto the GPU and allocates the states for
     /// `capacity` tokens (within the limit of [`MAX_CAPACITY`]).
@@ -740,6 +738,8 @@ impl FlashNextSession {
             epoch: 0,
             base_checkpoint: None,
             next_checkpoint: std::cell::Cell::new(0),
+            prefix: None,
+            reused_prefix_tokens: 0,
             initial_linear: Vec::new(),
             #[cfg(feature = "devtools")]
             profiler: if super::profile::profile_requested() {
@@ -1458,6 +1458,24 @@ impl FlashNextSession {
         Ok(())
     }
 
+    fn full_storage(&self, capacity: usize) -> Result<(FullAttentionMetalState, Buffer)> {
+        let c = &self.ckpt.config;
+        // Flash-Next pins KV to f32, including when a session grows.
+        let kv = self.arena.full_attention_with_format(
+            capacity,
+            c.heads,
+            c.kv_heads,
+            c.head_dim,
+            crate::decode_resident::KvFormat::F32,
+            None,
+        )?;
+        let pooled = zeros(
+            &self.executor,
+            (capacity / c.indexer_compress + 1) * c.indexer_head_dim,
+        );
+        Ok((kv, pooled))
+    }
+
     fn fresh_states(&self, capacity: usize) -> Result<Vec<LayerState>> {
         let c = &self.ckpt.config;
         let spec = self.linear_spec;
@@ -1489,21 +1507,9 @@ impl FlashNextSession {
                     })
                 }
                 crate::qwen_loader::qwen4_exp::Qwen4ExpLayerKind::Full => {
-                    // KV pinned to f32: neither `SARAGOSSA_RUST_KV_BF16` nor the
-                    // quantized KV applies (the N2 oracle compares at 1e-5).
-                    let kv = self.arena.full_attention_with_format(
-                        capacity,
-                        c.heads,
-                        c.kv_heads,
-                        c.head_dim,
-                        crate::decode_resident::KvFormat::F32,
-                        None,
-                    )?;
+                    let (kv, pooled) = self.full_storage(capacity)?;
                     let indexer = IndexerState {
-                        pooled: zeros(
-                            &self.executor,
-                            (capacity / c.indexer_compress + 1) * c.indexer_head_dim,
-                        ),
+                        pooled,
                         raw: zeros(&self.executor, c.indexer_compress * c.indexer_head_dim),
                     };
                     Ok(LayerState::Full(Box::new((kv, indexer))))
@@ -1631,6 +1637,10 @@ impl FlashNextSession {
 
     /// Accumulated GPU profile, if active.
     #[cfg(feature = "devtools")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the profiling oracles read the profiler")
+    )]
     pub(crate) fn profiler_mut(&mut self) -> Option<&mut super::profile::StepProfiler> {
         self.profiler.as_mut()
     }
@@ -1770,6 +1780,7 @@ impl FlashNextSession {
     ///
     /// Returns a Metal copy or KV truncation error.
     pub(crate) fn reset(&mut self) -> Result<()> {
+        self.clear_prefixes();
         // Invalidated during the restore: a partial failure leaves mixed states,
         // which only a complete `reset` rehabilitates.
         self.poisoned = true;
@@ -1816,6 +1827,31 @@ impl FlashNextSession {
         Ok(())
     }
 
+    fn checkpoint_buffer_bytes(&self) -> u64 {
+        self.states
+            .iter()
+            .map(|state| match state {
+                LayerState::Linear(state) => MetalExecutor::linear_attn_state_bytes(state),
+                LayerState::Full(full) => full.1.raw.length(),
+            })
+            .sum::<u64>()
+            + self.ple_state.ring.length()
+    }
+
+    fn checkpoint_buffer(&self, bytes: u64) -> Result<Buffer> {
+        checked_buffer(
+            self.executor.device(),
+            bytes,
+            MTLResourceOptions::StorageModeShared,
+        )
+    }
+
+    fn snapshot_ring(&self, source: &Buffer) -> Result<Buffer> {
+        let copy = self.checkpoint_buffer(source.length())?;
+        self.copy_f32(source, &copy, (source.length() / 4) as usize)?;
+        Ok(copy)
+    }
+
     /// Resume point at the current position: DeltaNet states, KV lengths,
     /// ring and PLE context. The KV and pooled keys of earlier positions
     /// are not copied: the resume is valid as long as the
@@ -1830,29 +1866,19 @@ impl FlashNextSession {
         self.refuse_pending()?;
         self.refuse_poisoned()?;
         if let Some(guard) = guard {
-            let bytes: u64 = self
-                .states
-                .iter()
-                .map(|state| match state {
-                    LayerState::Linear(state) => MetalExecutor::linear_attn_state_bytes(state),
-                    LayerState::Full(full) => full.1.raw.length(),
-                })
-                .sum::<u64>()
-                + self.ple_state.ring.length();
             guard
-                .check_allocation(bytes)
+                .check_allocation(self.checkpoint_buffer_bytes())
                 .map_err(InferError::MemoryGuard)?;
         }
-        let linear = self
+        let states: Vec<_> = self
             .states
             .iter()
             .map(|state| match state {
-                LayerState::Linear(state) => {
-                    self.executor.snapshot_linear_attn_state(state).map(Some)
-                }
-                LayerState::Full(_) => Ok(None),
+                LayerState::Linear(state) => Some(state),
+                LayerState::Full(_) => None,
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        let linear = self.executor.snapshot_linear_attn_states(&states)?;
         let kv_lens = self
             .states
             .iter()
@@ -1861,18 +1887,12 @@ impl FlashNextSession {
                 LayerState::Linear(_) => None,
             })
             .collect();
-        let ring_len = (self.ple_state.ring.length() / 4) as usize;
-        let ple_ring = zeros(&self.executor, ring_len);
-        self.copy_f32(&self.ple_state.ring, &ple_ring, ring_len)?;
+        let ple_ring = self.snapshot_ring(&self.ple_state.ring)?;
         let indexer_raw = self
             .states
             .iter()
             .map(|state| match state {
-                LayerState::Full(full) => {
-                    let len = (full.1.raw.length() / 4) as usize;
-                    let copy = zeros(&self.executor, len);
-                    self.copy_f32(&full.1.raw, &copy, len).map(|()| Some(copy))
-                }
+                LayerState::Full(full) => self.snapshot_ring(&full.1.raw).map(Some),
                 LayerState::Linear(_) => Ok(None),
             })
             .collect::<Result<_>>()?;
@@ -1907,7 +1927,9 @@ impl FlashNextSession {
                 "stale Flash-Next resume point (other history branch)".to_string(),
             ));
         }
+        self.clear_prefixes();
         self.poisoned = true;
+        let mut pairs = Vec::new();
         for ((state, linear), len) in self
             .states
             .iter_mut()
@@ -1916,7 +1938,7 @@ impl FlashNextSession {
         {
             match (state, linear, len) {
                 (LayerState::Linear(state), Some(snapshot), None) => {
-                    self.executor.restore_linear_attn_state(state, snapshot)?;
+                    pairs.push((&*state, snapshot));
                 }
                 (LayerState::Full(full), None, Some(len)) => full.0.truncate(*len)?,
                 _ => {
@@ -1926,6 +1948,7 @@ impl FlashNextSession {
                 }
             }
         }
+        self.executor.restore_linear_attn_states(&pairs)?;
         for (state, raw) in self.states.iter().zip(&checkpoint.indexer_raw) {
             if let (LayerState::Full(full), Some(raw)) = (state, raw) {
                 let len = (raw.length() / 4) as usize;
@@ -1948,9 +1971,10 @@ impl FlashNextSession {
     fn copy_f32(&self, src: &Buffer, dst: &Buffer, len: usize) -> Result<()> {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(encoder);
         self.executor
             .encode_copy_with_offsets(encoder, src, 0, dst, 0, len)?;
-        encoder.end_encoding();
+        guard.end();
         commit_and_wait(command_buffer)
     }
 

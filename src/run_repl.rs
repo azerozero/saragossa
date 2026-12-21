@@ -32,6 +32,7 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
         return Ok(());
     };
     resolved.install();
+    saragossa::runtime_flags::validate_prefix_cache_limits()?;
     saragossa::initialize_kernel_environment();
     let stdin = io::stdin();
     let stdout = io::stdout();

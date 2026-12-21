@@ -653,6 +653,35 @@ fn prefix_cache_byte_cap_counts_shared_segments_once() {
     assert_eq!(cache.entries.len(), 1, "most recent entry kept");
 }
 
+#[test]
+fn prefix_cache_put_skips_byte_limit_when_disabled(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PREFIX_CACHE_DISABLED_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())?;
+        let state = (model.empty_cache(), Tensor::row(vec![0.0])?);
+        model.prefix_cache_put(&[1], &state, None, None)?;
+        assert!(model.prefix_cache.lock().unwrap().entries.is_empty());
+        return Ok(());
+    }
+    // The library can skip a disabled cache even though CLI startup checks all limits.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "decoder::tests::prefix_cache_put_skips_byte_limit_when_disabled",
+        ])
+        .env(CHILD, "1")
+        .env("SARAGOSSA_RUST_PREFIX_CACHE_CAP", "0")
+        .env("SARAGOSSA_RUST_PREFIX_CACHE_BYTES", "bad")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
 /// `prefix_cache_put` removes the entry whose extension copied the K/V and
 /// any entry, even a diverging one, that shares its allocation without sharing
 /// any with the new state. It keeps those that share an allocation with the
@@ -4679,7 +4708,7 @@ fn resident_bf16_qwen_weights(
 #[test]
 fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
     if !prefix_cache_enabled()
-        || prefix_cache_capacity() < 2
+        || prefix_cache_capacity()? < 2
         || !crate::runtime_flags::prefill_kv_shared_enabled()
     {
         return Ok(());
@@ -4847,7 +4876,7 @@ fn prefix_cache_aligned_hits_match_cold_prefill_dense_bf16() -> Result<()> {
 
 #[cfg(gpu_metal)]
 fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
-    if !prefix_cache_enabled() || prefix_cache_capacity() < 2 {
+    if !prefix_cache_enabled() || prefix_cache_capacity()? < 2 {
         return Ok(());
     }
     const VOCAB: usize = 97;

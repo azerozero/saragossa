@@ -59,7 +59,7 @@ fn unsupported_qwen4_requests_return_openai_400_before_loading_or_sse() {
                 json!({"tools": [{"type": "function", "function": {"name": "f"}}]}),
                 "tools",
             ),
-            (json!({"prefix_cache": true}), "prefix cache"),
+            (json!({"prefix_cache_unknown": true}), "prefix cache"),
             (json!({"ssd_cache": true}), "SSD caching"),
             (json!({"light_batch": true}), "light-batch"),
             (json!({"dflash": true}), "DFlash"),

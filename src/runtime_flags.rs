@@ -3583,13 +3583,56 @@ pub(crate) fn dflash_tree_trace_path() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-pub(super) fn prefix_cache_capacity() -> usize {
+/// Read a prefix cache limit before applying the caller's default. Blank
+/// environment values leave lower-priority settings in effect.
+///
+/// # Errors
+/// Rejects non-Unicode, malformed and out-of-range values.
+pub fn prefix_cache_limit(name: &str) -> crate::Result<Option<usize>> {
+    environment_sha256();
+    // Validate the environment even when --set supplies the effective limit.
+    let value = env_var_os_with(
+        name,
+        None,
+        |key| env_var_os_exact(key).filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty())),
+        profile::lookup,
+    );
+    let parse = |v: std::ffi::OsString| {
+        v.to_str()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| {
+                crate::InferError::Config(format!("{name}: expected a non-negative integer"))
+            })
+    };
+    let limit = value.map(parse).transpose()?;
+    match profile::forced(name) {
+        Some(forced) => parse(forced.into()).map(Some),
+        None => Ok(limit),
+    }
+}
+
+fn cached_prefix_limit(slot: &OnceLock<usize>, name: &str, default: usize) -> crate::Result<usize> {
+    if let Some(&limit) = slot.get() {
+        return Ok(limit);
+    }
+    let limit = prefix_cache_limit(name)?.unwrap_or(default);
+    Ok(*slot.get_or_init(|| limit))
+}
+
+/// Validate and freeze all prefix cache limits before loading a model.
+///
+/// # Errors
+/// Returns a configuration error if any limit is malformed or out of range.
+pub fn validate_prefix_cache_limits() -> crate::Result<()> {
+    prefix_cache_capacity()?;
+    prefix_cache_max_bytes()?;
+    serve_prefix_cache_bytes()?;
+    Ok(())
+}
+
+pub(super) fn prefix_cache_capacity() -> crate::Result<usize> {
     static CAPACITY: OnceLock<usize> = OnceLock::new();
-    *CAPACITY.get_or_init(|| {
-        crate::runtime_flags::env_var("SARAGOSSA_RUST_PREFIX_CACHE_CAP")
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(4)
-    })
+    cached_prefix_limit(&CAPACITY, "SARAGOSSA_RUST_PREFIX_CACHE_CAP", 4)
 }
 
 /// Prompt size from which the greedy decode switches to a resident bf16 KV
@@ -3646,19 +3689,22 @@ pub(crate) fn parse_kv_quant(value: &str) -> Option<crate::decode_resident::KvFo
     }
 }
 
+/// Default byte budget for each of the decoder and server prefix caches.
+pub const DEFAULT_PREFIX_CACHE_BYTES: usize = 16 << 30;
+
 /// Byte cap of the decoder prefix cache
 /// (`SARAGOSSA_RUST_PREFIX_CACHE_BYTES`, 16 GiB by default). KV segments
 /// shared between entries count once; without this cap, 4 distinct
 /// 64k conversations kept ~35 GiB of f32 KV. It adds to the serve one
 /// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`): MTP fills this cache, AR the serve
 /// one, i.e. up to 32 GiB of CPU KV on a server that serves both.
-pub(super) fn prefix_cache_max_bytes() -> u64 {
-    static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        crate::runtime_flags::env_var("SARAGOSSA_RUST_PREFIX_CACHE_BYTES")
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(16 << 30)
-    })
+pub(super) fn prefix_cache_max_bytes() -> crate::Result<u64> {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    Ok(cached_prefix_limit(
+        &BYTES,
+        "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
+        DEFAULT_PREFIX_CACHE_BYTES,
+    )? as u64)
 }
 
 /// Routes sampled requests (temperature > 0) to the MTP decode
@@ -3878,13 +3924,16 @@ pub fn serve_prefix_block_tokens() -> usize {
 /// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`, 16 GiB by default). An entry carries
 /// the whole f32 KV of its prefix, ~4 GiB at 32k on the 27B: the cap in
 /// blocks alone let the cache grow up to the process OOM guard.
-pub fn serve_prefix_cache_bytes() -> usize {
+///
+/// # Errors
+/// Returns a configuration error for an invalid byte cap.
+pub fn serve_prefix_cache_bytes() -> crate::Result<usize> {
     static BYTES: OnceLock<usize> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        crate::runtime_flags::env_var("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES")
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(16 << 30)
-    })
+    cached_prefix_limit(
+        &BYTES,
+        "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
+        DEFAULT_PREFIX_CACHE_BYTES,
+    )
 }
 
 /// Returns the capacity of the server prefix cache in blocks.
@@ -4478,6 +4527,55 @@ mod tests {
         assert_eq!(select(true, true, true), 3, "greedy strict, bf16");
         assert_eq!(super::parse_dflash_tree_budget(" 8 "), Some(8));
         assert_eq!(super::parse_dflash_tree_budget("huit"), None);
+    }
+
+    #[test]
+    fn prefix_cache_caps_share_strict_parsing() -> std::io::Result<()> {
+        const CHILD: &str = "PREFIX_CACHE_CAPS_CHILD";
+        const NAMES: [&str; 3] = [
+            "SARAGOSSA_RUST_PREFIX_CACHE_CAP",
+            "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
+            "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
+        ];
+        if let Ok(value) = std::env::var(CHILD) {
+            let caps = [
+                super::prefix_cache_capacity().map(|n| n as u64),
+                super::prefix_cache_max_bytes(),
+                super::serve_prefix_cache_bytes().map(|n| n as u64),
+            ];
+            for ((name, cap), default) in NAMES.into_iter().zip(caps).zip([4, 16 << 30, 16 << 30]) {
+                match value.trim() {
+                    "" => assert_eq!(cap.unwrap(), default),
+                    "0" => assert_eq!(cap.unwrap(), 0),
+                    _ => assert!(matches!(
+                        cap,
+                        Err(crate::InferError::Config(message)) if message.contains(name)
+                    )),
+                }
+            }
+            return Ok(());
+        }
+        // Each case needs fresh OnceLocks and an isolated environment.
+        for value in ["", " \t", " 0 ", "bad", "-1", "18446744073709551616"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child.args([
+                "--exact",
+                "runtime_flags::tests::prefix_cache_caps_share_strict_parsing",
+            ]);
+            for name in NAMES {
+                child
+                    .env(name, value)
+                    .env_remove(super::legacy_alias(name).unwrap());
+            }
+            let output = child.env(CHILD, value).output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
     }
 
     #[test]

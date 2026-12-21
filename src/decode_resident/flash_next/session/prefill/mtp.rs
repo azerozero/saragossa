@@ -15,7 +15,7 @@ use crate::{InferError, Result};
 impl FlashNextSession {
     /// Gather all successor embeddings once. Only the last pair needs the
     /// complete layer. Its attention must see every preceding seed write.
-    pub(super) fn mtp_seed_chunk(
+    pub(in crate::decode_resident::flash_next::session) fn mtp_seed_chunk(
         &mut self,
         residuals: &BufferRef,
         tokens: &[usize],

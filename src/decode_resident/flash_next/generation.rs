@@ -91,6 +91,42 @@ impl FlashNextGenerator {
         self.session.capacity()
     }
 
+    /// Opt in to same-session checkpoints. Change the scope when switching
+    /// clients or adapters. A zero limit or budget disables reuse and purges it.
+    pub fn configure_prefix_cache(&mut self, scope: [u8; 32], limit: usize, budget: usize) {
+        self.session.configure_prefix_cache(scope, limit, budget);
+    }
+
+    /// Grow in place when checkpoints exist and the memory guard admits the
+    /// replacement buffers. A false result requires an ordinary cold reopen.
+    ///
+    /// # Errors
+    /// Propagates allocation and Metal copy failures.
+    pub fn grow_prefix_capacity(
+        &mut self,
+        capacity: usize,
+        guard: &crate::MemoryGuard,
+    ) -> Result<bool> {
+        self.session.grow_prefix_capacity(capacity, guard)
+    }
+
+    /// Estimated additional bytes held by resident prefix checkpoints.
+    #[must_use]
+    pub fn prefix_cache_bytes(&self) -> usize {
+        self.session.prefix_bytes()
+    }
+
+    /// Release the least recently used checkpoint under memory pressure.
+    pub fn evict_prefix_block(&mut self) -> Option<usize> {
+        self.session.evict_prefix()
+    }
+
+    /// Actual hit length of the last generation, including a suppressed EOS.
+    #[must_use]
+    pub fn reused_prefix_tokens(&self) -> usize {
+        self.session.reused_prefix_tokens
+    }
+
     /// Clears request history while retaining the weights and allocated buffers.
     ///
     /// # Errors
@@ -110,7 +146,7 @@ impl FlashNextGenerator {
     ///
     /// # Errors
     /// Rejects invalid prompts/options, insufficient capacity or a missing MTP
-    /// head, and propagates Metal failures. The next call resets all history.
+    /// head, and propagates Metal failures. A poisoned session resets on retry.
     pub fn generate(
         &mut self,
         prompt: &[usize],
@@ -118,6 +154,23 @@ impl FlashNextGenerator {
         options: &GenerationOptions,
         depth: usize,
         mut on_token: impl FnMut(usize) -> bool,
+    ) -> Result<GenerationOutput> {
+        self.generate_with_reuse(prompt, max_tokens, options, depth, |token, _| {
+            on_token(token)
+        })
+    }
+
+    /// Like [`Self::generate`], reporting restored prompt rows with each token.
+    ///
+    /// # Errors
+    /// Propagates validation, prefill, restore and decode failures.
+    pub fn generate_with_reuse(
+        &mut self,
+        prompt: &[usize],
+        max_tokens: usize,
+        options: &GenerationOptions,
+        depth: usize,
+        mut on_token: impl FnMut(usize, usize) -> bool,
     ) -> Result<GenerationOutput> {
         let mode = GenerationMode::from_options(options, depth)?;
         let (&last, prefix) = prompt
@@ -160,7 +213,7 @@ impl FlashNextGenerator {
                 resident,
                 prompt,
                 max_tokens,
-                |token| output.push(token, &mut on_token),
+                |token| output.push(token, &mut |id| on_token(id, 0)),
             )?;
             return Ok(GenerationOutput {
                 timings: GenerationTimings {
@@ -180,7 +233,7 @@ impl FlashNextGenerator {
                 depth,
                 &options.stop_token_ids,
                 &SpecOptions::default(),
-                |token| output.push(token, &mut on_token),
+                |token, reused| output.push(token, &mut |id| on_token(id, reused)),
             )?;
             return Ok(GenerationOutput {
                 tokens: output.tokens,
@@ -192,7 +245,7 @@ impl FlashNextGenerator {
             });
         }
 
-        self.session.reset()?;
+        self.session.begin_prompt(false)?;
         let started = Instant::now();
         // Match qwen4-greedy's chunking and final prompt step exactly.
         self.session.prefill(prefix)?;
@@ -226,7 +279,7 @@ impl FlashNextGenerator {
                 decode += started.elapsed();
                 decode_tokens += 1;
             }
-            if !output.push(token, &mut on_token) {
+            if !output.push(token, &mut |id| on_token(id, self.reused_prefix_tokens())) {
                 break;
             }
             input = token;

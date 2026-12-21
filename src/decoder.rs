@@ -53,6 +53,8 @@ pub(crate) use attention_ops::{
 mod duo;
 pub(crate) mod flags;
 mod generation;
+#[cfg(any(test, gpu_metal))]
+pub(crate) use generation::longest_prefix_index;
 mod lightbatch;
 mod loading;
 mod logprobs;

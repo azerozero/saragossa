@@ -86,14 +86,6 @@ fn unsupported(feature: &'static str) -> ServeError {
 
 // Defaults in the generic decoder do not opt Flash-Next into these features.
 const UNSUPPORTED_ENV: &[(&str, &str)] = &[
-    ("SARAGOSSA_RUST_PREFIX_CACHE", "prefix cache"),
-    ("SARAGOSSA_RUST_PREFIX_CACHE_CAP", "prefix cache"),
-    ("SARAGOSSA_RUST_PREFIX_CACHE_BYTES", "prefix cache"),
-    ("SARAGOSSA_SERVE_PREFIX_CACHE", "prefix cache"),
-    ("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES", "prefix cache"),
-    ("SARAGOSSA_SERVE_PREFIX_CACHE_BLOCKS", "prefix cache"),
-    ("SARAGOSSA_SERVE_PREFIX_BLOCK_TOKENS", "prefix cache"),
-    ("SARAGOSSA_SERVE_PREFIX_BLOCKS_PER_SESSION", "prefix cache"),
     ("SARAGOSSA_SERVE_PREFIX_SSD_DIR", "SSD caching"),
     ("SARAGOSSA_SERVE_PREFIX_SSD_GIB", "SSD caching"),
     ("SARAGOSSA_SERVE_PREFIX_SSD_PRIORITY_TOKENS", "SSD caching"),
@@ -104,6 +96,59 @@ const UNSUPPORTED_ENV: &[(&str, &str)] = &[
     ("SARAGOSSA_RUST_LIGHTBATCH_MOE2", "light-batch"),
     ("SARAGOSSA_RUST_DFLASH_TREE", "DFlash"),
 ];
+
+/// Derive both the scope and the limits from the same normalized session.
+#[cfg(any(test, gpu_metal))]
+pub(super) fn prefix_settings(
+    request: &ChatCompletionRequest,
+    args: &ServeArgs,
+    header: Option<&str>,
+) -> ([u8; 32], usize, usize) {
+    let session = request.session_key(header);
+    let root = super::cache::BlockHash::for_session(session.as_deref());
+    let (blocks, budget) = prefix_limits(request, args, session.as_deref());
+    (root.bytes(), blocks, budget)
+}
+
+/// A request may opt out or lower the byte cap. An explicit server off
+/// switch wins over a client opt-in. Anonymous requests have no shared root.
+#[cfg(any(test, gpu_metal))]
+fn prefix_limits(
+    request: &ChatCompletionRequest,
+    args: &ServeArgs,
+    session_key: Option<&str>,
+) -> (usize, usize) {
+    let mut budget = args.qwen4_prefix_bytes;
+    let mut requested = false;
+    for fields in std::iter::once(&request.extensions).chain(
+        request
+            .extensions
+            .get("extra_body")
+            .and_then(serde_json::Value::as_object),
+    ) {
+        for name in ["prefix_cache", "cache_prompt"] {
+            if let Some(value) = fields.get(name) {
+                if !enabled(value) {
+                    return (0, 0);
+                }
+                requested = true;
+            }
+        }
+        if let Some(bytes) = fields
+            .get("prefix_cache_bytes")
+            .and_then(serde_json::Value::as_u64)
+        {
+            budget = budget.min(bytes as usize);
+        }
+    }
+    if args.qwen4_prefix_cache.unwrap_or(requested)
+        && session_key.is_some_and(|key| !key.is_empty())
+    {
+        (args.qwen4_prefix_blocks, budget)
+    } else {
+        (0, 0)
+    }
+}
 
 fn enabled(value: &serde_json::Value) -> bool {
     match value {
@@ -161,14 +206,24 @@ pub(super) fn validate_request(
             .and_then(serde_json::Value::as_object),
     ) {
         for (name, value) in fields {
+            match name.as_str() {
+                "prefix_cache" | "cache_prompt" if value.is_boolean() => continue,
+                "prefix_cache_bytes" if value.is_u64() => continue,
+                "prefix_cache" | "cache_prompt" | "prefix_cache_bytes" => {
+                    return Err(ServeError::InvalidParameter {
+                        param: "prefix_cache",
+                        message: "expected a boolean switch or a nonnegative byte cap",
+                    });
+                }
+                _ => {}
+            }
             if !enabled(value) {
                 continue;
             }
             let feature = match name.as_str() {
                 name if name.contains("ssd") && name.contains("cache") => "SSD caching",
-                name if name.starts_with("prefix_cache") || name == "cache_prompt" => {
-                    "prefix cache"
-                }
+                name if name.starts_with("prefix_cache") => "prefix cache",
+                "adapter" | "adapter_id" | "lora" | "lora_adapter" => "adapters",
                 "light_batch" | "light-batch" => "light-batch",
                 name if name.starts_with("dflash") => "DFlash",
                 name if name.starts_with("guided_") || name == "grammar" => "guided decoding",
@@ -180,6 +235,13 @@ pub(super) fn validate_request(
     }
     if let Some(feature) = args.qwen4_unsupported_option {
         return Err(unsupported(feature));
+    }
+    if lookup("SARAGOSSA_SERVE_PREFIX_BLOCK_TOKENS").is_some_and(|value| {
+        enabled(&value.clone().into())
+            && value.trim().parse::<usize>().ok()
+                != Some(saragossa::qwen4_generation::PREFIX_CHUNK_ROWS)
+    }) {
+        return Err(unsupported("prefix block sizes other than 2048"));
     }
     for &(name, feature) in UNSUPPORTED_ENV {
         if lookup(name).is_some_and(|value| enabled(&value.into())) {
@@ -294,6 +356,16 @@ mod metal {
     }
 
     impl LoadedQwen4 {
+        pub(in crate::serve) fn prefix_cache_bytes(&self) -> usize {
+            self.generator
+                .as_ref()
+                .map_or(0, FlashNextGenerator::prefix_cache_bytes)
+        }
+
+        pub(in crate::serve) fn evict_prefix_block(&mut self) -> Option<usize> {
+            self.generator.as_mut()?.evict_prefix_block()
+        }
+
         pub(in crate::serve) fn is_loaded(&self) -> bool {
             self.generator.is_some()
         }
@@ -348,7 +420,7 @@ mod metal {
                 return Ok(());
             }
             // Drop the old session before reopening: growing a request never
-            // holds two weight copies. Every request prefills its entire history.
+            // holds two weight copies. Its resident checkpoints expire with it.
             self.generator = None;
             let mut checkpoint = match self.checkpoint.take() {
                 Some(checkpoint) => checkpoint,
@@ -376,6 +448,7 @@ mod metal {
             &mut self,
             request: &ChatCompletionRequest,
             max_tokens: usize,
+            prefix: ([u8; 32], usize, usize),
             guard: &saragossa::MemoryGuard,
             on_event: &mut impl FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
         ) -> ServeResult<(ServedCompletion, &'static str)> {
@@ -395,6 +468,10 @@ mod metal {
             let options = generation_options(request, self.stop_token_ids.clone(), stop_sequences);
             let depth = self.mode.mtp_depth();
             let mode = GenerationMode::from_options(&options, depth)?;
+            if let Some(generator) = self.generator.as_mut().filter(|g| g.capacity() < capacity) {
+                generator.configure_prefix_cache(prefix.0, prefix.1, prefix.2);
+                generator.grow_prefix_capacity(capacity, guard)?;
+            }
             self.reserve(capacity, Some(guard))?;
             let generator = self
                 .generator
@@ -404,30 +481,43 @@ mod metal {
                 StreamingTextDetokenizer::qwen4(&self.tokenizer, &stop_texts, max_tokens);
             let mut stream_started = false;
             let mut failure = None;
-            let generated = generator.generate(&prompt, max_tokens, &options, depth, |token| {
-                let result = (|| {
-                    if !stream_started {
-                        on_event(CompletionStreamEvent::Start(&StreamingCompletionStart {
-                            model: request.model.clone(),
-                            prompt_tokens: prompt.len(),
-                            reused_prefix_tokens: 0,
-                            prefill: started.elapsed(),
-                        }))?;
-                        stream_started = true;
+            generator.configure_prefix_cache(prefix.0, prefix.1, prefix.2);
+            let generated = generator.generate_with_reuse(
+                &prompt,
+                max_tokens,
+                &options,
+                depth,
+                |token, reused| {
+                    let result = (|| {
+                        if !stream_started {
+                            on_event(CompletionStreamEvent::Start(&StreamingCompletionStart {
+                                model: request.model.clone(),
+                                prompt_tokens: prompt.len(),
+                                reused_prefix_tokens: reused,
+                                prefill: started.elapsed(),
+                            }))?;
+                            stream_started = true;
+                        }
+                        detokenizer.push_token(token, on_event)
+                    })();
+                    match result {
+                        Ok(()) => !detokenizer.stopped(),
+                        Err(error) => {
+                            failure = Some(error);
+                            false
+                        }
                     }
-                    detokenizer.push_token(token, on_event)
-                })();
-                match result {
-                    Ok(()) => !detokenizer.stopped(),
-                    Err(error) => {
-                        failure = Some(error);
-                        false
-                    }
-                }
-            });
-            // Reset on success, cancellation and inference errors, including a
-            // zero-token request. A failed reset invalidates the whole session.
-            let reset = generator.reset();
+                },
+            );
+            let reused_prefix_tokens = generator.reused_prefix_tokens();
+            // A successful checkpoint owns the live prefix until the next
+            // request. Errors and cancellations cannot publish partial state.
+            let reset =
+                if generated.is_err() || failure.is_some() || generator.prefix_cache_bytes() == 0 {
+                    generator.reset()
+                } else {
+                    Ok(())
+                };
             if reset.is_err() {
                 self.generator = None;
             }
@@ -440,7 +530,7 @@ mod metal {
                 on_event(CompletionStreamEvent::Start(&StreamingCompletionStart {
                     model: request.model.clone(),
                     prompt_tokens: prompt.len(),
-                    reused_prefix_tokens: 0,
+                    reused_prefix_tokens,
                     prefill: output.timings.prefill,
                 }))?;
             }
@@ -463,7 +553,7 @@ mod metal {
                 matched_stop,
                 usage: Usage::new(prompt.len(), output.tokens.len()),
                 prompt_tokens: prompt.len(),
-                reused_prefix_tokens: 0,
+                reused_prefix_tokens,
                 timings: output.timings,
                 total: started.elapsed(),
                 logprobs: None,

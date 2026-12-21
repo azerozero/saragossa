@@ -75,6 +75,9 @@ pub(super) struct ServeArgs {
     pub(super) responses_store_mib: usize,
     /// Explicit launch features unavailable to Flash-Next; checked before loading.
     pub(super) qwen4_unsupported_option: Option<&'static str>,
+    pub(super) qwen4_prefix_cache: Option<bool>,
+    pub(super) qwen4_prefix_bytes: usize,
+    pub(super) qwen4_prefix_blocks: usize,
 }
 
 /// Model exposed by `saragossa serve`.
@@ -193,11 +196,18 @@ impl ServeArgs {
             watts: profile.serve.power_watts,
         };
         let mut prefix_ssd = saragossa::runtime_flags::ServePrefixSsdOptions::from_env()?;
-        let mut qwen4_unsupported_option = profile
-            .serve
-            .prefix_cache_bytes
-            .filter(|&bytes| bytes > 0)
-            .map(|_| "prefix cache");
+        let mut qwen4_unsupported_option = None;
+        // The generic caches default on. Only an explicit switch opts this
+        // family in. A profile supplying just a budget leaves reuse off.
+        use saragossa::runtime_flags as flags;
+        let mut qwen4_prefix_cache = [
+            "SARAGOSSA_SERVE_PREFIX_CACHE",
+            "SARAGOSSA_RUST_PREFIX_CACHE",
+        ]
+        .into_iter()
+        .find(|name| flags::env_var(name).is_some())
+        .map(|name| flags::env_flag(name, false));
+        let mut qwen4_prefix_bytes_cli = None;
         // invariant: `Profile::validate` bounds `serve.engines` to 1..=16.
         // Validated after the CLI: `--engines` wins over an invalid environment value.
         let engines_env = saragossa::runtime_flags::env_var("SARAGOSSA_SERVE_ENGINES");
@@ -277,6 +287,14 @@ impl ServeArgs {
                 "--backend" | "--runtime" => {
                     backend = RuntimeKind::parse(&next_value(&mut iter, "--backend")?)
                         .map_err(|e| ServeError::args(e.to_string()))?;
+                }
+                "--qwen4-prefix-cache" => qwen4_prefix_cache = Some(true),
+                "--qwen4-prefix-cache-bytes" => {
+                    qwen4_prefix_bytes_cli = Some(
+                        next_value(&mut iter, "--qwen4-prefix-cache-bytes")?
+                            .parse()
+                            .map_err(|_| ServeError::args("invalid Qwen4 prefix byte cap"))?,
+                    );
                 }
                 "--prefix-cache-ssd-dir" => {
                     qwen4_unsupported_option = Some("SSD caching");
@@ -371,6 +389,20 @@ impl ServeArgs {
                 other => return Err(ServeError::args(format!("unknown serve argument: {other}"))),
             }
         }
+        // The generic caches still use their own limits with a Qwen4 override.
+        let limit =
+            |name| flags::prefix_cache_limit(name).map_err(|e| ServeError::args(e.to_string()));
+        let capacity = limit("SARAGOSSA_RUST_PREFIX_CACHE_CAP")?;
+        let decoder_bytes = limit("SARAGOSSA_RUST_PREFIX_CACHE_BYTES")?;
+        let serve_bytes = limit("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES")?;
+        let qwen4_prefix_blocks = flags::serve_prefix_cache_blocks()
+            .min(flags::serve_prefix_blocks_per_session())
+            .min(capacity.unwrap_or(usize::MAX));
+        let qwen4_prefix_bytes = qwen4_prefix_bytes_cli
+            .or(serve_bytes)
+            .or(decoder_bytes)
+            .or(profile.serve.prefix_cache_bytes.map(|bytes| bytes as usize))
+            .unwrap_or(flags::DEFAULT_PREFIX_CACHE_BYTES);
         let engines = match (engines_cli, engines_env) {
             (Some(engines), _) => engines,
             (None, Some(value)) => parse_engines(&value)?,
@@ -433,6 +465,9 @@ impl ServeArgs {
             background_share,
             responses_store_mib,
             qwen4_unsupported_option,
+            qwen4_prefix_cache,
+            qwen4_prefix_bytes,
+            qwen4_prefix_blocks,
         })
     }
 
@@ -529,6 +564,7 @@ pub(super) fn help_text() -> String {
          Profiles: exact, fast, low-mem, throughput or a TOML file (--profile/--config or SARAGOSSA_CONFIG; `extends = \"low-mem\"` inside a file); precedence CLI > --set > env > TOML > preset > default. With a profile, SIGHUP works even under nohup. It reloads serve.read_timeout_secs, serve.max_tokens_cap, serve.max_tok_s, serve.gpu_share, serve.idle_unload_secs and the [[models]] list (id, path) only. Without a profile, SIGHUP drains connections for at most serve.drain_timeout_secs and exits unless the launcher ignored SIGHUP. See `saragossa config print`.\n\
          Speculation: --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*; DFlash requires a loadable drafter). Qwen4 DFlash requires --draft-model PATH and temperature 0.\n\
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
+         Qwen4: --qwen4-prefix-cache [--qwen4-prefix-cache-bytes N] reuses 2048-row chunks within a named session.\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
          --prefix-cache-ssd-priority-tokens 4096 (0 disables priority).\n\
          Models: repeat --model to expose any supported checkpoint. A bare path \\
@@ -846,6 +882,47 @@ mod tests {
             assert!(
                 saragossa::runtime_flags::Profile::parse(&format!("[serve]\n{bad}\n")).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn prefix_cache_caps_reject_malformed_values_and_ignore_blanks() {
+        let profile = Profile::parse("[serve]\nprefix_cache_bytes = 4096\n").unwrap();
+        let cli = |value: &str| {
+            ServeArgs::parse(["--qwen4-prefix-cache-bytes", value].map(String::from))
+                .map(|args| args.qwen4_prefix_bytes)
+        };
+        assert!(cli("bad").is_err());
+        let cap = "SARAGOSSA_RUST_PREFIX_CACHE_CAP";
+        for name in [
+            "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
+            "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
+            cap,
+        ] {
+            for value in ["bad", "-1", "18446744073709551616"] {
+                with_env(name, value, || {
+                    let error = ServeArgs::parse([]).unwrap_err().to_string();
+                    assert!(error.contains(name) && !error.contains("Qwen4"), "{error}");
+                    let error = cli("1024").unwrap_err().to_string();
+                    assert!(error.contains(name), "{error}");
+                });
+            }
+            for blank in ["", "  \t"] {
+                with_env(name, blank, || {
+                    let args = ServeArgs::parse_with(&profile, []).unwrap();
+                    assert_eq!(args.qwen4_prefix_bytes, 4096);
+                    assert!(args.qwen4_prefix_blocks > 0);
+                });
+            }
+            with_env(name, " 0 ", || {
+                let args = ServeArgs::parse([]).unwrap();
+                if name == cap {
+                    assert_eq!(args.qwen4_prefix_blocks, 0);
+                } else {
+                    assert_eq!(args.qwen4_prefix_bytes, 0);
+                    assert_eq!(cli("1024").unwrap(), 1024);
+                }
+            });
         }
     }
 
