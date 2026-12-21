@@ -513,41 +513,82 @@ fn olala_fast_report_resolves_one_row_without_installing_flags() {
     };
     const FAST: &str = "SARAGOSSA_OLALA_FAST";
     const EXACT: &str = "SARAGOSSA_OLALA_EXACT";
-    check(
-        &defaults,
-        &[],
-        "unset (bf16, moe_decode=true, mamba_decode=true)  # default",
+    const QUANT: &str = "SARAGOSSA_OLALA_QUANT";
+    let unknown = concat!(
+        "unset (checkpoint quantization unknown, bf16 [moe_decode=true, mamba_decode=true], ",
+        "packed [moe_decode=false, mamba_decode=false])  # default"
     );
+    check(&defaults, &[], unknown);
+    check(&defaults, &[(QUANT, "0")], unknown);
+    for bits in ["4", "8"] {
+        check(
+            &defaults,
+            &[(QUANT, bits)],
+            &format!(
+                "unset (checkpoint quantization unknown, u{bits} requested, moe_decode=false, mamba_decode=false)  # default"
+            ),
+        );
+    }
     check(
         &defaults,
-        &[("SARAGOSSA_OLALA_QUANT", "4")],
-        "unset (packed, moe_decode=false, mamba_decode=false)  # default",
+        &[(QUANT, "16")],
+        "unset (checkpoint quantization unknown, invalid SARAGOSSA_OLALA_QUANT)  # default",
     );
     check(
         &defaults,
         &[(FAST, "")],
-        "\"\" (bf16, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
+        "\"\" (checkpoint quantization unknown, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
     );
     check(
         &defaults,
         &[(FAST, "-moe_decode")],
-        "\"-moe_decode\" (bf16, moe_decode=false, mamba_decode=true)  # env SARAGOSSA_OLALA_FAST",
+        concat!(
+            "\"-moe_decode\" (checkpoint quantization unknown, bf16 [moe_decode=false, mamba_decode=true], ",
+            "packed [moe_decode=false, mamba_decode=false])  # env SARAGOSSA_OLALA_FAST"
+        ),
     );
     check(
         &exact,
         &[(FAST, "moe_decode")],
-        "\"moe_decode\" (bf16, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
+        "\"moe_decode\" (checkpoint quantization unknown, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
     );
     check(
         &exact,
         &[(FAST, "moe_decode"), (EXACT, "0")],
-        "\"moe_decode\" (bf16, moe_decode=true, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
+        "\"moe_decode\" (checkpoint quantization unknown, moe_decode=true, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
     );
     check(
         &forced,
         &[(FAST, "moe_decode"), (EXACT, "0")],
-        "\"moe_decode\" (bf16, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
+        "\"moe_decode\" (checkpoint quantization unknown, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
     );
+}
+
+#[test]
+fn olala_fast_report_is_silent() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_OLALA_REPORT";
+    if std::env::var_os(CHILD).is_some() {
+        let profile = Resolved::resolve(None, &[]).expect("invariant: default profile");
+        let report = profile.report_with(&|name| {
+            (name == "SARAGOSSA_OLALA_FAST").then(|| "typo,-scan,moe_decode".into())
+        });
+        assert!(report.contains("moe_decode=true, mamba_decode=false"));
+        return Ok(());
+    }
+
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "runtime_flags::profile::tests::olala_fast_report_is_silent",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    assert!(stderr.is_empty(), "{stderr}");
+    Ok(())
 }
 
 #[test]

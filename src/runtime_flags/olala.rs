@@ -127,21 +127,23 @@ impl OlalaFast {
                 grouped_experts: flags::olala_fast_grouped_experts(),
                 ..Self::EXACT
             },
+            warn_unknown_lever,
         )
     }
 
-    pub(crate) fn for_checkpoint(
+    pub(super) fn for_checkpoint(
         quantized: bool,
         exact: bool,
         levers: Option<&str>,
         opt: Self,
+        on_unknown: impl Fn(&str),
     ) -> Self {
         let default = if quantized {
             Self::BASELINE
         } else {
             Self::DEFAULT
         };
-        let mut fast = default.resolve(exact, levers, opt);
+        let mut fast = default.resolve_with(exact, levers, opt, on_unknown);
         // Split NAX is bf16-only. Packed projections use the original fast
         // selector, which can dispatch tiled u8 or decline the projection.
         if quantized && fast.linear == Some(TiledPrecision::Precise) {
@@ -150,7 +152,18 @@ impl OlalaFast {
         fast
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve(self, exact: bool, levers: Option<&str>, opt: Self) -> Self {
+        self.resolve_with(exact, levers, opt, warn_unknown_lever)
+    }
+
+    fn resolve_with(
+        self,
+        exact: bool,
+        levers: Option<&str>,
+        opt: Self,
+        on_unknown: impl Fn(&str),
+    ) -> Self {
         if exact {
             return Self::EXACT;
         }
@@ -181,13 +194,7 @@ impl OlalaFast {
                     "-moe_decode" => disable_moe = true,
                     "-mamba_decode" => disable_mamba = true,
                     "grouped_experts" => base.grouped_experts = Some(TiledPrecision::DEFAULT),
-                    _ if name.starts_with('-') => stderrln!(
-                        "saragossa: ignoring SARAGOSSA_OLALA_FAST entry {name:?}, \
-                         only moe_decode and mamba_decode accept a '-' prefix"
-                    ),
-                    _ => {
-                        stderrln!("saragossa: ignoring unknown SARAGOSSA_OLALA_FAST lever {name:?}")
-                    }
+                    _ => on_unknown(name),
                 }
             }
             // Only opt-outs inherit the checkpoint defaults and their fallback
@@ -251,6 +258,18 @@ impl OlalaFast {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(any(test, gpu_metal))]
+fn warn_unknown_lever(name: &str) {
+    if name.starts_with('-') {
+        stderrln!(
+            "saragossa: ignoring SARAGOSSA_OLALA_FAST entry {name:?}, \
+             only moe_decode and mamba_decode accept a '-' prefix"
+        );
+    } else {
+        stderrln!("saragossa: ignoring unknown SARAGOSSA_OLALA_FAST lever {name:?}");
     }
 }
 
@@ -322,7 +341,13 @@ fn olala_decode_warnings_identify_bad_entries_and_warn_once_per_fusion() -> std:
     const CHILD: &str = "SARAGOSSA_TEST_OLALA_DECODE_WARNINGS";
     if std::env::var_os(CHILD).is_some() {
         let fast = OlalaFast::DEFAULT;
-        fast.resolve(false, Some("-moe_decod,-scan"), OlalaFast::EXACT);
+        OlalaFast::for_checkpoint(
+            false,
+            false,
+            Some("typo,-moe_decod,-scan"),
+            OlalaFast::EXACT,
+            warn_unknown_lever,
+        );
         for _ in 0..2 {
             for lever in [KernelLever::MoeDecode, KernelLever::MambaDecode] {
                 let failed = Err::<(), _>(crate::InferError::Metal("unavailable".into()));
@@ -339,6 +364,10 @@ fn olala_decode_warnings_identify_bad_entries_and_warn_once_per_fusion() -> std:
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("unknown SARAGOSSA_OLALA_FAST lever \"typo\""),
+        "{stderr}"
+    );
     for bad in ["-moe_decod", "-scan"] {
         assert!(
             stderr.lines().any(|line| line.contains(bad)

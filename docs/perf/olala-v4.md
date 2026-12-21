@@ -46,9 +46,16 @@ If default tiled attention cannot initialize, prefill uses the same online
 attention as decode. If a default decode kernel cannot initialize, only
 that part of decode falls back to its staged kernels. The engine warns
 once per affected lever. Requesting that lever explicitly by list or
-switch makes the error fatal. The profile report shows the selected
-`moe_decode` and `mamba_decode` flags in `acceleration.olala_fast` before
-device and layer checks.
+switch makes the error fatal. Both fusions require SIMD width 32 and
+support for 256 threads per threadgroup in every pipeline.
+
+The profile report previews `moe_decode` and `mamba_decode` in
+`acceleration.olala_fast` before device and layer checks. Checkpoint
+quantization is unknown at this point. A converted u4/u8 checkpoint
+uses the packed defaults even when `SARAGOSSA_OLALA_QUANT` is unset.
+The row shows both bf16 and packed selections when they differ, or the
+requested packed selection for load-time quantization (`4` or `8`).
+Only session setup warns about unrecognized levers.
 
 ```sh
 v4_x=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled

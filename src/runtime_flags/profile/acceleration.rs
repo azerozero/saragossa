@@ -299,8 +299,8 @@ impl AccelerationSection {
     }
 }
 
-/// Report the selected levers before device and layer eligibility checks.
-/// The individual prefill and reduction switches cannot enable either fusion.
+/// The profile has no checkpoint inventory. Preview both defaults silently
+/// unless load-time quantization already selects the packed path.
 pub(super) fn olala_fast_report(
     list: Option<&str>,
     read: impl Fn(&str) -> Option<String>,
@@ -309,12 +309,26 @@ pub(super) fn olala_fast_report(
         .as_deref()
         .and_then(env_flag_value)
         .unwrap_or(false);
-    let packed = parse_olala_quant_bits(read("SARAGOSSA_OLALA_QUANT").as_deref()).is_some();
-    let fast = OlalaFast::for_checkpoint(packed, exact, list, OlalaFast::EXACT);
     let raw = list.map_or_else(|| "unset".to_string(), |s| format!("{s:?}"));
-    let kind = if packed { "packed" } else { "bf16" };
-    format!(
-        "{raw} ({kind}, moe_decode={}, mamba_decode={})",
-        fast.moe_decode, fast.mamba_decode
-    )
+    let preview = |packed| {
+        let fast = OlalaFast::for_checkpoint(packed, exact, list, OlalaFast::EXACT, |_| {});
+        format!(
+            "moe_decode={}, mamba_decode={}",
+            fast.moe_decode, fast.mamba_decode
+        )
+    };
+    let selection = match parse_olala_quant_bits(read("SARAGOSSA_OLALA_QUANT").as_deref()) {
+        Some(bits @ (4 | 8)) => format!("u{bits} requested, {}", preview(true)),
+        Some(_) => "invalid SARAGOSSA_OLALA_QUANT".into(),
+        None => {
+            let bf16 = preview(false);
+            let packed = preview(true);
+            if bf16 == packed {
+                bf16
+            } else {
+                format!("bf16 [{bf16}], packed [{packed}]")
+            }
+        }
+    };
+    format!("{raw} (checkpoint quantization unknown, {selection})")
 }
