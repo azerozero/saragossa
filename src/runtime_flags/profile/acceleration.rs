@@ -3,6 +3,7 @@
 use serde::Deserialize;
 
 use super::{err, ProfileError, Row};
+use crate::runtime_flags::{env_flag_value, olala::OlalaFast, parse_olala_quant_bits};
 
 /// Reference arithmetic for Qwen4, ordinary LLM prefill/verification and Olala.
 /// Keep these overrides in TOML so files and `--set` can override each key.
@@ -268,6 +269,13 @@ impl AccelerationSection {
             })
             .collect();
         rows.extend([
+            // Environment-only list. Never install a diagnostic as an override.
+            Row {
+                key: "acceleration.olala_fast",
+                env: Some("SARAGOSSA_OLALA_FAST"),
+                default: "unset",
+                value: None,
+            },
             Row {
                 key: "acceleration.opt_profile",
                 env: Some("SARAGOSSA_RUST_OPT_PROFILE"),
@@ -289,4 +297,24 @@ impl AccelerationSection {
         ]);
         rows
     }
+}
+
+/// Report the selected levers before device and layer eligibility checks.
+/// The individual prefill and reduction switches cannot enable either fusion.
+pub(super) fn olala_fast_report(
+    list: Option<&str>,
+    read: impl Fn(&str) -> Option<String>,
+) -> String {
+    let exact = read("SARAGOSSA_OLALA_EXACT")
+        .as_deref()
+        .and_then(env_flag_value)
+        .unwrap_or(false);
+    let packed = parse_olala_quant_bits(read("SARAGOSSA_OLALA_QUANT").as_deref()).is_some();
+    let fast = OlalaFast::for_checkpoint(packed, exact, list, OlalaFast::EXACT);
+    let raw = list.map_or_else(|| "unset".to_string(), |s| format!("{s:?}"));
+    let kind = if packed { "packed" } else { "bf16" };
+    format!(
+        "{raw} ({kind}, moe_decode={}, mamba_decode={})",
+        fast.moe_decode, fast.mamba_decode
+    )
 }

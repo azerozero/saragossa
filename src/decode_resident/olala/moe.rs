@@ -26,8 +26,8 @@ use std::sync::Arc;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{
-    bind, dispatch, exact_bf16, pipelines, quant, set_value, upload, weights, OlalaFast, Pass,
-    Projections, TiledPrecision,
+    bind, dispatch, exact_bf16, pipelines, quant, set_value, upload, weights, KernelLever,
+    OlalaFast, Pass, Projections, TiledPrecision,
 };
 #[cfg(test)]
 use crate::metal_backend::read_f32_buffer;
@@ -171,7 +171,7 @@ impl Kernels {
         Ok(Self {
             decode,
             fused: if fast.moe_decode && quant.is_none() {
-                Some(decode::Kernels::new(executor)?)
+                fast.optional_kernel(KernelLever::MoeDecode, decode::Kernels::new(executor))?
             } else {
                 None
             },

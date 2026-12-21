@@ -3,6 +3,7 @@
 pub(crate) mod kernel_profile;
 #[cfg(gpu_metal)]
 pub(crate) mod metal_flags;
+pub(crate) mod olala;
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod pairwise;
 
@@ -2823,7 +2824,7 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
 /// Exact Olala kernels (`SARAGOSSA_OLALA_EXACT=1`): f32 weights, sequential
 /// sums and f32 order of the CPU reference, bit-identical token
 /// by token. The exact profile sets this flag. It overrides every Olala
-/// lever, including the fused decode experiment.
+/// lever, including both fused decode kernels.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_exact_kernels() -> bool {
     static EXACT: OnceLock<bool> = OnceLock::new();
@@ -2835,17 +2836,21 @@ pub(crate) fn olala_exact_kernels() -> bool {
 /// and refused when the checkpoint is opened.
 pub(crate) fn olala_quant_bits() -> Option<usize> {
     static BITS: OnceLock<Option<usize>> = OnceLock::new();
-    *BITS.get_or_init(|| {
-        env_var("SARAGOSSA_OLALA_QUANT")
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| v.trim().parse::<usize>().unwrap_or(usize::MAX))
-            .filter(|&bits| bits != 0)
-    })
+    *BITS.get_or_init(|| parse_olala_quant_bits(env_var("SARAGOSSA_OLALA_QUANT").as_deref()))
+}
+
+fn parse_olala_quant_bits(value: Option<&str>) -> Option<usize> {
+    value
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().parse::<usize>().unwrap_or(usize::MAX))
+        .filter(|&bits| bits != 0)
 }
 
 /// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,moe_decode,mamba_decode,scan,grouped_experts,attention_tiled`)
 /// and the legacy `reductions` bundle.
 /// Unset selects Xp for bf16 and `weights,reorg` for packed checkpoints.
+/// A list of only `-moe_decode` and/or `-mamba_decode` removes those fusions
+/// from the checkpoint default. Positive entries replace the default list.
 /// An empty list starts from exact. Individual switches can still add levers.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_levers() -> Option<&'static str> {
@@ -2863,7 +2868,6 @@ pub(crate) fn olala_fast_linear() -> Option<TiledPrecision> {
 }
 
 /// Precision of the left operand in a tiled NAX product.
-#[cfg(any(test, gpu_metal))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(serde::Serialize), serde(rename_all = "lowercase"))]
 pub(crate) enum TiledPrecision {
@@ -2871,7 +2875,6 @@ pub(crate) enum TiledPrecision {
     Precise,
 }
 
-#[cfg(any(test, gpu_metal))]
 impl TiledPrecision {
     /// Precise costs 1.2x fast on V.2 at 4096 rows (50 vs 42 ms) and keeps
     /// the KL smoke mean at or below 3.8e-4, against 1.0e-2 for fast.
@@ -2893,6 +2896,7 @@ impl TiledPrecision {
         })
     }
 
+    #[cfg(any(test, gpu_metal))]
     fn parse(value: &str) -> Result<Option<Self>, ()> {
         let value = value.trim();
         if value.eq_ignore_ascii_case("precise") {

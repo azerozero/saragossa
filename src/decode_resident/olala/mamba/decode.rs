@@ -24,14 +24,7 @@ pub(super) struct Kernel {
 }
 
 impl Kernel {
-    pub(super) fn new(
-        executor: &MetalExecutor,
-        layout: Layout,
-        fast: OlalaFast,
-    ) -> Result<Option<Self>> {
-        if !layout.fused_decode(fast) {
-            return Ok(None);
-        }
+    pub(super) fn new(executor: &MetalExecutor, layout: Layout) -> Result<Self> {
         // Share softplus with the staged path without changing its library.
         let source = [SOURCE, include_str!("decode.metal")].concat();
         let [pipeline] = pipelines(executor, &source, ["olala_m_decode"])?;
@@ -42,7 +35,7 @@ impl Kernel {
                 "Olala Mamba decode requires SIMD width 32 and {THREADS} threads, got {width} and {limit}"
             )));
         }
-        Ok(Some(Self { pipeline, layout }))
+        Ok(Self { pipeline, layout })
     }
 
     pub(super) fn encode(

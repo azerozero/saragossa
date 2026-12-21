@@ -714,6 +714,7 @@ fn olala_projection_routing_golden_real() -> Result<()> {
     let reference = OlalaReference::new(OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))?);
     for mode in [
         OlalaFast::EXACT,
+        OlalaFast::V4_X,
         OlalaFast::XP,
         OlalaFast::BASELINE,
         OlalaFast::BASELINE_LINEAR,
@@ -734,11 +735,18 @@ fn olala_projection_routing_golden_real() -> Result<()> {
         for rows in [256, 33, 31, 1] {
             let nax = mode.linear.is_some() && rows >= 32 && available;
             let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
+            let tails = gpu.blocks.moe.fused_tails.get();
             let paths = crate::metal_backend::capture_dispatch_paths(|| {
                 gpu.next_token(&vec![0; rows], None).map(drop)
             })?;
             let dispatches = gpu.blocks.v.executor.linear_by_quant_shape_dispatches() - before;
             let layers = &reference.checkpoint().config.layer_kinds;
+            // Fused MoE absorbs down, up and both shared projections.
+            let fused = rows == 1 && mode.moe_decode;
+            assert_eq!(
+                gpu.blocks.moe.fused_tails.get() - tails,
+                if fused { layers.len() } else { 0 }
+            );
             assert_eq!(dispatches, if nax { 6 * layers.len() } else { 0 });
             eprintln!("{mode:?}, rows {rows}: {dispatches} shared NAX projections");
             let (aligned, fallback) = match (mode, rows) {
@@ -755,14 +763,15 @@ fn olala_projection_routing_golden_real() -> Result<()> {
                     }
                     OlalaLayerKind::Attention => (aligned, 11908, 4608),
                 };
-                for (kernel, n, k) in [
+                let projections = [
                     (input, n, 1536),
                     (aligned, 1536, k),
                     (aligned, 384, 1536),
                     (fallback, 1536, 384),
                     (aligned, 1536, 1536),
                     (aligned, 1536, 1536),
-                ] {
+                ];
+                for (kernel, n, k) in projections.into_iter().take(if fused { 2 } else { 6 }) {
                     let kernel = if nax && mode.linear == Some(super::TiledPrecision::Precise) {
                         "gemm_nax_bf16_nt_tiled_x2"
                     } else if nax {

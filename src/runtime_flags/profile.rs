@@ -240,7 +240,7 @@ impl Row {
     fn normalize_env(&self, value: &str) -> Option<String> {
         if matches!(
             self.key,
-            "speculation.draft_model" | "speculation.mtp_sidecar"
+            "speculation.draft_model" | "speculation.mtp_sidecar" | "acceleration.olala_fast"
         ) {
             return Some(value.into());
         }
@@ -858,7 +858,13 @@ impl Resolved {
             } else {
                 from_profile()
             };
-            let shown = value.unwrap_or_else(|| row.default.to_string());
+            let shown = if row.key == "acceleration.olala_fast" {
+                acceleration::olala_fast_report(value.as_deref(), |name| {
+                    self.env_var_with(name, read)
+                })
+            } else {
+                value.unwrap_or_else(|| row.default.to_string())
+            };
             out.push_str(&format!("{} = {shown}  # {origin}\n", row.key));
         }
         out

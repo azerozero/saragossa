@@ -54,16 +54,13 @@ fn olala_tiled_scan_routing() -> Result<()> {
 #[test]
 fn olala_mamba_decode_routing() -> Result<()> {
     let lay = layout(1536)?;
-    let fused = OlalaFast {
-        mamba_decode: true,
-        ..OlalaFast::XP
-    };
+    let fused = OlalaFast::XP;
     assert!(lay.fused_decode(fused));
+    assert!(lay.fused_decode(OlalaFast::DEFAULT));
     for mode in [
         OlalaFast::EXACT,
         OlalaFast::BASELINE,
-        OlalaFast::DEFAULT,
-        OlalaFast::XP,
+        OlalaFast::V4_X,
         OlalaFast::ALL,
     ] {
         assert!(!lay.fused_decode(mode));
@@ -269,17 +266,10 @@ fn olala_mamba_decode_oracle_synthetic() -> Result<()> {
     let _trace = crate::runtime_flags::pairwise::Guard::set(Default::default(), true)?;
 
     let lay = layout(64)?;
-    let mut xp = synthetic_layer(lay, 3, OlalaFast::XP)?;
-    let mut fused = synthetic_layer(
-        lay,
-        3,
-        OlalaFast {
-            mamba_decode: true,
-            ..OlalaFast::XP
-        },
-    )?;
+    let mut staged = synthetic_layer(lay, 3, OlalaFast::V4_X)?;
+    let mut fused = synthetic_layer(lay, 3, OlalaFast::XP)?;
     for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
-        for gpu in [&mut xp, &mut fused] {
+        for gpu in [&mut staged, &mut fused] {
             gpu.mode = mode;
             for buf in gpu.reset_buffers() {
                 write_f32_buffer(buf, &vec![0.0; buf.length() as usize / 4])?;
@@ -301,7 +291,7 @@ fn olala_mamba_decode_oracle_synthetic() -> Result<()> {
             let before = fused.fused_dispatches;
             #[cfg(feature = "devtools")]
             let start = dispatches();
-            let expected = run_pass(&mut xp, &input, pass)?;
+            let expected = run_pass(&mut staged, &input, pass)?;
             #[cfg(feature = "devtools")]
             let middle = dispatches();
             let got = run_pass(&mut fused, &input, pass)?;
@@ -316,7 +306,7 @@ fn olala_mamba_decode_oracle_synthetic() -> Result<()> {
                 };
                 assert_eq!(middle - start, dispatches() - middle + saved);
             }
-            assert_eq!(xp.fused_dispatches, 0);
+            assert_eq!(staged.fused_dispatches, 0);
             assert_eq!(
                 fused.fused_dispatches - before,
                 usize::from(pass == Pass::Decode)
@@ -329,7 +319,7 @@ fn olala_mamba_decode_oracle_synthetic() -> Result<()> {
                 first, None,
                 "{mode:?} {pass:?}: first differing inner output"
             );
-            let state = xp.snapshot()?;
+            let state = staged.snapshot()?;
             check_state(&fused, &state)?;
             for (_, factors) in &state[2..] {
                 assert_eq!(
