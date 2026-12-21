@@ -2123,17 +2123,21 @@ impl LoadedModel {
             state
         } else if full_block_tokens > 0 {
             let blocks = &tokens[..full_block_tokens];
-            // The uncached API still runs the disk hooks. Freeze the shared
-            // state before extending it with any private rows.
-            let split = split.unwrap_or(full_block_tokens);
-            let mut state = self
-                .llm
-                .decoder
-                .prefill_prompt_state_uncached(&blocks[..split])?;
-            self.llm
-                .decoder
-                .extend_prompt_state(&mut state, &blocks[split..])?;
-            state
+            let decoder = &self.llm.decoder;
+            if saragossa::decoder::persistent_prefix_enabled() {
+                // NOTE: a busy index can become readable after the miss above.
+                // A second probe here would reuse rows without counting them.
+                let boundary = split.unwrap_or(full_block_tokens);
+                let mut state = decoder.prefill_prompt_state_cold(&blocks[..boundary])?;
+                if boundary < full_block_tokens {
+                    decoder.persist_prompt(&blocks[..boundary], &state)?;
+                    decoder.extend_prompt_state(&mut state, &blocks[boundary..])?;
+                }
+                state
+            } else {
+                // Standalone diagnostic snapshots still use the uncached hooks.
+                decoder.prefill_prompt_state_uncached(blocks)?
+            }
         } else {
             let state = self.llm.decoder.prefill_prompt_state_uncached(tokens)?;
             return Ok((state, 0, started.elapsed()));

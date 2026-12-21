@@ -151,7 +151,14 @@ fn shared_ssd_two_sessions_and_restart() {
             saragossa::Tensor::from_vec(vec![3, 2], vec![1.0, 0.0, 0.0, 1.0, -1.0, -1.0]).unwrap(),
         );
         write_weights(&dir.path().join("tiny.safetensors"), &weights);
-        for phase in ["guard", "blocks", "cold", "restart", "other-tenant"] {
+        for phase in [
+            "guard",
+            "blocks",
+            "cold",
+            "deferred",
+            "restart",
+            "other-tenant",
+        ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -174,6 +181,27 @@ fn shared_ssd_two_sessions_and_restart() {
     let phase = std::env::var("SSD_SERVE_PHASE").unwrap();
     let root = PathBuf::from(dir);
     let guard = MemoryGuard::serve();
+    // NOTE: refuse only the first disk reservation. A duplicate probe during
+    // cold prefill would now succeed and silently consume the saved prefix.
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let disk_guard = if phase == "deferred" {
+        let probes = Arc::clone(&probes);
+        MemoryGuard::from_limits(
+            true,
+            saragossa::memory_guard::MemoryLimits {
+                static_cap: Some(64 << 20),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            Arc::new(move || {
+                let first = probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+                Some(if first { 64 << 20 } else { 0 })
+            }),
+        )
+    } else {
+        guard.clone()
+    };
     let namespace = if phase == "other-tenant" {
         [2; 32]
     } else {
@@ -183,7 +211,7 @@ fn shared_ssd_two_sessions_and_restart() {
         &root.join(if phase == "blocks" { "blocks" } else { "cache" }),
         64 << 20,
         0,
-        Some(guard.clone()),
+        Some(disk_guard),
         Some(namespace),
     )
     .unwrap();
@@ -283,6 +311,9 @@ fn shared_ssd_two_sessions_and_restart() {
     assert!(boundary > 0);
     let session = if phase == "restart" { "B" } else { "A" };
     let first = model.complete(request, 3, Some(session), &guard).unwrap();
+    if phase == "deferred" {
+        assert_eq!(probes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
     assert_eq!(
         first.reused_prefix_tokens,
         if phase == "restart" { boundary } else { 0 }

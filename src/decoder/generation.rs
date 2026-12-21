@@ -3122,6 +3122,21 @@ impl CausalDecoder {
         Ok(CausalDecoderPromptState::new(cache, final_state))
     }
 
+    /// Computes a fresh state without reading or publishing any snapshots.
+    /// Use after an explicit prefix miss, then publish the desired boundary
+    /// with [`Self::persist_prompt`] before extending into private tokens.
+    ///
+    /// # Errors
+    /// Returns an error if the prompt is empty or the forward pass fails.
+    pub fn prefill_prompt_state_cold(&self, prompt: &[usize]) -> Result<CausalDecoderPromptState> {
+        #[cfg(gpu_metal)]
+        let _gpu_alloc_trace = self.trace_gpu_alloc_scope("prefill");
+        #[cfg(gpu_metal)]
+        let _scratch_buffer_scope = self.scratch_buffer_scope();
+        let (cache, final_state) = self.prefill_cache_state_uncached_inner(prompt)?;
+        Ok(CausalDecoderPromptState::new(cache, final_state))
+    }
+
     /// Extends a prompt state with a tokenized suffix.
     ///
     /// # Errors
