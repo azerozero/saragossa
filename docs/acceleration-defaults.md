@@ -69,11 +69,12 @@ separate maximum-token cap remains unchanged.
 | Prefix cache (in-process) | On | `SARAGOSSA_RUST_PREFIX_CACHE=0` | All LLMs | [prefix-cache-agent](perf/prefix-cache-agent.md) |
 | Prefix cache (`serve`, block cache) | On | `SARAGOSSA_SERVE_PREFIX_CACHE=0` | All LLMs under `serve` | [serve-prefix-ssd](serve-prefix-ssd.md) |
 | MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal_flags.rs` |
+| Fused u8 shared expert (gate, up and SwiGLU) | Off | Set `SARAGOSSA_RUST_MOE_SHARED_U8=1` before executor creation. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
 | Qwen4 row prefill | On, 1024 rows per chunk, 2048 with FAST, the default since card 46 (`SARAGOSSA_QWEN4_PREFILL_FAST=0` or `--profile exact` restores the bit-exact path and 1024 rows) (halved down to 16 under memory pressure) | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token, `16` with dense Steel off restores the replay bits | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | HC Down 4x4 output rows in the Qwen4 row prefill (bit-identical) | On | `SARAGOSSA_QWEN4_HC_DOWN_OB=0` disables and restores rows8 | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md#hc-down-with-four-output-rows-per-simdgroup) |
-| Grouped bf16 MoE in the Qwen4 row prefill (not exact, fails K2 closeness) | Off | Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1` (1.41x prefill at 4k, 1.50x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
+| Grouped bf16 MoE in the Qwen4 row prefill (not exact, fails K2 closeness) | Follows FAST when grouped kernels are available | `SARAGOSSA_QWEN4_PREFILL_COOP=0\|1` overrides FAST (1.41x prefill at 4k, 1.50x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Steel f32 attention for the dense QSA rows in the Qwen4 row prefill (not exact, passed K2 v2 tier-1 against the shipped default) | On | `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables (1.044x prefill at 4k, 1.005x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Routed MoE gather in expert order (bit-identical) | On from 256 rows (prefill chunks) | `SARAGOSSA_RUST_MOE_SLOT_ORDER=0` | MoE row verify path (Qwen4 row prefill) | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Routed MoE gather with two slots per threadgroup (bit-identical) | On within the expert-ordered gather (from 256 rows) | `SARAGOSSA_RUST_MOE_GATHER_SLOTS=1` | MoE row verify path (Qwen4 row prefill) | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
@@ -81,6 +82,22 @@ separate maximum-token cap remains unchanged.
 | Exact NA GEMM, variant `b` | On inside the Qwen4 row prefill only, from 32 rows (since #451); off elsewhere | `SARAGOSSA_RUST_NA_EXACT=off` turns it off; `=b\|a\|c` forces a variant everywhere | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Work-conserving GPU yield (`serve` auto-yield) | Off | Opt-in `--auto-yield-adaptive`, `serve.auto_yield_adaptive`, `SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE=1` | All, `serve` on macOS | `Adaptive` in `serve/auto_yield.rs`; [configuration](design/configuration.md) |
 | Thermal regulation (`--power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` and `run` | [thermal-guarded](perf/thermal-guarded.md) |
+
+### Shared u8 MoE
+
+The fusion applies to decode and eligible batches that use separate u8 QMVs.
+Flash-Next verification allows fusion up to 16 rows by default. Two-row QMM2
+and tiled GEMM keep their existing kernels.
+
+Unless `SARAGOSSA_QWEN4_PREFILL_COOP` overrides the choice, Flash-Next uses
+the verification rows path for short prefill chunks with
+`SARAGOSSA_QWEN4_PREFILL_FAST=0`. With FAST on, cooperative MoE keeps separate
+shared projections when available and falls back to the rows path otherwise.
+
+Profiles that select tg128, tg256, dot4 or another shared u8 fusion take
+precedence. The executor warns once on stderr and skips the optional library
+for those profiles. If the library or either pipeline fails to compile, the
+executor warns and continues with separate projections.
 
 ## Merged and renamed flags
 

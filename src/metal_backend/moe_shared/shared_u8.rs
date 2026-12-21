@@ -43,10 +43,7 @@ impl MetalExecutor {
         let Some(pipelines) = &self.shared_u8 else {
             return Ok(false);
         };
-        if !moe_shared_u8_enabled()
-            || !fused_shared_gate_up_enabled()
-            || !self.kernel_profile.separate_shared_u8_qmv()
-        {
+        if !moe_shared_u8_enabled() || !fused_shared_gate_up_enabled() {
             return Ok(false);
         }
         let (Some(gate), Some(up)) = (

@@ -3,15 +3,20 @@
 use super::*;
 use crate::runtime_flags::metal_flags::with_moe_shared_u8;
 
-const K: usize = 2048;
-const N: usize = 512;
+const FLASH_OFFSETS: [usize; 3] = [16, 16, 32];
 
-fn weight(ex: &MetalExecutor, n: usize, gs: usize, seed: u64) -> Result<MetalLinearWeightBuffers> {
+fn weight<const K: usize>(
+    ex: &MetalExecutor,
+    n: usize,
+    gs: usize,
+    seed: u64,
+    [packed_offset, scales_offset, biases_offset]: [usize; 3],
+) -> Result<MetalLinearWeightBuffers> {
     let mut rng = Rng(seed);
-    let mut packed = vec![GUARD; 4];
+    let mut packed = vec![GUARD; packed_offset / 4];
     packed.extend((0..n * K / 4).map(|_| rng.word()));
-    let mut scales = vec![0.0; 8];
-    let mut biases = vec![0.0; 16];
+    let mut scales = vec![0.0; scales_offset / 2];
+    let mut biases = vec![0.0; biases_offset / 2];
     for _ in 0..n * K / gs {
         let scale = bf16_round((1.0 + rng.signed() * 0.5) / 2048.0);
         scales.push(scale);
@@ -19,11 +24,11 @@ fn weight(ex: &MetalExecutor, n: usize, gs: usize, seed: u64) -> Result<MetalLin
     }
     Ok(MetalLinearWeightBuffers::AffineQuantized {
         packed: ex.buffer_from_slice(&packed, "shared_packed")?,
-        packed_offset: 16,
+        packed_offset: packed_offset as u64,
         scales: ex.buffer_from_f32_as_bf16(&scales, "shared_scales")?,
-        scales_offset: 16,
+        scales_offset: scales_offset as u64,
         biases: ex.buffer_from_f32_as_bf16(&biases, "shared_biases")?,
-        biases_offset: 32,
+        biases_offset: biases_offset as u64,
         out_dim: n,
         in_dim: K,
         packed_cols: K / 4,
@@ -33,14 +38,21 @@ fn weight(ex: &MetalExecutor, n: usize, gs: usize, seed: u64) -> Result<MetalLin
     })
 }
 
-fn check(ex: &MetalExecutor, gs: usize, scalar_gs: Option<usize>, rows: usize) -> Result<()> {
-    let gate = weight(ex, N, gs, 43)?;
-    let up = weight(ex, N, gs, 131)?;
+fn check<const K: usize, const N: usize>(
+    ex: &MetalExecutor,
+    gs: usize,
+    scalar_gs: Option<usize>,
+    rows: usize,
+    offsets: [usize; 3],
+) -> Result<()> {
+    let weight = |n, group, seed| weight::<K>(ex, n, group, seed, offsets);
+    let gate = weight(N, gs, 43)?;
+    let up = weight(N, gs, 131)?;
     // Flash-Next expands shared_expert_gate to f32 on load. Other resident
     // callers retain the one-row affine view, including mixed group sizes.
     let (scalar, one) = match scalar_gs {
-        Some(64) => (weight(ex, 1, 64, 97)?, "affine_qmv_one_fast_u8_gs64_f32"),
-        Some(size) => (weight(ex, 1, size, 97)?, "affine_matmul_rhs_t_u32_f32"),
+        Some(64) => (weight(1, 64, 97)?, "affine_qmv_one_fast_u8_gs64_f32"),
+        Some(size) => (weight(1, size, 97)?, "affine_matmul_rhs_t_u32_f32"),
         None => (
             MetalLinearWeightBuffers::Dense {
                 rhs: ex.buffer_from_slice(&inputs(K, 0), "shared_scalar")?,
@@ -104,7 +116,7 @@ fn check(ex: &MetalExecutor, gs: usize, scalar_gs: Option<usize>, rows: usize) -
         }
         enc.end_encoding();
         commit_and_wait(cb)?;
-        let case = format!("gs{gs} scalar={scalar_gs:?} rows={rows} pattern={pattern}");
+        let case = format!("K={K} N={N} offsets={offsets:?} gs{gs} scalar={scalar_gs:?} rows={rows} pattern={pattern}");
         compare(&reference, &candidate, rows * N, &format!("SwiGLU {case}"))?;
         compare(&scalar_ref, &scalar_new, rows, &format!("scalar {case}"))?;
     }
@@ -118,12 +130,16 @@ fn shared_u8_qmv_bitwise() -> Result<()> {
         math_modes(|ex| {
             for (gs, scalar) in [
                 (64, Some(64)),
+                (64, Some(128)),
+                (64, None),
                 (128, Some(128)),
                 (128, Some(64)),
                 (128, None),
             ] {
                 for rows in [1, 3] {
-                    check(ex, gs, scalar, rows)?;
+                    check::<2048, 512>(ex, gs, scalar, rows, FLASH_OFFSETS)?;
+                    // Three K blocks, N off the 32-column tile and scalar-aligned views.
+                    check::<1536, 24>(ex, gs, scalar, rows, [4, 8, 12])?;
                 }
             }
             Ok(())
@@ -134,11 +150,14 @@ fn shared_u8_qmv_bitwise() -> Result<()> {
 #[test]
 #[ignore = "Metal dispatch guards, run under the GPU lock"]
 fn shared_u8_declines_before_writing() -> Result<()> {
+    const K: usize = 2048;
+    const N: usize = 512;
     let ex = with_moe_shared_u8(true, MetalExecutor::new)?;
-    let gate = weight(&ex, N, 128, 43)?;
-    let up = weight(&ex, N, 128, 131)?;
-    let scalar = weight(&ex, 1, 64, 97)?;
-    let wrong = weight(&ex, N, 64, 131)?;
+    let weight = |n, gs, seed| weight::<K>(&ex, n, gs, seed, FLASH_OFFSETS);
+    let gate = weight(N, 128, 43)?;
+    let up = weight(N, 128, 131)?;
+    let scalar = weight(1, 64, 97)?;
+    let wrong = weight(N, 64, 131)?;
     let mut invalid = up.clone();
     if let MetalLinearWeightBuffers::AffineQuantized { groups, .. } = &mut invalid {
         *groups += 1;

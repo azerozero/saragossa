@@ -2,6 +2,8 @@
 
 identity CAMPAIGN MODEL OUTPUT freezes a release build and checks parity and dispatches.
 abba CAMPAIGN MODEL OUTPUT times those same binaries only after identity succeeds.
+It exits nonzero unless B wins every block and gains at least 5% at the median
+for each context.
 """
 
 import hashlib
@@ -147,7 +149,10 @@ def main():
     if first:
         passed.write_text(json.dumps(freeze, indent=2))
     else:
-        print("Consistent gain of at least 5% at both contexts:", all(results))
+        passed_gain = all(results)
+        print("Consistent gain of at least 5% at both contexts:", passed_gain)
+        if not passed_gain:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":
