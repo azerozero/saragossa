@@ -34,6 +34,7 @@
 mod block;
 #[cfg(test)]
 mod corpus_tests;
+mod decode_limits;
 mod mamba;
 mod moe;
 mod quant;

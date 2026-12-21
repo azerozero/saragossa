@@ -1,13 +1,12 @@
 //! Single-token Mamba-3 MIMO. Each head owns its angle and cached factors.
 //! Keep the standalone pipelines for prefill and for other head shapes.
 
+use super::super::decode_limits::{check_pipeline, THREADS};
 use super::{
     bind, dispatch, factor_slot, pipelines, set_value, Buffer, ComputeCommandEncoderRef,
-    ComputePipelineState, InferError, Layout, MLayer, MetalExecutor, OlalaFast, OlalaStateMode,
-    Result, StatefulScan, SOURCE,
+    ComputePipelineState, Layout, MLayer, MetalExecutor, OlalaFast, OlalaStateMode, Result,
+    StatefulScan, SOURCE,
 };
-
-const THREADS: usize = 256;
 
 impl Layout {
     pub(super) fn fused_decode(self, fast: OlalaFast) -> bool {
@@ -28,13 +27,11 @@ impl Kernel {
         // Share softplus with the staged path without changing its library.
         let source = [SOURCE, include_str!("decode.metal")].concat();
         let [pipeline] = pipelines(executor, &source, ["olala_m_decode"])?;
-        let width = pipeline.thread_execution_width();
-        let limit = pipeline.max_total_threads_per_threadgroup();
-        if width != 32 || limit < THREADS as u64 {
-            return Err(InferError::Metal(format!(
-                "Olala Mamba decode requires SIMD width 32 and {THREADS} threads, got {width} and {limit}"
-            )));
-        }
+        check_pipeline(
+            "Mamba decode",
+            pipeline.thread_execution_width(),
+            pipeline.max_total_threads_per_threadgroup(),
+        )?;
         Ok(Self { pipeline, layout })
     }
 
