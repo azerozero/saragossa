@@ -295,7 +295,7 @@ mod engine {
         ///
         /// # Errors
         ///
-        /// Returns a config error outside the GPU sampler domain.
+        /// Returns a config error outside the sampler domain.
         pub fn check_options(&self, options: &GenerationOptions) -> Result<()> {
             sampling(options).map_or(Ok(()), |s| s.check())
         }
