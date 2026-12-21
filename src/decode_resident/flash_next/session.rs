@@ -560,13 +560,6 @@ fn ple_input_bytes(ckpt: &Qwen4ExpCheckpoint) -> u64 {
     (ckpt.config.ple_dim * element) as u64
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no production entry point yet (serve, step 9): exercised by the oracles"
-    )
-)]
 impl FlashNextSession {
     /// Opens the checkpoint, loads the trunk onto the GPU and allocates the states for
     /// `capacity` tokens (within the limit of [`MAX_CAPACITY`]).
