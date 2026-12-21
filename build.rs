@@ -1,4 +1,26 @@
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, process::Command};
+
+// Keep the binary identifiable without running it. Source archives have no
+// checkout, and a linked worktree has its own HEAD but shares branch refs.
+fn git_revision() -> Option<String> {
+    let git = |args: &[&str]| {
+        let output = Command::new("git").args(args).output().ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    if !PathBuf::from(".git").exists() {
+        return None;
+    }
+    let head = git(&["rev-parse", "--git-path", "HEAD"])?;
+    println!("cargo:rerun-if-changed={head}");
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        let path = git(&["rev-parse", "--git-path", &branch])?;
+        println!("cargo:rerun-if-changed={path}");
+    }
+    git(&["rev-parse", "--verify", "HEAD"])
+}
 
 // FROZEN Metal **steel-attention** preamble (Whisper large-v3-turbo encoder).
 //
@@ -11,6 +33,10 @@ use std::{env, fs, path::PathBuf};
 // needed in practice) means rerunning the upstream MLX script on `utils.h` +
 // `steel_attention.h`.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "cargo:rustc-env=SARAGOSSA_GIT_SHA={}",
+        git_revision().as_deref().unwrap_or("unknown")
+    );
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_METAL");
     println!("cargo:rerun-if-changed=assets/steel_attention.metal");
     // Alias for the Metal path: `cfg(gpu_metal)` <=> `all(target_os = "macos", feature = "metal")`.

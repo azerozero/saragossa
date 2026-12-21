@@ -149,6 +149,13 @@ fn run() -> CliResult<()> {
         match command.as_str() {
             "--version" | "-V" => {
                 println!("saragossa {}", env!("CARGO_PKG_VERSION"));
+                if raw_args.get(1).map(String::as_str) == Some("--verbose") {
+                    print!(concat!(
+                        "SARAGOSSA_GIT_SHA=",
+                        env!("SARAGOSSA_GIT_SHA"),
+                        "\n"
+                    ));
+                }
                 return Ok(());
             }
             "doctor" => return doctor_bench::run_doctor(raw_args.into_iter().skip(1)),
