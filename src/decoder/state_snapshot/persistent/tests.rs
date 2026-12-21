@@ -324,12 +324,78 @@ fn startup_ignores_entries_that_cannot_be_removed() {
 
 #[test]
 #[cfg(unix)]
+fn published_directories_and_files_are_private() {
+    let root = private_dir();
+    let store = Store::open(&root.path().join("cache"), 1 << 20, 2).unwrap();
+    let (model, request, state) = fixture(&store, 1);
+    let data = payload(&model, &request, &state);
+    let blobs: Vec<_> = data.blobs.iter().map(|(name, _)| name.clone()).collect();
+    assert!(!blobs.is_empty());
+    publish(&store, &request, data);
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&store.root), 0o700);
+    assert_eq!(mode(&store.root.join("cache.lock")), 0o600);
+    // The published entry is the renamed pending directory.
+    assert_eq!(mode(&request.root), 0o700);
+    assert_eq!(mode(&request.root.join("state-buffered")), 0o700);
+    for name in ["manifest.json", "manifest.sha256", "priority"] {
+        assert_eq!(mode(&request.root.join(name)), 0o600, "{name}");
+    }
+    for name in blobs {
+        assert_eq!(mode(&request.root.join(&name)), 0o600, "{name:?}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn snapshot_paths_reject_links_even_when_the_target_is_inside_the_entry() {
+    use std::os::unix::fs::symlink;
+
+    let root = private_dir();
+    let store = Store::open(root.path(), 1 << 20, 0).unwrap();
+    let (model, request, state) = fixture(&store, 1);
+    publish(&store, &request, payload(&model, &request, &state));
+    let alias = store.root.join("alias");
+    symlink(&request.root, &alias).unwrap();
+    assert!(verify_manifest(&alias).is_err());
+    for name in [
+        "manifest.json",
+        "manifest.sha256",
+        "state-buffered/0.bin",
+        "state-buffered",
+    ] {
+        let path = request.root.join(name);
+        let target = path.with_extension("original");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        if name.starts_with("manifest") {
+            assert!(verify_manifest(&request.root).is_err(), "{name}");
+        } else {
+            assert!(model.snapshot_read(&request).is_err(), "{name}");
+        }
+        if name == "state-buffered" {
+            assert!(write_file(&request.root, Path::new("state-buffered/new"), b"x").is_err());
+            assert!(!target.join("new").exists());
+        }
+        fs::remove_file(&path).unwrap();
+        fs::rename(target, path).unwrap();
+    }
+    assert!(store.read(&model, &request).is_some());
+}
+
+#[test]
+#[cfg(unix)]
 fn symlinks_and_public_directory_are_refused() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let root = private_dir();
     let linked = root.path().join("linked");
     symlink(root.path(), &linked).unwrap();
     assert!(Store::open(&linked, 1 << 20, 0).is_err());
+    let lock = root.path().join("cache.lock");
+    symlink("target", &lock).unwrap();
+    assert!(Store::open(root.path(), 1 << 20, 0).is_err());
+    assert!(!root.path().join("target").exists());
+    fs::remove_file(lock).unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Store::open(root.path(), 1 << 20, 0).is_err());
 }

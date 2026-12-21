@@ -10,6 +10,9 @@ saragossa serve --model qwen="$MODEL" \
 
 `CACHE` is a **dedicated, private** directory, created with mode 0700 if
 absent. An existing directory accessible to the group or others is refused.
+On Unix, the writer creates staging and entry directories with mode 0700
+and files with mode 0600. The cache rejects symbolic links at any level
+within an entry, even when the target is inside the same directory.
 The equivalent variables are `SARAGOSSA_SERVE_PREFIX_SSD_DIR`,
 `SARAGOSSA_SERVE_PREFIX_SSD_GIB` and
 `SARAGOSSA_SERVE_PREFIX_SSD_PRIORITY_TOKENS`. CLI options take priority.
@@ -160,8 +163,8 @@ and `SERVE_PREFIX_BLOCK_TOKENS`.
 Each blob and the manifest carry a SHA-256. Before any blob allocation, the
 reader validates the full key, the per-layer dimensions, the lengths, the
 dtypes and the model's geometric budget. The manifest is limited to 16 MiB;
-the total size of the entry is limited to the SSD budget. Links leaving the
-directory and arbitrary blob paths are refused. An invalid entry (format,
+the total size of the entry is limited to the SSD budget. Symbolic links
+and arbitrary blob paths are refused. An invalid entry (format,
 dimensions, identity, checksum) is deleted and the ordinary prefill resumes.
 A read I/O error, including a momentarily inaccessible file, instead keeps
 the entry and its accounting for a new attempt. Metal resource errors are

@@ -3,6 +3,8 @@ use super::*;
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex, OnceLock,
@@ -261,15 +263,11 @@ impl Store {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             io(root, builder.create(root))?;
-            if io(root, fs::symlink_metadata(root))?
-                .file_type()
-                .is_symlink()
-                || io(root, fs::metadata(root))?.permissions().mode() & 0o077 != 0
-            {
+            let metadata = io(root, fs::symlink_metadata(root))?;
+            if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
                 return Err(invalid(
                     "SSD directory must be private (chmod 700), with no symlink",
                 ));
@@ -279,17 +277,10 @@ impl Store {
         io(root, fs::create_dir_all(root))?;
         let root = io(root, fs::canonicalize(root))?;
         let lock_path = root.join("cache.lock");
-        if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
-            return Err(invalid("SSD lock is not a regular file"));
-        }
-        let lock = io(
-            &lock_path,
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path),
+        let lock = storage::open_entry_file(
+            &root,
+            Path::new("cache.lock"),
+            private_file().read(true).create(true).truncate(false),
         )?;
         io(&lock_path, lock.try_lock_exclusive())?;
         let mut disk = Disk {
@@ -324,7 +315,7 @@ impl Store {
                     continue;
                 }
             };
-            if !manifest.is_file() || bytes > budget {
+            if bytes > budget {
                 discard_startup_entry(&path);
                 continue;
             }
@@ -341,13 +332,13 @@ impl Store {
                     continue;
                 }
             };
-            let used = io(&manifest, fs::metadata(&manifest))?
+            let used = io(&manifest, fs::symlink_metadata(&manifest))?
                 .modified()
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             disk.entries.push(Entry {
                 readers: Arc::default(),
                 tokens: header.key.tokens,
-                priority: path.join("priority").is_file(),
+                priority: fs::symlink_metadata(path.join("priority")).is_ok_and(|m| m.is_file()),
                 path,
                 bytes,
                 used,
@@ -573,8 +564,11 @@ impl Store {
                         entry.used = used;
                     }
                 }
-                let manifest = request.root.join("manifest.json");
-                if let Ok(file) = OpenOptions::new().write(true).open(&manifest) {
+                if let Ok(file) = storage::open_entry_file(
+                    &request.root,
+                    Path::new("manifest.json"),
+                    OpenOptions::new().write(true),
+                ) {
                     let _ = file.set_modified(used);
                 }
                 stderrln!(
@@ -694,22 +688,27 @@ impl Disk {
         }
         self.evict(budget, bytes, job.priority)?;
         let pending = root.join("pending");
-        if pending.exists() {
+        if let Ok(metadata) = fs::symlink_metadata(&pending) {
+            if !metadata.is_dir() {
+                return Err(invalid("invalid SSD staging directory"));
+            }
             remove(&pending)?;
         }
-        io(&pending, fs::create_dir(&pending))?;
+        // NOTE: rename publishes this same directory, preserving its mode.
+        create_private_dir(&pending)?;
         let result = (|| {
-            io(&pending, fs::create_dir(pending.join("state-buffered")))?;
+            create_private_dir(&pending.join("state-buffered"))?;
             for (name, data) in &job.payload.blobs {
-                write_file(&pending.join(name), data)?;
+                write_file(&pending, name, data)?;
             }
-            write_file(&pending.join("manifest.json"), &job.payload.manifest)?;
+            write_file(&pending, Path::new("manifest.json"), &job.payload.manifest)?;
             write_file(
-                &pending.join("manifest.sha256"),
+                &pending,
+                Path::new("manifest.sha256"),
                 storage::digest(&job.payload.manifest).as_bytes(),
             )?;
             if job.priority {
-                write_file(&pending.join("priority"), &[])?;
+                write_file(&pending, Path::new("priority"), &[])?;
             }
             sync_dir(&pending.join("state-buffered"))?;
             sync_dir(&pending)?;
@@ -721,12 +720,8 @@ impl Disk {
             // A parent fsync can fail after the rename. Do not forget these
             // bytes and then exceed the budget on a later publication.
             self.write_failed = true;
-            if pending.exists() {
-                let _ = remove(&pending);
-            }
-            if path.exists() {
-                let _ = remove(&path);
-            }
+            let _ = remove(&pending);
+            let _ = remove(&path);
             return result;
         }
         self.entries.push(Entry {
@@ -764,18 +759,41 @@ fn check_staging_limits(disk: u64, ram: u64, budget: u64, staging: u64, free: u6
     Ok(())
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = io(
-        path,
-        OpenOptions::new().write(true).create_new(true).open(path),
-    )?;
-    io(path, file.write_all(bytes))?;
-    io(path, file.sync_all())
+fn create_private_dir(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| invalid("missing SSD parent"))?;
+    if !io(parent, fs::symlink_metadata(parent))?.is_dir() {
+        return Err(invalid("invalid SSD parent directory"));
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    io(path, builder.create(path))
+}
+
+fn private_file() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
+}
+
+fn write_file(entry: &Path, name: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = storage::open_entry_file(entry, name, private_file().create_new(true))?;
+    let path = entry.join(name);
+    io(&path, file.write_all(bytes))?;
+    io(&path, file.sync_all())
 }
 fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(not(windows))]
     {
-        io(path, File::open(path).and_then(|f| f.sync_all()))
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+        io(path, options.open(path).and_then(|f| f.sync_all()))
     }
     #[cfg(windows)]
     {
@@ -820,13 +838,12 @@ fn verify_manifest(root: &Path) -> Result<Manifest> {
     use std::io::Read;
     let read = |name: &str, cap: u64| -> Result<Vec<u8>> {
         let path = root.join(name);
-        let meta = io(&path, fs::symlink_metadata(&path))?;
-        if !meta.is_file() || meta.len() > cap {
+        let file = storage::open_entry_file(root, Path::new(name), OpenOptions::new().read(true))?;
+        if io(&path, file.metadata())?.len() > cap {
             return Err(invalid("invalid SSD header"));
         }
         let mut bytes = Vec::new();
-        io(&path, File::open(&path))?
-            .take(cap + 1)
+        file.take(cap + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| invalid(e.to_string()))?;
         if bytes.len() as u64 > cap {

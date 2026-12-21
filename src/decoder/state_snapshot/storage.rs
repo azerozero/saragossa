@@ -17,6 +17,43 @@ pub(super) fn io<T>(path: &Path, result: std::io::Result<T>) -> Result<T> {
 pub(super) fn invalid(message: impl Into<String>) -> InferError {
     InferError::Config(format!("post-prefill snapshot: {}", message.into()))
 }
+
+/// Check the entry and each directory on the way to a snapshot file.
+/// Canonical containment alone would allow links back into the same entry.
+pub(super) fn open_entry_file(
+    entry: &Path,
+    relative: &Path,
+    options: &mut OpenOptions,
+) -> Result<File> {
+    let mut path = entry.to_owned();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(invalid("invalid snapshot path"));
+        };
+        if !io(&path, fs::symlink_metadata(&path))?.is_dir() {
+            return Err(invalid("snapshot path must contain only real directories"));
+        }
+        path.push(name);
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return Err(invalid("snapshot file must be regular")),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return io(&path, Err(error)),
+        _ => {}
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+        // NOTE: the store canonicalizes its private root on open. The kernel
+        // can also reject a directory swapped out after the metadata checks.
+        #[cfg(target_os = "macos")]
+        if super::persistent::enabled() {
+            options.custom_flags(libc::O_NOFOLLOW_ANY);
+        }
+    }
+    io(&path, options.open(&path))
+}
+
 pub(super) fn digest(data: &[u8]) -> String {
     crate::hex(Sha256::digest(data))
 }
@@ -71,21 +108,11 @@ impl Blob {
 
     pub(super) fn read(&self, root: &Path) -> Result<Vec<u8>> {
         // The manifest stays an external file: never follow its arbitrary paths.
-        if self.file.components().count() != 2
-            || !self
-                .file
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-        {
+        if self.file.components().count() != 2 {
             return Err(invalid("invalid blob path"));
         }
         let path = root.join(&self.file);
-        let canonical = io(&path, fs::canonicalize(&path))?;
-        let canonical_root = io(root, fs::canonicalize(root))?;
-        if !canonical.starts_with(canonical_root) {
-            return Err(invalid("blob outside the directory"));
-        }
-        let mut file = io(&path, File::open(&path))?;
+        let mut file = open_entry_file(root, &self.file, OpenOptions::new().read(true))?;
         if io(&path, file.metadata())?.len() != self.bytes as u64 {
             return Err(invalid("incorrect blob size"));
         }
