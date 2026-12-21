@@ -1,10 +1,10 @@
 //! Second disk level: one write in flight, atomic publication and priority LRU.
 use super::*;
 use fs2::FileExt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex, OnceLock,
@@ -256,6 +256,21 @@ struct Disk {
     write_failed: bool,
     _lock: File,
 }
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn check_private_root(root: &Path) -> Result<()> {
+    let metadata = io(root, fs::symlink_metadata(root))?;
+    // SAFETY: geteuid takes no arguments and returns the effective uid by value.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 || metadata.uid() != uid {
+        return Err(invalid(
+            "SSD directory must be private (chmod 700), owned by the current user, with no symlink",
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     fn open(root: &Path, budget: u64, priority_tokens: usize) -> Result<Self> {
         let staging_limit = crate::runtime_flags::serve_prefix_ssd_staging_bytes()?;
@@ -267,22 +282,15 @@ impl Store {
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             io(root, builder.create(root))?;
-            let metadata = io(root, fs::symlink_metadata(root))?;
-            if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
-                return Err(invalid(
-                    "SSD directory must be private (chmod 700), with no symlink",
-                ));
-            }
+            check_private_root(root)?;
         }
         #[cfg(not(unix))]
         io(root, fs::create_dir_all(root))?;
         let root = io(root, fs::canonicalize(root))?;
+        #[cfg(unix)]
+        check_private_root(&root)?;
         let lock_path = root.join("cache.lock");
-        let lock = storage::open_entry_file(
-            &root,
-            Path::new("cache.lock"),
-            private_file().read(true).create(true).truncate(false),
-        )?;
+        let lock = storage::open_entry_file(&root, Path::new("cache.lock"), storage::Access::Lock)?;
         io(&lock_path, lock.try_lock_exclusive())?;
         let mut disk = Disk {
             refused: std::collections::VecDeque::new(),
@@ -568,7 +576,7 @@ impl Store {
                 if let Ok(file) = storage::open_entry_file(
                     &request.root,
                     Path::new("manifest.json"),
-                    OpenOptions::new().write(true),
+                    storage::Access::Touch,
                 ) {
                     let _ = file.set_modified(used);
                 }
@@ -689,10 +697,7 @@ impl Disk {
         }
         self.evict(budget, bytes, job.priority)?;
         let pending = root.join("pending");
-        if let Ok(metadata) = fs::symlink_metadata(&pending) {
-            if !metadata.is_dir() {
-                return Err(invalid("invalid SSD staging directory"));
-            }
+        if fs::symlink_metadata(&pending).is_ok() {
             remove(&pending)?;
         }
         // NOTE: rename publishes this same directory, preserving its mode.
@@ -771,30 +776,20 @@ fn create_private_dir(path: &Path) -> Result<()> {
     io(path, builder.create(path))
 }
 
-fn private_file() -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    options
-}
-
 fn write_file(entry: &Path, name: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = storage::open_entry_file(entry, name, private_file().create_new(true))?;
+    let mut file = storage::open_entry_file(entry, name, storage::Access::Create)?;
     let path = entry.join(name);
     io(&path, file.write_all(bytes))?;
     io(&path, file.sync_all())
 }
 fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let dir = storage::open_no_follow(path, libc::O_DIRECTORY);
+    #[cfg(not(any(unix, windows)))]
+    let dir = File::open(path);
     #[cfg(not(windows))]
     {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(target_os = "macos")]
-        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_DIRECTORY);
-        #[cfg(all(unix, not(target_os = "macos")))]
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-        io(path, options.open(path).and_then(|f| f.sync_all()))
+        io(path, dir.and_then(|f| f.sync_all()))
     }
     #[cfg(windows)]
     {
@@ -839,7 +834,7 @@ fn verify_manifest(root: &Path) -> Result<Manifest> {
     use std::io::Read;
     let read = |name: &str, cap: u64| -> Result<Vec<u8>> {
         let path = root.join(name);
-        let file = storage::open_entry_file(root, Path::new(name), OpenOptions::new().read(true))?;
+        let file = storage::open_entry_file(root, Path::new(name), storage::Access::CacheHeader)?;
         if io(&path, file.metadata())?.len() > cap {
             return Err(invalid("invalid SSD header"));
         }

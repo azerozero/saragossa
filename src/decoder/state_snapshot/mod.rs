@@ -659,7 +659,7 @@ impl CausalDecoder {
         let file = storage::open_entry_file(
             &request.root,
             Path::new("manifest.json"),
-            std::fs::OpenOptions::new().read(true),
+            storage::Access::Read,
         )?;
         if io(&path, file.metadata())?.len() > MAX_MANIFEST_BYTES {
             return Err(invalid("manifest too large"));

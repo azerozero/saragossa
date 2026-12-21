@@ -18,13 +18,18 @@ pub(super) fn invalid(message: impl Into<String>) -> InferError {
     InferError::Config(format!("post-prefill snapshot: {}", message.into()))
 }
 
+pub(super) enum Access {
+    Read,
+    // NOTE: startup verifies the cache before the global store is installed.
+    CacheHeader,
+    Touch,
+    Lock,
+    Create,
+}
+
 /// Check the entry and each directory on the way to a snapshot file.
 /// Canonical containment alone would allow links back into the same entry.
-pub(super) fn open_entry_file(
-    entry: &Path,
-    relative: &Path,
-    options: &mut OpenOptions,
-) -> Result<File> {
+pub(super) fn open_entry_file(entry: &Path, relative: &Path, access: Access) -> Result<File> {
     let mut path = entry.to_owned();
     for component in relative.components() {
         let Component::Normal(name) = component else {
@@ -47,17 +52,96 @@ pub(super) fn open_entry_file(
         _ => {}
     }
     #[cfg(unix)]
+    let file = {
+        let flags = match access {
+            Access::Read | Access::CacheHeader => libc::O_RDONLY,
+            Access::Touch => libc::O_WRONLY,
+            Access::Lock => libc::O_RDWR | libc::O_CREAT,
+            Access::Create => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        };
+        // NOTE: a FIFO swapped in after the type check must not block open.
+        let flags = flags | libc::O_NONBLOCK;
+        // NOTE: diagnostic snapshots on macOS may live under an alias such
+        // as /var. Pin the entry itself before walking its relative path.
+        let opened = if cfg!(target_os = "macos")
+            && matches!(access, Access::Read)
+            && !super::persistent::enabled()
+        {
+            open_at(None, entry, libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .and_then(|dir| open_components(Some(dir), relative, flags))
+        } else {
+            open_no_follow(&path, flags)
+        };
+        io(&path, opened)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let mut options = OpenOptions::new();
+        match access {
+            Access::Read | Access::CacheHeader => options.read(true),
+            Access::Touch => options.write(true),
+            Access::Lock => options.read(true).write(true).create(true).truncate(false),
+            Access::Create => options.write(true).create_new(true),
+        };
+        io(&path, options.open(&path))?
+    };
+    if !io(&path, file.metadata())?.is_file() {
+        return Err(invalid("snapshot file must be regular"));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+pub(super) fn open_no_follow(path: &Path, flags: libc::c_int) -> std::io::Result<File> {
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-        // NOTE: the store canonicalizes its private root on open. The kernel
-        // can also reject a directory swapped out after the metadata checks.
-        #[cfg(target_os = "macos")]
-        if super::persistent::enabled() {
-            options.custom_flags(libc::O_NOFOLLOW_ANY);
+        open_at(None, path, flags | libc::O_NOFOLLOW_ANY)
+    }
+    #[cfg(not(target_os = "macos"))]
+    open_components(None, path, flags)
+}
+
+#[cfg(unix)]
+fn open_components(
+    mut parent: Option<File>,
+    path: &Path,
+    flags: libc::c_int,
+) -> std::io::Result<File> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let directory = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let directory = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let mut components = path.components();
+    let name = components
+        .next_back()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    // NOTE: keep each parent pinned until the next descriptor is open.
+    for component in components {
+        parent = Some(open_at(parent.as_ref(), component.as_ref(), directory)?);
+    }
+    open_at(parent.as_ref(), name.as_ref(), flags | libc::O_NOFOLLOW)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn open_at(parent: Option<&File>, path: &Path, flags: libc::c_int) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let dir = parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    loop {
+        // SAFETY: the directory and NUL-terminated name outlive openat.
+        // The variadic mode is a promoted integer, used only with O_CREAT.
+        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, 0o600) };
+        if fd >= 0 {
+            // SAFETY: openat returned a new descriptor owned only by this File.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
-    io(&path, options.open(&path))
 }
 
 pub(super) fn digest(data: &[u8]) -> String {
@@ -118,7 +202,7 @@ impl Blob {
             return Err(invalid("invalid blob path"));
         }
         let path = root.join(&self.file);
-        let mut file = open_entry_file(root, &self.file, OpenOptions::new().read(true))?;
+        let mut file = open_entry_file(root, &self.file, Access::Read)?;
         if io(&path, file.metadata())?.len() != self.bytes as u64 {
             return Err(invalid("incorrect blob size"));
         }
@@ -308,4 +392,23 @@ impl Drop for Writer {
             let _ = fs::remove_file(self.root.join(format!("{}.json.tmp", self.generation)));
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn component_walk_refuses_a_replaced_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = root.join("state");
+    fs::create_dir(&dir).unwrap();
+    let blob = dir.join("0.bin");
+    fs::write(&blob, b"data").unwrap();
+    open_components(None, &blob, libc::O_RDONLY).unwrap();
+
+    fs::rename(&dir, root.join("original")).unwrap();
+    std::os::unix::fs::symlink("original", &dir).unwrap();
+    assert!(open_components(None, &blob, libc::O_RDONLY).is_err());
+    let create = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    assert!(open_components(None, &dir.join("new"), create).is_err());
+    assert!(!root.join("original/new").exists());
 }

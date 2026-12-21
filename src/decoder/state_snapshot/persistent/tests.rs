@@ -271,6 +271,28 @@ fn interrupted_publication_and_oversized_entry() {
 }
 
 #[test]
+fn publication_replaces_a_stray_pending_file() {
+    let root = private_dir();
+    let store = Store::open(root.path(), 1 << 20, 0).unwrap();
+    let pending = store.root.join("pending");
+    fs::write(&pending, b"leftover").unwrap();
+    let (model, request, state) = fixture(&store, 1);
+    publish(&store, &request, payload(&model, &request, &state));
+    assert!(store.read(&model, &request).is_some());
+    assert!(!pending.exists());
+
+    #[cfg(unix)]
+    {
+        let target = private_dir();
+        std::os::unix::fs::symlink(target.path(), &pending).unwrap();
+        let (_, second, _) = fixture(&store, 2);
+        publish(&store, &second, payload(&model, &second, &state));
+        assert!(store.read(&model, &second).is_some());
+        assert!(fs::read_dir(target.path()).unwrap().next().is_none());
+    }
+}
+
+#[test]
 #[cfg(unix)]
 fn startup_ignores_entries_that_cannot_be_removed() {
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -332,7 +354,7 @@ fn published_directories_and_files_are_private() {
     let blobs: Vec<_> = data.blobs.iter().map(|(name, _)| name.clone()).collect();
     assert!(!blobs.is_empty());
     publish(&store, &request, data);
-    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+    let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o777;
     assert_eq!(mode(&store.root), 0o700);
     assert_eq!(mode(&store.root.join("cache.lock")), 0o600);
     // The published entry is the renamed pending directory.
@@ -381,6 +403,31 @@ fn snapshot_paths_reject_links_even_when_the_target_is_inside_the_entry() {
         fs::rename(target, path).unwrap();
     }
     assert!(store.read(&model, &request).is_some());
+}
+
+#[test]
+#[cfg(unix)]
+fn enabled_store_refuses_a_link_above_the_entry() {
+    const NAME: &str =
+        "decoder::state_snapshot::persistent::tests::enabled_store_refuses_a_link_above_the_entry";
+    if phase_root().is_none() {
+        return run_phases(NAME, false, &["open"]);
+    }
+    let root = &store().unwrap().root;
+    let entry = root.join("entry");
+    fs::create_dir(&entry).unwrap();
+    let name = Path::new("manifest.json");
+    write_file(&entry, name, b"{}").unwrap();
+    storage::open_entry_file(&entry, name, storage::Access::Read).unwrap();
+
+    // NOTE: both the entry and the file pass the metadata checks. Only the
+    // kernel sees the link above them (O_NOFOLLOW_ANY on macOS).
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(root, &alias).unwrap();
+    let linked = alias.join("entry");
+    assert!(storage::open_entry_file(&linked, name, storage::Access::Read).is_err());
+    assert!(write_file(&linked, Path::new("new"), b"x").is_err());
+    assert!(!entry.join("new").exists());
 }
 
 #[test]
