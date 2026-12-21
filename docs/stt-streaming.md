@@ -91,8 +91,8 @@ blocking and simple, like reti's HTTP client.
 - `X-Saragossa-STT-Final: true`: last chunk, closes the session.
 
 ```json
-{"session":"stt-3","final":false,"committed":"Le romantisme présentait","partial":"un important","audio_seconds":2.5}
-{"session":"stt-3","final":true,"committed":"…","partial":"","text":"…","audio_seconds":9.4}
+{"session":"stt-34e67041a38c637eb1f820f2eb9b4590","final":false,"committed":"Le romantisme présentait","partial":"un important","audio_seconds":2.5}
+{"session":"stt-34e67041a38c637eb1f820f2eb9b4590","final":true,"committed":"…","partial":"","text":"…","audio_seconds":9.4}
 ```
 
 ### Stabilization
@@ -131,7 +131,8 @@ intact.
   A session idle for 5 min is closed.
 - An inference error aborts the session: the client opens a new one. A failed
   response write (client gone) keeps it, already advanced.
-- Identifiers are sequential and protected only by the bearer token.
+- Session identifiers contain 128 random bits. Keep them private and reuse
+  the exact value returned by the server.
 - Identity with the batch holds for the same PCM: a client that quantizes to
   s16 must compare against the batch of the s16 WAV, as reti does.
 - The client sets the pace: one send every 0.5 to 1 s is fine.
