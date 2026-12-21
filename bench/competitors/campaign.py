@@ -23,6 +23,7 @@ skipped, an interrupted entry is replayed (new `attempt`). At the end:
 """
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ sys.path.insert(0, str(HERE))
 import client  # noqa: E402
 import sensors  # noqa: E402
 from client import port_free, wait_port_free  # noqa: E402
+from config import map_strings, sanitize  # noqa: E402
 
 PORT = 18090
 CTX = 20480                      # 16384 + output + margin
@@ -69,11 +71,8 @@ def model_roots():
     if pathlib.Path(os.environ.get("BENCH_ENV", HERE / "local.env")).is_file():
         from config import path  # noqa: PLC0415
         return path("MODELS"), path("AI_MODEL")
-    # Linked worktrees share the main checkout's (untracked) models.
-    common = sh("git", "-C", REPO, "rev-parse", "--git-common-dir")
-    root = (REPO / common).resolve().parent if (REPO / common).is_dir() else REPO
-    return (pathlib.Path(os.environ.get("MODELS", root / "models")).resolve(),
-            pathlib.Path(os.environ.get("AI_MODEL", root.parent / "ai_model")).resolve())
+    return (pathlib.Path(os.environ.get("MODELS", REPO / "models")).resolve(),
+            pathlib.Path(os.environ.get("AI_MODEL", REPO / "ai_model")).resolve())
 
 
 def inventory(ext, models, ai):
@@ -81,12 +80,7 @@ def inventory(ext, models, ai):
     gguf = ai / "Qwen3.8-27B-GGUF-bench"
     ggml = ai / "Qwen3.8-27B-GGUF-ggml"
     vlm = ext / "mlx-vlm/drafters"        # previously converted Qwen3 drafters
-    q4 = ai / "Qwen4-35B-A3B-GGUF-bench"
-
-    def q4_gguf(prefix):
-        stem = prefix + "Qwen4-35B-A3B-Q4_0"
-        pure = q4 / f"{stem}-pure.gguf"
-        return pure if pure.is_file() else q4 / f"{stem}.gguf"
+    q4 = ai / "Qwen4-35B-A3B-GGUF"
 
     return {
         "27b-4bit": {
@@ -101,7 +95,10 @@ def inventory(ext, models, ai):
             # The 35B uses qwen4_moe. Flash-Next (qwen4_exp) has a different trunk and head.
             "mlx": models / "Qwen4-35B-A3B-oQ4e-mtp",
             "dflash": models / "Qwen4-35B-A3B-DFlash2",
-            "gguf": q4_gguf(""), "gguf_mtp": q4_gguf("mtp-"),
+            "vlm_dflash": vlm / "Qwen4-35B-A3B-DFlash2-4bit",
+            "gguf": q4 / "Qwen4-35B-A3B-Q4_0.gguf",
+            "gguf_mtp": q4 / "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+            "gguf_dflash": ai / "Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf",
         },
         "35b-a3b-4bit": {
             "mlx": ai / "Qwen3.6-35B-A3B-4bit", "bf16": None,
@@ -150,8 +147,17 @@ SOURCES = {
                  "(matrix.frozen.json); DFlash tree by default (PR #97-#104); 35B MTP head "
                  "via SARAGOSSA_RUST_MTP_SIDECAR for Qwen3.6 (docs/perf/mtp-pairwise.md). "
                  "Qwen4: serve --speculation off|mtp|dflash, DEFAULT_MTP_DEPTH 1 (qwen4_generation.rs)",
-    "llama": "night1 matrix.frozen.json : -fa on, -ngl all, KV f16, -b 2048 -ub 512, MTP "
-             "--spec-draft-n-max 1, DFlash --spec-draft-n-max 3, prompt cache off",
+    "llama": "27B night1 matrix.frozen.json: -fa on, -ngl all, KV f16, -b 2048 -ub 512, "
+             "prompt cache off, DFlash --spec-draft-n-max 3, MTP --spec-draft-n-max 1 "
+             "(Qwen4 opt-in llama-mtp-n1 only). Qwen4 llama-mtp follows the model card "
+             "#mtp: --spec-type draft-mtp at default depth.",
+    "qwen4_gguf": {
+        "repo": "bartowski/Qwen4-35B-A3B-GGUF",
+        "revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+        "lfs_sha256": "5e11353aa0d491b399c67f6a27faec40574f33d85c8c6359a3fe1951c541f196",
+        "quantizer": "llama.cpp b12969", "imatrix": True, "bpw": 4.57,
+        "template_override": "--chat-template-file replaces the embedded GGUF chat template",
+    },
     "mlx": "night1 matrix.frozen.json : --prefill-step-size 2048, prompt cache 0, one stream",
     "mlx-vlm": "mlx-vlm 0.8.5: Qwen4 AR or bundled qwen4_moe MTP (mtp_split.py). "
                "Qwen3: DFlash2 drafter converted to "
@@ -176,11 +182,16 @@ SAR_ENV = {"SARAGOSSA_SERVE_PREFIX_CACHE": "0", "SARAGOSSA_RUST_PREFIX_CACHE": "
            "SARAGOSSA_API_KEY": "bench"}
 
 
-# MTP depths 3 and 4 (general verifier): only via --configs.
-OPT_IN_CONFIGS = {"sar-mtp3", "sar-mtp4"}
+# Non-default depths are available only via --configs.
+OPT_IN_CONFIGS = {"sar-mtp3", "sar-mtp4", "llama-mtp-n1"}
 
 
-def llama_config(w, eng, port, mode, *, bundled=False, alias="qwen38"):
+def invalid(reason):
+    """An expected input is missing or invalid. Design exclusions have only a reason."""
+    return {"unsupported": str(reason), "preflight_error": True}
+
+
+def llama_config(w, eng, port, mode, *, bundled=False, alias="qwen38", draft_max=None):
     template = w.get("vlm", w["mlx"]) / "chat_template.jinja"
     argv = [str(eng["llama"]["bin"]), "-m", str(w["gguf"]), "--host", "127.0.0.1",
             "--port", port, "--alias", alias, "-np", "1", "-ngl", "all", "-fa", "on", "-c", str(CTX),
@@ -189,7 +200,9 @@ def llama_config(w, eng, port, mode, *, bundled=False, alias="qwen38"):
             "--reasoning", "off", "--reasoning-format", "none", "-b", "2048", "-ub", "512"]
     files = [w["gguf"], template]
     if mode != "ar":
-        argv += ["--spec-type", f"draft-{mode}", "--spec-draft-n-max", "1" if mode == "mtp" else "3"]
+        argv += ["--spec-type", f"draft-{mode}"]
+        if draft_max is not None:
+            argv += ["--spec-draft-n-max", str(draft_max)]
         if not bundled:
             draft = w[f"gguf_{mode}"]
             argv += ["--spec-draft-model", str(draft), "-ngld", "all", "-ctkd", "f16", "-ctvd", "f16"]
@@ -210,23 +223,85 @@ def vlm_config(eng, port, target, mode, draft=None):
             "env": {"APC_ENABLED": "0", "APC_DISK_ENABLED": "0", "MLX_VLM_MAX_NUM_SEQS": "1"}}
 
 
-def qwen4_llama(w, eng, port):
-    """Inspect only the GGUF header and tensor directory. b13368 supports bundled MTP."""
+def qwen4_llama_dflash(w, eng, port):
     from weights_report import gguf_tensors
 
+    draft = w["gguf_dflash"]
+    if not draft.is_file():
+        return {"unsupported": (
+            "llama.cpp b13368 common/speculative.cpp requires a DFlash GGUF for "
+            "--spec-type draft-dflash --spec-draft-model. No Qwen4-35B-A3B draft at "
+            f"{draft}. The bundled NextN head is MTP, and the BF16 DFlash2 is safetensors.")}
+    try:
+        header, _ = gguf_tensors(draft)
+        meta = header["metadata"]
+        if meta.get("general.architecture") != "dflash" or not re.search(
+                r"qwen4[ -]35b[ -]a3b", meta.get("general.name", ""), re.I):
+            raise ValueError(f"{draft}: expected a Qwen4-35B-A3B DFlash GGUF")
+    except (OSError, ValueError, struct.error) as error:
+        return invalid(error)
+    return llama_config(w, eng, port, "dflash", alias="qwen4")
+
+
+def qwen4_llama(w, eng, port):
+    """Inspect only the GGUF header and tensor directory. b13368 supports bundled MTP."""
+    from qwen4_tokenizer import TEMPLATE
+    from weights_report import gguf_tensors
+
+    dflash = qwen4_llama_dflash(w, eng, port)
     try:
         header, tensors = gguf_tensors(w["gguf"])
         metadata = header["metadata"]
         if metadata.get("qwen4exp.block_count") not in (40, 41):
             raise ValueError("expected Qwen4-35B-A3B (40 layers plus optional MTP)")
     except (OSError, ValueError, struct.error) as error:
-        return {key: {"unsupported": str(error)} for key in ("llama-ar", "llama-mtp")}
+        rows = {key: invalid(error) for key in ("llama-ar", "llama-mtp", "llama-mtp-n1")}
+        rows["llama-dflash"] = dflash if "unsupported" in dflash else invalid(error)
+        return rows
     bundled = any(".nextn." in name for name, *_ in tensors)
-    ar = llama_config(w, eng, port, "ar", alias="qwen4")
-    mtp = llama_config(w, eng, port, "mtp", bundled=bundled, alias="qwen4")
-    if not bundled and not w["gguf_mtp"].is_file():
-        mtp = {"unsupported": f"no bundled MTP or separate head at {w['gguf_mtp']}"}
-    return {"llama-ar": ar, "llama-mtp": mtp}
+    provenance = {**SOURCES["qwen4_gguf"], "bundled_nextn": bundled,
+                  "tensor_types": dict(Counter(dtype for _, dtype, *_ in tensors)),
+                  "embedded_chat_template_sha256": metadata.get("chat_template_sha256"),
+                  "harness_chat_template_sha256": hashlib.sha256(TEMPLATE.encode()).hexdigest()}
+    rows = {"llama-ar": llama_config(w, eng, port, "ar", alias="qwen4")}
+    for key, depth in (("llama-mtp", None), ("llama-mtp-n1", 1)):
+        if not bundled and not w["gguf_mtp"].is_file():
+            rows[key] = invalid(f"no bundled MTP or separate head at {w['gguf_mtp']}")
+        else:
+            rows[key] = llama_config(w, eng, port, "mtp", bundled=bundled, alias="qwen4",
+                                     draft_max=depth)
+    rows["llama-dflash"] = dflash
+    for spec in rows.values():
+        if "unsupported" not in spec:
+            spec["gguf_provenance"] = provenance
+    return rows
+
+
+def qwen4_mlx_dflash(w, eng, port, target):
+    """Mirror mlx-vlm 0.8.5's DFlash2Config and validate_dflash_target without importing MLX."""
+    draft = w["vlm_dflash"] if w["vlm_dflash"].is_dir() else w["dflash"]
+    try:
+        cfg = json.loads((draft / "config.json").read_text())
+        if "DFlash2DraftModel" not in cfg["architectures"]:
+            raise ValueError("expected DFlash2DraftModel")
+        taps = cfg["dflash_config"]["target_layer_ids"]
+        depth = cfg["dflash_config"].get("num_target_layers") or cfg.get("num_target_layers")
+        if (cfg["hidden_size"] != target["hidden_size"] or cfg["vocab_size"] != target["vocab_size"]
+                or depth not in (None, target["num_hidden_layers"]) or not taps
+                or taps != sorted(set(taps)) or min(taps) < 0 or max(taps) >= target["num_hidden_layers"]):
+            return {"unsupported": "mlx-vlm 0.8.5 validate_dflash_target: incompatible hidden size, "
+                                   "vocabulary, target depth or layer indices"}
+        if cfg.get("is_causal"):
+            return {"unsupported": (
+                "mlx-vlm 0.8.5 speculative/drafters/dflash2/config.py DFlash2Config.validate "
+                f"rejects is_causal=true in {draft.name}/config.json. validate_dflash_target "
+                f"matches hidden={cfg['hidden_size']}, vocab={cfg['vocab_size']}, taps={taps} "
+                f"within {target['num_hidden_layers']} layers. Qwen4 inherits qwen3_5 cache rollback.")}
+        if not (draft / "model.safetensors").is_file():
+            return invalid(f"missing DFlash2 weights at {draft}")
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        return invalid(error)
+    return vlm_config(eng, port, w.get("vlm", w["mlx"]), "dflash", draft)
 
 
 def qwen4_configs(w, eng, port):
@@ -248,10 +323,6 @@ def qwen4_configs(w, eng, port):
     view = w.get("vlm", target)
     out["mlx-vlm-ar"] = vlm_config(eng, port, view, "ar")
     out["mlx-mtp"] = vlm_config(eng, port, view, "mtp", view)
-    # Hash the shared shards once even when both servers are in the plan.
-    for key in ("mlx-vlm-ar", "mlx-mtp"):
-        out[key]["files"] = [target, view / "tokenizer.json", view / "tokenizer_config.json",
-                             view / "chat_template.jinja"]
     # A missing head silently falls back to greedy in serve. Check the index
     # before scheduling either engine, without opening any shard.
     try:
@@ -259,19 +330,25 @@ def qwen4_configs(w, eng, port):
         index = json.loads((target / "model.safetensors.index.json").read_text())["weight_map"]
         if cfg["model_type"] != "qwen4_moe" or cfg["text_config"]["num_hidden_layers"] != 40:
             raise ValueError("expected the 40-layer qwen4_moe checkpoint")
-        if not index:
-            raise ValueError("empty Qwen4 weight index")
+        if not isinstance(index, dict) or not index:
+            raise ValueError("empty or invalid Qwen4 weight index")
         for shard in set(index.values()):
             if not (target / shard).is_file():
                 raise ValueError(f"missing shard: {shard}")
         if not cfg["text_config"].get("mtp_num_hidden_layers") or not any(
                 name.startswith("mtp.") for name in index):
-            out["sar-mtp"] = out["mlx-mtp"] = {"unsupported": "no bundled MTP head"}
-    except (OSError, ValueError, KeyError) as error:
-        for key in ("sar-ar", "sar-mtp", "sar-dflash", "mlx-vlm-ar", "mlx-mtp"):
-            out[key] = {"unsupported": str(error)}
+            out["sar-mtp"] = out["mlx-mtp"] = invalid("no bundled MTP head")
+        out["mlx-dflash"] = qwen4_mlx_dflash(w, eng, port, cfg["text_config"])
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        for key in ("sar-ar", "sar-mtp", "sar-dflash", "mlx-vlm-ar", "mlx-mtp", "mlx-dflash"):
+            out[key] = invalid(error)
+    # Hash the shared shards once, retaining any separate drafter.
+    for spec in out.values():
+        if spec.get("engine") == "mlx-vlm":
+            spec["files"][:1] = [target, view / "tokenizer.json", view / "tokenizer_config.json",
+                                 view / "chat_template.jinja"]
     if not all((w["dflash"] / name).is_file() for name in ("config.json", "model.safetensors")):
-        out["sar-dflash"] = {"unsupported": f"no DFlash2 drafter at {w['dflash']}"}
+        out["sar-dflash"] = invalid(f"no DFlash2 drafter at {w['dflash']}")
     return out
 
 
@@ -302,7 +379,7 @@ def configs(model, w, eng, port=PORT):
 
     if w["gguf"]:
         for mode in ("ar", "mtp", "dflash"):
-            out[f"llama-{mode}"] = llama_config(w, eng, p, mode)
+            out[f"llama-{mode}"] = llama_config(w, eng, p, mode, draft_max=1 if mode == "mtp" else 3)
         out["ollama-ar"] = {"engine": "ollama", "model_name": f"bench-{model}", "gguf": str(w["gguf"]),
                             "argv": [str(eng["ollama"]["bin"]), "serve"], "files": [w["gguf"]],
                             "env": {"OLLAMA_HOST": f"127.0.0.1:{port}",
@@ -483,12 +560,39 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def binary_commit(binary, expected):
+    """Read the --version --verbose marker without executing the supplied binary."""
+    revisions = set(re.findall(rb"SARAGOSSA_GIT_SHA=([0-9a-f]{40})\n", binary.read_bytes()))
+    if len(revisions) != 1:
+        raise ValueError("no unique embedded saragossa revision, rebuild before using --saragossa-commit")
+    actual = revisions.pop().decode("ascii")
+    if not re.fullmatch("[0-9a-f]{7,40}", expected) or not actual.startswith(expected):
+        raise ValueError(f"--saragossa-commit {expected} does not match binary {actual}")
+    return actual
+
+
+def write_freeze(path, freeze):
+    path.write_text(json.dumps(sanitize(freeze, path.parent), indent=1))
+
+
+def read_freeze(path):
+    """Restore local arguments and hash keys, including paths in --model=... arguments."""
+    home = str(pathlib.Path.home())
+
+    def restore(text):
+        if text == "~":
+            return home
+        return text.replace("~/", home + "/").replace("$REPO", str(REPO)).replace("$RUN_DIR", str(path.parent))
+
+    return map_strings(json.loads(path.read_text()), restore)
+
+
 def weight_files(path):
     path = pathlib.Path(path)
-    if path.is_file():
-        return [path]
-    return sorted(p for p in path.rglob("*") if p.is_file() and not p.name.startswith(".")
-                  and ".cache" not in p.parts)
+    candidates = [path] if path.is_file() else path.rglob("*")
+    return sorted(p for p in candidates if p.is_file() and not p.name.startswith(".")
+                  and ".cache" not in p.relative_to(path.parent).parts
+                  and "__pycache__" not in p.parts and p.suffix != ".pyc")
 
 
 def hash_weights(paths, cache_path):
@@ -615,7 +719,8 @@ class Server:
             pathlib.Path(spec["env"]["HOME"]).mkdir(parents=True, exist_ok=True)
         self.spec, self.env = spec, env
         self.log = open(log_path, "ab")
-        self.log.write(f"campaign-launch: {spec['argv']}\n".encode())
+        argv = sanitize(spec["argv"], log_path.parent.parent)
+        self.log.write(f"campaign-launch: {argv}\n".encode())
         self.log.flush()
         self.proc = subprocess.Popen(spec["argv"], env=env, stdout=self.log,
                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -695,6 +800,8 @@ def integrity(record, expected_prompt_tokens):
         reasons.append(f"status {record.get('status')}")
     if record.get("stream_error") or record.get("error_body"):
         reasons.append("error in the response")
+    if usage.get("prompt_tokens") != expected_prompt_tokens:
+        reasons.append("prompt token count mismatch")
     if not (produced or record.get("content") or record.get("reasoning")):
         reasons.append("no token produced")
     return {"ok": not reasons, "reasons": reasons, "completion_tokens": produced,
@@ -709,7 +816,7 @@ class Watchdog(Exception):
 
 def run_entry(run_dir, entry_id):
     """One entry, under the GPU lock: load, warm-up, measurements, shutdown."""
-    freeze = json.loads((run_dir / "freeze.json").read_text())
+    freeze = read_freeze(run_dir / "freeze.json")
     entry = next(e for e in freeze["plan"] if e["id"] == entry_id)
     spec = freeze["configs"][entry["model"]][entry["config"]]
     prompts = json.loads((run_dir / "prompts" / f"{entry['model']}.json").read_text())
@@ -834,7 +941,7 @@ class Journal:
                 handle.seek(-1, os.SEEK_END)
                 prefix = b"" if handle.read(1) == b"\n" else b"\n"
         with open(self.path, "ab") as handle:
-            handle.write(prefix + json.dumps(row).encode() + b"\n")
+            handle.write(prefix + json.dumps(sanitize(row, self.path.parent)).encode() + b"\n")
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -880,37 +987,90 @@ def estimate(plan, freeze):
     return round(total / 60)
 
 
+def check_inputs(specs, tokenizer, venv, build_later):
+    """Keep design exclusions separate from failures in selected rows."""
+    from weights_report import gguf_tensors
+
+    checked = set()
+    for key, spec in specs.items():
+        if "unsupported" in spec:
+            continue
+        missing = [str(f) for f in spec["files"] if not f.exists()]
+        if not (tokenizer / "tokenizer.json").is_file():
+            missing.append(str(tokenizer / "tokenizer.json"))
+        binaries = {venv}
+        if spec["engine"] != "saragossa" or not build_later:
+            binaries.add(pathlib.Path(spec["argv"][0]))
+        missing.extend(str(f) for f in sorted(binaries) if not f.is_file() or not os.access(f, os.X_OK))
+        if missing:
+            specs[key] = invalid("missing or unusable: " + ", ".join(missing))
+            continue
+        try:
+            if "gguf_provenance" in spec:
+                # The Qwen4 target has already passed gguf_tensors.
+                checked.add(spec["files"][0])
+                template = tokenizer / "chat_template.jinja"
+                if sha256_file(template) != spec["gguf_provenance"]["harness_chat_template_sha256"]:
+                    raise ValueError(f"{template}: differs from the harness template")
+            for path in spec["files"]:
+                if path.suffix == ".gguf" and path not in checked:
+                    gguf_tensors(path)
+                    checked.add(path)
+        except (OSError, ValueError, struct.error) as error:
+            specs[key] = invalid(error)
+
+
+def dry_run_status(freeze):
+    failed = any(spec.get("preflight_error") for rows in freeze["configs"].values()
+                 for spec in rows.values())
+    return 2 if failed or not freeze["plan"] else 0
+
+
 def main_run(args):
     run_dir = pathlib.Path(args.run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "prompts").mkdir(exist_ok=True)
 
     def log(message):
-        print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+        print(f"[{time.strftime('%H:%M:%S')}] {sanitize(message, run_dir)}", flush=True)
     ext = pathlib.Path(args.engines_dir).resolve()
     inv = inventory(ext, *model_roots())
     models = [m for m in inv if not args.models or m in args.models]
     lengths = tuple(args.lengths)
     freeze_path = run_dir / "freeze.json"
+    sar_bin = pathlib.Path(args.saragossa_bin).resolve() if args.saragossa_bin else \
+        pathlib.Path(args.saragossa_src).resolve() / "target/release/saragossa"
+    commit = "unknown" if args.saragossa_bin else "built from origin/main at saragossa's turn"
+    if args.saragossa_commit is not None:
+        if not args.saragossa_bin:
+            log("--saragossa-commit requires --saragossa-bin")
+            return 2
+        try:
+            commit = binary_commit(sar_bin, args.saragossa_commit)
+        except (OSError, ValueError) as error:
+            log(str(error))
+            return 2
 
     if freeze_path.exists() and not args.dry_run:
-        freeze = json.loads(freeze_path.read_text())
+        freeze = read_freeze(freeze_path)
+        sar = freeze["engines"]["saragossa"]
+        if (bool(args.saragossa_bin) != sar.get("supplied", sar["source"] == "supplied with --saragossa-bin")
+                or str(sar_bin) != sar["bin"] or (args.saragossa_commit and commit != sar["commit"])):
+            raise SystemExit("supplied saragossa binary or revision differs from the freeze")
         log(f"resuming: existing freeze.json, plan of {len(freeze['plan'])} entries")
     else:
         # Binary built at saragossa's turn (end of campaign), unless --saragossa-bin.
-        sar_bin = pathlib.Path(args.saragossa_bin).resolve() if args.saragossa_bin else \
-            pathlib.Path(args.saragossa_src) / "target/release/saragossa"
-        commit = (args.saragossa_commit or "unknown") if args.saragossa_bin else \
-            "built from origin/main at saragossa's turn"
         eng = engines(ext, sar_bin)
         if args.saragossa_bin:
-            if not sar_bin.is_file():
-                raise SystemExit(f"missing --saragossa-bin: {sar_bin}")
             eng["saragossa"]["source"] = "supplied with --saragossa-bin"
         if QWEN4 in models:
             inv[QWEN4]["vlm"] = run_dir / ("qwen4-mlx-dryrun" if args.dry_run else "qwen4-mlx")
         cfgs = {m: configs(m, inv[m], eng) for m in models}
         if args.configs:     # the order of --configs sets the round-robin order
+            unknown = set(args.configs).difference(*cfgs.values())
+            if unknown:
+                log(f"unknown configurations for selected models: {sorted(unknown)}")
+                return 2
             cfgs = {m: {c: v[c] for c in args.configs if c in v} for m, v in cfgs.items()}
         else:
             cfgs = {m: {c: x for c, x in v.items() if c not in OPT_IN_CONFIGS}
@@ -924,29 +1084,27 @@ def main_run(args):
         for m in models:
             weights = inv[m]
             tokenizer = weights["mlx"]
+            if not any("unsupported" not in s for s in cfgs[m].values()):
+                continue
             if m == QWEN4:
                 tokenizer = weights["vlm"]
                 required = ("config.json", "tiktoken.model", "tokenizer_config.json")
-                if all((weights["mlx"] / f).is_file() for f in required):
+                if (venv.is_file() and os.access(venv, os.X_OK)
+                        and all((weights["mlx"] / f).is_file() for f in required)):
                     subprocess.run([str(venv), "-I", "-B", str(HERE / "campaign.py"), "_qwen4_view",
                                     str(weights["mlx"]), str(tokenizer)], check=True, env=env)
                 else:
-                    for spec in cfgs[m].values():
-                        spec.setdefault("unsupported", f"missing Qwen4 tokenizer in {weights['mlx']}")
-            for c, spec in cfgs[m].items():
-                if "unsupported" in spec:
-                    continue
-                missing = [str(f) for f in spec["files"] if not f.exists()]
-                if not (tokenizer / "tokenizer.json").is_file():
-                    missing.append(str(tokenizer / "tokenizer.json"))
-                if spec["engine"] != "saragossa" and not pathlib.Path(spec["argv"][0]).is_file():
-                    missing.append(spec["argv"][0])
-                if missing:
-                    cfgs[m][c] = {"unsupported": "not found: " + ", ".join(missing)}
+                    for key, spec in cfgs[m].items():
+                        if "unsupported" not in spec:
+                            cfgs[m][key] = invalid(f"missing tokenizer inputs in {weights['mlx']} or Python {venv}")
+            check_inputs(cfgs[m], tokenizer, venv, not args.saragossa_bin)
             if not any("unsupported" not in s for s in cfgs[m].values()):
                 continue
             target = run_dir / "prompts" / f"{m}.json"
             if not target.exists():
+                if not any(pathlib.Path(args.prompt_source).rglob("*.rs")):
+                    log(f"no Rust prompt sources in {args.prompt_source}")
+                    return 2
                 log(f"prompts {m} (checkpoint tokenizer)")
                 subprocess.run([str(venv), "-I", "-B", str(HERE / "campaign.py"), "_prompts",
                                 str(tokenizer), str(args.prompt_source), str(target),
@@ -958,6 +1116,7 @@ def main_run(args):
                         "sha256": sha256_file(s["bin"]) if pathlib.Path(s["bin"]).is_file() else None}
                     for n, s in eng.items()}
         versions["saragossa"]["commit"] = commit
+        versions["saragossa"]["supplied"] = bool(args.saragossa_bin)
         if args.saragossa_bin:
             versions["saragossa"]["version"] = commit
         plan = build_plan(models, cfgs, args.reps, lengths, args.interleave)
@@ -989,15 +1148,19 @@ def main_run(args):
                 f"{(REPO / 'tools/gpulock.py').exists()} ; macmon: {bool(sh('which', 'macmon'))}")
             log(f"plan: {len(plan)} entries, {len(plan) * len(lengths)} measurements, "
                 f"estimated duration ~{freeze['estimate_min'] // 60} h {freeze['estimate_min'] % 60:02d} min")
-            (run_dir / "freeze-dryrun.json").write_text(json.dumps(freeze, indent=1, default=str))
-            return 0 if plan else 2
+            write_freeze(run_dir / "freeze-dryrun.json", freeze)
+            return dry_run_status(freeze)
         if not plan:
             raise SystemExit("no runnable configurations; check --dry-run for missing files")
         all_files = {f for m in models for s in cfgs[m].values() if "unsupported" not in s
                      for f in s["files"]}
         log(f"SHA-256 of weights ({len(all_files)} paths)")
         freeze["weights_sha256"] = hash_weights(all_files, run_dir / ".sha-cache.json")
-        freeze_path.write_text(json.dumps(freeze, indent=1, default=str))
+        q4_file = str(inv[QWEN4]["gguf"])
+        if (q4_file in freeze["weights_sha256"] and
+                freeze["weights_sha256"][q4_file]["sha256"] != SOURCES["qwen4_gguf"]["lfs_sha256"]):
+            raise SystemExit("Qwen4 GGUF differs from the pinned Hugging Face revision")
+        write_freeze(freeze_path, freeze)
         log(f"freeze written: {len(plan)} entries, ~{freeze['estimate_min']} min estimated")
 
     # A single GPU lock for the whole queue: released between two entries, it let
@@ -1045,8 +1208,8 @@ def verify_freeze(run_dir, freeze, log):
              if "unsupported" not in s for f in s["files"]}
     # The (size, mtime) cache avoids rereading unchanged weights.
     now = hash_weights(files, run_dir / ".sha-cache.json")
-    for f, ref in freeze["weights_sha256"].items():
-        if f in files and now.get(f, {}).get("sha256") != ref["sha256"]:
+    for f in set(freeze["weights_sha256"]) | set(now):
+        if now.get(f) != freeze["weights_sha256"].get(f):
             drift.append(f"weights {f}")
     for m, ref in freeze["prompts"].items():
         path = run_dir / "prompts" / f"{m}.json"
@@ -1055,7 +1218,7 @@ def verify_freeze(run_dir, freeze, log):
         if cur != {k: v["sha256"] for k, v in ref.items()}:
             drift.append(f"prompts {m}")
     for name, e in freeze["engines"].items():
-        if name != "saragossa" and e["sha256"] and (
+        if (name != "saragossa" or e.get("supplied") or e.get("built")) and e["sha256"] and (
                 not pathlib.Path(e["bin"]).is_file() or sha256_file(e["bin"]) != e["sha256"]):
             drift.append(f"binary {name} {e['bin']}")
     if drift:
@@ -1073,12 +1236,14 @@ def ensure_saragossa(args, run_dir, freeze, journal, log):
         return
     if args.saragossa_bin:
         commit = sar["commit"]
+        if sha256_file(sar["bin"]) != sar["sha256"]:
+            raise SystemExit("supplied saragossa binary modified since the freeze")
     else:
         _, commit = build_saragossa(args.saragossa_src, args.build_lock, log)
     sar.update({"commit": commit, "sha256": sha256_file(sar["bin"]),
                 "version": commit if args.saragossa_bin else f"origin/main {commit}",
                 "built": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
-    (run_dir / "freeze.json").write_text(json.dumps(freeze, indent=1, default=str))
+    write_freeze(run_dir / "freeze.json", freeze)
     journal.write({"kind": "saragossa_build", "commit": commit, "sha256": sar["sha256"],
                    "time": time.time()})
 
@@ -1128,6 +1293,9 @@ def loop(args, run_dir, freeze, journal, child, log):
                "measures_planned": len(freeze["plan"]) * len(freeze["protocol"]["lengths"]),
                "measures_ok": sum(1 for r in measures if r["integrity"]["ok"]),
                "measures_failed": sum(1 for r in measures if not r["integrity"]["ok"]),
+               "prompt_token_mismatches": sum(
+                   r["integrity"]["prompt_tokens_reported"] != r["integrity"]["prompt_tokens_expected"]
+                   for r in measures),
                "missing": missing,
                "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=1))
@@ -1143,20 +1311,29 @@ def _check_qwen4(root, eng):
     from unittest.mock import patch
 
     w = inventory(root, root, root)[QWEN4]
+    assert w["gguf"] == root / "Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_0.gguf"
 
-    def write_header(layers, bundled=False):
+    def write_header(layers, bundled=False, draft=False):
         def string(value):
             return struct.pack("<Q", len(value)) + value
-        data = struct.pack("<4sIQQ", b"GGUF", 3, int(bundled), 1)
-        data += string(b"qwen4exp.block_count") + struct.pack("<II", 4, layers)
-        if bundled:
-            data += string(b"blk.40.nextn.eh_proj.weight") + struct.pack("<IQIQ", 1, 1, 0, 0)
-        w["gguf"].write_bytes(data + bytes(-len(data) % 32 + 4))
+        data = struct.pack("<4sIQQ", b"GGUF", 3, 1, 2)
+        if draft:
+            data += string(b"general.architecture") + struct.pack("<I", 8) + string(b"dflash")
+            data += string(b"general.name") + struct.pack("<I", 8) + string(b"Qwen4-35B-A3B-DFlash2")
+        else:
+            data += string(b"qwen4exp.block_count") + struct.pack("<II", 4, layers)
+            data += string(b"tokenizer.chat_template") + struct.pack("<I", 8) + string(b"embedded")
+        data += string(b"blk.40.nextn.eh_proj.weight" if bundled else b"output.weight")
+        data += struct.pack("<IQQIQ", 2, 32, 2, 2, 32)  # two Q4_0 blocks at offset 32
+        path = w["gguf_dflash" if draft else "gguf"]
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data + bytes(-len(data) % 32 + 32 + 36))
 
     target = w["mlx"]
     target.mkdir()
     (target / "config.json").write_text(json.dumps({
-        "model_type": "qwen4_moe", "text_config": {"num_hidden_layers": 40, "mtp_num_hidden_layers": 1}}))
+        "model_type": "qwen4_moe", "text_config": {"num_hidden_layers": 40, "mtp_num_hidden_layers": 1,
+                                                  "hidden_size": 2048, "vocab_size": 248320}}))
     index = target / "model.safetensors.index.json"
     index.write_text(json.dumps({"weight_map": {"model.embed_tokens.weight": "model.safetensors"}}))
     (target / "model.safetensors").touch()
@@ -1165,15 +1342,21 @@ def _check_qwen4(root, eng):
         assert "unsupported" in rows[key], key
     assert [r["config"] for r in build_plan([QWEN4], {QWEN4: rows}, 1, LENGTHS, True)] == [
         "sar-ar", "mlx-vlm-ar"]
+    assert dry_run_status({"configs": {QWEN4: rows}, "plan": [1]}) == 2
 
     index.write_text(json.dumps({"weight_map": {"model.embed_tokens.weight": "model.safetensors",
                                                 "mtp.fc_embedding.weight": "model.safetensors"}}))
     w["dflash"].mkdir()
-    for name in ("config.json", "model.safetensors"):
-        (w["dflash"] / name).touch()
-    w["gguf"].parent.mkdir()
+    draft = {"architectures": ["DFlash2DraftModel"], "hidden_size": 2048, "vocab_size": 248320,
+             "dflash_config": {"target_layer_ids": [19, 23, 27, 31, 35]}, "is_causal": True}
+    (w["dflash"] / "config.json").write_text(json.dumps(draft))
+    (w["dflash"] / "model.safetensors").touch()
     write_header(41, bundled=True)
     rows = configs(QWEN4, w, eng)
+    assert "is_causal=true" in rows["mlx-dflash"]["unsupported"]
+    assert "draft-dflash" in rows["llama-dflash"]["unsupported"]
+    assert dry_run_status({"configs": {QWEN4: rows}, "plan": [1]}) == 0
+    assert dry_run_status({"configs": {QWEN4: rows}, "plan": []}) == 2
     for key, mode in (("sar-ar", "off"), ("sar-mtp", "mtp"), ("sar-dflash", "dflash")):
         argv = rows[key]["argv"]
         assert argv[1] == "serve" and argv[argv.index("--speculation") + 1] == mode
@@ -1186,6 +1369,25 @@ def _check_qwen4(root, eng):
     assert "--spec-type" not in rows["llama-ar"]["argv"]
     assert "draft-mtp" in rows["llama-mtp"]["argv"]
     assert "--spec-draft-model" not in rows["llama-mtp"]["argv"]
+    assert "--spec-draft-n-max" not in rows["llama-mtp"]["argv"]
+    assert "llama-mtp-n1" in OPT_IN_CONFIGS
+    assert rows["llama-mtp-n1"]["argv"] == rows["llama-mtp"]["argv"] + ["--spec-draft-n-max", "1"]
+    provenance = rows["llama-ar"]["gguf_provenance"]
+    assert provenance["bundled_nextn"] and provenance["tensor_types"] == {"Q4_0": 1}
+    assert provenance["embedded_chat_template_sha256"] == hashlib.sha256(b"embedded").hexdigest()
+    assert provenance["embedded_chat_template_sha256"] != provenance["harness_chat_template_sha256"]
+    draft["is_causal"] = False
+    (w["dflash"] / "config.json").write_text(json.dumps(draft))
+    write_header(5, draft=True)
+    rows = configs(QWEN4, w, eng)
+    assert rows["mlx-dflash"]["argv"][-4:] == ["--draft-model", str(w["dflash"]), "--draft-kind", "dflash"]
+    assert w["dflash"] in rows["mlx-dflash"]["files"]
+    assert "draft-dflash" in rows["llama-dflash"]["argv"]
+    assert str(w["gguf_dflash"]) in rows["llama-dflash"]["argv"]
+    w["gguf"].write_bytes(w["gguf"].read_bytes()[:-1])
+    rows = configs(QWEN4, w, eng)
+    for key in ("llama-ar", "llama-mtp", "llama-mtp-n1", "llama-dflash"):
+        assert rows[key]["preflight_error"] and "truncated GGUF" in rows[key]["unsupported"]
     write_header(40)
     assert "unsupported" in configs(QWEN4, w, eng)["llama-mtp"]
     w["gguf_mtp"].touch()
@@ -1194,6 +1396,55 @@ def _check_qwen4(root, eng):
     assert "unsupported" in configs(QWEN4, w, eng)["llama-ar"]
     with patch("subprocess.run", side_effect=AssertionError("dry-run launched a server binary")):
         assert "not executed" in engine_version("llama", {"bin": index}, dry_run=True)
+
+
+def _check_publication(root):
+    from unittest.mock import patch
+
+    view = root / "qwen4-mlx"
+    view.mkdir()
+    model = str(view)
+    binary = root / "saragossa"
+    revision = "ab" * 20
+    binary.write_bytes(f"\0SARAGOSSA_GIT_SHA={revision}\n".encode())
+    assert binary_commit(binary, revision[:8]) == revision
+    for path, expected in ((binary, "0" * 40), (view / "tokenizer.json", revision)):
+        if not path.exists():
+            path.touch()
+        try:
+            binary_commit(path, expected)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unverified revision accepted")
+    (view / "__pycache__").mkdir()
+    (view / "__pycache__/module.pyc").touch()
+    (view / "other.pyc").touch()
+    assert weight_files(view) == [view / "tokenizer.json"]
+    missing = {"bad": {"engine": "llama", "files": [view], "argv": [str(root / "absent")]},
+               "ok": {"engine": "mlx", "files": [view], "argv": [sys.executable]}}
+    check_inputs(missing, view, pathlib.Path(sys.executable), False)
+    assert "unsupported" not in missing["ok"] and dry_run_status({"configs": {"m": missing}, "plan": [1]}) == 2
+    spec = {"model_name": model, "argv": [str(REPO / "bin/test"), str(pathlib.Path.home() / "weights"),
+                                         f"--model={model}"],
+            "env": {}, "files": [model]}
+    freeze = {"configs": {"m": {"a": spec}}, "weights_sha256": hash_weights([view], root / ".sha-cache.json"),
+              "engines": {}, "prompts": {}}
+    path = root / "freeze.json"
+    write_freeze(path, freeze)
+    assert read_freeze(path) == freeze
+    verify_freeze(root, read_freeze(path), lambda _: None)
+    journal = Journal(root)
+    journal.write({"kind": "load", "model_name": model})
+    (root / "logs").mkdir()
+    log = root / "logs/test.log"
+    with patch("subprocess.Popen") as launch:
+        server = Server(spec, log)
+        server.log.close()
+        assert launch.call_args.args[0] == spec["argv"]
+    for file in (path, journal.path, log):
+        data = file.read_text()
+        assert "$RUN_DIR" in data and str(root) not in data and str(pathlib.Path.home()) not in data
 
 
 def _self_check():
@@ -1215,9 +1466,13 @@ def _self_check():
     good = {"status": client.OK, "usage": {"completion_tokens": 5, "prompt_tokens": 9},
             "content": "x"}
     assert integrity(good, 9)["ok"]
+    assert not integrity(good, 10)["ok"]
+    assert not integrity({**good, "usage": {"completion_tokens": 5}}, 9)["ok"]
     assert not integrity({**good, "status": client.TIMEOUT}, 9)["ok"]
     assert not integrity({"status": client.OK, "usage": {"completion_tokens": 0}}, 9)["ok"]
     import tempfile  # noqa: PLC0415
+    with tempfile.TemporaryDirectory() as tmp:
+        _check_publication(pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         journal = Journal(tmp)
         journal.write({"kind": "a"})
@@ -1225,6 +1480,12 @@ def _self_check():
             handle.write(b'{"kind": "trunc')
         journal.write({"kind": "b"})
         assert [r["kind"] for r in journal.rows()] == ["a", "b"]
+        journal.write({"kind": "measure", "entry": "e", "attempt": 0, "integrity": integrity(good, 10)})
+        journal.write({"kind": "entry_done", "entry": "e", "attempt": 0, "status": "ok"})
+        freeze = {"plan": [{"id": "e"}], "protocol": {"lengths": [10]}}
+        assert loop(None, pathlib.Path(tmp), freeze, journal, {}, lambda _: None) == 0
+        summary = json.loads((pathlib.Path(tmp) / "summary.json").read_text())
+        assert summary["measures_failed"] == summary["prompt_token_mismatches"] == 1
     ext, root = pathlib.Path("/e"), pathlib.Path("/m")
     inv = inventory(ext, root, root)
     eng = engines(ext, pathlib.Path("/bin/saragossa"))
@@ -1265,13 +1526,11 @@ if __name__ == "__main__":
     parser.add_argument("--lengths", type=int, nargs="+", default=list(LENGTHS))
     parser.add_argument("--models", nargs="+", choices=["27b-4bit", QWEN4, "35b-a3b-4bit", "27b-bf16"])
     parser.add_argument("--configs", nargs="+", help="subset of configurations")
-    parser.add_argument("--engines-dir", default=os.environ.get(
-        "EXT_ENGINES", pathlib.Path.home() / "workspace/bench-engines/ext-engines"))
-    parser.add_argument("--saragossa-src", default=str(REPO / ".claude/worktrees/campagne-bin"),
+    parser.add_argument("--engines-dir", default=os.environ.get("EXT_ENGINES", REPO / "ext-engines"))
+    parser.add_argument("--saragossa-src", default=os.environ.get("SARAGOSSA_SRC", f"{scratch}/campaign-src"),
                         help="detached worktree on origin/main, built at launch")
     parser.add_argument("--saragossa-bin", help="existing binary (no build)")
-    parser.add_argument("--saragossa-commit",
-                        help="commit of the --saragossa-bin binary (otherwise recorded as \"unknown\")")
+    parser.add_argument("--saragossa-commit", help="verify this Git SHA against --saragossa-bin")
     parser.add_argument("--interleave", action="store_true",
                         help="saragossa in the competitors' round-robin (requires --saragossa-bin)")
     parser.add_argument("--cooldown", type=int, nargs=3, metavar=("MIN_S", "MAX_S", "GPU_C"),

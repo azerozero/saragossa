@@ -201,19 +201,31 @@ argument; the launchers are checked on copies with dummy executables.
 `campaign.py` chains a whole publication campaign on its own and writes only
 raw data. It uses the Python standard library except for tokenization, which
 runs offline in the mlx-lm venv. The standalone campaign needs no `local.env`.
-It looks for `MODELS` in the main checkout's `models/` and `AI_MODEL` in
-the adjacent `ai_model/`. Set either variable to override these paths, or
-use the full `local.env` described above.
+Set these environment variables for a shared installation. The defaults
+below are relative to the checkout containing the script.
+
+| Variable | Default | Contents |
+|---|---|---|
+| `MODELS` | `models/` | MLX checkpoints and drafters |
+| `AI_MODEL` | `ai_model/` | GGUF and BF16 collection |
+| `EXT_ENGINES` | `ext-engines/` | competitor binaries and Python environments |
+| `BENCH_SCRATCH` | `~/.cache/saragossa` | locks and busy flag |
+| `SARAGOSSA_SRC` | `$BENCH_SCRATCH/campaign-src` | detached checkout for deferred builds |
+
+If present, the full `local.env` above supplies `MODELS` and `AI_MODEL`.
+`GPU_LOCK` and `BUILD_LOCK` override `gpu.lock` and `build.lock` under
+`BENCH_SCRATCH`. Use the same lock paths as other jobs on the machine.
 
 ```sh
 export BENCH_SCRATCH=/path/to/scratch   # contains gpu.lock and build.lock
-export EXT_ENGINES="$HOME/workspace/bench-engines/ext-engines"  # default
+export EXT_ENGINES=/path/to/ext-engines
+export MODELS=/path/to/models AI_MODEL=/path/to/ai_model
 python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit" --dry-run
 python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 ```
 
 - **Startup**: builds `origin/main` in the detached worktree
-  `.claude/worktrees/campagne-bin` under `build.lock` (`--saragossa-bin` for
+  `$SARAGOSSA_SRC` under `build.lock` (`--saragossa-bin` for
   an existing binary), cuts the prompts of target length 512/4096/16384 tokens (template and nonce
   included, see `prompts` in the freeze for actual lengths), computes the SHA-256 of the weights, then writes
   `freeze.json`: frozen plan, commits, versions, source and settings of each
@@ -222,8 +234,9 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 - **Order**: per model (warm page cache), configurations go round-robin,
   with the order reversed at each repeat (ABBA). All competitors
   go before saragossa, built at its first turn (`--saragossa-commit`
-  records the commit of a supplied binary). One entry = one
-  load, one uncounted warmup, one 256-token request per length.
+  checks the embedded Git SHA of a supplied binary without executing it).
+  Each entry includes one load, one uncounted warmup and one 256-token
+  request per length.
 - **Gates**: the campaign holds `tools/gpulock.py` from start to finish (priority 2), without letting any other GPU work interleave, and creates `bench-en-cours`; before each
   request, loadavg < 2 and no other process above 50% CPU, otherwise an unbounded wait.
   Thermal state (`pmset`, macmon) and memory pressure are recorded.
@@ -238,12 +251,19 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 - **Data**: `RUN_DIR/freeze.json`, `journal.jsonl` (loads, warmups,
   measurements with timestamped SSE events, integrity proofs, gates),
   `prompts/<model>.json`, `logs/` (server output), then `summary.json`
-  (measurements OK/failed, no conclusion) and `DONE`.
+  and `DONE`. Missing or unequal reported prompt counts fail integrity
+  and count toward both `measures_failed` and `prompt_token_mismatches`.
+  The freeze, journal and harness launch lines use `~`, `$REPO` and
+  `$RUN_DIR` for the home, checkout and run directories. Resume restores
+  the paths.
+  Keep the hash cache, tokenizer views and raw engine logs private.
 - **`--dry-run`** checks file presence, executable hashes, Python package
   metadata, tokenization and port availability. It writes the plan and an
   estimate in `freeze-dryrun.json`. It never executes a server binary, imports
-  MLX, loads weights or takes a GPU lock. Unavailable rows are marked
-  `unsupported` and skipped. An empty plan exits with code 2.
+  MLX, loads weights or takes a GPU lock. It exits 2 for an empty plan or
+  any selected row with a missing or invalid input, even if other rows
+  are runnable. Those rows carry `preflight_error: true`. Design exclusions
+  have an `unsupported` reason and do not invalidate a nonempty plan.
 
 Engines under `$EXT_ENGINES` (override with `--engines-dir`) include
 llama.cpp b13368 (v1.2.0-dev, `7b923e60a`), mlx-lm 0.32.2 (`mlx-ar`) and
@@ -257,20 +277,37 @@ The source of each setting is written in `freeze.json`.
 
 ### December runs
 
-Build once to interleave all engines. These examples keep the November 28
-cooldown of 90–600 seconds with a 50 °C target. Remove `--dry-run` for the
-measurements. Use a fresh directory when changing the plan or adding weights.
+Build once in a clean checkout to interleave all engines. Set the paths
+above first. These examples keep the November 28 cooldown of 90–600 seconds
+with a 50 °C target. Use a fresh directory when changing the plan or adding
+weights. Run each command with `--dry-run` first and inspect the freeze
+before removing that flag for measurements.
 
 ```sh
-cargo build --release --bin saragossa
+set -eu
+changes=$(git status --porcelain --untracked-files=normal)
+if [ -n "$changes" ]; then
+  echo "Dirty checkout, refusing to build a benchmark binary" >&2
+  exit 2
+fi
 rev=$(git rev-parse HEAD)
-python3 -I -B bench/competitors/campaign.py run .tmp/dec-27b --models 27b-4bit \
-  --saragossa-bin target/release/saragossa --saragossa-commit "$rev" \
-  --interleave --cooldown 90 600 50 --dry-run
-python3 -I -B bench/competitors/campaign.py run .tmp/dec-qwen4 --models qwen4-35b-a3b \
-  --saragossa-bin target/release/saragossa --saragossa-commit "$rev" \
-  --interleave --cooldown 90 600 50 --dry-run
+cargo build --release --bin saragossa
+run_campaign() {
+  run_dir=$1
+  model=$2
+  shift 2
+  python3 -I -B bench/competitors/campaign.py run "$run_dir" --models "$model" \
+    --saragossa-bin target/release/saragossa --saragossa-commit "$rev" \
+    --interleave --cooldown 90 600 50 "$@"
+}
+run_campaign .tmp/dec-qwen4 qwen4-35b-a3b --dry-run
+run_campaign .tmp/dec-27b 27b-4bit --dry-run
 ```
+
+For a 27B installation limited to saragossa, llama.cpp and mlx-lm, make the
+smaller comparison explicit with `--configs sar-ar sar-mtp sar-dflash
+llama-ar llama-mtp llama-dflash mlx-ar`. The full 27B plan also requires
+Ollama, llmd, mistral.rs and the two converted mlx-vlm drafters.
 
 `qwen4-35b-a3b` uses `$MODELS/Qwen4-35B-A3B-oQ4e-mtp` (`qwen4_moe`, 40
 layers). Qwen3.8-Flash-Next (`qwen4_exp`, 48 layers) has different weights
@@ -282,11 +319,29 @@ and an incompatible MTP head.
 - `mlx-vlm-ar` and `mlx-mtp` use the same local checkpoint. The latter
   passes it again as `--draft-model` for the native MTP splitter. mlx-lm
   0.32.2 lacks the Qwen4 loader, so `mlx-ar` is unsupported.
-- `llama-ar` and `llama-mtp` look in `$AI_MODEL/Qwen4-35B-A3B-GGUF-bench/`
-  for `Qwen4-35B-A3B-Q4_0-pure.gguf` or `Qwen4-35B-A3B-Q4_0.gguf`, in that
-  order. MTP uses `--spec-type draft-mtp` with the embedded NextN block
-  when present. Otherwise it requires a separate file with the `mtp-`
-  prefix and either suffix. The harness never downloads a model.
+- `llama-ar` and `llama-mtp` use
+  `$AI_MODEL/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_0.gguf`.
+  The [pinned model card](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/blob/beca70cfdea28322e3ed11e224848936fb0ccfc6/README.md)
+  documents llama.cpp b12969 imatrix quantization at 4.57 bits per weight.
+  The file mixes 383 Q4_0, 94 Q8_0, 60 Q5_0 and 24 BF16 tensors with
+  other types. The freeze records the full histogram, the bundled NextN
+  head and both template SHA-256 values. `--chat-template-file` overrides
+  the embedded template. The harness checks the final tensor extent before
+  scheduling and verifies the file against the pinned LFS SHA-256 at freeze.
+- `llama-mtp` follows the [MTP instructions](https://huggingface.co/bartowski/Qwen4-35B-A3B-GGUF/blob/beca70cfdea28322e3ed11e224848936fb0ccfc6/README.md#mtp)
+  with `--spec-type draft-mtp` and the default depth. To compare the 27B
+  night1 setting, add `--configs llama-mtp llama-mtp-n1` in a fresh run.
+  Only the second row sets `--spec-draft-n-max 1`.
+- `mlx-dflash` checks the converted `Qwen4-35B-A3B-DFlash2-4bit` under
+  `$EXT_ENGINES/mlx-vlm/drafters/`, then the local BF16 drafter. Its target
+  dimensions and layer indices match, but mlx-vlm 0.8.5 rejects the BF16
+  drafter's causal blocks in `DFlash2Config.validate`.
+- `llama-dflash` needs a separate Qwen4 DFlash GGUF at
+  `$AI_MODEL/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf`
+  for [`--spec-type draft-dflash`](https://github.com/ggml-org/llama.cpp/blob/b13368/common/speculative.cpp#L3124-L3131)
+  and `--spec-draft-model`. The bundled NextN head serves MTP only.
+  Both DFlash rows record the exclusion reason when incompatible. The
+  harness never downloads a model.
 
 The oQ4e export ships a tiktoken vocabulary and a Python chat encoder.
 `qwen4_tokenizer.py` builds a fast tokenizer and a single-user, thinking-off
