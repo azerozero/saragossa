@@ -7,9 +7,9 @@
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 
-use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLSize};
+use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, ComputePipelineStateRef, MTLSize};
 
-use super::kernels::FlashNextKernels;
+use super::kernels::{FlashNextKernels, HcDecodeKernels};
 use super::ple::encode_rms_norm_1p;
 use super::{dispatch_1d, set_value};
 use crate::metal_backend::{
@@ -66,6 +66,89 @@ fn hc_down_ob_enabled() -> bool {
 
 /// Slices of the injection reduction (16 × 640 at width 10240).
 pub(crate) const INJECT_CHUNKS: usize = 16;
+const _: () = assert!(INJECT_CHUNKS.is_multiple_of(DOWN_CHUNKS));
+
+/// One token owns the normalized row until the very next mix consumes it.
+/// A fresh token, replay, and the MTP head always start without a pending norm.
+#[derive(Default)]
+pub(super) struct HcDecode<'a> {
+    fused: Option<&'a HcDecodeKernels>,
+    norm_ready: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts actual fused dispatches on the encoding thread, in (combine, down) order.
+    pub(super) static HC_DECODE_DISPATCHES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+impl<'a> HcDecode<'a> {
+    pub(super) fn new(kernels: &'a FlashNextKernels, resident: bool) -> Self {
+        Self {
+            fused: kernels
+                .hc_decode
+                .as_ref()
+                .filter(|_| resident && crate::runtime_flags::qwen4_hc_decode_fusion()),
+            norm_ready: false,
+        }
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(super) fn mix_stage(&self) -> &'static str {
+        if self.norm_ready {
+            "down/inject"
+        } else {
+            "norm"
+        }
+    }
+
+    /// Leave both the residual and its next normalized row in their usual
+    /// buffers. A PLE boundary must pass no next norm.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit Metal buffers and next HC site"
+    )]
+    pub(super) fn combine(
+        &mut self,
+        kernels: &FlashNextKernels,
+        encoder: &ComputeCommandEncoderRef,
+        scratch: &HcScratch,
+        dims: HcDims,
+        h: &BufferRef,
+        f: &BufferRef,
+        out: &BufferRef,
+        next_norm: Option<&BufferRef>,
+    ) {
+        debug_assert!(!self.norm_ready);
+        if let Some((fusion, norm)) = self
+            .fused
+            .zip(next_norm)
+            .filter(|_| hc_combine_norm_supported(dims))
+        {
+            encode_combine_norm(
+                &fusion.combine_norm,
+                encoder,
+                &scratch.inject,
+                &scratch.normed,
+                dims,
+                1,
+                h,
+                f,
+                out,
+                Some(norm),
+                None,
+            );
+            self.norm_ready = true;
+            #[cfg(test)]
+            HC_DECODE_DISPATCHES.with(|counts| {
+                let (combine, down) = counts.get();
+                counts.set((combine + 1, down));
+            });
+        } else {
+            encode_hc_combine(kernels, encoder, scratch, dims, h, f, out);
+        }
+    }
+}
 
 /// Dimensions of a hyper-connection.
 #[derive(Clone, Copy, Debug)]
@@ -113,7 +196,7 @@ pub(super) fn encode_mtp_add_streams(
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
 #[allow(clippy::needless_lifetimes)]
-pub(crate) fn encode_hc_mix<'encoder>(
+pub(super) fn encode_hc_mix<'encoder>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
     encoder: &'encoder ComputeCommandEncoderRef,
@@ -122,6 +205,7 @@ pub(crate) fn encode_hc_mix<'encoder>(
     dims: HcDims,
     h: &BufferRef,
     x: &BufferRef,
+    decode: &mut HcDecode<'_>,
     #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     encode_hc_mix_rows(
@@ -135,6 +219,7 @@ pub(crate) fn encode_hc_mix<'encoder>(
         &[h],
         x,
         None,
+        decode,
         #[cfg(feature = "devtools")]
         stages,
     )
@@ -156,7 +241,7 @@ pub(crate) struct UpRows<'a> {
     reason = "Metal encoding: explicit pipelines, weights, scratch and buffers"
 )]
 #[allow(clippy::needless_lifetimes)]
-pub(crate) fn encode_hc_mix_rows<'encoder>(
+pub(super) fn encode_hc_mix_rows<'encoder>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
     encoder: &'encoder ComputeCommandEncoderRef,
@@ -167,6 +252,7 @@ pub(crate) fn encode_hc_mix_rows<'encoder>(
     h: &[&BufferRef],
     x: &BufferRef,
     up_rows: Option<UpRows<'_>>,
+    decode: &mut HcDecode<'_>,
     #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     if scratches.len() != h.len() {
@@ -177,16 +263,21 @@ pub(crate) fn encode_hc_mix_rows<'encoder>(
         )));
     }
     let width = dims.width();
-    #[cfg(feature = "devtools")]
-    let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
-    for (scratch, h) in scratches.iter().zip(h) {
-        encode_rms_norm_1p(kernels, encoder, h, &weights.norm, &scratch.normed, dims);
+    let single = scratches.len() == 1;
+    let norm_ready = std::mem::take(&mut decode.norm_ready) && single;
+    if !norm_ready {
+        #[cfg(feature = "devtools")]
+        let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
+        for (scratch, h) in scratches.iter().zip(h) {
+            encode_rms_norm_1p(kernels, encoder, h, &weights.norm, &scratch.normed, dims);
+        }
+        post_dispatch_barrier(encoder);
     }
-    post_dispatch_barrier(encoder);
 
     // Down: split-K if u8 gs64 aligned (320 rows, 10240 columns: the standard
     // qmv only occupies 40 threadgroups), otherwise standard qmv.
     let mut down_chunks = 1;
+    let mut separate_inject = inject;
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
     for scratch in scratches {
@@ -208,7 +299,18 @@ pub(crate) fn encode_hc_mix_rows<'encoder>(
                 && *packed_cols % DOWN_CHUNKS == 0
                 && *packed_cols * 4 == *in_dim =>
             {
-                encoder.set_compute_pipeline_state(&kernels.qmv_u8_splitk);
+                let mut tiles = out_dim.div_ceil(8);
+                let fused = decode.fused.zip(inject).filter(|_| single);
+                if let Some((fusion, weight)) = fused {
+                    encoder.set_compute_pipeline_state(&fusion.down_inject);
+                    encoder.set_buffer(7, Some(weight), 0);
+                    encoder.set_buffer(8, Some(&scratch.inject), 0);
+                    set_value(encoder, 9, &(INJECT_CHUNKS as u32));
+                    tiles += dims.hc * (INJECT_CHUNKS / DOWN_CHUNKS);
+                    separate_inject = None;
+                } else {
+                    encoder.set_compute_pipeline_state(&kernels.qmv_u8_splitk);
+                }
                 encoder.set_buffer(0, Some(&scratch.normed), 0);
                 encoder.set_buffer(1, Some(packed), *packed_offset);
                 encoder.set_buffer(2, Some(scales), *scales_offset);
@@ -227,9 +329,16 @@ pub(crate) fn encode_hc_mix_rows<'encoder>(
                 set_value(encoder, 6, &(DOWN_CHUNKS as u32));
                 crate::metal_backend::profile_dispatch();
                 encoder.dispatch_thread_groups(
-                    MTLSize::new(DOWN_CHUNKS as u64, out_dim.div_ceil(8) as u64, 1),
+                    MTLSize::new(DOWN_CHUNKS as u64, tiles as u64, 1),
                     MTLSize::new(256, 1, 1),
                 );
+                #[cfg(test)]
+                if fused.is_some() {
+                    HC_DECODE_DISPATCHES.with(|counts| {
+                        let (combine, down) = counts.get();
+                        counts.set((combine, down + 1));
+                    });
+                }
                 DOWN_CHUNKS
             }
             _ => {
@@ -251,7 +360,7 @@ pub(crate) fn encode_hc_mix_rows<'encoder>(
     for (r, scratch) in scratches.iter().enumerate() {
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
-        if let Some(inject) = inject {
+        if let Some(inject) = separate_inject {
             // Injection: 4 rows too short for a GEMV; slices in parallel,
             // partial sums reduced in `encode_hc_combine`.
             encoder.set_compute_pipeline_state(&kernels.hc_inject_partial);
@@ -904,10 +1013,45 @@ pub(crate) fn encode_hc_combine_norm_rows(
     out: &BufferRef,
     next_norm: Option<&BufferRef>,
 ) -> Result<()> {
+    let mirror = next_norm.and_then(|_| scratch.bf16_mirror(kernels, dims, rows));
+    encode_combine_norm(
+        &kernels.fast_prefill()?.hc_combine_norm_rows,
+        encoder,
+        &scratch.inject,
+        &scratch.normed,
+        dims,
+        rows,
+        h,
+        f,
+        out,
+        next_norm,
+        mirror.map(|buffer| &**buffer),
+    );
+    Ok(())
+}
+
+/// Shared binding layout. Decode never requests the optional bf16 copy.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit Metal buffers for both row layouts"
+)]
+fn encode_combine_norm(
+    pipeline: &ComputePipelineStateRef,
+    encoder: &ComputeCommandEncoderRef,
+    inject: &BufferRef,
+    normed: &BufferRef,
+    dims: HcDims,
+    rows: usize,
+    h: &BufferRef,
+    f: &BufferRef,
+    out: &BufferRef,
+    next_norm: Option<&BufferRef>,
+    mirror: Option<&BufferRef>,
+) {
     debug_assert!(hc_combine_norm_supported(dims));
-    encoder.set_compute_pipeline_state(&kernels.fast_prefill()?.hc_combine_norm_rows);
+    encoder.set_compute_pipeline_state(pipeline);
     encoder.set_buffer(0, Some(h), 0);
-    encoder.set_buffer(1, Some(&scratch.inject), 0);
+    encoder.set_buffer(1, Some(inject), 0);
     encoder.set_buffer(2, Some(f), 0);
     encoder.set_buffer(3, Some(out), 0);
     set_value(
@@ -921,14 +1065,9 @@ pub(crate) fn encode_hc_combine_norm_rows(
         ],
     );
     encoder.set_buffer(5, Some(next_norm.unwrap_or(h)), 0);
-    encoder.set_buffer(6, Some(&scratch.normed), 0);
+    encoder.set_buffer(6, Some(normed), 0);
     set_value(encoder, 7, &dims.eps);
-    let mirror = next_norm.and_then(|_| scratch.bf16_mirror(kernels, dims, rows));
-    encoder.set_buffer(
-        8,
-        Some(mirror.map_or(&*scratch.normed, |buffer| &**buffer)),
-        0,
-    );
+    encoder.set_buffer(8, Some(mirror.unwrap_or(normed)), 0);
     set_value(encoder, 9, &u32::from(mirror.is_some()));
     crate::metal_backend::profile_dispatch();
     encoder.dispatch_thread_groups(
@@ -936,5 +1075,4 @@ pub(crate) fn encode_hc_combine_norm_rows(
         MTLSize::new(1024, 1, 1),
     );
     post_dispatch_barrier(encoder);
-    Ok(())
 }
