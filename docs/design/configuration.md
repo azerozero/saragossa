@@ -78,12 +78,22 @@ trusted proxy assign session names bound to authenticated users.
 
 The request booleans `prefix_cache` and `cache_prompt` also work in
 `extra_body`. Either can opt in when the server switch is unset. An explicit
-false disables reuse. Set `--qwen4-prefix-cache-bytes N`,
-`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES` or `serve.prefix_cache_bytes` to cap
-checkpoint storage. A request can lower the cap with `prefix_cache_bytes`.
-The default cap is 16 GiB. The smaller of `SARAGOSSA_SERVE_PREFIX_CACHE_BLOCKS`
-and `SARAGOSSA_SERVE_PREFIX_BLOCKS_PER_SESSION` also applies. Zero disables
-storage. The engine evicts the least recently used checkpoint first.
+false disables reuse.
+
+`--qwen4-prefix-cache-bytes N` sets the Qwen4 checkpoint budget. Otherwise
+Qwen4 uses the server byte cap (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES` or
+`serve.prefix_cache_bytes`), then `SARAGOSSA_RUST_PREFIX_CACHE_BYTES` if
+the server cap is unset, then 16 GiB. A request can lower that budget with
+`prefix_cache_bytes`. The checkpoint count is the smallest of
+`SARAGOSSA_SERVE_PREFIX_CACHE_BLOCKS`, `SARAGOSSA_SERVE_PREFIX_BLOCKS_PER_SESSION`
+and any explicit `SARAGOSSA_RUST_PREFIX_CACHE_CAP`. A zero byte or count
+limit disables storage. The engine evicts the least recently used checkpoint first.
+
+Both byte variables and `SARAGOSSA_RUST_PREFIX_CACHE_CAP` are parsed strictly
+at startup, even with a Qwen4 byte override. Surrounding whitespace is ignored
+and a blank value counts as unset. Each nonblank value must be a non-negative
+integer that fits in `usize`. Invalid values fail before model loading and
+appear as a failed `prefix-cache` check in `saragossa doctor`.
 
 Only complete 2,048-row chunks of AR and FAST MTP prefill are eligible.
 The final prompt token always runs through the first decode step. A 32,768-token
