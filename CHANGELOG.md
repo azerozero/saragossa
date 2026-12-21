@@ -7,6 +7,315 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/azerozero/saragossa/compare/v0.3.41...v0.4.0) - 2026-12-21
+
+### Added
+
+- *(qwen4)* [**breaking**] reuse cached hybrid prefixes across requests ([#546](https://github.com/azerozero/saragossa/pull/546))
+- *(qwen4)* --speculation dflash in run and serve ([#512](https://github.com/azerozero/saragossa/pull/512))
+- *(qwen4)* DFlash 8-row verify and resident drafter on Flash-Next ([#510](https://github.com/azerozero/saragossa/pull/510))
+- *(qwen4)* opt-in DFlash2 drafter on Flash-Next, correctness path ([#509](https://github.com/azerozero/saragossa/pull/509))
+- *(serve)* readiness, authenticated status and final SSE timings ([#508](https://github.com/azerozero/saragossa/pull/508))
+- *(cli)* explicit speculation mode, drafter and MTP sidecar ([#507](https://github.com/azerozero/saragossa/pull/507))
+- *(qwen4)* serve Qwen4 Flash-Next chat completions ([#505](https://github.com/azerozero/saragossa/pull/505))
+- *(qwen4)* run Qwen4 Flash-Next from saragossa run ([#504](https://github.com/azerozero/saragossa/pull/504))
+- *(qwen4)* Rust tiktoken tokenizer and chat encoder for Flash-Next ([#503](https://github.com/azerozero/saragossa/pull/503))
+- *(cli)* add pull and one-shot run --prompt with shared model resolution ([#499](https://github.com/azerozero/saragossa/pull/499))
+- *(cli)* exact and fast profiles, shared --profile handling, config help and print fixes ([#501](https://github.com/azerozero/saragossa/pull/501))
+- *(doctor)* model-optional machine checks, runtime defaults, --json and failing exit status ([#500](https://github.com/azerozero/saragossa/pull/500))
+- *(serve)* opt-in work-conserving auto-yield ([#475](https://github.com/azerozero/saragossa/pull/475))
+- *(flash-next)* stage-level GPU profile of the row prefill (devtools) ([#477](https://github.com/azerozero/saragossa/pull/477))
+- *(tools)* measurement watchdog and pass audit ([#474](https://github.com/azerozero/saragossa/pull/474))
+- *(qwen4)* opt-in grouped bf16 MoE for the Flash-Next row prefill ([#460](https://github.com/azerozero/saragossa/pull/460))
+- *(metal)* opt-in exact-weight NA GEMM for affine prefill matmuls ([#448](https://github.com/azerozero/saragossa/pull/448))
+- *(power)* opt-in guarded thermal mode (pauses Metal submissions) ([#439](https://github.com/azerozero/saragossa/pull/439))
+- *(olala)* opt-in affine u4/u8 quantization, load-time and converted ([#436](https://github.com/azerozero/saragossa/pull/436))
+- *(qwen4)* load Qwen4-35B-A3B MLX and document the step-1 MLX comparison ([#431](https://github.com/azerozero/saragossa/pull/431))
+- *(olala)* kernels rapides, défaut identique au bit à l'exact (verdict v3) ([#425](https://github.com/azerozero/saragossa/pull/425))
+- *(cli)* affiche la version du paquet
+- *(serve)* /v1/audio/translations et stockage des réponses /v1/responses
+- *(olala)* prefill Metal par morceaux, tolérances figées avant comparaison
+- *(olala)* branchement de saragossa run et serve sur la session résidente
+- *(olala)* session résidente, anneau KV de W+1 lignes, tolérances pré-enregistrées
+- *(olala)* blocs complets sur Metal, MoE relu² latent, tolérances pré-enregistrées
+- *(metal)* rejeu de la préparation qmv-T pour chiffrer prep et barrière
+- *(olala)* decode Metal des couches M, tolérances pré-enregistrées
+- *(mtp)* trace par tour du cycle D2 fusionné (SARAGOSSA_RUST_MTP_TOUR_TRACE)
+- *(olala)* decode Metal des couches V, tolérances pré-enregistrées
+- *(decision)* pplx-decider v1.2/v1.3, Clef-Flash et endpoints /v1/decide, /v1/systemone ([#390](https://github.com/azerozero/saragossa/pull/390))
+- *(olala)* rendu du chat template Olala sans Jinja
+- *(serve)* logprobs OpenAI et score de perplexité
+- *(vision)* encodeur ViT Qwen sur CPU f32 validé contre Transformers
+- *(tts)* response_format wav/pcm, WAV streamé et voix inconnues
+- *(stt)* entrées mp3, m4a/AAC, ogg, opus, webm et flac
+- *(serve)* voies STT et TTS dédiées, en parallèle du LLM
+- *(serve)* écoute réseau explicite avec --host, bearer obligatoire
+- *(serve)* GET /v1/realtime, boucle vocale WebSocket compatible OpenAI GA
+- *(serve)* mode silencieux --power quiet|auto régulé par la température GPU et la puissance SMC
+- *(serve)* classes de priorité temps réel et fond entre moteurs
+- *(serve)* jobs internes du moteur et annulation par tour
+- *(bench)* configurations sar-mtp3 et sar-mtp4
+- *(bench)* saragossa entrelacé et refroidissement réglable dans la campagne
+- *(olala)* loader et référence CPU f32 sans cache
+- *(serve)* part de cédage auto-yield ajustée à l'activité GPU externe
+- *(serve)* cédage automatique du GPU et rechargement épinglé de gpu_share/max_tok_s
+- *(bench)* option --cooldown entre blocs ABBA, reprise rétrocompatible
+- *(convert)* grille à zéro, importance fictive des petites colonnes et --audit-report
+- *(convert)* --imatrix (moindres carrés pondérés par E[x²]) et --bits-for
+
+### Fixed
+
+- *(olala)* reduce fused MoE decode slices in a fixed order ([#542](https://github.com/azerozero/saragossa/pull/542))
+- *(serve)* tolerate closed stderr in engine diagnostics ([#532](https://github.com/azerozero/saragossa/pull/532))
+- *(serve)* handle SIGHUP without a profile and bind sockets privately ([#530](https://github.com/azerozero/saragossa/pull/530))
+- *(ci)* restore synthetic GPU and fuzz builds ([#529](https://github.com/azerozero/saragossa/pull/529))
+- *(guarded)* wait for cool-down and answer 503 instead of failing ([#481](https://github.com/azerozero/saragossa/pull/481))
+- *(decode)* hold the GPU share when it drops mid-pipeline ([#471](https://github.com/azerozero/saragossa/pull/471))
+- *(flash-next)* tighten the stage profiler timestamp and dispatch accounting ([#480](https://github.com/azerozero/saragossa/pull/480))
+- *(serve)* gate enhance-only relay helpers on h2/webtransport ([#464](https://github.com/azerozero/saragossa/pull/464))
+- *(flags)* honor SARAGOSSA_ names for weight flags and guard raw env reads ([#455](https://github.com/azerozero/saragossa/pull/455))
+- *(power)* keep the share after a guarded pause and drop the default watts cap in guarded mode ([#453](https://github.com/azerozero/saragossa/pull/453))
+- *(metal)* skip the exact NA tests when the NA library is unavailable ([#450](https://github.com/azerozero/saragossa/pull/450))
+- *(qwen4)* bit-exact row prefill at any chunk size ([#444](https://github.com/azerozero/saragossa/pull/444))
+- *(flash-next)* refuse checkpoint on an invalidated session ([#442](https://github.com/azerozero/saragossa/pull/442))
+- *(mtp)* load unstacked MLX experts in the MoE MTP head ([#440](https://github.com/azerozero/saragossa/pull/440))
+- *(qwen4)* reject non-finite router logits in the CPU oracle ([#437](https://github.com/azerozero/saragossa/pull/437))
+- *(clippy)* use is_multiple_of in the Olala Mamba kernel encoder ([#434](https://github.com/azerozero/saragossa/pull/434))
+- *(deps)* serde_json 1.0.157 et lockfile fuzz resynchronisé ([#416](https://github.com/azerozero/saragossa/pull/416))
+- *(cli)* termine les aides doctor et bench avec succès
+- *(serve)* traduction .en en 400, store effectif et ids de réponse imprévisibles
+- *(olala)* canaux sans analysis, session saine après erreur, éviction des slots Olala
+- *(olala)* routeur et géodésique Metal correctement arrondis, mesures des blocs
+- *(serve)* place du canal realtime rendue sans passer sous zéro
+- *(serve)* oracle logprobs local passe la garde mémoire au chargement
+- *(serve)* realtime arrête un job dont la session est fermée
+- *(serve)* garde mémoire partagée par les voies audio et les décodeurs
+- *(serve)* doc du plafond de score et test logprobs réservé à devtools
+- *(serve)* plafond et garde mémoire avant le prefill de score
+- *(serve)* option d'alimentation inconnue refusée
+- *(serve)* seuils par défaut du mode silencieux calibrés à 55 °C et 30 W
+- *(bench)* profondeurs MTP 3 et 4 hors du plan par défaut, reprise de 28-27b4 documentée
+- *(serve)* Cell qualifié pour les builds sans Metal
+- *(serve)* priorité tenue sur les lots et les jobs temps réel internes
+- *(metal)* réexport de checked_buffer en double après fusion de main
+- *(serve)* une voie audio refusée fait évincer un LLM inactif
+- *(serve)* kill-switch des voies audio et purge d'inactivité suspendue
+- *(serve)* realtime, fins de job jamais perdues, clé jamais renvoyée, items GA
+- *(olala)* soustraction saturante des têtes bruit
+- *(memoire)* garder les replis per-op à froid MTP et DFlash
+- *(memoire)* budgéter le K/V réellement alloué
+- *(memoire)* erreur explicite au lieu du swap quand la mémoire manque
+- *(bench)* sorties distinctes par file et même horloge pour les lignes
+- *(metal)* report du sommeil --gpu-share effacé au changement de réglage et expiré
+- *(serve)* intervalle minimal, collecte ioreg récoltée et mode fixe sans mesure
+- *(metal)* reporter le dépassement de sommeil du rapport cyclique --gpu-share
+- *(bench)* lignes forcées hors QMM et chiffres TTS présentés comme estimation
+- *(serve)* repli, deltas par client et délai borné pour la mesure GPU auto-yield
+- *(serve)* mesure GPU externe par processus pour l'auto-yield dynamique
+- *(metal)* contrôles QMM_NA et QMM_U6 du GEMM tuilé u5/u6
+- *(convert)* empreinte de l'imatrix calculée sur les octets décodés
+- *(convert)* piles d'experts MoE en fit uniforme après la fusion de main
+- *(serve)* corrections de relecture du cédage automatique
+- *(bench)* cooldown refait à la reprise d'une campagne
+- *(decode)* replis résidents Llama/Mistral sans porte ni QK-norm
+- *(convert)* rapport d'audit contrôlé via les liens et le temporaire, révision des moindres carrés dans l'identité
+- *(convert)* importance fictive réservée aux conversions sans imatrix
+- *(convert)* --audit-report refusé dans les dossiers source et destination
+- *(test)* garde NA, noms vérifiés depuis les demandes de l'hôte
+- *(test)* garde NA, noyaux template vérifiés sous leurs host_name
+- *(metal)* rétablit le chargeur de tuile gs128 supprimé par le tuilage u5/u6
+
+### Other
+
+- use the standard NOTE: tag for documented simplifications ([#549](https://github.com/azerozero/saragossa/pull/549))
+- *(qwen4)* fuse hyper-connection decode dispatches behind a flag ([#545](https://github.com/azerozero/saragossa/pull/545))
+- *(olala)* fuse single-token Mamba-3 decode behind a flag ([#543](https://github.com/azerozero/saragossa/pull/543))
+- *(qwen4)* tile sparse prefill index scores across queries ([#544](https://github.com/azerozero/saragossa/pull/544))
+- *(olala)* default prefill to 1024 tokens per command buffer ([#541](https://github.com/azerozero/saragossa/pull/541))
+- *(qwen4)* calibrate the DFlash2 draft-width selector ([#540](https://github.com/azerozero/saragossa/pull/540))
+- *(olala)* default bf16 sessions to the Xp kernels ([#538](https://github.com/azerozero/saragossa/pull/538))
+- *(qwen4)* opt-in prefill profile for the MTP seed ([#539](https://github.com/azerozero/saragossa/pull/539))
+- *(flash-next)* pool DeltaNet and shared-MoE row roles ([#537](https://github.com/azerozero/saragossa/pull/537))
+- *(olala)* compact the resident layer graph ([#536](https://github.com/azerozero/saragossa/pull/536))
+- *(metal)* make the scan state handoff explicit ([#535](https://github.com/azerozero/saragossa/pull/535))
+- *(metal)* share Olala row RMSNorm and rotation dispatch ([#534](https://github.com/azerozero/saragossa/pull/534))
+- *(olala)* share the executor and lease scratch by lifetime ([#533](https://github.com/azerozero/saragossa/pull/533))
+- *(deps)* bump serde ([#482](https://github.com/azerozero/saragossa/pull/482))
+- *(olala)* add the v4 paired quality harness ([#525](https://github.com/azerozero/saragossa/pull/525))
+- *(olala)* qualify the f32 cache and replay v4 prefixes ([#524](https://github.com/azerozero/saragossa/pull/524))
+- *(deps)* bump the actions group with 3 updates ([#483](https://github.com/azerozero/saragossa/pull/483))
+- *(olala)* tile causal prefill attention over the resident KV ring (opt-in) ([#526](https://github.com/azerozero/saragossa/pull/526))
+- *(olala)* group bf16 prefill experts on NAX ([#523](https://github.com/azerozero/saragossa/pull/523))
+- *(olala)* tile the rank-4 Mamba-3 prefill scan (opt-in, scan ×9) ([#527](https://github.com/azerozero/saragossa/pull/527))
+- *(olala)* split single-row MoE reductions into independent levers ([#521](https://github.com/azerozero/saragossa/pull/521))
+- *(olala)* share online attention and split-K decode (opt-in) ([#520](https://github.com/azerozero/saragossa/pull/520))
+- *(olala)* opt into shared NAX projections during prefill ([#519](https://github.com/azerozero/saragossa/pull/519))
+- *(metal)* share linear routing under an explicit policy ([#518](https://github.com/azerozero/saragossa/pull/518))
+- *(olala)* split projection, scan and attention timings; projection routing golden ([#517](https://github.com/azerozero/saragossa/pull/517))
+- *(olala)* skip grouping sparse bf16 prefill experts ([#516](https://github.com/azerozero/saragossa/pull/516))
+- *(qwen4)* batch state-only MTP seed rows during prefill ([#515](https://github.com/azerozero/saragossa/pull/515))
+- *(qwen4)* seed only persistent MTP state inside prefill chunks ([#514](https://github.com/azerozero/saragossa/pull/514))
+- *(qwen4)* explain FAST DFlash tap drift through grouped MoE ([#513](https://github.com/azerozero/saragossa/pull/513))
+- *(qwen4)* adaptive DFlash verification width (+26%) ([#511](https://github.com/azerozero/saragossa/pull/511))
+- *(qwen4)* pin the u8 tile family off in the MoE fallback oracle ([#506](https://github.com/azerozero/saragossa/pull/506))
+- *(qwen4)* make FAST prefill the default (criterion v4 pass, card 46) ([#502](https://github.com/azerozero/saragossa/pull/502))
+- *(qwen4)* bit-identical decode MoE, +6.9 % AR decode (card 43) ([#498](https://github.com/azerozero/saragossa/pull/498))
+- *(qwen4)* per-block GPU profile of decode and N-row verification (card 41) ([#496](https://github.com/azerozero/saragossa/pull/496))
+- raise the synthetic GPU job timeout to 90 minutes ([#497](https://github.com/azerozero/saragossa/pull/497))
+- *(qwen4)* unrolled FAST u8 GEMM and GQA-staged QSA pass 1 (cards 39, 40) ([#495](https://github.com/azerozero/saragossa/pull/495))
+- *(qwen4)* bf16 mirror of the HC norm output on FAST prefill (card 38) ([#494](https://github.com/azerozero/saragossa/pull/494))
+- *(qwen4)* u8 bf16 GEMM family for FAST row prefill: narrow split-K, tiled shared expert, vector loader (card 37) ([#493](https://github.com/azerozero/saragossa/pull/493))
+- *(qwen4)* default FAST row prefill to 2048 rows ([#492](https://github.com/azerozero/saragossa/pull/492))
+- *(qwen4)* FAST prefill router through the shared GEMM, MoE profile substages (card 33) ([#491](https://github.com/azerozero/saragossa/pull/491))
+- *(qwen4)* batch PLE and fuse HC combine with the next norm on FAST prefill (card 30) ([#490](https://github.com/azerozero/saragossa/pull/490))
+- *(qwen4)* FAST row prefill on the MTP path with a chunked state-only seed (card 31) ([#488](https://github.com/azerozero/saragossa/pull/488))
+- *(qwen4)* route FAST prefill HC down/up through a shared linear-by-quant GEMM (card 27) ([#489](https://github.com/azerozero/saragossa/pull/489))
+- *(qwen4)* vectorized u8 weight loader in the tiled coop GEMM (card 25) ([#487](https://github.com/azerozero/saragossa/pull/487))
+- *(qwen4)* batch MTP rebuild steps, x1.04 MTP decode (card 24) ([#486](https://github.com/azerozero/saragossa/pull/486))
+- *(qwen4)* parallel exact decode top-k, x1.058 decode at 115k (card 21) ([#485](https://github.com/azerozero/saragossa/pull/485))
+- *(qwen4)* opt-in fast non-exact row prefill, x1.6 at 4k ([#484](https://github.com/azerozero/saragossa/pull/484))
+- *(prefill)* make --gpu-share hold during prefill ([#479](https://github.com/azerozero/saragossa/pull/479))
+- *(qwen4)* batched MTP verify on the row trunk, qwen4-greedy --mtp-depth ([#478](https://github.com/azerozero/saragossa/pull/478))
+- *(qwen4)* HC Down with four output rows per simdgroup ([#476](https://github.com/azerozero/saragossa/pull/476))
+- *(moe)* run two slots of one expert per routed gather threadgroup ([#473](https://github.com/azerozero/saragossa/pull/473))
+- *(qwen4)* Steel f32 attention for the dense QSA rows by default ([#472](https://github.com/azerozero/saragossa/pull/472))
+- translate French in decode_resident, qwen4_exp and flash_next ([#469](https://github.com/azerozero/saragossa/pull/469))
+- *(na)* run the exact NA GEMM with 16-row simdgroups ([#470](https://github.com/azerozero/saragossa/pull/470))
+- *(rows)* dispatch flash attention rows in whole runs ([#467](https://github.com/azerozero/saragossa/pull/467))
+- translate remaining French in top-level modules and docs ([#466](https://github.com/azerozero/saragossa/pull/466))
+- *(qwen4)* opt-in Steel f32 attention for the dense QSA rows ([#465](https://github.com/azerozero/saragossa/pull/465))
+- translate remaining French comments and messages to English ([#463](https://github.com/azerozero/saragossa/pull/463))
+- *(moe)* visit the routed u4 gather slots by expert in prefill chunks ([#462](https://github.com/azerozero/saragossa/pull/462))
+- *(qmm)* resolve the skinny GEMM settings in one SkinnyPolicy ([#461](https://github.com/azerozero/saragossa/pull/461))
+- *(flags)* merge per-family twin flags and read env only in runtime_flags ([#456](https://github.com/azerozero/saragossa/pull/456))
+- *(qwen4)* prefetch the n-gram table in the background at load ([#458](https://github.com/azerozero/saragossa/pull/458))
+- *(qwen4)* 1024-row default chunk for the Flash-Next row prefill ([#459](https://github.com/azerozero/saragossa/pull/459))
+- *(qmm)* route u4 verify batches of 5-6 rows to the exact qmv-T by default ([#457](https://github.com/azerozero/saragossa/pull/457))
+- *(perf)* record the C3b reruns of the fixed guarded controller ([#454](https://github.com/azerozero/saragossa/pull/454))
+- *(perf)* correct the guarded thermal cost analysis and C4 caveats ([#452](https://github.com/azerozero/saragossa/pull/452))
+- *(qwen4)* exact NA GEMM by default in the Flash-Next row prefill ([#451](https://github.com/azerozero/saragossa/pull/451))
+- *(qwen4)* batched QSA core over the prefill rows, indexed attention without gather ([#449](https://github.com/azerozero/saragossa/pull/449))
+- *(qwen4)* stage the next prefill chunk on the host while the GPU runs ([#447](https://github.com/azerozero/saragossa/pull/447))
+- *(qwen4)* one dispatch per hyper-connection phase over prefill rows ([#446](https://github.com/azerozero/saragossa/pull/446))
+- *(qwen4)* batched DeltaNet rows for the Flash-Next l2/sigmoid variant ([#445](https://github.com/azerozero/saragossa/pull/445))
+- *(perf)* measured cost of the guarded thermal mode ([#443](https://github.com/azerozero/saragossa/pull/443))
+- *(perf)* record the five-row verify campaign, arm B not adopted ([#441](https://github.com/azerozero/saragossa/pull/441))
+- *(qwen4)* bit-identical row prefill for the Flash-Next trunk ([#438](https://github.com/azerozero/saragossa/pull/438))
+- *(serve)* traduit src/serve en anglais ([#435](https://github.com/azerozero/saragossa/pull/435))
+- *(devtools)* traduit src/devtools en anglais ([#433](https://github.com/azerozero/saragossa/pull/433))
+- *(whisper)* traduit src/whisper en anglais ([#432](https://github.com/azerozero/saragossa/pull/432))
+- *(config)* traduit src/config en anglais ([#426](https://github.com/azerozero/saragossa/pull/426))
+- *(denoise)* traduit src/denoise en anglais ([#428](https://github.com/azerozero/saragossa/pull/428))
+- *(tts)* traduit src/tts* en anglais ([#430](https://github.com/azerozero/saragossa/pull/430))
+- *(decision)* traduit src/decision en anglais ([#427](https://github.com/azerozero/saragossa/pull/427))
+- *(embedder)* traduit src/text_embedder en anglais ([#429](https://github.com/azerozero/saragossa/pull/429))
+- *(msrv)* passe la MSRV à Rust 1.88 ([#421](https://github.com/azerozero/saragossa/pull/421))
+- traduit la racine, .github et la config en anglais (2/3) ([#423](https://github.com/azerozero/saragossa/pull/423))
+- traduit tools/ et bench/ en anglais (3/3) ([#424](https://github.com/azerozero/saragossa/pull/424))
+- *(mtp)* découpe l'orchestration de génération MTP en modules ([#420](https://github.com/azerozero/saragossa/pull/420))
+- traduit docs/ en anglais (1/3) ([#422](https://github.com/azerozero/saragossa/pull/422))
+- *(deps)* bump the actions group with 2 updates ([#419](https://github.com/azerozero/saragossa/pull/419))
+- *(deps)* regroupe les mises à jour Dependabot ([#417](https://github.com/azerozero/saragossa/pull/417))
+- *(cli)* illustre doctor et bench sur un modèle local
+- Merge remote-tracking branch 'origin/main' into feat/serve-translations-responses
+- *(readme)* date des mesures STT/TTS sans inférence
+- *(readme)* précise que la requête du démarrage rapide part d'un autre terminal
+- *(quant)* signale que kl_mlx.py n'est pas dans le dépôt
+- relie les pages orphelines à leur sujet
+- *(readme)* aligne endpoints, features et serve sur le code
+- *(config)* décrit les profils TOML implémentés
+- *(olala)* mesures du prefill par morceaux
+- *(olala)* lien de doc des blocs Metal
+- Merge remote-tracking branch 'origin/main' into feat/olala-metal-moe
+- Merge pull request #394 from azerozero/perf/profil-tour-mtp
+- Merge remote-tracking branch 'origin/main' into perf/profil-tour-mtp
+- *(decoder)* drapeau de trace de tour MTP centralisé dans runtime_flags
+- *(olala)* mesures des couches M Metal contre la référence CPU
+- Merge remote-tracking branch 'origin/main' into feat/olala-metal-v
+- *(olala)* mesures des couches V Metal contre la référence CPU
+- Merge pull request #391 from azerozero/feat/olala-decode-cpu
+- *(olala)* mesures du decode avec cache, seuils arrondis réfutés
+- *(olala)* tolérances du decode avec cache pré-enregistrées
+- Merge remote-tracking branch 'origin/main' into fix/serve-dette-audit
+- *(serve)* table des routes moteur résolue une fois dans un enum Route
+- Merge pull request #388 from azerozero/feat/serve-logprobs
+- *(serve)* repli de Reply, évictions des voies, read_loop et 503 sous moteur occupé
+- *(serve)* prefill distinct par chemin dans l'oracle logprobs local
+- Merge origin/main dans feat/serve-mode-silencieux
+- Merge pull request #385 from azerozero/feat/serve-priorites
+- Merge remote-tracking branch 'origin/main' into bench/campagne-27b4-28nov
+- *(bench)* campagne 27B 4 bits entrelacée et identité greedy dans le README des données
+- *(bench)* données brutes de la campagne 27B 4 bits du 28-29 novembre
+- Merge remote-tracking branch 'origin/main' into feat/serve-priorites
+- *(perf)* mesure des classes de priorité temps réel et fond
+- Merge origin/main dans feat/serve-realtime : voies audio et jobs internes
+- Merge pull request #384 from azerozero/feat/serve-standard
+- Merge pull request #383 from azerozero/feat/vision-vit-cpu
+- Merge pull request #382 from azerozero/refactor/gpu-hors-backend
+- *(serve)* nonce RFC 6455 autorisé par gitleaks, trame bornée dans le client realtime
+- Merge remote-tracking branch 'origin/main' into feat/vision-vit-cpu
+- *(vision)* linspace reproduit en Rust, phrase mise à jour
+- Merge remote-tracking branch 'origin/main' into feat/serve-standard
+- Merge remote-tracking branch 'origin/main' into refactor/gpu-hors-backend
+- Merge remote-tracking branch 'origin/main' into feat/olala-ref-cpu
+- Merge remote-tracking branch 'origin/main' into feat/serve-realtime
+- *(olala)* révision documentée des seuils N2 et bascules bf16 des couches V
+- *(serve)* sonde SMC manuelle du mode silencieux
+- Merge remote-tracking branch 'origin/main' into feat/serve-priorites
+- alias cfg gpu_metal sur la branche
+- Merge remote-tracking branch 'origin/main' into perf/tts-cp-dispatches
+- *(vision)* seuil figé de l'encodeur ViT CPU avant comparaison
+- *(metal)* compilation et allocations hors backend via ses helpers
+- Merge remote-tracking branch 'origin/main' into fix/memoire-erreur-propre
+- alias cfg gpu_metal sur la branche
+- Merge remote-tracking branch 'origin/main' into perf/tts-cp-dispatches
+- Merge remote-tracking branch 'origin/main' into feat/olala-ref-cpu
+- alias cfg gpu_metal sur la branche
+- alias cfg gpu_metal sur la branche
+- *(tts)* q, k, v en un dispatch et biais de projection dans le qmv de la trame CP
+- Merge remote-tracking branch 'origin/main' into refactor/cfg-gpu-metal
+- Merge pull request #372 from azerozero/perf/mtp-bonus-greedy
+- alias cfg gpu_metal pour le chemin Metal
+- *(decoder)* ligne bonus MTP et skinny à 5 lignes
+- *(metal)* statut des buffers vérifié et borne Amdahl non mesurée retirée
+- *(metal)* bench TTS en lignes contre R passes sur R files concurrentes
+- Merge pull request #373 from azerozero/feat/auto-yield-dynamique
+- *(serve)* test du collecteur ioreg limité à Unix
+- Merge pull request #375 from azerozero/fix/gpu-share-cadence
+- *(perf)* ablation du serve vocal à N=6 et réglages faciles mesurés
+- *(metal)* bench T(R) des matmuls u6 du TTS en lignes
+- *(bench)* la cellule 16k n'exerçait pas le KV bf16
+- *(mtp)* vérifier la ligne bonus en greedy hors cycle fusionné
+- *(convert)* E[x²] en code dans la rustdoc de l'audit
+- Merge remote-tracking branch 'origin/main' into feat/convert-audit
+- Merge pull request #370 from azerozero/feat/convert-imatrix
+- *(convert)* E[x²] en code dans la rustdoc
+- *(quant)* KL Mistral avec imatrix à remesurer sur le code final
+- Merge branch 'feat/convert-imatrix' into feat/convert-audit
+- *(perf)* corrections de relecture des recettes convert
+- Merge remote-tracking branch 'origin/main' into feat/convert-imatrix
+- *(perf)* campagne des recettes convert, imatrix reste une option
+- Merge remote-tracking branch 'origin/main' into perf/u3-prefill-ecart
+- Merge pull request #369 from azerozero/feat/serve-gpu-share-auto
+- *(pages)* publication après une CI Rust verte sur main uniquement
+- *(pages)* publier la rustdoc sur GitHub Pages
+- Merge pull request #366 from azerozero/release-plz-2026-11-25T11-16-55Z
+- Merge pull request #364 from azerozero/perf/llama-resident
+- *(decode)* repli lookup sous la feature devtools
+- *(decode)* oracle llama3 sur le pas résident complet
+- *(decode)* réduction RMS sautée pour la RoPE seule
+- Merge remote-tracking branch 'origin/main' into perf/llama-resident
+- *(quant)* limites de l'importance fictive et ablation Mistral
+- *(convert)* grille à zéro retenue et zéro exact restitué, candidat exact en u8
+- Merge remote-tracking branch 'origin/main' into perf/llama-resident
+- *(metal)* qmm u6 scalaire sans le GEMM NA tuilé u6
+- Merge remote-tracking branch 'origin/main' into perf/llama-resident
+- *(metal)* GEMM de prefill tuilé u5/u6, chemin résident compris
+- fusionne feat/llama-mistral (correctifs de #339)
+- *(decode)* norme Q/K optionnelle au lieu d'un poids marqueur
+- *(decode)* decode résident pour Llama et Mistral sans QK-norm
+- *(quant)* options --imatrix et --bits-for, contrôle de disjonction du corpus
+
 ## [0.3.41](https://github.com/azerozero/saragossa/compare/v0.3.40...v0.3.41) - 2026-11-25
 
 ### Added
