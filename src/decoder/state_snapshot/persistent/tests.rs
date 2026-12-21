@@ -425,8 +425,14 @@ fn enabled_store_refuses_a_link_above_the_entry() {
     let alias = root.join("alias");
     std::os::unix::fs::symlink(root, &alias).unwrap();
     let linked = alias.join("entry");
-    assert!(storage::open_entry_file(&linked, name, storage::Access::Read).is_err());
-    assert!(write_file(&linked, Path::new("new"), b"x").is_err());
+    assert!(matches!(
+        storage::open_entry_file(&linked, name, storage::Access::Read),
+        Err(InferError::Config(_))
+    ));
+    assert!(matches!(
+        write_file(&linked, Path::new("new"), b"x"),
+        Err(InferError::Config(_))
+    ));
     assert!(!entry.join("new").exists());
 }
 
