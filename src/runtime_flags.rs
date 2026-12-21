@@ -62,6 +62,23 @@ pub(crate) fn qwen4_dec_router_wide() -> bool {
     qwen4_dec_flag(2, "SARAGOSSA_QWEN4_DEC_ROUTER_WIDE", &ENABLED, true)
 }
 
+/// Two dispatches per eligible single-token HC site, independent of the
+/// earlier combine/norm and down/injection switch.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_boundary() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_HC_BOUNDARY_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_HC_BOUNDARY", false))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_hc_boundary<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_HC_BOUNDARY_TEST_OVERRIDE, enabled, run)
+}
+
 /// Fuse hyper-connections only on resident, single-token trunk steps.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_decode_fusion() -> bool {
@@ -1695,6 +1712,7 @@ thread_local! {
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_BATCH_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_HC_BOUNDARY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static ROPE_APPEND_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

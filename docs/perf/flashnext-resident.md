@@ -217,6 +217,28 @@ named by `SARAGOSSA_QWEN4_DIAG_IDS`. With 40 layers and one interior PLE
 boundary, the expected savings are 79 norms and 80 injections per token.
 The profile charges each fused norm to the preceding combine.
 
+### Two-dispatch HC boundaries
+
+Set `SARAGOSSA_QWEN4_HC_BOUNDARY=1` before opening the session. This
+independent opt-in takes precedence for resident single-token sites with
+four streams, (hidden, rank) of (2048, 256) or (2560, 320), u8 gs64
+projections and the align64 up kernel. Other sites follow the existing
+settings. Leave both HC switches off for the separate-dispatch oracle.
+
+Each down group reconstructs one stream's residual and RMS reduction
+locally, then projects half the stream. One group per half writes the
+residual and normalized row. The second grid reduces down partials in
+order, applies SiLU, projects and mixes four streams per column. Separate
+tiles in that grid can now overwrite the previous injection. The design
+trades repeated RMS and SiLU work for fewer dependent launches.
+
+With 40 layers and one interior PLE, 81 mixes including the final mixer
+take 162 dispatches. One extra combine materializes the input to PLE.
+The profile charges the final down projection to the trunk, giving 162
+trunk dispatches and one final mixer dispatch. This excludes optional
+captures. The ignored `hc_boundary_` tests check intermediate bits, site
+counts and rollback against the separate kernels.
+
 ### Profile per block
 
 `profile_resident_decode_after_1k_context` (devtools):
