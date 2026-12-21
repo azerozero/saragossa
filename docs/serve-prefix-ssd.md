@@ -38,7 +38,8 @@ saragossa serve --model qwen="$MODEL" --engines 2 \
 The name is 1–128 ASCII letters, digits, dots, underscores or hyphens.
 Sharing requires an explicit SSD opt-in. The server binds the namespace to
 its single accepted bearer for TCP, or to the private socket path for Unix.
-Changing the bearer or namespace gives a cold cache. Sessions cannot choose
+Unix sockets keep their path-based scope even when an API key is configured.
+Changing the TCP bearer or namespace gives a cold cache. Sessions cannot choose
 the namespace or boundary. The operator must use separate servers and
 credentials or private sockets for untrusted tenants. A proxy that maps
 multiple tenants to one bearer cannot provide this isolation. Anyone in

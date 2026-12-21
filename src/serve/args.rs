@@ -526,8 +526,8 @@ fn default_ssd_directory(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Se
     Ok(root.join("saragossa/prefix-ssd"))
 }
 
-// TCP has exactly one accepted bearer. A private Unix socket is a separate
-// trust domain. No client-supplied session, user or header selects a tenant.
+// Only TCP passes its accepted bearer. Unix servers use the private socket
+// path even when an API key is configured. Clients cannot select the tenant.
 fn ssd_namespace(name: &str, bearer: Option<&str>, socket: &Path) -> ServeResult<[u8; 32]> {
     use sha2::{Digest, Sha256};
     if name.is_empty()
@@ -1428,15 +1428,15 @@ mod ssd_tests {
             ssd_namespace("team", None, socket).unwrap(),
             ssd_namespace("team", None, Path::new("/other")).unwrap()
         );
-        let parse = |key| {
+        let parse = |transport, address, key| {
             ServeArgs::parse(
                 [
                     "--prefix-cache-ssd-dir",
                     "/cache",
                     "--prefix-cache-ssd-share",
                     "team",
-                    "--port",
-                    "8301",
+                    transport,
+                    address,
                     "--api-key",
                     key,
                 ]
@@ -1445,8 +1445,12 @@ mod ssd_tests {
             .unwrap()
             .prefix_ssd_namespace
         };
-        assert_eq!(parse("one"), Some(key));
-        assert_ne!(parse("one"), parse("two"));
+        assert_eq!(parse("--port", "8301", "one"), Some(key));
+        assert_ne!(parse("--port", "8301", "two"), Some(key));
+        assert_eq!(
+            parse("--socket", "/server", "one"),
+            Some(ssd_namespace("team", None, socket).unwrap())
+        );
         for invalid in ["", " ", "../cache", &"x".repeat(129)] {
             assert!(ssd_namespace(invalid, None, socket).is_err());
         }
