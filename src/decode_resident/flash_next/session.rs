@@ -23,8 +23,8 @@ use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
     checked_buffer, commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer,
-    EncoderEndGuard, LinearAttentionMetalState, LinearAttentionStepSpec, LinearAttnResidentDims,
-    MetalExecutor, ScratchPool,
+    write_f32_buffer_at, EncoderEndGuard, LinearAttentionMetalState, LinearAttentionStepSpec,
+    LinearAttnResidentDims, MetalExecutor, ScratchPool,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
@@ -296,6 +296,8 @@ pub(crate) struct FlashNextSession {
     dflash_taps: Option<DFlashTapCapture>,
     /// Keep one high-water mark per row role across chunks and session resets.
     prefill_scratch: ScratchPool,
+    /// One idle trunk workspace. A prefill owns it until the last consumer finishes.
+    prefill_buffers: Option<Box<prefill::RowBuffers>>,
     hc_scratch: HcScratch,
     ple_scratch: PleScratch,
     qsa_scratch: QsaScratch,
@@ -681,6 +683,7 @@ impl FlashNextSession {
             capture: zeros(&executor, c.layer_kinds.len() * width),
             dflash_taps: None,
             prefill_scratch: ScratchPool::default(),
+            prefill_buffers: None,
             hc_scratch: HcScratch {
                 normed: zeros(&executor, width),
                 low: zeros(&executor, c.hc_lowrank),
@@ -2002,6 +2005,8 @@ impl FlashNextSession {
             return Ok(());
         }
         let tap_bytes = ((VERIFY_ROWS + 1) * layers.len() * self.ckpt.config.hidden * 4) as u64;
+        // The row capture width is part of the prefill layout.
+        self.prefill_buffers = None;
         // The MTP estimate also includes its head state, so this bounds the
         // verifier allocation even for an AR-only target with no MTP loaded.
         let verify_bytes = if self.verify.is_none() {
@@ -2073,18 +2078,16 @@ impl FlashNextSession {
                 .collect();
             crate::metal_backend::write_u32_buffer(output, &indices)
         } else {
-            let mut streams = Vec::with_capacity(tokens.len() * c.hc_width());
-            for &token in tokens {
-                let row = self.ckpt.affine_rows(
-                    &Qwen4ExpCheckpoint::trunk("embed_tokens"),
-                    None,
-                    token..token + 1,
-                )?;
-                for _ in 0..c.hc_count {
-                    streams.extend_from_slice(row.data());
+            // Write directly into the idle shared slot. A second host copy
+            // of 2048 × 8192 f32 streams would allocate 64 MiB per pass.
+            let table = Qwen4ExpCheckpoint::trunk("embed_tokens");
+            for (r, &token) in tokens.iter().enumerate() {
+                let row = self.ckpt.affine_rows(&table, None, token..token + 1)?;
+                for stream in 0..c.hc_count {
+                    write_f32_buffer_at(output, (r * c.hc_count + stream) * c.hidden, row.data())?;
                 }
             }
-            write_f32_buffer(output, &streams)
+            Ok(())
         }
     }
 

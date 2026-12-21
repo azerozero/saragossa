@@ -35,6 +35,9 @@ impl FlashNextSession {
         {
             return Ok(false);
         }
+        // QSA score stride depends on capacity. Release the old workspace
+        // before asking the guard to admit the replacement KV storage.
+        self.prefill_buffers = None;
         let c = &self.ckpt.config;
         // A whole fresh session is a conservative upper bound for replacing
         // just the capacity-dependent buffers. Fall back to cold open on pressure.

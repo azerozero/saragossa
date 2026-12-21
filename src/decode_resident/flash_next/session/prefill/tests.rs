@@ -138,9 +138,31 @@ fn qwen4_prefill_scratch_reuse_matches_cold_rows_bitwise() -> Result<()> {
             assert_eq!(session.guarded_chunk_rows, 40);
             let grown = session.prefill_scratch.allocations();
             assert!(grown > initial);
+            let cached = session
+                .prefill_buffers
+                .as_ref()
+                .expect("invariant: completed prefill");
+            assert_eq!(cached.allocated_bytes(), session.prefill_buffer_bytes(40));
+            assert_eq!(cached.ple_bytes[0].len(), if fast { 0 } else { 40 });
+            let retained = cached.h[0].clone();
+            let warm_bytes = session.row_prefill_bytes(32, prompt.len())?;
+            let cached = session.prefill_buffers.take();
+            assert_eq!(
+                session.row_prefill_bytes(32, prompt.len())?,
+                warm_bytes + session.prefill_buffer_bytes(32),
+            );
+            session.prefill_buffers = cached;
             for (rows, cold) in [(32, ragged), (prompt.len(), single)] {
                 let warm = run(&mut session, rows)?;
                 assert_eq!(session.prefill_scratch.allocations(), grown);
+                let buffers = session
+                    .prefill_buffers
+                    .as_ref()
+                    .expect("invariant: warm prefill");
+                assert_eq!(
+                    crate::metal_backend::allocation_identity(&buffers.h[0]),
+                    crate::metal_backend::allocation_identity(&retained),
+                );
                 assert!(
                     cold.0 == warm.0,
                     "prefill state differs, fast={fast}, rows={rows}"
@@ -362,6 +384,7 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
             .prefill_with_rows(&tokens, ROWS)
             .expect_err("the one-token tail must use replay");
         assert!(error.to_string().contains("n-gram read failure (injected)"));
+        assert!(session.prefill_buffers.is_none());
         assert!(!session.fail_next_ngram_read);
         assert_eq!(session.position, warmup.len() + prefix.len());
         assert_eq!(session.ple_state.step, session.position);

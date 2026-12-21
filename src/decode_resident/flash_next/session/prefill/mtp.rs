@@ -46,10 +46,20 @@ impl FlashNextSession {
             return Err(InferError::Shape("invalid MTP seed chunk".into()));
         }
         let rows = count - 1;
-        let indices = zeros(&self.executor, count);
+        // The completed trunk no longer reads Q|gate or gated attention.
+        // Seed projects only K, V and the index key, leaving both free through
+        // the final row copy. Replay and prefix restore have no row workspace.
+        let reuse = |slot: usize, words: usize| {
+            spare
+                .map(|(buffers, _)| &buffers.qsa[slot])
+                .filter(|b| b.length() as usize / bytes >= words)
+                .cloned()
+                .unwrap_or_else(|| zeros(&self.executor, words))
+        };
+        let indices = reuse(4, count);
         let ids: Vec<_> = tokens.iter().map(|&id| id as u32).collect();
         write_u32_buffer(&indices, &ids)?;
-        let embeddings = zeros(&self.executor, count * hidden);
+        let embeddings = reuse(0, count * hidden);
         self.submit_mtp_history(base, profile, |session, encoders| {
             let encoder = encoders.at(Brick::Hc)?;
             session.gather_seed_embeddings(encoder, &indices, &embeddings, count)?;

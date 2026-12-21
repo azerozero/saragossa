@@ -118,8 +118,9 @@ pub(super) fn prefill_rows() -> usize {
     })
 }
 
-/// Row trunk storage: temporary for prefill, resident for verification.
+/// Row trunk storage. Prefill and verification own separate allocations.
 pub(super) struct RowBuffers {
+    rows: usize,
     /// Packed DFlash attention HC inputs; shared with VerifyBuffers for verification.
     pub(super) dflash_taps: Option<Buffer>,
     /// Ping-pong hc residuals `[rows, width]`.
@@ -155,7 +156,7 @@ pub(super) struct RowBuffers {
 // buffers included. Derive it from the executor if another model needs more.
 pub(super) const EXECUTOR_ROW_BYTES: u64 = 1 << 20;
 
-/// Row storage shared by prefill's temporary budget and verify's resident
+/// Row storage shared by prefill's workspace budget and verify's resident
 /// budget; PLE input bytes may include more than one embedding table.
 pub(super) fn row_buffers_bytes(
     c: &Qwen4ExpConfig,
@@ -194,8 +195,12 @@ pub(super) fn row_buffers_bytes(
         + QsaRowsScratch::bytes(rows, dims, idx, capacity)
 }
 
-#[cfg(test)]
 impl RowBuffers {
+    fn fits(&self, rows: usize) -> bool {
+        self.rows >= rows && self.ple.is_some() == fast_prefill_projections(rows, false)
+    }
+
+    #[cfg(test)]
     pub(super) fn allocated_bytes(&self) -> u64 {
         self.h
             .iter()
@@ -229,28 +234,35 @@ impl RowBuffers {
 }
 
 impl FlashNextSession {
-    /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
-    /// [`EXECUTOR_ROW_BYTES`] per row, plus fast-path scratch missing from the cache.
-    fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> Result<u64> {
-        let mut base = row_buffers_bytes(
+    /// FAST stages PLE directly into its contiguous pair of input buffers.
+    fn prefill_buffer_bytes(&self, rows: usize) -> u64 {
+        let fast = fast_prefill_projections(rows, false);
+        let ple_bytes = self.ple_state.bytes.length();
+        let base = row_buffers_bytes(
             &self.ckpt.config,
             self.capacity,
             rows,
-            self.ple_state.bytes.length(),
-        ) + rows as u64 * EXECUTOR_ROW_BYTES
-            + self.dflash_taps.as_ref().map_or(0, |taps| {
-                (rows * taps.layers.len() * self.ckpt.config.hidden * 4) as u64
-            });
-        if rows < 2 || !crate::runtime_flags::qwen4_prefill_fast() {
+            if fast { 0 } else { ple_bytes },
+        ) + self.dflash_taps.as_ref().map_or(0, |taps| {
+            (rows * taps.layers.len() * self.ckpt.config.hidden * 4) as u64
+        });
+        if !fast {
+            return base;
+        }
+        base + hc_bf16_mirror_bytes(self.hc_dims, rows)
+            + PleRowsScratch::bytes(rows, self.hc_dims, self.weights.ple.ple_dim, ple_bytes)
+    }
+
+    /// The process footprint already includes a retained workspace. Keep
+    /// the conservative executor budget even when its own pool is warm.
+    fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> Result<u64> {
+        let mut base = rows as u64 * EXECUTOR_ROW_BYTES;
+        if !self.prefill_buffers.as_ref().is_some_and(|b| b.fits(rows)) {
+            base = base.saturating_add(self.prefill_buffer_bytes(rows));
+        }
+        if !fast_prefill_projections(rows, false) {
             return Ok(base);
         }
-        base = base.saturating_add(hc_bf16_mirror_bytes(self.hc_dims, rows));
-        base = base.saturating_add(PleRowsScratch::bytes(
-            rows,
-            self.hc_dims,
-            self.weights.ple.ple_dim,
-            self.ple_state.bytes.length(),
-        ));
         // The extra FAST matmul and grouping buffers still use exact cache
         // keys. Budget both lengths here. A one-row tail goes through replay.
         let mut scratch = std::collections::HashSet::new();
@@ -354,6 +366,9 @@ impl FlashNextSession {
         extra_bytes: impl Fn(usize) -> u64,
     ) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
+        if rows > 1 {
+            self.prefill_buffers.take_if(|b| !b.fits(rows));
+        }
         loop {
             // NOTE: Each eviction repeats the scratch estimate for the same
             // row count. Cache it per size if guard retries show up in profiles.
@@ -363,6 +378,7 @@ impl FlashNextSession {
             // Release optional checkpoints before changing the cold shape.
             match guard.check_allocation(bytes) {
                 Ok(()) => return Ok(rows),
+                Err(_) if self.prefill_buffers.take().is_some() => continue,
                 Err(_) if self.evict_prefix().is_some() => continue,
                 Err(_) if rows > 16 => rows /= 2,
                 Err(error) => return Err(InferError::MemoryGuard(error)),
@@ -372,9 +388,13 @@ impl FlashNextSession {
 
     /// Row buffers for a prefill of `rows`-row chunks: under FAST, also the
     /// prepared FAST pipelines and the PLE row scratch the chunk loop reads.
-    pub(super) fn prefill_row_buffers(&mut self, rows: usize) -> Result<RowBuffers> {
-        let mut buffers = self.row_buffers(rows);
-        if rows >= 2 && crate::runtime_flags::qwen4_prefill_fast() {
+    fn prefill_row_buffers(&mut self, rows: usize) -> Result<Box<RowBuffers>> {
+        if let Some(buffers) = self.prefill_buffers.take().filter(|b| b.fits(rows)) {
+            return Ok(buffers);
+        }
+        let fast = fast_prefill_projections(rows, false);
+        let mut buffers = Box::new(self.allocate_row_buffers(rows, fast));
+        if fast {
             self.kernels.prepare_fast_prefill(self.executor.device())?;
             let mirror_bytes = hc_bf16_mirror_bytes(self.hc_dims, rows);
             if mirror_bytes > 0 {
@@ -396,10 +416,16 @@ impl FlashNextSession {
     }
 
     pub(super) fn row_buffers(&self, rows: usize) -> RowBuffers {
+        self.allocate_row_buffers(rows, false)
+    }
+
+    fn allocate_row_buffers(&self, rows: usize, fast: bool) -> RowBuffers {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
         let ple_len = self.ple_state.bytes.length();
+        let scalar_rows = if fast { 0 } else { rows };
         RowBuffers {
+            rows,
             dflash_taps: self
                 .dflash_taps
                 .as_ref()
@@ -421,7 +447,7 @@ impl FlashNextSession {
                 zeros(&self.executor, rows * width),
             ],
             ple_bytes: [(); 2].map(|()| {
-                (0..rows)
+                (0..scalar_rows)
                     .map(|_| {
                         self.executor
                             .device()
@@ -671,18 +697,25 @@ impl FlashNextSession {
         // Guard the full cold shape first. A smaller guarded chunk can select
         // different kernels, even when it divides a checkpoint exactly.
         let reused = self.rewind_prefix(tokens, rows, mtp_prompt)?;
-        if reused > 0 && reused == tokens.len() {
+        if reused == tokens.len() {
+            return Ok(());
+        }
+        if tokens.len() - reused == 1 {
+            self.replay_profiled(tokens[reused], profile)?;
+            if let Some(visit) = visit.as_deref_mut() {
+                self.visit_replayed_residual(reused, visit, profile)?;
+            }
             return Ok(());
         }
         let buffers = self.prefill_row_buffers(rows)?;
-        let chunks: Vec<&[usize]> = tokens[reused..].chunks(rows).collect();
+        let mut chunks = tokens[reused..].chunks(rows).enumerate().peekable();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
         // (slot i % 2); a single-token chunk (only the last) is a replay.
         let mut context = self.ple_state.context.clone();
-        if chunks.first().is_some_and(|chunk| chunk.len() > 1) {
-            self.stage_chunk(&buffers, 0, chunks[0], &mut context, None)?;
+        if let Some((_, first)) = chunks.peek() {
+            self.stage_chunk(&buffers, 0, first, &mut context, None)?;
         }
-        for (i, chunk) in chunks.iter().enumerate() {
+        while let Some((i, chunk)) = chunks.next() {
             if chunk.len() == 1 {
                 self.replay_profiled(chunk[0], profile)?;
                 if let Some(visit) = visit.as_deref_mut() {
@@ -691,9 +724,9 @@ impl FlashNextSession {
                 continue;
             }
             let next = chunks
-                .get(i + 1)
-                .filter(|next| next.len() > 1)
-                .map(|next| (*next, (i + 1) % 2));
+                .peek()
+                .filter(|(_, next)| next.len() > 1)
+                .map(|(_, next)| (*next, (i + 1) % 2));
             let cur = self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next, profile)?;
             if let Some(visit) = visit.as_deref_mut() {
                 profile.span(Phase::Residual, |profile| {
@@ -724,6 +757,9 @@ impl FlashNextSession {
                 }
             }
         }
+        // All submissions and visitors are synchronous. Discard the workspace
+        // on any error above, including staging or a failed completion.
+        self.prefill_buffers = Some(buffers);
         Ok(())
     }
 
