@@ -419,6 +419,9 @@ impl MetalExecutor {
         let qwen4_dec_router_wide_f32 = pipeline(&library, &device, "qwen4_dec_router_wide_f32")?;
         let qwen4_dec_topk8_par_f32 = pipeline(&library, &device, "qwen4_dec_topk8_par_f32")?;
         let qwen4_dec_combine_f32 = pipeline(&library, &device, "qwen4_dec_combine_f32")?;
+        let shared_u8 = flags::moe_shared_u8_enabled()
+            .then(|| moe_shared::shared_u8::pipelines(&device))
+            .transpose()?;
         let dense_gemm_rhs_t_f32 = pipeline(&library, &device, "dense_gemm_rhs_t_f32")?;
         let affine_matmul_rhs_t_u32_f32 =
             pipeline(&library, &device, "affine_matmul_rhs_t_u32_f32")?;
@@ -1023,6 +1026,7 @@ impl MetalExecutor {
             qwen4_dec_router_wide_f32,
             qwen4_dec_topk8_par_f32,
             qwen4_dec_combine_f32,
+            shared_u8,
             dense_gemm_rhs_t_f32,
             affine_matmul_rhs_t_u32_f32,
             affine_qmv_fast_u4_gs64_f32,

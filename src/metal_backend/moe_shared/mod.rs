@@ -67,6 +67,7 @@ mod routed;
 mod scratch;
 mod shapes;
 mod shared;
+pub(super) mod shared_u8;
 
 /// Groups the validated dimensions of a shared MoE block.
 pub(super) struct MoeSharedBufferShape {
