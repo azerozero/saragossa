@@ -240,7 +240,7 @@ pub(crate) fn with_qwen4_qsa_indexed_ar<R>(enabled: bool, run: impl FnOnce() -> 
     with_test_override(&QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE, enabled, run)
 }
 
-/// Opt in to tiled f32 index scores for sparse Flash-Next prefill.
+/// Tile sparse Flash-Next prefill scores by default. Set to 0 for row scores.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_qsa_batch_enabled() -> bool {
     #[cfg(test)]
@@ -248,7 +248,7 @@ pub(crate) fn qwen4_qsa_batch_enabled() -> bool {
         return enabled;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_BATCH", false))
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_BATCH", true))
 }
 
 #[cfg(all(test, gpu_metal))]

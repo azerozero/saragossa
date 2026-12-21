@@ -1178,7 +1178,7 @@ pub(crate) struct FlashNextKernels {
     pub(super) norm_rope_rows: ComputePipelineState,
     pub(super) index_pool_rows: ComputePipelineState,
     pub(super) index_scores_rows: ComputePipelineState,
-    /// Compiled only when tiled sparse prefill scores are requested.
+    /// Absent on opt-out or when the device cannot run the 4x4 tile.
     pub(super) index_scores_batch: Option<ComputePipelineState>,
     pub(super) index_topk_rows: ComputePipelineState,
     pub(super) attention_indexed: ComputePipelineState,
@@ -1336,14 +1336,9 @@ impl FlashNextKernels {
                 .ok_or_else(|| {
                     crate::InferError::Metal("pipeline index_scores_batch absent".into())
                 })?;
-                if pipeline.thread_execution_width() != 32
-                    || pipeline.max_total_threads_per_threadgroup() < 256
-                {
-                    return Err(crate::InferError::Metal(
-                        "Flash-Next batched QSA scores require 32 lanes and 256 threads".into(),
-                    ));
-                }
-                Some(pipeline)
+                (pipeline.thread_execution_width() == 32
+                    && pipeline.max_total_threads_per_threadgroup() >= 256)
+                    .then_some(pipeline)
             } else {
                 None
             },

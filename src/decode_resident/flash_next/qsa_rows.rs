@@ -5,8 +5,8 @@
 //! once for all the rows of the chunk, through row twins of the decode
 //! kernels (same arithmetic, pointers offset by the row): q/gate split,
 //! norm + RoPE, K/V append, pooling of the blocks completed inside the chunk,
-//! index queries, block scores and top-k. `SARAGOSSA_QWEN4_QSA_BATCH=1`
-//! shares pooled keys across four sparse queries for d128 indexers.
+//! index queries, block scores and top-k. Sparse d128 prefill tiles four
+//! queries by four blocks. `SARAGOSSA_QWEN4_QSA_BATCH=0` restores row scores.
 //! Dense rows keep every complete block and use the Steel f32 prefill
 //! kernel by default (not bit-exact).
 //! `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it and restores the row
