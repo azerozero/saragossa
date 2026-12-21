@@ -5,8 +5,10 @@
 //! once for all the rows of the chunk, through row twins of the decode
 //! kernels (same arithmetic, pointers offset by the row): q/gate split,
 //! norm + RoPE, K/V append, pooling of the blocks completed inside the chunk,
-//! index queries, block scores and top-k. The dense rows (every complete
-//! block kept) use the Steel f32 prefill kernel by default (not bit-exact).
+//! index queries, block scores and top-k. `SARAGOSSA_QWEN4_QSA_BATCH=1`
+//! shares pooled keys across four sparse queries for d128 indexers.
+//! Dense rows keep every complete block and use the Steel f32 prefill
+//! kernel by default (not bit-exact).
 //! `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it and restores the row
 //! attention of the MTP verify (`encode_attention_decode_rows_chunked`).
 //! The sparse rows run an indexed twin of the split-K pass 1 that reads
@@ -239,6 +241,100 @@ pub(super) struct QsaRowsLayer<'a> {
     pub(super) dims: QsaDecodeDims,
     pub(super) idx: IndexerDims,
     pub(super) is_verify: bool,
+}
+
+/// Sparse rows start at row zero in the index buffers, even when the chunk
+/// begins with dense rows. Only the complete blocks of each row are valid.
+pub(super) struct IndexRows {
+    pub(super) idx: IndexerDims,
+    pub(super) first_visible: usize,
+    pub(super) rows: usize,
+    pub(super) stride: usize,
+}
+
+impl IndexRows {
+    pub(super) fn supports_batch(&self, is_verify: bool) -> bool {
+        !is_verify && self.rows > 1 && self.idx.head_dim == 128
+    }
+
+    pub(super) fn score_grid(&self, batched: bool) -> Result<(usize, usize)> {
+        let max_complete = (self.first_visible + self.rows - 1) / self.idx.compress;
+        if max_complete > self.stride {
+            return Err(InferError::Dimension(format!(
+                "QSA rows: {max_complete} blocks beyond the {} of the capacity",
+                self.stride
+            )));
+        }
+        // Eight SIMD groups per threadgroup. Each covers a square of
+        // four rows by four blocks in qsa_scores.metal, or one score.
+        let tile = if batched { 4 } else { 1 };
+        Ok((max_complete.div_ceil(8 * tile), self.rows.div_ceil(tile)))
+    }
+
+    pub(super) fn encode_scores(
+        &self,
+        kernels: &FlashNextKernels,
+        encoder: &ComputeCommandEncoderRef,
+        [queries, pooled, scores]: [&BufferRef; 3],
+        is_verify: bool,
+    ) -> Result<()> {
+        let idx = self.idx;
+        let batch = kernels
+            .index_scores_batch
+            .as_ref()
+            .filter(|_| self.supports_batch(is_verify));
+        let (x, y) = self.score_grid(batch.is_some())?;
+        if let Some(batch) = batch {
+            encoder.set_compute_pipeline_state(batch);
+            set_value(encoder, 4, &[self.stride as u32, self.rows as u32]);
+        } else {
+            encoder.set_compute_pipeline_state(&kernels.index_scores_rows);
+            set_value(encoder, 4, &(self.stride as u32));
+        }
+        encoder.set_buffer(0, Some(queries), 0);
+        encoder.set_buffer(1, Some(pooled), 0);
+        encoder.set_buffer(2, Some(scores), 0);
+        set_value(
+            encoder,
+            3,
+            &[
+                idx.heads as u32,
+                idx.head_dim as u32,
+                self.first_visible as u32,
+                idx.compress as u32,
+            ],
+        );
+        crate::metal_backend::profile_dispatch();
+        encoder
+            .dispatch_thread_groups(MTLSize::new(x as u64, y as u64, 1), MTLSize::new(256, 1, 1));
+        post_dispatch_barrier(encoder);
+        Ok(())
+    }
+
+    pub(super) fn encode_topk(
+        &self,
+        kernels: &FlashNextKernels,
+        encoder: &ComputeCommandEncoderRef,
+        scores: &BufferRef,
+        selected: &BufferRef,
+    ) {
+        let c = self.idx.compress as u32;
+        encoder.set_compute_pipeline_state(&kernels.index_topk_rows);
+        encoder.set_buffer(0, Some(scores), 0);
+        encoder.set_buffer(1, Some(selected), 0);
+        set_value(
+            encoder,
+            2,
+            &[self.first_visible as u32, c, c, self.stride as u32],
+        );
+        set_value(encoder, 3, &(self.idx.keep as u32));
+        crate::metal_backend::profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(self.rows as u64, 1, 1),
+            MTLSize::new(1024, 1, 1),
+        );
+        post_dispatch_barrier(encoder);
+    }
 }
 
 /// Kill switch: `SARAGOSSA_QWEN4_QSA_ROWS=0` keeps the per-row core.
@@ -674,7 +770,7 @@ impl QsaRowsLayer<'_> {
         #[cfg(feature = "devtools")] stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let idx = self.idx;
-        let (c, d) = (idx.compress, idx.head_dim);
+        let d = idx.head_dim;
         #[cfg(test)]
         let q_position = position + self.dims.index_query_offset;
         #[cfg(not(test))]
@@ -695,51 +791,23 @@ impl QsaRowsLayer<'_> {
             q_position,
             rows,
         )?;
-        let first_visible = position + 1;
-        let max_complete = (first_visible + rows - 1) / c;
-        if max_complete > scratch.score_stride {
-            return Err(InferError::Dimension(format!(
-                "QSA rows: {max_complete} blocks beyond the {} of the capacity",
-                scratch.score_stride
-            )));
-        }
+        let index = IndexRows {
+            idx,
+            first_visible: position + 1,
+            rows,
+            stride: scratch.score_stride,
+        };
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, stages, "index scores")?;
-        encoder.set_compute_pipeline_state(&self.kernels.index_scores_rows);
-        encoder.set_buffer(0, Some(&scratch.index_q), 0);
-        encoder.set_buffer(1, Some(&self.state.pooled), 0);
-        encoder.set_buffer(2, Some(&scratch.scores), 0);
-        set_value(
+        index.encode_scores(
+            self.kernels,
             encoder,
-            3,
-            &[idx.heads as u32, d as u32, first_visible as u32, c as u32],
-        );
-        set_value(encoder, 4, &(scratch.score_stride as u32));
-        crate::metal_backend::profile_dispatch();
-        encoder.dispatch_thread_groups(
-            MTLSize::new(max_complete.div_ceil(8) as u64, rows as u64, 1),
-            MTLSize::new(256, 1, 1),
-        );
-        post_dispatch_barrier(encoder);
+            [&scratch.index_q, &self.state.pooled, &scratch.scores],
+            self.is_verify,
+        )?;
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, stages, "top-k")?;
-        encoder.set_compute_pipeline_state(&self.kernels.index_topk_rows);
-        encoder.set_buffer(0, Some(&scratch.scores), 0);
-        encoder.set_buffer(1, Some(&scratch.selected), 0);
-        set_value(
-            encoder,
-            2,
-            &[
-                first_visible as u32,
-                c as u32,
-                c as u32,
-                scratch.score_stride as u32,
-            ],
-        );
-        set_value(encoder, 3, &(idx.keep as u32));
-        crate::metal_backend::profile_dispatch();
-        encoder.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(1024, 1, 1));
-        post_dispatch_barrier(encoder);
+        index.encode_topk(self.kernels, encoder, &scratch.scores, &scratch.selected);
         Ok(())
     }
 

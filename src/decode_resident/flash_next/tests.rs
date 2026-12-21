@@ -4,6 +4,7 @@ mod hc_down;
 mod hc_fast;
 mod moe_fast;
 mod ple_hc_rows;
+mod qsa_scores;
 mod qsa_stage;
 
 use metal::{Buffer, MTLResourceOptions};
