@@ -595,10 +595,9 @@ fn sigusr2_with_ssd_keeps_parent_serving() {
         }
         let (mut server, port, rx) = serve(&args);
         signal("-USR2", server.0.id());
-        let line = wait_line(&rx, "service kept");
-        assert!(
-            line.contains("SIGUSR2 refused") && line.contains("cache.lock"),
-            "{line}"
+        assert_eq!(
+            wait_line(&rx, "upgrade refused"),
+            "saragossa serve upgrade refused: SSD cache locked, restart required"
         );
         assert!(server.0.try_wait().expect("try_wait").is_none());
         assert!(health(port));
@@ -616,7 +615,7 @@ fn sigusr2_with_ssd_keeps_parent_serving() {
 fn failed_child_keeps_parent_serving() {
     let (mut server, port, rx) = serve(&["--upgrade-binary", "/usr/bin/false"]);
     signal("-USR2", server.0.id());
-    wait_line(&rx, "service kept");
+    wait_line(&rx, "relay failed, service kept");
     let still_running = server.0.try_wait().expect("try_wait").is_none();
     let alive = health(port);
     assert!(still_running && alive);

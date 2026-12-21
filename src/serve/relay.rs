@@ -529,10 +529,7 @@ pub(super) fn watch(listener: RawFd) {
             Ok(Some(pid)) => drain_and_exit(&format!("relay: child pid {pid} ready")),
             Ok(None) => return,
             Err(error) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "saragossa serve relay failed, service kept: {error}"
-                );
+                let _ = writeln!(io::stderr(), "saragossa serve {error}");
             }
         }
     });
@@ -540,9 +537,9 @@ pub(super) fn watch(listener: RawFd) {
 
 #[derive(Debug, thiserror::Error)]
 enum RelayError {
-    #[error("SIGUSR2 refused: SSD prefix cache holds cache.lock until exit. Restart to upgrade.")]
+    #[error("upgrade refused: SSD cache locked, restart required")]
     SsdCacheLocked,
-    #[error(transparent)]
+    #[error("relay failed, service kept: {0}")]
     Handover(#[from] ServeError),
 }
 
