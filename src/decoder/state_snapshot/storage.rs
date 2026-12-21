@@ -30,7 +30,13 @@ pub(super) fn open_entry_file(
         let Component::Normal(name) = component else {
             return Err(invalid("invalid snapshot path"));
         };
-        if !io(&path, fs::symlink_metadata(&path))?.is_dir() {
+        // NOTE: report the requested file just as open would. A missing
+        // manifest is a cold miss, while a missing blob invalidates the entry.
+        let directory = fs::symlink_metadata(&path).map_err(|source| InferError::Io {
+            path: entry.join(relative),
+            source,
+        })?;
+        if !directory.is_dir() {
             return Err(invalid("snapshot path must contain only real directories"));
         }
         path.push(name);
