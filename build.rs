@@ -1,10 +1,18 @@
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 // Keep the binary identifiable without running it. Source archives have no
 // checkout, and a linked worktree has its own HEAD but shares branch refs.
 fn git_revision() -> Option<String> {
     let git = |args: &[&str]| {
-        let output = Command::new("git").args(args).output().ok()?;
+        let output = Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(args)
+            .output()
+            .ok()?;
         output
             .status
             .success()
@@ -13,13 +21,33 @@ fn git_revision() -> Option<String> {
     if !PathBuf::from(".git").exists() {
         return None;
     }
-    let head = git(&["rev-parse", "--git-path", "HEAD"])?;
-    println!("cargo:rerun-if-changed={head}");
-    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        let path = git(&["rev-parse", "--git-path", &branch])?;
+    // The index covers staging, including newly tracked files. Watch the
+    // tracked paths themselves for unstaged edits and restores.
+    for path in git(&["ls-files", "-z"])?.split_terminator('\0') {
+        if path.contains(['\n', '\r']) {
+            return None;
+        }
         println!("cargo:rerun-if-changed={path}");
     }
-    git(&["rev-parse", "--verify", "HEAD"])
+    for name in ["HEAD", "index", "packed-refs"] {
+        let path = git(&["rev-parse", "--git-path", name])?;
+        // A missing Cargo input would force a rebuild on every invocation.
+        // Packing a loose ref also removes the watched loose file.
+        if name != "packed-refs" || Path::new(&path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
+        let path = git(&["rev-parse", "--git-path", &branch])?;
+        // A commit on a packed branch creates a new loose ref.
+        let watch = Path::new(&path).ancestors().find(|p| p.exists())?;
+        println!("cargo:rerun-if-changed={}", watch.display());
+    }
+    let mut revision = git(&["rev-parse", "--verify", "HEAD"])?;
+    if !git(&["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+        revision.push_str("-dirty");
+    }
+    Some(revision)
 }
 
 // FROZEN Metal **steel-attention** preamble (Whisper large-v3-turbo encoder).
@@ -28,14 +56,18 @@ fn git_revision() -> Option<String> {
 // (preprocessor over the MLX headers). Since mlx-rs / vendor/mlx were removed,
 // the output generated once and for all is EMBEDDED in
 // `assets/steel_attention.metal` (deterministic, byte-identical, validated by the
-// STT goldens). `build.rs` now only copies it into `OUT_DIR`, from where
+// STT goldens). `build.rs` copies it into `OUT_DIR`, from where
 // `metal_backend/mod.rs` pulls it in with `include_str!`. Regenerating (never
 // needed in practice) means rerunning the upstream MLX script on `utils.h` +
 // `steel_attention.h`.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let revision = git_revision();
+    if revision.is_none() {
+        println!("cargo:warning=Git revision unavailable, embedding unknown");
+    }
     println!(
         "cargo:rustc-env=SARAGOSSA_GIT_SHA={}",
-        git_revision().as_deref().unwrap_or("unknown")
+        revision.as_deref().unwrap_or("unknown")
     );
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_METAL");
     println!("cargo:rerun-if-changed=assets/steel_attention.metal");
