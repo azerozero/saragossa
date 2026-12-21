@@ -581,7 +581,10 @@ fn sigusr2_with_ssd_keeps_parent_serving() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let cache = dir.path().join("cache");
     for shared in [false, true] {
-        let mut args = vec!["--prefix-cache-ssd-dir", cache.to_str().expect("cache path")];
+        let mut args = vec![
+            "--prefix-cache-ssd-dir",
+            cache.to_str().expect("cache path"),
+        ];
         if shared {
             args.extend([
                 "--prefix-cache-ssd-share",
@@ -599,6 +602,13 @@ fn sigusr2_with_ssd_keeps_parent_serving() {
         );
         assert!(server.0.try_wait().expect("try_wait").is_none());
         assert!(health(port));
+        let lock = std::fs::File::open(cache.join("cache.lock")).expect("cache lock");
+        assert_eq!(
+            fs2::FileExt::try_lock_exclusive(&lock).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(server);
+        fs2::FileExt::try_lock_exclusive(&lock).expect("lock released on exit");
     }
 }
 
