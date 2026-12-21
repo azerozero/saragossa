@@ -72,6 +72,7 @@ jobs:
             decode_resident::olala::tests::olala_v_layers_metal_match_cpu_reference_synthetic
             decode_resident::olala::tests::olala_m_layers_metal_match_cpu_reference_synthetic
             decode_resident::olala::mamba::scan_tests::olala_mamba_tiled_scan_synthetic
+            decode_resident::olala::session_tests::olala_moe_decode_determinism_synthetic
             decode_resident::olala::mamba::scan_tests::olala_row_rotation_staged_matches_fused_bits_synthetic
             decode_resident::olala::mamba::row_norm_tests::olala_row_norm_output_bits_synthetic
             decode_resident::olala::olala_kv_row_norm_ring_bits_synthetic
