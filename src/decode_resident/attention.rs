@@ -1943,7 +1943,7 @@ impl FullAttentionMetalState {
     /// view to the start of the sliding window (0 for a full window).
     #[expect(
         clippy::too_many_arguments,
-        reason = "Metal encoding: buffers + bound + dims + sinks + KV view start"
+        reason = "Metal encoding: buffers + bound + dims + sinks + split KV view"
     )]
     fn encode_attention_decode_2pass(
         &self,
