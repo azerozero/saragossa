@@ -9,6 +9,7 @@ use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 
 use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, ComputePipelineStateRef, MTLSize};
 
+use super::hc_boundary;
 use super::kernels::{FlashNextKernels, HcDecodeKernels};
 use super::ple::encode_rms_norm_1p;
 use super::{dispatch_1d, set_value};
@@ -73,6 +74,8 @@ const _: () = assert!(INJECT_CHUNKS.is_multiple_of(DOWN_CHUNKS));
 #[derive(Default)]
 pub(super) struct HcDecode<'a> {
     fused: Option<&'a HcDecodeKernels>,
+    boundary: Option<&'a hc_boundary::Kernels>,
+    pending_down: Option<hc_boundary::Site<'a>>,
     /// Weights already applied to the row in `HcScratch::normed`.
     pending_norm: Option<&'a BufferRef>,
 }
@@ -90,21 +93,28 @@ impl<'a> HcDecode<'a> {
                 .hc_decode
                 .as_ref()
                 .filter(|_| resident && crate::runtime_flags::qwen4_hc_decode_fusion()),
+            boundary: kernels
+                .hc_boundary
+                .as_ref()
+                .filter(|_| resident && crate::runtime_flags::qwen4_hc_boundary()),
+            pending_down: None,
             pending_norm: None,
         }
     }
 
     #[cfg(feature = "devtools")]
     pub(super) fn mix_stage(&self) -> &'static str {
-        if self.pending_norm.is_some() {
+        if self.pending_down.is_some() {
+            "silu/up/mix/inject"
+        } else if self.pending_norm.is_some() {
             "down/inject"
         } else {
             "norm"
         }
     }
 
-    /// Leave both the residual and its next normalized row in their usual
-    /// buffers. A PLE boundary must pass no next norm.
+    /// Always materialize the residual. Only prepare the next site's norm
+    /// or down partials when PLE will not change that residual first.
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit Metal buffers and next HC site"
@@ -112,15 +122,26 @@ impl<'a> HcDecode<'a> {
     pub(super) fn combine(
         &mut self,
         kernels: &FlashNextKernels,
+        executor: &MetalExecutor,
         encoder: &ComputeCommandEncoderRef,
         scratch: &HcScratch,
         dims: HcDims,
         h: &BufferRef,
         f: &BufferRef,
         out: &BufferRef,
-        next_norm: Option<&'a BufferRef>,
+        next: Option<&'a HcWeights>,
     ) {
-        debug_assert!(self.pending_norm.is_none());
+        debug_assert!(self.pending_norm.is_none() && self.pending_down.is_none());
+        if let Some(site) = self
+            .boundary
+            .zip(next)
+            .and_then(|(kernels, weights)| hc_boundary::Site::new(kernels, executor, dims, weights))
+        {
+            site.down(encoder, scratch, h, Some((f, out)));
+            self.pending_down = Some(site);
+            return;
+        }
+        let next_norm = next.map(|weights| &*weights.norm);
         if let Some((fusion, norm)) = self
             .fused
             .zip(next_norm)
@@ -207,8 +228,26 @@ pub(super) fn encode_hc_mix<'encoder>(
     h: &BufferRef,
     x: &BufferRef,
     decode: &mut HcDecode<'_>,
-    #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+    #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
+    if let Some(kernels) = decode.boundary {
+        let site = if let Some(site) = decode.pending_down.take() {
+            debug_assert!(std::ptr::eq(site.weights, weights));
+            Some(site)
+        } else if decode.pending_norm.is_none() {
+            hc_boundary::Site::new(kernels, executor, dims, weights).inspect(|site| {
+                site.down(encoder, scratch, h, None);
+            })
+        } else {
+            None
+        };
+        if let Some(site) = site {
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "silu/up/mix/inject")?;
+            site.mix(encoder, scratch, x);
+            return Ok(());
+        }
+    }
     encode_hc_mix_rows(
         kernels,
         executor,

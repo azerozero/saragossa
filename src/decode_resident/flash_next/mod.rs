@@ -10,6 +10,7 @@ mod dflash;
 mod encoders;
 mod generation;
 mod hc;
+mod hc_boundary;
 mod index_topk;
 mod kernels;
 mod ple;

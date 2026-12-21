@@ -1154,6 +1154,7 @@ impl HcDecodeKernels {
 /// Pipelines of the Flash-Next kernels.
 pub(crate) struct FlashNextKernels {
     pub(super) hc_decode: Option<HcDecodeKernels>,
+    pub(super) hc_boundary: Option<super::hc_boundary::Kernels>,
     /// Empty until multi-row FAST prefill; decode and MTP steps never compile it.
     fast_prefill: Option<FastPrefillKernels>,
     pub(super) rms_norm_1p_groups: ComputePipelineState,
@@ -1292,6 +1293,9 @@ impl FlashNextKernels {
             )));
         }
         let kernels = Self {
+            hc_boundary: crate::runtime_flags::qwen4_hc_boundary()
+                .then(|| super::hc_boundary::Kernels::new(device))
+                .transpose()?,
             hc_decode: crate::runtime_flags::qwen4_hc_decode_fusion()
                 .then(|| HcDecodeKernels::new(device))
                 .transpose()?,

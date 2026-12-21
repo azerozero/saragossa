@@ -15,7 +15,7 @@ use super::attention::{
 };
 use super::cycle_profile::CycleProfile;
 use super::encoders::{Brick, Encoders};
-use super::hc::{encode_hc_mix, encode_hc_mix_rows, HcDecode, HcDims, HcScratch};
+use super::hc::{encode_hc_mix, encode_hc_mix_rows, HcDecode, HcDims, HcScratch, HcWeights};
 use super::kernels::FlashNextKernels;
 use super::ple::{encode_ple, encode_rms_norm_1p, stage_rows, PleScratch, PleState};
 use super::prefill_profile::PrefillProfile;
@@ -2884,10 +2884,10 @@ impl FlashNextSession {
             };
             // PLE rewrites the residual before the next attention mix.
             // The final combine can feed the head mixer directly.
-            let next_norm = match self.weights.layers.get(index + 1) {
+            let next_hc = match self.weights.layers.get(index + 1) {
                 Some(_) if index + 1 == c.ple_layer => None,
-                Some(next) => Some(&*next.attn_hc.norm),
-                None => head.then_some(&*self.weights.mixer.norm),
+                Some(next) => Some(&next.attn_hc),
+                None => head.then_some(&self.weights.mixer),
             };
             ctx.encode(
                 encoders,
@@ -2900,7 +2900,7 @@ impl FlashNextSession {
                 self.position,
                 index,
                 &mut decode,
-                next_norm,
+                next_hc,
                 #[cfg(test)]
                 hooks,
             )?;
@@ -3070,7 +3070,7 @@ impl LayerEncoder<'_> {
         position: usize,
         index: usize,
         decode: &mut HcDecode<'weights>,
-        next_norm: Option<&'weights metal::BufferRef>,
+        next_hc: Option<&'weights HcWeights>,
         #[cfg(test)] hooks: LayerHooks<'_>,
     ) -> Result<()> {
         #[cfg(test)]
@@ -3187,13 +3187,14 @@ impl LayerEncoder<'_> {
         crate::metal_backend::post_dispatch_barrier(encoder);
         decode.combine(
             self.kernels,
+            self.executor,
             encoder,
             self.hc_scratch,
             self.hc_dims,
             &h[*cur],
             self.branch,
             &h[1 - *cur],
-            Some(&layer.mlp_hc.norm),
+            Some(&layer.mlp_hc),
         );
         *cur = 1 - *cur;
         let encoder = step_stage!(encoders, Hc, decode.mix_stage());
@@ -3264,13 +3265,14 @@ impl LayerEncoder<'_> {
         crate::metal_backend::post_dispatch_barrier(encoder);
         decode.combine(
             self.kernels,
+            self.executor,
             encoder,
             self.hc_scratch,
             self.hc_dims,
             &h[*cur],
             self.branch,
             &h[1 - *cur],
-            next_norm,
+            next_hc,
         );
         *cur = 1 - *cur;
         Ok(())
