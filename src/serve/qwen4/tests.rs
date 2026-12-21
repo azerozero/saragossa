@@ -272,8 +272,16 @@ fn qwen4_prefix_options_require_a_named_session_and_respect_limits() {
         assert_eq!(prefix_limits(&req, &args, Some("a")), (0, 0));
         args.qwen4_prefix_cache = None;
     }
+    // Validate the request options even when the test build defaults to CPU.
     let args = ServeArgs::parse(
-        ["--qwen4-prefix-cache", "--qwen4-prefix-cache-bytes", "8192"].map(str::to_owned),
+        [
+            "--backend",
+            "metal",
+            "--qwen4-prefix-cache",
+            "--qwen4-prefix-cache-bytes",
+            "8192",
+        ]
+        .map(str::to_owned),
     )
     .unwrap();
     for (fields, bytes) in [
