@@ -4,6 +4,8 @@
 use super::*;
 use crate::runtime_flags::with_qwen4_dec_flags;
 
+mod shared_u8;
+
 const GUARD: u32 = 0x7fc0_dead;
 const GUARD_LEN: usize = 8;
 

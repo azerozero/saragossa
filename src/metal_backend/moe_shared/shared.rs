@@ -608,46 +608,17 @@ impl MetalExecutor {
         }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
-        let projected_gate_dim = self.encode_matmul_weight_buffers(
+        self.encode_moe_shared_rows_gate_up(
             encoder,
+            owned_buffers,
             input_buffer,
             rows,
             in_dim,
-            &weights.shared_gate,
-            &scratch.shared_gate,
-            false,
+            weights,
+            &scratch,
+            shared_inter_dim,
+            true,
         )?;
-        if projected_gate_dim != 1 {
-            return Err(InferError::Dimension(format!(
-                "shared gate verify rows Metal outputs {projected_gate_dim}, expected 1"
-            )));
-        }
-        let shared_fused = rows <= crate::runtime_flags::moe_verify_shared_fused_max_rows()
-            && self.can_fuse_shared_gate_up_buffers(
-                &weights.shared_gate_proj,
-                &weights.shared_up_proj,
-            )
-            && self.encode_gate_up_swiglu_fast_buffers_rows(
-                encoder,
-                input_buffer,
-                &weights.shared_gate_proj,
-                &weights.shared_up_proj,
-                &scratch.shared_hidden,
-                rows,
-                in_dim,
-            )?;
-        if !shared_fused {
-            self.encode_moe_shared_rows_gate_up(
-                encoder,
-                owned_buffers,
-                input_buffer,
-                rows,
-                in_dim,
-                weights,
-                &scratch,
-                shared_inter_dim,
-            )?;
-        }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "routed down")?;
         let mut routed_phase = MoeRoutedSharedPhase {

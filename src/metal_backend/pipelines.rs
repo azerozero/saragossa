@@ -168,6 +168,42 @@ fn warn_na_once(message: &str) {
     });
 }
 
+/// Keep the profile's existing kernels available even if the optional library fails.
+fn optional_shared_u8<T>(
+    profile: crate::KernelProfile,
+    fused_gate_up: bool,
+    compile: impl FnOnce() -> Result<T>,
+) -> Option<T> {
+    if !flags::moe_shared_u8_enabled() {
+        return None;
+    }
+    if !fused_gate_up {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!(
+                "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8=1 ignored because \
+                 SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0"
+            );
+        });
+        return None;
+    }
+    if !profile.separate_shared_u8_qmv() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!(
+                "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8 ignored because the kernel profile \
+                 overrides the separate u8 shared projections"
+            );
+        });
+        return None;
+    }
+    compile()
+        .inspect_err(|error| {
+            stderrln!("saragossa: {error}. Falling back to separate u8 shared projections");
+        })
+        .ok()
+}
+
 #[cfg(gpu_metal)]
 fn compile_steel_attention(device: &Device, source: &str) -> Option<ComputePipelineState> {
     if matches!(
@@ -419,6 +455,11 @@ impl MetalExecutor {
         let qwen4_dec_router_wide_f32 = pipeline(&library, &device, "qwen4_dec_router_wide_f32")?;
         let qwen4_dec_topk8_par_f32 = pipeline(&library, &device, "qwen4_dec_topk8_par_f32")?;
         let qwen4_dec_combine_f32 = pipeline(&library, &device, "qwen4_dec_combine_f32")?;
+        let shared_u8 = optional_shared_u8(
+            kernel_profile,
+            flags::fused_shared_gate_up_enabled(),
+            || moe_shared::shared_u8::pipelines(&device),
+        );
         let dense_gemm_rhs_t_f32 = pipeline(&library, &device, "dense_gemm_rhs_t_f32")?;
         let affine_matmul_rhs_t_u32_f32 =
             pipeline(&library, &device, "affine_matmul_rhs_t_u32_f32")?;
@@ -1023,6 +1064,7 @@ impl MetalExecutor {
             qwen4_dec_router_wide_f32,
             qwen4_dec_topk8_par_f32,
             qwen4_dec_combine_f32,
+            shared_u8,
             dense_gemm_rhs_t_f32,
             affine_matmul_rhs_t_u32_f32,
             affine_qmv_fast_u4_gs64_f32,
@@ -1279,6 +1321,34 @@ impl MetalExecutor {
 mod compile_options_tests {
     use super::compile_options;
     use crate::metal_backend::with_metal_fast_math_override;
+
+    #[test]
+    fn shared_u8_compilation_is_optional() {
+        use super::optional_shared_u8;
+        use crate::runtime_flags::metal_flags::with_moe_shared_u8;
+
+        let standard = crate::KernelProfile::without_overrides(std::path::Path::new("default"));
+        let mut alternate = standard;
+        alternate.qmv_u8_tg128 = true;
+        let mut attempts = 0;
+        let mut fail = || {
+            attempts += 1;
+            Err::<(), _>(crate::InferError::Metal("shared u8 test failure".into()))
+        };
+        with_moe_shared_u8(false, || {
+            assert!(optional_shared_u8(standard, true, &mut fail).is_none());
+        });
+        with_moe_shared_u8(true, || {
+            for _ in 0..2 {
+                assert!(optional_shared_u8(standard, false, &mut fail).is_none());
+            }
+            assert!(optional_shared_u8(alternate, true, &mut fail).is_none());
+            assert!(optional_shared_u8(alternate, true, &mut fail).is_none());
+            assert!(optional_shared_u8(standard, true, &mut fail).is_none());
+            assert_eq!(optional_shared_u8(standard, true, || Ok(42)), Some(42));
+        });
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn fast_math_override_preserves_precise_kernels_and_restores() {

@@ -125,6 +125,8 @@ jobs:
             metal_backend::tests::rows_exact_linear_block
             metal_backend::tests::rows_exact_linear_stages
             metal_backend::tests::rows_exact_moe_tail
+            metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
+            metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_declines_before_writing
             metal_backend::tests::rows_exact_dense_tail
             metal_backend::tests::rows_exact_argmax_ties
             metal_backend::tests::rows_exact_full_attn_qkv_prologue

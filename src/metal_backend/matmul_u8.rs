@@ -77,13 +77,17 @@ impl<'a> U8TiledWeight<'a> {
     }
 
     fn valid(&self, rows: usize) -> bool {
+        self.n.is_multiple_of(32) && self.valid_view(rows)
+    }
+
+    /// Bounds and scalar alignments common to tiled GEMM and resident QMV.
+    pub(super) fn valid_view(&self, rows: usize) -> bool {
         let Self { n, k, gs, .. } = *self;
         if rows == 0
             || n == 0
             || k == 0
             || !matches!(gs, 64 | 128)
             || !k.is_multiple_of(gs)
-            || !n.is_multiple_of(32)
             || [rows, n, k].into_iter().any(|v| v > i32::MAX as usize)
             || [(rows, k), (rows, n), (n, k)]
                 .into_iter()

@@ -7,6 +7,7 @@ mod moe_fast;
 mod ple_hc_rows;
 mod qsa_scores;
 mod qsa_stage;
+mod shared_u8;
 
 use metal::{Buffer, MTLResourceOptions};
 
