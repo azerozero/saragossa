@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/azerozero/saragossa/compare/v0.4.0...v0.4.1) - 2026-12-21
+
+### Fixed
+
+- address actionable NOTE items (STT ids, VAD floor, Olala top-p, detokenize) ([#552](https://github.com/azerozero/saragossa/pull/552))
+
+### Other
+
+- *(qwen4)* run resident HC sites in two dispatches ([#553](https://github.com/azerozero/saragossa/pull/553))
+- *(moe)* opt-in fused u8 shared expert for resident decode ([#551](https://github.com/azerozero/saragossa/pull/551))
+- Merge pull request #550 from azerozero/release-plz-2026-12-21T09-30-35Z
+- *(deps)* bump the cargo-mineures group with 3 updates ([#547](https://github.com/azerozero/saragossa/pull/547))
+- *(deps)* bump the actions group with 4 updates ([#548](https://github.com/azerozero/saragossa/pull/548))
+
 ## [0.4.0](https://github.com/azerozero/saragossa/compare/v0.3.41...v0.4.0) - 2026-12-21
 
 ### Added
