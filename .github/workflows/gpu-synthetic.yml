@@ -91,6 +91,7 @@ jobs:
             decode_resident::olala::session_tests::olala_session_exact_matches_cpu_reference_synthetic
             decode_resident::olala::session_tests::olala_session_upstream_matches_cpu_reference_synthetic
             decode_resident::olala::session_tests::olala_session_generate_reuses_prefix_synthetic
+            decode_resident::olala::session_tests::olala_session_top_p_without_top_k_samples_full_vocab_synthetic
             decode_resident::olala::session_tests::olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic
             decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_token_by_token_synthetic
             decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_cpu_reference_synthetic

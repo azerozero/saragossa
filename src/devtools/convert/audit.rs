@@ -19,7 +19,6 @@ pub(crate) const SMALL_RATIO: f64 = 0.1;
 /// Above this number of small columns, it is a dead subspace (q/k of
 /// layers 0-1 of Mistral: ~1000 columns, `E[x²]` ≈ 1e-10), not an
 /// isolated super-activation: no proxy importance.
-// NOTE: fixed threshold, to be replaced by an imatrix once a corpus exists.
 const MAX_SMALL: usize = 16;
 /// Minimum rows in a block for a stable per-column mean.
 const MIN_ROWS: usize = 256;
@@ -268,6 +267,29 @@ mod tests {
             .1
             .is_none());
         assert!(proxy_importance(&normal, COLS).is_none());
+    }
+
+    #[test]
+    fn imatrix_still_weights_columns_beyond_the_proxy_cutoff() {
+        let mut data = tensor();
+        // HOT and 15 zero columns still qualify for the uncalibrated proxy.
+        for row in data.chunks_exact_mut(COLS) {
+            row[..15].fill(0.0);
+        }
+        assert!(proxy_importance(&data, COLS).is_some());
+        for row in data.chunks_exact_mut(COLS) {
+            row[15] = 0.0;
+        }
+        assert!(proxy_importance(&data, COLS).is_none());
+
+        let plain = quantize(&data, None, true);
+        let (_, report) = audit(&data, &plain, Some(&importance()));
+        let report = report.expect("invariant: calibrated column flagged");
+        assert_eq!(report.small_count, 17);
+        assert!(report.small_columns.iter().all(|c| c.col != HOT));
+        assert_eq!(report.hot_columns.len(), 1);
+        assert_eq!(report.hot_columns[0].col, HOT);
+        assert_eq!(report.hot_columns[0].importance, Some(2290.0));
     }
 
     /// The zero-point grid reduces the weighted error of the hot column, with

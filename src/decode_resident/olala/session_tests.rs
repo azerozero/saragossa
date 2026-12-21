@@ -317,6 +317,32 @@ fn olala_session_generate_reuses_prefix_synthetic() {
 
 #[test]
 #[ignore = "Metal GPU, synthetic weights"]
+fn olala_session_top_p_without_top_k_samples_full_vocab_synthetic() -> crate::Result<()> {
+    let (reference, golden) = mini();
+    let ids = golden.ids("ids");
+    let prompt = &ids[..8];
+    let mut gpu = session(&reference, OlalaStateMode::Upstream);
+    let logits = gpu.logits(prompt)?;
+    let sampling = super::OlalaSampling {
+        temperature: 10.0,
+        top_p: 0.9,
+        top_k: 0,
+        seed: 1,
+    };
+    // A broad nucleus and the second draw put the oracle outside the GPU top 32.
+    let mut rng = crate::DeterministicSampler::new(sampling.seed);
+    rng.advance();
+    let expected = crate::sample_token(&logits, sampling.temperature, sampling.top_p, &mut rng)?;
+    let higher = logits.iter().filter(|&&x| x > logits[expected]).count();
+    assert!(higher >= crate::metal_backend::MAX_SAMPLER_TOP_K);
+    gpu.reset()?;
+    assert_eq!(gpu.next_token(prompt, Some((sampling, 1)))?, expected);
+    assert_eq!(gpu.position(), prompt.len());
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic() {
     use super::session::OlalaSampling;
     let (reference, golden) = mini();

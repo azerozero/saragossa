@@ -3,8 +3,9 @@
 //!
 //! Each token encodes the normalized embedding (bf16 table on GPU), the 36
 //! blocks ([`OlalaBlocksMetal`]) then, at the last token of a call, the
-//! upstream cache roundings and bf16 lm_head followed by the argmax or the existing
-//! GPU sampler; only the token id is read back. Prefill goes through
+//! upstream cache roundings and bf16 lm_head. Greedy and GPU sampling read back
+//! only the token id. Nucleus sampling without a top-k limit reads all logits
+//! for the CPU sampler. Prefill goes through
 //! chunks of `chunk` tokens, one command buffer per chunk: projections as
 //! matmul over all rows, causal attention and Mamba recurrence in
 //! token order. Exact and default keep the per-token arithmetic. The linear
@@ -43,7 +44,7 @@ pub(crate) enum OlalaStateMode {
     Exact,
 }
 
-/// Parameters of the GPU sampler (temperature > 0).
+/// Sampling parameters (temperature > 0).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OlalaSampling {
     pub(crate) temperature: f32,
@@ -53,22 +54,11 @@ pub(crate) struct OlalaSampling {
 }
 
 impl OlalaSampling {
-    /// Top-k passed to the GPU sampler: `top_p` alone takes the maximal top-k.
-    fn gpu_top_k(&self) -> usize {
-        // NOTE: top_p alone goes through the maximal top-k of the GPU sampler (32);
-        // CPU sampler if a client requires it.
-        if self.top_k == 0 {
-            MAX_SAMPLER_TOP_K
-        } else {
-            self.top_k
-        }
-    }
-
     /// Checks the parameters before any dispatch.
     ///
     /// # Errors
     ///
-    /// Returns a config error for values outside the GPU sampler domain.
+    /// Returns a config error for values outside the sampler domain.
     pub(crate) fn check(&self) -> Result<()> {
         let valid = self.temperature.is_finite()
             && self.temperature > 0.0
@@ -92,7 +82,6 @@ impl OlalaSampling {
 #[derive(Clone, Copy)]
 enum Head {
     Token(Option<(OlalaSampling, u64)>),
-    #[cfg(test)]
     Logits,
 }
 
@@ -223,7 +212,7 @@ impl OlalaSession {
     }
 
     /// Adds `ids` (prefill if several tokens) and returns the token chosen
-    /// after the last one: argmax, or GPU sampler at draw `draw`.
+    /// after the last one: argmax, or sampling at draw `draw`.
     ///
     /// # Errors
     ///
@@ -236,6 +225,16 @@ impl OlalaSession {
     ) -> Result<usize> {
         let sampling =
             sampling.map(|(s, draw)| (s, crate::sampling::rng_state_for_draw(s.seed, draw)));
+        // A nucleus can extend beyond the GPU sampler's bounded candidate set.
+        if let Some((s, state)) = sampling.filter(|(s, _)| s.top_k == 0 && s.top_p < 1.0) {
+            s.check()?;
+            return crate::sample_token(
+                &self.logits(ids)?,
+                s.temperature,
+                s.top_p,
+                &mut crate::DeterministicSampler::new(state),
+            );
+        }
         let output = self.run(
             ids,
             Head::Token(sampling),
@@ -258,9 +257,13 @@ impl OlalaSession {
     /// # Errors
     ///
     /// Same errors as [`Self::next_token`].
-    #[cfg(test)]
     pub(crate) fn logits(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
-        let output = self.run(ids, Head::Logits, None)?;
+        let output = self.run(
+            ids,
+            Head::Logits,
+            #[cfg(test)]
+            None,
+        )?;
         crate::metal_backend::read_f32_buffer(&output, self.vocab)
     }
 
@@ -368,7 +371,6 @@ impl OlalaSession {
             last: buffer("head.last", self.hidden)?,
             output: match head {
                 Head::Token(_) => buffer("head.index", 1)?,
-                #[cfg(test)]
                 Head::Logits => buffer("head.logits", self.vocab)?,
             },
             owned: Vec::new(),
@@ -477,7 +479,6 @@ impl OlalaSession {
                         None,
                     )?;
                 } else {
-                    let top_k = s.gpu_top_k();
                     executor.encode_lm_head_sample_topk_topp_buffers(
                         encoder,
                         &mut request.owned,
@@ -487,13 +488,12 @@ impl OlalaSession {
                         self.hidden,
                         s.temperature,
                         s.top_p,
-                        top_k,
+                        s.top_k,
                         rng_state,
                         None,
                     )?;
                 }
             }
-            #[cfg(test)]
             Head::Logits => {
                 executor.encode_lm_head_logits_readback_buffers(
                     encoder,
