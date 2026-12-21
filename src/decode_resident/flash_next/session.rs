@@ -3146,6 +3146,7 @@ impl LayerEncoder<'_> {
                         scratch: self.indexer_scratch,
                         gathered,
                         dims: self.indexer_dims,
+                        resident_decode: self.qwen4_resident_decode,
                         #[cfg(test)]
                         skip_index_topk,
                         #[cfg(test)]

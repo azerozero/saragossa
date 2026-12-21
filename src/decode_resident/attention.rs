@@ -18,6 +18,18 @@ thread_local! {
     /// K/V appends that went through the fused rotation: proves to the tests that the
     /// path is taken.
     pub(crate) static ROPE_APPEND_KV_HITS: Cell<usize> = const { Cell::new(0) };
+    // Keep the actual pass-1 leases alive through readback in the split-K oracle.
+    pub(super) static CAPTURE_SPLIT_K: Cell<Option<Vec<[ScratchLease; 3]>>> = const { Cell::new(None) };
+}
+
+/// Addressing for pass 1. Both variants use the same split grid and pass 2.
+enum SplitKv<'a> {
+    Rows(usize),
+    Indexed {
+        pipeline: &'a ComputePipelineState,
+        selected: &'a BufferRef,
+        selection: [u32; 2],
+    },
 }
 
 impl DecodeResidentState {
@@ -1633,7 +1645,7 @@ impl FullAttentionMetalState {
                 len_bound,
                 two_pass_dims,
                 None,
-                0,
+                SplitKv::Rows(0),
             );
         }
         // NOTE: outside DFlash, the prefill only produces a non-zero base
@@ -1646,16 +1658,7 @@ impl FullAttentionMetalState {
         // without sinks here.
         // Split-K 2-pass switch for long KVs (GQA dedup + L1 tiles):
         // head_dim 128/256, real GQA (>1 q/kv), len ≥ threshold. See encode_attention_decode_2pass.
-        let gqa = self.q_heads / self.kv_heads.max(1);
-        if window_start == 0
-            && self.base == 0
-            && sdpa_2pass_enabled()
-            && flash_sdpa_enabled()
-            && matches!(self.head_dim, 128 | 256)
-            && gqa > 1
-            && self.q_heads.is_multiple_of(self.kv_heads)
-            && len_bound >= sdpa_2pass_min_len()
-        {
+        if window_start == 0 && self.dense_2pass_enabled(len_bound) {
             return self.encode_attention_decode_2pass(
                 encoder,
                 q_buf,
@@ -1663,7 +1666,7 @@ impl FullAttentionMetalState {
                 len_bound,
                 two_pass_dims,
                 None,
-                0,
+                SplitKv::Rows(0),
             );
         }
         // The windowed path favors correctness first: the naive kernel
@@ -1759,7 +1762,7 @@ impl FullAttentionMetalState {
                 len_bound,
                 two_pass_dims,
                 Some(sinks),
-                0,
+                SplitKv::Rows(0),
             );
         }
         if two_pass {
@@ -1822,7 +1825,7 @@ impl FullAttentionMetalState {
             window_len,
             window_dims,
             Some(sinks),
-            window_start,
+            SplitKv::Rows(window_start),
         )
     }
 
@@ -1875,6 +1878,56 @@ impl FullAttentionMetalState {
         Ok(())
     }
 
+    /// Full-window dense SDPA policy, evaluated on the number of keys attended.
+    fn dense_2pass_enabled(&self, len: usize) -> bool {
+        self.base == 0
+            && sdpa_2pass_enabled()
+            && flash_sdpa_enabled()
+            && matches!(self.head_dim, 128 | 256)
+            && self.q_heads / self.kv_heads.max(1) > 1
+            && self.q_heads.is_multiple_of(self.kv_heads)
+            && len >= sdpa_2pass_min_len()
+    }
+
+    /// Run the indexed d256 kernel only when the compact f32 KV would use
+    /// split-K. The kernel needs the full visibility to find the tail, but
+    /// the split count and scratch must match the compact attention.
+    pub(super) fn try_encode_indexed_decode(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        pipeline: &ComputePipelineState,
+        [q, out, selected]: [&BufferRef; 3],
+        [keep, compress]: [usize; 2],
+        count: usize,
+    ) -> Result<bool> {
+        if self.head_dim != 256
+            || self.has_sinks()
+            || self.dense_f32_buffers().is_err()
+            || !self.dense_2pass_enabled(count)
+            || pipeline.thread_execution_width() != 32
+            || (self.q_heads / self.kv_heads) as u64 * 32
+                > pipeline.max_total_threads_per_threadgroup()
+        {
+            return Ok(false);
+        }
+        let dims = U32x4Param::Bytes([
+            to_u32(self.q_heads, "indexed q_heads")?,
+            to_u32(self.kv_heads, "indexed kv_heads")?,
+            to_u32(self.len, "indexed visibility")?,
+            to_u32(sdpa_2pass_blocks(count), "indexed blocks")?,
+        ]);
+        let source = SplitKv::Indexed {
+            pipeline,
+            selected,
+            selection: [
+                to_u32(keep, "indexed keep")?,
+                to_u32(compress, "indexed compress")?,
+            ],
+        };
+        self.encode_attention_decode_2pass(encoder, q, out, count, dims, None, source)?;
+        Ok(true)
+    }
+
     /// Split-K 2-pass SDPA decode (head_dim 128/256) in the shared encoder. Pass 1:
     /// one threadgroup per `(kv_head, block)`, `gqa` simdgroups (one q_head each) → the
     /// redundant KV reads of the GQA group hit L1, not DRAM; the length
@@ -1886,8 +1939,8 @@ impl FullAttentionMetalState {
     /// Returns an error if a dimension overflows or if the scratch allocation fails.
     ///
     /// `sinks = Some` replaces the d128 pass 2 with its sink variant (pass 1
-    /// unchanged: the sink touches no partition). `first_row` shifts the K/V
-    /// view read by pass 1 (start of sliding window, 0 otherwise).
+    /// unchanged: the sink touches no partition). `SplitKv::Rows` shifts the K/V
+    /// view to the start of the sliding window (0 for a full window).
     #[expect(
         clippy::too_many_arguments,
         reason = "Metal encoding: buffers + bound + dims + sinks + KV view start"
@@ -1900,7 +1953,7 @@ impl FullAttentionMetalState {
         len_bound: usize,
         dims: U32x4Param<'_>,
         sinks: Option<&AttentionSinks>,
-        first_row: usize,
+        source: SplitKv<'_>,
     ) -> Result<()> {
         // Grid sized by the bound: at GPU position, the blocks beyond the
         // effective length stay empty (max=-inf, sum 0) and pass 2
@@ -1943,6 +1996,10 @@ impl FullAttentionMetalState {
         // NOTE: The quantized KV carries scales indexed by absolute row and
         // cannot be shifted. `first_row != 0` only comes from a layer with
         // sinks, which `set_sinks` rejects at construction on a quantized KV.
+        let (pass1, first_row) = match &source {
+            SplitKv::Rows(first) => (pass1, *first),
+            SplitKv::Indexed { pipeline, .. } => (*pipeline, 0),
+        };
         let kv_offset = first_row
             .checked_mul(self.kv_dim())
             .and_then(|cells| cells.checked_mul(self.keys.element().byte_size()))
@@ -1956,7 +2013,19 @@ impl FullAttentionMetalState {
         encoder.set_buffer(4, Some(sums.tensor().buffer()), 0);
         encoder.set_buffer(5, Some(maxs.tensor().buffer()), 0);
         dims.bind(encoder, 6);
-        if let Some(quant) = &self.quant {
+        if let SplitKv::Indexed {
+            selected,
+            selection,
+            ..
+        } = source
+        {
+            encoder.set_buffer(7, Some(selected), 0);
+            encoder.set_bytes(
+                8,
+                std::mem::size_of_val(&selection) as u64,
+                selection.as_ptr().cast(),
+            );
+        } else if let Some(quant) = &self.quant {
             encoder.set_buffer(7, Some(quant.keys.scales().buffer()), 0);
             encoder.set_buffer(8, Some(quant.values.scales().buffer()), 0);
         }
@@ -2002,6 +2071,11 @@ impl FullAttentionMetalState {
             MTLSize::new(32, 32, 1),
         );
         crate::metal_backend::post_dispatch_barrier(encoder);
+        #[cfg(test)]
+        if let Some(mut captures) = CAPTURE_SPLIT_K.take() {
+            captures.push([partials, sums, maxs]);
+            CAPTURE_SPLIT_K.set(Some(captures));
+        }
         Ok(())
     }
 

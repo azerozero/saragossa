@@ -1288,6 +1288,7 @@ impl FlashNextSession {
                                 scratch: &self.indexer_scratch,
                                 gathered: &mut self.gathered,
                                 dims: self.indexer_dims,
+                                resident_decode: false,
                                 #[cfg(test)]
                                 skip_index_topk: false,
                                 #[cfg(test)]
