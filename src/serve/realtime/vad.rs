@@ -6,7 +6,7 @@
 //! response; it stops after `silence_duration_ms` of silence. The committed
 //! utterance keeps `prefix_padding_ms` of audio before the detected start.
 //!
-//! ponytail: fixed energy threshold, no model and no adaptation to background
+//! NOTE: fixed energy threshold, no model and no adaptation to background
 //! noise; switch to a learned VAD (Silero) if false starts show up in noisy rooms.
 
 use super::events::TurnDetection;

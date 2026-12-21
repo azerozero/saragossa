@@ -63,7 +63,7 @@ const WINDOW: usize = 5;
 /// External GPU use (%) from which another process counts as busy in
 /// adaptive mode. Measured on an M5 Max: the idle desktop reads 7.3 to
 /// 8.6 % (WindowServer alone, about 7.5 %), a light Metal window 19 to 22 %.
-// ponytail: one fixed threshold between those two; a per-display baseline
+// NOTE: one fixed threshold between those two; a per-display baseline
 // learned at idle would follow other refresh rates and resolutions.
 const BUSY: f64 = 15.0;
 

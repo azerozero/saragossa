@@ -3512,7 +3512,7 @@ impl CausalDecoder {
             // extends the prompt: its exact key is never on SSD. The
             // longest aligned boundary goes through the RAM cache, which
             // extends it like a memory hit.
-            // ponytail: a shorter RAM hit, consulted beforehand, is still preferred.
+            // NOTE: a shorter RAM hit, consulted beforehand, is still preferred.
             let (align, tail) = self.prefix_align_policy(prompt.len()).unwrap_or((1, 0));
             let shorter = &prompt[..prompt.len().saturating_sub(tail.max(1))];
             if let Some(state) =
@@ -4612,7 +4612,7 @@ impl CausalDecoder {
         {
             return Ok(None);
         }
-        // ponytail: the suffix costs 31 ms per token per-op and 5 to 9 ms in
+        // NOTE: the suffix costs 31 ms per token per-op and 5 to 9 ms in
         // resident rows (night of 20 to 21 October, 27B 4-bit) against 4 to 5 ms
         // for the full resident prefill: beyond an eighth (per-op) or
         // half (rows) of the prompt to recompute, restarting from zero is faster.

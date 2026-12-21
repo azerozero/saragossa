@@ -115,7 +115,7 @@ impl SharedWeights {
     /// The key is the path as given: the preset and the kernel profile are
     /// derived from the path, so two paths to the same directory stay distinct.
     ///
-    /// ponytail: global lock held during the load (an engine that wants another
+    /// NOTE: global lock held during the load (an engine that wants another
     /// model waits); use a per-key lock if concurrent loads of different models
     /// matter.
     ///
@@ -144,7 +144,7 @@ impl SharedWeights {
     /// to evict an idle LLM and retries once, outside the registry lock. The
     /// main engine only serves the request between two jobs: busy with a
     /// generation, it lets the request expire and the lane returns its refusal
-    /// (503) after [`EVICTION_WAIT`], 2 s. ponytail: an LLM held by another
+    /// (503) after [`EVICTION_WAIT`], 2 s. NOTE: an LLM held by another
     /// engine (`--engines N`) is not freed by this eviction alone.
     fn get_or_load_admitted<T: Send + Sync + 'static>(
         &self,

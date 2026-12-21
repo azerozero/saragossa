@@ -34,7 +34,7 @@ pub(super) struct ResidentPrefillChunk {
 /// prompt (less than one block of the serve prefix cache, 256 by default) extends
 /// in place there. Without it, the extension copied the whole f32 KV of the
 /// prefix into a new buffer: +30 GB transient at 256k on the 27B.
-// ponytail: minimal reserve, ~34 MB on the 27B; a longer tail
+// NOTE: minimal reserve, ~34 MB on the 27B; a longer tail
 // (enlarged serve block, extension over several blocks) falls back to the copy.
 const PREFILL_KV_RESERVE_ROWS: usize = 256;
 /// Share of the prompt added to the reserve of an adoptable bf16 K/V: one copy
@@ -68,7 +68,7 @@ thread_local! {
 /// (`max_tokens` + speculative margin) fit in it, and the decode arena can
 /// adopt the buffers instead of copying them
 /// (`FullAttentionMetalState`). Outside `run`, the reserve goes back to 256.
-// ponytail: per-thread setting rather than a parameter threaded through serve,
+// NOTE: per-thread setting rather than a parameter threaded through serve,
 // decoder and prefill; a prefill started elsewhere keeps the minimal reserve.
 pub(crate) fn with_prefill_kv_reserve<R>(rows: usize, run: impl FnOnce() -> R) -> R {
     /// Restores the previous reserve, panic included.

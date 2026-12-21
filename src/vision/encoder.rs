@@ -361,7 +361,7 @@ fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32]) {
 
 /// `y = x Wᵀ + b`, parallelized per output column: each weight row
 /// is read once while `x` stays in cache.
-// ponytail: naive per-column dot (~a few s/image), tiled GEMM if the CPU becomes a served path.
+// NOTE: naive per-column dot (~a few s/image), tiled GEMM if the CPU becomes a served path.
 fn linear(x: &[f32], rows: usize, l: &Linear) -> Vec<f32> {
     let mut transposed = vec![0.0f32; rows * l.out];
     transposed

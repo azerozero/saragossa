@@ -238,7 +238,7 @@ impl MtpHead {
                 "ambiguous MTP sidecar: fused and unstacked experts both present".to_string(),
             ));
         }
-        // ponytail: the layout stands in for the producer (transformers fused,
+        // NOTE: the layout stands in for the producer (transformers fused,
         // MLX unstacked); read the safetensors `format` metadata if a fused MLX
         // or unstacked transformers head ever shows up.
         let convention = if fused {
@@ -751,7 +751,7 @@ fn load_mtp_fused_experts(
 /// quantized with any group size. Each projection is dequantized to f32 and
 /// requantized like the fused path, because the resident MoE stack only
 /// serves affine u4 gs64 experts.
-// ponytail: CPU requantization then `move_packed_to_metal_shared`, without the
+// NOTE: CPU requantization then `move_packed_to_metal_shared`, without the
 // direct-to-Metal single copy of the fused path; port it if load time or the
 // load-time footprint of these heads matters.
 #[allow(

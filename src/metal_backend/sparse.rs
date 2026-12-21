@@ -514,7 +514,7 @@ pub(crate) struct SparseKvStats {
 }
 
 /// A heap and its reservation with the memory guard, returned with it.
-// ponytail: a written heap is counted twice (reservation and
+// NOTE: a written heap is counted twice (reservation and
 // `phys_footprint`); conservative, to compensate in A2 if the guard refuses too early.
 struct PoolHeap {
     heap: Heap,
