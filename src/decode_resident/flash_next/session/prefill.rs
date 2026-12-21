@@ -150,7 +150,7 @@ pub(super) struct RowBuffers {
 /// Upper bound per row for lazy scratch, including the session's MoE and
 /// DeltaNet leases and the executor's exact NA pieces. Budget a cold pool
 /// even on growth because the previous allocation survives until replacement.
-// ponytail: measured bound, not derived: the peak footprint grew by 0.9 MB per
+// NOTE: measured bound, not derived: the peak footprint grew by 0.9 MB per
 // row from 256 to 1024 rows (Qwen4-35B-A3B, 4096 and 32768 tokens), row
 // buffers included. Derive it from the executor if another model needs more.
 pub(super) const EXECUTOR_ROW_BYTES: u64 = 1 << 20;

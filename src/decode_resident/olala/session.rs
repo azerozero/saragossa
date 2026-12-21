@@ -55,7 +55,7 @@ pub(crate) struct OlalaSampling {
 impl OlalaSampling {
     /// Top-k passed to the GPU sampler: `top_p` alone takes the maximal top-k.
     fn gpu_top_k(&self) -> usize {
-        // ponytail: top_p alone goes through the maximal top-k of the GPU sampler (32);
+        // NOTE: top_p alone goes through the maximal top-k of the GPU sampler (32);
         // CPU sampler if a client requires it.
         if self.top_k == 0 {
             MAX_SAMPLER_TOP_K

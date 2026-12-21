@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 /// Maximum tree depth: match plus continuation.
-// ponytail: O(N·MAX_DEPTH) nodes (≈ 400 MB at 256k prompt tokens); a real
+// NOTE: O(N·MAX_DEPTH) nodes (≈ 400 MB at 256k prompt tokens); a real
 // compressed suffix tree (Ukkonen) if the opt-in is used on long prompts.
 const MAX_DEPTH: usize = 24;
 /// Longest match considered: leaves at least 8 continuation tokens

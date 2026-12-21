@@ -19,7 +19,7 @@ pub(crate) const SMALL_RATIO: f64 = 0.1;
 /// Above this number of small columns, it is a dead subspace (q/k of
 /// layers 0-1 of Mistral: ~1000 columns, `E[x²]` ≈ 1e-10), not an
 /// isolated super-activation: no proxy importance.
-// ponytail: fixed threshold, to be replaced by an imatrix once a corpus exists.
+// NOTE: fixed threshold, to be replaced by an imatrix once a corpus exists.
 const MAX_SMALL: usize = 16;
 /// Minimum rows in a block for a stable per-column mean.
 const MIN_ROWS: usize = 256;

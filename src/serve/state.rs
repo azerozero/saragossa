@@ -942,7 +942,7 @@ impl ServeState {
         }
         // The purgeables (decoder prefix caches, including the TTS talker) also
         // serve the audio lanes: the idle purge stops as soon as a lane is working.
-        // ponytail: a lane job starting during a `purge_one` sees at most one
+        // NOTE: a lane job starting during a `purge_one` sees at most one
         // purged entry (under the cache lock).
         while self.lanes_idle()
             && process_purge_registry()
@@ -1944,7 +1944,7 @@ impl LoadedModel {
     /// threshold, so the bound then overestimates), recurrent state of the
     /// linear-attention layers and a fixed margin for the per-stream scratch.
     ///
-    /// ponytail: analytic estimate, not a measurement of the arena; replace it
+    /// NOTE: analytic estimate, not a measurement of the arena; replace it
     /// with the real arena size if the guard turns out wrong.
     fn stream_bytes_upper(&self, prompt_tokens: usize, max_tokens: usize) -> u64 {
         const F32: u64 = 4;
@@ -2063,7 +2063,7 @@ impl LoadedModel {
         // NOTE: a single boundary is remembered per prompt, the last complete one.
         // A snapshot per block shared the KV Arc with the live state: each extension
         // copied the whole prefix, i.e. O(n^2) retained (~65 GiB at 16k).
-        // ponytail: a common prefix shorter than the served prompt (shared system
+        // NOTE: a common prefix shorter than the served prompt (shared system
         // prompt) is only reused if it was served alone; add a declared boundary
         // (end of the system message) if that case matters.
         let mut state = if let Some(state) = persistent {

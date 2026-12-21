@@ -45,7 +45,7 @@ const MAX_STT_SESSIONS: usize = 8;
 const STT_SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 
 /// Open sessions; the oldest is evicted beyond the bound.
-// ponytail: sequential identifiers, protected only by the server's bearer;
+// NOTE: sequential identifiers, protected only by the server's bearer;
 // switch to random identifiers if the server leaves the local machine.
 #[derive(Default)]
 pub(super) struct SttSessions {

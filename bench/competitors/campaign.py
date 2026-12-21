@@ -757,7 +757,7 @@ def build_saragossa(src, lock_env, log):
 def estimate(plan, freeze):
     """Expected duration (minutes): load + warm-up + prefill + decode + cooldown.
 
-    ponytail: flat throughputs per family (night1, docs), to be recalibrated on a real budget.
+    NOTE: flat throughputs per family (night1, docs), to be recalibrated on a real budget.
     """
     total = 0.0
     for e in plan:

@@ -1399,7 +1399,7 @@ fn resident_full_attention_state(
     let kv_dim = kv_heads * head_dim;
     // K/V bounded to the window (sliding layer with sinks): the arena seeds the
     // tail at row 0 of its buffer and translates the absolute positions.
-    // ponytail: no adoption in v1, the tail (≈ 0.5 MiB per layer) is
+    // NOTE: no adoption in v1, the tail (≈ 0.5 MiB per layer) is
     // copied; adopting would require a reserve behind the tail buffer.
     let base = layer_cache.base_rows();
     let capacity = arena_rows(layer_cache, capacity)?;

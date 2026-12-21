@@ -645,7 +645,7 @@ impl ClefModel {
     /// Logits of the joint head for an encoded request.
     pub fn logits(&self, encoded: &ClefEncoded) -> Result<Vec<Vec<f32>>> {
         let hidden = self.decoder.decision_hidden_causal(&encoded.tokens)?;
-        // ponytail: joint head in f32 on the CPU (~1.3 s at 300 tokens, 4 threads);
+        // NOTE: joint head in f32 on the CPU (~1.3 s at 300 tokens, 4 threads);
         // projections on the GPU if latency matters.
         self.head.forward(&hidden, encoded, &self.lexicon)
     }

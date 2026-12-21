@@ -225,7 +225,7 @@ def run(lock, args):
             if remaining <= 0:
                 log(lock, "timeout", args, start, code=124)
                 return 124
-            # ponytail: 2 s polling, latency and starvation possible under strict priority.
+            # NOTE: 2 s polling, latency and starvation possible under strict priority.
             time.sleep(min(2, remaining))
         if stopped:
             code = 128 + stopped

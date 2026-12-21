@@ -18,7 +18,7 @@ thread_local! {
 
 /// Runs `run` with, on this thread, a decision prefill split into
 /// consecutive sequences of lengths `lengths`.
-// ponytail: per-thread setting like `with_prefill_kv_reserve`, rather than a
+// NOTE: per-thread setting like `with_prefill_kv_reserve`, rather than a
 // parameter threaded through the decoder and the prefill.
 #[cfg(any(feature = "decision", test))]
 pub(crate) fn with_decision_segments<R>(lengths: &[usize], run: impl FnOnce() -> R) -> R {

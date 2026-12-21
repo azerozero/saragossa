@@ -263,7 +263,7 @@ fn embedded_mtp_weights(shards: &[PathBuf]) -> Result<MtpWeightsInfo> {
             continue;
         }
         if found.is_some() {
-            // ponytail: a head split across several shards stays unsupported
+            // NOTE: a head split across several shards stays unsupported
             // (LazySidecar reads a single file).
             return Ok(MtpWeightsInfo::default());
         }

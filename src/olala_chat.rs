@@ -348,7 +348,7 @@ mod engine {
                 .generate(prompt, max_tokens, &stop, sampling, |token| {
                     first.get_or_insert_with(Instant::now);
                     ids.push(token as u32);
-                    // ponytail: full decode at every token (O(n²));
+                    // NOTE: full decode at every token (O(n²));
                     // incremental detokenizer if answers get longer.
                     match tokenizer.decode(&ids, false) {
                         Ok(all) if !all.ends_with('\u{fffd}') => {

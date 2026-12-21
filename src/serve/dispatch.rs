@@ -302,7 +302,7 @@ where
     // The loop stops when the accept and all connections have dropped
     // their sender.
     let engines = state.engines();
-    // ponytail: batches are cut when there are several engines (an engine's `drain_queue`
+    // NOTE: batches are cut when there are several engines (an engine's `drain_queue`
     // would empty the common queue into its local queue); drain at most its share
     // if batches and engines are to be combined.
     let max_streams = if serve_batch_enabled() && engines == 1 {
@@ -511,7 +511,7 @@ impl<J> JobQueue<J> for Receiver<J> {
 /// Queue shared by several engines: each takes the next job under a lock;
 /// a streamed STT chunk gets its turn there in arrival order.
 ///
-/// ponytail: only one engine waits on the channel, the others on the lock,
+/// NOTE: only one engine waits on the channel, the others on the lock,
 /// their maintenance (SIGHUP, idle) being delayed accordingly; an
 /// MPMC channel if this wait shows up in latency.
 struct SharedJobs<S> {
