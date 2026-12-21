@@ -11,12 +11,17 @@
 //! kernel by default (not bit-exact).
 //! `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it and restores the row
 //! attention of the MTP verify (`encode_attention_decode_rows_chunked`).
-//! The sparse rows run an indexed twin of the split-K pass 1 that reads
+//! By default sparse rows run an indexed twin of the split-K pass 1 that reads
 //! the selected K/V rows in place,
 //! with no gathered copy: same keys in the same order, same block count,
 //! hence the bits of the gathered attention. With exact NA and dense Steel
 //! off, the state after a prefill is bit-identical to the token-by-token
 //! replay (`qwen4_prefill_rows_match_replay`).
+//! `SARAGOSSA_QWEN4_QSA_ONEPASS=1` opts FAST prefill into BF16 tensor
+//! attention on supported GPUs. It shares the f32 cache and top-k selection.
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
@@ -566,7 +571,13 @@ impl QsaRowsLayer<'_> {
                 #[cfg(feature = "devtools")]
                 &mut stages,
             )?;
-            self.attend_sparse_rows(
+            SparseRows {
+                kernels: self.kernels,
+                kv: self.kv,
+                idx,
+                is_verify: self.is_verify,
+            }
+            .encode(
                 encoder,
                 scratch,
                 base + dense,
@@ -809,15 +820,38 @@ impl QsaRowsLayer<'_> {
         index.encode_topk(self.kernels, encoder, &scratch.scores, &scratch.selected);
         Ok(())
     }
+}
 
-    /// Indexed split-K attention of the sparse rows, in runs of rows with the
-    /// same block count (that of their gathered length), then the one-row
-    /// pass 2 over `q_heads × rows`.
+/// Attention alone, after the indexer has frozen the selected blocks.
+struct SparseRows<'a> {
+    kernels: &'a FlashNextKernels,
+    kv: &'a FullAttentionMetalState,
+    idx: IndexerDims,
+    is_verify: bool,
+}
+
+fn onepass_eligible(
+    heads: (usize, usize, usize),
+    idx: IndexerDims,
+    chunk_rows: usize,
+    is_verify: bool,
+) -> bool {
+    !is_verify
+        && chunk_rows > 1
+        && heads == (16, 2, 256)
+        && idx.keep == 512
+        && idx.compress == 4
+        && crate::runtime_flags::qwen4_qsa_onepass_enabled()
+}
+
+impl SparseRows<'_> {
+    /// One dispatch for eligible FAST chunks. Otherwise group split-K
+    /// passes by gathered length and bound the intermediate storage.
     // NOTE: The named lifetime binds the devtools stage hook. Without devtools
     // clippy calls it needless, and only under some feature sets, so `expect`
     // would be unfulfilled elsewhere.
     #[allow(clippy::needless_lifetimes)]
-    fn attend_sparse_rows<'encoder>(
+    fn encode<'encoder>(
         &self,
         encoder: &'encoder ComputeCommandEncoderRef,
         scratch: &QsaRowsScratch,
@@ -827,10 +861,39 @@ impl QsaRowsLayer<'_> {
         #[cfg(feature = "devtools")] stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let idx = self.idx;
-        let (q_heads, kv_heads, d) = (self.dims.heads, self.dims.kv_heads, self.dims.head_dim);
+        let heads = (self.kv.q_heads(), self.kv.kv_heads(), self.kv.head_dim());
+        let (q_heads, kv_heads, d) = heads;
         let gqa = q_heads / kv_heads;
         let (keys, values) = self.kv.dense_f32_buffers()?;
         let f32_size = std::mem::size_of::<f32>();
+        let onepass = if onepass_eligible(heads, idx, first + rows, self.is_verify) {
+            self.kernels.fast_prefill()?.qsa_onepass.as_ref()
+        } else {
+            None
+        };
+        if let Some(pipeline) = onepass {
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, stages, "sparse attention one-pass")?;
+            // Q and context include the dense prefix. Selection starts at
+            // the first sparse row, and KV positions are absolute.
+            let offset = (first * q_heads * d * f32_size) as u64;
+            encoder.set_compute_pipeline_state(pipeline);
+            encoder.set_buffer(0, Some(&scratch.q_roped), offset);
+            encoder.set_buffer(1, Some(keys), 0);
+            encoder.set_buffer(2, Some(values), 0);
+            encoder.set_buffer(3, Some(&scratch.selected), 0);
+            encoder.set_buffer(4, Some(&scratch.ctx), offset);
+            set_value(encoder, 5, &((position + 1) as u32));
+            crate::metal_backend::profile_dispatch();
+            encoder.dispatch_thread_groups(
+                MTLSize::new(rows as u64, kv_heads as u64, 1),
+                MTLSize::new(64, 1, 1),
+            );
+            post_dispatch_barrier(encoder);
+            #[cfg(test)]
+            tests::record_onepass(rows);
+            return Ok(());
+        }
         let blocks_of = |row: usize| {
             let visible = position + row + 1;
             sdpa_2pass_blocks(idx.keep * idx.compress + visible % idx.compress)

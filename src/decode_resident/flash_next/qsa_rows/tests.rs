@@ -1,0 +1,378 @@
+//! Sparse attention with frozen selections, independent of the indexer.
+
+use super::*;
+use crate::decode_resident::utils::bf16_round_f32;
+use crate::linear_attention::tests::DeterministicF32;
+use crate::metal_backend::{
+    command_buffer_gpu_ns, commit_and_wait, read_f32_buffer, write_f32_buffer, write_u32_buffer,
+};
+use crate::qwen4_exp::math::relative_error;
+use crate::runtime_flags::{with_qwen4_prefill_fast, with_qwen4_qsa_onepass, with_qwen4_qsa_stage};
+use metal::{Device, MTLResourceOptions};
+
+const INDEX: IndexerDims = IndexerDims {
+    heads: 4,
+    head_dim: 128,
+    keep: 512,
+    compress: 4,
+};
+const DIM: usize = 256;
+const Q: usize = 16 * DIM;
+const KV: usize = 2 * DIM;
+const LONG: usize = 32768;
+
+thread_local! {
+    static ONEPASS_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_onepass(rows: usize) {
+    ONEPASS_ROWS.set(ONEPASS_ROWS.get() + rows);
+}
+
+#[test]
+fn qsa_onepass_requires_fast_sparse_prefill_geometry() {
+    let eligible = || onepass_eligible((16, 2, DIM), INDEX, 2, false);
+    with_qwen4_qsa_onepass(true, || {
+        with_qwen4_prefill_fast(false, || assert!(!eligible()));
+        with_qwen4_prefill_fast(true, || {
+            assert!(eligible());
+            assert!(!onepass_eligible((16, 2, DIM), INDEX, 1, false));
+            assert!(!onepass_eligible((16, 2, DIM), INDEX, 2, true));
+            for heads in [(16, 2, 128), (24, 2, DIM), (16, 4, DIM)] {
+                assert!(!onepass_eligible(heads, INDEX, 2, false));
+            }
+            for idx in [
+                IndexerDims { keep: 511, ..INDEX },
+                IndexerDims {
+                    compress: 8,
+                    ..INDEX
+                },
+            ] {
+                assert!(!onepass_eligible((16, 2, DIM), idx, 2, false));
+            }
+            with_qwen4_qsa_onepass(false, || assert!(!eligible()));
+            assert!(eligible());
+        });
+    });
+}
+
+/// Include both ends of the cache and vary the interior by query. One block
+/// per non-overlapping interval keeps the list unique and chronological.
+fn selection(position: usize, rows: usize) -> Vec<u32> {
+    (0..rows)
+        .flat_map(|row| {
+            let complete = (position + row + 1) / INDEX.compress;
+            (0..INDEX.keep).map(move |i| {
+                let lo = i * complete / INDEX.keep;
+                let end = (i + 1) * complete / INDEX.keep;
+                match i {
+                    0 => 0,
+                    511 => (end - 1) as u32,
+                    _ => (lo + (row * 37 + i * 13) % (end - lo)) as u32,
+                }
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn qsa_onepass_fixtures_are_causal() {
+    for (position, rows) in [(2051, 65), (LONG - 2048, 2048)] {
+        for (row, selected) in selection(position, rows)
+            .chunks_exact(INDEX.keep)
+            .enumerate()
+        {
+            assert!(selected.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(selected[0], 0);
+            assert_eq!(selected[511] as usize + 1, (position + row + 1) / 4);
+        }
+    }
+}
+
+struct Fixture {
+    arena: DecodeResidentState,
+    kernels: FlashNextKernels,
+    kv: FullAttentionMetalState,
+    scratch: QsaRowsScratch,
+    position: usize,
+    first: usize,
+    rows: usize,
+}
+
+impl Fixture {
+    fn new(position: usize, first: usize, rows: usize) -> Result<Self> {
+        let device = Device::system_default().ok_or_else(|| InferError::Metal("no GPU".into()))?;
+        let mut kernels = FlashNextKernels::new(&device)?;
+        kernels.prepare_fast_prefill(&device)?;
+        assert!(
+            kernels.fast_prefill()?.qsa_onepass.is_some(),
+            "QSA requires NAX"
+        );
+        assert!(kernels.attention_indexed_staged.is_some());
+        let arena = DecodeResidentState::new(device)?;
+        let capacity = position + rows + 1;
+        let kv = arena.full_attention_f32_for_test(capacity, 16, 2, DIM)?;
+        let dims = QsaDecodeDims {
+            hidden: 2560,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: DIM,
+            rotary_dim: 64,
+            eps: 1e-6,
+            dense_max: 2051,
+            query_offset: 0,
+            index_query_offset: 0,
+        };
+        let scratch = QsaRowsScratch::new(
+            |len| {
+                arena
+                    .device()
+                    .new_buffer((len * 4) as u64, MTLResourceOptions::StorageModeShared)
+            },
+            first + rows + 1,
+            dims,
+            INDEX,
+            capacity,
+        );
+        write_u32_buffer(&scratch.selected, &selection(position, rows))?;
+        Ok(Self {
+            arena,
+            kernels,
+            kv,
+            scratch,
+            position,
+            first,
+            rows,
+        })
+    }
+
+    fn randomize(&mut self, rounded: bool) -> Result<()> {
+        let mut rng = DeterministicF32::new(0x35b0_0512);
+        let mut data = |len, scale: f32| {
+            let mut values = rng.fill(len, -scale, scale);
+            if rounded {
+                for v in &mut values {
+                    *v = bf16_round_f32(*v);
+                }
+            }
+            values
+        };
+        let len = self.position + self.rows;
+        let q = data((self.first + self.rows) * Q, 1.75);
+        write_f32_buffer(&self.scratch.q_roped, &q)?;
+        self.kv
+            .seed(&data(len * KV, 1.75), &data(len * KV, 1.0), len)
+    }
+
+    fn run(&self, candidate: bool) -> Result<u64> {
+        let command = self.arena.queue().new_command_buffer();
+        let encoder = command.new_compute_command_encoder();
+        ONEPASS_ROWS.set(0);
+        with_qwen4_qsa_onepass(candidate, || {
+            SparseRows {
+                kernels: &self.kernels,
+                kv: &self.kv,
+                idx: INDEX,
+                is_verify: false,
+            }
+            .encode(
+                encoder,
+                &self.scratch,
+                self.position,
+                self.first,
+                self.rows,
+                #[cfg(feature = "devtools")]
+                &mut None,
+            )
+        })?;
+        encoder.end_encoding();
+        commit_and_wait(command)?;
+        assert_eq!(ONEPASS_ROWS.get(), if candidate { self.rows } else { 0 });
+        Ok(command_buffer_gpu_ns(command))
+    }
+
+    fn output(&self, candidate: bool) -> Result<Vec<f32>> {
+        let start = self.first * Q;
+        let end = start + self.rows * Q;
+        let guard = f32::from_bits(0x7fc0_dead);
+        write_f32_buffer(&self.scratch.ctx, &vec![guard; end + Q])?;
+        self.run(candidate)?;
+        let out = read_f32_buffer(&self.scratch.ctx, end + Q)?;
+        assert!(out[..start]
+            .iter()
+            .chain(&out[end..])
+            .all(|x| x.to_bits() == guard.to_bits()));
+        assert!(out[start..end].iter().all(|x| x.is_finite()));
+        Ok(out[start..end].to_vec())
+    }
+
+    fn compare(&self, label: &str, max_abs: f64, rel_l2: f64) -> Result<Vec<f32>> {
+        let reference = self.output(false)?;
+        let got = self.output(true)?;
+        for tail in 0..4 {
+            let mut worst = (0.0_f64, 0.0_f64);
+            for row in 0..self.rows {
+                if (self.position + row + 1) % 4 == tail {
+                    let range = row * Q..(row + 1) * Q;
+                    let (rel, abs) = relative_error(&got[range.clone()], &reference[range]);
+                    worst = (worst.0.max(abs), worst.1.max(rel));
+                }
+            }
+            eprintln!(
+                "QSA {label} position={} tail={tail} worst row max_abs={:.6e} rel_l2={:.6e}",
+                self.position, worst.0, worst.1
+            );
+            assert!(
+                worst.0 <= max_abs && worst.1 <= rel_l2,
+                "{label} tail={tail}"
+            );
+        }
+        Ok(got)
+    }
+}
+
+fn synthetic(run: impl FnOnce() -> Result<()>) -> Result<()> {
+    with_qwen4_prefill_fast(true, || {
+        with_qwen4_qsa_stage(true, || with_qwen4_qsa_onepass(true, run))
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal oracle, requires Apple family 10 and the GPU lock"]
+fn qwen4_qsa_onepass_oracle() -> Result<()> {
+    synthetic(|| {
+        // A mixed dense/sparse pass and a long suffix crossing the reference
+        // path's 64-row scratch boundary. Separate accumulation error from
+        // the additional BF16 rounding of real f32 inputs.
+        for (position, first) in [(2051, 3), (LONG - 65, 0)] {
+            let mut case = Fixture::new(position, first, 65)?;
+            case.randomize(true)?;
+            case.compare("BF16 inputs", 5e-5, 5e-4)?;
+            case.randomize(false)?;
+            case.compare("f32 inputs", 5e-3, 1e-2)?;
+        }
+
+        // Uniform logits. A dropped or repeated tail token shifts every
+        // component by at least 0.49. The first future V is poisoned.
+        let mut case = Fixture::new(LONG - 5, 0, 4)?;
+        let mut v = vec![0.0; LONG * KV];
+        for t in 0..3 {
+            let start = (LONG - 4 + t) * KV;
+            v[start..start + KV].fill((1024 << t) as f32);
+        }
+        v[(LONG - 1) * KV..].fill(f32::NAN);
+        case.kv.seed(&vec![0.0; LONG * KV], &v, LONG)?;
+        write_f32_buffer(&case.scratch.q_roped, &vec![0.0; 4 * Q])?;
+        let got = case.compare("tail", 2e-5, 2e-5)?;
+        for (tail, row) in got.chunks_exact(Q).enumerate() {
+            let expected = (1024 * ((1 << tail) - 1)) as f32 / (2048 + tail) as f32;
+            assert!(row.iter().all(|x| (*x - expected).abs() <= 2e-5));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal microbench, requires Apple family 10 and the GPU lock"]
+fn qwen4_qsa_onepass_32k_microbench() -> Result<()> {
+    synthetic(|| {
+        let mut case = Fixture::new(LONG - 2048, 0, 2048)?;
+        case.randomize(false)?;
+        let mut ns = [0_u64; 2];
+        for round in 0..=3 {
+            for candidate in [false, true, true, false] {
+                let elapsed = case.run(candidate)?;
+                assert!(elapsed > 0, "missing Metal timestamps");
+                if round > 0 {
+                    ns[usize::from(candidate)] += elapsed;
+                }
+            }
+        }
+        let [a, b] = ns.map(|total| total as f64 / (6.0 * case.rows as f64 * 1000.0));
+        eprintln!("QSA 32k, 2048 queries, GPU us/query/layer: staged={a:.3} onepass={b:.3} speedup={:.3}x", a / b);
+        Ok(())
+    })
+}
+
+/// Keep weights and compiled pipelines resident. Each generation resets the
+/// session and includes the MTP seed and final prompt step in TTFT.
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "real weights, SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
+fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
+    use super::super::session::FlashNextSession;
+    use super::super::speculative::{generate_speculative_streaming, SpecOptions};
+    use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpLayerKind};
+    use crate::runtime_flags as flags;
+    use std::time::Instant;
+
+    assert!(flags::qwen4_qsa_onepass_enabled() && flags::qwen4_qsa_stage_enabled());
+    assert!(!super::super::profile::profile_requested());
+    assert!(!flags::qwen4_prefill_profile() && !flags::decode_profile_enabled());
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR").ok_or("missing weights")?;
+    let ids = super::super::tests::diag_ids()?;
+    let n = ids.len();
+    assert!(matches!(n, 4096 | 32768));
+    let checkpoint = Qwen4ExpCheckpoint::open(&dir)?;
+    let layers = checkpoint
+        .config
+        .layer_kinds
+        .iter()
+        .filter(|kind| matches!(kind, Qwen4ExpLayerKind::Full))
+        .count();
+    let sparse = (n - 1 - 2051) * layers;
+    assert!(sparse > 0);
+    let _prefetch = checkpoint.prefetch_ngrams();
+    let mut session = FlashNextSession::open(
+        checkpoint,
+        n + 1,
+        Some(crate::memory_guard::process_memory_guard()),
+    )?;
+    let mut run = |candidate| -> Result<f64> {
+        ONEPASS_ROWS.set(0);
+        let mut ttft = None;
+        with_qwen4_qsa_onepass(candidate, || {
+            let started = Instant::now();
+            generate_speculative_streaming(
+                &mut session,
+                &ids,
+                1,
+                1,
+                &[],
+                &SpecOptions::default(),
+                |_, reused| {
+                    ttft = Some(started.elapsed());
+                    assert_eq!(reused, 0);
+                    true
+                },
+            )
+        })?;
+        assert_eq!(session.guarded_chunk_rows, 2048, "unmatched prefill shape");
+        assert_eq!(ONEPASS_ROWS.get(), if candidate { sparse } else { 0 });
+        Ok(ttft
+            .expect("invariant: one callback per generation")
+            .as_secs_f64())
+    };
+    // Warm B first so the opt-in pipeline is built on the first FAST call.
+    run(true)?;
+    run(false)?;
+    let mut elapsed = [0.0; 2];
+    for round in 1..=2 {
+        for candidate in [false, true, true, false] {
+            let seconds = run(candidate)?;
+            let arm = usize::from(candidate);
+            elapsed[arm] += seconds;
+            eprintln!(
+                "QSA n={n} round={round} onepass={arm} ttft_ms={:.3} tok/s={:.2}",
+                seconds * 1000.0,
+                n as f64 / seconds
+            );
+        }
+    }
+    let [a, b] = elapsed.map(|seconds| 4.0 * n as f64 / seconds);
+    eprintln!(
+        "QSA n={n} rows=2048 MTP=1 staged={a:.2} onepass={b:.2} tok/s gain={:+.2}%",
+        (b / a - 1.0) * 100.0
+    );
+    Ok(())
+}

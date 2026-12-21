@@ -206,6 +206,21 @@ jobs:
 
           gpu_start=$SECONDS
           cargo test --features metal,devtools -- --ignored --exact "${tests[@]}" --test-threads=1
+      - name: Check the M5-only sparse QSA tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # macos-15 lacks MPP. Check discovery here and run both under the
+          # GPU lock on Apple family 10, where a missing pipeline must fail.
+          tests=(
+            decode_resident::flash_next::qsa_rows::tests::qwen4_qsa_onepass_oracle
+            decode_resident::flash_next::qsa_rows::tests::qwen4_qsa_onepass_32k_microbench
+          )
+          cargo test --lib --features metal,devtools -- --ignored --exact "${tests[@]}" --list \
+            > "$RUNNER_TEMP/qsa-list.txt"
+          for test in "${tests[@]}"; do
+            grep -Fx "$test: test" "$RUNNER_TEMP/qsa-list.txt"
+          done
       - name: Check direct loading on Metal
         shell: bash
         env:
