@@ -158,6 +158,20 @@ SOURCES = {
         "quantizer": "llama.cpp b12969", "imatrix": True, "bpw": 4.57,
         "template_override": "--chat-template-file replaces the embedded GGUF chat template",
     },
+    "qwen4_dflash_conversion": {
+        "revision": "7b923e60af99239b876f33c192b736623ab573cf",
+        "command": (
+            "python3 -I -B $SARAGOSSA_ROOT/tools/gpulock.py run --owner astra-bench --prio 25 -- "
+            "nice -n 10 env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=2 "
+            "$LLAMA_CPP/.venv/bin/python -B $LLAMA_CPP/convert_hf_to_gguf.py "
+            "$MODELS/Qwen4-35B-A3B-DFlash2 --target-model-dir $MODELS/Qwen4-35B-A3B-oQ4e-mtp "
+            "--model-name Qwen4-35B-A3B-DFlash2 --outtype bf16 "
+            "--outfile $AI_MODEL/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf"),
+        "exit_code": 1,
+        "location": "conversion/qwen.py:935 -> conversion/qwen4exp.py:64",
+        "error": "TypeError: super(type, obj): obj (instance of DFlashModel) is not an instance "
+                 "or subtype of type (Qwen4ExpTextModel).",
+    },
     "mlx": "night1 matrix.frozen.json : --prefill-step-size 2048, prompt cache 0, one stream",
     "mlx-vlm": "mlx-vlm 0.8.5: Qwen4 AR or bundled qwen4_moe MTP (mtp_split.py). "
                "Qwen3: DFlash2 drafter converted to "
@@ -228,10 +242,10 @@ def qwen4_llama_dflash(w, eng, port):
 
     draft = w["gguf_dflash"]
     if not draft.is_file():
-        return {"unsupported": (
+        return invalid(
             "llama.cpp b13368 common/speculative.cpp requires a DFlash GGUF for "
             "--spec-type draft-dflash --spec-draft-model. No Qwen4-35B-A3B draft at "
-            f"{draft}. The bundled NextN head is MTP, and the BF16 DFlash2 is safetensors.")}
+            f"{draft}. See engines.llama.qwen4_dflash_conversion for the BF16 conversion failure.")
     try:
         header, _ = gguf_tensors(draft)
         meta = header["metadata"]
@@ -560,13 +574,13 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def binary_commit(binary, expected):
+def binary_commit(binary, expected=None):
     """Read the --version --verbose marker without executing the supplied binary."""
     revisions = set(re.findall(rb"SARAGOSSA_GIT_SHA=([0-9a-f]{40})\n", binary.read_bytes()))
     if len(revisions) != 1:
-        raise ValueError("no unique embedded saragossa revision, rebuild before using --saragossa-commit")
+        raise ValueError("no unique clean embedded Git revision in --saragossa-bin, rebuild from a clean checkout")
     actual = revisions.pop().decode("ascii")
-    if not re.fullmatch("[0-9a-f]{7,40}", expected) or not actual.startswith(expected):
+    if expected is not None and (not re.fullmatch("[0-9a-f]{7,40}", expected) or not actual.startswith(expected)):
         raise ValueError(f"--saragossa-commit {expected} does not match binary {actual}")
     return actual
 
@@ -1038,24 +1052,29 @@ def main_run(args):
     models = [m for m in inv if not args.models or m in args.models]
     lengths = tuple(args.lengths)
     freeze_path = run_dir / "freeze.json"
-    sar_bin = pathlib.Path(args.saragossa_bin).resolve() if args.saragossa_bin else \
-        pathlib.Path(args.saragossa_src).resolve() / "target/release/saragossa"
-    commit = "unknown" if args.saragossa_bin else "built from origin/main at saragossa's turn"
-    if args.saragossa_commit is not None:
-        if not args.saragossa_bin:
-            log("--saragossa-commit requires --saragossa-bin")
+    if args.saragossa_bin is not None:
+        sar_bin = pathlib.Path(args.saragossa_bin).resolve()
+        if not sar_bin.is_file() or not os.access(sar_bin, os.X_OK):
+            log(f"missing or unusable --saragossa-bin: {sar_bin}")
             return 2
         try:
             commit = binary_commit(sar_bin, args.saragossa_commit)
         except (OSError, ValueError) as error:
             log(str(error))
             return 2
+    else:
+        if args.saragossa_commit is not None:
+            log("--saragossa-commit requires --saragossa-bin")
+            return 2
+        sar_bin = pathlib.Path(args.saragossa_src).resolve() / "target/release/saragossa"
+        commit = "built from origin/main at saragossa's turn"
 
-    if freeze_path.exists() and not args.dry_run:
+    resume = freeze_path.exists() and not args.dry_run
+    if resume:
         freeze = read_freeze(freeze_path)
         sar = freeze["engines"]["saragossa"]
         if (bool(args.saragossa_bin) != sar.get("supplied", sar["source"] == "supplied with --saragossa-bin")
-                or str(sar_bin) != sar["bin"] or (args.saragossa_commit and commit != sar["commit"])):
+                or str(sar_bin) != sar["bin"] or (args.saragossa_bin and commit != sar["commit"])):
             raise SystemExit("supplied saragossa binary or revision differs from the freeze")
         log(f"resuming: existing freeze.json, plan of {len(freeze['plan'])} entries")
     else:
@@ -1111,18 +1130,10 @@ def main_run(args):
                                 *map(str, lengths)], check=True, env=env)
             prompt_meta[m] = {k: {"prompt_tokens": v["prompt_tokens"], "sha256": v["sha256"]}
                               for k, v in json.loads(target.read_text()).items()}
-        versions = {n: {"bin": str(s["bin"]), "source": s["source"],
-                        "version": engine_version(n, s, args.dry_run), "settings_source": SOURCES[n],
-                        "sha256": sha256_file(s["bin"]) if pathlib.Path(s["bin"]).is_file() else None}
-                    for n, s in eng.items()}
-        versions["saragossa"]["commit"] = commit
-        versions["saragossa"]["supplied"] = bool(args.saragossa_bin)
-        if args.saragossa_bin:
-            versions["saragossa"]["version"] = commit
         plan = build_plan(models, cfgs, args.reps, lengths, args.interleave)
         freeze = {"created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "repo_commit": sh(
                       "git", "-C", REPO, "rev-parse", "HEAD"),
-                  "engines": versions, "machine": machine(), "models": {
+                  "machine": machine(), "models": {
                       m: {k: (str(v) if v else None) for k, v in inv[m].items()} for m in models},
                   "configs": {m: {c: {k: v for k, v in s.items() if k != "files"} | {
                       "files": [str(f) for f in s.get("files", [])]} if "unsupported" not in s
@@ -1134,6 +1145,24 @@ def main_run(args):
                                "cooldown": list(args.cooldown), "interleave": args.interleave,
                                "sampling": "greedy, temperature 0, top_p 1"},
                   "plan": plan}
+    status = dry_run_status(freeze)
+    if status and not args.dry_run:
+        log("preflight failed: empty plan or invalid inputs, check --dry-run for details")
+        return status
+    if not resume:
+        versions = {n: {"bin": str(s["bin"]), "source": s["source"],
+                        "version": engine_version(n, s, args.dry_run), "settings_source": SOURCES[n],
+                        "sha256": sha256_file(s["bin"]) if pathlib.Path(s["bin"]).is_file() else None}
+                    for n, s in eng.items()}
+        versions["saragossa"]["commit"] = commit
+        versions["saragossa"]["supplied"] = bool(args.saragossa_bin)
+        if args.saragossa_bin:
+            versions["saragossa"]["version"] = commit
+        # Retain the December exclusion evidence even in an explicit subset
+        # that omits llama-dflash. A supplied draft stands on its own.
+        if QWEN4 in models and not inv[QWEN4]["gguf_dflash"].is_file():
+            versions["llama"]["qwen4_dflash_conversion"] = SOURCES["qwen4_dflash_conversion"]
+        freeze["engines"] = versions
         freeze["estimate_min"] = estimate(plan, freeze)
         if args.dry_run:
             for name, v in versions.items():
@@ -1143,15 +1172,15 @@ def main_run(args):
                 log(f"engine {name}: {v['version']!s:.80} ({state})")
             for m in models:
                 for c, s in cfgs[m].items():
-                    log(f"{m:13} {c:16} {'unsupported: ' + s['unsupported'] if 'unsupported' in s else 'ok'}")
+                    label = "preflight_error" if s.get("preflight_error") else "unsupported"
+                    detail = f"{label}: {s['unsupported']}" if "unsupported" in s else "ok"
+                    log(f"{m:13} {c:16} {detail}")
             log(f"port {PORT} free: {port_free(PORT)}; gpulock: "
                 f"{(REPO / 'tools/gpulock.py').exists()} ; macmon: {bool(sh('which', 'macmon'))}")
             log(f"plan: {len(plan)} entries, {len(plan) * len(lengths)} measurements, "
                 f"estimated duration ~{freeze['estimate_min'] // 60} h {freeze['estimate_min'] % 60:02d} min")
             write_freeze(run_dir / "freeze-dryrun.json", freeze)
-            return dry_run_status(freeze)
-        if not plan:
-            raise SystemExit("no runnable configurations; check --dry-run for missing files")
+            return status
         all_files = {f for m in models for s in cfgs[m].values() if "unsupported" not in s
                      for f in s["files"]}
         log(f"SHA-256 of weights ({len(all_files)} paths)")
@@ -1355,7 +1384,8 @@ def _check_qwen4(root, eng):
     rows = configs(QWEN4, w, eng)
     assert "is_causal=true" in rows["mlx-dflash"]["unsupported"]
     assert "draft-dflash" in rows["llama-dflash"]["unsupported"]
-    assert dry_run_status({"configs": {QWEN4: rows}, "plan": [1]}) == 0
+    assert rows["llama-dflash"]["preflight_error"]
+    assert dry_run_status({"configs": {QWEN4: rows}, "plan": [1]}) == 2
     assert dry_run_status({"configs": {QWEN4: rows}, "plan": []}) == 2
     for key, mode in (("sar-ar", "off"), ("sar-mtp", "mtp"), ("sar-dflash", "dflash")):
         argv = rows[key]["argv"]
@@ -1376,9 +1406,11 @@ def _check_qwen4(root, eng):
     assert provenance["bundled_nextn"] and provenance["tensor_types"] == {"Q4_0": 1}
     assert provenance["embedded_chat_template_sha256"] == hashlib.sha256(b"embedded").hexdigest()
     assert provenance["embedded_chat_template_sha256"] != provenance["harness_chat_template_sha256"]
+    write_header(5, draft=True)
+    rows = configs(QWEN4, w, eng)
+    assert dry_run_status({"configs": {QWEN4: rows}, "plan": [1]}) == 0
     draft["is_causal"] = False
     (w["dflash"] / "config.json").write_text(json.dumps(draft))
-    write_header(5, draft=True)
     rows = configs(QWEN4, w, eng)
     assert rows["mlx-dflash"]["argv"][-4:] == ["--draft-model", str(w["dflash"]), "--draft-kind", "dflash"]
     assert w["dflash"] in rows["mlx-dflash"]["files"]
@@ -1407,8 +1439,12 @@ def _check_publication(root):
     binary = root / "saragossa"
     revision = "ab" * 20
     binary.write_bytes(f"\0SARAGOSSA_GIT_SHA={revision}\n".encode())
+    assert binary_commit(binary) == revision
     assert binary_commit(binary, revision[:8]) == revision
-    for path, expected in ((binary, "0" * 40), (view / "tokenizer.json", revision)):
+    dirty = root / "dirty"
+    dirty.write_bytes(f"\0SARAGOSSA_GIT_SHA={revision}-dirty\n".encode())
+    for path, expected in ((binary, "0" * 40), (view / "tokenizer.json", None),
+                           (dirty, None), (dirty, revision)):
         if not path.exists():
             path.touch()
         try:
@@ -1447,6 +1483,37 @@ def _check_publication(root):
         assert "$RUN_DIR" in data and str(root) not in data and str(pathlib.Path.home()) not in data
 
 
+def _check_preflight(root):
+    """A runnable row must not hide a missing input on a real run."""
+    from unittest.mock import patch
+
+    model = "27b-4bit"
+    target = inventory(root, root, root)[model]["mlx"]
+    target.mkdir()
+    (target / "tokenizer.json").touch()
+    venv = root / "mlx-lm/venv/bin/python"
+    venv.parent.mkdir(parents=True)
+    venv.symlink_to(sys.executable)
+    (root / "prompts").mkdir()
+    (root / "prompts" / f"{model}.json").write_text("{}")
+    binary = root / "saragossa"
+    args = argparse.Namespace(run_dir=root, engines_dir=root, models=[model], lengths=LENGTHS,
+                              saragossa_bin=binary, saragossa_commit=None, dry_run=False,
+                              configs=["sar-ar", "sar-dflash"], interleave=True, reps=1,
+                              prompt_source=root, cooldown=(90, 600, 50))
+    with patch(__name__ + ".model_roots", return_value=(root, root)), \
+            patch(__name__ + ".machine", return_value={}), patch(__name__ + ".sh"), \
+            patch(__name__ + ".engine_version", side_effect=AssertionError("probed engine")), \
+            patch(__name__ + ".hash_weights", side_effect=AssertionError("hashed weights")), \
+            patch("os.execve", side_effect=AssertionError("requested lock")), patch("builtins.print"):
+        assert main_run(args) == 2  # missing binary
+        binary.write_bytes(b"SARAGOSSA_GIT_SHA=" + b"a" * 40 + b"\n")
+        assert main_run(args) == 2  # not executable
+        binary.chmod(0o700)
+        assert main_run(args) == 2  # sar-ar ready, sar-dflash missing
+        assert not (root / "freeze.json").exists()
+
+
 def _self_check():
     cfgs = {"m": {"a": {}, "b": {}, "c": {"unsupported": "x"}}}
     plan = build_plan(["m"], cfgs, 3, LENGTHS)
@@ -1471,6 +1538,8 @@ def _self_check():
     assert not integrity({**good, "status": client.TIMEOUT}, 9)["ok"]
     assert not integrity({"status": client.OK, "usage": {"completion_tokens": 0}}, 9)["ok"]
     import tempfile  # noqa: PLC0415
+    with tempfile.TemporaryDirectory() as tmp:
+        _check_preflight(pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         _check_publication(pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
@@ -1529,7 +1598,7 @@ if __name__ == "__main__":
     parser.add_argument("--engines-dir", default=os.environ.get("EXT_ENGINES", REPO / "ext-engines"))
     parser.add_argument("--saragossa-src", default=os.environ.get("SARAGOSSA_SRC", f"{scratch}/campaign-src"),
                         help="detached worktree on origin/main, built at launch")
-    parser.add_argument("--saragossa-bin", help="existing binary (no build)")
+    parser.add_argument("--saragossa-bin", help="existing executable with an embedded clean Git SHA (no build)")
     parser.add_argument("--saragossa-commit", help="verify this Git SHA against --saragossa-bin")
     parser.add_argument("--interleave", action="store_true",
                         help="saragossa in the competitors' round-robin (requires --saragossa-bin)")

@@ -233,8 +233,10 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   `--lengths` restrict the campaign.
 - **Order**: per model (warm page cache), configurations go round-robin,
   with the order reversed at each repeat (ABBA). All competitors
-  go before saragossa, built at its first turn (`--saragossa-commit`
-  checks the embedded Git SHA of a supplied binary without executing it).
+  go before saragossa, built at its first turn. With `--saragossa-bin`,
+  the campaign reads the embedded Git SHA without executing the binary.
+  Dirty, unknown or ambiguous revisions fail preflight. The optional
+  `--saragossa-commit` checks the SHA or a prefix of at least seven hex digits.
   Each entry includes one load, one uncounted warmup and one 256-token
   request per length.
 - **Gates**: the campaign holds `tools/gpulock.py` from start to finish (priority 2), without letting any other GPU work interleave, and creates `bench-en-cours`; before each
@@ -264,6 +266,7 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   any selected row with a missing or invalid input, even if other rows
   are runnable. Those rows carry `preflight_error: true`. Design exclusions
   have an `unsupported` reason and do not invalidate a nonempty plan.
+  Real runs apply the same check before hashing weights or taking the lock.
 
 Engines under `$EXT_ENGINES` (override with `--engines-dir`) include
 llama.cpp b13368 (v1.2.0-dev, `7b923e60a`), mlx-lm 0.32.2 (`mlx-ar`) and
@@ -284,14 +287,15 @@ weights. Run each command with `--dry-run` first and inspect the freeze
 before removing that flag for measurements.
 
 ```sh
-set -eu
-changes=$(git status --porcelain --untracked-files=normal)
-if [ -n "$changes" ]; then
-  echo "Dirty checkout, refusing to build a benchmark binary" >&2
-  exit 2
-fi
-rev=$(git rev-parse HEAD)
-cargo build --release --bin saragossa
+build_campaign_binary() {
+  changes=$(git status --porcelain --untracked-files=no) || return 2
+  if [ -n "$changes" ]; then
+    echo "Commit or restore tracked changes before building" >&2
+    return 2
+  fi
+  rev=$(git rev-parse HEAD) || return 2
+  cargo build --release --bin saragossa
+}
 run_campaign() {
   run_dir=$1
   model=$2
@@ -300,8 +304,18 @@ run_campaign() {
     --saragossa-bin target/release/saragossa --saragossa-commit "$rev" \
     --interleave --cooldown 90 600 50 "$@"
 }
-run_campaign .tmp/dec-qwen4 qwen4-35b-a3b --dry-run
-run_campaign .tmp/dec-27b 27b-4bit --dry-run
+if build_campaign_binary; then
+  run_campaign .tmp/dec-qwen4 qwen4-35b-a3b --dry-run
+  run_campaign .tmp/dec-27b 27b-4bit --dry-run
+fi
+```
+
+Without a Qwen4 DFlash GGUF, the first preflight exits 2. To measure the
+remaining supported rows, use a fresh directory and select them explicitly.
+
+```sh
+run_campaign .tmp/dec-qwen4-subset qwen4-35b-a3b --dry-run \
+  --configs sar-ar sar-mtp sar-dflash llama-ar llama-mtp mlx-vlm-ar mlx-mtp
 ```
 
 For a 27B installation limited to saragossa, llama.cpp and mlx-lm, make the
@@ -340,8 +354,13 @@ and an incompatible MTP head.
   `$AI_MODEL/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf`
   for [`--spec-type draft-dflash`](https://github.com/ggml-org/llama.cpp/blob/b13368/common/speculative.cpp#L3124-L3131)
   and `--spec-draft-model`. The bundled NextN head serves MTP only.
-  Both DFlash rows record the exclusion reason when incompatible. The
-  harness never downloads a model.
+  A missing or invalid draft fails preflight even if other rows can run.
+  At `7b923e60a`, the BF16 conversion failed in `conversion/qwen4exp.py:64`
+  when the target tokenizer's `super()` call received a `DFlashModel`.
+  While the draft is missing, `engines.llama.qwen4_dflash_conversion` in
+  the freeze records the command and error, including for the subset above.
+  In that command, `SARAGOSSA_ROOT` and `LLAMA_CPP` are the two checkout
+  roots. The harness never downloads a model.
 
 The oQ4e export ships a tiktoken vocabulary and a Python chat encoder.
 `qwen4_tokenizer.py` builds a fast tokenizer and a single-user, thinking-off
