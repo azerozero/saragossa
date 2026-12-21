@@ -3034,19 +3034,19 @@ impl LayerEncoder<'_> {
         clippy::too_many_arguments,
         reason = "Metal encoding: explicit state, compact KV, residuals and oracles"
     )]
-    fn encode(
+    fn encode<'weights>(
         &self,
         encoders: &mut Encoders<'_>,
         owned: &mut Vec<Buffer>,
         gathered: &mut FullAttentionMetalState,
-        layer: &LayerWeights,
+        layer: &'weights LayerWeights,
         state: &mut LayerState,
         h: &[Buffer; 2],
         cur: &mut usize,
         position: usize,
         index: usize,
-        decode: &mut HcDecode<'_>,
-        next_norm: Option<&metal::BufferRef>,
+        decode: &mut HcDecode<'weights>,
+        next_norm: Option<&'weights metal::BufferRef>,
         #[cfg(test)] hooks: LayerHooks<'_>,
     ) -> Result<()> {
         #[cfg(test)]

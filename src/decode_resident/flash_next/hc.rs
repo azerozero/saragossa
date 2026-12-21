@@ -73,7 +73,8 @@ const _: () = assert!(INJECT_CHUNKS.is_multiple_of(DOWN_CHUNKS));
 #[derive(Default)]
 pub(super) struct HcDecode<'a> {
     fused: Option<&'a HcDecodeKernels>,
-    norm_ready: bool,
+    /// Weights already applied to the row in `HcScratch::normed`.
+    pending_norm: Option<&'a BufferRef>,
 }
 
 #[cfg(test)]
@@ -89,13 +90,13 @@ impl<'a> HcDecode<'a> {
                 .hc_decode
                 .as_ref()
                 .filter(|_| resident && crate::runtime_flags::qwen4_hc_decode_fusion()),
-            norm_ready: false,
+            pending_norm: None,
         }
     }
 
     #[cfg(feature = "devtools")]
     pub(super) fn mix_stage(&self) -> &'static str {
-        if self.norm_ready {
+        if self.pending_norm.is_some() {
             "down/inject"
         } else {
             "norm"
@@ -117,9 +118,9 @@ impl<'a> HcDecode<'a> {
         h: &BufferRef,
         f: &BufferRef,
         out: &BufferRef,
-        next_norm: Option<&BufferRef>,
+        next_norm: Option<&'a BufferRef>,
     ) {
-        debug_assert!(!self.norm_ready);
+        debug_assert!(self.pending_norm.is_none());
         if let Some((fusion, norm)) = self
             .fused
             .zip(next_norm)
@@ -138,7 +139,7 @@ impl<'a> HcDecode<'a> {
                 Some(norm),
                 None,
             );
-            self.norm_ready = true;
+            self.pending_norm = Some(norm);
             #[cfg(test)]
             HC_DECODE_DISPATCHES.with(|counts| {
                 let (combine, down) = counts.get();
@@ -264,8 +265,12 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
     }
     let width = dims.width();
     let single = scratches.len() == 1;
-    let norm_ready = std::mem::take(&mut decode.norm_ready) && single;
-    if !norm_ready {
+    if let Some(norm) = decode.pending_norm.take().filter(|_| single) {
+        debug_assert!(
+            std::ptr::eq(norm, &*weights.norm),
+            "fused HC norm used different weights from the consuming mix"
+        );
+    } else {
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
         for (scratch, h) in scratches.iter().zip(h) {
