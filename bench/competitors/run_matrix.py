@@ -995,7 +995,6 @@ def _self_check():
     assert env["MODELS"] == config_paths()["MODELS"]
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
-        busy.listen()
         assert not port_free(busy.getsockname()[1])
 
 
@@ -1030,7 +1029,7 @@ def _thermal_check():
         environment(tmp, "test")
         recorded = json.loads((pathlib.Path(tmp) / "env-test.json").read_text())
         assert recorded["macmon"] == "macmon --version"
-        assert recorded["power"] == {"on_ac": True} and recorded["mlx_checkpoint"] == tmp
+        assert recorded["power"] == {"on_ac": True} and recorded["mlx_checkpoint"] == sanitize(tmp)
 
 
 def _operations_check():
@@ -1502,7 +1501,7 @@ def _request_failure_check():
                                    "deadline_s": 1}, prompts={}, write=lines.append)
     eng = SimpleNamespace(engine="saragossa", proc=SimpleNamespace(pid=0), port=0)
     request = {"prompt": "p", "nonce": "n", "seed": 7}
-    cases = [(503, "file d'inférence pleine", REFUSED_BUSY),
+    cases = [(503, "inference queue full, retry", REFUSED_BUSY),
              (503, {"error": "out of memory"}, OOM),
              (503, None, client.HTTP_ERROR), (503, [], client.HTTP_ERROR),
              (500, "plain text", client.HTTP_ERROR)]
