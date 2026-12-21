@@ -52,7 +52,8 @@
 //!
 //! SIGUSR2 relays without downtime to the binary at the same path (or
 //! `--upgrade-binary PATH`): the child inherits the listening socket, then the
-//! old process drains its connections and exits (see `relay`).
+//! old process drains its connections and exits (see `relay`). With an SSD
+//! prefix cache, SIGUSR2 is refused and the current process keeps serving.
 //!
 //! Outside duplex denoising (`enhance`), the parser accepts `Content-Length`
 //! bodies. `Transfer-Encoding` alone answers 501; with `Content-Length`, or a

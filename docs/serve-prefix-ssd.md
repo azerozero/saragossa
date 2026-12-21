@@ -28,6 +28,12 @@ budget and a private `saragossa/prefix-ssd` directory under the absolute
 elsewhere. An explicit directory wins. Budget and priority settings alone
 do not enable persistence. Changing the storage policy requires a restart.
 
+**Upgrades on Unix require a restart.** With either a session or a shared
+SSD cache, `SIGUSR2` logs a refusal before starting a child or draining
+connections. The current server keeps accepting requests. Even in
+`sequential` mode the child would need `cache.lock` before it could signal
+readiness. Stop the server, wait for it to exit, then start the new binary.
+
 ## Sharing system and tool prefixes
 
 For several sessions belonging to **one tenant**, give the server a stable

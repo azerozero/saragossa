@@ -633,7 +633,7 @@ pub(super) fn help_text() -> String {
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
          --prefix-cache-ssd-priority-tokens 4096 (0 disables priority). Use --set serve.prefix_ssd=true \
          for the private user cache directory. Add --prefix-cache-ssd-share NAME to persist only \
-         system/tool prefixes across sessions of one tenant.\n\
+         system/tool prefixes across sessions of one tenant. With any SSD cache, SIGUSR2 is refused. Stop and restart serve to upgrade.\n\
          Models: repeat --model to expose any supported checkpoint. A bare path \\
          gets its directory name as alias; ORG/REPO (also ID=ORG/REPO) is resolved through the local \\
          Hugging Face cache and downloaded when incomplete. Use `saragossa pull ORG/REPO` to download first. Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME. Without --model, a TTY \\

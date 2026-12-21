@@ -577,6 +577,32 @@ fn undeclared_inherited_socket_is_closed() {
 }
 
 #[test]
+fn sigusr2_with_ssd_keeps_parent_serving() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let cache = dir.path().join("cache");
+    for shared in [false, true] {
+        let mut args = vec!["--prefix-cache-ssd-dir", cache.to_str().expect("cache path")];
+        if shared {
+            args.extend([
+                "--prefix-cache-ssd-share",
+                "team",
+                "--set",
+                "serve.relay_mode=sequential",
+            ]);
+        }
+        let (mut server, port, rx) = serve(&args);
+        signal("-USR2", server.0.id());
+        let line = wait_line(&rx, "service kept");
+        assert!(
+            line.contains("SIGUSR2 refused") && line.contains("cache.lock"),
+            "{line}"
+        );
+        assert!(server.0.try_wait().expect("try_wait").is_none());
+        assert!(health(port));
+    }
+}
+
+#[test]
 fn failed_child_keeps_parent_serving() {
     let (mut server, port, rx) = serve(&["--upgrade-binary", "/usr/bin/false"]);
     signal("-USR2", server.0.id());

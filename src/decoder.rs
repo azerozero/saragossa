@@ -38,10 +38,9 @@ mod kv_rows;
 pub(crate) mod layer_plan;
 use layer_plan::{FullPlan, LayerPlan, MixerPlan, ModelPlan};
 mod state_snapshot;
-pub(crate) use state_snapshot::persistent::enabled as persistent_prefix_enabled;
 pub use state_snapshot::persistent::{
-    configure_prefix_disk_cache, configure_serve_prefix_disk_cache, flush_prefix_disk_cache,
-    PrefixDiskSession,
+    configure_prefix_disk_cache, configure_serve_prefix_disk_cache,
+    enabled as persistent_prefix_enabled, flush_prefix_disk_cache, PrefixDiskSession,
 };
 pub(crate) use state_snapshot::{ReadSource, SnapshotSources};
 #[cfg(feature = "tts")]

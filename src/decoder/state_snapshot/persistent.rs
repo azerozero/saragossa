@@ -137,7 +137,8 @@ pub fn flush_prefix_disk_cache(timeout: std::time::Duration) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn enabled() -> bool {
+/// Whether this process holds the exclusive lock for a persistent prefix cache.
+pub fn enabled() -> bool {
     STORE.get().is_some()
 }
 pub(super) fn store() -> Option<&'static Store> {
