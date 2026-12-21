@@ -2793,7 +2793,7 @@ pub(crate) fn olala_quant_bits() -> Option<usize> {
     })
 }
 
-/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,moe_decode,scan,grouped_experts,attention_tiled`)
+/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,moe_decode,mamba_decode,scan,grouped_experts,attention_tiled`)
 /// and the legacy `reductions` bundle.
 /// Unset selects Xp for bf16 and `weights,reorg` for packed checkpoints.
 /// An empty list starts from exact. Individual switches can still add levers.

@@ -448,10 +448,7 @@ fn olala_moe_decode_oracle_synthetic() -> Result<()> {
         let y = cpu()?;
         let want = reference.finish_layer(layer, x, &y)?;
         let old = current.finish(layer, x, &y)?;
-        assert!(fused
-            .moe
-            .fused_steps(super::moe::Pass::Decode, layer)
-            .is_some());
+        assert!(fused.moe.fused_steps(super::Pass::Decode, layer).is_some());
         let got = fused.finish(layer, x, &y)?;
         let a = relative_error(got.hidden.data(), old.hidden.data()).0;
         let b = relative_error(got.hidden.data(), want.hidden.data()).0;

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use metal::{Buffer, CommandQueueRef, ComputeCommandEncoderRef, MTLResourceOptions};
 
 use super::mamba::OlalaMambaMetal;
-use super::moe::{self, OlalaMoeMetal, Pass};
-use super::{OlalaAttnMetal, OlalaFast};
+use super::moe::{self, OlalaMoeMetal};
+use super::{OlalaAttnMetal, OlalaFast, Pass};
 use crate::metal_backend::{
     commit_and_wait, EncoderEndGuard, MetalExecutor, ScratchLease, ScratchPool,
 };
@@ -188,7 +188,7 @@ impl OlalaBlocksMetal {
         let [mut src, mut dst] = [&io[0], &io[1]];
         for layer in 0..self.v.layers.len() {
             let y = self.mixer_output()?;
-            self.mixer(pass, layer, [src, &y], chunk.rows())?;
+            self.mixer(pass, layer, [src, &y], chunk)?;
             let scratch = self.moe.scratch(&mut self.pool)?;
             self.tail(pass, layer, [src, &y, dst], chunk, &scratch)?;
             std::mem::swap(&mut src, &mut dst);
@@ -201,7 +201,7 @@ impl OlalaBlocksMetal {
         pass: &mut Execution<'a>,
         layer: usize,
         io: [&Buffer; 2],
-        rows: usize,
+        chunk: Pass,
     ) -> Result<()> {
         let attention = self.v.is_attention(layer);
         let mut encode =
@@ -214,7 +214,7 @@ impl OlalaBlocksMetal {
                         layer,
                         io,
                         &s,
-                        rows,
+                        chunk.rows(),
                         #[cfg(test)]
                         stages,
                     )
@@ -225,7 +225,7 @@ impl OlalaBlocksMetal {
                         layer,
                         io,
                         &s,
-                        rows,
+                        chunk,
                         #[cfg(test)]
                         stages,
                     )
@@ -346,7 +346,7 @@ impl OlalaBlocksMetal {
             }
             Execution::submit(&queue, None, |pass| {
                 if supplied.is_none() {
-                    self.mixer(pass, layer, [&input, &y], 1)?;
+                    self.mixer(pass, layer, [&input, &y], Pass::Decode)?;
                 }
                 self.tail(pass, layer, [&input, &y, &out], Pass::Decode, &scratch)
             })?;

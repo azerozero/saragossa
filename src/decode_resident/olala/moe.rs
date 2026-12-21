@@ -26,7 +26,7 @@ use std::sync::Arc;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{
-    bind, dispatch, exact_bf16, pipelines, quant, set_value, upload, weights, OlalaFast,
+    bind, dispatch, exact_bf16, pipelines, quant, set_value, upload, weights, OlalaFast, Pass,
     Projections, TiledPrecision,
 };
 #[cfg(test)]
@@ -44,31 +44,6 @@ pub(super) const SOURCE: &str = concat!(
     "\n\n",
     include_str!("moe.metal")
 );
-
-/// A prefill can end on one row, or even run entirely in chunks of one.
-/// The legacy row kernels still use the chunk size in both cases.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Pass {
-    Decode,
-    Prefill(usize),
-}
-
-impl Pass {
-    pub(super) fn new(rows: usize, prefill: bool) -> Self {
-        if rows == 1 && !prefill {
-            Self::Decode
-        } else {
-            Self::Prefill(rows)
-        }
-    }
-
-    pub(super) fn rows(self) -> usize {
-        match self {
-            Self::Decode => 1,
-            Self::Prefill(rows) => rows,
-        }
-    }
-}
 
 /// The monolithic router and the two logits grids have distinct bindings
 /// or thread counts. Both SIMD variants feed the exact same top-k kernel.

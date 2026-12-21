@@ -51,6 +51,38 @@ fn olala_tiled_scan_routing() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn olala_mamba_decode_routing() -> Result<()> {
+    let lay = layout(1536)?;
+    let fused = OlalaFast {
+        mamba_decode: true,
+        ..OlalaFast::XP
+    };
+    assert!(lay.fused_decode(fused));
+    for mode in [
+        OlalaFast::EXACT,
+        OlalaFast::BASELINE,
+        OlalaFast::DEFAULT,
+        OlalaFast::XP,
+        OlalaFast::ALL,
+    ] {
+        assert!(!lay.fused_decode(mode));
+    }
+    assert!(!lay.fused_decode(OlalaFast {
+        reductions: true,
+        ..fused
+    }));
+    for other in [
+        Layout { n: 64, ..lay },
+        Layout { p: 32, ..lay },
+        Layout { angles: 16, ..lay },
+        Layout { rank: 2, ..lay },
+    ] {
+        assert!(!other.fused_decode(fused));
+    }
+    Ok(())
+}
+
 fn synthetic_layer(lay: Layout, rows: usize, fast: OlalaFast) -> Result<OlalaMambaMetal> {
     let executor = MetalExecutor::new()?;
     let mut rng = DeterministicF32::new(0x05ca_4128);
@@ -89,14 +121,20 @@ fn synthetic_layer(lay: Layout, rows: usize, fast: OlalaFast) -> Result<OlalaMam
     OlalaMambaMetal::from_layers(executor.into(), lay, 1e-6, rows, fast, vec![Some(layer)])
 }
 
-fn encode_rows(gpu: &mut OlalaMambaMetal, input: &[f32], scratch: &Scratch) -> Result<()> {
-    let rows = input.len() / gpu.layout.hidden;
+fn encode_rows(
+    gpu: &mut OlalaMambaMetal,
+    input: &[f32],
+    scratch: &Scratch,
+    pass: Pass,
+) -> Result<()> {
+    assert_eq!(input.len(), pass.rows() * gpu.layout.hidden);
     let x = upload(&gpu.executor, input);
     let y = upload::<f32>(&gpu.executor, &vec![0.0; input.len()]);
     let queue = gpu.executor.device().new_command_queue();
     let cb = queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-    gpu.encode(guard.encoder(), 0, [&x, &y], scratch, rows, None)?;
+    gpu.encode(guard.encoder(), 0, [&x, &y], scratch, pass, None)?;
+    gpu.encode_round(guard.encoder(), pass != Pass::Decode);
     guard.end();
     commit_and_wait(cb)
 }
@@ -145,7 +183,7 @@ fn olala_row_rotation_staged_matches_fused_bits_synthetic() -> Result<()> {
         for buf in [&scratch.q, &scratch.k] {
             write_f32_buffer(buf, &vec![f32::NAN; rows * width])?;
         }
-        encode_rows(&mut gpu, &input, &scratch)?;
+        encode_rows(&mut gpu, &input, &scratch, Pass::Prefill(rows))?;
         let bits = |buf: &Buffer, len| -> Result<Vec<u32>> {
             let values = read_f32_buffer(buf, len)?;
             assert!(values.iter().all(|v| v.is_finite()));
@@ -168,6 +206,11 @@ fn olala_row_rotation_staged_matches_fused_bits_synthetic() -> Result<()> {
 }
 
 fn run(gpu: &mut OlalaMambaMetal, input: &[f32]) -> Result<Vec<f32>> {
+    let rows = input.len() / gpu.layout.hidden;
+    run_pass(gpu, input, Pass::new(rows, rows > 1))
+}
+
+fn run_pass(gpu: &mut OlalaMambaMetal, input: &[f32], pass: Pass) -> Result<Vec<f32>> {
     let lay = gpu.layout;
     let rows = input.len() / lay.hidden;
     let len = rows * lay.inner();
@@ -182,7 +225,7 @@ fn run(gpu: &mut OlalaMambaMetal, input: &[f32]) -> Result<Vec<f32>> {
     )?;
     // A masked tail must leave the following three rows untouched.
     write_f32_buffer_at(&scratch.inner, 0, &vec![f32::NAN; len + 3 * lay.inner()])?;
-    encode_rows(gpu, input, &scratch)?;
+    encode_rows(gpu, input, &scratch, pass)?;
     let mut out = read_f32_buffer(&scratch.inner, len + 3 * lay.inner())?;
     assert!(out[len..].iter().all(|v| v.is_nan()), "tail at {rows}");
     out.truncate(len);
@@ -211,6 +254,90 @@ fn check_state(gpu: &OlalaMambaMetal, want: &[(String, Vec<u32>)]) -> Result<()>
         assert_eq!(a.len(), b.len());
         let first = a.iter().zip(b).position(|(x, y)| x != y);
         assert_eq!(first, None, "{name}: first differing f32");
+    }
+    Ok(())
+}
+
+/// Inspect the full mixer output before projection and all four recurrent
+/// buffers after each call, including stale history at zero and both parities.
+#[test]
+#[ignore = "Metal GPU, synthetic rank-4 Mamba weights"]
+fn olala_mamba_decode_oracle_synthetic() -> Result<()> {
+    #[cfg(feature = "devtools")]
+    use crate::metal_backend::decode_profile_thread_dispatches as dispatches;
+    #[cfg(feature = "devtools")]
+    let _trace = crate::runtime_flags::pairwise::Guard::set(Default::default(), true)?;
+
+    let lay = layout(64)?;
+    let mut xp = synthetic_layer(lay, 3, OlalaFast::XP)?;
+    let mut fused = synthetic_layer(
+        lay,
+        3,
+        OlalaFast {
+            mamba_decode: true,
+            ..OlalaFast::XP
+        },
+    )?;
+    for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
+        for gpu in [&mut xp, &mut fused] {
+            gpu.mode = mode;
+            for buf in gpu.reset_buffers() {
+                write_f32_buffer(buf, &vec![0.0; buf.length() as usize / 4])?;
+            }
+            gpu.reset();
+        }
+        let mut rng = DeterministicF32::new(0x75af);
+        for pass in [
+            Pass::Decode,
+            Pass::Decode,
+            Pass::Decode,
+            Pass::Prefill(3),
+            Pass::Decode,
+            Pass::Prefill(1),
+            Pass::Decode,
+            Pass::Decode,
+        ] {
+            let input = rng.fill(pass.rows() * lay.hidden, -2.0, 2.0);
+            let before = fused.fused_dispatches;
+            #[cfg(feature = "devtools")]
+            let start = dispatches();
+            let expected = run_pass(&mut xp, &input, pass)?;
+            #[cfg(feature = "devtools")]
+            let middle = dispatches();
+            let got = run_pass(&mut fused, &input, pass)?;
+            #[cfg(feature = "devtools")]
+            {
+                // B/C + angle + heads + scan become one. Upstream also
+                // saves the separate cache round. Projections are shared.
+                let saved = if pass == Pass::Decode {
+                    3 + u64::from(mode == OlalaStateMode::Upstream)
+                } else {
+                    0
+                };
+                assert_eq!(middle - start, dispatches() - middle + saved);
+            }
+            assert_eq!(xp.fused_dispatches, 0);
+            assert_eq!(
+                fused.fused_dispatches - before,
+                usize::from(pass == Pass::Decode)
+            );
+            let first = got
+                .iter()
+                .zip(&expected)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert_eq!(
+                first, None,
+                "{mode:?} {pass:?}: first differing inner output"
+            );
+            let state = xp.snapshot()?;
+            check_state(&fused, &state)?;
+            for (_, factors) in &state[2..] {
+                assert_eq!(
+                    factors.iter().all(|bits| bits & 0xffff == 0),
+                    mode == OlalaStateMode::Upstream
+                );
+            }
+        }
     }
     Ok(())
 }
