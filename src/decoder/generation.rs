@@ -290,26 +290,24 @@ fn longest_prefix_entry_index_where(
     prompt: &[usize],
     usable: impl Fn(&PrefixCacheEntry) -> bool,
 ) -> Option<usize> {
-    longest_prefix_index(
-        entries.iter().map(|entry| entry.tokens.as_slice()),
-        prompt,
-        |index| usable(&entries[index]),
-    )
+    longest_prefix_index(entries, prompt, |entry| &entry.tokens, usable)
 }
 
 /// Exact token comparison shared by the decoder and resident session caches.
 /// Entries are most-recent first, including ties at the longest usable length.
-/// `usable` receives the original entry index so it can check history and captures.
-pub(crate) fn longest_prefix_index<'a>(
-    entries: impl Iterator<Item = &'a [usize]>,
+/// `usable` can inspect the candidate's history and captures.
+pub(crate) fn longest_prefix_index<T>(
+    entries: &[T],
     prompt: &[usize],
-    usable: impl Fn(usize) -> bool,
+    tokens: impl Fn(&T) -> &[usize],
+    usable: impl Fn(&T) -> bool,
 ) -> Option<usize> {
     let mut best = None;
     let mut best_len = 0usize;
-    for (index, tokens) in entries.enumerate() {
-        let len = tokens.len();
-        if len > best_len && len <= prompt.len() && usable(index) && prompt.starts_with(tokens) {
+    for (index, entry) in entries.iter().enumerate() {
+        let candidate = tokens(entry);
+        let len = candidate.len();
+        if len > best_len && len <= prompt.len() && usable(entry) && prompt.starts_with(candidate) {
             best = Some(index);
             best_len = len;
         }

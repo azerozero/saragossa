@@ -77,11 +77,9 @@ impl<T> History<T> {
 
     /// The caller has sole ownership of the live KV and pooled keys.
     pub(crate) fn rewind(&mut self, prefix: &[usize]) -> Option<&T> {
-        let Some(index) = longest_prefix_index(
-            self.entries.iter().map(|entry| entry.tokens.as_ref()),
-            prefix,
-            |_| true,
-        ) else {
+        let Some(index) =
+            longest_prefix_index(&self.entries, prefix, |entry| &entry.tokens, |_| true)
+        else {
             self.entries.clear();
             return None;
         };
