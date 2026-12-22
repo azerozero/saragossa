@@ -831,18 +831,24 @@ struct SparseRows<'a> {
     is_verify: bool,
 }
 
-fn warn_onepass_fallback(reason: &str) {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        stderrln!("warning: SARAGOSSA_QWEN4_QSA_ONEPASS=1 ignored: {reason}");
-    });
+// NOTE: Each reason has one call site, so each expansion gets its own Once.
+macro_rules! warn_onepass_fallback {
+    ($reason:literal $(,)?) => {{
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!(
+                "warning: SARAGOSSA_QWEN4_QSA_ONEPASS=1 ignored: {}",
+                $reason
+            );
+        });
+    }};
 }
 
 pub(super) fn warn_unbatched_onepass(rows_enabled: bool) {
     if rows_enabled {
-        warn_onepass_fallback("batched sparse QSA requires d256, dense f32 KV and split-K");
+        warn_onepass_fallback!("batched sparse QSA requires d256, dense f32 KV and split-K");
     } else {
-        warn_onepass_fallback("row batching is disabled (SARAGOSSA_QWEN4_QSA_ROWS=0)");
+        warn_onepass_fallback!("row batching is disabled (SARAGOSSA_QWEN4_QSA_ROWS=0)");
     }
 }
 
@@ -858,11 +864,11 @@ fn onepass_eligible(
         return false;
     }
     if !crate::runtime_flags::qwen4_prefill_fast() {
-        warn_onepass_fallback("FAST prefill is disabled");
+        warn_onepass_fallback!("FAST prefill is disabled");
         return false;
     }
     if heads != (16, 2, 256) || idx.keep != 512 || idx.compress != 4 {
-        warn_onepass_fallback(
+        warn_onepass_fallback!(
             "unsupported geometry (requires 16 Q heads, 2 KV heads, d256, keep=512, compress=4)",
         );
         return false;
@@ -895,7 +901,7 @@ impl SparseRows<'_> {
         let onepass = if onepass_eligible(heads, idx, first + rows, self.is_verify) {
             let pipeline = self.kernels.fast_prefill()?.qsa_onepass.as_ref();
             if pipeline.is_none() {
-                warn_onepass_fallback("NAX pipeline unavailable (requires Apple GPU family 10)");
+                warn_onepass_fallback!("NAX pipeline unavailable (requires Apple GPU family 10)");
             }
             pipeline
         } else {
