@@ -1,0 +1,215 @@
+# Measuring GPU changes
+
+Use a clean, paired time to first token (TTFT) to decide whether to ship a
+prefill change. Use profiles to locate costs and oracles to check correctness.
+A successful timing run only establishes that the samples passed validation.
+
+## Freeze the decision
+
+Write down the baseline A, candidate B, revision, build features, checkpoint,
+prompt IDs, lengths, rows, precision, AR or MTP depth, prefix policy, primary
+metric, useful gain, quality limits, memory budget and exclusions **before**
+sampling. Choose the block budget and the rule for multiple comparisons then.
+Keep an A/A run for noise and a separate confirmation set after selecting a
+variant. Hold out prompts when extrapolating beyond a single input.
+
+- Three blocks screen a candidate. The smallest two-sided p is 0.25.
+- Use at least 12 fresh, valid blocks per prompt, length and mode for a
+  decision. Choose a larger fixed study if pilot noise warrants it. The CLI
+  implements the 3- and 12-block designs. Never stop when a p-value crosses a
+  threshold or add a screen to the confirmation sample.
+- An example GO rule requires all applicable oracles, acceptable peak memory,
+  no critical-cell regression and a lower 95% speedup bound above 1.05 in
+  every prespecified primary cell. Use `--margin 1.05` to test that boundary.
+  A p-value against 1 alone cannot establish a 5% gain. Equivalence needs a
+  prespecified band containing the entire interval.
+- Compare generated IDs and state for exact changes. For approximate kernels,
+  qualify numerical error and quality on independent inputs. The timing probes
+  check the **first** greedy token across all warm and scored observations in
+  one cell. This leaves later tokens, logits and quality for dedicated oracles.
+
+## Run from the repository root
+
+Use an Apple Silicon machine on mains power with Python 3, `macmon`, `pmset`
+and `ps`. The workspace alias builds the private Rust runner. The engine has
+no dependency on it. Start the runner **outside** gpulock. It acquires
+[the shared lock](../../tools/gpulock.py) once per complete block or per
+oracle/profile invocation. Nesting would deadlock. Where compilation also
+needs a ticket, build the runner under a separate ticket and invoke the binary
+after that ticket exits.
+
+```sh
+python3 -I -B tools/gpulock.py run --owner build --prio 25 -- \
+  nice -n 10 env CARGO_BUILD_JOBS=2 cargo build --locked -p xtask
+target/debug/xtask --help
+```
+
+The first ticket builds the release library tests once with the locked
+dependency graph, default features plus `metal,devtools` and `--no-run`.
+The runner resolves the executable from Cargo's JSON output. Use `--bin PATH`
+only for a known matching prebuilt libtest executable. All invocations use
+`--ignored --exact --nocapture --test-threads=1`. Every test must exit
+successfully with exactly one pass. A missing test, explicit skip, failed
+sensor, invalid profile or missing, duplicated or inconsistent timing record
+stops the campaign with a nonzero exit.
+
+### Check the kernels
+
+These synthetic oracles need no checkpoint. Use an unused output directory
+for each invocation. The default is a unique directory below `.tmp/`.
+
+```sh
+set -eu
+unset SARAGOSSA_QWEN4EXP_DIR SARAGOSSA_QWEN4_DIAG_IDS
+flash=decode_resident::flash_next
+metal=metal_backend::tests
+cargo xtask oracle --owner prefill --prio 15 --out .tmp/oracles \
+  --env SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32 \
+  --test "${flash}::qsa_rows::tests::qwen4_qsa_onepass_oracle" \
+  --test "${metal}::dn_prefill::dn_pipelined_matches_current_scan" \
+  --test "${metal}::dn_prefill::dn_prework_matches_current_rows" \
+  --test "${metal}::moe_segments::qwen4_moe_seg_matches_grouped"
+```
+
+### Compare the combined path
+
+Set `CHECKPOINT` to the checkpoint directory with MTP and `PROMPTS` to
+the directory containing `p4096.ids` and `p32768.ids`. Each file contains
+comma-separated decimal token IDs. Use one literal `{len}` in the path for
+multiple lengths. A single input can also use `SARAGOSSA_QWEN4_DIAG_IDS`.
+
+```sh
+export SARAGOSSA_QWEN4EXP_DIR="$CHECKPOINT"
+ids="$PROMPTS/p{len}.ids"
+probes=decode_resident::flash_next::tests
+off=SARAGOSSA_QWEN4_QSA_ONEPASS=0,SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0,SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0
+on=SARAGOSSA_QWEN4_QSA_ONEPASS=1,SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1,SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1
+for probe in qwen4_warm_prefill_ttft qwen4_warm_mtp_ttft
+do
+  cargo xtask abba --test "${probes}::prefill_ttft::$probe" \
+    --arm "A=$off" --arm "B=$on" --ids "$ids" --len 4096,32768 \
+    --env SARAGOSSA_QWEN4_PREFILL_ROWS=2048 --env SARAGOSSA_QWEN4_PREFILL_FAST=1 \
+    --env SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32 \
+    --blocks 3 --owner prefill --prio 15 --out ".tmp/screen-$probe"
+done
+```
+
+Confirm with `--blocks 12`, a new directory and the preregistered margin.
+Measure each ablation directly by removing one lever from the full stack.
+For example, compare scan against scan plus prework with the two
+`prefill_ttft` probes. Give both arms the same keys. Shortcuts that silently
+change MTP depth, precision or cache state invalidate the comparison.
+
+The runner clears inherited `SARAGOSSA_*` and `RETI_*` settings for the
+worker. It keeps the explicit checkpoint, IDs, row count (default 2048),
+FAST setting and MoE variant. Use repeatable `--env KEY=VALUE` for additional
+common settings and comma-separated `--arm` entries for differences. The
+runner accepts Qwen4 and Rust engine flags and reserves profile controls.
+Both arms run with profiling, dispatch tracing and GPU counters disabled.
+A discarded request can capture dispatch paths to check that a requested
+kernel actually ran. Reject a fallback, unexpected partition or reused prefix.
+
+| Test under `decode_resident::flash_next::` | Clock and warm-up | Arm controls |
+| --- | --- | --- |
+| `tests::prefill_ttft::qwen4_warm_prefill_ttft` | Fresh process per slot, one discarded request, then reset, prefix and last AR step. Prefix time is separate. | Process environment, including A/A controls |
+| `tests::prefill_ttft::qwen4_warm_mtp_ttft` | Same process policy, through the first callback including depth-one MTP seeding. One token performs no drafting cycle. | Process environment |
+| `tests::moe_seg_ttft::qwen4_moe_seg_ttft_abba` | One session per block, warm AB, AR, check segmented and tiled dispatches | `SARAGOSSA_QWEN4_PREFILL_MOE_SEG` |
+| `tests::dn_measure::qwen4_dn_abba` | One session, warm AB with dispatch counts, AR with explicit rows | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED` and/or `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK` |
+| `qsa_rows::tests::qwen4_qsa_onepass_ttft_abba` | One session, warm BA, depth-one MTP to first callback, 2048 rows | `SARAGOSSA_QWEN4_QSA_ONEPASS` |
+
+For the last three probes, set the tested switch to 0 in A and 1 in B.
+They use thread-local overrides on a session opened with the candidate
+pipelines. Only the listed switches may differ. The standalone probes retain
+their historical sample counts. Use xtask for randomized, admitted blocks.
+
+### Profile after clean measurement
+
+```sh
+cargo xtask profile --mode both --len 4096,32768 --ids "$ids" \
+  --env SARAGOSSA_QWEN4_PREFILL_ROWS=2048 \
+  --env SARAGOSSA_QWEN4_QSA_ONEPASS=1 \
+  --env SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1 \
+  --env SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1 \
+  --env SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32 --out .tmp/profile
+```
+
+Mode 1 measures bricks. Mode 2 splits stages and counts dispatches. The
+default row probe processes all input IDs without the last sampling step.
+It reports the realized rows, completed steps, tail, wall and encoder sums.
+Use `--test decode_resident::flash_next::tests::profile_qwen4_decode_verify`
+for decode and verification. Keep the two endpoints separate.
+
+For overlapping encoder intervals, merge intersecting intervals per brick
+and step. Use the **union** for occupied time and the sum for submitted work.
+Different bricks may also overlap. Check unions against step wall time.
+This revision only exposes sums for general bricks and a limited MoE window
+diagnostic. The runner warns about the missing unions and preserves profiler
+warnings. Do not rank optimizations by subtracting summed times or by scaling
+a profiled run into a clean TTFT.
+
+## Admission and evidence
+
+[The gate](../../tools/bench_gate.py) waits 45 seconds after preparation.
+It checks AC power, low-power mode, thermal pressure, throttling, GPU
+temperature at most 50 °C, one-minute load below 2 and busiest process at
+most 50% CPU. It reads numeric load directly through `os.getloadavg()`.
+It checks again before each warm or scored request and records the end
+state. Unknown required sensors, a five-minute cooldown timeout, a
+30-minute load timeout or throttling veto the block. Ordinary heat rise
+remains visible. Keep stricter machine limits in force. A `PAUSE` file in
+the campaign or its parent stops admission. Never force the lock.
+
+Archive the following files together and keep local paths private.
+
+- `options.json` and `schedule.json` freeze flags, seed, prompts and order.
+  `artifact.json` records the first successful executable SHA-256, revision,
+  device and checkpoint digest. Checkpoint hashing reads top-level JSON,
+  binary and safetensors files once. Size and modification times are
+  rechecked during the campaign.
+- Each `job-N.log` preserves test output, sensor readings and diagnostics.
+  On macOS, `/usr/bin/time -l` adds process peak footprint and RSS.
+  A successful `job-N.json` records the artifact and raw observations.
+  Each probe invocation emits one `SARAGOSSA_ABBA_V1` line with all its
+  warm and measured slots. Match the exact order, block number, flags,
+  prompt hash, endpoint, rows, reuse and first token. Times are integer ns.
+- `campaign.log` records progress. A completed campaign has `results.json`.
+  A rejected campaign has `failure.json` when the parent can write it.
+  Keep all failed attempts. After recovery restart with the same `--seed`
+  and a fresh directory. Never combine partial blocks across attempts.
+
+## Score whole blocks
+
+Each length gets an independent ABBA or BAAB choice per block from the
+recorded random seed. Length order reverses between rounds. Each block has
+exactly four scored slots. The two outer and two inner slots cancel a linear
+trend at equal spacing. Inspect actual start times, carryover and drift.
+Each arm reports the arithmetic mean, median, nearest-rank p95 and sample
+standard deviation. With six samples p95 is the maximum.
+
+The raw block delta is mean latency A minus mean latency B. The primary
+contrast is `d = mean(log A) - mean(log B)` within the block. The paired
+speedup is `exp(mean(d))`. Positive deltas favor B. Results include block
+ratios, range and quartiles. Keep prompts, modes and lengths separate.
+
+For a fixed multiplier `m`, center each contrast by subtracting `log(m)`.
+Enumerate all `2^blocks` sign vectors. The two-sided p-value counts absolute
+signed sums at least as large as the observed absolute sum, including ties.
+`p_log` uses 1, `p_margin` uses the requested multiplier, and `p_raw` checks
+the raw deltas against zero. The 95% interval inverts the block test for a
+constant log effect. At three blocks it is unbounded. Independent random
+assignments and a sharp effect null underlie this inference. Investigate
+correlated sessions and do not treat tokens, layers or slots as repeats.
+
+## Check the memory regime
+
+For a kernel screen, keep a deliberately hot control. Rotate fresh,
+non-aliasing packed weights **and** scales and biases. Count bytes actually
+touched between reuses and grow the ring beyond effective system-level
+cache (SLC) capacity until rates plateau within memory safeguards. Rotate
+real activation, route and tail traces. Check peak memory and actual chunk
+sizes. A warmed engine with a cold prefix alone cannot establish an SLC miss.
+
+Warm pipelines outside the clock, synchronize the measured work and check
+outputs separately. Preserve production command grouping and measure the
+candidate in situ with adjacent dispatches. Compare both integrated paths
+directly. Confirm with clean TTFT before extrapolating a kernel win.
