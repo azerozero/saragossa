@@ -324,11 +324,13 @@ accept/rollback and context append remain outside the verify timing.
 
 ### Qwen4 suffix drafts (2026-12-22)
 
-At `a2aa58ea`, all four modes produced the same 128 greedy token IDs on
-each prompt. The trunk state matched AR and hybrid's MTP history matched
-MTP depth 1. After the identity runs, each pair ran one ABBA block
-(two samples per mode). Rates are mean decode tokens/s, including the
-first step and excluding prefill. Ratios use the unrounded means.
+#### Round 1 (`a2aa58ea`, one ABBA block per pair)
+
+All four modes produced the same 128 greedy token IDs on each prompt.
+The trunk state matched AR and hybrid's MTP history matched MTP depth 1.
+Rates are mean decode tokens/s over two samples per mode after the
+identity runs, including the first step and excluding prefill. Ratios use
+the unrounded means.
 
 | Prompt | Tokens | AR → suffix only | Suffix / AR | MTP d1 → hybrid | Hybrid / MTP |
 |---|---:|---:|---:|---:|---:|
@@ -339,13 +341,24 @@ first step and excluding prefill. Ratios use the unrounded means.
 
 Suffix-only accepted 102 draft tokens on the short code edit. The original
 4096-token edit repeated little of the input, with just nine suffix cycles
-and ten accepted drafts. Thermal drift was visible on 4096-token prose,
-where AR fell from 80.9 to 76.1 tokens/s within the block.
+and ten accepted drafts. On 4096-token prose, AR fell from 80.9 to 76.1
+tokens/s within the block. The cause of the slowdown is unknown.
+
+#### Follow-up (`code-edit-repeat`, three ABBA blocks per pair)
 
 The [paired test](../../src/decode_resident/flash_next/tests/suffix.rs)
-now runs three ABBA blocks per pair and adds `code-edit-repeat`, a
-4096-token file rewrite. The table predates that case. See the
+keeps the complete file and rename instruction at the end of a 4096-token
+prompt. Results are pending for greedy identity, accepted suffix tokens
+and both paired decode rates (six samples per mode). See the
 [suffix settings](../design/configuration.md#qwen4-suffix-drafts).
+
+For a separate control, `SARAGOSSA_QWEN4_SUFFIX_CASE=code-edit-neutral`
+with `SARAGOSSA_QWEN4_SUFFIX_ROWS=4096` replaces only the last five content
+IDs of the original edit. This removes the request for a technical review
+while preserving the chat delimiters and token count. The paired test
+reports cycle counts and mean phase times in microseconds by source,
+draft depth and accepted length. `draft_us` includes the pending token's
+lookup and `extend_us` covers indexing accepted drafts.
 
 ### DFlash verification width
 
