@@ -2436,53 +2436,29 @@ fn prefix_blocks_usable(flint: bool, resident_extend: bool) -> bool {
     serve_prefix_cache_enabled() && (!flint || resident_extend)
 }
 
-fn strip_empty_think(text: String) -> String {
-    text.strip_prefix(saragossa::QWEN_EMPTY_THINK_BLOCK)
-        .map_or(text.clone(), ToString::to_string)
-}
-
 /// Common visible-text and finish-reason policy for every text generator.
 pub(super) fn completion_text(
-    decoded: String,
+    mut decoded: String,
     stop_texts: &[String],
     generated_tokens: usize,
     max_tokens: usize,
     completed_json_object: bool,
 ) -> (String, &'static str, Option<String>) {
-    let decoded = strip_empty_think(decoded);
-    let matched_stop = matched_text_stop(&decoded, stop_texts);
+    if decoded.starts_with(saragossa::QWEN_EMPTY_THINK_BLOCK) {
+        decoded.drain(..saragossa::QWEN_EMPTY_THINK_BLOCK.len());
+    }
+    let matched_stop =
+        super::streaming::first_text_stop(&decoded, stop_texts).map(|(index, stop)| {
+            decoded.truncate(index);
+            stop.to_owned()
+        });
     let finish_reason =
         if generated_tokens >= max_tokens && matched_stop.is_none() && !completed_json_object {
             "length"
         } else {
             "stop"
         };
-    (
-        strip_text_stops(decoded, stop_texts),
-        finish_reason,
-        matched_stop,
-    )
-}
-
-fn strip_text_stops(text: String, stop_texts: &[String]) -> String {
-    let Some(index) = stop_texts
-        .iter()
-        .filter(|stop| !stop.is_empty())
-        .filter_map(|stop| text.find(stop))
-        .min()
-    else {
-        return text;
-    };
-    text[..index].to_string()
-}
-
-fn matched_text_stop(text: &str, stop_texts: &[String]) -> Option<String> {
-    stop_texts
-        .iter()
-        .filter(|stop| !stop.is_empty())
-        .filter_map(|stop| text.find(stop).map(|index| (index, stop)))
-        .min_by_key(|(index, _)| *index)
-        .map(|(_, stop)| stop.clone())
+    (decoded, finish_reason, matched_stop)
 }
 
 fn tokens_to_usize(ids: &[u32]) -> ServeResult<Vec<usize>> {
@@ -2896,10 +2872,30 @@ mod tests {
     }
 
     #[test]
+    fn completion_truncates_in_place_and_breaks_stop_ties_in_request_order() {
+        for (first, second) in [("é🌍", "é"), ("é", "é🌍")] {
+            let mut decoded = String::with_capacity(128);
+            decoded.push_str("Bonjouré🌍 suite");
+            let allocation = decoded.as_ptr();
+            let capacity = decoded.capacity();
+            let stops = [String::new(), "suite".into(), first.into(), second.into()];
+            let (content, reason, matched) = completion_text(decoded, &stops, 8, 8, false);
+            assert_eq!(content, "Bonjour");
+            assert_eq!(reason, "stop");
+            assert_eq!(matched.as_deref(), Some(first));
+            assert_eq!(content.capacity(), capacity);
+            assert_eq!(content.as_ptr(), allocation);
+        }
+    }
+
+    #[test]
     fn stop_texts_strip_first_match() {
-        let text = strip_text_stops(
+        let (text, _, _) = completion_text(
             "abc STOP def END".to_string(),
             &["END".into(), "STOP".into()],
+            1,
+            2,
+            false,
         );
 
         assert_eq!(text, "abc ");
@@ -3167,7 +3163,13 @@ mod tests {
 
     #[test]
     fn matched_text_stop_returns_first_match() {
-        let matched = matched_text_stop("abc STOP def END", &["END".into(), "STOP".into()]);
+        let (_, _, matched) = completion_text(
+            "abc STOP def END".into(),
+            &["END".into(), "STOP".into()],
+            1,
+            2,
+            false,
+        );
 
         assert_eq!(matched.as_deref(), Some("STOP"));
     }
