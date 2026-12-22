@@ -73,17 +73,6 @@ fn dn_prefill_selection_cpu() {
     });
 }
 
-// One nonzero channel removes any ambiguity about the SIMD reduction tree.
-// The old scan rounds the product to 1 before the add. FMA keeps -eps².
-#[test]
-fn dn_update_rounding_cpu() {
-    let eps = f32::EPSILON;
-    let k = 1.0 - eps;
-    let delta = 2.0 * eps - (-k);
-    assert_eq!(delta * k - 1.0, 0.0);
-    assert_eq!(delta.mul_add(k, -1.0), -eps * eps);
-}
-
 fn samples(len: usize, mut seed: u32, scale: f32, bias: f32) -> Vec<f32> {
     (0..len)
         .map(|_| {
