@@ -238,23 +238,20 @@ pub(crate) fn generate_speculative_streaming(
     }
     session.begin_prompt(mtp)?;
     let prefill_started = std::time::Instant::now();
-    // Index the complete logical prompt, including any restored prefix.
-    // Only consumed positions are indexed: at most capacity * MAX_DEPTH
-    // nodes, with no second token log and no lifetime beyond this request.
     let mut suffix = if let Some(params) = options.suffix {
         if prompt.len() > session.capacity() {
             return Err(InferError::Config("prompt exceeds Qwen4 capacity".into()));
         }
         session.ensure_verifier()?;
-        let positions = (prompt.len() - 1)
-            .saturating_add(max_tokens)
-            .min(session.capacity());
+        let indexed = SuffixDraft::indexed_prompt(prompt);
+        // The last output token is emitted without being consumed.
+        let positions = indexed.len() + (max_tokens - 1).min(session.capacity() - prompt.len());
         crate::memory_guard::process_memory_guard()
             .check_allocation(crate::decoder::suffix::SuffixTree::estimated_peak_bytes(
                 positions,
             ))
             .map_err(InferError::MemoryGuard)?;
-        Some(SuffixDraft::new(prompt, params, depth))
+        Some(SuffixDraft::new(indexed, params, depth))
     } else {
         None
     };

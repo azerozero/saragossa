@@ -156,9 +156,10 @@ disable suffixes. Hybrid requires at least six matched tokens, probability
 0.75 and a chain of at least three tokens or the MTP depth, whichever is
 longer. Stricter configured thresholds still apply.
 
-Each request indexes the full prompt and committed output on the CPU.
-The tree adds at most 24 nodes per consumed token, up to the session
-capacity. The trunk checks up to seven proposals and accepts only the
+Each request indexes the last 32,768 prompt tokens and committed output
+on the CPU. This bounds indexing work on prefix-cache hits. The trunk
+still sees the full prompt. The tree adds at most 24 nodes per indexed
+token. The trunk checks up to seven proposals and accepts only the
 matching greedy prefix. Hybrid updates MTP history from verified rows
 even on a suffix hit. Sampling, explicit DFlash and explicit speculation
 off keep their existing paths.

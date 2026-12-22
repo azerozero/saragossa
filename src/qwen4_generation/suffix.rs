@@ -2,12 +2,21 @@
 
 use crate::decoder::suffix::{SuffixParams, SuffixTree};
 
+// NOTE: A prefix-cache hit restores the trunk, not this per-request tree.
+// Bound work before the first token even on a 256k prompt. Earlier matches
+// are unavailable to the drafter but remain visible to the verifier.
+const PROMPT_LIMIT: usize = 32 * 1024;
+
 pub(crate) struct SuffixDraft {
     tree: SuffixTree,
     min_chain: usize,
 }
 
 impl SuffixDraft {
+    pub(crate) fn indexed_prompt(prompt: &[usize]) -> &[usize] {
+        &prompt[prompt.len().saturating_sub(PROMPT_LIMIT)..]
+    }
+
     /// With a competing MTP head, require a long match and at least 75%
     /// cumulative support. A stricter user threshold still wins.
     pub(crate) fn new(prompt: &[usize], mut params: SuffixParams, mtp_depth: usize) -> Self {
@@ -51,6 +60,15 @@ mod tests {
     use crate::runtime_flags::DEFAULT_SUFFIX_PARAMS;
 
     const PROMPT: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4, 5];
+
+    #[test]
+    fn prompt_window_keeps_the_latest_tokens() {
+        let prompt: Vec<_> = (0..PROMPT_LIMIT + 1).collect();
+        for len in [0, 1, PROMPT_LIMIT] {
+            assert_eq!(SuffixDraft::indexed_prompt(&prompt[..len]), &prompt[..len]);
+        }
+        assert_eq!(SuffixDraft::indexed_prompt(&prompt), &prompt[1..]);
+    }
 
     #[test]
     fn hybrid_can_outdraft_mtp_but_respects_the_row_budget() {
