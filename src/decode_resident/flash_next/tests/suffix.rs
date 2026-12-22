@@ -18,7 +18,23 @@ fn prompt(
     case: &str,
     len: usize,
 ) -> crate::qwen4_tokenizer::Result<Vec<usize>> {
+    let rewrite;
     let (task, source) = match case {
+        "code-edit-repeat" if len == 4096 => {
+            // NOTE: Keep the complete Dijkstra example and edit instruction at
+            // the end. Only the unrelated context may be truncated.
+            let context = include_str!("../../../../tests/fixtures/rowsexact/code4k-2.txt");
+            let file = include_str!("../../../../tests/fixtures/rowsexact/code4k-1.txt")
+                .split("\n//! ```")
+                .nth(1)
+                .expect("invariant: fenced Rust example")
+                .replace("\n//! ", "\n")
+                .replace("\n//!", "\n");
+            rewrite = format!(
+                "\n\nFile: path.rs\n```rust{file}\n```\n\nRewrite path.rs in full. Rename State to PathState everywhere. Copy every other byte exactly, including whitespace and comments. Return only the file, starting with the first use statement, without fences."
+            );
+            (rewrite.as_str(), context)
+        }
         "code-edit" => (
             "Change only the request ID to 42. Copy every other line of this Rust file exactly, including comments and whitespace. Return the edited file without fences.\n\n",
             concat!(
@@ -30,11 +46,16 @@ fn prompt(
             "Write an original scene of at least 250 words from the point of view of a minor character. Use the passage as background and avoid quoting it.\n\n",
             include_str!("../../../../tests/fixtures/goldens/kld/corpus.txt"),
         ),
-        _ => return Err(crate::qwen4_tokenizer::Qwen4Error::InvalidData("expected code-edit or prose".into())),
+        _ => return Err(crate::qwen4_tokenizer::Qwen4Error::InvalidData("expected code-edit, prose or code-edit-repeat (4096 only)".into())),
+    };
+    let content = if case == "code-edit-repeat" {
+        [source, task]
+    } else {
+        [task, source]
     };
     let encoder = Qwen4ChatEncoder::new(tokenizer);
     let segments = encoder.encode(
-        &[serde_json::json!({"role": "user", "content": [task, source]})],
+        &[serde_json::json!({"role": "user", "content": content})],
         None,
         &ChatOptions {
             add_generation_prompt: true,
@@ -148,8 +169,11 @@ fn qwen4_suffix_greedy_identity_and_abba() -> DiagResult {
         )?;
         assert_eq!(session.mtp_rows().is_some(), a.mtp_depth() > 0);
         let mut history = None;
-        let order = [&a, &b, &a, &b, &b, &a];
-        for (index, mode) in order.into_iter().take(if abba { 6 } else { 2 }).enumerate() {
+        let blocks = if abba { 3 } else { 0 };
+        let order = [&a, &b]
+            .into_iter()
+            .chain((0..blocks).flat_map(|_| [&a, &b, &b, &a]));
+        for (index, mode) in order.enumerate() {
             let run = measure(&mut session, &prompt, mode)?;
             let name = mode.decode_path();
             assert_eq!(run.tokens.len(), COUNT);
@@ -174,17 +198,18 @@ fn qwen4_suffix_greedy_identity_and_abba() -> DiagResult {
                     assert_eq!(&bits, history.get_or_insert(bits), "hybrid vs MTP history");
                 }
             }
-            if case == "code-edit" && index == 1 {
+            if matches!(case.as_str(), "code-edit" | "code-edit-repeat") && index == 1 {
                 assert!(
                     run.suffix_accepted > 0,
                     "{name} never accepted a suffix draft"
                 );
             }
             let phase = if index < 2 { "identity" } else { "abba" };
+            let block = (index + 2) / 4;
             let accepted = run.accepted as f64 / run.cycles as f64;
             let speed = COUNT as f64 / run.decode.as_secs_f64();
             println!(
-                "qwen4_suffix case={case} rows={len} phase={phase} index={index} mode={name} tokens={COUNT} tok_s={speed:.3} cycles={} accepted_per_cycle={accepted:.3} tokens_per_cycle={:.3} suffix_cycles={} suffix_accepted={} identity=ok",
+                "qwen4_suffix case={case} rows={len} phase={phase} block={block} index={index} mode={name} tokens={COUNT} tok_s={speed:.3} cycles={} accepted_per_cycle={accepted:.3} tokens_per_cycle={:.3} suffix_cycles={} suffix_accepted={} identity=ok",
                 run.cycles, 1.0 + accepted, run.suffix_cycles, run.suffix_accepted,
             );
         }
