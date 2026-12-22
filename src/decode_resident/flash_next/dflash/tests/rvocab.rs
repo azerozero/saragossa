@@ -87,7 +87,7 @@ fn qwen4_draft_gpu_timing() -> Result<()> {
             assert_eq!(profile.invalid_pairs(), 0);
             let head = profile
                 .report()
-                .0
+                .rows
                 .into_iter()
                 .find(|r| r.brick == Brick::LmHead)
                 .expect("invariant: MTP projection and argmax share the final encoder");
