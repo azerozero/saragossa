@@ -70,12 +70,14 @@ assert os.environ['GPU_LOCK_HELD'] == 'fake'
 from pathlib import Path
 if Path('veto').exists(): sys.exit(3)
 phase = sys.argv[1]
+if phase == 'rest' and Path('no-ac').exists():
+    print('XTASK_GATE_FAULT {"phase":"rest","error":"sensor_error"}')
+    print('XTASK_GATE_FAULT {"phase":"rest","on_ac":false}')
+    print('XTASK_VETO {"phase":"rest","reason":"AC power or low-power mode check failed"}')
+    sys.exit(3)
 if phase == 'rest' and Path('recover').exists():
     print('XTASK_GATE_FAULT {"phase":"rest","error":"sensor_error"}')
 print('XTASK_SENSOR {"phase":"' + phase + '"}')
-if phase == 'rest' and Path('no-ac').exists():
-    print('XTASK_VETO {"phase":"rest","reason":"AC power or low-power mode check failed"}')
-    sys.exit(3)
 if phase == 'end' and Path('pause-on-veto').exists():
     assert os.environ["XTASK_ALLOW_DAEMONS"] == '["Local Helper","GPUService"]'
     Path('run/PAUSE').touch()
@@ -403,6 +405,11 @@ fn measured_slot_zero_start_veto_replays_and_charges_both_session_policies() {
         assert_eq!(veto["phase"], "start");
         assert_eq!(veto["slot"]["slot"], 0);
         assert_eq!(veto["slot"]["warm"], false);
+        assert_eq!(veto["sensors"], serde_json::json!([{"phase": "rest"}]));
+        assert_eq!(
+            veto["gate_faults"],
+            serde_json::json!([{"phase": "start", "gpu_temp_c": 51}])
+        );
         assert_eq!(partial["retry_counts"]["1"], 1);
         assert_eq!(partial["accepted"][0]["stem"], "job-1-retry-1");
         assert_eq!(partial["accepted"][0]["takes"][0]["position"]["warm"], true);
@@ -459,6 +466,12 @@ fn repaired_admission_resumes_without_spending_measurement_retries() {
     let partial = report(dir, "partial");
     assert_eq!(partial["retry_counts"], serde_json::json!({}));
     assert_eq!(partial["exclusions"][0]["phase"], "rest");
+    let faults = serde_json::json!([
+        {"phase": "rest", "error": "sensor_error"},
+        {"phase": "rest", "on_ac": false}
+    ]);
+    assert_eq!(partial["exclusions"][0]["gate_faults"], faults);
+    assert_eq!(partial["exclusions"][0]["sensors"], serde_json::json!([]));
     assert_eq!(partial["exclusions"][1]["phase"], "start");
     assert_eq!(partial["exclusions"][2]["slot"]["slot"], 0);
     fs::remove_file(dir.join("no-sensor")).unwrap();
@@ -469,7 +482,9 @@ fn repaired_admission_resumes_without_spending_measurement_retries() {
     let out = resume(dir);
     assert!(out.status.success(), "{out:?}");
     assert_eq!(read(dir, "tickets").lines().count(), 9);
-    assert_eq!(report(dir, "results")["excluded_jobs"], 3);
+    let results = report(dir, "results");
+    assert_eq!(results["excluded_jobs"], 3);
+    assert_eq!(results["exclusions"][0]["gate_faults"], faults);
     assert_eq!(
         report(dir, "partial")["retry_counts"],
         serde_json::json!({})
@@ -557,18 +572,35 @@ fn pause_after_first_retry() -> TempDir {
 }
 
 #[test]
-fn legacy_checkpoint_infers_the_spent_retry_before_checking_logs() {
-    let temp = pause_after_first_retry();
+fn resume_rejects_unversioned_and_older_checkpoints_before_reading_options() {
+    let temp = fixture();
     let dir = temp.path();
+    fs::create_dir(dir.join("run")).unwrap();
+    for checkpoint in [r#"{}"#, r#"{"version":1}"#] {
+        fs::write(dir.join("run/partial.json"), checkpoint).unwrap();
+        let out = resume(dir);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("checkpoint from an older xtask, start a new campaign"));
+    }
+    assert!(!dir.join("tickets").exists());
+}
+
+#[test]
+fn current_checkpoint_requires_explicit_retry_counts() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("no-ac"), "").unwrap();
+    let first = cli(dir, "oracle", "pass").output().unwrap();
+    assert!(!first.status.success());
     let mut partial = report(dir, "partial");
+    assert_eq!(partial["version"], 2);
     partial.as_object_mut().unwrap().remove("retry_counts");
     fs::write(dir.join("run/partial.json"), partial.to_string()).unwrap();
-    assert!(dir.join("run/job-1-retry-1.log").exists());
     let out = resume(dir);
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(report(dir, "partial")["retry_counts"]["1"], 2);
-    assert_eq!(read(dir, "tickets").lines().count(), 3);
-    assert!(dir.join("run/job-1-retry-2.log").exists());
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing field `retry_counts`"));
+    assert_eq!(read(dir, "tickets").lines().count(), 1);
 }
 
 #[test]

@@ -60,6 +60,7 @@ if "XTASK_PLAN" in env:
         cooldown = Path(f"cooldown-{'warm' if warm else 'measured'}-{i}")
         if cooldown.exists():
             cooldown.unlink()
+            print('XTASK_GATE_FAULT {"phase":"start","gpu_temp_c":51}')
             print("XTASK_VETO", json.dumps(dict(phase="start", reason="cooldown timeout", slot=pos)))
             sys.exit(101)
         takes.append(dict(position=pos, start_unix_ms=1, ttft_ns=999 if warm else (200 if arm == "A" else 100),

@@ -50,7 +50,6 @@ pub struct Job {
 pub struct Completed {
     pub artifact: Artifact,
     pub takes: Vec<Take>,
-    #[serde(default)]
     pub sensors: Vec<serde_json::Value>,
 }
 
@@ -458,6 +457,7 @@ pub struct Exclusion {
     pub phase: String,
     pub slot: Option<crate::abba::Slot>,
     pub sensors: Vec<serde_json::Value>,
+    pub gate_faults: Vec<serde_json::Value>,
 }
 
 impl Exclusion {
@@ -524,11 +524,13 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
         // The job log remains authoritative if SIGHUP closed the terminal.
         let _ = io::stderr().write_all(text.as_bytes());
     }
-    let sensors = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("XTASK_SENSOR "))
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
+    let records = |prefix: &str| {
+        text.lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<Vec<_>>>()
+    };
+    let sensors = records("XTASK_SENSOR ")?;
     if !status.success() {
         if let Some(line) = text
             .lines()
@@ -547,6 +549,7 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
                 phase: veto.phase,
                 slot: veto.slot,
                 sensors,
+                gate_faults: records("XTASK_GATE_FAULT ")?,
             }));
         }
         let cause = text

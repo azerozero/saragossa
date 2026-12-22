@@ -46,7 +46,6 @@ pub struct Options {
     pub seed: u64,
     pub margin: f64,
     pub timeout_secs: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allow_daemons: Vec<String>,
 }
 

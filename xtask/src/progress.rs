@@ -17,16 +17,17 @@ use std::{
 };
 
 const PARTIAL: &str = "partial.json";
+const CHECKPOINT_VERSION: u64 = 2;
 const RETRIES: usize = 2;
 
 #[derive(Serialize, Deserialize)]
 pub struct Progress {
+    version: u64,
     options: serde_json::Value,
     pub artifact: Artifact,
     pub valid_jobs: usize,
     pub excluded_jobs: usize,
     pub exclusions: Vec<Exclusion>,
-    #[serde(default)]
     retry_counts: BTreeMap<usize, usize>,
     pub accepted: Vec<Accepted>,
 }
@@ -47,6 +48,21 @@ pub fn replace(dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn options(path: &Path) -> Result<Options> {
+    // Reject old campaigns before decoding their options or rotating failure.json.
+    #[derive(Deserialize)]
+    struct Header {
+        version: Option<u64>,
+    }
+    let header: Header = serde_json::from_slice(&fs::read(path)?)?;
+    let version = header.version.unwrap_or_default();
+    ensure!(
+        version >= CHECKPOINT_VERSION,
+        "checkpoint from an older xtask, start a new campaign"
+    );
+    ensure!(
+        version == CHECKPOINT_VERSION,
+        "unsupported checkpoint version {version}"
+    );
     let dir = path.parent().context("missing campaign directory")?;
     let o: Options = serde_json::from_reader(File::open(dir.join("options.json"))?)?;
     ensure!(
@@ -144,7 +160,12 @@ impl Progress {
 
     pub fn open(o: &Options, jobs: &[Job], resume: bool) -> Result<Self> {
         if resume {
-            let mut partial: Self = serde_json::from_reader(File::open(o.out.join(PARTIAL))?)?;
+            // Read the current state under the campaign lock.
+            let partial: Self = serde_json::from_reader(File::open(o.out.join(PARTIAL))?)?;
+            ensure!(
+                partial.version == CHECKPOINT_VERSION,
+                "checkpoint version changed"
+            );
             ensure!(
                 partial.options == serde_json::to_value(o)?,
                 "campaign options changed"
@@ -160,18 +181,6 @@ impl Progress {
                     && partial.excluded_jobs == partial.exclusions.len(),
                 "inconsistent partial counts"
             );
-            // Older checkpoints only recorded vetoes. The first one belongs
-            // to the original attempt, so only later vetoes prove retries.
-            let next = partial.valid_jobs + 1;
-            let vetoes = partial
-                .exclusions
-                .iter()
-                .filter(|e| e.job == next && !e.is_admission())
-                .count();
-            if vetoes > 0 {
-                let used = partial.retry_counts.entry(next).or_insert(vetoes - 1);
-                ensure!(*used >= vetoes - 1, "inconsistent retry count");
-            }
             // An interrupted retry can leave a log without a veto or result.
             partial.check_retry_logs(&o.out)?;
             ensure!(
@@ -201,6 +210,7 @@ impl Progress {
         let artifact = runner::prepare(o)?;
         save(&o.out, "artifact.json", &artifact)?;
         let partial = Self {
+            version: CHECKPOINT_VERSION,
             options: serde_json::to_value(o)?,
             artifact,
             valid_jobs: 0,

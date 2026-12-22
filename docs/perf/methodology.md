@@ -220,31 +220,35 @@ Archive the following files together and keep local paths private.
   Each probe invocation emits one `SARAGOSSA_ABBA_V1` line with all its
   warm and measured slots. Match the exact order, block number, flags,
   prompt hash, endpoint, rows, reuse and first token. Times are integer ns.
-- `partial.json` is replaced atomically after every accepted job and every
-  gate veto. Each veto increments `excluded_jobs` and adds an entry to
-  `exclusions` with the job, log, reason, phase, sensors and affected slot
-  when known. A veto discards the entire block. Only a `rest` veto or a
-  `start` veto before the first warmup (`slot == 0 && warm`) counts as an
-  admission veto. It stops the campaign and leaves the measurement retry
-  budget intact, even on a reserved retry. Fix the condition and resume.
-- Every later `start` veto counts as a measurement veto, including the
-  start of measured slot 0 and any later warmup. Earlier requests in the
-  block can cause a cooldown timeout.
-  Like an in-slot or closing veto, it triggers automatic replay. The runner
-  takes a new ticket and repeats admission and all warmups in the original
-  order. Each job gets at most two such retries across the entire campaign,
+- The runner replaces `partial.json` atomically after every accepted job
+  and every gate veto. Each veto increments `excluded_jobs` and adds an
+  entry to `exclusions` with the job, log, reason, phase and affected slot
+  when known. Each entry keeps the attempt's `XTASK_SENSOR` readings in
+  `sensors` and all its `XTASK_GATE_FAULT` records in `gate_faults`, in log
+  order. The same exclusions appear in `results.json` on completion.
+- A veto discards the entire block. Admission covers only `rest` and the
+  `start` gate for the first warmup (`slot == 0 && warm`) in both session
+  modes. An admission veto stops the campaign and preserves the measurement
+  retry budget, even on a reserved retry. Fix the condition and resume.
+- Every later `start` veto counts against the measurement retry budget.
+  This includes measured slot 0 and every warmup after the first. Earlier
+  requests in the block can cause a cooldown timeout. These vetoes and
+  any in-slot or closing veto trigger automatic replay. The runner takes
+  a new ticket and repeats admission and all warmups in the original order.
+  Each job gets at most two retries across the entire campaign,
   including resumes. The runner saves each reservation in `retry_counts`
   before requesting a ticket. An interrupted retry consumes its reservation.
   Once both retries are spent, resuming cannot issue another ticket for that job.
 - `campaign.log` records progress. A completed campaign has `results.json`.
   A stopped campaign has `failure.json` when the parent can write it.
   Keep all logs. `job-N-resume-K.log` preserves additional attempts outside
-  the retry budget. Resume refuses a checkpoint if any job has more
-  `job-N-retry-K.log` files than recorded reservations. After recovery,
-  run `cargo xtask resume DIR/partial.json` from the original working
-  directory. The runner checks the frozen schedule, prompt hashes, artifact
-  and prior job records, then starts at the first unaccepted job. Never
-  combine partial blocks across attempts.
+  the retry budget. Resume requires `partial.json` version 2. Start a new
+  campaign for an older or unversioned checkpoint. Resume also fails if
+  any job has more `job-N-retry-K.log` files than recorded reservations.
+  After recovery, run `cargo xtask resume DIR/partial.json` from the original
+  working directory. The runner checks the frozen schedule, prompt hashes,
+  artifact and prior job records, then starts at the first unaccepted job.
+  Never combine partial blocks across attempts.
 
 ## Score whole blocks
 
