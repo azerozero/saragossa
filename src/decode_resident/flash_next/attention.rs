@@ -3,10 +3,9 @@
 //! Up to `budget + compress − 1 = 2051` visible tokens, the indexer keeps
 //! all complete blocks plus the tail: the selection is dense causal attention
 //! over the KV. Beyond that (sparse regime), the indexer scores the complete blocks,
-//! keeps the best `budget / compress` (top-512, exact radix) and the retained K/V
-//! rows are copied into a compact KV (≤ 2051 rows, 8 MB) on which
-//! the existing attention runs: in decode there is a single query, so the copy is
-//! bounded (per-query materialization only blows up at prefill).
+//! keeps the best `budget / compress` (top-512, exact radix) and gathers them
+//! into a compact KV (≤ 2051 rows, 8 MB). With indexed AR enabled, split-K
+//! pass 1 reads those rows in place in the same order, followed by the tail.
 //!
 //! The indexer's pooled-key cache is fed from the dense regime on: a
 //! block is pooled at the token that completes it, before that token's scores.
@@ -69,6 +68,14 @@ pub(crate) struct IndexerDims {
     pub(crate) keep: usize,
 }
 
+impl IndexerDims {
+    /// Compact length for a sparse query. The unfinished block is always kept.
+    pub(super) fn sparse_len(self, visible: usize) -> Option<usize> {
+        (visible / self.compress > self.keep)
+            .then(|| self.keep * self.compress + visible % self.compress)
+    }
+}
+
 /// State of a layer's indexer: pooled keys of the complete blocks and raw
 /// keys of the block in progress (row `position mod compress`).
 pub(crate) struct IndexerState {
@@ -94,6 +101,8 @@ pub(crate) struct QsaSparse<'a> {
     pub(crate) scratch: &'a IndexerScratch,
     pub(crate) gathered: &'a mut FullAttentionMetalState,
     pub(crate) dims: IndexerDims,
+    /// Only single-token trunk steps may bypass the gather.
+    pub(crate) resident_decode: bool,
     /// Ceiling ablation: leave `selected` untouched, including oracle overrides.
     #[cfg(test)]
     pub(crate) skip_index_topk: bool,
@@ -337,12 +346,11 @@ pub(crate) fn encode_qsa_core(
         dims.eps,
     )?;
     encode_qsa_kv(kernels, encoder, kv, weights, scratch, dims, position)?;
-    let attended = match sparse {
+    let selection = match sparse {
         Some(sparse) => encode_indexer(
             kernels,
             executor,
             encoder,
-            kv,
             &weights.freqs,
             sparse,
             dims,
@@ -350,13 +358,12 @@ pub(crate) fn encode_qsa_core(
         )?,
         None => None,
     };
-    match attended {
-        Some(gathered) => gathered.encode_attention_decode_windowed(
+    match selection {
+        Some(selection) => selection.encode(
+            kernels,
             encoder,
-            &scratch.q_roped,
-            &scratch.scores,
-            &scratch.ctx,
-            0,
+            kv,
+            [&scratch.q_roped, &scratch.scores, &scratch.ctx],
         )?,
         None => kv.encode_attention_decode_windowed(
             encoder,
@@ -524,28 +531,23 @@ fn encode_index_key(
 
 /// Indexer of the token at `position`: stores its raw key, pools the block it
 /// completes, then, in the sparse regime, scores the complete blocks, keeps the
-/// best `keep` and copies the retained K/V rows into the compact KV, which it
-/// returns. `None` in the dense regime (attention over the whole KV).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Metal encoding: explicit kernels, executor, caches and frequencies"
-)]
+/// best `keep` and returns their indices. Dense queries attend to the full KV.
 fn encode_indexer<'a>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,
-    kv: &FullAttentionMetalState,
     freqs: &BufferRef,
     sparse: QsaSparse<'a>,
     dims: QsaDecodeDims,
     position: usize,
-) -> Result<Option<&'a mut FullAttentionMetalState>> {
+) -> Result<Option<SelectedKv<'a>>> {
     let QsaSparse {
         weights,
         state,
         scratch,
         gathered,
         dims: idx,
+        resident_decode,
         #[cfg(test)]
         skip_index_topk,
         #[cfg(test)]
@@ -566,10 +568,12 @@ fn encode_indexer<'a>(
         position,
     )?;
     let visible = position + 1;
-    let complete = visible / idx.compress;
-    if complete <= idx.keep {
+    let Some(selection) =
+        SelectedKv::new(&scratch.selected, gathered, idx, visible, resident_decode)
+    else {
         return Ok(None);
-    }
+    };
+    let complete = visible / idx.compress;
     // Indexer queries: `q_layernorm` then RoPE at the token's position.
     #[cfg(test)]
     let index_q_position = position + dims.index_query_offset;
@@ -644,33 +648,93 @@ fn encode_indexer<'a>(
             post_dispatch_barrier(encoder);
         }
     }
-    let count = idx.keep * idx.compress + (visible - complete * idx.compress);
-    let kv_dim = dims.kv_heads * dims.head_dim;
-    let (keys, values) = kv.dense_f32_buffers()?;
-    let (gathered_keys, gathered_values) = gathered.dense_f32_buffers()?;
-    encoder.set_compute_pipeline_state(&kernels.gather_kv);
-    encoder.set_buffer(0, Some(keys), 0);
-    encoder.set_buffer(1, Some(values), 0);
-    encoder.set_buffer(2, Some(&scratch.selected), 0);
-    encoder.set_buffer(3, Some(gathered_keys), 0);
-    encoder.set_buffer(4, Some(gathered_values), 0);
-    set_value(
-        encoder,
-        5,
-        &[
-            kv_dim as u32,
-            idx.keep as u32,
-            complete as u32,
-            visible as u32,
-        ],
-    );
-    set_value(encoder, 6, &(idx.compress as u32));
-    crate::metal_backend::profile_dispatch();
-    encoder.dispatch_threads(
-        MTLSize::new(kv_dim as u64, count as u64, 1),
-        MTLSize::new(256, 1, 1),
-    );
-    post_dispatch_barrier(encoder);
-    gathered.set_gathered_len(count)?;
-    Ok(Some(gathered))
+    Ok(Some(selection))
+}
+
+/// One query's block list, shared by the indexed path and its gather oracle.
+pub(super) struct SelectedKv<'a> {
+    selected: &'a BufferRef,
+    gathered: &'a mut FullAttentionMetalState,
+    idx: IndexerDims,
+    visible: usize,
+    count: usize,
+    resident_decode: bool,
+}
+
+impl<'a> SelectedKv<'a> {
+    pub(super) fn new(
+        selected: &'a BufferRef,
+        gathered: &'a mut FullAttentionMetalState,
+        idx: IndexerDims,
+        visible: usize,
+        resident_decode: bool,
+    ) -> Option<Self> {
+        Some(Self {
+            selected,
+            gathered,
+            idx,
+            visible,
+            count: idx.sparse_len(visible)?,
+            resident_decode,
+        })
+    }
+
+    pub(super) fn encode(
+        self,
+        kernels: &FlashNextKernels,
+        encoder: &ComputeCommandEncoderRef,
+        kv: &FullAttentionMetalState,
+        [q, scores, ctx]: [&BufferRef; 3],
+    ) -> Result<()> {
+        let Self {
+            selected,
+            gathered,
+            idx,
+            visible,
+            count,
+            resident_decode,
+        } = self;
+        let complete = visible / idx.compress;
+        if resident_decode
+            && crate::runtime_flags::qwen4_qsa_indexed_ar()
+            && kv.len() == visible
+            && kv.try_encode_indexed_decode(
+                encoder,
+                &kernels.attention_indexed,
+                [q, ctx, selected],
+                [idx.keep, idx.compress],
+                count,
+            )?
+        {
+            return Ok(());
+        }
+        let kv_dim = kv.kv_dim();
+        let (keys, values) = kv.dense_f32_buffers()?;
+        let (gathered_keys, gathered_values) = gathered.dense_f32_buffers()?;
+        encoder.set_compute_pipeline_state(&kernels.gather_kv);
+        encoder.set_buffer(0, Some(keys), 0);
+        encoder.set_buffer(1, Some(values), 0);
+        encoder.set_buffer(2, Some(selected), 0);
+        encoder.set_buffer(3, Some(gathered_keys), 0);
+        encoder.set_buffer(4, Some(gathered_values), 0);
+        set_value(
+            encoder,
+            5,
+            &[
+                kv_dim as u32,
+                idx.keep as u32,
+                complete as u32,
+                visible as u32,
+            ],
+        );
+        set_value(encoder, 6, &(idx.compress as u32));
+        crate::metal_backend::profile_dispatch();
+        encoder.dispatch_threads(
+            MTLSize::new(kv_dim as u64, count as u64, 1),
+            MTLSize::new(256, 1, 1),
+        );
+        post_dispatch_barrier(encoder);
+        gathered.set_gathered_len(count)?;
+        gathered.encode_attention_decode_windowed(encoder, q, scores, ctx, 0)
+    }
 }

@@ -209,6 +209,37 @@ pub(crate) fn with_qwen4_mtp_seed_batched<R>(enabled: bool, run: impl FnOnce() -
     with_test_override(&QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE, enabled, run)
 }
 
+/// Read selected K/V blocks in place on sparse, single-token trunk steps.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_indexed_ar() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        qwen4_qsa_indexed_ar_value(env_var("SARAGOSSA_QWEN4_QSA_INDEXED_AR").as_deref())
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_qsa_indexed_ar_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(false)
+}
+
+#[test]
+fn qwen4_qsa_indexed_ar_requires_opt_in() {
+    for value in [None, Some(""), Some("0"), Some("off"), Some("invalid")] {
+        assert!(!qwen4_qsa_indexed_ar_value(value));
+    }
+    assert!(qwen4_qsa_indexed_ar_value(Some("1")));
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_qsa_indexed_ar<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE, enabled, run)
+}
+
 /// Opt in to tiled f32 index scores for sparse Flash-Next prefill.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_qsa_batch_enabled() -> bool {
@@ -1712,6 +1743,7 @@ thread_local! {
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_BATCH_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_BOUNDARY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

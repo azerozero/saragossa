@@ -5,6 +5,7 @@ mod hc_down;
 mod hc_fast;
 mod moe_fast;
 mod ple_hc_rows;
+mod qsa_indexed_ar;
 mod qsa_scores;
 mod qsa_stage;
 mod shared_u8;
@@ -3186,6 +3187,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
                 state: &state,
                 scratch: &indexer_scratch,
                 gathered: &mut gathered,
+                resident_decode: true,
                 dims: IndexerDims {
                     heads: iheads,
                     head_dim: ihd,
