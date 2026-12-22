@@ -9,6 +9,7 @@ on:
     paths:
       - .github/workflows/gpu-synthetic.yml
       - "src/**"
+      - tests/support/resident_qwen.rs
       - "assets/**"
       - build.rs
       - Cargo.lock
@@ -61,6 +62,9 @@ jobs:
           tests=(
             serve::state::tests::agent_turn_prefills_only_new_tokens_and_matches_cold
             serve::state::tests::engines_sharing_decoder_match_serial_greedy
+            serve::state::shared_prefix::mtp_tests::shared_ssd_metal_mtp_complete
+            decoder::state_snapshot::persistent::tests::shared_ssd_metal_ram_admission
+            decoder::state_snapshot::persistent::tests::shared_ssd_metal_mtp_matches_cold_after_restart
             qwen_loader::flint_tests::synthetic_flint_resident_decode_without_fast_math_matches_cpu_oracle
             qwen_loader::flint_tests::synthetic_flint_greedy_identical_after_unload_and_reload
             decode_resident::rope_tests::rope_decode_matches_common_cpu_at_long_positions

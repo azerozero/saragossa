@@ -65,6 +65,8 @@ pub(super) struct ServeArgs {
     pub(super) power: crate::power_mode::PowerConfig,
     /// Opt-in persistent cache.
     pub(super) prefix_ssd: saragossa::runtime_flags::ServePrefixSsdOptions,
+    /// Operator-defined namespace, scoped to this server's authenticated tenant.
+    pub(super) prefix_ssd_namespace: Option<[u8; 32]>,
     /// Parallel inference engines sharing the weights (1: serial engine).
     pub(super) engines: usize,
     /// "Background" class models (empty: no class, previous behavior).
@@ -196,6 +198,7 @@ impl ServeArgs {
             watts: profile.serve.power_watts,
         };
         let mut prefix_ssd = saragossa::runtime_flags::ServePrefixSsdOptions::from_env()?;
+        let mut namespace = None;
         let mut qwen4_unsupported_option = None;
         // The generic caches default on. Only an explicit switch opts this
         // family in. A profile supplying just a budget leaves reuse off.
@@ -300,6 +303,9 @@ impl ServeArgs {
                     qwen4_unsupported_option = Some("SSD caching");
                     prefix_ssd.directory =
                         Some(next_value(&mut iter, "--prefix-cache-ssd-dir")?.into())
+                }
+                "--prefix-cache-ssd-share" => {
+                    namespace = Some(next_value(&mut iter, "--prefix-cache-ssd-share")?);
                 }
                 "--prefix-cache-ssd-gib" => {
                     qwen4_unsupported_option = Some("SSD caching");
@@ -420,13 +426,23 @@ impl ServeArgs {
         }
         super::qwen4::validate_engines(&models, engines)?;
         prefix_ssd.bytes()?;
-        if engines > 1 && prefix_ssd.directory.is_some() {
-            // The SSD cache is a process singleton, shared by the engines.
+        if prefix_ssd.directory.is_none() && profile.serve.prefix_ssd == Some(true) {
+            prefix_ssd.directory = Some(default_ssd_directory(
+                saragossa::runtime_flags::env_var_os_exact,
+            )?);
+        }
+        if prefix_ssd.directory.is_some() {
+            qwen4_unsupported_option = Some("SSD caching");
+        } else if namespace.is_some() {
             return Err(ServeError::args(
-                "--prefix-cache-ssd-dir is incompatible with --engines > 1 (cache shared by the engines)",
+                "--prefix-cache-ssd-share requires --prefix-cache-ssd-dir or serve.prefix_ssd=true",
             ));
         }
         validate_tcp_args(&host, port, api_key.as_deref())?;
+        let prefix_ssd_namespace = namespace
+            .as_deref()
+            .map(|name| ssd_namespace(name, port.and(api_key.as_deref()), &socket))
+            .transpose()?;
         Ok(Self {
             host,
             port,
@@ -460,6 +476,7 @@ impl ServeArgs {
             }),
             power,
             prefix_ssd,
+            prefix_ssd_namespace,
             engines,
             background_models,
             background_share,
@@ -488,6 +505,54 @@ impl ServeArgs {
     pub(super) fn add_model(&mut self, model: ServeModelConfig) -> ServeResult<()> {
         upsert_model(&mut self.models, model)
     }
+}
+
+fn default_ssd_directory(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> ServeResult<PathBuf> {
+    let absolute = |name| {
+        env(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let cache = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
+    let root = absolute("XDG_CACHE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(cache)))
+        .ok_or_else(|| {
+            ServeError::args("no absolute user cache directory, use --prefix-cache-ssd-dir")
+        })?;
+    Ok(root.join("saragossa/prefix-ssd"))
+}
+
+// Only TCP passes its accepted bearer. Unix servers use the private socket
+// path even when an API key is configured. Clients cannot select the tenant.
+fn ssd_namespace(name: &str, bearer: Option<&str>, socket: &Path) -> ServeResult<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(ServeError::args(
+            "--prefix-cache-ssd-share expects 1..128 ASCII letters, digits, dots, underscores or hyphens",
+        ));
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"saragossa:serve:shared-prefix:v1\0");
+    hash.update(name.as_bytes());
+    if let Some(key) = bearer {
+        hash.update(b"\0tcp\0");
+        hash.update(key.as_bytes());
+    } else {
+        hash.update(b"\0unix\0");
+        let socket = std::path::absolute(socket)
+            .map_err(|error| ServeError::io("resolving the SSD socket scope", error))?;
+        hash.update(socket.as_os_str().as_encoded_bytes());
+    }
+    Ok(hash.finalize().into())
 }
 
 fn parse_engines(value: &str) -> ServeResult<usize> {
@@ -566,7 +631,9 @@ pub(super) fn help_text() -> String {
          Upgrade (Unix): SIGUSR2 starts the same binary path (or --upgrade-binary PATH) with the same arguments on the inherited listening socket, then the old process drains for at most serve.drain_timeout_secs (30) and exits; enhance h2/WebTransport listeners follow. serve.relay_mode=auto|parallel|sequential (auto: sequential only if the memory guard refuses two resident processes).\n\
          Qwen4: --qwen4-prefix-cache [--qwen4-prefix-cache-bytes N] reuses 2048-row chunks within a named session.\n\
          SSD (opt-in): --prefix-cache-ssd-dir DIR --prefix-cache-ssd-gib 32; \
-         --prefix-cache-ssd-priority-tokens 4096 (0 disables priority).\n\
+         --prefix-cache-ssd-priority-tokens 4096 (0 disables priority). Use --set serve.prefix_ssd=true \
+         for the private user cache directory. Add --prefix-cache-ssd-share NAME to persist only \
+         system/tool prefixes across sessions of one tenant. With any SSD cache, SIGUSR2 is refused. Stop and restart serve to upgrade.\n\
          Models: repeat --model to expose any supported checkpoint. A bare path \\
          gets its directory name as alias; ORG/REPO (also ID=ORG/REPO) is resolved through the local \\
          Hugging Face cache and downloaded when incomplete. Use `saragossa pull ORG/REPO` to download first. Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME. Without --model, a TTY \\
@@ -610,7 +677,7 @@ pub(super) fn help_text() -> String {
          default 1, not hot-reloadable) runs N inference threads on one shared copy of the \
          weights, each with its own KV, scratch and block prefix cache; 1 keeps the serial \
          engine. With N > 1 the decoder's internal prefix cache (MTP/DFlash) and the TTS \
-         prefill memo are disabled, --prefix-cache-ssd-dir is refused, request batching is \
+         prefill memo are disabled, the optional SSD store is shared, request batching is \
          off and a request panic stops the process. Limits: one Metal command queue per model is shared (first sound grows \
          about linearly with N), streamed STT chunks are serialized across engines, a model \
          load holds the weight registry lock, a derived weight may be built twice on the \
@@ -954,7 +1021,7 @@ mod tests {
             ]
             .map(String::from),
         );
-        assert!(ssd.is_err_and(|e| e.to_string().contains("incompatible")));
+        assert_eq!(ssd.unwrap().engines, 2);
         with_env("SARAGOSSA_SERVE_ENGINES", "3", || {
             let args = ServeArgs::parse(["--model".into(), "a=/x/a".into()]).expect("args");
             assert_eq!(args.engines, 3);
@@ -1270,6 +1337,125 @@ mod tests {
 #[cfg(test)]
 mod ssd_tests {
     use super::*;
+
+    #[test]
+    fn default_ssd_directory_requires_an_absolute_cache_or_home() {
+        let resolve = |xdg: Option<&str>, home: Option<&str>| {
+            default_ssd_directory(|name| match name {
+                "XDG_CACHE_HOME" => xdg.map(Into::into),
+                "HOME" => home.map(Into::into),
+                _ => None,
+            })
+        };
+        let home = std::env::temp_dir().join("home");
+        let cache = std::env::temp_dir().join("custom");
+        let suffix = "saragossa/prefix-ssd";
+        assert_eq!(
+            resolve(cache.to_str(), home.to_str()).unwrap(),
+            cache.join(suffix)
+        );
+        assert_eq!(resolve(cache.to_str(), None).unwrap(), cache.join(suffix));
+        let fallback = home.join(if cfg!(target_os = "macos") {
+            "Library/Caches"
+        } else {
+            ".cache"
+        });
+        for xdg in [None, Some(""), Some("relative")] {
+            assert_eq!(resolve(xdg, home.to_str()).unwrap(), fallback.join(suffix));
+            assert!(resolve(xdg, None).is_err());
+            assert!(resolve(xdg, Some("relative")).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_ssd_is_explicit_and_scoped_by_tenant() {
+        // HOME also affects unrelated tests that do not take ENV_LOCK.
+        let Some(root) = std::env::var_os("SSD_ARGS_FIXTURE") else {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            for prefix in ["SARAGOSSA", "RETI"] {
+                for setting in ["DIR", "GIB", "PRIORITY_TOKENS"] {
+                    child.env_remove(format!("{prefix}_SERVE_PREFIX_SSD_{setting}"));
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "serve::args::ssd_tests::shared_ssd_is_explicit_and_scoped_by_tenant",
+                    "--nocapture",
+                ])
+                .env("SSD_ARGS_FIXTURE", dir.path())
+                .env("HOME", dir.path().join("home"))
+                .env("XDG_CACHE_HOME", dir.path().join("xdg"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        };
+        {
+            let args = ServeArgs::parse([]).unwrap();
+            assert!(args.prefix_ssd.directory.is_none());
+            assert!(args.prefix_ssd_namespace.is_none());
+            let share = ["--prefix-cache-ssd-share", "team"];
+            assert!(ServeArgs::parse(share.map(String::from)).is_err());
+            let profile = Profile::parse("[serve]\nprefix_ssd = true").unwrap();
+            let args = ServeArgs::parse_with(&profile, share.map(String::from)).unwrap();
+            assert_eq!(
+                args.prefix_ssd.directory,
+                Some(PathBuf::from(root).join("xdg/saragossa/prefix-ssd"))
+            );
+            assert_eq!(args.prefix_ssd.bytes().unwrap(), 32 << 30);
+            assert!(args.prefix_ssd_namespace.is_some());
+            let args = ServeArgs::parse_with(
+                &profile,
+                ["--prefix-cache-ssd-dir", "/custom"].map(String::from),
+            )
+            .unwrap();
+            assert_eq!(args.prefix_ssd.directory, Some("/custom".into()));
+            assert!(args.prefix_ssd_namespace.is_none());
+        }
+        let socket = Path::new("/server");
+        let key = ssd_namespace("team", Some("one"), socket).unwrap();
+        assert_ne!(key, ssd_namespace("team", Some("two"), socket).unwrap());
+        assert_ne!(key, ssd_namespace("team2", Some("one"), socket).unwrap());
+        assert_ne!(key, ssd_namespace("team", None, socket).unwrap());
+        assert_ne!(
+            ssd_namespace("team", None, socket).unwrap(),
+            ssd_namespace("team", None, Path::new("/other")).unwrap()
+        );
+        let parse = |transport, address, key| {
+            ServeArgs::parse(
+                [
+                    "--prefix-cache-ssd-dir",
+                    "/cache",
+                    "--prefix-cache-ssd-share",
+                    "team",
+                    transport,
+                    address,
+                    "--api-key",
+                    key,
+                ]
+                .map(str::to_owned),
+            )
+            .unwrap()
+            .prefix_ssd_namespace
+        };
+        assert_eq!(parse("--port", "8301", "one"), Some(key));
+        assert_ne!(parse("--port", "8301", "two"), Some(key));
+        assert_eq!(
+            parse("--socket", "/server", "one"),
+            Some(ssd_namespace("team", None, socket).unwrap())
+        );
+        for invalid in ["", " ", "../cache", &"x".repeat(129)] {
+            assert!(ssd_namespace(invalid, None, socket).is_err());
+        }
+    }
+
     #[test]
     fn explicit_ssd_options_and_invalid_budgets() {
         let args = ServeArgs::parse(

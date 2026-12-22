@@ -622,10 +622,45 @@ fn undeclared_inherited_socket_is_closed() {
 }
 
 #[test]
+fn sigusr2_with_ssd_keeps_parent_serving() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let cache = dir.path().join("cache");
+    for shared in [false, true] {
+        let mut args = vec![
+            "--prefix-cache-ssd-dir",
+            cache.to_str().expect("cache path"),
+        ];
+        if shared {
+            args.extend([
+                "--prefix-cache-ssd-share",
+                "team",
+                "--set",
+                "serve.relay_mode=sequential",
+            ]);
+        }
+        let (mut server, port, rx) = serve(&args);
+        signal("-USR2", server.0.id());
+        assert_eq!(
+            wait_line(&rx, "upgrade refused"),
+            "saragossa serve SIGUSR2 upgrade refused: SSD cache locked (cache.lock), service kept, restart required"
+        );
+        assert!(server.0.try_wait().expect("try_wait").is_none());
+        assert!(health(port));
+        let lock = std::fs::File::open(cache.join("cache.lock")).expect("cache lock");
+        assert_eq!(
+            fs2::FileExt::try_lock_exclusive(&lock).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(server);
+        fs2::FileExt::try_lock_exclusive(&lock).expect("lock released on exit");
+    }
+}
+
+#[test]
 fn failed_child_keeps_parent_serving() {
     let (mut server, port, rx) = serve(&["--upgrade-binary", "/usr/bin/false"]);
     signal("-USR2", server.0.id());
-    wait_line(&rx, "service kept");
+    wait_line(&rx, "relay failed, service kept");
     let still_running = server.0.try_wait().expect("try_wait").is_none();
     let alive = health(port);
     assert!(still_running && alive);

@@ -1516,6 +1516,7 @@ fn check_prefill_resident_chunks<
                 prefix_spec,
             )?;
             let prefix = PrefillResidentPrefix {
+                copy_guard: None,
                 rows: PREFIX_ROWS,
                 layers: prefix_caches
                     .iter()
@@ -1858,6 +1859,7 @@ fn check_prefill_resident_chunks<
                 false,
             )?;
             let prefix = PrefillResidentPrefix {
+                copy_guard: None,
                 rows: prefix_rows,
                 layers: prefix_caches
                     .iter()
@@ -2282,6 +2284,7 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
             _ => None,
         };
         let prefix = PrefillResidentPrefix {
+            copy_guard: None,
             rows: from,
             layers: vec![PrefillResidentPrefixLayer::Full {
                 key: vec![state.0.segment()],
@@ -2530,6 +2533,7 @@ fn prefill_resident_capture_tail_matches_full() -> Result<()> {
                 .1
         };
         let prefix = PrefillResidentPrefix {
+            copy_guard: None,
             rows: start,
             layers: prefix_caches
                 .iter()
@@ -3671,6 +3675,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
             prefix_spec,
         )?;
         let prefix = PrefillResidentPrefix {
+            copy_guard: None,
             rows: prefix_rows,
             layers: prefix_caches
                 .iter()

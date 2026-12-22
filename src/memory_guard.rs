@@ -618,6 +618,25 @@ pub fn prompt_kv_bytes(
         .fold(0_u64, u64::saturating_add)
 }
 
+/// Live K/V bytes for one layer of a resident extension. A fresh destination
+/// holds the copied prefix and suffix at the storage precision. In place,
+/// bf16 publishes a shared view, while f32 keeps both the newly written
+/// reserve and its owned CPU readback live after the claim is released.
+#[cfg(any(gpu_metal, test))]
+pub(crate) fn extension_kv_bytes(
+    suffix: usize,
+    kv_dim: usize,
+    fresh_rows: Option<usize>,
+    bf16_store: bool,
+) -> u64 {
+    let width = match (fresh_rows, bf16_store) {
+        (_, true) => size_of::<u16>(),
+        (Some(_), false) => size_of::<f32>(),
+        (None, false) => 2 * size_of::<f32>(),
+    };
+    prompt_kv_bytes(fresh_rows.unwrap_or(suffix), [(kv_dim, None)], width)
+}
+
 /// Estimates the size of a model's top-level safetensors.
 #[must_use]
 pub fn estimate_model_bytes(path: &Path) -> u64 {
@@ -945,6 +964,22 @@ mod tests {
         assert_eq!(human_bytes(0), "0.0 MiB");
         assert_eq!(human_bytes(512 << 20), "512.0 MiB");
         assert_eq!(human_bytes(3 << 29), "1.5 GiB");
+    }
+
+    #[test]
+    fn shared_ssd_extension_charges_the_live_copy_at_destination_precision() {
+        let total = 65_536 + 300;
+        let dim = 512;
+        let bytes = |fresh, bf16| extension_kv_bytes(300, dim, fresh, bf16);
+        assert_eq!(bytes(None, true), 300 * 512 * 4);
+        // K and V each have 4 bytes in the reserve and 4 in the readback.
+        assert_eq!(bytes(None, false), 300 * 512 * 2 * (4 + 4));
+        assert_eq!(extension_kv_bytes(usize::MAX, dim, None, false), u64::MAX);
+        assert_eq!(bytes(Some(total), true), 65_836 * 512 * 4);
+        assert_eq!(bytes(Some(total), false), 65_836 * 512 * 8);
+        // A sliding layer only materializes its bounded destination.
+        assert_eq!(bytes(Some(813), false), 813 * 512 * 8);
+        assert_eq!(bytes(Some(usize::MAX), false), u64::MAX);
     }
 
     #[test]

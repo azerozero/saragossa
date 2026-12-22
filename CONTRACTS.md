@@ -17,6 +17,32 @@ same review. The existing goldens and their tolerances stay frozen.
   goldens and drift criteria. A successful compilation does not demonstrate
   numerical parity.
 
+## Shared SSD prefix cache
+
+- **SSD-1 — isolation**. Sharing requires explicit opt-in. Within the server's
+  tenant and namespace, only complete blocks of the independently tokenized
+  leading system messages and active tool declarations may reach disk. The
+  token IDs must match the request exactly. Private extensions stay out of
+  the shared snapshot even when a shorter RAM block seeds publication.
+- **SSD-2 — admission**. The model ceiling covers the entire request. The
+  K/V guard counts all rows beyond the usable RAM hit, including private
+  rows and any DFlash to MTP continuation. Before allocating extension K/V,
+  Metal holds the in-place claims and checks the combined cost across layers.
+  `KvRows::sole_shared_buffer` requires a single view from offset zero.
+  `prefix_kv_in_place` verifies buffer identity, precision and capacity,
+  then claims the reserve with `InPlaceClaim::try_after`.
+  `qwen_moe_prefill_resident_with_mtp` checks the sum of `extension_kv_bytes`
+  before allocation and skips the prefix copy for claimed buffers. In place,
+  each new K or V value costs 2 bytes for a shared bf16 view or 4 bytes for
+  the f32 write plus 4 for its owned CPU readback. A copied layer includes
+  the live prefix and suffix at the destination precision, bounded by the
+  buffer capacity for sliding sinks. Published entries share one disk budget
+  across engines.
+- **SSD-3 — replay**. For the same greedy request, cross-session and
+  post-restart reuse must preserve cold output. Only a compatible snapshot
+  may count as a hit. Unavailable resident extension disables MTP and
+  DFlash sharing.
+
 ## Whisper speech recognition
 
 - **STT-1 — coverage**: `WhisperModel::transcribe` processes all 16 kHz mono

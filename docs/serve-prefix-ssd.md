@@ -1,6 +1,6 @@
 # Persistent prefix cache of `serve`
 
-Explicit activation, with no effect on a server started without an SSD directory:
+Persistence is off by default. To choose the storage location explicitly, run
 
 ```sh
 saragossa serve --model qwen="$MODEL" \
@@ -10,6 +10,9 @@ saragossa serve --model qwen="$MODEL" \
 
 `CACHE` is a **dedicated, private** directory, created with mode 0700 if
 absent. An existing directory accessible to the group or others is refused.
+On Unix, the writer creates staging and entry directories with mode 0700
+and files with mode 0600. The cache rejects symbolic links at any level
+within an entry, even when the target is inside the same directory.
 The equivalent variables are `SARAGOSSA_SERVE_PREFIX_SSD_DIR`,
 `SARAGOSSA_SERVE_PREFIX_SSD_GIB` and
 `SARAGOSSA_SERVE_PREFIX_SSD_PRIORITY_TOKENS`. CLI options take priority.
@@ -17,6 +20,92 @@ The budget is expressed in whole, strictly positive GiB; 32 by default.
 An exclusive OS lock forbids two servers in the same directory and is
 released when the process dies. Do not modify this directory while the
 server is running.
+
+Alternatively, set `prefix_ssd = true` under `[serve]` in the TOML profile
+or pass `--set serve.prefix_ssd=true`. This opts in to the same 32 GiB
+budget and a private `saragossa/prefix-ssd` directory under the absolute
+`XDG_CACHE_HOME`, otherwise under `~/Library/Caches` on macOS or `~/.cache`
+elsewhere. An explicit directory wins. Budget and priority settings alone
+do not enable persistence. Changing the storage policy requires a restart.
+
+**Upgrades on Unix require a restart.** With either a session or a shared
+SSD cache, `SIGUSR2` logs a refusal before starting a child or draining
+connections. The current server keeps accepting requests. Even in
+`sequential` mode the child would need `cache.lock` before it could signal
+readiness. Stop the server, wait for it to exit, then start the new binary.
+
+## Sharing system and tool prefixes
+
+For several sessions belonging to **one tenant**, give the server a stable
+namespace. For example, start two engines with
+
+```sh
+saragossa serve --model qwen="$MODEL" --engines 2 \
+  --set serve.prefix_ssd=true --prefix-cache-ssd-share project-a
+```
+
+The name is 1–128 ASCII letters, digits, dots, underscores or hyphens.
+Sharing requires an explicit SSD opt-in. The server binds the namespace to
+its single accepted bearer for TCP, or to the private socket path for Unix.
+Unix sockets keep their path-based scope even when an API key is configured.
+Changing the TCP bearer or namespace gives a cold cache. Sessions cannot choose
+the namespace or boundary. The operator must use separate servers and
+credentials or private sockets for untrusted tenants. A proxy that maps
+multiple tenants to one bearer cannot provide this isolation. Anyone in
+one trust domain can test for a known prefix through timing or reuse counts.
+Only put common instructions and declarations in this part of the prompt.
+
+**Shared mode persists only the approved prefix.** It renders the initial
+system messages and active tool declarations in isolation, without a
+generation marker, and verifies the entire token sequence against the
+actual input. It rounds down to complete blocks (256 tokens by default)
+and respects resident alignment and minimum suffix length. A tokenization
+mismatch, incompatible block geometry or missing preamble disables sharing
+for that request. User and assistant turns, tool results and later system
+messages are excluded. The normal content, model and mode checks still
+apply. No client-supplied token count or marker is trusted.
+
+Qwen ChatML, Gemma 4 and Flint have independent preamble renderers. Other
+templates skip persistence in shared mode. The model's length ceiling always
+applies to the full prompt. Before a split, the K/V guard counts all rows
+outside the usable RAM prefix, including the private suffix. For example,
+65,536 resident tokens followed by 300 new ones require 300 rows if the
+prefix stays in place. A cold request requires all 65,836 rows. Metal
+checks the extension again while holding the buffer claims. An in-place
+bf16 extension shares the new rows. In f32, the guard counts both the
+new rows in the reserve and their CPU readback, 8 bytes per K or V value.
+If the reserve is exhausted or busy, a new full-attention buffer needs all
+65,836 rows at the destination precision while the original is still live. The check
+excludes unused growth reserve, scratch and mirrors. An SSD read also needs
+memory to rebuild its state. AR keeps session-local RAM blocks and can
+extend a shorter block to publish the approved boundary before processing
+private rows. A single engine retains the decoder's longest compatible RAM
+prefix, including private turns. Only the approved boundary can reach disk.
+The decoder RAM cache operates within one trust domain across sessions,
+as it does in ordinary mode.
+
+MTP and DFlash skip sharing when resident extension is unavailable, including
+Gemma 4 and `SARAGOSSA_RUST_PREFILL_RESIDENT=0`. Shared committed MTP seeds
+use f32 so requests with different private lengths can reuse one entry.
+The suffix uses the request's own history precision. DFlash checks RAM for
+the boundary and its captures before reading the SSD. Batches do not install
+a per-request prefix.
+Ordinary SSD mode without `--prefix-cache-ssd-share` retains session-based
+persistence of full prompts and blocks.
+
+All engines use one index, one writer and one disk budget. Each successful
+read builds independent state. A busy index falls back to prefill. The
+writer and reader use a separate SSD memory guard with one engine. Earlier
+single-engine builds checked the disk budget on read without reserving RAM.
+Reads now reserve **1× the serialized size** until reconstruction finishes.
+Under memory pressure this can defer a read that previously went ahead.
+The reservation is released before returning the state. With multiple
+engines, both use the engines' common guard and reads reserve twice the
+serialized size to cover overlapping copies. Readers pin their entries
+without holding the index lock during reconstruction. A refused
+reservation leaves the entry available for a later request. Multiple
+engines still disable the decoder's internal RAM cache, TTS prefill memo
+and batching. The exclusive lock still prohibits a second server process.
 
 The budget applies to the sum of the logical sizes of published and
 in-publication files, excluding filesystem metadata. It is global to the
@@ -37,14 +126,15 @@ writing immediately: their RAM eviction or a restart therefore does not
 force a new prefill after publication. The block size, the extension
 break-even threshold and the memory guards stay those of the existing cache.
 
-MTP and DFlash reuse the decoder's snapshot points: trunk KV,
+In ordinary mode MTP and DFlash reuse the decoder's snapshot points for trunk KV,
 GatedDeltaNet/conv states, last hidden row, committed MTP history if it
-exists, and DFlash captures. Their disk lookup is on the exact prompt; their
-RAM cache keeps the existing prefix search and extension. The AR, MTP
+exists, and DFlash captures. Both look up the exact prompt. Committed MTP
+can also extend a shorter aligned disk entry when its RAM cache is enabled.
+The AR, MTP
 fresh/committed and DFlash modes have distinct keys. Warmup prompts and
 diagnostic ablations are not persisted.
 
-Sessions are isolated by SHA-256, with no path supplied by a request. The
+In ordinary mode sessions are isolated by SHA-256, with no path supplied by a request. The
 absence of a session keeps a shared space. This isolation applies to the
 disk tier; it does not change the historical policy of the MTP RAM cache.
 
@@ -79,8 +169,8 @@ and `SERVE_PREFIX_BLOCK_TOKENS`.
 Each blob and the manifest carry a SHA-256. Before any blob allocation, the
 reader validates the full key, the per-layer dimensions, the lengths, the
 dtypes and the model's geometric budget. The manifest is limited to 16 MiB;
-the total size of the entry is limited to the SSD budget. Links leaving the
-directory and arbitrary blob paths are refused. An invalid entry (format,
+the total size of the entry is limited to the SSD budget. Symbolic links
+and arbitrary blob paths are refused. An invalid entry (format,
 dimensions, identity, checksum) is deleted and the ordinary prefill resumes.
 A read I/O error, including a momentarily inaccessible file, instead keeps
 the entry and its accounting for a new attempt. Metal resource errors are
@@ -133,6 +223,41 @@ fail. The full cache is neither compressed nor mapped without copy on read;
 Metal buffers are rebuilt by the existing snapshot reader.
 
 ## Verification and measurement
+
+### Shared prefixes
+
+The CPU oracles exercise authorization, block rounding, publication and eviction,
+isolation across threads and restarts, greedy output, MTP history, DFlash
+captures and memory admission. The ignored Metal oracles compare 24 greedy
+ids in the decoder and 24 tokens of decoded text through the server's
+`complete` path. Both use a cold reference, two sessions and a restart,
+with 1,024 shared tokens and the decoder RAM cache disabled. A third Metal
+test enables that cache and checks admission with competing RAM entries,
+the resident row and per-op thresholds, and a prefix that outgrows its reserve.
+
+```sh
+python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \
+  nice -n 10 env CARGO_BUILD_JOBS=2 cargo test --features metal,devtools \
+  --lib --bin saragossa shared_ssd_metal -- --ignored --test-threads=1
+python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \
+  nice -n 10 env CARGO_BUILD_JOBS=2 cargo build --release --bin saragossa
+python3 -I -B tools/gpulock.py run --owner ssd-prefix --prio 25 -- \
+  nice -n 10 python3 -I -B tools/bench_serve_shared_ssd.py \
+  --model "$MODEL" --engines 2 --output "$OUT"
+```
+
+Use a local Qwen chat model supporting at least 66k context and a new output
+directory. The harness forces AR, preloads the server, sends the same greedy
+request in sessions A then B and repeats B after restart. Each length uses
+an empty private cache. TTFT runs from the HTTP request to the first nonempty
+SSE text delta. The role event does not count. The script checks one snapshot,
+zero cold reuse, then two confirmed disk hits of exactly 16,384 or 65,536
+tokens, equal generated lengths and identical text hashes. The private tail
+exceeds one block. The performance target is at least 50% lower TTFT on
+both hits at both sizes. This is a target, not a measured result. The JSON
+reports and logs remain under `$OUT`. Temporary snapshots are removed.
+
+### Ordinary session cache
 
 The synthetic tests cover KV and recurrent bits, greedy tokens, resuming in
 separate processes, checksums, versions, dtypes, incompatible models,

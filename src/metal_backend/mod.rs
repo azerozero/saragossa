@@ -1078,6 +1078,8 @@ pub(crate) enum PrefillInput<'a> {
 pub(crate) struct PrefillResidentPrefix<'a> {
     pub rows: usize,
     pub layers: Vec<PrefillResidentPrefixLayer<'a>>,
+    /// Recheck shared prefill admission once the in-place claims are held.
+    pub copy_guard: Option<&'a crate::memory_guard::MemoryGuard>,
 }
 
 pub(crate) enum PrefillResidentPrefixLayer<'a> {

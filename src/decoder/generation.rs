@@ -284,37 +284,77 @@ pub(super) fn longest_prefix_entry_index(
     longest_prefix_entry_index_where(entries, prompt, |_| true)
 }
 
-/// Like [`longest_prefix_entry_index`], limited to the entries whose length
-/// satisfies `usable`.
+/// Like [`longest_prefix_entry_index`], limited to entries satisfying `usable`.
 fn longest_prefix_entry_index_where(
     entries: &[PrefixCacheEntry],
     prompt: &[usize],
-    usable: impl Fn(usize) -> bool,
+    usable: impl Fn(&PrefixCacheEntry) -> bool,
 ) -> Option<usize> {
-    longest_prefix_index(
-        entries.iter().map(|entry| entry.tokens.as_slice()),
-        prompt,
-        usable,
-    )
+    longest_prefix_index(entries, prompt, |entry| &entry.tokens, usable)
 }
 
 /// Exact token comparison shared by the decoder and resident session caches.
 /// Entries are most-recent first, including ties at the longest usable length.
-pub(crate) fn longest_prefix_index<'a>(
-    entries: impl Iterator<Item = &'a [usize]>,
+/// `usable` can inspect the candidate's history and captures.
+pub(crate) fn longest_prefix_index<T>(
+    entries: &[T],
     prompt: &[usize],
-    usable: impl Fn(usize) -> bool,
+    tokens: impl Fn(&T) -> &[usize],
+    usable: impl Fn(&T) -> bool,
 ) -> Option<usize> {
     let mut best = None;
     let mut best_len = 0usize;
-    for (index, tokens) in entries.enumerate() {
-        let len = tokens.len();
-        if len > best_len && len <= prompt.len() && usable(len) && prompt.starts_with(tokens) {
+    for (index, entry) in entries.iter().enumerate() {
+        let candidate = tokens(entry);
+        let len = candidate.len();
+        if len > best_len && len <= prompt.len() && usable(entry) && prompt.starts_with(candidate) {
             best = Some(index);
             best_len = len;
         }
     }
     best
+}
+
+/// Below the chunked prefill threshold, recomputing more than half the
+/// prompt in resident rows or an eighth per-op costs more than a cold start.
+#[cfg(any(gpu_metal, test))]
+pub(super) fn prefix_extension_worthwhile(prompt: usize, suffix: usize, row_arena: bool) -> bool {
+    let divisor = if row_arena { 2 } else { 8 };
+    suffix <= prompt / divisor
+}
+
+/// A shared request tries the private continuation first, then the authorized
+/// boundary. Only a usable hit can discount rows from the allocation check.
+#[derive(Clone, Copy)]
+enum RamProbe {
+    Ordinary,
+    Beyond { boundary: usize },
+    Boundary { total: usize },
+}
+
+type RamHit = (
+    (CausalDecoderCache, Tensor),
+    usize,
+    Option<LayerKvCache>,
+    Option<PrefixCaptures>,
+);
+
+impl RamProbe {
+    fn admit(self, decoder: &CausalDecoder, target: usize, reused: usize) -> Result<()> {
+        let total = match self {
+            Self::Ordinary => return Ok(()),
+            Self::Beyond { .. } => target,
+            Self::Boundary { total } => total,
+        };
+        decoder.ensure_prefill_kv_fits(total, reused)
+    }
+
+    fn miss(self, decoder: &CausalDecoder) -> Result<()> {
+        if let Self::Boundary { total } = self {
+            decoder.ensure_prefill_kv_fits(total, 0)?;
+        }
+        Ok(())
+    }
 }
 
 struct SpeculativeCacheSnapshot {
@@ -3082,6 +3122,21 @@ impl CausalDecoder {
         Ok(CausalDecoderPromptState::new(cache, final_state))
     }
 
+    /// Computes a fresh state without reading or publishing any snapshots.
+    /// Use after an explicit prefix miss, then publish the desired boundary
+    /// with [`Self::persist_prompt`] before extending into private tokens.
+    ///
+    /// # Errors
+    /// Returns an error if the prompt is empty or the forward pass fails.
+    pub fn prefill_prompt_state_cold(&self, prompt: &[usize]) -> Result<CausalDecoderPromptState> {
+        #[cfg(gpu_metal)]
+        let _gpu_alloc_trace = self.trace_gpu_alloc_scope("prefill");
+        #[cfg(gpu_metal)]
+        let _scratch_buffer_scope = self.scratch_buffer_scope();
+        let (cache, final_state) = self.prefill_cache_state_uncached_inner(prompt)?;
+        Ok(CausalDecoderPromptState::new(cache, final_state))
+    }
+
     /// Extends a prompt state with a tokenized suffix.
     ///
     /// # Errors
@@ -3224,6 +3279,10 @@ impl CausalDecoder {
         let prefix = crate::metal_backend::PrefillResidentPrefix {
             rows: start,
             layers: prefix_layers,
+            copy_guard: self
+                .memory_guard
+                .as_ref()
+                .filter(|_| PrefixDiskSession::sharing()),
         };
         let (final_hidden, layer_states, captures) = metal.qwen_moe_prefill_resident_from(
             self.prefill_input(suffix, hidden.as_ref()),
@@ -3366,6 +3425,35 @@ impl CausalDecoder {
         self.prefill_cache_state_snapshot_mode(prompt, SnapshotMode::Ar)
     }
 
+    /// Returns the authorized split after checking the model's length ceiling.
+    /// Check the allocation budget separately, once RAM reuse is known.
+    ///
+    /// # Errors
+    /// Rejects requests above the model ceiling.
+    pub fn shared_prefill_split(&self, prompt: &[usize]) -> Result<Option<usize>> {
+        let split = PrefixDiskSession::split(prompt);
+        if split.is_some() {
+            self.ensure_prompt_within_prefill_cap(prompt.len())?;
+        }
+        Ok(split)
+    }
+
+    /// Checks the new K/V rows before extending a RAM hit or loading a split
+    /// prompt. The process footprint already includes the resident rows. Each
+    /// resident Metal extension checks the live K/V cost, including extensions
+    /// of serve's session blocks. `KvRows::sole_shared_buffer` requires one view
+    /// from offset zero. `prefix_kv_in_place` verifies the buffers and claims
+    /// their spare capacity before `extension_kv_bytes` counts the new rows.
+    ///
+    /// # Errors
+    /// Rejects an allocation above the remaining memory budget.
+    pub fn ensure_prefill_kv_fits(&self, total: usize, resident: usize) -> Result<()> {
+        if total > resident {
+            self.ensure_cold_prefill_kv_fits(total - resident)?;
+        }
+        Ok(())
+    }
+
     fn prefill_cache_state_snapshot_mode(
         &self,
         prompt: &[usize],
@@ -3374,13 +3462,47 @@ impl CausalDecoder {
         // NOTE: the ceiling comes before any GPU computation, including the prefill of
         // the aligned anchor and the extension of a prefix cache entry.
         self.ensure_prompt_within_prefill_cap(prompt.len())?;
+        if let Some(boundary) = self.shared_prefill_split(prompt)? {
+            if prefix_cache_enabled() {
+                if let Some(((cache, last), reused)) =
+                    self.prefix_cache_get(prompt, RamProbe::Beyond { boundary })?
+                {
+                    return Ok((cache, last, reused));
+                }
+            }
+            let (cache, final_state, reused) = self.prefill_snapshot_target(
+                &prompt[..boundary],
+                mode,
+                RamProbe::Boundary {
+                    total: prompt.len(),
+                },
+            )?;
+            let mut state = CausalDecoderPromptState::new(cache, final_state);
+            self.extend_prompt_state(&mut state, &prompt[boundary..])?;
+            let pair = (state.cache, state.final_state);
+            if prefix_cache_enabled() {
+                self.prefix_cache_put_with(prompt, &pair, None, None, false)?;
+            }
+            return Ok((pair.0, pair.1, reused));
+        }
+        self.prefill_snapshot_target(prompt, mode, RamProbe::Ordinary)
+    }
+
+    fn prefill_snapshot_target(
+        &self,
+        prompt: &[usize],
+        mode: SnapshotMode,
+        probe: RamProbe,
+    ) -> Result<(CausalDecoderCache, Tensor, usize)> {
         let snapshot = self.snapshot_request(prompt, mode)?;
-        if super::persistent_prefix_enabled() && prefix_cache_enabled() {
-            if let Some(((cache, final_state), reused)) = self.prefix_cache_get(prompt)? {
+        let ram_first = super::persistent_prefix_enabled() && prefix_cache_enabled();
+        if ram_first {
+            if let Some(((cache, final_state), reused)) = self.prefix_cache_get(prompt, probe)? {
                 self.snapshot_save(&snapshot, &cache, &final_state, None, None);
                 return Ok((cache, final_state, reused));
             }
         }
+        probe.miss(self)?;
         if let Some(state) = self.snapshot_load(&snapshot) {
             let pair = (state.cache, state.final_state);
             if super::persistent_prefix_enabled() && prefix_cache_enabled() {
@@ -3395,8 +3517,10 @@ impl CausalDecoder {
         if prompt.is_empty() {
             return Err(InferError::Dimension("empty prompt token".to_string()));
         }
-        if prefix_cache_enabled() {
-            if let Some(((cache, final_state), reused)) = self.prefix_cache_get(prompt)? {
+        // Only ordinary file snapshots take precedence over RAM. A persistent
+        // miss has already admitted the full target and populated no entry.
+        if !ram_first && prefix_cache_enabled() {
+            if let Some(((cache, final_state), reused)) = self.prefix_cache_get(prompt, probe)? {
                 self.snapshot_save(&snapshot, &cache, &final_state, None, None);
                 return Ok((cache, final_state, reused));
             }
@@ -3464,7 +3588,45 @@ impl CausalDecoder {
         prompt: &[usize],
         on_final_state: &mut dyn FnMut(&Tensor) -> Result<bool>,
     ) -> Result<(CausalDecoderCache, Tensor, LayerKvCache, usize)> {
-        self.prefill_cache_state_with_mtp_history_split(prompt, on_final_state, true)
+        if let Some(boundary) = self.shared_prefill_split(prompt)? {
+            if prefix_cache_enabled() {
+                if let Some(hit) = self.prefix_cache_get_with_mtp_history(
+                    prompt,
+                    on_final_state,
+                    RamProbe::Beyond { boundary },
+                )? {
+                    return Ok(hit);
+                }
+            }
+            // Only the final row of the complete request may emit a token.
+            // A shared seed must also be readable by a shorter f32 request.
+            // Restore the caller's storage contract for the private suffix.
+            let (cache, last, history, reused) = super::mtp_history::with_storage(None, || {
+                self.prefill_cache_state_with_mtp_history_split(
+                    &prompt[..boundary],
+                    &mut |_| Ok(true),
+                    false,
+                    RamProbe::Boundary {
+                        total: prompt.len(),
+                    },
+                )
+            })?;
+            let (cache, last, history, _) = self.extend_mtp_entry(
+                (cache, last),
+                history,
+                None,
+                prompt,
+                boundary,
+                on_final_state,
+            )?;
+            return Ok((cache, last, history, reused));
+        }
+        self.prefill_cache_state_with_mtp_history_split(
+            prompt,
+            on_final_state,
+            true,
+            RamProbe::Ordinary,
+        )
     }
 
     /// Body of [`Self::prefill_cache_state_with_mtp_history`]; `split`
@@ -3474,19 +3636,23 @@ impl CausalDecoder {
         prompt: &[usize],
         on_final_state: &mut dyn FnMut(&Tensor) -> Result<bool>,
         split: bool,
+        probe: RamProbe,
     ) -> Result<(CausalDecoderCache, Tensor, LayerKvCache, usize)> {
         if prompt.is_empty() {
             return Err(InferError::Dimension("empty prompt token".to_string()));
         }
         let snapshot = self.snapshot_request(prompt, SnapshotMode::MtpCommitted)?;
         if super::persistent_prefix_enabled() && prefix_cache_enabled() {
-            if let Some(hit) = self.prefix_cache_get_with_mtp_history(prompt, on_final_state)? {
+            if let Some(hit) =
+                self.prefix_cache_get_with_mtp_history(prompt, on_final_state, probe)?
+            {
                 if hit.2.len() == prompt.len().saturating_sub(1) {
                     self.snapshot_save(&snapshot, &hit.0, &hit.1, Some(&hit.2), None);
                 }
                 return Ok(hit);
             }
         }
+        probe.miss(self)?;
         if let Some(state) = self.snapshot_load(&snapshot) {
             if let Some(history) = state.history.filter(super::mtp_history::compatible) {
                 let keep = on_final_state(&state.final_state)?;
@@ -3507,7 +3673,9 @@ impl CausalDecoder {
             }
             stderrln!("state_snapshot refused: MTP history absent; normal prefill");
         }
-        if prefix_cache_enabled() {
+        // Shared snapshots authorize exactly the boundary just probed. Only
+        // ordinary requests can load a shorter entry and retry in RAM.
+        if matches!(probe, RamProbe::Ordinary) && prefix_cache_enabled() {
             // After a restart or a RAM eviction, an agent's next turn
             // extends the prompt: its exact key is never on SSD. The
             // longest aligned boundary goes through the RAM cache, which
@@ -3524,7 +3692,9 @@ impl CausalDecoder {
                     self.prefix_cache_put(boundary, &pair, Some(&history), None)?;
                 }
             }
-            if let Some(hit) = self.prefix_cache_get_with_mtp_history(prompt, on_final_state)? {
+            if let Some(hit) =
+                self.prefix_cache_get_with_mtp_history(prompt, on_final_state, probe)?
+            {
                 if hit.2.len() == prompt.len().saturating_sub(1) {
                     self.snapshot_save(&snapshot, &hit.0, &hit.1, Some(&hit.2), None);
                 }
@@ -3542,6 +3712,7 @@ impl CausalDecoder {
                     &prompt[..anchor],
                     &mut |_| Ok(true),
                     false,
+                    RamProbe::Ordinary,
                 )?;
             let (cache, final_state, history, _) = self.extend_mtp_entry(
                 (cache, final_state),
@@ -4084,9 +4255,10 @@ impl CausalDecoder {
     fn prefix_cache_get(
         &self,
         prompt: &[usize],
+        probe: RamProbe,
     ) -> Result<Option<((CausalDecoderCache, Tensor), usize)>> {
         let Some((mut output, cached_len, _, captures)) =
-            self.prefix_cache_hit(prompt, false, usize::MAX)?
+            self.lookup_ram(prompt, probe, false, None, usize::MAX)?
         else {
             return Ok(None);
         };
@@ -4160,7 +4332,7 @@ impl CausalDecoder {
     /// through the bounded resident prefill by default, with the per-op forward as fallback.
     /// Returns `(cache, final state, captures, from)` with the captures bounded to the
     /// last `keep_rows` positions, shared for an exact hit without truncation.
-    #[cfg(feature = "devtools")]
+    #[cfg(all(feature = "devtools", test))]
     #[expect(
         clippy::type_complexity,
         reason = "cache state, final state, shared captures and absolute position"
@@ -4171,18 +4343,35 @@ impl CausalDecoder {
         layer_ids: &[usize],
         keep_rows: usize,
     ) -> Result<Option<(CausalDecoderCache, Tensor, Arc<Tensor>, usize)>> {
+        Ok(self
+            .capture_hit(prompt, layer_ids, keep_rows, RamProbe::Ordinary, false)?
+            .map(|((cache, last), captures, _)| (cache, last, captures.hidden, captures.from)))
+    }
+
+    #[cfg(feature = "devtools")]
+    #[expect(
+        clippy::type_complexity,
+        reason = "state, captures and optional switch history"
+    )]
+    fn capture_hit(
+        &self,
+        prompt: &[usize],
+        layer_ids: &[usize],
+        keep_rows: usize,
+        probe: RamProbe,
+        needs_history: bool,
+    ) -> Result<
+        Option<(
+            (CausalDecoderCache, Tensor),
+            PrefixCaptures,
+            Option<LayerKvCache>,
+        )>,
+    > {
         let Some((mut output, cached_len, history, Some(captures))) =
-            self.prefix_cache_hit(prompt, false, keep_rows)?
+            self.lookup_ram(prompt, probe, needs_history, Some(layer_ids), keep_rows)?
         else {
             return Ok(None);
         };
-        // Same layers and captures covering the whole requested window
-        // (`prompt.len() - keep_rows ..`); otherwise the entry comes from a drafter with a
-        // shorter window and the full prefill replaces it.
-        if captures.layer_ids != layer_ids || captures.from > prompt.len().saturating_sub(keep_rows)
-        {
-            return Ok(None);
-        }
         if crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false) {
             stderrln!(
                 "dflash_prefill hit cached_len={cached_len} prompt={} captures_from={}",
@@ -4191,7 +4380,7 @@ impl CausalDecoder {
             );
         }
         if cached_len == prompt.len() {
-            return Ok(Some((output.0, output.1, captures.hidden, captures.from)));
+            return Ok(Some((output, captures, history)));
         }
         self.extend_capture_entry(
             &mut output,
@@ -4202,7 +4391,7 @@ impl CausalDecoder {
             layer_ids,
             keep_rows,
         )
-        .map(|(captures, _)| Some((output.0, output.1, captures.hidden, captures.from)))
+        .map(|(captures, history)| Some((output, captures, history)))
     }
 
     /// Extends a state covering `prompt[..cached_len]`, its DFlash captures and
@@ -4278,84 +4467,101 @@ impl CausalDecoder {
         keep_rows: usize,
         drafter: Option<&DFlashDraft>,
     ) -> Result<(CausalDecoderCache, Tensor, Arc<Tensor>, usize)> {
+        let shared = self.shared_prefill_split(prompt)?;
+        // A switch back to MTP must be able to resume the same RAM entry.
+        let needs_history = self.dflash_switch_needs_history();
+        if let Some(boundary) = shared.filter(|_| prefix_cache_enabled()) {
+            if let Some(((cache, last), captures, _)) = self.capture_hit(
+                prompt,
+                layer_ids,
+                keep_rows,
+                RamProbe::Beyond { boundary },
+                needs_history,
+            )? {
+                return Ok((cache, last, captures.hidden, captures.from));
+            }
+        }
+        let probe = shared.map_or(RamProbe::Ordinary, |_| RamProbe::Boundary {
+            total: prompt.len(),
+        });
+        let target = &prompt[..shared.unwrap_or(prompt.len())];
         let snapshot = if crate::runtime_flags::state_snapshot_dir().is_some()
             || super::persistent_prefix_enabled()
         {
             self.snapshot_request_dflash(
-                prompt,
+                target,
                 SnapshotMode::Dflash(format!("{layer_ids:?}:{keep_rows}")),
                 drafter,
             )?
         } else {
             None
         };
-        if super::persistent_prefix_enabled() && prefix_cache_enabled() {
-            if let Some(hit) = self.prefix_cache_get_with_captures(prompt, layer_ids, keep_rows)? {
-                let history = self.prefix_cache.lock().ok().and_then(|cache| {
-                    cache
-                        .entries
-                        .iter()
-                        .find(|entry| entry.tokens == prompt)
-                        .and_then(|entry| entry.mtp_history.clone())
-                });
-                if !self.dflash_switch_needs_history() || history.is_some() {
-                    let captures = PrefixCaptures::new(layer_ids, hit.3, Arc::clone(&hit.2));
-                    self.snapshot_save(
-                        &snapshot,
-                        &hit.0,
-                        &hit.1,
-                        history.as_ref(),
-                        Some(&captures),
+        // RAM hits, disk hits and cold prefills all reach the same boundary.
+        // Publish before extending, while the state still excludes private rows.
+        let finish = |mut pair: (CausalDecoderCache, Tensor),
+                      mut captures: PrefixCaptures,
+                      history: Option<LayerKvCache>,
+                      publish: bool|
+         -> Result<_> {
+            if publish && (!needs_history || history.is_some()) {
+                self.snapshot_save(
+                    &snapshot,
+                    &pair.0,
+                    &pair.1,
+                    history.as_ref(),
+                    Some(&captures),
+                );
+            }
+            if let Some(boundary) = shared {
+                (captures, _) = self.extend_capture_entry(
+                    &mut pair, captures, history, prompt, boundary, layer_ids, keep_rows,
+                )?;
+            }
+            Ok((pair.0, pair.1, captures.hidden, captures.from))
+        };
+        let profile = crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false);
+        let started = Instant::now();
+        if prefix_cache_enabled() && (super::persistent_prefix_enabled() || snapshot.is_none()) {
+            if let Some((pair, captures, history)) = self.capture_hit(
+                target,
+                layer_ids,
+                keep_rows,
+                probe,
+                shared.is_some() && needs_history,
+            )? {
+                if profile {
+                    stderrln!(
+                        "dflash_prefill source=prefix_cache prompt={} from={} ms={}",
+                        target.len(),
+                        captures.from,
+                        started.elapsed().as_millis()
                     );
                 }
-                return Ok(hit);
+                return finish(pair, captures, history, true);
             }
         }
+        probe.miss(self)?;
         if let Some(state) = self.snapshot_load(&snapshot) {
             if let Some(captures) = state.captures {
-                if captures.layer_ids == layer_ids
-                    && (!self.dflash_switch_needs_history() || state.history.is_some())
-                {
+                if captures.layer_ids == layer_ids && (!needs_history || state.history.is_some()) {
                     let pair = (state.cache, state.final_state);
                     if prefix_cache_enabled() {
                         self.prefix_cache_put(
-                            prompt,
+                            target,
                             &pair,
                             state.history.as_ref(),
                             Some(&captures),
                         )?;
                     }
-                    return Ok((pair.0, pair.1, captures.hidden, captures.from));
+                    return finish(pair, captures, state.history, false);
                 }
             }
             stderrln!("state_snapshot refused: DFlash captures or history absent; normal prefill");
         }
-        let profile = crate::runtime_flags::env_flag("SARAGOSSA_RUST_DFLASH_PROFILE", false);
-        let started = Instant::now();
-        // NOTE: reading the prefix cache returns the captures but not its
-        // MTP history: a full prefill guarantees a complete DFlash publication.
-        // After a disk hit, reinserting this history too enables prefix extensions
-        // and the switch to MTP outside instant mode.
-        if snapshot.is_none() && prefix_cache_enabled() {
-            if let Some(hit) = self.prefix_cache_get_with_captures(prompt, layer_ids, keep_rows)? {
-                if profile {
-                    stderrln!(
-                        "dflash_prefill source=prefix_cache prompt={} from={} ms={}",
-                        prompt.len(),
-                        hit.3,
-                        started.elapsed().as_millis()
-                    );
-                }
-                return Ok(hit);
-            }
-        }
-        // Read once: `dflash_switch_min` rereads the environment at each
-        // call, the seed must see the same decision as the prefill.
-        let needs_history = self.dflash_switch_needs_history();
-        let anchor = prefix_cache_enabled()
-            .then(|| self.prefix_anchor(prompt.len(), 0))
+        let anchor = (shared.is_none() && prefix_cache_enabled())
+            .then(|| self.prefix_anchor(target.len(), 0))
             .flatten();
-        let head = &prompt[..anchor.unwrap_or(prompt.len())];
+        let head = &target[..anchor.unwrap_or(target.len())];
         // Seed on GPU during the prefill (like committed MTP): the CPU seed
         // from the normed states of all positions cost +5.7 % of
         // prefill at 32k (16 November).
@@ -4405,7 +4611,7 @@ impl CausalDecoder {
                 &mut state,
                 captures,
                 mtp_history,
-                prompt,
+                target,
                 anchor,
                 layer_ids,
                 keep_rows,
@@ -4414,19 +4620,12 @@ impl CausalDecoder {
         if profile {
             stderrln!(
                 "dflash_prefill source=full prompt={} from={} ms={}",
-                prompt.len(),
+                target.len(),
                 captures.from,
                 started.elapsed().as_millis()
             );
         }
-        self.snapshot_save(
-            &snapshot,
-            &state.0,
-            &state.1,
-            mtp_history.as_ref(),
-            Some(&captures),
-        );
-        Ok((state.0, state.1, captures.hidden, captures.from))
+        finish(state, captures, mtp_history, true)
     }
 
     /// Committed variant of [`Self::prefix_cache_get`]: requires an entry with
@@ -4437,9 +4636,10 @@ impl CausalDecoder {
         &self,
         prompt: &[usize],
         on_final_state: &mut dyn FnMut(&Tensor) -> Result<bool>,
+        probe: RamProbe,
     ) -> Result<Option<(CausalDecoderCache, Tensor, LayerKvCache, usize)>> {
         let Some((output, cached_len, Some(history), captures)) =
-            self.prefix_cache_hit(prompt, true, usize::MAX)?
+            self.lookup_ram(prompt, probe, true, None, usize::MAX)?
         else {
             return Ok(None);
         };
@@ -4569,25 +4769,35 @@ impl CausalDecoder {
         Ok(history)
     }
 
-    /// Longest prefix cache entry covering a prefix of `prompt`, Metal
-    /// linear-attn state restored. Returns the state, the covered length and
-    /// the MTP history if it was recorded; `with_mtp_history` makes an entry
-    /// without history invisible. The captures are bounded to `capture_keep_rows`
-    /// before copying, even if the entry was recorded without a bound.
-    #[allow(clippy::type_complexity)]
+    #[cfg(test)]
     pub(super) fn prefix_cache_hit(
         &self,
         prompt: &[usize],
         with_mtp_history: bool,
         capture_keep_rows: usize,
-    ) -> Result<
-        Option<(
-            (CausalDecoderCache, Tensor),
-            usize,
-            Option<LayerKvCache>,
-            Option<PrefixCaptures>,
-        )>,
-    > {
+    ) -> Result<Option<RamHit>> {
+        self.lookup_ram(
+            prompt,
+            RamProbe::Ordinary,
+            with_mtp_history,
+            None,
+            capture_keep_rows,
+        )
+    }
+
+    /// Longest prefix cache entry covering a prefix of `prompt`, Metal
+    /// linear-attn state restored. Returns the state, the covered length and
+    /// the MTP history if it was recorded; `with_mtp_history` makes an entry
+    /// without history invisible. The captures are bounded to `capture_keep_rows`
+    /// before copying, even if the entry was recorded without a bound.
+    fn lookup_ram(
+        &self,
+        prompt: &[usize],
+        probe: RamProbe,
+        with_mtp_history: bool,
+        capture_layers: Option<&[usize]>,
+        capture_keep_rows: usize,
+    ) -> Result<Option<RamHit>> {
         #[cfg(gpu_metal)]
         let cheap_extend = self.prefix_extend_as_cheap_as_cold(prompt.len());
         // An extension only restarts from an aligned entry, followed by at least
@@ -4597,19 +4807,31 @@ impl CausalDecoder {
             .prefix_cache
             .lock()
             .map_err(|_| InferError::Config("prefix cache poisoned".to_string()))?;
-        let Some(index) = longest_prefix_entry_index_where(&cache.entries, prompt, |len| {
-            align_policy.is_none_or(|(align, tail)| {
-                len == prompt.len() || (len % align == 0 && prompt.len() - len >= tail)
-            })
+        let compatible = |entry: &PrefixCacheEntry| {
+            (!with_mtp_history
+                || entry
+                    .mtp_history
+                    .as_ref()
+                    .is_some_and(super::mtp_history::compatible))
+                && capture_layers.is_none_or(|layers| {
+                    entry.captures.as_ref().is_some_and(|captures| {
+                        captures.layer_ids == layers
+                            && captures.from <= prompt.len().saturating_sub(capture_keep_rows)
+                    })
+                })
+        };
+        let Some(index) = longest_prefix_entry_index_where(&cache.entries, prompt, |entry| {
+            let len = entry.tokens.len();
+            !matches!(probe, RamProbe::Beyond { boundary } if len <= boundary)
+                && align_policy.is_none_or(|(align, tail)| {
+                    len == prompt.len() || (len % align == 0 && prompt.len() - len >= tail)
+                })
+                && (matches!(probe, RamProbe::Ordinary) || compatible(entry))
         }) else {
             return Ok(None);
         };
-        if with_mtp_history
-            && !cache.entries[index]
-                .mtp_history
-                .as_ref()
-                .is_some_and(super::mtp_history::compatible)
-        {
+        // Ordinary requests retain the historical longest-entry policy.
+        if !compatible(&cache.entries[index]) {
             return Ok(None);
         }
         // NOTE: the suffix costs 31 ms per token per-op and 5 to 9 ms in
@@ -4629,15 +4851,13 @@ impl CausalDecoder {
             if prefill_resident_enabled()
                 && self.forward_runtime().metal_executor().is_some()
                 && !resident_extend
+                && !prefix_extension_worthwhile(
+                    prompt.len(),
+                    suffix,
+                    self.prefix_extend_resident_available(),
+                )
             {
-                let divisor = if self.prefix_extend_resident_available() {
-                    2
-                } else {
-                    8
-                };
-                if suffix * divisor > prompt.len() {
-                    return Ok(None);
-                }
+                return Ok(None);
             }
         }
         let captures = cache.entries[index]
@@ -4653,6 +4873,7 @@ impl CausalDecoder {
         let linear_metal_entry = entry.linear_metal.clone();
         cache.entries.insert(0, entry);
         drop(cache);
+        probe.admit(self, prompt.len(), cached_len)?;
 
         #[cfg(gpu_metal)]
         {
@@ -4926,6 +5147,11 @@ impl CausalDecoder {
         captures: Option<&PrefixCaptures>,
         supersede: bool,
     ) -> Result<()> {
+        // A shared disk hit can extend even with the decoder RAM cache off.
+        // The disk authorization check belongs only to snapshot_request.
+        if PrefixDiskSession::sharing() && !prefix_cache_enabled() {
+            return Ok(());
+        }
         let capacity = prefix_cache_capacity()?;
         if capacity == 0 {
             return Ok(());
@@ -5583,9 +5809,8 @@ impl CausalDecoder {
     /// Under memory guard, rejects the cold prefill of `tokens` tokens whose
     /// K/V (bf16 lower bound) exceeds the remaining budget: an explicit
     /// error rather than swap or the process dying in the middle of the prefill.
-    /// Called only where these tokens are really allocated (cold
-    /// prefill, after resolving the prefix cache): a hit or an extended
-    /// suffix does not recount the prefix already in the footprint.
+    /// A shared prefill includes the private suffix. The Metal backend also
+    /// checks the storage precision, in-place readback and any prefix copy.
     fn ensure_cold_prefill_kv_fits(&self, tokens: usize) -> Result<()> {
         if let Some(guard) = self.memory_guard.as_ref() {
             guard

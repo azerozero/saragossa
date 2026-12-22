@@ -133,6 +133,8 @@ pub struct ServeSection {
     pub max_inflight_bytes: Option<u64>,
     /// `SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`.
     pub prefix_cache_bytes: Option<u64>,
+    /// Opt in to a dedicated persistent prefix cache under the user cache directory.
+    pub prefix_ssd: Option<bool>,
     /// Équivalent de `--read-timeout-secs`.
     pub read_timeout_secs: Option<u64>,
     /// Équivalent de `--max-tokens-cap`.
@@ -512,6 +514,12 @@ impl Profile {
                 Some("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES"),
                 "17179869184",
                 num(s.prefix_cache_bytes),
+            ),
+            r(
+                "serve.prefix_ssd",
+                None,
+                "false",
+                s.prefix_ssd.map(|v| v.to_string()),
             ),
             r(
                 "serve.read_timeout_secs",

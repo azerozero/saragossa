@@ -46,6 +46,7 @@ use super::warmup;
 use crate::RuntimeKind;
 
 mod qwen4;
+mod shared_prefix;
 
 /// Inference response ready to serialize as OpenAI.
 #[derive(Debug)]
@@ -1364,8 +1365,9 @@ impl LoadedModel {
         session_key: Option<&str>,
         memory_guard: &MemoryGuard,
     ) -> ServeResult<ServedCompletion> {
-        let _disk_session = saragossa::decoder::PrefixDiskSession::enter(session_key);
         let prepared = self.prepare(&request, max_tokens)?;
+        let use_mtp = self.routes_mtp(&request, &prepared);
+        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key, use_mtp)?;
         let PreparedRequest {
             tokens: prompt_tokens_ids,
             options,
@@ -1374,7 +1376,6 @@ impl LoadedModel {
         } = &prepared;
         let token_constraint = options.token_constraint.clone();
         let started = Instant::now();
-        let use_mtp = self.routes_mtp(&request, &prepared);
         let mut logprobs = None;
         let (output, reused_prefix_tokens, prefix_cache, speculative) = if use_mtp {
             // NOTE: v1 MTP does its own prefill through the decoder's prefix cache
@@ -1473,8 +1474,9 @@ impl LoadedModel {
         memory_guard: &MemoryGuard,
         on_event: &mut impl FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
     ) -> ServeResult<ServedCompletion> {
-        let _disk_session = saragossa::decoder::PrefixDiskSession::enter(session_key);
         let prepared = self.prepare(&request, max_tokens)?;
+        let use_mtp = self.routes_mtp(&request, &prepared);
+        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key, use_mtp)?;
         let PreparedRequest {
             tokens: prompt_tokens_ids,
             options,
@@ -1484,7 +1486,6 @@ impl LoadedModel {
         let prompt_tokens = prompt_tokens_ids.len();
         let token_constraint = options.token_constraint.clone();
         let started = Instant::now();
-        let use_mtp = self.routes_mtp(&request, &prepared);
         let (prompt_state, mut reused_prefix_tokens, prefill) = if use_mtp {
             (None, 0, Duration::ZERO)
         } else {
@@ -2051,7 +2052,7 @@ impl LoadedModel {
         let root = BlockHash::for_session(session_key);
         let hit = self
             .prefix_cache
-            .match_prefix(root, tokens)
+            .match_prefix(root, &tokens[..full_block_tokens])
             .filter(|hit| cheap_extend || hit.tokens.saturating_mul(2) >= full_block_tokens);
         let minimum = hit
             .as_ref()
@@ -2061,6 +2062,16 @@ impl LoadedModel {
             } else {
                 full_block_tokens.div_ceil(2).saturating_sub(1)
             });
+        let shared = self.llm.decoder.shared_prefill_split(tokens)?;
+        if shared.is_some() {
+            // Only a usable block discounts rows here. Each extension below
+            // also checks any prefix copy before allocating Metal K/V buffers.
+            let resident = hit.as_ref().map_or(0, |hit| hit.tokens);
+            self.llm
+                .decoder
+                .ensure_prefill_kv_fits(tokens.len(), resident)?;
+        }
+        let split = shared_prefix::block_split(shared, minimum, full_block_tokens);
         let persistent = self.llm.decoder.load_persistent_prefix(
             &tokens[..full_block_tokens],
             block_tokens,
@@ -2074,9 +2085,6 @@ impl LoadedModel {
         // NOTE: a single boundary is remembered per prompt, the last complete one.
         // A snapshot per block shared the KV Arc with the live state: each extension
         // copied the whole prefix, i.e. O(n^2) retained (~65 GiB at 16k).
-        // NOTE: a common prefix shorter than the served prompt (shared system
-        // prompt) is only reused if it was served alone; add a declared boundary
-        // (end of the system message) if that case matters.
         let mut state = if let Some(state) = persistent {
             self.extend_persistent_prefix(root, &tokens[..full_block_tokens], state, memory_guard)?
         } else if let Some(hit) = hit {
@@ -2089,9 +2097,21 @@ impl LoadedModel {
             self.llm
                 .decoder
                 .restore_prompt_state_metal(&mut state, metal)?;
+            // A shorter session block can seed a still-unpublished shared
+            // boundary. Freeze it before private rows enter the live state.
+            let mut covered = hit.tokens;
+            if let Some(boundary) = split.filter(|&end| end < full_block_tokens) {
+                self.llm
+                    .decoder
+                    .extend_prompt_state(&mut state, &tokens[covered..boundary])?;
+                self.llm
+                    .decoder
+                    .persist_prompt(&tokens[..boundary], &state)?;
+                covered = boundary;
+            }
             self.llm
                 .decoder
-                .extend_prompt_state(&mut state, &tokens[hit.tokens..full_block_tokens])?;
+                .extend_prompt_state(&mut state, &tokens[covered..full_block_tokens])?;
             // Extension that copied the whole K/V into a fresh buffer: the session's
             // blocks holding the old buffer would retain a second full copy of the
             // conversation on every turn. Removed before the memory guard, so that
@@ -2102,9 +2122,22 @@ impl LoadedModel {
             }
             state
         } else if full_block_tokens > 0 {
-            self.llm
-                .decoder
-                .prefill_prompt_state_uncached(&tokens[..full_block_tokens])?
+            let blocks = &tokens[..full_block_tokens];
+            let decoder = &self.llm.decoder;
+            if saragossa::decoder::persistent_prefix_enabled() {
+                // NOTE: a busy index can become readable after the miss above.
+                // A second probe here would reuse rows without counting them.
+                let boundary = split.unwrap_or(full_block_tokens);
+                let mut state = decoder.prefill_prompt_state_cold(&blocks[..boundary])?;
+                if boundary < full_block_tokens {
+                    decoder.persist_prompt(&blocks[..boundary], &state)?;
+                    decoder.extend_prompt_state(&mut state, &blocks[boundary..])?;
+                }
+                state
+            } else {
+                // Standalone diagnostic snapshots still use the uncached hooks.
+                decoder.prefill_prompt_state_uncached(blocks)?
+            }
         } else {
             let state = self.llm.decoder.prefill_prompt_state_uncached(tokens)?;
             return Ok((state, 0, started.elapsed()));
