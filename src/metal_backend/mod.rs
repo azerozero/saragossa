@@ -97,6 +97,7 @@ mod moe_encode;
 #[cfg(test)]
 pub(crate) use self::moe_encode::{force_next_topk, forced_topk_pending, take_last_topk_indices};
 mod moe_na;
+mod moe_seg;
 mod moe_shared;
 mod moe_slot_order;
 pub(crate) mod mtp_control;
@@ -134,6 +135,8 @@ pub(crate) use self::flags::MMAP_WEIGHT_VIEWS;
 pub(crate) use self::matmul::with_concat_vram_fraction_override;
 #[cfg(test)]
 pub(crate) use self::moe_na::moe_coop_tiled_trace_for_test;
+#[cfg(test)]
+pub(crate) use self::moe_seg::moe_seg_calls;
 #[cfg(test)]
 pub(crate) use self::prefill::routed_coop_trace_for_test;
 #[cfg(feature = "decision")]
@@ -577,6 +580,7 @@ pub struct MetalExecutor {
     na_gemm_coop_qb_grouped_gather: Option<ComputePipelineState>,
     /// Retain the same library (including runtime overrides) for lazy Olala pipelines.
     na_library: Option<metal::Library>,
+    moe_seg: OnceLock<Option<moe_seg::Pipelines>>,
     /// Gather + ReLU² and scatter share a compact bf16 intermediate.
     na_grouped_relu2: OnceLock<Option<[ComputePipelineState; 2]>>,
     /// Split inputs with a compact f32 intermediate.

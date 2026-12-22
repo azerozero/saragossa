@@ -198,6 +198,25 @@ pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
     })
 }
 
+/// Compact single-expert tiles for Qwen4 FAST prefill only.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_prefill_moe_seg() -> bool {
+    if !qwen4_prefill_fast() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_MOE_SEG_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_MOE_SEG", false))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_moe_seg<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_MOE_SEG_TEST_OVERRIDE, enabled, run)
+}
+
 /// Skip unused MTP outputs inside a prefill chunk. The last row still
 /// produces its residual. Set to 0 to evaluate the full layer on every row.
 #[cfg(gpu_metal)]
@@ -1784,6 +1803,7 @@ thread_local! {
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     #[cfg(feature = "devtools")]
     static DN_BASELINE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_MOE_SEG_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

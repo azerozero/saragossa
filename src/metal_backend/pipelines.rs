@@ -1291,6 +1291,7 @@ impl MetalExecutor {
             na_gemm_coop_qb_grouped,
             na_gemm_coop_qb_grouped_gather,
             na_library,
+            moe_seg: OnceLock::new(),
             na_grouped_relu2: OnceLock::new(),
             na_grouped_relu2_precise: OnceLock::new(),
             na_gemm_coop_qb_grouped_gate_up_swiglu,
