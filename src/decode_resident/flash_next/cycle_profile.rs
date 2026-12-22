@@ -62,6 +62,21 @@ mod enabled {
         cycles: Vec<Cycle>,
     }
 
+    #[cfg(test)]
+    impl DFlashProfiler {
+        pub(in crate::decode_resident::flash_next) fn proposal_gpu_ms(&self) -> f64 {
+            let mut ns = 0;
+            for cycle in &self.cycles {
+                // A terminal anchor without any mask rows needs no proposal.
+                if let Some(sample) = cycle.sync.get("propose") {
+                    assert!(sample.gpu_ns > 0, "missing proposal GPU timestamps");
+                    ns += sample.gpu_ns;
+                }
+            }
+            ns as f64 / 1e6 / self.cycles.len() as f64
+        }
+    }
+
     impl Measurement {
         fn add(&mut self, other: Self) {
             self.wall += other.wall;

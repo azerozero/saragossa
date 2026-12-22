@@ -328,6 +328,9 @@ pub(crate) struct FlashNextSession {
     /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
     #[cfg(feature = "devtools")]
     profiler: Option<super::profile::StepProfiler>,
+    /// Dedicated counters so prompt and target work cannot enter draft totals.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) draft_profile: Option<super::profile::StepProfiler>,
     /// True after a GPU execution error: states uncertain, not refused.
     poisoned: bool,
     /// Chunk size selected by the last row prefill's memory guard.
@@ -753,6 +756,8 @@ impl FlashNextSession {
                 None
             },
             poisoned: false,
+            #[cfg(all(test, feature = "devtools"))]
+            draft_profile: None,
             #[cfg(test)]
             guarded_chunk_rows: 0,
             #[cfg(test)]
@@ -2507,6 +2512,17 @@ impl FlashNextSession {
         write_f32_buffer(&buffers.embed, row.data())?;
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
+        #[cfg(all(test, feature = "devtools"))]
+        let mut profile = self.draft_profile.take();
+        #[cfg(all(test, feature = "devtools"))]
+        let mut encoders = match profile.as_mut() {
+            Some(p) => {
+                p.begin_step();
+                Encoders::profiled(command_buffer, p)
+            }
+            None => Encoders::single(command_buffer),
+        };
+        #[cfg(not(all(test, feature = "devtools")))]
         let mut encoders = Encoders::single(command_buffer);
         let encoded = match h {
             MtpInput::Host(h) => write_f32_buffer(&buffers.h[0], h),
@@ -2526,6 +2542,11 @@ impl FlashNextSession {
         .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits }));
         if let Err(error) = encoded {
             drop(encoders);
+            #[cfg(all(test, feature = "devtools"))]
+            if let Some(mut p) = profile {
+                p.abort_step();
+                self.draft_profile = Some(p);
+            }
             // Nothing is submitted: only the KV length advanced.
             if let Some(LayerState::Full(full)) = self.states.last_mut() {
                 if full.0.truncate(rows).is_err() {
@@ -2535,6 +2556,10 @@ impl FlashNextSession {
             return Err(error);
         }
         encoders.end();
+        #[cfg(all(test, feature = "devtools"))]
+        if let Some(p) = &profile {
+            p.encode_resolve(command_buffer);
+        }
         if let Err(error) = commit_and_wait(command_buffer) {
             self.poisoned = true;
             return Err(error);
@@ -2546,6 +2571,11 @@ impl FlashNextSession {
                 "MTP step committed (row {rows} appended), read-back failed: {error}"
             ))
         };
+        #[cfg(all(test, feature = "devtools"))]
+        if let Some(mut p) = profile {
+            p.end_step().map_err(engaged)?;
+            self.draft_profile = Some(p);
+        }
         self.mtp_post_commit(rows, logits, hidden).map_err(engaged)
     }
 

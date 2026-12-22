@@ -4,6 +4,7 @@ use crate::qwen4_tokenizer::{ChatOptions, Qwen4ChatEncoder, Qwen4Tokenizer};
 
 #[cfg(gpu_metal)]
 mod fast_taps;
+mod rvocab;
 
 fn directories() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let target = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
