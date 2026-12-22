@@ -7,14 +7,33 @@ import sys
 
 env = os.environ
 assert env["GPU_LOCK_HELD"] == "fake"
+assert "CARGO_BUILD_JOBS" not in env
 assert "RETI_QWEN4_PREFILL_PROFILE" not in env
 assert "--ignored" in sys.argv and "--nocapture" in sys.argv and "--test-threads=1" in sys.argv
 test = sys.argv[sys.argv.index("--exact") + 1]
 print("test", test, "...")
+if Path("hang").exists():
+    import time
+    Path("probe-pid").write_text(str(os.getpid()))
+    time.sleep(120)
+if test.endswith("::profile_qwen4_row_prefill"):
+    print("prefill_dispatch fast=true seg_calls=40 onepass_rows=1 dn_scan=true dn_prework=false")
+    print("prefill_partition requested=2 actual=2 steps=2 tail=0 invalid_pairs=3 valid_pairs=" +
+          ("0" if Path("invalid").exists() else "1"))
+    print("prefill 4 tokens, rows 2: 1.0 s wall, GPU unavailable (invalid_pairs=3)")
+    print("Flash-Next profile: 3 invalid timestamp pairs skipped", file=sys.stderr)
 if test == "profile":
     print("mode=" + env["SARAGOSSA_FLASH_NEXT_PROFILE"], "1.0 ms/token")
 if "XTASK_PLAN" in env:
     plan = json.loads(env["XTASK_PLAN"])
+    with open("slots", "a") as calls:
+        print(plan["block"], plan["single"], file=calls)
+    if Path("busy-once").exists() and plan["single"] == 2:
+        Path("busy-once").unlink()
+        print('XTASK_SENSOR {"phase":"end","peak_competitor_cpu":90}')
+        print('XTASK_VETO {"phase":"end","reason":"competitor exceeded 50% CPU",'
+              '"slot":{"block":1,"slot":2,"arm":"A","warm":false}}')
+        sys.exit(101)
     ids = list(map(int, Path(env["SARAGOSSA_QWEN4_DIAG_IDS"]).read_text().split(",")))
     order = "BAAB" if plan["reverse"] else "ABBA"
     single = plan["single"]

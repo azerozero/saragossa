@@ -2,13 +2,16 @@
 #[path = "../../src/test_support/abba.rs"]
 mod abba;
 mod cli;
+mod process;
+mod progress;
 mod runner;
 mod stats;
 
 use abba::{score, Plan};
 use anyhow::{ensure, Context, Result};
 use cli::{Options, HELP, IDS};
-use runner::{locked, prompt, Job};
+use progress::{replace, Progress};
+use runner::{prompt, Job};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use stats::Cell;
@@ -81,7 +84,7 @@ fn schedule(o: &Options) -> Result<Vec<Job>> {
                         prompt: hash.cloned(),
                         mode,
                         artifact: None,
-                        binary: o.binary.clone(),
+                        timeout_secs: o.timeout_secs,
                         expected_first: None,
                     });
                 }
@@ -91,51 +94,53 @@ fn schedule(o: &Options) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
-fn campaign(o: &Options, log: &mut File) -> Result<()> {
+fn campaign(o: &Options, log: &mut File, resume: bool) -> Result<()> {
+    process::check()?;
+    progress::check_pause(o)?;
     let jobs = schedule(o)?;
-    save(&o.out, "schedule.json", &jobs)?;
-    let count = jobs.len();
+    let mut progress = Progress::open(o, &jobs, resume)?;
     let mut cells = BTreeMap::<usize, Cell>::new();
-    let mut artifact = None;
     let mut sensors = BTreeMap::new();
     for (index, mut job) in jobs.into_iter().enumerate() {
         let i = index + 1;
-        let label = format!(
-            "job-{i} {} n={} mode={} {}",
-            job.test,
-            job.n,
-            job.mode,
-            job.plan.map_or(String::new(), |p| format!(
-                "block={} {}",
-                p.block,
-                p.order()
-            ))
-        );
-        println!("{label}");
-        writeln!(log, "{label}")?;
-        ensure!(
-            !o.out.join("PAUSE").exists() && !o.out.join("../PAUSE").exists(),
-            "campaign paused"
-        );
-        job.artifact = artifact.clone();
         job.expected_first = cells
             .get(&job.n)
             .and_then(|c| c.takes.first())
             .map(|t| t.first);
-        let completed = locked(o, &job, i)?;
-        sensors.insert(i, completed.sensors);
-        if let Some(previous) = &artifact {
-            ensure!(previous == &completed.artifact, "mixed executable identity");
-        } else {
-            save(&o.out, "artifact.json", &completed.artifact)?;
-            artifact = Some(completed.artifact);
+        job.artifact = Some(progress.artifact.clone());
+        let previous = i <= progress.valid_jobs;
+        if !previous {
+            let label = format!(
+                "job-{i} {} n={} mode={} {}",
+                job.test,
+                job.n,
+                job.mode,
+                job.plan.map_or(String::new(), |p| format!(
+                    "block={} {}",
+                    p.block,
+                    p.order()
+                ))
+            );
+            println!("{label}");
+            writeln!(log, "{label}")?;
+            progress.run(o, &job, i, log)?;
         }
+        let completed = &progress.accepted[index];
+        sensors.insert(i, completed.sensors.clone());
         if let Some(plan) = job.plan {
             let block = score(plan, &completed.takes).map_err(anyhow::Error::msg)?;
             let cell = cells.entry(job.n).or_default();
             ensure!(
                 cell.blocks.len() + 1 == block.block,
                 "duplicate or missing block"
+            );
+            let first = job
+                .expected_first
+                .or_else(|| completed.takes.first().map(|t| t.first))
+                .context("missing first token")?;
+            ensure!(
+                completed.takes.iter().all(|t| t.first == first),
+                "first token identity mismatch"
             );
             let line = format!(
                 "  mean(A)-mean(B)={:.3} ms  paired={:.5}x",
@@ -145,14 +150,18 @@ fn campaign(o: &Options, log: &mut File) -> Result<()> {
             println!("{line}");
             writeln!(log, "{line}")?;
             cell.blocks.push(block);
-            cell.takes.extend(completed.takes);
+            cell.takes.extend_from_slice(&completed.takes);
         }
-        writeln!(log, "job-{i} passed")?;
+        if !previous {
+            progress.checkpoint(o)?;
+            writeln!(log, "job-{i} passed")?;
+        }
     }
+    process::check()?;
     let mut summaries = BTreeMap::new();
     for (&n, cell) in &cells {
         ensure!(cell.blocks.len() == o.blocks, "incomplete cell");
-        let s = cell.summarize(o.margin);
+        let s = cell.summarize(o.margin)?;
         let interval = s.exact_95.map_or_else(
             || "unbounded".to_owned(),
             |[lo, hi]| format!("[{lo:.5}, {hi:.5}]"),
@@ -174,13 +183,13 @@ fn campaign(o: &Options, log: &mut File) -> Result<()> {
         }
         summaries.insert(n, s);
     }
-    save(
+    replace(
         &o.out,
         "results.json",
         &serde_json::json!({
-            "status":"passed", "artifact":artifact, "cells":cells, "summary":summaries,
-            "options":o, "valid_jobs":count,
-            "excluded_jobs":0, "sensors_by_job":sensors
+            "status":"passed", "artifact":progress.artifact, "cells":cells, "summary":summaries,
+            "options":o, "valid_jobs":progress.valid_jobs,
+            "excluded_jobs":progress.excluded_jobs, "exclusions":progress.exclusions, "sensors_by_job":sensors
         }),
     )?;
     Ok(())
@@ -199,24 +208,30 @@ fn main() -> Result<()> {
         env::var_os("GPU_LOCK_HELD").is_none(),
         "start xtask outside gpulock to avoid a nested lock"
     );
-    let o = Options::parse(args.into_iter())?;
-    if let Some(parent) = o.out.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::create_dir(&o.out)
-        .with_context(|| format!("use a new campaign directory: {}", o.out.display()))?;
+    let resume = args[0] == "resume";
+    let o = if resume {
+        ensure!(args.len() == 2, "resume requires DIR/partial.json");
+        progress::options(Path::new(&args[1]))?
+    } else {
+        let options = Options::parse(args.into_iter())?;
+        fs::create_dir_all(options.out.parent().context("missing output parent")?)?;
+        fs::create_dir(&options.out)
+            .with_context(|| format!("use a new campaign directory: {}", options.out.display()))?;
+        save(&options.out, "options.json", &options)?;
+        options
+    };
     println!("campaign {}", o.out.display());
-    save(&o.out, "options.json", &o)?;
-    let mut log = File::create_new(o.out.join("campaign.log"))?;
+    let mut log = progress::open_log(&o, resume)?;
+    process::install()?;
     if o.command == "profile" {
         // TODO: Read per-brick unions and overlap guards once fix/qwen4-profile-union lands.
         let warning = "Profile reports encoder sums. Per-brick unions unavailable on this revision. Overlapping sums can exceed wall time.";
         eprintln!("{warning}");
         writeln!(log, "{warning}")?;
     }
-    if let Err(e) = campaign(&o, &mut log) {
+    if let Err(e) = campaign(&o, &mut log, resume) {
         writeln!(log, "failed: {e:#}")?;
-        save(
+        replace(
             &o.out,
             "failure.json",
             &serde_json::json!({"status":"failed", "reason":format!("{e:#}")}),

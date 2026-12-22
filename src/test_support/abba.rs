@@ -67,7 +67,7 @@ impl Plan {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Take {
     pub position: Slot,
     pub start_unix_ms: u64,
@@ -132,18 +132,36 @@ pub struct Distribution {
     pub sd_ns: f64,
 }
 
-pub fn distribution(mut times: Vec<f64>) -> Distribution {
+#[derive(Debug)]
+pub struct InsufficientSamples(pub usize);
+
+impl std::fmt::Display for InsufficientSamples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sample standard deviation requires at least two observations, got {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for InsufficientSamples {}
+
+pub fn distribution(mut times: Vec<f64>) -> Result<Distribution, InsufficientSamples> {
+    if times.len() < 2 {
+        return Err(InsufficientSamples(times.len()));
+    }
     times.sort_by(f64::total_cmp);
     let n = times.len();
     let mean_ns = times.iter().sum::<f64>() / n as f64;
     let variance = times.iter().map(|t| (t - mean_ns).powi(2)).sum::<f64>() / (n - 1) as f64;
-    Distribution {
+    Ok(Distribution {
         samples: n,
         mean_ns,
         median_ns: (times[(n - 1) / 2] + times[n / 2]) / 2.0,
         p95_ns: times[(95 * n).div_ceil(100) - 1],
         sd_ns: variance.sqrt(),
-    }
+    })
 }
 
 /// Exactly one sign per independent block, including ties. Callers limit

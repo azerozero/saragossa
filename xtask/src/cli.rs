@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, env, path::PathBuf, time::SystemTime};
 
 pub type Flags = BTreeMap<String, String>;
@@ -7,7 +7,8 @@ pub type Flags = BTreeMap<String, String>;
 pub const HELP: &str = "cargo xtask abba --test PATH --arm A=KEY=VALUE,... --arm B=KEY=VALUE,... --len 4096,32768 --blocks 3|12 [--seed N] [--margin 1.05]
 cargo xtask profile [--test PATH] [--mode 1|2|both] [--len 4096,32768]
 cargo xtask oracle --test PATH [--test PATH ...] [--len 4096,32768]
-Common options: --owner NAME --prio 15 --out NEW_DIR --bin LIBTEST --ids 'p{len}.ids' --env KEY=VALUE
+cargo xtask resume DIR/partial.json
+Common options: --timeout-secs 3600 --owner NAME --prio 15 --out NEW_DIR --bin LIBTEST --ids 'p{len}.ids' --env KEY=VALUE
 Use exact ignored library paths, SARAGOSSA_QWEN4EXP_DIR and --ids or SARAGOSSA_QWEN4_DIAG_IDS.
 Run outside gpulock. See docs/perf/methodology.md.";
 
@@ -28,7 +29,7 @@ const CLEAN: &[&str] = &[
     "SARAGOSSA_RUST_TRACE_DISPATCH_PATH",
 ];
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Options {
     pub command: String,
     pub tests: Vec<String>,
@@ -44,12 +45,20 @@ pub struct Options {
     pub modes: Vec<u8>,
     pub seed: u64,
     pub margin: f64,
+    pub timeout_secs: u64,
 }
 
 fn flag(s: &str) -> Result<(String, String)> {
     let (key, value) = s.split_once('=').context("expected KEY=VALUE")?;
     ensure!(
-        (key.starts_with("SARAGOSSA_QWEN4_") || key.starts_with("SARAGOSSA_RUST_"))
+        [
+            "SARAGOSSA_QWEN4_",
+            "SARAGOSSA_RUST_",
+            "SARAGOSSA_FLASH_NEXT_",
+            "SARAGOSSA_OLALA_"
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
             && key != IDS
             && !CLEAN.contains(&key)
             && key
@@ -89,6 +98,7 @@ impl Options {
             modes: vec![1, 2],
             seed: getrandom::u64()?,
             margin: 1.0,
+            timeout_secs: 3600,
         };
         let mut explicit = Flags::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -114,6 +124,7 @@ impl Options {
                     );
                     options.tests.push(val);
                 }
+                "--timeout-secs" => options.timeout_secs = val.parse()?,
                 "--out" => options.out = val.into(),
                 "--bin" => options.binary = Some(PathBuf::from(val).canonicalize()?),
                 "--owner" => options.owner = val,
@@ -163,8 +174,12 @@ impl Options {
         }
         let o = &mut options;
         ensure!(
-            o.prio < 100 && matches!(o.blocks, 3 | 12) && o.margin.is_finite() && o.margin > 0.0,
-            "invalid priority, block count or margin"
+            o.timeout_secs > 0
+                && o.prio < 100
+                && matches!(o.blocks, 3 | 12)
+                && o.margin.is_finite()
+                && o.margin > 0.0,
+            "invalid timeout, priority, block count or margin"
         );
         if o.command == "profile" && o.tests.is_empty() {
             o.tests.push(PROFILE.into());
@@ -217,7 +232,7 @@ impl Options {
                     "unavailable segmented MoE schedule: {variant}"
                 );
             }
-            for key in [MOE, QSA, SCAN, PREWORK] {
+            for key in [MOE, QSA, SCAN, PREWORK, "SARAGOSSA_QWEN4_PREFILL_FAST"] {
                 if let Some(value) = flags.get(key) {
                     ensure!(matches!(value.as_str(), "0" | "1"), "use 0 or 1 for {key}");
                 }
@@ -233,7 +248,6 @@ impl Options {
                 "ar-moe" => &[MOE],
                 "mtp1-qsa" => &[QSA],
                 "ar-dn" => &[SCAN, PREWORK],
-                "ar-hc" => &["SARAGOSSA_QWEN4_HC_PREFILL_FUSED"],
                 _ => &[],
             };
             if !switches.is_empty() {
@@ -261,7 +275,6 @@ impl Options {
             Some("qwen4_moe_seg_ttft_abba") => "ar-moe",
             Some("qwen4_dn_abba") => "ar-dn",
             Some("qwen4_qsa_onepass_ttft_abba") => "mtp1-qsa",
-            Some("hc_prefill_fused_abba") => "ar-hc",
             Some("qwen4_warm_prefill_ttft") => "ar",
             Some("qwen4_warm_mtp_ttft") => "mtp1",
             _ => &self.tests[0],
@@ -269,7 +282,7 @@ impl Options {
     }
 
     pub fn single(&self) -> bool {
-        !matches!(self.endpoint(), "ar-moe" | "ar-dn" | "mtp1-qsa" | "ar-hc")
+        !matches!(self.endpoint(), "ar-moe" | "ar-dn" | "mtp1-qsa")
     }
 }
 
@@ -283,6 +296,14 @@ mod tests {
         );
         let parse = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
         assert!(parse(&valid).is_ok());
+        for key in ["SARAGOSSA_OLALA_EXACT", "SARAGOSSA_FLASH_NEXT_STEPS"] {
+            assert!(parse(
+                &valid
+                    .replace("qwen4_dn_abba", "external")
+                    .replace(SCAN, key)
+            )
+            .is_ok());
+        }
         for command in [
             valid.replace("--blocks 3", "--blocks 4"),
             valid.replace("4096", "4096,4096"),
@@ -291,6 +312,7 @@ mod tests {
             valid.replace("A=", "B="),
             valid.replace("=1 ", "=invalid "),
             format!("{valid} --prio 100"),
+            format!("{valid} --timeout-secs 0"),
             format!("{valid} --margin NaN"),
             format!("{valid} --env {SCAN}=1"),
         ] {

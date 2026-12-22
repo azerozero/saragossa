@@ -14,6 +14,25 @@ fn script(dir: &Path, name: &str, body: &str) {
 fn fixture() -> TempDir {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
+    // Intercept the interpreter on PATH. Only accept absolute workspace
+    // tools, regardless of the CLI working directory.
+    let python = dir.join("python3");
+    fs::write(
+        &python,
+        r#"#!/bin/sh
+real=$(PATH="${PATH#*:}" command -v python3)
+case "$3" in
+    "$WORKSPACE/tools/gpulock.py"|"$WORKSPACE/tools/bench_gate.py")
+        name=${3##*/}
+        shift 3
+        exec "$real" -I -B "./tools/$name" "$@" ;;
+    */gpulock.py|*/bench_gate.py) exit 98 ;;
+    *) exec "$real" "$@" ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(python, fs::Permissions::from_mode(0o755)).unwrap();
     fs::create_dir(dir.join("tools")).unwrap();
     fs::write(dir.join("p4.ids"), "1, 2, 3, 4\n").unwrap();
     fs::write(dir.join("p5.ids"), "1, 2, 3, 4, 5\n").unwrap();
@@ -31,6 +50,8 @@ import os, sys
 with open('tickets', 'a') as f: print(' '.join(sys.argv[1:6]), file=f)
 os.environ['GPU_LOCK_HELD'] = 'fake'
 cmd = sys.argv[sys.argv.index('--') + 1:]
+assert cmd[-1] == '__locked' and len(cmd) == 2, cmd
+assert 'CARGO_BUILD_JOBS' not in os.environ
 os.execvp(cmd[0], cmd)
 "#,
     );
@@ -40,7 +61,14 @@ os.execvp(cmd[0], cmd)
         r#"
 import os, sys
 assert os.environ['GPU_LOCK_HELD'] == 'fake'
-if os.path.exists('veto'): sys.exit(3)
+from pathlib import Path
+if Path('veto').exists(): sys.exit(3)
+phase = sys.argv[1]
+print('XTASK_SENSOR {"phase":"' + phase + '"}')
+if phase == 'end' and (Path('hot').exists() or
+        Path('hot-second').exists() and len(Path('tickets').read_text().splitlines()) >= 2):
+    print('XTASK_VETO {"phase":"end","reason":"thermal cap"}')
+    sys.exit(3)
 "#,
     );
     script(dir, "probe", include_str!("probe.py"));
@@ -51,8 +79,15 @@ fn command(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
     cmd.current_dir(dir)
         .env_remove("GPU_LOCK_HELD")
+        .env("FIXTURE", dir)
+        .env(
+            "WORKSPACE",
+            Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+        )
         .env_remove("SARAGOSSA_QWEN4EXP_DIR")
         .env_remove("SARAGOSSA_QWEN4_DIAG_IDS")
+        .env_remove("SARAGOSSA_QWEN4_PREFILL_FAST")
+        .env_remove("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT")
         .env("SARAGOSSA_QWEN4_PREFILL_ROWS", "2")
         .env("RETI_QWEN4_PREFILL_PROFILE", "1")
         .env(
@@ -217,4 +252,219 @@ fn confirmation_preserves_counts_and_distinguishes_the_margin() {
     assert!(read(dir, "tickets")
         .lines()
         .all(|l| l == "run --owner confirm --prio 20"));
+}
+
+fn report(dir: &Path, file: &str) -> Value {
+    serde_json::from_str(&read(dir, &format!("run/{file}.json"))).unwrap()
+}
+
+#[test]
+fn release_build_is_throttled_before_the_first_ticket() {
+    let temp = fixture();
+    let dir = temp.path();
+    script(
+        dir,
+        "nice",
+        r#"
+import json, os, sys
+from pathlib import Path
+assert os.getcwd() == os.environ["WORKSPACE"]
+assert "GPU_LOCK_HELD" not in os.environ
+assert sys.argv[1:7] == ["-n", "10", "env", "CARGO_BUILD_JOBS=2", "cargo", "test"]
+assert "--release" in sys.argv and "--no-run" in sys.argv
+fixture = Path(os.environ["FIXTURE"])
+assert not (fixture / "tickets").exists()
+(fixture / "built").touch()
+print(json.dumps(dict(reason="compiler-artifact", profile=dict(test=True),
+                      target=dict(name="saragossa"), executable=str(fixture / "probe"))))
+"#,
+    );
+    let output = command(dir)
+        .args(["oracle", "--test", "pass", "--out", "run"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("built").exists());
+    assert_eq!(read(dir, "tickets").lines().count(), 1);
+}
+
+#[test]
+fn competitor_discards_the_entire_block_and_replays_its_warmups() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("busy-once"), "").unwrap();
+    let out = cli(dir, "abba", "qwen4_warm_prefill_ttft")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(read(dir, "slots").starts_with("1 0\n1 1\n1 2\n1 0\n1 1\n1 2\n1 3\n"));
+    let results = report(dir, "results");
+    assert_eq!(results["valid_jobs"], 6);
+    assert_eq!(results["excluded_jobs"], 1);
+    assert_eq!(results["exclusions"][0]["slot"]["slot"], 2);
+    assert_eq!(
+        results["exclusions"][0]["sensors"][1]["peak_competitor_cpu"],
+        90
+    );
+    assert_eq!(results["summary"]["4"]["a"]["samples"], 6);
+    assert_eq!(read(dir, "tickets").lines().count(), 7);
+}
+
+fn resume(dir: &Path) -> std::process::Output {
+    command(dir)
+        .args(["resume", "run/partial.json"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn bounded_vetoes_preserve_valid_jobs_and_resume_the_frozen_schedule() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("hot-second"), "").unwrap();
+    let out = cli(dir, "abba", "qwen4_moe_seg_ttft_abba")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(read(dir, "run/failure.json").contains("retry limit"));
+    let partial = report(dir, "partial");
+    assert_eq!(partial["valid_jobs"], 1);
+    assert_eq!(partial["accepted"][0]["takes"].as_array().unwrap().len(), 6);
+    assert_eq!(partial["excluded_jobs"], 3);
+    assert_eq!(partial["exclusions"][2]["reason"], "thermal cap");
+    assert_eq!(read(dir, "tickets").lines().count(), 4);
+    fs::remove_file(dir.join("hot-second")).unwrap();
+    let ids = read(dir, "p4.ids");
+    fs::write(dir.join("p4.ids"), "4,3,2,1").unwrap();
+    assert!(!resume(dir).status.success());
+    assert!(read(dir, "run/failure.json").contains("schedule or prompt changed"));
+    fs::write(dir.join("p4.ids"), ids).unwrap();
+    let probe = read(dir, "probe");
+    fs::write(dir.join("probe"), "changed").unwrap();
+    assert!(!resume(dir).status.success());
+    assert!(read(dir, "run/failure.json").contains("artifact changed"));
+    fs::write(dir.join("probe"), probe).unwrap();
+    assert_eq!(read(dir, "tickets").lines().count(), 4);
+    let out = resume(dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let results = report(dir, "results");
+    assert_eq!(results["valid_jobs"], 6);
+    assert_eq!(results["excluded_jobs"], 3);
+    assert_eq!(read(dir, "tickets").lines().count(), 9);
+    assert!(dir.join("run/job-2-retry-3.log").exists());
+    assert!(!dir.join("run/failure.json").exists());
+    assert!(!resume(dir).status.success());
+}
+
+#[test]
+fn an_oracle_failure_precedes_the_end_gate() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("hot"), "").unwrap();
+    let out = cli(dir, "oracle", "bad").output().unwrap();
+    assert!(!out.status.success());
+    assert!(read(dir, "run/failure.json").contains("bad failed"));
+    assert_eq!(report(dir, "partial")["excluded_jobs"], 0);
+    assert_eq!(read(dir, "tickets").lines().count(), 1);
+}
+
+#[test]
+fn partial_profile_is_usable_only_with_valid_pairs() {
+    for invalid in [false, true] {
+        let temp = fixture();
+        let dir = temp.path();
+        if invalid {
+            fs::write(dir.join("invalid"), "").unwrap();
+        }
+        let out = cli(
+            dir,
+            "profile",
+            "decode_resident::flash_next::tests::profile_qwen4_row_prefill",
+        )
+        .args(["--mode", "2", "--len", "4", "--ids", "p4.ids"])
+        .output()
+        .unwrap();
+        assert_eq!(
+            out.status.success(),
+            !invalid,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(read(dir, "run/job-1.log").contains("unavailable (invalid_pairs=3)"));
+    }
+}
+
+#[test]
+fn child_timeout_fails_without_replaying() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("hang"), "").unwrap();
+    let out = cli(dir, "oracle", "slow")
+        .args(["--timeout-secs", "1"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(read(dir, "run/failure.json").contains("slow timed out after 1s"));
+    assert_eq!(read(dir, "tickets").lines().count(), 1);
+}
+
+#[test]
+fn interruption_reaches_the_probe_group_and_records_the_signal() {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    for signal in ["INT", "TERM"] {
+        let temp = fixture();
+        let dir = temp.path();
+        fs::write(dir.join("hang"), "").unwrap();
+        let mut child = cli(dir, "oracle", "slow")
+            .args(["--timeout-secs", "20"])
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while !dir.join("probe-pid").exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(Command::new("kill")
+            .args([&format!("-{signal}"), &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        assert!(!child.wait().unwrap().success());
+        assert!(read(dir, "run/failure.json").contains(&format!("SIG{signal}")));
+        let pid = read(dir, "probe-pid");
+        for _ in 0..100 {
+            if !Command::new("kill")
+                .args(["-0", &pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!Command::new("kill")
+            .args(["-0", &pid])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
 }

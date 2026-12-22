@@ -43,7 +43,8 @@ fn interval(d: &[f64]) -> Option<[f64; 2]> {
 }
 
 impl Cell {
-    pub fn summarize(&self, margin: f64) -> Summary {
+    pub fn summarize(&self, margin: f64) -> anyhow::Result<Summary> {
+        anyhow::ensure!(!self.blocks.is_empty(), "no completed blocks");
         let arm = |arm| {
             distribution(
                 self.takes
@@ -62,16 +63,16 @@ impl Cell {
             let (lo, hi) = (ratios[at.floor() as usize], ratios[at.ceil() as usize]);
             lo + (hi - lo) * at.fract()
         };
-        Summary {
-            a: arm(Arm::A),
-            b: arm(Arm::B),
+        Ok(Summary {
+            a: arm(Arm::A)?,
+            b: arm(Arm::B)?,
             speedup: (d.iter().sum::<f64>() / d.len() as f64).exp(),
             ratio_min_q1_median_q3_max: [0., 0.25, 0.5, 0.75, 1.].map(quantile),
             p_raw: sign_p(&raw),
             p_log: sign_p(&d),
             p_margin: sign_p(&d.iter().map(|x| x - margin.ln()).collect::<Vec<_>>()),
             exact_95: interval(&d),
-        }
+        })
     }
 }
 
@@ -89,7 +90,10 @@ mod tests {
 
     #[test]
     fn tails_and_sample_standard_deviation() {
-        let stats = distribution(vec![1., 3., 2., 4.]);
+        assert_eq!(distribution(vec![]).unwrap_err().0, 0);
+        assert_eq!(distribution(vec![1.]).unwrap_err().0, 1);
+        assert!(Cell::default().summarize(1.).is_err());
+        let stats = distribution(vec![1., 3., 2., 4.]).unwrap();
         assert_eq!((stats.median_ns, stats.p95_ns), (2.5, 4.0));
         assert!((stats.sd_ns - (5_f64 / 3.).sqrt()).abs() < 1e-12);
     }

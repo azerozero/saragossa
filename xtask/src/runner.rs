@@ -2,6 +2,7 @@
 use crate::{
     abba::{hex, prompt_hash, Plan, ResultLine, Take, PREFIX},
     cli::{Flags, Options, IDS, MODEL, PROFILE, ROWS},
+    process,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -9,10 +10,16 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("invariant: xtask is a workspace member")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Artifact {
@@ -35,7 +42,7 @@ pub struct Job {
     pub prompt: Option<String>,
     pub mode: u8,
     pub artifact: Option<Artifact>,
-    pub binary: Option<PathBuf>,
+    pub timeout_secs: u64,
     pub expected_first: Option<u32>,
 }
 
@@ -43,7 +50,7 @@ pub struct Job {
 pub struct Completed {
     pub artifact: Artifact,
     pub takes: Vec<Take>,
-    #[serde(skip)]
+    #[serde(default)]
     pub sensors: Vec<serde_json::Value>,
 }
 
@@ -52,6 +59,7 @@ fn sha(path: &Path) -> Result<String> {
     let mut input = File::open(path)?;
     let mut buf = vec![0; 1024 * 1024];
     loop {
+        process::check()?;
         let n = input.read(&mut buf)?;
         if n == 0 {
             break;
@@ -87,7 +95,7 @@ fn model_files(flags: &Flags) -> Result<Vec<(PathBuf, u64, u128)>> {
 }
 
 fn output(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output()?;
+    let out = cmd.current_dir(root()).output()?;
     ensure!(
         out.status.success(),
         "{cmd:?} failed: {}",
@@ -97,10 +105,16 @@ fn output(cmd: &mut Command) -> Result<String> {
 }
 
 fn build() -> Result<PathBuf> {
-    // Already inside the first ticket. Never acquire gpulock recursively.
-    let text = output(
-        Command::new("cargo")
+    let mut stdout = tempfile::tempfile()?;
+    let mut child = process::launch(
+        Command::new("nice")
+            .current_dir(root())
             .args([
+                "-n",
+                "10",
+                "env",
+                "CARGO_BUILD_JOBS=2",
+                "cargo",
                 "test",
                 "--locked",
                 "--release",
@@ -112,8 +126,13 @@ fn build() -> Result<PathBuf> {
                 "--no-run",
                 "--message-format=json-render-diagnostics",
             ])
+            .stdout(stdout.try_clone()?)
             .stderr(Stdio::inherit()),
     )?;
+    ensure!(process::wait(&mut child)?.success(), "release build failed");
+    stdout.rewind()?;
+    let mut text = String::new();
+    stdout.read_to_string(&mut text)?;
     let mut paths = vec![];
     for line in text.lines() {
         let row: serde_json::Value = serde_json::from_str(line)?;
@@ -130,16 +149,8 @@ fn build() -> Result<PathBuf> {
     Ok(paths.remove(0))
 }
 
-fn prepare(job: &Job) -> Result<Artifact> {
-    if let Some(artifact) = &job.artifact {
-        ensure!(
-            sha(&artifact.path)? == artifact.sha256
-                && model_files(&job.flags)? == artifact.model_files,
-            "binary or checkpoint changed between blocks"
-        );
-        return Ok(artifact.clone());
-    }
-    let path = match &job.binary {
+pub fn prepare(o: &Options) -> Result<Artifact> {
+    let path = match &o.binary {
         Some(path) => path.clone(),
         None => build()?,
     };
@@ -149,7 +160,7 @@ fn prepare(job: &Job) -> Result<Artifact> {
     {
         revision.push_str("-dirty");
     }
-    let files = model_files(&job.flags)?;
+    let files = model_files(&o.flags)?;
     let model_sha256 = if files.is_empty() {
         None
     } else {
@@ -193,7 +204,9 @@ pub fn prompt(path: &str, n: usize) -> Result<String> {
 fn gate(phase: &str) -> Result<()> {
     ensure!(
         Command::new("python3")
-            .args(["-I", "-B", "tools/bench_gate.py", phase])
+            .args(["-I", "-B"])
+            .arg(root().join("tools/bench_gate.py"))
+            .arg(phase)
             .status()?
             .success(),
         "gate failed at {phase}"
@@ -201,7 +214,8 @@ fn gate(phase: &str) -> Result<()> {
     Ok(())
 }
 
-fn libtest(binary: &Path, test: &str, flags: &Flags, plan: Option<Plan>) -> Result<String> {
+fn libtest(binary: &Path, job: &Job, flags: &Flags, plan: Option<Plan>) -> Result<String> {
+    let test = &job.test;
     #[cfg(target_os = "macos")]
     let mut cmd = {
         // Keep peak footprint and RSS in the log, outside the test's clock.
@@ -223,7 +237,8 @@ fn libtest(binary: &Path, test: &str, flags: &Flags, plan: Option<Plan>) -> Resu
     if let Some(p) = plan {
         cmd.env("XTASK_PLAN", serde_json::to_string(&p)?);
     }
-    let out = cmd.output().context("execute library test")?;
+    let out =
+        process::timed_output(&mut cmd, test, job.timeout_secs).context("execute library test")?;
     io::stdout().write_all(&out.stdout)?;
     io::stderr().write_all(&out.stderr)?;
     ensure!(out.status.success(), "{test} failed ({})", out.status);
@@ -243,13 +258,23 @@ fn libtest(binary: &Path, test: &str, flags: &Flags, plan: Option<Plan>) -> Resu
         !stdout
             .lines()
             .chain(stderr.lines())
-            .any(|l| l.contains("skip:")
-                || l.contains("invalid timestamp pairs skipped")
-                || l.contains("invalid GPU timestamp pairs skipped")),
-        "skipped oracle or invalid profile in {test}"
+            .any(|l| l.contains("skip:")),
+        "skipped oracle in {test}"
     );
     ensure!(!stderr.contains(PREFIX), "unexpected result on stderr");
     Ok(stdout)
+}
+
+fn prefill_rows(flags: &Flags, n: usize) -> Result<usize> {
+    let prefix = n
+        .checked_sub(1)
+        .filter(|n| *n > 0)
+        .context("empty prefill prefix")?;
+    let rows = flags
+        .get(ROWS)
+        .context("missing prefill rows")?
+        .parse::<usize>()?;
+    Ok(rows.max(1).min(prefix))
 }
 
 fn parse(text: &str, job: &Job, plan: Plan, revision: &str, flags: &Flags) -> Result<Vec<Take>> {
@@ -264,12 +289,88 @@ fn parse(text: &str, job: &Job, plan: Plan, revision: &str, flags: &Flags) -> Re
         "revision, endpoint or prompt identity mismatch"
     );
     line.validate(plan).map_err(anyhow::Error::msg)?;
-    let rows = flags[ROWS].parse::<usize>()?.max(1).min(job.n - 1);
+    let rows = prefill_rows(flags, job.n)?;
     ensure!(
         line.takes.iter().all(|t| t.rows == rows),
         "memory guard changed partition"
     );
     Ok(line.takes)
+}
+
+fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<()> {
+    if test != PROFILE {
+        let counts = text
+            .split_whitespace()
+            .filter_map(|s| s.strip_prefix("valid_pairs="))
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()?;
+        if counts.is_empty() {
+            ensure!(
+                text.contains("ms/token") || text.contains("ms/step"),
+                "missing profile measurements"
+            );
+        } else {
+            ensure!(
+                counts.iter().any(|&count| count > 0),
+                "no valid profile timestamps"
+            );
+        }
+        return Ok(());
+    }
+    let partition = text
+        .lines()
+        .find(|line| line.starts_with("prefill_partition "))
+        .context("missing profile partition")?;
+    let count = |key: &str| -> Result<u64> {
+        Ok(partition
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .context("missing pair count")?
+            .parse()?)
+    };
+    ensure!(count("valid_pairs=")? > 0, "no valid profile timestamps");
+    ensure!(
+        count("invalid_pairs=")? == 0 || text.contains("unavailable"),
+        "incomplete profile reported as valid"
+    );
+    ensure!(
+        text.contains(&format!("prefill {n} tokens,")),
+        "profile length mismatch"
+    );
+    let dispatch = text
+        .lines()
+        .find(|line| line.starts_with("prefill_dispatch "))
+        .context("missing profile dispatch evidence")?;
+    for (flag, label) in [
+        ("SARAGOSSA_QWEN4_PREFILL_FAST", "fast"),
+        ("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", "dn_scan"),
+        ("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", "dn_prework"),
+    ] {
+        if let Some(value) = flags.get(flag) {
+            let expected = format!("{label}={}", value == "1");
+            ensure!(
+                dispatch.split_whitespace().any(|token| token == expected),
+                "profile dispatch mismatch for {flag}"
+            );
+        }
+    }
+    for (flag, label) in [
+        ("SARAGOSSA_QWEN4_PREFILL_MOE_SEG", "seg_calls="),
+        ("SARAGOSSA_QWEN4_QSA_ONEPASS", "onepass_rows="),
+    ] {
+        if let Some(value) = flags.get(flag) {
+            let calls = dispatch
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix(label))
+                .context("missing dispatch count")?
+                .parse::<usize>()?;
+            ensure!(
+                (calls > 0) == (value == "1"),
+                "profile dispatch mismatch for {flag}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
@@ -279,19 +380,9 @@ fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
         flags.insert("SARAGOSSA_RUST_DECODE_PROFILE".into(), "1".into());
     }
     let Some(plan) = job.plan else {
-        let text = libtest(&artifact.path, &job.test, &flags, None)?;
+        let text = libtest(&artifact.path, job, &flags, None)?;
         if job.mode != 0 {
-            ensure!(
-                text.contains("ms/token") || text.contains("ms/step"),
-                "missing profile measurements"
-            );
-            if job.test == PROFILE {
-                ensure!(
-                    text.contains(&format!("prefill {} tokens,", job.n))
-                        && text.contains("invalid_pairs=0"),
-                    "missing partition or profile length mismatch"
-                );
-            }
+            validate_profile(&text, &job.test, job.n, &flags)?;
         }
         return Ok(vec![]);
     };
@@ -308,7 +399,7 @@ fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
             .single
             .map_or(1, |i| usize::from(current.order().as_bytes()[i] == b'B'));
         flags.extend(job.arms[arm].clone());
-        let text = libtest(&artifact.path, &job.test, &flags, Some(current))?;
+        let text = libtest(&artifact.path, job, &flags, Some(current))?;
         for t in parse(&text, job, current, &artifact.revision, &flags)? {
             ensure!(
                 *first.get_or_insert(t.first) == t.first,
@@ -326,14 +417,17 @@ pub fn worker() -> Result<()> {
         "worker requires gpulock"
     );
     let job: Job = serde_json::from_reader(io::stdin().lock())?;
-    let artifact = prepare(&job)?;
+    let artifact = job.artifact.as_ref().context("missing prepared artifact")?;
+    ensure!(
+        sha(&artifact.path)? == artifact.sha256 && model_files(&job.flags)? == artifact.model_files,
+        "binary or checkpoint changed between blocks"
+    );
     if let Some(path) = job.flags.get(IDS) {
         ensure!(Some(prompt(path, job.n)?) == job.prompt, "prompt changed");
     }
     gate("rest")?;
-    let result = run_tests(&job, &artifact);
+    let takes = run_tests(&job, artifact)?;
     gate("end")?;
-    let takes = result?;
     ensure!(
         model_files(&job.flags)? == artifact.model_files && sha(&artifact.path)? == artifact.sha256,
         "checkpoint or executable changed during block"
@@ -342,7 +436,7 @@ pub fn worker() -> Result<()> {
     serde_json::to_writer_pretty(
         file,
         &Completed {
-            artifact,
+            artifact: artifact.clone(),
             takes,
             sensors: vec![],
         },
@@ -350,32 +444,54 @@ pub fn worker() -> Result<()> {
     Ok(())
 }
 
-pub fn locked(o: &Options, job: &Job, index: usize) -> Result<Completed> {
-    let record = o.out.join(format!("job-{index}.json"));
-    let log_path = o.out.join(format!("job-{index}.log"));
+#[derive(Serialize, Deserialize)]
+pub struct Exclusion {
+    pub job: usize,
+    pub log: String,
+    pub reason: String,
+    pub phase: String,
+    pub slot: Option<crate::abba::Slot>,
+    pub sensors: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct Veto {
+    reason: String,
+    phase: String,
+    slot: Option<crate::abba::Slot>,
+}
+
+pub enum Attempt {
+    Passed(Completed),
+    Excluded(Exclusion),
+}
+
+pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attempt> {
+    let record = o.out.join(format!("{stem}.json"));
+    let log_path = o.out.join(format!("{stem}.log"));
     let log = File::create_new(&log_path)?;
+    // A large job can fill a pipe while gpulock waits for its ticket.
+    // Keep the parent free to forward interruptions during that wait.
+    let mut input = tempfile::tempfile()?;
+    serde_json::to_writer(&mut input, job)?;
+    input.rewind()?;
     let mut cmd = Command::new("python3");
-    cmd.args([
-        "-I",
-        "-B",
-        "tools/gpulock.py",
-        "run",
-        "--owner",
-        &o.owner,
-        "--prio",
-        &o.prio.to_string(),
-        "--",
-        "nice",
-        "-n",
-        "10",
-        "env",
-        "CARGO_BUILD_JOBS=2",
-    ])
-    .arg(env::current_exe()?)
-    .arg("__locked")
-    .stdin(Stdio::piped())
-    .stdout(log.try_clone()?)
-    .stderr(log);
+    cmd.args(["-I", "-B"])
+        .arg(root().join("tools/gpulock.py"))
+        .args([
+            "run",
+            "--owner",
+            &o.owner,
+            "--prio",
+            &o.prio.to_string(),
+            "--",
+        ])
+        .env_remove("CARGO_BUILD_JOBS")
+        .arg(env::current_exe()?)
+        .arg("__locked")
+        .stdin(input)
+        .stdout(log.try_clone()?)
+        .stderr(log);
     for (name, _) in env::vars_os() {
         if name.to_str().is_some_and(|k| {
             k.starts_with("SARAGOSSA_") || k.starts_with("RETI_") || k.starts_with("XTASK_")
@@ -384,14 +500,32 @@ pub fn locked(o: &Options, job: &Job, index: usize) -> Result<Completed> {
         }
     }
     cmd.env("XTASK_RECORD", &record).env("XTASK_OUT", &o.out);
-    let mut child = cmd.spawn()?;
-    let sent = serde_json::to_writer(child.stdin.take().context("missing worker stdin")?, job);
-    let status = child.wait()?;
+    let mut child = process::launch(&mut cmd)?;
+    let status = process::wait(&mut child)?;
     let text = fs::read_to_string(&log_path)?;
     if job.mode != 0 || !status.success() {
         eprint!("{text}");
     }
+    let sensors = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("XTASK_SENSOR "))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
     if !status.success() {
+        if let Some(line) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("XTASK_VETO "))
+        {
+            let veto: Veto = serde_json::from_str(line)?;
+            return Ok(Attempt::Excluded(Exclusion {
+                job: index,
+                log: format!("{stem}.log"),
+                reason: veto.reason,
+                phase: veto.phase,
+                slot: veto.slot,
+                sensors,
+            }));
+        }
         let cause = text
             .lines()
             .rev()
@@ -403,12 +537,38 @@ pub fn locked(o: &Options, job: &Job, index: usize) -> Result<Completed> {
             log_path.display()
         );
     }
-    sent?;
     let mut completed: Completed = serde_json::from_reader(File::open(record)?)?;
-    completed.sensors = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("XTASK_SENSOR "))
-        .map(serde_json::from_str)
-        .collect::<Result<_, _>>()?;
-    Ok(completed)
+    completed.sensors = sensors;
+    Ok(Attempt::Passed(completed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_partition_rejects_missing_rows_and_empty_prefixes() {
+        let mut flags = Flags::new();
+        assert!(prefill_rows(&flags, 4).is_err());
+        flags.insert(ROWS.into(), "3".into());
+        assert!(prefill_rows(&flags, 0).is_err());
+        assert!(prefill_rows(&flags, 1).is_err());
+        assert_eq!(prefill_rows(&flags, 3).unwrap(), 2);
+    }
+
+    #[test]
+    fn profile_cannot_silently_substitute_a_fallback() {
+        let text = "prefill_dispatch fast=true seg_calls=0 onepass_rows=0 dn_scan=false dn_prework=false\nprefill_partition invalid_pairs=0 valid_pairs=10\nprefill 4 tokens, rows 2: 1.0 ms/token";
+        for key in [
+            "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
+            "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
+            "SARAGOSSA_QWEN4_QSA_ONEPASS",
+        ] {
+            let mut flags = Flags::new();
+            flags.insert(key.into(), "1".into());
+            assert!(validate_profile(text, PROFILE, 4, &flags).is_err());
+            flags.insert(key.into(), "0".into());
+            assert!(validate_profile(text, PROFILE, 4, &flags).is_ok());
+        }
+    }
 }

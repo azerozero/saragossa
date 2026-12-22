@@ -17,14 +17,62 @@ pub(in crate::decode_resident::flash_next) struct Observation {
 pub(in crate::decode_resident::flash_next) type Measured =
     Result<Observation, Box<dyn std::error::Error>>;
 
-fn gate(phase: &str) -> DiagResult {
-    let status = std::process::Command::new("python3")
-        .args(["-I", "-B", "tools/bench_gate.py", phase])
-        .status()?;
-    if !status.success() {
-        return Err(format!("measurement gate {phase} failed ({status})").into());
+/// Keep the same observer alive from admission through the end snapshot.
+/// Only a successful request asks it to evaluate the closing gate.
+fn gated(
+    position: Slot,
+    measure: &mut impl FnMut(Slot) -> Measured,
+) -> Result<(u64, Observation), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("python3")
+        .args([
+            "-I",
+            "-B",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tools/bench_gate.py"),
+            "slot",
+        ])
+        .env("XTASK_SLOT", serde_json::to_string(&position)?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or("missing gate output")?).lines();
+    loop {
+        match lines.next().transpose()? {
+            Some(line) if line == "XTASK_READY" => break,
+            Some(line) => println!("{line}"),
+            None => return Err(format!("start gate failed ({})", child.wait()?).into()),
+        }
     }
-    Ok(())
+    let started = timestamp()?;
+    let obs = match measure(position) {
+        Ok(obs) => obs,
+        Err(error) => {
+            // wait closes stdin, so the observer sees EOF and skips the end gate.
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    child
+        .stdin
+        .take()
+        .ok_or("missing gate input")?
+        .write_all(b"end\n")?;
+    for line in lines {
+        println!("{}", line?);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(format!("end gate failed ({status})").into());
+    }
+    Ok((started, obs))
+}
+
+fn timestamp() -> Result<u64, Box<dyn std::error::Error>> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
 }
 
 /// Direct libtest runs retain their original warm-up and block counts.
@@ -69,18 +117,11 @@ pub(in crate::decode_resident::flash_next) fn run(
             if index != 0 && position.warm {
                 continue;
             }
-            if external.is_some() {
-                gate("start")?;
-            }
-            let start_unix_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .as_millis()
-                .try_into()?;
-            let result = measure(position);
-            if external.is_some() {
-                gate("end")?;
-            }
-            let obs = result?;
+            let (start_unix_ms, obs) = if external.is_some() {
+                gated(position, &mut measure)?
+            } else {
+                (timestamp()?, measure(position)?)
+            };
             let arm = usize::from(position.arm == Arm::B);
             assert_eq!(
                 *first[arm].get_or_insert(obs.first),
@@ -120,6 +161,7 @@ pub(in crate::decode_resident::flash_next) fn run(
     }
     if !profiled && !single && external.is_none() {
         let [a, b] = times.map(distribution);
+        let (a, b) = (a?, b?);
         println!(
             "{endpoint} A={a:?} B={b:?} paired_speedup={:.5} p_block={:.6}",
             (deltas.iter().sum::<f64>() / deltas.len() as f64).exp(),
