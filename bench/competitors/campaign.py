@@ -240,6 +240,12 @@ def vlm_config(eng, port, target, mode, draft=None):
             "env": {"APC_ENABLED": "0", "APC_DISK_ENABLED": "0", "MLX_VLM_MAX_NUM_SEQS": "1"}}
 
 
+def converted_draft(weights_sha256, draft):
+    """True when the hashed draft is the file the recorded conversion produced."""
+    entry = weights_sha256.get(str(draft))
+    return bool(entry) and entry["sha256"] == SOURCES["qwen4_dflash_conversion"]["output_sha256"]
+
+
 def qwen4_llama_dflash(w, eng, port):
     from weights_report import gguf_tensors
 
@@ -1161,8 +1167,8 @@ def main_run(args):
         versions["saragossa"]["supplied"] = bool(args.saragossa_bin)
         if args.saragossa_bin:
             versions["saragossa"]["version"] = commit
-        # Record how the Qwen4 DFlash draft was produced, even in a subset
-        # that omits llama-dflash.
+        # Provisional: the dry-run freeze always lists the conversion; a real
+        # freeze keeps it only for the hashed draft it produced (below).
         if QWEN4 in models:
             versions["llama"]["qwen4_dflash_conversion"] = SOURCES["qwen4_dflash_conversion"]
         freeze["engines"] = versions
@@ -1194,9 +1200,7 @@ def main_run(args):
             raise SystemExit("Qwen4 GGUF differs from the pinned Hugging Face revision")
         # A supplied or re-converted draft stands on its own: keep the
         # conversion record only for the exact file it produced.
-        draft = freeze["weights_sha256"].get(str(inv[QWEN4]["gguf_dflash"]))
-        conversion = SOURCES["qwen4_dflash_conversion"]["output_sha256"]
-        if not draft or draft["sha256"] != conversion:
+        if not converted_draft(freeze["weights_sha256"], inv[QWEN4]["gguf_dflash"]):
             versions["llama"].pop("qwen4_dflash_conversion", None)
         write_freeze(freeze_path, freeze)
         log(f"freeze written: {len(plan)} entries, ~{freeze['estimate_min']} min estimated")
@@ -1579,6 +1583,10 @@ def _self_check():
     assert c4["sar-ar"]["env"]["SARAGOSSA_RUST_MTP_DECODE"] == "0"
     assert c4["sar-mtp4"]["env"]["SARAGOSSA_RUST_MTP_MAX_DRAFT"] == "4"
     assert SPECIAL.sub("", "a<|im_end|>b<|image_pad|>c || x|y") == "abc || x|y"
+    sha = SOURCES["qwen4_dflash_conversion"]["output_sha256"]
+    assert converted_draft({"/d": {"sha256": sha}}, pathlib.Path("/d"))
+    assert not converted_draft({"/d": {"sha256": "0" * 64}}, pathlib.Path("/d"))
+    assert not converted_draft({}, pathlib.Path("/d"))
 
 
 if __name__ == "__main__":

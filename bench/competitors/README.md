@@ -357,7 +357,9 @@ and an incompatible MTP head.
   A missing or invalid draft fails preflight even if other rows can run.
   The draft is converted to BF16 at `6d44fea`. When the draft on disk has
   the recorded output hash, the freeze keeps the command in
-  `engines.llama.qwen4_dflash_conversion`; another draft stands on its own.
+  `engines.llama.qwen4_dflash_conversion`; another draft, or a subset
+  without `llama-dflash`, stands on its own. The dry-run freeze always
+  lists it.
   `DFLASH_TARGET` holds the Qwen4 `config.json` of target snapshot
   `c93e56b` and a `tokenizer-compat/` folder, since the oQ4e MLX export
   ships no Hugging Face tokenizer. `7b923e60a` fails: its converter breaks
