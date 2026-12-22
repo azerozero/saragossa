@@ -125,13 +125,16 @@ kernel void dn_pipelined(
     device float4* ssm [[buffer(5)]],
     device float4* y [[buffer(6)]],
     constant uint4& dims [[buffer(7)]],
-    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
     uint2 group [[threadgroup_position_in_grid]]
 ) {
     using namespace dn;
     const uint steps = dims.x, hk = dims.y, hv = dims.z;
     const uint head = group.y, kh = head / (hv / hk);
-    const uint row = tid / 8, lane = tid % 8;
+    // NOTE: Each eight-lane reduction must stay within one SIMD group.
+    const uint row = sg * 4 + simd_lane / 8, lane = simd_lane % 8;
+    const uint tid = sg * 32 + simd_lane;
     const uint v0 = head * 32 + group.x * 4; // float4 offset within V
     const uint key_stride = hk * 32, conv_stride = 2 * key_stride + hv * 32;
     const device float4* v = conv + 2 * key_stride + v0;
