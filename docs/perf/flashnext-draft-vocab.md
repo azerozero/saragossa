@@ -116,3 +116,24 @@ target prediction. The reported ratio is compact throughput divided by
 full throughput across the two runs per arm. The matrix uses one short
 prompt per domain and language. Longer contexts and repeated blocks are
 needed to make a deployment decision.
+
+### Measurements (22 Dec 2026, one ABBA block per case)
+
+Nine cases (code, prose and math in English, French and Chinese), 128
+generated tokens, oQ4e target. All runs matched AR and the masked
+oracle's cycle and accepted counts.
+
+| K | Mode | Median ratio | Range | Cases below 0.98 |
+| ---: | --- | ---: | --- | --- |
+| 64,000 | MTP d1 | 1.021 | 0.970–1.050 | prose-zh |
+| 64,000 | MTP d2 | 1.031 | 0.948–1.056 | code-fr, prose-zh |
+| 64,000 | DFlash adaptive | 1.092 | 0.944–1.126 | code-fr, math-zh |
+| 32,000 | MTP d1 | 1.010 | 0.958–1.047 | code-fr, prose-zh |
+| 32,000 | MTP d2 | 1.023 | 0.899–1.056 | code-fr, prose-zh |
+| 32,000 | DFlash adaptive | 1.046 | 0.889–1.123 | code-fr, code-zh, math-zh |
+
+64k beats 32k in every mode. The MTP draft head costs 0.74 ms per d1
+cycle and 1.43 ms per d2 cycle; the DFlash proposal costs 4.4 ms of a
+24–33 ms cycle. The flag stays opt-in: some domains lose more than 2%,
+where acceptance falls because the target picks tokens outside the
+subset.
