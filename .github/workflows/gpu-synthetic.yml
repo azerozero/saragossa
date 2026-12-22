@@ -132,6 +132,7 @@ jobs:
             metal_backend::tests::rows_exact_linear_block
             metal_backend::tests::rows_exact_linear_stages
             metal_backend::tests::dn_prefill::dn_pipelined_matches_current_scan
+            metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
             metal_backend::tests::rows_exact_moe_tail
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_declines_before_writing

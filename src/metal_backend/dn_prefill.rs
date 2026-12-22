@@ -85,3 +85,102 @@ impl MetalExecutor {
         Ok(())
     }
 }
+
+/// Only the first threadgroup for a head reads the old convolution window.
+/// Shorter chunks retain some old history and use the original state shift.
+pub(super) fn vector_prework(
+    rows: usize,
+    layout: LinearAttnBatchLayout,
+    z_offset: u64,
+    z_stride: usize,
+) -> bool {
+    rows >= 3
+        && layout.qkv_stride.is_multiple_of(4)
+        && z_offset.is_multiple_of(16)
+        && z_stride.is_multiple_of(4)
+}
+
+impl MetalExecutor {
+    pub(super) fn encode_dn_prework(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        inputs: [&BufferRef; 7],
+        outputs: [&BufferRef; 5],
+        rows: usize,
+        spec: LinearAttentionStepSpec,
+        layout: LinearAttnBatchLayout,
+    ) -> Result<()> {
+        let dims = [
+            checked_u32(spec.num_key_heads, "DeltaNet key heads")?,
+            checked_u32(spec.num_value_heads, "DeltaNet value heads")?,
+            checked_u32(rows, "DeltaNet rows")?,
+            0,
+        ];
+        let strides = [
+            checked_u32(layout.qkv_stride / 4, "DeltaNet QKV stride")?,
+            checked_u32(layout.gate_stride, "DeltaNet gate stride")?,
+        ];
+        encoder.set_compute_pipeline_state(self.dn_pipeline(
+            &self.dn_prework,
+            include_str!("dn_prework.metal"),
+            "dn_prework",
+            32,
+        )?);
+        for (i, input) in inputs.into_iter().chain(outputs).enumerate() {
+            let offset = match i {
+                1 => layout.beta_offset,
+                2 => layout.gate_offset,
+                _ => 0,
+            };
+            encoder.set_buffer(i as u64, Some(input), offset);
+        }
+        set_u32_bytes(encoder, 12, &dims, "dn_prework_dims")?;
+        set_u32_bytes(encoder, 13, &strides, "dn_prework_strides")?;
+        trace_dispatch_path("dn_prework", rows, spec.num_value_heads, 128);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(
+                2 * u64::from(dims[0]) + u64::from(dims[1]),
+                u64::from(dims[2]) - 2,
+                1,
+            ),
+            MTLSize::new(32, 1, 1),
+        );
+        post_dispatch_barrier(encoder);
+        Ok(())
+    }
+
+    pub(super) fn encode_dn_norm_gate(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        buffers: [&BufferRef; 4],
+        z_offset: u64,
+        z_stride: usize,
+        rows: usize,
+        spec: LinearAttentionStepSpec,
+    ) -> Result<()> {
+        let strides = [
+            checked_u32(spec.num_value_heads * 32, "DeltaNet Y stride")?,
+            checked_u32(z_stride / 4, "DeltaNet Z stride")?,
+        ];
+        encoder.set_compute_pipeline_state(self.dn_pipeline(
+            &self.dn_norm_gate,
+            include_str!("dn_prework.metal"),
+            "dn_norm_gate",
+            32,
+        )?);
+        for (i, buffer) in buffers.into_iter().enumerate() {
+            encoder.set_buffer(i as u64, Some(buffer), if i == 1 { z_offset } else { 0 });
+        }
+        set_u32_bytes(encoder, 4, &strides, "dn_norm_gate_strides")?;
+        set_f32_bytes(encoder, 5, &[spec.rms_eps], "dn_norm_gate_eps")?;
+        trace_dispatch_path("dn_norm_gate", rows, spec.num_value_heads, 128);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(spec.num_value_heads as u64, rows as u64, 1),
+            MTLSize::new(32, 1, 1),
+        );
+        post_dispatch_barrier(encoder);
+        Ok(())
+    }
+}

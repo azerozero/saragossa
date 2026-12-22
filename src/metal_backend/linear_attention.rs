@@ -3237,26 +3237,55 @@ impl MetalExecutor {
             // and gates; an encoder boundary cannot separate that arithmetic.
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "conv/norm/gates")?;
-            self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
-                encoder,
-                qkv_buffer,
-                beta_input,
-                gate_input,
-                &weights.conv_weight,
-                &state.conv,
-                &weights.a_log,
-                &weights.dt_bias,
-                &conv_out_rows,
-                &q_norm_rows,
-                &k_norm_rows,
-                &beta_rows,
-                &decay_rows,
-                rows,
-                spec,
-                layout,
-                false,
-                None,
-            )?;
+            let fast_dn = dn_prefill::eligible(spec, rows, captures.is_some(), state.ssm_bf16);
+            let prework = fast_dn
+                && crate::runtime_flags::qwen4_dn_prework()
+                && dn_prefill::vector_prework(rows, layout, z_offset, z_stride);
+            if prework {
+                self.encode_dn_prework(
+                    encoder,
+                    [
+                        qkv_buffer,
+                        beta_input,
+                        gate_input,
+                        &weights.conv_weight,
+                        &state.conv,
+                        &weights.a_log,
+                        &weights.dt_bias,
+                    ],
+                    [
+                        &conv_out_rows,
+                        &q_norm_rows,
+                        &k_norm_rows,
+                        &beta_rows,
+                        &decay_rows,
+                    ],
+                    rows,
+                    spec,
+                    layout,
+                )?;
+            } else {
+                self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
+                    encoder,
+                    qkv_buffer,
+                    beta_input,
+                    gate_input,
+                    &weights.conv_weight,
+                    &state.conv,
+                    &weights.a_log,
+                    &weights.dt_bias,
+                    &conv_out_rows,
+                    &q_norm_rows,
+                    &k_norm_rows,
+                    &beta_rows,
+                    &decay_rows,
+                    rows,
+                    spec,
+                    layout,
+                    false,
+                    None,
+                )?;
+            }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "scan/captures")?;
             // Delta: one dispatch per sequence that also writes the SSM captures
@@ -3276,7 +3305,6 @@ impl MetalExecutor {
                     "journaled linear-attn captures outside the fused scan ({capture_rows} captures, {rows} rows)"
                 )));
             }
-            let fast_dn = dn_prefill::eligible(spec, rows, captures.is_some(), state.ssm_bf16);
             if fused_seq && fast_dn && crate::runtime_flags::qwen4_dn_pipelined() {
                 self.encode_dn_pipelined(
                     encoder,
@@ -3345,30 +3373,43 @@ impl MetalExecutor {
                     }
                 }
             }
-            #[cfg(feature = "devtools")]
-            let encoder = at_encoder_stage(encoder, &mut stages, "state update")?;
-            self.encode_linear_attn_conv_state_shift(
-                encoder,
-                qkv_buffer,
-                layout.qkv_stride,
-                &state.conv,
-                &state.conv,
-                conv_dim,
-                rows,
-            )?;
+            if !prework {
+                #[cfg(feature = "devtools")]
+                let encoder = at_encoder_stage(encoder, &mut stages, "state update")?;
+                self.encode_linear_attn_conv_state_shift(
+                    encoder,
+                    qkv_buffer,
+                    layout.qkv_stride,
+                    &state.conv,
+                    &state.conv,
+                    conv_dim,
+                    rows,
+                )?;
+            }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "norm/gate")?;
-            self.encode_linear_attn_rms_gate_batch(
-                encoder,
-                &y_rows,
-                z_buffer,
-                z_offset,
-                z_stride,
-                &weights.norm_weight,
-                &gated_batch_buffer,
-                rows,
-                spec,
-            )?;
+            if prework {
+                self.encode_dn_norm_gate(
+                    encoder,
+                    [&y_rows, z_buffer, &weights.norm_weight, &gated_batch_buffer],
+                    z_offset,
+                    z_stride,
+                    rows,
+                    spec,
+                )?;
+            } else {
+                self.encode_linear_attn_rms_gate_batch(
+                    encoder,
+                    &y_rows,
+                    z_buffer,
+                    z_offset,
+                    z_stride,
+                    &weights.norm_weight,
+                    &gated_batch_buffer,
+                    rows,
+                    spec,
+                )?;
+            }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
             return self

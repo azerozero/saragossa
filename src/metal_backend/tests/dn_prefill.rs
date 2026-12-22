@@ -87,6 +87,9 @@ fn compare(label: &str, reference: &[f32], actual: &[f32], tolerance: f64) {
         "{label} changed={bits}/{} max_abs={peak:.4e} rel_l2={rel:.4e}",
         reference.len()
     );
+    if tolerance == 0.0 {
+        assert_eq!(bits, 0, "{label}");
+    }
     assert!(peak <= tolerance && rel <= tolerance, "{label}");
 }
 
@@ -181,6 +184,177 @@ fn dn_pipelined_matches_current_scan() -> Result<()> {
         if rows == 12 {
             assert_eq!(y[0], 0.0);
             assert_eq!(actual[0], -f32::EPSILON * f32::EPSILON);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dn_vector_prework_layout_cpu() {
+    use crate::metal_backend::dn_prefill::vector_prework;
+    let mut layout = LinearAttnBatchLayout::contiguous(spec());
+    assert!(!vector_prework(2, layout, 0, 512));
+    assert!(vector_prework(3, layout, 0, 512));
+    assert!(!vector_prework(12, layout, 4, 512));
+    assert!(!vector_prework(12, layout, 0, 513));
+    layout.qkv_stride += 1;
+    assert!(!vector_prework(12, layout, 0, 512));
+    crate::runtime_flags::with_qwen4_prefill_fast(false, || {
+        assert!(!crate::runtime_flags::qwen4_dn_prework());
+    });
+}
+
+#[test]
+#[ignore = "synthetic Metal DeltaNet convolution, state and norm-gate, no weights"]
+fn dn_prework_matches_current_rows() -> Result<()> {
+    let ex = MetalExecutor::new()?;
+    let s = spec();
+    let kd = s.num_key_heads * 128;
+    let vd = s.num_value_heads * 128;
+    let cd = 2 * kd + vd;
+    let vh = s.num_value_heads;
+    // Q/K and beta/decay have matching lengths. Each needs its own
+    // storage even though the fixture uses a common allocation label.
+    let upload = |len, seed, scale, bias| {
+        ex.buffer_from_slice(&samples(len, seed, scale, bias), "dn_prework_test")
+    };
+    let w = upload(4 * cd, 7, 0.6, 0.0)?;
+    let norm = upload(128, 11, 0.3, 1.0)?;
+    let log = upload(vh, 13, 0.5, -2.0)?;
+    let bias = upload(vh, 17, 0.5, -1.0)?;
+    let initial = samples(vd * 128, 19, 0.2, 0.0);
+    for (rows, packed) in [
+        (3, false),
+        (4, true),
+        (11, false),
+        (12, true),
+        (25, true),
+        (257, false),
+    ] {
+        let layout = LinearAttnBatchLayout {
+            qkv_stride: if packed { cd + vd } else { cd },
+            beta_offset: 0,
+            gate_offset: if packed { vh as u64 * 4 } else { 0 },
+            gate_stride: if packed { vh * 2 } else { vh },
+        };
+        let qkv = upload(rows * layout.qkv_stride, 23, 1.0, 0.0)?;
+        let z = if packed {
+            qkv.clone()
+        } else {
+            upload(rows * vd, 29, 4.0, 0.0)?
+        };
+        let z_offset = if packed { cd as u64 * 4 } else { 0 };
+        let z_stride = if packed { cd + vd } else { vd };
+        let b = upload(rows * layout.gate_stride, 31, 2.0, 0.0)?;
+        let a = if packed {
+            b.clone()
+        } else {
+            upload(rows * vh, 37, 2.0, 0.0)?
+        };
+        let run = |prework, pipelined| -> Result<_> {
+            let history = upload(3 * cd, 41, 1.0, 0.0)?;
+            let blank = |n| ex.buffer_from_slice(&vec![f32::NAN; n], "dn_intermediate");
+            let v = blank(rows * cd)?;
+            let q = blank(rows * kd)?;
+            let k = blank(rows * kd)?;
+            let beta = blank(rows * vh)?;
+            let decay = blank(rows * vh)?;
+            let prepared: [&BufferRef; 5] = [&v, &q, &k, &beta, &decay];
+            let cb = ex.queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            if prework {
+                ex.encode_dn_prework(
+                    guard.encoder(),
+                    [&qkv, &b, &a, &w, &history, &log, &bias],
+                    prepared,
+                    rows,
+                    s,
+                    layout,
+                )?;
+            } else {
+                ex.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
+                    guard.encoder(),
+                    &qkv,
+                    &b,
+                    &a,
+                    &w,
+                    &history,
+                    &log,
+                    &bias,
+                    &v,
+                    &q,
+                    &k,
+                    &beta,
+                    &decay,
+                    rows,
+                    s,
+                    layout,
+                    true,
+                    None,
+                )?;
+            }
+            guard.end();
+            commit_and_wait(cb)?;
+            let (y, state) = scan(&ex, prepared, &initial, rows, s, pipelined)?;
+            let y_buf = ex.buffer_from_slice(&y, "dn_norm_input")?;
+            let out = blank(rows * vd)?;
+            let cb = ex.queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            if prework {
+                ex.encode_dn_norm_gate(
+                    guard.encoder(),
+                    [&y_buf, &z, &norm, &out],
+                    z_offset,
+                    z_stride,
+                    rows,
+                    s,
+                )?;
+            } else {
+                ex.encode_linear_attn_rms_gate_batch(
+                    guard.encoder(),
+                    &y_buf,
+                    &z,
+                    z_offset,
+                    z_stride,
+                    &norm,
+                    &out,
+                    rows,
+                    s,
+                )?;
+            }
+            guard.end();
+            commit_and_wait(cb)?;
+            let values = read_f32_buffer(&v, rows * cd)?
+                .chunks_exact(cd)
+                .flat_map(|row| row[2 * kd..].iter().copied())
+                .collect::<Vec<_>>();
+            Ok([
+                ("history", read_f32_buffer(&history, 3 * cd)?),
+                ("q", read_f32_buffer(&q, rows * kd)?),
+                ("k", read_f32_buffer(&k, rows * kd)?),
+                ("v", values),
+                ("beta", read_f32_buffer(&beta, rows * vh)?),
+                ("decay", read_f32_buffer(&decay, rows * vh)?),
+                ("y", y),
+                ("state", state),
+                ("gated", read_f32_buffer(&out, rows * vd)?),
+            ])
+        };
+        let reference = run(false, false)?;
+        for pipelined in [false, true] {
+            for ((label, expected), (_, actual)) in reference.iter().zip(run(true, pipelined)?) {
+                let tolerance = match *label {
+                    "history" => 0.0,
+                    "gated" => 5e-5,
+                    _ => 1e-5,
+                };
+                compare(
+                    &format!("prework rows={rows} packed={packed} pipe={pipelined} {label}"),
+                    expected,
+                    &actual,
+                    tolerance,
+                );
+            }
         }
     }
     Ok(())

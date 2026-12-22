@@ -184,6 +184,14 @@ pub(crate) fn qwen4_dn_pipelined() -> bool {
         && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", false))
 }
 
+/// Vectorized convolution/L2/history and RMS/sigmoid for FAST row prefill.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_prework() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_prefill_fast()
+        && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", false))
+}
+
 /// Skip unused MTP outputs inside a prefill chunk. The last row still
 /// produces its residual. Set to 0 to evaluate the full layer on every row.
 #[cfg(gpu_metal)]

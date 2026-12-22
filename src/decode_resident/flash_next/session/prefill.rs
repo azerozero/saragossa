@@ -1178,7 +1178,7 @@ impl FlashNextSession {
                     {
                         #[cfg(feature = "devtools")]
                         let mut stages = encoders.stage_hook(Brick::DeltaNet);
-                        // The FAST scope also gates the optional DeltaNet scan.
+                        // The FAST scope also gates the optional DeltaNet scan and prework.
                         // Verification and replay keep their exact kernels.
                         with_fast_matmuls(fast, || {
                             self.executor
