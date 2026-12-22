@@ -157,6 +157,35 @@ degenerate greedy continuation. `SARAGOSSA_QWEN4_PREFILL_FAST=0` or
 `--profile exact` restores the exact path. Set it before the first row prefill. The measurements above cover
 `SARAGOSSA_QWEN4_PREFILL_COOP=1` alone.
 
+### Experimental compact routing
+
+Set `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1` with FAST and cooperative MoE enabled
+to try the Qwen4 35B u4/gs64 routed kernels. The switch defaults off.
+It applies to 256 experts, top-8, hidden width 2048 and expert width 512.
+Other shapes, chunks below 1024 rows, exact mode, verification and decode
+keep their existing kernels. A failed optional compilation also falls back.
+
+The GPU histogram gives each expert a contiguous range in the sorted output.
+Gate/up reads the router's bf16 token mirror through a row map and writes
+SwiGLU directly. Down writes sorted bf16 rows. The f32 weighted sum reads
+those rows in rank order through the inverse map. The additional bf16
+rounding in SwiGLU and down requires a fresh KL check before promotion.
+
+| Mean routes per expert in the current chunk | Gate/up BM × BK | Down BM × BK |
+|---|---|---|
+| Below 36 | 64 × 64 | 64 × 64 |
+| 36 to <48 | 64 × 64, tile on x | 64 × 64 |
+| 48 to <96 | 96 × 64, tile on x | 64 × 64 |
+| 96 to <120 | 128 × 128, tile on x | 64 × 64 |
+| 120 and above | 128 × 128, tile on x | 96 × 128, tile on x |
+
+Every tile has 64 columns, counting both projections for gate/up.
+BK64 double-buffers the weights. BK128 uses one tile and two barriers.
+At 2048 rows the mean is 64. Use 8192 as the row limit to exercise both
+BK128 projections at 4k and 32k. Compare equal limits in both arms of
+`qwen4_moe_seg_ttft_abba`. Run `profile_qwen4_row_prefill` separately
+with stage profiling enabled to check the dispatch count and per-block time.
+
 ## Default: dense QSA rows on the Steel kernel
 
 On by default; `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it. It is **not
