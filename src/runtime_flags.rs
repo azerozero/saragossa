@@ -176,6 +176,14 @@ pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R)
     with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
 }
 
+/// Eight-lane sequential DeltaNet scan. The reduction and FMA order are FAST-only.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_pipelined() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    qwen4_prefill_fast()
+        && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", false))
+}
+
 /// Skip unused MTP outputs inside a prefill chunk. The last row still
 /// produces its residual. Set to 0 to evaluate the full layer on every row.
 #[cfg(gpu_metal)]

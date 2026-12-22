@@ -1131,6 +1131,7 @@ impl MetalExecutor {
             linear_attn_gated_delta_tree_journal_dk128_tg4_f32,
             linear_attn_gated_delta_f32,
             linear_attn_gated_delta_dk128_tg4_f32,
+            dn_pipelined: OnceLock::new(),
             linear_attn_gated_delta_seq_dk128_tg4_f32,
             linear_attn_gated_delta_seq_capture_dk128_tg4_f32,
             linear_attn_gated_delta_replay_dk128_tg4_f32,

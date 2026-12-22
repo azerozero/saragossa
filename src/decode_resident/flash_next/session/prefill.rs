@@ -1178,8 +1178,8 @@ impl FlashNextSession {
                     {
                         #[cfg(feature = "devtools")]
                         let mut stages = encoders.stage_hook(Brick::DeltaNet);
-                        // Only the input and output projections select matmuls here.
-                        // The conv, scan and gates dispatch their own kernels.
+                        // The FAST scope also gates the optional DeltaNet scan.
+                        // Verification and replay keep their exact kernels.
                         with_fast_matmuls(fast, || {
                             self.executor
                                 .encode_linear_attn_resident_dense_buffers_rows(

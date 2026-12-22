@@ -3276,7 +3276,23 @@ impl MetalExecutor {
                     "journaled linear-attn captures outside the fused scan ({capture_rows} captures, {rows} rows)"
                 )));
             }
-            if fused_seq {
+            let fast_dn = dn_prefill::eligible(spec, rows, captures.is_some(), state.ssm_bf16);
+            if fused_seq && fast_dn && crate::runtime_flags::qwen4_dn_pipelined() {
+                self.encode_dn_pipelined(
+                    encoder,
+                    [
+                        &conv_out_rows,
+                        &q_norm_rows,
+                        &k_norm_rows,
+                        &beta_rows,
+                        &decay_rows,
+                    ],
+                    &state.ssm,
+                    &y_rows,
+                    rows,
+                    spec,
+                )?;
+            } else if fused_seq {
                 let ssm_captures: Vec<&BufferRef> = captures
                     .map(|c| {
                         let used = if journal { 2 } else { capture_rows };

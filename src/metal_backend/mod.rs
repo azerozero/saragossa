@@ -61,6 +61,7 @@ mod barriers;
 mod buffers;
 mod byte_helpers;
 mod core;
+mod dn_prefill;
 mod eligibility;
 #[cfg(any(test, feature = "devtools"))]
 mod encoder_stage;
@@ -371,6 +372,7 @@ pub struct MetalExecutor {
     linear_attn_gated_delta_tree_journal_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_f32: ComputePipelineState,
     linear_attn_gated_delta_dk128_tg4_f32: ComputePipelineState,
+    dn_pipelined: dn_prefill::LazyPipeline,
     linear_attn_gated_delta_seq_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_seq_capture_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_replay_dk128_tg4_f32: ComputePipelineState,
