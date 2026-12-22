@@ -63,7 +63,11 @@ pub(super) fn skipped_bf16(
                 protected[0]
             )));
         }
-        skipped.insert(option, protected);
+        // Explicit keeps affect reporting only, after validating the width pattern.
+        protected.retain(|name| !super::explicitly_kept_bf16(name, options));
+        if !protected.is_empty() {
+            skipped.insert(option, protected);
+        }
     }
     Ok(skipped)
 }

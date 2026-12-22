@@ -3,7 +3,8 @@
 //! Qwen4-MoE uses the MLX text layout (see `qwen4`). Its MoE routing
 //! weights and QSA indexer stay BF16 in both the trunk and the MTP head.
 //! Width patterns that also match quantizable tensors skip these weights.
-//! The plan and manifest list the skipped HF names under `skipped_bf16`.
+//! The plan, manifest and conversion report list the skipped HF names under
+//! `skipped_bf16`, excluding explicit `--keep-bf16` matches.
 //! A pattern that hits protected weights without a quantizable match fails.
 //!
 //! Other families follow the contract of MLX conversions (`mlx_lm.convert -q`): every rank-2 BF16
@@ -112,6 +113,9 @@ pub struct HfConvertReport {
     pub quantized: BTreeMap<usize, usize>,
     /// Tensors copied as is.
     pub copied: usize,
+    /// Width option to protected source names, before MLX renaming.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub skipped_bf16: BTreeMap<String, Vec<String>>,
     pub units_written: Vec<String>,
     pub units_resumed: Vec<String>,
     pub elapsed_s: f64,
@@ -195,12 +199,15 @@ fn is_router(name: &str) -> bool {
     name.ends_with(".mlp.gate.weight") || name.ends_with(".shared_expert_gate.weight")
 }
 
+fn explicitly_kept_bf16(name: &str, options: &HfConvertOptions) -> bool {
+    options
+        .keep_bf16
+        .iter()
+        .any(|pattern| name.contains(pattern))
+}
+
 fn keep_bf16(name: &str, options: &HfConvertOptions, qwen4: bool) -> bool {
-    (qwen4 && qwen4::keep_bf16(name))
-        || options
-            .keep_bf16
-            .iter()
-            .any(|pattern| name.contains(pattern))
+    (qwen4 && qwen4::keep_bf16(name)) || explicitly_kept_bf16(name, options)
 }
 
 /// Quantization width of a source tensor, `None` for a copy.
@@ -790,6 +797,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
     Ok(HfConvertReport {
         quantized,
         copied,
+        skipped_bf16,
         units_written: written,
         units_resumed: resumed,
         elapsed_s: started.elapsed().as_secs_f64(),

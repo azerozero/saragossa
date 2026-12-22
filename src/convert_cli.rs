@@ -144,7 +144,13 @@ pub(crate) fn run_hf(args: impl Iterator<Item = String>) -> CliResult<()> {
     if plan_only {
         println!("{}", serde_json::to_string_pretty(&plan_hf(&options)?)?);
     } else {
-        println!("{}", serde_json::to_string_pretty(&convert_hf(&options)?)?);
+        let report = convert_hf(&options)?;
+        for (option, names) in &report.skipped_bf16 {
+            let count = names.len();
+            let noun = if count == 1 { "tensor" } else { "tensors" };
+            eprintln!("{option}: {count} {noun} kept in BF16 by Qwen4 recipe");
+        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
     }
     Ok(())
 }

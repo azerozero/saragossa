@@ -202,6 +202,7 @@ fn plan_matches_u4_checkpoint_and_flash_next_opens_it() -> TestResult {
     assert_eq!(plan["affine_by_role"]["ngram"], 2);
     let report = convert_hf(&opts)?;
     assert_eq!(report.units_written, [FILE]);
+    assert!(serde_json::to_value(&report)?.get("skipped_bf16").is_none());
     assert_eq!(plan["shard_bytes"], fs::metadata(dst.join(FILE))?.len());
     let config = read_json(&dst.join("config.json"))?;
     let manifest = read_json(&dst.join("convert_manifest.json"))?;
@@ -305,7 +306,8 @@ fn keep_bf16_and_u8_overrides_use_mlx_names() -> TestResult {
     opts.keep_8bit.push("self_attn".into());
     opts.verify = true;
     let plan = serde_json::to_value(plan_hf(&opts)?)?;
-    convert_hf(&opts)?;
+    let report = serde_json::to_value(convert_hf(&opts)?)?;
+    assert_eq!(report["skipped_bf16"], plan["skipped_bf16"]);
     let config = read_json(&dst.join("config.json"))?;
     let quant = &config["quantization"];
     assert_eq!(config["quantization_config"], *quant);
@@ -408,6 +410,33 @@ fn plan_applies_broad_widths_across_shards_and_reports_bf16_skips() -> TestResul
             }
         }
     }
+    assert!(!dst.exists());
+    Ok(())
+}
+
+#[test]
+fn plan_omits_explicit_bf16_keeps_from_recipe_skips() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = src.path().join("out");
+    write_qwen4(src.path())?;
+    let mut opts = options(src.path(), &dst);
+    opts.bits_for.push(("self_attn".into(), 5));
+    opts.keep_8bit.push("mlp".into());
+    opts.keep_bf16 = vec![
+        "mtp.layers.0.self_attn.indexer".into(),
+        "mlp.gate".into(),
+        "shared_expert_gate".into(),
+    ];
+    let plan = serde_json::to_value(plan_hf(&opts)?)?;
+    assert_eq!(
+        plan["skipped_bf16"],
+        json!({"--bits-for self_attn=5": [
+            "model.language_model.layers.2.self_attn.indexer.index_qk_proj.weight"
+        ]})
+    );
+    opts.keep_bf16.push("indexer".into());
+    let plan = serde_json::to_value(plan_hf(&opts)?)?;
+    assert!(plan.get("skipped_bf16").is_none());
     assert!(!dst.exists());
     Ok(())
 }
