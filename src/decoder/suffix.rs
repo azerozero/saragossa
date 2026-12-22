@@ -53,7 +53,7 @@ impl SuffixTree {
     /// Conservative admission estimate for a session of at most `tokens`
     /// indexed positions. Each push adds at most MAX_DEPTH nodes and edges.
     /// Allow doubled node capacity and four buckets per edge during rehash.
-    #[cfg(gpu_metal)]
+    #[cfg(any(test, gpu_metal))]
     pub(crate) fn estimated_peak_bytes(tokens: usize) -> u64 {
         let bucket = size_of::<((usize, usize), usize)>() + 1;
         let per_node = 2 * size_of::<Node>() + 4 * bucket;

@@ -313,7 +313,7 @@ pub(crate) fn generate_speculative_streaming(
         h_prev = Some(row.residual);
     }
     let mut h = h_prev.ok_or_else(|| InferError::Config("empty prompt".to_string()))?;
-    #[cfg(all(test, feature = "devtools"))]
+    #[cfg(all(test, gpu_metal, feature = "devtools"))]
     if let Some(profile) = &mut session.draft_profile {
         profile.clear();
     }
@@ -573,7 +573,7 @@ impl SpecOptions<'_> {
                 };
                 #[cfg(not(test))]
                 let draft = step.argmax as usize;
-                #[cfg(all(test, feature = "devtools"))]
+                #[cfg(all(test, gpu_metal, feature = "devtools"))]
                 if step.compact_argmax && self.overrides.is_none() {
                     if let Some(head) = &session.draft_head {
                         head.used.set(true);

@@ -185,9 +185,9 @@ pub(crate) fn qwen4_prefill_profile() -> bool {
 }
 
 /// Opt-in non-exact projections and grouped routed experts in Flash-Next row prefill.
-#[cfg(gpu_metal)]
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_fast() -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, gpu_metal))]
     if let Some(enabled) = QWEN4_PREFILL_FAST_TEST_OVERRIDE.with(Cell::get) {
         return enabled;
     }

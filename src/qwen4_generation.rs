@@ -9,6 +9,8 @@ pub(crate) mod draft_vocab;
 pub(crate) mod prefix;
 #[cfg(any(test, gpu_metal))]
 pub(crate) mod suffix;
+#[cfg(all(test, not(gpu_metal)))]
+mod suffix_loop;
 
 /// Flash-Next checkpoints cover complete prefill chunks only.
 pub const PREFIX_CHUNK_ROWS: usize = 2048;
