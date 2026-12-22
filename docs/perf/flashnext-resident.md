@@ -322,6 +322,31 @@ This selects the target's DFlash HC captures without loading an MTP head or
 the drafter. Only argmax ids are read back, as in resident DFlash; proposal,
 accept/rollback and context append remain outside the verify timing.
 
+### Qwen4 suffix drafts (2026-12-22)
+
+At `a2aa58ea`, all four modes produced the same 128 greedy token IDs on
+each prompt. The trunk state matched AR and hybrid's MTP history matched
+MTP depth 1. After the identity runs, each pair ran one ABBA block
+(two samples per mode). Rates are mean decode tokens/s, including the
+first step and excluding prefill. Ratios use the unrounded means.
+
+| Prompt | Tokens | AR → suffix only | Suffix / AR | MTP d1 → hybrid | Hybrid / MTP |
+|---|---:|---:|---:|---:|---:|
+| Code edit | 512 | 88.2 → 227.2 | **2.58×** | 122.8 → 216.7 | **1.77×** |
+| Code edit | 4096 | 78.6 → 78.5 | 0.999× | 99.0 → 100.7 | 1.018× |
+| Prose | 512 | 88.8 → 88.5 | 0.997× | 94.8 → 94.3 | 0.995× |
+| Prose | 4096 | 78.5 → 75.7 | 0.964× | 82.9 → 82.1 | 0.991× |
+
+Suffix-only accepted 102 draft tokens on the short code edit. The original
+4096-token edit repeated little of the input, with just nine suffix cycles
+and ten accepted drafts. Thermal drift was visible on 4096-token prose,
+where AR fell from 80.9 to 76.1 tokens/s within the block.
+
+The [paired test](../../src/decode_resident/flash_next/tests/suffix.rs)
+now runs three ABBA blocks per pair and adds `code-edit-repeat`, a
+4096-token file rewrite. The table predates that case. See the
+[suffix settings](../design/configuration.md#qwen4-suffix-drafts).
+
 ### DFlash verification width
 
 For Qwen4 `run` and `serve` with `--speculation dflash`, or for
