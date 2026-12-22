@@ -19,7 +19,7 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File},
-    io::Write,
+    io::{self, Write},
     path::Path,
 };
 
@@ -94,6 +94,13 @@ fn schedule(o: &Options) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
+fn report(log: &mut File, line: &str) -> io::Result<()> {
+    // A terminal hangup must not prevent the next checkpoint or failure record.
+    writeln!(log, "{line}")?;
+    let _ = writeln!(io::stdout(), "{line}");
+    Ok(())
+}
+
 fn campaign(o: &Options, log: &mut File, resume: bool) -> Result<()> {
     process::check()?;
     progress::check_pause(o)?;
@@ -121,8 +128,7 @@ fn campaign(o: &Options, log: &mut File, resume: bool) -> Result<()> {
                     p.order()
                 ))
             );
-            println!("{label}");
-            writeln!(log, "{label}")?;
+            report(log, &label)?;
             progress.run(o, &job, i, log)?;
         }
         let completed = &progress.accepted[index];
@@ -147,14 +153,14 @@ fn campaign(o: &Options, log: &mut File, resume: bool) -> Result<()> {
                 block.mean_a_minus_b_ns / 1e6,
                 block.speedup
             );
-            println!("{line}");
-            writeln!(log, "{line}")?;
+            report(log, &line)?;
             cell.blocks.push(block);
             cell.takes.extend_from_slice(&completed.takes);
         }
         if !previous {
             progress.checkpoint(o)?;
             writeln!(log, "job-{i} passed")?;
+            process::check()?;
         }
     }
     process::check()?;
@@ -168,8 +174,7 @@ fn campaign(o: &Options, log: &mut File, resume: bool) -> Result<()> {
         );
         let result = format!("n={n} blocks={} speedup={:.5}x p_log={:.6} p_raw={:.6} p_margin({})={:.6} 95%={interval}",
             cell.blocks.len(), s.speedup, s.p_log, s.p_raw, o.margin, s.p_margin);
-        println!("{result}");
-        writeln!(log, "{result}")?;
+        report(log, &result)?;
         for (arm, dist) in [("A", &s.a), ("B", &s.b)] {
             let line = format!(
                 "  {arm} samples={} median={:.3} ms p95={:.3} ms SD={:.3} ms",
@@ -178,11 +183,11 @@ fn campaign(o: &Options, log: &mut File, resume: bool) -> Result<()> {
                 dist.p95_ns / 1e6,
                 dist.sd_ns / 1e6
             );
-            println!("{line}");
-            writeln!(log, "{line}")?;
+            report(log, &line)?;
         }
         summaries.insert(n, s);
     }
+    process::check()?;
     replace(
         &o.out,
         "results.json",
@@ -220,9 +225,9 @@ fn main() -> Result<()> {
         save(&options.out, "options.json", &options)?;
         options
     };
-    println!("campaign {}", o.out.display());
     let mut log = progress::open_log(&o, resume)?;
     process::install()?;
+    let _ = writeln!(io::stdout(), "campaign {}", o.out.display());
     if let Err(e) = campaign(&o, &mut log, resume) {
         writeln!(log, "failed: {e:#}")?;
         replace(

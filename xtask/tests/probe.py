@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 env = os.environ
 assert env["GPU_LOCK_HELD"] == "fake"
@@ -11,9 +12,14 @@ assert "CARGO_BUILD_JOBS" not in env
 assert "RETI_QWEN4_PREFILL_PROFILE" not in env
 assert "--ignored" in sys.argv and "--nocapture" in sys.argv and "--test-threads=1" in sys.argv
 test = sys.argv[sys.argv.index("--exact") + 1]
-print("test", test, "...")
+print("test", test, "...", flush=True)
+if Path("admit").exists():
+    print("XTASK_GATE_WAIT", flush=True)
+    time.sleep(1.25)
+    print("XTASK_GATE_DONE", flush=True)
 if Path("hang").exists():
-    import time
+    print("unfinished output", end="", flush=True)
+    print("probe diagnostic", file=sys.stderr, flush=True)
     Path("probe-pid").write_text(str(os.getpid()))
     time.sleep(120)
 if test.endswith("::profile_qwen4_row_prefill"):

@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::Write,
     os::fd::AsRawFd,
@@ -25,6 +26,8 @@ pub struct Progress {
     pub valid_jobs: usize,
     pub excluded_jobs: usize,
     pub exclusions: Vec<Exclusion>,
+    #[serde(default)]
+    retry_counts: BTreeMap<usize, usize>,
     pub accepted: Vec<Accepted>,
 }
 
@@ -94,7 +97,7 @@ pub fn check_pause(o: &Options) -> Result<()> {
 impl Progress {
     pub fn open(o: &Options, jobs: &[Job], resume: bool) -> Result<Self> {
         if resume {
-            let partial: Self = serde_json::from_reader(File::open(o.out.join(PARTIAL))?)?;
+            let mut partial: Self = serde_json::from_reader(File::open(o.out.join(PARTIAL))?)?;
             ensure!(
                 partial.options == serde_json::to_value(o)?,
                 "campaign options changed"
@@ -110,6 +113,14 @@ impl Progress {
                     && partial.excluded_jobs == partial.exclusions.len(),
                 "inconsistent partial counts"
             );
+            // Older checkpoints only have the veto log. The first veto
+            // belongs to the original attempt, subsequent ones cost a retry.
+            let next = partial.valid_jobs + 1;
+            let vetoes = partial.exclusions.iter().filter(|e| e.job == next).count();
+            if vetoes > 0 {
+                let used = partial.retry_counts.entry(next).or_insert(vetoes - 1);
+                ensure!(*used >= vetoes - 1, "inconsistent retry count");
+            }
             ensure!(
                 partial.artifact == runner::prepare(o)?,
                 "campaign artifact changed"
@@ -141,6 +152,7 @@ impl Progress {
             valid_jobs: 0,
             excluded_jobs: 0,
             exclusions: vec![],
+            retry_counts: BTreeMap::new(),
             accepted: vec![],
         };
         partial.checkpoint(o)?;
@@ -154,10 +166,15 @@ impl Progress {
     pub fn run(&mut self, o: &Options, job: &Job, index: usize, log: &mut File) -> Result<()> {
         let mut attempt = 0;
         let mut stem = format!("job-{index}");
-        let mut retries = RETRIES;
         loop {
             process::check()?;
             check_pause(o)?;
+            if let Some(used) = self.retry_counts.get_mut(&index) {
+                ensure!(*used < RETRIES, "job-{index} retry limit reached");
+                // Reserve the retry durably before requesting another ticket.
+                *used += 1;
+                self.checkpoint(o)?;
+            }
             while o.out.join(format!("{stem}.log")).exists() {
                 attempt += 1;
                 stem = format!("job-{index}-retry-{attempt}");
@@ -183,10 +200,9 @@ impl Progress {
                     );
                     self.exclusions.push(exclusion);
                     self.excluded_jobs += 1;
+                    self.retry_counts.entry(index).or_default();
                     self.checkpoint(o)?;
                     writeln!(log, "{reason}")?;
-                    ensure!(retries > 0, "{reason} (retry limit reached)");
-                    retries -= 1;
                 }
             }
         }

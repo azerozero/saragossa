@@ -8,7 +8,7 @@ pub const HELP: &str = "cargo xtask abba --test PATH --arm A=KEY=VALUE,... --arm
 cargo xtask profile [--test PATH] [--mode 1|2|both] [--len 4096,32768]
 cargo xtask oracle --test PATH [--test PATH ...] [--len 4096,32768]
 cargo xtask resume DIR/partial.json
-Common options: --timeout-secs 3600 --owner NAME --prio 15 --out NEW_DIR --bin LIBTEST --ids 'p{len}.ids' --env KEY=VALUE
+Common options: --timeout-secs 3600 --owner NAME --prio 15 --out NEW_DIR --bin LIBTEST --ids 'p{len}.ids' --env KEY=VALUE --allow-daemon NAME
 Use exact ignored library paths, SARAGOSSA_QWEN4EXP_DIR and --ids or SARAGOSSA_QWEN4_DIAG_IDS.
 Run outside gpulock. See docs/perf/methodology.md.";
 
@@ -46,6 +46,8 @@ pub struct Options {
     pub seed: u64,
     pub margin: f64,
     pub timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_daemons: Vec<String>,
 }
 
 fn flag(s: &str) -> Result<(String, String)> {
@@ -99,6 +101,7 @@ impl Options {
             seed: getrandom::u64()?,
             margin: 1.0,
             timeout_secs: 3600,
+            allow_daemons: vec![],
         };
         let mut explicit = Flags::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -111,7 +114,10 @@ impl Options {
                 "missing value for {key}"
             );
             ensure!(
-                matches!(key.as_str(), "--arm" | "--env" | "--test") || seen.insert(key.clone()),
+                matches!(
+                    key.as_str(),
+                    "--arm" | "--env" | "--test" | "--allow-daemon"
+                ) || seen.insert(key.clone()),
                 "duplicate {key}"
             );
             match key.as_str() {
@@ -125,6 +131,13 @@ impl Options {
                     options.tests.push(val);
                 }
                 "--timeout-secs" => options.timeout_secs = val.parse()?,
+                "--allow-daemon" => {
+                    ensure!(
+                        !val.contains(['/', '\n', '\r']) && !options.allow_daemons.contains(&val),
+                        "expected a unique daemon basename"
+                    );
+                    options.allow_daemons.push(val);
+                }
                 "--out" => options.out = val.into(),
                 "--bin" => options.binary = Some(PathBuf::from(val).canonicalize()?),
                 "--owner" => options.owner = val,
@@ -313,6 +326,8 @@ mod tests {
             valid.replace("=1 ", "=invalid "),
             format!("{valid} --prio 100"),
             format!("{valid} --timeout-secs 0"),
+            format!("{valid} --allow-daemon /opt/daemon"),
+            format!("{valid} --allow-daemon helper --allow-daemon helper"),
             format!("{valid} --margin NaN"),
             format!("{valid} --env {SCAN}=1"),
         ] {

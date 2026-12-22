@@ -106,7 +106,10 @@ fn output(cmd: &mut Command) -> Result<String> {
 
 fn build() -> Result<PathBuf> {
     let mut stdout = tempfile::tempfile()?;
-    let mut child = process::launch(
+    // The build runs in a background process group. Keep all three file
+    // descriptors off the terminal, including when TOSTOP is set.
+    let mut stderr = tempfile::tempfile()?;
+    let status = process::run(
         Command::new("nice")
             .current_dir(root())
             .args([
@@ -126,10 +129,16 @@ fn build() -> Result<PathBuf> {
                 "--no-run",
                 "--message-format=json-render-diagnostics",
             ])
+            .stdin(Stdio::null())
             .stdout(stdout.try_clone()?)
-            .stderr(Stdio::inherit()),
-    )?;
-    ensure!(process::wait(&mut child)?.success(), "release build failed");
+            .stderr(stderr.try_clone()?),
+        process::Group::Build,
+    );
+    stderr.rewind()?;
+    let diagnostics = io::copy(&mut stderr, &mut io::stderr());
+    let status = status?;
+    diagnostics?;
+    ensure!(status.success(), "release build failed");
     stdout.rewind()?;
     let mut text = String::new();
     stdout.read_to_string(&mut text)?;
@@ -239,8 +248,6 @@ fn libtest(binary: &Path, job: &Job, flags: &Flags, plan: Option<Plan>) -> Resul
     }
     let out =
         process::timed_output(&mut cmd, test, job.timeout_secs).context("execute library test")?;
-    io::stdout().write_all(&out.stdout)?;
-    io::stderr().write_all(&out.stderr)?;
     ensure!(out.status.success(), "{test} failed ({})", out.status);
     let stdout = String::from_utf8(out.stdout)?;
     let stderr = String::from_utf8(out.stderr)?;
@@ -499,12 +506,17 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
             cmd.env_remove(name);
         }
     }
-    cmd.env("XTASK_RECORD", &record).env("XTASK_OUT", &o.out);
-    let mut child = process::launch(&mut cmd)?;
-    let status = process::wait(&mut child)?;
+    cmd.env("XTASK_RECORD", &record)
+        .env("XTASK_OUT", &o.out)
+        .env(
+            "XTASK_ALLOW_DAEMONS",
+            serde_json::to_string(&o.allow_daemons)?,
+        );
+    let status = process::run(&mut cmd, process::Group::GpuLock)?;
     let text = fs::read_to_string(&log_path)?;
     if job.mode != 0 || !status.success() {
-        eprint!("{text}");
+        // The job log remains authoritative if SIGHUP closed the terminal.
+        let _ = io::stderr().write_all(text.as_bytes());
     }
     let sensors = text
         .lines()
