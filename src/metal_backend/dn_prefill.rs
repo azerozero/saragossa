@@ -2,27 +2,64 @@
 //! local to the requested experiment, including on machines without NAX.
 
 use super::*;
+use std::sync::Once;
 
 pub(super) type LazyPipeline = OnceLock<std::result::Result<ComputePipelineState, String>>;
 
-pub(super) fn eligible(
+pub(super) fn select(
+    [scan, prework]: [bool; 2],
     spec: LinearAttentionStepSpec,
     rows: usize,
     captures: bool,
     bf16_state: bool,
-) -> bool {
-    rows > 1
-        && !captures
-        && !bf16_state
-        && spec.l2_qk_sigmoid_gate
-        && spec.conv_kernel_dim == 4
-        && spec.key_head_dim == 128
-        && spec.value_head_dim == 128
-        && spec.num_key_heads > 0
-        && spec.num_value_heads > 0
-        && spec.num_value_heads.is_multiple_of(spec.num_key_heads)
-        && eligibility::fast_prefill_matmuls_active()
-        && !verify_strict_active()
+    fused_seq: bool,
+    aligned: bool,
+) -> [bool; 2] {
+    let scan = scan && rows >= 2;
+    let prework = prework && rows >= 3;
+    if (!scan && !prework)
+        || captures
+        || !spec.l2_qk_sigmoid_gate
+        || spec.conv_kernel_dim != 4
+        || spec.key_head_dim != 128
+        || spec.value_head_dim != 128
+        || spec.num_key_heads == 0
+        || spec.num_value_heads == 0
+        || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
+        || verify_strict_active()
+    {
+        return [false; 2];
+    }
+
+    static FAST: Once = Once::new();
+    static BF16: Once = Once::new();
+    static SEQ: Once = Once::new();
+    static LAYOUT: Once = Once::new();
+    if !crate::runtime_flags::qwen4_prefill_fast() || !eligibility::fast_prefill_matmuls_active() {
+        FAST.call_once(|| {
+            stderrln!("saragossa: DeltaNet prefill options ignored because FAST is off");
+        });
+        return [false; 2];
+    }
+    if bf16_state {
+        BF16.call_once(|| {
+            stderrln!("saragossa: DeltaNet prefill options ignored with bf16 SSM state");
+        });
+        return [false; 2];
+    }
+    if scan && !fused_seq {
+        SEQ.call_once(|| {
+            stderrln!(
+                "saragossa: DN_PIPELINED ignored because SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=0"
+            );
+        });
+    }
+    if prework && !aligned {
+        LAYOUT.call_once(|| {
+            stderrln!("saragossa: DN_PREWORK ignored because the projection layout is misaligned");
+        });
+    }
+    [scan && fused_seq, prework && aligned]
 }
 
 impl MetalExecutor {

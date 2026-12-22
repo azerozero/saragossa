@@ -21,10 +21,7 @@ fn qwen4_dn_abba() -> DiagResult {
     let ids = diag_ids()?;
     let (&last, prefix) = ids.split_last().ok_or("empty prompt")?;
     let rows = rows()?.min(prefix.len());
-    let candidate = [
-        runtime_flags::qwen4_dn_pipelined(),
-        runtime_flags::qwen4_dn_prework(),
-    ];
+    let candidate = runtime_flags::qwen4_dn_requested();
     assert!(runtime_flags::qwen4_prefill_fast() && candidate != [false; 2]);
     assert!(
         !runtime_flags::qwen4_prefill_profile() && !runtime_flags::trace_dispatch_path_enabled()
@@ -136,12 +133,11 @@ fn qwen4_dn_exact_control() -> DiagResult {
     let ids = diag_ids()?;
     let (&last, prefix) = ids.split_last().ok_or("empty prompt")?;
     let rows = rows()?.min(prefix.len());
-    runtime_flags::with_qwen4_prefill_fast(true, || {
-        assert!(
-            runtime_flags::qwen4_dn_pipelined() && runtime_flags::qwen4_dn_prework(),
-            "request both DeltaNet flags"
-        );
-    });
+    assert_eq!(
+        runtime_flags::qwen4_dn_requested(),
+        [true; 2],
+        "request both DeltaNet flags"
+    );
     runtime_flags::with_qwen4_prefill_fast(false, || -> DiagResult {
         let mut session = prefill_diag_session(&dir, ids.len())?;
         let mut run = |baseline| {

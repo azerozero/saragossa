@@ -16,7 +16,12 @@ fn spec() -> LinearAttentionStepSpec {
 
 #[test]
 fn dn_prefill_scope_cpu() {
-    use crate::metal_backend::dn_prefill::eligible;
+    use crate::metal_backend::dn_prefill::select;
+    let eligible = |s, rows, captures, bf16| {
+        crate::runtime_flags::with_qwen4_prefill_fast(true, || {
+            select([true; 2], s, rows, captures, bf16, true, true)[0]
+        })
+    };
     let s = spec();
     assert!(!eligible(s, 12, false, false));
     with_fast_matmuls(true, || {
@@ -46,8 +51,25 @@ fn dn_prefill_scope_cpu() {
         let _greedy = install_verify_greedy_scope(true);
         with_verify_strict_override(true, || assert!(!eligible(s, 12, false, false)));
     });
-    crate::runtime_flags::with_qwen4_prefill_fast(false, || {
-        assert!(!crate::runtime_flags::qwen4_dn_pipelined());
+}
+
+#[test]
+fn dn_prefill_selection_cpu() {
+    use crate::metal_backend::dn_prefill::select;
+    with_fast_matmuls(true, || {
+        let run =
+            |flags, rows, seq, aligned| select(flags, spec(), rows, false, false, seq, aligned);
+        crate::runtime_flags::with_qwen4_prefill_fast(false, || {
+            assert_eq!(run([true; 2], 3, true, true), [false; 2]);
+        });
+        crate::runtime_flags::with_qwen4_prefill_fast(true, || {
+            assert_eq!(run([false; 2], 3, true, true), [false; 2]);
+            assert_eq!(run([true; 2], 1, true, true), [false; 2]);
+            assert_eq!(run([true; 2], 2, true, false), [true, false]);
+            assert_eq!(run([true; 2], 3, true, true), [true; 2]);
+            assert_eq!(run([true; 2], 3, false, true), [false, true]);
+            assert_eq!(run([true; 2], 3, true, false), [true, false]);
+        });
     });
 }
 
@@ -204,9 +226,6 @@ fn dn_vector_prework_layout_cpu() {
     layout.gate_stride -= 1;
     layout.qkv_stride += 1;
     assert!(!vector_prework(12, layout, 0, 512));
-    crate::runtime_flags::with_qwen4_prefill_fast(false, || {
-        assert!(!crate::runtime_flags::qwen4_dn_prework());
-    });
 }
 
 #[test]

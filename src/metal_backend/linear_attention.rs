@@ -3237,10 +3237,19 @@ impl MetalExecutor {
             // and gates; an encoder boundary cannot separate that arithmetic.
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "conv/norm/gates")?;
-            let fast_dn = dn_prefill::eligible(spec, rows, captures.is_some(), state.ssm_bf16);
-            let prework = fast_dn
-                && crate::runtime_flags::qwen4_dn_prework()
-                && dn_prefill::vector_prework(rows, layout, z_offset, z_stride);
+            let capture_rows = captures.map_or(0, |c| c.len().min(rows.saturating_sub(1)));
+            let fused_seq = !state.ssm_bf16
+                && capture_rows <= Self::LINEAR_ATTN_SEQ_MAX_CAPTURES
+                && linear_rows_seq_delta_enabled();
+            let [pipelined, prework] = dn_prefill::select(
+                crate::runtime_flags::qwen4_dn_requested(),
+                spec,
+                rows,
+                captures.is_some(),
+                state.ssm_bf16,
+                fused_seq,
+                dn_prefill::vector_prework(rows, layout, z_offset, z_stride),
+            );
             if prework {
                 self.encode_dn_prework(
                     encoder,
@@ -3290,10 +3299,6 @@ impl MetalExecutor {
             let encoder = at_encoder_stage(encoder, &mut stages, "scan/captures")?;
             // Delta: one dispatch per sequence that also writes the SSM captures
             // (f32, at most 8 captures), otherwise the per-row loop with copies.
-            let capture_rows = captures.map_or(0, |c| c.len().min(rows.saturating_sub(1)));
-            let fused_seq = !state.ssm_bf16
-                && capture_rows <= Self::LINEAR_ATTN_SEQ_MAX_CAPTURES
-                && linear_rows_seq_delta_enabled();
             // Journal mode (decided at allocation): capture 0 = input state, capture 1
             // = journal; only the fused scan can write it, over at most
             // `LINEAR_ATTN_JOURNAL_ROWS` rows.
@@ -3305,7 +3310,7 @@ impl MetalExecutor {
                     "journaled linear-attn captures outside the fused scan ({capture_rows} captures, {rows} rows)"
                 )));
             }
-            if fused_seq && fast_dn && crate::runtime_flags::qwen4_dn_pipelined() {
+            if pipelined {
                 self.encode_dn_pipelined(
                     encoder,
                     [
