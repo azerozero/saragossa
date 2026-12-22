@@ -14,6 +14,14 @@ fn spec() -> LinearAttentionStepSpec {
     }
 }
 
+fn production_spec() -> LinearAttentionStepSpec {
+    LinearAttentionStepSpec {
+        num_key_heads: 16,
+        num_value_heads: 32,
+        ..spec()
+    }
+}
+
 #[test]
 fn dn_prefill_scope_cpu() {
     use crate::metal_backend::dn_prefill::select;
@@ -104,6 +112,24 @@ fn compare(label: &str, reference: &[f32], actual: &[f32], tolerance: f64) {
     assert!(peak <= tolerance && rel <= tolerance, "{label}");
 }
 
+const TAIL: usize = 16;
+
+fn output_buffer(ex: &MetalExecutor, len: usize) -> Result<Buffer> {
+    // NOTE: Equal-sized outputs need distinct storage even when the labels match.
+    ex.buffer_from_slice(&vec![f32::NAN; len + TAIL], "dn_output")
+}
+
+#[track_caller]
+fn read_output(buffer: &BufferRef, len: usize) -> Result<Vec<f32>> {
+    let mut out = read_f32_buffer(buffer, len + TAIL)?;
+    assert!(
+        out[len..].iter().all(|v| v.is_nan()),
+        "overrun after {len} floats"
+    );
+    out.truncate(len);
+    Ok(out)
+}
+
 fn scan(
     ex: &MetalExecutor,
     inputs: [&BufferRef; 5],
@@ -112,9 +138,10 @@ fn scan(
     s: LinearAttentionStepSpec,
     pipelined: bool,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-    let state = ex.upload_f32_buffer(seed, "dn_state")?;
+    let state = output_buffer(ex, seed.len())?;
+    write_f32_buffer(&state, seed)?;
     let len = rows * s.num_value_heads * 128;
-    let y = ex.upload_f32_buffer(&vec![f32::NAN; len + 16], "dn_y")?;
+    let y = output_buffer(ex, len)?;
     let cb = ex.queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
     if pipelined {
@@ -138,10 +165,7 @@ fn scan(
     }
     guard.end();
     commit_and_wait(cb)?;
-    let mut out = read_f32_buffer(&y, len + 16)?;
-    assert!(out[len..].iter().all(|v| v.is_nan()));
-    out.truncate(len);
-    Ok((out, read_f32_buffer(&state, seed.len())?))
+    Ok((read_output(&y, len)?, read_output(&state, seed.len())?))
 }
 
 #[test]
@@ -151,11 +175,7 @@ fn dn_pipelined_matches_current_scan() -> Result<()> {
     // Exercise every remainder, multiple complete tiles and production GQA.
     for rows in (2..=25).chain([127, 2048]) {
         let s = match rows {
-            25 => LinearAttentionStepSpec {
-                num_key_heads: 16,
-                num_value_heads: 32,
-                ..spec()
-            },
+            25 => production_spec(),
             13 => LinearAttentionStepSpec {
                 num_key_heads: 4,
                 ..spec()
@@ -221,13 +241,27 @@ fn dn_vector_prework_layout_cpu() {
 #[ignore = "synthetic Metal DeltaNet convolution, state and norm-gate, no weights"]
 fn dn_prework_matches_current_rows() -> Result<()> {
     let ex = MetalExecutor::new()?;
-    let s = spec();
+    let cases = [
+        (3, false),
+        (4, true),
+        (11, false),
+        (12, true),
+        (25, true),
+        (257, false),
+    ];
+    check_prework(&ex, spec(), &cases)?;
+    check_prework(&ex, production_spec(), &[(25, true)])
+}
+
+fn check_prework(
+    ex: &MetalExecutor,
+    s: LinearAttentionStepSpec,
+    cases: &[(usize, bool)],
+) -> Result<()> {
     let kd = s.num_key_heads * 128;
     let vd = s.num_value_heads * 128;
     let cd = 2 * kd + vd;
     let vh = s.num_value_heads;
-    // Q/K and beta/decay have matching lengths. Each needs its own
-    // storage even though the fixture uses a common allocation label.
     let upload = |len, seed, scale, bias| {
         ex.buffer_from_slice(&samples(len, seed, scale, bias), "dn_prework_test")
     };
@@ -236,14 +270,7 @@ fn dn_prework_matches_current_rows() -> Result<()> {
     let log = upload(vh, 13, 0.5, -2.0)?;
     let bias = upload(vh, 17, 0.5, -1.0)?;
     let initial = samples(vd * 128, 19, 0.2, 0.0);
-    for (rows, packed) in [
-        (3, false),
-        (4, true),
-        (11, false),
-        (12, true),
-        (25, true),
-        (257, false),
-    ] {
+    for &(rows, packed) in cases {
         let layout = LinearAttnBatchLayout {
             qkv_stride: if packed { cd + vd } else { cd },
             beta_offset: 0,
@@ -265,8 +292,9 @@ fn dn_prework_matches_current_rows() -> Result<()> {
             upload(rows * vh, 37, 2.0, 0.0)?
         };
         let run = |prework, pipelined| -> Result<_> {
-            let history = upload(3 * cd, 41, 1.0, 0.0)?;
-            let blank = |n| ex.buffer_from_slice(&vec![f32::NAN; n], "dn_intermediate");
+            let blank = |n| output_buffer(ex, n);
+            let history = blank(3 * cd)?;
+            write_f32_buffer(&history, &samples(3 * cd, 41, 1.0, 0.0))?;
             let v = blank(rows * cd)?;
             let q = blank(rows * kd)?;
             let k = blank(rows * kd)?;
@@ -308,7 +336,7 @@ fn dn_prework_matches_current_rows() -> Result<()> {
             }
             guard.end();
             commit_and_wait(cb)?;
-            let (y, state) = scan(&ex, prepared, &initial, rows, s, pipelined)?;
+            let (y, state) = scan(ex, prepared, &initial, rows, s, pipelined)?;
             let y_buf = ex.buffer_from_slice(&y, "dn_norm_input")?;
             let out = blank(rows * vd)?;
             let cb = ex.queue.new_command_buffer();
@@ -337,20 +365,20 @@ fn dn_prework_matches_current_rows() -> Result<()> {
             }
             guard.end();
             commit_and_wait(cb)?;
-            let values = read_f32_buffer(&v, rows * cd)?
+            let values = read_output(&v, rows * cd)?
                 .chunks_exact(cd)
                 .flat_map(|row| row[2 * kd..].iter().copied())
                 .collect::<Vec<_>>();
             Ok([
-                ("history", read_f32_buffer(&history, 3 * cd)?),
-                ("q", read_f32_buffer(&q, rows * kd)?),
-                ("k", read_f32_buffer(&k, rows * kd)?),
+                ("history", read_output(&history, 3 * cd)?),
+                ("q", read_output(&q, rows * kd)?),
+                ("k", read_output(&k, rows * kd)?),
                 ("v", values),
-                ("beta", read_f32_buffer(&beta, rows * vh)?),
-                ("decay", read_f32_buffer(&decay, rows * vh)?),
+                ("beta", read_output(&beta, rows * vh)?),
+                ("decay", read_output(&decay, rows * vh)?),
                 ("y", y),
                 ("state", state),
-                ("gated", read_f32_buffer(&out, rows * vd)?),
+                ("gated", read_output(&out, rows * vd)?),
             ])
         };
         let reference = run(false, false)?;
@@ -362,7 +390,9 @@ fn dn_prework_matches_current_rows() -> Result<()> {
                     _ => 1e-5,
                 };
                 compare(
-                    &format!("prework rows={rows} packed={packed} pipe={pipelined} {label}"),
+                    &format!(
+                        "prework hv={vh} rows={rows} packed={packed} pipe={pipelined} {label}"
+                    ),
                     expected,
                     &actual,
                     tolerance,
