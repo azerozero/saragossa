@@ -86,18 +86,18 @@ impl MetalExecutor {
     }
 }
 
-/// Only the first threadgroup for a head reads the old convolution window.
-/// Shorter chunks retain some old history and use the original state shift.
+// NOTE: Shorter chunks retain some old history and use the original state shift.
+fn prework_supported(rows: usize, layout: LinearAttnBatchLayout) -> bool {
+    rows >= 3 && layout.qkv_stride.is_multiple_of(4) && layout.gate_stride.is_multiple_of(4)
+}
+
 pub(super) fn vector_prework(
     rows: usize,
     layout: LinearAttnBatchLayout,
     z_offset: u64,
     z_stride: usize,
 ) -> bool {
-    rows >= 3
-        && layout.qkv_stride.is_multiple_of(4)
-        && z_offset.is_multiple_of(16)
-        && z_stride.is_multiple_of(4)
+    prework_supported(rows, layout) && z_offset.is_multiple_of(16) && z_stride.is_multiple_of(4)
 }
 
 impl MetalExecutor {
@@ -110,6 +110,12 @@ impl MetalExecutor {
         spec: LinearAttentionStepSpec,
         layout: LinearAttnBatchLayout,
     ) -> Result<()> {
+        if !prework_supported(rows, layout) {
+            return Err(InferError::Dimension(format!(
+                "DeltaNet prework needs at least 3 rows and strides divisible by 4, got {rows} rows, QKV {}, gate {}",
+                layout.qkv_stride, layout.gate_stride
+            )));
+        }
         let dims = [
             checked_u32(spec.num_key_heads, "DeltaNet key heads")?,
             checked_u32(spec.num_value_heads, "DeltaNet value heads")?,

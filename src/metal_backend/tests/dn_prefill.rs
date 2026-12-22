@@ -193,10 +193,15 @@ fn dn_pipelined_matches_current_scan() -> Result<()> {
 fn dn_vector_prework_layout_cpu() {
     use crate::metal_backend::dn_prefill::vector_prework;
     let mut layout = LinearAttnBatchLayout::contiguous(spec());
-    assert!(!vector_prework(2, layout, 0, 512));
+    for rows in 0..3 {
+        assert!(!vector_prework(rows, layout, 0, 512));
+    }
     assert!(vector_prework(3, layout, 0, 512));
     assert!(!vector_prework(12, layout, 4, 512));
     assert!(!vector_prework(12, layout, 0, 513));
+    layout.gate_stride += 1;
+    assert!(!vector_prework(12, layout, 0, 512));
+    layout.gate_stride -= 1;
     layout.qkv_stride += 1;
     assert!(!vector_prework(12, layout, 0, 512));
     crate::runtime_flags::with_qwen4_prefill_fast(false, || {
