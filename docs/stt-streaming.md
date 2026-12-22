@@ -90,8 +90,15 @@ blocking and simple, like reti's HTTP client.
   default).
 - `X-Saragossa-STT-Final: true`: last chunk, closes the session.
 
+An intermediate response separates stable words from the current hypothesis.
+
 ```json
 {"session":"stt-34e67041a38c637eb1f820f2eb9b4590","final":false,"committed":"Le romantisme présentait","partial":"un important","audio_seconds":2.5}
+```
+
+The final response includes the full transcript in `text` and closes the session.
+
+```json
 {"session":"stt-34e67041a38c637eb1f820f2eb9b4590","final":true,"committed":"…","partial":"","text":"…","audio_seconds":9.4}
 ```
 

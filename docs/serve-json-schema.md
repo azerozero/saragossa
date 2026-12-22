@@ -4,7 +4,7 @@
 
 ```json
 {
-  "model": "local-model",
+  "model": "chat",
   "messages": [{"role": "user", "content": "Give a greeting for Paris."}],
   "temperature": 0.8,
   "response_format": {

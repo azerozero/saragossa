@@ -3,7 +3,7 @@
 Persistence is off by default. To choose the storage location explicitly, run
 
 ```sh
-saragossa serve --model qwen="$MODEL" \
+saragossa serve --model chat="$MODEL" \
   --prefix-cache-ssd-dir "$CACHE" --prefix-cache-ssd-gib 32 \
   --prefix-cache-ssd-priority-tokens 4096
 ```
@@ -40,7 +40,7 @@ For several sessions belonging to **one tenant**, give the server a stable
 namespace. For example, start two engines with
 
 ```sh
-saragossa serve --model qwen="$MODEL" --engines 2 \
+saragossa serve --model chat="$MODEL" --engines 2 \
   --set serve.prefix_ssd=true --prefix-cache-ssd-share project-a
 ```
 
@@ -314,7 +314,7 @@ transport or chat template, with a repeated synthetic prompt. To measure
 the transport as well, start the server with the options above, then:
 
 ```sh
-saragossa bench-serve --model qwen --requests 1 --concurrency 1 \
+saragossa bench-serve --model chat --requests 1 --concurrency 1 \
   --prompt-tokens 32768 --max-tokens 32 --timeout-secs 1800
 ```
 
