@@ -54,16 +54,19 @@ only for a known matching prebuilt libtest executable. All invocations use
 successfully with exactly one pass. Each libtest child gets 3600 seconds by
 default. Set `--timeout-secs N` to change it. The timer pauses between
 `XTASK_GATE_WAIT` and `XTASK_GATE_DONE` during each in-process admission
-and closing check. Setup and requests share the remaining time. A stalled
-gate has a separate 1830-second ceiling to allow for the load timeout and
-one last sensor sweep. A libtest timeout, missing test, explicit skip,
-failed assertion or inconsistent timing record stops the run.
+and closing check. The worker accepts only complete lines with the gate
+prefix it chose for that child. The first wait starts a fixed 1830-second
+deadline, allowing for admission and one final sensor sweep. Repeated wait
+markers leave that deadline unchanged. Setup and requests share the remaining
+test time. A libtest timeout, missing test, explicit skip, failed assertion
+or inconsistent timing record stops the run.
 
 The parent forwards SIGHUP, SIGINT and SIGTERM through gpulock to the
 worker group and records the interruption in `failure.json`. During a build,
 the parent signals the build group directly and escalates to SIGKILL after
-five seconds if the build is still running. Build diagnostics appear when
-the build exits. If a worker has already exited successfully, the parent
+five seconds if the build is still running. The parent forwards diagnostics
+when the build exits. A failed write to stderr leaves the build status
+unchanged. If a worker has already exited successfully, the parent
 validates and checkpoints the completed job before stopping.
 
 ### Check the kernels
@@ -181,20 +184,24 @@ The gate samples competitors once a second during the slot and again at
 the end. It records the peak and vetoes a block if any competitor exceeds
 50% CPU. Short bursts between samples can escape detection. All CPU samples
 exclude the probe and its descendants. During measurement and at the end,
-the gate also discounts work the probe can cause in `kernel_task`,
-`MTLCompilerService` and `WindowServer`. For direct children of launchd
-(PPID 1), it ignores `AGXCompilerService`, `com.apple.AGXCompilerService`,
+the gate discounts `kernel_task` only at PID 0. For direct children of
+launchd (PPID 1), it ignores `MTLCompilerService`, `WindowServer`,
+`AGXCompilerService`, `com.apple.AGXCompilerService`,
 `com.apple.MTLCompilerService`, `powerd` and `thermalmonitord`. Use repeatable
 `--allow-daemon NAME` to add exact executable basenames for launchd services.
 The campaign saves these names in `options.json` and reuses them on resume.
 Rest and start checks still count system work.
 
-A sensor timeout, malformed output, non-finite value or missing required
-reading emits a retryable `XTASK_VETO` with reason `sensor_error`. A five-minute
-cooldown timeout, a 30-minute load timeout or throttling also vetoes the
-block. Ordinary heat rise remains visible. Keep stricter machine limits in
-force. A `PAUSE` file in the campaign or its parent stops admission. Never
-force the lock.
+At `rest` and `start`, the gate polls again after five seconds if a sensor
+fails, mains power drops, low-power mode is on, thermal pressure rises or
+the machine throttles. These checks share the 1800-second load deadline.
+The five-minute cooldown limit still applies above 50 °C. Only a reading
+that passes every check can admit a request. Sensor timeouts, missing
+`macmon`, malformed output and missing or non-finite readings all count as
+`sensor_error`. At `end`, a failed check vetoes the block immediately.
+Ordinary heat rise remains visible. Keep stricter machine limits in force.
+A `PAUSE` file in the campaign or its parent stops admission. Never force
+the lock.
 
 Archive the following files together and keep local paths private.
 
@@ -213,20 +220,25 @@ Archive the following files together and keep local paths private.
 - `partial.json` is replaced atomically after every accepted job and every
   gate veto. Each veto increments `excluded_jobs` and adds an entry to
   `exclusions` with the job, log, reason, phase, sensors and affected slot
-  when known. A veto discards the entire block. The runner takes a new
-  ticket and repeats admission and all warmups in the original order.
-  Each job gets at most two retries across the entire campaign, including
-  resumes. The runner saves each reservation in `retry_counts` by job number
-  before requesting the next ticket. An interrupted retry consumes that
-  reservation. Once both retries are spent, resuming cannot issue another
-  ticket for that job.
+  when known. A veto discards the entire block. If admission expires at
+  `rest` or `start`, the campaign stops. Fix the condition and resume.
+  Admission vetoes leave the measurement retry budget intact, including
+  when admission fails on a reserved retry.
+- Only an in-slot or closing veto triggers automatic replay. The runner
+  takes a new ticket and repeats admission and all warmups in the original
+  order. Each job gets at most two such retries across the entire campaign,
+  including resumes. The runner saves each reservation in `retry_counts`
+  before requesting a ticket. An interrupted retry consumes its reservation.
+  Once both retries are spent, resuming cannot issue another ticket for that job.
 - `campaign.log` records progress. A completed campaign has `results.json`.
   A stopped campaign has `failure.json` when the parent can write it.
-  Keep all logs, including `job-N-retry-K.log`. After recovery, resume from
-  the original working directory with `cargo xtask resume DIR/partial.json`.
-  The runner checks the frozen schedule, prompt hashes, artifact and prior
-  job records, then starts at the first unaccepted job. Never combine
-  partial blocks across attempts.
+  Keep all logs. `job-N-resume-K.log` preserves additional attempts outside
+  the retry budget. Resume refuses a checkpoint if any job has more
+  `job-N-retry-K.log` files than recorded reservations. After recovery,
+  run `cargo xtask resume DIR/partial.json` from the original working
+  directory. The runner checks the frozen schedule, prompt hashes, artifact
+  and prior job records, then starts at the first unaccepted job. Never
+  combine partial blocks across attempts.
 
 ## Score whole blocks
 
