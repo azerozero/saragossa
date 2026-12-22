@@ -65,6 +65,14 @@ fn check_kv(
     for (label, batched, replay) in [("K", batch_k, single_k), ("V", batch_v, single_v)] {
         let actual = read_u32_buffer(batched, end * kv_dim)?;
         let expected = read_u32_buffer(replay, end * kv_dim)?;
+        // Both paths could agree on an unwritten row.
+        for (row, values) in actual.chunks_exact(kv_dim).enumerate() {
+            assert!(
+                values.iter().any(|&bits| f32::from_bits(bits).abs() > 0.0),
+                "{label}[{row}] is all zero after {end} tokens, hidden={}",
+                dims.hidden
+            );
+        }
         for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(
                 a,
