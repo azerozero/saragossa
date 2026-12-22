@@ -51,11 +51,20 @@ plus `metal,devtools` and `--no-run`.
 The runner resolves the executable from Cargo's JSON output. Use `--bin PATH`
 only for a known matching prebuilt libtest executable. All invocations use
 `--ignored --exact --nocapture --test-threads=1`. Every test must exit
-successfully with exactly one pass. The default timeout is 3600 seconds
-per libtest child, including admission inside that process. Set
-`--timeout-secs N` to change it. A timeout, missing test, explicit skip, failed
-assertion or inconsistent timing record stops the run. SIGINT and SIGTERM
-propagate through gpulock to the worker group. The parent records the failure.
+successfully with exactly one pass. Each libtest child gets 3600 seconds by
+default. Set `--timeout-secs N` to change it. The timer pauses between
+`XTASK_GATE_WAIT` and `XTASK_GATE_DONE` during each in-process admission
+and closing check. Setup and requests share the remaining time. A stalled
+gate has a separate 1830-second ceiling to allow for the load timeout and
+one last sensor sweep. A libtest timeout, missing test, explicit skip,
+failed assertion or inconsistent timing record stops the run.
+
+The parent forwards SIGHUP, SIGINT and SIGTERM through gpulock to the
+worker group and records the interruption in `failure.json`. During a build,
+the parent signals the build group directly and escalates to SIGKILL after
+five seconds if the build is still running. Build diagnostics appear when
+the build exits. If a worker has already exited successfully, the parent
+validates and checkpoints the completed job before stopping.
 
 ### Check the kernels
 
@@ -164,15 +173,28 @@ times or by scaling a profiled run into a clean TTFT.
 It checks AC power, low-power mode, thermal pressure, throttling, GPU
 temperature at most 50 °C, one-minute load below 2 and busiest process at
 most 50% CPU. It reads numeric load directly through `os.getloadavg()`.
-It checks again before each warm or scored request. The gate samples other
-processes once a second during the slot and again at the end, excluding the
-test process and its descendants. It records the peak and vetoes a slot if
-any sample exceeds 50% CPU or the closing one-minute load reaches 2.
-Short bursts between samples can escape detection. Unknown required
-readings, a five-minute cooldown timeout, a 30-minute load timeout or
-throttling veto the block. Ordinary heat rise remains visible. Keep stricter
-machine limits in force. A `PAUSE` file in the campaign or its parent stops
-admission. Never force the lock.
+It checks again before each warm or scored request. The closing snapshot
+records load without applying the threshold because the probe itself
+contributes to the one-minute average.
+
+The gate samples competitors once a second during the slot and again at
+the end. It records the peak and vetoes a block if any competitor exceeds
+50% CPU. Short bursts between samples can escape detection. All CPU samples
+exclude the probe and its descendants. During measurement and at the end,
+the gate also discounts work the probe can cause in `kernel_task`,
+`MTLCompilerService` and `WindowServer`. For direct children of launchd
+(PPID 1), it ignores `AGXCompilerService`, `com.apple.AGXCompilerService`,
+`com.apple.MTLCompilerService`, `powerd` and `thermalmonitord`. Use repeatable
+`--allow-daemon NAME` to add exact executable basenames for launchd services.
+The campaign saves these names in `options.json` and reuses them on resume.
+Rest and start checks still count system work.
+
+A sensor timeout, malformed output, non-finite value or missing required
+reading emits a retryable `XTASK_VETO` with reason `sensor_error`. A five-minute
+cooldown timeout, a 30-minute load timeout or throttling also vetoes the
+block. Ordinary heat rise remains visible. Keep stricter machine limits in
+force. A `PAUSE` file in the campaign or its parent stops admission. Never
+force the lock.
 
 Archive the following files together and keep local paths private.
 
@@ -181,7 +203,8 @@ Archive the following files together and keep local paths private.
   device and checkpoint digest. Checkpoint hashing reads top-level JSON,
   binary and safetensors files at launch and on resume. The worker rechecks
   sizes and modification times for each block.
-- Each `job-N.log` preserves test output, sensor readings and diagnostics.
+- Each `job-N.log` receives stdout and stderr as the child writes them, so
+  diagnostics already emitted survive a timeout. It also records sensor readings.
   On macOS, `/usr/bin/time -l` adds process peak footprint and RSS.
   A successful `job-N.json` records the artifact and raw observations.
   Each probe invocation emits one `SARAGOSSA_ABBA_V1` line with all its
@@ -192,7 +215,11 @@ Archive the following files together and keep local paths private.
   `exclusions` with the job, log, reason, phase, sensors and affected slot
   when known. A veto discards the entire block. The runner takes a new
   ticket and repeats admission and all warmups in the original order.
-  Each job gets at most two automatic retries per invocation.
+  Each job gets at most two retries across the entire campaign, including
+  resumes. The runner saves each reservation in `retry_counts` by job number
+  before requesting the next ticket. An interrupted retry consumes that
+  reservation. Once both retries are spent, resuming cannot issue another
+  ticket for that job.
 - `campaign.log` records progress. A completed campaign has `results.json`.
   A stopped campaign has `failure.json` when the parent can write it.
   Keep all logs, including `job-N-retry-K.log`. After recovery, resume from
