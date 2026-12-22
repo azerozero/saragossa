@@ -14,19 +14,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench/competitors"
 import sensors  # noqa: E402
 
 
-def busiest():
+PROBE_SERVICES = {"kernel_task", "MTLCompilerService", "WindowServer"}
+LAUNCHD_SERVICES = {"AGXCompilerService", "com.apple.AGXCompilerService",
+                    "com.apple.MTLCompilerService", "powerd", "thermalmonitord"}
+SENSOR_ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError,
+                 LookupError, AttributeError, OverflowError)
+
+
+def busiest(*, competitors_only=False):
     # The caller is the measured libtest (or its worker for block gates).
     # Resolve ancestry after reading the whole table, independent of ps order.
-    raw = subprocess.check_output(["ps", "-A", "-o", "pid=,ppid=,%cpu="], text=True, timeout=5)
+    raw = subprocess.check_output(["ps", "-A", "-ww", "-o", "pid=,ppid=,%cpu=,comm="],
+                                  text=True, timeout=5)
+    daemons = LAUNCHD_SERVICES.union(json.loads(os.environ.get("XTASK_ALLOW_DAEMONS", "[]")))
     children = {}
     loads = {}
     for line in raw.splitlines():
-        pid, parent, percent = line.split()
-        children.setdefault(int(parent), []).append(int(pid))
+        pid, parent, percent, command = line.split(maxsplit=3)
+        pid, parent = int(pid), int(parent)
+        children.setdefault(parent, []).append(pid)
         value = float(percent.replace(",", "."))
         if not math.isfinite(value) or value < 0:
             raise ValueError("invalid CPU reading")
-        loads[int(pid)] = value
+        name = os.path.basename(command)
+        if competitors_only and (name in PROBE_SERVICES or (parent == 1 and name in daemons)):
+            continue
+        loads[pid] = value
     exclude = [os.getppid(), os.getpid()]
     while exclude:
         pid = exclude.pop()
@@ -35,14 +48,19 @@ def busiest():
     return max(loads.values())  # An empty process list is a failed sensor.
 
 
-def snapshot():
+def invalid_number(value):
+    raise ValueError(f"invalid sensor number: {value}")
+
+
+def snapshot(phase):
     power = sensors.power_state()
     sample = json.loads(subprocess.check_output(
-        ["macmon", "pipe", "-s", "1", "-i", "200"], text=True, timeout=5))
+        ["macmon", "pipe", "-s", "1", "-i", "200"], text=True, timeout=5),
+        parse_constant=invalid_number)
     soc = sensors.decode(sample)
     thermal = sensors.thermal(SimpleNamespace(latest=lambda: (None, soc)))
     return dict(time_ns=time.time_ns(), on_ac=power["on_ac"], low_power=power["low_power"],
-                power_errors=power["errors"], **thermal, busiest_cpu=busiest(),
+                power_errors=power["errors"], **thermal, busiest_cpu=busiest(competitors_only=phase == "end"),
                 load1=os.getloadavg()[0])
 
 
@@ -63,23 +81,26 @@ def admit(phase, peak=0):
     while True:
         if pause.exists() or pause.parent.parent.joinpath("PAUSE").exists():
             raise SystemExit("campaign paused")
-        state = snapshot()
-        if phase == "end":
-            state["peak_competitor_cpu"] = max(peak, state["busiest_cpu"])
-        print("\nXTASK_SENSOR", json.dumps(dict(phase=phase, **state), allow_nan=False), flush=True)
-        if state["power_errors"] or state["on_ac"] is not True or state["low_power"] is not False:
+        try:
+            state = snapshot(phase)
+            if phase == "end":
+                state["peak_competitor_cpu"] = max(peak, state["busiest_cpu"])
+            record = json.dumps(dict(phase=phase, **state), allow_nan=False)
+        except SENSOR_ERRORS:
+            veto(phase, "sensor_error")
+        print("\nXTASK_SENSOR", record, flush=True)
+        if (state["power_errors"] or state["on_ac"] is None or state["low_power"] is None
+                or state.get("error") or not state["raw"] or state["pressure"] is None
+                or state["gpu_temp_c"] is None or state["load1"] < 0):
+            veto(phase, "sensor_error")
+        if state["on_ac"] is not True or state["low_power"] is not False:
             veto(phase, "AC power or low-power mode check failed")
-        if (state.get("error") or not state["raw"] or state["pressure"] is None
-                or state["gpu_temp_c"] is None or not 0 <= state["load1"] < math.inf):
-            veto(phase, "required sensor unavailable")
         if state["throttled"] or state["pressure"] != 0:
             veto(phase, "thermal pressure or throttling")
         if phase == "end":
             if state["peak_competitor_cpu"] > 50:
                 veto(phase, "competitor exceeded 50% CPU")
-            if state["load1"] >= 2:
-                veto(phase, "one-minute load reached 2")
-            return  # Keep normal temperature rise in the record.
+            return  # The measured tree contributes to load1 and ordinary heat rise.
         now = time.monotonic()
         if now - start >= 1800:
             veto(phase, "load gate timeout")
@@ -95,16 +116,32 @@ def admit(phase, peak=0):
         time.sleep(5)
 
 
+def slot_gate(phase, peak=0):
+    # libtest relays these lines to the worker before and after each gate.
+    print("\nXTASK_GATE_WAIT", flush=True)
+    try:
+        admit(phase, peak)
+    finally:
+        print("XTASK_GATE_DONE", flush=True)
+
+
 def slot():
-    admit("start")
+    slot_gate("start")
     print("XTASK_READY", flush=True)
     peak = 0
     # Sample while the test runs. A competitor may exit before the end snapshot.
-    while not select.select([sys.stdin], [], [], 1.0)[0]:
-        peak = max(peak, busiest())
+    try:
+        while not select.select([sys.stdin], [], [], 1.0)[0]:
+            peak = max(peak, busiest(competitors_only=True))
+    except SENSOR_ERRORS:
+        # Keep the pipe open until libtest asks for the closing evidence.
+        # An early exit would lose the veto to a broken pipe in the probe.
+        if sys.stdin.readline() == "end\n":
+            veto("end", "sensor_error")
+        return
     # EOF means the request itself failed. Preserve that error.
     if sys.stdin.readline() == "end\n":
-        admit("end", peak)
+        slot_gate("end", peak)
 
 
 if __name__ == "__main__":

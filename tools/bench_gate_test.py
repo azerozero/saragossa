@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -24,46 +25,126 @@ class Admission(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, GPU_LOCK_HELD="fake", XTASK_OUT=str(self.out)))
         stack.enter_context(redirect_stdout(io.StringIO()))
         self.sleep = stack.enter_context(patch.object(gate.time, "sleep"))
+        self.snapshot = gate.snapshot
         self.sample = stack.enter_context(patch.object(gate, "snapshot"))
         self.good = dict(on_ac=True, low_power=False, power_errors=[], pressure=0,
                          raw="ok", gpu_temp_c=50, throttled=False, load1=1.99, busiest_cpu=50)
 
     def test_numeric_cpu_and_missing_processes(self):
-        with patch.object(gate.subprocess, "check_output", return_value="1 0 1.2\n2 1 50,1\n"):
+        table = "1 0 1.2 launchd\n2 1 50,1 /Applications/Busy App\n"
+        with patch.object(gate.subprocess, "check_output", return_value=table):
             self.assertEqual(gate.busiest(), 50.1)
         with patch.object(gate.subprocess, "check_output", return_value=""):
             with self.assertRaises(ValueError):
                 gate.busiest()
 
     def test_probe_descendants_and_sampler_are_not_competitors(self):
-        table = "31 30 180\n30 20 95\n20 1 90\n32 20 86\n12 1 32\n1 0 1\n"
+        table = ("31 30 180 ps\n30 20 95 gate\n20 1 90 probe\n32 20 86 helper\n"
+                 "12 1 32 other\n1 0 1 launchd\n")
         with patch.object(gate.os, "getppid", return_value=20), \
                 patch.object(gate.os, "getpid", return_value=30), \
                 patch.object(gate.subprocess, "check_output", return_value=table):
             self.assertEqual(gate.busiest(), 32)
 
+    def test_only_competitor_samples_discount_exact_system_names(self):
+        table = ("0 0 180 kernel_task\n1 0 1 launchd\n5 1 89 /System/WindowServer\n"
+                 "6 42 100 /Metal Services/MTLCompilerService\n7 1 78 powerd\n"
+                 "8 1 99 /opt/Local Helper\n9 1 32 WindowServerBackup\n")
+        with patch.dict(os.environ, XTASK_ALLOW_DAEMONS='["Local Helper"]'), \
+                patch.object(gate.os, "getppid", return_value=20), \
+                patch.object(gate.subprocess, "check_output", return_value=table) as ps:
+            self.assertEqual(gate.busiest(), 180)
+            self.assertEqual(gate.busiest(competitors_only=True), 32)
+            ps.return_value += "10 42 71 /opt/Local Helper\n"
+            self.assertEqual(gate.busiest(competitors_only=True), 71)
+            ps.return_value += "11 1 105 /Applications/Compiler\n"
+            self.assertEqual(gate.busiest(competitors_only=True), 105)
+
+    def test_closing_snapshot_uses_the_same_filter_as_slot_sampling(self):
+        self.sample.side_effect = self.snapshot
+        power = dict(on_ac=True, low_power=False, errors=[])
+        thermal = dict(raw="ok", gpu_temp_c=55, pressure=0, throttled=False)
+        table = "1 0 1 launchd\n8 1 97 /System/WindowServer\n9 1 21 other\n"
+        with patch.object(gate.sensors, "power_state", return_value=power), \
+                patch.object(gate.sensors, "thermal", return_value=thermal), \
+                patch.object(gate.os, "getloadavg", return_value=(8, 2, 1)), \
+                patch.object(gate.subprocess, "check_output",
+                             side_effect=["{}", table, "{}", table + "10 1 74 editor\n"]), \
+                redirect_stdout(io.StringIO()) as log:
+            gate.admit("end")
+            self.assertIn('"peak_competitor_cpu": 21.0', log.getvalue())
+            self.assertIn('"load1": 8', log.getvalue())
+            with self.assertRaisesRegex(SystemExit, "competitor"):
+                gate.admit("end")
+
     def test_slot_records_transient_competitor_and_vetoes_at_end(self):
         self.sample.return_value = self.good
         with patch.object(gate.select, "select", side_effect=[([], [], []), ([1], [], [])]), \
-                patch.object(gate, "busiest", return_value=72), \
+                patch.object(gate, "busiest", return_value=72) as busiest, \
                 patch.object(gate.sys, "stdin", io.StringIO("end\n")), \
                 redirect_stdout(io.StringIO()) as log:
             with self.assertRaisesRegex(SystemExit, "competitor"):
                 gate.slot()
         self.assertIn('"peak_competitor_cpu": 72', log.getvalue())
         self.assertIn("XTASK_VETO", log.getvalue())
+        busiest.assert_called_once_with(competitors_only=True)
+        markers = [line for line in log.getvalue().splitlines() if line.startswith("XTASK_GATE_")
+                   or line == "XTASK_READY"]
+        self.assertEqual(markers, ["XTASK_GATE_WAIT", "XTASK_GATE_DONE", "XTASK_READY",
+                                   "XTASK_GATE_WAIT", "XTASK_GATE_DONE"])
 
-    def test_end_load_veto_and_failed_request(self):
-        for field in [dict(busiest_cpu=50.1), dict(load1=2)]:
-            self.sample.return_value = dict(self.good, **field)
-            with self.assertRaises(SystemExit):
-                gate.admit("end")
+    def test_load_only_delays_admission_and_failed_request_skips_end(self):
+        high = dict(self.good, load1=12)
+        self.sample.side_effect = [high, self.good, high, dict(self.good, busiest_cpu=50.1)]
+        gate.admit("start")
+        self.sleep.assert_called_once_with(5)
+        gate.admit("end")
+        with self.assertRaisesRegex(SystemExit, "competitor"):
+            gate.admit("end")
         self.sample.reset_mock()
+        self.sample.side_effect = None
         self.sample.return_value = self.good
         with patch.object(gate.select, "select", return_value=([1], [], [])), \
                 patch.object(gate.sys, "stdin", io.StringIO()):
             gate.slot()
         self.sample.assert_called_once()
+
+    def assert_sensor_error(self, phase, run):
+        with redirect_stdout(io.StringIO()) as log, \
+                self.assertRaisesRegex(SystemExit, "sensor_error"):
+            run()
+        lines = [line for line in log.getvalue().splitlines() if line.startswith("XTASK_VETO ")]
+        self.assertEqual(len(lines), 1)
+        record = json.loads(lines[0].split(" ", 1)[1])
+        self.assertEqual((record["phase"], record["reason"]), (phase, "sensor_error"))
+        self.assertNotIn("NaN", log.getvalue())
+        return record
+
+    def test_sensor_exceptions_and_invalid_numbers_become_vetoes(self):
+        self.sample.side_effect = self.snapshot
+        power = dict(on_ac=True, low_power=False, errors=[])
+        with patch.object(gate.sensors, "power_state", return_value=power), \
+                patch.object(gate.sensors, "thermal", return_value={}), \
+                patch.object(gate.subprocess, "check_output") as read:
+            for samples in [[gate.subprocess.TimeoutExpired("macmon", 5)], ["{"],
+                            ['{"temp":{"gpu_temp_avg":NaN}}'],
+                            ["{}", gate.subprocess.TimeoutExpired("ps", 5)],
+                            ["{}", "1 0 NaN launchd"], ["{}", "bad row"]]:
+                with self.subTest(samples=samples):
+                    read.side_effect = samples
+                    self.assert_sensor_error("start", lambda: gate.admit("start"))
+        self.sample.side_effect = None
+        for field in ["gpu_temp_c", "load1", "busiest_cpu"]:
+            self.sample.return_value = dict(self.good, **{field: float("nan")})
+            self.assert_sensor_error("end", lambda: gate.admit("end"))
+
+    def test_slot_sensor_failure_survives_until_end_and_keeps_slot(self):
+        self.sample.return_value = self.good
+        with patch.dict(os.environ, XTASK_SLOT='{"slot":2}'), \
+                patch.object(gate.select, "select", return_value=([], [], [])), \
+                patch.object(gate, "busiest", side_effect=gate.subprocess.TimeoutExpired("ps", 5)), \
+                patch.object(gate.sys, "stdin", io.StringIO("end\n")):
+            self.assertEqual(self.assert_sensor_error("end", gate.slot)["slot"], {"slot": 2})
 
     def test_last_reading_must_pass_all_limits(self):
         self.sample.side_effect = [dict(self.good, load1=2), dict(self.good, busiest_cpu=50.1),
