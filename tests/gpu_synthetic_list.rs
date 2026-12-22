@@ -22,6 +22,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("qmm_ub_tiled_prefill_matches_bf16_cpu_and_routes", "na"),
     ("affine_offsets_fast_kernels_bit_exact", "na"),
     ("affine_offsets_natural_selection_and_standalone", "na"),
+    ("qwen4_qsa_onepass_oracle", "na"),
     (
         "dflash_decoder_entry_point_preserves_shared_storage",
         "a-trier",
@@ -31,6 +32,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("kernel_profiles_per_model_metal_parity", "a-trier"),
     ("moe_gather_overlap_cost_bench", "bench"),
     ("na_exact_error_and_cost", "bench"),
+    ("qwen4_qsa_onepass_32k_microbench", "bench"),
     ("tts_u6_rows_cost_bench", "bench"),
     ("mtp_bf16_busy_claim_memory_guard_cleans_setup", "a-trier"),
     (
