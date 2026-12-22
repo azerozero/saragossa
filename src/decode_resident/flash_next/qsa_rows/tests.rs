@@ -1,6 +1,7 @@
 //! Sparse attention with frozen selections, independent of the indexer.
 
 use super::*;
+use crate::decode_resident::rows_nax_tests::cpu_row_f64;
 use crate::decode_resident::utils::bf16_round_f32;
 use crate::linear_attention::tests::DeterministicF32;
 use crate::metal_backend::{
@@ -89,6 +90,51 @@ fn qsa_onepass_fixtures_are_causal() {
     }
 }
 
+/// Gather the frozen blocks and the incomplete causal block for the dense
+/// f64 oracle. Round only the final context to the output buffer's f32.
+fn cpu_row(q: &[f32], k: &[f32], v: &[f32], blocks: &[u32], visible: usize) -> Vec<f32> {
+    let c = INDEX.compress;
+    let tokens = blocks
+        .iter()
+        .flat_map(|&block| block as usize * c..(block as usize + 1) * c)
+        .chain(visible / c * c..visible);
+    let gather = |cache: &[f32]| {
+        tokens
+            .clone()
+            .flat_map(|t| &cache[t * KV..(t + 1) * KV])
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let (keys, values) = (gather(k), gather(v));
+    let prefix = keys.len() / KV - 1;
+    cpu_row_f64(q, q, &keys, &values, 16, 2, DIM, prefix, 0, false)
+        .into_iter()
+        .map(|x| x as f32)
+        .collect()
+}
+
+#[test]
+fn qsa_onepass_cpu_oracle_gathers_blocks_and_tail() {
+    let mut q = vec![0.0; Q];
+    for head in q.chunks_exact_mut(DIM) {
+        head[0] = 16.0;
+    }
+    let mut k = vec![0.0; 10 * KV];
+    let mut v = vec![f32::NAN; 10 * KV];
+    v[4 * KV..8 * KV].fill(0.0);
+    for head in 0..2 {
+        let start = 8 * KV + head * DIM;
+        k[start] = 1.0;
+        v[start..start + DIM].fill((head + 1) as f32);
+    }
+    let context = cpu_row(&q, &k, &v, &[1], 9);
+    let p = std::f64::consts::E / (4.0 + std::f64::consts::E);
+    for (head, row) in context.chunks_exact(DIM).enumerate() {
+        let expected = (p * (1 + head / 8) as f64) as f32;
+        assert!(row.iter().all(|&x| x == expected));
+    }
+}
+
 struct Fixture {
     arena: DecodeResidentState,
     kernels: FlashNextKernels,
@@ -146,7 +192,7 @@ impl Fixture {
         })
     }
 
-    fn randomize(&mut self, rounded: bool) -> Result<()> {
+    fn randomize(&mut self, rounded: bool) -> Result<[Vec<f32>; 3]> {
         let mut rng = DeterministicF32::new(0x35b0_0512);
         let mut data = |len, scale: f32| {
             let mut values = rng.fill(len, -scale, scale);
@@ -159,9 +205,11 @@ impl Fixture {
         };
         let len = self.position + self.rows;
         let q = data((self.first + self.rows) * Q, 1.75);
+        let k = data(len * KV, 1.75);
+        let v = data(len * KV, 1.0);
         write_f32_buffer(&self.scratch.q_roped, &q)?;
-        self.kv
-            .seed(&data(len * KV, 1.75), &data(len * KV, 1.0), len)
+        self.kv.seed(&k, &v, len)?;
+        Ok([q, k, v])
     }
 
     fn run(&self, candidate: bool) -> Result<u64> {
@@ -206,26 +254,52 @@ impl Fixture {
         Ok(out[start..end].to_vec())
     }
 
-    fn compare(&self, label: &str, max_abs: f64, rel_l2: f64) -> Result<Vec<f32>> {
+    fn compare(
+        &self,
+        label: &str,
+        limits: (f64, f64),
+        inputs: Option<[Vec<f32>; 3]>,
+    ) -> Result<Vec<f32>> {
         let reference = self.output(false)?;
         let got = self.output(true)?;
-        for tail in 0..4 {
+        let check = |pair: &str, a: &[f32], b: &[f32], (max_abs, rel_l2): (f64, f64)| {
+            assert_eq!(a.len(), b.len());
             let mut worst = (0.0_f64, 0.0_f64);
-            for row in 0..self.rows {
-                if (self.position + row + 1) % 4 == tail {
-                    let range = row * Q..(row + 1) * Q;
-                    let (rel, abs) = relative_error(&got[range.clone()], &reference[range]);
-                    worst = (worst.0.max(abs), worst.1.max(rel));
-                }
+            for (x, y) in a.chunks_exact(Q).zip(b.chunks_exact(Q)) {
+                let (rel, abs) = relative_error(x, y);
+                assert!(rel.is_finite() && abs.is_finite());
+                worst = (worst.0.max(abs), worst.1.max(rel));
             }
             eprintln!(
-                "QSA {label} position={} tail={tail} worst row max_abs={:.6e} rel_l2={:.6e}",
+                "QSA {label} position={} {pair} worst row max_abs={:.6e} rel_l2={:.6e}",
                 self.position, worst.0, worst.1
             );
-            assert!(
-                worst.0 <= max_abs && worst.1 <= rel_l2,
-                "{label} tail={tail}"
+            assert!(worst.0 <= max_abs && worst.1 <= rel_l2, "{label} {pair}");
+        };
+        check("one-pass vs two-pass", &got, &reference, limits);
+        if let Some([q, k, v]) = inputs {
+            // Cover every tail length and cross the 64-row split-K boundary.
+            let start = self.rows - INDEX.compress;
+            let selected = selection(self.position, self.rows);
+            let mut cpu = Vec::with_capacity(INDEX.compress * Q);
+            for row in start..self.rows {
+                let offset = (self.first + row) * Q;
+                let blocks = &selected[row * INDEX.keep..(row + 1) * INDEX.keep];
+                cpu.extend(cpu_row(
+                    &q[offset..offset + Q],
+                    &k,
+                    &v,
+                    blocks,
+                    self.position + row + 1,
+                ));
+            }
+            check(
+                "two-pass vs CPU",
+                &reference[start * Q..],
+                &cpu,
+                (5e-6, 5e-5),
             );
+            check("one-pass vs CPU", &got[start * Q..], &cpu, limits);
         }
         Ok(got)
     }
@@ -246,10 +320,12 @@ fn qwen4_qsa_onepass_oracle() -> Result<()> {
         // the additional BF16 rounding of real f32 inputs.
         for (position, first) in [(2051, 3), (LONG - 65, 0)] {
             let mut case = Fixture::new(position, first, 65)?;
-            case.randomize(true)?;
-            case.compare("BF16 inputs", 5e-5, 5e-4)?;
-            case.randomize(false)?;
-            case.compare("f32 inputs", 5e-3, 1e-2)?;
+            // NOTE: After the GPU run, tighten each bound to a small multiple
+            // of the measured worst max_abs and rel_l2 for that case.
+            let inputs = case.randomize(true)?;
+            case.compare("BF16 inputs", (5e-5, 5e-5), Some(inputs))?;
+            let inputs = case.randomize(false)?;
+            case.compare("f32 inputs", (1e-3, 1e-2), Some(inputs))?;
         }
 
         // Uniform logits. A dropped or repeated tail token shifts every
@@ -263,7 +339,7 @@ fn qwen4_qsa_onepass_oracle() -> Result<()> {
         v[(LONG - 1) * KV..].fill(f32::NAN);
         case.kv.seed(&vec![0.0; LONG * KV], &v, LONG)?;
         write_f32_buffer(&case.scratch.q_roped, &vec![0.0; 4 * Q])?;
-        let got = case.compare("tail", 2e-5, 2e-5)?;
+        let got = case.compare("tail", (2e-5, 2e-5), None)?;
         for (tail, row) in got.chunks_exact(Q).enumerate() {
             let expected = (1024 * ((1 << tail) - 1)) as f32 / (2048 + tail) as f32;
             assert!(row.iter().all(|x| (*x - expected).abs() <= 2e-5));
