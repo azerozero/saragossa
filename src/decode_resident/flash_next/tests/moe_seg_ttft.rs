@@ -21,7 +21,8 @@ fn qwen4_moe_seg_ttft_abba() -> DiagResult {
     assert!(!runtime_flags::qwen4_prefill_profile());
     assert!(!runtime_flags::gpu_timestamps_enabled());
     assert!(!runtime_flags::gpu_counters_enabled());
-    let mut session = prefill_diag_session(&dir, ids.len())?;
+    let mut session =
+        runtime_flags::with_qwen4_moe_seg(true, || prefill_diag_session(&dir, ids.len()))?;
     assert!(session.profiler_mut().is_none());
     let expected = 40 * prefix.chunks(rows).filter(|c| c.len() >= 1024).count();
     let tiled = 40 * prefix.chunks(rows).filter(|c| c.len() >= 512).count();
@@ -29,7 +30,17 @@ fn qwen4_moe_seg_ttft_abba() -> DiagResult {
     let mut ttft = [Vec::new(), Vec::new()];
     // Warm both pipeline sets and scratch layouts before the first block.
     // Reverse the next block to balance order as well as linear drift.
-    for (block, order) in ["AB", "ABBA", "BAAB", "ABBA"].iter().enumerate() {
+    let blocks = if runtime_flags::env_flag("SARAGOSSA_QWEN4_MOE_ABBA_CONFIRM", false) {
+        12
+    } else {
+        3
+    };
+    for block in 0..=blocks {
+        let order = match block {
+            0 => "AB",
+            n if n % 2 == 1 => "ABBA",
+            _ => "BAAB",
+        };
         for arm in order.chars() {
             let seg = arm == 'B';
             let idx = usize::from(seg);
@@ -63,16 +74,62 @@ fn qwen4_moe_seg_ttft_abba() -> DiagResult {
             }
         }
     }
-    let medians = ttft.map(|mut times| {
+    let p = block_permutation(&ttft);
+    let mut medians = [0.0; 2];
+    for (arm, mut times) in ttft.into_iter().enumerate() {
         times.sort_by(f64::total_cmp);
-        (times[2] + times[3]) / 2.0
-    });
+        let mid = times.len() / 2;
+        medians[arm] = (times[mid - 1] + times[mid]) / 2.0;
+        let n = times.len();
+        let mean = times.iter().sum::<f64>() / n as f64;
+        let sd = (times.iter().map(|t| (t - mean).powi(2)).sum::<f64>() / (n - 1) as f64).sqrt();
+        println!(
+            "moe_distribution arm={} samples={n} p95_s={:.6} p99_s={:.6} sd_s={sd:.6}",
+            ["A", "B"][arm],
+            times[(95 * n).div_ceil(100) - 1],
+            times[(99 * n).div_ceil(100) - 1]
+        );
+    }
     println!(
-        "moe_abba n={} rows={rows} median_a_s={:.6} median_b_s={:.6} speedup={:.4} first={first:?}",
+        "moe_abba n={} rows={rows} median_a_s={:.6} median_b_s={:.6} speedup={:.4} first={first:?} blocks={blocks} p_block={p:.5} variant={:?}",
         ids.len(),
         medians[0],
         medians[1],
-        medians[0] / medians[1]
+        medians[0] / medians[1],
+        runtime_flags::qwen4_moe_seg_variant()
     );
     Ok(())
+}
+
+// Keep both samples from each balanced block together under label swaps.
+// The three-block screen cannot reach p < 0.05, even with no ties.
+fn block_permutation(ttft: &[Vec<f64>; 2]) -> f64 {
+    let differences: Vec<_> = ttft[0]
+        .chunks_exact(2)
+        .zip(ttft[1].chunks_exact(2))
+        .map(|(a, b)| (a[0] + a[1]) - (b[0] + b[1]))
+        .collect();
+    let observed = differences.iter().sum::<f64>().abs();
+    let cases = 1usize << differences.len();
+    let extreme = (0..cases)
+        .filter(|mask| {
+            let sum: f64 = differences
+                .iter()
+                .enumerate()
+                .map(|(i, &delta)| if mask & (1 << i) == 0 { delta } else { -delta })
+                .sum();
+            sum.abs() >= observed
+        })
+        .count();
+    extreme as f64 / cases as f64
+}
+
+#[test]
+fn moe_seg_cpu_balanced_block_permutation() {
+    assert_eq!(block_permutation(&[vec![1.0; 6], vec![1.0; 6]]), 1.0);
+    assert_eq!(block_permutation(&[vec![1.0; 6], vec![2.0; 6]]), 0.25);
+    assert_eq!(
+        block_permutation(&[vec![1.0; 24], vec![2.0; 24]]),
+        2.0 / 4096.0
+    );
 }

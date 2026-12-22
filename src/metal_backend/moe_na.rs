@@ -1087,6 +1087,11 @@ impl MetalExecutor {
             )));
         }
         if !skip_shared {
+            #[cfg(all(test, feature = "devtools"))]
+            let before = (
+                self.linear_by_quant_shape_dispatches(),
+                self.linear_by_quant_shape_lhs_conversions(),
+            );
             let fast_shared = |weight: &MetalLinearWeightBuffers| {
                 fast_router
                     && crate::runtime_flags::qwen4_shared_tiled()
@@ -1141,6 +1146,19 @@ impl MetalExecutor {
             )?;
             if sd != out_dim {
                 return Err(InferError::Dimension(format!("shared down coop sort {sd}")));
+            }
+            #[cfg(all(test, feature = "devtools"))]
+            if stages.is_some() && fast_router && rows >= 1024 {
+                // NOTE: Validate the shared selector without inserting any
+                // dispatch or timestamp between the routed and shared work.
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| {
+                    eprintln!(
+                        "moe_shared rows={rows} fast_projections={} lhs_conversions={}",
+                        self.linear_by_quant_shape_dispatches() - before.0,
+                        self.linear_by_quant_shape_lhs_conversions() - before.1,
+                    );
+                });
             }
         }
         #[cfg(feature = "devtools")]

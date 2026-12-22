@@ -6668,6 +6668,7 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         );
     }
     let profiler = session.profiler_mut().ok_or("profile")?;
+    profiler.report_moe_windows(ids.len());
     let (report, _) = profiler.report();
     // Mode 1 retains its original output; mode 2 also supports replay-sized
     // chunks and weights a short tail using the number of completed steps.
