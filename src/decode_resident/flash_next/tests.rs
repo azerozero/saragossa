@@ -6877,7 +6877,11 @@ fn print_decode_verify_profile(
     let report = profiler.report();
     let comparison_ms = report.comparison_ms_per_step();
     if comparison_ms <= 0.0 || !comparison_ms.is_finite() {
-        return Err(format!("{label}: GPU timestamps did not produce a positive duration").into());
+        return Err(format!(
+            "{label}: GPU timestamps did not produce a positive duration ({} invalid pairs)",
+            profiler.invalid_pairs()
+        )
+        .into());
     }
     report.print_header(
         format!(
