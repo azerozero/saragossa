@@ -74,8 +74,7 @@ curl --unix-socket /tmp/saragossa-serve.sock http://localhost/v1/status
 
 To pin a revision, add `--revision REV` to `saragossa pull`. For a custom
 cache add `--cache-dir DIR`. Pass the printed snapshot path to `run` or
-`serve --model chat=PATH`. Local paths
-starting with `./`, `../`, `/` or `~` must exist for `run` and `pull`.
+`serve --model chat=PATH`. Local paths starting with `./`, `../`, `/` or `~` must exist for `run` and `pull`.
 `serve` can register a missing local path until load time. Use `--preload`
 to catch loading errors at startup.
 

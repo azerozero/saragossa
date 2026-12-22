@@ -105,7 +105,7 @@ Mac. For the 35B-A3B MoE, the footprint fell from 40.5 to 19.4 GB.
 [decode throughput](#decode-throughput) for the 27B 4-bit campaign.
 
 The 27B fp8 model uses 29 GB, leaving little or no room on a 24–32 GB Mac.
-The `u6` and `u8` formats reduce the footprint.
+The `u6` format (~22 GB) fits a 32 GB Mac; `u8` saves no memory over fp8.
 
 ## Speculative decode (MTP, DFlash)
 

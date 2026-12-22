@@ -167,8 +167,9 @@ The GPU priority measurements have three limits.
 
 - On the test M5 Max, the idle desktop used 7.3 to 8.6% of the GPU
   (WindowServer alone about 7.5%). The lightest test window brought total
-  external use to 19 to 22%, including WindowServer. The window was not
-  presented at night, so its load was unpaced by the 100 Hz display.
+  external use to 19 to 22%, including WindowServer. This was measured at
+  night with the window not presented, so its load was not paced by the
+  100 Hz display.
   The 15% threshold depends on resolution and refresh rate.
 - A burst shorter than 1 s can register a sampling period late. A competing
   application that cannot reach 15% while the server is busy may go undetected.

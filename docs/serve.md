@@ -64,6 +64,7 @@ the deprecated `--api-key` option because `ps` can expose its value.
 To listen on loopback, run
 
 ```sh
+export SARAGOSSA_API_KEY=change-me
 saragossa serve --port 8081 --model chat=mlx-community/Qwen3-4B-4bit
 ```
 
