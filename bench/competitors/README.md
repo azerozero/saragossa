@@ -244,8 +244,8 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   the count and disables adaptive repeats.
 - **Reporting** uses the **median** of valid final attempts for each model,
   configuration, prompt length and metric. Include **n** and **min–max**
-  in every cell. Never report a best-of result. `summary.json` contains
-  counts only. Use server rates when all valid repeats in the cell report
+  in every cell. Never report a best-of result. Flag or exclude measurements
+  marked `thermal_timeout`. Use server rates when all valid repeats in the cell report
   them. Otherwise prefill uses prompt tokens divided by TTFT and decode
   uses completion tokens minus one divided by the
   interval between first and last nonempty output events. TTFT starts at
@@ -267,18 +267,24 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   `bench-en-cours`. Before each measured request, the campaign waits without
   a time limit for loadavg < 2 and no other process above 50% CPU. It
   records thermal state and memory pressure at request boundaries.
-- **Cooldown** applies between entries. The old 45-second minimum and
-  GPU-only target have changed. The default minimum is zero. The next
-  load requires two consecutive readings with both CPU and GPU at or
-  below 50 °C and nominal thermal pressure (0). The campaign polls every
-  five seconds by default. A zero ceiling takes both readings back to back.
-  A hot, missing or non-nominal reading resets the count.
-  If a sensor is missing after 45 seconds or the five-minute ceiling
-  expires without a stable pair, the campaign stops before loading the
-  next entry. Rerun the same command to retry the gate. The journal
-  records `stable`, `missing_sensor` or `timeout`. Set the minimum,
-  ceiling and shared target with `--cooldown MIN_S MAX_S TARGET_C`.
-  Matching the old numbers alone does not reproduce the old gate.
+- **Cooldown** applies between entries. Set `--cooldown MIN_S MAX_S TARGET_C`
+  (default `0 300 50`). After the minimum, the campaign can proceed as soon
+  as it has two consecutive samples with both CPU and GPU at or below
+  the target and nominal thermal pressure (0). Nominal pressure alone
+  cannot establish that the machine is cool. Samples are five seconds
+  apart, or back to back with a zero ceiling.
+  - The journal records `stable` when both samples pass. A hot, missing
+    or non-nominal reading resets the count.
+  - If macmon temperatures or thermal pressure are unavailable, preflight
+    warns once. A sensor failure first seen during the run also triggers
+    a single warning. If readings remain unavailable, the campaign records
+    `missing_sensor` and continues after the fixed minimum (45 seconds
+    when `MIN_S` is zero, capped at `MAX_S`).
+  - At the ceiling, the campaign records `timeout` and proceeds. The cooldown
+    and the following attempt's journal rows, including each `measure`, carry
+    `thermal_timeout: true`. The `thermal_timeout` count in `summary.json`
+    covers final entries, once per entry regardless of prompt count.
+    The entry status and response integrity checks remain independent.
 - **Watchdog**: load timeout (40 min), absolute per-request timeout
   (30 min), `SIGALRM` as a safety net. Only servers launched by the campaign and
   their descendants are stopped, including on SIGINT/SIGTERM/SIGHUP.
@@ -376,12 +382,33 @@ the inputs. Missing source prompts or conflicting cached prompts stop reuse.
 Hardware, OS, power mode (`mode_raw` and `low_power`), protocol, launch
 settings, engine binary and model files must match. Each reused engine's
 `harness_sha256` covers the request body shape, dialect options and headers.
-A missing hash matches only another missing hash.
 The dry run defers weight hashes and server version probes to the real run.
-To match an older plan, pass its exact `--lengths`, `--reps`, `--cooldown`
-and interleaving settings. **No row from a 16k-max run is reusable for a
-32k plan**, even at shorter lengths. Both the length list and context
-size (20,480 versus 36,864) change.
+Match the original set of `--lengths`, `--reps`, `--cooldown` and interleaving
+settings. Reuse matches each configuration, model, length and repetition
+once, regardless of scheduling order. Entry IDs still determine the request
+nonces. A 32k plan needs fresh measurements because the length set and
+context size (20,480 versus 36,864) both change.
+
+Older freezes without `harness_sha256` are refused by default. Review the
+request settings at the old `repo_commit` before passing
+`--accept-legacy-harness`. This flag only accepts an absent hash. A recorded
+hash mismatch still stops reuse. To check a three-repeat llama.cpp b13590
+run that used the earlier cooldown settings, use a fresh directory and
+the original engine and model paths.
+
+```sh
+python3 -I -B bench/competitors/campaign.py run .tmp/qwen4-legacy-check --dry-run \
+  --models qwen4-35b-a3b --configs llama-ar llama-mtp llama-dflash \
+  --lengths 512 4096 16384 --reps 3 --cooldown 90 600 50 \
+  --reuse .tmp/dec3-qwen4-llama --accept-legacy-harness
+```
+
+Inspect `reuse.legacy_harness_accepted` in `freeze-dryrun.json`. Each
+exception identifies the model, configuration, engine, source freeze,
+and old and new repository commits and harness hashes. The absent hash
+is `null`. A real import records the same decisions as
+`legacy_harness_accepted` events in `journal.jsonl` and a list under that
+name in `summary.json`.
 
 Only successful final attempts with a complete set of valid measurements
 are copied. The new journal marks them with the source freeze SHA-256 in

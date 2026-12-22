@@ -646,6 +646,17 @@ def prompt_fingerprints(path, lengths):
     return result
 
 
+def import_prompts(source, target, lengths, fingerprints):
+    tmp = target.with_suffix(".json.tmp")
+    try:
+        tmp.write_bytes(source.read_bytes())
+        if prompt_fingerprints(tmp, lengths) != fingerprints:
+            raise ValueError(f"{target.stem}: source prompts changed during import")
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 # --- Environment and freeze -------------------------------------------------
 
 def sh(*argv, timeout=30):
@@ -800,9 +811,29 @@ def gate(own, log):
         time.sleep(15)
 
 
+def missing_sensor_floor(floor_s, max_s):
+    return min(floor_s or COOLDOWN_MISSING_S, max_s)
+
+
+def missing_sensors(sample, pressure):
+    missing = []
+    if any(sample.get(key) is None for key in ("cpu_temp_c", "gpu_temp_c")):
+        missing.append("macmon CPU/GPU temperatures")
+    if pressure is None:
+        missing.append("thermal pressure")
+    return missing
+
+
+def warn_missing_sensors(log, missing, settings):
+    wait = missing_sensor_floor(*settings[:2])
+    log(f"WARNING: {', '.join(missing)} unavailable. Cooldown falls back to a fixed "
+        f"{wait} s wait while readings are missing.")
+
+
 def cooldown(floor_s=0, max_s=COOLDOWN_MAX_S, target_c=COOLDOWN_C):
-    """Only stable readings permit the next load. Other outcomes leave it pending."""
+    """Wait for two cool samples, a missing-sensor fallback or the ceiling."""
     start = time.monotonic()
+    fallback = missing_sensor_floor(floor_s, max_s)
     streak = 0
     # Allow a pair even when the requested floor and ceiling coincide.
     if floor_s > 5:
@@ -817,7 +848,8 @@ def cooldown(floor_s=0, max_s=COOLDOWN_MAX_S, target_c=COOLDOWN_C):
         if streak >= 2 and elapsed >= floor_s:
             reason = "stable"
             break
-        if (None in temps or pressure is None) and elapsed >= max(floor_s, COOLDOWN_MISSING_S):
+        missing = None in temps or pressure is None
+        if missing and elapsed >= fallback:
             reason = "missing_sensor"
             break
         if elapsed >= max_s:
@@ -825,7 +857,7 @@ def cooldown(floor_s=0, max_s=COOLDOWN_MAX_S, target_c=COOLDOWN_C):
                 continue  # Zero wait still requires a second, independent sample.
             reason = "timeout"
             break
-        time.sleep(min(5, max_s - elapsed))
+        time.sleep(min(5, (fallback if missing else max_s) - elapsed))
     return {"waited_s": round(elapsed, 1), "pressure": pressure, "reason": reason, **sample}
 
 
@@ -1007,6 +1039,17 @@ class Watchdog(Exception):
     pass
 
 
+def entry_metadata(entry, engine, rows):
+    entry_id = entry["id"]
+    attempt = sum(1 for r in rows if r.get("entry") == entry_id and r["kind"] == "entry_start")
+    meta = {"entry": entry_id, "attempt": attempt, "model": entry["model"],
+            "config": entry["config"], "engine": engine, "rep": entry["rep"]}
+    # The parent journals the gate immediately before launching this attempt.
+    if rows and rows[-1].get("before") == entry_id and rows[-1].get("thermal_timeout"):
+        meta["thermal_timeout"] = True
+    return meta
+
+
 def run_entry(run_dir, entry_id):
     """One entry, under the GPU lock: load, warm-up, measurements, shutdown."""
     freeze = read_freeze(run_dir / "freeze.json")
@@ -1014,10 +1057,8 @@ def run_entry(run_dir, entry_id):
     spec = freeze["configs"][entry["model"]][entry["config"]]
     prompts = json.loads((run_dir / "prompts" / f"{entry['model']}.json").read_text())
     journal = Journal(run_dir)
-    attempt = sum(1 for r in journal.rows() if r.get("entry") == entry_id
-                  and r["kind"] == "entry_start")
-    meta = {"entry": entry_id, "attempt": attempt, "model": entry["model"],
-            "config": entry["config"], "engine": spec["engine"], "rep": entry["rep"]}
+    meta = entry_metadata(entry, spec["engine"], journal.rows())
+    attempt = meta["attempt"]
     log_dir = run_dir / "logs"
     log_dir.mkdir(exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", entry_id)
@@ -1155,14 +1196,19 @@ def row_weights(freeze, spec):
     return result
 
 
-def check_reuse_identity(old, new, model, config, dry_run):
+def check_reuse_identity(old, new, model, config, dry_run, accept_legacy_harness=False):
+    """Validate all identities and return whether the missing-hash exception was used."""
     spec = new["configs"][model][config]
     previous = old["configs"][model][config]
     engine = spec["engine"]
     if previous != spec:
         raise ValueError(f"{model}/{config}: launch settings or input paths differ")
     a, b = old["engines"][engine], new["engines"][engine]
-    if a.get("harness_sha256") != b.get("harness_sha256"):
+    legacy = "harness_sha256" not in a
+    if legacy and not accept_legacy_harness:
+        raise ValueError(f"{model}/{config}: {engine} has no harness_sha256 in the previous freeze. "
+                         "Review the old request settings before using --accept-legacy-harness")
+    if not b.get("harness_sha256") or (not legacy and a["harness_sha256"] != b["harness_sha256"]):
         raise ValueError(f"{model}/{config}: {engine} request body or headers differ")
     for key in ("bin", "sha256", "source", "settings_source", "version"):
         if dry_run and key == "version" and b[key] == "not executed (dry-run)":
@@ -1174,10 +1220,34 @@ def check_reuse_identity(old, new, model, config, dry_run):
     weights = row_weights(old, previous)
     if not dry_run and weights != row_weights(new, spec):
         raise ValueError(f"{model}/{config}: model, template or drafter hashes differ")
+    return legacy
+
+
+def reuse_plan(entries):
+    """Request order may change. IDs still determine nonces and conditional repeat decisions."""
+    cells, ids = {}, set()
+    for entry in entries:
+        if entry["id"] in ids or not entry["lengths"]:
+            raise ValueError(f"{entry['id']}: duplicate or empty entry")
+        ids.add(entry["id"])
+        for length in entry["lengths"]:
+            key = (entry["config"], entry["model"], length, entry["rep"])
+            if key in cells:
+                raise ValueError(f"duplicate measurement in plan: {key}")
+            cells[key] = (entry["id"], entry.get("conditional", False))
+    return cells
 
 
 def reuse_rows(old, entries, rows):
     """Copy only successful final attempts, retaining their raw records and decisions."""
+    def comparable(decision):
+        # A previous import can have kept the source plan's order of diagnostics.
+        fields = dict(decision)
+        for key in ("triggers", "unavailable"):
+            if isinstance(fields.get(key), list):
+                fields[key] = sorted(fields[key], key=lambda item: json.dumps(item, sort_keys=True))
+        return fields
+
     done = completed(rows)
     selected = []
     for entry in entries:
@@ -1185,7 +1255,9 @@ def reuse_rows(old, entries, rows):
         if entry.get("conditional"):
             decision = repeat_decision(entry, rows, old["protocol"]["repeat_threshold_pct"])
             recorded = [r for r in rows if r["kind"] == "repeat_decision" and r["entry"] == key]
-            if not decision or len(recorded) != 1 or any(recorded[0].get(k) != v for k, v in decision.items()):
+            if not decision or len(recorded) != 1:
+                raise ValueError(f"{key}: missing or duplicate repeat decision")
+            if comparable(decision) != comparable({k: recorded[0].get(k) for k in decision}):
                 raise ValueError(f"{key}: inconsistent repeat decision")
             selected.append(decision)
             if not decision["run"]:
@@ -1204,16 +1276,28 @@ def reuse_rows(old, entries, rows):
         if any((r["model"], r["config"], r["rep"], r["engine"]) != (model, config, entry["rep"], engine)
                for r in final):
             raise ValueError(f"{key}: journal metadata differs from plan")
-        for length, row in zip(entry["lengths"], final[3:-1]):
+        remaining = set(entry["lengths"])
+        for row in final[3:-1]:
+            length = row["prompt_len"]
+            if length not in remaining:
+                raise ValueError(f"{key}: duplicate or unexpected measurement at {length}")
+            remaining.remove(length)
             expected = old["prompts"][model][str(length)]["prompt_tokens"]
             check = integrity(row["record"], expected)
-            if row["prompt_len"] != length or not check["ok"] or row["integrity"] != check:
+            if not check["ok"] or row["integrity"] != check:
                 raise ValueError(f"{key}: invalid measurement at {length}")
         selected.extend(final)
     return selected
 
 
-def reuse_snapshot(run_dir, freeze, previous, configs=None, dry_run=False):
+def check_reuse_models(old, models):
+    available = old.get("models", old["configs"])
+    for model in models:
+        if model not in available or model not in old["configs"] or model not in old["prompts"]:
+            raise ValueError(f"model {model} not in previous run")
+
+
+def reuse_snapshot(run_dir, freeze, previous, configs=None, dry_run=False, accept_legacy_harness=False):
     """Compare sanitized paths so run-local tokenizer views match across directories."""
     if previous == run_dir:
         raise ValueError("use a new run directory for --reuse")
@@ -1224,7 +1308,14 @@ def reuse_snapshot(run_dir, freeze, previous, configs=None, dry_run=False):
     new = sanitize(freeze, run_dir)
     if dry_run:
         new = map_strings(new, lambda s: s.replace("$RUN_DIR/qwen4-mlx-dryrun", "$RUN_DIR/qwen4-mlx"))
-    if old["protocol"] != new["protocol"]:
+    models = sorted({e["model"] for e in new["plan"]})
+    check_reuse_models(old, models)
+
+    def protocol(snapshot):
+        settings = snapshot["protocol"]
+        return {**settings, "lengths": sorted(settings["lengths"])}
+
+    if protocol(old) != protocol(new):
         raise ValueError("protocol differs (lengths, repetitions, context, sampling or gates)")
     for key in ("model", "cpu", "memsize", "macos", "kernel"):
         if old["machine"][key] != new["machine"][key]:
@@ -1238,25 +1329,32 @@ def reuse_snapshot(run_dir, freeze, previous, configs=None, dry_run=False):
              and (e["config"] in configs if configs else (e["model"], e["config"]) in prior)}
     if not pairs or not pairs <= prior or (configs and set(configs) != {c for _, c in pairs}):
         raise ValueError("no matching competitor selection for --reuse")
-    for model in {e["model"] for e in new["plan"]}:
+    for model in models:
         path = previous / "prompts" / f"{model}.json"
         if prompt_fingerprints(path, old["protocol"]["lengths"]) != old["prompts"][model]:
             raise ValueError(f"{model}: source prompts differ from their freeze")
         if new["prompts"][model] != old["prompts"][model]:
             raise ValueError(f"{model}: prompt hashes or token counts differ")
+    origin = hashlib.sha256(source).hexdigest()
+    accepted = [r for r in old.get("reuse", {}).get("legacy_harness_accepted", [])
+                if (r["model"], r["config"]) in pairs]
     for model, config in sorted(pairs):
-        check_reuse_identity(old, new, model, config, dry_run)
+        if check_reuse_identity(old, new, model, config, dry_run, accept_legacy_harness):
+            engine = new["configs"][model][config]["engine"]
+            accepted.append({"model": model, "config": config, "engine": engine, "reused_from": origin,
+                             "old": {"repo_commit": old.get("repo_commit"), "harness_sha256": None},
+                             "new": {"repo_commit": new["repo_commit"],
+                                     "harness_sha256": new["engines"][engine]["harness_sha256"]}})
 
     def selected(plan):
-        return {e["id"]: e for e in plan if (e["model"], e["config"]) in pairs}
+        return [e for e in plan if (e["model"], e["config"]) in pairs]
 
-    entries = selected(new["plan"])
-    if selected(old["plan"]) != entries:
-        raise ValueError("entry IDs, repetitions or length order differ")
+    entries = selected(old["plan"])
+    if reuse_plan(entries) != reuse_plan(selected(new["plan"])):
+        raise ValueError("entry IDs, repetitions or measured lengths differ")
     rows = [json.loads(line) for line in (previous / "journal.jsonl").read_text().splitlines()]
-    imported = reuse_rows(old, entries.values(), rows)
-    origin = hashlib.sha256(source).hexdigest()
-    lines = []
+    imported = reuse_rows(old, entries, rows)
+    lines = [json.dumps({"kind": "legacy_harness_accepted", **r}) + "\n" for r in accepted]
     log_root = previous.resolve()
     for row in imported:
         copy = {"reused_from": origin, **sanitize(row, previous)}
@@ -1265,8 +1363,9 @@ def reuse_snapshot(run_dir, freeze, previous, configs=None, dry_run=False):
             copy["log"] = str(log_root / row["log"])
         lines.append(json.dumps(copy) + "\n")
     data = "".join(lines).encode()
-    freeze["reuse"] = {"freeze_sha256": origin, "candidates": list(entries),
+    freeze["reuse"] = {"freeze_sha256": origin, "candidates": [e["id"] for e in entries],
                        "entries": list(completed(imported)),
+                       "legacy_harness_accepted": accepted,
                        "journal_bytes": len(data), "journal_sha256": hashlib.sha256(data).hexdigest(),
                        "weights_verified": not dry_run}
     return data
@@ -1386,6 +1485,9 @@ def main_run(args):
     if args.reuse_configs and not previous:
         log("--reuse-configs requires --reuse")
         return 2
+    if args.accept_legacy_harness and not previous:
+        log("--accept-legacy-harness requires --reuse")
+        return 2
     if previous == run_dir:
         log("--reuse requires a different run directory")
         return 2
@@ -1417,7 +1519,7 @@ def main_run(args):
                 raise ValueError("--reuse source differs from the freeze")
             if previous:
                 protocol = freeze["protocol"]
-                if (list(lengths) != protocol["lengths"] or args.reps != protocol["reps"]
+                if (sorted(lengths) != sorted(protocol["lengths"]) or args.reps != protocol["reps"]
                         or list(args.cooldown) != protocol["cooldown"] or args.interleave != protocol["interleave"]):
                     raise ValueError("--reuse protocol differs from the freeze")
                 if args.reuse_configs:
@@ -1443,6 +1545,13 @@ def main_run(args):
             inv[QWEN4]["vlm"] = run_dir / ("qwen4-mlx-dryrun" if args.dry_run else "qwen4-mlx")
         ctx = 20480 if max(lengths) <= 16384 else CTX  # keep existing short runs comparable
         cfgs = {m: configs(m, inv[m], eng, ctx=ctx) for m in models}
+        if previous:
+            try:
+                selected = args.models or [m for m in models if not args.configs or cfgs[m].keys() & args.configs]
+                check_reuse_models(json.loads((previous / "freeze.json").read_bytes()), selected)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                log(f"reuse refused: {error}")
+                return 2
         if args.configs:     # the order of --configs sets the round-robin order
             unknown = set(args.configs).difference(*cfgs.values())
             if unknown:
@@ -1523,6 +1632,10 @@ def main_run(args):
         log("preflight failed: empty plan or invalid inputs, check --dry-run for details")
         return status
     if not resume:
+        missing = missing_sensors(sensors.soc_sensors(), sensors.thermal_pressure())
+        if missing:
+            freeze["missing_sensors"] = missing
+            warn_missing_sensors(log, missing, args.cooldown)
         versions = {n: {"bin": str(s["bin"]), "source": s["source"], "harness_sha256": harness_sha256(n),
                         "version": engine_version(n, s, args.dry_run), "settings_source": SOURCES[n],
                         "sha256": sha256_file(s["bin"]) if pathlib.Path(s["bin"]).is_file() else None}
@@ -1552,15 +1665,12 @@ def main_run(args):
         snapshot = None
         if previous and not status:
             try:
-                snapshot = reuse_snapshot(run_dir, freeze, previous, args.reuse_configs, args.dry_run)
+                snapshot = reuse_snapshot(run_dir, freeze, previous, args.reuse_configs, args.dry_run,
+                                          args.accept_legacy_harness)
                 for model, fingerprints in prompt_meta.items():
                     target = run_dir / "prompts" / f"{model}.json"
                     if not target.exists():
-                        tmp = target.with_suffix(".json.tmp")
-                        tmp.write_bytes((previous / "prompts" / target.name).read_bytes())
-                        if prompt_fingerprints(tmp, lengths) != fingerprints:
-                            raise ValueError(f"{model}: source prompts changed during import")
-                        tmp.replace(target)
+                        import_prompts(previous / "prompts" / target.name, target, lengths, fingerprints)
             except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
                 log(f"reuse refused: {error}")
                 return 2
@@ -1582,8 +1692,7 @@ def main_run(args):
                     label = "preflight_error" if s.get("preflight_error") else "unsupported"
                     detail = f"{label}: {s['unsupported']}" if "unsupported" in s else "ok"
                     log(f"{m:13} {c:16} {detail}")
-            log(f"port {PORT} free: {port_free(PORT)}; gpulock: "
-                f"{(REPO / 'tools/gpulock.py').exists()} ; macmon: {bool(sh('which', 'macmon'))}")
+            log(f"port {PORT} free: {port_free(PORT)}; gpulock: {(REPO / 'tools/gpulock.py').exists()}")
             log(f"plan: {len(base)} entries + {len(pending) - len(base)} conditional, "
                 f"{len(base) * len(lengths)} base measurements, "
                 f"estimated duration ~{freeze['estimate_min'] // 60} h {freeze['estimate_min'] % 60:02d} min")
@@ -1693,7 +1802,10 @@ def ensure_saragossa(args, run_dir, freeze, journal, log):
 
 def loop(args, run_dir, freeze, journal, child, log):
     # A restart during cooldown must still pass the gate. Imported loads ran elsewhere.
-    needs_cooldown = any(r["kind"] == "entry_start" and "reused_from" not in r for r in journal.rows())
+    rows = journal.rows()
+    needs_cooldown = any(r["kind"] == "entry_start" and "reused_from" not in r for r in rows)
+    warned = bool(freeze.get("missing_sensors")) or any(
+        r["kind"] == "cooldown" and r["reason"] == "missing_sensor" for r in rows)
     scheduled = []
     for entry in freeze["plan"]:
         rows = journal.rows()
@@ -1720,10 +1832,14 @@ def loop(args, run_dir, freeze, journal, child, log):
             ensure_saragossa(args, run_dir, freeze, journal, log)
         if needs_cooldown:
             state = cooldown(*freeze["protocol"]["cooldown"])
-            journal.write({"kind": "cooldown", "before": entry["id"], **state})
-            if state["reason"] != "stable":
-                log(f"cooldown {state['reason']} before {entry['id']}, rerun to retry the gate")
-                return 1
+            timeout = state["reason"] == "timeout"
+            journal.write({"kind": "cooldown", "before": entry["id"], "thermal_timeout": timeout, **state})
+            if timeout:
+                log(f"thermal_timeout before {entry['id']}, continuing after cooldown ceiling")
+            elif state["reason"] == "missing_sensor" and not warned:
+                missing = missing_sensors(state, state.get("pressure"))
+                warn_missing_sensors(log, missing, freeze["protocol"]["cooldown"])
+                warned = True
         log(f"entry {entry['id']}")
         child["proc"] = subprocess.Popen(      # GPU lock already held by the campaign
             [sys.executable, "-I", "-B", str(HERE / "campaign.py"), "_entry", str(run_dir),
@@ -1746,6 +1862,8 @@ def loop(args, run_dir, freeze, journal, child, log):
                 and final_attempt.get(r["entry"]) == r["attempt"]]
     summary = {"entries": len(scheduled),
                "entries_reused": len(freeze.get("reuse", {}).get("entries", [])),
+               "legacy_harness_accepted": freeze.get("reuse", {}).get("legacy_harness_accepted", []),
+               "thermal_timeout": sum(bool(r.get("thermal_timeout")) for r in done.values()),
                "adaptive_thirds": sum(bool(e.get("conditional")) for e in scheduled),
                "entries_by_status": {s: sum(1 for r in done.values() if r["status"] == s)
                                      for s in sorted({r["status"] for r in done.values()})},
@@ -1968,7 +2086,7 @@ def _check_preflight(root):
     args = argparse.Namespace(run_dir=root, engines_dir=root, models=[model], lengths=LENGTHS,
                               saragossa_bin=binary, saragossa_commit=None, dry_run=False,
                               configs=["sar-ar", "sar-dflash"], interleave=True, reps=1,
-                              reuse=None, reuse_configs=None,
+                              reuse=None, reuse_configs=None, accept_legacy_harness=False,
                               prompt_source=root, cooldown=(90, 600, 50))
     with patch(__name__ + ".model_roots", return_value=(root, root)), \
             patch(__name__ + ".machine", return_value={}), patch(__name__ + ".sh"), \
@@ -1981,6 +2099,19 @@ def _check_preflight(root):
         binary.chmod(0o700)
         assert main_run(args) == 2  # sar-ar ready, sar-dflash missing
         assert not (root / "freeze.json").exists()
+        args.configs, args.dry_run, args.cooldown = ["sar-ar"], True, (0, 300, 50)
+        cool = {"cpu_temp_c": 40, "gpu_temp_c": 40}
+        for sample, pressure, expected in (({}, 0, "macmon"), (cool, None, "thermal pressure"), (cool, 0, None)):
+            with patch.object(sensors, "soc_sensors", return_value=sample), \
+                    patch.object(sensors, "thermal_pressure", return_value=pressure), \
+                    patch(__name__ + ".engine_version", return_value="test"), patch(__name__ + ".port_free"), \
+                    patch(__name__ + ".sh", return_value="test"), patch("builtins.print") as output:
+                assert main_run(args) == 0
+                warnings = [call.args[0] for call in output.call_args_list if "WARNING" in call.args[0]]
+                if expected:
+                    assert len(warnings) == 1 and expected in warnings[0] and "45 s" in warnings[0]
+                else:
+                    assert not warnings
 
 
 def _sample(entry, length, attempt=0):
@@ -1998,7 +2129,7 @@ def _check_reuse(root, weights):
     from unittest.mock import patch
     from qwen4_tokenizer import TEMPLATE
 
-    old, new = root / "old", root / "new"
+    old, new, legacy = root / "old", root / "new", root / "legacy"
     eng = engines(root, root / "saragossa")
     for engine in ("llama", "mlx"):
         binary = eng[engine]["bin"]
@@ -2006,8 +2137,9 @@ def _check_reuse(root, weights):
         binary.touch(mode=0o700)
     for name in ("tiktoken.model", "tokenizer_config.json"):
         (weights["mlx"] / name).touch()
-    prompts = {"512": {"content": "x", "prompt_tokens": 512, "sha256": hashlib.sha256(b"x").hexdigest()}}
-    for path in (old, new):
+    prompts = {str(n): {"content": "x", "prompt_tokens": n, "sha256": hashlib.sha256(b"x").hexdigest()}
+               for n in (512, 4096, 16384)}
+    for path in (old, new, legacy):
         (path / "prompts").mkdir(parents=True)
         for folder in ("qwen4-mlx", "qwen4-mlx-dryrun"):
             (path / folder).mkdir()
@@ -2022,7 +2154,7 @@ def _check_reuse(root, weights):
     def freeze_run(path, *extra):
         args = parse_args(["run", str(path), "--models", QWEN4, "--engines-dir", str(root),
                            "--saragossa-src", str(root / "src"),
-                           "--gpu-lock", str(root / "lock"), "--lengths", "512",
+                           "--gpu-lock", str(root / "lock"), "--lengths", *prompts,
                            "--configs", "llama-ar", *extra])
         try:
             return main_run(args)
@@ -2033,9 +2165,12 @@ def _check_reuse(root, weights):
     with patch(__name__ + ".model_roots", return_value=(root, root)), \
             patch(__name__ + ".machine", return_value=machine_info), patch(__name__ + ".sh", return_value="test"), \
             patch(__name__ + ".engine_version", return_value="test"), patch(__name__ + ".port_free"), \
+            patch.object(sensors, "soc_sensors", return_value={"cpu_temp_c": 40, "gpu_temp_c": 40}), \
+            patch.object(sensors, "thermal_pressure", return_value=0), \
             patch.dict(SOURCES["qwen4_gguf"], lfs_sha256=sha256_file(weights["gguf"])), \
             patch("os.execve", side_effect=SystemExit("before lock")), patch("subprocess.run") as run, \
-            patch("subprocess.Popen", side_effect=AssertionError("unexpected process")), patch("builtins.print"):
+            patch("subprocess.Popen", side_effect=AssertionError("unexpected process")), \
+            patch("builtins.print") as output:
         first = freeze_run(old)
         assert first["protocol"]["ctx"] == 20480
         fingerprint = first["engines"]["llama"]["harness_sha256"]
@@ -2056,31 +2191,46 @@ def _check_reuse(root, weights):
             journal.write({**meta, "kind": "entry_start"})
             journal.write({**meta, "kind": "load", "ready": True, "log": "logs/llama.log"})
             journal.write({**meta, "kind": "warmup", "status": client.OK})
-            journal.write(_sample(entry, 512, 1))
+            for length in entry["lengths"]:
+                sample = _sample(entry, length, 1)
+                if length != 512:  # Multiple unavailable metrics in the repeat decision.
+                    sample["record"]["events"] = []
+                journal.write(sample)
             journal.write({**meta, "kind": "entry_done", "status": "ok"})
         options = ("sar-u4-ar", "--reuse", str(old), "--reuse-configs", "llama-ar",
                    "--prompt-source", str(root / "absent"))
         with patch(__name__ + ".hash_weights", side_effect=AssertionError("dry-run hashed weights")):
+            assert freeze_run(new, "--dry-run", "--accept-legacy-harness") == 2
+            assert freeze_run(new, *options, "--dry-run", "--models", "27b-4bit") == 2
+            assert "reuse refused: model 27b-4bit not in previous run" in output.call_args.args[0]
             original = source.read_bytes()
-            source.write_text(json.dumps({"512": {**prompts["512"], "prompt_tokens": 511}}))
+            conflict = json.dumps({**prompts, "512": {**prompts["512"], "prompt_tokens": 511}})
+            source.write_text(conflict)
             assert freeze_run(new, *options, "--dry-run") == 2 and not target.exists()
             source.write_bytes(original)
+            read_bytes = pathlib.Path.read_bytes
+            for bad_data in (b"{", conflict.encode()):
+                with patch.object(pathlib.Path, "read_bytes", autospec=True,
+                                  side_effect=lambda path: bad_data if path == source else read_bytes(path)):
+                    assert freeze_run(new, *options, "--dry-run") == 2
+                assert not target.exists() and not target.with_suffix(".json.tmp").exists()
             assert freeze_run(new, *options, "--dry-run") == 0
             assert target.read_bytes() == original
             assert not Journal(new).path.exists()
-            target.write_text(json.dumps({"512": {**prompts["512"], "prompt_tokens": 511}}))
+            target.write_text(conflict)
             assert freeze_run(new, *options, "--dry-run") == 2  # conflicting local cache
         target.unlink()  # A real import also works without a preceding dry run.
         merged = freeze_run(new, *options)
         assert target.read_bytes() == original and merged["prompt_source"] == str(old / "prompts")
         assert not any("_prompts" in call.args[0] for call in run.call_args_list)
         assert freeze_run(new, *options) == merged
+        assert freeze_run(new, *options, "--lengths", *reversed(prompts)) == merged
         assert freeze_run(new, *options, "--reps", "3") == 2
         assert merged["engines"]["saragossa"]["qwen4_u4_conversion"] == u4_identity(weights["u4"])
         assert str(weights["u4"] / "convert_manifest.json") in merged["weights_sha256"]
         assert len(merged["reuse"]["entries"]) == 2
         copied = Journal(new).rows()
-        assert len(copied) == 11 and all(r.get("attempt", 1) == 1 for r in copied)
+        assert len(copied) == 15 and all(r.get("attempt", 1) == 1 for r in copied)
         assert all(r["reused_from"] == sha256_file(old / "freeze.json") for r in copied)
         assert all(r["config"] == "llama-ar" for r in copied)
         assert [r["log"] for r in copied if r["kind"] == "load"] == [str(old / "logs/llama.log")] * 2
@@ -2088,7 +2238,8 @@ def _check_reuse(root, weights):
         def finish_sar(command):
             entry = next(e for e in merged["plan"] if e["id"] == command[-1])
             assert entry["config"] == "sar-u4-ar" and entry["rep"] < 2
-            Journal(new).write({**_sample(entry, 512), "engine": "saragossa"})
+            for length in entry["lengths"]:
+                Journal(new).write({**_sample(entry, length), "engine": "saragossa"})
             Journal(new).write({"kind": "entry_done", "entry": entry["id"], "attempt": 0, "status": "ok"})
 
         with patch(__name__ + ".ensure_saragossa"), \
@@ -2098,7 +2249,8 @@ def _check_reuse(root, weights):
             assert loop(None, new, merged, Journal(new), {}, lambda _: None) == 0
             assert launch.call_count == 2
         summary = json.loads((new / "summary.json").read_text())
-        assert summary["entries_reused"] == 2 and summary["measures_ok"] == 4
+        assert summary["entries_reused"] == 2 and summary["measures_ok"] == 12
+        assert not summary["legacy_harness_accepted"]
         verify_reuse(new, merged["reuse"])
         again = reuse_snapshot(root / "again", json.loads((new / "freeze.json").read_text()), new)
         assert [r["log"] for r in map(json.loads, again.splitlines()) if r["kind"] == "load"] == [
@@ -2106,9 +2258,42 @@ def _check_reuse(root, weights):
         Journal(new).path.write_text("")
         assert freeze_run(new, *options) == 2  # lost prefix, never rerun imported rows
 
+        # Older plans scheduled the same requests in a different order.
+        prior = deepcopy(first)
+        prior["repo_commit"] = "a" * 40
+        prior["protocol"]["lengths"].reverse()
+        prior["plan"].reverse()
+        for entry in prior["plan"]:
+            entry["lengths"].reverse()
+        write_freeze(old / "freeze.json", prior)
+        reuse = ("--reuse", str(old))
+        assert freeze_run(legacy, *reuse, "--dry-run") == 0
+        prior["engines"]["llama"]["harness_sha256"] = "f" * 64
+        write_freeze(old / "freeze.json", prior)
+        assert freeze_run(legacy, *reuse, "--accept-legacy-harness", "--dry-run") == 2
+        del prior["engines"]["llama"]["harness_sha256"]
+        write_freeze(old / "freeze.json", prior)
+        assert freeze_run(legacy, *reuse, "--dry-run") == 2
+        assert "--accept-legacy-harness" in output.call_args.args[0]
+        assert freeze_run(legacy, *reuse, "--accept-legacy-harness", "--dry-run") == 0
+        accepted = freeze_run(legacy, *reuse, "--accept-legacy-harness")
+        decisions = accepted["reuse"]["legacy_harness_accepted"]
+        assert decisions == [{"model": QWEN4, "config": "llama-ar", "engine": "llama",
+                              "reused_from": sha256_file(old / "freeze.json"),
+                              "old": {"repo_commit": "a" * 40, "harness_sha256": None},
+                              "new": {"repo_commit": "test", "harness_sha256": fingerprint}}]
+        assert Journal(legacy).rows()[0] == {"kind": "legacy_harness_accepted", **decisions[0]}
+        assert loop(None, legacy, accepted, Journal(legacy), {}, lambda _: None) == 0
+        summary = json.loads((legacy / "summary.json").read_text())
+        assert summary["legacy_harness_accepted"] == decisions and summary["measures_ok"] == 6
+        followup = json.loads((legacy / "freeze.json").read_text())
+        reuse_snapshot(root / "followup", followup, legacy)
+        assert followup["reuse"]["legacy_harness_accepted"] == decisions
+        write_freeze(old / "freeze.json", first)
+
     def rejected(candidate):
         try:
-            reuse_snapshot(new, candidate, old)
+            reuse_snapshot(new, candidate, old, accept_legacy_harness=True)
         except ValueError:
             return
         raise AssertionError("incompatible reuse accepted")
@@ -2131,16 +2316,25 @@ def _check_reuse(root, weights):
             part = part[key]
         part[keys[-1]] = value
         rejected(candidate)
-    legacy = deepcopy(merged)
-    del legacy["engines"]["llama"]["harness_sha256"]
-    rejected(legacy)
-    previous = json.loads((old / "freeze.json").read_text())
-    del previous["engines"]["llama"]["harness_sha256"]
-    check_reuse_identity(previous, sanitize(legacy, new), QWEN4, "llama-ar", False)
+    for lengths in ([512, 4096], [512, 4096, 4096], [512, 4096, 16384, 16384]):
+        candidate = deepcopy(merged)
+        candidate["plan"][0]["lengths"] = lengths
+        rejected(candidate)
+    candidate = deepcopy(merged)
+    candidate["plan"].append(candidate["plan"][0])
+    rejected(candidate)
+    candidate = deepcopy(merged)
+    del candidate["engines"]["llama"]["harness_sha256"]
+    rejected(candidate)
     path = old / "prompts" / f"{QWEN4}.json"
-    path.write_text(json.dumps({"512": {**prompts["512"], "content": "y"}}))
+    path.write_text(json.dumps({**prompts, "512": {**prompts["512"], "content": "y"}}))
     rejected(merged)
     path.write_text(json.dumps(prompts))
+    rows = journal.rows()
+    measures = [i for i, r in enumerate(rows) if r["kind"] == "measure" and r["attempt"] == 1]
+    rows[measures[1]] = rows[measures[0]]
+    journal.path.write_text("\n".join(map(json.dumps, rows)))
+    rejected(merged)
     journal.path.write_text("\n".join(json.dumps(r) for r in journal.rows() if r["kind"] != "measure"))
     rejected(merged)
 
@@ -2210,10 +2404,6 @@ def _check_repetitions(root):
     with patch("subprocess.Popen") as launch, patch(__name__ + ".cooldown") as wait:
         launch.return_value.wait.side_effect = lambda: finish(
             next(e for e in plan if e["id"] == launch.call_args.args[0][-1]))
-        for reason in ("timeout", "missing_sensor"):
-            wait.return_value = {"reason": reason}
-            assert loop(None, root, freeze, journal, {}, lambda _: None) == 1
-            assert not launch.called and not (root / "DONE").exists()
         wait.return_value = {"reason": "stable"}
         for _ in range(2):
             assert loop(None, root, freeze, journal, {}, lambda _: None) == 0
@@ -2224,11 +2414,66 @@ def _check_repetitions(root):
     assert summary["measures_planned"] == summary["measures_ok"] + 1 == 6 * len(LENGTHS)
 
 
+def _check_cooldown_loop(root):
+    from unittest.mock import patch
+
+    cfgs = {"m": {"a": {"engine": "llama"}}}
+    plan = build_plan(["m"], cfgs, 4, (512,))
+    freeze = {"plan": plan, "configs": cfgs, "protocol": {"lengths": [512], "cooldown": [0, 300, 50]}}
+    journal, messages = Journal(root), []
+
+    def finish():
+        entry = next(e for e in plan if e["id"] == launch.call_args.args[0][-1])
+        meta = entry_metadata(entry, "llama", journal.rows())
+        journal.write({"kind": "entry_start", **meta})
+        journal.write({**_sample(entry, 512), **meta})
+        journal.write({"kind": "entry_done", **meta, "status": "ok"})
+
+    missing = {"reason": "missing_sensor", "pressure": 0}
+    with patch("subprocess.Popen") as launch, \
+            patch(__name__ + ".cooldown", side_effect=[{"reason": "timeout"}, missing, missing]):
+        launch.return_value.wait.side_effect = finish
+        for _ in range(2):  # Resume neither relaunches nor counts the timeout twice.
+            assert loop(None, root, freeze, journal, {}, messages.append) == 0
+        assert launch.call_count == 4 and (root / "DONE").exists()
+    assert sum("WARNING" in message for message in messages) == 1
+    tagged = [r for r in journal.rows() if r.get("thermal_timeout")]
+    assert [r["kind"] for r in tagged] == ["cooldown", "entry_start", "measure", "entry_done"]
+    assert tagged[0]["before"] == plan[1]["id"] and all(r["entry"] == plan[1]["id"] for r in tagged[1:])
+    summary = json.loads((root / "summary.json").read_text())
+    assert summary["thermal_timeout"] == 1 and summary["measures_ok"] == 4
+    assert summary["entries_by_status"] == {"ok": 4}
+    retry = entry_metadata(plan[1], "llama", [*tagged, {"kind": "cooldown", "before": plan[1]["id"]}])
+    assert retry["attempt"] == 1 and not retry.get("thermal_timeout")
+
+
 def _check_cooldown():
     from unittest.mock import patch
 
     cool = {"gpu_temp_c": 50, "cpu_temp_c": 49}
     hot = dict(cool, cpu_temp_c=51)
+    # Even a complete cool pair cannot shorten the floor if a sleep returns early.
+    with patch.object(sensors, "soc_sensors", return_value=cool), \
+            patch.object(sensors, "thermal_pressure", return_value=0), \
+            patch("time.monotonic", side_effect=[0, 40, 44, 45]), patch("time.sleep") as sleep:
+        result = cooldown(45, 45)
+        assert result["reason"] == "stable" and result["waited_s"] == 45
+        assert [call.args[0] for call in sleep.call_args_list] == [40, 5, 1]
+    for floor, ceiling, sample, reason, expected in (
+            (90, 300, cool, "stable", [85, 5]),
+            (45, 45, cool, "stable", [40, 5]),
+            (12, 12, hot, "timeout", [7, 5]),
+            (60, 300, {}, "missing_sensor", [55, 5]),
+            (3, 300, {}, "missing_sensor", [3]),
+            (0, 7, {}, "missing_sensor", [5, 2])):
+        sleeps = []
+        with patch.object(sensors, "soc_sensors", return_value=sample), \
+                patch.object(sensors, "thermal_pressure", return_value=0), \
+                patch("time.monotonic", side_effect=lambda: sum(sleeps)), \
+                patch("time.sleep", side_effect=sleeps.append):
+            result = cooldown(floor, ceiling)
+            assert result["reason"] == reason and sleeps == expected
+            assert floor <= result["waited_s"] == sum(sleeps) <= ceiling
     for samples, pressures, wait, reason in (
             ([cool] * 2, [0, 0], 0, "stable"),
             ([cool] * 2, [0, 0], 5, "stable"),
@@ -2289,6 +2534,8 @@ def _self_check():
     import tempfile  # noqa: PLC0415
     _check_cooldown()
     with tempfile.TemporaryDirectory() as tmp:
+        _check_cooldown_loop(pathlib.Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
         _check_repetitions(pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         _check_preflight(pathlib.Path(tmp))
@@ -2339,6 +2586,8 @@ def parse_args(argv):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--reuse", metavar="RUN_DIR", help="import matching competitor results into a fresh run")
     parser.add_argument("--reuse-configs", nargs="+", help="restrict --reuse to these competitor configurations")
+    parser.add_argument("--accept-legacy-harness", action="store_true",
+                        help="allow --reuse from a freeze without a request harness hash and record the exception")
     parser.add_argument("--reps", type=int,
                         help="fixed repetitions (default: two, third for incomplete pairs or spread over 3%%)")
     lengths = parser.add_mutually_exclusive_group()
