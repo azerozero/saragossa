@@ -136,10 +136,7 @@ fn check_decode_dispatches(d: Dims) -> Result<()> {
     use crate::olala_ref::tests::gemm::{relative_l2, rhs, samples};
     use crate::runtime_flags::pairwise::{Case, Guard};
 
-    let fast = OlalaFast {
-        moe_decode: true,
-        ..OlalaFast::XP
-    };
+    let fast = OlalaFast::XP;
     let executor = MetalExecutor::new()?;
     let kernels = Kernels::new(&executor, fast, false)?;
     let queue = executor.device().new_command_queue();

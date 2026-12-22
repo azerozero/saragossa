@@ -206,6 +206,7 @@ fn olala_v4_check_levers() -> TestResult {
     Ok(())
 }
 
+// The registered v4 list stays frozen when serving defaults change.
 const X: &str =
     "weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled";
 
@@ -214,6 +215,7 @@ const X: &str =
 #[test]
 fn olala_xp_defaults_and_exact_overrides() -> TestResult {
     const CHILD: &str = "SARAGOSSA_TEST_XP_CASE";
+    let xp = format!("{X},moe_decode,mamba_decode");
     if let Ok(case) = std::env::var(CHILD) {
         if case == "profile" {
             assert!(crate::runtime_flags::Resolved::resolve(Some("exact"), &[])?.install());
@@ -222,7 +224,7 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
         let packed = OlalaFast::from_flags(true);
         match case.as_str() {
             "unset" => {
-                validate_levers(X, dense)?;
+                validate_levers(&xp, dense)?;
                 assert_eq!(dense, OlalaFast::DEFAULT);
                 assert_eq!(
                     serde_json::to_value(dense)?,
@@ -232,14 +234,17 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
                 assert!(packed.affine_kernels());
             }
             "xp" => assert_eq!(dense, OlalaFast::XP),
-            "fused" => {
+            "x" => assert_eq!(dense, OlalaFast::V4_X),
+            "unfused" => {
                 assert_eq!(
                     dense,
                     OlalaFast {
-                        moe_decode: true,
-                        ..OlalaFast::XP
+                        moe_decode: false,
+                        mamba_decode: false,
+                        ..OlalaFast::DEFAULT
                     }
                 );
+                assert_eq!(packed, OlalaFast::BASELINE);
             }
             "linear-switch" | "linear-list" => {
                 assert_eq!(dense.linear, Some(TiledPrecision::Precise));
@@ -251,9 +256,7 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
                     dense,
                     OlalaFast {
                         linear: Some(TiledPrecision::Fast),
-                        default_scan: true,
-                        default_attention_tiled: true,
-                        ..OlalaFast::XP
+                        ..OlalaFast::DEFAULT
                     }
                 );
             }
@@ -269,10 +272,11 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
     for case in [
         "unset",
         "xp",
+        "x",
         "empty",
         "profile",
         "exact",
-        "fused",
+        "unfused",
         "precision",
         "linear-switch",
         "linear-list",
@@ -288,8 +292,10 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
         child.env(CHILD, case);
         if case == "empty" {
             child.env("SARAGOSSA_OLALA_FAST", "");
-        } else if case == "xp" {
+        } else if case == "x" {
             child.env("SARAGOSSA_OLALA_FAST", X);
+        } else if case == "unfused" {
+            child.env("SARAGOSSA_OLALA_FAST", "-moe_decode,-mamba_decode");
         } else if case == "linear-switch" {
             child.env("SARAGOSSA_OLALA_FAST_LINEAR", "1");
         } else if case == "linear-list" {
@@ -299,7 +305,7 @@ fn olala_xp_defaults_and_exact_overrides() -> TestResult {
                 .env("SARAGOSSA_OLALA_FAST_LINEAR", "fast")
                 .env("SARAGOSSA_OLALA_FAST_ATTENTION", "0");
         } else if case != "unset" {
-            child.env("SARAGOSSA_OLALA_FAST", format!("{X},moe_decode"));
+            child.env("SARAGOSSA_OLALA_FAST", &xp);
         }
         if case == "exact" {
             child
@@ -333,7 +339,7 @@ fn v4_candidate_adds_precise_tiling_without_legacy_reductions() -> TestResult {
 
     let candidate = OlalaFast::EXACT.resolve(false, Some(X), OlalaFast::EXACT);
     validate_levers(X, candidate)?;
-    assert_eq!(candidate, OlalaFast::XP);
+    assert_eq!(candidate, OlalaFast::V4_X);
     assert_eq!(
         candidate,
         OlalaFast {
@@ -364,10 +370,14 @@ fn v4_refuses_unknown_or_overridden_levers() -> TestResult {
     let fused = OlalaFast::EXACT.resolve(false, Some(&list), OlalaFast::EXACT);
     validate_levers(&list, fused)?;
     assert!(validate_levers(X, fused).is_err());
+    assert!(validate_levers(&list, OlalaFast::V4_X).is_err());
     assert!(validate_levers(&list, OlalaFast::XP).is_err());
-    assert!(serde_json::to_value(OlalaFast::XP)?
-        .get("moe_decode")
-        .is_none());
+    let xp = serde_json::to_value(OlalaFast::XP)?;
+    let registered = serde_json::to_value(OlalaFast::V4_X)?;
+    for lever in ["moe_decode", "mamba_decode"] {
+        assert_eq!(xp[lever], true);
+        assert!(registered.get(lever).is_none());
+    }
     for list in [
         "weights,reorg,moe_decod",
         "weights,reorg,future",
@@ -399,7 +409,7 @@ fn v4_replay_keeps_forced_ids_and_observed_dispatch_deltas() -> TestResult {
     };
     let arm = Arm {
         list: X.into(),
-        fast: OlalaFast::XP,
+        fast: OlalaFast::V4_X,
         chunk: 256,
     };
     validate_levers(X, arm.fast)?;

@@ -494,6 +494,105 @@ fn explicit_preset_paths_are_files_and_missing_paths_fail() {
 }
 
 #[test]
+fn olala_fast_report_resolves_one_row_without_installing_flags() {
+    let defaults = Resolved::resolve(None, &[]).expect("invariant: default profile");
+    let exact = Resolved::resolve(Some("exact"), &[]).expect("invariant: exact preset");
+    let forced = Resolved::resolve(None, &["acceleration.olala_exact=true".into()])
+        .expect("invariant: exact override");
+    let check = |profile: &Resolved, vars: &[(&str, &str)], expected: &str| {
+        let report = profile.report_with(&|name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        });
+        let mut rows = report
+            .lines()
+            .filter_map(|s| s.strip_prefix("acceleration.olala_fast = "));
+        assert_eq!(rows.next(), Some(expected));
+        assert_eq!(rows.next(), None);
+    };
+    const FAST: &str = "SARAGOSSA_OLALA_FAST";
+    const EXACT: &str = "SARAGOSSA_OLALA_EXACT";
+    const QUANT: &str = "SARAGOSSA_OLALA_QUANT";
+    let unknown = concat!(
+        "unset (checkpoint quantization unknown, bf16 [moe_decode=true, mamba_decode=true], ",
+        "packed [moe_decode=false, mamba_decode=false])  # default"
+    );
+    check(&defaults, &[], unknown);
+    check(&defaults, &[(QUANT, "0")], unknown);
+    for bits in ["4", "8"] {
+        check(
+            &defaults,
+            &[(QUANT, bits)],
+            &format!(
+                "unset (checkpoint quantization unknown, u{bits} requested, moe_decode=false, mamba_decode=false)  # default"
+            ),
+        );
+    }
+    check(
+        &defaults,
+        &[(QUANT, "16")],
+        "unset (checkpoint quantization unknown, invalid SARAGOSSA_OLALA_QUANT)  # default",
+    );
+    check(
+        &defaults,
+        &[(FAST, "")],
+        "\"\" (checkpoint quantization unknown, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
+    );
+    check(
+        &defaults,
+        &[(FAST, "-moe_decode")],
+        concat!(
+            "\"-moe_decode\" (checkpoint quantization unknown, bf16 [moe_decode=false, mamba_decode=true], ",
+            "packed [moe_decode=false, mamba_decode=false])  # env SARAGOSSA_OLALA_FAST"
+        ),
+    );
+    check(
+        &exact,
+        &[(FAST, "moe_decode")],
+        "\"moe_decode\" (checkpoint quantization unknown, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
+    );
+    check(
+        &exact,
+        &[(FAST, "moe_decode"), (EXACT, "0")],
+        "\"moe_decode\" (checkpoint quantization unknown, moe_decode=true, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
+    );
+    check(
+        &forced,
+        &[(FAST, "moe_decode"), (EXACT, "0")],
+        "\"moe_decode\" (checkpoint quantization unknown, moe_decode=false, mamba_decode=false)  # env SARAGOSSA_OLALA_FAST",
+    );
+}
+
+#[test]
+fn olala_fast_report_is_silent() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_OLALA_REPORT";
+    if std::env::var_os(CHILD).is_some() {
+        let profile = Resolved::resolve(None, &[]).expect("invariant: default profile");
+        let report = profile.report_with(&|name| {
+            (name == "SARAGOSSA_OLALA_FAST").then(|| "typo,-scan,moe_decode".into())
+        });
+        assert!(report.contains("moe_decode=true, mamba_decode=false"));
+        return Ok(());
+    }
+
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "runtime_flags::profile::tests::olala_fast_report_is_silent",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    // Other runtime noise may reach stderr; only lever warnings are checked.
+    assert!(!stderr.contains("SARAGOSSA_OLALA_FAST"), "{stderr}");
+    Ok(())
+}
+
+#[test]
 fn na_exact_report_preserves_runtime_case_sensitivity() {
     let resolved = Resolved::resolve(Some("exact"), &[]).expect("invariant: exact preset");
     for (raw, expected) in [

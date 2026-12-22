@@ -431,16 +431,8 @@ fn olala_moe_decode_oracle_synthetic() -> Result<()> {
     use super::OlalaFast;
     let (reference, golden) = mini();
     let ids = golden.ids("ids");
-    let base = OlalaFast::XP;
-    let mut current = OlalaBlocksMetal::new(&reference, 1, base)?;
-    let mut fused = OlalaBlocksMetal::new(
-        &reference,
-        1,
-        OlalaFast {
-            moe_decode: true,
-            ..base
-        },
-    )?;
+    let mut current = OlalaBlocksMetal::new(&reference, 1, OlalaFast::V4_X)?;
+    let mut fused = OlalaBlocksMetal::new(&reference, 1, OlalaFast::XP)?;
     let mut max_current = 0.0_f64;
     let mut max_cpu = 0.0_f64;
     let mut rows = 0;

@@ -1,6 +1,7 @@
 //! Four single-token dispatches. The activation buffers hold slice partials
 //! until the ordered reduction. No command buffer split or CPU readback.
 
+use super::super::decode_limits::{check_pipeline, THREADS};
 use super::{
     bind, compile_library, dispatch, pipeline, set_value, Buffer, ComputeCommandEncoderRef,
     ComputePipelineState, Dims, Layer, MetalExecutor, MetalLinearWeightBuffers, OlalaMoeMetal,
@@ -24,11 +25,20 @@ impl Kernels {
         let source = [SOURCE, "\n", include_str!("decode.metal")].concat();
         let device = executor.device();
         let library = compile_library(device, &source, false, "Olala fused MoE decode")?;
+        let checked = |name| -> Result<_> {
+            let kernel = pipeline(&library, device, name)?;
+            check_pipeline(
+                name,
+                kernel.thread_execution_width(),
+                kernel.max_total_threads_per_threadgroup(),
+            )?;
+            Ok(kernel)
+        };
         Ok(Self {
-            project: pipeline(&library, device, "olala_decode_project")?,
-            experts: pipeline(&library, device, "olala_decode_experts")?,
-            reduce: pipeline(&library, device, "olala_decode_reduce")?,
-            finish: pipeline(&library, device, "olala_decode_finish")?,
+            project: checked("olala_decode_project")?,
+            experts: checked("olala_decode_experts")?,
+            reduce: checked("olala_decode_reduce")?,
+            finish: checked("olala_decode_finish")?,
         })
     }
 }
@@ -162,7 +172,7 @@ impl OlalaMoeMetal {
             set_value(encoder, 8, &shape);
             set_value(encoder, 9, &geo(w.geo[0]));
             set_value(encoder, 10, &down_bf16);
-            dispatch(encoder, (plan.groups[0], 1), 256);
+            dispatch(encoder, (plan.groups[0], 1), THREADS);
         }
         if self.step(1) {
             encoder.set_compute_pipeline_state(&plan.kernels.experts);
@@ -191,7 +201,7 @@ impl OlalaMoeMetal {
                 &[u32::from(w.experts.bf16), fc1_bf16, fc2_bf16, 0],
             );
             set_value(encoder, 15, &self.scale);
-            dispatch(encoder, (plan.groups[1], 1), 256);
+            dispatch(encoder, (plan.groups[1], 1), THREADS);
             #[cfg(test)]
             if let Some(capture) = &self.route_capture {
                 self.record_routes(s, encoder, layer, 1, capture)?;
@@ -202,7 +212,7 @@ impl OlalaMoeMetal {
             bind(encoder, &[&s.h, &s.shared_h, &s.routed_latent, &s.shared]);
             set_value(encoder, 4, &shape);
             set_value(encoder, 5, &d.slice_counts().map(|n| n as u32));
-            dispatch(encoder, (plan.groups[2], 1), 256);
+            dispatch(encoder, (plan.groups[2], 1), THREADS);
         }
         if self.step(3) {
             encoder.set_compute_pipeline_state(&plan.kernels.finish);
@@ -221,7 +231,7 @@ impl OlalaMoeMetal {
             set_value(encoder, 7, &shape);
             set_value(encoder, 8, &geo(w.geo[1]));
             set_value(encoder, 9, &up_bf16);
-            dispatch(encoder, (plan.groups[3], 1), 256);
+            dispatch(encoder, (plan.groups[3], 1), THREADS);
             #[cfg(test)]
             if self.only.get().is_none() {
                 self.fused_tails.set(self.fused_tails.get() + 1);

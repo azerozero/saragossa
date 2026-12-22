@@ -14,13 +14,16 @@
 //! bf16 NAX projections and grouped experts, online decode attention, precise
 //! tiled attention and a tiled rank-4 Mamba scan. The compensated geodesics
 //! and router and the SIMD expert reductions apply only to single rows.
+//! Single-token calls use fused MoE and Mamba-3 decode on supported shapes.
+//! MoE sums slices in a fixed order that can change logits. The Mamba
+//! mixer preserves the unfused bits. Multi-token prompts keep their prefill
+//! kernels even when the last chunk contains one row.
 //! See `docs/perf/olala-v4.md` for the decision and the failed prompt guards.
 //!
 //! `SARAGOSSA_OLALA_EXACT=1` selects the oracle. `SARAGOSSA_OLALA_FAST`
-//! replaces the lever list. The legacy `reductions` bundle and fused
-//! `moe_decode` and `mamba_decode` are opt-in. Fusion skips multi-token prompts,
-//! even if its last chunk is one row. Packed checkpoints use the exact-order
-//! `weights,reorg` baseline because SIMD experts require unpacked weights.
+//! replaces the lever list. Use just `-moe_decode`, `-mamba_decode` or both
+//! to drop fusions from the checkpoint default. Packed checkpoints retain
+//! `weights,reorg`. The legacy `reductions` bundle remains opt-in.
 //!
 //! The M layers (Mamba-3 MIMO) go through [`mamba::OlalaMambaMetal`], the
 //! geodesics and the MoE through [`moe::OlalaMoeMetal`];
@@ -31,6 +34,7 @@
 mod block;
 #[cfg(test)]
 mod corpus_tests;
+mod decode_limits;
 mod mamba;
 mod moe;
 mod quant;
@@ -44,6 +48,7 @@ mod tests;
 #[cfg(test)]
 mod v4_tests;
 
+use crate::runtime_flags::olala::{KernelLever, OlalaFast};
 use crate::runtime_flags::{TiledPrecision, OLALA_PREFILL_MAX_ROWS as MAX_ROWS};
 pub(crate) use session::{OlalaSampling, OlalaSession, OlalaStateMode};
 
@@ -72,55 +77,6 @@ impl Pass {
     }
 }
 
-/// Fast-kernel levers, each with its exact oracle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize))]
-pub(crate) struct OlalaFast {
-    /// Store lossless bf16 weights or the checkpoint's affine buffers.
-    pub(crate) weights: bool,
-    /// Prefill projection activations use one bf16 plane or a split pair.
-    pub(crate) linear: Option<TiledPrecision>,
-    /// Online softmax changes the dot and normalization order. Split-K
-    /// decode also reduces partial sums across SIMD lanes.
-    pub(crate) attention: bool,
-    /// Reuse K/V across rows of a query tile. Single rows still follow `attention`.
-    pub(crate) attention_tiled: Option<TiledPrecision>,
-    /// Tiled rank-4 Mamba prefill with SIMD output dots.
-    pub(crate) scan: bool,
-    /// Only inherited Xp levers may fall back. Keep origin out of v4 manifests.
-    #[cfg_attr(test, serde(skip))]
-    default_scan: bool,
-    #[cfg_attr(test, serde(skip))]
-    default_attention_tiled: bool,
-    /// Multi-row MoE tree sums and grouped experts, plus MIMO output.
-    /// The `reductions` list entry also enables all three single-row levers.
-    pub(crate) reductions: bool,
-    /// Single-row geodesic norms and projection.
-    pub(crate) geodesic: bool,
-    /// Single-row sigmoid gate logits.
-    pub(crate) router: bool,
-    /// Single-row routed expert products and weighted output.
-    pub(crate) experts: bool,
-    /// Omit the inactive experiment from the pinned v4 arm manifests.
-    #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
-    pub(crate) moe_decode: bool,
-    /// Single-token rank-4 mixer with sequential Xp dots and cache stores.
-    #[cfg_attr(test, serde(skip_serializing_if = "std::ops::Not::not"))]
-    pub(crate) mamba_decode: bool,
-    /// Multi-row bf16 routed experts on NAX.
-    pub(crate) grouped_experts: Option<TiledPrecision>,
-    /// Reorganizations bit-identical to the exact kernels: router logits
-    /// spread over several threadgroups (sequential sum) and
-    /// top-k by `simd_max`, single-row expert output with one thread per
-    /// `(t, j, c)`, grouped prefill except for bf16 chunks averaging
-    /// fewer than eight routed slots per expert,
-    /// Mamba preparation in two dispatches, operands of the sequential sums
-    /// of the geodesics and of the attention softmax first copied to
-    /// threadgroup memory, Mamba `s·q_r` and geodesics read as float4, attention
-    /// maximum and `exp` in parallel.
-    pub(crate) reorg: bool,
-}
-
 impl OlalaFast {
     /// Historical all-levers control. New experiments opt in separately.
     #[cfg(test)]
@@ -143,49 +99,13 @@ impl OlalaFast {
         experts: true,
         ..Self::EXACT
     };
-    /// Serving defaults may fall back independently if a tiled kernel fails.
-    const DEFAULT: Self = Self {
-        default_scan: true,
-        default_attention_tiled: true,
-        ..Self::XP
-    };
-    /// Strict v4 X arm. A missing tiled kernel must fail the run.
-    pub(crate) const XP: Self = Self {
-        linear: Some(TiledPrecision::Precise),
-        attention: true,
-        geodesic: true,
-        router: true,
-        experts: true,
-        scan: true,
-        grouped_experts: Some(TiledPrecision::Precise),
-        attention_tiled: Some(TiledPrecision::Precise),
-        ..Self::BASELINE
-    };
-    /// Registered v4 E arm and the default for packed affine checkpoints.
-    const BASELINE: Self = Self {
-        weights: true,
-        reorg: true,
-        ..Self::EXACT
-    };
-    /// Exact kernels, oracle.
-    pub(crate) const EXACT: Self = Self {
-        weights: false,
-        linear: None,
-        attention: false,
-        attention_tiled: None,
-        scan: false,
-        default_scan: false,
-        default_attention_tiled: false,
-        reductions: false,
-        geodesic: false,
-        router: false,
-        experts: false,
+    /// Registered v4 X and the pre-fusion control for decode comparisons.
+    #[cfg(test)]
+    const V4_X: Self = Self {
         moe_decode: false,
         mamba_decode: false,
-        grouped_experts: None,
-        reorg: false,
+        ..Self::XP
     };
-
     /// Isolate the prefill projection change against the E baseline.
     #[cfg(test)]
     const BASELINE_LINEAR: Self = Self {
@@ -216,121 +136,6 @@ impl OlalaFast {
     fn affine_kernels(self) -> bool {
         self.weights && self.reorg && !self.reductions && !self.experts
     }
-
-    /// `SARAGOSSA_OLALA_EXACT=1` overrides the forced list and all opt-ins.
-    /// Packed experts cannot use Xp's single-row SIMD products. Preserve
-    /// their exact-order path unless the caller supplies an explicit list.
-    pub(crate) fn from_flags(quantized: bool) -> Self {
-        use crate::runtime_flags as flags;
-        let switches = flags::olala_fast_switches();
-        let default = if quantized {
-            Self::BASELINE
-        } else {
-            Self::DEFAULT
-        };
-        let mut fast = default.resolve(
-            flags::olala_exact_kernels(),
-            flags::olala_fast_levers(),
-            Self {
-                linear: flags::olala_fast_linear(),
-                attention: switches.attention,
-                attention_tiled: flags::olala_fast_attention_tiled(),
-                scan: switches.scan,
-                geodesic: switches.geodesic,
-                router: switches.router,
-                experts: switches.experts,
-                grouped_experts: flags::olala_fast_grouped_experts(),
-                ..Self::EXACT
-            },
-        );
-        // Split NAX is bf16-only. Packed projections use the original fast
-        // selector, which can dispatch tiled u8 or decline the projection.
-        if quantized && fast.linear == Some(TiledPrecision::Precise) {
-            fast.linear = Some(TiledPrecision::Fast);
-        }
-        fast
-    }
-
-    fn resolve(self, exact: bool, levers: Option<&str>, opt: Self) -> Self {
-        if exact {
-            return Self::EXACT;
-        }
-        let base = if let Some(list) = levers {
-            let mut base = Self::EXACT;
-            for name in list.split(',').map(str::trim) {
-                match name {
-                    "" => {}
-                    "weights" => base.weights = true,
-                    "reorg" => base.reorg = true,
-                    "linear" => base.linear = Some(TiledPrecision::DEFAULT),
-                    "attention" => base.attention = true,
-                    "attention_tiled" => base.attention_tiled = Some(TiledPrecision::DEFAULT),
-                    "scan" => base.scan = true,
-                    "reductions" => {
-                        base.reductions = true;
-                        base.geodesic = true;
-                        base.router = true;
-                        base.experts = true;
-                    }
-                    "geodesic" => base.geodesic = true,
-                    "router" => base.router = true,
-                    "experts" => base.experts = true,
-                    "moe_decode" => base.moe_decode = true,
-                    "mamba_decode" => base.mamba_decode = true,
-                    "grouped_experts" => base.grouped_experts = Some(TiledPrecision::DEFAULT),
-                    _ => {
-                        stderrln!("saragossa: ignoring unknown SARAGOSSA_OLALA_FAST lever {name:?}")
-                    }
-                }
-            }
-            base
-        } else {
-            self
-        };
-        Self {
-            linear: opt.linear.or(base.linear),
-            attention: opt.attention || base.attention,
-            attention_tiled: opt.attention_tiled.or(base.attention_tiled),
-            scan: opt.scan || base.scan,
-            default_scan: base.default_scan && !opt.scan,
-            default_attention_tiled: base.default_attention_tiled && opt.attention_tiled.is_none(),
-            geodesic: opt.geodesic || base.geodesic,
-            router: opt.router || base.router,
-            experts: opt.experts || base.experts,
-            grouped_experts: opt.grouped_experts.or(base.grouped_experts),
-            ..base
-        }
-    }
-
-    fn tiled_kernel<T>(self, lever: TiledLever, result: Result<T>) -> Result<Option<T>> {
-        static SCAN: Once = Once::new();
-        static ATTENTION: Once = Once::new();
-        let (inherited, name, replacement, warned) = match lever {
-            TiledLever::Scan => (self.default_scan, "scan", "E scan", &SCAN),
-            TiledLever::Attention => (
-                self.default_attention_tiled,
-                "attention_tiled",
-                "online attention",
-                &ATTENTION,
-            ),
-        };
-        match result {
-            Ok(kernel) => Ok(Some(kernel)),
-            Err(error) if inherited => {
-                warned.call_once(|| {
-                    stderrln!("saragossa: Olala {name} unavailable ({error}), using {replacement}");
-                });
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TiledLever {
-    Scan,
-    Attention,
 }
 
 #[cfg(test)]
@@ -338,7 +143,7 @@ use block::OlalaBlocksMetal;
 #[cfg(test)]
 use mamba::OlalaMambaMetal;
 
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 
 use metal::{
     Buffer, CommandQueue, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions,
@@ -1222,8 +1027,8 @@ impl OlalaAttnMetal {
             softcap: Some(c.softcap),
         };
         let tiled = if let Some(precision) = tiled_prefill(fast, layout.d, layout.group(), rows) {
-            fast.tiled_kernel(
-                TiledLever::Attention,
+            fast.optional_kernel(
+                KernelLever::Attention,
                 TiledAttention::new(&executor, spec, precision),
             )?
         } else {
@@ -1599,15 +1404,10 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
         unset.resolve(false, mamba, Fast::EXACT),
         Fast {
             mamba_decode: true,
-            ..Fast::XP
+            ..Fast::V4_X
         }
     );
     assert_eq!(unset.resolve(true, mamba, Fast::ALL), Fast::EXACT);
-    assert!(!unset.mamba_decode);
-    assert!(serde_json::to_value(Fast::XP)
-        .expect("invariant: Xp manifest")
-        .get("mamba_decode")
-        .is_none());
     for precision in [TiledPrecision::Fast, TiledPrecision::Precise] {
         let gemms = Fast {
             linear: Some(precision),
@@ -1684,7 +1484,7 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
             Fast {
                 default_scan: name != "scan",
                 default_attention_tiled: name != "attention_tiled",
-                ..Fast::XP
+                ..Fast::DEFAULT
             }
         );
         assert_eq!(unset.resolve(false, Some("weights,reorg"), alone), opt);
@@ -1705,9 +1505,45 @@ fn olala_fast_levers_are_independent_and_exact_wins() {
 }
 
 #[test]
-fn olala_tiled_fallback_only_for_inherited_levers() -> Result<()> {
+fn olala_decode_opt_outs_preserve_inherited_levers() {
     use OlalaFast as Fast;
-    use TiledLever::{Attention, Scan};
+
+    for (list, moe_decode, mamba_decode) in [
+        ("-moe_decode", false, true),
+        ("-mamba_decode", true, false),
+        (" -moe_decode, -mamba_decode ", false, false),
+    ] {
+        let levers = Some(list);
+        assert_eq!(
+            Fast::DEFAULT.resolve(false, levers, Fast::EXACT),
+            Fast {
+                moe_decode,
+                mamba_decode,
+                ..Fast::DEFAULT
+            }
+        );
+        assert_eq!(
+            Fast::BASELINE.resolve(false, levers, Fast::EXACT),
+            Fast::BASELINE
+        );
+        assert_eq!(Fast::DEFAULT.resolve(true, levers, Fast::ALL), Fast::EXACT);
+    }
+    // A positive list replaces the defaults. Opt-outs win in either order.
+    for list in [
+        "weights,reorg,moe_decode,-moe_decode",
+        "-mamba_decode,weights,mamba_decode,reorg",
+    ] {
+        assert_eq!(
+            Fast::DEFAULT.resolve(false, Some(list), Fast::EXACT),
+            Fast::BASELINE
+        );
+    }
+}
+
+#[test]
+fn olala_tiled_fallback_only_for_inherited_levers() -> Result<()> {
+    use KernelLever::{Attention, Scan};
+    use OlalaFast as Fast;
 
     let unset = Fast::DEFAULT;
     for (fast, scan, attention) in [
@@ -1726,9 +1562,9 @@ fn olala_tiled_fallback_only_for_inherited_levers() -> Result<()> {
         ),
     ] {
         for (lever, inherited) in [(Scan, scan), (Attention, attention)] {
-            assert_eq!(fast.tiled_kernel(lever, Ok(42))?, Some(42));
+            assert_eq!(fast.optional_kernel(lever, Ok(42))?, Some(42));
             let failure = Err::<(), _>(InferError::Metal("unavailable".into()));
-            let result = fast.tiled_kernel(lever, failure);
+            let result = fast.optional_kernel(lever, failure);
             if inherited {
                 assert_eq!(result?, None);
                 if matches!(lever, Attention) {

@@ -23,8 +23,8 @@ use std::sync::Arc;
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
 use super::{
-    bind, copy_last_row, dispatch, fused_affine, pipelines, set_value, upload, weights, OlalaFast,
-    OlalaStateMode, Pass, Projections, TiledLever,
+    bind, copy_last_row, dispatch, fused_affine, pipelines, set_value, upload, weights,
+    KernelLever, OlalaFast, OlalaStateMode, Pass, Projections,
 };
 #[cfg(test)]
 use crate::metal_backend::{
@@ -892,7 +892,7 @@ impl OlalaMambaMetal {
         )?;
         // Keep the tiled source out of exact and E compilation.
         let tiled = if layout.tiled_scan(fast, rows) {
-            fast.tiled_kernel(TiledLever::Scan, tiled_pipeline(&executor))?
+            fast.optional_kernel(KernelLever::Scan, tiled_pipeline(&executor))?
         } else {
             None
         };
@@ -913,7 +913,14 @@ impl OlalaMambaMetal {
             state_grid,
             split: fast.reductions || fast.reorg,
             tiled,
-            decode: decode::Kernel::new(&executor, layout, fast)?,
+            decode: if layout.fused_decode(fast) {
+                fast.optional_kernel(
+                    KernelLever::MambaDecode,
+                    decode::Kernel::new(&executor, layout),
+                )?
+            } else {
+                None
+            },
         };
         Ok(Self {
             executor,

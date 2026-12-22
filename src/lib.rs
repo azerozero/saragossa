@@ -51,6 +51,9 @@ pub mod metal_backend;
 pub mod mlp;
 pub mod norm;
 pub mod olala_chat;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "decode_resident/olala/decode_limits.rs"]
+mod olala_decode_limits;
 pub mod olala_ref;
 pub mod quantization;
 pub mod qwen4_exp;

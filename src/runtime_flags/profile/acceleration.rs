@@ -3,6 +3,7 @@
 use serde::Deserialize;
 
 use super::{err, ProfileError, Row};
+use crate::runtime_flags::{env_flag_value, olala::OlalaFast, parse_olala_quant_bits};
 
 /// Reference arithmetic for Qwen4, ordinary LLM prefill/verification and Olala.
 /// Keep these overrides in TOML so files and `--set` can override each key.
@@ -268,6 +269,13 @@ impl AccelerationSection {
             })
             .collect();
         rows.extend([
+            // Environment-only list. Never install a diagnostic as an override.
+            Row {
+                key: "acceleration.olala_fast",
+                env: Some("SARAGOSSA_OLALA_FAST"),
+                default: "unset",
+                value: None,
+            },
             Row {
                 key: "acceleration.opt_profile",
                 env: Some("SARAGOSSA_RUST_OPT_PROFILE"),
@@ -289,4 +297,38 @@ impl AccelerationSection {
         ]);
         rows
     }
+}
+
+/// The profile has no checkpoint inventory. Preview both defaults silently
+/// unless load-time quantization already selects the packed path.
+pub(super) fn olala_fast_report(
+    list: Option<&str>,
+    read: impl Fn(&str) -> Option<String>,
+) -> String {
+    let exact = read("SARAGOSSA_OLALA_EXACT")
+        .as_deref()
+        .and_then(env_flag_value)
+        .unwrap_or(false);
+    let raw = list.map_or_else(|| "unset".to_string(), |s| format!("{s:?}"));
+    let preview = |packed| {
+        let fast = OlalaFast::for_checkpoint(packed, exact, list, OlalaFast::EXACT, |_| {});
+        format!(
+            "moe_decode={}, mamba_decode={}",
+            fast.moe_decode, fast.mamba_decode
+        )
+    };
+    let selection = match parse_olala_quant_bits(read("SARAGOSSA_OLALA_QUANT").as_deref()) {
+        Some(bits @ (4 | 8)) => format!("u{bits} requested, {}", preview(true)),
+        Some(_) => "invalid SARAGOSSA_OLALA_QUANT".into(),
+        None => {
+            let bf16 = preview(false);
+            let packed = preview(true);
+            if bf16 == packed {
+                bf16
+            } else {
+                format!("bf16 [{bf16}], packed [{packed}]")
+            }
+        }
+    };
+    format!("{raw} (checkpoint quantization unknown, {selection})")
 }

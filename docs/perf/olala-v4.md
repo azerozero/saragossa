@@ -2,8 +2,21 @@
 
 ## Serving decision
 
-The maintainer chose Xp as the bf16 default for `run` and `serve` on
-2026-12-19. This was a product decision. The sealed v4 primary analysis
+On 2026-12-21 the maintainer enabled `moe_decode` and `mamba_decode` in
+Xp for unpacked bf16 checkpoints in `run` and `serve`. The fixed-order MoE
+reduction (#542) gave four bit-identical replays per prompt. Its different
+sum order can change logits and generated tokens.
+
+The MoE-only run of `olala_session_moe_decode_determinism_kl_real`
+(#542, `A-detkl.log`, 1024-row chunks) measured mean KL(unfused Xp ‖
+fused MoE) of **2.153e-8** after 512 prompt tokens and **7.215e-7**
+after 4096. Each mean covers 16 forced decode tokens, excluding prefill.
+The largest single-token KL was 8.426e-6. The Mamba-3 mixer (#543)
+separately matched the unfused path bit for bit. The
+[current determinism test](#single-token-moe-decode) enables both fusions.
+
+The original Xp became the bf16 default on 2026-12-19. The following
+sealed v4 results cover that unfused arm. The primary analysis
 confirmed non-inferiority. Mean excess KL for X over E was **−4 × 10⁻⁶**
 against a margin of **1 × 10⁻³** (rounded), with **z = 3.2**.
 
@@ -23,22 +36,37 @@ was 19/44.
 
 ## Select the kernel path
 
-With the Olala flags unset, bf16 sessions use the list stored in `xp` below.
+With the Olala flags unset, unpacked bf16 sessions use the levers in `xp` below.
 Set `model` to the Olala checkpoint directory before running the example.
 Projection GEMM, grouped expert GEMM and tiled attention use `precise`.
-The legacy `reductions` bundle, `moe_decode` and `mamba_decode` remain off.
+The legacy `reductions` bundle remains off.
 
 If the default tiled scan cannot initialize, prefill uses the E scan.
 If default tiled attention cannot initialize, prefill uses the same online
-attention as decode. The engine warns once per affected lever. Requesting
-that lever explicitly by list or switch makes the error fatal.
+attention as decode. If a default decode kernel cannot initialize, only
+that part of decode falls back to its staged kernels. The engine warns
+once per affected lever. Requesting that lever explicitly by list or
+switch makes the error fatal. Both fusions require SIMD width 32 and
+support for 256 threads per threadgroup in every pipeline.
+
+The profile report previews `moe_decode` and `mamba_decode` in
+`acceleration.olala_fast` before device and layer checks. Checkpoint
+quantization is unknown at this point. A converted u4/u8 checkpoint
+uses the packed defaults even when `SARAGOSSA_OLALA_QUANT` is unset.
+The row shows both bf16 and packed selections when they differ, or the
+requested packed selection for load-time quantization (`4` or `8`).
+Only session setup warns about unrecognized levers.
 
 ```sh
-xp=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled
-# Opt into fused single-token MoE decode on top of Xp.
-SARAGOSSA_OLALA_FAST="$xp,moe_decode" saragossa run "$model"
-# Isolate the Mamba mixer on the same baseline.
-SARAGOSSA_OLALA_FAST="$xp,mamba_decode" saragossa run "$model"
+v4_x=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled
+xp="$v4_x,moe_decode,mamba_decode"
+# Keep the other fusion and the default prefill fallbacks.
+SARAGOSSA_OLALA_FAST=-moe_decode saragossa run "$model"
+SARAGOSSA_OLALA_FAST=-mamba_decode saragossa run "$model"
+# Restore the previous bf16 default.
+SARAGOSSA_OLALA_FAST=-moe_decode,-mamba_decode saragossa run "$model"
+# Request the same levers explicitly, with strict tiled kernels.
+SARAGOSSA_OLALA_FAST="$v4_x" saragossa run "$model"
 ```
 
 - For the exact kernel oracle, use `--profile exact` on `run` or `serve`,
@@ -47,10 +75,17 @@ SARAGOSSA_OLALA_FAST="$xp,mamba_decode" saragossa run "$model"
   environment, which wins over the preset. When true it overrides the
   list and all individual switches. The upstream cache rounding policy
   and checkpoint quantization are separate from this kernel choice.
-- `SARAGOSSA_OLALA_FAST` **replaces** the entire list. An explicitly
-  empty value (`SARAGOSSA_OLALA_FAST=''`) selects the oracle when all
-  individual switches are unset.
-  `SARAGOSSA_OLALA_FAST=weights,reorg` selects E, the previous default.
+- A list containing only `-moe_decode`, `-mamba_decode` or both removes
+  those fusions from the checkpoint default. The other levers and their
+  fallback policy stay intact. Only these two entries accept a minus
+  prefix. Other minus entries trigger a warning.
+- A positive `SARAGOSSA_OLALA_FAST` list **replaces** the entire list.
+  Omitted fusions stay off. In a mixed list a minus entry disables its
+  fusion regardless of order. For example, `moe_decode,-moe_decode`
+  leaves no levers enabled before individual switches apply.
+  An empty value (`SARAGOSSA_OLALA_FAST=''`)
+  selects the oracle when all individual switches are unset.
+  `SARAGOSSA_OLALA_FAST=weights,reorg` selects E.
   Packed u4/u8 checkpoints retain E by default because their expert
   kernels require exact-order reductions.
 - Individual `SARAGOSSA_OLALA_FAST_*` switches add to the selected list.
@@ -59,7 +94,7 @@ SARAGOSSA_OLALA_FAST="$xp,mamba_decode" saragossa run "$model"
   `precise` and override precision. A true switch selects `precise`.
   On packed u4/u8 checkpoints, `linear` always selects the `fast` path
   because split projections require bf16 weights.
-  False or empty switches leave the list unchanged. To remove a lever,
+  False or empty switches leave the list unchanged. To remove another lever,
   set the full list without it and unset its switch. Restart the process
   after changing these settings.
 
@@ -96,7 +131,9 @@ already reached 1.2e-3 and 5.7e-3 at 256 rows. Above the target, the
 1024-row mean must be at most 1.10 times the 256-row Xp mean.
 
 Export `SARAGOSSA_OLALA_DIR` (bf16 checkpoint) and `SARAGOSSA_OLALA_GREEDY`
-(the four-prompt `greedy.json`). Run from the checkout root on a NAX Mac.
+(the four-prompt `greedy.json`). Run from the checkout root on a NAX Mac
+with the other Olala overrides unset. The smoke now runs fused Xp by
+default. Its fingerprints will be remeasured on the next GPU run.
 
 ```sh
 session=decode_resident::olala::session_tests
@@ -109,9 +146,21 @@ rtk proxy python3 -I -B tools/gpulock.py run --owner olala-chunk --prio 25 -- \
   "${session}::olala_session_xp_chunk_smoke_real"
 ```
 
-Measured on an M5 (bf16 checkpoint, 2a578a79). Each pair repeats at its
-own chunk size, and Xp gives the same bits at 256 and 1024 rows, so the
-1024-row default adds no drift.
+To reproduce the **unfused** Xp figures below, select the registered v4 X
+list explicitly. The smoke checks the decode dispatch counts for both arms.
+
+```sh
+v4_x=weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled
+rtk proxy python3 -I -B tools/gpulock.py run --owner olala-chunk --prio 25 -- \
+  nice -n 10 env CARGO_BUILD_JOBS=2 SARAGOSSA_OLALA_QUANT=0 \
+  SARAGOSSA_OLALA_FAST="$v4_x" SARAGOSSA_OLALA_PREFILL_CHUNK=1024 \
+  cargo test --locked --release --all-features --lib -- \
+  --ignored --exact --nocapture --test-threads=1 \
+  decode_resident::olala::session_tests::olala_session_xp_chunk_smoke_real
+```
+
+On an M5 (bf16 checkpoint, 2a578a79), unfused Xp repeated at each
+chunk size and gave identical bits at 256 and 1024 rows for both prompts.
 
 | Prompt tokens | Chunk rows | Mean KL(exact‖Xp) | Logits/state | Routes |
 |---:|---:|---:|---|---|
@@ -225,10 +274,13 @@ out-of-range overrides. The registered v4 scripts explicitly set 256.
 
 All splits use upstream state, 256-token chunks, unquantized weights and
 `reductions` off. E keeps the previous default `weights,reorg`. X is the
-pilot's Xp and adds
+pilot's original, unfused Xp and adds
 `linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`.
 The three precision fields in `resolved` are `null` for E and `"precise"`
-for X. The other fields are booleans.
+for X. The other fields are booleans. The registered E and X lists omit
+both fusions, so their manifests omit both fields. The current serving
+Xp serializes `"moe_decode": true` and `"mamba_decode": true`. For v4
+replay, supply an explicit positive list instead of the opt-out shorthand.
 
 `olala_session_bits_digest_real` keeps the historical chunks of 1 and 256.
 The [Xp smoke](#check-the-1024-row-default) always compares 256 and 1024
@@ -248,36 +300,34 @@ SHA-256 hashes. Apart from the short-pilot exception above, build a fresh
 pilot and rerun E and X after changing any of these files. Earlier
 manifests can still be supplied to `--exclude`.
 The pilot labels Xp, X1p and X2p are development-only. Sealed manifests
-use X for the Xp configuration. All launches
+use X for the original Xp configuration. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
 
-## Single-token Mamba experiment
+## Single-token Mamba-3 decode
 
-Append `,mamba_decode` to Xp for heads with P=64, N=128, rank 4 and 32
-angles. Each head normalizes and rotates B/C, updates its state, applies
+Xp uses `mamba_decode` for heads with P=64, N=128, rank 4 and 32 angles.
+Each head normalizes and rotates B/C, updates its state, applies
 the skip and gate, and saves the next factors in one dispatch between
 the two projections. Four lanes share each state row and accumulate
 the four output dots in column order. Upstream mode rounds only the
 outgoing K/X to bf16. The angle stays unreduced during decode.
 
-Neither registered arm enables this experiment. Multi-token requests
-keep the existing prefill and cache kernels, including one-row tails.
-Other head shapes and the legacy `reductions` bundle keep their original
-scan. Exact mode overrides the list.
+Multi-token requests keep the existing prefill and cache kernels,
+including one-row tails. Other head shapes and the legacy `reductions`
+bundle keep their original scan. Exact mode overrides the list.
 
 Run the ignored `olala_mamba_decode_oracle_synthetic` and
 `olala_mamba_decode_identity_real` tests before measuring throughput.
-The latter checks Xp logits, states and expert routes after a 1025-token
-prompt and 16 forced steps. If identity fails, `olala_mamba_decode_kl_real`
-measures KL from Xp over 32 forced steps at 512 and 4096 tokens.
+The latter toggles only Mamba with fused MoE enabled and checks logits,
+states and expert routes after a 1025-token prompt and 16 forced steps.
+The `olala_mamba_decode_kl_real` diagnostic measures KL against the staged
+mixer over 32 forced steps at 512 and 4096 tokens.
 The throughput test checks every requested Mamba dispatch.
 
-## Single-token MoE experiment
+## Single-token MoE decode
 
-Append `,moe_decode` to the `SARAGOSSA_OLALA_FAST` list for a local
-comparison. Neither registered arm includes it. `SARAGOSSA_OLALA_EXACT=1`
-overrides the list. Multi-token prompts keep their original kernels even
-when the last chunk contains one token.
+Xp uses `moe_decode` on eligible unpacked layers. Multi-token prompts
+keep their original kernels even when the last chunk contains one token.
 
 On eligible dense layers the first dispatch rotates the mixer residual and
 computes the latent projection and compensated gate logits. The second
@@ -289,13 +339,37 @@ The fourth projects back to hidden width and rotates the final residual.
 Its integer counter elects the group that applies the rotation. Arrival
 order no longer determines any floating-point sum.
 
-The reduction order differs from Xp. Run the ignored `olala_moe_decode_`
+The reduction order differs from v4 X. Run the ignored `olala_moe_decode_`
 synthetic tests for route, relative L2 and bitwise replay checks. On a
 bf16 checkpoint, `olala_session_moe_decode_determinism_kl_real` repeats
 each prompt four times, compares logits, state and routes bitwise, and
-reports KL(Xp || fused) over 16 forced decode tokens at 512 and 4096.
+reports KL(v4 X ‖ Xp) over 16 forced decode tokens at 512 and 4096.
 Packed experts and unsupported shapes retain the existing path. The
 throughput test checks that every requested layer used the fusion.
+
+### Check the fused default
+
+Run on a NAX Mac with the Olala overrides unset. Export only
+`SARAGOSSA_OLALA_DIR` (unpacked bf16) and `SARAGOSSA_OLALA_GREEDY`
+(the four-prompt `greedy.json`). The projection golden expects two
+standalone projections per layer in fused decode and six in v4 X.
+The digest and chunk tests check repeatability at each chunk size.
+
+```sh
+rtk proxy python3 -I -B tools/gpulock.py run --owner olala-decode --prio 25 -- \
+  nice -n 10 env CARGO_BUILD_JOBS=2 \
+  cargo test --locked --release --all-features --lib -- \
+  --ignored --nocapture --test-threads=1 \
+  olala_moe_decode_ olala_mamba_decode_ olala_projection_routing_golden_real \
+  olala_session_moe_decode_determinism_kl_real olala_session_bits_digest_real \
+  olala_session_xp_chunk_smoke_real olala_session_fast_matches_exact_ \
+  olala_session_greedy_matches_llamacpp_real olala_session_decode_throughput_real \
+  olala_session_profile_reconciles_synthetic olala_session_scratch_reuse_synthetic \
+  olala_session_exact_matches_cpu_reference_synthetic \
+  olala_session_upstream_matches_cpu_reference_synthetic \
+  olala_session_generate_reuses_prefix_synthetic \
+  olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic
+```
 
 ## Local NAX checks
 

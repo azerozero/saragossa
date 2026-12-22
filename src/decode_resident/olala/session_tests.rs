@@ -1776,18 +1776,21 @@ fn xp_chunk_means(
     reference: &OlalaReference,
     scenarios: &[Vec<Vec<usize>>],
     chunk: usize,
+    fast: OlalaFast,
 ) -> crate::Result<Vec<f64>> {
     let guard = MemoryGuard::process();
     let open =
         |fast| OlalaSession::with_chunk(reference, OlalaStateMode::Upstream, &guard, chunk, fast);
     let exact = scenario_logits(&mut open(OlalaFast::EXACT)?, scenarios, chunk);
-    let mut gpu = open(OlalaFast::XP)?;
-    assert_attention_route(&gpu, OlalaFast::XP);
+    let mut gpu = open(fast)?;
+    assert_attention_route(&gpu, fast);
     let mut means = Vec::new();
     for (calls, want) in scenarios.iter().zip(exact) {
         let prompt = calls[0].len();
         let linear_before = gpu.blocks.v.executor.linear_precise_dispatches();
         let grouped_before = gpu.blocks.moe.grouped_precise.get();
+        let moe_before = gpu.blocks.moe.fused_tails.get();
+        let mamba_before = gpu.blocks.m.fused_dispatches;
         let mut replay = || -> crate::Result<_> {
             gpu.blocks
                 .moe
@@ -1806,6 +1809,15 @@ fn xp_chunk_means(
         // A fallback to exact-order products would understate Xp drift.
         // Both replays must use the precise products on every eligible chunk.
         let layers = reference.checkpoint().config.layer_kinds.len();
+        let steps = 2 * (calls.len() - 1);
+        assert_eq!(
+            gpu.blocks.moe.fused_tails.get() - moe_before,
+            usize::from(fast.moe_decode) * steps * layers
+        );
+        assert_eq!(
+            gpu.blocks.m.fused_dispatches - mamba_before,
+            usize::from(fast.mamba_decode) * steps * mamba_layers(reference)
+        );
         let products = |min_rows| {
             2 * layers
                 * calls[0]
@@ -1837,17 +1849,40 @@ fn xp_chunk_means(
     Ok(means)
 }
 
+/// Keep both fingerprint arms strict even when serving allows fallback.
+fn xp_chunk_arm(fast: OlalaFast) -> crate::Result<OlalaFast> {
+    match fast {
+        OlalaFast::DEFAULT | OlalaFast::XP => Ok(OlalaFast::XP),
+        OlalaFast::V4_X => Ok(OlalaFast::V4_X),
+        _ => Err(crate::InferError::Config(format!(
+            "Xp chunk smoke requires fused Xp or explicit v4 X, got {fast:?}"
+        ))),
+    }
+}
+
+#[test]
+fn olala_xp_chunk_smoke_keeps_strict_fingerprint_arms() -> crate::Result<()> {
+    assert_eq!(xp_chunk_arm(OlalaFast::DEFAULT)?, OlalaFast::XP);
+    assert_eq!(xp_chunk_arm(OlalaFast::XP)?, OlalaFast::XP);
+    assert_eq!(xp_chunk_arm(OlalaFast::V4_X)?, OlalaFast::V4_X);
+    assert!(xp_chunk_arm(OlalaFast::EXACT).is_err());
+    assert!(xp_chunk_arm(OlalaFast::BASELINE).is_err());
+    Ok(())
+}
+
 /// Check the historical prompt and a full chunk with a one-token tail.
 /// Score the last prefill row and eight forced decode calls per prompt.
 #[test]
 #[ignore = "bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_session_xp_chunk_smoke_real() -> crate::Result<()> {
+    let fast = xp_chunk_arm(OlalaFast::from_flags(false))?;
+    eprintln!("Xp chunk smoke: {fast:?}");
     let reference = real_reference();
     assert!(reference.checkpoint().quant_bits().is_none());
     let text: Vec<_> = real_text().into_iter().cycle().take(1025 + 8).collect();
     let scenarios = length_scenarios(&text, &[600, 1025], 8);
-    let baseline = xp_chunk_means(&reference, &scenarios, 256)?;
-    let candidate = xp_chunk_means(&reference, &scenarios, 1024)?;
+    let baseline = xp_chunk_means(&reference, &scenarios, 256, fast)?;
+    let candidate = xp_chunk_means(&reference, &scenarios, 1024, fast)?;
     for (i, calls) in scenarios.iter().enumerate() {
         let prompt = calls[0].len();
         let (mean_256, mean_1024) = (baseline[i], candidate[i]);
@@ -1860,7 +1895,7 @@ fn olala_session_xp_chunk_smoke_real() -> crate::Result<()> {
     // Keep optional fingerprint sweeps without letting an override skip the gate.
     let chunk = crate::runtime_flags::olala_prefill_chunk_tokens();
     if !matches!(chunk, 256 | 1024) {
-        xp_chunk_means(&reference, &scenarios, chunk)?;
+        xp_chunk_means(&reference, &scenarios, chunk, fast)?;
     }
     Ok(())
 }
@@ -1914,16 +1949,12 @@ fn repeat_fused_decode(
 fn olala_moe_decode_determinism_synthetic() -> crate::Result<()> {
     let (reference, golden) = mini();
     let ids: Vec<_> = golden.ids("ids").into_iter().cycle().take(17).collect();
-    let fast = OlalaFast {
-        moe_decode: true,
-        ..OlalaFast::XP
-    };
     let mut gpu = OlalaSession::with_chunk(
         &reference,
         OlalaStateMode::Upstream,
         &MemoryGuard::disabled(),
         8,
-        fast,
+        OlalaFast::XP,
     )?;
     let layers = reference.checkpoint().config.layer_kinds.len();
     let calls = length_scenarios(&ids, &[9], 8);
@@ -1931,8 +1962,8 @@ fn olala_moe_decode_determinism_synthetic() -> crate::Result<()> {
     Ok(())
 }
 
-/// Force identical tokens for both arms. Exclude the unchanged last prefill
-/// logit from KL so the measurement covers only fused decode calls.
+/// Compare the new serving arm with the registered, unfused X. Exclude
+/// the unchanged last prefill logit from KL and check both decode paths.
 #[test]
 #[ignore = "Metal GPU, bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_session_moe_decode_determinism_kl_real() -> crate::Result<()> {
@@ -1945,13 +1976,15 @@ fn olala_session_moe_decode_determinism_kl_real() -> crate::Result<()> {
         |fast| OlalaSession::with_chunk(&reference, OlalaStateMode::Upstream, &guard, chunk, fast);
     let text: Vec<_> = real_text().into_iter().cycle().take(4096 + 16).collect();
     let scenarios = length_scenarios(&text, &[512, 4096], 16);
-    let xp = scenario_logits(&mut open(OlalaFast::XP)?, &scenarios, chunk);
-    let mut gpu = open(OlalaFast {
-        moe_decode: true,
-        ..OlalaFast::XP
-    })?;
-    for (calls, want) in scenarios.iter().zip(xp) {
+    let control = scenario_logits(&mut open(OlalaFast::V4_X)?, &scenarios, chunk);
+    let mut gpu = open(OlalaFast::XP)?;
+    for (calls, want) in scenarios.iter().zip(control) {
+        let before = gpu.blocks.m.fused_dispatches;
         let got = repeat_fused_decode(&mut gpu, calls, chunk, layers)?;
+        assert_eq!(
+            gpu.blocks.m.fused_dispatches - before,
+            4 * (calls.len() - 1) * mamba_layers(&reference)
+        );
         assert_eq!(
             bytemuck::cast_slice::<f32, u32>(&want[0]),
             got[0],
@@ -1965,7 +1998,7 @@ fn olala_session_moe_decode_determinism_kl_real() -> crate::Result<()> {
         let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
         assert!(mean.is_finite());
         eprintln!(
-            "prompt={} KL(Xp||fused)={gaps:?} mean={mean:.6e}",
+            "prompt={} KL(v4 X||Xp)={gaps:?} mean={mean:.6e}",
             calls[0].len()
         );
     }
@@ -2024,7 +2057,7 @@ fn olala_mamba_decode_identity_real() -> crate::Result<()> {
     };
     let (want, routes) = run(false)?;
     let (got, actual) = run(true)?;
-    let gaps = bit_diffs("Xp + mamba_decode", &got, &want);
+    let gaps = bit_diffs("Xp with and without mamba_decode", &got, &want);
     assert_eq!(got.1.len(), want.1.len());
     assert_eq!(actual.len(), routes.len());
     let first = actual.iter().zip(routes).position(|(&a, b)| a != b);
@@ -2036,7 +2069,7 @@ fn olala_mamba_decode_identity_real() -> crate::Result<()> {
 }
 
 /// Separate diagnostic if identity fails. Exclude the unchanged prefill
-/// logits from KL(Xp || fused) and compare the same 32 decode positions.
+/// logits and toggle only Mamba, keeping fused MoE for all 32 positions.
 #[test]
 #[ignore = "Metal GPU, bf16 weights: SARAGOSSA_OLALA_DIR and SARAGOSSA_OLALA_GREEDY"]
 fn olala_mamba_decode_kl_real() -> crate::Result<()> {
@@ -2070,7 +2103,7 @@ fn olala_mamba_decode_kl_real() -> crate::Result<()> {
         Ok(logits)
     };
     let failures = drift(
-        "Xp vs fused Mamba (512, 4096)",
+        "Xp with and without fused Mamba (512, 4096)",
         &run(false)?,
         &run(true)?,
         Tol::PerCall,
