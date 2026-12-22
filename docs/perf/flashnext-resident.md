@@ -348,9 +348,28 @@ tokens/s within the block. The cause of the slowdown is unknown.
 
 The [paired test](../../src/decode_resident/flash_next/tests/suffix.rs)
 keeps the complete file and rename instruction at the end of a 4096-token
-prompt. Results are pending for greedy identity, accepted suffix tokens
-and both paired decode rates (six samples per mode). See the
+prompt. See the
 [suffix settings](../design/configuration.md#qwen4-suffix-drafts).
+
+Round 3 (`9ffd51f3`, 2026-12-23): all modes kept greedy identity in every
+sample. Rates are median decode tokens/s over six samples per mode.
+
+| Prompt | Tokens | AR → suffix only | Suffix / AR | MTP d1 → hybrid | Hybrid / MTP |
+|---|---:|---:|---:|---:|---:|
+| Code edit, repeat | 4096 | 81.3 → 183.9 | **2.26×** | 113.1 → 177.7 | **1.57×** |
+| Code edit, neutral | 4096 | 81.5 → 205.0 | **2.51×** | 112.4 → 194.0 | **1.73×** |
+| Code edit (review tail) | 4096 | 82.0 → 82.2 | 1.00× | 108.4 → 111.1 | 1.02× |
+| Code edit | 512 | 88.0 → 228.2 | **2.59×** | 122.0 → 217.4 | **1.78×** |
+| Prose | 4096 | 81.7 → 81.6 | 1.00× | 89.8 → 89.6 | 1.00× |
+| Prose | 512 | 87.9 → 87.7 | 1.00× | 94.5 → 94.6 | 1.00× |
+
+The 4096-token slowdown in round 1 came from the prompt, not the length:
+its last tokens ask for a technical review, so the model writes new text
+and suffix drafts are rarely accepted. Once the tail asks for the edited
+file, suffix decoding gains as much at 4096 tokens as at 512. On prompts
+with no repetition, both suffix modes stay within 1% of their baseline.
+Thresholds `6:0.75` gave the same rates as `1` on both 4096-token code
+cases (neutral 205.3 vs 205.0, review tail 83.3 vs 82.2).
 
 For a separate control, `SARAGOSSA_QWEN4_SUFFIX_CASE=code-edit-neutral`
 with `SARAGOSSA_QWEN4_SUFFIX_ROWS=4096` replaces only the last five content
