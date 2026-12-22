@@ -321,15 +321,12 @@ pub(crate) fn generate_speculative_streaming(
         let phase_started = std::time::Instant::now();
         for i in 0..d.max(1) {
             let step = if i == 0 {
-                session.mtp_step(MtpInput::Host(&h), y, logits, false)
+                session.mtp_draft(MtpInput::Host(&h), y, logits)
             } else {
                 match session.mtp_hidden_buffer().cloned() {
-                    Some(previous) => session.mtp_step(
-                        MtpInput::Resident(&previous),
-                        drafts[i - 1],
-                        logits,
-                        false,
-                    ),
+                    Some(previous) => {
+                        session.mtp_draft(MtpInput::Resident(&previous), drafts[i - 1], logits)
+                    }
                     None => Err(InferError::Config("MTP head missing".to_string())),
                 }
             };

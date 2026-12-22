@@ -8,6 +8,7 @@ use crate::decode_resident::flash_next::{
     profile::StepProfiler,
     speculative::{generate_ar, generate_speculative, SpecOptions},
 };
+use crate::qwen4_generation::draft_vocab::{head_bytes, matches_tokenizer, DraftVocab, VOCAB};
 
 const OUTPUT: usize = 128;
 
@@ -62,6 +63,7 @@ fn run_dflash(
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DFLASH_DIR"]
 fn qwen4_draft_gpu_timing() -> Result<()> {
     with_exact_dflash(|| {
+        assert_eq!(runtime_flags::qwen4_draft_vocab(), None);
         let (directory, draft_dir) = directories()?;
         let (_, prompt) = prompts(&directory)?.remove(1);
         let mut session = open(&directory, prompt.len() + OUTPUT)?;
@@ -116,8 +118,6 @@ fn qwen4_draft_gpu_timing() -> Result<()> {
     })
 }
 
-use crate::qwen4_generation::draft_vocab::{matches_tokenizer, DraftVocab, VOCAB};
-
 struct Case {
     label: &'static str,
     ids: Vec<usize>,
@@ -156,6 +156,7 @@ struct Trial {
     tokens: Vec<usize>,
     cycles: usize,
     accepted: usize,
+    decode: Duration,
 }
 
 impl Trial {
@@ -210,6 +211,8 @@ impl Drafter {
                     cycles: out.accepted.len(),
                     accepted: out.accepted.iter().sum(),
                     tokens: out.tokens,
+                    // Both timers include the prompt's final target step.
+                    decode: out.decode - out.first_step,
                 })
             }
             Self::DFlash(pair) => {
@@ -221,6 +224,7 @@ impl Drafter {
                     cycles: stats.cycles,
                     accepted: stats.accepted,
                     tokens: run.tokens,
+                    decode: run.decode - run.first_step,
                 })
             }
         }
@@ -247,6 +251,16 @@ fn for_each_case(
         }
         references.push(ar);
     }
+    // Exercise DFlash's trunk-only loader too, with no retained MTP weights.
+    drop(session);
+    let mut checkpoint = Qwen4ExpCheckpoint::open(&directory)?;
+    checkpoint.config.mtp_layers = 0;
+    let mut session = FlashNextSession::open(
+        checkpoint,
+        capacity,
+        Some(crate::memory_guard::process_memory_guard()),
+    )?;
+    session.verify_batched = Some(true);
     let mut dflash = Drafter::DFlash(Box::new(resident_draft(&mut session, &draft_dir)?));
     for (case, ar) in cases.iter().zip(references) {
         visit(&mut session, &mut dflash, case, &ar)?;
@@ -258,6 +272,7 @@ fn for_each_case(
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DFLASH_DIR"]
 fn qwen4_draft_vocab_acceptance() -> Result<()> {
     with_exact_dflash(|| {
+        assert_eq!(runtime_flags::qwen4_draft_vocab(), None);
         for_each_case(|session, drafter, case, ar| {
             let c = &session.draft_target().config;
             let (vocab, eos) = (c.vocab, c.eos);
@@ -275,6 +290,65 @@ fn qwen4_draft_vocab_acceptance() -> Result<()> {
                 trial.check(ar);
                 trial.print_acceptance(case.label, drafter.label(), k, covered);
             }
+            Ok(())
+        })
+    })
+}
+
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DFLASH_DIR and SARAGOSSA_QWEN4_DRAFT_VOCAB=64000 or 32000"]
+fn qwen4_draft_vocab_identity_abba() -> Result<()> {
+    let k = runtime_flags::qwen4_draft_vocab().expect("set SARAGOSSA_QWEN4_DRAFT_VOCAB");
+    assert!(!crate::decode_resident::flash_next::profile::profile_requested());
+    with_exact_dflash(|| {
+        for_each_case(|session, drafter, case, ar| {
+            let head = session
+                .draft_head
+                .as_ref()
+                .expect("requested compact head was not loaded");
+            assert_eq!(head.map.ids().len(), k);
+            let bytes = head.allocated_bytes();
+            assert!((head_bytes(k)..=110_000_000).contains(&bytes));
+            let mut parked = session.draft_head.take();
+            let mut warm_cycles = [0; 2];
+            let mut seconds = [0.0; 2];
+            // Retain one allocation across both arms. Every call resets both
+            // histories. Neither model loading nor prompt work enters the rate.
+            for (index, reduced) in [false, true, false, true, true, false]
+                .into_iter()
+                .enumerate()
+            {
+                let arm = usize::from(reduced);
+                if reduced {
+                    session.draft_head = parked.take();
+                }
+                let trial = drafter.run(session, &case.ids, None)?;
+                trial.check(ar);
+                if reduced {
+                    let head = session.draft_head.take().expect("compact arm");
+                    assert!(head.used.replace(false), "no compact output was mapped");
+                    parked = Some(head);
+                }
+                if index < 2 {
+                    warm_cycles[arm] = trial.cycles;
+                } else {
+                    assert_eq!(warm_cycles[arm], trial.cycles, "cycle count changed");
+                    seconds[arm] += trial.decode.as_secs_f64();
+                }
+                let rate = (OUTPUT - 1) as f64 / trial.decode.as_secs_f64();
+                assert!(rate.is_finite() && rate > 0.0);
+                eprintln!(
+                    "rvocab_run case={} mode={} k={k} phase={} arm={} cycles={} accepted={} tok_s={rate:.4} identity=ok",
+                    case.label, drafter.label(), if index < 2 { "warmup" } else { "abba" },
+                    if reduced { "B" } else { "A" }, trial.cycles, trial.accepted,
+                );
+            }
+            session.draft_head = parked;
+            eprintln!(
+                "rvocab_abba case={} mode={} k={k} head_bytes={bytes} full_tok_s={:.4} compact_tok_s={:.4} ratio={:.6} identity=ok",
+                case.label, drafter.label(), 2.0 * (OUTPUT - 1) as f64 / seconds[0],
+                2.0 * (OUTPUT - 1) as f64 / seconds[1], seconds[0] / seconds[1],
+            );
             Ok(())
         })
     })

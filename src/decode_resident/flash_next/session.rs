@@ -14,6 +14,7 @@ use super::attention::{
     QsaDecodeDims, QsaScratch, QsaSparse,
 };
 use super::cycle_profile::CycleProfile;
+use super::draft_head::DraftHead;
 use super::encoders::{Brick, Encoders};
 use super::hc::{encode_hc_mix, encode_hc_mix_rows, HcDecode, HcDims, HcScratch, HcWeights};
 use super::kernels::FlashNextKernels;
@@ -82,7 +83,7 @@ pub(crate) enum MtpInput<'a> {
 enum MtpWork {
     SeedState,
     Residual,
-    Predict { logits: bool },
+    Predict { logits: bool, reduced: bool },
 }
 
 /// Output of an MTP step.
@@ -275,6 +276,8 @@ pub(crate) struct FlashNextSession {
     kernels: FlashNextKernels,
     queue: CommandQueue,
     weights: FlashNextWeights,
+    /// Only proposal encoders can substitute this head for the target.
+    pub(super) draft_head: Option<DraftHead>,
     /// States of the trunk layers, then, last, that of the MTP layer if
     /// the head is loaded: `reset`, resume points and budgets thus cover it
     /// automatically, the trunk encoding stopping at the layers.
@@ -591,6 +594,11 @@ impl FlashNextSession {
         let arena = DecodeResidentState::new(executor.device().clone())?;
         let kernels = FlashNextKernels::new(executor.device())?;
         let weights = FlashNextWeights::load(&executor, &ckpt, guard)?;
+        let draft_head = if weights.mtp.is_some() {
+            DraftHead::load(&executor, &ckpt, &weights.lm_head, guard)?
+        } else {
+            None
+        };
         let c = &ckpt.config;
         LoadStage {
             resident: session_state_bytes(c, capacity)
@@ -666,6 +674,7 @@ impl FlashNextSession {
                 raw_snapshot: zeros(&executor, c.indexer_compress * c.indexer_head_dim),
             }),
             weights,
+            draft_head,
             verify: None,
             pending: None,
             mtp_raw_rows: None,
@@ -2477,6 +2486,29 @@ impl FlashNextSession {
         logits: bool,
         hidden: bool,
     ) -> Result<MtpOutput> {
+        self.mtp_step_with(h, token, logits, hidden, false)
+    }
+
+    /// The mask oracle reads full logits. Only ordinary speculative predictions
+    /// may return a local index, which must be mapped before chaining.
+    pub(super) fn mtp_draft(
+        &mut self,
+        h: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+    ) -> Result<MtpOutput> {
+        let reduced = !logits && self.draft_head.is_some();
+        self.mtp_step_with(h, token, logits, false, reduced)
+    }
+
+    fn mtp_step_with(
+        &mut self,
+        h: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+        hidden: bool,
+        reduced: bool,
+    ) -> Result<MtpOutput> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -2539,7 +2571,7 @@ impl FlashNextSession {
                 Ok(())
             }),
         }
-        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits }));
+        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits, reduced }));
         if let Err(error) = encoded {
             drop(encoders);
             #[cfg(all(test, feature = "devtools"))]
@@ -2576,7 +2608,13 @@ impl FlashNextSession {
             p.end_step().map_err(engaged)?;
             self.draft_profile = Some(p);
         }
-        self.mtp_post_commit(rows, logits, hidden).map_err(engaged)
+        let mut output = self
+            .mtp_post_commit(rows, logits, hidden)
+            .map_err(engaged)?;
+        if let Some(head) = self.draft_head.as_ref().filter(|_| reduced) {
+            output.argmax = head.global(output.argmax).map_err(engaged)?;
+        }
+        Ok(output)
     }
 
     /// Read-backs of a submitted, finished MTP step.
@@ -2806,7 +2844,7 @@ impl FlashNextSession {
             0,
             width,
         )?;
-        let MtpWork::Predict { logits } = work else {
+        let MtpWork::Predict { logits, reduced } = work else {
             // Protect the exposed residual before a rebuild reuses h.
             crate::metal_backend::post_dispatch_barrier(encoder);
             return Ok(());
@@ -2836,11 +2874,16 @@ impl FlashNextSession {
                 true,
             )?;
         }
+        let head = self
+            .draft_head
+            .as_ref()
+            .filter(|_| reduced)
+            .map_or(&self.weights.lm_head, |head| &head.weight);
         self.executor.encode_lm_head_argmax_buffers(
             encoder,
             &mut owned,
             &self.x,
-            &self.weights.lm_head,
+            head,
             &self.index,
             c.hidden,
         )?;

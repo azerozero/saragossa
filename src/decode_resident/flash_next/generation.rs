@@ -25,10 +25,15 @@ impl FlashNextGenerator {
     /// Estimated resident weight bytes, excluding disk-only n-gram tables.
     #[must_use]
     pub fn resident_weight_bytes(checkpoint: &Qwen4ExpCheckpoint) -> u64 {
-        super::weights::load_plan(checkpoint)
+        let weights: u64 = super::weights::load_plan(checkpoint)
             .iter()
             .map(|stage| stage.resident)
-            .sum()
+            .sum();
+        if checkpoint.config.mtp_layers > 0 {
+            weights.saturating_add(super::draft_head::reserve(checkpoint))
+        } else {
+            weights
+        }
     }
 
     /// Includes retained MTP weights, if present, and the full DFlash reserve.
@@ -47,7 +52,14 @@ impl FlashNextGenerator {
             }
             super::session::validate_resident_config(&checkpoint.config)?;
             let extra = super::dflash::additional_bytes(checkpoint, draft_model, capacity.max(1))?;
-            return Ok(weights.saturating_add(extra));
+            // A trunk-only DFlash target attaches its draft head with the
+            // resident drafter. An MTP session already owns the same table.
+            let head = if checkpoint.config.mtp_layers == 0 {
+                super::draft_head::reserve(checkpoint)
+            } else {
+                0
+            };
+            return Ok(weights.saturating_add(extra).saturating_add(head));
         }
         Ok(weights)
     }

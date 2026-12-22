@@ -149,6 +149,14 @@ impl ResidentDraft {
         draft: &DFlashDraft,
     ) -> Result<Self> {
         require_bf16(draft)?;
+        if session.weights.mtp.is_none() && session.draft_head.is_none() {
+            session.draft_head = super::DraftHead::load(
+                &session.executor,
+                &session.ckpt,
+                &session.weights.lm_head,
+                Some(crate::memory_guard::process_memory_guard()),
+            )?;
+        }
         let capacity = session
             .capacity
             .checked_add(draft.info.block_size)
@@ -388,6 +396,7 @@ impl ResidentDraft {
         let command = session.queue.new_command_buffer();
         let _namespace =
             crate::metal_backend::install_scratch_namespace(session.arena.scratch_namespace());
+        let head = session.draft_head.as_ref();
         // The GPU top-k overwrites winning logits. The acceptance oracle needs
         // an intact projection, including replacements below the first k.
         #[cfg(all(test, feature = "devtools"))]
@@ -444,7 +453,7 @@ impl ResidentDraft {
                 &mut owned,
                 &self.states,
                 block,
-                &session.weights.lm_head,
+                head.map_or(&session.weights.lm_head, |h| &h.weight),
                 selector.top_k,
                 &self.index,
                 &self.value,
@@ -459,9 +468,15 @@ impl ResidentDraft {
         }
         // Only the small selector inputs cross to the CPU, as in the existing
         // resident drafter. Target taps and per-layer context K/V stay on GPU.
-        let indices = profile.span("draft_indices_readback", |_| {
+        let mut indices = profile.span("draft_indices_readback", |_| {
             read_u32_buffer(&self.index, count * selector.top_k)
         })?;
+        // The selector's predecessor and successor codebooks use global IDs.
+        if let Some(head) = head {
+            for id in &mut indices {
+                *id = head.global(*id)?;
+            }
+        }
         let values = profile.span("draft_values_readback", |_| {
             read_f32_buffer(&self.value, indices.len())
         })?;

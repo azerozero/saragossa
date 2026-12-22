@@ -7,6 +7,7 @@
 mod attention;
 mod cycle_profile;
 mod dflash;
+mod draft_head;
 mod encoders;
 mod generation;
 mod hc;

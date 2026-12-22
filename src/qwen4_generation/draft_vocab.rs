@@ -5,17 +5,36 @@ use sha2::{Digest, Sha256};
 
 const RANKING: &[u8; 64 + 64_000 * 4] = include_bytes!("../../assets/qwen4_draft_vocab.bin");
 pub(crate) const VOCAB: usize = 248_320;
+pub(crate) const HIDDEN: usize = 2048;
+pub(crate) const GROUP: usize = 64;
 
-/// Two file digests precede the little-endian IDs. Check before allocating
-/// the head so a tokenizer read never overlaps a second copy of its weights.
+/// Packed u6 codes, two BF16 parameters per group and a u32 map entry.
+pub(crate) const fn head_bytes(k: usize) -> u64 {
+    (k * (HIDDEN * 6 / 8 + 4 * (HIDDEN / GROUP) + 4)) as u64
+}
+
+const _: () = assert!(head_bytes(64_000) <= 110_000_000);
+
+/// Two file digests precede the little-endian IDs. Limit the temporary
+/// storage even for a directory with an unexpected tokenizer.
 pub(crate) fn matches_tokenizer(directory: &std::path::Path) -> bool {
+    fn digest(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        let mut buf = [0; 16_384];
+        loop {
+            let len = file.read(&mut buf)?;
+            if len == 0 {
+                return Ok(hash.finalize().into());
+            }
+            hash.update(&buf[..len]);
+        }
+    }
     ["tiktoken.model", "tokenizer_config.json"]
         .iter()
         .zip(RANKING[..64].chunks_exact(32))
-        .all(|(name, hash)| {
-            std::fs::read(directory.join(name))
-                .is_ok_and(|bytes| &Sha256::digest(bytes)[..] == hash)
-        })
+        .all(|(name, hash)| digest(&directory.join(name)).is_ok_and(|actual| actual == hash))
 }
 
 /// Physical rows are in token order so lowest-index ties survive the gather.
@@ -28,13 +47,17 @@ impl DraftVocab {
                 "unsupported Qwen4 draft vocabulary".into(),
             ));
         }
-        let mut ids: Vec<_> = RANKING[64..]
+        let ids: Vec<_> = RANKING[64..]
             .chunks_exact(4)
             .take(k)
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
+        Self::from_ranked(ids, vocab, eos)
+    }
+
+    pub(crate) fn from_ranked(mut ids: Vec<u32>, vocab: usize, eos: u64) -> Result<Self> {
         ids.sort_unstable();
-        if ids.len() != k
+        if ids.is_empty()
             || ids.iter().any(|&id| id as usize >= vocab)
             || ids.windows(2).any(|p| p[0] == p[1])
             || eos >= vocab as u64
@@ -54,6 +77,26 @@ impl DraftVocab {
             .get(local as usize)
             .copied()
             .ok_or_else(|| InferError::Metal("draft index outside compact head".into()))
+    }
+
+    /// Gather bytes directly into the final shared allocation, including
+    /// packed codes and BF16 metadata without any floating-point conversion.
+    pub(crate) fn gather(&self, source: &[u8], dest: &mut [u8], stride: usize) -> Result<()> {
+        if stride == 0
+            || !source.len().is_multiple_of(stride)
+            || self.0.len().checked_mul(stride) != Some(dest.len())
+            || self
+                .0
+                .last()
+                .is_none_or(|&id| id as usize >= source.len() / stride)
+        {
+            return Err(InferError::Shape("invalid compact draft row layout".into()));
+        }
+        for (&id, row) in self.0.iter().zip(dest.chunks_exact_mut(stride)) {
+            let start = id as usize * stride;
+            row.copy_from_slice(&source[start..start + stride]);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -84,7 +127,14 @@ pub(crate) fn restricted_candidates(
     if logits.len() != mask.len() || k == 0 || candidates.len() < k {
         return Err(InferError::Shape("invalid DFlash vocabulary mask".into()));
     }
-    let compare = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    let compare = |a: &(usize, f32), b: &(usize, f32)| {
+        // The Metal reduction treats the two signs of zero as a tie.
+        if a.1 == b.1 {
+            a.0.cmp(&b.0)
+        } else {
+            b.1.total_cmp(&a.1)
+        }
+    };
     candidates.select_nth_unstable_by(k - 1, compare);
     candidates.truncate(k);
     candidates.sort_unstable_by(compare);
@@ -97,6 +147,25 @@ mod tests {
     use crate::qwen4_tokenizer::{Qwen4Tokenizer, RESERVED_SPECIAL_TOKENS};
     use sha2::{Digest, Sha256};
     use std::{fs, path::PathBuf};
+
+    #[test]
+    fn native_row_copy_preserves_bits_and_respects_the_budget() -> crate::Result<()> {
+        let map = DraftVocab::from_ranked(vec![3, 0, 2], 4, 3)?;
+        let mut dest = [0; 6];
+        let source = [0x80, 0xff, 4, 3, 7, 0xfe, 0x7f, 0x01];
+        map.gather(&source, &mut dest, 2)?;
+        assert_eq!(dest, [0x80, 0xff, 7, 0xfe, 0x7f, 0x01]);
+        assert_eq!(map.global(1)?, 2);
+        assert!(map.gather(&source[..6], &mut dest, 2).is_err());
+        assert!(map.gather(&source, &mut dest, usize::MAX).is_err());
+        assert!(map.gather(&source, &mut dest[..4], 2).is_err());
+        assert!(DraftVocab::from_ranked(vec![0, 0], 4, 0).is_err());
+        assert!(DraftVocab::from_ranked(vec![0, 4], 4, 0).is_err());
+        assert!(DraftVocab::from_ranked(vec![0, 1], 4, 2).is_err());
+        assert_eq!(super::head_bytes(64_000), 106_752_000);
+        assert_eq!(super::head_bytes(32_000), 53_376_000);
+        Ok(())
+    }
 
     #[test]
     fn frozen_subsets_are_nested_sorted_and_invertible() -> crate::Result<()> {
@@ -137,6 +206,10 @@ mod tests {
         );
         assert!(super::restricted_candidates(&row, &mask, 4).is_err());
         assert!(super::restricted_candidates(&row, &mask[..4], 1).is_err());
+        assert_eq!(
+            super::restricted_candidates(&[-0.0, 0.0], &[true, true], 1)?[0].0,
+            0
+        );
         Ok(())
     }
 

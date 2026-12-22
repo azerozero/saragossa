@@ -128,6 +128,38 @@ pub(crate) fn with_qwen4_dec_flags<R>(flags: [bool; 3], run: impl FnOnce() -> R)
     run()
 }
 
+/// Only resident u6 proposal heads support a compact vocabulary. Keep 16k
+/// confined to the acceptance oracle.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_draft_vocab() -> Option<usize> {
+    draft_vocab_rows(env_var("SARAGOSSA_QWEN4_DRAFT_VOCAB").as_deref())
+}
+
+#[cfg(any(test, gpu_metal))]
+fn draft_vocab_rows(value: Option<&str>) -> Option<usize> {
+    match value.map(str::trim) {
+        Some("64000" | "64k") => Some(64_000),
+        Some("32000" | "32k") => Some(32_000),
+        _ => None,
+    }
+}
+
+#[test]
+fn qwen4_draft_vocab_requires_a_supported_size() {
+    for value in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("1"),
+        Some("16k"),
+        Some("65536"),
+    ] {
+        assert_eq!(draft_vocab_rows(value), None);
+    }
+    assert_eq!(draft_vocab_rows(Some("64000")), Some(64_000));
+    assert_eq!(draft_vocab_rows(Some("32k")), Some(32_000));
+}
+
 /// Flash-Next verification shares the exact row prefill trunk by default.
 /// `0` keeps the single-row replay and its full per-row captures.
 #[cfg(gpu_metal)]

@@ -73,3 +73,41 @@ settings and disable global profiling.
 `accepted_drafts_per_cycle` excludes the anchor. `tokens_per_cycle` adds
 one for the anchor, matching the engine's acceptance length. The final
 unconsumed token is outside the cycle totals.
+
+## Optional compact head
+
+Set `SARAGOSSA_QWEN4_DRAFT_VOCAB=64000` or `32000` before opening the
+session. The aliases `64k` and `32k` work too. Unset, zero, 16k and unknown
+values keep the full head. A different tokenizer digest, hidden size,
+vocabulary or affine layout also keeps the full head. The accepted layout
+has 2,048 inputs, 248,320 outputs, six-bit codes and groups of 64.
+
+At load time the engine copies the selected packed rows, BF16 scales and
+BF16 biases directly into shared Metal buffers. One session owns at most
+one compact head. MTP uses GPU argmax and DFlash uses GPU top-16 on these
+rows. The existing readback maps local indices to global IDs before the
+next MTP step or the DFlash selector. Prompt processing, target verification
+and AR keep the original projection.
+
+| Rows | Packed bytes | BF16 planes | ID map | Total before alignment |
+| ---: | ---: | ---: | ---: | ---: |
+| 64,000 | 98,304,000 | 8,192,000 | 256,000 | 106,752,000 |
+| 32,000 | 49,152,000 | 4,096,000 | 128,000 | 53,376,000 |
+
+The memory guard checks the requested allocation before gathering. Loading
+fails if the allocated Metal buffers and ID map exceed 110,000,000 bytes.
+
+Run `qwen4_draft_vocab_identity_abba` once per K with the same checkpoints
+as the diagnostics. Use `SARAGOSSA_QWEN4_PREFILL_ROWS=16`, set
+`SARAGOSSA_QWEN4_PREFILL_FAST`, `SARAGOSSA_QWEN4_PREFILL_COOP`,
+`SARAGOSSA_QWEN4_QSA_DENSE_STEEL` and `SARAGOSSA_RUST_QMV_U8_DOT4` to
+zero, and leave the profilers off. Run A and B diagnostics with the
+vocabulary flag unset.
+
+Each case warms the full and compact arms, then runs full, compact,
+compact, full on the same session with fresh history. Every run checks
+all 128 IDs against AR. The rate measures the 127 tokens after the first
+target prediction. The reported ratio is compact throughput divided by
+full throughput across the two runs per arm. The matrix uses one short
+prompt per domain and language. Longer contexts and repeated blocks are
+needed to make a deployment decision.
