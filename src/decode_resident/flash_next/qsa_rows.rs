@@ -455,16 +455,7 @@ impl QsaRowsLayer<'_> {
             && q_heads > kv_heads
             && q_heads.is_multiple_of(kv_heads)
             && self.idx.keep * self.idx.compress >= sdpa_2pass_min_len();
-        let supported = plain && (!sparse || two_pass);
-        // Some geometries fall back to the row core before SparseRows::encode.
-        if sparse
-            && !supported
-            && is_row_prefill(rows, self.is_verify)
-            && crate::runtime_flags::qwen4_qsa_onepass_requested()
-        {
-            warn_onepass_fallback("batched sparse QSA requires d256, dense f32 KV and split-K");
-        }
-        supported
+        plain && (!sparse || two_pass)
     }
 
     /// Encodes the core of rows `[base, base + rows)`: projections are in
@@ -845,6 +836,14 @@ fn warn_onepass_fallback(reason: &str) {
     WARNED.call_once(|| {
         stderrln!("warning: SARAGOSSA_QWEN4_QSA_ONEPASS=1 ignored: {reason}");
     });
+}
+
+pub(super) fn warn_unbatched_onepass(rows_enabled: bool) {
+    if rows_enabled {
+        warn_onepass_fallback("batched sparse QSA requires d256, dense f32 KV and split-K");
+    } else {
+        warn_onepass_fallback("row batching is disabled (SARAGOSSA_QWEN4_QSA_ROWS=0)");
+    }
 }
 
 fn onepass_eligible(

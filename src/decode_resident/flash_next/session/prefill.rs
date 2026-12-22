@@ -23,7 +23,9 @@ use super::super::ple::{
     encode_ple_at, encode_ple_rows, stage_rows, stage_rows_batch, PleRowsScratch,
 };
 use super::super::prefill_profile::{Phase, PrefillProfile, PrefillTimings};
-use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
+use super::super::qsa_rows::{
+    qsa_rows_enabled, warn_unbatched_onepass, QsaRowsLayer, QsaRowsScratch,
+};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
 #[cfg(all(test, feature = "devtools"))]
@@ -1273,7 +1275,8 @@ impl FlashNextSession {
                         idx: self.indexer_dims,
                         is_verify: verify.is_some(),
                     };
-                    let batched = qsa_rows_enabled() && layer.supported(base, rows);
+                    let rows_enabled = qsa_rows_enabled();
+                    let batched = rows_enabled && layer.supported(base, rows);
                     if batched {
                         #[cfg(feature = "devtools")]
                         let encoder = encoders.at_stage(Brick::Qsa, "split/norm/rope")?;
@@ -1289,6 +1292,8 @@ impl FlashNextSession {
                             #[cfg(feature = "devtools")]
                             stages.as_mut().map(|hook| hook as &mut _),
                         )?;
+                    } else if prefill && crate::runtime_flags::qwen4_qsa_onepass_requested() {
+                        warn_unbatched_onepass(rows_enabled);
                     }
                     let kv = layer.kv;
                     for r in (0..rows).filter(|_| !batched) {
