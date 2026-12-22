@@ -2226,6 +2226,7 @@ pub(crate) fn lookup_greedy_draft_tokens() -> usize {
 /// Flash-Next greedy drafting: off by default, `only` for a trunk-only
 /// session or `hybrid` to fall back to the configured MTP depth.
 pub(crate) const QWEN4_SUFFIX_ENV: &str = "SARAGOSSA_QWEN4_SUFFIX";
+pub(crate) const QWEN4_SUFFIX_PARAMS_ENV: &str = "SARAGOSSA_QWEN4_SUFFIX_PARAMS";
 pub(crate) const SUFFIX_DRAFT_ENV: &str = "SARAGOSSA_RUST_SUFFIX_DRAFT";
 
 pub(crate) const DEFAULT_SUFFIX_PARAMS: crate::decoder::SuffixParams =
@@ -2233,6 +2234,16 @@ pub(crate) const DEFAULT_SUFFIX_PARAMS: crate::decoder::SuffixParams =
         min_match: 4,
         min_prob: 0.1,
     };
+
+/// Qwen4 shares the parser but never enables or reads classic Qwen lookups.
+pub(crate) fn qwen4_suffix_params(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<crate::decoder::SuffixParams> {
+    match lookup(QWEN4_SUFFIX_PARAMS_ENV) {
+        None => Some(DEFAULT_SUFFIX_PARAMS),
+        Some(value) => parse_suffix_draft(&value),
+    }
+}
 
 /// Suffix source (SuffixDecoding, `decoder::suffix`) in place of the n-grams
 /// for both lookups (greedy loop `SARAGOSSA_RUST_LOOKUP_GREEDY` and MTP

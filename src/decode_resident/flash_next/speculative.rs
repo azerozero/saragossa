@@ -106,12 +106,12 @@ pub(crate) struct SpecOptions<'a> {
 impl SpecOptions<'_> {
     pub(super) fn for_mode(mode: &GenerationMode) -> Self {
         Self {
-            suffix: matches!(mode, GenerationMode::Suffix | GenerationMode::Hybrid { .. }).then(
-                || {
-                    crate::runtime_flags::suffix_draft()
-                        .unwrap_or(crate::runtime_flags::DEFAULT_SUFFIX_PARAMS)
-                },
-            ),
+            suffix: match mode {
+                GenerationMode::Suffix | GenerationMode::Hybrid { .. } => {
+                    crate::runtime_flags::qwen4_suffix_params(crate::runtime_flags::env_var)
+                }
+                _ => None,
+            },
             ..Self::default()
         }
     }

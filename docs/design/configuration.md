@@ -140,9 +140,11 @@ step, and `decode_s` includes that step and all subsequent draft/verify cycles.
 
 ### Qwen4 suffix drafts
 
-Set `SARAGOSSA_QWEN4_SUFFIX` before starting `run` or `serve`. For the
-fixed-count `qwen4-greedy` diagnostic, pass `--mtp-depth 0` for `only` or
+Set `SARAGOSSA_QWEN4_SUFFIX` before starting `run` or `serve`. Values are
+case-insensitive. For `qwen4-greedy`, pass `--mtp-depth 0` for `only` or
 `--mtp-depth 1` for `hybrid`. Omitting the depth keeps the AR reference.
+In all three commands, `SARAGOSSA_RUST_MTP_DECODE=0` forces greedy AR
+even when a suffix mode is set. Explicit DFlash and sampling are unchanged.
 
 | Value | Greedy decode |
 |---|---|
@@ -150,9 +152,11 @@ fixed-count `qwen4-greedy` diagnostic, pass `--mtp-depth 0` for `only` or
 | `only` | Load the trunk without MTP. Use a single AR step on a miss. |
 | `hybrid` | Use a confident suffix chain or fall back to MTP. Zero MTP depth keeps AR. |
 
-Both modes reuse `SARAGOSSA_RUST_SUFFIX_DRAFT`. Unset or `1` selects
-`4:0.1` (minimum match length and cumulative probability). Set `0` to
-disable suffixes. Hybrid requires at least six matched tokens, probability
+Use `SARAGOSSA_QWEN4_SUFFIX_PARAMS` to tune Qwen4 independently of
+`SARAGOSSA_RUST_SUFFIX_DRAFT`, which controls classic Qwen lookups.
+Unset or `1` selects `4:0.1` (minimum match length and cumulative
+probability). Zero or an invalid value disables suffixes and restores
+the ordinary policy. Hybrid requires at least six matched tokens, probability
 0.75 and a chain of at least three tokens or the MTP depth, whichever is
 longer. Stricter configured thresholds still apply.
 
@@ -161,8 +165,7 @@ on the CPU. This bounds indexing work on prefix-cache hits. The trunk
 still sees the full prompt. The tree adds at most 24 nodes per indexed
 token. The trunk checks up to seven proposals and accepts only the
 matching greedy prefix. Hybrid updates MTP history from verified rows
-even on a suffix hit. Sampling, explicit DFlash and explicit speculation
-off keep their existing paths.
+even on a suffix hit.
 
 ## Early thermal protection (experimental)
 
