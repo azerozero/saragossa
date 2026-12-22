@@ -236,20 +236,22 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   The 36,864-token context leaves space for 256 output tokens at 32k.
   Lists with a maximum of 16,384 or less keep the previous 20,480-token context.
 - **Repetitions** default to two per configuration. A third runs at all lengths
-  if a pair has only one usable measurement or if the larger value exceeds
-  the smaller by more than 3% for prefill tok/s, decode tok/s or TTFT at any
-  length. Failed loads, crashes and integrity failures can leave a pair
+  if either final attempt carries `thermal_timeout` or `missing_sensor`, even
+  when the measurements agree. A third also runs if a pair has only one
+  usable measurement or if the larger value exceeds the smaller by more than
+  3% for prefill tok/s, decode tok/s or TTFT at any length.
+  Failed loads, crashes and integrity failures can leave a pair
   incomplete. Interrupted entries wait for resume. The journal records
   triggers and missing comparisons in `repeat_decision`. `--reps N` fixes
   the count and disables adaptive repeats.
 - **Reporting** uses the **median** of valid final attempts for each model,
   configuration, prompt length and metric. Include **n** and **min–max**
   in every cell. Never report a best-of result. Flag or exclude measurements
-  marked `thermal_timeout`. Use server rates when all valid repeats in the cell report
-  them. Otherwise prefill uses prompt tokens divided by TTFT and decode
-  uses completion tokens minus one divided by the
-  interval between first and last nonempty output events. TTFT starts at
-  request send and ends at the first such event.
+  marked `thermal_timeout` or `missing_sensor`. Use server rates when all valid
+  repeats in the cell report them. Otherwise prefill uses prompt tokens
+  divided by TTFT and decode uses completion tokens minus one divided by
+  the interval between first and last nonempty output events. TTFT starts
+  at request send and ends at the first such event.
 - **Order** follows a round-robin per model, reversing configurations on
   alternate passes (ABBA). Conditional thirds are interleaved into the
   return pass, with one intervening entry where possible. For one or two
@@ -275,16 +277,18 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   apart, or back to back with a zero ceiling.
   - The journal records `stable` when both samples pass. A hot, missing
     or non-nominal reading resets the count.
-  - If macmon temperatures or thermal pressure are unavailable, preflight
-    warns once. A sensor failure first seen during the run also triggers
-    a single warning. If readings remain unavailable, the campaign records
-    `missing_sensor` and continues after the fixed minimum (45 seconds
-    when `MIN_S` is zero, capped at `MAX_S`).
-  - At the ceiling, the campaign records `timeout` and proceeds. The cooldown
-    and the following attempt's journal rows, including each `measure`, carry
-    `thermal_timeout: true`. The `thermal_timeout` count in `summary.json`
-    covers final entries, once per entry regardless of prompt count.
-    The entry status and response integrity checks remain independent.
+  - A complete sample includes both temperatures and thermal pressure.
+    If no complete sample arrives during the cooldown, the campaign waits
+    `min(max(MIN_S, 45), MAX_S)` seconds, records `missing_sensor` and
+    proceeds. It warns once at preflight or on the first such blind wait.
+  - After any complete sample, even a hot one, later gaps only reset the
+    streak. If the campaign reaches `MAX_S` without two consecutive cool
+    samples, it records `timeout` and proceeds.
+  - A blind wait sets `missing_sensor: true` and a timeout sets
+    `thermal_timeout: true` on the cooldown and all rows of the following
+    attempt, including each `measure`. In `summary.json`, each flag counts
+    final entries once regardless of prompt count. Entry status and response
+    integrity checks remain independent.
 - **Watchdog**: load timeout (40 min), absolute per-request timeout
   (30 min), `SIGALRM` as a safety net. Only servers launched by the campaign and
   their descendants are stopped, including on SIGINT/SIGTERM/SIGHUP.

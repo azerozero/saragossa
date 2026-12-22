@@ -62,6 +62,7 @@ LOAD_MAX, CPU_MAX = 2.0, 50.0
 # Entry statuses replayed on resume: interruption, port still held.
 RETRY = {"interrupted", "port_busy"}
 COOLDOWN_MISSING_S, COOLDOWN_MAX_S, COOLDOWN_C = 45, 300, 50
+COOLDOWN_FLAGS = ("thermal_timeout", "missing_sensor")
 NONCE_LINE = "Request id: {nonce}\n\n"   # 16 digits = 16 tokens (prompts.py)
 INSTRUCTION = ("\n\nAbove is Rust source code. Write a detailed technical review of it: "
                "explain the purpose of each main type and function, how they interact, and "
@@ -812,7 +813,7 @@ def gate(own, log):
 
 
 def missing_sensor_floor(floor_s, max_s):
-    return min(floor_s or COOLDOWN_MISSING_S, max_s)
+    return min(max(floor_s, COOLDOWN_MISSING_S), max_s)
 
 
 def missing_sensors(sample, pressure):
@@ -826,14 +827,15 @@ def missing_sensors(sample, pressure):
 
 def warn_missing_sensors(log, missing, settings):
     wait = missing_sensor_floor(*settings[:2])
-    log(f"WARNING: {', '.join(missing)} unavailable. Cooldown falls back to a fixed "
-        f"{wait} s wait while readings are missing.")
+    log(f"WARNING: {', '.join(missing)} unavailable. Cooldown falls back to a "
+        f"{wait} s wait only if no complete sample arrives.")
 
 
 def cooldown(floor_s=0, max_s=COOLDOWN_MAX_S, target_c=COOLDOWN_C):
     """Wait for two cool samples, a missing-sensor fallback or the ceiling."""
     start = time.monotonic()
     fallback = missing_sensor_floor(floor_s, max_s)
+    seen_valid = False
     streak = 0
     # Allow a pair even when the requested floor and ceiling coincide.
     if floor_s > 5:
@@ -843,21 +845,21 @@ def cooldown(floor_s=0, max_s=COOLDOWN_MAX_S, target_c=COOLDOWN_C):
         pressure = sensors.thermal_pressure()
         temps = [sample.get(key) for key in ("gpu_temp_c", "cpu_temp_c")]
         elapsed = time.monotonic() - start
-        cool = all(t is not None and t <= target_c for t in temps)
-        streak = streak + 1 if cool and pressure == 0 else 0
+        valid = None not in temps and pressure is not None
+        seen_valid = seen_valid or valid
+        cool = valid and pressure == 0 and max(temps) <= target_c
+        streak = streak + 1 if cool else 0
         if streak >= 2 and elapsed >= floor_s:
             reason = "stable"
             break
-        missing = None in temps or pressure is None
-        if missing and elapsed >= fallback:
-            reason = "missing_sensor"
-            break
-        if elapsed >= max_s:
+        # A later sensor gap cannot shorten the wait after a hot reading.
+        deadline = max_s if seen_valid else fallback
+        if elapsed >= deadline:
             if max_s == 0 and streak == 1:
                 continue  # Zero wait still requires a second, independent sample.
-            reason = "timeout"
+            reason = "timeout" if seen_valid else "missing_sensor"
             break
-        time.sleep(min(5, (fallback if missing else max_s) - elapsed))
+        time.sleep(min(5, deadline - elapsed))
     return {"waited_s": round(elapsed, 1), "pressure": pressure, "reason": reason, **sample}
 
 
@@ -1012,7 +1014,9 @@ def repeat_decision(entry, rows, threshold):
                for r in rows if r["kind"] == "measure" and r["entry"] in ids
                and done[r["entry"]]["status"] == "ok" and r["attempt"] == done[r["entry"]]["attempt"]
                and r["integrity"]["ok"]}
-    triggers, unavailable = [], []
+    triggers = [{"entry": key, "reason": flag} for key in ids for flag in COOLDOWN_FLAGS
+                if done[key].get(flag)]
+    unavailable = []
     for length in entry["lengths"]:
         missing = [key for key in ids if (key, length) not in samples]
         if len(missing) == 1:
@@ -1045,8 +1049,10 @@ def entry_metadata(entry, engine, rows):
     meta = {"entry": entry_id, "attempt": attempt, "model": entry["model"],
             "config": entry["config"], "engine": engine, "rep": entry["rep"]}
     # The parent journals the gate immediately before launching this attempt.
-    if rows and rows[-1].get("before") == entry_id and rows[-1].get("thermal_timeout"):
-        meta["thermal_timeout"] = True
+    if rows and rows[-1].get("before") == entry_id:
+        for flag in COOLDOWN_FLAGS:
+            if rows[-1].get(flag):
+                meta[flag] = True
     return meta
 
 
@@ -1833,10 +1839,12 @@ def loop(args, run_dir, freeze, journal, child, log):
         if needs_cooldown:
             state = cooldown(*freeze["protocol"]["cooldown"])
             timeout = state["reason"] == "timeout"
-            journal.write({"kind": "cooldown", "before": entry["id"], "thermal_timeout": timeout, **state})
+            blind = state["reason"] == "missing_sensor"
+            journal.write({"kind": "cooldown", "before": entry["id"], "thermal_timeout": timeout,
+                           "missing_sensor": blind, **state})
             if timeout:
                 log(f"thermal_timeout before {entry['id']}, continuing after cooldown ceiling")
-            elif state["reason"] == "missing_sensor" and not warned:
+            elif blind and not warned:
                 missing = missing_sensors(state, state.get("pressure"))
                 warn_missing_sensors(log, missing, freeze["protocol"]["cooldown"])
                 warned = True
@@ -1864,6 +1872,7 @@ def loop(args, run_dir, freeze, journal, child, log):
                "entries_reused": len(freeze.get("reuse", {}).get("entries", [])),
                "legacy_harness_accepted": freeze.get("reuse", {}).get("legacy_harness_accepted", []),
                "thermal_timeout": sum(bool(r.get("thermal_timeout")) for r in done.values()),
+               "missing_sensor": sum(bool(r.get("missing_sensor")) for r in done.values()),
                "adaptive_thirds": sum(bool(e.get("conditional")) for e in scheduled),
                "entries_by_status": {s: sum(1 for r in done.values() if r["status"] == s)
                                      for s in sorted({r["status"] for r in done.values()})},
@@ -2368,12 +2377,19 @@ def _check_repetitions(root):
 
     stale = _sample(plan[0], 512)
     stale["record"]["events"][1]["t_ns"] = 10
+    stale["missing_sensor"] = True
     journal.write(stale)
     finish(plan[0], attempt=1)
     for entry in plan[1:4]:
         finish(entry)
     rows = journal.rows()
     assert not repeat_decision(third_a, rows, 3)["run"]
+    for key in (plan[0]["id"], plan[3]["id"]):
+        for flag in ("thermal_timeout", "missing_sensor"):
+            flagged = deepcopy(rows)
+            completed(flagged)[key][flag] = True
+            decision = repeat_decision(third_a, flagged, 3)
+            assert decision["run"] and decision["triggers"] == [{"entry": key, "reason": flag}]
     assert repeat_decision(third_b, rows, 3)["triggers"] == [
         {"length": 32768, "metric": "decode_tok_s", "values": [100.0, 104.0]}]
     for i, status in ((0, "load_failed"), (3, "crash"), (3, "watchdog"), (0, "interrupted")):
@@ -2418,33 +2434,38 @@ def _check_cooldown_loop(root):
     from unittest.mock import patch
 
     cfgs = {"m": {"a": {"engine": "llama"}}}
-    plan = build_plan(["m"], cfgs, 4, (512,))
-    freeze = {"plan": plan, "configs": cfgs, "protocol": {"lengths": [512], "cooldown": [0, 300, 50]}}
+    lengths = [512, 4096]
+    plan = build_plan(["m"], cfgs, 4, lengths)
+    freeze = {"plan": plan, "configs": cfgs, "protocol": {"lengths": lengths, "cooldown": [0, 300, 50]}}
     journal, messages = Journal(root), []
 
     def finish():
         entry = next(e for e in plan if e["id"] == launch.call_args.args[0][-1])
         meta = entry_metadata(entry, "llama", journal.rows())
         journal.write({"kind": "entry_start", **meta})
-        journal.write({**_sample(entry, 512), **meta})
+        for length in entry["lengths"]:
+            journal.write({**_sample(entry, length), **meta})
         journal.write({"kind": "entry_done", **meta, "status": "ok"})
 
     missing = {"reason": "missing_sensor", "pressure": 0}
     with patch("subprocess.Popen") as launch, \
             patch(__name__ + ".cooldown", side_effect=[{"reason": "timeout"}, missing, missing]):
         launch.return_value.wait.side_effect = finish
-        for _ in range(2):  # Resume neither relaunches nor counts the timeout twice.
+        for _ in range(2):  # Resume neither relaunches nor double-counts entries.
             assert loop(None, root, freeze, journal, {}, messages.append) == 0
         assert launch.call_count == 4 and (root / "DONE").exists()
     assert sum("WARNING" in message for message in messages) == 1
-    tagged = [r for r in journal.rows() if r.get("thermal_timeout")]
-    assert [r["kind"] for r in tagged] == ["cooldown", "entry_start", "measure", "entry_done"]
-    assert tagged[0]["before"] == plan[1]["id"] and all(r["entry"] == plan[1]["id"] for r in tagged[1:])
+    rows = journal.rows()
+    for flag, affected in (("thermal_timeout", plan[1:2]), ("missing_sensor", plan[2:])):
+        tagged = [(r["kind"], r.get("entry", r.get("before"))) for r in rows if r.get(flag)]
+        assert tagged == [(kind, e["id"]) for e in affected
+                          for kind in ("cooldown", "entry_start", "measure", "measure", "entry_done")]
+        stable = {"kind": "cooldown", "before": affected[0]["id"], "reason": "stable"}
+        retry = entry_metadata(affected[0], "llama", [*rows, stable])
+        assert retry["attempt"] == 1 and not retry.get(flag)
     summary = json.loads((root / "summary.json").read_text())
-    assert summary["thermal_timeout"] == 1 and summary["measures_ok"] == 4
-    assert summary["entries_by_status"] == {"ok": 4}
-    retry = entry_metadata(plan[1], "llama", [*tagged, {"kind": "cooldown", "before": plan[1]["id"]}])
-    assert retry["attempt"] == 1 and not retry.get("thermal_timeout")
+    assert summary["thermal_timeout"] == 1 and summary["missing_sensor"] == 2
+    assert summary["entries_by_status"] == {"ok": 4} and summary["measures_ok"] == 8
 
 
 def _check_cooldown():
@@ -2464,7 +2485,8 @@ def _check_cooldown():
             (45, 45, cool, "stable", [40, 5]),
             (12, 12, hot, "timeout", [7, 5]),
             (60, 300, {}, "missing_sensor", [55, 5]),
-            (3, 300, {}, "missing_sensor", [3]),
+            (3, 300, {}, "missing_sensor", [5] * 9),
+            (3, 7, {}, "missing_sensor", [5, 2]),
             (0, 7, {}, "missing_sensor", [5, 2])):
         sleeps = []
         with patch.object(sensors, "soc_sensors", return_value=sample), \
@@ -2482,6 +2504,9 @@ def _check_cooldown():
             ([cool] * 4, [0, None, 0, 0], 15, "stable"),
             ([cool, {}, cool, cool], [0] * 4, 15, "stable"),
             ([dict(cool, gpu_temp_c=51)] * 3, [0] * 3, 7, "timeout"),
+            ([hot] * 9 + [{}, hot], [0] * 11, 50, "timeout"),
+            ([hot] + [{}] * 10, [0] * 11, 50, "timeout"),
+            ([cool] * 12, [1] * 9 + [None, 0, 0], 55, "stable"),
             ([{}] * 10, [0] * 10, 45, "missing_sensor"),
             ([cool] * 10, [None] * 10, 45, "missing_sensor"),
             ([cool] * 11, [1] * 11, 50, "timeout")):
@@ -2589,7 +2614,8 @@ def parse_args(argv):
     parser.add_argument("--accept-legacy-harness", action="store_true",
                         help="allow --reuse from a freeze without a request harness hash and record the exception")
     parser.add_argument("--reps", type=int,
-                        help="fixed repetitions (default: two, third for incomplete pairs or spread over 3%%)")
+                        help="fixed repetitions (default: two, third for a cooldown timeout, missing sensors, "
+                             "incomplete pairs or spread over 3%%)")
     lengths = parser.add_mutually_exclusive_group()
     lengths.add_argument("--lengths", type=int, nargs="+", default=LENGTHS)
     lengths.add_argument("--extended-lengths", dest="lengths", action="store_const", const=EXTENDED_LENGTHS,
