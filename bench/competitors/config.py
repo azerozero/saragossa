@@ -22,13 +22,25 @@ def path(key):
     return pathlib.Path(paths()[key])
 
 
-def sanitize(value):
-    """Replace the home directory with `~` in everything that gets published."""
-    home = str(pathlib.Path.home())
+def map_strings(value, transform):
+    """Include dictionary keys such as file names in weight manifests."""
     if isinstance(value, str):
-        return value.replace(home, "~")
-    if isinstance(value, list):
-        return [sanitize(item) for item in value]
+        return transform(value)
+    if isinstance(value, (list, tuple)):
+        return [map_strings(item, transform) for item in value]
     if isinstance(value, dict):
-        return {key: sanitize(item) for key, item in value.items()}
+        return {map_strings(key, transform): map_strings(item, transform) for key, item in value.items()}
     return value
+
+
+def sanitize(value, run_dir=None):
+    """Hide local paths in published data, including run-local model names."""
+    home = str(pathlib.Path.home())
+
+    def replace(text):
+        if run_dir is not None:
+            text = text.replace(str(run_dir), "$RUN_DIR")
+            text = text.replace(str(HERE.parents[1]), "$REPO")
+        return text.replace(home, "~")
+
+    return map_strings(value, replace)

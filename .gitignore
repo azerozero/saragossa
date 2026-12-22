@@ -1,5 +1,7 @@
 /target
 /models
+/ai_model/
+/ext-engines/
 .DS_Store
 
 # Recette d'environnement du sandbox agent (chemins machine locaux).

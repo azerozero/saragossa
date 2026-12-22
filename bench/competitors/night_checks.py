@@ -74,7 +74,7 @@ fi
                            f'CORPUS_DIR={root}\nMLX_VENV={root}\nMLX_CKPT={root}/default\n'
                            f'SARAGOSSA_BIN={fake}\n')
         env = {**os.environ, "BENCH_ENV": str(envfile), "PATH": f"{bindir}:{os.environ['PATH']}",
-               "BENCH_MLX_CKPT": str(root / "changed"), "GPU_LOCK": ""}
+               "BENCH_MLX_CKPT": str(root / "changed"), "GPU_LOCK": str(root / "test.lock")}
         run = root / "run"
         run.mkdir()
 
@@ -124,7 +124,7 @@ fi
                 counter.write_text("0")
                 failure.write_text(str(n))
                 stopped = night(which)
-                assert stopped.returncode != 0 and "alimentation" in stopped.stderr, (which, n, stopped)
+                assert stopped.returncode != 0 and "AC power required" in stopped.stderr, (which, n, stopped)
                 def unstamped(calls):
                     return [c.rsplit(" ", 1)[0] if " env " in c else c for c in calls]
                 assert unstamped(trace.read_text().splitlines()) == unstamped(baseline[:boundary + 1]), (which, n)
