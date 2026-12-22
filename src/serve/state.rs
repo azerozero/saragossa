@@ -447,13 +447,7 @@ impl ServeState {
     /// next request.
     pub(super) fn invalidate_models(&mut self) {
         for slot in &mut self.models {
-            slot.status.set_loaded(false);
-            slot.loaded = None;
-            #[cfg(gpu_metal)]
-            {
-                slot.olala = None;
-                slot.qwen4 = None;
-            }
+            slot.unload();
         }
         #[cfg(any(
             feature = "stt",
@@ -910,13 +904,7 @@ impl ServeState {
         let before = process_footprint_bytes();
         let mut any = self.loaded_count() > 0;
         for slot in &mut self.models {
-            slot.status.set_loaded(false);
-            slot.loaded = None;
-            #[cfg(gpu_metal)]
-            {
-                slot.olala = None;
-                slot.qwen4 = None;
-            }
+            slot.unload();
         }
         #[cfg(any(
             feature = "stt",
@@ -1032,13 +1020,7 @@ impl ServeState {
             .min_by_key(|(_, model)| model.last_used)
             .map(|(index, _)| index)?;
         let id = self.models[index].id.clone();
-        self.models[index].status.set_loaded(false);
-        self.models[index].loaded = None;
-        #[cfg(gpu_metal)]
-        {
-            self.models[index].olala = None;
-            self.models[index].qwen4 = None;
-        }
+        self.models[index].unload();
         serve_log!("saragossa serve evicted model={id} reason=lru-memory");
         Some(id)
     }
@@ -1092,8 +1074,8 @@ struct ModelSlot {
     #[cfg(gpu_metal)]
     olala: Option<Box<saragossa::olala_chat::OlalaChat>>,
     /// Flash-Next weights and mutable session belong only to this engine.
-    #[cfg(gpu_metal)]
-    qwen4: Option<Box<super::qwen4::LoadedQwen4>>,
+    #[cfg(any(gpu_metal, test))]
+    qwen4: Option<Box<qwen4::LoadedQwen4>>,
     is_qwen4: bool,
     /// Olala family, read once from `config.json` when the slot is created.
     is_olala: bool,
@@ -1102,6 +1084,19 @@ struct ModelSlot {
 }
 
 impl ModelSlot {
+    fn unload(&mut self) {
+        self.status.set_loaded(false);
+        self.loaded = None;
+        #[cfg(gpu_metal)]
+        {
+            self.olala = None;
+        }
+        #[cfg(any(gpu_metal, test))]
+        {
+            self.qwen4 = None;
+        }
+    }
+
     fn evict_prefix_block(&mut self) -> Option<usize> {
         #[cfg(gpu_metal)]
         if let Some(loaded) = &mut self.qwen4 {
@@ -1119,7 +1114,7 @@ impl ModelSlot {
             loaded: None,
             #[cfg(gpu_metal)]
             olala: None,
-            #[cfg(gpu_metal)]
+            #[cfg(any(gpu_metal, test))]
             qwen4: None,
             is_qwen4: super::qwen4::is_model_dir(&model.path),
             is_olala: saragossa::olala_chat::is_olala_model_dir(&model.path),
@@ -1142,7 +1137,11 @@ impl ModelSlot {
     /// Weights present in memory: generic decoder or engine-owned session.
     fn is_occupied(&self) -> bool {
         #[cfg(gpu_metal)]
-        if self.olala.is_some() || self.qwen4.is_some() {
+        if self.olala.is_some() {
+            return true;
+        }
+        #[cfg(any(gpu_metal, test))]
+        if self.qwen4.is_some() {
             return true;
         }
         self.loaded.is_some()
