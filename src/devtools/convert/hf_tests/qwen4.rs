@@ -1,0 +1,238 @@
+//! A small HF BF16 trunk with one indexed MTP layer. No external weights.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use safetensors::{serialize_to_file, tensor::TensorView, Dtype, SafeTensors};
+use serde_json::{json, Value};
+
+use super::{convert_hf, options, tensor_bytes, write_source};
+use crate::devtools::convert::{plan_hf, read_json, sha256_bytes};
+use crate::quantization::bf16_bits;
+use crate::qwen_loader::{qwen4_exp::Qwen4ExpCheckpoint, read_shard_header};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+const FILE: &str = "model.safetensors";
+const TABLE: &str = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding";
+
+#[test]
+fn tiktoken_requires_config_and_pins_both_files_on_resume() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let src = src.path();
+    write_source(src);
+    let dst = src.join("out");
+    let opts = options(src, &dst);
+    fs::remove_file(src.join("tokenizer.json"))?;
+    fs::write(src.join("tiktoken.model"), "YQ== 0\n")?;
+    let error = convert_hf(&opts).expect_err("missing tokenizer config");
+    assert!(error.to_string().contains("tokenizer_config.json"));
+    assert!(!dst.exists());
+
+    fs::write(src.join("tokenizer_config.json"), "{}")?;
+    fs::write(src.join("encoding_qwen4.py"), "unused")?;
+    fs::write(src.join("processor_config.json"), "{}")?;
+    convert_hf(&opts)?;
+    let manifest = read_json(&dst.join("convert_manifest.json"))?;
+    let identity = &manifest["identity"]["tokenizer"];
+    assert_eq!(identity["file"], "tiktoken.model");
+    for (name, field) in [
+        ("tiktoken.model", "sha256"),
+        ("tokenizer_config.json", "config_sha256"),
+    ] {
+        let data = fs::read(src.join(name))?;
+        assert_eq!(fs::read(dst.join(name))?, data);
+        assert_eq!(identity[field], sha256_bytes(&data));
+        fs::write(src.join(name), "changed")?;
+        assert!(convert_hf(&opts)
+            .expect_err("changed tokenizer")
+            .to_string()
+            .contains("identity"));
+        fs::write(src.join(name), data)?;
+    }
+    for name in [
+        "tokenizer.json",
+        "encoding_qwen4.py",
+        "processor_config.json",
+    ] {
+        assert!(!dst.join(name).exists());
+    }
+    assert_eq!(convert_hf(&opts)?.units_resumed.len(), 2);
+    Ok(())
+}
+
+fn bf16(shape: &[usize], value: f32) -> (Dtype, Vec<usize>, Vec<u8>) {
+    (
+        Dtype::BF16,
+        shape.to_vec(),
+        bf16_bits(value)
+            .to_le_bytes()
+            .repeat(shape.iter().product()),
+    )
+}
+
+fn write_qwen4(src: &Path) -> TestResult {
+    // Reuse the miniature trunk's norms and genuine hash buffers. Expand the
+    // n-gram width to 64 and replace its individual FP8 experts with fused BF16.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4exp_mini/source");
+    let mut config = read_json(&fixture.join("config.json"))?;
+    config["model_type"] = json!("qwen4_moe");
+    config["text_config"]["model_type"] = json!("qwen4_moe_text");
+    config["text_config"]["ple_embed_dim"] = json!(256);
+    config["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    config["vision_config"] = json!({});
+    fs::write(src.join("config.json"), config.to_string())?;
+    fs::write(src.join("tiktoken.model"), "YQ== 0\n")?;
+    fs::write(src.join("tokenizer_config.json"), "{}")?;
+    let bytes = fs::read(fixture.join("model-00001-of-00001.safetensors"))?;
+    let mut tensors = BTreeMap::new();
+    for (name, t) in SafeTensors::deserialize(&bytes)?.iter() {
+        if name.contains(".mlp.experts.") || name.ends_with(".weight_scale") {
+            continue;
+        }
+        let tensor = if name.contains(".ngram_embedding.shard_") {
+            bf16(
+                &[t.shape()[0], 64],
+                if name.ends_with("_0.weight") {
+                    0.25
+                } else {
+                    0.5
+                },
+            )
+        } else if name.ends_with(".ple.key_proj.weight") || name.ends_with(".ple.value_proj.weight")
+        {
+            bf16(&[t.shape()[0], 256], 0.125)
+        } else {
+            (t.dtype(), t.shape().to_vec(), t.data().to_vec())
+        };
+        if let Some(tail) = name.strip_prefix("model.language_model.layers.2.") {
+            tensors.insert(format!("mtp.layers.0.{tail}"), tensor.clone());
+        } else if let Some(tail) = name.strip_prefix("model.language_model.hyper_connection_mixer.")
+        {
+            tensors.insert(format!("mtp.hyper_connection_mixer.{tail}"), tensor.clone());
+        }
+        tensors.insert(name.to_string(), tensor);
+    }
+    for layer in [
+        "model.language_model.layers.0",
+        "model.language_model.layers.1",
+        "model.language_model.layers.2",
+        "mtp.layers.0",
+    ] {
+        tensors.insert(
+            format!("{layer}.mlp.experts.gate_up_proj"),
+            bf16(&[4, 128, 64], 0.25),
+        );
+        tensors.insert(
+            format!("{layer}.mlp.experts.down_proj"),
+            bf16(&[4, 64, 64], 0.5),
+        );
+    }
+    for (name, shape) in [
+        ("mtp.fc_embedding", vec![64, 64]),
+        ("mtp.fc_hidden", vec![64, 64]),
+        ("mtp.pre_fc_norm_embedding", vec![64]),
+        ("mtp.pre_fc_norm_hidden", vec![128]),
+        ("model.visual.patch_embed.proj", vec![64, 64]),
+    ] {
+        tensors.insert(format!("{name}.weight"), bf16(&shape, 0.25));
+    }
+    let views = tensors
+        .iter()
+        .map(|(name, (dtype, shape, data))| {
+            TensorView::new(*dtype, shape.clone(), data).map(|view| (name, view))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    serialize_to_file(views, None, &src.join(FILE))?;
+    Ok(())
+}
+
+#[test]
+fn plan_matches_u4_checkpoint_and_flash_next_opens_it() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = src.path().join("out");
+    write_qwen4(src.path())?;
+    let mut opts = options(src.path(), &dst);
+    opts.verify = true;
+    let plan = serde_json::to_value(plan_hf(&opts)?)?;
+    assert!(!dst.exists());
+    assert_eq!(plan["fit"], "LeastSquares");
+    assert_eq!(plan["excluded_vision"], 1);
+    assert_eq!(plan["affine_by_role"]["expert_stacks"], 12);
+    assert_eq!(plan["affine_by_role"]["router_and_shared_gate"], 8);
+    assert_eq!(plan["affine_by_role"]["ngram"], 2);
+    let report = convert_hf(&opts)?;
+    assert_eq!(report.units_written, [FILE]);
+    assert_eq!(plan["shard_bytes"], fs::metadata(dst.join(FILE))?.len());
+    let config = read_json(&dst.join("config.json"))?;
+    assert_eq!(
+        config["quantization"],
+        json!({"bits":4,"group_size":64,"mode":"affine"})
+    );
+    assert_eq!(config["quantization_config"], config["quantization"]);
+    assert_eq!(config["language_model_only"], true);
+    assert!(config.get("vision_config").is_none());
+    let header = read_shard_header(&dst.join(FILE))?;
+    let mut matrices = 0;
+    for (name, entry) in &header.tensors {
+        assert!(!name.contains("visual") && !name.starts_with("model."));
+        if name.ends_with(".weight") && entry.shape.len() >= 2 && !name.ends_with(".conv1d.weight")
+        {
+            assert_eq!(entry.dtype, Dtype::U32, "{name}");
+            matrices += 1;
+        }
+    }
+    assert_eq!(plan["affine_matrices"], json!({"4": matrices}));
+    assert_eq!(
+        header.tensors["language_model.model.layers.1.ple.conv1d.weight"].shape,
+        [128, 4, 1]
+    );
+    assert_eq!(
+        header.tensors["mtp.layers.0.mlp.switch_mlp.up_proj.weight"].shape,
+        [4, 64, 8]
+    );
+    assert_eq!(
+        header.tensors[&format!("{TABLE}.shards.1.scales")].shape,
+        [84, 1]
+    );
+    assert_eq!(
+        tensor_bytes(&dst, FILE, &format!("{TABLE}.weight_scale")),
+        (Dtype::BF16, vec![1], vec![0x80, 0x3f])
+    );
+    let checkpoint = Qwen4ExpCheckpoint::open(&dst)?;
+    assert_eq!(checkpoint.config.mtp_layers, 1);
+    assert_eq!(
+        checkpoint.ngram_rows(&[83, 84])?,
+        [vec![0.25; 64], vec![0.5; 64]].concat()
+    );
+    assert_eq!(
+        checkpoint.floats("mtp.layers.0.mlp.gate.weight")?.len(),
+        4 * 64
+    );
+    assert_eq!(convert_hf(&opts)?.units_resumed, [FILE]);
+    Ok(())
+}
+
+#[test]
+fn plan_rejects_an_unloadable_qwen4_layout_before_writing() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = src.path().join("out");
+    write_qwen4(src.path())?;
+    let mut opts = options(src.path(), &dst);
+    opts.keep_bf16 = vec!["mtp.fc_embedding".into()];
+    assert!(plan_hf(&opts)
+        .expect_err("dense MTP projection")
+        .to_string()
+        .contains("mtp.fc_embedding"));
+    opts.keep_bf16.clear();
+    let path = src.path().join("config.json");
+    let mut config: Value = read_json(&path)?;
+    config["text_config"]["split_ngram_parts"] = json!(3);
+    fs::write(path, config.to_string())?;
+    assert!(convert_hf(&opts)
+        .expect_err("missing n-gram fragment")
+        .to_string()
+        .contains("fragment missing"));
+    assert!(!dst.exists());
+    Ok(())
+}

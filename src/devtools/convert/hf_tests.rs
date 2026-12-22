@@ -1,5 +1,7 @@
 //! Synthetic tests for `saragossa convert` (no real weights, CPU only).
 
+mod qwen4;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

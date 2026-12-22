@@ -610,6 +610,10 @@ pub(crate) enum Job {
         src: TensorRef,
         out: String,
     },
+    /// BF16 n-grams have no separate FP8 multiplier. MLX requires a scalar.
+    UnitScale {
+        out: String,
+    },
 }
 
 /// Planned output tensor.
@@ -1043,6 +1047,11 @@ pub(crate) fn write_shard(
     };
     for job in &plan.jobs {
         match job {
+            Job::UnitScale { out } => {
+                let mut dst = stream(out)?;
+                dst.write(&crate::quantization::bf16_bits(1.0).to_le_bytes())?;
+                records.push(record(out, dst.finish()?)?);
+            }
             Job::Copy { src, out } => {
                 let mut out_stream = stream(out)?;
                 let mut start = 0;

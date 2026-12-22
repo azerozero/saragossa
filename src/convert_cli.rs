@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use saragossa::devtools::convert::{
-    convert_hf, convert_qwen4exp, ConvertOptions, HfConvertOptions,
+    convert_hf, convert_qwen4exp, plan_hf, ConvertOptions, HfConvertOptions,
 };
 
 use crate::{cli_error, CliResult};
@@ -65,7 +65,8 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> CliResult<()> {
     Ok(())
 }
 
-const HF_USAGE: &str = "usage: saragossa convert <HF bf16 dir> <out> [--bits 4|8] [--minmax] [--keep-8bit pattern,…] [--keep-bf16 pattern,…] [--bits-for pattern=N,…] [--imatrix <file>] [--audit-report <json>] [--verify]\n\
+const HF_USAGE: &str = "usage: saragossa convert <HF bf16 dir> <out> [--bits 4|8] [--minmax] [--keep-8bit pattern,…] [--keep-bf16 pattern,…] [--bits-for pattern=N,…] [--imatrix <file>] [--audit-report <json>] [--verify] [--plan]\n\
+--plan checks headers and estimates shard bytes without writing or reading weights;\n\
 default: u4 gs64 least squares; a pattern is a substring of the HF tensor name;\n\
 --imatrix weights the least squares by E[x²] (format tools/quant/imatrix.py);\n\
 --audit-report writes the input columns that concentrate the weighted error or have an abnormally small |w|";
@@ -80,6 +81,7 @@ fn patterns(value: &str) -> Vec<String> {
 
 pub(crate) fn run_hf(args: impl Iterator<Item = String>) -> CliResult<()> {
     let mut positional = Vec::new();
+    let mut plan_only = false;
     let mut options = HfConvertOptions {
         src: PathBuf::new(),
         dst: PathBuf::new(),
@@ -124,6 +126,7 @@ pub(crate) fn run_hf(args: impl Iterator<Item = String>) -> CliResult<()> {
                 options.audit_report = Some(PathBuf::from(value("--audit-report")?));
             }
             "--verify" => options.verify = true,
+            "--plan" => plan_only = true,
             "--help" | "-h" => {
                 println!("{HF_USAGE}");
                 return Ok(());
@@ -138,7 +141,10 @@ pub(crate) fn run_hf(args: impl Iterator<Item = String>) -> CliResult<()> {
         .map_err(|_| cli_error(format!("source and output required\n{HF_USAGE}")))?;
     options.src = src;
     options.dst = dst;
-    let report = convert_hf(&options)?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if plan_only {
+        println!("{}", serde_json::to_string_pretty(&plan_hf(&options)?)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&convert_hf(&options)?)?);
+    }
     Ok(())
 }

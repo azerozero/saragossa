@@ -463,6 +463,28 @@ fn converts_synthetic_checkpoint_end_to_end() {
 }
 
 #[test]
+fn flash_next_manifest_hashes_the_selected_tokenizer() -> Result<(), Box<dyn std::error::Error>> {
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    write_source(src.path(), |_| {});
+    std::fs::remove_file(src.path().join("tokenizer.json"))?;
+    let ranks = b"YQ== 0\n";
+    std::fs::write(src.path().join("tiktoken.model"), ranks)?;
+    convert_qwen4exp(&options(src.path(), dst.path()))?;
+    let manifest = super::read_json(&dst.path().join("convert_manifest.json"))?;
+    assert_eq!(
+        manifest["source"]["tokenizer_sha256"],
+        super::sha256_bytes(ranks)
+    );
+    assert_eq!(
+        manifest["identity"]["tokenizer"]["sha256"],
+        manifest["source"]["tokenizer_sha256"]
+    );
+    assert_eq!(std::fs::read(dst.path().join("tiktoken.model"))?, ranks);
+    Ok(())
+}
+
+#[test]
 fn resume_after_partial_run_is_byte_identical() {
     let src = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});

@@ -1,6 +1,9 @@
 //! `saragossa convert`: official BF16 HF checkpoint → affine u4/u8 gs64, streamed.
 //!
-//! Contract of MLX conversions (`mlx_lm.convert -q`): every rank-2 BF16
+//! Qwen4-MoE uses the MLX text layout (see `qwen4`). Its router, gates,
+//! HC projections, n-grams and MTP matrices all take the requested width.
+//!
+//! Other families follow the contract of MLX conversions (`mlx_lm.convert -q`): every rank-2 BF16
 //! `.weight` matrix whose width is a multiple of 64 is quantized
 //! (embeddings and `lm_head` included), except the vision tower; norms, `A_log`,
 //! `dt_bias` and `conv1d` stay bf16. The MoE router and `shared_expert_gate`
@@ -24,6 +27,10 @@
 //! offset: memory does not depend on the model size. Deterministic output,
 //! per-shard resume (journal), `--verify` rehashes the shards.
 
+mod qwen4;
+mod report;
+pub use report::{plan_hf, HfPlanReport};
+
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
@@ -39,9 +46,10 @@ use super::plan::{
     AffineFit, Job, OutTensor, PeakTracker, ShardPlan, Source, TensorRef,
 };
 use super::rules::GROUP_SIZE;
+use super::side_files::Tokenizer;
 use super::{
     check_done, check_shard, json_err, read_json, refuse_in_place, resolved, sha256_bytes,
-    sync_dir, write_atomic, write_json, DestLock, OutputFile, ShardRecord, JOURNAL,
+    sync_dir, write_json, DestLock, OutputFile, ShardRecord, CONFIG_DROPPED, JOURNAL,
 };
 use crate::assets::is_mtp_key;
 use crate::{InferError, Result};
@@ -52,11 +60,8 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 const MANIFEST: &str = "convert_manifest.json";
-/// Side files copied byte for byte; only `tokenizer.json` is mandatory
-/// (never regenerated: see `tools/quant/tokenizer_sidecar.py`).
+/// Additional side files for JSON tokenizers.
 const SIDE_FILES: &[(&str, bool)] = &[
-    ("tokenizer.json", true),
-    ("tokenizer_config.json", false),
     ("vocab.json", false),
     ("merges.txt", false),
     ("special_tokens_map.json", false),
@@ -100,7 +105,7 @@ pub struct HfConvertOptions {
 /// Conversion summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct HfConvertReport {
-    /// Tensors quantized, by width.
+    /// Source tensors quantized, by width. A fused gate/up counts once.
     pub quantized: BTreeMap<usize, usize>,
     /// Tensors copied as is.
     pub copied: usize,
@@ -118,6 +123,9 @@ struct Identity {
     format: String,
     source_index_sha256: String,
     source_config_sha256: String,
+    // A legacy journal without a pinned tokenizer fails the identity check.
+    #[serde(default)]
+    tokenizer: Tokenizer,
     bits: usize,
     fit: AffineFit,
     keep_8bit: Vec<String>,
@@ -183,7 +191,7 @@ fn is_router(name: &str) -> bool {
 }
 
 /// Quantization width of a source tensor, `None` for a copy.
-fn width(tensor: &TensorRef, options: &HfConvertOptions) -> Result<Option<usize>> {
+fn width(tensor: &TensorRef, options: &HfConvertOptions, qwen4: bool) -> Result<Option<usize>> {
     let name = tensor.name.as_str();
     // Fused experts are handled by `fused_experts`; one-by-one experts
     // (Qwen3-MoE format) are not supported.
@@ -202,7 +210,7 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions) -> Result<Option<usize>
     }
     // The MTP loader (`decoder/mtp.rs`, `load_mtp_linear`) only accepts u4 or
     // bf16: the head stays u4 whatever `--bits` is.
-    if is_mtp_key(name) {
+    if !qwen4 && is_mtp_key(name) {
         if matches(&options.keep_8bit) {
             return Err(InferError::Config(format!(
                 "MTP head: u4 or bf16 only (--keep-bf16), not 8 bits: {name}"
@@ -217,16 +225,17 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions) -> Result<Option<usize>
     {
         return Ok(Some(*bits));
     }
-    Ok(Some(if matches(&options.keep_8bit) || is_router(name) {
-        8
-    } else {
-        options.bits
-    }))
+    Ok(Some(
+        if matches(&options.keep_8bit) || (!qwen4 && is_router(name)) {
+            8
+        } else {
+            options.bits
+        },
+    ))
 }
 
-/// Fused experts of the trunk → segments `(switch_mlp base, rows)`.
-fn fused_experts(tensor: &TensorRef) -> Result<Option<Vec<(String, usize)>>> {
-    let name = tensor.name.as_str();
+/// Fused experts → segments `(switch_mlp base, rows)` in the output namespace.
+fn fused_experts(tensor: &TensorRef, name: &str) -> Result<Option<Vec<(String, usize)>>> {
     // Olala stacks `[E, R, C]` keep their name and layout: one segment.
     if name.ends_with(".mlp.experts.experts.weight")
         || name.ends_with(".mlp.experts.output_experts.weight")
@@ -290,6 +299,7 @@ fn plan(
     refs: &[TensorRef],
     options: &HfConvertOptions,
     imatrix: Option<&Imatrix>,
+    qwen4: bool,
 ) -> Result<Vec<ShardPlan>> {
     let fit = if options.minmax {
         AffineFit::MinMax
@@ -314,18 +324,33 @@ fn plan(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mtp = mtp_shard(refs);
-    let moe_mtp = refs
-        .iter()
-        .any(|t| is_mtp_key(&t.name) && t.name.ends_with(".mlp.experts.gate_up_proj"));
+    let mtp = if qwen4 { None } else { mtp_shard(refs) };
+    let moe_mtp = mtp.is_some()
+        && refs
+            .iter()
+            .any(|t| is_mtp_key(&t.name) && t.name.ends_with(".mlp.experts.gate_up_proj"));
     for tensor in refs {
-        let is_mtp = is_mtp_key(&tensor.name);
+        if qwen4 && is_vision(&tensor.name) {
+            continue;
+        }
+        // Only older loaders special-case MTP placement and formats. Qwen4
+        // reads indexed MTP projections and expert stacks just like the trunk.
+        let legacy_mtp = !qwen4 && is_mtp_key(&tensor.name);
+        let out = if qwen4 {
+            qwen4::mlx_name(&tensor.name)?
+        } else {
+            tensor.name.clone()
+        };
         let shard = match mtp {
-            Some(shard) if is_mtp => shard,
+            Some(shard) if legacy_mtp => shard,
             _ => tensor.shard,
         };
         let plan = &mut plans[shard];
-        let fused = if is_mtp { None } else { fused_experts(tensor)? };
+        let fused = if legacy_mtp {
+            None
+        } else {
+            fused_experts(tensor, &out)?
+        };
         if let Some(outs) = fused {
             let [experts, _, cols] = tensor.shape[..] else {
                 return Err(InferError::Dimension(tensor.name.clone()));
@@ -363,17 +388,17 @@ fn plan(
             });
             continue;
         }
-        let width = if is_mtp && moe_mtp {
+        let width = if legacy_mtp && moe_mtp {
             None
         } else {
-            width(tensor, options)?
+            width(tensor, options, qwen4)?
         };
         match width {
             Some(bits) => {
                 let [rows, cols] = tensor.shape[..] else {
                     return Err(InferError::Dimension(tensor.name.clone()));
                 };
-                let base = strip_weight(&tensor.name)?.to_string();
+                let base = strip_weight(&out)?.to_string();
                 plan.tensors
                     .extend(affine_outputs(&base, &[], rows, cols, bits));
                 let weight = match imatrix {
@@ -391,17 +416,25 @@ fn plan(
             }
             None => {
                 plan.tensors.push(OutTensor {
-                    name: tensor.name.clone(),
+                    name: out.clone(),
                     dtype: dtype_name(tensor.dtype),
-                    shape: tensor.shape.clone(),
+                    shape: if qwen4 {
+                        qwen4::copy_shape(tensor)?
+                    } else {
+                        tensor.shape.clone()
+                    },
                     nbytes: tensor.len as u64,
                 });
                 plan.jobs.push(Job::Copy {
                     src: tensor.clone(),
-                    out: tensor.name.clone(),
+                    out,
                 });
             }
         }
+    }
+    if qwen4 {
+        qwen4::add_unit_scale(&mut plans);
+        plans.retain(|p| !p.jobs.is_empty());
     }
     Ok(plans)
 }
@@ -441,7 +474,7 @@ fn output_config(
                     if options
                         .keep_bf16
                         .iter()
-                        .any(|pattern| out.contains(pattern.as_str()))
+                        .any(|pattern| src.name.contains(pattern.as_str()))
                     {
                         quant.insert(base.to_string(), false.into());
                     }
@@ -454,23 +487,25 @@ fn output_config(
     let map = config
         .as_object_mut()
         .ok_or_else(|| InferError::Config("config.json is not an object".to_string()))?;
+    if qwen4::applies(src_config) {
+        for key in CONFIG_DROPPED {
+            map.remove(*key);
+        }
+        map.insert("language_model_only".into(), true.into());
+    }
     map.insert("quantization".into(), quant.clone().into());
     map.insert("quantization_config".into(), quant.into());
     Ok(config)
 }
 
-/// Starts (or resumes) the conversion.
-///
-/// # Errors
-///
-/// Returns an error if the source is inconsistent or contains MoE experts
-/// outside the fused format,
-/// if the width is neither 4 nor 8, if the identity differs from a resume, if the
-/// destination is locked, or on any read, quantization
-/// or write error.
-pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
-    let started = Instant::now();
-    let peak = PeakTracker::default();
+struct Prepared {
+    source: Source,
+    plans: Vec<ShardPlan>,
+    identity: Identity,
+    config: serde_json::Value,
+}
+
+fn prepare(options: &HfConvertOptions) -> Result<Prepared> {
     if !matches!(options.bits, 4 | 8) {
         return Err(InferError::Config(format!(
             "--bits {}: 4 or 8 expected",
@@ -525,12 +560,19 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
     let config_path = options.src.join("config.json");
     let src_config = read_json(&config_path)?;
     let (source, refs) = Source::open(&options.src)?;
-    let plans = plan(&source, &refs, options, imatrix.as_ref())?;
+    let qwen4 = qwen4::applies(&src_config);
+    let tokenizer = Tokenizer::identify(&options.src, qwen4, false)?;
+    let plans = plan(&source, &refs, options, imatrix.as_ref(), qwen4)?;
+    let config = output_config(&src_config, &plans, options)?;
+    if qwen4 {
+        qwen4::validate(&config, &plans)?;
+    }
     let read = |path: &Path| std::fs::read(path).map_err(|e| io_err(path, e));
     let identity = Identity {
         format: FORMAT.to_string(),
         source_index_sha256: sha256_bytes(&source.index),
         source_config_sha256: sha256_bytes(&read(&config_path)?),
+        tokenizer,
         bits: options.bits,
         fit: if options.minmax {
             AffineFit::MinMax
@@ -544,12 +586,37 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
         ls_revision: u32::from(!options.minmax),
     };
 
+    Ok(Prepared {
+        source,
+        plans,
+        identity,
+        config,
+    })
+}
+
+/// Starts (or resumes) the conversion.
+///
+/// # Errors
+///
+/// Returns an error if the source is inconsistent or contains MoE experts
+/// outside the fused format,
+/// if the width is neither 4 nor 8, if the identity differs from a resume, if the
+/// destination is locked, or on any read, quantization
+/// or write error.
+pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
+    let started = Instant::now();
+    let peak = PeakTracker::default();
+    let Prepared {
+        source,
+        plans,
+        identity,
+        config,
+    } = prepare(options)?;
     let dst = &options.dst;
     let convert_dir = dst.join(".convert");
     std::fs::create_dir_all(&convert_dir).map_err(|e| io_err(&convert_dir, e))?;
     let _lock = DestLock::acquire(dst)?;
     let journal_path = dst.join(JOURNAL);
-    let sources = source_shards(&source)?;
     let mut journal = if journal_path.exists() {
         let journal: Journal = serde_json::from_value(read_json(&journal_path)?)
             .map_err(|e| json_err(&journal_path, e))?;
@@ -559,7 +626,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
                 journal.identity, identity
             )));
         }
-        if journal.sources != sources {
+        if journal.sources != source_shards(&source)? {
             return Err(InferError::Config(
                 "resume refused: source shards modified (size or sha256) since the journal"
                     .to_string(),
@@ -569,7 +636,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
     } else {
         Journal {
             identity: identity.clone(),
-            sources: sources.clone(),
+            sources: source_shards(&source)?,
             shards: BTreeMap::new(),
         }
     };
@@ -648,32 +715,16 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
         &dst.join("model.safetensors.index.json"),
         &serde_json::json!({ "metadata": { "total_size": total }, "weight_map": weight_map }),
     )?;
-    for (name, required) in SIDE_FILES {
-        let from = options.src.join(name);
-        if !from.exists() {
-            if *required {
-                return Err(InferError::MissingArtifact {
-                    path: from,
-                    what: "side file",
-                });
-            }
-            continue;
-        }
-        let bytes = read(&from)?;
-        write_atomic(&dst.join(name), &bytes)?;
-        files.push(OutputFile {
-            name: (*name).to_string(),
-            size: bytes.len() as u64,
-            sha256: sha256_bytes(&bytes),
-        });
-    }
+    identity
+        .tokenizer
+        .copy(&options.src, dst, SIDE_FILES, &mut files)?;
     let records: Vec<_> = journal.shards.values().flat_map(|s| &s.tensors).collect();
     write_json(
         &dst.join(MANIFEST),
         &serde_json::json!({
             "format": FORMAT,
             "identity": identity,
-            "sources": sources,
+            "sources": journal.sources,
             "files": files,
             "tensors": records,
         }),
@@ -684,22 +735,23 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
             &serde_json::json!({
                 "hot_share": super::audit::HOT_SHARE,
                 "small_ratio": super::audit::SMALL_RATIO,
-                "weighted": imatrix.is_some(),
+                "weighted": options.imatrix.is_some(),
                 "units_resumed": &resumed,
                 "tensors": audits,
             }),
         )?;
     }
     // The config last: without it, the output cannot be loaded.
-    write_json(
-        &dst.join("config.json"),
-        &output_config(&src_config, &plans, options)?,
-    )?;
+    write_json(&dst.join("config.json"), &config)?;
+    if options.verify && qwen4::applies(&config) {
+        crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint::open(dst)?;
+    }
 
     let mut quantized = BTreeMap::new();
     let mut copied = 0;
     for job in plans.iter().flat_map(|plan| &plan.jobs) {
         match job {
+            Job::UnitScale { .. } => {}
             Job::Stacked { bits: 16, .. } => copied += 1,
             Job::Affine { bits, .. } | Job::Stacked { bits, .. } => {
                 *quantized.entry(*bits).or_insert(0) += 1;

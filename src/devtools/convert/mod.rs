@@ -14,13 +14,14 @@ pub(crate) use plan::quantize_as_convert;
 mod ngram;
 mod plan;
 mod rules;
+mod side_files;
 
 #[cfg(test)]
 mod hf_tests;
 #[cfg(test)]
 mod tests;
 
-pub use self::hf::{convert_hf, HfConvertOptions, HfConvertReport};
+pub use self::hf::{convert_hf, plan_hf, HfConvertOptions, HfConvertReport, HfPlanReport};
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -48,10 +49,8 @@ const LOCK: &str = ".convert/lock";
 const NGRAM_FILE: &str = "ngram/ngram_e4m3.bin";
 const NGRAM_META: &str = "ngram/meta.json";
 const MANIFEST: &str = "convert_manifest.json";
-/// Text files copied as is (the tokenizer is required).
+/// Additional side files for JSON tokenizers.
 const SIDE_FILES: &[(&str, bool)] = &[
-    ("tokenizer.json", true),
-    ("tokenizer_config.json", true),
     ("vocab.json", false),
     ("merges.txt", false),
     ("chat_template.jinja", false),
@@ -99,6 +98,8 @@ struct Identity {
     source_revision: String,
     source_index_sha256: String,
     source_config_sha256: String,
+    #[serde(default)]
+    tokenizer: side_files::Tokenizer,
     rules_version: String,
     params: String,
 }
@@ -573,6 +574,7 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
         source_revision: options.source_revision.clone(),
         source_index_sha256: sha256_bytes(&index_bytes),
         source_config_sha256: sha256_bytes(&config_bytes),
+        tokenizer: side_files::Tokenizer::identify(&options.src, false, true)?,
         rules_version: RULES_VERSION.to_string(),
         params: PARAMS.to_string(),
     };
@@ -957,31 +959,12 @@ fn finalize(
     index.insert("weight_map".to_string(), weight_map.into());
     write_json(&dst.join("model.safetensors.index.json"), &index)?;
 
-    for (name, required) in SIDE_FILES {
-        let from = options.src.join(name);
-        if !from.exists() {
-            if *required {
-                return Err(InferError::MissingArtifact {
-                    path: from,
-                    what: "side file",
-                });
-            }
-            continue;
-        }
-        let bytes = std::fs::read(&from).map_err(|e| io_err(&from, e))?;
-        write_atomic(&dst.join(name), &bytes)?;
-        files.push(OutputFile {
-            name: (*name).to_string(),
-            size: bytes.len() as u64,
-            sha256: sha256_bytes(&bytes),
-        });
-    }
+    identity
+        .tokenizer
+        .copy(&options.src, dst, SIDE_FILES, &mut files)?;
 
     let owned: Vec<TensorRecord> = records.iter().map(|r| (*r).clone()).collect();
     let config = output_config(src_config, &owned)?;
-    let tokenizer_sha = std::fs::read(options.src.join("tokenizer.json"))
-        .map(|bytes| sha256_bytes(&bytes))
-        .map_err(|e| io_err(&options.src, e))?;
     let manifest = Manifest {
         format: "saragossa-convert-qwen4exp/1",
         source: serde_json::json!({
@@ -990,7 +973,7 @@ fn finalize(
             "revision": options.source_revision,
             "index_sha256": identity.source_index_sha256,
             "config_sha256": identity.source_config_sha256,
-            "tokenizer_sha256": tokenizer_sha,
+            "tokenizer_sha256": identity.tokenizer.sha256,
         }),
         identity,
         converter: serde_json::json!({
