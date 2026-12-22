@@ -148,3 +148,7 @@ required-features = ["decision"]
 # rewrite changes the iterated item type in hot CPU loops; adopt it per module
 # with a measured change, not as part of a toolchain bump.
 chunks_exact_to_as_chunks = "allow"
+
+[workspace]
+members = ["xtask"]
+resolver = "2"
