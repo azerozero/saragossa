@@ -1,4 +1,4 @@
-# Qwen4 DeltaNet prefill experiments
+# Qwen4 DeltaNet prefill
 
 Both switches default to off. They require FAST prefill, a four-tap
 convolution, 128-wide keys and values, and f32 recurrent state. Decode,
@@ -9,6 +9,36 @@ kernels. The switches are independent and cached at first use.
 | --- | --- |
 | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1` | Stage 12 tokens, keep 16 value rows in registers per threadgroup and update each row with eight lanes. Requires the batched sequence scan. |
 | `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=1` | Process four adjacent channels per lane. Fuse the history write into convolution, SiLU, Q/K L2 normalization and beta/decay. Apply vector RMSNorm and sigmoid after the scan. Requires three or more aligned rows. |
+
+The dispatcher reports each reason for skipping a requested kernel once on
+stderr. FAST must be active and the SSM state must be f32. The scan requires
+`SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=1` (the default). Prework requires QKV,
+gate and Z strides divisible by four floats and a 16-byte aligned Z offset.
+Short chunks fall back silently below two rows for the scan or three for prework.
+
+## Measurements
+
+On 2026-12-22, Qwen4-35B-A3B oQ4e ran with FAST and 2048 rows per chunk.
+The ABBA speedup is time to first token with both switches off divided by
+time to first token with the listed switches on.
+
+| Enabled kernels | 4096 tokens | 32768 tokens |
+| --- | ---: | ---: |
+| Pipelined scan only | 1.097× | 1.063× |
+| Vector prework only | 0.998× | 1.017× |
+| Both | 1.057× | 1.046× |
+
+The scan alone gave the largest gain at both lengths. In a separate profile
+it reduced DeltaNet time from 0.114 to 0.076 ms/token. Prework alone was
+neutral. Both switches remain opt-in.
+
+The scan oracle passed for 2 through 25 rows, 127 rows and 2048 rows.
+Relative L2 error was at most 2e-7 for Y and 1.6e-7 for the final state.
+The prework oracle matched the convolution history bit for bit, with
+relative L2 errors around 5e-8 for Q, K and V. With FAST off, requesting
+both switches preserved every state and logit bit at both prompt lengths.
+
+## Numerical behavior
 
 The scan preserves the temporal recurrence. Floating-point results can
 differ even with a single nonzero key channel. For ε = 2⁻²³, state −1,
@@ -30,6 +60,10 @@ absolute error and relative L2 error. Both errors must be at most 1e-5
 (5e-5 after gating). The convolution window must match bit for bit.
 These are fixture thresholds. A change to FAST defaults still needs
 held-out KL validation.
+
+Both oracles check that 16 trailing NaNs survive each output write,
+including in-place updates. The packed 25-row prework case also runs
+with 16 key heads and 32 value heads.
 
 ```sh
 cargo test --release --locked --lib --features metal,devtools -- \

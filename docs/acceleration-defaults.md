@@ -73,8 +73,8 @@ separate maximum-token cap remains unchanged.
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
 | Qwen4 row prefill | On, 1024 rows per chunk, 2048 with FAST, the default since card 46 (`SARAGOSSA_QWEN4_PREFILL_FAST=0` or `--profile exact` restores the bit-exact path and 1024 rows) (halved down to 16 under memory pressure) | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token, `16` with dense Steel off restores the replay bits | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
-| [DeltaNet pipelined scan](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1` | Qwen4 FAST prefill, f32 state, no captures | Sequential 12-token blocks. Eight-lane reductions and fused updates can change bits. |
-| [DeltaNet vector prework](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=1` | Qwen4 FAST prefill, f32 state, no captures, at least three rows | Four contiguous channels per lane. Fuses the history update into convolution and changes the normalization reduction order. |
+| [DeltaNet pipelined scan](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1` | Qwen4 FAST prefill, f32 state, no captures, sequence scan enabled, at least two rows | 1.097× TTFT speedup at 4k, 1.063× at 32k. Eight-lane reductions and fused updates can change bits. |
+| [DeltaNet vector prework](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=1` | Qwen4 FAST prefill, f32 state, no captures, at least three aligned rows | Neutral alone (0.998× at 4k, 1.017× at 32k). Fuses the history update into convolution and changes the normalization reduction order. |
 | HC Down 4x4 output rows in the Qwen4 row prefill (bit-identical) | On | `SARAGOSSA_QWEN4_HC_DOWN_OB=0` disables and restores rows8 | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md#hc-down-with-four-output-rows-per-simdgroup) |
 | Grouped bf16 MoE in the Qwen4 row prefill (not exact, fails K2 closeness) | Follows FAST when grouped kernels are available | `SARAGOSSA_QWEN4_PREFILL_COOP=0\|1` overrides FAST (1.41x prefill at 4k, 1.50x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Steel f32 attention for the dense QSA rows in the Qwen4 row prefill (not exact, passed K2 v2 tier-1 against the shipped default) | On | `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables (1.044x prefill at 4k, 1.005x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
@@ -86,6 +86,19 @@ separate maximum-token cap remains unchanged.
 | Exact NA GEMM, variant `b` | On inside the Qwen4 row prefill only, from 32 rows (since #451); off elsewhere | `SARAGOSSA_RUST_NA_EXACT=off` turns it off; `=b\|a\|c` forces a variant everywhere | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Work-conserving GPU yield (`serve` auto-yield) | Off | Opt-in `--auto-yield-adaptive`, `serve.auto_yield_adaptive`, `SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE=1` | All, `serve` on macOS | `Adaptive` in `serve/auto_yield.rs`; [configuration](design/configuration.md) |
 | Thermal regulation (`--power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` and `run` | [thermal-guarded](perf/thermal-guarded.md) |
+
+### DeltaNet prefill
+
+The [ABBA measurements](perf/flashnext-deltanet-prefill.md#measurements)
+on Qwen4-35B-A3B oQ4e used FAST with 2048 rows per chunk. The scan alone
+gave the best TTFT at both lengths and reduced profiled DeltaNet time
+from 0.114 to 0.076 ms/token. Enabling both options gave 1.057× at 4k
+and 1.046× at 32k. Both remain off by default.
+
+The scan oracle measured relative L2 errors of at most 2e-7 for Y and
+1.6e-7 for state over 2–25, 127 and 2048 rows. Prework preserved history
+exactly and gave about 5e-8 for Q, K and V. Exact prefill preserved state
+and logits bit for bit with both switches requested at 4k and 32k.
 
 ### Shared u8 MoE
 
