@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, redirect_stdout
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -201,9 +202,9 @@ class Admission(unittest.TestCase):
 
     def test_start_cooldown_veto_identifies_the_slot_before_ready(self):
         self.sample.return_value = dict(self.good, gpu_temp_c=51)
-        for i in range(4):
-            slot = dict(block=2, slot=i, arm="ABBA"[i], warm=True)
-            with self.subTest(slot=i), patch.dict(os.environ, XTASK_SLOT=json.dumps(slot)), \
+        for i, warm in product(range(4), [True, False]):
+            slot = dict(block=2, slot=i, arm="ABBA"[i], warm=warm)
+            with self.subTest(slot=slot), patch.dict(os.environ, XTASK_SLOT=json.dumps(slot)), \
                     patch.object(gate.time, "monotonic", side_effect=[0, 0, 295, 300]), \
                     redirect_stdout(io.StringIO()) as log:
                 with self.assertRaisesRegex(SystemExit, "cooldown timeout"):

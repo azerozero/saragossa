@@ -32,20 +32,10 @@ if test == "profile":
     print("mode=" + env["SARAGOSSA_FLASH_NEXT_PROFILE"], "1.0 ms/token")
 if "XTASK_PLAN" in env:
     plan = json.loads(env["XTASK_PLAN"])
-    if Path("no-sensor").exists():
-        print('XTASK_VETO {"phase":"start","reason":"sensor_error",'
-              '"slot":{"block":1,"slot":0,"arm":"A","warm":true}}')
-        sys.exit(101)
     order = "BAAB" if plan["reverse"] else "ABBA"
     single = plan["single"]
     with open("slots", "a") as calls:
         print(plan["block"], single, file=calls)
-    cooldown = Path(f"cooldown-{single}")
-    if single is not None and cooldown.exists():
-        cooldown.unlink()
-        pos = dict(block=plan["block"], slot=single, arm=order[single], warm=True)
-        print("XTASK_VETO", json.dumps(dict(phase="start", reason="cooldown timeout", slot=pos)))
-        sys.exit(101)
     if Path("busy-once").exists() and single == 2:
         Path("busy-once").unlink()
         print('XTASK_SENSOR {"phase":"end","peak_competitor_cpu":90}')
@@ -64,6 +54,14 @@ if "XTASK_PLAN" in env:
     takes = []
     for i, arm, warm in slots:
         pos = dict(block=plan["block"], slot=i, arm=arm, warm=warm)
+        if Path("no-sensor").exists():
+            print("XTASK_VETO", json.dumps(dict(phase="start", reason="sensor_error", slot=pos)))
+            sys.exit(101)
+        cooldown = Path(f"cooldown-{'warm' if warm else 'measured'}-{i}")
+        if cooldown.exists():
+            cooldown.unlink()
+            print("XTASK_VETO", json.dumps(dict(phase="start", reason="cooldown timeout", slot=pos)))
+            sys.exit(101)
         takes.append(dict(position=pos, start_unix_ms=1, ttft_ns=999 if warm else (200 if arm == "A" else 100),
                           first=7 if arm == "A" or not Path("mismatch").exists() else 9,
                           rows=2, reused=0, dispatch={}))

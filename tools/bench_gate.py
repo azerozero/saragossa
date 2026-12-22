@@ -148,8 +148,6 @@ def slot_gate(phase, peak=0):
 
 
 def slot():
-    # Keep the start phase and slot together. Only slot zero is admission
-    # for the block's retry budget.
     slot_gate("start")
     print("XTASK_READY", flush=True)
     peak = 0

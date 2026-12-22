@@ -223,12 +223,13 @@ Archive the following files together and keep local paths private.
 - `partial.json` is replaced atomically after every accepted job and every
   gate veto. Each veto increments `excluded_jobs` and adds an entry to
   `exclusions` with the job, log, reason, phase, sensors and affected slot
-  when known. A veto discards the entire block. Only `rest` and `start` on
-  slot 0 count as admission vetoes. They stop the campaign and leave the
-  measurement retry budget intact, even on a reserved retry. Fix the
-  condition and resume.
-- A `start` veto on slots 1–3 counts as a measurement veto, even during a
-  warmup. Earlier requests in the block can cause a cooldown timeout.
+  when known. A veto discards the entire block. Only a `rest` veto or a
+  `start` veto before the first warmup (`slot == 0 && warm`) counts as an
+  admission veto. It stops the campaign and leaves the measurement retry
+  budget intact, even on a reserved retry. Fix the condition and resume.
+- Every later `start` veto counts as a measurement veto, including the
+  start of measured slot 0 and any later warmup. Earlier requests in the
+  block can cause a cooldown timeout.
   Like an in-slot or closing veto, it triggers automatic replay. The runner
   takes a new ticket and repeats admission and all warmups in the original
   order. Each job gets at most two such retries across the entire campaign,

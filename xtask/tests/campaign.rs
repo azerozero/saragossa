@@ -391,11 +391,31 @@ fn resume(dir: &Path) -> std::process::Output {
 }
 
 #[test]
+fn measured_slot_zero_start_veto_replays_and_charges_both_session_policies() {
+    for test in ["qwen4_warm_prefill_ttft", "qwen4_moe_seg_ttft_abba"] {
+        let temp = fixture();
+        let dir = temp.path();
+        fs::write(dir.join("cooldown-measured-0"), "").unwrap();
+        let out = cli(dir, "abba", test).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let partial = report(dir, "partial");
+        let veto = &partial["exclusions"][0];
+        assert_eq!(veto["phase"], "start");
+        assert_eq!(veto["slot"]["slot"], 0);
+        assert_eq!(veto["slot"]["warm"], false);
+        assert_eq!(partial["retry_counts"]["1"], 1);
+        assert_eq!(partial["accepted"][0]["stem"], "job-1-retry-1");
+        assert_eq!(partial["accepted"][0]["takes"][0]["position"]["warm"], true);
+        assert_eq!(read(dir, "tickets").lines().count(), 7);
+    }
+}
+
+#[test]
 fn later_start_vetoes_replay_the_block_and_exhaust_its_budget() {
     let temp = fixture();
     let dir = temp.path();
     for slot in 1..=3 {
-        fs::write(dir.join(format!("cooldown-{slot}")), "").unwrap();
+        fs::write(dir.join(format!("cooldown-warm-{slot}")), "").unwrap();
     }
     let out = cli(dir, "abba", "qwen4_warm_prefill_ttft")
         .output()
