@@ -266,9 +266,33 @@ update, QSA projections/indexing/attention, and MoE router/experts/combine.
 Resident decode and single-token replay also name HC and MoE stages;
 their DeltaNet and QSA drivers retain explicitly merged decode labels.
 Fallback and cooperative paths keep their merged labels. Each stage reports
-GPU ms/token and encoders/step; dispatches/step additionally require
-`SARAGOSSA_RUST_DECODE_PROFILE=1`. More encoders add profiling overhead, so
-the stage split is useful for prioritizing, rather than the absolute total.
+summed GPU ms/token and encoders/step. Dispatches/step additionally require
+`SARAGOSSA_RUST_DECODE_PROFILE=1`.
+
+In mode 2, the GPU total marked `(sum)` adds all encoder durations.
+The 1K and long-context decode tables show each brick's share of that sum.
+Use **union** for each brick's sampled occupancy. It counts concurrent
+encoders within the brick once. **Overlap with other bricks** is the part
+of that union shared with at least one other brick, counted once even
+when three bricks overlap. Brick unions can therefore still add up to more
+than the **GPU step wall**, which runs from the earliest valid begin to
+the latest valid end in each step, including idle gaps. The report averages
+these spans over completed steps and divides their sum by the token count
+for ms/token. Inter-step gaps are excluded.
+
+Each mode 2 measurement lists overlap warnings below its header, once per
+affected brick when its summed encoder time exceeds its union and once for
+the whole step when the sum of brick unions exceeds the GPU step wall.
+Each warning shows both values in ms/step and appears only if
+the excess is greater than both 2% of the reference (union or wall) and
+1 µs per completed step.
+
+The stage marker `[overlaps another stage]` means at least one interval
+overlapped a different (brick, stage) pair for a positive duration.
+Invalid pairs retain their encoder and dispatch counts but contribute no
+time. The host wall includes work outside the sampled encoders, and splitting
+encoders can itself change GPU scheduling.
+
 Mode 2 allows 32,768 timestamp samples per chunk across eight counter buffers
 of 4,096 samples each, within Metal's 32 KiB limit per buffer (16,384 encoders
 at two samples each). Exceeding this capacity returns an error without
@@ -286,8 +310,10 @@ forces the session's exact batched path, including state captures, at the
 original context checkpoint; AR advances its context over N tokens. Restores
 and acceptance are excluded. The nested prefill-style report gives GPU
 ms/token for AR, ms/call for verification, and verify-call/one-AR-token ratios.
-Mode 1 reports bricks; mode 2 adds stages. Greedy argmax is reported separately
-as sampling; any fused projection/partial argmax remains in `lm_head`.
+Mode 1 compares summed encoder durations. Mode 2 adds stages and divides the
+mean GPU step wall per verify call by the mean GPU step wall per AR token.
+Greedy argmax is reported separately as sampling. Any fused projection/partial
+argmax remains in `lm_head`.
 Weight bytes are omitted because routed expert traffic is data-dependent.
 Use the same profiling mode for comparisons; encoder boundaries add overhead.
 
