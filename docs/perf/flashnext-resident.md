@@ -266,9 +266,25 @@ update, QSA projections/indexing/attention, and MoE router/experts/combine.
 Resident decode and single-token replay also name HC and MoE stages;
 their DeltaNet and QSA drivers retain explicitly merged decode labels.
 Fallback and cooperative paths keep their merged labels. Each stage reports
-GPU ms/token and encoders/step; dispatches/step additionally require
-`SARAGOSSA_RUST_DECODE_PROFILE=1`. More encoders add profiling overhead, so
-the stage split is useful for prioritizing, rather than the absolute total.
+summed GPU ms/token and encoders/step. Dispatches/step additionally require
+`SARAGOSSA_RUST_DECODE_PROFILE=1`.
+
+In mode 2, the first GPU number remains the sum of encoder durations.
+Use **union** for each brick's sampled occupancy. It counts concurrent
+encoders within the brick once. **Overlap with other bricks** is the part
+of that union shared with at least one other brick, counted once even
+when three bricks overlap. Brick unions can therefore still add up to more
+than the **GPU step wall**, which runs from the earliest valid begin to
+the latest valid end in each step, including idle gaps. The report averages
+these spans over completed steps and divides their sum by the token count
+for ms/token. Inter-step gaps are excluded.
+
+The stage marker `[overlaps another stage]` means at least one interval
+overlapped a different (brick, stage) pair for a positive duration.
+Invalid pairs retain their encoder and dispatch counts but contribute no
+time. The host wall includes work outside the sampled encoders, and splitting
+encoders can itself change GPU scheduling.
+
 Mode 2 allows 32,768 timestamp samples per chunk across eight counter buffers
 of 4,096 samples each, within Metal's 32 KiB limit per buffer (16,384 encoders
 at two samples each). Exceeding this capacity returns an error without

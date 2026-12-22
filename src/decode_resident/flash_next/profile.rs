@@ -1,9 +1,9 @@
 //! GPU profile of Flash-Next (`devtools`, `SARAGOSSA_FLASH_NEXT_PROFILE=1|2`).
 //!
 //! Each brick (mode 1) or sub-step (mode 2) has its own encoder, sampled at
-//! its start and end: GPU time accumulated over the steps. Encoder boundaries
-//! add overhead: the profiled total exceeds the time of a normal step, and
-//! the split between bricks stays the useful information.
+//! its start and end. Independent encoders can overlap. Keep their summed
+//! durations alongside per-brick occupancy and the span of each sampled step.
+//! Encoder boundaries themselves add profiling overhead.
 //!
 //! Mode 2 names stages for row prefill, resident decode and verification.
 //! One verification call counts as one step, regardless of its row count.
@@ -16,6 +16,9 @@ use metal::{
 use super::encoders::Brick;
 use crate::metal_backend::read_u32_buffer;
 use crate::{InferError, Result};
+
+mod intervals;
+use intervals::{Occupancy, StepIntervals};
 
 /// Samples per step: 2 per encoder, ~8 encoders per layer.
 const SAMPLES: usize = 2048;
@@ -63,6 +66,9 @@ struct SamplePair {
 #[derive(Default)]
 struct ProfileTotals {
     total_ns: [u128; Brick::ALL.len()],
+    occupancy: [Occupancy; Brick::ALL.len()],
+    wall_ns: u128,
+    intervals: StepIntervals,
     encoders: [u64; Brick::ALL.len()],
     steps: u64,
     dispatches: u64,
@@ -73,6 +79,7 @@ struct ProfileTotals {
     moe: MoeWindows,
 }
 
+#[cfg(test)]
 fn valid_window(begin: u64, end: u64) -> bool {
     begin != 0 && end != u64::MAX && end > begin
 }
@@ -119,6 +126,7 @@ struct StageTotal {
     brick: Brick,
     label: &'static str,
     ns: u128,
+    overlaps: bool,
     encoders: u64,
     dispatches: u64,
 }
@@ -131,9 +139,26 @@ struct StageTotal {
 pub(crate) struct ProfileRow {
     pub(crate) brick: Brick,
     pub(crate) ms_per_step: f64,
+    union_ms_per_step: f64,
+    overlap_ms_per_step: f64,
     pub(crate) encoders_per_step: f64,
     pub(crate) dispatches_per_step: f64,
     pub(crate) stages: Vec<StageRow>,
+}
+
+#[cfg(test)]
+impl ProfileRow {
+    /// Append to the original summed duration, retaining the old line prefix.
+    pub(crate) fn occupancy_suffix(&self, stages: bool, steps_per_unit: f64, unit: &str) -> String {
+        if !stages {
+            return String::new();
+        }
+        format!(
+            " (sum), union {:.6} ms/{unit}, overlap with other bricks {:.6} ms/{unit}",
+            self.union_ms_per_step * steps_per_unit,
+            self.overlap_ms_per_step * steps_per_unit,
+        )
+    }
 }
 
 /// Sub-step report, normalized over all completed steps (including those
@@ -145,24 +170,31 @@ pub(crate) struct ProfileRow {
 pub(crate) struct StageRow {
     pub(crate) label: &'static str,
     pub(crate) ms_per_step: f64,
+    overlaps: bool,
     pub(crate) encoders_per_step: f64,
     pub(crate) dispatches_per_step: f64,
 }
 
+#[cfg(test)]
 impl StageRow {
     /// Formats a stage underneath its brick, using the actual completed-step
     /// to token ratio so a short final chunk is weighted correctly.
-    #[cfg_attr(
-        not(all(test, feature = "devtools")),
-        expect(dead_code, reason = "read by the profile test (devtools)")
-    )]
     pub(crate) fn per_token_line(&self, steps_per_token: f64) -> String {
+        self.line(steps_per_token, "token")
+    }
+
+    pub(crate) fn line(&self, steps_per_unit: f64, unit: &str) -> String {
         format!(
-            "    {:<32} {:.3} ms/token, {:.2} encoders/step, {:.2} dispatches/step",
+            "    {:<32} {:.3} ms/{unit}, {:.2} encoders/step, {:.2} dispatches/step{}",
             self.label,
-            self.ms_per_step * steps_per_token,
+            self.ms_per_step * steps_per_unit,
             self.encoders_per_step,
             self.dispatches_per_step,
+            if self.overlaps {
+                " [overlaps another stage]"
+            } else {
+                ""
+            },
         )
     }
 }
@@ -175,15 +207,8 @@ impl ProfileTotals {
             .iter()
             .position(|b| *b == pair.brick)
             .unwrap_or(0);
-        let valid = valid_window(begin, end);
-        let ns = if valid { u128::from(end - begin) } else { 0 };
-        self.invalid_pairs += u64::from(!valid);
-        self.total_ns[slot] += ns;
-        self.encoders[slot] += 1;
-        self.brick_dispatches[slot] += pair.dispatches;
-        if stages {
-            let index = self
-                .stages
+        let stage = stages.then(|| {
+            self.stages
                 .iter()
                 .position(|s| s.brick == pair.brick && s.label == pair.stage)
                 .unwrap_or_else(|| {
@@ -191,16 +216,37 @@ impl ProfileTotals {
                         brick: pair.brick,
                         label: pair.stage,
                         ns: 0,
+                        overlaps: false,
                         encoders: 0,
                         dispatches: 0,
                     });
                     self.stages.len() - 1
-                });
+                })
+        });
+        let ns = self.intervals.record(slot, stage, begin, end);
+        self.invalid_pairs += u64::from(ns == 0);
+        self.total_ns[slot] += ns;
+        self.encoders[slot] += 1;
+        self.brick_dispatches[slot] += pair.dispatches;
+        if let Some(index) = stage {
             let stage = &mut self.stages[index];
             stage.ns += ns;
             stage.encoders += 1;
             stage.dispatches += pair.dispatches;
         }
+    }
+
+    fn finish_step(&mut self, dispatches: u64) {
+        self.wall_ns += self.intervals.finish(&mut self.occupancy, |index| {
+            self.stages[index].overlaps = true;
+        });
+        self.steps += 1;
+        self.dispatches += dispatches;
+    }
+
+    #[cfg(test)]
+    fn wall_ms_per_step(&self) -> f64 {
+        self.wall_ns as f64 / 1e6 / self.steps.max(1) as f64
     }
 
     /// Normalizes brick and stage totals with the same denominator.
@@ -212,6 +258,8 @@ impl ProfileTotals {
             .map(|(i, &brick)| ProfileRow {
                 brick,
                 ms_per_step: self.total_ns[i] as f64 / 1e6 / steps,
+                union_ms_per_step: self.occupancy[i].union_ns as f64 / 1e6 / steps,
+                overlap_ms_per_step: self.occupancy[i].overlap_ns as f64 / 1e6 / steps,
                 encoders_per_step: self.encoders[i] as f64 / steps,
                 dispatches_per_step: self.brick_dispatches[i] as f64 / steps,
                 stages: self
@@ -221,6 +269,7 @@ impl ProfileTotals {
                     .map(|s| StageRow {
                         label: s.label,
                         ms_per_step: s.ns as f64 / 1e6 / steps,
+                        overlaps: s.overlaps,
                         encoders_per_step: s.encoders as f64 / steps,
                         dispatches_per_step: s.dispatches as f64 / steps,
                     })
@@ -411,12 +460,19 @@ impl StepProfiler {
             self.totals
                 .accumulate(pair, at(pair.start), at(pair.start + 1), self.stages);
         }
-        self.totals.dispatches += crate::metal_backend::decode_profile_thread_dispatches()
-            .saturating_sub(self.step_dispatch_start);
+        self.totals.finish_step(
+            crate::metal_backend::decode_profile_thread_dispatches()
+                .saturating_sub(self.step_dispatch_start),
+        );
         self.pairs.clear();
         self.next = 0;
-        self.totals.steps += 1;
         Ok(())
+    }
+
+    /// The sampled GPU span excludes gaps between command buffers.
+    #[cfg(test)]
+    pub(crate) fn wall_ms_per_step(&self) -> f64 {
+        self.totals.wall_ms_per_step()
     }
 
     /// Report per brick (ms per step) and dispatches per step (0 without
@@ -499,8 +555,11 @@ mod tests {
             assert_eq!(totals.invalid_pairs, 8);
             assert_eq!(totals.encoders.iter().sum::<u64>(), 8);
             assert_eq!(totals.brick_dispatches.iter().sum::<u64>(), 16);
+            totals.finish_step(16);
+            assert_eq!(totals.wall_ms_per_step(), 0.0);
             totals.accumulate(&pair, 10, 2_000_010, stages);
-            totals.steps = 2;
+            totals.finish_step(2);
+            assert_eq!(totals.wall_ms_per_step(), 1.0);
             assert_eq!(totals.invalid_pairs, 8);
             let (rows, _) = totals.report();
             let moe = rows
@@ -508,11 +567,14 @@ mod tests {
                 .find(|row| row.brick == Brick::Moe)
                 .expect("invariant: all bricks reported");
             assert_eq!(moe.ms_per_step, 1.0);
+            assert_eq!(moe.union_ms_per_step, 1.0);
+            assert_eq!(moe.overlap_ms_per_step, 0.0);
             assert_eq!(moe.encoders_per_step, 4.5);
             assert_eq!(moe.dispatches_per_step, 9.0);
             if stages {
                 assert_eq!(moe.stages.len(), 1);
                 assert_eq!(moe.stages[0].ms_per_step, 1.0);
+                assert!(!moe.stages[0].overlaps);
                 assert_eq!(moe.stages[0].encoders_per_step, 4.5);
                 assert_eq!(moe.stages[0].dispatches_per_step, 9.0);
             } else {
@@ -547,13 +609,16 @@ mod tests {
             totals.accumulate(&pair, begin, end, true);
             bricks_only.accumulate(&pair, begin, end, false);
         }
-        totals.steps = 2;
-        totals.dispatches = 24;
-        bricks_only.steps = 2;
+        totals.finish_step(24);
+        totals.finish_step(0);
+        bricks_only.finish_step(24);
+        bricks_only.finish_step(0);
         let (rows, dispatches) = totals.report();
         assert_eq!(dispatches, 12.0);
         for (row, old) in rows.iter().zip(bricks_only.report().0) {
             assert_eq!(row.ms_per_step, old.ms_per_step);
+            assert_eq!(row.union_ms_per_step, old.union_ms_per_step);
+            assert_eq!(row.overlap_ms_per_step, old.overlap_ms_per_step);
             assert_eq!(row.encoders_per_step, old.encoders_per_step);
             assert_eq!(row.dispatches_per_step, old.dispatches_per_step);
             assert!(old.stages.is_empty());
@@ -592,11 +657,62 @@ mod tests {
             ]
         );
         assert_eq!(moe.stages[0].ms_per_step, 3.0);
+        assert_eq!(moe.union_ms_per_step, 2.00001);
+        assert_eq!(moe.overlap_ms_per_step, 1.0);
         assert_eq!(
             moe.stages[0].per_token_line(0.25),
             format!(
-                "    {:<32} 0.750 ms/token, 1.00 encoders/step, 2.00 dispatches/step",
+                "    {:<32} 0.750 ms/token, 1.00 encoders/step, 2.00 dispatches/step [overlaps another stage]",
                 "router/top-k"
+            )
+        );
+    }
+
+    #[test]
+    fn report_weights_each_completed_step_and_disambiguates_stage_labels() {
+        let mut totals = ProfileTotals::default();
+        let moe = SamplePair {
+            brick: Brick::Moe,
+            stage: "combine",
+            start: 0,
+            dispatches: 1,
+        };
+        let hc = SamplePair {
+            brick: Brick::Hc,
+            ..moe
+        };
+        let down = SamplePair {
+            stage: "down",
+            ..moe
+        };
+        totals.accumulate(&moe, 3_000_000, 6_000_000, true);
+        totals.accumulate(&hc, 5_000_000, 7_000_000, true);
+        totals.accumulate(&down, 1_000_000, 3_000_000, true);
+        totals.finish_step(3);
+        // A short final step must not charge the gap since the previous step.
+        totals.accumulate(&moe, 20_000_000, 22_000_000, true);
+        totals.finish_step(1);
+        assert_eq!(totals.wall_ms_per_step(), 4.0);
+        let (rows, _) = totals.report();
+        let row = |brick| {
+            rows.iter()
+                .find(|r| r.brick == brick)
+                .expect("invariant: all bricks reported")
+        };
+        let moe = row(Brick::Moe);
+        assert_eq!(moe.ms_per_step, 3.5);
+        assert_eq!(
+            moe.occupancy_suffix(true, 0.25, "token"),
+            " (sum), union 0.875000 ms/token, overlap with other bricks 0.125000 ms/token"
+        );
+        assert!(moe.occupancy_suffix(false, 0.25, "token").is_empty());
+        assert!(moe.stages[0].overlaps);
+        assert!(row(Brick::Hc).stages[0].overlaps);
+        assert_eq!(
+            moe.stages[1].per_token_line(0.25),
+            format!(
+                "    {:<32} 0.250 ms/token, 0.50 encoders/step, 0.50 dispatches/step",
+                "down"
             )
         );
     }

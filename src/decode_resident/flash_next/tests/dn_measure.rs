@@ -80,11 +80,19 @@ fn qwen4_dn_abba() -> DiagResult {
         if let Some(p) = session.profiler_mut() {
             assert_eq!(p.invalid_pairs(), 0);
             let scale = p.steps() as f64 / ids.len() as f64;
+            if p.stages_enabled() {
+                let span = p.wall_ms_per_step();
+                println!(
+                    "{label} GPU step wall {span:.6} ms/step, {:.6} ms/token",
+                    span * scale
+                );
+            }
             for row in p.report().0 {
                 println!(
-                    "{label} {} {:.6} ms/token",
+                    "{label} {} {:.6} ms/token{}",
                     row.brick.label(),
-                    row.ms_per_step * scale
+                    row.ms_per_step * scale,
+                    row.occupancy_suffix(p.stages_enabled(), scale, "token"),
                 );
                 for stage in row.stages {
                     println!("{label} {}", stage.per_token_line(scale));

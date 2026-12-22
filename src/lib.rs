@@ -117,6 +117,9 @@ pub(crate) mod oracle;
 #[cfg(all(test, not(gpu_metal)))]
 #[path = "decode_resident/flash_next/prefill_profile.rs"]
 mod prefill_profile;
+#[cfg(all(test, not(all(gpu_metal, feature = "devtools"))))]
+#[path = "decode_resident/flash_next/profile/intervals.rs"]
+mod profile_intervals;
 
 pub use activation::{gelu, gelu_tanh, silu};
 pub use assets::{ModelAssets, MtpWeightsInfo};

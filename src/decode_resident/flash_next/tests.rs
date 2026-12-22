@@ -6631,8 +6631,9 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
 
 /// GPU profile per brick of the row prefill (`SARAGOSSA_FLASH_NEXT_PROFILE=1`)
 /// on the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`, in chunks of
-/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16). Mode 2 adds stages with
-/// ms/token, encoders/step and dispatches/step (one step per chunk).
+/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16). Mode 2 adds each brick's
+/// union and overlap, the sampled step wall, and stages with ms/token,
+/// encoders/step and dispatches/step (one step per chunk).
 /// Single-token tails use the resident decode stage labels.
 /// Stages share their brick's timestamp pairs; dispatch counts need
 /// `SARAGOSSA_RUST_DECODE_PROFILE=1`.
@@ -6672,25 +6673,36 @@ fn profile_qwen4_row_prefill() -> DiagResult {
     let (report, _) = profiler.report();
     // Mode 1 retains its original output; mode 2 also supports replay-sized
     // chunks and weights a short tail using the number of completed steps.
-    let chunks = if profiler.stages_enabled() {
+    let stages = profiler.stages_enabled();
+    let chunks = if stages {
         profiler.steps() as f64
     } else {
         ids.len().div_ceil(rows) as f64
     };
     let gpu: f64 = report.iter().map(|r| r.ms_per_step).sum();
+    let scale = chunks / ids.len() as f64;
     println!(
-        "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token",
+        "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token{}",
         ids.len(),
-        gpu * chunks / ids.len() as f64
+        gpu * chunks / ids.len() as f64,
+        if stages { " (sum)" } else { "" },
     );
+    if stages {
+        let span = profiler.wall_ms_per_step();
+        println!(
+            "  GPU step wall {span:.6} ms/step, {:.6} ms/token",
+            span * scale
+        );
+    }
     for row in report {
         println!(
-            "  {:<24} {:.3} ms/token",
+            "  {:<24} {:.3} ms/token{}",
             row.brick.label(),
-            row.ms_per_step * chunks / ids.len() as f64
+            row.ms_per_step * chunks / ids.len() as f64,
+            row.occupancy_suffix(stages, scale, "token"),
         );
         for stage in row.stages {
-            println!("{}", stage.per_token_line(chunks / ids.len() as f64));
+            println!("{}", stage.per_token_line(scale));
         }
     }
     Ok(())
@@ -6862,17 +6874,18 @@ fn print_decode_verify_profile(
     if let Some(ar) = ar_ms {
         println!("  GPU verify / one AR token: {:.3}x", gpu / ar);
     }
+    if profiler.stages_enabled() {
+        println!("  GPU step wall {:.6} ms/step", profiler.wall_ms_per_step());
+    }
     for row in report {
         println!(
-            "  {:<24} {:.3} ms/{unit}",
+            "  {:<24} {:.3} ms/{unit}{}",
             row.brick.label(),
-            row.ms_per_step
+            row.ms_per_step,
+            row.occupancy_suffix(profiler.stages_enabled(), 1.0, unit),
         );
         for stage in row.stages {
-            println!(
-                "    {:<32} {:.3} ms/{unit}, {:.2} encoders/step, {:.2} dispatches/step",
-                stage.label, stage.ms_per_step, stage.encoders_per_step, stage.dispatches_per_step,
-            );
+            println!("{}", stage.line(1.0, unit));
         }
     }
     Ok(gpu)
