@@ -572,35 +572,32 @@ mod tests {
         );
     }
 
+    fn fill_two_sessions(cache: &mut BlockAwarePrefixCache) -> (BlockHash, BlockHash) {
+        let alpha = BlockHash::for_session(Some("agent-a"));
+        let beta = BlockHash::for_session(Some("agent-b"));
+        let alpha_first = alpha.chain(&[1], &[]);
+        for (root, hash, tokens) in [
+            (beta, beta.chain(&[9], &[]), 1),
+            (alpha, alpha_first, 1),
+            (alpha, alpha_first.chain(&[2], &[]), 2),
+        ] {
+            cache.insert(
+                root,
+                hash,
+                tokens,
+                test_state(tokens),
+                CausalDecoderPromptMetalSnapshot::default(),
+            );
+        }
+        (alpha, beta)
+    }
+
     #[test]
     fn default_session_cap_keeps_global_lru_eviction_order() {
         let mut cache = BlockAwarePrefixCache::new(1, 2);
-        let alpha = BlockHash::for_session(Some("agent-a"));
-        let beta = BlockHash::for_session(Some("agent-b"));
-        let beta_first = beta.chain(&[9], &[]);
+        let (alpha, beta) = fill_two_sessions(&mut cache);
         let alpha_first = alpha.chain(&[1], &[]);
         let alpha_second = alpha_first.chain(&[2], &[]);
-        cache.insert(
-            beta,
-            beta_first,
-            1,
-            test_state(1),
-            CausalDecoderPromptMetalSnapshot::default(),
-        );
-        cache.insert(
-            alpha,
-            alpha_first,
-            1,
-            test_state(1),
-            CausalDecoderPromptMetalSnapshot::default(),
-        );
-        cache.insert(
-            alpha,
-            alpha_second,
-            2,
-            test_state(2),
-            CausalDecoderPromptMetalSnapshot::default(),
-        );
 
         assert_eq!(
             cache
@@ -611,37 +608,15 @@ mod tests {
             vec![alpha_second, alpha_first]
         );
         assert!(cache.match_prefix(beta, &[9]).is_none());
+        assert!(cache.match_prefix(alpha, &[1]).is_some());
     }
 
     #[test]
     fn reduced_session_cap_evicts_only_that_session_first() {
         let mut cache = BlockAwarePrefixCache::with_blocks_per_session(1, 2, 1);
-        let alpha = BlockHash::for_session(Some("agent-a"));
-        let beta = BlockHash::for_session(Some("agent-b"));
+        let (alpha, beta) = fill_two_sessions(&mut cache);
         let beta_first = beta.chain(&[9], &[]);
-        let alpha_first = alpha.chain(&[1], &[]);
-        let alpha_second = alpha_first.chain(&[2], &[]);
-        cache.insert(
-            beta,
-            beta_first,
-            1,
-            test_state(1),
-            CausalDecoderPromptMetalSnapshot::default(),
-        );
-        cache.insert(
-            alpha,
-            alpha_first,
-            1,
-            test_state(1),
-            CausalDecoderPromptMetalSnapshot::default(),
-        );
-        cache.insert(
-            alpha,
-            alpha_second,
-            2,
-            test_state(2),
-            CausalDecoderPromptMetalSnapshot::default(),
-        );
+        let alpha_second = alpha.chain(&[1], &[]).chain(&[2], &[]);
 
         assert_eq!(
             cache
@@ -656,6 +631,7 @@ mod tests {
             Some(1)
         );
         assert_eq!(cache.session_block_count(alpha), 1);
+        assert!(cache.match_prefix(alpha, &[1]).is_none());
     }
 
     #[test]
