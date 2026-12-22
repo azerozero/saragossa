@@ -149,16 +149,22 @@ class Admission(unittest.TestCase):
         for phase in ["rest", "start"]:
             with self.subTest(phase=phase), redirect_stdout(io.StringIO()) as log:
                 self.sleep.reset_mock()
-                self.sample.side_effect = [
-                    FileNotFoundError("macmon"), dict(self.good, pressure=None),
+                rejected = [
+                    dict(self.good, pressure=None),
                     dict(self.good, on_ac=False), dict(self.good, low_power=True),
-                    dict(self.good, throttled=True), dict(self.good, load1=2), self.good,
+                    dict(self.good, throttled=True), dict(self.good, load1=2),
+                    dict(self.good, gpu_temp_c=51), dict(self.good, busiest_cpu=51),
                 ]
+                self.sample.side_effect = [FileNotFoundError("macmon"), *rejected, self.good]
                 gate.admit(phase)
                 self.assertEqual([c.args[0] for c in self.sleep.call_args_list],
-                                 ([45] if phase == "rest" else []) + [5] * 6)
-                self.assertNotIn("XTASK_VETO", log.getvalue())
-                self.assertEqual(log.getvalue().count("XTASK_SENSOR "), 7)
+                                 ([45] if phase == "rest" else []) + [5] * (1 + len(rejected)))
+                records = [line.split(" ", 1) for line in log.getvalue().splitlines() if line]
+                faults = [dict(phase=phase, error="sensor_error")]
+                faults.extend(dict(phase=phase, **state) for state in rejected)
+                self.assertEqual([(kind, json.loads(data)) for kind, data in records],
+                                 [("XTASK_GATE_FAULT", fault) for fault in faults]
+                                 + [("XTASK_SENSOR", dict(phase=phase, **self.good))])
 
     def test_admission_faults_share_the_load_deadline_and_veto_once(self):
         for phase in ["rest", "start"]:

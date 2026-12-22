@@ -70,6 +70,8 @@ assert os.environ['GPU_LOCK_HELD'] == 'fake'
 from pathlib import Path
 if Path('veto').exists(): sys.exit(3)
 phase = sys.argv[1]
+if phase == 'rest' and Path('recover').exists():
+    print('XTASK_GATE_FAULT {"phase":"rest","error":"sensor_error"}')
 print('XTASK_SENSOR {"phase":"' + phase + '"}')
 if phase == 'rest' and Path('no-ac').exists():
     print('XTASK_VETO {"phase":"rest","reason":"AC power or low-power mode check failed"}')
@@ -270,6 +272,19 @@ fn confirmation_preserves_counts_and_distinguishes_the_margin() {
 
 fn report(dir: &Path, file: &str) -> Value {
     serde_json::from_str(&read(dir, &format!("run/{file}.json"))).unwrap()
+}
+
+#[test]
+fn recovered_gate_faults_stay_in_the_job_log() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("recover"), "").unwrap();
+    let out = cli(dir, "oracle", "pass").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(read(dir, "run/job-1.log").contains("XTASK_GATE_FAULT"));
+    let clean = serde_json::json!([{"phase": "rest"}, {"phase": "end"}]);
+    assert_eq!(report(dir, "partial")["accepted"][0]["sensors"], clean);
+    assert_eq!(report(dir, "results")["sensors_by_job"]["1"], clean);
 }
 
 #[test]

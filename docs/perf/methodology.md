@@ -212,6 +212,9 @@ Archive the following files together and keep local paths private.
   sizes and modification times for each block.
 - Each `job-N.log` receives stdout and stderr as the child writes them, so
   diagnostics already emitted survive a timeout. It also records sensor readings.
+  Failed `rest` and `start` polls stay in the log as `XTASK_GATE_FAULT`.
+  Only `XTASK_SENSOR` lines populate an accepted job's `sensors` in
+  `partial.json` and `sensors_by_job` in `results.json`.
   On macOS, `/usr/bin/time -l` adds process peak footprint and RSS.
   A successful `job-N.json` records the artifact and raw observations.
   Each probe invocation emits one `SARAGOSSA_ABBA_V1` line with all its

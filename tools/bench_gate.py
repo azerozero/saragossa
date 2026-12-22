@@ -93,8 +93,7 @@ def reading(phase, peak):
         reason = "sensor_error"
         record = json.dumps(dict(phase=phase, error=reason))
         state = None
-    print("\nXTASK_SENSOR", record, flush=True)
-    return state, reason
+    return state, reason, record
 
 
 def admit(phase, peak=0):
@@ -108,26 +107,30 @@ def admit(phase, peak=0):
     while True:
         if pause.exists() or pause.parent.parent.joinpath("PAUSE").exists():
             raise SystemExit("campaign paused")
-        state, reason = reading(phase, peak)
+        state, reason, record = reading(phase, peak)
         if phase == "end":
+            print("\nXTASK_SENSOR", record, flush=True)
             if reason:
                 veto(phase, reason)
             if state["peak_competitor_cpu"] > 50:
                 veto(phase, "competitor exceeded 50% CPU")
             return  # The measured tree contributes to load1 and ordinary heat rise.
         now = time.monotonic()
+        hot = state is not None and state["gpu_temp_c"] > 50
+        if (now < deadline and not reason and not hot
+                and state["load1"] < 2 and state["busiest_cpu"] <= 50):
+            print("\nXTASK_SENSOR", record, flush=True)
+            return
+        print("\nXTASK_GATE_FAULT", record, flush=True)
         if now >= deadline:
             break
-        if state is not None:
-            if state["gpu_temp_c"] > 50:
-                if hot_since is None:
-                    hot_since = now
-                if now - hot_since >= 300:
-                    veto(phase, "cooldown timeout")
-            else:
-                hot_since = None
-                if not reason and state["load1"] < 2 and state["busiest_cpu"] <= 50:
-                    return
+        if hot:
+            if hot_since is None:
+                hot_since = now
+            if now - hot_since >= 300:
+                veto(phase, "cooldown timeout")
+        elif state is not None:
+            hot_since = None
         time.sleep(min(5, deadline - now))
         if time.monotonic() >= deadline:
             break
