@@ -18,6 +18,19 @@ pub(crate) struct History<T> {
     budget: usize,
 }
 
+/// Release idle scratch before sacrificing a reusable checkpoint. Scratch
+/// can outlive a reset even when checkpoint caching is disabled.
+pub(crate) fn evict_for_pressure<W, T>(
+    workspace: &mut Option<W>,
+    prefix: &mut Option<History<T>>,
+    bytes: impl FnOnce(&W) -> usize,
+) -> Option<usize> {
+    workspace
+        .take()
+        .map(|w| bytes(&w))
+        .or_else(|| prefix.as_mut()?.evict())
+}
+
 /// Drop the entire branch on opt-out. Only active sessions need a fingerprint.
 pub(crate) fn configure_prefix_cache<T>(
     prefix: &mut Option<History<T>>,
@@ -137,6 +150,24 @@ mod tests {
         cache
             .capture(ids, 1024, |_| true, || Ok::<_, ()>(ids.len()))
             .unwrap();
+    }
+
+    #[test]
+    fn pressure_releases_workspace_with_or_without_checkpoints() {
+        let evict = |w: &mut _, p: &mut _| evict_for_pressure(w, p, Vec::len);
+        let mut prefix = None;
+        let mut workspace = Some(vec![0_u8; 64]);
+        assert_eq!(evict(&mut workspace, &mut prefix), Some(64));
+        assert!(workspace.is_none());
+        assert_eq!(evict(&mut workspace, &mut prefix), None);
+
+        let mut history = History::new([1; 32], 1, usize::MAX);
+        save(&mut history, &vec![1; N]);
+        let charge = history.bytes();
+        prefix = Some(history);
+        workspace = Some(vec![0; 32]);
+        assert_eq!(evict(&mut workspace, &mut prefix), Some(32));
+        assert_eq!(evict(&mut workspace, &mut prefix), Some(charge));
     }
 
     #[test]

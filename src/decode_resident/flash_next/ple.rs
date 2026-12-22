@@ -90,7 +90,6 @@ impl PleRowsScratch {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn allocated_bytes(&self) -> u64 {
         let w = &self.work;
         self.input
@@ -172,11 +171,7 @@ pub(crate) fn stage_rows_batch(
     buffer: &BufferRef,
 ) -> Result<()> {
     if ckpt.has_affine_ngrams() {
-        let mut values = Vec::with_capacity(ids.len() * ckpt.config.ple_dim);
-        for row in ids {
-            values.extend(ckpt.ngram_rows(row)?);
-        }
-        write_f32_buffer(buffer, &values)
+        crate::metal_backend::write_f32_rows(buffer, ids.iter().map(|row| ckpt.ngram_rows(row)), 1)
     } else {
         let mut bytes = vec![0; ids.len() * ckpt.config.ple_dim];
         for (row, target) in ids.iter().zip(bytes.chunks_mut(ckpt.config.ple_dim)) {

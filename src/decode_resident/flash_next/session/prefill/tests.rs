@@ -138,9 +138,31 @@ fn qwen4_prefill_scratch_reuse_matches_cold_rows_bitwise() -> Result<()> {
             assert_eq!(session.guarded_chunk_rows, 40);
             let grown = session.prefill_scratch.allocations();
             assert!(grown > initial);
+            let cached = session
+                .prefill_buffers
+                .as_ref()
+                .expect("invariant: completed prefill");
+            assert_eq!(cached.allocated_bytes(), session.prefill_buffer_bytes(40));
+            assert_eq!(cached.ple_bytes[0].len(), if fast { 0 } else { 40 });
+            let retained = cached.h[0].clone();
+            let warm_bytes = session.row_prefill_bytes(32, prompt.len())?;
+            let cached = session.prefill_buffers.take();
+            assert_eq!(
+                session.row_prefill_bytes(32, prompt.len())?,
+                warm_bytes + session.prefill_buffer_bytes(32),
+            );
+            session.prefill_buffers = cached;
             for (rows, cold) in [(32, ragged), (prompt.len(), single)] {
                 let warm = run(&mut session, rows)?;
                 assert_eq!(session.prefill_scratch.allocations(), grown);
+                let buffers = session
+                    .prefill_buffers
+                    .as_ref()
+                    .expect("invariant: warm prefill");
+                assert_eq!(
+                    crate::metal_backend::allocation_identity(&buffers.h[0]),
+                    crate::metal_backend::allocation_identity(&retained),
+                );
                 assert!(
                     cold.0 == warm.0,
                     "prefill state differs, fast={fast}, rows={rows}"
@@ -154,6 +176,12 @@ fn qwen4_prefill_scratch_reuse_matches_cold_rows_bitwise() -> Result<()> {
                     "next-token logits differ, fast={fast}, rows={rows}"
                 );
             }
+            drop(retained);
+            assert_eq!(session.prefix_bytes(), 0);
+            assert!(session.has_evictable_cache());
+            let bytes = session.prefill_buffer_bytes(40) as usize;
+            assert_eq!(session.evict_prefix(), Some(bytes));
+            assert!(!session.has_evictable_cache());
             // Catch a fallback to exact keys in either encoder even when the
             // other one still grows and reuses the session pool.
             let storage = crate::runtime_flags::metal_flags::scratch_resource_options();
@@ -273,6 +301,8 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
             for (chunk, chunk_tokens) in prefix.chunks(ROWS).enumerate() {
                 let slot = chunk % 2;
                 let mut contexts = Vec::new();
+                #[cfg(feature = "devtools")]
+                let _trace = crate::runtime_flags::pairwise::Guard::set(Default::default(), true)?;
                 // This selects stage_rows_batch, including its E4M3/affine branch.
                 session.stage_chunk(
                     &buffers,
@@ -281,6 +311,12 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
                     &mut staged_context,
                     Some(&mut contexts),
                 )?;
+                #[cfg(feature = "devtools")]
+                {
+                    let bytes =
+                        chunk_tokens.len() as u64 * (input_bytes + (c.hc_width() * 4) as u64);
+                    assert_eq!(crate::runtime_flags::pairwise::io(), [0, 0, 2, bytes]);
+                }
                 assert_eq!(contexts.len(), chunk_tokens.len());
                 let mut expected_words = Vec::new();
                 for (row, &token) in chunk_tokens.iter().enumerate() {
@@ -362,6 +398,7 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
             .prefill_with_rows(&tokens, ROWS)
             .expect_err("the one-token tail must use replay");
         assert!(error.to_string().contains("n-gram read failure (injected)"));
+        assert!(session.prefill_buffers.is_none());
         assert!(!session.fail_next_ngram_read);
         assert_eq!(session.position, warmup.len() + prefix.len());
         assert_eq!(session.ple_state.step, session.position);

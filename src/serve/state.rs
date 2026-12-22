@@ -1002,7 +1002,7 @@ impl ServeState {
             .filter(|(_, model)| {
                 #[cfg(gpu_metal)]
                 if let Some(loaded) = &model.qwen4 {
-                    return loaded.prefix_cache_bytes() > 0;
+                    return loaded.has_evictable_cache();
                 }
                 model
                     .loaded

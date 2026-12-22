@@ -55,7 +55,7 @@ pub(crate) fn read_u16_buffer(buffer: &BufferRef, len: usize) -> Result<Vec<u16>
     unsafe_code,
     reason = "write to a shared MTLBuffer before the command buffer commit"
 )]
-fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
+fn copy_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
     // SAFETY: the shared range is initialized, with no concurrent access before commit;
     // `data` is distinct. SharedRows checks the size and alignment of the Pod.
     unsafe {
@@ -63,8 +63,32 @@ fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &
             out.copy_from_slice(data);
         })?;
     }
+    Ok(())
+}
+
+fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
+    copy_pod_buffer(buffer, offset, data)?;
     #[cfg(feature = "devtools")]
     crate::runtime_flags::pairwise::record_io(true, std::mem::size_of_val(data));
+    Ok(())
+}
+
+/// Stage one logical upload without collecting the expanded chunk on the host.
+pub(crate) fn write_f32_rows(
+    buffer: &BufferRef,
+    rows: impl Iterator<Item = Result<Vec<f32>>>,
+    repeats: usize,
+) -> Result<()> {
+    let mut offset = 0;
+    for row in rows {
+        let row = row?;
+        for _ in 0..repeats {
+            copy_pod_buffer(buffer, offset, &row)?;
+            offset += row.len();
+        }
+    }
+    #[cfg(feature = "devtools")]
+    crate::runtime_flags::pairwise::record_io(true, offset * size_of::<f32>());
     Ok(())
 }
 

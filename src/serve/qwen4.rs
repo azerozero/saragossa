@@ -356,10 +356,10 @@ mod metal {
     }
 
     impl LoadedQwen4 {
-        pub(in crate::serve) fn prefix_cache_bytes(&self) -> usize {
+        pub(in crate::serve) fn has_evictable_cache(&self) -> bool {
             self.generator
                 .as_ref()
-                .map_or(0, FlashNextGenerator::prefix_cache_bytes)
+                .is_some_and(FlashNextGenerator::has_evictable_cache)
         }
 
         pub(in crate::serve) fn evict_prefix_block(&mut self) -> Option<usize> {

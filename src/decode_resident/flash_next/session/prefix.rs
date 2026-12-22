@@ -2,7 +2,7 @@
 //! stay in place. All mutable rings and recurrent states are snapshotted.
 
 use super::{zeros, Buffer, FlashNextSession, LinearAttentionMetalState, SessionCheckpoint};
-use crate::qwen4_generation::prefix::{configure_prefix_cache, History};
+use crate::qwen4_generation::prefix::{configure_prefix_cache, evict_for_pressure, History};
 use crate::qwen4_generation::PREFIX_CHUNK_ROWS;
 use crate::{InferError, Result};
 use sha2::Digest;
@@ -35,6 +35,9 @@ impl FlashNextSession {
         {
             return Ok(false);
         }
+        // QSA score stride depends on capacity. Release the old workspace
+        // before asking the guard to admit the replacement KV storage.
+        self.prefill_buffers = None;
         let c = &self.ckpt.config;
         // A whole fresh session is a conservative upper bound for replacing
         // just the capacity-dependent buffers. Fall back to cold open on pressure.
@@ -135,8 +138,14 @@ impl FlashNextSession {
         self.prefix.as_ref().map_or(0, History::bytes)
     }
 
+    pub(in crate::decode_resident::flash_next) fn has_evictable_cache(&self) -> bool {
+        self.prefill_buffers.is_some() || self.prefix_bytes() > 0
+    }
+
     pub(in crate::decode_resident::flash_next) fn evict_prefix(&mut self) -> Option<usize> {
-        self.prefix.as_mut()?.evict()
+        evict_for_pressure(&mut self.prefill_buffers, &mut self.prefix, |b| {
+            b.allocated_bytes() as usize
+        })
     }
 
     pub(super) fn clear_prefixes(&mut self) {
