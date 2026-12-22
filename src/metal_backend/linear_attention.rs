@@ -3237,34 +3237,68 @@ impl MetalExecutor {
             // and gates; an encoder boundary cannot separate that arithmetic.
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "conv/norm/gates")?;
-            self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
-                encoder,
-                qkv_buffer,
-                beta_input,
-                gate_input,
-                &weights.conv_weight,
-                &state.conv,
-                &weights.a_log,
-                &weights.dt_bias,
-                &conv_out_rows,
-                &q_norm_rows,
-                &k_norm_rows,
-                &beta_rows,
-                &decay_rows,
-                rows,
-                spec,
-                layout,
-                false,
-                None,
-            )?;
-            #[cfg(feature = "devtools")]
-            let encoder = at_encoder_stage(encoder, &mut stages, "scan/captures")?;
-            // Delta: one dispatch per sequence that also writes the SSM captures
-            // (f32, at most 8 captures), otherwise the per-row loop with copies.
             let capture_rows = captures.map_or(0, |c| c.len().min(rows.saturating_sub(1)));
             let fused_seq = !state.ssm_bf16
                 && capture_rows <= Self::LINEAR_ATTN_SEQ_MAX_CAPTURES
                 && linear_rows_seq_delta_enabled();
+            let [pipelined, prework] = dn_prefill::select(
+                crate::runtime_flags::qwen4_dn_requested(),
+                spec,
+                rows,
+                captures.is_some(),
+                state.ssm_bf16,
+                fused_seq,
+                dn_prefill::vector_prework(rows, layout, z_offset, z_stride),
+            );
+            if prework {
+                self.encode_dn_prework(
+                    encoder,
+                    [
+                        qkv_buffer,
+                        beta_input,
+                        gate_input,
+                        &weights.conv_weight,
+                        &state.conv,
+                        &weights.a_log,
+                        &weights.dt_bias,
+                    ],
+                    [
+                        &conv_out_rows,
+                        &q_norm_rows,
+                        &k_norm_rows,
+                        &beta_rows,
+                        &decay_rows,
+                    ],
+                    rows,
+                    spec,
+                    layout,
+                )?;
+            } else {
+                self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
+                    encoder,
+                    qkv_buffer,
+                    beta_input,
+                    gate_input,
+                    &weights.conv_weight,
+                    &state.conv,
+                    &weights.a_log,
+                    &weights.dt_bias,
+                    &conv_out_rows,
+                    &q_norm_rows,
+                    &k_norm_rows,
+                    &beta_rows,
+                    &decay_rows,
+                    rows,
+                    spec,
+                    layout,
+                    false,
+                    None,
+                )?;
+            }
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "scan/captures")?;
+            // Delta: one dispatch per sequence that also writes the SSM captures
+            // (f32, at most 8 captures), otherwise the per-row loop with copies.
             // Journal mode (decided at allocation): capture 0 = input state, capture 1
             // = journal; only the fused scan can write it, over at most
             // `LINEAR_ATTN_JOURNAL_ROWS` rows.
@@ -3276,7 +3310,22 @@ impl MetalExecutor {
                     "journaled linear-attn captures outside the fused scan ({capture_rows} captures, {rows} rows)"
                 )));
             }
-            if fused_seq {
+            if pipelined {
+                self.encode_dn_pipelined(
+                    encoder,
+                    [
+                        &conv_out_rows,
+                        &q_norm_rows,
+                        &k_norm_rows,
+                        &beta_rows,
+                        &decay_rows,
+                    ],
+                    &state.ssm,
+                    &y_rows,
+                    rows,
+                    spec,
+                )?;
+            } else if fused_seq {
                 let ssm_captures: Vec<&BufferRef> = captures
                     .map(|c| {
                         let used = if journal { 2 } else { capture_rows };
@@ -3329,30 +3378,43 @@ impl MetalExecutor {
                     }
                 }
             }
-            #[cfg(feature = "devtools")]
-            let encoder = at_encoder_stage(encoder, &mut stages, "state update")?;
-            self.encode_linear_attn_conv_state_shift(
-                encoder,
-                qkv_buffer,
-                layout.qkv_stride,
-                &state.conv,
-                &state.conv,
-                conv_dim,
-                rows,
-            )?;
+            if !prework {
+                #[cfg(feature = "devtools")]
+                let encoder = at_encoder_stage(encoder, &mut stages, "state update")?;
+                self.encode_linear_attn_conv_state_shift(
+                    encoder,
+                    qkv_buffer,
+                    layout.qkv_stride,
+                    &state.conv,
+                    &state.conv,
+                    conv_dim,
+                    rows,
+                )?;
+            }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "norm/gate")?;
-            self.encode_linear_attn_rms_gate_batch(
-                encoder,
-                &y_rows,
-                z_buffer,
-                z_offset,
-                z_stride,
-                &weights.norm_weight,
-                &gated_batch_buffer,
-                rows,
-                spec,
-            )?;
+            if prework {
+                self.encode_dn_norm_gate(
+                    encoder,
+                    [&y_rows, z_buffer, &weights.norm_weight, &gated_batch_buffer],
+                    z_offset,
+                    z_stride,
+                    rows,
+                    spec,
+                )?;
+            } else {
+                self.encode_linear_attn_rms_gate_batch(
+                    encoder,
+                    &y_rows,
+                    z_buffer,
+                    z_offset,
+                    z_stride,
+                    &weights.norm_weight,
+                    &gated_batch_buffer,
+                    rows,
+                    spec,
+                )?;
+            }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
             return self

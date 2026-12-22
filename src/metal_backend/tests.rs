@@ -8,6 +8,9 @@ include!("tests/buffers_core.rs");
 include!("tests/gdn_weight_storage.rs");
 include!("tests/affine_offsets.rs");
 mod dense_bf16;
+mod dn_prefill;
+#[cfg(feature = "devtools")]
+pub(crate) mod dn_tiles;
 mod micro;
 mod moe_decode_fast;
 include!("tests/na_gemm_delta.rs");

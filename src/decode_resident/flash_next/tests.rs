@@ -1,5 +1,7 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
+#[cfg(feature = "devtools")]
+mod dn_measure;
 mod hc_decode;
 mod hc_down;
 mod hc_fast;

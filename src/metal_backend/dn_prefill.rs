@@ -1,0 +1,229 @@
+//! Optional Flash-Next prefill kernels. Keep their compiler cost and errors
+//! local to the requested experiment, including on machines without NAX.
+
+use super::*;
+use std::sync::Once;
+
+pub(super) type LazyPipeline = OnceLock<std::result::Result<ComputePipelineState, String>>;
+
+pub(super) fn select(
+    [scan, prework]: [bool; 2],
+    spec: LinearAttentionStepSpec,
+    rows: usize,
+    captures: bool,
+    bf16_state: bool,
+    fused_seq: bool,
+    aligned: bool,
+) -> [bool; 2] {
+    let scan = scan && rows >= 2;
+    let prework = prework && rows >= 3;
+    if (!scan && !prework)
+        || captures
+        || !spec.l2_qk_sigmoid_gate
+        || spec.conv_kernel_dim != 4
+        || spec.key_head_dim != 128
+        || spec.value_head_dim != 128
+        || spec.num_key_heads == 0
+        || spec.num_value_heads == 0
+        || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
+        || verify_strict_active()
+    {
+        return [false; 2];
+    }
+
+    static FAST: Once = Once::new();
+    static BF16: Once = Once::new();
+    static SEQ: Once = Once::new();
+    static LAYOUT: Once = Once::new();
+    if !crate::runtime_flags::qwen4_prefill_fast() || !eligibility::fast_prefill_matmuls_active() {
+        FAST.call_once(|| {
+            stderrln!("saragossa: DeltaNet prefill options ignored because FAST is off");
+        });
+        return [false; 2];
+    }
+    if bf16_state {
+        BF16.call_once(|| {
+            stderrln!("saragossa: DeltaNet prefill options ignored with bf16 SSM state");
+        });
+        return [false; 2];
+    }
+    if scan && !fused_seq {
+        SEQ.call_once(|| {
+            stderrln!(
+                "saragossa: DN_PIPELINED ignored because SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=0"
+            );
+        });
+    }
+    if prework && !aligned {
+        LAYOUT.call_once(|| {
+            stderrln!("saragossa: DN_PREWORK ignored because the projection layout is misaligned");
+        });
+    }
+    [scan && fused_seq, prework && aligned]
+}
+
+impl MetalExecutor {
+    fn dn_pipeline<'a>(
+        &self,
+        slot: &'a LazyPipeline,
+        source: &str,
+        name: &str,
+        threads: u64,
+    ) -> Result<&'a ComputePipelineState> {
+        slot.get_or_init(|| {
+            let library =
+                compile_library(&self.device, source, true, name).map_err(|e| e.to_string())?;
+            let pso = pipeline(&library, &self.device, name).map_err(|e| e.to_string())?;
+            if pso.thread_execution_width() != 32
+                || pso.max_total_threads_per_threadgroup() < threads
+            {
+                return Err(format!("{name} needs {threads} threads with SIMD width 32"));
+            }
+            Ok(pso)
+        })
+        .as_ref()
+        .map_err(|error| InferError::Metal(error.clone()))
+    }
+
+    pub(super) fn encode_dn_pipelined(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        inputs: [&BufferRef; 5],
+        state: &BufferRef,
+        output: &BufferRef,
+        rows: usize,
+        spec: LinearAttentionStepSpec,
+    ) -> Result<()> {
+        let scan = StatefulScan::new(rows, [spec.num_value_heads, 128, 128], state, output)?;
+        let dims = [
+            scan.steps,
+            checked_u32(spec.num_key_heads, "DeltaNet key heads")?,
+            checked_u32(spec.num_value_heads, "DeltaNet value heads")?,
+            0,
+        ];
+        encoder.set_compute_pipeline_state(self.dn_pipeline(
+            &self.dn_pipelined,
+            include_str!("dn_pipelined.metal"),
+            "dn_pipelined",
+            128,
+        )?);
+        for (index, input) in inputs.into_iter().enumerate() {
+            encoder.set_buffer(index as u64, Some(input), 0);
+        }
+        scan.bind_in_place(encoder, [5, 5], 6);
+        set_u32_bytes(encoder, 7, &dims, "dn_pipelined_dims")?;
+        trace_dispatch_path("dn_pipelined", rows, spec.num_value_heads, 128);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(128 / 16, u64::from(dims[2]), 1),
+            MTLSize::new(128, 1, 1),
+        );
+        post_dispatch_barrier(encoder);
+        Ok(())
+    }
+}
+
+// NOTE: Shorter chunks retain some old history and use the original state shift.
+fn prework_supported(rows: usize, layout: LinearAttnBatchLayout) -> bool {
+    rows >= 3 && layout.qkv_stride.is_multiple_of(4) && layout.gate_stride.is_multiple_of(4)
+}
+
+pub(super) fn vector_prework(
+    rows: usize,
+    layout: LinearAttnBatchLayout,
+    z_offset: u64,
+    z_stride: usize,
+) -> bool {
+    prework_supported(rows, layout) && z_offset.is_multiple_of(16) && z_stride.is_multiple_of(4)
+}
+
+impl MetalExecutor {
+    pub(super) fn encode_dn_prework(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        inputs: [&BufferRef; 7],
+        outputs: [&BufferRef; 5],
+        rows: usize,
+        spec: LinearAttentionStepSpec,
+        layout: LinearAttnBatchLayout,
+    ) -> Result<()> {
+        if !prework_supported(rows, layout) {
+            return Err(InferError::Dimension(format!(
+                "DeltaNet prework needs at least 3 rows and strides divisible by 4, got {rows} rows, QKV {}, gate {}",
+                layout.qkv_stride, layout.gate_stride
+            )));
+        }
+        let dims = [
+            checked_u32(spec.num_key_heads, "DeltaNet key heads")?,
+            checked_u32(spec.num_value_heads, "DeltaNet value heads")?,
+            checked_u32(rows, "DeltaNet rows")?,
+            0,
+        ];
+        let strides = [
+            checked_u32(layout.qkv_stride / 4, "DeltaNet QKV stride")?,
+            checked_u32(layout.gate_stride, "DeltaNet gate stride")?,
+        ];
+        encoder.set_compute_pipeline_state(self.dn_pipeline(
+            &self.dn_prework,
+            include_str!("dn_prework.metal"),
+            "dn_prework",
+            32,
+        )?);
+        for (i, input) in inputs.into_iter().chain(outputs).enumerate() {
+            let offset = match i {
+                1 => layout.beta_offset,
+                2 => layout.gate_offset,
+                _ => 0,
+            };
+            encoder.set_buffer(i as u64, Some(input), offset);
+        }
+        set_u32_bytes(encoder, 12, &dims, "dn_prework_dims")?;
+        set_u32_bytes(encoder, 13, &strides, "dn_prework_strides")?;
+        trace_dispatch_path("dn_prework", rows, spec.num_value_heads, 128);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(
+                2 * u64::from(dims[0]) + u64::from(dims[1]),
+                u64::from(dims[2]) - 2,
+                1,
+            ),
+            MTLSize::new(32, 1, 1),
+        );
+        post_dispatch_barrier(encoder);
+        Ok(())
+    }
+
+    pub(super) fn encode_dn_norm_gate(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        buffers: [&BufferRef; 4],
+        z_offset: u64,
+        z_stride: usize,
+        rows: usize,
+        spec: LinearAttentionStepSpec,
+    ) -> Result<()> {
+        let strides = [
+            checked_u32(spec.num_value_heads * 32, "DeltaNet Y stride")?,
+            checked_u32(z_stride / 4, "DeltaNet Z stride")?,
+        ];
+        encoder.set_compute_pipeline_state(self.dn_pipeline(
+            &self.dn_norm_gate,
+            include_str!("dn_prework.metal"),
+            "dn_norm_gate",
+            32,
+        )?);
+        for (i, buffer) in buffers.into_iter().enumerate() {
+            encoder.set_buffer(i as u64, Some(buffer), if i == 1 { z_offset } else { 0 });
+        }
+        set_u32_bytes(encoder, 4, &strides, "dn_norm_gate_strides")?;
+        set_f32_bytes(encoder, 5, &[spec.rms_eps], "dn_norm_gate_eps")?;
+        trace_dispatch_path("dn_norm_gate", rows, spec.num_value_heads, 128);
+        profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(spec.num_value_heads as u64, rows as u64, 1),
+            MTLSize::new(32, 1, 1),
+        );
+        post_dispatch_barrier(encoder);
+        Ok(())
+    }
+}

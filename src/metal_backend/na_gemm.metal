@@ -848,7 +848,7 @@ U8_FAST(gemm_nax_u8_gs128_m64n64_vec, 128u, 64u, 64u, true)
 
 // Card 39: keep the card 37 vec pipelines above as the A/B reference. Reuse
 // their affine loader and f32 stores; only the K16 loop and full A loads change.
-template <uint GS>
+template <uint GS, uint BM>
 kernel void gemm_nax_u8_unroll(device const bfloat* A [[buffer(0)]],
                               device const uint* Bp [[buffer(1)]],
                               device const bfloat* Bs [[buffer(2)]],
@@ -859,9 +859,11 @@ kernel void gemm_nax_u8_unroll(device const bfloat* A [[buffer(0)]],
                               uint lid [[thread_index_in_threadgroup]],
                               uint sgid [[simdgroup_index_in_threadgroup]]) {
   uint M = dims.x, N = dims.y, K = dims.z, splits = dims.w;
-  constexpr uint BM = 64u, BN = 64u, BK = 64u, STRIDE = 72u;
-  constexpr uint WM = 2u, WN = 2u, THREADS = WM * WN * 32u;
-  constexpr uint SLOTS = BN * 2u / THREADS;
+  constexpr uint BN = 64u, BK = 64u, STRIDE = 72u;
+  constexpr uint WM = BM / 32u, WN = 2u, THREADS = WM * WN * 32u;
+  // At BM128 half the threads have no dequant segment. Keep a valid
+  // register array for those lanes, even when the ratio is below one.
+  constexpr uint SLOTS = (BN * 2u + THREADS - 1u) / THREADS;
   threadgroup metal::vec<bfloat,8> Ws8[BN * STRIDE / 8u];
   threadgroup bfloat* Ws = (threadgroup bfloat*)Ws8;
   float scales[SLOTS], biases[SLOTS];
@@ -900,11 +902,16 @@ kernel void gemm_nax_u8_unroll(device const bfloat* A [[buffer(0)]],
   NaxFrag::store_c_masked(c1b, out, m0 + 16u, n0 + ns + 16u, N, M);
 }
 #define U8_UNROLL(NAME, GS) template [[host_name(#NAME)]] kernel void \
-    gemm_nax_u8_unroll<GS>(device const bfloat*, device const uint*, \
+    gemm_nax_u8_unroll<GS, 64u>(device const bfloat*, device const uint*, \
     device const bfloat*, device const bfloat*, device float*, constant uint4&, uint3, uint, uint);
 U8_UNROLL(gemm_nax_u8_gs64_m64n64_vec_unroll, 64u)
 U8_UNROLL(gemm_nax_u8_gs128_m64n64_vec_unroll, 128u)
 #undef U8_UNROLL
+#ifdef DN_TILE_PROBE
+template [[host_name("dn_m128n64")]] kernel void gemm_nax_u8_unroll<64u, 128u>(
+    device const bfloat*, device const uint*, device const bfloat*, device const bfloat*,
+    device float*, constant uint4&, uint3, uint, uint);
+#endif
 
 kernel void gemm_nax_u8_reduce(device const float* partials [[buffer(0)]],
                               device float* out [[buffer(1)]],

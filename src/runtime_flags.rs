@@ -176,6 +176,28 @@ pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R)
     with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
 }
 
+/// Suppress both candidate kernels for the reference arm on this test thread.
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+pub(crate) fn with_dn_baseline<R>(baseline: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DN_BASELINE, baseline, run)
+}
+
+// NOTE: Keep the requests visible to the dispatcher even when FAST is off.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
+    #[cfg(all(test, feature = "devtools"))]
+    if DN_BASELINE.with(Cell::get) == Some(true) {
+        return [false; 2];
+    }
+    static REQUESTED: OnceLock<[bool; 2]> = OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        [
+            env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", false),
+            env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", false),
+        ]
+    })
+}
+
 /// Skip unused MTP outputs inside a prefill chunk. The last row still
 /// produces its residual. Set to 0 to evaluate the full layer on every row.
 #[cfg(gpu_metal)]
@@ -1760,6 +1782,8 @@ thread_local! {
     // Per thread: the tests compare the fused and historical paths in
     // parallel (`OnceLock` cannot be set in the test process).
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    #[cfg(feature = "devtools")]
+    static DN_BASELINE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
