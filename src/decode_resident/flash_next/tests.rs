@@ -14,6 +14,7 @@ mod ple_hc_rows;
 mod prefill_ttft;
 mod qsa_indexed_ar;
 mod qsa_scores;
+mod qsa_seed;
 mod qsa_stage;
 mod shared_u8;
 
@@ -358,6 +359,23 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     Ok(())
 }
 
+fn qsa_scratch(executor: &MetalExecutor, dims: QsaDecodeDims, capacity: usize) -> QsaScratch {
+    let q_dim = dims.heads * dims.head_dim;
+    let kv_dim = dims.kv_heads * dims.head_dim;
+    QsaScratch {
+        q_gate: zeros(executor, 2 * q_dim),
+        q_raw: zeros(executor, q_dim),
+        gate: zeros(executor, q_dim),
+        q_roped: zeros(executor, q_dim),
+        k_raw: zeros(executor, kv_dim),
+        k_roped: zeros(executor, kv_dim),
+        v: zeros(executor, kv_dim),
+        scores: zeros(executor, dims.heads * capacity),
+        ctx: zeros(executor, q_dim),
+        gated: zeros(executor, q_dim),
+    }
+}
+
 /// Resident QSA attention in the dense regime (24 heads, 2 KV, d256, RoPE 64,
 /// θ = 1e7, interleaved `q_proj`) step by step against the uncached CPU `qsa` over
 /// 40 tokens; then explicit refusal of a position ≥ 2051.
@@ -436,18 +454,7 @@ fn flash_next_qsa_dense_steps_match_cpu_sequence() -> Result<()> {
         indexer: None,
     };
     let capacity = tokens.max(64);
-    let scratch = QsaScratch {
-        q_gate: zeros(&executor, 2 * q_dim),
-        q_raw: zeros(&executor, q_dim),
-        gate: zeros(&executor, q_dim),
-        q_roped: zeros(&executor, q_dim),
-        k_raw: zeros(&executor, kv_dim),
-        k_roped: zeros(&executor, kv_dim),
-        v: zeros(&executor, kv_dim),
-        scores: zeros(&executor, 24 * capacity),
-        ctx: zeros(&executor, q_dim),
-        gated: zeros(&executor, q_dim),
-    };
+    let scratch = qsa_scratch(&executor, dims, capacity);
     let mut kv = arena.full_attention_dense(capacity, 24, 2, 256, false)?;
     let queue = executor.device().new_command_queue();
     for t in 0..tokens {
@@ -3153,18 +3160,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
             k_norm: buffer(&executor, &one_plus(&norms[3])),
         }),
     };
-    let scratch = QsaScratch {
-        q_gate: zeros(&executor, 2 * q_dim),
-        q_raw: zeros(&executor, q_dim),
-        gate: zeros(&executor, q_dim),
-        q_roped: zeros(&executor, q_dim),
-        k_raw: zeros(&executor, kv_dim),
-        k_roped: zeros(&executor, kv_dim),
-        v: zeros(&executor, kv_dim),
-        scores: zeros(&executor, 4 * tokens),
-        ctx: zeros(&executor, q_dim),
-        gated: zeros(&executor, q_dim),
-    };
+    let scratch = qsa_scratch(&executor, dims, tokens);
     let state = IndexerState {
         pooled: zeros(&executor, (tokens / compress + 1) * ihd),
         raw: zeros(&executor, compress * ihd),
