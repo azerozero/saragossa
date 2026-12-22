@@ -215,6 +215,30 @@ pub(crate) fn qwen4_moe_seg_requested() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_MOE_SEG", false))
 }
 
+/// One schedule per executor. The parent switch still controls eligibility.
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MoeSegVariant {
+    #[default]
+    Base,
+    Single,
+    Bm32,
+    Staged,
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_seg_variant() -> MoeSegVariant {
+    static VARIANT: OnceLock<MoeSegVariant> = OnceLock::new();
+    *VARIANT.get_or_init(
+        || match env_var("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT").as_deref() {
+            Some("single") => MoeSegVariant::Single,
+            Some("bm32") => MoeSegVariant::Bm32,
+            Some("staged") => MoeSegVariant::Staged,
+            _ => MoeSegVariant::Base,
+        },
+    )
+}
+
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn with_qwen4_moe_seg<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     with_test_override(&QWEN4_MOE_SEG_TEST_OVERRIDE, enabled, run)

@@ -2,6 +2,22 @@
 //! unpadded rows, so each can choose its own tile height without a repack.
 
 use super::*;
+use crate::runtime_flags::{qwen4_moe_seg_variant, MoeSegVariant};
+
+pub(super) fn source(na: &str) -> String {
+    // Specialize only the requested schedule. A bad experimental entry point
+    // must not prevent use of the control or the other schedules.
+    let define = match qwen4_moe_seg_variant() {
+        MoeSegVariant::Base => "SEG_BASE",
+        MoeSegVariant::Single => "SEG_SINGLE",
+        MoeSegVariant::Bm32 => "SEG_BM32",
+        MoeSegVariant::Staged => "SEG_STAGED",
+    };
+    format!(
+        "{na}\n#define {define} 1\n{}",
+        include_str!("moe_seg.metal")
+    )
+}
 
 const EXPERTS: usize = 256;
 const TOP_K: usize = 8;
@@ -21,6 +37,8 @@ pub(crate) fn moe_seg_calls() -> usize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tile {
+    Plain32,
+    X32,
     Plain64,
     X64,
     X96,
@@ -30,10 +48,20 @@ enum Tile {
 impl Tile {
     fn bm(self) -> usize {
         match self {
+            Self::Plain32 | Self::X32 => 32,
             Self::Plain64 | Self::X64 => 64,
             Self::X96 => 96,
             Self::X128 => 128,
         }
+    }
+
+    fn threads(self) -> usize {
+        // Four simdgroups at BM32 each own 16 rows. Larger tiles use 32.
+        (self.bm() * 2).max(128)
+    }
+
+    fn plain(self) -> bool {
+        matches!(self, Self::Plain32 | Self::Plain64)
     }
 
     fn capacity(self, slots: usize) -> usize {
@@ -43,7 +71,7 @@ impl Tile {
     fn grid(self, slots: usize, columns: usize) -> MTLSize {
         let tiles = self.capacity(slots);
         let cols = columns / 64;
-        if self == Self::Plain64 {
+        if self.plain() {
             MTLSize::new(cols as u64, tiles as u64, 1)
         } else {
             MTLSize::new(GX as u64, (tiles.div_ceil(GX) * cols) as u64, 1)
@@ -56,6 +84,7 @@ struct Plan {
     slots: usize,
     gate: Tile,
     down: Tile,
+    gate_columns: usize,
 }
 
 impl Plan {
@@ -77,7 +106,31 @@ impl Plan {
             _ => Tile::X128,
         };
         let down = if mean < 120 { Tile::Plain64 } else { Tile::X96 };
-        Some(Self { slots, gate, down })
+        Some(Self {
+            slots,
+            gate,
+            down,
+            gate_columns: 2 * INTER,
+        })
+    }
+
+    fn schedule(mut self, variant: MoeSegVariant) -> Self {
+        if matches!(variant, MoeSegVariant::Bm32 | MoeSegVariant::Staged) {
+            let narrow = |tile: Tile| {
+                if tile.plain() {
+                    Tile::Plain32
+                } else {
+                    Tile::X32
+                }
+            };
+            self.gate = narrow(self.gate);
+            self.down = narrow(self.down);
+        }
+        // Staging computes 64 gate and 64 up columns in the same group.
+        if variant == MoeSegVariant::Staged {
+            self.gate_columns = INTER;
+        }
+        self
     }
 
     fn descriptor_words(self) -> usize {
@@ -90,11 +143,11 @@ impl Plan {
 pub(super) struct Pipelines {
     offsets: ComputePipelineState,
     perm: ComputePipelineState,
-    gate64: ComputePipelineState,
-    gate_db_x: ComputePipelineState,
-    gate128: ComputePipelineState,
-    down64: ComputePipelineState,
-    down96: ComputePipelineState,
+    gate_plain: ComputePipelineState,
+    gate_x: ComputePipelineState,
+    gate128: Option<ComputePipelineState>,
+    down_plain: ComputePipelineState,
+    down_x: ComputePipelineState,
     combine: ComputePipelineState,
 }
 
@@ -111,15 +164,21 @@ impl Pipelines {
             }
             Ok(pipeline)
         };
+        let (gate_threads, down_threads) = match qwen4_moe_seg_variant() {
+            MoeSegVariant::Base => (192, 192),
+            MoeSegVariant::Single => (256, 192),
+            MoeSegVariant::Bm32 | MoeSegVariant::Staged => (128, 128),
+        };
         Ok(Self {
             offsets: load("moe_seg_offsets", 256)?,
             perm: load("moe_seg_perm", 256)?,
-            gate64: load("moe_seg_gate_db64", 128)?,
-            // The threadgroup size selects BM64 or BM96 in the same shader.
-            gate_db_x: load("moe_seg_gate_db_x", 192)?,
-            gate128: load("moe_seg_gate_128_x", 256)?,
-            down64: load("moe_seg_down_db64", 128)?,
-            down96: load("moe_seg_down_96_x", 192)?,
+            gate_plain: load("moe_seg_gate_plain", 128)?,
+            gate_x: load("moe_seg_gate_x", gate_threads)?,
+            gate128: (qwen4_moe_seg_variant() == MoeSegVariant::Base)
+                .then(|| load("moe_seg_gate_128_x", 256))
+                .transpose()?,
+            down_plain: load("moe_seg_down_plain", 128)?,
+            down_x: load("moe_seg_down_x", down_threads)?,
             combine: load("moe_seg_weighted_sum", 256)?,
         })
     }
@@ -204,7 +263,10 @@ impl MetalExecutor {
                 }
             })
             .as_ref()?;
-        Some(Segments { plan, pso })
+        Some(Segments {
+            plan: plan.schedule(qwen4_moe_seg_variant()),
+            pso,
+        })
     }
 }
 
@@ -276,10 +338,12 @@ impl Segments<'_> {
         hidden: &BufferRef,
     ) {
         let tile = self.plan.gate;
-        let (pso, name) = match tile {
-            Tile::Plain64 => (&self.pso.gate64, "moe_seg_gate_db64"),
-            Tile::X64 | Tile::X96 => (&self.pso.gate_db_x, "moe_seg_gate_db_x"),
-            Tile::X128 => (&self.pso.gate128, "moe_seg_gate_128_x"),
+        let (pso, name) = if tile.plain() {
+            (&self.pso.gate_plain, "moe_seg_gate_plain")
+        } else if let (Tile::X128, Some(wide)) = (tile, &self.pso.gate128) {
+            (wide, "moe_seg_gate_128_x")
+        } else {
+            (&self.pso.gate_x, "moe_seg_gate_x")
         };
         encoder.set_compute_pipeline_state(pso);
         encoder.set_buffer(0, Some(input), 0);
@@ -291,8 +355,8 @@ impl Segments<'_> {
         trace_dispatch_path(name, self.plan.slots, 2 * INTER, HIDDEN);
         dispatch(
             encoder,
-            tile.grid(self.plan.slots, 2 * INTER),
-            tile.bm() * 2,
+            tile.grid(self.plan.slots, self.plan.gate_columns),
+            tile.threads(),
         );
     }
 
@@ -305,10 +369,10 @@ impl Segments<'_> {
         sorted: &BufferRef,
     ) {
         let tile = self.plan.down;
-        let (pso, name) = if tile == Tile::Plain64 {
-            (&self.pso.down64, "moe_seg_down_db64")
+        let (pso, name) = if tile.plain() {
+            (&self.pso.down_plain, "moe_seg_down_plain")
         } else {
-            (&self.pso.down96, "moe_seg_down_96_x")
+            (&self.pso.down_x, "moe_seg_down_x")
         };
         encoder.set_compute_pipeline_state(pso);
         encoder.set_buffer(0, Some(hidden), 0);
@@ -317,7 +381,7 @@ impl Segments<'_> {
         encoder.set_buffer(4, Some(sorted), 0);
         encoder.set_buffer(5, Some(tiles), 0);
         trace_dispatch_path(name, self.plan.slots, HIDDEN, INTER);
-        dispatch(encoder, tile.grid(self.plan.slots, HIDDEN), tile.bm() * 2);
+        dispatch(encoder, tile.grid(self.plan.slots, HIDDEN), tile.threads());
     }
 
     pub(super) fn combine(
@@ -366,6 +430,47 @@ mod tests {
     }
 
     #[test]
+    fn moe_seg_cpu_compact_tail_uses_only_live_descriptors() {
+        // One hot expert, one singleton, empty experts and ragged tiles.
+        // The inverse map and hidden lease need exactly rows * TOP_K slots.
+        for rows in [8192, 1153] {
+            let mut counts = [0usize; EXPERTS];
+            counts[0] = rows;
+            counts[255] = 1;
+            for slot in 1..rows * (TOP_K - 1) {
+                counts[1 + slot % 247] += 1;
+            }
+            let base = Plan::new(rows, EXPERTS, TOP_K, HIDDEN, INTER)
+                .expect("invariant: Qwen4 prefill shape");
+            for variant in [
+                MoeSegVariant::Base,
+                MoeSegVariant::Single,
+                MoeSegVariant::Bm32,
+                MoeSegVariant::Staged,
+            ] {
+                let plan = base.schedule(variant);
+                let mut words = 4;
+                for tile in [plan.gate, plan.down] {
+                    let mut live = 0;
+                    let mut descriptors = 0;
+                    for count in counts {
+                        for start in (0..count).step_by(tile.bm()) {
+                            let len = tile.bm().min(count - start);
+                            assert!((1..=tile.bm()).contains(&len));
+                            live += len;
+                            descriptors += 1;
+                        }
+                    }
+                    assert_eq!(live, plan.slots);
+                    assert!(descriptors <= tile.capacity(plan.slots));
+                    words += descriptors * 4;
+                }
+                assert!(words <= plan.descriptor_words());
+            }
+        }
+    }
+
+    #[test]
     fn moe_seg_cpu_chunk_boundaries_and_grid() {
         use Tile::*;
         let plan = |rows| Plan::new(rows, 256, 8, 2048, 512);
@@ -395,22 +500,48 @@ mod tests {
         ] {
             let p = plan(rows).expect("invariant: Qwen4 prefill shape");
             assert_eq!((p.gate, p.down), (gate, down), "rows={rows}");
-            for (tile, cols) in [(gate, 16), (down, 32)] {
-                let grid = tile.grid(p.slots, cols * 64);
-                let mut hits = vec![0; tile.capacity(p.slots) * cols];
-                for y in 0..grid.height as usize {
-                    for x in 0..grid.width as usize {
-                        let (t, col) = if tile == Plain64 {
-                            (y, x)
-                        } else {
-                            (y / cols * 32 + x, y % cols)
-                        };
-                        if t < tile.capacity(p.slots) {
-                            hits[t * cols + col] += 1;
+            for variant in [
+                MoeSegVariant::Base,
+                MoeSegVariant::Single,
+                MoeSegVariant::Bm32,
+                MoeSegVariant::Staged,
+            ] {
+                let actual = p.schedule(variant);
+                let small = matches!(variant, MoeSegVariant::Bm32 | MoeSegVariant::Staged);
+                let gate_cols = if variant == MoeSegVariant::Staged {
+                    8
+                } else {
+                    16
+                };
+                assert_eq!(actual.gate_columns / 64, gate_cols);
+                assert_eq!(actual.gate.bm(), if small { 32 } else { gate.bm() });
+                assert_eq!(actual.down.bm(), if small { 32 } else { down.bm() });
+                assert_eq!(actual.gate.plain(), gate.plain());
+                assert_eq!(actual.down.plain(), down.plain());
+                assert_eq!(
+                    actual.descriptor_words(),
+                    4 * (1 + actual.gate.capacity(p.slots) + actual.down.capacity(p.slots))
+                );
+                for (tile, cols) in [(actual.gate, gate_cols), (actual.down, 32)] {
+                    let grid = tile.grid(actual.slots, cols * 64);
+                    let fm = if small { 1 } else { 2 };
+                    assert_eq!(tile.threads() / 64 * fm * 16, tile.bm());
+                    assert!(matches!(tile.threads(), 128 | 192 | 256));
+                    let mut hits = vec![0; tile.capacity(p.slots) * cols];
+                    for y in 0..grid.height as usize {
+                        for x in 0..grid.width as usize {
+                            let (t, col) = if tile.plain() {
+                                (y, x)
+                            } else {
+                                (y / cols * 32 + x, y % cols)
+                            };
+                            if t < tile.capacity(p.slots) {
+                                hits[t * cols + col] += 1;
+                            }
                         }
                     }
+                    assert!(hits.iter().all(|&count| count == 1));
                 }
-                assert!(hits.iter().all(|&count| count == 1));
             }
         }
     }

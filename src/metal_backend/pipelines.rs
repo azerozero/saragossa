@@ -144,7 +144,7 @@ fn compile_na_library(device: &Device, source: &str) -> Option<Library> {
     if crate::runtime_flags::qwen4_prefill_moe_seg() {
         // NOTE: Keep the runtime NA override and prelude. If the optional
         // extension fails, retry the unmodified library for grouped MoE.
-        let extended = format!("{source}\n{}", include_str!("moe_seg.metal"));
+        let extended = moe_seg::source(source);
         match compile_library(device, &extended, true, "NA with Qwen4 MoE segments") {
             Ok(library) => return Some(library),
             Err(error) => stderrln!("saragossa: {error}, retrying without segments"),
