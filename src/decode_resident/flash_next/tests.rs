@@ -5,6 +5,8 @@ mod hc_down;
 mod hc_fast;
 mod moe_fast;
 mod ple_hc_rows;
+#[cfg(feature = "devtools")]
+mod prefill_ttft;
 mod qsa_indexed_ar;
 mod qsa_scores;
 mod qsa_stage;
