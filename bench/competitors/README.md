@@ -330,6 +330,12 @@ and an incompatible MTP head.
 - `sar-ar`, `sar-mtp` and `sar-dflash` use one Metal engine and explicit
   `serve --speculation` modes. Greedy MTP uses the server default of one
   draft token. DFlash requires `$MODELS/Qwen4-35B-A3B-DFlash2`.
+- `sar-u4-ar`, `sar-u4-mtp` and `sar-u4-dflash` target an approximate
+  iso-bytes comparison with llama.cpp's mixed Q4_0 GGUF using the Qwen4
+  4-bit affine LeastSquares conversion at `$AI_MODEL/oqe-35b-work/u4`
+  without oQ4e's 8-bit keep list. The freeze records the manifest identity
+  in `engines.saragossa.qwen4_u4_conversion`. Preflight rejects Qwen3.6
+  conversions even when they have 40 layers and an MTP head.
 - `mlx-vlm-ar` and `mlx-mtp` use the same local checkpoint. The latter
   passes it again as `--draft-model` for the native MTP splitter. mlx-lm
   0.32.2 lacks the Qwen4 loader, so `mlx-ar` is unsupported.

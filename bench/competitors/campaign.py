@@ -94,6 +94,7 @@ def inventory(ext, models, ai):
         QWEN4: {
             # The 35B uses qwen4_moe. Flash-Next (qwen4_exp) has a different trunk and head.
             "mlx": models / "Qwen4-35B-A3B-oQ4e-mtp",
+            "u4": ai / "oqe-35b-work/u4",
             "dflash": models / "Qwen4-35B-A3B-DFlash2",
             "vlm_dflash": vlm / "Qwen4-35B-A3B-DFlash2-4bit",
             "gguf": q4 / "Qwen4-35B-A3B-Q4_0.gguf",
@@ -151,6 +152,11 @@ SOURCES = {
              "prompt cache off, DFlash --spec-draft-n-max 3, MTP --spec-draft-n-max 1 "
              "(Qwen4 opt-in llama-mtp-n1 only). Qwen4 llama-mtp follows the model card "
              "#mtp: --spec-type draft-mtp at default depth.",
+    # Source hashes come from the selected conversion, never from a different export.
+    "qwen4_u4_conversion": {
+        "format": "saragossa-convert-hf/1", "bits": 4, "fit": "LeastSquares",
+        "keep_8bit": [], "keep_bf16": [],
+    },
     "qwen4_gguf": {
         "repo": "bartowski/Qwen4-35B-A3B-GGUF",
         "revision": "beca70cfdea28322e3ed11e224848936fb0ccfc6",
@@ -327,8 +333,33 @@ def qwen4_mlx_dflash(w, eng, port, target):
     return vlm_config(eng, port, w.get("vlm", w["mlx"]), "dflash", draft)
 
 
-def qwen4_configs(w, eng, port):
-    target = w["mlx"]
+def u4_identity(target):
+    identity = json.loads((target / "convert_manifest.json").read_text())["identity"]
+    recipe = SOURCES["qwen4_u4_conversion"]
+    if not isinstance(identity, dict) or any(identity.get(k) != v for k, v in recipe.items()):
+        raise ValueError(f"{target}: expected a pure u4 LeastSquares conversion")
+    for key in ("source_config_sha256", "source_index_sha256"):
+        if not re.fullmatch("[0-9a-f]{64}", identity.get(key, "")):
+            raise ValueError(f"{target}: invalid conversion {key}")
+    return identity
+
+
+def qwen4_target(target):
+    """A missing head silently falls back to greedy. Inspect the index without opening shards."""
+    cfg = json.loads((target / "config.json").read_text())
+    if cfg["model_type"] != "qwen4_moe" or cfg["text_config"]["num_hidden_layers"] != 40:
+        raise ValueError(f"{target}: expected 40-layer qwen4_moe, got {cfg['model_type']}")
+    index = json.loads((target / "model.safetensors.index.json").read_text())["weight_map"]
+    if not isinstance(index, dict) or not index:
+        raise ValueError("empty or invalid Qwen4 weight index")
+    for shard in set(index.values()):
+        if not (target / shard).is_file():
+            raise ValueError(f"missing shard: {shard}")
+    text = cfg["text_config"]
+    return text, bool(text.get("mtp_num_hidden_layers") and any(k.startswith("mtp.") for k in index))
+
+
+def qwen4_saragossa(target, draft, eng, port, prefix, has_mtp):
     out = {}
     for mode in ("ar", "mtp", "dflash"):
         argv = [str(eng["saragossa"]["bin"]), "serve", "--port", port, "--model", f"qwen4={target}",
@@ -336,42 +367,49 @@ def qwen4_configs(w, eng, port):
                 "--speculation", "off" if mode == "ar" else mode]
         files = [target]
         if mode == "dflash":
-            argv += ["--draft-model", str(w["dflash"])]
-            files.append(w["dflash"])
-        out[f"sar-{mode}"] = {"engine": "saragossa", "model_name": "qwen4", "env": dict(SAR_ENV),
-                              "argv": argv, "files": files}
+            argv += ["--draft-model", str(draft)]
+            files.append(draft)
+        out[f"{prefix}-{mode}"] = {"engine": "saragossa", "model_name": "qwen4", "env": dict(SAR_ENV),
+                                   "argv": argv, "files": files}
+    if not has_mtp:
+        out[f"{prefix}-mtp"] = invalid("no bundled MTP head")
+    if not all((draft / name).is_file() for name in ("config.json", "model.safetensors")):
+        out[f"{prefix}-dflash"] = invalid(f"no DFlash2 drafter at {draft}")
+    return out
 
+
+def qwen4_configs(w, eng, port):
+    target = w["mlx"]
+    view = w.get("vlm", target)
+    try:
+        text, has_mtp = qwen4_target(target)
+        out = qwen4_saragossa(target, w["dflash"], eng, port, "sar", has_mtp)
+        mlx = {"mlx-vlm-ar": vlm_config(eng, port, view, "ar"),
+               "mlx-mtp": vlm_config(eng, port, view, "mtp", view) if has_mtp else invalid("no bundled MTP head"),
+               "mlx-dflash": qwen4_mlx_dflash(w, eng, port, text)}
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        out = {key: invalid(error) for key in ("sar-ar", "sar-mtp", "sar-dflash")}
+        mlx = {key: invalid(error) for key in ("mlx-vlm-ar", "mlx-mtp", "mlx-dflash")}
+
+    conversion = None
+    try:
+        conversion = u4_identity(w["u4"])
+        _, has_mtp = qwen4_target(w["u4"])
+        u4 = qwen4_saragossa(w["u4"], w["dflash"], eng, port, "sar-u4", has_mtp)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        u4 = {key: invalid(error) for key in ("sar-u4-ar", "sar-u4-mtp", "sar-u4-dflash")}
+    if conversion:
+        for spec in u4.values():
+            spec["convert_identity"] = conversion
+    out.update(u4)
     out.update(qwen4_llama(w, eng, port))
     out["mlx-ar"] = {"unsupported": "mlx-lm 0.32.2 has no qwen4_moe or qwen4_exp loader"}
-    view = w.get("vlm", target)
-    out["mlx-vlm-ar"] = vlm_config(eng, port, view, "ar")
-    out["mlx-mtp"] = vlm_config(eng, port, view, "mtp", view)
-    # A missing head silently falls back to greedy in serve. Check the index
-    # before scheduling either engine, without opening any shard.
-    try:
-        cfg = json.loads((target / "config.json").read_text())
-        index = json.loads((target / "model.safetensors.index.json").read_text())["weight_map"]
-        if cfg["model_type"] != "qwen4_moe" or cfg["text_config"]["num_hidden_layers"] != 40:
-            raise ValueError("expected the 40-layer qwen4_moe checkpoint")
-        if not isinstance(index, dict) or not index:
-            raise ValueError("empty or invalid Qwen4 weight index")
-        for shard in set(index.values()):
-            if not (target / shard).is_file():
-                raise ValueError(f"missing shard: {shard}")
-        if not cfg["text_config"].get("mtp_num_hidden_layers") or not any(
-                name.startswith("mtp.") for name in index):
-            out["sar-mtp"] = out["mlx-mtp"] = invalid("no bundled MTP head")
-        out["mlx-dflash"] = qwen4_mlx_dflash(w, eng, port, cfg["text_config"])
-    except (OSError, ValueError, TypeError, KeyError) as error:
-        for key in ("sar-ar", "sar-mtp", "sar-dflash", "mlx-vlm-ar", "mlx-mtp", "mlx-dflash"):
-            out[key] = invalid(error)
+    out.update(mlx)
     # Hash the shared shards once, retaining any separate drafter.
     for spec in out.values():
         if spec.get("engine") == "mlx-vlm":
             spec["files"][:1] = [target, view / "tokenizer.json", view / "tokenizer_config.json",
                                  view / "chat_template.jinja"]
-    if not all((w["dflash"] / name).is_file() for name in ("config.json", "model.safetensors")):
-        out["sar-dflash"] = invalid(f"no DFlash2 drafter at {w['dflash']}")
     return out
 
 
@@ -1103,6 +1141,12 @@ def main_run(args):
         else:
             cfgs = {m: {c: x for c, x in v.items() if c not in OPT_IN_CONFIGS}
                     for m, v in cfgs.items()}
+        # Keep a single copy alongside the other conversion records, including
+        # in a dry run where the checkpoint fails the architecture check.
+        u4_conversion = None
+        for spec in cfgs.get(QWEN4, {}).values():
+            if "convert_identity" in spec:
+                u4_conversion = spec.pop("convert_identity")
         if args.interleave and not args.saragossa_bin:
             raise SystemExit("--interleave requires --saragossa-bin (binary built before the campaign)")
         venv = eng["mlx"]["bin"]
@@ -1171,6 +1215,8 @@ def main_run(args):
         # freeze keeps it only for the hashed draft it produced (below).
         if QWEN4 in models:
             versions["llama"]["qwen4_dflash_conversion"] = SOURCES["qwen4_dflash_conversion"]
+        if u4_conversion:
+            versions["saragossa"]["qwen4_u4_conversion"] = u4_conversion
         freeze["engines"] = versions
         freeze["estimate_min"] = estimate(plan, freeze)
         if args.dry_run:
@@ -1354,6 +1400,8 @@ def _check_qwen4(root, eng):
 
     w = inventory(root, root, root)[QWEN4]
     assert w["gguf"] == root / "Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_0.gguf"
+    u4 = w["u4"]
+    assert u4 == root / "oqe-35b-work/u4"
 
     def write_header(layers, bundled=False, draft=False):
         def string(value):
@@ -1380,14 +1428,39 @@ def _check_qwen4(root, eng):
     index.write_text(json.dumps({"weight_map": {"model.embed_tokens.weight": "model.safetensors"}}))
     (target / "model.safetensors").touch()
     rows = configs(QWEN4, w, eng)
+    u4_keys = {"sar-u4-ar", "sar-u4-mtp", "sar-u4-dflash"}
+    assert {k for k in rows if k.startswith("sar-u4-")} == u4_keys
+    assert all(rows[key]["preflight_error"] for key in u4_keys)
     for key in ("sar-mtp", "sar-dflash", "mlx-ar", "mlx-mtp", "llama-ar", "llama-mtp"):
         assert "unsupported" in rows[key], key
     assert [r["config"] for r in build_plan([QWEN4], {QWEN4: rows}, 1, LENGTHS, True)] == [
         "sar-ar", "mlx-vlm-ar"]
     assert dry_run_status({"configs": {QWEN4: rows}, "plan": [1]}) == 2
 
+    u4.mkdir(parents=True)
+    manifest = u4 / "convert_manifest.json"
+    conversion = {**SOURCES["qwen4_u4_conversion"], "ls_revision": 1,
+                  "source_index_sha256": "a" * 64, "source_config_sha256": "b" * 64}
+    manifest.write_text(json.dumps({"identity": conversion}))
+    config = (target / "config.json").read_text()
+    (u4 / "config.json").write_text(config.replace("qwen4_moe", "qwen3_5_moe"))
+    (u4 / index.name).write_text(index.read_text())
+    (u4 / "model.safetensors").touch()
+    rows = configs(QWEN4, w, eng)
+    assert all("qwen3_5_moe" in rows[key]["unsupported"] for key in u4_keys)
+    assert "unsupported" not in rows["sar-ar"]
+    (u4 / "config.json").write_text(config)
+    rows = configs(QWEN4, w, eng)
+    assert rows["sar-u4-ar"]["files"] == [u4]
+    assert rows["sar-u4-mtp"]["preflight_error"] and "MTP head" in rows["sar-u4-mtp"]["unsupported"]
+    assert rows["sar-u4-dflash"]["preflight_error"]
+    for bad in ({"keep_8bit": ["attention"]}, {"bits": 8}, {"source_index_sha256": ""}):
+        manifest.write_text(json.dumps({"identity": {**conversion, **bad}}))
+        assert configs(QWEN4, w, eng)["sar-u4-ar"]["preflight_error"]
+    manifest.write_text(json.dumps({"identity": conversion}))
     index.write_text(json.dumps({"weight_map": {"model.embed_tokens.weight": "model.safetensors",
                                                 "mtp.fc_embedding.weight": "model.safetensors"}}))
+    (u4 / index.name).write_text(index.read_text())
     w["dflash"].mkdir()
     draft = {"architectures": ["DFlash2DraftModel"], "hidden_size": 2048, "vocab_size": 248320,
              "dflash_config": {"target_layer_ids": [19, 23, 27, 31, 35]}, "is_causal": True}
@@ -1405,6 +1478,10 @@ def _check_qwen4(root, eng):
         assert argv[1] == "serve" and argv[argv.index("--speculation") + 1] == mode
         assert f"qwen4={target}" in argv and rows[key]["model_name"] == "qwen4"
         assert "SARAGOSSA_RUST_MTP_MAX_DRAFT" not in rows[key]["env"]
+        pure = rows[key.replace("sar-", "sar-u4-")]
+        assert pure["argv"] == [arg.replace(str(target), str(u4)) for arg in argv]
+        assert pure["env"] == rows[key]["env"] and pure["convert_identity"] == conversion
+        assert pure["files"] == [u4, *rows[key]["files"][1:]]
     assert rows["sar-dflash"]["argv"][-2:] == ["--draft-model", str(w["dflash"])]
     assert "sar-mtp3" not in rows and "sar-mtp4" not in rows
     assert "--draft-model" not in rows["mlx-vlm-ar"]["argv"]
@@ -1590,7 +1667,7 @@ def _self_check():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 1:
+    if sys.argv[1:] in ([], ["--self-test"]):
         _self_check()
         print("campaign: self-test ok")
         sys.exit(0)
