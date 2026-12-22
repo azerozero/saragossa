@@ -116,7 +116,13 @@ impl FlashNextGenerator {
         self.session.prefix_bytes()
     }
 
-    /// Release the least recently used checkpoint under memory pressure.
+    /// An idle prefill workspace is reclaimable even without checkpoints.
+    #[must_use]
+    pub fn has_evictable_cache(&self) -> bool {
+        self.session.has_evictable_cache()
+    }
+
+    /// Release idle prefill storage first, then the least recently used checkpoint.
     pub fn evict_prefix_block(&mut self) -> Option<usize> {
         self.session.evict_prefix()
     }

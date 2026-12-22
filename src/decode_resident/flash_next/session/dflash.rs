@@ -114,10 +114,11 @@ fn require_bf16(draft: &DFlashDraft) -> Result<()> {
 
 impl FlashNextSession {
     pub(in crate::decode_resident::flash_next) fn load_dflash_draft(
-        &self,
+        &mut self,
         directory: &Path,
         oracle: bool,
     ) -> Result<DFlashDraft> {
+        self.prefill_buffers = None;
         let runtime = if oracle {
             ForwardRuntime::cpu()
         } else {
@@ -150,6 +151,7 @@ impl ResidentDraft {
             .capacity
             .checked_add(draft.info.block_size)
             .ok_or_else(|| InferError::Shape("DFlash capacity overflow".into()))?;
+        session.prefill_buffers = None;
         if session.weights.embedding.is_none() {
             super::super::weights::embedding_stage(&session.ckpt)
                 .check(Some(crate::memory_guard::process_memory_guard()))?;

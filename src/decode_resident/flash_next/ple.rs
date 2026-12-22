@@ -90,7 +90,6 @@ impl PleRowsScratch {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn allocated_bytes(&self) -> u64 {
         let w = &self.work;
         self.input

@@ -200,7 +200,6 @@ impl RowBuffers {
         self.rows >= rows && self.ple.is_some() == fast_prefill_projections(rows, false)
     }
 
-    #[cfg(test)]
     pub(super) fn allocated_bytes(&self) -> u64 {
         self.h
             .iter()
@@ -378,7 +377,6 @@ impl FlashNextSession {
             // Release optional checkpoints before changing the cold shape.
             match guard.check_allocation(bytes) {
                 Ok(()) => return Ok(rows),
-                Err(_) if self.prefill_buffers.take().is_some() => continue,
                 Err(_) if self.evict_prefix().is_some() => continue,
                 Err(_) if rows > 16 => rows /= 2,
                 Err(error) => return Err(InferError::MemoryGuard(error)),
@@ -673,6 +671,7 @@ impl FlashNextSession {
         if rows <= 1 {
             profile.rows(1);
             if seed {
+                self.prefill_buffers = None;
                 crate::memory_guard::process_memory_guard()
                     .check_allocation(extra_bytes(1))
                     .map_err(InferError::MemoryGuard)?;

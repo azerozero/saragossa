@@ -1865,10 +1865,11 @@ impl FlashNextSession {
     ///
     /// Returns a Metal copy error, or if the session is invalidated: its
     /// state is partial and a later `restore` would pass it off as sound.
-    pub(crate) fn checkpoint(&self, guard: Option<&MemoryGuard>) -> Result<SessionCheckpoint> {
+    pub(crate) fn checkpoint(&mut self, guard: Option<&MemoryGuard>) -> Result<SessionCheckpoint> {
         self.refuse_pending()?;
         self.refuse_poisoned()?;
         if let Some(guard) = guard {
+            self.prefill_buffers = None;
             guard
                 .check_allocation(self.checkpoint_buffer_bytes())
                 .map_err(InferError::MemoryGuard)?;

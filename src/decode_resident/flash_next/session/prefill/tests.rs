@@ -176,6 +176,12 @@ fn qwen4_prefill_scratch_reuse_matches_cold_rows_bitwise() -> Result<()> {
                     "next-token logits differ, fast={fast}, rows={rows}"
                 );
             }
+            drop(retained);
+            assert_eq!(session.prefix_bytes(), 0);
+            assert!(session.has_evictable_cache());
+            let bytes = session.prefill_buffer_bytes(40) as usize;
+            assert_eq!(session.evict_prefix(), Some(bytes));
+            assert!(!session.has_evictable_cache());
             // Catch a fallback to exact keys in either encoder even when the
             // other one still grows and reuses the session pool.
             let storage = crate::runtime_flags::metal_flags::scratch_resource_options();

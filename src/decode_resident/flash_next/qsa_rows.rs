@@ -149,7 +149,6 @@ pub(super) struct QsaRowsScratch {
 }
 
 impl QsaRowsScratch {
-    #[cfg(test)]
     pub(super) fn allocated_bytes(&self) -> u64 {
         [
             &self.q_raw,
