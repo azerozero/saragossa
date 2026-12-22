@@ -94,7 +94,54 @@ pub fn check_pause(o: &Options) -> Result<()> {
     Ok(())
 }
 
+// Only reserved measurement retries may leave a job-N-retry-K.log. An
+// interrupted original attempt can also leave a log without a job record.
+fn attempt_stem(dir: &Path, job: usize, retry: bool) -> Result<String> {
+    let kind = if retry { "retry" } else { "resume" };
+    let mut number = usize::from(retry);
+    loop {
+        let stem = if number == 0 {
+            format!("job-{job}")
+        } else {
+            format!("job-{job}-{kind}-{number}")
+        };
+        if !dir.join(format!("{stem}.log")).try_exists()?
+            && !dir.join(format!("{stem}.json")).try_exists()?
+        {
+            return Ok(stem);
+        }
+        number += 1;
+    }
+}
+
 impl Progress {
+    fn check_retry_logs(&self, dir: &Path) -> Result<()> {
+        let mut counts = BTreeMap::<usize, usize>::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(job) = name
+                .strip_prefix("job-")
+                .and_then(|s| s.strip_suffix(".log"))
+                .and_then(|s| s.split_once("-retry-"))
+                .and_then(|(job, _)| job.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            if entry.file_type()?.is_file() {
+                *counts.entry(job).or_default() += 1;
+            }
+        }
+        for (job, logs) in counts {
+            ensure!(
+                self.retry_counts.get(&job).copied().unwrap_or_default() >= logs,
+                "inconsistent retry count for job-{job}: found {logs} retry logs"
+            );
+        }
+        Ok(())
+    }
+
     pub fn open(o: &Options, jobs: &[Job], resume: bool) -> Result<Self> {
         if resume {
             let mut partial: Self = serde_json::from_reader(File::open(o.out.join(PARTIAL))?)?;
@@ -113,10 +160,14 @@ impl Progress {
                     && partial.excluded_jobs == partial.exclusions.len(),
                 "inconsistent partial counts"
             );
-            // Older checkpoints only have the veto log. The first veto
-            // belongs to the original attempt, subsequent ones cost a retry.
+            // A retry can be interrupted before it produces a veto or result.
+            partial.check_retry_logs(&o.out)?;
             let next = partial.valid_jobs + 1;
-            let vetoes = partial.exclusions.iter().filter(|e| e.job == next).count();
+            let vetoes = partial
+                .exclusions
+                .iter()
+                .filter(|e| e.job == next && !e.is_admission())
+                .count();
             if vetoes > 0 {
                 let used = partial.retry_counts.entry(next).or_insert(vetoes - 1);
                 ensure!(*used >= vetoes - 1, "inconsistent retry count");
@@ -129,6 +180,7 @@ impl Progress {
                 let stem = &accepted.stem;
                 ensure!(
                     stem.split_once("-retry-")
+                        .or_else(|| stem.split_once("-resume-"))
                         .map_or(stem.as_str(), |(name, _)| name)
                         == format!("job-{}", index + 1)
                         && !stem.contains('/'),
@@ -164,8 +216,6 @@ impl Progress {
     }
 
     pub fn run(&mut self, o: &Options, job: &Job, index: usize, log: &mut File) -> Result<()> {
-        let mut attempt = 0;
-        let mut stem = format!("job-{index}");
         loop {
             process::check()?;
             check_pause(o)?;
@@ -175,10 +225,7 @@ impl Progress {
                 *used += 1;
                 self.checkpoint(o)?;
             }
-            while o.out.join(format!("{stem}.log")).exists() {
-                attempt += 1;
-                stem = format!("job-{index}-retry-{attempt}");
-            }
+            let mut stem = attempt_stem(&o.out, index, self.retry_counts.contains_key(&index))?;
             match runner::locked(o, job, index, &stem)? {
                 Attempt::Passed(completed) => {
                     ensure!(
@@ -193,16 +240,30 @@ impl Progress {
                     self.valid_jobs += 1;
                     return Ok(());
                 }
-                Attempt::Excluded(exclusion) => {
+                Attempt::Excluded(mut exclusion) => {
+                    let admission = exclusion.is_admission();
+                    if admission {
+                        if let Some(used) = self.retry_counts.get_mut(&index) {
+                            // Move the evidence out of the retry namespace
+                            // before returning this ticket's reservation.
+                            stem = attempt_stem(&o.out, index, false)?;
+                            let name = format!("{stem}.log");
+                            fs::rename(o.out.join(&exclusion.log), o.out.join(&name))?;
+                            exclusion.log = name;
+                            *used -= 1;
+                        }
+                    } else {
+                        self.retry_counts.entry(index).or_default();
+                    }
                     let reason = format!(
                         "{stem} excluded at {}: {}",
                         exclusion.phase, exclusion.reason
                     );
                     self.exclusions.push(exclusion);
                     self.excluded_jobs += 1;
-                    self.retry_counts.entry(index).or_default();
                     self.checkpoint(o)?;
                     writeln!(log, "{reason}")?;
+                    ensure!(!admission, "{reason} (fix admission and resume)");
                 }
             }
         }

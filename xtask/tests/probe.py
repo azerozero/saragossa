@@ -32,6 +32,10 @@ if test == "profile":
     print("mode=" + env["SARAGOSSA_FLASH_NEXT_PROFILE"], "1.0 ms/token")
 if "XTASK_PLAN" in env:
     plan = json.loads(env["XTASK_PLAN"])
+    if Path("no-sensor").exists():
+        print('XTASK_VETO {"phase":"start","reason":"sensor_error",'
+              '"slot":{"block":1,"slot":0,"arm":"A","warm":true}}')
+        sys.exit(101)
     with open("slots", "a") as calls:
         print(plan["block"], plan["single"], file=calls)
     if Path("busy-once").exists() and plan["single"] == 2:

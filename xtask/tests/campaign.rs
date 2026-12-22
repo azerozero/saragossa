@@ -71,6 +71,9 @@ from pathlib import Path
 if Path('veto').exists(): sys.exit(3)
 phase = sys.argv[1]
 print('XTASK_SENSOR {"phase":"' + phase + '"}')
+if phase == 'rest' and Path('no-ac').exists():
+    print('XTASK_VETO {"phase":"rest","reason":"AC power or low-power mode check failed"}')
+    sys.exit(3)
 if phase == 'end' and Path('pause-on-veto').exists():
     assert os.environ["XTASK_ALLOW_DAEMONS"] == '["Local Helper","GPUService"]'
     Path('run/PAUSE').touch()
@@ -373,6 +376,65 @@ fn resume(dir: &Path) -> std::process::Output {
 }
 
 #[test]
+fn repaired_admission_resumes_without_spending_measurement_retries() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("no-ac"), "").unwrap();
+    let first = cli(dir, "abba", "qwen4_moe_seg_ttft_abba")
+        .output()
+        .unwrap();
+    assert!(!first.status.success());
+    assert_eq!(read(dir, "tickets").lines().count(), 1);
+    fs::remove_file(dir.join("no-ac")).unwrap();
+    fs::write(dir.join("no-sensor"), "").unwrap();
+    for attempt in 2..=3 {
+        assert!(!resume(dir).status.success());
+        assert_eq!(read(dir, "tickets").lines().count(), attempt);
+        assert!(read(dir, "run/failure.json").contains("sensor_error"));
+    }
+    let partial = report(dir, "partial");
+    assert_eq!(partial["retry_counts"], serde_json::json!({}));
+    assert_eq!(partial["exclusions"][0]["phase"], "rest");
+    assert_eq!(partial["exclusions"][1]["phase"], "start");
+    assert_eq!(partial["exclusions"][2]["slot"]["slot"], 0);
+    fs::remove_file(dir.join("no-sensor")).unwrap();
+    fs::write(dir.join("late-signal"), "").unwrap();
+    assert!(!resume(dir).status.success());
+    assert_eq!(report(dir, "partial")["valid_jobs"], 1);
+    fs::remove_file(dir.join("late-signal")).unwrap();
+    let out = resume(dir);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(read(dir, "tickets").lines().count(), 9);
+    assert_eq!(report(dir, "results")["excluded_jobs"], 3);
+    assert_eq!(
+        report(dir, "partial")["retry_counts"],
+        serde_json::json!({})
+    );
+    assert!(!dir.join("run/job-1-retry-1.log").exists());
+}
+
+#[test]
+fn resume_refuses_retry_logs_missing_from_the_checkpoint() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("no-ac"), "").unwrap();
+    let first = cli(dir, "oracle", "pass").output().unwrap();
+    assert!(!first.status.success());
+    fs::remove_file(dir.join("no-ac")).unwrap();
+    fs::write(dir.join("run/job-1-retry-1.log"), "interrupted").unwrap();
+    assert!(!resume(dir).status.success());
+    assert!(read(dir, "run/failure.json").contains("inconsistent retry count for job-1"));
+    assert_eq!(read(dir, "tickets").lines().count(), 1);
+    let mut partial = report(dir, "partial");
+    partial["retry_counts"]["1"] = 1.into();
+    fs::write(dir.join("run/partial.json"), partial.to_string()).unwrap();
+    fs::write(dir.join("run/job-1-retry-2.log"), "interrupted").unwrap();
+    assert!(!resume(dir).status.success());
+    assert!(read(dir, "run/failure.json").contains("found 2 retry logs"));
+    assert_eq!(read(dir, "tickets").lines().count(), 1);
+}
+
+#[test]
 fn exhausted_veto_budget_stays_exhausted_after_resume() {
     let temp = fixture();
     let dir = temp.path();
@@ -408,7 +470,7 @@ fn exhausted_veto_budget_stays_exhausted_after_resume() {
 }
 
 #[test]
-fn paused_sensor_vetoes_share_the_retry_budget_and_daemon_policy() {
+fn only_measurement_retries_consume_the_budget_across_pauses_and_admission_faults() {
     let temp = fixture();
     let dir = temp.path();
     fs::write(dir.join("pause-on-veto"), "").unwrap();
@@ -428,6 +490,16 @@ fn paused_sensor_vetoes_share_the_retry_budget_and_daemon_policy() {
     assert_eq!(report(dir, "partial")["retry_counts"]["1"], 1);
     fs::remove_file(dir.join("run/PAUSE")).unwrap();
     fs::remove_file(dir.join("pause-on-veto")).unwrap();
+    // Admission on the last available retry must leave it available.
+    fs::write(dir.join("no-ac"), "").unwrap();
+    assert!(!resume(dir).status.success());
+    let partial = report(dir, "partial");
+    assert_eq!(partial["retry_counts"]["1"], 1);
+    let admission = partial["exclusions"][2]["log"].as_str().unwrap();
+    assert!(read(dir, &format!("run/{admission}")).contains("AC power"));
+    assert!(dir.join("run/job-1-retry-1.log").exists());
+    assert!(!dir.join("run/job-1-retry-2.log").exists());
+    fs::remove_file(dir.join("no-ac")).unwrap();
     let out = resume(dir);
     assert!(
         out.status.success(),
@@ -436,11 +508,12 @@ fn paused_sensor_vetoes_share_the_retry_budget_and_daemon_policy() {
     );
     let results = report(dir, "results");
     assert_eq!(results["valid_jobs"], 1);
-    assert_eq!(results["excluded_jobs"], 2);
+    assert_eq!(results["excluded_jobs"], 3);
     assert_eq!(results["exclusions"][1]["reason"], "sensor_error");
     assert_eq!(report(dir, "partial")["retry_counts"]["1"], 2);
-    assert_eq!(read(dir, "tickets").lines().count(), 3);
+    assert_eq!(read(dir, "tickets").lines().count(), 4);
     assert!(dir.join("run/job-1-retry-2.log").exists());
+    assert!(read(dir, &format!("run/{admission}")).contains("AC power"));
     assert!(!dir.join("run/failure.json").exists());
     assert!(!resume(dir).status.success());
 }

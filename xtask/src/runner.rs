@@ -460,6 +460,12 @@ pub struct Exclusion {
     pub sensors: Vec<serde_json::Value>,
 }
 
+impl Exclusion {
+    pub fn is_admission(&self) -> bool {
+        matches!(self.phase.as_str(), "rest" | "start")
+    }
+}
+
 #[derive(Deserialize)]
 struct Veto {
     reason: String,
@@ -528,6 +534,11 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
             .find_map(|line| line.strip_prefix("XTASK_VETO "))
         {
             let veto: Veto = serde_json::from_str(line)?;
+            ensure!(
+                matches!(veto.phase.as_str(), "rest" | "start" | "slot" | "end"),
+                "unknown veto phase: {}",
+                veto.phase
+            );
             return Ok(Attempt::Excluded(Exclusion {
                 job: index,
                 log: format!("{stem}.log"),

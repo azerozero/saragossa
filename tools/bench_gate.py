@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench/competitors"
 import sensors  # noqa: E402
 
 
-PROBE_SERVICES = {"kernel_task", "MTLCompilerService", "WindowServer"}
-LAUNCHD_SERVICES = {"AGXCompilerService", "com.apple.AGXCompilerService",
+LAUNCHD_SERVICES = {"MTLCompilerService", "WindowServer",
+                    "AGXCompilerService", "com.apple.AGXCompilerService",
                     "com.apple.MTLCompilerService", "powerd", "thermalmonitord"}
 SENSOR_ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError,
                  LookupError, AttributeError, OverflowError)
@@ -27,6 +27,7 @@ def busiest(*, competitors_only=False):
     raw = subprocess.check_output(["ps", "-A", "-ww", "-o", "pid=,ppid=,%cpu=,comm="],
                                   text=True, timeout=5)
     daemons = LAUNCHD_SERVICES.union(json.loads(os.environ.get("XTASK_ALLOW_DAEMONS", "[]")))
+    daemons.discard("kernel_task")  # Only PID 0 can be the kernel.
     children = {}
     loads = {}
     for line in raw.splitlines():
@@ -37,7 +38,8 @@ def busiest(*, competitors_only=False):
         if not math.isfinite(value) or value < 0:
             raise ValueError("invalid CPU reading")
         name = os.path.basename(command)
-        if competitors_only and (name in PROBE_SERVICES or (parent == 1 and name in daemons)):
+        if competitors_only and ((pid == 0 and name == "kernel_task")
+                                 or (parent == 1 and name in daemons)):
             continue
         loads[pid] = value
     exclude = [os.getppid(), os.getpid()]
@@ -70,50 +72,66 @@ def veto(phase, reason):
     raise SystemExit(reason)
 
 
+def reading(phase, peak):
+    try:
+        state = snapshot(phase)
+        if phase == "end":
+            state["peak_competitor_cpu"] = max(peak, state["busiest_cpu"])
+        record = json.dumps(dict(phase=phase, **state), allow_nan=False)
+        if (state["power_errors"] or state["on_ac"] is None or state["low_power"] is None
+                or state.get("error") or not state["raw"] or state["pressure"] is None
+                or state["gpu_temp_c"] is None or state["load1"] < 0):
+            reason = "sensor_error"
+            state = None
+        elif state["on_ac"] is not True or state["low_power"] is not False:
+            reason = "AC power or low-power mode check failed"
+        elif state["throttled"] or state["pressure"] != 0:
+            reason = "thermal pressure or throttling"
+        else:
+            reason = None
+    except SENSOR_ERRORS:
+        reason = "sensor_error"
+        record = json.dumps(dict(phase=phase, error=reason))
+        state = None
+    print("\nXTASK_SENSOR", record, flush=True)
+    return state, reason
+
+
 def admit(phase, peak=0):
     if not os.environ.get("GPU_LOCK_HELD"):
         raise SystemExit("bench gate requires gpulock")
     pause = Path(os.environ["XTASK_OUT"]) / "PAUSE"
     if phase == "rest":
         time.sleep(45)
-    start = time.monotonic()
+    deadline = time.monotonic() + 1800
     hot_since = None
     while True:
         if pause.exists() or pause.parent.parent.joinpath("PAUSE").exists():
             raise SystemExit("campaign paused")
-        try:
-            state = snapshot(phase)
-            if phase == "end":
-                state["peak_competitor_cpu"] = max(peak, state["busiest_cpu"])
-            record = json.dumps(dict(phase=phase, **state), allow_nan=False)
-        except SENSOR_ERRORS:
-            veto(phase, "sensor_error")
-        print("\nXTASK_SENSOR", record, flush=True)
-        if (state["power_errors"] or state["on_ac"] is None or state["low_power"] is None
-                or state.get("error") or not state["raw"] or state["pressure"] is None
-                or state["gpu_temp_c"] is None or state["load1"] < 0):
-            veto(phase, "sensor_error")
-        if state["on_ac"] is not True or state["low_power"] is not False:
-            veto(phase, "AC power or low-power mode check failed")
-        if state["throttled"] or state["pressure"] != 0:
-            veto(phase, "thermal pressure or throttling")
+        state, reason = reading(phase, peak)
         if phase == "end":
+            if reason:
+                veto(phase, reason)
             if state["peak_competitor_cpu"] > 50:
                 veto(phase, "competitor exceeded 50% CPU")
             return  # The measured tree contributes to load1 and ordinary heat rise.
         now = time.monotonic()
-        if now - start >= 1800:
-            veto(phase, "load gate timeout")
-        if state["gpu_temp_c"] > 50:
-            if hot_since is None:
-                hot_since = now
-            if now - hot_since >= 300:
-                veto(phase, "cooldown timeout")
-        else:
-            hot_since = None
-            if state["load1"] < 2 and state["busiest_cpu"] <= 50:
-                return
-        time.sleep(5)
+        if now >= deadline:
+            break
+        if state is not None:
+            if state["gpu_temp_c"] > 50:
+                if hot_since is None:
+                    hot_since = now
+                if now - hot_since >= 300:
+                    veto(phase, "cooldown timeout")
+            else:
+                hot_since = None
+                if not reason and state["load1"] < 2 and state["busiest_cpu"] <= 50:
+                    return
+        time.sleep(min(5, deadline - now))
+        if time.monotonic() >= deadline:
+            break
+    veto(phase, reason or "load gate timeout")
 
 
 def slot_gate(phase, peak=0):
