@@ -1,13 +1,17 @@
-/// Les tests ordinaires sautent uniquement l'absence de device. La suite GPU
-/// explicit one requires it to run and keeps all other errors.
+/// Only ordinary tests may skip a missing device.
 #[cfg(gpu_metal)]
 pub(crate) fn metal_executor() -> crate::Result<Option<crate::MetalExecutor>> {
-    match crate::MetalExecutor::new() {
+    metal_executor_result(
+        crate::MetalExecutor::new(),
+        crate::runtime_flags::env_var("SARAGOSSA_REQUIRE_METAL").as_deref() == Some("1"),
+    )
+}
+
+fn metal_executor_result<T>(result: crate::Result<T>, required: bool) -> crate::Result<Option<T>> {
+    match result {
         Ok(executor) => Ok(Some(executor)),
         Err(crate::InferError::Metal(message))
-            if message.contains("no Metal device")
-                && crate::runtime_flags::env_var("SARAGOSSA_REQUIRE_METAL").as_deref()
-                    != Some("1") =>
+            if !required && message.contains("no Metal device") =>
         {
             Ok(None)
         }
@@ -157,6 +161,20 @@ fn require_real_model_when<T>(candidate: Option<T>, required: bool, missing: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_metal_is_skippable_only_outside_required_runs() -> crate::Result<()> {
+        let missing = || Err::<(), _>(crate::InferError::Metal("no Metal device available".into()));
+        assert_eq!(metal_executor_result(missing(), false)?, None);
+        assert!(matches!(metal_executor_result(missing(), true),
+            Err(crate::InferError::Metal(message)) if message == "no Metal device available"));
+        for required in [false, true] {
+            assert_eq!(metal_executor_result(Ok(42), required)?, Some(42));
+            let failed = Err::<(), _>(crate::InferError::Metal("pipeline failed".into()));
+            assert!(metal_executor_result(failed, required).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn missing_real_model_still_skips_without_strict_mode() {

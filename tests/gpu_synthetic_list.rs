@@ -5,6 +5,17 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+#[test]
+fn synthetic_job_requires_metal_for_every_step() {
+    let workflow = include_str!("../.github/workflows/gpu-synthetic.yml");
+    let (settings, _) = workflow
+        .split_once("jobs:")
+        .expect("invariant: GPU workflow jobs");
+    assert!(settings
+        .lines()
+        .any(|line| line == "  SARAGOSSA_REQUIRE_METAL: '1'"));
+}
+
 /// Synthetic tests deliberately kept out of GPU CI.
 /// NOTE: `na` requires GEMM/NAX, absent from the macos-15 runner; `bench` measures
 /// speed; `a-trier` still has to be qualified (candidates for the list).

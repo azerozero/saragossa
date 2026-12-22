@@ -38,8 +38,12 @@ jobs:
         run: cargo +1.98.1 install cargo-mutants --version 24.11.2 --locked
       # A surviving mutant exits with code 2: the report is the alert, not the status.
       - name: Mutate a module and run its CPU tests
-        continue-on-error: true
-        run: cargo +1.98.1 mutants --no-default-features --features devtools --file "${{ matrix.file }}" --shard "${{ matrix.shard }}" -C --locked -- --lib --bins
+        run: |
+          cargo +1.98.1 mutants --no-default-features --features devtools \
+            --file "${{ matrix.file }}" --shard "${{ matrix.shard }}" -C --locked -- --lib --bins || {
+              code=$?
+              [ "$code" -eq 2 ] || exit "$code"
+            }
       - name: Publish the survivors in the log
         if: always()
         run: tail -n +1 mutants.out/*.txt

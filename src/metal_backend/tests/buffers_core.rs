@@ -468,7 +468,7 @@ fn native_bf16_pair_resolves_as_storage_backed_split() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a Metal device"]
+#[ignore = "synthetic BF16 file, requires Metal"]
 fn native_bf16_file_load_writes_directly_into_storage() -> Result<()> {
     use std::io::Write;
 
@@ -500,7 +500,7 @@ fn native_bf16_file_load_writes_directly_into_storage() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a Metal device"]
+#[ignore = "synthetic affine weights, requires Metal"]
 fn shared_rows_affine_fill_preserves_values_and_errors() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
