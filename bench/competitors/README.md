@@ -355,14 +355,15 @@ and an incompatible MTP head.
   for [`--spec-type draft-dflash`](https://github.com/ggml-org/llama.cpp/blob/b13590/common/speculative.cpp)
   and `--spec-draft-model`. The bundled NextN head serves MTP only.
   A missing or invalid draft fails preflight even if other rows can run.
-  The draft is converted to BF16 at `6d44fea`, and the freeze records the
-  command and output hash in `engines.llama.qwen4_dflash_conversion`. The
-  target directory holds the Qwen4 `config.json` and a `tokenizer-compat/`
-  folder, since the oQ4e MLX export ships no Hugging Face tokenizer.
-  Earlier revisions fail: `7b923e60a` breaks in `conversion/qwen4exp.py:64`
-  and its runtime lacks `target_feature_tap`. In that command,
-  `SARAGOSSA_ROOT`, `LLAMA_CPP` and `BENCH_ENGINES` are the checkout and
-  engine roots. The harness never downloads a model.
+  The draft is converted to BF16 at `6d44fea`. When the draft on disk has
+  the recorded output hash, the freeze keeps the command in
+  `engines.llama.qwen4_dflash_conversion`; another draft stands on its own.
+  `DFLASH_TARGET` holds the Qwen4 `config.json` of target snapshot
+  `c93e56b` and a `tokenizer-compat/` folder, since the oQ4e MLX export
+  ships no Hugging Face tokenizer. `7b923e60a` fails: its converter breaks
+  in `conversion/qwen4exp.py:64` and its runtime lacks
+  `target_feature_tap`. `SARAGOSSA_ROOT` and `LLAMA_CPP` are the two
+  checkout roots. The harness never downloads a model.
 
 The oQ4e export ships a tiktoken vocabulary and a Python chat encoder.
 `qwen4_tokenizer.py` builds a fast tokenizer and a single-user, thinking-off

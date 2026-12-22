@@ -161,14 +161,15 @@ SOURCES = {
     "qwen4_dflash_conversion": {
         "revision": "6d44fea7edb4770532ca2e11ddb2b9cc37841959",
         "command": (
-            "python3 -I -B $SARAGOSSA_ROOT/tools/gpulock.py run --owner astra-bench --prio 25 -- "
+            "python3 -I -B $SARAGOSSA_ROOT/tools/gpulock.py run --owner bench --prio 25 -- "
             "nice -n 10 env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=2 "
             "$LLAMA_CPP/.venv/bin/python -B $LLAMA_CPP/convert_hf_to_gguf.py "
             "$MODELS/Qwen4-35B-A3B-DFlash2 "
-            "--target-model-dir $BENCH_ENGINES/dflash-conv/target-Qwen4-35B-A3B-c93e56b "
+            "--target-model-dir $DFLASH_TARGET "
             "--model-name Qwen4-35B-A3B-DFlash2 --outtype bf16 "
             "--outfile $AI_MODEL/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf"),
-        "target_model_dir": "Qwen4-35B-A3B config.json plus tokenizer-compat/, "
+        "target_model_dir": "$DFLASH_TARGET holds the Qwen4-35B-A3B config.json of the "
+                            "target snapshot c93e56b plus tokenizer-compat/, "
                             "because the oQ4e MLX export ships no Hugging Face tokenizer",
         "output_sha256": "cc808009bca1e6f0c66f9c797261bbda6606f78a4d128355faa452259f9296ad",
         "history": "7b923e60a failed in conversion/qwen4exp.py:64 (fixed upstream in "
@@ -1191,6 +1192,12 @@ def main_run(args):
         if (q4_file in freeze["weights_sha256"] and
                 freeze["weights_sha256"][q4_file]["sha256"] != SOURCES["qwen4_gguf"]["lfs_sha256"]):
             raise SystemExit("Qwen4 GGUF differs from the pinned Hugging Face revision")
+        # A supplied or re-converted draft stands on its own: keep the
+        # conversion record only for the exact file it produced.
+        draft = freeze["weights_sha256"].get(str(inv[QWEN4]["gguf_dflash"]))
+        conversion = SOURCES["qwen4_dflash_conversion"]["output_sha256"]
+        if not draft or draft["sha256"] != conversion:
+            versions["llama"].pop("qwen4_dflash_conversion", None)
         write_freeze(freeze_path, freeze)
         log(f"freeze written: {len(plan)} entries, ~{freeze['estimate_min']} min estimated")
 
