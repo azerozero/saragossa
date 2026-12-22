@@ -301,6 +301,8 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
             for (chunk, chunk_tokens) in prefix.chunks(ROWS).enumerate() {
                 let slot = chunk % 2;
                 let mut contexts = Vec::new();
+                #[cfg(feature = "devtools")]
+                let _trace = crate::runtime_flags::pairwise::Guard::set(Default::default(), true)?;
                 // This selects stage_rows_batch, including its E4M3/affine branch.
                 session.stage_chunk(
                     &buffers,
@@ -309,6 +311,12 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
                     &mut staged_context,
                     Some(&mut contexts),
                 )?;
+                #[cfg(feature = "devtools")]
+                {
+                    let bytes =
+                        chunk_tokens.len() as u64 * (input_bytes + (c.hc_width() * 4) as u64);
+                    assert_eq!(crate::runtime_flags::pairwise::io(), [0, 0, 2, bytes]);
+                }
                 assert_eq!(contexts.len(), chunk_tokens.len());
                 let mut expected_words = Vec::new();
                 for (row, &token) in chunk_tokens.iter().enumerate() {

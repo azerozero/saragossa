@@ -171,14 +171,7 @@ pub(crate) fn stage_rows_batch(
     buffer: &BufferRef,
 ) -> Result<()> {
     if ckpt.has_affine_ngrams() {
-        for (r, row) in ids.iter().enumerate() {
-            crate::metal_backend::write_f32_buffer_at(
-                buffer,
-                r * ckpt.config.ple_dim,
-                &ckpt.ngram_rows(row)?,
-            )?;
-        }
-        Ok(())
+        crate::metal_backend::write_f32_rows(buffer, ids.iter().map(|row| ckpt.ngram_rows(row)), 1)
     } else {
         let mut bytes = vec![0; ids.len() * ckpt.config.ple_dim];
         for (row, target) in ids.iter().zip(bytes.chunks_mut(ckpt.config.ple_dim)) {

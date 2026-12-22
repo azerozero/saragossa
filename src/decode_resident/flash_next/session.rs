@@ -23,7 +23,7 @@ use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
     checked_buffer, commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer,
-    write_f32_buffer_at, EncoderEndGuard, LinearAttentionMetalState, LinearAttentionStepSpec,
+    write_f32_rows, EncoderEndGuard, LinearAttentionMetalState, LinearAttentionStepSpec,
     LinearAttnResidentDims, MetalExecutor, ScratchPool,
 };
 use crate::qwen4_exp::ngram::NgramContext;
@@ -2082,13 +2082,12 @@ impl FlashNextSession {
             // Write directly into the idle shared slot. A second host copy
             // of 2048 × 8192 f32 streams would allocate 64 MiB per pass.
             let table = Qwen4ExpCheckpoint::trunk("embed_tokens");
-            for (r, &token) in tokens.iter().enumerate() {
-                let row = self.ckpt.affine_rows(&table, None, token..token + 1)?;
-                for stream in 0..c.hc_count {
-                    write_f32_buffer_at(output, (r * c.hc_count + stream) * c.hidden, row.data())?;
-                }
-            }
-            Ok(())
+            let rows = tokens.iter().map(|&token| {
+                self.ckpt
+                    .affine_rows(&table, None, token..token + 1)
+                    .map(crate::Tensor::into_data)
+            });
+            write_f32_rows(output, rows, c.hc_count)
         }
     }
 
