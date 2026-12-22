@@ -60,6 +60,8 @@ pub(crate) struct CycleTiming {
     pub(crate) accept: std::time::Duration,
     pub(crate) truncate: std::time::Duration,
     pub(crate) rebuild: std::time::Duration,
+    /// Indexing the accepted drafts. The pending token is part of `draft`.
+    pub(crate) extend: std::time::Duration,
     pub(crate) total: std::time::Duration,
 }
 
@@ -472,8 +474,16 @@ pub(crate) fn generate_speculative_streaming(
         }
         #[cfg(test)]
         let rebuild = phase_started.elapsed();
+        #[cfg(test)]
+        let mut extend = std::time::Duration::ZERO;
         if let Some(tree) = &mut suffix {
+            #[cfg(test)]
+            let extend_started = std::time::Instant::now();
             tree.extend(&drafts[..k]);
+            #[cfg(test)]
+            {
+                extend = extend_started.elapsed();
+            }
         }
         out.tokens.push(y);
         let mut cancelled = false;
@@ -503,6 +513,7 @@ pub(crate) fn generate_speculative_streaming(
             accept,
             truncate: truncate_time,
             rebuild,
+            extend,
             total: cycle_started.elapsed(),
         });
         if cancelled {

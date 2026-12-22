@@ -1,8 +1,10 @@
-//! Real-weight greedy oracle and paired decode measurements. Each pair
+//! Greedy oracles and paired decode measurements. Each real-weight pair
 //! shares one warm target. The trunk-only pair never loads an MTP head.
 
+mod synthetic;
+
 use super::super::session::FlashNextSession;
-use super::super::speculative::{generate_speculative, SpecOptions};
+use super::super::speculative::{generate_speculative, CycleTiming, SpecOptions};
 use super::DiagResult;
 use crate::qwen4_generation::{GenerationMode, DEFAULT_MTP_DEPTH};
 use crate::qwen4_tokenizer::{ChatOptions, Qwen4ChatEncoder, Qwen4Tokenizer};
@@ -19,8 +21,8 @@ fn prompt(
     len: usize,
 ) -> crate::qwen4_tokenizer::Result<Vec<usize>> {
     let rewrite;
-    let (task, source) = match case {
-        "code-edit-repeat" if len == 4096 => {
+    let (task, source) = match (case, len) {
+        ("code-edit-repeat", 4096) => {
             // NOTE: Keep the complete Dijkstra example and edit instruction at
             // the end. Only the unrelated context may be truncated.
             let context = include_str!("../../../../tests/fixtures/rowsexact/code4k-2.txt");
@@ -35,18 +37,18 @@ fn prompt(
             );
             (rewrite.as_str(), context)
         }
-        "code-edit" => (
+        ("code-edit", _) | ("code-edit-neutral", 4096) => (
             "Change only the request ID to 42. Copy every other line of this Rust file exactly, including comments and whitespace. Return the edited file without fences.\n\n",
             concat!(
                 include_str!("../../../../tests/fixtures/rowsexact/code4k-1.txt"),
                 include_str!("../../../../tests/fixtures/rowsexact/code4k-2.txt")
             ),
         ),
-        "prose" => (
+        ("prose", _) => (
             "Write an original scene of at least 250 words from the point of view of a minor character. Use the passage as background and avoid quoting it.\n\n",
             include_str!("../../../../tests/fixtures/goldens/kld/corpus.txt"),
         ),
-        _ => return Err(crate::qwen4_tokenizer::Qwen4Error::InvalidData("expected code-edit, prose or code-edit-repeat (4096 only)".into())),
+        _ => return Err(crate::qwen4_tokenizer::Qwen4Error::InvalidData("expected code-edit, prose or a 4096-token code-edit-repeat or code-edit-neutral".into())),
     };
     let content = if case == "code-edit-repeat" {
         [source, task]
@@ -72,6 +74,15 @@ fn prompt(
     let end = encoder.to_tokens(&segments[at + 1..])?;
     let body = encoder.to_tokens(&segments[at..=at])?;
     ids.extend_from_slice(&body[..len - ids.len() - end.len()]);
+    if case == "code-edit-neutral" {
+        // Change just the competing instruction at the 4k truncation point.
+        let tail = ids.last_chunk_mut::<5>().expect("invariant: 4k prompt");
+        assert_eq!(
+            tokenizer.decode(tail, false)?,
+            " Write a detailed technical review"
+        );
+        tail.copy_from_slice(&tokenizer.tokenize_segment(" This file contains examples.", false)?);
+    }
     ids.extend(end);
     assert_eq!(ids.len(), len);
     Ok(ids.into_iter().map(|id| id as usize).collect())
@@ -84,6 +95,47 @@ struct Measurement {
     accepted: usize,
     suffix_cycles: usize,
     suffix_accepted: usize,
+    timings: Vec<CycleTiming>,
+}
+
+/// Group after decode so formatting and aggregation stay outside the timer.
+fn report_cycles(
+    timings: &[CycleTiming],
+    mode: &GenerationMode,
+    case: &str,
+    len: usize,
+    index: usize,
+) {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for cycle in timings {
+        let source = if cycle.suffix {
+            "suffix"
+        } else if mode.mtp_depth() > 0 {
+            "mtp"
+        } else {
+            "ar"
+        };
+        groups
+            .entry((source, cycle.depth, cycle.accepted))
+            .or_default()
+            .push(cycle);
+    }
+    for ((source, depth, accepted), cycles) in groups {
+        let mean_us = |phase: fn(&CycleTiming) -> Duration| {
+            cycles
+                .iter()
+                .map(|c| phase(c))
+                .sum::<Duration>()
+                .as_secs_f64()
+                * 1e6
+                / cycles.len() as f64
+        };
+        println!(
+            "qwen4_suffix_cycles case={case} rows={len} index={index} mode={} source={source} depth={depth} accepted={accepted} calls={} draft_us={:.3} verify_us={:.3} accept_us={:.3} rebuild_us={:.3} extend_us={:.3}",
+            mode.decode_path(), cycles.len(), mean_us(|c| c.draft), mean_us(|c| c.verify),
+            mean_us(|c| c.accept), mean_us(|c| c.rebuild), mean_us(|c| c.extend),
+        );
+    }
 }
 
 fn measure(
@@ -110,6 +162,7 @@ fn measure(
             accepted: 0,
             suffix_cycles: 0,
             suffix_accepted: 0,
+            timings: Vec::new(),
         });
     }
     let run = generate_speculative(
@@ -130,6 +183,7 @@ fn measure(
         accepted,
         suffix_cycles: suffix.clone().count(),
         suffix_accepted: suffix.map(|cycle| cycle.accepted).sum(),
+        timings: run.cycles,
     })
 }
 
@@ -212,6 +266,7 @@ fn qwen4_suffix_greedy_identity_and_abba() -> DiagResult {
                 "qwen4_suffix case={case} rows={len} phase={phase} block={block} index={index} mode={name} tokens={COUNT} tok_s={speed:.3} cycles={} accepted_per_cycle={accepted:.3} tokens_per_cycle={:.3} suffix_cycles={} suffix_accepted={} identity=ok",
                 run.cycles, 1.0 + accepted, run.suffix_cycles, run.suffix_accepted,
             );
+            report_cycles(&run.timings, mode, &case, len, index);
         }
     }
     Ok(())
