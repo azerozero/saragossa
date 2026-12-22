@@ -339,6 +339,47 @@ fn keep_bf16_and_u8_overrides_use_mlx_names() -> TestResult {
 }
 
 #[test]
+fn plan_rejects_width_overrides_for_builtin_bf16_weights() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = src.path().join("out");
+    write_qwen4(src.path())?;
+    for layer in ["model.language_model.layers.2", "mtp.layers.0"] {
+        for projection in [
+            "mlp.gate",
+            "mlp.shared_expert_gate",
+            "self_attn.indexer.index_qk_proj",
+        ] {
+            let pattern = format!("{layer}.{projection}");
+            let name = format!("{pattern}.weight");
+            let mut bits = options(src.path(), &dst);
+            let mut keep = bits.clone();
+            bits.bits_for.push((pattern.clone(), 4));
+            keep.keep_8bit.push(pattern);
+            for (flag, opts) in [("--bits-for", bits), ("--keep-8bit", keep)] {
+                let error = plan_hf(&opts)
+                    .expect_err("built-in BF16 weight")
+                    .to_string();
+                assert!(
+                    error.contains(flag) && error.contains(&name) && error.contains("BF16"),
+                    "{error}"
+                );
+            }
+        }
+    }
+    let mut opts = options(src.path(), &dst);
+    opts.keep_bf16.push("indexer".into());
+    opts.keep_8bit.push("self_attn.k_proj".into());
+    opts.bits_for.push(("self_attn.v_proj".into(), 8));
+    let plan = serde_json::to_value(plan_hf(&opts)?)?;
+    for projection in ["k_proj", "v_proj"] {
+        let base = format!("language_model.model.layers.2.self_attn.{projection}");
+        assert_eq!(plan["quantization"][base]["bits"], 8);
+    }
+    assert!(!dst.exists());
+    Ok(())
+}
+
+#[test]
 fn plan_rejects_an_unloadable_qwen4_layout_before_writing() -> TestResult {
     let src = tempfile::tempdir()?;
     let dst = src.path().join("out");

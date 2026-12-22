@@ -210,7 +210,24 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions, qwen4: bool) -> Result<
             "MoE experts outside the fused `gate_up_proj`/`down_proj` format: {name}"
         )));
     }
-    let matches = |list: &[String]| list.iter().any(|pattern| name.contains(pattern.as_str()));
+    let bits_for = options
+        .bits_for
+        .iter()
+        .find(|(pattern, _)| name.contains(pattern.as_str()));
+    let keep_8bit = options
+        .keep_8bit
+        .iter()
+        .find(|pattern| name.contains(pattern.as_str()));
+    if qwen4 && qwen4::keep_bf16(name) {
+        let conflict = bits_for
+            .map(|(pattern, bits)| format!("--bits-for {pattern}={bits}"))
+            .or_else(|| keep_8bit.map(|pattern| format!("--keep-8bit {pattern}")));
+        if let Some(option) = conflict {
+            return Err(InferError::Config(format!(
+                "{option} matches {name}, which the Qwen4 recipe keeps in BF16"
+            )));
+        }
+    }
     let quantizable = tensor.dtype == Dtype::BF16
         && name.ends_with(".weight")
         && matches!(tensor.shape[..], [rows, cols] if rows > 0 && cols % GROUP_SIZE == 0 && cols > 0)
@@ -221,21 +238,17 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions, qwen4: bool) -> Result<
     // The MTP loader (`decoder/mtp.rs`, `load_mtp_linear`) only accepts u4 or
     // bf16: the head stays u4 whatever `--bits` is.
     if !qwen4 && is_mtp_key(name) {
-        if matches(&options.keep_8bit) {
+        if keep_8bit.is_some() {
             return Err(InferError::Config(format!(
                 "MTP head: u4 or bf16 only (--keep-bf16), not 8 bits: {name}"
             )));
         }
         return Ok(Some(4));
     }
-    if let Some((_, bits)) = options
-        .bits_for
-        .iter()
-        .find(|(pattern, _)| name.contains(pattern.as_str()))
-    {
+    if let Some((_, bits)) = bits_for {
         return Ok(Some(*bits));
     }
-    Ok(Some(if matches(&options.keep_8bit) || is_router(name) {
+    Ok(Some(if keep_8bit.is_some() || is_router(name) {
         8
     } else {
         options.bits
