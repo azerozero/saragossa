@@ -6,8 +6,8 @@
 using namespace metal;
 
 namespace dn {
-constexpr uint tokens = 12;
-constexpr uint rows = 16;
+constant constexpr uint tokens = 12;
+constant constexpr uint rows = 16;
 
 struct Tile {
     float4 k[tokens][32];

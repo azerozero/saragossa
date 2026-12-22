@@ -176,9 +176,19 @@ pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R)
     with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
 }
 
+/// Suppress both candidate kernels for the reference arm on this test thread.
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+pub(crate) fn with_dn_baseline<R>(baseline: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DN_BASELINE, baseline, run)
+}
+
 /// Eight-lane sequential DeltaNet scan. The reduction and FMA order are FAST-only.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dn_pipelined() -> bool {
+    #[cfg(all(test, feature = "devtools"))]
+    if DN_BASELINE.with(Cell::get) == Some(true) {
+        return false;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     qwen4_prefill_fast()
         && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", false))
@@ -187,6 +197,10 @@ pub(crate) fn qwen4_dn_pipelined() -> bool {
 /// Vectorized convolution/L2/history and RMS/sigmoid for FAST row prefill.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dn_prework() -> bool {
+    #[cfg(all(test, feature = "devtools"))]
+    if DN_BASELINE.with(Cell::get) == Some(true) {
+        return false;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     qwen4_prefill_fast()
         && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", false))
@@ -1755,6 +1769,8 @@ thread_local! {
     // Per thread: the tests compare the fused and historical paths in
     // parallel (`OnceLock` cannot be set in the test process).
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    #[cfg(feature = "devtools")]
+    static DN_BASELINE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
