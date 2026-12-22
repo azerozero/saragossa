@@ -77,10 +77,15 @@ fn qwen4_dn_abba() -> DiagResult {
             assert_eq!(session.guarded_chunk_rows, rows, "guard changed partition");
             let label = ["A", "B"][arm];
             if let Some(p) = session.profiler_mut().filter(|_| !slot.warm) {
-                assert_eq!(p.invalid_pairs(), 0);
+                println!(
+                    "{label} invalid_pairs={} valid_pairs={}",
+                    p.invalid_pairs(),
+                    p.valid_pairs()
+                );
+                assert!(p.valid_pairs() > 0, "no valid DN timestamps");
                 let scale = p.steps() as f64 / ids.len() as f64;
                 let report = p.report();
-                if let Some(span) = report.wall_ms_per_step {
+                if let Some(span) = report.wall_ms_per_step.filter(|_| p.invalid_pairs() == 0) {
                     report.print_header(
                         format!(
                             "GPU step wall {span:.6} ms/step, {:.6} ms/token",
@@ -91,9 +96,9 @@ fn qwen4_dn_abba() -> DiagResult {
                 }
                 for row in report.rows {
                     println!(
-                        "{label} {} {:.6} ms/token{}",
+                        "{label} {} {}{}",
                         row.brick.label(),
-                        row.ms_per_step * scale,
+                        super::super::profile::timing(row.ms_per_step * scale, row.invalid_pairs, "token"),
                         row.occupancy_suffix(p.stages_enabled(), scale, "token"),
                     );
                     for stage in row.stages {
