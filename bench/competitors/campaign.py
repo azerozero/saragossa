@@ -218,10 +218,10 @@ def invalid(reason):
     return {"unsupported": str(reason), "preflight_error": True}
 
 
-def llama_config(w, eng, port, mode, *, bundled=False, alias="qwen38", draft_max=None):
+def llama_config(w, eng, port, mode, *, ctx=CTX, bundled=False, alias="qwen38", draft_max=None):
     template = w.get("vlm", w["mlx"]) / "chat_template.jinja"
     argv = [str(eng["llama"]["bin"]), "-m", str(w["gguf"]), "--host", "127.0.0.1",
-            "--port", port, "--alias", alias, "-np", "1", "-ngl", "all", "-fa", "on", "-c", str(CTX),
+            "--port", port, "--alias", alias, "-np", "1", "-ngl", "all", "-fa", "on", "-c", str(ctx),
             "-ctk", "f16", "-ctv", "f16", "--no-cache-prompt", "-cram", "0",
             "--no-context-shift", "--jinja", "--chat-template-file", str(template),
             "--reasoning", "off", "--reasoning-format", "none", "-b", "2048", "-ub", "512"]
@@ -256,7 +256,7 @@ def converted_draft(weights_sha256, draft):
     return bool(entry) and entry["sha256"] == SOURCES["qwen4_dflash_conversion"]["output_sha256"]
 
 
-def qwen4_llama_dflash(w, eng, port):
+def qwen4_llama_dflash(w, eng, port, ctx):
     from weights_report import gguf_tensors
 
     draft = w["gguf_dflash"]
@@ -273,15 +273,15 @@ def qwen4_llama_dflash(w, eng, port):
             raise ValueError(f"{draft}: expected a Qwen4-35B-A3B DFlash GGUF")
     except (OSError, ValueError, struct.error) as error:
         return invalid(error)
-    return llama_config(w, eng, port, "dflash", alias="qwen4")
+    return llama_config(w, eng, port, "dflash", alias="qwen4", ctx=ctx)
 
 
-def qwen4_llama(w, eng, port):
+def qwen4_llama(w, eng, port, ctx):
     """Inspect only the GGUF header and tensor directory. b13590 supports bundled MTP."""
     from qwen4_tokenizer import TEMPLATE
     from weights_report import gguf_tensors
 
-    dflash = qwen4_llama_dflash(w, eng, port)
+    dflash = qwen4_llama_dflash(w, eng, port, ctx)
     try:
         header, tensors = gguf_tensors(w["gguf"])
         metadata = header["metadata"]
@@ -296,13 +296,13 @@ def qwen4_llama(w, eng, port):
                   "tensor_types": dict(Counter(dtype for _, dtype, *_ in tensors)),
                   "embedded_chat_template_sha256": metadata.get("chat_template_sha256"),
                   "harness_chat_template_sha256": hashlib.sha256(TEMPLATE.encode()).hexdigest()}
-    rows = {"llama-ar": llama_config(w, eng, port, "ar", alias="qwen4")}
+    rows = {"llama-ar": llama_config(w, eng, port, "ar", alias="qwen4", ctx=ctx)}
     for key, depth in (("llama-mtp", None), ("llama-mtp-n1", 1)):
         if not bundled and not w["gguf_mtp"].is_file():
             rows[key] = invalid(f"no bundled MTP or separate head at {w['gguf_mtp']}")
         else:
             rows[key] = llama_config(w, eng, port, "mtp", bundled=bundled, alias="qwen4",
-                                     draft_max=depth)
+                                     draft_max=depth, ctx=ctx)
     rows["llama-dflash"] = dflash
     for spec in rows.values():
         if "unsupported" not in spec:
@@ -363,11 +363,11 @@ def qwen4_target(target):
     return text, bool(text.get("mtp_num_hidden_layers") and any(k.startswith("mtp.") for k in index))
 
 
-def qwen4_saragossa(target, draft, eng, port, prefix, has_mtp):
+def qwen4_saragossa(target, draft, eng, port, prefix, has_mtp, ctx):
     out = {}
     for mode in ("ar", "mtp", "dflash"):
         argv = [str(eng["saragossa"]["bin"]), "serve", "--port", port, "--model", f"qwen4={target}",
-                "--backend", "metal", "--engines", "1", "--max-tokens-cap", str(CTX), "--preload",
+                "--backend", "metal", "--engines", "1", "--max-tokens-cap", str(ctx), "--preload",
                 "--speculation", "off" if mode == "ar" else mode]
         files = [target]
         if mode == "dflash":
@@ -382,12 +382,12 @@ def qwen4_saragossa(target, draft, eng, port, prefix, has_mtp):
     return out
 
 
-def qwen4_configs(w, eng, port):
+def qwen4_configs(w, eng, port, ctx=CTX):
     target = w["mlx"]
     view = w.get("vlm", target)
     try:
         text, has_mtp = qwen4_target(target)
-        out = qwen4_saragossa(target, w["dflash"], eng, port, "sar", has_mtp)
+        out = qwen4_saragossa(target, w["dflash"], eng, port, "sar", has_mtp, ctx)
         mlx = {"mlx-vlm-ar": vlm_config(eng, port, view, "ar"),
                "mlx-mtp": vlm_config(eng, port, view, "mtp", view) if has_mtp else invalid("no bundled MTP head"),
                "mlx-dflash": qwen4_mlx_dflash(w, eng, port, text)}
@@ -399,14 +399,14 @@ def qwen4_configs(w, eng, port):
     try:
         conversion = u4_identity(w["u4"])
         _, has_mtp = qwen4_target(w["u4"])
-        u4 = qwen4_saragossa(w["u4"], w["dflash"], eng, port, "sar-u4", has_mtp)
+        u4 = qwen4_saragossa(w["u4"], w["dflash"], eng, port, "sar-u4", has_mtp, ctx)
     except (OSError, ValueError, TypeError, KeyError) as error:
         u4 = {key: invalid(error) for key in ("sar-u4-ar", "sar-u4-mtp", "sar-u4-dflash")}
     if conversion:
         for spec in u4.values():
             spec["convert_identity"] = conversion
     out.update(u4)
-    out.update(qwen4_llama(w, eng, port))
+    out.update(qwen4_llama(w, eng, port, ctx))
     out["mlx-ar"] = {"unsupported": "mlx-lm 0.32.2 has no qwen4_moe or qwen4_exp loader"}
     out.update(mlx)
     # Hash the shared shards once, retaining any separate drafter.
@@ -417,12 +417,12 @@ def qwen4_configs(w, eng, port):
     return out
 
 
-def configs(model, w, eng, port=PORT):
+def configs(model, w, eng, port=PORT, ctx=CTX):
     """Configurations of a model: id -> spec, or {"unsupported": reason}."""
     out = {}
     p = str(port)
     if model == QWEN4:
-        return qwen4_configs(w, eng, p)
+        return qwen4_configs(w, eng, p, ctx)
 
     def sar(mode, depth=2):
         env = dict(SAR_ENV, SARAGOSSA_RUST_MTP_DECODE="0" if mode == "ar" else "1")
@@ -444,15 +444,17 @@ def configs(model, w, eng, port=PORT):
 
     if w["gguf"]:
         for mode in ("ar", "mtp", "dflash"):
-            out[f"llama-{mode}"] = llama_config(w, eng, p, mode, draft_max=1 if mode == "mtp" else 3)
-        out["ollama-ar"] = {"engine": "ollama", "model_name": f"bench-{model}", "gguf": str(w["gguf"]),
+            out[f"llama-{mode}"] = llama_config(w, eng, p, mode, ctx=ctx, draft_max=1 if mode == "mtp" else 3)
+        # Ollama persists num_ctx in the model. Keep the existing 20k tag for short runs.
+        tag = f"bench-{model}" if ctx == 20480 else f"bench-{model}-{ctx}"
+        out["ollama-ar"] = {"engine": "ollama", "model_name": tag, "gguf": str(w["gguf"]),
                             "argv": [str(eng["ollama"]["bin"]), "serve"], "files": [w["gguf"]],
                             "env": {"OLLAMA_HOST": f"127.0.0.1:{port}",
                                     "OLLAMA_MODELS": str(eng["ollama"]["bin"].parents[1] / "models"),
                                     "HOME": str(eng["ollama"]["bin"].parents[1] / "home"),
                                     "OLLAMA_FLASH_ATTENTION": "1", "OLLAMA_KV_CACHE_TYPE": "f16",
                                     "OLLAMA_NUM_PARALLEL": "1", "OLLAMA_MAX_LOADED_MODELS": "1",
-                                    "OLLAMA_KEEP_ALIVE": "-1", "OLLAMA_CONTEXT_LENGTH": str(CTX),
+                                    "OLLAMA_KEEP_ALIVE": "-1", "OLLAMA_CONTEXT_LENGTH": str(ctx),
                                     "OLLAMA_NO_CLOUD": "1", "OLLAMA_NOPRUNE": "1",
                                     "OLLAMA_LOAD_TIMEOUT": "30m"}}
     else:
@@ -465,7 +467,7 @@ def configs(model, w, eng, port=PORT):
             ["--gpu-memory-fraction=0.85", "--cache-memory-fraction=0.3"]
         for mode in ("ar", "native"):
             argv = [str(eng["llmd"]["bin"]), f"--model={llmd_ckpt}", f"--listen=127.0.0.1:{port}",
-                    "--batch-size=1", f"--max-context-len={CTX}", "--model-name=qwen38", "--top-k=1",
+                    "--batch-size=1", f"--max-context-len={ctx}", "--model-name=qwen38", "--top-k=1",
                     "--token-batch-size=2048", "--prefill-chunk-size=2048", *frac]
             if mode == "native":
                 argv.append("--speculative-drafter-model=native")
@@ -487,7 +489,7 @@ def configs(model, w, eng, port=PORT):
                               '{"enable_thinking":false}', "--prefill-step-size", "2048"]}
 
     base = [str(eng["mistralrs"]["bin"]), "serve", "--port", p, "--host", "127.0.0.1", "--no-ui",
-            "--token-source", "none", "--max-seqs", "1", "--max-model-len", str(CTX),
+            "--token-source", "none", "--max-seqs", "1", "--max-model-len", str(ctx),
             "--prefix-cache-n", "0"]
     if w["bf16"]:
         quant = ["--quant", "4"] if model.endswith("4bit") else []
@@ -609,6 +611,21 @@ def content_with_nonce(prompt, value):
     return NONCE_LINE.format(nonce=value) + prompt["content"][len(placeholder):]
 
 
+def prompt_fingerprints(path, lengths):
+    """Recompute hashes from the text sent to the server, including for cached prompts."""
+    prompts = json.loads(path.read_text())
+    if set(prompts) != set(map(str, lengths)):
+        raise ValueError(f"{path}: prompt lengths differ from the plan, use a fresh run directory")
+    result = {}
+    for key, prompt in prompts.items():
+        digest = hashlib.sha256(prompt["content"].encode()).hexdigest()
+        n = prompt["prompt_tokens"]
+        if digest != prompt["sha256"] or type(n) is not int or not 0 < n <= int(key):
+            raise ValueError(f"{path}: invalid prompt fingerprint for {key}")
+        result[key] = {"prompt_tokens": n, "sha256": digest}
+    return result
+
+
 # --- Environment and freeze -------------------------------------------------
 
 def sh(*argv, timeout=30):
@@ -639,7 +656,9 @@ def binary_commit(binary, expected=None):
 
 
 def write_freeze(path, freeze):
-    path.write_text(json.dumps(sanitize(freeze, path.parent), indent=1))
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(sanitize(freeze, path.parent), indent=1))
+    tmp.replace(path)
 
 
 def read_freeze(path):
@@ -840,12 +859,13 @@ class Server:
 def prepare_ollama(spec, port, log):
     """Creates the Ollama model from the local GGUF (Modelfile, no download), once."""
     status, body = client.http_json("127.0.0.1", port, "GET", "/api/tags", timeout=30)
-    if status == 200 and any(m.get("name", "").startswith(spec["model_name"])
+    if status == 200 and any(m.get("name", "").split(":")[0] == spec["model_name"]
                              for m in (body or {}).get("models", [])):
         return True
     modelfile = pathlib.Path(spec["env"]["OLLAMA_MODELS"]).parent / f"Modelfile-{spec['model_name']}"
     modelfile.parent.mkdir(parents=True, exist_ok=True)
-    modelfile.write_text(f"FROM {spec['gguf']}\nPARAMETER num_ctx {CTX}\nPARAMETER num_gpu 999\n"
+    ctx = spec["env"]["OLLAMA_CONTEXT_LENGTH"]
+    modelfile.write_text(f"FROM {spec['gguf']}\nPARAMETER num_ctx {ctx}\nPARAMETER num_gpu 999\n"
                          "PARAMETER temperature 0\n")
     out = subprocess.run([spec["argv"][0], "create", spec["model_name"], "-f", str(modelfile)],
                          env={**os.environ, **spec["env"]}, capture_output=True, text=True,
@@ -929,7 +949,8 @@ def repeat_decision(entry, rows, threshold):
                 unavailable.append([length, metric])
                 continue
             low, high = sorted((a[metric], b[metric]))
-            if high > low * (1 + threshold / 100):
+            limit = low * (1 + threshold / 100)
+            if high > limit and not math.isclose(high, limit, rel_tol=1e-12):
                 triggers.append({"length": length, "metric": metric, "values": [a[metric], b[metric]]})
     return {"kind": "repeat_decision", "entry": entry["id"], "model": entry["model"],
             "config": entry["config"], "threshold_pct": threshold, "run": bool(triggers),
@@ -1072,6 +1093,136 @@ class Journal:
             os.fsync(handle.fileno())
 
 
+# --- Reuse of completed competitor entries ----------------------------------
+
+def row_weights(freeze, spec):
+    """Include every file under a checkpoint, but no unrelated engine's files."""
+    result = {}
+    for path in spec["files"]:
+        files = {f: meta for f, meta in freeze["weights_sha256"].items()
+                 if f == path or f.startswith(path + "/")}
+        if not files or any(not re.fullmatch("[0-9a-f]{64}", v["sha256"]) for v in files.values()):
+            raise ValueError(f"missing weight hashes for {path}")
+        result.update(files)
+    if not result:
+        raise ValueError("empty weight manifest")
+    return result
+
+
+def check_reuse_identity(old, new, model, config, dry_run):
+    spec = new["configs"][model][config]
+    previous = old["configs"][model][config]
+    engine = spec["engine"]
+    if previous != spec:
+        raise ValueError(f"{model}/{config}: launch settings or input paths differ")
+    a, b = old["engines"][engine], new["engines"][engine]
+    for key in ("bin", "sha256", "source", "settings_source", "version"):
+        if dry_run and key == "version" and b[key] == "not executed (dry-run)":
+            continue
+        if not a[key] or a[key] != b[key]:
+            raise ValueError(f"{model}/{config}: {engine} {key} differs")
+    if not re.fullmatch("[0-9a-f]{64}", a["sha256"]):
+        raise ValueError(f"{engine}: invalid binary hash")
+    if old["prompts"][model] != new["prompts"][model]:
+        raise ValueError(f"{model}: prompt hashes or token counts differ")
+    weights = row_weights(old, previous)
+    if not dry_run and weights != row_weights(new, spec):
+        raise ValueError(f"{model}/{config}: model, template or drafter hashes differ")
+
+
+def reuse_rows(old, entries, rows):
+    """Copy only successful final attempts, retaining their raw records and decisions."""
+    done = completed(rows)
+    selected = []
+    for entry in entries:
+        key, model, config = entry["id"], entry["model"], entry["config"]
+        if entry.get("conditional"):
+            decision = repeat_decision(entry, rows, old["protocol"]["repeat_threshold_pct"])
+            recorded = [r for r in rows if r["kind"] == "repeat_decision" and r["entry"] == key]
+            if not decision or len(recorded) != 1 or any(recorded[0].get(k) != v for k, v in decision.items()):
+                raise ValueError(f"{key}: inconsistent repeat decision")
+            selected.append(decision)
+            if not decision["run"]:
+                if key in done:
+                    raise ValueError(f"{key}: unexpected third repeat")
+                continue
+        if key not in done or done[key]["status"] != "ok":
+            raise ValueError(f"{key}: no successful final attempt")
+        attempt = done[key]["attempt"]
+        final = [r for r in rows if r.get("entry") == key and r.get("attempt") == attempt
+                 and r["kind"] in ("entry_start", "load", "warmup", "measure", "entry_done")]
+        kinds = ["entry_start", "load", "warmup"] + ["measure"] * len(entry["lengths"]) + ["entry_done"]
+        if [r["kind"] for r in final] != kinds or not final[1]["ready"] or final[2]["status"] != client.OK:
+            raise ValueError(f"{key}: incomplete entry or failed warmup")
+        engine = old["configs"][model][config]["engine"]
+        if any((r["model"], r["config"], r["rep"], r["engine"]) != (model, config, entry["rep"], engine)
+               for r in final):
+            raise ValueError(f"{key}: journal metadata differs from plan")
+        for length, row in zip(entry["lengths"], final[3:-1]):
+            expected = old["prompts"][model][str(length)]["prompt_tokens"]
+            check = integrity(row["record"], expected)
+            if row["prompt_len"] != length or not check["ok"] or row["integrity"] != check:
+                raise ValueError(f"{key}: invalid measurement at {length}")
+        selected.extend(final)
+    return selected
+
+
+def reuse_snapshot(run_dir, freeze, previous, configs=None, dry_run=False):
+    """Compare sanitized paths so run-local tokenizer views match across directories."""
+    if previous == run_dir:
+        raise ValueError("use a new run directory for --reuse")
+    source = (previous / "freeze.json").read_bytes()
+    old = json.loads(source)
+    if "reuse" in old:
+        verify_reuse(previous, old["reuse"])
+    new = sanitize(freeze, run_dir)
+    if dry_run:
+        new = map_strings(new, lambda s: s.replace("$RUN_DIR/qwen4-mlx-dryrun", "$RUN_DIR/qwen4-mlx"))
+    if old["protocol"] != new["protocol"]:
+        raise ValueError("protocol differs (lengths, repetitions, context, sampling or gates)")
+    for key in ("model", "cpu", "memsize", "macos", "kernel"):
+        if old["machine"][key] != new["machine"][key]:
+            raise ValueError(f"machine {key} differs")
+    prior = {(e["model"], e["config"]) for e in old["plan"]}
+    pairs = {(e["model"], e["config"]) for e in new["plan"]
+             if new["configs"][e["model"]][e["config"]]["engine"] != "saragossa"
+             and (e["config"] in configs if configs else (e["model"], e["config"]) in prior)}
+    if not pairs or not pairs <= prior or (configs and set(configs) != {c for _, c in pairs}):
+        raise ValueError("no matching competitor selection for --reuse")
+    for model in {m for m, _ in pairs}:
+        path = previous / "prompts" / f"{model}.json"
+        if prompt_fingerprints(path, old["protocol"]["lengths"]) != old["prompts"][model]:
+            raise ValueError(f"{model}: source prompts differ from their freeze")
+    for model, config in sorted(pairs):
+        check_reuse_identity(old, new, model, config, dry_run)
+
+    def selected(plan):
+        return {e["id"]: e for e in plan if (e["model"], e["config"]) in pairs}
+
+    entries = selected(new["plan"])
+    if selected(old["plan"]) != entries:
+        raise ValueError("entry IDs, repetitions or length order differ")
+    rows = [json.loads(line) for line in (previous / "journal.jsonl").read_text().splitlines()]
+    imported = reuse_rows(old, entries.values(), rows)
+    origin = hashlib.sha256(source).hexdigest()
+    data = b"".join((json.dumps({"reused_from": origin, **sanitize(r, previous)}) + "\n").encode()
+                    for r in imported)
+    freeze["reuse"] = {"freeze_sha256": origin, "candidates": list(entries),
+                       "entries": list(completed(imported)),
+                       "journal_bytes": len(data), "journal_sha256": hashlib.sha256(data).hexdigest(),
+                       "weights_verified": not dry_run}
+    return data
+
+
+def verify_reuse(run_dir, reuse):
+    """The imported prefix is immutable. A resume must never silently rerun a lost row."""
+    journal = Journal(run_dir).path
+    with journal.open("rb") as handle:
+        digest = hashlib.sha256(handle.read(reuse["journal_bytes"])).hexdigest()
+    if not reuse["weights_verified"] or digest != reuse["journal_sha256"]:
+        raise ValueError("reused journal prefix missing or modified")
+
+
 # --- Campaign ---------------------------------------------------------------
 
 def build_saragossa(src, lock_env, log):
@@ -1173,6 +1324,16 @@ def main_run(args):
         log("--cooldown requires 0 <= MIN_S <= MAX_S and a positive temperature")
         return 2
     freeze_path = run_dir / "freeze.json"
+    previous = pathlib.Path(args.reuse).resolve() if args.reuse else None
+    if args.reuse_configs and not previous:
+        log("--reuse-configs requires --reuse")
+        return 2
+    if previous == run_dir:
+        log("--reuse requires a different run directory")
+        return 2
+    if previous and not (previous / "freeze.json").is_file():
+        log(f"reuse refused: missing freeze.json in {previous}")
+        return 2
     if args.saragossa_bin is not None:
         sar_bin = pathlib.Path(args.saragossa_bin).resolve()
         if not sar_bin.is_file() or not os.access(sar_bin, os.X_OK):
@@ -1193,6 +1354,23 @@ def main_run(args):
     resume = freeze_path.exists() and not args.dry_run
     if resume:
         freeze = read_freeze(freeze_path)
+        try:
+            if previous and sha256_file(previous / "freeze.json") != freeze.get("reuse", {}).get("freeze_sha256"):
+                raise ValueError("--reuse source differs from the freeze")
+            if previous:
+                protocol = freeze["protocol"]
+                if (list(lengths) != protocol["lengths"] or args.reps != protocol["reps"]
+                        or list(args.cooldown) != protocol["cooldown"] or args.interleave != protocol["interleave"]):
+                    raise ValueError("--reuse protocol differs from the freeze")
+                if args.reuse_configs:
+                    imported = set(freeze["reuse"]["entries"])
+                    if set(args.reuse_configs) != {e["config"] for e in freeze["plan"] if e["id"] in imported}:
+                        raise ValueError("--reuse-configs differs from the freeze")
+            if "reuse" in freeze:
+                verify_reuse(run_dir, freeze["reuse"])
+        except (OSError, ValueError) as error:
+            log(f"resume refused: {error}")
+            return 2
         sar = freeze["engines"]["saragossa"]
         if (bool(args.saragossa_bin) != sar.get("supplied", sar["source"] == "supplied with --saragossa-bin")
                 or str(sar_bin) != sar["bin"] or (args.saragossa_bin and commit != sar["commit"])):
@@ -1205,7 +1383,8 @@ def main_run(args):
             eng["saragossa"]["source"] = "supplied with --saragossa-bin"
         if QWEN4 in models:
             inv[QWEN4]["vlm"] = run_dir / ("qwen4-mlx-dryrun" if args.dry_run else "qwen4-mlx")
-        cfgs = {m: configs(m, inv[m], eng) for m in models}
+        ctx = 20480 if max(lengths) <= 16384 else CTX  # keep existing short runs comparable
+        cfgs = {m: configs(m, inv[m], eng, ctx=ctx) for m in models}
         if args.configs:     # the order of --configs sets the round-robin order
             unknown = set(args.configs).difference(*cfgs.values())
             if unknown:
@@ -1255,8 +1434,11 @@ def main_run(args):
                 subprocess.run([str(venv), "-I", "-B", str(HERE / "campaign.py"), "_prompts",
                                 str(tokenizer), str(args.prompt_source), str(target),
                                 *map(str, lengths)], check=True, env=env)
-            prompt_meta[m] = {k: {"prompt_tokens": v["prompt_tokens"], "sha256": v["sha256"]}
-                              for k, v in json.loads(target.read_text()).items()}
+            try:
+                prompt_meta[m] = prompt_fingerprints(target, lengths)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                log(f"invalid prompts: {error}")
+                return 2
         plan = build_plan(models, cfgs, args.reps, lengths, args.interleave)
         freeze = {"created": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "repo_commit": sh(
                       "git", "-C", REPO, "rev-parse", "HEAD"),
@@ -1266,8 +1448,8 @@ def main_run(args):
                       "files": [str(f) for f in s.get("files", [])]} if "unsupported" not in s
                       else s for c, s in cfgs[m].items()} for m in models},
                   "prompts": prompt_meta, "prompt_source": str(args.prompt_source),
-                  "protocol": {"lengths": lengths, "reps": args.reps, "max_tokens": MAX_TOKENS,
-                               "warmup_tokens": WARMUP_TOKENS, "ctx": CTX, "port": PORT,
+                  "protocol": {"lengths": list(lengths), "reps": args.reps, "max_tokens": MAX_TOKENS,
+                               "warmup_tokens": WARMUP_TOKENS, "ctx": ctx, "port": PORT,
                                "load_max": LOAD_MAX, "cpu_max_pct": CPU_MAX,
                                "cooldown": list(args.cooldown), "interleave": args.interleave,
                                "sampling": "greedy, temperature 0, top_p 1"},
@@ -1294,9 +1476,31 @@ def main_run(args):
         if u4_conversion:
             versions["saragossa"]["qwen4_u4_conversion"] = u4_conversion
         freeze["engines"] = versions
-        base = [e for e in plan if not e.get("conditional")]
+        if not args.dry_run:
+            all_files = {f for m in models for s in cfgs[m].values() if "unsupported" not in s
+                         for f in s["files"]}
+            log(f"SHA-256 of weights ({len(all_files)} paths)")
+            freeze["weights_sha256"] = hash_weights(all_files, run_dir / ".sha-cache.json")
+            q4_file = str(inv[QWEN4]["gguf"])
+            if (q4_file in freeze["weights_sha256"] and
+                    freeze["weights_sha256"][q4_file]["sha256"] != SOURCES["qwen4_gguf"]["lfs_sha256"]):
+                raise SystemExit("Qwen4 GGUF differs from the pinned Hugging Face revision")
+            if not converted_draft(freeze["weights_sha256"], inv[QWEN4]["gguf_dflash"]):
+                versions["llama"].pop("qwen4_dflash_conversion", None)
+        snapshot = None
+        if previous and not status:
+            try:
+                snapshot = reuse_snapshot(run_dir, freeze, previous, args.reuse_configs, args.dry_run)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                log(f"reuse refused: {error}")
+                return 2
+            log(f"reuse: {len(freeze['reuse']['entries'])} completed entries"
+                + (" (weight verification pending real run)" if args.dry_run else ""))
+        reused = set(freeze.get("reuse", {}).get("candidates", []))
+        pending = [e for e in plan if e["id"] not in reused]
+        base = [e for e in pending if not e.get("conditional")]
         freeze["estimate_min"] = estimate(base, freeze)
-        freeze["estimate_all_repeats_min"] = estimate(plan, freeze)
+        freeze["estimate_all_repeats_min"] = estimate(pending, freeze)
         if args.dry_run:
             for name, v in versions.items():
                 state = "ok" if v["sha256"] else (
@@ -1310,25 +1514,22 @@ def main_run(args):
                     log(f"{m:13} {c:16} {detail}")
             log(f"port {PORT} free: {port_free(PORT)}; gpulock: "
                 f"{(REPO / 'tools/gpulock.py').exists()} ; macmon: {bool(sh('which', 'macmon'))}")
-            log(f"plan: {len(base)} entries + {len(plan) - len(base)} conditional, "
+            log(f"plan: {len(base)} entries + {len(pending) - len(base)} conditional, "
                 f"{len(base) * len(lengths)} base measurements, "
                 f"estimated duration ~{freeze['estimate_min'] // 60} h {freeze['estimate_min'] % 60:02d} min")
             write_freeze(run_dir / "freeze-dryrun.json", freeze)
             return status
-        all_files = {f for m in models for s in cfgs[m].values() if "unsupported" not in s
-                     for f in s["files"]}
-        log(f"SHA-256 of weights ({len(all_files)} paths)")
-        freeze["weights_sha256"] = hash_weights(all_files, run_dir / ".sha-cache.json")
-        q4_file = str(inv[QWEN4]["gguf"])
-        if (q4_file in freeze["weights_sha256"] and
-                freeze["weights_sha256"][q4_file]["sha256"] != SOURCES["qwen4_gguf"]["lfs_sha256"]):
-            raise SystemExit("Qwen4 GGUF differs from the pinned Hugging Face revision")
-        # A supplied or re-converted draft stands on its own: keep the
-        # conversion record only for the exact file it produced.
-        if not converted_draft(freeze["weights_sha256"], inv[QWEN4]["gguf_dflash"]):
-            versions["llama"].pop("qwen4_dflash_conversion", None)
+        journal_path = Journal(run_dir).path
+        if journal_path.exists():
+            if snapshot is None or journal_path.read_bytes() != snapshot:
+                log("journal without a matching freeze, use a fresh run directory")
+                return 2
+        elif snapshot is not None:
+            tmp = run_dir / ".reuse.tmp"
+            tmp.write_bytes(snapshot)
+            tmp.replace(journal_path)
         write_freeze(freeze_path, freeze)
-        log(f"freeze written: {len(base)} entries + {len(plan) - len(base)} conditional, "
+        log(f"freeze written: {len(base)} entries + {len(pending) - len(base)} conditional, "
             f"~{freeze['estimate_min']} min before optional repeats")
 
     # A single GPU lock for the whole queue: released between two entries, it let
@@ -1381,9 +1582,11 @@ def verify_freeze(run_dir, freeze, log):
             drift.append(f"weights {f}")
     for m, ref in freeze["prompts"].items():
         path = run_dir / "prompts" / f"{m}.json"
-        cur = {k: v["sha256"] for k, v in json.loads(path.read_text()).items()} \
-            if path.exists() else {}
-        if cur != {k: v["sha256"] for k, v in ref.items()}:
+        try:
+            cur = prompt_fingerprints(path, freeze["protocol"]["lengths"])
+        except (OSError, ValueError, TypeError, KeyError):
+            cur = None
+        if cur != ref:
             drift.append(f"prompts {m}")
     for name, e in freeze["engines"].items():
         if (name != "saragossa" or e.get("supplied") or e.get("built")) and e["sha256"] and (
@@ -1466,6 +1669,7 @@ def loop(args, run_dir, freeze, journal, child, log):
     measures = [r for r in rows if r["kind"] == "measure"
                 and final_attempt.get(r["entry"]) == r["attempt"]]
     summary = {"entries": len(scheduled),
+               "entries_reused": len(freeze.get("reuse", {}).get("entries", [])),
                "adaptive_thirds": sum(bool(e.get("conditional")) for e in scheduled),
                "entries_by_status": {s: sum(1 for r in done.values() if r["status"] == s)
                                      for s in sorted({r["status"] for r in done.values()})},
@@ -1597,6 +1801,7 @@ def _check_qwen4(root, eng):
     assert w["dflash"] in rows["mlx-dflash"]["files"]
     assert "draft-dflash" in rows["llama-dflash"]["argv"]
     assert str(w["gguf_dflash"]) in rows["llama-dflash"]["argv"]
+    _check_reuse(root, w)
     w["gguf"].write_bytes(w["gguf"].read_bytes()[:-1])
     rows = configs(QWEN4, w, eng)
     for key in ("llama-ar", "llama-mtp", "llama-mtp-n1", "llama-dflash"):
@@ -1676,11 +1881,14 @@ def _check_preflight(root):
     venv.parent.mkdir(parents=True)
     venv.symlink_to(sys.executable)
     (root / "prompts").mkdir()
-    (root / "prompts" / f"{model}.json").write_text("{}")
+    (root / "prompts" / f"{model}.json").write_text(json.dumps({
+        str(n): {"content": "x", "prompt_tokens": n, "sha256": hashlib.sha256(b"x").hexdigest()}
+        for n in LENGTHS}))
     binary = root / "saragossa"
     args = argparse.Namespace(run_dir=root, engines_dir=root, models=[model], lengths=LENGTHS,
                               saragossa_bin=binary, saragossa_commit=None, dry_run=False,
                               configs=["sar-ar", "sar-dflash"], interleave=True, reps=1,
+                              reuse=None, reuse_configs=None,
                               prompt_source=root, cooldown=(90, 600, 50))
     with patch(__name__ + ".model_roots", return_value=(root, root)), \
             patch(__name__ + ".machine", return_value={}), patch(__name__ + ".sh"), \
@@ -1702,6 +1910,123 @@ def _sample(entry, length, attempt=0):
     return {"kind": "measure", "entry": entry["id"], "attempt": attempt, "prompt_len": length,
             "model": entry["model"], "config": entry["config"], "rep": entry["rep"],
             "engine": "llama", "record": record, "integrity": integrity(record, length)}
+
+
+def _check_reuse(root, weights):
+    """Freeze two synthetic campaigns and intercept both before the lock."""
+    from copy import deepcopy
+    from unittest.mock import patch
+    from qwen4_tokenizer import TEMPLATE
+
+    old, new = root / "old", root / "new"
+    eng = engines(root, root / "saragossa")
+    for engine in ("llama", "mlx"):
+        binary = eng[engine]["bin"]
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.touch(mode=0o700)
+    for name in ("tiktoken.model", "tokenizer_config.json"):
+        (weights["mlx"] / name).touch()
+    prompts = {"512": {"content": "x", "prompt_tokens": 512, "sha256": hashlib.sha256(b"x").hexdigest()}}
+    for path in (old, new):
+        (path / "prompts").mkdir(parents=True)
+        (path / "prompts" / f"{QWEN4}.json").write_text(json.dumps(prompts))
+        for folder in ("qwen4-mlx", "qwen4-mlx-dryrun"):
+            (path / folder).mkdir()
+            (path / folder / "tokenizer.json").touch()
+            (path / folder / "chat_template.jinja").write_text(TEMPLATE)
+    machine_info = dict.fromkeys(("model", "cpu", "memsize", "macos", "kernel"), "test")
+
+    def freeze_run(path, *extra):
+        args = parse_args(["run", str(path), "--models", QWEN4, "--engines-dir", str(root),
+                           "--saragossa-src", str(root / "src"),
+                           "--gpu-lock", str(root / "lock"), "--lengths", "512",
+                           "--configs", "llama-ar", *extra])
+        try:
+            return main_run(args)
+        except SystemExit as error:
+            assert error.code == "before lock", error.code
+            return read_freeze(path / "freeze.json")
+
+    with patch(__name__ + ".model_roots", return_value=(root, root)), \
+            patch(__name__ + ".machine", return_value=machine_info), patch(__name__ + ".sh", return_value="test"), \
+            patch(__name__ + ".engine_version", return_value="test"), patch(__name__ + ".port_free"), \
+            patch.dict(SOURCES["qwen4_gguf"], lfs_sha256=sha256_file(weights["gguf"])), \
+            patch("os.execve", side_effect=SystemExit("before lock")), patch("subprocess.run"), \
+            patch("subprocess.Popen", side_effect=AssertionError("unexpected process")), patch("builtins.print"):
+        first = freeze_run(old)
+        assert first["protocol"]["ctx"] == 20480
+        journal = Journal(old)
+        for entry in first["plan"]:
+            if entry.get("conditional"):
+                journal.write(repeat_decision(entry, journal.rows(), 3))
+                continue
+            meta = {"entry": entry["id"], "attempt": 1, "model": QWEN4, "config": "llama-ar",
+                    "rep": entry["rep"], "engine": "llama"}
+            journal.write(_sample(entry, 512, 0))  # abandoned attempt
+            journal.write({**meta, "kind": "entry_start"})
+            journal.write({**meta, "kind": "load", "ready": True})
+            journal.write({**meta, "kind": "warmup", "status": client.OK})
+            journal.write(_sample(entry, 512, 1))
+            journal.write({**meta, "kind": "entry_done", "status": "ok"})
+        options = ("sar-u4-ar", "--reuse", str(old), "--reuse-configs", "llama-ar")
+        with patch(__name__ + ".hash_weights", side_effect=AssertionError("dry-run hashed weights")):
+            assert freeze_run(new, *options, "--dry-run") == 0
+            assert not Journal(new).path.exists()
+        merged = freeze_run(new, *options)
+        assert freeze_run(new, *options) == merged
+        assert freeze_run(new, *options, "--reps", "3") == 2
+        assert merged["engines"]["saragossa"]["qwen4_u4_conversion"] == u4_identity(weights["u4"])
+        assert str(weights["u4"] / "convert_manifest.json") in merged["weights_sha256"]
+        assert len(merged["reuse"]["entries"]) == 2
+        copied = Journal(new).rows()
+        assert len(copied) == 11 and all(r.get("attempt", 1) == 1 for r in copied)
+        assert all(r["reused_from"] == sha256_file(old / "freeze.json") for r in copied)
+        assert all(r["config"] == "llama-ar" for r in copied)
+
+        def finish_sar(command):
+            entry = next(e for e in merged["plan"] if e["id"] == command[-1])
+            assert entry["config"] == "sar-u4-ar" and entry["rep"] < 2
+            Journal(new).write({**_sample(entry, 512), "engine": "saragossa"})
+            Journal(new).write({"kind": "entry_done", "entry": entry["id"], "attempt": 0, "status": "ok"})
+
+        with patch(__name__ + ".ensure_saragossa"), patch(__name__ + ".cooldown", return_value={}), \
+                patch("subprocess.Popen") as launch:
+            launch.return_value.wait.side_effect = lambda: finish_sar(launch.call_args.args[0])
+            assert loop(None, new, merged, Journal(new), {}, lambda _: None) == 0
+            assert launch.call_count == 2
+        summary = json.loads((new / "summary.json").read_text())
+        assert summary["entries_reused"] == 2 and summary["measures_ok"] == 4
+        verify_reuse(new, merged["reuse"])
+        Journal(new).path.write_text("")
+        assert freeze_run(new, *options) == 2  # lost prefix, never rerun imported rows
+
+    def rejected(candidate):
+        try:
+            reuse_snapshot(new, candidate, old)
+        except ValueError:
+            return
+        raise AssertionError("incompatible reuse accepted")
+
+    for keys, value in (
+            (("engines", "llama", "sha256"), "e" * 64),
+            (("weights_sha256", str(weights["gguf"]), "sha256"), "b" * 64),
+            (("weights_sha256", str(new / "qwen4-mlx/chat_template.jinja"), "sha256"), "c" * 64),
+            (("prompts", QWEN4, "512", "sha256"), "d" * 64),
+            (("protocol", "lengths"), [4096]), (("protocol", "reps"), 2),
+            (("configs", QWEN4, "llama-ar", "env"), {"OTHER": "1"}),
+            (("configs", QWEN4, "llama-ar", "argv"), ["changed"])):
+        candidate = deepcopy(merged)
+        part = candidate
+        for key in keys[:-1]:
+            part = part[key]
+        part[keys[-1]] = value
+        rejected(candidate)
+    path = old / "prompts" / f"{QWEN4}.json"
+    path.write_text(json.dumps({"512": {**prompts["512"], "content": "y"}}))
+    rejected(merged)
+    path.write_text(json.dumps(prompts))
+    journal.path.write_text("\n".join(json.dumps(r) for r in journal.rows() if r["kind"] != "measure"))
+    rejected(merged)
 
 
 def _check_repetitions(root):
@@ -1784,6 +2109,10 @@ def _self_check():
     assert plan[2]["lengths"] == [4096, 16384, 32768, 512]
     assert EXTENDED_LENGTHS == (512, 1024, 4096, 8192, 16384, 32768)
     assert CTX > max(EXTENDED_LENGTHS) + MAX_TOKENS
+    defaults = parse_args(["run", "out"])
+    assert defaults.lengths == LENGTHS and defaults.reps is None and defaults.cooldown == [0, 300, 50]
+    extended = parse_args(["run", "out", "--extended-lengths", "--reps", "4"])
+    assert extended.lengths == EXTENDED_LENGTHS and extended.reps == 4
     assert len(nonce("x")) == 16 and nonce("x") == nonce("x") != nonce("y")
     prompt = {"content": NONCE_LINE.format(nonce="0" * 16) + "body"}
     assert content_with_nonce(prompt, "1" * 16) == "Request id: 1111111111111111\n\nbody"
@@ -1825,6 +2154,9 @@ def _self_check():
     assert "unsupported" in c35["llama-ar"] and "unsupported" in c35["llmd-ar"]
     assert c35["sar-mtp"]["env"]["SARAGOSSA_RUST_MTP_SIDECAR"].endswith("mtp.safetensors")
     c4 = configs("27b-4bit", inv["27b-4bit"], eng)
+    short = configs("27b-4bit", inv["27b-4bit"], eng, ctx=20480)
+    assert c4["ollama-ar"]["model_name"] != short["ollama-ar"]["model_name"]
+    assert str(CTX) in c4["llama-ar"]["argv"] and "20480" in short["llama-ar"]["argv"]
     assert "--quant" in c4["mistralrs-ar"]["argv"]
     assert "--quant" not in configs("27b-bf16", inv["27b-bf16"], eng)["mistralrs-ar"]["argv"]
     assert c4["sar-ar"]["env"]["SARAGOSSA_RUST_MTP_DECODE"] == "0"
@@ -1836,25 +2168,14 @@ def _self_check():
     assert not converted_draft({}, pathlib.Path("/d"))
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] in ([], ["--self-test"]):
-        _self_check()
-        print("campaign: self-test ok")
-        sys.exit(0)
-    if sys.argv[1] == "_entry":
-        sys.exit(run_entry(pathlib.Path(sys.argv[2]), sys.argv[3]))
-    if sys.argv[1] == "_prompts":
-        build_prompts(sys.argv[2], sys.argv[3], sys.argv[4], [int(x) for x in sys.argv[5:]])
-        sys.exit(0)
-    if sys.argv[1] == "_qwen4_view":
-        from qwen4_tokenizer import prepare
-        prepare(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
-        sys.exit(0)
+def parse_args(argv):
     scratch = os.environ.get("BENCH_SCRATCH", str(pathlib.Path.home() / ".cache/saragossa"))
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("command", choices=["run"])
     parser.add_argument("run_dir")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--reuse", metavar="RUN_DIR", help="import matching competitor results into a fresh run")
+    parser.add_argument("--reuse-configs", nargs="+", help="restrict --reuse to these competitor configurations")
     parser.add_argument("--reps", type=int, help="fixed repetitions (default: two, third if spread exceeds 3%%)")
     lengths = parser.add_mutually_exclusive_group()
     lengths.add_argument("--lengths", type=int, nargs="+", default=LENGTHS)
@@ -1879,4 +2200,21 @@ if __name__ == "__main__":
     parser.add_argument("--busy-flag", default=f"{scratch}/bench-en-cours",
                         help="present during the campaign: other agents do not build")
     parser.add_argument("--build-lock", default=os.environ.get("BUILD_LOCK", f"{scratch}/build.lock"))
-    sys.exit(main_run(parser.parse_args()))
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] in ([], ["--self-test"]):
+        _self_check()
+        print("campaign: self-test ok")
+        sys.exit(0)
+    if sys.argv[1] == "_entry":
+        sys.exit(run_entry(pathlib.Path(sys.argv[2]), sys.argv[3]))
+    if sys.argv[1] == "_prompts":
+        build_prompts(sys.argv[2], sys.argv[3], sys.argv[4], [int(x) for x in sys.argv[5:]])
+        sys.exit(0)
+    if sys.argv[1] == "_qwen4_view":
+        from qwen4_tokenizer import prepare
+        prepare(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]))
+        sys.exit(0)
+    sys.exit(main_run(parse_args(sys.argv[1:])))

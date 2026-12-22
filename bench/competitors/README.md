@@ -198,9 +198,11 @@ argument; the launchers are checked on copies with dummy executables.
 
 ## Autonomous campaign (one command, one night)
 
-`campaign.py` chains a whole publication campaign on its own and writes only
-raw data. It uses the Python standard library except for tokenization, which
-runs offline in the mlx-lm venv. The standalone campaign needs no `local.env`.
+`campaign.py` runs the publication campaign and records raw measurements
+and scheduling decisions. Run `python3 -I bench/competitors/campaign.py --self-test`
+to check the harness with synthetic inputs. The campaign uses the Python
+standard library except for tokenization, which runs offline in the mlx-lm
+venv. The standalone campaign needs no `local.env`.
 Set these environment variables for a shared installation. The defaults
 below are relative to the checkout containing the script.
 
@@ -232,6 +234,7 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   engine, binaries, hardware, macOS. `--extended-lengths` adds 1024 and 8192.
   Use `--lengths` for a custom list and `--models` or `--configs` for a subset.
   The 36,864-token context leaves space for 256 output tokens at 32k.
+  Lists with a maximum of 16,384 or less keep the previous 20,480-token context.
 - **Repetitions** default to two per configuration. A third runs at all lengths
   only if the larger of two valid measurements exceeds the smaller by more
   than 3% for prefill tok/s, decode tok/s or TTFT at any length. The journal's
@@ -329,6 +332,29 @@ remaining supported rows, use a fresh directory and select them explicitly.
 run_campaign .tmp/dec-qwen4-subset qwen4-35b-a3b --dry-run \
   --configs sar-ar sar-mtp sar-dflash llama-ar llama-mtp mlx-vlm-ar mlx-mtp
 ```
+
+To rerun saragossa and keep the previous llama.cpp measurements, include
+both in the new selection. Point `--reuse` at a local run with its original
+prompts, `freeze.json` and `journal.jsonl`. Use a fresh output directory.
+
+```sh
+run_campaign .tmp/qwen4-refresh qwen4-35b-a3b --dry-run \
+  --reuse .tmp/dec-qwen4-subset --reuse-configs llama-ar llama-mtp \
+  --configs llama-ar llama-mtp sar-ar sar-mtp sar-dflash sar-u4-ar sar-u4-mtp sar-u4-dflash
+```
+
+By default `--reuse` takes the selected competitor configurations shared
+with the previous run. `--reuse-configs` limits the import to named rows.
+Saragossa and new rows run locally. A mismatch in hardware, OS, protocol,
+prompts, launch settings, engine binary or model files stops the import.
+The dry run defers weight hashes and server version probes to the real run.
+To match an older plan, pass its exact `--lengths`, `--reps`, `--cooldown`
+and interleaving settings. Adding 32k requires fresh 32k measurements.
+
+Only successful final attempts with a complete set of valid measurements
+are copied. The new journal marks them with the source freeze SHA-256 in
+`reused_from`. Resume checks the imported journal prefix against the new
+freeze. `summary.json` counts imported entries in `entries_reused`.
 
 For a 27B installation limited to saragossa, llama.cpp and mlx-lm, make the
 smaller comparison explicit with `--configs sar-ar sar-mtp sar-dflash
