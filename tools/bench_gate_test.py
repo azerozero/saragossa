@@ -193,13 +193,19 @@ class Admission(unittest.TestCase):
         self.sleep.assert_any_call(45)
         self.assertEqual(self.sample.call_count, 4)
 
-    def test_cooldown_exhaustion_emits_a_retryable_reason(self):
+    def test_start_cooldown_veto_identifies_the_slot_before_ready(self):
         self.sample.return_value = dict(self.good, gpu_temp_c=51)
-        with patch.object(gate.time, "monotonic", side_effect=[0, 0, 295, 300]), \
-                redirect_stdout(io.StringIO()) as log:
-            with self.assertRaisesRegex(SystemExit, "cooldown timeout"):
-                gate.admit("start")
-        self.assertIn('XTASK_VETO {"phase": "start", "reason": "cooldown timeout"', log.getvalue())
+        for i in range(4):
+            slot = dict(block=2, slot=i, arm="ABBA"[i], warm=True)
+            with self.subTest(slot=i), patch.dict(os.environ, XTASK_SLOT=json.dumps(slot)), \
+                    patch.object(gate.time, "monotonic", side_effect=[0, 0, 295, 300]), \
+                    redirect_stdout(io.StringIO()) as log:
+                with self.assertRaisesRegex(SystemExit, "cooldown timeout"):
+                    gate.slot()
+                self.assertNotIn("XTASK_READY", log.getvalue())
+                vetoes = [json.loads(line.split(" ", 1)[1]) for line in log.getvalue().splitlines()
+                          if line.startswith("XTASK_VETO ")]
+                self.assertEqual(vetoes, [dict(phase="start", reason="cooldown timeout", slot=slot)])
 
     def test_timeout_and_pause(self):
         self.sample.return_value = self.good

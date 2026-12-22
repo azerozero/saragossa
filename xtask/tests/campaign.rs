@@ -376,6 +376,35 @@ fn resume(dir: &Path) -> std::process::Output {
 }
 
 #[test]
+fn later_start_vetoes_replay_the_block_and_exhaust_its_budget() {
+    let temp = fixture();
+    let dir = temp.path();
+    for slot in 1..=3 {
+        fs::write(dir.join(format!("cooldown-{slot}")), "").unwrap();
+    }
+    let out = cli(dir, "abba", "qwen4_warm_prefill_ttft")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(read(dir, "run/failure.json").contains("retry limit"));
+    let partial = report(dir, "partial");
+    assert_eq!(partial["valid_jobs"], 0);
+    assert_eq!(partial["retry_counts"]["1"], 2);
+    for i in 0..3 {
+        let veto = &partial["exclusions"][i];
+        assert_eq!(veto["phase"], "start");
+        assert_eq!(veto["slot"]["slot"], i + 1);
+    }
+    assert_eq!(
+        read(dir, "slots"),
+        "1 0\n1 1\n1 0\n1 1\n1 2\n1 0\n1 1\n1 2\n1 3\n"
+    );
+    assert!(!resume(dir).status.success());
+    assert!(read(dir, "run/failure.json").contains("retry limit"));
+    assert_eq!(read(dir, "tickets").lines().count(), 3);
+}
+
+#[test]
 fn repaired_admission_resumes_without_spending_measurement_retries() {
     let temp = fixture();
     let dir = temp.path();

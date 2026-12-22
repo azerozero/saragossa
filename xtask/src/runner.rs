@@ -462,7 +462,7 @@ pub struct Exclusion {
 
 impl Exclusion {
     pub fn is_admission(&self) -> bool {
-        matches!(self.phase.as_str(), "rest" | "start")
+        self.phase == "rest" || (self.phase == "start" && self.slot.is_some_and(|s| s.slot == 0))
     }
 }
 

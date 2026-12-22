@@ -36,17 +36,23 @@ if "XTASK_PLAN" in env:
         print('XTASK_VETO {"phase":"start","reason":"sensor_error",'
               '"slot":{"block":1,"slot":0,"arm":"A","warm":true}}')
         sys.exit(101)
+    order = "BAAB" if plan["reverse"] else "ABBA"
+    single = plan["single"]
     with open("slots", "a") as calls:
-        print(plan["block"], plan["single"], file=calls)
-    if Path("busy-once").exists() and plan["single"] == 2:
+        print(plan["block"], single, file=calls)
+    cooldown = Path(f"cooldown-{single}")
+    if single is not None and cooldown.exists():
+        cooldown.unlink()
+        pos = dict(block=plan["block"], slot=single, arm=order[single], warm=True)
+        print("XTASK_VETO", json.dumps(dict(phase="start", reason="cooldown timeout", slot=pos)))
+        sys.exit(101)
+    if Path("busy-once").exists() and single == 2:
         Path("busy-once").unlink()
         print('XTASK_SENSOR {"phase":"end","peak_competitor_cpu":90}')
         print('XTASK_VETO {"phase":"end","reason":"competitor exceeded 50% CPU",'
               '"slot":{"block":1,"slot":2,"arm":"A","warm":false}}')
         sys.exit(101)
     ids = list(map(int, Path(env["SARAGOSSA_QWEN4_DIAG_IDS"]).read_text().split(",")))
-    order = "BAAB" if plan["reverse"] else "ABBA"
-    single = plan["single"]
     slots = [(0, "A", True), (1, "B", True)] if single is None else []
     for i, arm in enumerate(order):
         if single is not None:
