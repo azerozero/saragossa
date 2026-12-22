@@ -1,7 +1,9 @@
 //! Diagnostics for the Qwen4 FAST prefill experiments. Both arms share
 //! one warm AR engine. Never include a trace or GPU counters in TTFT.
 
+use super::abba::{run, Observation};
 use super::{diag_ids, prefill_diag_session, DiagResult};
+use crate::test_support::abba::Arm;
 use crate::{metal_backend, runtime_flags, Result};
 use std::time::Instant;
 
@@ -31,94 +33,84 @@ fn qwen4_dn_abba() -> DiagResult {
     let mut session = prefill_diag_session(&dir, ids.len())?;
     let layers = session.deltanet_and_moe().linear.len();
     assert!(layers > 0 && rows >= 3);
-    let mut totals = [0.0; 2];
-    let mut first = [None; 2];
     println!(
         "DN n={} rows={rows} layers={layers} B [scan, prework]={candidate:?}",
         ids.len()
     );
     // Warm both routes and count their actual dispatches before the timed ABBA.
-    for (i, arm) in [0, 1, 0, 1, 1, 0].into_iter().enumerate() {
-        let flags = if arm == 0 { [false; 2] } else { candidate };
-        assert_eq!(session.profiler_mut().is_some(), profiled);
-        if let Some(p) = session.profiler_mut() {
-            p.clear();
-        }
-        let (token, elapsed) = runtime_flags::with_dn_baseline(arm == 0, || -> Result<_> {
-            let start = Instant::now();
-            session.begin_prompt(false)?;
-            if i < 2 {
-                let paths = metal_backend::capture_dispatch_paths(|| {
-                    session.prefill_with_rows(prefix, rows)
-                })?;
-                for (name, enabled, minimum) in [
-                    ("dn_pipelined ", flags[0], 2),
-                    ("dn_prework ", flags[1], 3),
-                    ("dn_norm_gate ", flags[1], 3),
-                ] {
-                    let actual = paths.iter().filter(|path| path.starts_with(name)).count();
-                    let chunks = prefix.chunks(rows).filter(|c| c.len() >= minimum).count();
-                    assert_eq!(actual, if enabled { layers * chunks } else { 0 }, "{name}");
+    run(
+        &ids,
+        if profiled { "dn-profile" } else { "ar-dn" },
+        1,
+        false,
+        |slot| {
+            let arm = usize::from(slot.arm == Arm::B);
+            let mut counts = serde_json::Map::new();
+            let flags = if arm == 0 { [false; 2] } else { candidate };
+            assert_eq!(session.profiler_mut().is_some(), profiled);
+            if let Some(p) = session.profiler_mut() {
+                p.clear();
+            }
+            let (token, elapsed) = runtime_flags::with_dn_baseline(arm == 0, || -> Result<_> {
+                let start = Instant::now();
+                session.begin_prompt(false)?;
+                if slot.warm {
+                    let paths = metal_backend::capture_dispatch_paths(|| {
+                        session.prefill_with_rows(prefix, rows)
+                    })?;
+                    for (name, enabled, minimum) in [
+                        ("dn_pipelined ", flags[0], 2),
+                        ("dn_prework ", flags[1], 3),
+                        ("dn_norm_gate ", flags[1], 3),
+                    ] {
+                        let actual = paths.iter().filter(|path| path.starts_with(name)).count();
+                        let chunks = prefix.chunks(rows).filter(|c| c.len() >= minimum).count();
+                        counts.insert(name.trim().into(), actual.into());
+                        assert_eq!(actual, if enabled { layers * chunks } else { 0 }, "{name}");
+                    }
+                } else {
+                    session.prefill_with_rows(prefix, rows)?;
                 }
-            } else {
-                session.prefill_with_rows(prefix, rows)?;
-            }
-            let step = session.without_profiling(|s| s.step(last, false, false))?;
-            Ok((step.argmax, start.elapsed().as_secs_f64()))
-        })?;
-        assert_eq!(session.reused_prefix_tokens, 0);
-        assert_eq!(session.guarded_chunk_rows, rows, "guard changed partition");
-        assert_eq!(
-            *first[arm].get_or_insert(token),
-            token,
-            "unstable first token within arm"
-        );
-        if i < 2 {
-            continue;
-        }
-        let label = ["A", "B"][arm];
-        if let Some(p) = session.profiler_mut() {
-            assert_eq!(p.invalid_pairs(), 0);
-            let scale = p.steps() as f64 / ids.len() as f64;
-            let report = p.report();
-            if let Some(span) = report.wall_ms_per_step {
-                report.print_header(
-                    format!(
-                        "GPU step wall {span:.6} ms/step, {:.6} ms/token",
-                        span * scale
-                    ),
-                    |line| println!("{label} {line}"),
-                );
-            }
-            for row in report.rows {
-                println!(
-                    "{label} {} {:.6} ms/token{}",
-                    row.brick.label(),
-                    row.ms_per_step * scale,
-                    row.occupancy_suffix(p.stages_enabled(), scale, "token"),
-                );
-                for stage in row.stages {
-                    println!("{label} {}", stage.per_token_line(scale));
+                let step = session.without_profiling(|s| s.step(last, false, false))?;
+                Ok((step.argmax, start.elapsed()))
+            })?;
+            assert_eq!(session.guarded_chunk_rows, rows, "guard changed partition");
+            let label = ["A", "B"][arm];
+            if let Some(p) = session.profiler_mut().filter(|_| !slot.warm) {
+                assert_eq!(p.invalid_pairs(), 0);
+                let scale = p.steps() as f64 / ids.len() as f64;
+                let report = p.report();
+                if let Some(span) = report.wall_ms_per_step {
+                    report.print_header(
+                        format!(
+                            "GPU step wall {span:.6} ms/step, {:.6} ms/token",
+                            span * scale
+                        ),
+                        |line| println!("{label} {line}"),
+                    );
+                }
+                for row in report.rows {
+                    println!(
+                        "{label} {} {:.6} ms/token{}",
+                        row.brick.label(),
+                        row.ms_per_step * scale,
+                        row.occupancy_suffix(p.stages_enabled(), scale, "token"),
+                    );
+                    for stage in row.stages {
+                        println!("{label} {}", stage.per_token_line(scale));
+                    }
                 }
             }
-        } else {
-            println!(
-                "{label} TTFT {elapsed:.6} s, {:.1} tok/s, first={token}",
-                ids.len() as f64 / elapsed
-            );
-            totals[arm] += elapsed;
-        }
-    }
-    if !profiled {
-        let [a, b] = totals;
-        println!(
-            "ABBA TTFT A={:.6} B={:.6} s, speedup={:.4}x first={first:?}",
-            a / 2.0,
-            b / 2.0,
-            a / b
-        );
-    }
-    Ok(())
+            Ok(Observation {
+                ttft: elapsed,
+                prefill: None,
+                first: token,
+                rows,
+                reused: session.reused_prefix_tokens,
+                dispatch: serde_json::json!({"scan": flags[0], "prework": flags[1], "warm_counts": counts}),
+            })
+        },
+    )
 }
 
 #[test]

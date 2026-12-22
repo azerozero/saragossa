@@ -1,6 +1,8 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
 #[cfg(feature = "devtools")]
+pub(super) mod abba;
+#[cfg(feature = "devtools")]
 mod dn_measure;
 mod draft_head;
 mod hc_decode;
@@ -11,7 +13,7 @@ mod moe_fast;
 mod moe_seg_ttft;
 mod ple_hc_rows;
 #[cfg(feature = "devtools")]
-mod prefill_ttft;
+pub(super) mod prefill_ttft;
 mod qsa_indexed_ar;
 mod qsa_scores;
 mod qsa_seed;
@@ -6668,21 +6670,27 @@ fn profile_qwen4_row_prefill() -> DiagResult {
             session.guarded_chunk_rows
         );
     }
+    let actual = session.guarded_chunk_rows.max(1);
+    let expected = rows.max(1).min(ids.len());
+    if actual != expected {
+        eprintln!("warning: memory guard changed prefill rows from {expected} to {actual}");
+    }
     let profiler = session.profiler_mut().ok_or("profile")?;
     profiler.report_moe_windows(ids.len());
     let report = profiler.report();
-    // Mode 1 retains its original output; mode 2 also supports replay-sized
-    // chunks and weights a short tail using the number of completed steps.
     let stages = profiler.stages_enabled();
-    let chunks = if stages {
-        profiler.steps() as f64
-    } else {
-        ids.len().div_ceil(rows) as f64
-    };
+    let steps = profiler.steps();
+    let chunks = steps as f64;
+    let tail = ids.len() % actual;
+    let invalid = profiler.invalid_pairs();
+    println!("prefill_partition requested={rows} actual={actual} steps={steps} tail={tail} invalid_pairs={invalid}");
+    if steps == 0 || invalid > 0 {
+        return Err("incomplete prefill timestamps".into());
+    }
     let scale = chunks / ids.len() as f64;
     report.print_header(
         format!(
-            "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token{}",
+            "prefill {} tokens, rows {actual}: {wall:.6} s wall, GPU {:.3} ms/token{}",
             ids.len(),
             report.sum_ms_per_step * chunks / ids.len() as f64,
             report.sum_suffix(),
