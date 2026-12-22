@@ -160,8 +160,8 @@ impl Progress {
                     && partial.excluded_jobs == partial.exclusions.len(),
                 "inconsistent partial counts"
             );
-            // A retry can be interrupted before it produces a veto or result.
-            partial.check_retry_logs(&o.out)?;
+            // Older checkpoints only recorded vetoes. The first one belongs
+            // to the original attempt, so only later vetoes prove retries.
             let next = partial.valid_jobs + 1;
             let vetoes = partial
                 .exclusions
@@ -172,6 +172,8 @@ impl Progress {
                 let used = partial.retry_counts.entry(next).or_insert(vetoes - 1);
                 ensure!(*used >= vetoes - 1, "inconsistent retry count");
             }
+            // An interrupted retry can leave a log without a veto or result.
+            partial.check_retry_logs(&o.out)?;
             ensure!(
                 partial.artifact == runner::prepare(o)?,
                 "campaign artifact changed"

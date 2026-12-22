@@ -469,8 +469,7 @@ fn exhausted_veto_budget_stays_exhausted_after_resume() {
     assert!(!dir.join("run/job-2-retry-3.log").exists());
 }
 
-#[test]
-fn only_measurement_retries_consume_the_budget_across_pauses_and_admission_faults() {
+fn pause_after_first_retry() -> TempDir {
     let temp = fixture();
     let dir = temp.path();
     fs::write(dir.join("pause-on-veto"), "").unwrap();
@@ -490,6 +489,28 @@ fn only_measurement_retries_consume_the_budget_across_pauses_and_admission_fault
     assert_eq!(report(dir, "partial")["retry_counts"]["1"], 1);
     fs::remove_file(dir.join("run/PAUSE")).unwrap();
     fs::remove_file(dir.join("pause-on-veto")).unwrap();
+    temp
+}
+
+#[test]
+fn legacy_checkpoint_infers_the_spent_retry_before_checking_logs() {
+    let temp = pause_after_first_retry();
+    let dir = temp.path();
+    let mut partial = report(dir, "partial");
+    partial.as_object_mut().unwrap().remove("retry_counts");
+    fs::write(dir.join("run/partial.json"), partial.to_string()).unwrap();
+    assert!(dir.join("run/job-1-retry-1.log").exists());
+    let out = resume(dir);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(report(dir, "partial")["retry_counts"]["1"], 2);
+    assert_eq!(read(dir, "tickets").lines().count(), 3);
+    assert!(dir.join("run/job-1-retry-2.log").exists());
+}
+
+#[test]
+fn only_measurement_retries_consume_the_budget_across_pauses_and_admission_faults() {
+    let temp = pause_after_first_retry();
+    let dir = temp.path();
     // Admission on the last available retry must leave it available.
     fs::write(dir.join("no-ac"), "").unwrap();
     assert!(!resume(dir).status.success());
