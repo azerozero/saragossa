@@ -14,12 +14,16 @@ use crate::Result;
 pub struct HfPlanReport {
     model_type: serde_json::Value,
     tokenizer: Tokenizer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe: Option<String>,
     fit: AffineFit,
     quantization: serde_json::Value,
     source_shards: usize,
     source_tensors: usize,
     excluded_vision: usize,
     output_tensors: usize,
+    /// Physical tensors, including each affine matrix's scales and biases.
+    output_by_dtype: BTreeMap<String, usize>,
     affine_matrices: BTreeMap<usize, usize>,
     affine_by_role: BTreeMap<&'static str, usize>,
     non_affine: BTreeMap<String, Vec<String>>,
@@ -52,7 +56,11 @@ fn role(base: &str) -> &'static str {
 }
 
 fn copy_reason(name: &str) -> &'static str {
-    if name.ends_with("conv1d.weight") {
+    if super::is_router(name) {
+        "MoE routing"
+    } else if name.ends_with(".indexer.index_qk_proj.weight") {
+        "QSA indexer"
+    } else if name.ends_with("conv1d.weight") {
         "depthwise convolution"
     } else if name.ends_with(".A_log") || name.ends_with(".dt_bias") {
         "DeltaNet vector"
@@ -77,11 +85,13 @@ pub fn plan_hf(options: &HfConvertOptions) -> Result<HfPlanReport> {
         source,
         plans,
         identity,
+        tokenizer,
         config,
     } = prepare(options)?;
     let mut report = HfPlanReport {
         model_type: config["model_type"].clone(),
-        tokenizer: identity.tokenizer,
+        tokenizer,
+        recipe: identity.recipe,
         fit: identity.fit,
         quantization: config["quantization"].clone(),
         source_shards: source.headers.len(),
@@ -93,6 +103,7 @@ pub fn plan_hf(options: &HfConvertOptions) -> Result<HfPlanReport> {
             .filter(|name| qwen4::applies(&config) && super::is_vision(name))
             .count(),
         output_tensors: plans.iter().map(|p| p.tensors.len()).sum(),
+        output_by_dtype: BTreeMap::new(),
         affine_matrices: BTreeMap::new(),
         affine_by_role: BTreeMap::new(),
         non_affine: BTreeMap::new(),
@@ -103,6 +114,12 @@ pub fn plan_hf(options: &HfConvertOptions) -> Result<HfPlanReport> {
         let size = shard_size(plan)?;
         report.shard_bytes += size;
         report.planned_bytes.insert(plan.file.clone(), size);
+        for tensor in &plan.tensors {
+            *report
+                .output_by_dtype
+                .entry(tensor.dtype.clone())
+                .or_default() += 1;
+        }
         for job in &plan.jobs {
             let mut affine = |base: &str, bits: usize| {
                 *report.affine_matrices.entry(bits).or_default() += 1;

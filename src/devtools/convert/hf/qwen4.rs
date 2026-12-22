@@ -12,6 +12,17 @@ use super::super::rules::output_name;
 use crate::qwen_loader::{qwen4_exp::validate_mlx_headers, ShardTensorEntry};
 use crate::{InferError, Result};
 
+pub(super) const RECIPE: &str = "qwen4-moe-bf16-routing-v1";
+
+/// llama.cpp 3f463db4e, src/llama-quant.cpp:292-305,359,370-372.
+/// The rank/weight test already skips norms, A_log, dt_bias and convolutions.
+/// The shared gate is a vector in GGUF (src/models/qwen4exp.cpp:330).
+/// Both halves of the fused indexer are excluded (conversion/qwen4exp.py:203-207).
+/// The 2-D in_proj_a/b pair is quantizable as ssm_beta_alpha (lines 224-229).
+pub(super) fn keep_bf16(name: &str) -> bool {
+    super::is_router(name) || name.ends_with(".self_attn.indexer.index_qk_proj.weight")
+}
+
 pub(super) fn applies(config: &Value) -> bool {
     matches!(
         config["model_type"].as_str(),

@@ -7,9 +7,10 @@ use std::path::Path;
 use safetensors::{serialize_to_file, tensor::TensorView, Dtype, SafeTensors};
 use serde_json::{json, Value};
 
-use super::{convert_hf, options, tensor_bytes, write_source};
+use super::{convert_hf, options, tensor_bytes};
 use crate::devtools::convert::{plan_hf, read_json, sha256_bytes};
 use crate::quantization::bf16_bits;
+use crate::qwen4_exp::Qwen4ExpReference;
 use crate::qwen_loader::{qwen4_exp::Qwen4ExpCheckpoint, read_shard_header};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -20,11 +21,11 @@ const TABLE: &str = "language_model.model.layers.1.ple.ple_embedding.ngram_embed
 fn tiktoken_requires_config_and_pins_both_files_on_resume() -> TestResult {
     let src = tempfile::tempdir()?;
     let src = src.path();
-    write_source(src);
+    write_qwen4(src)?;
     let dst = src.join("out");
     let opts = options(src, &dst);
-    fs::remove_file(src.join("tokenizer.json"))?;
-    fs::write(src.join("tiktoken.model"), "YQ== 0\n")?;
+    fs::remove_file(src.join("tokenizer_config.json"))?;
+    fs::write(src.join("tokenizer.json"), "compatibility only")?;
     let error = convert_hf(&opts).expect_err("missing tokenizer config");
     assert!(error.to_string().contains("tokenizer_config.json"));
     assert!(!dst.exists());
@@ -32,10 +33,21 @@ fn tiktoken_requires_config_and_pins_both_files_on_resume() -> TestResult {
     fs::write(src.join("tokenizer_config.json"), "{}")?;
     fs::write(src.join("encoding_qwen4.py"), "unused")?;
     fs::write(src.join("processor_config.json"), "{}")?;
+    fs::write(src.join("LICENSE"), "license\n")?;
+    fs::write(src.join("generation_config.json"), "{\"top_k\":5}\n")?;
     convert_hf(&opts)?;
     let manifest = read_json(&dst.join("convert_manifest.json"))?;
     let identity = &manifest["identity"]["tokenizer"];
     assert_eq!(identity["file"], "tiktoken.model");
+    for name in ["LICENSE", "generation_config.json"] {
+        let data = fs::read(src.join(name))?;
+        assert_eq!(fs::read(dst.join(name))?, data);
+        assert!(manifest["files"]
+            .as_array()
+            .ok_or("files")?
+            .iter()
+            .any(|f| f["name"] == name && f["sha256"] == sha256_bytes(&data)));
+    }
     for (name, field) in [
         ("tiktoken.model", "sha256"),
         ("tokenizer_config.json", "config_sha256"),
@@ -57,7 +69,18 @@ fn tiktoken_requires_config_and_pins_both_files_on_resume() -> TestResult {
     ] {
         assert!(!dst.join(name).exists());
     }
-    assert_eq!(convert_hf(&opts)?.units_resumed.len(), 2);
+    assert_eq!(convert_hf(&opts)?.units_resumed, [FILE]);
+    let path = dst.join(".convert/journal.json");
+    let mut journal = read_json(&path)?;
+    journal["identity"]
+        .as_object_mut()
+        .ok_or("identity")?
+        .remove("tokenizer");
+    fs::write(&path, journal.to_string())?;
+    assert!(convert_hf(&opts)
+        .expect_err("legacy JSON identity")
+        .to_string()
+        .contains("identity"));
     Ok(())
 }
 
@@ -159,16 +182,38 @@ fn plan_matches_u4_checkpoint_and_flash_next_opens_it() -> TestResult {
     assert_eq!(plan["fit"], "LeastSquares");
     assert_eq!(plan["excluded_vision"], 1);
     assert_eq!(plan["affine_by_role"]["expert_stacks"], 12);
-    assert_eq!(plan["affine_by_role"]["router_and_shared_gate"], 8);
+    assert!(plan["affine_by_role"]
+        .get("router_and_shared_gate")
+        .is_none());
+    assert_eq!(
+        plan["non_affine"]["BF16 MoE routing"]
+            .as_array()
+            .ok_or("routers")?
+            .len(),
+        8
+    );
+    assert_eq!(
+        plan["non_affine"]["BF16 QSA indexer"]
+            .as_array()
+            .ok_or("indexers")?
+            .len(),
+        2
+    );
     assert_eq!(plan["affine_by_role"]["ngram"], 2);
     let report = convert_hf(&opts)?;
     assert_eq!(report.units_written, [FILE]);
     assert_eq!(plan["shard_bytes"], fs::metadata(dst.join(FILE))?.len());
     let config = read_json(&dst.join("config.json"))?;
-    assert_eq!(
-        config["quantization"],
-        json!({"bits":4,"group_size":64,"mode":"affine"})
-    );
+    let manifest = read_json(&dst.join("convert_manifest.json"))?;
+    assert_eq!(manifest["identity"]["recipe"], "qwen4-moe-bf16-routing-v1");
+    assert_eq!(manifest["identity"]["recipe"], plan["recipe"]);
+    assert_eq!(manifest["identity"]["keep_bf16"], json!([]));
+    let quant = &config["quantization"];
+    assert_eq!(quant, &plan["quantization"]);
+    assert_eq!(quant["bits"], 4);
+    assert_eq!(quant["group_size"], 64);
+    assert_eq!(quant["mode"], "affine");
+    assert_eq!(quant.as_object().ok_or("quantization")?.len(), 3 + 8 + 2);
     assert_eq!(config["quantization_config"], config["quantization"]);
     assert_eq!(config["language_model_only"], true);
     assert!(config.get("vision_config").is_none());
@@ -178,11 +223,27 @@ fn plan_matches_u4_checkpoint_and_flash_next_opens_it() -> TestResult {
         assert!(!name.contains("visual") && !name.starts_with("model."));
         if name.ends_with(".weight") && entry.shape.len() >= 2 && !name.ends_with(".conv1d.weight")
         {
-            assert_eq!(entry.dtype, Dtype::U32, "{name}");
-            matrices += 1;
+            let base = name.trim_end_matches(".weight");
+            if base.ends_with(".mlp.gate")
+                || base.ends_with(".mlp.shared_expert_gate")
+                || base.ends_with(".indexer.index_qk_proj")
+            {
+                assert_eq!(entry.dtype, Dtype::BF16, "{name}");
+                assert_eq!(quant[base], false, "{base}");
+                assert!(!header.tensors.contains_key(&format!("{base}.scales")));
+            } else {
+                assert_eq!(entry.dtype, Dtype::U32, "{name}");
+                matrices += 1;
+            }
         }
     }
     assert_eq!(plan["affine_matrices"], json!({"4": matrices}));
+    assert_eq!(plan["output_by_dtype"]["U32"], matrices);
+    assert_eq!(plan["output_by_dtype"]["I64"], 3);
+    assert_eq!(
+        plan["output_by_dtype"]["BF16"],
+        header.tensors.len() - matrices - 3
+    );
     assert_eq!(
         header.tensors["language_model.model.layers.1.ple.conv1d.weight"].shape,
         [128, 4, 1]
@@ -209,7 +270,71 @@ fn plan_matches_u4_checkpoint_and_flash_next_opens_it() -> TestResult {
         checkpoint.floats("mtp.layers.0.mlp.gate.weight")?.len(),
         4 * 64
     );
+    let logits = Qwen4ExpReference::new(checkpoint).forward_logits(&[1, 2])?;
+    assert!(logits.data().iter().all(|v| v.is_finite()));
     assert_eq!(convert_hf(&opts)?.units_resumed, [FILE]);
+    let path = dst.join(".convert/journal.json");
+    let mut journal = read_json(&path)?;
+    journal["identity"]
+        .as_object_mut()
+        .ok_or("identity")?
+        .remove("recipe");
+    fs::write(&path, journal.to_string())?;
+    assert!(convert_hf(&opts)
+        .expect_err("old Qwen4 recipe")
+        .to_string()
+        .contains("identity"));
+    Ok(())
+}
+
+#[test]
+fn keep_bf16_and_u8_overrides_use_mlx_names() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = src.path().join("out");
+    write_qwen4(src.path())?;
+    let mut opts = options(src.path(), &dst);
+    opts.bits = 8;
+    opts.keep_bf16 = vec![
+        "model.language_model.layers.0.mlp.gate".into(),
+        "layers.0.linear_attn.in_proj_a".into(),
+    ];
+    opts.bits_for = vec![(
+        "model.language_model.layers.1.linear_attn.in_proj_b".into(),
+        4,
+    )];
+    opts.verify = true;
+    convert_hf(&opts)?;
+    let config = read_json(&dst.join("config.json"))?;
+    let quant = &config["quantization"];
+    assert_eq!(config["quantization_config"], *quant);
+    assert_eq!(quant["bits"], 8);
+    assert!(!quant
+        .as_object()
+        .ok_or("quantization")?
+        .keys()
+        .any(|k| k.starts_with("model.")));
+    let header = read_shard_header(&dst.join(FILE))?;
+    for base in [
+        "language_model.model.layers.0.mlp.gate",
+        "language_model.model.layers.0.linear_attn.in_proj_a",
+        "mtp.layers.0.mlp.shared_expert_gate",
+    ] {
+        assert_eq!(quant[base], false);
+        assert_eq!(header.tensors[&format!("{base}.weight")].dtype, Dtype::BF16);
+    }
+    let base = "language_model.model.layers.1.linear_attn.in_proj_b";
+    assert_eq!(quant[base], json!({"bits":4,"group_size":64}));
+    assert_eq!(header.tensors[&format!("{base}.weight")].shape, [4, 8]);
+    assert_eq!(
+        header.tensors["language_model.model.layers.0.linear_attn.in_proj_b.weight"].shape,
+        [4, 16]
+    );
+    assert_eq!(
+        header.tensors["mtp.layers.0.mlp.switch_mlp.up_proj.weight"].shape,
+        [4, 64, 16]
+    );
+    let identity = &read_json(&dst.join("convert_manifest.json"))?["identity"];
+    assert_eq!(identity["keep_bf16"], json!(opts.keep_bf16));
     Ok(())
 }
 

@@ -442,10 +442,20 @@ and an incompatible MTP head.
 - `sar-u4-ar`, `sar-u4-mtp` and `sar-u4-dflash` target an approximate
   iso-bytes comparison with llama.cpp's mixed Q4_0 GGUF using the Qwen4
   4-bit affine LeastSquares conversion at `$AI_MODEL/Qwen4-35B-A3B-u4`
-  without oQ4e's 8-bit keep list. The conversion from
-  `$AI_MODEL/Qwen4-35B-A3B-BF16` (`Qwen/Qwen4-35B-A3B`) is pending.
-  Preflight checks the pinned source config SHA-256 and compares the
-  source index SHA-256 with the BF16 index when present. Both hashes
+  from `$AI_MODEL/Qwen4-35B-A3B-BF16` (`Qwen/Qwen4-35B-A3B`).
+  The manifest uses `format=saragossa-convert-hf/1`,
+  `recipe=qwen4-moe-bf16-routing-v1`, `bits=4`, `fit=LeastSquares`,
+  `ls_revision=1`, `keep_8bit=[]` and `keep_bf16=[]`, with no `bits_for`
+  or `imatrix_sha256`. The tokenizer records `file=tiktoken.model`, its
+  `sha256` and the `config_sha256` of `tokenizer_config.json`.
+  The recipe keeps `mlp.gate`, `mlp.shared_expert_gate` and
+  `self_attn.indexer.index_qk_proj` in BF16 throughout the trunk and MTP.
+  In llama.cpp `3f463db4e`, see `src/llama-quant.cpp:292-305,359,370-372`,
+  `src/models/qwen4exp.cpp:301-306,326-330`, `conversion/base.py:1235-1245` and
+  `conversion/qwen4exp.py:203-207,224-229`. The indexer splits into
+  two excluded projections. DeltaNet's 2-D `in_proj_a/b` remain quantized.
+  Preflight checks the pinned tokenizer and source config hashes and compares
+  the source index SHA-256 with the BF16 index when present. All hashes
   cover the original file bytes. The freeze records the manifest identity
   in `engines.saragossa.qwen4_u4_conversion`. Preflight rejects Qwen3.6
   conversions even when they have 40 layers and an MTP head.

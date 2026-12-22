@@ -11,7 +11,7 @@ const JSON: &str = "tokenizer.json";
 const RANKS: &str = "tiktoken.model";
 const CONFIG: &str = "tokenizer_config.json";
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct Tokenizer {
     pub file: String,
     pub sha256: String,
@@ -33,15 +33,25 @@ fn read(src: &Path, name: &str) -> Result<Vec<u8>> {
 }
 
 impl Tokenizer {
-    pub fn identify(src: &Path, qwen4: bool, require_config: bool) -> Result<Self> {
-        // Qwen4 chat reads the ranks directly, even if a compatibility JSON exists.
-        let name = if qwen4 || (!src.join(JSON).exists() && src.join(RANKS).is_file()) {
-            RANKS
-        } else {
-            JSON
-        };
+    pub fn json(src: &Path, require_config: bool) -> Result<Self> {
+        Self::identify(src, JSON, require_config)
+    }
+
+    pub fn tiktoken(src: &Path) -> Result<Self> {
+        Self::identify(src, RANKS, true)
+    }
+
+    /// A short-lived journal format pinned JSON tokenizers too. Accept that
+    /// pin only if both hashes match, then use the original implicit identity.
+    pub fn normalize_json_pin(&self, pin: &mut Option<Self>) {
+        if self.file == JSON && pin.as_ref() == Some(self) {
+            *pin = None;
+        }
+    }
+
+    fn identify(src: &Path, name: &str, require_config: bool) -> Result<Self> {
         let sha256 = sha256_bytes(&read(src, name)?);
-        let config_sha256 = (name == RANKS || require_config || src.join(CONFIG).exists())
+        let config_sha256 = (require_config || src.join(CONFIG).exists())
             .then(|| read(src, CONFIG).map(|data| sha256_bytes(&data)))
             .transpose()?;
         Ok(Self {
@@ -79,11 +89,12 @@ impl Tokenizer {
             copy(CONFIG, Some(hash))?;
         }
         // No Python tokenizer, processing or vision assets for the text backend.
-        if self.file == JSON {
-            for &(name, required) in extras {
-                if required || src.join(name).exists() {
-                    copy(name, None)?;
-                }
+        for &(name, required) in extras {
+            if self.file == RANKS && !matches!(name, "LICENSE" | "generation_config.json") {
+                continue;
+            }
+            if required || src.join(name).exists() {
+                copy(name, None)?;
             }
         }
         Ok(())

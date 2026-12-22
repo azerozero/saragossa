@@ -98,8 +98,8 @@ struct Identity {
     source_revision: String,
     source_index_sha256: String,
     source_config_sha256: String,
-    #[serde(default)]
-    tokenizer: side_files::Tokenizer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tokenizer: Option<side_files::Tokenizer>,
     rules_version: String,
     params: String,
 }
@@ -532,6 +532,7 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
     let config_path = options.src.join("config.json");
     let src_config = read_json(&config_path)?;
     let (expected, ngram_config) = expected_from(&src_config)?;
+    let tokenizer = side_files::Tokenizer::json(&options.src, true)?;
     let (source, refs) = Source::open(&options.src)?;
     let inventory = Inventory::build(&refs, &expected)?;
     check_ngram_scale(&source, &inventory)?;
@@ -574,7 +575,7 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
         source_revision: options.source_revision.clone(),
         source_index_sha256: sha256_bytes(&index_bytes),
         source_config_sha256: sha256_bytes(&config_bytes),
-        tokenizer: side_files::Tokenizer::identify(&options.src, false, true)?,
+        tokenizer: None,
         rules_version: RULES_VERSION.to_string(),
         params: PARAMS.to_string(),
     };
@@ -586,8 +587,9 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
     let _lock = DestLock::acquire(dst)?;
     let journal_path = dst.join(JOURNAL);
     let mut journal = if journal_path.exists() {
-        let journal: Journal = serde_json::from_value(read_json(&journal_path)?)
+        let mut journal: Journal = serde_json::from_value(read_json(&journal_path)?)
             .map_err(|e| json_err(&journal_path, e))?;
+        tokenizer.normalize_json_pin(&mut journal.identity.tokenizer);
         if journal.identity != identity {
             return Err(InferError::Config(format!(
                 "resume refused: different identity (journal {:?}, job {:?})",
@@ -732,7 +734,7 @@ pub fn convert_qwen4exp(options: &ConvertOptions) -> Result<ConvertReport> {
             &journal_path,
             &src_config,
             &hash_params,
-            &identity,
+            &tokenizer,
         )?
     } else {
         Vec::new()
@@ -863,7 +865,7 @@ fn finalize(
     journal_path: &Path,
     src_config: &serde_json::Value,
     hash_params: &HashParams,
-    identity: &Identity,
+    tokenizer: &side_files::Tokenizer,
 ) -> Result<Vec<OutputFile>> {
     let dst = &options.dst;
     let mut files = Vec::new();
@@ -959,12 +961,11 @@ fn finalize(
     index.insert("weight_map".to_string(), weight_map.into());
     write_json(&dst.join("model.safetensors.index.json"), &index)?;
 
-    identity
-        .tokenizer
-        .copy(&options.src, dst, SIDE_FILES, &mut files)?;
+    tokenizer.copy(&options.src, dst, SIDE_FILES, &mut files)?;
 
     let owned: Vec<TensorRecord> = records.iter().map(|r| (*r).clone()).collect();
     let config = output_config(src_config, &owned)?;
+    let identity = &journal.identity;
     let manifest = Manifest {
         format: "saragossa-convert-qwen4exp/1",
         source: serde_json::json!({
@@ -973,7 +974,7 @@ fn finalize(
             "revision": options.source_revision,
             "index_sha256": identity.source_index_sha256,
             "config_sha256": identity.source_config_sha256,
-            "tokenizer_sha256": identity.tokenizer.sha256,
+            "tokenizer_sha256": tokenizer.sha256,
         }),
         identity,
         converter: serde_json::json!({

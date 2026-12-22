@@ -1,7 +1,7 @@
 //! `saragossa convert`: official BF16 HF checkpoint → affine u4/u8 gs64, streamed.
 //!
-//! Qwen4-MoE uses the MLX text layout (see `qwen4`). Its router, gates,
-//! HC projections, n-grams and MTP matrices all take the requested width.
+//! Qwen4-MoE uses the MLX text layout (see `qwen4`). Its MoE routing
+//! weights and QSA indexer stay BF16 in both the trunk and the MTP head.
 //!
 //! Other families follow the contract of MLX conversions (`mlx_lm.convert -q`): every rank-2 BF16
 //! `.weight` matrix whose width is a multiple of 64 is quantized
@@ -123,9 +123,11 @@ struct Identity {
     format: String,
     source_index_sha256: String,
     source_config_sha256: String,
-    // A legacy journal without a pinned tokenizer fails the identity check.
-    #[serde(default)]
-    tokenizer: Tokenizer,
+    // Legacy jobs always used tokenizer.json. Only Qwen4 pins ranks and config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tokenizer: Option<Tokenizer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipe: Option<String>,
     bits: usize,
     fit: AffineFit,
     keep_8bit: Vec<String>,
@@ -190,6 +192,14 @@ fn is_router(name: &str) -> bool {
     name.ends_with(".mlp.gate.weight") || name.ends_with(".shared_expert_gate.weight")
 }
 
+fn keep_bf16(name: &str, options: &HfConvertOptions, qwen4: bool) -> bool {
+    (qwen4 && qwen4::keep_bf16(name))
+        || options
+            .keep_bf16
+            .iter()
+            .any(|pattern| name.contains(pattern))
+}
+
 /// Quantization width of a source tensor, `None` for a copy.
 fn width(tensor: &TensorRef, options: &HfConvertOptions, qwen4: bool) -> Result<Option<usize>> {
     let name = tensor.name.as_str();
@@ -205,7 +215,7 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions, qwen4: bool) -> Result<
         && name.ends_with(".weight")
         && matches!(tensor.shape[..], [rows, cols] if rows > 0 && cols % GROUP_SIZE == 0 && cols > 0)
         && !is_vision(name);
-    if !quantizable || matches(&options.keep_bf16) {
+    if !quantizable || keep_bf16(name, options, qwen4) {
         return Ok(None);
     }
     // The MTP loader (`decoder/mtp.rs`, `load_mtp_linear`) only accepts u4 or
@@ -225,13 +235,11 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions, qwen4: bool) -> Result<
     {
         return Ok(Some(*bits));
     }
-    Ok(Some(
-        if matches(&options.keep_8bit) || (!qwen4 && is_router(name)) {
-            8
-        } else {
-            options.bits
-        },
-    ))
+    Ok(Some(if matches(&options.keep_8bit) || is_router(name) {
+        8
+    } else {
+        options.bits
+    }))
 }
 
 /// Fused experts → segments `(switch_mlp base, rows)` in the output namespace.
@@ -447,6 +455,7 @@ fn output_config(
     plans: &[ShardPlan],
     options: &HfConvertOptions,
 ) -> Result<serde_json::Value> {
+    let qwen4 = qwen4::applies(src_config);
     let mut quant = serde_json::Map::new();
     quant.insert("group_size".into(), GROUP_SIZE.into());
     quant.insert("bits".into(), options.bits.into());
@@ -471,11 +480,7 @@ fn output_config(
             }
             Job::Copy { src, out } if src.shape.len() == 2 && !is_vision(out) => {
                 if let Some(base) = out.strip_suffix(".weight") {
-                    if options
-                        .keep_bf16
-                        .iter()
-                        .any(|pattern| src.name.contains(pattern.as_str()))
-                    {
+                    if keep_bf16(&src.name, options, qwen4) {
                         quant.insert(base.to_string(), false.into());
                     }
                 }
@@ -487,7 +492,7 @@ fn output_config(
     let map = config
         .as_object_mut()
         .ok_or_else(|| InferError::Config("config.json is not an object".to_string()))?;
-    if qwen4::applies(src_config) {
+    if qwen4 {
         for key in CONFIG_DROPPED {
             map.remove(*key);
         }
@@ -502,6 +507,7 @@ struct Prepared {
     source: Source,
     plans: Vec<ShardPlan>,
     identity: Identity,
+    tokenizer: Tokenizer,
     config: serde_json::Value,
 }
 
@@ -561,7 +567,11 @@ fn prepare(options: &HfConvertOptions) -> Result<Prepared> {
     let src_config = read_json(&config_path)?;
     let (source, refs) = Source::open(&options.src)?;
     let qwen4 = qwen4::applies(&src_config);
-    let tokenizer = Tokenizer::identify(&options.src, qwen4, false)?;
+    let tokenizer = if qwen4 {
+        Tokenizer::tiktoken(&options.src)?
+    } else {
+        Tokenizer::json(&options.src, false)?
+    };
     let plans = plan(&source, &refs, options, imatrix.as_ref(), qwen4)?;
     let config = output_config(&src_config, &plans, options)?;
     if qwen4 {
@@ -572,7 +582,8 @@ fn prepare(options: &HfConvertOptions) -> Result<Prepared> {
         format: FORMAT.to_string(),
         source_index_sha256: sha256_bytes(&source.index),
         source_config_sha256: sha256_bytes(&read(&config_path)?),
-        tokenizer,
+        tokenizer: qwen4.then(|| tokenizer.clone()),
+        recipe: qwen4.then(|| qwen4::RECIPE.to_owned()),
         bits: options.bits,
         fit: if options.minmax {
             AffineFit::MinMax
@@ -590,6 +601,7 @@ fn prepare(options: &HfConvertOptions) -> Result<Prepared> {
         source,
         plans,
         identity,
+        tokenizer,
         config,
     })
 }
@@ -610,6 +622,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
         source,
         plans,
         identity,
+        tokenizer,
         config,
     } = prepare(options)?;
     let dst = &options.dst;
@@ -618,8 +631,9 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
     let _lock = DestLock::acquire(dst)?;
     let journal_path = dst.join(JOURNAL);
     let mut journal = if journal_path.exists() {
-        let journal: Journal = serde_json::from_value(read_json(&journal_path)?)
+        let mut journal: Journal = serde_json::from_value(read_json(&journal_path)?)
             .map_err(|e| json_err(&journal_path, e))?;
+        tokenizer.normalize_json_pin(&mut journal.identity.tokenizer);
         if journal.identity != identity {
             return Err(InferError::Config(format!(
                 "resume refused: different identity (journal {:?}, work {:?})",
@@ -715,9 +729,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
         &dst.join("model.safetensors.index.json"),
         &serde_json::json!({ "metadata": { "total_size": total }, "weight_map": weight_map }),
     )?;
-    identity
-        .tokenizer
-        .copy(&options.src, dst, SIDE_FILES, &mut files)?;
+    tokenizer.copy(&options.src, dst, SIDE_FILES, &mut files)?;
     let records: Vec<_> = journal.shards.values().flat_map(|s| &s.tensors).collect();
     write_json(
         &dst.join(MANIFEST),

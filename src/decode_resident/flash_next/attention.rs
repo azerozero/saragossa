@@ -58,6 +58,41 @@ pub(crate) struct IndexerWeights {
     pub(crate) k_norm: Buffer,
 }
 
+impl IndexerWeights {
+    /// Return the raw key's offset within each output row. Affine QMV can
+    /// skip the queries. Dense matmul writes the full row into QK scratch.
+    pub(super) fn encode_seed_key(
+        &self,
+        executor: &MetalExecutor,
+        encoder: &ComputeCommandEncoderRef,
+        x: &BufferRef,
+        shape: [usize; 2],
+        qk: &BufferRef,
+        idx: IndexerDims,
+    ) -> Result<usize> {
+        let [rows, hidden] = shape;
+        let offset = idx.heads * idx.head_dim;
+        if matches!(
+            self.qk_proj,
+            MetalLinearWeightBuffers::AffineQuantized { .. }
+        ) {
+            executor.encode_affine_qmv_rows(encoder, x, rows, hidden, &self.qk_proj, qk, offset)?;
+            Ok(0)
+        } else {
+            executor.encode_matmul_weight_buffers(
+                encoder,
+                x,
+                rows,
+                hidden,
+                &self.qk_proj,
+                qk,
+                true,
+            )?;
+            Ok(offset)
+        }
+    }
+}
+
 /// Dimensions of the indexer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IndexerDims {
@@ -222,16 +257,13 @@ pub(super) fn encode_qsa_seed(
     ] {
         executor.encode_matmul_weight_buffers(encoder, x, 1, dims.hidden, weight, target, true)?;
     }
-    // The indexer stacks its queries before the raw key. Project just the
-    // key into the start of qk, keeping the full projection's reduction order.
-    executor.encode_affine_qmv_rows(
+    let key_offset = indexer.encode_seed_key(
+        executor,
         encoder,
         x,
-        1,
-        dims.hidden,
-        &indexer.qk_proj,
+        [1, dims.hidden],
         &index_scratch.qk,
-        idx.heads * idx.head_dim,
+        idx,
     )?;
     post_dispatch_barrier(encoder);
     encode_qsa_kv(kernels, encoder, kv, weights, scratch, dims, position)?;
@@ -243,7 +275,7 @@ pub(super) fn encode_qsa_seed(
         indexer,
         state,
         &index_scratch.qk,
-        0,
+        key_offset,
         idx,
         dims,
         position,
