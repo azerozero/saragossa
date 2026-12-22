@@ -226,11 +226,20 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 
 - **Startup**: builds `origin/main` in the detached worktree
   `$SARAGOSSA_SRC` under `build.lock` (`--saragossa-bin` for
-  an existing binary), cuts the prompts of target length 512/4096/16384 tokens (template and nonce
+  an existing binary), cuts the prompts of target length 512/4096/16384/32768 tokens (template and nonce
   included, see `prompts` in the freeze for actual lengths), computes the SHA-256 of the weights, then writes
   `freeze.json`: frozen plan, commits, versions, source and settings of each
-  engine, binaries, hardware, macOS. `--reps` (3), `--models`, `--configs` and
-  `--lengths` restrict the campaign.
+  engine, binaries, hardware, macOS. `--extended-lengths` adds 1024 and 8192.
+  Use `--lengths` for a custom list and `--models` or `--configs` for a subset.
+  The 36,864-token context leaves space for 256 output tokens at 32k.
+- **Repetitions** default to two per configuration. A third runs at all lengths
+  only if the larger of two valid measurements exceeds the smaller by more
+  than 3% for prefill tok/s, decode tok/s or TTFT at any length. The journal's
+  `repeat_decision` records triggers and missing comparisons. Rates use server
+  timings when both repeats report them. Otherwise prefill uses prompt tokens
+  divided by TTFT and decode uses completion tokens minus one divided by the
+  interval between first and last nonempty output events. TTFT starts at
+  request send and ends at the first such event. `--reps N` fixes the count.
 - **Order**: per model (warm page cache), configurations go round-robin,
   with the order reversed at each repeat (ABBA). All competitors
   go before saragossa, built at its first turn. With `--saragossa-bin`,
@@ -242,7 +251,10 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 - **Gates**: the campaign holds `tools/gpulock.py` from start to finish (priority 2), without letting any other GPU work interleave, and creates `bench-en-cours`; before each
   request, loadavg < 2 and no other process above 50% CPU, otherwise an unbounded wait.
   Thermal state (`pmset`, macmon) and memory pressure are recorded.
-  Cooldown between entries: 45 s, then GPU ≤ 50 °C, at most 5 min.
+  Between entries, resume as soon as both CPU and GPU are at or below 50 °C,
+  with a 5-minute maximum. A missing reading keeps a 45-second fallback
+  unless both sensors recover sooner. `--cooldown MIN_S MAX_S TARGET_C`
+  can set an explicit minimum.
 - **Watchdog**: load timeout (40 min), absolute per-request timeout
   (30 min), `SIGALRM` as a safety net. Only servers launched by the campaign and
   their descendants are stopped, including on SIGINT/SIGTERM/SIGHUP.
@@ -281,8 +293,8 @@ The source of each setting is written in `freeze.json`.
 ### December runs
 
 Build once in a clean checkout to interleave all engines. Set the paths
-above first. These examples keep the November 28 cooldown of 90–600 seconds
-with a 50 °C target. Use a fresh directory when changing the plan or adding
+above first. These examples use the default temperature gates.
+Use a fresh directory when changing the plan or adding
 weights. Run each command with `--dry-run` first and inspect the freeze
 before removing that flag for measurements.
 
@@ -302,7 +314,7 @@ run_campaign() {
   shift 2
   python3 -I -B bench/competitors/campaign.py run "$run_dir" --models "$model" \
     --saragossa-bin target/release/saragossa --saragossa-commit "$rev" \
-    --interleave --cooldown 90 600 50 "$@"
+    --interleave "$@"
 }
 if build_campaign_binary; then
   run_campaign .tmp/dec-qwen4 qwen4-35b-a3b --dry-run

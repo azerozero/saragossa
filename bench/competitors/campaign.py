@@ -9,7 +9,8 @@ and sources, binaries, weight SHA-256, hardware, macOS, prompts), then runs
 the queue of entries in an interleaved order: per model, the configurations
 go round-robin, with the order reversed at each repetition (ABBA). One entry
 = one server load, one uncounted warm-up, then one measured request per
-prompt length, in an order rotated per repetition.
+prompt length, in an order rotated per repetition. By default the first two
+passes determine which configurations need a third. --reps N fixes the count.
 
 Each entry runs under `tools/gpulock.py` (GPU lock), in a subprocess of this
 script. Before each measured request: loadavg < 2 and no other process above
@@ -26,6 +27,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import math
 import os
 import pathlib
 import platform
@@ -47,17 +49,19 @@ from client import port_free, wait_port_free  # noqa: E402
 from config import map_strings, sanitize  # noqa: E402
 
 PORT = 18090
-CTX = 20480                      # 16384 + output + margin
+CTX = 36864                      # 32768 + output + margin
 MAX_TOKENS = 256
 WARMUP_TOKENS = 32
-LENGTHS = (512, 4096, 16384)
+LENGTHS = (512, 4096, 16384, 32768)
+EXTENDED_LENGTHS = tuple(sorted((*LENGTHS, 1024, 8192)))
+REPEAT_THRESHOLD_PCT = 3
 QWEN4 = "qwen4-35b-a3b"
 LOAD_TIMEOUT_S = 2400            # includes mistral.rs ISQ and BF16
 REQUEST_DEADLINE_S = 1800
 LOAD_MAX, CPU_MAX = 2.0, 50.0
 # Entry statuses replayed on resume: interruption, port still held.
 RETRY = {"interrupted", "port_busy"}
-COOLDOWN_MIN_S, COOLDOWN_MAX_S, COOLDOWN_GPU_C = 45, 300, 50
+COOLDOWN_FALLBACK_S, COOLDOWN_MAX_S, COOLDOWN_C = 45, 300, 50
 NONCE_LINE = "Request id: {nonce}\n\n"   # 16 digits = 16 tokens (prompts.py)
 INSTRUCTION = ("\n\nAbove is Rust source code. Write a detailed technical review of it: "
                "explain the purpose of each main type and function, how they interact, and "
@@ -538,13 +542,15 @@ def build_plan(model_order, cfgs, reps, lengths, interleave=False):
     for model, last in passes:
         runnable = [c for c, spec in cfgs[model].items() if "unsupported" not in spec
                     and (last is None or (spec.get("engine") == "saragossa") == last)]
-        for rep in range(reps):
+        for rep in range(3 if reps is None else reps):
             order = runnable if rep % 2 == 0 else runnable[::-1]
             for config in order:
                 shift = rep % len(lengths)
                 entries.append({"id": f"{model}|{config}|r{rep}", "model": model,
                                 "config": config, "rep": rep,
                                 "lengths": list(lengths[shift:] + lengths[:shift])})
+                if reps is None and rep == 2:
+                    entries[-1]["conditional"] = True
     return entries
 
 
@@ -755,16 +761,20 @@ def gate(own, log):
         time.sleep(15)
 
 
-def cooldown(floor_s=COOLDOWN_MIN_S, max_s=COOLDOWN_MAX_S, gpu_c=COOLDOWN_GPU_C):
-    """Fixed floor, then GPU <= gpu_c °C (macmon) for at most max_s."""
+def cooldown(floor_s=0, max_s=COOLDOWN_MAX_S, target_c=COOLDOWN_C):
+    """Wait for both sensors. Retain the old safety delay if readings are absent."""
     start = time.monotonic()
-    time.sleep(floor_s)
-    while time.monotonic() - start < max_s:
-        temp = sensors.soc_sensors().get("gpu_temp_c")
-        if temp is None or temp <= gpu_c:
+    if floor_s:
+        time.sleep(min(floor_s, max_s))
+    while True:
+        sample = sensors.soc_sensors()
+        temps = [sample.get(key) for key in ("gpu_temp_c", "cpu_temp_c")]
+        elapsed = time.monotonic() - start
+        hot = any(t is not None and t > target_c for t in temps)
+        if elapsed >= max_s or (not hot and (None not in temps or elapsed >= COOLDOWN_FALLBACK_S)):
             break
-        time.sleep(5)
-    return {"waited_s": round(time.monotonic() - start, 1), **sensors.soc_sensors()}
+        time.sleep(min(5, max_s - elapsed))
+    return {"waited_s": round(elapsed, 1), **sample}
 
 
 # --- Server -----------------------------------------------------------------
@@ -869,6 +879,61 @@ def integrity(record, expected_prompt_tokens):
             "prompt_tokens_reported": usage.get("prompt_tokens"),
             "prompt_tokens_expected": expected_prompt_tokens,
             "output_chars": len(record.get("content", "")) + len(record.get("reasoning", ""))}
+
+
+def headline_metrics(record):
+    """Keep client and engine rates separate so a pair always uses the same clock."""
+    events = [e["t_ns"] for e in record.get("events", [])
+              if e.get("content_chars") or e.get("reasoning_chars")]
+    usage, timings = record.get("usage") or {}, record.get("timings") or {}
+    metrics = {}
+    if events and events[0] > 0:
+        metrics["ttft_s"] = events[0] / 1e9
+        if usage.get("prompt_tokens"):
+            metrics["prefill_tok_s"] = usage["prompt_tokens"] / metrics["ttft_s"]
+        if events[-1] > events[0] and (usage.get("completion_tokens") or 0) > 1:
+            metrics["decode_tok_s"] = (usage["completion_tokens"] - 1) * 1e9 / (events[-1] - events[0])
+    for metric, rate, count, duration in (
+            ("prefill_tok_s", "prompt_per_second", "prompt_tokens", "prefill_ms"),
+            ("decode_tok_s", "predicted_per_second", "decode_tokens", "decode_ms")):
+        value = timings.get(rate)
+        if timings.get(count) and timings.get(duration):
+            value = timings[count] * 1000 / timings[duration]
+        if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+            metrics["engine_" + metric] = value
+    return metrics
+
+
+def completed(rows):
+    return {r["entry"]: r for r in rows if r["kind"] == "entry_done" and r["status"] not in RETRY}
+
+
+def repeat_decision(entry, rows, threshold):
+    """Decide once, after both earlier entries have closed. Ignore abandoned attempts."""
+    prefix = f"{entry['model']}|{entry['config']}|r"
+    ids = [prefix + str(i) for i in range(2)]
+    done = completed(rows)
+    if not all(key in done for key in ids):
+        return None  # retryable entry, defer until resume
+    samples = {(r["entry"], r["prompt_len"]): headline_metrics(r["record"])
+               for r in rows if r["kind"] == "measure" and r["entry"] in ids
+               and done[r["entry"]]["status"] == "ok" and r["attempt"] == done[r["entry"]]["attempt"]
+               and r["integrity"]["ok"]}
+    triggers, unavailable = [], []
+    for length in entry["lengths"]:
+        a, b = (samples.get((key, length), {}) for key in ids)
+        for name in ("prefill_tok_s", "decode_tok_s", "ttft_s"):
+            native = "engine_" + name
+            metric = native if native in a and native in b else name
+            if metric not in a or metric not in b:
+                unavailable.append([length, metric])
+                continue
+            low, high = sorted((a[metric], b[metric]))
+            if high > low * (1 + threshold / 100):
+                triggers.append({"length": length, "metric": metric, "values": [a[metric], b[metric]]})
+    return {"kind": "repeat_decision", "entry": entry["id"], "model": entry["model"],
+            "config": entry["config"], "threshold_pct": threshold, "run": bool(triggers),
+            "triggers": triggers, "unavailable": unavailable}
 
 
 class Watchdog(Exception):
@@ -1098,6 +1163,15 @@ def main_run(args):
     inv = inventory(ext, *model_roots())
     models = [m for m in inv if not args.models or m in args.models]
     lengths = tuple(args.lengths)
+    if not lengths or len(set(lengths)) != len(lengths) or min(lengths) <= 0 or max(lengths) + MAX_TOKENS >= CTX:
+        log(f"choose distinct positive lengths below {CTX - MAX_TOKENS}")
+        return 2
+    if args.reps is not None and args.reps < 1:
+        log("--reps must be positive")
+        return 2
+    if not 0 <= args.cooldown[0] <= args.cooldown[1] or args.cooldown[2] <= 0:
+        log("--cooldown requires 0 <= MIN_S <= MAX_S and a positive temperature")
+        return 2
     freeze_path = run_dir / "freeze.json"
     if args.saragossa_bin is not None:
         sar_bin = pathlib.Path(args.saragossa_bin).resolve()
@@ -1198,6 +1272,8 @@ def main_run(args):
                                "cooldown": list(args.cooldown), "interleave": args.interleave,
                                "sampling": "greedy, temperature 0, top_p 1"},
                   "plan": plan}
+        if args.reps is None:
+            freeze["protocol"]["repeat_threshold_pct"] = REPEAT_THRESHOLD_PCT
     status = dry_run_status(freeze)
     if status and not args.dry_run:
         log("preflight failed: empty plan or invalid inputs, check --dry-run for details")
@@ -1218,7 +1294,9 @@ def main_run(args):
         if u4_conversion:
             versions["saragossa"]["qwen4_u4_conversion"] = u4_conversion
         freeze["engines"] = versions
-        freeze["estimate_min"] = estimate(plan, freeze)
+        base = [e for e in plan if not e.get("conditional")]
+        freeze["estimate_min"] = estimate(base, freeze)
+        freeze["estimate_all_repeats_min"] = estimate(plan, freeze)
         if args.dry_run:
             for name, v in versions.items():
                 state = "ok" if v["sha256"] else (
@@ -1232,7 +1310,8 @@ def main_run(args):
                     log(f"{m:13} {c:16} {detail}")
             log(f"port {PORT} free: {port_free(PORT)}; gpulock: "
                 f"{(REPO / 'tools/gpulock.py').exists()} ; macmon: {bool(sh('which', 'macmon'))}")
-            log(f"plan: {len(plan)} entries, {len(plan) * len(lengths)} measurements, "
+            log(f"plan: {len(base)} entries + {len(plan) - len(base)} conditional, "
+                f"{len(base) * len(lengths)} base measurements, "
                 f"estimated duration ~{freeze['estimate_min'] // 60} h {freeze['estimate_min'] % 60:02d} min")
             write_freeze(run_dir / "freeze-dryrun.json", freeze)
             return status
@@ -1249,7 +1328,8 @@ def main_run(args):
         if not converted_draft(freeze["weights_sha256"], inv[QWEN4]["gguf_dflash"]):
             versions["llama"].pop("qwen4_dflash_conversion", None)
         write_freeze(freeze_path, freeze)
-        log(f"freeze written: {len(plan)} entries, ~{freeze['estimate_min']} min estimated")
+        log(f"freeze written: {len(base)} entries + {len(plan) - len(base)} conditional, "
+            f"~{freeze['estimate_min']} min before optional repeats")
 
     # A single GPU lock for the whole queue: released between two entries, it let
     # other GPU jobs slip in (19 Nov.). Re-executed under gpulock.
@@ -1338,10 +1418,21 @@ def ensure_saragossa(args, run_dir, freeze, journal, log):
 
 def loop(args, run_dir, freeze, journal, child, log):
     previous = None
+    scheduled = []
     for entry in freeze["plan"]:
         rows = journal.rows()
-        if any(r["kind"] == "entry_done" and r.get("status") not in RETRY
-               and r.get("entry") == entry["id"] for r in rows):
+        if entry.get("conditional"):
+            decision = next((r for r in rows if r["kind"] == "repeat_decision"
+                             and r["entry"] == entry["id"]), None)
+            if decision is None:
+                decision = repeat_decision(entry, rows, freeze["protocol"]["repeat_threshold_pct"])
+                if decision is None:
+                    continue
+                journal.write(decision)
+            if not decision["run"]:
+                continue
+        scheduled.append(entry)
+        if entry["id"] in completed(rows):
             continue
         failed = [r for r in rows if r["kind"] == "entry_done" and r.get("model") == entry["model"]
                   and r.get("config") == entry["config"] and r["status"] == "load_failed"]
@@ -1369,16 +1460,16 @@ def loop(args, run_dir, freeze, journal, child, log):
                              "?); rerunning resumes")
 
     rows = journal.rows()
-    done = {r["entry"]: r for r in rows if r["kind"] == "entry_done"
-            and r.get("status") not in RETRY}
-    missing = [e["id"] for e in freeze["plan"] if e["id"] not in done]
+    done = completed(rows)
+    missing = [e["id"] for e in scheduled if e["id"] not in done]
     final_attempt = {e: r.get("attempt") for e, r in done.items()}
     measures = [r for r in rows if r["kind"] == "measure"
                 and final_attempt.get(r["entry"]) == r["attempt"]]
-    summary = {"entries": len(freeze["plan"]),
+    summary = {"entries": len(scheduled),
+               "adaptive_thirds": sum(bool(e.get("conditional")) for e in scheduled),
                "entries_by_status": {s: sum(1 for r in done.values() if r["status"] == s)
                                      for s in sorted({r["status"] for r in done.values()})},
-               "measures_planned": len(freeze["plan"]) * len(freeze["protocol"]["lengths"]),
+               "measures_planned": len(scheduled) * len(freeze["protocol"]["lengths"]),
                "measures_ok": sum(1 for r in measures if r["integrity"]["ok"]),
                "measures_failed": sum(1 for r in measures if not r["integrity"]["ok"]),
                "prompt_token_mismatches": sum(
@@ -1604,6 +1695,79 @@ def _check_preflight(root):
         assert not (root / "freeze.json").exists()
 
 
+def _sample(entry, length, attempt=0):
+    record = {"status": client.OK, "usage": {"prompt_tokens": length, "completion_tokens": 101},
+              "events": [{"t_ns": 10, "content_chars": 0}, {"t_ns": 10**9, "reasoning_chars": 1},
+                         {"t_ns": 2 * 10**9, "content_chars": 1}]}
+    return {"kind": "measure", "entry": entry["id"], "attempt": attempt, "prompt_len": length,
+            "model": entry["model"], "config": entry["config"], "rep": entry["rep"],
+            "engine": "llama", "record": record, "integrity": integrity(record, length)}
+
+
+def _check_repetitions(root):
+    from unittest.mock import patch
+
+    cfgs = {"m": {"a": {"engine": "llama"}, "b": {"engine": "llama"}}}
+    plan = build_plan(["m"], cfgs, None, LENGTHS)
+    assert [e["config"] for e in plan if e.get("conditional")] == ["a", "b"]
+    assert not any(e.get("conditional") for e in build_plan(["m"], cfgs, 3, LENGTHS))
+    freeze = {"plan": plan, "configs": cfgs, "protocol": {"lengths": LENGTHS, "repeat_threshold_pct": 3}}
+    journal = Journal(root)
+    assert repeat_decision(plan[4], [], 3) is None
+
+    def finish(entry, attempt=0):
+        for length in entry["lengths"]:
+            row = _sample(entry, length, attempt)
+            if entry["rep"] == 1 and length == 32768:
+                # Only b crosses the strict threshold, only at the longest length.
+                row["record"]["usage"]["completion_tokens"] = 104 if entry["config"] == "a" else 105
+            journal.write(row)
+        journal.write({"kind": "entry_done", "entry": entry["id"], "attempt": attempt, "status": "ok"})
+
+    stale = _sample(plan[0], 512)
+    stale["record"]["events"][1]["t_ns"] = 10
+    journal.write(stale)
+    finish(plan[0], attempt=1)
+    for entry in plan[1:4]:
+        finish(entry)
+    rows = journal.rows()
+    assert not repeat_decision(plan[4], rows, 3)["run"]
+    assert repeat_decision(plan[5], rows, 3)["triggers"] == [
+        {"length": 32768, "metric": "decode_tok_s", "values": [100.0, 104.0]}]
+    samples = [r for r in rows if r["kind"] == "measure" and r["config"] == "a"
+               and r["prompt_len"] == 4096]
+    for row, rate in zip(samples, (100, 104)):
+        row["record"]["timings"] = {"prompt_per_second": rate}
+    assert repeat_decision(plan[4], rows, 3)["triggers"][0]["metric"] == "engine_prefill_tok_s"
+    samples[1]["record"]["events"][1]["t_ns"] = 900_000_000
+    assert "ttft_s" in {t["metric"] for t in repeat_decision(plan[4], rows, 3)["triggers"]}
+    samples[1]["integrity"]["ok"] = False
+    decision = repeat_decision(plan[4], rows, 3)
+    assert not decision["run"] and decision["unavailable"]
+    with patch("subprocess.Popen") as launch:
+        launch.return_value.wait.side_effect = lambda: finish(plan[5])
+        for _ in range(2):
+            assert loop(None, root, freeze, journal, {}, lambda _: None) == 0
+        assert launch.call_count == 1 and launch.call_args.args[0][-1] == plan[5]["id"]
+    assert len([r for r in journal.rows() if r["kind"] == "repeat_decision"]) == 2
+    summary = json.loads((root / "summary.json").read_text())
+    assert summary["entries"] == 5 and summary["adaptive_thirds"] == 1
+    assert summary["measures_planned"] == summary["measures_ok"] == 5 * len(LENGTHS)
+
+
+def _check_cooldown():
+    from unittest.mock import patch
+
+    cool = {"gpu_temp_c": 50, "cpu_temp_c": 49}
+    for samples, wait in (([cool], 0), ([dict(cool, cpu_temp_c=51), cool], 5),
+                          ([dict(cool, gpu_temp_c=51)] * 3, 7), ([{}] * 10, 45)):
+        sleeps = []
+        with patch.object(sensors, "soc_sensors", side_effect=samples), \
+                patch("time.monotonic", side_effect=lambda: sum(sleeps)), \
+                patch("time.sleep", side_effect=sleeps.append):
+            assert cooldown(max_s=7 if wait == 7 else 300)["waited_s"] == wait
+
+
 def _self_check():
     cfgs = {"m": {"a": {}, "b": {}, "c": {"unsupported": "x"}}}
     plan = build_plan(["m"], cfgs, 3, LENGTHS)
@@ -1616,7 +1780,10 @@ def _self_check():
             "n": {"s": {"engine": "saragossa"}, "l": {"engine": "llama"}}}
     order = [(e["model"], e["config"]) for e in build_plan(["m", "n"], cfgs, 1, LENGTHS)]
     assert order == [("m", "l"), ("n", "l"), ("m", "s"), ("n", "s")]
-    assert plan[1]["lengths"] == [512, 4096, 16384] and plan[2]["lengths"] == [4096, 16384, 512]
+    assert plan[1]["lengths"] == [512, 4096, 16384, 32768]
+    assert plan[2]["lengths"] == [4096, 16384, 32768, 512]
+    assert EXTENDED_LENGTHS == (512, 1024, 4096, 8192, 16384, 32768)
+    assert CTX > max(EXTENDED_LENGTHS) + MAX_TOKENS
     assert len(nonce("x")) == 16 and nonce("x") == nonce("x") != nonce("y")
     prompt = {"content": NONCE_LINE.format(nonce="0" * 16) + "body"}
     assert content_with_nonce(prompt, "1" * 16) == "Request id: 1111111111111111\n\nbody"
@@ -1628,6 +1795,9 @@ def _self_check():
     assert not integrity({**good, "status": client.TIMEOUT}, 9)["ok"]
     assert not integrity({"status": client.OK, "usage": {"completion_tokens": 0}}, 9)["ok"]
     import tempfile  # noqa: PLC0415
+    _check_cooldown()
+    with tempfile.TemporaryDirectory() as tmp:
+        _check_repetitions(pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         _check_preflight(pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
@@ -1685,8 +1855,11 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=["run"])
     parser.add_argument("run_dir")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--reps", type=int, default=3)
-    parser.add_argument("--lengths", type=int, nargs="+", default=list(LENGTHS))
+    parser.add_argument("--reps", type=int, help="fixed repetitions (default: two, third if spread exceeds 3%%)")
+    lengths = parser.add_mutually_exclusive_group()
+    lengths.add_argument("--lengths", type=int, nargs="+", default=LENGTHS)
+    lengths.add_argument("--extended-lengths", dest="lengths", action="store_const", const=EXTENDED_LENGTHS,
+                         help="also measure 1024 and 8192 tokens")
     parser.add_argument("--models", nargs="+", choices=["27b-4bit", QWEN4, "35b-a3b-4bit", "27b-bf16"])
     parser.add_argument("--configs", nargs="+", help="subset of configurations")
     parser.add_argument("--engines-dir", default=os.environ.get("EXT_ENGINES", REPO / "ext-engines"))
@@ -1696,9 +1869,9 @@ if __name__ == "__main__":
     parser.add_argument("--saragossa-commit", help="verify this Git SHA against --saragossa-bin")
     parser.add_argument("--interleave", action="store_true",
                         help="saragossa in the competitors' round-robin (requires --saragossa-bin)")
-    parser.add_argument("--cooldown", type=int, nargs=3, metavar=("MIN_S", "MAX_S", "GPU_C"),
-                        default=[COOLDOWN_MIN_S, COOLDOWN_MAX_S, COOLDOWN_GPU_C],
-                        help="cooldown between entries: floor, ceiling, target GPU")
+    parser.add_argument("--cooldown", type=int, nargs=3, metavar=("MIN_S", "MAX_S", "TARGET_C"),
+                        default=[0, COOLDOWN_MAX_S, COOLDOWN_C],
+                        help="cooldown between entries: floor, ceiling, CPU and GPU target")
     parser.add_argument("--prompt-source", default=str(REPO / "src"),
                         help="sources .rs cut into prompts (frozen in RUN_DIR/prompts)")
     parser.add_argument("--gpu-lock", default=os.environ.get("GPU_LOCK", f"{scratch}/gpu.lock"))
