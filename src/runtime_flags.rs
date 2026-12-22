@@ -2223,6 +2223,17 @@ pub(crate) fn lookup_greedy_draft_tokens() -> usize {
     })
 }
 
+/// Flash-Next greedy drafting: off by default, `only` for a trunk-only
+/// session or `hybrid` to fall back to the configured MTP depth.
+pub(crate) const QWEN4_SUFFIX_ENV: &str = "SARAGOSSA_QWEN4_SUFFIX";
+pub(crate) const SUFFIX_DRAFT_ENV: &str = "SARAGOSSA_RUST_SUFFIX_DRAFT";
+
+pub(crate) const DEFAULT_SUFFIX_PARAMS: crate::decoder::SuffixParams =
+    crate::decoder::SuffixParams {
+        min_match: 4,
+        min_prob: 0.1,
+    };
+
 /// Suffix source (SuffixDecoding, `decoder::suffix`) in place of the n-grams
 /// for both lookups (greedy loop `SARAGOSSA_RUST_LOOKUP_GREEDY` and MTP
 /// lookup drafts `SARAGOSSA_RUST_MTP_LOOKUP_DRAFT`), opt-in:
@@ -2231,15 +2242,10 @@ pub(crate) fn lookup_greedy_draft_tokens() -> usize {
 /// cuts the draft where occurrences diverge). Default: n-grams.
 pub(crate) fn suffix_draft() -> Option<crate::decoder::SuffixParams> {
     static PARAMS: OnceLock<Option<crate::decoder::SuffixParams>> = OnceLock::new();
-    *PARAMS
-        .get_or_init(|| env_var("SARAGOSSA_RUST_SUFFIX_DRAFT").and_then(|v| parse_suffix_draft(&v)))
+    *PARAMS.get_or_init(|| env_var(SUFFIX_DRAFT_ENV).and_then(|v| parse_suffix_draft(&v)))
 }
 
-fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
-    let default = crate::decoder::SuffixParams {
-        min_match: 4,
-        min_prob: 0.1,
-    };
+pub(crate) fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
     match value.trim().split_once(':') {
         Some((min_match, min_prob)) => Some(crate::decoder::SuffixParams {
             min_match: min_match.trim().parse().ok()?,
@@ -2249,7 +2255,7 @@ fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
                 .ok()
                 .filter(|p| (0.0..=1.0).contains(p))?,
         }),
-        None => env_flag_value(value)?.then_some(default),
+        None => env_flag_value(value)?.then_some(DEFAULT_SUFFIX_PARAMS),
     }
 }
 

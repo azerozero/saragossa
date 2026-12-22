@@ -59,7 +59,7 @@ mod lightbatch;
 mod loading;
 mod logprobs;
 mod lookup;
-mod suffix;
+pub(crate) mod suffix;
 pub use logprobs::{token_logprob, TokenLogprob};
 pub(crate) use suffix::SuffixParams;
 mod mtp;

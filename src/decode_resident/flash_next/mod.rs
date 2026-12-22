@@ -138,15 +138,16 @@ pub fn greedy_qwen4_ids(
     })
 }
 
-/// Generates fixed-count greedy ids through the MTP head at `depth` drafts
-/// per cycle (0 to 7). Depth zero uses the trunk-only AR entry point.
+/// Generates fixed-count greedy ids at MTP depth 0 to 7. Depth zero uses
+/// AR unless `SARAGOSSA_QWEN4_SUFFIX=only` selects trunk-only speculation.
+/// With `hybrid`, depth controls MTP fallback, not the suffix chain length.
 ///
 /// # Errors
 ///
 /// Returns an error for an empty prompt, invalid depth, capacity or token,
 /// missing MTP weights, or a memory guard or Metal failure.
 pub fn speculative_qwen4_ids(
-    checkpoint: crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
+    mut checkpoint: crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint,
     prompt: &[usize],
     count: usize,
     depth: usize,
@@ -157,7 +158,8 @@ pub fn speculative_qwen4_ids(
             session::VERIFY_ROWS - 1
         )));
     }
-    if depth == 0 {
+    let mode = crate::qwen4_generation::greedy_mode(crate::runtime_flags::env_var, depth)?;
+    if mode == crate::qwen4_generation::GenerationMode::Greedy {
         let mut run = greedy_qwen4_ids(checkpoint, prompt, count)?;
         run.tokens_per_cycle = Some(if count == 0 { 0.0 } else { 1.0 });
         return Ok(run);
@@ -170,6 +172,9 @@ pub fn speculative_qwen4_ids(
         .ok_or_else(|| crate::InferError::Config("Qwen4 capacity too large".into()))?;
     let started = std::time::Instant::now();
     let _prefetch = checkpoint.prefetch_ngrams();
+    if mode.mtp_depth() == 0 {
+        checkpoint.config.mtp_layers = 0;
+    }
     let mut session = session::FlashNextSession::open(
         checkpoint,
         capacity.max(1),
@@ -180,9 +185,9 @@ pub fn speculative_qwen4_ids(
         &mut session,
         prompt,
         count,
-        depth,
+        mode.mtp_depth(),
         &[],
-        &speculative::SpecOptions::default(),
+        &speculative::SpecOptions::for_mode(&mode),
     )?;
     let tokens_per_cycle = if generation.accepted.is_empty() {
         0.0

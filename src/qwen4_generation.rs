@@ -7,6 +7,8 @@ pub(crate) mod draft_vocab;
 
 #[cfg(any(test, gpu_metal))]
 pub(crate) mod prefix;
+#[cfg(any(test, gpu_metal))]
+pub(crate) mod suffix;
 
 /// Flash-Next checkpoints cover complete prefill chunks only.
 pub const PREFIX_CHUNK_ROWS: usize = 2048;
@@ -107,21 +109,79 @@ pub fn validate_speculation(
         .as_deref()
         .and_then(env_flag_value)
         .unwrap_or(mode.as_deref() != Some("off"));
-    Ok(if temperature != 0.0 {
-        GenerationMode::Sampled
-    } else if depth == 0 || !mtp {
+    if temperature != 0.0 {
+        return Ok(GenerationMode::Sampled);
+    }
+    if mode.as_deref() == Some("off") && !mtp {
+        return Ok(GenerationMode::Greedy);
+    }
+    greedy_mode(lookup, if mtp { depth } else { 0 })
+}
+
+/// The fixed-count diagnostic passes an explicit MTP depth. Run and serve
+/// resolve that depth from the profile, checkpoint and kill switch first.
+pub(crate) fn greedy_mode(
+    lookup: impl Fn(&str) -> Option<String>,
+    depth: usize,
+) -> Result<GenerationMode> {
+    use crate::runtime_flags::{parse_suffix_draft, QWEN4_SUFFIX_ENV, SUFFIX_DRAFT_ENV};
+
+    let ordinary = if depth == 0 {
         GenerationMode::Greedy
     } else {
         GenerationMode::Speculative { depth }
-    })
+    };
+    let selected = match lookup(QWEN4_SUFFIX_ENV).as_deref().map(str::trim) {
+        None | Some("" | "off" | "0") => return Ok(ordinary),
+        Some("only") => GenerationMode::Suffix,
+        Some("hybrid") if depth > 0 => GenerationMode::Hybrid { depth },
+        Some("hybrid") => return Ok(ordinary),
+        _ => {
+            return Err(InferError::Config(format!(
+                "{QWEN4_SUFFIX_ENV} must be off, only or hybrid"
+            )))
+        }
+    };
+    // The Qwen4 switch alone uses the shared defaults. An explicit zero
+    // or invalid shared setting disables the tree just as in classic Qwen.
+    if lookup(SUFFIX_DRAFT_ENV).is_some_and(|v| parse_suffix_draft(&v).is_none()) {
+        return Ok(ordinary);
+    }
+    Ok(selected)
+}
+
+/// Row i predicts draft i. A matched stop stays pending so the trunk never
+/// consumes it. Row k supplies the correction or bonus after k matches.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn accepted_prefix(
+    drafts: &[usize],
+    predictions: impl Iterator<Item = usize>,
+    stop: &[usize],
+) -> usize {
+    drafts
+        .iter()
+        .copied()
+        .zip(predictions)
+        .take_while(|(draft, target)| draft == target && !stop.contains(draft))
+        .count()
 }
 
 /// Effective decoding path for one Flash-Next request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenerationMode {
     Greedy,
-    Speculative { depth: usize },
-    DFlash { draft_model: std::path::PathBuf },
+    Speculative {
+        depth: usize,
+    },
+    /// CPU suffix proposals, no MTP head.
+    Suffix,
+    /// Prefer a confident suffix chain, otherwise draft with MTP.
+    Hybrid {
+        depth: usize,
+    },
+    DFlash {
+        draft_model: std::path::PathBuf,
+    },
     Sampled,
 }
 
@@ -132,6 +192,8 @@ impl GenerationMode {
         match self {
             Self::Greedy | Self::Sampled => "ar",
             Self::Speculative { .. } => "mtp",
+            Self::Suffix => "suffix",
+            Self::Hybrid { .. } => "hybrid",
             Self::DFlash { .. } => "dflash",
         }
     }
@@ -140,7 +202,7 @@ impl GenerationMode {
     #[must_use]
     pub fn mtp_depth(&self) -> usize {
         match self {
-            Self::Speculative { depth } => *depth,
+            Self::Speculative { depth } | Self::Hybrid { depth } => *depth,
             _ => 0,
         }
     }
@@ -226,6 +288,68 @@ mod tests {
             }
             assert_eq!(attempts, expected);
         }
+    }
+
+    #[test]
+    fn acceptance_stops_at_the_first_disagreement_or_stop() {
+        let count = |drafts: &[usize], stop: &[usize]| {
+            accepted_prefix(drafts, [2, 3, 4, 5].into_iter(), stop)
+        };
+        assert_eq!(count(&[], &[]), 0);
+        assert_eq!(count(&[0, 3, 4], &[]), 0);
+        assert_eq!(count(&[2, 0, 4], &[]), 1);
+        assert_eq!(count(&[2, 3, 4], &[3]), 1);
+        assert_eq!(count(&[2, 3, 4], &[5]), 3);
+    }
+
+    #[test]
+    fn suffix_modes_are_opt_in_and_greedy_only() -> Result<()> {
+        use crate::runtime_flags::{QWEN4_SUFFIX_ENV, SUFFIX_DRAFT_ENV};
+        let resolve = |mode: Option<&str>, params: Option<&str>, profile, temperature, depth| {
+            validate_speculation(
+                |name| match name {
+                    QWEN4_SUFFIX_ENV => mode.map(str::to_owned),
+                    SUFFIX_DRAFT_ENV => params.map(str::to_owned),
+                    "speculation.mode" => Some(String::from(profile)),
+                    crate::runtime_flags::DFLASH_DRAFT_DIR_ENV => Some("draft".into()),
+                    _ => None,
+                },
+                temperature,
+                depth,
+            )
+        };
+        let mtp = GenerationMode::Speculative { depth: 1 };
+        assert_eq!(resolve(None, Some("1"), "auto", 0.0, 1)?, mtp);
+        assert_eq!(resolve(Some("only"), Some("0"), "auto", 0.0, 1)?, mtp);
+        assert!(resolve(Some("unknown"), None, "auto", 0.0, 1).is_err());
+        for depth in [0, 1] {
+            let only = resolve(Some("only"), None, "auto", 0.0, depth)?;
+            assert_eq!(only, GenerationMode::Suffix);
+            assert_eq!(only.mtp_depth(), 0);
+            assert_eq!(only.decode_path(), "suffix");
+        }
+        let hybrid = resolve(Some("hybrid"), Some("6:1"), "auto", 0.0, 2)?;
+        assert_eq!(hybrid.mtp_depth(), 2);
+        assert_eq!(hybrid.decode_path(), "hybrid");
+        assert_eq!(
+            resolve(Some("hybrid"), None, "auto", 0.0, 0)?,
+            GenerationMode::Greedy
+        );
+        for mode in ["only", "hybrid"] {
+            assert_eq!(
+                resolve(Some(mode), None, "auto", 0.7, 1)?,
+                GenerationMode::Sampled
+            );
+            assert_eq!(
+                resolve(Some(mode), None, "off", 0.0, 1)?,
+                GenerationMode::Greedy
+            );
+            assert_eq!(
+                resolve(Some(mode), None, "dflash", 0.0, 1)?.decode_path(),
+                "dflash"
+            );
+        }
+        Ok(())
     }
 
     #[test]

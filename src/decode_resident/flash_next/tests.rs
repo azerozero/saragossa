@@ -17,6 +17,8 @@ mod qsa_scores;
 mod qsa_seed;
 mod qsa_stage;
 mod shared_u8;
+#[cfg(feature = "devtools")]
+mod suffix;
 
 use metal::{Buffer, MTLResourceOptions};
 

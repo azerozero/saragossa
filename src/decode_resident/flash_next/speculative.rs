@@ -1,4 +1,8 @@
-//! Flash-Next greedy speculative MTP decoding with row verification.
+//! Flash-Next greedy MTP and suffix decoding with shared row verification.
+//!
+//! A suffix cycle skips the MTP prediction and raw-key snapshot. In hybrid
+//! mode the rebuild then includes the anchor pair `(h_p, y)` as well. A
+//! trunk-only session never touches MTP state or reads back residuals.
 //!
 //! Cycle, pending token `y` at position `p + 1`, trunk residual `h_p`:
 //! drafts `D_1 = MTP(h_p, y)` (history row `p`, verified) then
@@ -22,14 +26,14 @@
 //! invalidated session must reset before reusing its buffers.
 
 use super::session::{FlashNextSession, MtpInput};
+use crate::qwen4_generation::{accepted_prefix, suffix::SuffixDraft, GenerationMode};
 use crate::{InferError, Result};
 
 /// Output of a generation: emitted tokens and hc residuals (before mixer) of the
 /// positions committed after the prompt, in order.
 pub(crate) struct Generation {
     pub(crate) tokens: Vec<usize>,
-    /// Trunk residual at each committed position starting from the last token
-    /// of the prompt (state identity oracle).
+    /// Trunk residuals for AR and MTP oracles. Empty in suffix-only mode.
     pub(crate) residuals: Vec<Vec<f32>>,
     /// Drafts accepted per cycle (empty in AR).
     pub(crate) accepted: Vec<usize>,
@@ -46,7 +50,9 @@ pub(crate) struct Generation {
 /// Wall-clock phases of a completed speculative cycle.
 #[cfg(test)]
 #[cfg_attr(not(feature = "devtools"), allow(dead_code))]
+#[derive(Default)]
 pub(crate) struct CycleTiming {
+    pub(crate) suffix: bool,
     pub(crate) depth: usize,
     pub(crate) accepted: usize,
     pub(crate) draft: std::time::Duration,
@@ -78,6 +84,8 @@ pub(crate) enum SpecMutation {
 /// Options of a speculative generation.
 #[derive(Default)]
 pub(crate) struct SpecOptions<'a> {
+    /// Zero MTP depth selects suffix-only, positive depth selects hybrid.
+    pub(crate) suffix: Option<crate::decoder::SuffixParams>,
     /// Draft replacement (oracles, edge cases).
     pub(crate) overrides: Option<DraftOverride<'a>>,
     #[cfg(test)]
@@ -93,6 +101,20 @@ pub(crate) struct SpecOptions<'a> {
     /// mask), argmax of the MTP logits taken on the host.
     #[cfg(test)]
     pub(crate) draft_vocab: Option<&'a [bool]>,
+}
+
+impl SpecOptions<'_> {
+    pub(super) fn for_mode(mode: &GenerationMode) -> Self {
+        Self {
+            suffix: matches!(mode, GenerationMode::Suffix | GenerationMode::Hybrid { .. }).then(
+                || {
+                    crate::runtime_flags::suffix_draft()
+                        .unwrap_or(crate::runtime_flags::DEFAULT_SUFFIX_PARAMS)
+                },
+            ),
+            ..Self::default()
+        }
+    }
 }
 
 /// Greedy reference AR: `max_tokens` tokens after `prompt`.
@@ -179,7 +201,7 @@ pub(crate) fn generate_speculative(
     stop: &[usize],
     options: &SpecOptions<'_>,
 ) -> Result<Generation> {
-    if depth == 0 {
+    if depth == 0 && options.suffix.is_none() {
         return generate_ar(session, prompt, max_tokens, stop);
     }
     generate_speculative_streaming(session, prompt, max_tokens, depth, stop, options, |_, _| {
@@ -207,16 +229,35 @@ pub(crate) fn generate_speculative_streaming(
             super::session::VERIFY_ROWS - 1
         )));
     }
-    // Zero depth: pure AR, no MTP head. Zero budget: nothing to emit,
-    // AR leaves the last prompt token unconsumed.
-    if depth == 0 || max_tokens == 0 {
+    let mtp = depth > 0;
+    if (!mtp && options.suffix.is_none()) || max_tokens == 0 {
         return generate_ar_streaming(session, prompt, max_tokens, stop, &mut |id| on_token(id, 0));
     }
-    if session.mtp_rows().is_none() {
+    if mtp && session.mtp_rows().is_none() {
         return Err(InferError::Config("MTP head missing".to_string()));
     }
-    session.begin_prompt(true)?;
+    session.begin_prompt(mtp)?;
     let prefill_started = std::time::Instant::now();
+    // Index the complete logical prompt, including any restored prefix.
+    // Only consumed positions are indexed: at most capacity * MAX_DEPTH
+    // nodes, with no second token log and no lifetime beyond this request.
+    let mut suffix = if let Some(params) = options.suffix {
+        if prompt.len() > session.capacity() {
+            return Err(InferError::Config("prompt exceeds Qwen4 capacity".into()));
+        }
+        session.ensure_verifier()?;
+        let positions = (prompt.len() - 1)
+            .saturating_add(max_tokens)
+            .min(session.capacity());
+        crate::memory_guard::process_memory_guard()
+            .check_allocation(crate::decoder::suffix::SuffixTree::estimated_peak_bytes(
+                positions,
+            ))
+            .map_err(InferError::MemoryGuard)?;
+        Some(SuffixDraft::new(prompt, params, depth))
+    } else {
+        None
+    };
     // Prompt: one step per token (one-row verification: residual read back),
     // MTP history of the pairs (h_{j−1}, x_j).
     let mut h_prev: Option<Vec<f32>> = None;
@@ -232,10 +273,12 @@ pub(crate) fn generate_speculative_streaming(
         decode: std::time::Duration::ZERO,
     };
     let mut started = std::time::Instant::now();
-    // FAST uses the ordinary row trunk on the prefix and seeds every MTP pair
-    // from its pre-mixer residuals. Keep the final prompt verify (and its timer)
-    // here; flag-off still executes the original one-token loop unchanged.
-    let prompt = if crate::runtime_flags::qwen4_prefill_fast() {
+    // Both suffix paths use AR's prompt partition, including in exact mode.
+    // Without suffix, preserve the legacy non-FAST MTP replay.
+    let prompt = if !mtp {
+        session.prefill(&prompt[..prompt.len() - 1])?;
+        &prompt[prompt.len() - 1..]
+    } else if suffix.is_some() || crate::runtime_flags::qwen4_prefill_fast() {
         session.prefill_mtp(prompt)?;
         &prompt[prompt.len() - 1..]
     } else {
@@ -250,7 +293,11 @@ pub(crate) fn generate_speculative_streaming(
             out.prefill = prefill_started.elapsed();
             started = std::time::Instant::now();
         }
-        let row = session.verify(&[token])?;
+        let row = if mtp {
+            session.verify(&[token])?
+        } else {
+            session.verify_readback(&[token], false)?
+        };
         session.accept(0)?;
         if j + 1 == prompt.len() {
             out.first_step = started.elapsed();
@@ -259,7 +306,7 @@ pub(crate) fn generate_speculative_streaming(
             .into_iter()
             .next()
             .ok_or_else(|| InferError::Metal("verification row missing".to_string()))?;
-        if j + 1 == prompt.len() {
+        if mtp && j + 1 == prompt.len() {
             out.residuals.push(row.residual.clone());
         }
         pending = row.argmax as usize;
@@ -293,75 +340,37 @@ pub(crate) fn generate_speculative_streaming(
         // Depth reduced by the capacity and the budget: the cycle emits
         // `y` and up to `d` drafts, all consumed; the last emitted token of
         // the generation must not be (≥ 2 tokens remaining here).
-        let d = depth
-            .min((max_tokens - out.tokens.len()).saturating_sub(2))
+        let limit = (super::session::VERIFY_ROWS - 1)
+            .min(max_tokens - out.tokens.len() - 2)
             .min(room - 1);
-        let base_rows = session
-            .mtp_rows()
-            .ok_or_else(|| InferError::Config("MTP head missing".to_string()))?;
-        // Any error after the first MTP step of the cycle resets the history to
-        // its verified rows (`clean`) before propagating. The snapshot of the
-        // raw keys is taken right after this first step: the chained drafts
-        // then write into the MTP indexer ring.
-        let mut clean = base_rows;
-        let fail = |session: &mut FlashNextSession, clean: usize, error: InferError| {
-            // Truncation is refused on an invalidated session or one
-            // awaiting verification; the original error takes precedence.
-            let _ = session.mtp_truncate(clean);
-            error
-        };
-        // Drafts: D_1 on the verified pair (h_p, y), then chained. With no
-        // possible draft (capacity, budget), the pair (h_p, y) is added alone.
-        let mut drafts = Vec::with_capacity(d);
-        #[cfg(test)]
-        let logits = options.draft_vocab.is_some();
-        #[cfg(not(test))]
-        let logits = false;
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
-        for i in 0..d.max(1) {
-            let step = if i == 0 {
-                session.mtp_draft(MtpInput::Host(&h), y, logits)
-            } else {
-                match session.mtp_hidden_buffer().cloned() {
-                    Some(previous) => {
-                        session.mtp_draft(MtpInput::Resident(&previous), drafts[i - 1], logits)
-                    }
-                    None => Err(InferError::Config("MTP head missing".to_string())),
-                }
-            };
-            let step = match step {
-                Ok(step) => step,
-                Err(error) => return Err(fail(session, clean, error)),
-            };
-            if i == 0 {
-                if let Err(error) = session.mtp_snapshot_raw() {
-                    return Err(fail(session, clean, error));
-                }
-                clean = base_rows + 1;
-            }
-            if i < d {
-                #[cfg(test)]
-                let draft = match (options.draft_vocab, &step.logits) {
-                    (Some(vocab), Some(logits)) => restricted_argmax(logits, vocab)?,
-                    _ => step.argmax as usize,
-                };
-                #[cfg(not(test))]
-                let draft = step.argmax as usize;
-                #[cfg(all(test, feature = "devtools"))]
-                if step.compact_argmax && options.overrides.is_none() {
-                    if let Some(head) = &session.draft_head {
-                        head.used.set(true);
-                    }
-                }
-                let emitted = out.tokens.len();
-                drafts.push(
-                    options
-                        .overrides
-                        .map_or(draft, |f| f(cycle, emitted, i, draft)),
-                );
-            }
-        }
+        let proposal = suffix.as_mut().and_then(|tree| tree.propose(y, limit));
+        let (drafts, clean) = if let Some(drafts) = proposal {
+            (drafts, None)
+        } else if mtp {
+            let (drafts, clean) =
+                options.mtp_chain(session, &h, y, depth.min(limit), cycle, out.tokens.len())?;
+            (drafts, Some(clean))
+        } else {
+            // No match: keep the solo AR kernels and skip row captures.
+            #[cfg(test)]
+            let draft = phase_started.elapsed();
+            #[cfg(test)]
+            let verify_started = std::time::Instant::now();
+            pending = session.step(y, false, false)?.argmax as usize;
+            out.tokens.push(y);
+            out.accepted.push(0);
+            #[cfg(test)]
+            out.cycles.push(CycleTiming {
+                draft,
+                verify: verify_started.elapsed(),
+                total: cycle_started.elapsed(),
+                ..CycleTiming::default()
+            });
+            cycle += 1;
+            continue;
+        };
         #[cfg(test)]
         let draft = phase_started.elapsed();
         let mut rows = vec![y];
@@ -372,7 +381,7 @@ pub(crate) fn generate_speculative_streaming(
         }
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
-        let verified = session.verify(&rows);
+        let verified = session.verify_readback(&rows, mtp);
         #[cfg(test)]
         let verify = phase_started.elapsed();
         #[cfg(test)]
@@ -381,20 +390,17 @@ pub(crate) fn generate_speculative_streaming(
         }
         let verified = match verified {
             Ok(verified) => verified,
-            Err(error) => return Err(fail(session, clean, error)),
+            Err(error) => return Err(restore_mtp(session, clean, error)),
         };
-        let mut k = 0;
-        while k < d && drafts[k] == verified[k].argmax as usize {
-            k += 1;
-        }
-        // An accepted stop draft cuts the cycle just before itself.
-        if let Some(i) = drafts[..k].iter().position(|t| stop.contains(t)) {
-            k = i;
-        }
+        let k = accepted_prefix(
+            &drafts,
+            verified.iter().map(|row| row.argmax as usize),
+            stop,
+        );
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
         if let Err(error) = session.accept(k) {
-            return Err(fail(session, clean, error));
+            return Err(restore_mtp(session, clean, error));
         }
         #[cfg(test)]
         let accept = phase_started.elapsed();
@@ -410,7 +416,7 @@ pub(crate) fn generate_speculative_streaming(
         }
         #[cfg(test)]
         let mut truncate_time = std::time::Duration::ZERO;
-        if truncate {
+        if let Some(clean) = clean.filter(|_| truncate) {
             #[cfg(test)]
             let phase_started = std::time::Instant::now();
             let truncated = session.mtp_truncate(clean);
@@ -423,32 +429,41 @@ pub(crate) fn generate_speculative_streaming(
         }
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
-        let pairs: Vec<_> = (0..k)
-            .map(|i| {
+        if mtp {
+            // A suffix chain skipped D_1. Append (h_p, y) and all accepted
+            // pairs in one history submission, with no speculative raw keys.
+            let anchor = clean.is_none().then_some((h.as_slice(), y));
+            let pairs: Vec<_> = anchor
+                .into_iter()
+                .chain((0..k).map(|i| {
+                    #[cfg(test)]
+                    let source = if options.mutation == Some(SpecMutation::StaleHistory) {
+                        &h
+                    } else {
+                        &verified[i].residual
+                    };
+                    #[cfg(not(test))]
+                    let source = &verified[i].residual;
+                    (source.as_slice(), drafts[i])
+                }))
+                .collect();
+            let rebuilt = session.mtp_rebuild(
+                &pairs,
                 #[cfg(test)]
-                let source = if options.mutation == Some(SpecMutation::StaleHistory) {
-                    &h
-                } else {
-                    &verified[i].residual
-                };
-                #[cfg(not(test))]
-                let source = &verified[i].residual;
-                (source.as_slice(), drafts[i])
-            })
-            .collect();
-        let rebuilt = session.mtp_rebuild(
-            &pairs,
-            #[cfg(test)]
-            options
-                .fail_rebuild
-                .filter(|&(at, _)| at == cycle)
-                .map(|(_, pair)| pair),
-        );
-        if let Err(error) = rebuilt {
-            return Err(fail(session, clean, error));
+                options
+                    .fail_rebuild
+                    .filter(|&(at, _)| at == cycle)
+                    .map(|(_, pair)| pair),
+            );
+            if let Err(error) = rebuilt {
+                return Err(restore_mtp(session, clean, error));
+            }
         }
         #[cfg(test)]
         let rebuild = phase_started.elapsed();
+        if let Some(tree) = &mut suffix {
+            tree.extend(&drafts[..k]);
+        }
         out.tokens.push(y);
         let mut cancelled = false;
         for &token in &drafts[..k] {
@@ -458,16 +473,19 @@ pub(crate) fn generate_speculative_streaming(
                 break;
             }
         }
-        for row in &verified[..=k] {
-            out.residuals.push(row.residual.clone());
+        if mtp {
+            for row in &verified[..=k] {
+                out.residuals.push(row.residual.clone());
+            }
+            h = verified[k].residual.clone();
         }
         out.accepted.push(k);
         pending = verified[k].argmax as usize;
-        h = verified[k].residual.clone();
         cycle += 1;
         #[cfg(test)]
         out.cycles.push(CycleTiming {
-            depth: d,
+            suffix: clean.is_none(),
+            depth: drafts.len(),
             accepted: k,
             draft,
             verify,
@@ -485,6 +503,90 @@ pub(crate) fn generate_speculative_streaming(
     out.residuals.truncate(out.tokens.len());
     out.decode = started.elapsed();
     Ok(out)
+}
+
+/// A suffix proposal has no speculative MTP writes to roll back.
+fn restore_mtp(
+    session: &mut FlashNextSession,
+    clean: Option<usize>,
+    error: InferError,
+) -> InferError {
+    if let Some(rows) = clean {
+        // A poisoned session refuses truncation. Preserve the original error.
+        let _ = session.mtp_truncate(rows);
+    }
+    error
+}
+
+impl SpecOptions<'_> {
+    fn mtp_chain(
+        &self,
+        session: &mut FlashNextSession,
+        h: &[f32],
+        y: usize,
+        d: usize,
+        cycle: usize,
+        emitted: usize,
+    ) -> Result<(Vec<usize>, usize)> {
+        let base_rows = session
+            .mtp_rows()
+            .ok_or_else(|| InferError::Config("MTP head missing".to_string()))?;
+        // Any error after the first MTP step of the cycle resets the history to
+        // its verified rows (`clean`) before propagating. The snapshot of the
+        // raw keys is taken right after this first step: the chained drafts
+        // then write into the MTP indexer ring.
+        let mut clean = base_rows;
+        // Drafts: D_1 on the verified pair (h_p, y), then chained. With no
+        // possible draft (capacity, budget), the pair (h_p, y) is added alone.
+        let mut drafts = Vec::with_capacity(d);
+        #[cfg(test)]
+        let logits = self.draft_vocab.is_some();
+        #[cfg(not(test))]
+        let logits = false;
+        for i in 0..d.max(1) {
+            let step = if i == 0 {
+                session.mtp_draft(MtpInput::Host(h), y, logits)
+            } else {
+                match session.mtp_hidden_buffer().cloned() {
+                    Some(previous) => {
+                        session.mtp_draft(MtpInput::Resident(&previous), drafts[i - 1], logits)
+                    }
+                    None => Err(InferError::Config("MTP head missing".to_string())),
+                }
+            };
+            let step = match step {
+                Ok(step) => step,
+                Err(error) => return Err(restore_mtp(session, Some(clean), error)),
+            };
+            if i == 0 {
+                if let Err(error) = session.mtp_snapshot_raw() {
+                    return Err(restore_mtp(session, Some(clean), error));
+                }
+                clean = base_rows + 1;
+            }
+            if i < d {
+                #[cfg(test)]
+                let draft = match (self.draft_vocab, &step.logits) {
+                    (Some(vocab), Some(logits)) => restricted_argmax(logits, vocab)
+                        .map_err(|error| restore_mtp(session, Some(clean), error))?,
+                    _ => step.argmax as usize,
+                };
+                #[cfg(not(test))]
+                let draft = step.argmax as usize;
+                #[cfg(all(test, feature = "devtools"))]
+                if step.compact_argmax && self.overrides.is_none() {
+                    if let Some(head) = &session.draft_head {
+                        head.used.set(true);
+                    }
+                }
+                drafts.push(
+                    self.overrides
+                        .map_or(draft, |f| f(cycle, emitted, i, draft)),
+                );
+            }
+        }
+        Ok((drafts, clean))
+    }
 }
 
 /// Argmax of the logits restricted to the mask tokens (first index on

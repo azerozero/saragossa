@@ -576,6 +576,17 @@ fn ple_input_bytes(ckpt: &Qwen4ExpCheckpoint) -> u64 {
     (ckpt.config.ple_dim * element) as u64
 }
 
+/// The MTP estimate also includes its head state, so this bounds the
+/// verifier allocation even for a target with no MTP loaded.
+pub(super) fn trunk_verifier_bytes(ckpt: &Qwen4ExpCheckpoint, capacity: usize) -> u64 {
+    let mut config = ckpt.config.clone();
+    config.mtp_layers = 1;
+    let with_verify = session_state_bytes(&config, capacity);
+    config.mtp_layers = 0;
+    with_verify.saturating_sub(session_state_bytes(&config, capacity))
+        + 2 * VERIFY_ROWS as u64 * ple_input_bytes(ckpt)
+}
+
 impl FlashNextSession {
     /// Opens the checkpoint, loads the trunk onto the GPU and allocates the states for
     /// `capacity` tokens (within the limit of [`MAX_CAPACITY`]).
@@ -840,7 +851,7 @@ impl FlashNextSession {
                 LayerState::Full(_) => Ok(None),
             })
             .collect::<Result<_>>()?;
-        // Verifications are only used for MTP speculation.
+        // Trunk-only sessions admit a verifier on demand for suffix or DFlash.
         if session.weights.mtp.is_some() {
             session.verify = Some(session.verify_buffers()?);
         }
@@ -2010,6 +2021,16 @@ impl FlashNextSession {
         &self.ckpt
     }
 
+    pub(super) fn ensure_verifier(&mut self) -> Result<()> {
+        if self.verify.is_none() {
+            crate::memory_guard::process_memory_guard()
+                .check_allocation(trunk_verifier_bytes(&self.ckpt, self.capacity))
+                .map_err(InferError::MemoryGuard)?;
+            self.verify = Some(self.verify_buffers()?);
+        }
+        Ok(())
+    }
+
     /// Enables selected HC taps on a fresh sequence; no allocation in ordinary AR.
     pub(super) fn enable_dflash_taps(&mut self, taps: &[usize]) -> Result<()> {
         self.refuse_poisoned()?;
@@ -2032,15 +2053,8 @@ impl FlashNextSession {
         let tap_bytes = ((VERIFY_ROWS + 1) * layers.len() * self.ckpt.config.hidden * 4) as u64;
         // The row capture width is part of the prefill layout.
         self.prefill_buffers = None;
-        // The MTP estimate also includes its head state, so this bounds the
-        // verifier allocation even for an AR-only target with no MTP loaded.
         let verify_bytes = if self.verify.is_none() {
-            let mut config = self.ckpt.config.clone();
-            config.mtp_layers = 1;
-            let with_verify = session_state_bytes(&config, self.capacity);
-            config.mtp_layers = 0;
-            with_verify.saturating_sub(session_state_bytes(&config, self.capacity))
-                + 2 * VERIFY_ROWS as u64 * ple_input_bytes(&self.ckpt)
+            trunk_verifier_bytes(&self.ckpt, self.capacity)
         } else {
             0
         };

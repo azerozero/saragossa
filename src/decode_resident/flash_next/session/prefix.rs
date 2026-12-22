@@ -41,7 +41,10 @@ impl FlashNextSession {
         let c = &self.ckpt.config;
         // A whole fresh session is a conservative upper bound for replacing
         // just the capacity-dependent buffers. Fall back to cold open on pressure.
-        let bytes = super::session_state_bytes(c, capacity);
+        let mut bytes = super::session_state_bytes(c, capacity);
+        if self.verify.is_some() && self.mtp.is_none() {
+            bytes = bytes.saturating_add(super::trunk_verifier_bytes(&self.ckpt, capacity));
+        }
         if guard.check_allocation(bytes).is_err()
             || crate::memory_guard::process_memory_guard()
                 .check_allocation(bytes)
