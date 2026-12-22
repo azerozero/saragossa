@@ -279,6 +279,12 @@ the latest valid end in each step, including idle gaps. The report averages
 these spans over completed steps and divides their sum by the token count
 for ms/token. Inter-step gaps are excluded.
 
+Mode 2 warns once per brick when its summed encoder time exceeds its union.
+It also warns once per report when the sum of brick unions exceeds the GPU
+step wall. Each warning shows both values in ms/step and appears only if
+the excess is greater than both 2% of the reference (union or wall) and
+1 µs per completed step.
+
 The stage marker `[overlaps another stage]` means at least one interval
 overlapped a different (brick, stage) pair for a positive duration.
 Invalid pairs retain their encoder and dispatch counts but contribute no

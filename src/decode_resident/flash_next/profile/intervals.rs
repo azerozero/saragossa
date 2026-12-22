@@ -8,6 +8,12 @@ pub(super) struct Occupancy {
     pub(super) overlap_ns: u128,
 }
 
+/// Compare totals before rounding, allowing 2% or 1 µs per step, whichever is larger.
+pub(super) fn exceeds_overlap_tolerance(sum_ns: u128, reference_ns: u128, steps: u64) -> bool {
+    let tolerance_ns = (reference_ns / 50).max(1_000 * u128::from(steps));
+    sum_ns.saturating_sub(reference_ns) > tolerance_ns
+}
+
 struct Event {
     time: u64,
     brick: usize,
@@ -103,6 +109,19 @@ impl StepIntervals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlap_must_exceed_both_tolerances_across_completed_steps() {
+        // Two short steps allow 2 µs in total, even above 2%.
+        assert!(!exceeds_overlap_tolerance(12_000, 10_000, 2));
+        assert!(exceeds_overlap_tolerance(12_001, 10_000, 2));
+        // Over longer spans, exactly 2% is still within tolerance.
+        assert!(!exceeds_overlap_tolerance(204_000, 200_000, 2));
+        assert!(exceeds_overlap_tolerance(204_001, 200_000, 2));
+        // Idle gaps can make the wall longer than the sum of brick unions.
+        assert!(!exceeds_overlap_tolerance(90_000, 100_000, 1));
+        assert!(!exceeds_overlap_tolerance(0, 0, 0));
+    }
 
     #[test]
     fn overlapping_stages_share_one_brick_without_cross_brick_overlap() {

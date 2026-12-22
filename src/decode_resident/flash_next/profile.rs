@@ -18,7 +18,7 @@ use crate::metal_backend::read_u32_buffer;
 use crate::{InferError, Result};
 
 mod intervals;
-use intervals::{Occupancy, StepIntervals};
+use intervals::{exceeds_overlap_tolerance, Occupancy, StepIntervals};
 
 /// Samples per step: 2 per encoder, ~8 encoders per layer.
 const SAMPLES: usize = 2048;
@@ -247,6 +247,35 @@ impl ProfileTotals {
     #[cfg(test)]
     fn wall_ms_per_step(&self) -> f64 {
         self.wall_ns as f64 / 1e6 / self.steps.max(1) as f64
+    }
+
+    /// Compare the sum of unions to the wall so overlap within a single
+    /// brick cannot also trigger the step warning.
+    fn overlap_warnings(&self) -> Vec<String> {
+        let ms = |ns: u128| ns as f64 / 1e6 / self.steps.max(1) as f64;
+        let mut warnings = Vec::new();
+        let mut union_sum_ns = 0;
+        for (i, brick) in Brick::ALL.iter().enumerate() {
+            let sum_ns = self.total_ns[i];
+            let union_ns = self.occupancy[i].union_ns;
+            union_sum_ns += union_ns;
+            if exceeds_overlap_tolerance(sum_ns, union_ns, self.steps) {
+                warnings.push(format!(
+                    "warning: {} summed > union: encoders overlap, use union ({:.6} ms/step > {:.6} ms/step)",
+                    brick.label(),
+                    ms(sum_ns),
+                    ms(union_ns),
+                ));
+            }
+        }
+        if exceeds_overlap_tolerance(union_sum_ns, self.wall_ns, self.steps) {
+            warnings.push(format!(
+                "warning: sum of brick unions > step wall: bricks overlap, use step wall ({:.6} ms/step > {:.6} ms/step)",
+                ms(union_sum_ns),
+                ms(self.wall_ns),
+            ));
+        }
+        warnings
     }
 
     /// Normalizes brick and stage totals with the same denominator.
@@ -488,6 +517,11 @@ impl StepProfiler {
                 self.totals.invalid_pairs
             );
         }
+        if self.stages {
+            for warning in self.totals.overlap_warnings() {
+                println!("{warning}");
+            }
+        }
         self.totals.report()
     }
 
@@ -530,6 +564,39 @@ mod tests {
     }
 
     #[test]
+    fn overlap_warnings_distinguish_encoder_sums_from_brick_unions() {
+        let mut totals = ProfileTotals::default();
+        let pair = |brick, stage| SamplePair {
+            brick,
+            stage,
+            start: 0,
+            dispatches: 1,
+        };
+        let moe = pair(Brick::Moe, "gate/up");
+        let shared = pair(Brick::Moe, "shared expert");
+        let hc = pair(Brick::Hc, "mix");
+        for _ in 0..2 {
+            totals.accumulate(&moe, 1_000, 101_000, true);
+            totals.accumulate(&shared, 81_000, 121_000, true);
+            totals.finish_step(2);
+        }
+        let brick = "warning: MoE (router included) summed > union: encoders overlap, use union (0.140000 ms/step > 0.120000 ms/step)";
+        assert_eq!(totals.overlap_warnings(), [brick]);
+
+        totals.accumulate(&moe, 1_000, 101_000, true);
+        totals.accumulate(&shared, 81_000, 121_000, true);
+        totals.accumulate(&hc, 91_000, 151_000, true);
+        totals.finish_step(3);
+        assert_eq!(
+            totals.overlap_warnings(),
+            [
+                brick,
+                "warning: sum of brick unions > step wall: bricks overlap, use step wall (0.140000 ms/step > 0.130000 ms/step)",
+            ]
+        );
+    }
+
+    #[test]
     fn invalid_timestamps_skip_time_but_keep_encoders_and_dispatches() {
         for stages in [false, true] {
             let mut totals = ProfileTotals::default();
@@ -557,6 +624,7 @@ mod tests {
             assert_eq!(totals.brick_dispatches.iter().sum::<u64>(), 16);
             totals.finish_step(16);
             assert_eq!(totals.wall_ms_per_step(), 0.0);
+            assert!(totals.overlap_warnings().is_empty());
             totals.accumulate(&pair, 10, 2_000_010, stages);
             totals.finish_step(2);
             assert_eq!(totals.wall_ms_per_step(), 1.0);
