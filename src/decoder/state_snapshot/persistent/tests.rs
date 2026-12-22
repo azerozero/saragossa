@@ -1008,7 +1008,10 @@ fn shared_ssd_evicts_the_oldest_boundary_under_a_smaller_budget() {
                 .unwrap();
             assert!(request.root.exists());
             if session == "A" {
-                File::open(request.root.join("manifest.json"))
+                // Windows refuses set_modified on a read-only handle.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(request.root.join("manifest.json"))
                     .unwrap()
                     .set_modified(SystemTime::UNIX_EPOCH)
                     .unwrap();
