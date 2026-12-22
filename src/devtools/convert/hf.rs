@@ -2,6 +2,9 @@
 //!
 //! Qwen4-MoE uses the MLX text layout (see `qwen4`). Its MoE routing
 //! weights and QSA indexer stay BF16 in both the trunk and the MTP head.
+//! Width patterns that also match quantizable tensors skip these weights.
+//! The plan and manifest list the skipped HF names under `skipped_bf16`.
+//! A pattern that hits protected weights without a quantizable match fails.
 //!
 //! Other families follow the contract of MLX conversions (`mlx_lm.convert -q`): every rank-2 BF16
 //! `.weight` matrix whose width is a multiple of 64 is quantized
@@ -210,24 +213,6 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions, qwen4: bool) -> Result<
             "MoE experts outside the fused `gate_up_proj`/`down_proj` format: {name}"
         )));
     }
-    let bits_for = options
-        .bits_for
-        .iter()
-        .find(|(pattern, _)| name.contains(pattern.as_str()));
-    let keep_8bit = options
-        .keep_8bit
-        .iter()
-        .find(|pattern| name.contains(pattern.as_str()));
-    if qwen4 && qwen4::keep_bf16(name) {
-        let conflict = bits_for
-            .map(|(pattern, bits)| format!("--bits-for {pattern}={bits}"))
-            .or_else(|| keep_8bit.map(|pattern| format!("--keep-8bit {pattern}")));
-        if let Some(option) = conflict {
-            return Err(InferError::Config(format!(
-                "{option} matches {name}, which the Qwen4 recipe keeps in BF16"
-            )));
-        }
-    }
     let quantizable = tensor.dtype == Dtype::BF16
         && name.ends_with(".weight")
         && matches!(tensor.shape[..], [rows, cols] if rows > 0 && cols % GROUP_SIZE == 0 && cols > 0)
@@ -235,20 +220,28 @@ fn width(tensor: &TensorRef, options: &HfConvertOptions, qwen4: bool) -> Result<
     if !quantizable || keep_bf16(name, options, qwen4) {
         return Ok(None);
     }
+    let keep_8bit = options
+        .keep_8bit
+        .iter()
+        .any(|pattern| name.contains(pattern));
     // The MTP loader (`decoder/mtp.rs`, `load_mtp_linear`) only accepts u4 or
     // bf16: the head stays u4 whatever `--bits` is.
     if !qwen4 && is_mtp_key(name) {
-        if keep_8bit.is_some() {
+        if keep_8bit {
             return Err(InferError::Config(format!(
                 "MTP head: u4 or bf16 only (--keep-bf16), not 8 bits: {name}"
             )));
         }
         return Ok(Some(4));
     }
-    if let Some((_, bits)) = bits_for {
+    if let Some((_, bits)) = options
+        .bits_for
+        .iter()
+        .find(|(pattern, _)| name.contains(pattern))
+    {
         return Ok(Some(*bits));
     }
-    Ok(Some(if keep_8bit.is_some() || is_router(name) {
+    Ok(Some(if keep_8bit || is_router(name) {
         8
     } else {
         options.bits
@@ -519,6 +512,7 @@ fn output_config(
 struct Prepared {
     source: Source,
     plans: Vec<ShardPlan>,
+    skipped_bf16: BTreeMap<String, Vec<String>>,
     identity: Identity,
     tokenizer: Tokenizer,
     config: serde_json::Value,
@@ -586,6 +580,11 @@ fn prepare(options: &HfConvertOptions) -> Result<Prepared> {
         Tokenizer::json(&options.src, false)?
     };
     let plans = plan(&source, &refs, options, imatrix.as_ref(), qwen4)?;
+    let skipped_bf16 = if qwen4 {
+        qwen4::skipped_bf16(&plans, options)?
+    } else {
+        BTreeMap::new()
+    };
     let config = output_config(&src_config, &plans, options)?;
     if qwen4 {
         qwen4::validate(&config, &plans)?;
@@ -613,6 +612,7 @@ fn prepare(options: &HfConvertOptions) -> Result<Prepared> {
     Ok(Prepared {
         source,
         plans,
+        skipped_bf16,
         identity,
         tokenizer,
         config,
@@ -634,6 +634,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
     let Prepared {
         source,
         plans,
+        skipped_bf16,
         identity,
         tokenizer,
         config,
@@ -744,16 +745,17 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
     )?;
     tokenizer.copy(&options.src, dst, SIDE_FILES, &mut files)?;
     let records: Vec<_> = journal.shards.values().flat_map(|s| &s.tensors).collect();
-    write_json(
-        &dst.join(MANIFEST),
-        &serde_json::json!({
-            "format": FORMAT,
-            "identity": identity,
-            "sources": journal.sources,
-            "files": files,
-            "tensors": records,
-        }),
-    )?;
+    let mut manifest = serde_json::json!({
+        "format": FORMAT,
+        "identity": identity,
+        "sources": journal.sources,
+        "files": files,
+        "tensors": records,
+    });
+    if !skipped_bf16.is_empty() {
+        manifest["skipped_bf16"] = serde_json::json!(skipped_bf16);
+    }
+    write_json(&dst.join(MANIFEST), &manifest)?;
     if let Some(path) = &options.audit_report {
         write_json(
             path,

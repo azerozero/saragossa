@@ -1,7 +1,7 @@
 //! BF16 Qwen4-MoE uses HF names and fused experts. Its text loader expects
 //! the MLX namespace, indexed MTP and affine n-gram fragments.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde_json::Value;
@@ -9,6 +9,7 @@ use serde_json::Value;
 use super::super::json_err;
 use super::super::plan::{build_header, Job, OutTensor, ShardPlan, TensorRef};
 use super::super::rules::output_name;
+use super::HfConvertOptions;
 use crate::qwen_loader::{qwen4_exp::validate_mlx_headers, ShardTensorEntry};
 use crate::{InferError, Result};
 
@@ -21,6 +22,50 @@ pub(super) const RECIPE: &str = "qwen4-moe-bf16-routing-v1";
 /// The 2-D in_proj_a/b pair is quantizable as ssm_beta_alpha (lines 224-229).
 pub(super) fn keep_bf16(name: &str) -> bool {
     super::is_router(name) || name.ends_with(".self_attn.indexer.index_qk_proj.weight")
+}
+
+/// Match each override independently against HF names across all shards.
+/// A broad pattern can reach a quantizable matrix in a different shard.
+pub(super) fn skipped_bf16(
+    plans: &[ShardPlan],
+    options: &HfConvertOptions,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut skipped = BTreeMap::new();
+    let widths = options.bits_for.iter().map(|(p, bits)| (p, Some(bits)));
+    let keep_8bit = options.keep_8bit.iter().map(|p| (p, None));
+    for (pattern, width) in widths.chain(keep_8bit) {
+        let mut protected = Vec::new();
+        let mut quantizable = false;
+        for job in plans.iter().flat_map(|plan| &plan.jobs) {
+            match job {
+                Job::Copy { src, .. } if keep_bf16(&src.name) && src.name.contains(pattern) => {
+                    protected.push(src.name.clone());
+                }
+                Job::Affine { src, .. } => quantizable |= src.name.contains(pattern),
+                // Only --keep-8bit applies to fused expert stacks.
+                Job::Stacked { src, bits, .. } if width.is_none() && *bits != 16 => {
+                    quantizable |= src.name.contains(pattern);
+                }
+                _ => {}
+            }
+        }
+        if protected.is_empty() {
+            continue;
+        }
+        let option = match width {
+            Some(bits) => format!("--bits-for {pattern}={bits}"),
+            None => format!("--keep-8bit {pattern}"),
+        };
+        protected.sort_unstable();
+        if !quantizable {
+            return Err(InferError::Config(format!(
+                "{option} matches {} (kept in BF16 by Qwen4) and no quantizable tensor",
+                protected[0]
+            )));
+        }
+        skipped.insert(option, protected);
+    }
+    Ok(skipped)
 }
 
 pub(super) fn applies(config: &Value) -> bool {

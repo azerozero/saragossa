@@ -27,6 +27,9 @@ pub struct HfPlanReport {
     affine_matrices: BTreeMap<usize, usize>,
     affine_by_role: BTreeMap<&'static str, usize>,
     non_affine: BTreeMap<String, Vec<String>>,
+    /// Width option to protected source names, before MLX renaming.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skipped_bf16: BTreeMap<String, Vec<String>>,
     shard_bytes: u64,
     planned_bytes: BTreeMap<String, u64>,
 }
@@ -84,6 +87,7 @@ pub fn plan_hf(options: &HfConvertOptions) -> Result<HfPlanReport> {
     let Prepared {
         source,
         plans,
+        skipped_bf16,
         identity,
         tokenizer,
         config,
@@ -107,6 +111,7 @@ pub fn plan_hf(options: &HfConvertOptions) -> Result<HfPlanReport> {
         affine_matrices: BTreeMap::new(),
         affine_by_role: BTreeMap::new(),
         non_affine: BTreeMap::new(),
+        skipped_bf16,
         shard_bytes: 0,
         planned_bytes: BTreeMap::new(),
     };

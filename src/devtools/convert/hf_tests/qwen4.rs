@@ -302,7 +302,9 @@ fn keep_bf16_and_u8_overrides_use_mlx_names() -> TestResult {
         "model.language_model.layers.1.linear_attn.in_proj_b".into(),
         4,
     )];
+    opts.keep_8bit.push("self_attn".into());
     opts.verify = true;
+    let plan = serde_json::to_value(plan_hf(&opts)?)?;
     convert_hf(&opts)?;
     let config = read_json(&dst.join("config.json"))?;
     let quant = &config["quantization"];
@@ -333,8 +335,121 @@ fn keep_bf16_and_u8_overrides_use_mlx_names() -> TestResult {
         header.tensors["mtp.layers.0.mlp.switch_mlp.up_proj.weight"].shape,
         [4, 64, 16]
     );
-    let identity = &read_json(&dst.join("convert_manifest.json"))?["identity"];
-    assert_eq!(identity["keep_bf16"], json!(opts.keep_bf16));
+    let manifest = read_json(&dst.join("convert_manifest.json"))?;
+    assert_eq!(manifest["identity"]["keep_bf16"], json!(opts.keep_bf16));
+    assert_eq!(manifest["skipped_bf16"], plan["skipped_bf16"]);
+    assert!(manifest["identity"].get("skipped_bf16").is_none());
+    Ok(())
+}
+
+#[test]
+fn plan_applies_broad_widths_across_shards_and_reports_bf16_skips() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let src = src.path();
+    let dst = src.join("out");
+    write_qwen4(src)?;
+    // The first shard has only protected projections and non-quantizable norms.
+    let bytes = fs::read(src.join(FILE))?;
+    let tensors = SafeTensors::deserialize(&bytes)?;
+    let mut weight_map = BTreeMap::new();
+    for (file, indexer) in [("indexers.safetensors", true), (FILE, false)] {
+        let views: Vec<_> = tensors
+            .iter()
+            .filter(|(name, _)| name.contains(".indexer.") == indexer)
+            .collect();
+        for (name, _) in &views {
+            weight_map.insert(*name, file);
+        }
+        serialize_to_file(views, None, &src.join(file))?;
+    }
+    fs::write(
+        src.join("model.safetensors.index.json"),
+        json!({"weight_map": weight_map}).to_string(),
+    )?;
+
+    let mut mixed = options(src, &dst);
+    mixed.bits_for = vec![("self_attn".into(), 5), ("mlp".into(), 5)];
+    let mut keep = options(src, &dst);
+    keep.keep_8bit = vec!["self_attn".into(), "mlp".into()];
+    for (opts, bits, attn, mlp) in [
+        (mixed, 5, "--bits-for self_attn=5", "--bits-for mlp=5"),
+        (keep, 8, "--keep-8bit self_attn", "--keep-8bit mlp"),
+    ] {
+        let plan = serde_json::to_value(plan_hf(&opts)?)?;
+        let quant = &plan["quantization"];
+        let skipped = &plan["skipped_bf16"];
+        assert_eq!(
+            skipped[attn],
+            json!([
+                "model.language_model.layers.2.self_attn.indexer.index_qk_proj.weight",
+                "mtp.layers.0.self_attn.indexer.index_qk_proj.weight"
+            ])
+        );
+        assert_eq!(skipped[mlp].as_array().ok_or("routers")?.len(), 8);
+        for (role, count) in [("BF16 QSA indexer", 2), ("BF16 MoE routing", 8)] {
+            assert_eq!(
+                plan["non_affine"][role].as_array().ok_or(role)?.len(),
+                count
+            );
+        }
+        for layer in ["language_model.model.layers.2", "mtp.layers.0"] {
+            for name in [
+                "self_attn.indexer.index_qk_proj",
+                "mlp.gate",
+                "mlp.shared_expert_gate",
+            ] {
+                assert_eq!(quant[format!("{layer}.{name}")], false);
+            }
+            for name in ["self_attn.k_proj", "mlp.shared_expert.up_proj"] {
+                assert_eq!(quant[format!("{layer}.{name}")]["bits"], bits);
+            }
+            if bits == 8 {
+                assert_eq!(quant[format!("{layer}.mlp.switch_mlp.up_proj")]["bits"], 8);
+            }
+        }
+    }
+    assert!(!dst.exists());
+    Ok(())
+}
+
+#[test]
+fn plan_checks_overlapping_width_patterns_independently() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = src.path().join("out");
+    write_qwen4(src.path())?;
+    let mut opts = options(src.path(), &dst);
+    opts.bits_for = vec![("layers.2".into(), 8), ("mtp".into(), 6)];
+    opts.keep_8bit = vec!["self_attn".into(), "unmatched".into()];
+    let plan = serde_json::to_value(plan_hf(&opts)?)?;
+    let quant = &plan["quantization"];
+    assert_eq!(
+        quant["language_model.model.layers.2.self_attn.q_proj"]["bits"],
+        8
+    );
+    assert_eq!(quant["mtp.layers.0.self_attn.q_proj"]["bits"], 6);
+    let skipped = plan["skipped_bf16"].as_object().ok_or("skipped")?;
+    assert_eq!(skipped.len(), 3);
+    for (option, count) in [
+        ("--bits-for layers.2=8", 3),
+        ("--bits-for mtp=6", 3),
+        ("--keep-8bit self_attn", 2),
+    ] {
+        assert_eq!(skipped[option].as_array().ok_or("names")?.len(), count);
+    }
+    for pattern in ["index_qk_proj", "mlp.gate", "self_attn.indexer"] {
+        let mut exact = opts.clone();
+        exact.bits_for.push((pattern.into(), 5));
+        let error = plan_hf(&exact).expect_err("protected only").to_string();
+        assert!(
+            error.contains(&format!("--bits-for {pattern}=5")),
+            "{error}"
+        );
+        let mut exact = opts.clone();
+        exact.keep_8bit.push(pattern.into());
+        let error = plan_hf(&exact).expect_err("protected only").to_string();
+        assert!(error.contains(&format!("--keep-8bit {pattern}")), "{error}");
+    }
+    assert!(!dst.exists());
     Ok(())
 }
 
@@ -371,6 +486,7 @@ fn plan_rejects_width_overrides_for_builtin_bf16_weights() -> TestResult {
     opts.keep_8bit.push("self_attn.k_proj".into());
     opts.bits_for.push(("self_attn.v_proj".into(), 8));
     let plan = serde_json::to_value(plan_hf(&opts)?)?;
+    assert!(plan.get("skipped_bf16").is_none());
     for projection in ["k_proj", "v_proj"] {
         let base = format!("language_model.model.layers.2.self_attn.{projection}");
         assert_eq!(plan["quantization"][base]["bits"], 8);
