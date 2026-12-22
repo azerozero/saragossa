@@ -2238,10 +2238,15 @@ pub(crate) const DEFAULT_SUFFIX_PARAMS: crate::decoder::SuffixParams =
 /// Qwen4 shares the parser but never enables or reads classic Qwen lookups.
 pub(crate) fn qwen4_suffix_params(
     lookup: impl Fn(&str) -> Option<String>,
-) -> Option<crate::decoder::SuffixParams> {
+) -> crate::Result<Option<crate::decoder::SuffixParams>> {
     match lookup(QWEN4_SUFFIX_PARAMS_ENV) {
-        None => Some(DEFAULT_SUFFIX_PARAMS),
-        Some(value) => parse_suffix_draft(&value),
+        None => Ok(Some(DEFAULT_SUFFIX_PARAMS)),
+        Some(value) if env_flag_value(&value) == Some(false) => Ok(None),
+        Some(value) => parse_suffix_draft(&value).map(Some).ok_or_else(|| {
+            crate::InferError::Config(format!(
+                "{QWEN4_SUFFIX_PARAMS_ENV} must be 0, 1 or match:probability (probability in 0..=1)"
+            ))
+        }),
     }
 }
 

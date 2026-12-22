@@ -187,7 +187,7 @@ pub fn speculative_qwen4_ids(
         count,
         mode.mtp_depth(),
         &[],
-        &speculative::SpecOptions::for_mode(&mode),
+        &speculative::SpecOptions::for_mode(&mode)?,
     )?;
     let tokens_per_cycle = if generation.accepted.is_empty() {
         0.0

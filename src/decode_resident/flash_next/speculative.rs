@@ -86,6 +86,9 @@ pub(crate) enum SpecMutation {
 pub(crate) struct SpecOptions<'a> {
     /// Zero MTP depth selects suffix-only, positive depth selects hybrid.
     pub(crate) suffix: Option<crate::decoder::SuffixParams>,
+    /// Exercise tree admission independently of the process memory limit.
+    #[cfg(test)]
+    pub(crate) suffix_guard: Option<&'a crate::MemoryGuard>,
     /// Draft replacement (oracles, edge cases).
     pub(crate) overrides: Option<DraftOverride<'a>>,
     #[cfg(test)]
@@ -104,16 +107,16 @@ pub(crate) struct SpecOptions<'a> {
 }
 
 impl SpecOptions<'_> {
-    pub(super) fn for_mode(mode: &GenerationMode) -> Self {
-        Self {
+    pub(super) fn for_mode(mode: &GenerationMode) -> Result<Self> {
+        Ok(Self {
             suffix: match mode {
                 GenerationMode::Suffix | GenerationMode::Hybrid { .. } => {
-                    crate::runtime_flags::qwen4_suffix_params(crate::runtime_flags::env_var)
+                    crate::runtime_flags::qwen4_suffix_params(crate::runtime_flags::env_var)?
                 }
                 _ => None,
             },
             ..Self::default()
-        }
+        })
     }
 }
 
@@ -236,7 +239,10 @@ pub(crate) fn generate_speculative_streaming(
     if mtp && session.mtp_rows().is_none() {
         return Err(InferError::Config("MTP head missing".to_string()));
     }
-    session.begin_prompt(mtp)?;
+    // Only legacy MTP replays the whole prompt here. Hybrid uses row prefill
+    // even without FAST, including when tree admission falls back to MTP.
+    let replay_mtp = mtp && options.suffix.is_none() && !crate::runtime_flags::qwen4_prefill_fast();
+    session.begin_prompt(replay_mtp)?;
     let prefill_started = std::time::Instant::now();
     let mut suffix = if let Some(params) = options.suffix {
         if prompt.len() > session.capacity() {
@@ -246,12 +252,20 @@ pub(crate) fn generate_speculative_streaming(
         let indexed = SuffixDraft::indexed_prompt(prompt);
         // The last output token is emitted without being consumed.
         let positions = indexed.len() + (max_tokens - 1).min(session.capacity() - prompt.len());
-        crate::memory_guard::process_memory_guard()
-            .check_allocation(crate::decoder::suffix::SuffixTree::estimated_peak_bytes(
-                positions,
-            ))
-            .map_err(InferError::MemoryGuard)?;
-        Some(SuffixDraft::new(indexed, params, depth))
+        let guard = crate::memory_guard::process_memory_guard();
+        #[cfg(test)]
+        let guard = options.suffix_guard.unwrap_or(guard);
+        let bytes = crate::decoder::suffix::SuffixTree::estimated_peak_bytes(positions);
+        match guard.check_allocation(bytes) {
+            Ok(()) => Some(SuffixDraft::new(indexed, params, depth)),
+            Err(error) => {
+                let fallback = if mtp { "MTP" } else { "AR" };
+                stderrln!(
+                    "warning: Qwen4 suffix tree refused, falling back to {fallback}: {error}"
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -275,7 +289,7 @@ pub(crate) fn generate_speculative_streaming(
     let prompt = if !mtp {
         session.prefill(&prompt[..prompt.len() - 1])?;
         &prompt[prompt.len() - 1..]
-    } else if suffix.is_some() || crate::runtime_flags::qwen4_prefill_fast() {
+    } else if !replay_mtp {
         session.prefill_mtp(prompt)?;
         &prompt[prompt.len() - 1..]
     } else {

@@ -160,13 +160,16 @@ impl FlashNextSession {
 
     /// Cache disabled, replay and legacy MTP keep their ordinary full reset.
     /// For row prefill defer reset until the guard selects the cold chunk size.
-    pub(in crate::decode_resident::flash_next) fn begin_prompt(&mut self, mtp: bool) -> Result<()> {
+    pub(in crate::decode_resident::flash_next) fn begin_prompt(
+        &mut self,
+        replay_mtp: bool,
+    ) -> Result<()> {
         self.reused_prefix_tokens = 0;
         if self.prefix.is_none()
             || self.poisoned
             || self.pending.is_some()
             || super::prefill::prefill_rows() <= 1
-            || (mtp && !crate::runtime_flags::qwen4_prefill_fast())
+            || replay_mtp
         {
             self.reset()?;
         }

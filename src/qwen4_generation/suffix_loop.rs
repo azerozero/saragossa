@@ -20,6 +20,7 @@ struct FlashNextSession {
     committed: Vec<usize>,
     pending: Vec<usize>,
     history: Option<Vec<(Vec<f32>, usize)>>,
+    replay_mtp: bool,
     reused_prefix_tokens: usize,
     fail_verify_row: Option<usize>,
     skip_mtp_raw_restore: bool,
@@ -51,8 +52,9 @@ impl FlashNextSession {
         self.begin_prompt(false)
     }
 
-    fn begin_prompt(&mut self, mtp: bool) -> Result<()> {
-        assert_eq!(self.history.is_some(), mtp);
+    fn begin_prompt(&mut self, replay_mtp: bool) -> Result<()> {
+        assert!(!replay_mtp || self.history.is_some());
+        self.replay_mtp = replay_mtp;
         assert!(self.committed.is_empty());
         Ok(())
     }
@@ -68,6 +70,7 @@ impl FlashNextSession {
     }
 
     fn prefill_mtp(&mut self, tokens: &[usize]) -> Result<()> {
+        assert!(!self.replay_mtp, "row prefill must retain checkpoints");
         for pair in tokens.windows(2) {
             let h = self.row(pair[0], 0).residual;
             self.history.as_mut().unwrap().push((h, pair[1]));
@@ -156,6 +159,62 @@ impl FlashNextSession {
         }
         Ok(())
     }
+}
+
+#[test]
+fn refused_tree_keeps_greedy_tokens_and_verified_history() -> Result<()> {
+    let guard = crate::MemoryGuard::from_limits(
+        true,
+        crate::MemoryLimits {
+            static_cap: Some(1),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        std::sync::Arc::new(|| Some(0)),
+    );
+    let options = SpecOptions {
+        suffix: Some(crate::runtime_flags::DEFAULT_SUFFIX_PARAMS),
+        suffix_guard: Some(&guard),
+        ..Default::default()
+    };
+    for depth in [0, 1] {
+        let fresh = || FlashNextSession {
+            history: (depth > 0).then(Vec::new),
+            ..Default::default()
+        };
+        let mut baseline = fresh();
+        let reference = generate_speculative(
+            &mut baseline,
+            PROMPT,
+            10,
+            depth,
+            &[],
+            &SpecOptions::default(),
+        )?;
+        let mut session = fresh();
+        let mut streamed = Vec::new();
+        let run = generate_speculative_streaming(
+            &mut session,
+            PROMPT,
+            10,
+            depth,
+            &[],
+            &options,
+            |token, _| {
+                streamed.push(token);
+                true
+            },
+        )?;
+        assert_eq!(streamed, reference.tokens);
+        assert_eq!(run.tokens, reference.tokens);
+        assert_eq!(session.committed, baseline.committed);
+        assert_eq!(session.history, baseline.history);
+        assert!(!session.replay_mtp);
+        assert!(!run.cycles.is_empty());
+        assert!(run.cycles.iter().all(|c| !c.suffix && c.depth <= depth));
+    }
+    Ok(())
 }
 
 #[test]

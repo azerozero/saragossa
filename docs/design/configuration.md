@@ -143,8 +143,11 @@ step, and `decode_s` includes that step and all subsequent draft/verify cycles.
 Set `SARAGOSSA_QWEN4_SUFFIX` before starting `run` or `serve`. Values are
 case-insensitive. For `qwen4-greedy`, pass `--mtp-depth 0` for `only` or
 `--mtp-depth 1` for `hybrid`. Omitting the depth keeps the AR reference.
-In all three commands, `SARAGOSSA_RUST_MTP_DECODE=0` forces greedy AR
-even when a suffix mode is set. Explicit DFlash and sampling are unchanged.
+For `run` and `serve`, suffix selection applies only to greedy decoding
+with `speculation.mode` unset or `auto`. An explicit `--speculation mtp`
+or `speculation.mode = "mtp"` keeps MTP at the configured depth. Explicit
+`off`, DFlash and sampling also ignore suffix settings. In all three
+commands, `SARAGOSSA_RUST_MTP_DECODE=0` disables MTP and suffix drafts.
 
 | Value | Greedy decode |
 |---|---|
@@ -155,17 +158,21 @@ even when a suffix mode is set. Explicit DFlash and sampling are unchanged.
 Use `SARAGOSSA_QWEN4_SUFFIX_PARAMS` to tune Qwen4 independently of
 `SARAGOSSA_RUST_SUFFIX_DRAFT`, which controls classic Qwen lookups.
 Unset or `1` selects `4:0.1` (minimum match length and cumulative
-probability). Zero or an invalid value disables suffixes and restores
-the ordinary policy. Hybrid requires at least six matched tokens, probability
-0.75 and a chain of at least three tokens or the MTP depth, whichever is
-longer. Stricter configured thresholds still apply.
+probability). Set `0` to disable suffixes and restore the ordinary policy.
+With a suffix mode selected, malformed settings or a probability outside
+`0..=1` cause a configuration error. Hybrid requires at least six matched
+tokens, probability 0.75 and a chain of at least three tokens or the MTP
+depth, whichever is longer. Stricter configured thresholds still apply.
 
 Each request indexes the last 32,768 prompt tokens and committed output
-on the CPU. This bounds indexing work on prefix-cache hits. The trunk
-still sees the full prompt. The tree adds at most 24 nodes per indexed
-token. The trunk checks up to seven proposals and accepts only the
-matching greedy prefix. Hybrid updates MTP history from verified rows
-even on a suffix hit.
+on the CPU. Both modes can reuse cached 2,048-row prefill chunks. With
+FAST disabled, set `SARAGOSSA_QWEN4_PREFILL_ROWS=2048` for reuse.
+A hit restores the trunk and any MTP history. The request rebuilds its
+own tree, with at most 24 nodes per indexed token. If the memory guard
+declines the tree, a warning goes to stderr and decoding continues with
+AR in `only` or MTP in `hybrid`. The trunk still sees the full prompt.
+It checks up to seven proposals and accepts only the matching greedy
+prefix. Hybrid updates MTP history from verified rows even on a suffix hit.
 
 ## Early thermal protection (experimental)
 

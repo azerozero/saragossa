@@ -118,7 +118,7 @@ fn measure(
         COUNT,
         mode.mtp_depth(),
         &[],
-        &SpecOptions::for_mode(mode),
+        &SpecOptions::for_mode(mode)?,
     )?;
     let suffix = run.cycles.iter().filter(|cycle| cycle.suffix);
     let accepted = run.accepted.iter().sum::<usize>();

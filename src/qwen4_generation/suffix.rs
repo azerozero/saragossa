@@ -2,7 +2,8 @@
 
 use crate::decoder::suffix::{SuffixParams, SuffixTree};
 
-// NOTE: A prefix-cache hit restores the trunk, not this per-request tree.
+// NOTE: A prefix-cache hit restores the trunk and any MTP history.
+// Each request rebuilds its own tree from the original token IDs.
 // Bound work before the first token even on a 256k prompt. Earlier matches
 // are unavailable to the drafter but remain visible to the verifier.
 const PROMPT_LIMIT: usize = 32 * 1024;

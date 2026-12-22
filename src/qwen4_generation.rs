@@ -121,10 +121,11 @@ pub(crate) fn greedy_mode(
 ) -> Result<GenerationMode> {
     use crate::runtime_flags::{env_flag_value, qwen4_suffix_params, QWEN4_SUFFIX_ENV};
 
+    let mode = lookup("speculation.mode");
     let enabled = lookup("SARAGOSSA_RUST_MTP_DECODE")
         .as_deref()
         .and_then(env_flag_value)
-        .unwrap_or_else(|| lookup("speculation.mode").as_deref() != Some("off"));
+        .unwrap_or(mode.as_deref() != Some("off"));
     if !enabled {
         return Ok(GenerationMode::Greedy);
     }
@@ -133,19 +134,22 @@ pub(crate) fn greedy_mode(
     } else {
         GenerationMode::Speculative { depth }
     };
+    if matches!(mode.as_deref(), Some("mtp" | "off" | "dflash")) {
+        return Ok(ordinary);
+    }
     let value = lookup(QWEN4_SUFFIX_ENV).unwrap_or_default();
     let selected = match value.trim().to_ascii_lowercase().as_str() {
         "" | "off" | "0" => return Ok(ordinary),
         "only" => GenerationMode::Suffix,
         "hybrid" if depth > 0 => GenerationMode::Hybrid { depth },
-        "hybrid" => return Ok(ordinary),
+        "hybrid" => GenerationMode::Greedy,
         _ => {
             return Err(InferError::Config(format!(
                 "{QWEN4_SUFFIX_ENV} must be off, only or hybrid"
             )))
         }
     };
-    if qwen4_suffix_params(lookup).is_none() {
+    if qwen4_suffix_params(lookup)?.is_none() {
         return Ok(ordinary);
     }
     Ok(selected)
@@ -324,7 +328,14 @@ mod tests {
         assert_eq!(resolve(None, Some("1"), "auto", 0.0, 1)?, mtp);
         assert_eq!(resolve(Some("OFF"), None, "auto", 0.0, 1)?, mtp);
         assert_eq!(resolve(Some("only"), Some("0"), "auto", 0.0, 1)?, mtp);
-        assert_eq!(resolve(Some("only"), Some("6:2"), "auto", 0.0, 1)?, mtp);
+        for value in ["", "typo", "6:2", "6:NaN", "4:", "x:0.5", "4:0.5:1"] {
+            for (mode, depth) in [("only", 0), ("hybrid", 1), ("hybrid", 0)] {
+                assert!(matches!(
+                    resolve(Some(mode), Some(value), "auto", 0.0, depth),
+                    Err(InferError::Config(message)) if message.contains(QWEN4_SUFFIX_PARAMS_ENV)
+                ));
+            }
+        }
         assert!(resolve(Some("unknown"), None, "auto", 0.0, 1).is_err());
         for depth in [0, 1] {
             let only = resolve(Some(" Only "), None, "auto", 0.0, depth)?;
@@ -340,6 +351,11 @@ mod tests {
             GenerationMode::Greedy
         );
         for mode in ["only", "hybrid"] {
+            assert_eq!(resolve(Some(mode), None, "mtp", 0.0, 1)?, mtp);
+            assert_eq!(
+                resolve(Some(mode), Some("invalid"), "mtp", 0.0, 0)?,
+                GenerationMode::Greedy
+            );
             assert_eq!(
                 resolve(Some(mode), None, "auto", 0.7, 1)?,
                 GenerationMode::Sampled

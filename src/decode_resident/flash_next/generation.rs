@@ -265,7 +265,7 @@ impl FlashNextGenerator {
                 max_tokens,
                 mode.mtp_depth(),
                 &options.stop_token_ids,
-                &SpecOptions::for_mode(&mode),
+                &SpecOptions::for_mode(&mode)?,
                 |token, reused| output.push(token, &mut |id| on_token(id, reused)),
             )?;
             return Ok(GenerationOutput {
