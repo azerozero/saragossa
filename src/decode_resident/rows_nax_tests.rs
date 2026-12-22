@@ -28,7 +28,7 @@ fn nax(state: &DecodeResidentState, head_dim: usize) -> Result<RowsNax> {
     clippy::too_many_arguments,
     reason = "CPU test oracle: queries, K/V and geometry are explicit"
 )]
-fn cpu_row_f64(
+pub(super) fn cpu_row_f64(
     q_prefix: &[f32],
     q_diag: &[f32],
     keys: &[f32],

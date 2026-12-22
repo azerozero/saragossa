@@ -46,6 +46,8 @@ mod prefill;
 mod prefix;
 mod rebuild;
 
+pub(super) use prefill::is_row_prefill;
+
 /// Recurrent state or KV cache of a layer.
 enum LayerState {
     Linear(LinearAttentionMetalState),

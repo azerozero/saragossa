@@ -5,8 +5,9 @@ use metal::{ComputePipelineState, Device};
 use super::super::kernels::compile_kernels;
 use crate::{InferError, Result};
 
-/// PLE batching and HC fusion pipelines, separate from decode and verification.
+/// FAST pipelines, separate from decode and verification.
 pub(crate) struct FastPrefillKernels {
+    pub(super) qsa_onepass: Option<ComputePipelineState>,
     pub(super) hc_mix_rows_local: ComputePipelineState,
     pub(super) hc_combine_norm_rows: ComputePipelineState,
     pub(super) hc_norm_mirror_rows: ComputePipelineState,
@@ -38,6 +39,28 @@ impl FastPrefillKernels {
                 .ok_or_else(|| InferError::Metal("FAST prefill pipeline missing".into()))
         };
         let kernels = Self {
+            qsa_onepass: if crate::runtime_flags::qwen4_qsa_onepass_enabled()
+                && supports_qsa_nax(device)
+            {
+                let pipeline = compile_kernels(
+                    device,
+                    include_str!("qsa_onepass.metal"),
+                    &["flash_next_qsa_onepass_d256_gqa8"],
+                    true,
+                )?
+                .pop()
+                .ok_or_else(|| InferError::Metal("missing one-pass QSA pipeline".into()))?;
+                if pipeline.thread_execution_width() != 32
+                    || pipeline.max_total_threads_per_threadgroup() < 64
+                {
+                    return Err(InferError::Metal(
+                        "one-pass QSA requires two 32-lane SIMD groups".into(),
+                    ));
+                }
+                Some(pipeline)
+            } else {
+                None
+            },
             hc_mix_rows_local: next()?,
             hc_combine_norm_rows: next()?,
             hc_norm_mirror_rows: next()?,
@@ -56,4 +79,20 @@ impl FastPrefillKernels {
         }
         Ok(kernels)
     }
+}
+
+/// The cooperative tensor lane layout requires Apple family 10. Metal 4
+/// alone also admits older GPUs that emulate the matrix operations.
+#[expect(unsafe_code, reason = "metal-rs 0.33 lacks MTLGPUFamilyApple10")]
+fn supports_qsa_nax(device: &Device) -> bool {
+    use metal::objc::runtime::{Sel, BOOL, YES};
+    use metal::objc::Message;
+
+    if !device.supports_family(metal::MTLGPUFamily::Metal4) {
+        return false;
+    }
+    // SAFETY: The borrowed MTLDevice lives through this synchronous call.
+    // supportsFamily: takes an NSInteger (Apple10 = 1010) and returns BOOL.
+    unsafe { device.send_message::<_, BOOL>(Sel::register("supportsFamily:"), (1010_isize,)) }
+        .is_ok_and(|supported| supported == YES)
 }
