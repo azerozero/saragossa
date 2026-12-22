@@ -87,7 +87,7 @@ byte for byte. MoE experts are not yet supported (explicit rejection).
 Without `--imatrix`, `mixed_quant.py --target-bpw` ranks in weight space
 (size · ‖ΔW‖²/‖W‖² of the uniform fit, no corpus). `convert_ls.py --uniform-fit`
 fills an imatrix template without weighting. Results of the ≤ 4.2 bpw campaign:
-[docs/perf/quant-campagne-42bpw.md](../../docs/perf/quant-campagne-42bpw.md).
+[docs/perf/archive/quant-campagne-42bpw.md](../../docs/perf/archive/quant-campagne-42bpw.md).
 
 ### Mistral-7B v0.3: LS loses against `mx.quantize`
 

@@ -66,7 +66,7 @@ separate maximum-token cap remains unchanged.
 | DFlash drafter skinny bf16 | On | `SARAGOSSA_RUST_DFLASH_SKINNY_BF16=0` | DFlash drafter only (verify keeps precise) | `SkinnyPolicy` in `metal_backend/eligibility.rs` |
 | KV cache in bf16 | On for sampled generation and for greedy prompts of 16k tokens or more; f32 otherwise | `SARAGOSSA_RUST_KV_BF16=0\|1` forces; threshold `SARAGOSSA_RUST_KV_BF16_MIN_TOKENS` | All resident decoders | `kv_bf16_for` in `decode_resident/utils.rs` |
 | Quantized KV cache | Off (bf16) | Opt-in `SARAGOSSA_RUST_KV_QUANT=8\|k8v4\|4` | Full-attention layers on a bf16 KV | [kv8-long-context](perf/kv8-long-context.md) |
-| Prefix cache (in-process) | On | `SARAGOSSA_RUST_PREFIX_CACHE=0` | All LLMs | [prefix-cache-agent](perf/prefix-cache-agent.md) |
+| Prefix cache (in-process) | On | `SARAGOSSA_RUST_PREFIX_CACHE=0` | All LLMs | [prefix-cache-agent](perf/archive/prefix-cache-agent.md) |
 | Prefix cache (`serve`, block cache) | On | `SARAGOSSA_SERVE_PREFIX_CACHE=0` | All LLMs under `serve` | [serve-prefix-ssd](serve-prefix-ssd.md) |
 | MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal_flags.rs` |
 | Fused u8 shared expert (gate, up and SwiGLU) | Off | Set `SARAGOSSA_RUST_MOE_SHARED_U8=1` before executor creation. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
