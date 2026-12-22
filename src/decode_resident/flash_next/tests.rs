@@ -2000,7 +2000,8 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
 }
 
 /// GPU profile per brick after a 1024-token context (128 greedy steps).
-/// Run with `SARAGOSSA_FLASH_NEXT_PROFILE=1` (time per brick) and
+/// Run with `SARAGOSSA_FLASH_NEXT_PROFILE=1` (time per brick) or `2`
+/// (also show unions and step wall), and
 /// `SARAGOSSA_RUST_DECODE_PROFILE=1` (dispatches per step), idle machine.
 #[cfg(feature = "devtools")]
 #[test]
@@ -2030,7 +2031,7 @@ fn profile_resident_decode_after_1k_context() {
     }
     session
         .profiler_mut()
-        .expect("invariant: SARAGOSSA_FLASH_NEXT_PROFILE=1 required")
+        .expect("invariant: SARAGOSSA_FLASH_NEXT_PROFILE=1 or 2 required")
         .clear();
     let started = std::time::Instant::now();
     for _ in 0..generated {
@@ -2040,18 +2041,27 @@ fn profile_resident_decode_after_1k_context() {
             .argmax as usize;
     }
     let wall = started.elapsed().as_secs_f64() * 1e3 / generated as f64;
-    let (rows, dispatches) = session.profiler_mut().expect("invariant: profile").report();
-    let gpu: f64 = rows.iter().map(|r| r.ms_per_step).sum();
-    eprintln!("profile after {context} tokens, {generated} steps: {wall:.2} ms/step wall (profiled), GPU {gpu:.2} ms, {dispatches:.0} dispatches/step");
-    for row in rows {
-        eprintln!(
-            "  {:24} {:7.3} ms/step  {:5.1} %  {:5.1} encoders/step  {:6.0} dispatches/step",
-            row.brick.label(),
-            row.ms_per_step,
-            100.0 * row.ms_per_step / gpu,
-            row.encoders_per_step,
-            row.dispatches_per_step
-        );
+    let report = session.profiler_mut().expect("invariant: profile").report();
+    let gpu = report.sum_ms_per_step;
+    report.print_header(
+        format!(
+            "profile after {context} tokens, {generated} steps: {wall:.2} ms/step wall (profiled), GPU {gpu:.2} ms{}, {:.0} dispatches/step",
+            report.sum_suffix(),
+            report.dispatches_per_step,
+        ),
+        |line| eprintln!("{line}"),
+    );
+    if let Some(span) = report.wall_ms_per_step {
+        eprintln!("  GPU step wall {span:.6} ms/step");
+    }
+    let stages = report.wall_ms_per_step.is_some();
+    for row in report.rows {
+        let percent = if stages && gpu == 0.0 {
+            0.0
+        } else {
+            100.0 * row.ms_per_step / gpu
+        };
+        eprintln!("{}", row.step_line(stages, percent));
     }
     profile_rows_rest(&session).expect("invariant: profile of the rest");
     profile_rows_deltanet_moe(&session).expect("invariant: DeltaNet and MoE profile");
@@ -6670,7 +6680,7 @@ fn profile_qwen4_row_prefill() -> DiagResult {
     }
     let profiler = session.profiler_mut().ok_or("profile")?;
     profiler.report_moe_windows(ids.len());
-    let (report, _) = profiler.report();
+    let report = profiler.report();
     // Mode 1 retains its original output; mode 2 also supports replay-sized
     // chunks and weights a short tail using the number of completed steps.
     let stages = profiler.stages_enabled();
@@ -6679,22 +6689,23 @@ fn profile_qwen4_row_prefill() -> DiagResult {
     } else {
         ids.len().div_ceil(rows) as f64
     };
-    let gpu: f64 = report.iter().map(|r| r.ms_per_step).sum();
     let scale = chunks / ids.len() as f64;
-    println!(
-        "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token{}",
-        ids.len(),
-        gpu * chunks / ids.len() as f64,
-        if stages { " (sum)" } else { "" },
+    report.print_header(
+        format!(
+            "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token{}",
+            ids.len(),
+            report.sum_ms_per_step * chunks / ids.len() as f64,
+            report.sum_suffix(),
+        ),
+        |line| println!("{line}"),
     );
-    if stages {
-        let span = profiler.wall_ms_per_step();
+    if let Some(span) = report.wall_ms_per_step {
         println!(
             "  GPU step wall {span:.6} ms/step, {:.6} ms/token",
             span * scale
         );
     }
-    for row in report {
+    for row in report.rows {
         println!(
             "  {:<24} {:.3} ms/token{}",
             row.brick.label(),
@@ -6833,7 +6844,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
 }
 
 /// Same nested brick/stage layout as the row-prefill profile. A verify step
-/// is a whole call; its ratio deliberately uses one AR token, not R tokens.
+/// is a whole call. Mode 2 compares its sampled GPU span to one AR token's span.
 #[cfg(feature = "devtools")]
 fn print_decode_verify_profile(
     session: &mut FlashNextSession,
@@ -6856,37 +6867,46 @@ fn print_decode_verify_profile(
         )
         .into());
     }
-    if profiler.invalid_pairs() != 0 {
+    let stages = profiler.stages_enabled();
+    if !stages && profiler.invalid_pairs() != 0 {
         println!(
             "{label}: {} invalid GPU timestamp pairs skipped",
             profiler.invalid_pairs()
         );
     }
-    let (report, dispatches) = profiler.report();
-    let gpu: f64 = report.iter().map(|row| row.ms_per_step).sum();
-    if gpu <= 0.0 || !gpu.is_finite() {
+    let report = profiler.report();
+    let comparison_ms = report.comparison_ms_per_step();
+    if comparison_ms <= 0.0 || !comparison_ms.is_finite() {
         return Err(format!("{label}: GPU timestamps did not produce a positive duration").into());
     }
-    println!(
-        "{label}: {:.3} ms/{unit} wall (profiled), GPU {gpu:.3} ms/{unit}, {dispatches:.2} dispatches/step",
-        wall.as_secs_f64() * 1e3 / steps as f64,
+    report.print_header(
+        format!(
+            "{label}: {:.3} ms/{unit} wall (profiled), GPU {:.3} ms/{unit}{}, {:.2} dispatches/step",
+            wall.as_secs_f64() * 1e3 / steps as f64,
+            report.sum_ms_per_step,
+            report.sum_suffix(),
+            report.dispatches_per_step,
+        ),
+        |line| println!("{line}"),
     );
+    if let Some(span) = report.wall_ms_per_step {
+        println!("  GPU step wall {span:.6} ms/step");
+    }
     if let Some(ar) = ar_ms {
-        println!("  GPU verify / one AR token: {:.3}x", gpu / ar);
+        let basis = if stages { " (step wall)" } else { "" };
+        let ratio = comparison_ms / ar;
+        println!("  GPU verify / one AR token: {ratio:.3}x{basis}");
     }
-    if profiler.stages_enabled() {
-        println!("  GPU step wall {:.6} ms/step", profiler.wall_ms_per_step());
-    }
-    for row in report {
+    for row in report.rows {
         println!(
             "  {:<24} {:.3} ms/{unit}{}",
             row.brick.label(),
             row.ms_per_step,
-            row.occupancy_suffix(profiler.stages_enabled(), 1.0, unit),
+            row.occupancy_suffix(stages, 1.0, unit),
         );
         for stage in row.stages {
             println!("{}", stage.line(1.0, unit));
         }
     }
-    Ok(gpu)
+    Ok(comparison_ms)
 }

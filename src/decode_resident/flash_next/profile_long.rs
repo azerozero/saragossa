@@ -88,22 +88,27 @@ fn profile_qwen4_decode_long_context() -> DiagResult {
         for _ in 0..64 {
             next = session.step(next, false, false)?.argmax as usize;
         }
-        let (rows, dispatches) = session.profiler_mut().ok_or("missing profiler")?.report();
-        let gpu: f64 = rows.iter().map(|row| row.ms_per_step).sum();
-        println!("PROFILE steps=64 gpu_ms_per_step={gpu:.3} dispatches_per_step={dispatches:.0}");
-        for row in rows {
-            println!(
-                "  {:24} {:7.3} ms/step  {:5.1} %  {:5.1} encoders/step  {:6.0} dispatches/step",
-                row.brick.label(),
-                row.ms_per_step,
-                if gpu > 0.0 {
-                    100.0 * row.ms_per_step / gpu
-                } else {
-                    0.0
-                },
-                row.encoders_per_step,
-                row.dispatches_per_step
-            );
+        let report = session.profiler_mut().ok_or("missing profiler")?.report();
+        let gpu = report.sum_ms_per_step;
+        report.print_header(
+            format!(
+                "PROFILE steps=64 gpu_ms_per_step={gpu:.3}{} dispatches_per_step={:.0}",
+                report.sum_suffix(),
+                report.dispatches_per_step,
+            ),
+            |line| println!("{line}"),
+        );
+        if let Some(span) = report.wall_ms_per_step {
+            println!("  GPU step wall {span:.6} ms/step");
+        }
+        let stages = report.wall_ms_per_step.is_some();
+        for row in report.rows {
+            let percent = if gpu > 0.0 {
+                100.0 * row.ms_per_step / gpu
+            } else {
+                0.0
+            };
+            println!("{}", row.step_line(stages, percent));
         }
     } else {
         println!("PROFILE_MODE unprofiled wall time and isolated GPU kernels");

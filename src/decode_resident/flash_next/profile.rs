@@ -131,6 +131,50 @@ struct StageTotal {
     dispatches: u64,
 }
 
+/// One snapshot of the completed steps. Only mode 2 displays occupancy.
+#[cfg_attr(not(test), expect(dead_code, reason = "read by the profile tests"))]
+pub(super) struct ProfileReport {
+    pub(super) rows: Vec<ProfileRow>,
+    pub(super) dispatches_per_step: f64,
+    pub(super) sum_ms_per_step: f64,
+    /// The sampled GPU span includes idle time within a step and excludes
+    /// gaps between steps.
+    pub(super) wall_ms_per_step: Option<f64>,
+    warnings: Vec<String>,
+}
+
+#[cfg(test)]
+impl ProfileReport {
+    pub(super) fn sum_suffix(&self) -> &'static str {
+        if self.wall_ms_per_step.is_some() {
+            " (sum)"
+        } else {
+            ""
+        }
+    }
+
+    /// Compare whole steps in mode 2, keeping the original sum in mode 1.
+    pub(super) fn comparison_ms_per_step(&self) -> f64 {
+        self.wall_ms_per_step.unwrap_or(self.sum_ms_per_step)
+    }
+
+    /// Keep mode 1's invalid-pair diagnostic on stderr before the header.
+    /// Mode 2 prints warnings below the header on the same stream as the rows.
+    pub(super) fn print_header(&self, header: String, mut emit: impl FnMut(&str)) {
+        if self.wall_ms_per_step.is_none() {
+            for warning in &self.warnings {
+                eprintln!("{warning}");
+            }
+            emit(&header);
+        } else {
+            emit(&header);
+            for warning in &self.warnings {
+                emit(warning);
+            }
+        }
+    }
+}
+
 /// Report row: brick, ms per step, encoders per step.
 #[cfg_attr(
     not(all(test, feature = "devtools")),
@@ -148,6 +192,20 @@ pub(crate) struct ProfileRow {
 
 #[cfg(test)]
 impl ProfileRow {
+    /// The percentage is a share of the encoder sum, even when bricks overlap.
+    pub(super) fn step_line(&self, stages: bool, percent: f64) -> String {
+        format!(
+            "  {:24} {:7.3} ms/step{}  {:5.1} %{}  {:5.1} encoders/step  {:6.0} dispatches/step",
+            self.brick.label(),
+            self.ms_per_step,
+            self.occupancy_suffix(stages, 1.0, "step"),
+            percent,
+            if stages { " of sum" } else { "" },
+            self.encoders_per_step,
+            self.dispatches_per_step,
+        )
+    }
+
     /// Append to the original summed duration, retaining the old line prefix.
     pub(crate) fn occupancy_suffix(&self, stages: bool, steps_per_unit: f64, unit: &str) -> String {
         if !stages {
@@ -244,7 +302,6 @@ impl ProfileTotals {
         self.dispatches += dispatches;
     }
 
-    #[cfg(test)]
     fn wall_ms_per_step(&self) -> f64 {
         self.wall_ns as f64 / 1e6 / self.steps.max(1) as f64
     }
@@ -279,9 +336,9 @@ impl ProfileTotals {
     }
 
     /// Normalizes brick and stage totals with the same denominator.
-    fn report(&self) -> (Vec<ProfileRow>, f64) {
+    fn report(&self, stages: bool) -> ProfileReport {
         let steps = self.steps.max(1) as f64;
-        let rows = Brick::ALL
+        let rows: Vec<_> = Brick::ALL
             .iter()
             .enumerate()
             .map(|(i, &brick)| ProfileRow {
@@ -305,7 +362,23 @@ impl ProfileTotals {
                     .collect(),
             })
             .collect();
-        (rows, self.dispatches as f64 / steps)
+        let mut warnings = Vec::new();
+        if self.invalid_pairs > 0 {
+            warnings.push(format!(
+                "Flash-Next profile: {} invalid timestamp pairs skipped",
+                self.invalid_pairs
+            ));
+        }
+        if stages {
+            warnings.extend(self.overlap_warnings());
+        }
+        ProfileReport {
+            sum_ms_per_step: rows.iter().map(|row| row.ms_per_step).sum(),
+            rows,
+            dispatches_per_step: self.dispatches as f64 / steps,
+            wall_ms_per_step: stages.then(|| self.wall_ms_per_step()),
+            warnings,
+        }
     }
 }
 
@@ -498,31 +571,15 @@ impl StepProfiler {
         Ok(())
     }
 
-    /// The sampled GPU span excludes gaps between command buffers.
-    #[cfg(test)]
-    pub(crate) fn wall_ms_per_step(&self) -> f64 {
-        self.totals.wall_ms_per_step()
-    }
-
-    /// Report per brick (ms per step) and dispatches per step (0 without
-    /// `SARAGOSSA_RUST_DECODE_PROFILE=1`).
+    /// Return per-brick timings, dispatches per step (0 without
+    /// `SARAGOSSA_RUST_DECODE_PROFILE=1`) and diagnostics without printing.
+    /// The caller prints warnings once per displayed measurement.
     #[cfg_attr(
         not(all(test, feature = "devtools")),
         expect(dead_code, reason = "read by the profile test (devtools)")
     )]
-    pub(crate) fn report(&self) -> (Vec<ProfileRow>, f64) {
-        if self.totals.invalid_pairs > 0 {
-            eprintln!(
-                "Flash-Next profile: {} invalid timestamp pairs skipped",
-                self.totals.invalid_pairs
-            );
-        }
-        if self.stages {
-            for warning in self.totals.overlap_warnings() {
-                println!("{warning}");
-            }
-        }
-        self.totals.report()
+    pub(super) fn report(&self) -> ProfileReport {
+        self.totals.report(self.stages)
     }
 
     #[cfg(test)]
@@ -561,6 +618,55 @@ mod tests {
         assert_eq!((m.shared_outside, m.union), (20, 100));
         m.record((5, 6), (0, 7), (8, 9));
         assert_eq!((m.valid, m.skipped, m.union), (2, 1, 100));
+    }
+
+    #[test]
+    fn step_reports_keep_legacy_sums_and_compare_sampled_spans_in_mode_two() {
+        let pair = SamplePair {
+            brick: Brick::Moe,
+            stage: "combine",
+            start: 0,
+            dispatches: 1,
+        };
+        for stages in [false, true] {
+            let mut totals = ProfileTotals::default();
+            totals.accumulate(&pair, 1_000_000, 3_000_000, stages);
+            totals.accumulate(&pair, 2_000_000, 4_000_000, stages);
+            totals.finish_step(2);
+            let report = totals.report(stages);
+            assert_eq!(report.sum_ms_per_step, 4.0);
+            let mut lines = Vec::new();
+            report.print_header(
+                format!(
+                    "GPU {:.3} ms/step{}",
+                    report.sum_ms_per_step,
+                    report.sum_suffix()
+                ),
+                |line| lines.push(line.to_owned()),
+            );
+            let moe = report
+                .rows
+                .iter()
+                .find(|row| row.brick == Brick::Moe)
+                .expect("invariant: all bricks reported");
+            let line = moe.step_line(stages, 100.0);
+            if stages {
+                assert_eq!(report.comparison_ms_per_step(), 3.0);
+                assert_eq!(lines, [
+                    "GPU 4.000 ms/step (sum)",
+                    "warning: MoE (router included) summed > union: encoders overlap, use union (4.000000 ms/step > 3.000000 ms/step)",
+                ]);
+                assert!(line.contains("4.000 ms/step (sum), union 3.000000 ms/step"));
+                assert!(line.contains("100.0 % of sum"));
+            } else {
+                assert_eq!(report.comparison_ms_per_step(), 4.0);
+                assert_eq!(lines, ["GPU 4.000 ms/step"]);
+                assert_eq!(
+                    line,
+                    "  MoE (router included)      4.000 ms/step  100.0 %    2.0 encoders/step       2 dispatches/step"
+                );
+            }
+        }
     }
 
     #[test]
@@ -629,8 +735,13 @@ mod tests {
             totals.finish_step(2);
             assert_eq!(totals.wall_ms_per_step(), 1.0);
             assert_eq!(totals.invalid_pairs, 8);
-            let (rows, _) = totals.report();
-            let moe = rows
+            let report = totals.report(stages);
+            assert_eq!(
+                report.warnings,
+                ["Flash-Next profile: 8 invalid timestamp pairs skipped"]
+            );
+            let moe = report
+                .rows
                 .iter()
                 .find(|row| row.brick == Brick::Moe)
                 .expect("invariant: all bricks reported");
@@ -681,9 +792,9 @@ mod tests {
         totals.finish_step(0);
         bricks_only.finish_step(24);
         bricks_only.finish_step(0);
-        let (rows, dispatches) = totals.report();
-        assert_eq!(dispatches, 12.0);
-        for (row, old) in rows.iter().zip(bricks_only.report().0) {
+        let report = totals.report(true);
+        assert_eq!(report.dispatches_per_step, 12.0);
+        for (row, old) in report.rows.iter().zip(bricks_only.report(false).rows) {
             assert_eq!(row.ms_per_step, old.ms_per_step);
             assert_eq!(row.union_ms_per_step, old.union_ms_per_step);
             assert_eq!(row.overlap_ms_per_step, old.overlap_ms_per_step);
@@ -706,7 +817,8 @@ mod tests {
                     .sum::<f64>()
             );
         }
-        let moe = rows
+        let moe = report
+            .rows
             .iter()
             .find(|r| r.brick == Brick::Moe)
             .expect("invariant: all bricks reported");
@@ -761,9 +873,11 @@ mod tests {
         totals.accumulate(&moe, 20_000_000, 22_000_000, true);
         totals.finish_step(1);
         assert_eq!(totals.wall_ms_per_step(), 4.0);
-        let (rows, _) = totals.report();
+        let report = totals.report(true);
         let row = |brick| {
-            rows.iter()
+            report
+                .rows
+                .iter()
                 .find(|r| r.brick == brick)
                 .expect("invariant: all bricks reported")
         };
