@@ -485,6 +485,7 @@ impl MetalExecutor {
         rows: usize,
         top_k: usize,
         fast_router: bool,
+        residual: Option<&BufferRef>,
         keys: &mut std::collections::HashSet<ScratchBufferKey>,
     ) {
         if !self.shared_rows_coop_ready(weights) {
@@ -494,7 +495,7 @@ impl MetalExecutor {
         let tile = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm);
         let experts = weights.stacked.gate.experts;
         let slots = rows.saturating_mul(top_k);
-        let segments = self.moe_segments(&weights.stacked, rows, top_k, fast_router && !skip_gemm);
+        let segments = self.moe_segments(&weights.stacked, rows, top_k, fast_router, residual);
         let (tiles, padded) = if let Some(seg) = segments {
             (seg.descriptor_words(), slots)
         } else {
@@ -877,12 +878,10 @@ impl MetalExecutor {
 
         let skip_gemm = crate::runtime_flags::moe_coop_skip_gemm();
         let tile_m = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm);
-        let segments = self.moe_segments(
-            &weights.stacked,
-            rows,
-            top_k,
-            fast_router && !skip_gemm && residual.is_none(),
-        );
+        let segments = self.moe_segments(&weights.stacked, rows, top_k, fast_router, residual);
+        if segments.is_none() {
+            Self::note_moe_seg_declined(rows, "using grouped MoE");
+        }
         let tiled = segments.is_none() && tile_m == MOE_COOP_TILED_BM;
         #[cfg(test)]
         if tiled {

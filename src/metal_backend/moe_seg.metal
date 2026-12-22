@@ -233,8 +233,7 @@ kernel void NAME(                                                               
                               (threadgroup bfloat*)ws);                                   \
 }
 SEG_GATE(moe_seg_gate_db64,   false, 64,  2 * 64 * 72)
-SEG_GATE(moe_seg_gate_db64_x, true,  64,  2 * 64 * 72)
-SEG_GATE(moe_seg_gate_db96_x, true,  64,  2 * 64 * 72)
+SEG_GATE(moe_seg_gate_db_x,   true,  64,  2 * 64 * 72)
 SEG_GATE(moe_seg_gate_128_x,  true,  128, 64 * 136 + 4096)
 #undef SEG_GATE
 

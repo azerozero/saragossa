@@ -135,7 +135,8 @@ fn compare(rows: usize, reference: &[f32], actual: &[f32]) {
 #[test]
 #[ignore = "synthetic Metal: Qwen4 u4 segmented MoE requires MPP"]
 fn qwen4_moe_seg_matches_grouped() -> Result<()> {
-    let Some(ex) = test_executor()? else {
+    let Some(ex) = with_qwen4_prefill_fast(true, || with_qwen4_moe_seg(true, test_executor))?
+    else {
         assert!(
             !crate::runtime_flags::qwen4_prefill_moe_seg(),
             "Metal required"
@@ -155,7 +156,8 @@ fn qwen4_moe_seg_matches_grouped() -> Result<()> {
     let mut rng = DeterministicF32::new(0x35b8);
     with_qwen4_prefill_fast(true, || {
         with_fast_matmuls(true, || -> Result<()> {
-            for rows in [1024, 1153, 2048, 3072, 4095, 8192] {
+            // Reuse the executor after the largest chunk with a short, ragged tail.
+            for rows in [1024, 1153, 2048, 3072, 4095, 8192, 1153] {
                 let mut input = rng.fill(rows * H, -1.0, 1.0);
                 for (t, token) in input.chunks_exact_mut(H).enumerate() {
                     token[..E].fill(0.0);

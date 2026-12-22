@@ -201,9 +201,12 @@ pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
 /// Compact single-expert tiles for Qwen4 FAST prefill only.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_prefill_moe_seg() -> bool {
-    if !qwen4_prefill_fast() {
-        return false;
-    }
+    qwen4_prefill_fast() && qwen4_moe_seg_requested()
+}
+
+/// Keep an explicit request visible even when the FAST policy declines it.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_seg_requested() -> bool {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_MOE_SEG_TEST_OVERRIDE.with(Cell::get) {
         return enabled;

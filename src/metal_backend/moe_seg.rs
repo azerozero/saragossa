@@ -21,19 +21,18 @@ pub(crate) fn moe_seg_calls() -> usize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tile {
-    Db64,
-    Db64X,
-    Db96X,
-    Seg96X,
-    Seg128X,
+    Plain64,
+    X64,
+    X96,
+    X128,
 }
 
 impl Tile {
     fn bm(self) -> usize {
         match self {
-            Self::Db64 | Self::Db64X => 64,
-            Self::Db96X | Self::Seg96X => 96,
-            Self::Seg128X => 128,
+            Self::Plain64 | Self::X64 => 64,
+            Self::X96 => 96,
+            Self::X128 => 128,
         }
     }
 
@@ -44,7 +43,7 @@ impl Tile {
     fn grid(self, slots: usize, columns: usize) -> MTLSize {
         let tiles = self.capacity(slots);
         let cols = columns / 64;
-        if self == Self::Db64 {
+        if self == Self::Plain64 {
             MTLSize::new(cols as u64, tiles as u64, 1)
         } else {
             MTLSize::new(GX as u64, (tiles.div_ceil(GX) * cols) as u64, 1)
@@ -72,12 +71,12 @@ impl Plan {
         // K=512 stays on the streaming schedule longer than K=2048.
         let mean = slots / experts;
         let gate = match mean {
-            0..36 => Tile::Db64,
-            36..48 => Tile::Db64X,
-            48..96 => Tile::Db96X,
-            _ => Tile::Seg128X,
+            0..36 => Tile::Plain64,
+            36..48 => Tile::X64,
+            48..96 => Tile::X96,
+            _ => Tile::X128,
         };
-        let down = if mean < 120 { Tile::Db64 } else { Tile::Seg96X };
+        let down = if mean < 120 { Tile::Plain64 } else { Tile::X96 };
         Some(Self { slots, gate, down })
     }
 
@@ -92,8 +91,7 @@ pub(super) struct Pipelines {
     offsets: ComputePipelineState,
     perm: ComputePipelineState,
     gate64: ComputePipelineState,
-    gate64_x: ComputePipelineState,
-    gate96: ComputePipelineState,
+    gate_db_x: ComputePipelineState,
     gate128: ComputePipelineState,
     down64: ComputePipelineState,
     down96: ComputePipelineState,
@@ -101,17 +99,9 @@ pub(super) struct Pipelines {
 }
 
 impl Pipelines {
-    fn new(device: &Device) -> Result<Self> {
-        // Reuse NaxFrag without introducing an experimental kernel into the
-        // default library. A compiler failure leaves the existing PSOs intact.
-        let source = concat!(
-            include_str!("na_gemm.metal"),
-            "\n",
-            include_str!("moe_seg.metal")
-        );
-        let lib = pipelines::compile_library(device, source, true, "Qwen4 MoE segments")?;
+    fn new(device: &Device, lib: &metal::Library) -> Result<Self> {
         let load = |name: &str, threads| {
-            let pipeline = pipelines::pipeline(&lib, device, name)?;
+            let pipeline = pipelines::pipeline(lib, device, name)?;
             if pipeline.thread_execution_width() != 32
                 || pipeline.max_total_threads_per_threadgroup() < threads
             {
@@ -125,8 +115,8 @@ impl Pipelines {
             offsets: load("moe_seg_offsets", 256)?,
             perm: load("moe_seg_perm", 256)?,
             gate64: load("moe_seg_gate_db64", 128)?,
-            gate64_x: load("moe_seg_gate_db64_x", 128)?,
-            gate96: load("moe_seg_gate_db96_x", 192)?,
+            // The threadgroup size selects BM64 or BM96 in the same shader.
+            gate_db_x: load("moe_seg_gate_db_x", 192)?,
             gate128: load("moe_seg_gate_128_x", 256)?,
             down64: load("moe_seg_down_db64", 128)?,
             down96: load("moe_seg_down_96_x", 192)?,
@@ -158,17 +148,33 @@ pub(super) struct Segments<'a> {
     pso: &'a Pipelines,
 }
 
+fn eligible(fast: bool, has_residual: bool, skip_gemm: bool) -> bool {
+    fast && !has_residual && !skip_gemm && crate::runtime_flags::qwen4_prefill_moe_seg()
+}
+
 impl MetalExecutor {
+    pub(crate) fn note_moe_seg_declined(rows: usize, reason: impl std::fmt::Display) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if rows >= 1024 && crate::runtime_flags::qwen4_moe_seg_requested() {
+            WARNED.call_once(|| {
+                stderrln!("saragossa: Qwen4 MoE segments declined for {rows} rows, {reason}");
+            });
+        }
+    }
+
     pub(super) fn moe_segments(
         &self,
         weights: &StackedMoeBuffers,
         rows: usize,
         top_k: usize,
         fast: bool,
+        residual: Option<&BufferRef>,
     ) -> Option<Segments<'_>> {
-        if !fast
-            || !crate::runtime_flags::qwen4_prefill_moe_seg()
-            || verify_strict_active()
+        if !eligible(
+            fast,
+            residual.is_some(),
+            crate::runtime_flags::moe_coop_skip_gemm(),
+        ) || verify_strict_active()
             || !moe_coop_fused_swiglu_enabled()
             || !flint_moe_coop_tiled_enabled()
         {
@@ -187,14 +193,13 @@ impl MetalExecutor {
         {
             return None;
         }
+        let library = self.na_library.as_ref()?;
         let pso = self
             .moe_seg
-            .get_or_init(|| match Pipelines::new(&self.device) {
+            .get_or_init(|| match Pipelines::new(&self.device, library) {
                 Ok(pso) => Some(pso),
                 Err(error) => {
-                    stderrln!(
-                        "saragossa: Qwen4 MoE segments unavailable, using grouped MoE: {error}"
-                    );
+                    Self::note_moe_seg_declined(rows, error);
                     None
                 }
             })
@@ -272,10 +277,9 @@ impl Segments<'_> {
     ) {
         let tile = self.plan.gate;
         let (pso, name) = match tile {
-            Tile::Db64 => (&self.pso.gate64, "moe_seg_gate_db64"),
-            Tile::Db64X => (&self.pso.gate64_x, "moe_seg_gate_db64_x"),
-            Tile::Db96X => (&self.pso.gate96, "moe_seg_gate_db96_x"),
-            Tile::Seg128X | Tile::Seg96X => (&self.pso.gate128, "moe_seg_gate_128_x"),
+            Tile::Plain64 => (&self.pso.gate64, "moe_seg_gate_db64"),
+            Tile::X64 | Tile::X96 => (&self.pso.gate_db_x, "moe_seg_gate_db_x"),
+            Tile::X128 => (&self.pso.gate128, "moe_seg_gate_128_x"),
         };
         encoder.set_compute_pipeline_state(pso);
         encoder.set_buffer(0, Some(input), 0);
@@ -301,7 +305,7 @@ impl Segments<'_> {
         sorted: &BufferRef,
     ) {
         let tile = self.plan.down;
-        let (pso, name) = if tile == Tile::Db64 {
+        let (pso, name) = if tile == Tile::Plain64 {
             (&self.pso.down64, "moe_seg_down_db64")
         } else {
             (&self.pso.down96, "moe_seg_down_96_x")
@@ -349,7 +353,13 @@ mod tests {
         for fast in [false, true] {
             for seg in [false, true] {
                 with_qwen4_prefill_fast(fast, || {
-                    with_qwen4_moe_seg(seg, || assert_eq!(qwen4_prefill_moe_seg(), fast && seg));
+                    with_qwen4_moe_seg(seg, || {
+                        assert_eq!(qwen4_prefill_moe_seg(), fast && seg);
+                        assert_eq!(eligible(true, false, false), fast && seg);
+                        assert!(!eligible(false, false, false));
+                        assert!(!eligible(true, true, false));
+                        assert!(!eligible(true, false, true));
+                    });
                 });
             }
         }
@@ -370,18 +380,18 @@ mod tests {
             assert!(Plan::new(4096, other.0, other.1, other.2, other.3).is_none());
         }
         for (rows, gate, down) in [
-            (1024, Db64, Db64),
-            (1151, Db64, Db64),
-            (1152, Db64X, Db64),
-            (1535, Db64X, Db64),
-            (1536, Db96X, Db64),
-            (2048, Db96X, Db64),
-            (3071, Db96X, Db64),
-            (3072, Seg128X, Db64),
-            (3839, Seg128X, Db64),
-            (3840, Seg128X, Seg96X),
-            (4095, Seg128X, Seg96X),
-            (8192, Seg128X, Seg96X),
+            (1024, Plain64, Plain64),
+            (1151, Plain64, Plain64),
+            (1152, X64, Plain64),
+            (1535, X64, Plain64),
+            (1536, X96, Plain64),
+            (2048, X96, Plain64),
+            (3071, X96, Plain64),
+            (3072, X128, Plain64),
+            (3839, X128, Plain64),
+            (3840, X128, X96),
+            (4095, X128, X96),
+            (8192, X128, X96),
         ] {
             let p = plan(rows).expect("invariant: Qwen4 prefill shape");
             assert_eq!((p.gate, p.down), (gate, down), "rows={rows}");
@@ -390,7 +400,7 @@ mod tests {
                 let mut hits = vec![0; tile.capacity(p.slots) * cols];
                 for y in 0..grid.height as usize {
                     for x in 0..grid.width as usize {
-                        let (t, col) = if tile == Db64 {
+                        let (t, col) = if tile == Plain64 {
                             (y, x)
                         } else {
                             (y / cols * 32 + x, y % cols)
