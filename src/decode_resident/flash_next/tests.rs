@@ -6,6 +6,8 @@ mod hc_decode;
 mod hc_down;
 mod hc_fast;
 mod moe_fast;
+#[cfg(feature = "devtools")]
+mod moe_seg_ttft;
 mod ple_hc_rows;
 #[cfg(feature = "devtools")]
 mod prefill_ttft;
@@ -6654,10 +6656,19 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         .profiler_mut()
         .ok_or("SARAGOSSA_FLASH_NEXT_PROFILE=1 or 2 required")?
         .clear();
+    let before = crate::metal_backend::moe_seg_calls();
     let started = std::time::Instant::now();
     session.prefill_with_rows(&ids, rows)?;
     let wall = started.elapsed().as_secs_f64();
+    if crate::runtime_flags::qwen4_prefill_moe_seg() {
+        let calls = crate::metal_backend::moe_seg_calls() - before;
+        println!(
+            "MoE segments: {calls} calls, guarded rows={}",
+            session.guarded_chunk_rows
+        );
+    }
     let profiler = session.profiler_mut().ok_or("profile")?;
+    profiler.report_moe_windows(ids.len());
     let (report, _) = profiler.report();
     // Mode 1 retains its original output; mode 2 also supports replay-sized
     // chunks and weights a short tail using the number of completed steps.

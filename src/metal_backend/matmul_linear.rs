@@ -100,6 +100,27 @@ impl<'a> LinearNaxInput<'a> {
         }
         prepared
     }
+
+    /// The router, routed gate/up and shared expert all read the same token rows.
+    pub(super) fn bf16_input(
+        &mut self,
+        executor: &MetalExecutor,
+        encoder: &ComputeCommandEncoderRef,
+    ) -> Result<&Buffer> {
+        let lhs = match &mut self.bf16 {
+            Some(lhs) => lhs,
+            slot @ None => {
+                let lhs =
+                    executor.private_bf16_buffer(self.rows.lhs_len(self.in_dim)?, TILED_U8_LHS)?;
+                let len = checked_len(self.rows.active, self.in_dim, "linear NAX lhs")?;
+                executor.encode_f32_to_bf16(encoder, self.input, &lhs, len)?;
+                #[cfg(test)]
+                LINEAR_NAX_LHS_CONVERSIONS.with(|count| count.set(count.get() + 1));
+                slot.insert(lhs)
+            }
+        };
+        Ok(lhs)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,22 +560,14 @@ impl MetalExecutor {
             }
             return Ok(true);
         }
-        let lhs = match &mut input.bf16 {
-            Some(lhs) => lhs,
-            slot @ None => {
-                let lhs = self.private_bf16_buffer(input.rows.lhs_len(in_dim)?, TILED_U8_LHS)?;
-                self.encode_f32_to_bf16(encoder, input.input, &lhs, lhs_len)?;
-                #[cfg(test)]
-                LINEAR_NAX_LHS_CONVERSIONS.with(|count| count.set(count.get() + 1));
-                slot.insert(lhs)
-            }
-        };
+        let layout = input.rows;
+        let lhs = input.bf16_input(self, encoder)?;
         match (kind, weight) {
             (LinearNaxKind::U8Tiled(plan), _) => {
                 let view = U8TiledWeight::from_weight(weight).ok_or_else(|| {
                     InferError::Config("linear FAST u8 selection mismatch".into())
                 })?;
-                self.dispatch_u8_tiled(encoder, lhs, &view, output, input.rows, plan)?;
+                self.dispatch_u8_tiled(encoder, lhs, &view, output, layout, plan)?;
             }
             (
                 LinearNaxKind::U8Gs64,

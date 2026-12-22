@@ -31,7 +31,7 @@ use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
 #[cfg(all(test, feature = "devtools"))]
 use crate::metal_backend::row_trace;
 use crate::metal_backend::{
-    post_dispatch_barrier, with_fast_matmuls, MetalLinearAttnResidentPairWeights,
+    post_dispatch_barrier, with_fast_matmuls, MetalExecutor, MetalLinearAttnResidentPairWeights,
     MetalLinearWeightBuffers,
 };
 use crate::qwen4_exp::ngram::NgramContext;
@@ -343,6 +343,7 @@ impl FlashNextSession {
                         batch,
                         self.ckpt.config.top_k,
                         true,
+                        None,
                         &mut scratch,
                     );
                 }
@@ -1391,6 +1392,9 @@ impl FlashNextSession {
             )?;
             let cooperative =
                 prefill_coop_enabled(fast) && self.executor.shared_rows_coop_ready(&layer.moe);
+            if prefill && !cooperative {
+                MetalExecutor::note_moe_seg_declined(rows, "cooperative prefill unavailable");
+            }
             #[cfg(feature = "devtools")]
             let encoder = {
                 // Match the backend's first stage so merged paths do not

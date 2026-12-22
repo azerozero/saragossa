@@ -157,6 +157,63 @@ degenerate greedy continuation. `SARAGOSSA_QWEN4_PREFILL_FAST=0` or
 `--profile exact` restores the exact path. Set it before the first row prefill. The measurements above cover
 `SARAGOSSA_QWEN4_PREFILL_COOP=1` alone.
 
+### Experimental compact routing
+
+Set `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1` with FAST and cooperative MoE enabled
+to try the Qwen4 35B u4/gs64 routed kernels. The switch defaults off.
+It applies to 256 experts, top-8, hidden width 2048 and expert width 512.
+Other shapes, chunks below 1024 rows, exact mode, verification and decode
+keep their existing kernels. A failed optional compilation also falls back.
+
+The GPU histogram gives each expert a contiguous range in the sorted output.
+Gate/up reads the router's bf16 token mirror through a row map and writes
+SwiGLU directly. Down writes sorted bf16 rows. The f32 weighted sum reads
+those rows in rank order through the inverse map. The additional bf16
+rounding in SwiGLU and down requires a fresh KL check before promotion.
+
+| Mean routes per expert in the current chunk | Gate/up BM × BK | Down BM × BK |
+|---|---|---|
+| Below 36 | 64 × 64 | 64 × 64 |
+| 36 to <48 | 64 × 64, tile on x | 64 × 64 |
+| 48 to <96 | 96 × 64, tile on x | 64 × 64 |
+| 96 to <120 | 128 × 128, tile on x | 64 × 64 |
+| 120 and above | 128 × 128, tile on x | 96 × 128, tile on x |
+
+The table describes the `base` schedule. Each tile has 64 columns,
+counting both projections for gate/up.
+BK64 double-buffers the weights. BK128 uses one tile and two barriers.
+At 2048 rows the mean is 64. Use 8192 as the row limit to exercise both
+BK128 projections at 4k and 32k. Compare equal limits in both arms of
+`qwen4_moe_seg_ttft_abba`. Run `profile_qwen4_row_prefill` separately
+with stage profiling enabled to check the dispatch count and per-block time.
+
+Set `SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT` before creating the executor.
+This only affects the opt-in path. An unset or unrecognized value selects
+`base`. The chosen shader joins the executor's NA source and compile options.
+The first declined request of at least 1024 rows emits a diagnostic.
+
+| Schedule | Change from the preceding row | Trade-off |
+|---|---|---|
+| `base` | Use the table above | Larger tiles amortize weight loads across more rows |
+| `single` | One BK64 weight bank for both projections, same row heights and grid order | 9 KiB per group, two barriers per K step |
+| `bm32` | Four simdgroups, each covering 16 × 32, at both projections | Fewer idle rows on short tiles, more weight loads |
+| `staged` | Share one bf16 input tile across 64 gate and 64 up columns, keep the `bm32` down kernel | Eight gate groups per row tile, 22.5 KiB per group |
+
+Run `qwen4_moe_seg_matches_grouped` for each schedule before measuring.
+The last 1153-row case reuses the executor after 8192 rows. The TTFT test
+warms both arms and reports the ratio of grouped to segmented median time.
+Set `SARAGOSSA_QWEN4_MOE_ABBA_CONFIRM=1` for 12 balanced blocks and
+24 samples per arm. The two-sided permutation test swaps whole blocks of
+paired timings and uses the mean difference. Three blocks only screen
+candidates. Check the first tokens and repeat the quality gate before
+enabling a schedule by default.
+
+Mode 2 also prints `moe_windows` for complete gate/up, down and shared
+encoder triples. Their intervals can overlap. Use `union` for the time
+covered by at least one of the three. `shared_outside` measures shared
+encoder time outside both routed intervals. Neither measure isolates
+kernel execution from resource waits. Check `skipped` before comparing.
+
 ## Default: dense QSA rows on the Steel kernel
 
 On by default; `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it. It is **not

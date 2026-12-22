@@ -141,6 +141,15 @@ fn read_runtime_kernel(root: &Path, names: &[&str]) -> Result<String> {
 /// or if the source does not compile → f32 fallback, reported once on stderr:
 /// otherwise one faulty kernel would silently disable all NA GEMMs.
 fn compile_na_library(device: &Device, source: &str) -> Option<Library> {
+    if crate::runtime_flags::qwen4_prefill_moe_seg() {
+        // NOTE: Keep the runtime NA override and prelude. If the optional
+        // extension fails, retry the unmodified library for grouped MoE.
+        let extended = moe_seg::source(source);
+        match compile_library(device, &extended, true, "NA with Qwen4 MoE segments") {
+            Ok(library) => return Some(library),
+            Err(error) => stderrln!("saragossa: {error}, retrying without segments"),
+        }
+    }
     device
         .new_library_with_source(source, &compile_options(true))
         .map_err(|error| warn_na_once(&format!("NA library not compiled: {error}")))
@@ -1291,6 +1300,7 @@ impl MetalExecutor {
             na_gemm_coop_qb_grouped,
             na_gemm_coop_qb_grouped_gather,
             na_library,
+            moe_seg: OnceLock::new(),
             na_grouped_relu2: OnceLock::new(),
             na_grouped_relu2_precise: OnceLock::new(),
             na_gemm_coop_qb_grouped_gate_up_swiglu,

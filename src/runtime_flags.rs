@@ -198,6 +198,52 @@ pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
     })
 }
 
+/// Compact single-expert tiles for Qwen4 FAST prefill only.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_prefill_moe_seg() -> bool {
+    qwen4_prefill_fast() && qwen4_moe_seg_requested()
+}
+
+/// Keep an explicit request visible even when the FAST policy declines it.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_seg_requested() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_MOE_SEG_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_MOE_SEG", false))
+}
+
+/// One schedule per executor. The parent switch still controls eligibility.
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MoeSegVariant {
+    #[default]
+    Base,
+    Single,
+    Bm32,
+    Staged,
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_seg_variant() -> MoeSegVariant {
+    static VARIANT: OnceLock<MoeSegVariant> = OnceLock::new();
+    *VARIANT.get_or_init(
+        || match env_var("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT").as_deref() {
+            Some("single") => MoeSegVariant::Single,
+            Some("bm32") => MoeSegVariant::Bm32,
+            Some("staged") => MoeSegVariant::Staged,
+            _ => MoeSegVariant::Base,
+        },
+    )
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_moe_seg<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_MOE_SEG_TEST_OVERRIDE, enabled, run)
+}
+
 /// Skip unused MTP outputs inside a prefill chunk. The last row still
 /// produces its residual. Set to 0 to evaluate the full layer on every row.
 #[cfg(gpu_metal)]
@@ -1784,6 +1830,7 @@ thread_local! {
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     #[cfg(feature = "devtools")]
     static DN_BASELINE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_MOE_SEG_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

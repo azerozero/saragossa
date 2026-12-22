@@ -69,6 +69,49 @@ struct ProfileTotals {
     invalid_pairs: u64,
     brick_dispatches: [u64; Brick::ALL.len()],
     stages: Vec<StageTotal>,
+    #[cfg(test)]
+    moe: MoeWindows,
+}
+
+fn valid_window(begin: u64, end: u64) -> bool {
+    begin != 0 && end != u64::MAX && end > begin
+}
+
+/// Mode 2 measures encoder intervals. Independent encoders can overlap, so
+/// their summed durations need not fit inside the command buffer's wall time.
+#[cfg(test)]
+#[derive(Default)]
+struct MoeWindows {
+    valid: usize,
+    skipped: usize,
+    gate_shared: u128,
+    down_shared: u128,
+    shared_outside: u128,
+    union: u128,
+}
+
+#[cfg(test)]
+impl MoeWindows {
+    fn record(&mut self, gate: (u64, u64), down: (u64, u64), shared: (u64, u64)) {
+        let intervals = [gate, down, shared];
+        if !intervals.iter().all(|&(a, b)| valid_window(a, b)) {
+            self.skipped += 1;
+            return;
+        }
+        let overlap =
+            |(a, b): (u64, u64), (c, d): (u64, u64)| u128::from(b.min(d).saturating_sub(a.max(c)));
+        let gs = overlap(gate, shared);
+        let ds = overlap(down, shared);
+        let triple = overlap((gate.0.max(down.0), gate.1.min(down.1)), shared);
+        let outside = u128::from(shared.1 - shared.0) + triple - gs - ds;
+        self.valid += 1;
+        self.gate_shared += gs;
+        self.down_shared += ds;
+        self.shared_outside += outside;
+        self.union += u128::from(gate.1 - gate.0) + u128::from(down.1 - down.0)
+            - overlap(gate, down)
+            + outside;
+    }
 }
 
 /// Totals for a `(brick, stage)` label, in first-encounter order.
@@ -132,7 +175,7 @@ impl ProfileTotals {
             .iter()
             .position(|b| *b == pair.brick)
             .unwrap_or(0);
-        let valid = begin != 0 && end != 0 && begin != u64::MAX && end != u64::MAX && end > begin;
+        let valid = valid_window(begin, end);
         let ns = if valid { u128::from(end - begin) } else { 0 };
         self.invalid_pairs += u64::from(!valid);
         self.total_ns[slot] += ns;
@@ -347,6 +390,23 @@ impl StepProfiler {
         self.close_pair();
         let words = read_u32_buffer(&self.resolved, 2 * self.next)?;
         let at = |i: usize| u64::from(words[2 * i]) | (u64::from(words[2 * i + 1]) << 32);
+        #[cfg(test)]
+        if self.stages {
+            // Only match adjacent stages in this chunk and layer. Keep the
+            // original additive report and all encoder boundaries intact.
+            let window = |p: &SamplePair| (at(p.start), at(p.start + 1));
+            for group in self.pairs.windows(3) {
+                if group.iter().all(|p| p.brick == Brick::Moe)
+                    && group[0].stage == "gate/up"
+                    && group[1].stage == "down"
+                    && group[2].stage == "shared expert"
+                {
+                    self.totals
+                        .moe
+                        .record(window(&group[0]), window(&group[1]), window(&group[2]));
+                }
+            }
+        }
         for pair in &self.pairs {
             self.totals
                 .accumulate(pair, at(pair.start), at(pair.start + 1), self.stages);
@@ -375,6 +435,18 @@ impl StepProfiler {
         self.totals.report()
     }
 
+    #[cfg(test)]
+    pub(crate) fn report_moe_windows(&self, tokens: usize) {
+        let m = &self.totals.moe;
+        if m.valid + m.skipped > 0 {
+            let ms = |ns: u128| ns as f64 / 1e6 / tokens.max(1) as f64;
+            println!(
+                "moe_windows valid={} skipped={} ms/token gate_shared={:.5} down_shared={:.5} shared_outside={:.5} union={:.5}",
+                m.valid, m.skipped, ms(m.gate_shared), ms(m.down_shared), ms(m.shared_outside), ms(m.union)
+            );
+        }
+    }
+
     /// Resets the accumulators (e.g. after the context).
     #[cfg_attr(
         not(all(test, feature = "devtools")),
@@ -388,6 +460,18 @@ impl StepProfiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moe_seg_cpu_overlapping_encoder_windows() {
+        let mut m = MoeWindows::default();
+        m.record((10, 50), (40, 70), (30, 80));
+        assert_eq!((m.gate_shared, m.down_shared), (20, 30));
+        assert_eq!((m.shared_outside, m.union), (10, 70));
+        m.record((100, 110), (120, 130), (80, 90));
+        assert_eq!((m.shared_outside, m.union), (20, 100));
+        m.record((5, 6), (0, 7), (8, 9));
+        assert_eq!((m.valid, m.skipped, m.union), (2, 1, 100));
+    }
 
     #[test]
     fn invalid_timestamps_skip_time_but_keep_encoders_and_dispatches() {
