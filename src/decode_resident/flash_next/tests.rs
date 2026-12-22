@@ -6905,7 +6905,10 @@ fn print_decode_verify_profile(
     }
     let invalid = profiler.invalid_pairs();
     let stages = profiler.stages_enabled();
-    println!("{label}: invalid_pairs={invalid} valid_pairs={}", profiler.valid_pairs());
+    println!(
+        "{label}: invalid_pairs={invalid} valid_pairs={}",
+        profiler.valid_pairs()
+    );
     let report = profiler.report();
     let comparison_ms = report.comparison_ms_per_step();
     if comparison_ms <= 0.0 || !comparison_ms.is_finite() {

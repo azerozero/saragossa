@@ -98,7 +98,11 @@ fn qwen4_dn_abba() -> DiagResult {
                     println!(
                         "{label} {} {}{}",
                         row.brick.label(),
-                        super::super::profile::timing(row.ms_per_step * scale, row.invalid_pairs, "token"),
+                        super::super::profile::timing(
+                            row.ms_per_step * scale,
+                            row.invalid_pairs,
+                            "token"
+                        ),
                         row.occupancy_suffix(p.stages_enabled(), scale, "token"),
                     );
                     for stage in row.stages {

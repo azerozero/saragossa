@@ -223,12 +223,6 @@ fn main() -> Result<()> {
     println!("campaign {}", o.out.display());
     let mut log = progress::open_log(&o, resume)?;
     process::install()?;
-    if o.command == "profile" {
-        // TODO: Read per-brick unions and overlap guards once fix/qwen4-profile-union lands.
-        let warning = "Profile reports encoder sums. Per-brick unions unavailable on this revision. Overlapping sums can exceed wall time.";
-        eprintln!("{warning}");
-        writeln!(log, "{warning}")?;
-    }
     if let Err(e) = campaign(&o, &mut log, resume) {
         writeln!(log, "failed: {e:#}")?;
         replace(

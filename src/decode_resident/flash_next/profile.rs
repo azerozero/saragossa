@@ -198,9 +198,13 @@ impl ProfileRow {
     /// The percentage is a share of the encoder sum, even when bricks overlap.
     pub(super) fn step_line(&self, stages: bool, percent: f64) -> String {
         if self.invalid_pairs != 0 {
-            return format!("  {:24} {}  {:5.1} encoders/step  {:6.0} dispatches/step",
-                self.brick.label(), timing(self.ms_per_step, self.invalid_pairs, "step"),
-                self.encoders_per_step, self.dispatches_per_step);
+            return format!(
+                "  {:24} {}  {:5.1} encoders/step  {:6.0} dispatches/step",
+                self.brick.label(),
+                timing(self.ms_per_step, self.invalid_pairs, "step"),
+                self.encoders_per_step,
+                self.dispatches_per_step
+            );
         }
         format!(
             "  {:24} {:7.3} ms/step{}  {:5.1} %{}  {:5.1} encoders/step  {:6.0} dispatches/step",

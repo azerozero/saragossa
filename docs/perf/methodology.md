@@ -153,10 +153,10 @@ for decode and verification. Keep the two endpoints separate.
 For overlapping encoder intervals, merge intersecting intervals per brick
 and step. Use the **union** for occupied time and the sum for submitted work.
 Different bricks may also overlap. Check unions against step wall time.
-This revision only exposes sums for general bricks and a limited MoE window
-diagnostic. The runner warns about the missing unions and preserves profiler
-warnings. Do not rank optimizations by subtracting summed times or by scaling
-a profiled run into a clean TTFT.
+Mode 2 reports the union and overlap per brick, the sampled GPU step span
+and warnings when sums overstate occupancy. The runner preserves these
+diagnostics in each job log. Do not rank optimizations by subtracting summed
+times or by scaling a profiled run into a clean TTFT.
 
 ## Admission and evidence
 
