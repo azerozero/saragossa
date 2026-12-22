@@ -44,14 +44,18 @@ python3 -I -B tools/gpulock.py run --owner build --prio 25 -- \
 target/debug/xtask --help
 ```
 
-The first ticket builds the release library tests once with the locked
-dependency graph, default features plus `metal,devtools` and `--no-run`.
+Before requesting the first GPU ticket, the runner builds the release
+library tests with `nice -n 10` and `CARGO_BUILD_JOBS=2`. Those controls apply
+only to compilation. The build uses the locked graph, default features
+plus `metal,devtools` and `--no-run`.
 The runner resolves the executable from Cargo's JSON output. Use `--bin PATH`
 only for a known matching prebuilt libtest executable. All invocations use
 `--ignored --exact --nocapture --test-threads=1`. Every test must exit
-successfully with exactly one pass. A missing test, explicit skip, failed
-sensor, invalid profile or missing, duplicated or inconsistent timing record
-stops the campaign with a nonzero exit.
+successfully with exactly one pass. The default timeout is 3600 seconds
+per libtest child, including admission inside that process. Set
+`--timeout-secs N` to change it. A timeout, missing test, explicit skip, failed
+assertion or inconsistent timing record stops the run. SIGINT and SIGTERM
+propagate through gpulock to the worker group. The parent records the failure.
 
 ### Check the kernels
 
@@ -104,7 +108,8 @@ The runner clears inherited `SARAGOSSA_*` and `RETI_*` settings for the
 worker. It keeps the explicit checkpoint, IDs, row count (default 2048),
 FAST setting and MoE variant. Use repeatable `--env KEY=VALUE` for additional
 common settings and comma-separated `--arm` entries for differences. The
-runner accepts Qwen4 and Rust engine flags and reserves profile controls.
+runner accepts Qwen4, Flash-Next, Olala and Rust engine flags and reserves
+profile controls.
 Both arms run with profiling, dispatch tracing and GPU counters disabled.
 A discarded request can capture dispatch paths to check that a requested
 kernel actually ran. Reject a fallback, unexpected partition or reused prefix.
@@ -127,6 +132,7 @@ their historical sample counts. Use xtask for randomized, admitted blocks.
 ```sh
 cargo xtask profile --mode both --len 4096,32768 --ids "$ids" \
   --env SARAGOSSA_QWEN4_PREFILL_ROWS=2048 \
+  --env SARAGOSSA_QWEN4_PREFILL_FAST=1 \
   --env SARAGOSSA_QWEN4_QSA_ONEPASS=1 \
   --env SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1 \
   --env SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1 \
@@ -135,7 +141,12 @@ cargo xtask profile --mode both --len 4096,32768 --ids "$ids" \
 
 Mode 1 measures bricks. Mode 2 splits stages and counts dispatches. The
 default row probe processes all input IDs without the last sampling step.
-It reports the realized rows, completed steps, tail, wall and encoder sums.
+It checks the requested DeltaNet, segmented MoE and QSA dispatches against
+the paths and counters observed during prefill. A fallback fails the probe.
+It reports realized rows, completed steps, tail, wall and encoder sums.
+An invalid timestamp pair makes the affected stage, brick and total timing
+unavailable. The report retains the counts, wall time and unaffected stages.
+A profile with no valid pairs fails.
 Use `--test decode_resident::flash_next::tests::profile_qwen4_decode_verify`
 for decode and verification. Keep the two endpoints separate.
 
@@ -153,36 +164,51 @@ a profiled run into a clean TTFT.
 It checks AC power, low-power mode, thermal pressure, throttling, GPU
 temperature at most 50 °C, one-minute load below 2 and busiest process at
 most 50% CPU. It reads numeric load directly through `os.getloadavg()`.
-It checks again before each warm or scored request and records the end
-state. Unknown required sensors, a five-minute cooldown timeout, a
-30-minute load timeout or throttling veto the block. Ordinary heat rise
-remains visible. Keep stricter machine limits in force. A `PAUSE` file in
-the campaign or its parent stops admission. Never force the lock.
+It checks again before each warm or scored request. The gate samples other
+processes once a second during the slot and again at the end, excluding the
+test process and its descendants. It records the peak and vetoes a slot if
+any sample exceeds 50% CPU or the closing one-minute load reaches 2.
+Short bursts between samples can escape detection. Unknown required
+readings, a five-minute cooldown timeout, a 30-minute load timeout or
+throttling veto the block. Ordinary heat rise remains visible. Keep stricter
+machine limits in force. A `PAUSE` file in the campaign or its parent stops
+admission. Never force the lock.
 
 Archive the following files together and keep local paths private.
 
 - `options.json` and `schedule.json` freeze flags, seed, prompts and order.
-  `artifact.json` records the first successful executable SHA-256, revision,
+  `artifact.json` records the prepared executable SHA-256, revision,
   device and checkpoint digest. Checkpoint hashing reads top-level JSON,
-  binary and safetensors files once. Size and modification times are
-  rechecked during the campaign.
+  binary and safetensors files at launch and on resume. The worker rechecks
+  sizes and modification times for each block.
 - Each `job-N.log` preserves test output, sensor readings and diagnostics.
   On macOS, `/usr/bin/time -l` adds process peak footprint and RSS.
   A successful `job-N.json` records the artifact and raw observations.
   Each probe invocation emits one `SARAGOSSA_ABBA_V1` line with all its
   warm and measured slots. Match the exact order, block number, flags,
   prompt hash, endpoint, rows, reuse and first token. Times are integer ns.
+- `partial.json` is replaced atomically after every accepted job and every
+  gate veto. Each veto increments `excluded_jobs` and adds an entry to
+  `exclusions` with the job, log, reason, phase, sensors and affected slot
+  when known. A veto discards the entire block. The runner takes a new
+  ticket and repeats admission and all warmups in the original order.
+  Each job gets at most two automatic retries per invocation.
 - `campaign.log` records progress. A completed campaign has `results.json`.
-  A rejected campaign has `failure.json` when the parent can write it.
-  Keep all failed attempts. After recovery restart with the same `--seed`
-  and a fresh directory. Never combine partial blocks across attempts.
+  A stopped campaign has `failure.json` when the parent can write it.
+  Keep all logs, including `job-N-retry-K.log`. After recovery, resume from
+  the original working directory with `cargo xtask resume DIR/partial.json`.
+  The runner checks the frozen schedule, prompt hashes, artifact and prior
+  job records, then starts at the first unaccepted job. Never combine
+  partial blocks across attempts.
 
 ## Score whole blocks
 
 Each length gets an independent ABBA or BAAB choice per block from the
 recorded random seed. Length order reverses between rounds. Each block has
-exactly four scored slots. The two outer and two inner slots cancel a linear
-trend at equal spacing. Inspect actual start times, carryover and drift.
+exactly four scored slots. The outer and inner pairs balance a linear trend
+in slot index. Admission waits and process startup can make their mean
+start times differ, so a linear trend in wall time can still bias the
+contrast. Inspect recorded start times, carryover and drift.
 Each arm reports the arithmetic mean, median, nearest-rank p95 and sample
 standard deviation. With six samples p95 is the maximum.
 
