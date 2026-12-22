@@ -6,9 +6,10 @@ use crate::decode_resident::flash_next::attention::{
 };
 use crate::decode_resident::flash_next::index_topk::TopkScratch;
 use crate::decode_resident::flash_next::qsa_rows::{QsaRowsLayer, QsaRowsScratch};
-use crate::decode_resident::DecodeResidentState;
+use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
-    install_dispatch_barrier_scope, read_f32_buffer_at, read_u32_buffer, EncoderEndGuard,
+    install_dispatch_barrier_scope, read_f32_buffer_at, read_u32_buffer,
+    take_dispatch_shapes_for_test, DispatchProfileShape, EncoderEndGuard,
 };
 use crate::qwen4_exp::attention::{pooled_block_keys, QsaDims};
 
@@ -36,6 +37,48 @@ fn check_row(label: &str, row: usize, batch: &[f32], single: &[f32], cpu: &[f32]
     assert!(error <= 1e-5, "{label}[{row}] vs CPU: {error} (max {max})");
 }
 
+fn check_indexer_dispatch(hidden: usize, rows: usize) {
+    // Only encode_resident_dense_qmv_fast records this shape. A fallback
+    // on both paths would otherwise pass the bitwise comparison.
+    let fast = DispatchProfileShape::matmul("dense_qmv_f32", rows, hidden, STRIDE, 0, 32);
+    let dispatches = take_dispatch_shapes_for_test();
+    assert_eq!(
+        dispatches.contains(&fast),
+        hidden == 1024,
+        "dense_qmv_fast_f32 hidden={hidden} rows={rows}, check SARAGOSSA_RUST_DENSE_QMV_FAST: {dispatches:?}"
+    );
+}
+
+fn check_kv(
+    batch: &FullAttentionMetalState,
+    single: &FullAttentionMetalState,
+    end: usize,
+    dims: QsaDecodeDims,
+) -> Result<()> {
+    // Replicated affine QMV selects the one-row reduction. Both K paths
+    // then use rms_norm_rope_head at the same absolute positions.
+    assert_eq!(batch.len(), end);
+    assert_eq!(single.len(), end);
+    let kv_dim = dims.kv_heads * dims.head_dim;
+    let (batch_k, batch_v) = batch.dense_f32_buffers()?;
+    let (single_k, single_v) = single.dense_f32_buffers()?;
+    for (label, batched, replay) in [("K", batch_k, single_k), ("V", batch_v, single_v)] {
+        let actual = read_u32_buffer(batched, end * kv_dim)?;
+        let expected = read_u32_buffer(replay, end * kv_dim)?;
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                a,
+                b,
+                "{label}[{}, {}] after {end} tokens, hidden={}",
+                i / kv_dim,
+                i % kv_dim,
+                dims.hidden
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "Metal QSA seed identity and CPU oracle on synthetic BF16 weights"]
 fn qwen4_qsa_dense_indexer_seed_bitwise() -> Result<()> {
@@ -43,8 +86,7 @@ fn qwen4_qsa_dense_indexer_seed_bitwise() -> Result<()> {
     let arena = DecodeResidentState::new(executor.device().clone())?;
     let kernels = FlashNextKernels::new(executor.device())?;
     let _barriers = install_dispatch_barrier_scope();
-    // At fixed dimensions can_use_dense_qmv_fast treats all positive batch
-    // sizes alike. Test the fallback and, by default, two 512-wide QMV tiles.
+    // Test the fallback and two 512-wide QMV tiles.
     for hidden in [256, 1024] {
         check_seed(&executor, &arena, &kernels, hidden)?;
     }
@@ -171,6 +213,7 @@ fn check_seed(
     let [k, v] = [(); 2].map(|_| alloc(TOKENS * kv_dim));
     let projected = alloc(TOKENS * STRIDE);
     let queue = executor.device().new_command_queue();
+    take_dispatch_shapes_for_test();
     // Start with a partial block, complete several at once, then pool at
     // a nonzero block offset and leave a tail in the wrapped ring.
     for end in [3, 13, TOKENS] {
@@ -199,7 +242,7 @@ fn check_seed(
         )?;
         guard.end();
         commit_and_wait(command)?;
-        assert_eq!(batch_kv.len(), end);
+        check_indexer_dispatch(hidden, end - base);
         for pos in base..end {
             let x = buffer(executor, &input.data()[pos * hidden..(pos + 1) * hidden]);
             let command = queue.new_command_buffer();
@@ -220,6 +263,7 @@ fn check_seed(
             )?;
             guard.end();
             commit_and_wait(command)?;
+            check_indexer_dispatch(hidden, 1);
             check_row(
                 "key",
                 pos,
@@ -228,6 +272,7 @@ fn check_seed(
                 &raw.data()[pos * d..(pos + 1) * d],
             );
         }
+        check_kv(&batch_kv, &single_kv, end, dims)?;
         assert_eq!(
             read_u32_buffer(&batch.raw, IDX.compress * d)?,
             read_u32_buffer(&single.raw, IDX.compress * d)?,
