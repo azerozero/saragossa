@@ -269,7 +269,7 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
   Real runs apply the same check before hashing weights or taking the lock.
 
 Engines under `$EXT_ENGINES` (override with `--engines-dir`) include
-llama.cpp b13368 (v1.2.0-dev, `7b923e60a`), mlx-lm 0.32.2 (`mlx-ar`) and
+llama.cpp b13590 (`a803b44ea`), mlx-lm 0.32.2 (`mlx-ar`) and
 mlx-vlm 0.8.5 (transformers 5.27.1). Both venvs use MLX 0.33.0.
 The Qwen3 4-bit `mlx-mtp` and `mlx-dflash` rows use drafters prepared in
 `ext-engines/mlx-vlm/drafters/` by `mlx_vlm.convert` and `mlx_vlm.split_mtp`,
@@ -352,15 +352,17 @@ and an incompatible MTP head.
   drafter's causal blocks in `DFlash2Config.validate`.
 - `llama-dflash` needs a separate Qwen4 DFlash GGUF at
   `$AI_MODEL/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf`
-  for [`--spec-type draft-dflash`](https://github.com/ggml-org/llama.cpp/blob/b13368/common/speculative.cpp#L3124-L3131)
+  for [`--spec-type draft-dflash`](https://github.com/ggml-org/llama.cpp/blob/b13590/common/speculative.cpp)
   and `--spec-draft-model`. The bundled NextN head serves MTP only.
   A missing or invalid draft fails preflight even if other rows can run.
-  At `7b923e60a`, the BF16 conversion failed in `conversion/qwen4exp.py:64`
-  when the target tokenizer's `super()` call received a `DFlashModel`.
-  While the draft is missing, `engines.llama.qwen4_dflash_conversion` in
-  the freeze records the command and error, including for the subset above.
-  In that command, `SARAGOSSA_ROOT` and `LLAMA_CPP` are the two checkout
-  roots. The harness never downloads a model.
+  The draft is converted to BF16 at `6d44fea`, and the freeze records the
+  command and output hash in `engines.llama.qwen4_dflash_conversion`. The
+  target directory holds the Qwen4 `config.json` and a `tokenizer-compat/`
+  folder, since the oQ4e MLX export ships no Hugging Face tokenizer.
+  Earlier revisions fail: `7b923e60a` breaks in `conversion/qwen4exp.py:64`
+  and its runtime lacks `target_feature_tap`. In that command,
+  `SARAGOSSA_ROOT`, `LLAMA_CPP` and `BENCH_ENGINES` are the checkout and
+  engine roots. The harness never downloads a model.
 
 The oQ4e export ships a tiktoken vocabulary and a Python chat encoder.
 `qwen4_tokenizer.py` builds a fast tokenizer and a single-user, thinking-off

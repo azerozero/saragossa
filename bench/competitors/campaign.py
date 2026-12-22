@@ -123,10 +123,10 @@ def engines(ext, sar_bin):
     """Binaries and sources; versions are recorded at freeze time."""
     return {
         "saragossa": {"bin": sar_bin, "source": "origin/main, cargo build --release"},
-        "llama": {"bin": ext / "llama.cpp/v1.2.0/llama-b13368/llama-server",
-                  "source": "github.com/ggml-org/llama.cpp b13368 (v1.2.0-dev, 7b923e60a), "
-                            "llama-b13368-bin-macos-arm64.tar.gz, sha256 "
-                            "615d610946ca893197d29d6fe4fced29db4a65aafc06c6883617902cdf8b066c"},
+        "llama": {"bin": ext / "llama.cpp/b13590/llama-b13590/llama-server",
+                  "source": "github.com/ggml-org/llama.cpp b13590 (a803b44ea), "
+                            "llama-b13590-bin-macos-arm64.tar.gz, sha256 "
+                            "9810bfdd8289ab0c82d3f80668d4752e41359c024182748bc872c064f3e7688c"},
         "mlx": {"bin": ext / "mlx-lm/venv/bin/python",
                 "source": "PyPI mlx-lm 0.32.2 (mlx 0.33.0), dedicated venv"},
         "mlx-vlm": {"bin": ext / "mlx-vlm/venv/bin/python",
@@ -159,18 +159,20 @@ SOURCES = {
         "template_override": "--chat-template-file replaces the embedded GGUF chat template",
     },
     "qwen4_dflash_conversion": {
-        "revision": "7b923e60af99239b876f33c192b736623ab573cf",
+        "revision": "6d44fea7edb4770532ca2e11ddb2b9cc37841959",
         "command": (
             "python3 -I -B $SARAGOSSA_ROOT/tools/gpulock.py run --owner astra-bench --prio 25 -- "
             "nice -n 10 env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=2 "
             "$LLAMA_CPP/.venv/bin/python -B $LLAMA_CPP/convert_hf_to_gguf.py "
-            "$MODELS/Qwen4-35B-A3B-DFlash2 --target-model-dir $MODELS/Qwen4-35B-A3B-oQ4e-mtp "
+            "$MODELS/Qwen4-35B-A3B-DFlash2 "
+            "--target-model-dir $BENCH_ENGINES/dflash-conv/target-Qwen4-35B-A3B-c93e56b "
             "--model-name Qwen4-35B-A3B-DFlash2 --outtype bf16 "
             "--outfile $AI_MODEL/Qwen4-35B-A3B-DFlash2-GGUF/Qwen4-35B-A3B-DFlash2-BF16.gguf"),
-        "exit_code": 1,
-        "location": "conversion/qwen.py:935 -> conversion/qwen4exp.py:64",
-        "error": "TypeError: super(type, obj): obj (instance of DFlashModel) is not an instance "
-                 "or subtype of type (Qwen4ExpTextModel).",
+        "target_model_dir": "Qwen4-35B-A3B config.json plus tokenizer-compat/, "
+                            "because the oQ4e MLX export ships no Hugging Face tokenizer",
+        "output_sha256": "cc808009bca1e6f0c66f9c797261bbda6606f78a4d128355faa452259f9296ad",
+        "history": "7b923e60a failed in conversion/qwen4exp.py:64 (fixed upstream in "
+                   "e24105d) and its runtime lacked target_feature_tap (fixed in 6d44fea)",
     },
     "mlx": "night1 matrix.frozen.json : --prefill-step-size 2048, prompt cache 0, one stream",
     "mlx-vlm": "mlx-vlm 0.8.5: Qwen4 AR or bundled qwen4_moe MTP (mtp_split.py). "
@@ -243,9 +245,9 @@ def qwen4_llama_dflash(w, eng, port):
     draft = w["gguf_dflash"]
     if not draft.is_file():
         return invalid(
-            "llama.cpp b13368 common/speculative.cpp requires a DFlash GGUF for "
+            "llama.cpp b13590 common/speculative.cpp requires a DFlash GGUF for "
             "--spec-type draft-dflash --spec-draft-model. No Qwen4-35B-A3B draft at "
-            f"{draft}. See engines.llama.qwen4_dflash_conversion for the BF16 conversion failure.")
+            f"{draft}. See engines.llama.qwen4_dflash_conversion for the BF16 conversion command.")
     try:
         header, _ = gguf_tensors(draft)
         meta = header["metadata"]
@@ -258,7 +260,7 @@ def qwen4_llama_dflash(w, eng, port):
 
 
 def qwen4_llama(w, eng, port):
-    """Inspect only the GGUF header and tensor directory. b13368 supports bundled MTP."""
+    """Inspect only the GGUF header and tensor directory. b13590 supports bundled MTP."""
     from qwen4_tokenizer import TEMPLATE
     from weights_report import gguf_tensors
 
@@ -1158,9 +1160,9 @@ def main_run(args):
         versions["saragossa"]["supplied"] = bool(args.saragossa_bin)
         if args.saragossa_bin:
             versions["saragossa"]["version"] = commit
-        # Retain the December exclusion evidence even in an explicit subset
-        # that omits llama-dflash. A supplied draft stands on its own.
-        if QWEN4 in models and not inv[QWEN4]["gguf_dflash"].is_file():
+        # Record how the Qwen4 DFlash draft was produced, even in a subset
+        # that omits llama-dflash.
+        if QWEN4 in models:
             versions["llama"]["qwen4_dflash_conversion"] = SOURCES["qwen4_dflash_conversion"]
         freeze["engines"] = versions
         freeze["estimate_min"] = estimate(plan, freeze)
@@ -1558,7 +1560,7 @@ def _self_check():
     ext, root = pathlib.Path("/e"), pathlib.Path("/m")
     inv = inventory(ext, root, root)
     eng = engines(ext, pathlib.Path("/bin/saragossa"))
-    assert eng["llama"]["bin"] == ext / "llama.cpp/v1.2.0/llama-b13368/llama-server"
+    assert eng["llama"]["bin"] == ext / "llama.cpp/b13590/llama-b13590/llama-server"
     with tempfile.TemporaryDirectory() as tmp:
         _check_qwen4(pathlib.Path(tmp), eng)
     c35 = configs("35b-a3b-4bit", inv["35b-a3b-4bit"], eng)
