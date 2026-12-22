@@ -135,9 +135,8 @@ fn build() -> Result<PathBuf> {
         process::Group::Build,
     );
     stderr.rewind()?;
-    let diagnostics = io::copy(&mut stderr, &mut io::stderr());
+    let _ = io::copy(&mut stderr, &mut io::stderr());
     let status = status?;
-    diagnostics?;
     ensure!(status.success(), "release build failed");
     stdout.rewind()?;
     let mut text = String::new();

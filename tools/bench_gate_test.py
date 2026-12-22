@@ -79,7 +79,8 @@ class Admission(unittest.TestCase):
 
     def test_slot_records_transient_competitor_and_vetoes_at_end(self):
         self.sample.return_value = self.good
-        with patch.object(gate.select, "select", side_effect=[([], [], []), ([1], [], [])]), \
+        with patch.dict(os.environ, XTASK_GATE_PREFIX="[gate-1] "), \
+                patch.object(gate.select, "select", side_effect=[([], [], []), ([1], [], [])]), \
                 patch.object(gate, "busiest", return_value=72) as busiest, \
                 patch.object(gate.sys, "stdin", io.StringIO("end\n")), \
                 redirect_stdout(io.StringIO()) as log:
@@ -88,10 +89,10 @@ class Admission(unittest.TestCase):
         self.assertIn('"peak_competitor_cpu": 72', log.getvalue())
         self.assertIn("XTASK_VETO", log.getvalue())
         busiest.assert_called_once_with(competitors_only=True)
-        markers = [line for line in log.getvalue().splitlines() if line.startswith("XTASK_GATE_")
+        markers = [line for line in log.getvalue().splitlines() if line.startswith("[gate-1] ")
                    or line == "XTASK_READY"]
-        self.assertEqual(markers, ["XTASK_GATE_WAIT", "XTASK_GATE_DONE", "XTASK_READY",
-                                   "XTASK_GATE_WAIT", "XTASK_GATE_DONE"])
+        self.assertEqual(markers, ["[gate-1] XTASK_GATE_WAIT", "[gate-1] XTASK_GATE_DONE",
+                                   "XTASK_READY", "[gate-1] XTASK_GATE_WAIT", "[gate-1] XTASK_GATE_DONE"])
 
     def test_load_only_delays_admission_and_failed_request_skips_end(self):
         high = dict(self.good, load1=12)

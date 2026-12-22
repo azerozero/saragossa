@@ -84,7 +84,7 @@ enum Gate {
 fn capture(
     mut pipe: impl Read,
     mut log: impl Write,
-    clock: Option<&mpsc::Sender<Gate>>,
+    clock: Option<(&mpsc::Sender<Gate>, &[u8])>,
 ) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut chunk = [0; 8192];
@@ -98,12 +98,12 @@ fn capture(
         log.flush()?;
         let start = output.len();
         output.extend_from_slice(&chunk[..n]);
-        if let Some(clock) = clock {
+        if let Some((clock, prefix)) = clock {
             for i in start..output.len() {
                 if output[i] == b'\n' {
-                    let event = match &output[line..i] {
-                        b"XTASK_GATE_WAIT" => Some(Gate::Wait),
-                        b"XTASK_GATE_DONE" => Some(Gate::Done),
+                    let event = match output[line..i].strip_prefix(prefix) {
+                        Some(b"XTASK_GATE_WAIT") => Some(Gate::Wait),
+                        Some(b"XTASK_GATE_DONE") => Some(Gate::Done),
                         _ => None,
                     };
                     line = i + 1;
@@ -116,38 +116,71 @@ fn capture(
     }
 }
 
+struct TestClock {
+    running_since: Instant,
+    remaining: Duration,
+    gate_deadline: Option<Instant>,
+}
+
+impl TestClock {
+    fn new(seconds: u64) -> Self {
+        Self {
+            running_since: Instant::now(),
+            remaining: Duration::from_secs(seconds),
+            gate_deadline: None,
+        }
+    }
+
+    fn budget(&self, now: Instant) -> Duration {
+        match self.gate_deadline {
+            Some(deadline) => deadline.saturating_duration_since(now),
+            None => self.remaining.saturating_sub(now - self.running_since),
+        }
+    }
+
+    fn observe(&mut self, event: Gate, now: Instant) {
+        match (event, self.gate_deadline) {
+            (Gate::Wait, None) => {
+                self.remaining = self.budget(now);
+                // Allow one final sensor sweep beyond the admission timeout.
+                self.gate_deadline = Some(now + Duration::from_secs(1830));
+            }
+            (Gate::Done, Some(_)) => {
+                self.running_since = now;
+                self.gate_deadline = None;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn watchdog(clock: mpsc::Receiver<Gate>, seconds: u64, test: &str, group: libc::pid_t) {
-    let mut remaining = Duration::from_secs(seconds);
-    let mut waiting = false;
+    let mut timer = TestClock::new(seconds);
     loop {
-        // Bound a lost gate as well: 30 minutes plus one sensor sweep.
-        let budget = if waiting {
-            Duration::from_secs(1830)
-        } else {
-            remaining
-        };
-        let start = Instant::now();
+        let budget = timer.budget(Instant::now());
+        if budget.is_zero() {
+            break;
+        }
         match clock.recv_timeout(budget) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if waiting {
-                    eprintln!("\nError: {test} admission gate stalled");
-                } else {
-                    eprintln!("\nError: {test} timed out after {seconds}s");
-                }
-                // SAFETY: Only our own verified worker group is terminated.
-                // gpulock and the parent recording failure.json live outside it.
-                unsafe { libc::killpg(group, libc::SIGKILL) };
-                return;
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
             Ok(event) => {
-                if !waiting {
-                    remaining = remaining.saturating_sub(start.elapsed());
+                let now = Instant::now();
+                if timer.budget(now).is_zero() {
+                    break;
                 }
-                waiting = matches!(event, Gate::Wait);
+                timer.observe(event, now);
             }
         }
     }
+    if timer.gate_deadline.is_some() {
+        eprintln!("\nError: {test} admission gate stalled");
+    } else {
+        eprintln!("\nError: {test} timed out after {seconds}s");
+    }
+    // SAFETY: Only our own verified worker group is terminated.
+    // gpulock and the parent recording failure.json live outside it.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
 }
 
 /// The worker leads the session created by gpulock. Keep the time wrapper,
@@ -159,7 +192,10 @@ pub fn timed_output(cmd: &mut Command, test: &str, seconds: u64) -> Result<Outpu
         unsafe { libc::getpgrp() } == group,
         "worker requires a dedicated process group"
     );
+    // libtest relays the gate on stdout alongside arbitrary test output.
+    let prefix = format!("[gate-{:016x}] ", getrandom::u64()?);
     let mut child = cmd
+        .env("XTASK_GATE_PREFIX", &prefix)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -170,7 +206,7 @@ pub fn timed_output(cmd: &mut Command, test: &str, seconds: u64) -> Result<Outpu
         let (clock, events) = mpsc::channel();
         scope.spawn(move || watchdog(events, seconds, test, group));
         let stderr = scope.spawn(move || capture(stderr, io::stderr(), None));
-        let stdout = capture(stdout, io::stdout(), Some(&clock));
+        let stdout = capture(stdout, io::stdout(), Some((&clock, prefix.as_bytes())));
         let status = child.wait();
         let stderr = stderr
             .join()
@@ -191,14 +227,32 @@ mod tests {
     #[test]
     fn gate_lines_can_span_pipe_reads_without_changing_the_log() {
         let mut input = vec![b'x'; 8190];
-        input.extend_from_slice(b"\nXTASK_GATE_WAIT\nnot XTASK_GATE_DONE\nXTASK_GATE_DONE\ntail");
+        input.extend_from_slice(b"\n[gate-1] XTASK_GATE_WAIT\nXTASK_GATE_WAIT\n");
+        input.extend_from_slice(b"[gate-2] XTASK_GATE_DONE\n[gate-1] XTASK_GATE_DONE\ntail");
         let (clock, events) = mpsc::channel();
         let mut log = vec![];
-        let captured = capture(input.as_slice(), &mut log, Some(&clock)).unwrap();
+        let captured = capture(input.as_slice(), &mut log, Some((&clock, b"[gate-1] "))).unwrap();
         assert_eq!(log, input);
         assert_eq!(captured, input);
         assert!(matches!(events.try_recv(), Ok(Gate::Wait)));
         assert!(matches!(events.try_recv(), Ok(Gate::Done)));
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn repeated_markers_cannot_extend_either_deadline() {
+        let mut timer = TestClock::new(10);
+        let start = timer.running_since;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        timer.observe(Gate::Wait, at(3));
+        timer.observe(Gate::Wait, at(1800));
+        assert_eq!(timer.budget(at(1832)), Duration::from_secs(1));
+        timer.observe(Gate::Done, at(1832));
+        timer.observe(Gate::Done, at(1834));
+        assert_eq!(timer.budget(at(1834)), Duration::from_secs(5));
+        timer.observe(Gate::Wait, at(1835));
+        assert_eq!(timer.budget(at(1835)), Duration::from_secs(1830));
+        timer.observe(Gate::Wait, at(3664));
+        assert_eq!(timer.budget(at(3665)), Duration::ZERO);
     }
 }

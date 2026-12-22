@@ -14,9 +14,9 @@ assert "--ignored" in sys.argv and "--nocapture" in sys.argv and "--test-threads
 test = sys.argv[sys.argv.index("--exact") + 1]
 print("test", test, "...", flush=True)
 if Path("admit").exists():
-    print("XTASK_GATE_WAIT", flush=True)
+    print(env["XTASK_GATE_PREFIX"] + "XTASK_GATE_WAIT", flush=True)
     time.sleep(1.25)
-    print("XTASK_GATE_DONE", flush=True)
+    print(env["XTASK_GATE_PREFIX"] + "XTASK_GATE_DONE", flush=True)
 if Path("hang").exists():
     print("unfinished output", end="", flush=True)
     print("probe diagnostic", file=sys.stderr, flush=True)

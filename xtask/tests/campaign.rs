@@ -286,11 +286,15 @@ assert "--release" in sys.argv and "--no-run" in sys.argv
 fixture = Path(os.environ["FIXTURE"])
 assert not (fixture / "tickets").exists()
 (fixture / "built").touch()
+print("build diagnostic", file=sys.stderr)
 print(json.dumps(dict(reason="compiler-artifact", profile=dict(test=True),
                       target=dict(name="saragossa"), executable=str(fixture / "probe"))))
 "#,
     );
+    let (reader, diagnostics) = std::io::pipe().unwrap();
+    drop(reader);
     let output = command(dir)
+        .stderr(diagnostics)
         .args(["oracle", "--test", "pass", "--out", "run"])
         .output()
         .unwrap();

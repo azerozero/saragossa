@@ -118,11 +118,12 @@ def admit(phase, peak=0):
 
 def slot_gate(phase, peak=0):
     # libtest relays these lines to the worker before and after each gate.
-    print("\nXTASK_GATE_WAIT", flush=True)
+    prefix = os.environ.get("XTASK_GATE_PREFIX", "")
+    print(f"\n{prefix}XTASK_GATE_WAIT", flush=True)
     try:
         admit(phase, peak)
     finally:
-        print("XTASK_GATE_DONE", flush=True)
+        print(f"{prefix}XTASK_GATE_DONE", flush=True)
 
 
 def slot():
