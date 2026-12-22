@@ -14,6 +14,7 @@ use super::attention::{
     QsaDecodeDims, QsaScratch, QsaSparse,
 };
 use super::cycle_profile::CycleProfile;
+use super::draft_head::DraftHead;
 use super::encoders::{Brick, Encoders};
 use super::hc::{encode_hc_mix, encode_hc_mix_rows, HcDecode, HcDims, HcScratch, HcWeights};
 use super::kernels::FlashNextKernels;
@@ -82,7 +83,7 @@ pub(crate) enum MtpInput<'a> {
 enum MtpWork {
     SeedState,
     Residual,
-    Predict { logits: bool },
+    Predict { logits: bool, reduced: bool },
 }
 
 /// Output of an MTP step.
@@ -93,6 +94,9 @@ enum MtpWork {
 pub(crate) struct MtpOutput {
     /// Draft: argmax of the shared lm_head over the head mixer.
     pub(crate) argmax: u32,
+    /// Only a mapped argmax consumed by the proposal loop counts as usage.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) compact_argmax: bool,
     pub(crate) logits: Option<Vec<f32>>,
     /// Output hc residual (`[hc·hidden]`), read back on demand.
     pub(crate) hidden: Option<Vec<f32>>,
@@ -275,6 +279,11 @@ pub(crate) struct FlashNextSession {
     kernels: FlashNextKernels,
     queue: CommandQueue,
     weights: FlashNextWeights,
+    /// Only proposal encoders can substitute this head for the target.
+    pub(super) draft_head: Option<DraftHead>,
+    /// A trunk-only session defers the decision until its first resident draft.
+    draft_head_checked: bool,
+    memory_guard: Option<MemoryGuard>,
     /// States of the trunk layers, then, last, that of the MTP layer if
     /// the head is loaded: `reset`, resume points and budgets thus cover it
     /// automatically, the trunk encoding stopping at the layers.
@@ -328,6 +337,9 @@ pub(crate) struct FlashNextSession {
     /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
     #[cfg(feature = "devtools")]
     profiler: Option<super::profile::StepProfiler>,
+    /// Dedicated counters so prompt and target work cannot enter draft totals.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) draft_profile: Option<super::profile::StepProfiler>,
     /// True after a GPU execution error: states uncertain, not refused.
     poisoned: bool,
     /// Chunk size selected by the last row prefill's memory guard.
@@ -588,6 +600,11 @@ impl FlashNextSession {
         let arena = DecodeResidentState::new(executor.device().clone())?;
         let kernels = FlashNextKernels::new(executor.device())?;
         let weights = FlashNextWeights::load(&executor, &ckpt, guard)?;
+        let draft_head = if weights.mtp.is_some() {
+            DraftHead::load(&executor, &ckpt, &weights.lm_head, guard)?
+        } else {
+            None
+        };
         let c = &ckpt.config;
         LoadStage {
             resident: session_state_bytes(c, capacity)
@@ -662,7 +679,10 @@ impl FlashNextSession {
                 out: zeros(&executor, width),
                 raw_snapshot: zeros(&executor, c.indexer_compress * c.indexer_head_dim),
             }),
+            draft_head_checked: weights.mtp.is_some(),
+            memory_guard: guard.cloned(),
             weights,
+            draft_head,
             verify: None,
             pending: None,
             mtp_raw_rows: None,
@@ -753,6 +773,8 @@ impl FlashNextSession {
                 None
             },
             poisoned: false,
+            #[cfg(all(test, feature = "devtools"))]
+            draft_profile: None,
             #[cfg(test)]
             guarded_chunk_rows: 0,
             #[cfg(test)]
@@ -2472,6 +2494,29 @@ impl FlashNextSession {
         logits: bool,
         hidden: bool,
     ) -> Result<MtpOutput> {
+        self.mtp_step_with(h, token, logits, hidden, false)
+    }
+
+    /// The mask oracle reads full logits. Only ordinary speculative predictions
+    /// may return a local index, which must be mapped before chaining.
+    pub(super) fn mtp_draft(
+        &mut self,
+        h: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+    ) -> Result<MtpOutput> {
+        let reduced = !logits && self.draft_head.is_some();
+        self.mtp_step_with(h, token, logits, false, reduced)
+    }
+
+    fn mtp_step_with(
+        &mut self,
+        h: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+        hidden: bool,
+        reduced: bool,
+    ) -> Result<MtpOutput> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -2507,6 +2552,17 @@ impl FlashNextSession {
         write_f32_buffer(&buffers.embed, row.data())?;
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
+        #[cfg(all(test, feature = "devtools"))]
+        let mut profile = self.draft_profile.take();
+        #[cfg(all(test, feature = "devtools"))]
+        let mut encoders = match profile.as_mut() {
+            Some(p) => {
+                p.begin_step();
+                Encoders::profiled(command_buffer, p)
+            }
+            None => Encoders::single(command_buffer),
+        };
+        #[cfg(not(all(test, feature = "devtools")))]
         let mut encoders = Encoders::single(command_buffer);
         let encoded = match h {
             MtpInput::Host(h) => write_f32_buffer(&buffers.h[0], h),
@@ -2523,9 +2579,14 @@ impl FlashNextSession {
                 Ok(())
             }),
         }
-        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits }));
+        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits, reduced }));
         if let Err(error) = encoded {
             drop(encoders);
+            #[cfg(all(test, feature = "devtools"))]
+            if let Some(mut p) = profile {
+                p.abort_step();
+                self.draft_profile = Some(p);
+            }
             // Nothing is submitted: only the KV length advanced.
             if let Some(LayerState::Full(full)) = self.states.last_mut() {
                 if full.0.truncate(rows).is_err() {
@@ -2535,7 +2596,18 @@ impl FlashNextSession {
             return Err(error);
         }
         encoders.end();
+        #[cfg(all(test, feature = "devtools"))]
+        {
+            self.draft_profile = profile;
+            if let Some(p) = &self.draft_profile {
+                p.encode_resolve(command_buffer);
+            }
+        }
         if let Err(error) = commit_and_wait(command_buffer) {
+            #[cfg(all(test, feature = "devtools"))]
+            if let Some(p) = &mut self.draft_profile {
+                p.abort_step();
+            }
             self.poisoned = true;
             return Err(error);
         }
@@ -2546,7 +2618,26 @@ impl FlashNextSession {
                 "MTP step committed (row {rows} appended), read-back failed: {error}"
             ))
         };
-        self.mtp_post_commit(rows, logits, hidden).map_err(engaged)
+        #[cfg(all(test, feature = "devtools"))]
+        if let Some(p) = &mut self.draft_profile {
+            p.end_step()
+                .inspect_err(|_| p.abort_step())
+                .map_err(engaged)?;
+        }
+        let mut output = self
+            .mtp_post_commit(rows, logits, hidden)
+            .map_err(engaged)?;
+        if let Some(head) = self.draft_head.as_ref().filter(|_| reduced) {
+            output.argmax = head.global(output.argmax).map_err(|error| {
+                self.poisoned = true;
+                engaged(error)
+            })?;
+            #[cfg(all(test, feature = "devtools"))]
+            {
+                output.compact_argmax = true;
+            }
+        }
+        Ok(output)
     }
 
     /// Read-backs of a submitted, finished MTP step.
@@ -2564,6 +2655,8 @@ impl FlashNextSession {
         let slot = c.layer_kinds.len();
         Ok(MtpOutput {
             argmax,
+            #[cfg(all(test, feature = "devtools"))]
+            compact_argmax: false,
             logits: logits
                 .then(|| read_f32_buffer(&self.logits, c.vocab))
                 .transpose()?,
@@ -2776,7 +2869,7 @@ impl FlashNextSession {
             0,
             width,
         )?;
-        let MtpWork::Predict { logits } = work else {
+        let MtpWork::Predict { logits, reduced } = work else {
             // Protect the exposed residual before a rebuild reuses h.
             crate::metal_backend::post_dispatch_barrier(encoder);
             return Ok(());
@@ -2806,11 +2899,16 @@ impl FlashNextSession {
                 true,
             )?;
         }
+        let head = self
+            .draft_head
+            .as_ref()
+            .filter(|_| reduced)
+            .map_or(&self.weights.lm_head, |head| &head.weight);
         self.executor.encode_lm_head_argmax_buffers(
             encoder,
             &mut owned,
             &self.x,
-            &self.weights.lm_head,
+            head,
             &self.index,
             c.hidden,
         )?;

@@ -3,6 +3,9 @@
 use crate::{GenerationOptions, InferError, Result};
 
 #[cfg(any(test, gpu_metal))]
+pub(crate) mod draft_vocab;
+
+#[cfg(any(test, gpu_metal))]
 pub(crate) mod prefix;
 
 /// Flash-Next checkpoints cover complete prefill chunks only.

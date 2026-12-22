@@ -128,6 +128,47 @@ pub(crate) fn with_qwen4_dec_flags<R>(flags: [bool; 3], run: impl FnOnce() -> R)
     run()
 }
 
+/// Only resident u6 proposal heads support a compact vocabulary. Keep 16k
+/// confined to the acceptance oracle.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_draft_vocab() -> Option<usize> {
+    draft_vocab_rows(env_var("SARAGOSSA_QWEN4_DRAFT_VOCAB").as_deref()).unwrap_or_else(|reason| {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!("SARAGOSSA_QWEN4_DRAFT_VOCAB {reason}, using the full head");
+        });
+        None
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn draft_vocab_rows(value: Option<&str>) -> Result<Option<usize>, &'static str> {
+    match value.map(str::trim) {
+        None | Some("0") => Ok(None),
+        Some("64000" | "64k") => Ok(Some(64_000)),
+        Some("32000" | "32k") => Ok(Some(32_000)),
+        Some(_) => Err("expects 0, 32000 (32k) or 64000 (64k)"),
+    }
+}
+
+#[test]
+fn qwen4_draft_vocab_requires_a_supported_size() {
+    for value in [None, Some("0")] {
+        assert_eq!(draft_vocab_rows(value), Ok(None));
+    }
+    for value in ["", "1", "16k", "65536"] {
+        assert!(draft_vocab_rows(Some(value)).is_err());
+    }
+    for (value, rows) in [
+        ("64000", 64_000),
+        ("64k", 64_000),
+        ("32000", 32_000),
+        ("32k", 32_000),
+    ] {
+        assert_eq!(draft_vocab_rows(Some(value)), Ok(Some(rows)));
+    }
+}
+
 /// Flash-Next verification shares the exact row prefill trunk by default.
 /// `0` keeps the single-row replay and its full per-row captures.
 #[cfg(gpu_metal)]

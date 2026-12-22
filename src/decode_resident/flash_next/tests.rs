@@ -2,6 +2,7 @@
 
 #[cfg(feature = "devtools")]
 mod dn_measure;
+mod draft_head;
 mod hc_decode;
 mod hc_down;
 mod hc_fast;

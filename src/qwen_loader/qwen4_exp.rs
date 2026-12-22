@@ -1008,7 +1008,12 @@ impl Qwen4ExpCheckpoint {
         Ok(buf)
     }
 
-    fn quantization_of(&self, base: &str) -> (usize, usize) {
+    #[cfg(gpu_metal)]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn quantization_of(&self, base: &str) -> (usize, usize) {
         self.overrides
             .get(base)
             .copied()

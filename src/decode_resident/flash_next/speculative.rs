@@ -266,6 +266,10 @@ pub(crate) fn generate_speculative_streaming(
         h_prev = Some(row.residual);
     }
     let mut h = h_prev.ok_or_else(|| InferError::Config("empty prompt".to_string()))?;
+    #[cfg(all(test, feature = "devtools"))]
+    if let Some(profile) = &mut session.draft_profile {
+        profile.clear();
+    }
     let mut cycle = 0;
     while out.tokens.len() < max_tokens {
         #[cfg(test)]
@@ -317,15 +321,12 @@ pub(crate) fn generate_speculative_streaming(
         let phase_started = std::time::Instant::now();
         for i in 0..d.max(1) {
             let step = if i == 0 {
-                session.mtp_step(MtpInput::Host(&h), y, logits, false)
+                session.mtp_draft(MtpInput::Host(&h), y, logits)
             } else {
                 match session.mtp_hidden_buffer().cloned() {
-                    Some(previous) => session.mtp_step(
-                        MtpInput::Resident(&previous),
-                        drafts[i - 1],
-                        logits,
-                        false,
-                    ),
+                    Some(previous) => {
+                        session.mtp_draft(MtpInput::Resident(&previous), drafts[i - 1], logits)
+                    }
                     None => Err(InferError::Config("MTP head missing".to_string())),
                 }
             };
@@ -347,6 +348,12 @@ pub(crate) fn generate_speculative_streaming(
                 };
                 #[cfg(not(test))]
                 let draft = step.argmax as usize;
+                #[cfg(all(test, feature = "devtools"))]
+                if step.compact_argmax && options.overrides.is_none() {
+                    if let Some(head) = &session.draft_head {
+                        head.used.set(true);
+                    }
+                }
                 let emitted = out.tokens.len();
                 drafts.push(
                     options
