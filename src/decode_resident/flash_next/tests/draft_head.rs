@@ -94,7 +94,7 @@ fn native_u6_subset_matches_masked_logits() -> Result<()> {
             let expected = (1..512)
                 .step_by(2)
                 .reduce(|a, b| if logits[b] > logits[a] { b } else { a })
-                .expect("nonempty subset");
+                .expect("invariant: the odd-ID subset is nonempty");
             let local = read_u32_buffer(&index, 1)?[0];
             assert_eq!(compact.global(local)? as usize, expected);
         }

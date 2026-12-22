@@ -132,32 +132,41 @@ pub(crate) fn with_qwen4_dec_flags<R>(flags: [bool; 3], run: impl FnOnce() -> R)
 /// confined to the acceptance oracle.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_draft_vocab() -> Option<usize> {
-    draft_vocab_rows(env_var("SARAGOSSA_QWEN4_DRAFT_VOCAB").as_deref())
+    draft_vocab_rows(env_var("SARAGOSSA_QWEN4_DRAFT_VOCAB").as_deref()).unwrap_or_else(|reason| {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!("SARAGOSSA_QWEN4_DRAFT_VOCAB {reason}, using the full head");
+        });
+        None
+    })
 }
 
 #[cfg(any(test, gpu_metal))]
-fn draft_vocab_rows(value: Option<&str>) -> Option<usize> {
+fn draft_vocab_rows(value: Option<&str>) -> Result<Option<usize>, &'static str> {
     match value.map(str::trim) {
-        Some("64000" | "64k") => Some(64_000),
-        Some("32000" | "32k") => Some(32_000),
-        _ => None,
+        None | Some("0") => Ok(None),
+        Some("64000" | "64k") => Ok(Some(64_000)),
+        Some("32000" | "32k") => Ok(Some(32_000)),
+        Some(_) => Err("expects 0, 32000 (32k) or 64000 (64k)"),
     }
 }
 
 #[test]
 fn qwen4_draft_vocab_requires_a_supported_size() {
-    for value in [
-        None,
-        Some(""),
-        Some("0"),
-        Some("1"),
-        Some("16k"),
-        Some("65536"),
-    ] {
-        assert_eq!(draft_vocab_rows(value), None);
+    for value in [None, Some("0")] {
+        assert_eq!(draft_vocab_rows(value), Ok(None));
     }
-    assert_eq!(draft_vocab_rows(Some("64000")), Some(64_000));
-    assert_eq!(draft_vocab_rows(Some("32k")), Some(32_000));
+    for value in ["", "1", "16k", "65536"] {
+        assert!(draft_vocab_rows(Some(value)).is_err());
+    }
+    for (value, rows) in [
+        ("64000", 64_000),
+        ("64k", 64_000),
+        ("32000", 32_000),
+        ("32k", 32_000),
+    ] {
+        assert_eq!(draft_vocab_rows(Some(value)), Ok(Some(rows)));
+    }
 }
 
 /// Flash-Next verification shares the exact row prefill trunk by default.

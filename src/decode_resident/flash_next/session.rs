@@ -94,6 +94,9 @@ enum MtpWork {
 pub(crate) struct MtpOutput {
     /// Draft: argmax of the shared lm_head over the head mixer.
     pub(crate) argmax: u32,
+    /// Only a mapped argmax consumed by the proposal loop counts as usage.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) compact_argmax: bool,
     pub(crate) logits: Option<Vec<f32>>,
     /// Output hc residual (`[hc·hidden]`), read back on demand.
     pub(crate) hidden: Option<Vec<f32>>,
@@ -278,6 +281,9 @@ pub(crate) struct FlashNextSession {
     weights: FlashNextWeights,
     /// Only proposal encoders can substitute this head for the target.
     pub(super) draft_head: Option<DraftHead>,
+    /// A trunk-only session defers the decision until its first resident draft.
+    draft_head_checked: bool,
+    memory_guard: Option<MemoryGuard>,
     /// States of the trunk layers, then, last, that of the MTP layer if
     /// the head is loaded: `reset`, resume points and budgets thus cover it
     /// automatically, the trunk encoding stopping at the layers.
@@ -673,6 +679,8 @@ impl FlashNextSession {
                 out: zeros(&executor, width),
                 raw_snapshot: zeros(&executor, c.indexer_compress * c.indexer_head_dim),
             }),
+            draft_head_checked: weights.mtp.is_some(),
+            memory_guard: guard.cloned(),
             weights,
             draft_head,
             verify: None,
@@ -2589,10 +2597,17 @@ impl FlashNextSession {
         }
         encoders.end();
         #[cfg(all(test, feature = "devtools"))]
-        if let Some(p) = &profile {
-            p.encode_resolve(command_buffer);
+        {
+            self.draft_profile = profile;
+            if let Some(p) = &self.draft_profile {
+                p.encode_resolve(command_buffer);
+            }
         }
         if let Err(error) = commit_and_wait(command_buffer) {
+            #[cfg(all(test, feature = "devtools"))]
+            if let Some(p) = &mut self.draft_profile {
+                p.abort_step();
+            }
             self.poisoned = true;
             return Err(error);
         }
@@ -2604,15 +2619,23 @@ impl FlashNextSession {
             ))
         };
         #[cfg(all(test, feature = "devtools"))]
-        if let Some(mut p) = profile {
-            p.end_step().map_err(engaged)?;
-            self.draft_profile = Some(p);
+        if let Some(p) = &mut self.draft_profile {
+            p.end_step()
+                .inspect_err(|_| p.abort_step())
+                .map_err(engaged)?;
         }
         let mut output = self
             .mtp_post_commit(rows, logits, hidden)
             .map_err(engaged)?;
         if let Some(head) = self.draft_head.as_ref().filter(|_| reduced) {
-            output.argmax = head.global(output.argmax).map_err(engaged)?;
+            output.argmax = head.global(output.argmax).map_err(|error| {
+                self.poisoned = true;
+                engaged(error)
+            })?;
+            #[cfg(all(test, feature = "devtools"))]
+            {
+                output.compact_argmax = true;
+            }
         }
         Ok(output)
     }
@@ -2632,6 +2655,8 @@ impl FlashNextSession {
         let slot = c.layer_kinds.len();
         Ok(MtpOutput {
             argmax,
+            #[cfg(all(test, feature = "devtools"))]
+            compact_argmax: false,
             logits: logits
                 .then(|| read_f32_buffer(&self.logits, c.vocab))
                 .transpose()?,

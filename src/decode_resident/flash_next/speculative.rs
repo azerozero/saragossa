@@ -348,6 +348,12 @@ pub(crate) fn generate_speculative_streaming(
                 };
                 #[cfg(not(test))]
                 let draft = step.argmax as usize;
+                #[cfg(all(test, feature = "devtools"))]
+                if step.compact_argmax && options.overrides.is_none() {
+                    if let Some(head) = &session.draft_head {
+                        head.used.set(true);
+                    }
+                }
                 let emitted = out.tokens.len();
                 drafts.push(
                     options

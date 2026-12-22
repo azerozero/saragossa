@@ -77,10 +77,12 @@ unconsumed token is outside the cycle totals.
 ## Optional compact head
 
 Set `SARAGOSSA_QWEN4_DRAFT_VOCAB=64000` or `32000` before opening the
-session. The aliases `64k` and `32k` work too. Unset, zero, 16k and unknown
-values keep the full head. A different tokenizer digest, hidden size,
-vocabulary or affine layout also keeps the full head. The accepted layout
-has 2,048 inputs, 248,320 outputs, six-bit codes and groups of 64.
+session. The aliases `64k` and `32k` work too. Leave the flag unset or set
+it to zero to keep the full head silently. Unsupported values, including
+`16k`, produce a warning and keep the full head. The same fallback applies
+if the tokenizer digest differs, EOS falls outside the requested subset
+or the head lacks the required layout of 2,048 inputs, 248,320 outputs,
+six-bit codes and groups of 64. Each session remembers the decision.
 
 At load time the engine copies the selected packed rows, BF16 scales and
 BF16 biases directly into shared Metal buffers. One session owns at most
@@ -104,9 +106,12 @@ as the diagnostics. Use `SARAGOSSA_QWEN4_PREFILL_ROWS=16`, set
 zero, and leave the profilers off. Run A and B diagnostics with the
 vocabulary flag unset.
 
-Each case warms the full and compact arms, then runs full, compact,
-compact, full on the same session with fresh history. Every run checks
-all 128 IDs against AR. The rate measures the 127 tokens after the first
+Each case first masks the full projection before selection, outside the
+timed runs. It then warms the full and compact arms and runs full, compact,
+compact, full on the same session with fresh history. Every compact run
+must use a compact proposal and match the masked run's cycle count and
+accepted draft count exactly. Every run checks all 128 IDs against AR.
+The rate measures the 127 tokens after the first
 target prediction. The reported ratio is compact throughput divided by
 full throughput across the two runs per arm. The matrix uses one short
 prompt per domain and language. Longer contexts and repeated blocks are

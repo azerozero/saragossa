@@ -40,19 +40,26 @@ pub(crate) fn matches_tokenizer(directory: &std::path::Path) -> bool {
 /// Physical rows are in token order so lowest-index ties survive the gather.
 pub(crate) struct DraftVocab(Vec<u32>);
 
+fn ranked_ids(k: usize) -> impl Iterator<Item = u32> {
+    RANKING[64..]
+        .chunks_exact(4)
+        .take(k)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
 impl DraftVocab {
+    /// Check eligibility before admitting or allocating the compact head.
+    pub(crate) fn includes_eos(k: usize, eos: u64) -> bool {
+        ranked_ids(k).any(|id| u64::from(id) == eos)
+    }
+
     pub(crate) fn new(k: usize, vocab: usize, eos: u64) -> Result<Self> {
         if !matches!(k, 16_000 | 32_000 | 64_000) || vocab != VOCAB {
             return Err(InferError::Config(
                 "unsupported Qwen4 draft vocabulary".into(),
             ));
         }
-        let ids: Vec<_> = RANKING[64..]
-            .chunks_exact(4)
-            .take(k)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        Self::from_ranked(ids, vocab, eos)
+        Self::from_ranked(ranked_ids(k).collect(), vocab, eos)
     }
 
     pub(crate) fn from_ranked(mut ids: Vec<u32>, vocab: usize, eos: u64) -> Result<Self> {
@@ -168,7 +175,18 @@ mod tests {
     }
 
     #[test]
-    fn frozen_subsets_are_nested_sorted_and_invertible() -> crate::Result<()> {
+    fn eos_must_be_in_the_requested_prefix() {
+        let next = super::ranked_ids(64_000)
+            .nth(32_000)
+            .expect("invariant: the frozen ranking has 64000 entries");
+        assert!(!DraftVocab::includes_eos(32_000, u64::from(next)));
+        assert!(DraftVocab::includes_eos(64_000, u64::from(next)));
+        assert!(DraftVocab::includes_eos(32_000, 248_046));
+        assert!(!DraftVocab::includes_eos(64_000, u64::MAX));
+    }
+
+    #[test]
+    fn frozen_subsets_are_nested_sorted_and_invertible() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(
             crate::hex(Sha256::digest(RANKING)),
             "930f84a43e22666f510b9566b22fd8510e81538adbca8c88eba6b7873610ed76"
@@ -190,9 +208,7 @@ mod tests {
         assert!(DraftVocab::new(1, VOCAB, 248_046).is_err());
         assert!(DraftVocab::new(32_000, VOCAB - 1, 248_046).is_err());
         assert!(DraftVocab::new(32_000, VOCAB, u64::MAX).is_err());
-        assert!(!super::matches_tokenizer(
-            tempfile::tempdir().expect("temporary directory").path()
-        ));
+        assert!(!super::matches_tokenizer(tempfile::tempdir()?.path()));
         Ok(())
     }
 

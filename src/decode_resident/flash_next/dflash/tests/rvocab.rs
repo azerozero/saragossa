@@ -76,7 +76,10 @@ fn qwen4_draft_gpu_timing() -> Result<()> {
             session.draft_profile = Some(StepProfiler::new(session.head_parts().0.device())?);
             let output = run(&mut session)?;
             assert_eq!(output.tokens, ar.tokens);
-            let profile = session.draft_profile.take().expect("draft counters");
+            let profile = session
+                .draft_profile
+                .take()
+                .expect("invariant: draft counters were installed before the run");
             let cycles = output.cycles.len();
             // The final zero-depth cycle still appends its verified MTP pair.
             let steps: usize = output.cycles.iter().map(|c| c.depth.max(1)).sum();
@@ -87,7 +90,7 @@ fn qwen4_draft_gpu_timing() -> Result<()> {
                 .0
                 .into_iter()
                 .find(|r| r.brick == Brick::LmHead)
-                .expect("MTP projection and argmax share the final encoder");
+                .expect("invariant: MTP projection and argmax share the final encoder");
             assert!(head.ms_per_step > 0.0 && cycles > 0);
             eprintln!(
                 "rvocab_gpu mode=mtp-d{depth} cycles={cycles} steps={steps} head_argmax_ms_per_cycle={:.6}",
@@ -240,7 +243,7 @@ fn for_each_case(
         .iter()
         .map(|case| case.ids.len())
         .max()
-        .expect("nine cases")
+        .expect("invariant: the evaluation suite contains nine cases")
         + OUTPUT;
     let mut session = open(&directory, capacity)?;
     let mut references = Vec::new();
@@ -298,18 +301,26 @@ fn qwen4_draft_vocab_acceptance() -> Result<()> {
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_DFLASH_DIR and SARAGOSSA_QWEN4_DRAFT_VOCAB=64000 or 32000"]
 fn qwen4_draft_vocab_identity_abba() -> Result<()> {
-    let k = runtime_flags::qwen4_draft_vocab().expect("set SARAGOSSA_QWEN4_DRAFT_VOCAB");
+    let k = runtime_flags::qwen4_draft_vocab().ok_or_else(|| {
+        InferError::Config("set SARAGOSSA_QWEN4_DRAFT_VOCAB to 64000 or 32000".into())
+    })?;
     assert!(!crate::decode_resident::flash_next::profile::profile_requested());
     with_exact_dflash(|| {
         for_each_case(|session, drafter, case, ar| {
             let head = session
                 .draft_head
                 .as_ref()
-                .expect("requested compact head was not loaded");
+                .expect("invariant: the evaluation checkpoint supports the requested compact head");
             assert_eq!(head.map.ids().len(), k);
             let bytes = head.allocated_bytes();
             assert!((head_bytes(k)..=110_000_000).contains(&bytes));
             let mut parked = session.draft_head.take();
+            // Project the full head and mask before selection. Keep the oracle
+            // independent of the gathered rows and outside the timed sequence.
+            let c = &session.draft_target().config;
+            let mask = DraftVocab::new(k, c.vocab, c.eos)?.mask();
+            let oracle = drafter.run(session, &case.ids, Some(&mask))?;
+            oracle.check(ar);
             let mut warm_cycles = [0; 2];
             let mut seconds = [0.0; 2];
             // Retain one allocation across both arms. Every call resets both
@@ -325,8 +336,18 @@ fn qwen4_draft_vocab_identity_abba() -> Result<()> {
                 let trial = drafter.run(session, &case.ids, None)?;
                 trial.check(ar);
                 if reduced {
-                    let head = session.draft_head.take().expect("compact arm");
-                    assert!(head.used.replace(false), "no compact output was mapped");
+                    let head = session
+                        .draft_head
+                        .take()
+                        .expect("invariant: the compact arm retained its head");
+                    assert!(head.used.replace(false), "no compact proposal was used");
+                    assert_eq!(
+                        (trial.cycles, trial.accepted),
+                        (oracle.cycles, oracle.accepted),
+                        "compact and masked proposals diverged for {} {} k={k}",
+                        case.label,
+                        drafter.label(),
+                    );
                     parked = Some(head);
                 }
                 if index < 2 {
@@ -345,8 +366,9 @@ fn qwen4_draft_vocab_identity_abba() -> Result<()> {
             }
             session.draft_head = parked;
             eprintln!(
-                "rvocab_abba case={} mode={} k={k} head_bytes={bytes} full_tok_s={:.4} compact_tok_s={:.4} ratio={:.6} identity=ok",
-                case.label, drafter.label(), 2.0 * (OUTPUT - 1) as f64 / seconds[0],
+                "rvocab_abba case={} mode={} k={k} head_bytes={bytes} mask_cycles={} mask_accepted={} full_tok_s={:.4} compact_tok_s={:.4} ratio={:.6} identity=ok",
+                case.label, drafter.label(), oracle.cycles, oracle.accepted,
+                2.0 * (OUTPUT - 1) as f64 / seconds[0],
                 2.0 * (OUTPUT - 1) as f64 / seconds[1], seconds[0] / seconds[1],
             );
             Ok(())

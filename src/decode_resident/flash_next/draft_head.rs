@@ -19,10 +19,18 @@ pub(super) struct DraftHead {
 
 fn requested(ckpt: &Qwen4ExpCheckpoint) -> Option<usize> {
     let k = crate::runtime_flags::qwen4_draft_vocab()?;
-    (ckpt.config.hidden == HIDDEN
-        && ckpt.config.vocab == VOCAB
-        && ckpt.quantization_of(Qwen4ExpCheckpoint::lm_head()) == (6, GROUP))
-        .then_some(k)
+    if ckpt.config.hidden != HIDDEN
+        || ckpt.config.vocab != VOCAB
+        || ckpt.quantization_of(Qwen4ExpCheckpoint::lm_head()) != (6, GROUP)
+    {
+        // Both admission and load consult the same checkpoint.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!("SARAGOSSA_QWEN4_DRAFT_VOCAB requires hidden={HIDDEN}, vocab={VOCAB} and a u6 g{GROUP} head, using the full head");
+        });
+        return None;
+    }
+    Some(k)
 }
 
 pub(super) fn reserve(ckpt: &Qwen4ExpCheckpoint) -> u64 {
@@ -31,8 +39,6 @@ pub(super) fn reserve(ckpt: &Qwen4ExpCheckpoint) -> u64 {
 
 impl DraftHead {
     pub(super) fn global(&self, local: u32) -> Result<u32> {
-        #[cfg(all(test, feature = "devtools"))]
-        self.used.set(true);
         self.map.global(local)
     }
 
@@ -61,6 +67,13 @@ impl DraftHead {
         let Some(k) = requested(ckpt) else {
             return Ok(None);
         };
+        if !DraftVocab::includes_eos(k, ckpt.config.eos) {
+            stderrln!(
+                "Qwen4 EOS {} is outside the top {k} draft tokens, using the full head",
+                ckpt.config.eos
+            );
+            return Ok(None);
+        }
         if !matches_tokenizer(ckpt.directory()) {
             stderrln!("Qwen4 draft tokenizer differs from the ranking, using the full head");
             return Ok(None);
@@ -154,8 +167,11 @@ fn gather_plane(
         bytes as u64,
         MTLResourceOptions::StorageModeShared,
     )?;
-    // SAFETY: the uploaded source is immutable for this borrow. The new shared
-    // Metal buffer is zero-initialized and unpublished until the copy returns.
+    // SAFETY: FlashNextWeights::load resolves the host-owned affine triplet
+    // through buffer_from_slice. new_buffer_with_data copies each plane into
+    // shared storage synchronously. No GPU write is queued and later uses of
+    // lm_head are read-only, including before a deferred DFlash gather.
+    // The new shared buffer is zero-initialized and unpublished until return.
     // SharedRows checks both byte ranges and u8 needs only byte alignment.
     unsafe {
         let input = SharedRows::<u8>::borrow(source, offset, len)?;

@@ -29,6 +29,8 @@ impl FlashNextGenerator {
             .iter()
             .map(|stage| stage.resident)
             .sum();
+        // Budget the full requested subset without reading tokenizer files.
+        // This safely over-reserves if the tokenizer or EOS check later declines it.
         if checkpoint.config.mtp_layers > 0 {
             weights.saturating_add(super::draft_head::reserve(checkpoint))
         } else {

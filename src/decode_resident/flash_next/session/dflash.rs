@@ -149,13 +149,18 @@ impl ResidentDraft {
         draft: &DFlashDraft,
     ) -> Result<Self> {
         require_bf16(draft)?;
-        if session.weights.mtp.is_none() && session.draft_head.is_none() {
+        if !session.draft_head_checked {
+            let guard = session
+                .memory_guard
+                .as_ref()
+                .unwrap_or_else(|| crate::memory_guard::process_memory_guard());
             session.draft_head = super::DraftHead::load(
                 &session.executor,
                 &session.ckpt,
                 &session.weights.lm_head,
-                Some(crate::memory_guard::process_memory_guard()),
+                Some(guard),
             )?;
+            session.draft_head_checked = true;
         }
         let capacity = session
             .capacity
@@ -474,7 +479,10 @@ impl ResidentDraft {
         // The selector's predecessor and successor codebooks use global IDs.
         if let Some(head) = head {
             for id in &mut indices {
-                *id = head.global(*id)?;
+                *id = head.global(*id).inspect_err(|_| {
+                    self.valid = false;
+                    session.poisoned = true;
+                })?;
             }
         }
         let values = profile.span("draft_values_readback", |_| {
@@ -517,6 +525,16 @@ impl ResidentDraft {
         let projected = profile.span("draft_projected_readback", |_| {
             read_f32_buffer(&self.projected, block * selector.rank)
         })?;
-        selector.select_projected_with_gaps(&projected[selector.rank..], &candidates, anchor, gaps)
+        let proposals = selector.select_projected_with_gaps(
+            &projected[selector.rank..],
+            &candidates,
+            anchor,
+            gaps,
+        )?;
+        #[cfg(all(test, feature = "devtools"))]
+        if let Some(head) = head.filter(|_| self.draft_vocab.is_none()) {
+            head.used.set(true);
+        }
+        Ok(proposals)
     }
 }
