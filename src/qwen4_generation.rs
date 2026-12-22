@@ -2,6 +2,9 @@
 
 use crate::{GenerationOptions, InferError, Result};
 
+#[cfg(test)]
+pub(crate) mod draft_vocab;
+
 #[cfg(any(test, gpu_metal))]
 pub(crate) mod prefix;
 

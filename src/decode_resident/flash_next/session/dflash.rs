@@ -24,6 +24,8 @@ pub(in crate::decode_resident::flash_next) struct ResidentDraft {
     valid: bool,
     #[cfg(all(test, feature = "devtools"))]
     pub(in crate::decode_resident::flash_next) candidates: Vec<Vec<usize>>,
+    #[cfg(all(test, feature = "devtools"))]
+    pub(in crate::decode_resident::flash_next) draft_vocab: Option<Vec<bool>>,
 }
 
 /// Conservative scratch bound, including all terminal block widths and append
@@ -179,6 +181,8 @@ impl ResidentDraft {
             valid: true,
             #[cfg(all(test, feature = "devtools"))]
             candidates: Vec::new(),
+            #[cfg(all(test, feature = "devtools"))]
+            draft_vocab: None,
         })
     }
 
@@ -384,6 +388,19 @@ impl ResidentDraft {
         let command = session.queue.new_command_buffer();
         let _namespace =
             crate::metal_backend::install_scratch_namespace(session.arena.scratch_namespace());
+        // The GPU top-k overwrites winning logits. The acceptance oracle needs
+        // an intact projection, including replacements below the first k.
+        #[cfg(all(test, feature = "devtools"))]
+        let oracle = self
+            .draft_vocab
+            .as_ref()
+            .map(|_| {
+                session.arena.scratch().lease(
+                    block * session.ckpt.config.vocab,
+                    crate::decode_resident::GpuElement::F32,
+                )
+            })
+            .transpose()?;
         // Serial encoder: the scratch leases can be reused after their last
         // encoded dispatch; the command retains all buffers through completion.
         let encoder = command.new_compute_command_encoder();
@@ -408,6 +425,18 @@ impl ResidentDraft {
                 block,
                 &self.states,
             )?;
+            #[cfg(all(test, feature = "devtools"))]
+            if let Some(logits) = &oracle {
+                session.executor.encode_matmul_weight_buffers(
+                    encoder,
+                    &self.states,
+                    block,
+                    draft.info.hidden_size,
+                    &session.weights.lm_head,
+                    logits.tensor().buffer(),
+                    false,
+                )?;
+            }
             self.drafter.encode_block_candidates(
                 &session.arena,
                 &session.executor,
@@ -447,12 +476,29 @@ impl ResidentDraft {
             })
             .collect();
         #[cfg(all(test, feature = "devtools"))]
-        {
+        let candidates = {
+            let candidates = if let (Some(mask), Some(logits)) = (&self.draft_vocab, oracle) {
+                let vocab = session.ckpt.config.vocab;
+                read_f32_buffer(logits.tensor().buffer(), block * vocab)?
+                    .chunks_exact(vocab)
+                    .skip(1)
+                    .map(|row| {
+                        crate::qwen4_generation::draft_vocab::restricted_candidates(
+                            row,
+                            mask,
+                            selector.top_k,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                candidates
+            };
             self.candidates = candidates
                 .iter()
                 .map(|row| row.iter().map(|&(id, _)| id).collect())
                 .collect();
-        }
+            candidates
+        };
         let projected = profile.span("draft_projected_readback", |_| {
             read_f32_buffer(&self.projected, block * selector.rank)
         })?;
