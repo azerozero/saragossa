@@ -1576,7 +1576,7 @@ impl FlashNextSession {
 
 // The same encoder serves verification. Neither its rollback rows nor
 // single-token replay participate in the prefill scratch lifetime.
-fn is_row_prefill(rows: usize, verifying: bool) -> bool {
+pub(in crate::decode_resident::flash_next) fn is_row_prefill(rows: usize, verifying: bool) -> bool {
     !verifying && rows >= 2
 }
 

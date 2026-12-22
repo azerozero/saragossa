@@ -259,9 +259,11 @@ pub(crate) fn with_qwen4_qsa_batch<R>(enabled: bool, run: impl FnOnce() -> R) ->
 /// Opt in to BF16 tensor attention for sparse FAST prefill only.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_qsa_onepass_enabled() -> bool {
-    if !qwen4_prefill_fast() {
-        return false;
-    }
+    qwen4_prefill_fast() && qwen4_qsa_onepass_requested()
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_onepass_requested() -> bool {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_QSA_ONEPASS_TEST_OVERRIDE.with(Cell::get) {
         return enabled;

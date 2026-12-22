@@ -20,9 +20,6 @@
 //! `SARAGOSSA_QWEN4_QSA_ONEPASS=1` opts FAST prefill into BF16 tensor
 //! attention on supported GPUs. It shares the f32 cache and top-k selection.
 
-#[cfg(test)]
-mod tests;
-
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 
@@ -33,10 +30,14 @@ use super::super::utils::{
 };
 use super::attention::{IndexerDims, IndexerState, IndexerWeights, QsaDecodeDims, QsaLayerWeights};
 use super::kernels::FlashNextKernels;
+use super::session::is_row_prefill;
 use super::set_value;
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, PrefillAttentionSpec};
 use crate::{InferError, Result};
+
+#[cfg(test)]
+mod tests;
 
 /// Indexed twin of `attention_decode_2pass_1_d256_f32` (decode arena), in the
 /// form of the row twin of `rows.rs`: threadgroup (32, gqa) per (kv_head,
@@ -454,7 +455,16 @@ impl QsaRowsLayer<'_> {
             && q_heads > kv_heads
             && q_heads.is_multiple_of(kv_heads)
             && self.idx.keep * self.idx.compress >= sdpa_2pass_min_len();
-        plain && (!sparse || two_pass)
+        let supported = plain && (!sparse || two_pass);
+        // Some geometries fall back to the row core before SparseRows::encode.
+        if sparse
+            && !supported
+            && is_row_prefill(rows, self.is_verify)
+            && crate::runtime_flags::qwen4_qsa_onepass_requested()
+        {
+            warn_onepass_fallback("batched sparse QSA requires d256, dense f32 KV and split-K");
+        }
+        supported
     }
 
     /// Encodes the core of rows `[base, base + rows)`: projections are in
@@ -830,18 +840,35 @@ struct SparseRows<'a> {
     is_verify: bool,
 }
 
+fn warn_onepass_fallback(reason: &str) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        stderrln!("warning: SARAGOSSA_QWEN4_QSA_ONEPASS=1 ignored: {reason}");
+    });
+}
+
 fn onepass_eligible(
     heads: (usize, usize, usize),
     idx: IndexerDims,
     chunk_rows: usize,
     is_verify: bool,
 ) -> bool {
-    !is_verify
-        && chunk_rows > 1
-        && heads == (16, 2, 256)
-        && idx.keep == 512
-        && idx.compress == 4
-        && crate::runtime_flags::qwen4_qsa_onepass_enabled()
+    if !is_row_prefill(chunk_rows, is_verify)
+        || !crate::runtime_flags::qwen4_qsa_onepass_requested()
+    {
+        return false;
+    }
+    if !crate::runtime_flags::qwen4_prefill_fast() {
+        warn_onepass_fallback("FAST prefill is disabled");
+        return false;
+    }
+    if heads != (16, 2, 256) || idx.keep != 512 || idx.compress != 4 {
+        warn_onepass_fallback(
+            "unsupported geometry (requires 16 Q heads, 2 KV heads, d256, keep=512, compress=4)",
+        );
+        return false;
+    }
+    true
 }
 
 impl SparseRows<'_> {
@@ -867,7 +894,11 @@ impl SparseRows<'_> {
         let (keys, values) = self.kv.dense_f32_buffers()?;
         let f32_size = std::mem::size_of::<f32>();
         let onepass = if onepass_eligible(heads, idx, first + rows, self.is_verify) {
-            self.kernels.fast_prefill()?.qsa_onepass.as_ref()
+            let pipeline = self.kernels.fast_prefill()?.qsa_onepass.as_ref();
+            if pipeline.is_none() {
+                warn_onepass_fallback("NAX pipeline unavailable (requires Apple GPU family 10)");
+            }
+            pipeline
         } else {
             None
         };

@@ -138,7 +138,7 @@ kernel void flash_next_qsa_onepass_d256_gqa8(
         sum += simd_shuffle_xor(sum, ushort(8));
         const float rescale = fast::exp2(peak - next);
         mass = mass * rescale + sum;
-        if (simd_any(next > peak)) {
+        if (simd_any(rescale != 1.0f)) {
             UNROLL for (ushort part = 0; part < 2; ++part) {
                 UNROLL for (ushort j = 0; j < 4; ++j) {
                     const ushort i = 8 * part + j;
