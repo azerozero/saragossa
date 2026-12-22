@@ -320,12 +320,13 @@ fn qwen4_qsa_onepass_oracle() -> Result<()> {
         // the additional BF16 rounding of real f32 inputs.
         for (position, first) in [(2051, 3), (LONG - 65, 0)] {
             let mut case = Fixture::new(position, first, 65)?;
-            // NOTE: After the GPU run, tighten each bound to a small multiple
-            // of the measured worst max_abs and rel_l2 for that case.
+            // NOTE: Bounds are about twice the worst row errors measured on
+            // an Apple family 10 GPU on 2026-12-22. The extra f32 input error
+            // comes from the BF16 cast inside the one-pass kernel.
             let inputs = case.randomize(true)?;
-            case.compare("BF16 inputs", (5e-5, 5e-5), Some(inputs))?;
+            case.compare("BF16 inputs", (3e-7, 2e-6), Some(inputs))?;
             let inputs = case.randomize(false)?;
-            case.compare("f32 inputs", (1e-3, 1e-2), Some(inputs))?;
+            case.compare("f32 inputs", (7e-4, 6e-3), Some(inputs))?;
         }
 
         // Uniform logits. A dropped or repeated tail token shifts every
@@ -339,10 +340,13 @@ fn qwen4_qsa_onepass_oracle() -> Result<()> {
         v[(LONG - 1) * KV..].fill(f32::NAN);
         case.kv.seed(&vec![0.0; LONG * KV], &v, LONG)?;
         write_f32_buffer(&case.scratch.q_roped, &vec![0.0; 4 * Q])?;
-        let got = case.compare("tail", (2e-5, 2e-5), None)?;
+        let got = case.compare("tail", (0.0, 0.0), None)?;
         for (tail, row) in got.chunks_exact(Q).enumerate() {
-            let expected = (1024 * ((1 << tail) - 1)) as f32 / (2048 + tail) as f32;
-            assert!(row.iter().all(|x| (*x - expected).abs() <= 2e-5));
+            // NOTE: The kernel multiplies by the f32 reciprocal. Direct
+            // division rounds differently for the three-token tail.
+            let inv = 1.0 / (2048 + tail) as f32;
+            let expected = (1024 * ((1 << tail) - 1)) as f32 * inv;
+            assert!(row.iter().all(|&x| x == expected));
         }
         Ok(())
     })
