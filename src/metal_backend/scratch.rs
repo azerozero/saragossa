@@ -477,10 +477,8 @@ mod tests {
     /// new entry; an absent rounded key allocates the exact length.
     #[test]
     fn short_chunk_reuses_cached_entries_without_new_allocation() -> Result<()> {
-        let executor = match crate::MetalExecutor::new() {
-            Ok(executor) => executor,
-            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(executor) = crate::test_support::metal_executor()? else {
+            return Ok(());
         };
         let (rows, capacity, width) = (2539, 2540, 8);
         let missing = || {

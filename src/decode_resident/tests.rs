@@ -33,14 +33,11 @@ kernel void resident_add_f32(
 }
 "#;
 
-/// Returns the resident state, or `None` cleanly if no Metal device is
-/// available (mirrors the `metal_backend` tests, for CI without a GPU). A
-/// kernel compilation error FAILS the test (no skip).
+/// Only an optional device can be absent. Kernel errors always propagate.
 pub(super) fn try_state() -> Result<Option<DecodeResidentState>> {
-    match Device::system_default() {
-        Some(device) => Ok(Some(DecodeResidentState::new(device)?)),
-        None => Ok(None),
-    }
+    crate::test_support::require_metal_device()
+        .map(DecodeResidentState::new)
+        .transpose()
 }
 
 fn build_pipeline(device: &Device, name: &str) -> ComputePipelineState {

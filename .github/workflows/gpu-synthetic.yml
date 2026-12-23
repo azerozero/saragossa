@@ -25,6 +25,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  SARAGOSSA_REQUIRE_METAL: '1'
   # The prefill captures test returns without computing if timestamps are active.
   SARAGOSSA_RUST_GPU_TIMESTAMPS: '0'
 
@@ -213,8 +214,6 @@ jobs:
           cargo test --features metal,devtools -- --ignored --exact "${tests[@]}" --test-threads=1
       - name: Check direct loading on Metal
         shell: bash
-        env:
-          SARAGOSSA_REQUIRE_METAL: '1'
         run: |
           set -euo pipefail
           tests=(

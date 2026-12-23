@@ -32,6 +32,7 @@ use crate::metal_backend::{
 };
 use crate::qwen4_exp::math::relative_error;
 use crate::qwen4_exp::residual::{combine, GatedResidual};
+use crate::test_support::metal_executor as executor;
 use crate::{AffineQuantizedTensor, InferError, LinearWeight, Result, Tensor};
 
 /// Length of a brick oracle: `default`, or `SARAGOSSA_FLASH_NEXT_STEPS`
@@ -40,14 +41,6 @@ fn oracle_steps(default: usize) -> usize {
     crate::runtime_flags::env_var("SARAGOSSA_FLASH_NEXT_STEPS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
-}
-
-fn executor() -> Result<Option<MetalExecutor>> {
-    match MetalExecutor::new() {
-        Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 fn buffer(executor: &MetalExecutor, data: &[f32]) -> Buffer {

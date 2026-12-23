@@ -181,7 +181,7 @@ fn gemma4_unified_tied_embeddings_match_explicit_lm_head() {
 
 #[cfg(gpu_metal)]
 #[test]
-fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
+fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() -> crate::Result<()> {
     let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");
     write_gemma4_moe_safetensors(tmp.path());
     let config = gemma4_moe_config();
@@ -193,10 +193,8 @@ fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
             .expect("invariant: GPU model loadable")
             .with_metal_runtime()
     };
-    let gpu_per_op = match load_gpu() {
-        Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return,
-        Err(error) => panic!("runtime Metal indisponible: {error:?}"),
+    let Some(gpu_per_op) = crate::test_support::metal_or_skip(load_gpu())? else {
+        return Ok(());
     };
     let gpu_resident = load_gpu().expect("invariant: second Metal runtime available");
     assert!(gpu_per_op.supports_resident_full_decode());
@@ -252,6 +250,7 @@ fn gemma4_moe_greedy_tokens_match_cpu_and_gpu() {
     assert_eq!(per_op_tokens, cpu_tokens);
     assert_eq!(resident_tokens, cpu_tokens, "{diagnostics}");
     assert_eq!(resident_tokens, per_op_tokens, "{diagnostics}");
+    Ok(())
 }
 
 #[cfg(gpu_metal)]

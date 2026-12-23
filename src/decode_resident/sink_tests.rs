@@ -1,6 +1,7 @@
 //! Decode attention with learned sinks (flint) against the CPU oracle, and
 //! bit-for-bit equivalence of the neutral-sink and no-sink variants.
 
+use super::tests::try_state;
 use super::*;
 use crate::decoder::attention_probs_in_place;
 use crate::oracle::max_abs_diff;
@@ -12,13 +13,6 @@ const HEAD_DIM: usize = 128;
 /// Sink negative enough for a zero `exp` and an unchanged max, without `-inf`
 /// (the kernels are compiled with fast-math).
 const NEUTRAL_SINK: f32 = -1.0e30;
-
-fn try_state() -> Result<Option<DecodeResidentState>> {
-    match Device::system_default() {
-        Some(device) => Ok(Some(DecodeResidentState::new(device)?)),
-        None => Ok(None),
-    }
-}
 
 fn pattern(len: usize, modulo: usize, scale: f32) -> Vec<f32> {
     (0..len)

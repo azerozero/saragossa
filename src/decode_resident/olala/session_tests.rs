@@ -848,7 +848,7 @@ fn fast_vs_exact(
 
 #[test]
 fn olala_online_attention_session_synthetic() -> crate::Result<()> {
-    if metal::Device::system_default().is_none() {
+    if crate::test_support::require_metal_device().is_none() {
         return Ok(());
     }
     let (reference, golden) = mini();

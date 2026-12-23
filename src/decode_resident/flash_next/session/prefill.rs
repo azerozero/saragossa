@@ -352,14 +352,14 @@ impl FlashNextSession {
         Ok(base.saturating_add(self.executor.missing_scratch_bytes(&scratch)?))
     }
 
-    /// Largest chunk from `rows` down to 16 whose [`Self::row_prefill_bytes`]
+    /// First chunk tried by halving down to 16 whose [`Self::row_prefill_bytes`]
     /// plus the consumer's staging fits under the process memory guard. The
     /// row buffers already budget both GPU residuals, retained through MTP
     /// seeding; only embeddings and buffer handles need additional storage.
     ///
     /// # Errors
     ///
-    /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either,
+    /// Returns [`InferError::MemoryGuard`] if 16 rows (or a shorter initial chunk) do not fit,
     /// or a Metal error if the FAST scratch cache is poisoned.
     fn guarded_prefill_rows(
         &mut self,
@@ -380,9 +380,13 @@ impl FlashNextSession {
             // Release optional checkpoints before changing the cold shape.
             match guard.check_allocation(bytes) {
                 Ok(()) => return Ok(rows),
-                Err(_) if self.evict_prefix().is_some() => continue,
-                Err(_) if rows > 16 => rows /= 2,
-                Err(error) => return Err(InferError::MemoryGuard(error)),
+                Err(error) => {
+                    rows = crate::qwen4_generation::prefill_retry_rows(
+                        rows,
+                        self.evict_prefix().is_some(),
+                    )
+                    .ok_or(InferError::MemoryGuard(error))?;
+                }
             }
         }
     }

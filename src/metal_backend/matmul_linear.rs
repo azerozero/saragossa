@@ -670,10 +670,8 @@ mod tests {
 
     #[test]
     fn dense_projection_bridge_only_dispatches_inside_fast_prefill() -> Result<()> {
-        let executor = match MetalExecutor::new() {
-            Ok(executor) => executor,
-            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(executor) = crate::test_support::metal_executor()? else {
+            return Ok(());
         };
         if !executor.linear_nax_test_pipelines_available() {
             return Ok(());
@@ -728,10 +726,8 @@ mod tests {
 
     #[test]
     fn linear_by_quant_shape_declines_misaligned_and_short_spans() -> Result<()> {
-        let executor = match MetalExecutor::new() {
-            Ok(executor) => executor,
-            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(executor) = crate::test_support::metal_executor()? else {
+            return Ok(());
         };
         if !executor.linear_nax_test_pipelines_available() {
             return Ok(());
@@ -881,10 +877,8 @@ mod tests {
 
     #[test]
     fn short_rows_use_the_projection_fallback() -> Result<()> {
-        let executor = match MetalExecutor::new() {
-            Ok(executor) => executor,
-            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(executor) = crate::test_support::metal_executor()? else {
+            return Ok(());
         };
         if !executor.linear_nax_test_pipelines_available() {
             return Ok(());

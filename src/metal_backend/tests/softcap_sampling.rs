@@ -2,10 +2,8 @@
 /// concentrate on token 1; cap=30 spreads probability over all four candidates.
 #[test]
 fn softcap_sampling_matches_cpu_and_distribution() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let mut raw = vec![-100.0_f32; 300];
     for (index, value) in [(1, 45.0), (259, 38.0), (299, 31.0), (7, 25.0)] {
@@ -91,10 +89,8 @@ fn softcap_sampling_matches_cpu_and_distribution() -> Result<()> {
 /// light-batch duo. Distinct RNG states detect accidental reuse across rows.
 #[test]
 fn softcap_sampling_buffer_heads_match_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let raw = vec![45.0_f32, 38.0, 31.0, 25.0, -30.0, -60.0];
     let cap = 30.0;

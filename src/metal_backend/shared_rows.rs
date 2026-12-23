@@ -456,7 +456,7 @@ mod identity_tests {
     #[ignore = "requires a Metal device"]
     #[expect(unsafe_code, reason = "fresh buffers owned by the test")]
     fn views_share_identity_and_allocations_do_not() -> Result<()> {
-        let Some(device) = metal::Device::system_default() else {
+        let Some(device) = crate::test_support::require_metal_device() else {
             return Ok(());
         };
         let first = device.new_buffer(64, MTLResourceOptions::StorageModeShared);
@@ -482,7 +482,7 @@ mod identity_tests {
     #[test]
     #[ignore = "requires a Metal device"]
     fn private_buffers_have_distinct_identities_and_exclusive_claims() {
-        let Some(device) = metal::Device::system_default() else {
+        let Some(device) = crate::test_support::require_metal_device() else {
             return;
         };
         let new = || device.new_buffer(64, MTLResourceOptions::StorageModePrivate);
@@ -505,7 +505,7 @@ mod identity_tests {
     #[ignore = "requires a Metal device"]
     #[expect(unsafe_code, reason = "fresh buffers owned by the test")]
     fn liveness_registry_gates_writes_beyond_live_views() -> Result<()> {
-        let Some(device) = metal::Device::system_default() else {
+        let Some(device) = crate::test_support::require_metal_device() else {
             return Ok(());
         };
         // 16 f32 per buffer.

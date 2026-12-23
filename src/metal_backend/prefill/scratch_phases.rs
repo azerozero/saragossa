@@ -177,10 +177,8 @@ mod tests {
     }
 
     fn check_phase_reuse() -> Result<()> {
-        let executor = match MetalExecutor::new() {
-            Ok(executor) => executor,
-            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(executor) = crate::test_support::metal_executor()? else {
+            return Ok(());
         };
         let labels = [
             PHASE_Q_CONTEXT,

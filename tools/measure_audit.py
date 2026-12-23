@@ -96,10 +96,6 @@ def mean(values, weights):
     return sum(value * weight for value, weight in zip(values, weights)) / sum(weights)
 
 
-def maximum(values):
-    return max(values) if values else None
-
-
 def audit(run, selected, args):
     duration, n = run["t_end"] - run["t_start"], 0
     gpu, load, thermal, watts, temps, mem = [], [], [], [], [], []
@@ -150,22 +146,22 @@ def audit(run, selected, args):
         top = dict(name=top["name"], pid=top["pid"], mean_pct=top["total"] / seconds["gpu"])
     coverage = {"coverage_" + key: value / duration for key, value in seconds.items()}
     result = dict(run, n=n, duration_s=duration, **coverage, coverage=min(coverage.values()),
-                  gpu_foreign_mean_pct=mean(gpu, gpu_weights), gpu_foreign_max_pct=maximum(gpu),
+                  gpu_foreign_mean_pct=mean(gpu, gpu_weights), gpu_foreign_max_pct=max(gpu, default=None),
                   ignored_gpu_mean_pct=mean(ignored_gpu, gpu_weights),
-                  ignored_gpu_max_pct=maximum(ignored_gpu),
-                  top_foreign=top, load_max=maximum(load), thermal_levels=sorted(set(thermal)),
-                  thermal_changes=changes, watts_mean=mean(watts, watts_weights), watts_max=maximum(watts),
-                  gpu_temp_max=maximum(temps), mem_pressure_max=maximum(mem),
+                  ignored_gpu_max_pct=max(ignored_gpu, default=None),
+                  top_foreign=top, load_max=max(load, default=None), thermal_levels=sorted(set(thermal)),
+                  thermal_changes=changes, watts_mean=mean(watts, watts_weights), watts_max=max(watts, default=None),
+                  gpu_temp_max=max(temps, default=None), mem_pressure_max=max(mem, default=None),
                   sensor_n=dict(gpu=len(gpu), load=len(load), thermal=len(thermal), mem=len(mem)))
     reasons = []
     for hit, reason in (
         (result["coverage"] < args.min_coverage, "no_coverage"),
         (bool(gpu) and result["gpu_foreign_mean_pct"] > args.gpu_mean, "gpu_mean"),
-        (bool(gpu) and max(gpu) > args.gpu_max, "gpu_spike"),
+        (bool(gpu) and result["gpu_foreign_max_pct"] > args.gpu_max, "gpu_spike"),
         (bool(ignored_gpu) and result["ignored_gpu_mean_pct"] > args.ignored_gpu_mean, "ambient_gpu"),
-        (bool(load) and max(load) >= args.load_max, "load"),
+        (bool(load) and result["load_max"] >= args.load_max, "load"),
         (any(level > args.thermal_max for level in thermal), "thermal"),
-        (bool(mem) and max(mem) >= args.mem_pressure, "mem_pressure"),
+        (bool(mem) and result["mem_pressure_max"] >= args.mem_pressure, "mem_pressure"),
     ):
         if hit:
             reasons.append(reason)
@@ -317,6 +313,11 @@ def selftest():
             assert row["ignored_gpu_mean_pct"] == row["ignored_gpu_max_pct"] == pct
         assert result[0]["ignored_gpu_mean_pct"] == result[0]["ignored_gpu_max_pct"] == 0
         assert result[5]["ignored_gpu_mean_pct"] is result[5]["ignored_gpu_max_pct"] is None
+        for field in ("gpu_foreign_max_pct", "load_max", "watts_max", "gpu_temp_max", "mem_pressure_max"):
+            assert result[5][field] is None
+        assert result[1]["gpu_foreign_max_pct"] == 11
+        assert result[2]["load_max"] == args.load_max
+        assert result[4]["mem_pressure_max"] == args.mem_pressure
         assert abba(result[:2] * 2, args)[0]["verdict"] == "MIXED"
         assert abba([result[1], dict(result[1], arm="A")] * 2, args)[0]["verdict"] == "CONTAMINATED"
         clean_block = [result[0], dict(result[0], arm="B")] * 2

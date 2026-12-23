@@ -11,6 +11,17 @@ pub(crate) mod prefix;
 /// Flash-Next checkpoints cover complete prefill chunks only.
 pub const PREFIX_CHUNK_ROWS: usize = 2048;
 
+/// Retry the cold shape after each eviction. A short prompt never grows.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn prefill_retry_rows(rows: usize, evicted: bool) -> Option<usize> {
+    if evicted {
+        Some(rows)
+    } else {
+        const MIN_ROWS: usize = 16;
+        (rows > MIN_ROWS).then_some((rows / 2).max(MIN_ROWS))
+    }
+}
+
 #[cfg(gpu_metal)]
 pub use crate::decode_resident::FlashNextGenerator;
 
@@ -190,6 +201,32 @@ impl<'a> GeneratedTokens<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_pressure_exhausts_evictions_then_stops_at_sixteen() {
+        for (start, expected) in [
+            (15, &[15][..]),
+            (16, &[16]),
+            (17, &[17, 16]),
+            (31, &[31, 16]),
+            (32, &[32, 16]),
+            (33, &[33, 16]),
+            (63, &[63, 31, 16]),
+        ] {
+            let mut attempts = vec![start];
+            let mut rows = start;
+            loop {
+                assert_eq!(prefill_retry_rows(rows, true), Some(rows));
+                let Some(next) = prefill_retry_rows(rows, false) else {
+                    break;
+                };
+                assert!(next < rows);
+                attempts.push(next);
+                rows = next;
+            }
+            assert_eq!(attempts, expected);
+        }
+    }
 
     #[test]
     fn explicit_dflash_requires_a_draft_and_greedy_decoding() -> Result<()> {

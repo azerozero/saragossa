@@ -56,10 +56,6 @@ def pack_codes(mx, q, shape, bits):
     return (q << shifts).sum(-1).astype(mx.uint32).reshape(*shape[:-1], shape[-1] // per)
 
 
-def pack6_terms(word):
-    return pack_terms(word, 6)
-
-
 def pack_terms(word, bits):
     count = 32 // math.gcd(bits, 32)
     return [(i, bits * i - 32 * word) for i in range(count)
@@ -223,6 +219,8 @@ def fit_group(weights, scale, bias, iters=8, weight=None, bits=BITS, imatrix_ble
 
 
 def _self_check():
+    # Six-bit codes 5 and 10 straddle the two internal u32 boundaries.
+    assert pack_terms(1, 6) == [(5, -2), (6, 4), (7, 10), (8, 16), (9, 22), (10, 28)]
     # Independent oracle: LE serialization, including codes straddling u32 words.
     for bits, count in ((3, 32), (5, 32), (6, 16)):
         maximum = (1 << bits) - 1

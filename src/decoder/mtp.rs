@@ -1545,7 +1545,7 @@ mod draft_head_u4_tests {
     use crate::{DenseBf16Tensor, Linear, LinearWeight, Tensor};
 
     fn bf16_head(rows: usize, cols: usize, bias: bool) -> Option<(Linear, Vec<f32>)> {
-        let device = metal::Device::system_default()?;
+        let device = crate::test_support::require_metal_device()?;
         let bits: Vec<u16> = (0..rows * cols)
             .map(|i| {
                 let x = i as f32;
@@ -2587,13 +2587,7 @@ mod tests {
                 model.plan = std::sync::Arc::new(crate::decoder::layer_plan::ModelPlan::build(
                     &model.config,
                 ));
-                match model.with_metal_runtime() {
-                    Ok(model) => Ok(Some(model)),
-                    Err(InferError::Metal(message)) if message.contains("no Metal device") => {
-                        Ok(None)
-                    }
-                    Err(error) => Err(error),
-                }
+                crate::test_support::metal_or_skip(model.with_metal_runtime())
             }
 
             /// Quantized linears of the head, in a fixed order.

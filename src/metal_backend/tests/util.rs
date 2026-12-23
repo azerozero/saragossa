@@ -1,10 +1,4 @@
-fn test_executor() -> Result<Option<MetalExecutor>> {
-    match MetalExecutor::new() {
-        Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
-        Err(error) => Err(error),
-    }
-}
+use crate::test_support::metal_executor as test_executor;
 
 fn test_dense_linear(out_dim: usize, in_dim: usize) -> Result<Linear> {
     let data = vec![0.0; out_dim * in_dim];

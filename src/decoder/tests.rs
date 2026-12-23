@@ -446,17 +446,15 @@ fn hybrid_snapshot_prompt_state_greedy_matches_cold_prefill() {
 
 #[cfg(gpu_metal)]
 #[test]
-fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() {
+fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() -> Result<()> {
     let config = CausalDecoderConfig {
         head_dim: Some(2),
         ..hybrid_config(4)
     };
     let model =
         CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybrid");
-    let model = match model.with_metal_runtime() {
-        Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return,
-        Err(error) => panic!("Metal runtime unavailable: {error:?}"),
+    let Some(model) = crate::test_support::metal_or_skip(model.with_metal_runtime())? else {
+        return Ok(());
     };
     let prompt = [0_usize, 1, 2, 1, 0, 2];
     let cold_state = model
@@ -493,6 +491,7 @@ fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() {
         .expect("invariant: valid Metal hybrid suffix extension");
 
     assert_eq!(warm_state.final_state.data(), cold_state.final_state.data());
+    Ok(())
 }
 
 #[test]
@@ -2438,8 +2437,7 @@ pub(super) fn tensor_views(tensors: HashMap<String, Tensor>) -> Vec<(String, F32
 
 // --- 1b.3: oracle of the resident full-attn decode (GPU) vs CPU ---
 
-/// Synthetic GQA model (q=2, kv=1, hd=2) **Metal-enabled**, or `None` if
-/// there is no Metal device (clean skip, like the `metal_backend` tests).
+/// Synthetic GQA model (q=2, kv=1, hd=2) on Metal when available or required.
 #[cfg(gpu_metal)]
 fn resident_test_model() -> Option<CausalDecoder> {
     let config = CausalDecoderConfig {
@@ -2451,11 +2449,8 @@ fn resident_test_model() -> Option<CausalDecoder> {
     };
     let model =
         CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: valid GQA model");
-    match model.with_metal_runtime() {
-        Ok(model) => Some(model),
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => None,
-        Err(error) => panic!("Metal runtime unavailable: {error:?}"),
-    }
+    crate::test_support::metal_or_skip(model.with_metal_runtime())
+        .expect("invariant: Metal setup succeeds or the device is optional")
 }
 
 /// The model cap must reach the non-resident sampler shared with MTP.
@@ -4657,14 +4652,11 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
         ..CausalDecoderConfig::default()
     };
     // Alignment of 64 set at load: anchors and tails on 64 rows.
-    let model = match crate::runtime_flags::with_prefix_align_for_test(Some(64), || {
+    let model = crate::runtime_flags::with_prefix_align_for_test(Some(64), || {
         CausalDecoder::from_tensors(resident_bf16_qwen_weights(VOCAB, HIDDEN, false)?, config)
-    })?
-    .with_metal_runtime()
-    {
-        Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    })?;
+    let Some(model) = crate::test_support::metal_or_skip(model.with_metal_runtime())? else {
+        return Ok(());
     };
     if model.prefix_resume_align().map(|(align, _)| align) != Some(64) {
         eprintln!("in-place extension skipped: alignment of 64 unavailable");
@@ -4820,7 +4812,7 @@ fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
         rope_theta: Some(10_000_000.0),
         ..CausalDecoderConfig::default()
     };
-    let Some(device) = metal::Device::system_default() else {
+    let Some(device) = crate::test_support::require_metal_device() else {
         return Ok(());
     };
     let mut tensors: HashMap<String, DecoderTensor> = resident_bf16_qwen_weights(VOCAB, 64, false)?
@@ -4853,10 +4845,9 @@ fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
             );
         }
     }
-    let model = match CausalDecoder::from_decoder_tensors(tensors, config)?.with_metal_runtime() {
-        Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let model = CausalDecoder::from_decoder_tensors(tensors, config)?;
+    let Some(model) = crate::test_support::metal_or_skip(model.with_metal_runtime())? else {
+        return Ok(());
     };
     let Some((align, tail)) = model.prefix_resume_align() else {
         return Ok(());

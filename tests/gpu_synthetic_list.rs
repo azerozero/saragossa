@@ -1,9 +1,85 @@
-//! Guard for the closed list in `.github/workflows/gpu-synthetic.yml`: every
-//! `#[ignore]` test whose reason says "synthetic" must be listed there, or
-//! be exempted here with its reason.
+//! Guard the Metal requirement and the closed list in `gpu-synthetic.yml`.
+//! Every ignored synthetic test must be listed or explicitly exempted.
 
 use std::collections::BTreeSet;
 use std::path::Path;
+
+#[test]
+fn synthetic_workflow_sets_required_metal_globally() {
+    let workflow = include_str!("../.github/workflows/gpu-synthetic.yml");
+    let (settings, _) = workflow
+        .split_once("jobs:")
+        .expect("invariant: GPU workflow jobs");
+    assert!(settings
+        .lines()
+        .any(|line| line == "  SARAGOSSA_REQUIRE_METAL: '1'"));
+}
+
+// Check local skips, including those in helpers shared by several tests.
+// Direct calls that already propagate setup failures are fine.
+fn raw_metal_skip(source: &str) -> bool {
+    if !source.contains("system_default")
+        && !source.contains("MetalExecutor")
+        && !source.contains("no Metal device")
+    {
+        return false;
+    }
+    let compact: String = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(str::split_whitespace)
+        .collect();
+    [
+        "Device::system_default()else",
+        "Device::system_default()?",
+        "Device::system_default().is_none()",
+        "matchDevice::system_default()",
+        "matchmetal::Device::system_default()",
+        "MetalExecutor::new()else",
+        "MetalExecutor::new(){",
+        "MetalExecutor::new().ok()",
+        "MetalExecutor::new().is_err()",
+        "contains(\"noMetaldevice\")",
+    ]
+    .iter()
+    .any(|pattern| compact.contains(pattern))
+}
+
+#[test]
+fn raw_skip_check_allows_propagated_errors() {
+    assert!(raw_metal_skip(
+        "let Some(device) = metal::Device::system_default()\nelse { return Ok(()) };"
+    ));
+    assert!(raw_metal_skip("match Device::system_default() {"));
+    assert!(raw_metal_skip(
+        r#"Err(e) if e.contains("no Metal device") => Ok(None)"#
+    ));
+    assert!(!raw_metal_skip("let executor = MetalExecutor::new()?;"));
+    assert!(!raw_metal_skip("Device::system_default().ok_or(error)?"));
+}
+
+#[test]
+fn metal_tests_delegate_optional_setup_to_test_support() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("tests"), &mut files);
+    for path in files {
+        if path.ends_with("src/test_support.rs") || path.ends_with("tests/gpu_synthetic_list.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).expect("invariant: source UTF-8");
+        // Include inline unit tests and helper files in test directories.
+        let relative = path.strip_prefix(root).expect("invariant: project source");
+        if source.contains("#[test]") || relative.to_string_lossy().contains("test") {
+            assert!(
+                !raw_metal_skip(&source),
+                "{} skips missing Metal locally. Use crate::test_support or propagate the error",
+                relative.display()
+            );
+        }
+    }
+}
 
 /// Synthetic tests deliberately kept out of GPU CI.
 /// NOTE: `na` requires GEMM/NAX, absent from the macos-15 runner; `bench` measures
