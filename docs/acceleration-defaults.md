@@ -81,11 +81,16 @@ export SARAGOSSA_RUST_MOE_SHARED_U8=0
 export SARAGOSSA_QWEN4_HC_BOUNDARY=0
 ```
 
-For the 1024-row campaign control E, keep those six switches off and add
-`SARAGOSSA_QWEN4_PREFILL_FAST=0` and `SARAGOSSA_QWEN4_PREFILL_ROWS=1024`.
-Both controls leave DeltaNet prework, HC decode fusion and suffix drafting
-off and fused shared gate/up on. The `exact` preset additionally disables
-dense Steel and NA GEMM. Use it for replay comparisons.
+**`SARAGOSSA_QWEN4_PREFILL_FAST=0` alone does not select exact control E.**
+It leaves indexed QSA decode, shared u8 fusion and HC boundaries eligible.
+The campaign did not validate this configuration as a separate arm.
+
+For the 1024-row control E, use `--profile exact` without overrides or keep
+all six switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
+`SARAGOSSA_QWEN4_PREFILL_ROWS=1024`. Controls A and E leave DeltaNet prework,
+HC decode fusion and suffix drafting off and fused shared gate/up on. The
+`exact` preset additionally disables dense Steel and NA GEMM. Use it for
+replay comparisons.
 
 ## Kernel defaults
 
