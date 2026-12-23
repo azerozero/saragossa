@@ -51,6 +51,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check the selection and time the GPU tests
         shell: bash
+        env:
+          # Only the segmented MoE tests opt in to this schedule.
+          SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT: bm32
         run: |
           set -euo pipefail
           # Closed list: no external model, sidecar, HF cache or manual bench.
@@ -139,6 +142,7 @@ jobs:
             metal_backend::tests::rows_exact_moe_tail
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
             metal_backend::tests::moe_segments::qwen4_moe_seg_matches_grouped
+            metal_backend::tests::moe_segments::qwen4_moe_seg_dump_bits
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_declines_before_writing
             metal_backend::tests::rows_exact_dense_tail
             metal_backend::tests::rows_exact_argmax_ties
