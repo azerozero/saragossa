@@ -3,7 +3,9 @@
 use serde::Deserialize;
 
 use super::{err, ProfileError, Row};
-use crate::runtime_flags::{env_flag_value, olala::OlalaFast, parse_olala_quant_bits};
+use crate::runtime_flags::{
+    env_flag_value, olala::OlalaFast, parse_olala_quant_bits, qwen4_prefill_fast_value,
+};
 
 /// Reference arithmetic for Qwen4, ordinary LLM prefill/verification and Olala.
 /// Keep these overrides in TOML so files and `--set` can override each key.
@@ -141,7 +143,11 @@ impl AccelerationSection {
             (
                 "acceleration.qwen4_prefill_fast",
                 "SARAGOSSA_QWEN4_PREFILL_FAST",
-                "false",
+                if qwen4_prefill_fast_value(None) {
+                    "true"
+                } else {
+                    "false"
+                },
                 self.qwen4_prefill_fast,
             ),
             (

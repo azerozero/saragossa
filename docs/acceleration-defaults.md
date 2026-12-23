@@ -32,8 +32,8 @@ is given. Without a profile the engine uses the kernel defaults below.
 | `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
 
 **Qwen4 FAST is on by default in the engine.** With no override,
-`saragossa config print` currently reports `acceleration.qwen4_prefill_fast`
-as `false`. The full `fast` preset is opt-in. Setting only
+`saragossa config print` reports `acceleration.qwen4_prefill_fast = true`
+with origin `default`. The full `fast` preset is opt-in. Setting only
 `SARAGOSSA_QWEN4_PREFILL_FAST=0` leaves dense QSA Steel and NA GEMM
 eligible, so it cannot guarantee bitwise replay. For reference arithmetic
 use `--profile exact` without environment, file or command-line overrides.

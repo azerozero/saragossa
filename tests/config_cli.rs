@@ -110,6 +110,45 @@ fn doctor_reports_invalid_prefix_limits_and_continues() -> std::io::Result<()> {
 }
 
 #[test]
+fn print_tracks_qwen4_fast_default_presets_and_overrides() -> std::io::Result<()> {
+    let flag = "SARAGOSSA_QWEN4_PREFILL_FAST";
+    for (preset, value, expected) in [
+        (None, None, "true  # default"),
+        (None, Some("invalid"), "true  # default"),
+        (Some("exact"), None, "false  # preset exact"),
+        (Some("fast"), None, "true  # preset fast"),
+        (
+            Some("fast"),
+            Some("0"),
+            "false  # env SARAGOSSA_QWEN4_PREFILL_FAST",
+        ),
+        (
+            Some("exact"),
+            Some("1"),
+            "true  # env SARAGOSSA_QWEN4_PREFILL_FAST",
+        ),
+    ] {
+        let mut cmd = command();
+        cmd.arg("print");
+        if let Some(name) = preset {
+            cmd.args(["--profile", name]);
+        }
+        if let Some(value) = value {
+            cmd.env(flag, value);
+        }
+        let output = cmd.output()?;
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = format!("acceleration.qwen4_prefill_fast = {expected}");
+        assert!(
+            text.lines().any(|row| row == line),
+            "missing {line}: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn check_and_print() {
     let dir = std::env::temp_dir().join(format!("saragossa-config-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("directory");

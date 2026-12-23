@@ -184,7 +184,7 @@ pub(crate) fn qwen4_prefill_profile() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_PROFILE", false))
 }
 
-/// Opt-in non-exact projections and grouped routed experts in Flash-Next row prefill.
+/// Non-exact projections and grouped routed experts in Flash-Next row prefill.
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_fast() -> bool {
     #[cfg(all(test, gpu_metal))]
@@ -197,10 +197,9 @@ pub(crate) fn qwen4_prefill_fast() -> bool {
     })
 }
 
-#[cfg(any(test, gpu_metal))]
 fn qwen4_prefill_fast_value(value: Option<&str>) -> bool {
     // NOTE: FAST is the default since card 46 (criterion v4 PASS on the fresh set G46,
-    // R 0.511, UB 0.564); `0` or `--profile exact` restores the bit-exact path.
+    // R 0.511, UB 0.564). The exact preset also disables Steel and NA GEMM.
     value.and_then(env_flag_value).unwrap_or(true)
 }
 
