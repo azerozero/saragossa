@@ -471,6 +471,21 @@ impl ServeState {
         );
     }
 
+    // Eviction needs the whole pool back, including the just-used model's caches.
+    fn finish_generation(
+        &mut self,
+        index: usize,
+        result: ServeResult<ServedCompletion>,
+    ) -> ServeResult<ServedCompletion> {
+        if let Err(error) = self.enforce_memory_budget(0, Some(index)) {
+            if result.is_ok() {
+                return Err(error);
+            }
+            serve_log!("saragossa serve memory guard after failed generation: {error}");
+        }
+        result
+    }
+
     /// Runs an OpenAI chat completion.
     pub(super) fn complete(
         &mut self,
@@ -483,7 +498,8 @@ impl ServeState {
             return self.complete_qwen4(&request, max_tokens, session_key, &mut |_| Ok(()));
         }
         if let Some(index) = self.olala_index(&request.model)? {
-            return self.complete_olala(index, &request, max_tokens, &mut |_| Ok(()));
+            let result = self.complete_olala(index, &request, max_tokens, &mut |_| Ok(()));
+            return self.finish_generation(index, result);
         }
         let index = self
             .models
@@ -499,9 +515,8 @@ impl ServeState {
             .loaded
             .as_mut()
             .ok_or_else(|| ServeError::args(format!("model {model_id} missing after loading")))?
-            .complete(request, max_tokens, session_key, &memory_guard)?;
-        self.enforce_memory_budget(0, Some(index))?;
-        Ok(completion)
+            .complete(request, max_tokens, session_key, &memory_guard);
+        self.finish_generation(index, completion)
     }
 
     /// Runs a chat completion, sending the deltas through `on_event`.
@@ -517,7 +532,8 @@ impl ServeState {
             return self.complete_qwen4(&request, max_tokens, session_key, &mut on_event);
         }
         if let Some(index) = self.olala_index(&request.model)? {
-            return self.complete_olala(index, &request, max_tokens, &mut on_event);
+            let result = self.complete_olala(index, &request, max_tokens, &mut on_event);
+            return self.finish_generation(index, result);
         }
         let index = self
             .models
@@ -539,9 +555,8 @@ impl ServeState {
                 session_key,
                 &memory_guard,
                 &mut on_event,
-            )?;
-        self.enforce_memory_budget(0, Some(index))?;
-        Ok(completion)
+            );
+        self.finish_generation(index, completion)
     }
 
     /// Can the model `model` serve a dense multi-stream batch? Loads it if
@@ -1611,6 +1626,9 @@ impl LoadedModel {
                     },
                 )?
         };
+        if let Some(error) = stream_error {
+            return Err(error);
+        }
         if !stream_started {
             let start = StreamingCompletionStart {
                 model: self.id.clone(),
@@ -1619,9 +1637,6 @@ impl LoadedModel {
                 prefill: output.timings.prefill,
             };
             on_event(CompletionStreamEvent::Start(&start))?;
-        }
-        if let Some(error) = stream_error {
-            return Err(error);
         }
         if let Err(error) = ensure_guided_finished(token_constraint.as_deref()) {
             if let Some(message) = error.incomplete_json_message() {
@@ -2920,6 +2935,87 @@ mod tests {
             fitting_streams(&MemoryGuard::disabled(), &rest, |bytes| *bytes),
             4
         );
+    }
+
+    #[test]
+    fn generation_checks_memory_after_success_error_and_disconnect() -> crate::CliResult<()> {
+        use crate::serve::http::test_chat;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let args =
+            ServeArgs::parse(["--model", "tiny=./tiny", "--backend", "cpu"].map(String::from))?;
+        let mut state = ServeState::new(&args);
+        let mut loaded =
+            super::json_tests::tiny_loaded_model_with_vocab(r#"{"{":0,"}":1,"<eos>":2}"#, "{");
+        // No prefix snapshot for this short prompt. Only the final check probes memory.
+        loaded.prefix_cache = BlockAwarePrefixCache::new(1024, 0);
+        state.models[0].loaded = Some(loaded);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&probes);
+        state.memory_guard = MemoryGuard::from_limits(
+            true,
+            saragossa::memory_guard::MemoryLimits {
+                static_cap: Some(1),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            Arc::new(move || {
+                count.fetch_add(1, Relaxed);
+                Some(2)
+            }),
+        );
+        let request = |stream, guided| {
+            let mut body = serde_json::json!({
+                "model":"tiny", "messages":[{"role":"user","content":"JSON"}],
+                "temperature":0, "max_tokens":1, "stream":stream
+            });
+            if guided {
+                body["response_format"] = serde_json::json!({"type":"json_object"});
+            }
+            body
+        };
+        for stream in [false, true] {
+            for guided in [false, true] {
+                let wire = test_chat(&mut state, &request(stream, guided));
+                assert_eq!(wire.matches("HTTP/1.1").count(), 1, "{wire}");
+                assert_eq!(wire.matches("\"error\":").count(), 1, "{wire}");
+                assert_eq!(wire.contains("insufficient memory"), !guided, "{wire}");
+                assert_eq!(
+                    wire.contains("structured JSON output incomplete"),
+                    guided,
+                    "{wire}"
+                );
+                if stream {
+                    assert!(wire.contains("text/event-stream") && !wire.contains("[DONE]"));
+                } else {
+                    let status = if guided { 400 } else { 503 };
+                    assert!(wire.starts_with(&format!("HTTP/1.1 {status} ")), "{wire}");
+                }
+                // A purge elsewhere in the process may cause an extra probe.
+                assert!(probes.swap(0, Relaxed) > 0);
+            }
+        }
+        let mut writes = 0;
+        let chat = serde_json::from_value(request(true, false))?;
+        let result = state.complete_streaming(chat, None, |event| {
+            assert_eq!(probes.load(Relaxed), 0);
+            if matches!(event, CompletionStreamEvent::Delta(_)) {
+                writes += 1;
+                return Err(ServeError::io(
+                    "writing SSE",
+                    std::io::ErrorKind::BrokenPipe.into(),
+                ));
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(ServeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(writes, 1);
+        assert!(probes.load(Relaxed) > 0);
+        assert_eq!(state.loaded_count(), 1);
+        Ok(())
     }
 
     #[test]

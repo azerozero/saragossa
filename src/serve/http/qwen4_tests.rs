@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::serve::args::ServeArgs;
 
-fn chat(state: &mut ServeState, body: &Value) -> String {
+pub(in crate::serve) fn chat(state: &mut ServeState, body: &Value) -> String {
     let body = body.to_string();
     let raw = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",

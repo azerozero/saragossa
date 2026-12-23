@@ -518,14 +518,17 @@ mod metal {
                 } else {
                     Ok(())
                 };
-            if reset.is_err() {
+            if let Err(error) = &reset {
                 self.generator = None;
+                if generated.is_err() || failure.is_some() {
+                    serve_log!("saragossa serve Qwen4 reset after failed generation: {error}");
+                }
             }
-            let output = generated?;
-            reset?;
             if let Some(error) = failure {
                 return Err(error);
             }
+            let output = generated?;
+            reset?;
             if !stream_started {
                 on_event(CompletionStreamEvent::Start(&StreamingCompletionStart {
                     model: request.model.clone(),
