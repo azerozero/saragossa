@@ -72,6 +72,13 @@ fn qwen4_default_kernels_and_controls() {
         ];
         let all_off = matches!(mode.as_str(), "A" | "E" | "exact");
         assert_eq!(actual, SWITCHES.map(|name| !all_off && mode != name));
+        // Defaults and F enable the same kernels but handle build failures differently.
+        if matches!(mode.as_str(), "default" | "F") {
+            let forced = (mode == "F").then_some(true);
+            assert_eq!(flags::qwen4_qsa_onepass_override(), forced);
+            assert_eq!(flags::qwen4_dn_pipelined_override(), forced);
+            assert_eq!(flags::qwen4_hc_boundary_override(), forced);
+        }
         return;
     }
     let arms = ["default", "F", "A", "E", "exact"];

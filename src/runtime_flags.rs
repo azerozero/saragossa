@@ -67,12 +67,17 @@ pub(crate) fn qwen4_dec_router_wide() -> bool {
 /// earlier combine/norm and down/injection switch.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_boundary() -> bool {
+    qwen4_hc_boundary_override().unwrap_or(true)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_boundary_override() -> Option<bool> {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_HC_BOUNDARY_TEST_OVERRIDE.with(Cell::get) {
-        return enabled;
+        return Some(enabled);
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_HC_BOUNDARY", true))
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_HC_BOUNDARY", &ENABLED)
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -227,6 +232,61 @@ pub(crate) fn with_dn_baseline<R>(baseline: bool, run: impl FnOnce() -> R) -> R 
 #[cfg(gpu_metal)]
 fn cached_flag(name: &str, cached: &OnceLock<Option<bool>>) -> Option<bool> {
     *cached.get_or_init(|| env_var(name).as_deref().and_then(env_flag_value))
+}
+
+/// Only an implicit default may decline a failed build. Keep dispatch and
+/// buffer validation outside this decision so their errors always propagate.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn build_default_kernel<T>(
+    switch: &str,
+    setting: Option<bool>,
+    warned: &std::sync::Once,
+    build: impl FnOnce() -> crate::Result<T>,
+) -> crate::Result<Option<T>> {
+    if setting == Some(false) {
+        return Ok(None);
+    }
+    match build() {
+        Err(crate::InferError::Metal(error)) if setting.is_none() => {
+            warned.call_once(|| {
+                stderrln!("saragossa: {error}. Falling back to {switch}=0");
+            });
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
+#[test]
+fn default_kernel_build_policy() -> crate::Result<()> {
+    let switch = "SARAGOSSA_QWEN4_HC_BOUNDARY";
+    let warned = std::sync::Once::new();
+    for setting in [None, Some(true)] {
+        let pipeline = build_default_kernel(switch, setting, &warned, || Ok(42))?;
+        assert_eq!(pipeline, Some(42));
+    }
+    let invalid = build_default_kernel(switch, None, &warned, || {
+        Err::<(), _>(crate::InferError::Config("invalid setting".into()))
+    });
+    assert!(matches!(invalid, Err(crate::InferError::Config(_))));
+
+    let mut attempts = 0;
+    let mut unavailable = |setting| {
+        build_default_kernel(switch, setting, &warned, || {
+            attempts += 1;
+            Err::<(), _>(crate::InferError::Metal("unsupported pipeline".into()))
+        })
+    };
+    assert!(unavailable(Some(false))?.is_none());
+    assert!(matches!(
+        unavailable(Some(true)),
+        Err(crate::InferError::Metal(message)) if message == "unsupported pipeline"
+    ));
+    assert!(!warned.is_completed());
+    assert!(unavailable(None)?.is_none());
+    assert!(warned.is_completed());
+    assert_eq!(attempts, 2);
+    Ok(())
 }
 
 #[cfg(gpu_metal)]

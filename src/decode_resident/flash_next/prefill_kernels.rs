@@ -2,7 +2,7 @@
 
 use metal::{ComputePipelineState, Device};
 
-use super::super::kernels::compile_kernels;
+use super::super::kernels::{compile_kernel, compile_kernels};
 use crate::{InferError, Result};
 
 /// FAST pipelines, separate from decode and verification.
@@ -42,22 +42,13 @@ impl FastPrefillKernels {
             qsa_onepass: if crate::runtime_flags::qwen4_qsa_onepass_enabled()
                 && supports_qsa_nax(device)
             {
-                let pipeline = compile_kernels(
-                    device,
-                    include_str!("qsa_onepass.metal"),
-                    &["flash_next_qsa_onepass_d256_gqa8"],
-                    true,
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                crate::runtime_flags::build_default_kernel(
+                    "SARAGOSSA_QWEN4_QSA_ONEPASS",
+                    crate::runtime_flags::qwen4_qsa_onepass_override(),
+                    &WARNED,
+                    || compile_qsa_onepass(device),
                 )?
-                .pop()
-                .ok_or_else(|| InferError::Metal("missing one-pass QSA pipeline".into()))?;
-                if pipeline.thread_execution_width() != 32
-                    || pipeline.max_total_threads_per_threadgroup() < 64
-                {
-                    return Err(InferError::Metal(
-                        "one-pass QSA requires two 32-lane SIMD groups".into(),
-                    ));
-                }
-                Some(pipeline)
             } else {
                 None
             },
@@ -79,6 +70,20 @@ impl FastPrefillKernels {
         }
         Ok(kernels)
     }
+}
+
+fn compile_qsa_onepass(device: &Device) -> Result<ComputePipelineState> {
+    let pso = compile_kernel(
+        device,
+        include_str!("qsa_onepass.metal"),
+        "flash_next_qsa_onepass_d256_gqa8",
+    )?;
+    if pso.thread_execution_width() != 32 || pso.max_total_threads_per_threadgroup() < 64 {
+        return Err(InferError::Metal(
+            "one-pass QSA requires two 32-lane SIMD groups".into(),
+        ));
+    }
+    Ok(pso)
 }
 
 /// The cooperative tensor lane layout requires Apple family 10. Metal 4

@@ -65,6 +65,10 @@ Mean KL from the MLX f32 target was 0.443 times the MLX bf16 baseline on
 the known panel and 0.509 times that baseline on the unseen panel. These
 are separate quality results for the full configuration.
 
+If Metal cannot build the HC boundary, one-pass QSA or pipelined DeltaNet
+kernel enabled by default, the engine warns once per switch and uses the
+same path as `=0`. With an explicit `=1`, the engine returns the build error.
+
 To restore the previous FAST defaults (control A), start a new process
 with these settings in an otherwise clean environment.
 

@@ -145,7 +145,7 @@ fn scan(
     let cb = ex.queue.new_command_buffer();
     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
     if pipelined {
-        ex.encode_dn_pipelined(guard.encoder(), inputs, &state, &y, rows, s)?;
+        assert!(ex.try_encode_dn_pipelined(guard.encoder(), inputs, &state, &y, rows, s)?);
     } else {
         let [v, q, k, b, d] = inputs;
         ex.encode_linear_attn_gated_delta_seq_captures_dk128(
