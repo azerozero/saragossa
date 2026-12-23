@@ -187,26 +187,64 @@ BK128 projections at 4k and 32k. Compare equal limits in both arms of
 `qwen4_moe_seg_ttft_abba`. Run `profile_qwen4_row_prefill` separately
 with stage profiling enabled to check the dispatch count and per-block time.
 
-Set `SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT` before creating the executor.
-This only affects the opt-in path. An unset or unrecognized value selects
-`base`. The chosen shader joins the executor's NA source and compile options.
-The first declined request of at least 1024 rows emits a diagnostic.
+Set `SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT` before creating the first
+executor. The process caches the schedule. An unset or unrecognized value
+selects `base`. The chosen shader joins the executor's NA source and compile
+options. The first declined request of at least 1024 rows emits a diagnostic.
 
-| Schedule | Change from the preceding row | Trade-off |
-|---|---|---|
-| `base` | Use the table above | Larger tiles amortize weight loads across more rows |
-| `single` | One BK64 weight bank for both projections, same row heights and grid order | 9 KiB per group, two barriers per K step |
-| `bm32` | Four simdgroups, each covering 16 × 32, at both projections | Fewer idle rows on short tiles, more weight loads |
-| `staged` | Share one bf16 input tile across 64 gate and 64 up columns, keep the `bm32` down kernel | Eight gate groups per row tile, 22.5 KiB per group |
+| Schedule | Projection tiles | Trade-off | Combine |
+|---|---|---|---|
+| `base` | Use the table above | Larger tiles amortize weight loads across more rows | Two passes |
+| `single` | One BK64 weight bank, same row heights and grid order as `base` | 9 KiB per group, two barriers per K step | Two passes |
+| `bm32` | Four simdgroups, each covering 16 × 32, at both projections | Fewer idle rows on short tiles, more weight loads | Routed sum and shared add in one pass |
+| `staged` | Share one bf16 input tile across 64 gate and 64 up columns, keep the BM32 down kernel | Eight gate groups per row tile, 22.5 KiB per group | Two passes |
 
-Run `qwen4_moe_seg_matches_grouped` for each schedule before measuring.
-The last 1153-row case reuses the executor after 8192 rows. The TTFT test
-warms both arms and reports the ratio of grouped to segmented median time.
-Set `SARAGOSSA_QWEN4_MOE_ABBA_CONFIRM=1` for 12 balanced blocks and
-24 samples per arm. The two-sided permutation test swaps whole blocks of
-paired timings and uses the mean difference. Three blocks only screen
-candidates. Check the first tokens and repeat the quality gate before
-enabling a schedule by default.
+#### BM32 shared combine
+
+BM32 computes the shared gate sigmoid once per token. The same dispatch
+adds the scaled shared output to the weighted sum of the eight routed
+experts. The sum is rounded to f32 before the add, preserving the previous
+store boundary under fast math. Skipping the shared expert still runs the
+routed sum alone.
+
+On 23 December 2026, Qwen4-35B-A3B oQ4e ran with FAST, cooperative MoE
+and a 2048-row cap in both arms. The table gives median time to first
+token (TTFT) for a warm engine with no prefix reuse. Speedup is grouped
+TTFT divided by fused BM32 TTFT.
+
+| Prompt tokens | Grouped (default) | Fused BM32 | Speedup | Earlier two-pass BM32 vs grouped | `p_block` for fused BM32 |
+|---|---|---|---|---|---|
+| 4096 | 1.570773 s | 1.483888 s | 1.0586× | 1.043× | 0.00049 |
+| 32768 | 13.546148 s | 12.914469 s | 1.0489× | 1.042× | 0.00049 |
+
+The earlier two-pass ratios came from separate runs. Both arms of the
+fused comparison produced the same first token at each length. Run
+`qwen4_moe_seg_ttft_abba` with profiling off. After warming both arms,
+the test alternates ABBA and BAAB. Set `SARAGOSSA_QWEN4_MOE_ABBA_CONFIRM=1`
+for 12 blocks and 24 samples per arm. The two-sided permutation test
+swaps whole blocks and uses the mean difference. The default three
+blocks are a sanity check only.
+
+All ten trial schedules passed the grouped oracle through 8192 rows.
+Changing grid order, specializing down alone or fusing only the combine
+preserved the previous BM32 bits. Specializing gate/up changed bits both
+alone and together with down and combine. The latter reached 1.050× at
+32k and was dropped. Only the shared combine was folded into BM32.
+
+With `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1` and
+`SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32`, run both synthetic tests
+with `metal,devtools` on an MPP-capable device.
+
+- `qwen4_moe_seg_matches_grouped` checks the grouped fallback at 1023 rows,
+  routing, tile boundaries and a 1153-row tail after 8192 rows. The compact
+  path must stay within 1% relative L2 error and 5% of the reference RMS
+  for the largest absolute error. Grouped prefill remains the default
+  pending a fresh KL check.
+- `qwen4_moe_seg_dump_bits` replays the original BM32 weighted sum and
+  sigmoid add on the same buffers and checks every output bit. Both tests
+  use zero and u8/gs128 shared weights. Optionally set
+  `SARAGOSSA_QWEN4_MOE_SEG_DUMP` to a new file to save the native f32
+  outputs in fixture order for comparison across revisions.
 
 Mode 2 also prints `moe_windows` for complete gate/up, down and shared
 encoder triples. Their intervals can overlap. Use `union` for the time
