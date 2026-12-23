@@ -199,8 +199,9 @@ per step. Bench memory peak: 76.2 GB.
 
 ### Opt-in hyper-connection fusion
 
-Set `SARAGOSSA_QWEN4_HC_DECODE_FUSION=1` before opening the session to
-test single-token trunk decode. The default is off. Row prefill, replay,
+To isolate the earlier fusion, set `SARAGOSSA_QWEN4_HC_DECODE_FUSION=1`
+and `SARAGOSSA_QWEN4_HC_BOUNDARY=0` before opening the session.
+The earlier fusion defaults off. Row prefill, replay,
 verification and the MTP head keep their existing dispatches.
 
 For streams of up to 4096 values, combine writes the residual and the
@@ -219,11 +220,12 @@ The profile charges each fused norm to the preceding combine.
 
 ### Two-dispatch HC boundaries
 
-Set `SARAGOSSA_QWEN4_HC_BOUNDARY=1` before opening the session. This
-independent opt-in takes precedence for resident single-token sites with
+The boundary path defaults on. Set `SARAGOSSA_QWEN4_HC_BOUNDARY=0`
+before opening the session to disable it. It takes precedence over the
+earlier fusion for resident single-token sites with
 four streams, (hidden, rank) of (2048, 256) or (2560, 320), u8 gs64
 projections and the align64 up kernel. Other sites follow the existing
-settings. Leave both HC switches off for the separate-dispatch oracle.
+settings. Set both HC switches to `0` for the separate-dispatch oracle.
 
 Each down group reconstructs one stream's residual and RMS reduction
 locally, then projects half the stream. One group per half writes the

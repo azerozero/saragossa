@@ -1083,6 +1083,7 @@ fn help_text() -> String {
     help.push_str(&format!(
         "\nSpeculation (run, one-shot{serve}): --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*; DFlash must load a drafter).
 Profiles (run, one-shot{serve}{greedy}): --profile NAME|FILE (--config alias), with exact, fast, low-mem and throughput presets.
+Qwen4 Flash-Next on Metal defaults to FAST prefill (2048 rows). Use --profile exact for reference arithmetic or `saragossa config print` to inspect kernel settings.
 Default max generated tokens (run, one-shot{serve}): 512.
 Default backend: metal when available, cpu otherwise.
 `pull` downloads without loading and prints the local snapshot path and total size. `run` accepts an existing local path or a Hugging Face org/repo id and downloads missing artifacts. With --prompt TEXT (or --prompt - for stdin), it writes only generated text to stdout; errors go to stderr with non-zero exit status. Without --prompt it opens a chat REPL. For `run` and `pull`, paths starting with ./, ../, / or ~ must exist. ~/ expands HOME. `list` shows the local HF snapshots containing config.json."

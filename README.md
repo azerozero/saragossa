@@ -146,6 +146,13 @@ The MLX affine loader accepts **2, 3, 4, 5, 6 and 8 bits**. Kernel support
 depends on the layer and group size. See [quantization and memory](docs/performance.md#quantization-formats)
 and [micro-scaled formats](docs/quantization/micro-scales.md).
 
+Qwen4 Flash-Next on Metal defaults to FAST prefill in chunks of up to 2048
+rows. Eligible layers use one-pass QSA, pipelined DeltaNet and compact BM32
+MoE. Decode uses indexed attention, shared u8 fusion and two-dispatch
+hyper-connections where supported. Prefill can change generated tokens.
+See [Flash-Next controls](docs/acceleration-defaults.md#flash-next-controls)
+to restore the previous defaults or use `--profile exact` for reference arithmetic.
+
 Choose `--profile exact`, `fast`, `low-mem`, `throughput` or a TOML file.
 See [configuration](docs/design/configuration.md) for DFlash, GPU sharing
 and `--power quiet|auto|guarded`, and [acceleration defaults](docs/acceleration-defaults.md)

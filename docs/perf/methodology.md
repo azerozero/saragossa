@@ -111,7 +111,9 @@ done
 ```
 
 Confirm with `--blocks 12`, a new directory and the preregistered margin.
-Measure each ablation directly by removing one lever from the full stack.
+Measure each ablation by explicitly setting one switch to `0` in the
+control. Omitting a switch inherits the [Flash-Next defaults](../acceleration-defaults.md#flash-next-controls).
+The example varies only prefill. Both arms inherit the same decode settings.
 For example, compare scan against scan plus prework with the two
 `prefill_ttft` probes. Give both arms the same keys. Shortcuts that silently
 change MTP depth, precision or cache state invalidate the comparison.
@@ -135,6 +137,8 @@ kernel actually ran. Reject a fallback, unexpected partition or reused prefix.
 | `qsa_rows::tests::qwen4_qsa_onepass_ttft_abba` | One session, warm BA, depth-one MTP to first callback, 2048 rows | `SARAGOSSA_QWEN4_QSA_ONEPASS` |
 
 For the last three probes, set the tested switch to 0 in A and 1 in B.
+For a prework-only comparison, explicitly set the pipelined scan to 0
+in both arms because the in-process DeltaNet baseline suppresses both paths.
 They use thread-local overrides on a session opened with the candidate
 pipelines. Only the listed switches may differ. The standalone probes retain
 their historical sample counts. Use xtask for randomized, admitted blocks.

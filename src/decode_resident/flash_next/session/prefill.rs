@@ -52,7 +52,8 @@ macro_rules! row_stage {
 
 /// Chunk size outside FAST. `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
 /// token by token).
-// NOTE: The row encode runs in a row-exact matmul scope, where the exact NA
+// NOTE: With FAST and cooperative MoE off, the row encode runs in a
+// row-exact matmul scope, where the exact NA
 // GEMM (b) is the default from 32 rows. With dense Steel off
 // (`SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0`), turning the NA off
 // (`SARAGOSSA_RUST_NA_EXACT=off`) or using fewer than 32 rows per chunk makes

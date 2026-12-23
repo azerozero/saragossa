@@ -26,8 +26,8 @@ is given. Without a profile the engine uses the kernel defaults below.
 
 | Profile | Explicit policy |
 |---|---|
-| `exact` | Qwen4 FAST, grouped MoE and dense QSA Steel off; exact-weight NA GEMM off too, since its accumulation differs from replay. Disables automatic model kernel presets and uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
-| `fast` | Enables Qwen4 FAST, grouped MoE, dense QSA Steel, dense bf16 GEMM and b/a GEMMs. Single-product X1 stays automatic. These paths can change bits and are judged using KL. |
+| `exact` | Disables the six Flash-Next optimizations below, FAST, cooperative MoE, dense QSA Steel and exact-weight NA GEMM. Disables automatic model kernel presets and uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
+| `fast` | Enables Qwen4 FAST, cooperative MoE, dense QSA Steel, dense bf16 GEMM and b/a GEMMs. Single-product X1 and shared u8 fusion stay model-specific. These paths can change bits and are judged using KL. |
 | `low-mem` | Smaller server connection/queue/model/cache budgets and 4 GiB memory headroom. |
 | `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
 
@@ -55,6 +55,34 @@ The default generation budget is 512 tokens for `run`, the root one-shot
 command and serve requests. An explicit token count still wins; the server's
 separate maximum-token cap remains unchanged.
 
+### Flash-Next controls
+
+With no profile or overrides, Flash-Next uses the six paths below where
+supported. Prefill can change logits and greedy continuations. The campaign
+enabled all six switches explicitly on revision `197fe3b4` and passed two
+32-prompt checks on Qwen4-35B-A3B oQ4e-MTP.
+Mean KL from the MLX f32 target was 0.443 times the MLX bf16 baseline on
+the known panel and 0.509 times that baseline on the unseen panel. These
+are separate quality results for the full configuration.
+
+To restore the previous FAST defaults (control A), start a new process
+with these settings in an otherwise clean environment.
+
+```sh
+export SARAGOSSA_QWEN4_QSA_ONEPASS=0
+export SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0
+export SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0
+export SARAGOSSA_QWEN4_QSA_INDEXED_AR=0
+export SARAGOSSA_RUST_MOE_SHARED_U8=0
+export SARAGOSSA_QWEN4_HC_BOUNDARY=0
+```
+
+For the 1024-row campaign control E, keep those six switches off and add
+`SARAGOSSA_QWEN4_PREFILL_FAST=0` and `SARAGOSSA_QWEN4_PREFILL_ROWS=1024`.
+Both controls leave DeltaNet prework, HC decode fusion and suffix drafting
+off and fused shared gate/up on. The `exact` preset additionally disables
+dense Steel and NA GEMM. Use it for replay comparisons.
+
 ## Kernel defaults
 
 | Acceleration | Default | Kill switch / opt-in flag | Model families | Validation |
@@ -77,22 +105,24 @@ separate maximum-token cap remains unchanged.
 | Server block prefix cache | On per engine, including with multiple engines. Flint requires resident prefill extension. | `SARAGOSSA_SERVE_PREFIX_CACHE=0` | Generic decoder under `serve` | [SSD persistence](serve-prefix-ssd.md) |
 | Flash-Next resident prefix cache | Off. Reuse requires both an opt-in and a named session (`X-Saragossa-Session` or `user`). | `--qwen4-prefix-cache` or request `prefix_cache: true` unless disabled by the server | Qwen4 under `serve`, one engine | [Eligibility and budgets](design/configuration.md#flash-next-resident-prefix-cache) |
 | MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal_flags.rs` |
-| Fused u8 shared expert (gate, up and SwiGLU) | Off | Set `SARAGOSSA_RUST_MOE_SHARED_U8=1` before executor creation. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
+| Fused u8 shared expert (gate, up and SwiGLU) | On for Flash-Next only | `SARAGOSSA_RUST_MOE_SHARED_U8=0` disables fusion. An explicit `1` opts in all eligible executors. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
 | Flash-Next decode kernels | Parallel top-8 selection over 256 experts, fused routed/shared outputs without a residual, and the wide f32 router are on for eligible shapes. | Set `SARAGOSSA_QWEN4_DEC_TOPK_PAR`, `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` or `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE` to `0` to disable each kernel. | Qwen4 | [Runtime flags](../src/runtime_flags.rs) |
 | Reduced draft vocabulary | Off. The full head remains the fallback. | `SARAGOSSA_QWEN4_DRAFT_VOCAB=32k` or `64k` | Qwen4 resident u6 proposal heads | [Eligibility and measurements](perf/flashnext-draft-vocab.md) |
 | Qwen4 row prefill | On. Chunks start at 2048 rows with FAST (default) or 1024 without it and can halve down to 16 under memory pressure. | `SARAGOSSA_QWEN4_PREFILL_ROWS=N` (`0` or `1` for token-by-token replay). See [profiles](#profiles) for reference arithmetic. | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
-| [DeltaNet pipelined scan](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1` | Qwen4 FAST prefill, f32 state, no captures, sequence scan enabled, at least two rows | 1.097× TTFT speedup at 4k, 1.063× at 32k. Eight-lane reductions and fused updates can change bits. |
+| [DeltaNet pipelined scan](perf/flashnext-deltanet-prefill.md) | On under FAST | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0` | Qwen4 FAST prefill, f32 state, no captures, sequence scan enabled, at least two rows | Eight-lane reductions and fused updates can change bits. |
 | [DeltaNet vector prework](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=1` | Qwen4 FAST prefill, f32 state, no captures, at least three aligned rows | Neutral alone (0.998× at 4k, 1.017× at 32k). Fuses the history update into convolution and changes the normalization reduction order. |
 | HC Down 4x4 output rows in the Qwen4 row prefill (bit-identical) | On | `SARAGOSSA_QWEN4_HC_DOWN_OB=0` disables and restores rows8 | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md#hc-down-with-four-output-rows-per-simdgroup) |
-| Grouped bf16 MoE in the Qwen4 row prefill (not exact, fails K2 closeness) | Follows FAST when grouped kernels are available | `SARAGOSSA_QWEN4_PREFILL_COOP=0\|1` overrides FAST (1.41x prefill at 4k, 1.50x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
-| [Compact BM32 MoE with fused shared combine](perf/flashnext-row-prefill-na-exact.md#bm32-shared-combine) | Off, grouped MoE remains the FAST default | `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1` and `SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32` | Qwen4 FAST cooperative prefill, u4/gs64, at least 1024 rows | 1.0586× TTFT speedup at 4k and 1.0489× at 32k vs grouped (12 blocks, `p_block=0.00049`). Bit-identical to two-pass BM32. |
-| Steel f32 attention for the dense QSA rows in the Qwen4 row prefill (not exact, passed K2 v2 tier-1 against the shipped default) | On | `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables (1.044x prefill at 4k, 1.005x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
+| Cooperative bf16 MoE | Follows FAST. Grouped kernels handle chunks that cannot use compact routing. | `SARAGOSSA_QWEN4_PREFILL_COOP=0` disables both cooperative paths. | Qwen4 Flash-Next | [Grouped MoE and K2](perf/flashnext-row-prefill-na-exact.md) |
+| [Compact BM32 MoE with fused shared combine](perf/flashnext-row-prefill-na-exact.md#bm32-shared-combine) | On under FAST, `SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32` | `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0` restores grouped MoE. | Qwen4 FAST cooperative prefill, 35B u4/gs64 expert shape, at least 1024 rows | The fused combine preserves two-pass BM32 bits. Compact routing can differ from grouped MoE. |
+| Steel f32 attention for the dense QSA rows in the Qwen4 row prefill (passed K2 v2 tier-1 against the default at the time) | On | `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables (1.044x prefill at 4k, 1.005x at 32k) | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Routed MoE gather in expert order (bit-identical) | On from 256 rows (prefill chunks) | `SARAGOSSA_RUST_MOE_SLOT_ORDER=0` | MoE row verify path (Qwen4 row prefill) | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Routed MoE gather with two slots per threadgroup (bit-identical) | On within the expert-ordered gather (from 256 rows) | `SARAGOSSA_RUST_MOE_GATHER_SLOTS=1` | MoE row verify path (Qwen4 row prefill) | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Batched QSA rows | On | `SARAGOSSA_QWEN4_QSA_ROWS=0` | Qwen4 Flash-Next | [flashnext-qsa-sparse](perf/flashnext-qsa-sparse.md) |
-| Indexed QSA pass 1 for AR decode | Off | `SARAGOSSA_QWEN4_QSA_INDEXED_AR=1` reads selected blocks and the tail directly from f32 KV. Sparse AR keeps the gather unless d256 GQA uses two-pass SDPA at the selected length. Prefill and verification are unchanged. | Qwen4 Flash-Next | [Synthetic bitwise oracle](../src/decode_resident/flash_next/tests/qsa_indexed_ar.rs) |
+| One-pass sparse QSA | On under FAST | `SARAGOSSA_QWEN4_QSA_ONEPASS=0` restores indexed split-K. | Flash-Next sparse prefill on Apple GPU family 10, 16 query heads, 2 KV heads, d256 | [Selection and bf16 arithmetic](perf/flashnext-qsa-sparse.md#sparse-prefill) |
+| Indexed QSA pass 1 for AR decode | On for sparse d256 GQA with two-pass SDPA | `SARAGOSSA_QWEN4_QSA_INDEXED_AR=0` restores the gather. | Qwen4 Flash-Next, resident AR only | [Synthetic bitwise oracle](../src/decode_resident/flash_next/tests/qsa_indexed_ar.rs) |
+| Two-dispatch HC boundaries | On for eligible u8/gs64 projections | `SARAGOSSA_QWEN4_HC_BOUNDARY=0` disables this path. The earlier `SARAGOSSA_QWEN4_HC_DECODE_FUSION` stays off by default. | Qwen4 Flash-Next, resident single-token trunk | [Eligibility and rollback](perf/flashnext-resident.md#two-dispatch-hc-boundaries) |
 | QSA index scores, 4×4 SIMD tiles (bit-identical) | On for two or more sparse d128 prefill queries, including exact mode | `SARAGOSSA_QWEN4_QSA_BATCH=0` restores row scores | Qwen4 Flash-Next prefill only | [Selection oracle](../src/decode_resident/flash_next/tests/qsa_scores.rs) |
 | Exact NA GEMM, variant `b` | On inside the Qwen4 row prefill only, from 32 rows (since #451); off elsewhere | `SARAGOSSA_RUST_NA_EXACT=off` turns it off; `=b\|a\|c` forces a variant everywhere | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Yield on keyboard or mouse input | Off. Once enabled, the share varies from 10% to 50% by default, capped by the configured share. | `--auto-yield`. Add `--set serve.auto_yield_dynamic=false` to hold `serve.auto_yield_share` (default 25%) while yielding. | `serve` on macOS | [GPU sharing](design/configuration.md#gpu-sharing) |
@@ -105,7 +135,7 @@ The [ABBA measurements](perf/flashnext-deltanet-prefill.md#measurements)
 on Qwen4-35B-A3B oQ4e used FAST with 2048 rows per chunk. The scan alone
 gave the best TTFT at both lengths and reduced profiled DeltaNet time
 from 0.114 to 0.076 ms/token. Enabling both options gave 1.057× at 4k
-and 1.046× at 32k. Both remain off by default.
+and 1.046× at 32k. FAST enables only the scan by default.
 
 The scan oracle measured relative L2 errors of at most 2e-7 for Y and
 1.6e-7 for state over 2–25, 127 and 2048 rows. Prework preserved history

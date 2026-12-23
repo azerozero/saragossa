@@ -272,20 +272,39 @@ are chosen at load time: changing them requires at minimum draining,
 invalidating the caches and reloading the model. A profile never resets
 an already read `OnceLock` and never reinterprets a cache under another layout.
 
-Qwen4 FAST uses grouped MoE by default. To try compact routing, set
-`SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1` before starting the process. Set
-`SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32` to fuse the shared expert
-into the routed sum. The selector alone leaves compact routing off.
-It accepts `base` (the fallback), `single`, `bm32` and `staged`.
-Compact routing requires FAST and cooperative MoE, at least 1024 rows
-and the Qwen4 35B u4/gs64 expert shape. Exact mode, verification and
-decode keep their existing paths.
+### Flash-Next kernel defaults
+
+`saragossa config print` shows the following `[acceleration]` settings
+and their origins. Set a boolean to `false` in TOML or use the corresponding
+[environment switch](../acceleration-defaults.md#flash-next-controls) at
+`0` before startup. The engine still checks hardware, shapes, quantization
+and batch size at dispatch.
+
+| Key | Default policy |
+| --- | --- |
+| `qwen4_qsa_onepass` | One-pass bf16 attention for eligible sparse FAST prefill |
+| `qwen4_prefill_dn_pipelined` | Pipelined DeltaNet scan in FAST prefill without captures |
+| `qwen4_prefill_moe_seg` | Compact routing in eligible FAST cooperative prefill |
+| `qwen4_prefill_moe_seg_variant` | `"bm32"` with fused shared combine |
+| `qwen4_qsa_indexed_ar` | Indexed sparse attention during eligible AR steps |
+| `moe_shared_u8` | Fused shared projections for Flash-Next only. An explicit setting applies to all executors. |
+| `qwen4_hc_boundary` | Two dispatches per eligible resident single-token hyper-connection site |
+
+Compact routing requires at least 1024 rows and the Qwen4 35B u4/gs64
+expert shape. Shorter or unsupported chunks retain the grouped path when
+available. Set `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0` for grouped MoE.
+`SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT` also accepts `base`, `single`
+and `staged`. An unrecognized environment value retains the legacy `base`
+fallback. Profiles reject unknown schedules. The selector cannot override
+a disabled parent switch.
 
 With 2048 rows per chunk, [12 balanced blocks](../perf/flashnext-row-prefill-na-exact.md#bm32-shared-combine)
 measured a median TTFT speedup over grouped MoE of 1.0586× at 4k and
 1.0489× at 32k (`p_block=0.00049` at each length). The fused combine
 preserved the bits of the earlier two-pass BM32 implementation, which
 measured 1.043× and 1.042× in separate runs.
+
+### Flash-Next verification
 
 `SARAGOSSA_QWEN4_VERIFY_BATCHED` defaults to `1`, read once through
 `runtime_flags`. Flash-Next / Qwen4 speculative verification uses the shared
