@@ -149,6 +149,40 @@ fn print_tracks_qwen4_fast_default_presets_and_overrides() -> std::io::Result<()
 }
 
 #[test]
+fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
+    let output = run(&["print"]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    let follows_fast = "same as acceleration.qwen4_prefill_fast  # default";
+    for key in [
+        "qwen4_qsa_onepass",
+        "qwen4_prefill_dn_pipelined",
+        "qwen4_prefill_moe_seg",
+    ] {
+        let line = format!("acceleration.{key} = {follows_fast}");
+        assert!(text.contains(&line), "{text}");
+    }
+    for line in [
+        "acceleration.qwen4_prefill_moe_seg_variant = bm32  # default",
+        "acceleration.qwen4_qsa_indexed_ar = true  # default",
+        "acceleration.moe_shared_u8 = true for Flash-Next, false elsewhere  # default",
+        "acceleration.qwen4_hc_boundary = true  # default",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    let output = command()
+        .args(["print", "--profile", "fast"])
+        .env("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT", "base")
+        .env("SARAGOSSA_RUST_MOE_SHARED_U8", "0")
+        .output()?;
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("acceleration.qwen4_prefill_moe_seg_variant = base  # env"));
+    assert!(text.contains("acceleration.moe_shared_u8 = false  # env"));
+    Ok(())
+}
+
+#[test]
 fn check_and_print() {
     let dir = std::env::temp_dir().join(format!("saragossa-config-cli-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("directory");

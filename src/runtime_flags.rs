@@ -267,7 +267,6 @@ pub(crate) fn qwen4_moe_seg_override() -> Option<bool> {
 }
 
 /// One schedule per executor. The parent switch still controls eligibility.
-#[cfg(any(test, gpu_metal))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MoeSegVariant {
     Base,
@@ -277,15 +276,32 @@ pub(crate) enum MoeSegVariant {
     Staged,
 }
 
-#[cfg(any(test, gpu_metal))]
+impl MoeSegVariant {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "base" => Some(Self::Base),
+            "single" => Some(Self::Single),
+            "bm32" => Some(Self::Bm32),
+            "staged" => Some(Self::Staged),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Single => "single",
+            Self::Bm32 => "bm32",
+            Self::Staged => "staged",
+        }
+    }
+}
+
 fn qwen4_moe_seg_variant_value(value: Option<&str>) -> MoeSegVariant {
     match value {
         None => MoeSegVariant::default(),
-        Some("single") => MoeSegVariant::Single,
-        Some("bm32") => MoeSegVariant::Bm32,
-        Some("staged") => MoeSegVariant::Staged,
         // Keep the original fallback for explicit, unrecognized schedules.
-        Some(_) => MoeSegVariant::Base,
+        Some(value) => MoeSegVariant::parse(value).unwrap_or(MoeSegVariant::Base),
     }
 }
 
