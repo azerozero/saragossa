@@ -147,6 +147,7 @@ jobs:
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_declines_before_writing
             metal_backend::tests::rows_exact_dense_tail
             metal_backend::tests::rows_exact_argmax_ties
+            metal_backend::tests::argmax_f32_matches_cpu_at_block_boundaries
             metal_backend::tests::rows_exact_full_attn_qkv_prologue
             metal_backend::tests::rows_exact_qmv_contract_cpu_oracle
             metal_backend::tests::rows_exact_rms_prologue_u8

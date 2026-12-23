@@ -822,6 +822,16 @@ mod tests {
     }
 
     #[test]
+    fn argmax_ignores_nan_and_masked_logits() -> Result<()> {
+        let mask = f32::NEG_INFINITY;
+        assert_eq!(argmax(&[mask, f32::MIN])?, 1);
+        assert_eq!(argmax(&[f32::NAN, -0.0, 0.0, f32::NAN])?, 1);
+        assert_eq!(argmax(&[mask, f32::NAN, f32::INFINITY, f32::INFINITY])?, 2);
+        assert_eq!(argmax(&[f32::NAN, mask])?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn argmax_rejects_empty_logits() {
         let err = argmax(&[]).expect_err("invariant: empty logits rejected");
         assert!(matches!(err, InferError::Dimension(_)));
