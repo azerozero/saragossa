@@ -116,10 +116,8 @@ impl ModelMetrics {
 impl Status {
     pub(super) fn configure_launch(&self, args: &ServeArgs) {
         // These modalities load lazily and their configuration is not hot-reloaded.
-        self.non_chat_configured.store(
-            args.stt_model.is_some() || args.tts_model.is_some() || args.embed_model.is_some(),
-            Ordering::Relaxed,
-        );
+        self.non_chat_configured
+            .store(args.has_non_chat_model(), Ordering::Relaxed);
         self.configure(&args.models, args.preload, args.engines);
     }
 

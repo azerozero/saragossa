@@ -183,15 +183,12 @@ SARAGOSSA_DECISION_CLEF_MODEL=DOSSIER cargo test --release --all-features \
 
 ## Server
 
-For non-interactive startup, register a chat model alongside the decision
-models. With only `--decide-model` or `--systemone-model`, the server still
-opens the model picker on a terminal and fails without one. Replace the
-two local directories below with your checkpoints. Omit either decision
-option if you only need one endpoint.
+Either decision option starts the server without a chat model or a terminal.
+Replace the directories below with your checkpoints. Omit either option
+if you only need one endpoint.
 
 ```sh
-saragossa serve --model chat=mlx-community/Qwen3-4B-4bit \
-  --decide-model ./models/thx-02 --systemone-model ./models/clef-flash
+saragossa serve --decide-model ./models/thx-02 --systemone-model ./models/clef-flash
 ```
 
 - `--decide-model` exposes `POST /v1/decide`. Send a `Decider.decide` body

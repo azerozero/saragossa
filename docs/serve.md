@@ -29,7 +29,7 @@ Check the [model matrix](../README.md#model-support) for family-specific limits.
 | `GET /v1/realtime` | Voice loop over WebSocket, OpenAI Realtime GA subset: `audio/pcm` in (16/24 kHz) and out (24 kHz), `server_vad`, barge-in (needs `--model`, `--stt-model`, `--tts-model` and the `ws`, `stt`, `tts` features) |
 
 `/ready` and `/v1/status` stay available during inference. Readiness requires
-a chat alias or a configured STT, TTS or embedding model. All chat models
+at least one configured model, including non-chat models. All chat models
 requested with `--preload` must be loaded. Lazy aliases count as ready before
 the first request.
 
