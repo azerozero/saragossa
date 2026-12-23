@@ -72,7 +72,7 @@ pub(crate) fn qwen4_hc_boundary() -> bool {
         return enabled;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_HC_BOUNDARY", false))
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_HC_BOUNDARY", true))
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -364,15 +364,17 @@ pub(crate) fn qwen4_qsa_indexed_ar() -> bool {
 
 #[cfg(any(test, gpu_metal))]
 fn qwen4_qsa_indexed_ar_value(value: Option<&str>) -> bool {
-    value.and_then(env_flag_value).unwrap_or(false)
+    value.and_then(env_flag_value).unwrap_or(true)
 }
 
 #[test]
-fn qwen4_qsa_indexed_ar_requires_opt_in() {
-    for value in [None, Some(""), Some("0"), Some("off"), Some("invalid")] {
+fn qwen4_qsa_indexed_ar_defaults_on() {
+    for value in [None, Some(""), Some("invalid"), Some("1")] {
+        assert!(qwen4_qsa_indexed_ar_value(value));
+    }
+    for value in [Some("0"), Some("false"), Some("off")] {
         assert!(!qwen4_qsa_indexed_ar_value(value));
     }
-    assert!(qwen4_qsa_indexed_ar_value(Some("1")));
 }
 
 #[cfg(all(test, gpu_metal))]

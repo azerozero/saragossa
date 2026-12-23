@@ -52,7 +52,9 @@ impl MetalExecutor {
         let Some(pipelines) = &self.shared_u8 else {
             return Ok(false);
         };
-        if !moe_shared_u8_enabled() || !fused_shared_gate_up_enabled() {
+        // The executor resolved its default at creation. An explicit veto
+        // still wins when replaying the same resident state in tests.
+        if moe_shared_u8_override() == Some(false) || !fused_shared_gate_up_enabled() {
             return Ok(false);
         }
         let (Some(gate), Some(up)) = (

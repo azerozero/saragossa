@@ -3,9 +3,9 @@
 //! Up to `budget + compress − 1 = 2051` visible tokens, the indexer keeps
 //! all complete blocks plus the tail: the selection is dense causal attention
 //! over the KV. Beyond that (sparse regime), the indexer scores the complete blocks,
-//! keeps the best `budget / compress` (top-512, exact radix) and gathers them
-//! into a compact KV (≤ 2051 rows, 8 MB). With indexed AR enabled, split-K
-//! pass 1 reads those rows in place in the same order, followed by the tail.
+//! and keeps the best `budget / compress` (top-512, exact radix). Eligible AR
+//! steps read those rows in place in split-K pass 1, followed by the tail.
+//! `SARAGOSSA_QWEN4_QSA_INDEXED_AR=0` restores the compact gather (≤ 2051 rows).
 //!
 //! The indexer's pooled-key cache is fed from the dense regime on: a
 //! block is pooled at the token that completes it, before that token's scores.

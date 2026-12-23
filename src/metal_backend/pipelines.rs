@@ -180,17 +180,18 @@ fn warn_na_once(message: &str) {
 /// Keep the profile's existing kernels available even if the optional library fails.
 fn optional_shared_u8<T>(
     profile: crate::KernelProfile,
+    flash_next: bool,
     fused_gate_up: bool,
     compile: impl FnOnce() -> Result<T>,
 ) -> Option<T> {
-    if !flags::moe_shared_u8_enabled() {
+    if !flags::moe_shared_u8_enabled(flash_next) {
         return None;
     }
     if !fused_gate_up {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             stderrln!(
-                "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8=1 ignored because \
+                "saragossa: shared u8 fusion disabled because \
                  SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0"
             );
         });
@@ -475,6 +476,7 @@ impl MetalExecutor {
         let qwen4_dec_combine_f32 = pipeline(&library, &device, "qwen4_dec_combine_f32")?;
         let shared_u8 = optional_shared_u8(
             kernel_profile,
+            flash_next,
             flags::fused_shared_gate_up_enabled(),
             || moe_shared::shared_u8::pipelines(&device),
         );
@@ -1358,16 +1360,16 @@ mod compile_options_tests {
             Err::<(), _>(crate::InferError::Metal("shared u8 test failure".into()))
         };
         with_moe_shared_u8(false, || {
-            assert!(optional_shared_u8(standard, true, &mut fail).is_none());
+            assert!(optional_shared_u8(standard, true, true, &mut fail).is_none());
         });
         with_moe_shared_u8(true, || {
-            for _ in 0..2 {
-                assert!(optional_shared_u8(standard, false, &mut fail).is_none());
+            for flash_next in [false, true] {
+                assert!(optional_shared_u8(standard, flash_next, false, &mut fail).is_none());
+                assert!(optional_shared_u8(alternate, flash_next, true, &mut fail).is_none());
             }
-            assert!(optional_shared_u8(alternate, true, &mut fail).is_none());
-            assert!(optional_shared_u8(alternate, true, &mut fail).is_none());
-            assert!(optional_shared_u8(standard, true, &mut fail).is_none());
-            assert_eq!(optional_shared_u8(standard, true, || Ok(42)), Some(42));
+            assert!(optional_shared_u8(standard, true, true, &mut fail).is_none());
+            let compiled = optional_shared_u8(standard, false, true, || Ok(42));
+            assert_eq!(compiled, Some(42));
         });
         assert_eq!(attempts, 1);
     }
