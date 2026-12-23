@@ -199,6 +199,8 @@ options. The first declined request of at least 1024 rows emits a diagnostic.
 | `bm32` | Four simdgroups, each covering 16 × 32, at both projections | Fewer idle rows on short tiles, more weight loads | Routed sum and shared add in one pass |
 | `staged` | Share one bf16 input tile across 64 gate and 64 up columns, keep the BM32 down kernel | Eight gate groups per row tile, 22.5 KiB per group | Two passes |
 
+Run `qwen4_moe_seg_matches_grouped` for each schedule before measuring.
+
 #### BM32 shared combine
 
 BM32 computes the shared gate sigmoid once per token. The same dispatch

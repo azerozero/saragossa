@@ -4,6 +4,7 @@ use crate::linear_attention::tests::DeterministicF32;
 use crate::runtime_flags::{
     qwen4_moe_seg_variant, with_qwen4_moe_seg, with_qwen4_prefill_fast, MoeSegVariant,
 };
+use crate::test_support::metal_executor;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -443,7 +444,7 @@ fn qwen4_moe_seg_dump_bits() -> TestResult {
             with_qwen4_moe_seg(true, || check_two_pass_bits(ex, weights, rows, &actual))?;
         }
         // Keep the original dump layout for comparisons across revisions.
-        // The bitwise check above also runs without an output file in CI.
+        // The bitwise check needs MPP even when no dump file is requested.
         if let Some(file) = &mut dump {
             file.write_all(bytemuck::cast_slice(&actual))?;
         }
@@ -460,7 +461,7 @@ fn qwen4_moe_seg_dump_bits() -> TestResult {
 fn run_fixtures(
     mut run_case: impl FnMut(&MetalExecutor, &MetalMoeSharedWeights, &BufferRef, usize) -> TestResult,
 ) -> TestResult {
-    let Some(ex) = with_qwen4_prefill_fast(true, || with_qwen4_moe_seg(true, test_executor))?
+    let Some(ex) = with_qwen4_prefill_fast(true, || with_qwen4_moe_seg(true, metal_executor))?
     else {
         assert!(
             !crate::runtime_flags::qwen4_prefill_moe_seg(),
@@ -469,12 +470,12 @@ fn run_fixtures(
         return Ok(());
     };
     if !ex.na_library_available_for_test() {
-        // The workflow also runs on macOS 15. An explicit local request must
-        // fail if even the baseline MPP library could not be compiled.
+        // Only an explicit segmented MoE request requires MPP.
         assert!(
             !crate::runtime_flags::qwen4_prefill_moe_seg(),
             "MPP required"
         );
+        eprintln!("skipped: no MPP");
         return Ok(());
     }
     let zero = weights(&ex)?;
