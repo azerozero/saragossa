@@ -922,7 +922,9 @@ pub(super) fn generation_error_event(error: &ServeError) -> Option<serde_json::V
         ServeError::IncompleteJson(_) | ServeError::Batch(_) | ServeError::Io { .. } => None,
         ServeError::Inference(saragossa::InferError::ThermalPaused) => thermal_pause_error(error),
         _ => Some(serde_json::json!({
-            "message": error.to_string(), "type": "server_error", "status": error_status(error)
+            "message": error.to_string(),
+            "type": if error_status(error) < 500 { "invalid_request_error" } else { "server_error" },
+            "status": error_status(error)
         })),
     }
 }

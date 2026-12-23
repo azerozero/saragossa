@@ -836,10 +836,14 @@ impl ServeState {
                     false
                 }
             }
-        })?;
+        });
         if let Some(error) = failure {
+            if let Err(second) = &out {
+                serve_log!("saragossa serve Olala generation also failed after the client failure: {second}");
+            }
             return Err(error);
         }
+        let out = out?;
         if !start_sent {
             on_event(CompletionStreamEvent::Start(&start(&model)))?;
         }

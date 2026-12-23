@@ -525,6 +525,9 @@ mod metal {
                 }
             }
             if let Some(error) = failure {
+                if let Err(second) = &generated {
+                    serve_log!("saragossa serve Qwen4 generation also failed after the client failure: {second}");
+                }
                 return Err(error);
             }
             let output = generated?;
