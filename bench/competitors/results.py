@@ -1,15 +1,17 @@
 """Shared reader for the results journal, recoverable after an interruption."""
 
 import json
+import os
 import pathlib
+import tempfile
 import warnings
 
 
-def read_results(path, *, repair_tail=False):
+def read_results(path, *, repair_tail=False, allow_truncated=True):
     """Ignore a single invalid final line without a line ending, with a warning.
 
     Any invalid line that is terminated or followed by another line stays fatal.
-    Resume removes the fragment before appending; analysis modifies nothing.
+    Resume archives the fragment before truncating. Imports require intact rows.
     A valid last line without LF gets an LF before resume.
     """
     path = pathlib.Path(path)
@@ -19,7 +21,7 @@ def read_results(path, *, repair_tail=False):
         try:
             row = json.loads(raw)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            if index != len(raw_lines) - 1 or raw.endswith((b"\n", b"\r")):
+            if not allow_truncated or index != len(raw_lines) - 1 or raw.endswith((b"\n", b"\r")):
                 raise ValueError(f"{path.name}: invalid JSON on line {index + 1}") from None
             warnings.warn(f"{path.name}: truncated last JSON line ignored "
                           f"(line {index + 1})", RuntimeWarning, stacklevel=2)
@@ -29,19 +31,22 @@ def read_results(path, *, repair_tail=False):
             raise ValueError(f"{path.name}: JSON object expected on line {index + 1}")
         rows.append(row)
         valid_bytes += len(raw)
-    if repair_tail and raw_lines:
+    if repair_tail and raw_lines and not raw_lines[-1].endswith(b"\n"):
         with path.open("r+b") as out:
             if truncated:
+                with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".partial-",
+                                                 delete=False) as archive:
+                    archive.write(raw_lines[-1])
+                    archive.flush()
+                    os.fsync(archive.fileno())
                 out.truncate(valid_bytes)
-            elif not raw_lines[-1].endswith(b"\n"):
+            else:
                 out.seek(0, 2)
                 out.write(b"\n")
     return rows
 
 
 def _self_check():
-    import tempfile
-
     with tempfile.TemporaryDirectory() as tmp:
         path = pathlib.Path(tmp) / "results.jsonl"
         first = b'{"kind":"entry_done"}\n'

@@ -18,8 +18,10 @@ script. Before each measured request: loadavg < 2 and no other process above
 are recorded. Watchdog: load timeout, absolute per-request timeout, fallback
 SIGALRM; only processes launched here are stopped.
 
-Resume: `journal.jsonl` is append-only; an entry with `entry_done` is
-skipped, an interrupted entry is replayed (new `attempt`). At the end:
+Resume skips entries with `entry_done` and replays interrupted entries with
+a new `attempt`. An unfinished tail is saved as `journal.jsonl.partial-*`
+before appending. Review any broken internal line before resuming or reusing
+an older journal, even if a later attempt succeeded. At the end:
 `summary.json` (OK/failure counts, no conclusion) and the `DONE` file.
 """
 
@@ -47,6 +49,7 @@ import client  # noqa: E402
 import sensors  # noqa: E402
 from client import port_free, wait_port_free  # noqa: E402
 from config import map_strings, sanitize  # noqa: E402
+from results import read_results  # noqa: E402
 
 PORT = 18090
 CTX = 36864                      # 32768 + output + margin
@@ -1170,25 +1173,17 @@ class Journal:
     def __init__(self, run_dir):
         self.path = pathlib.Path(run_dir) / "journal.jsonl"
 
-    def rows(self):
-        if not self.path.exists():
-            return []
-        rows = []
-        for line in self.path.read_text().splitlines():
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:   # last line truncated by a cut-off
-                pass
-        return rows
+    def rows(self, *, repair_tail=False):
+        return read_results(self.path, repair_tail=repair_tail) if self.path.exists() else []
 
     def write(self, row):
-        prefix = b""
         if self.path.exists() and self.path.stat().st_size:
             with open(self.path, "rb") as handle:
                 handle.seek(-1, os.SEEK_END)
-                prefix = b"" if handle.read(1) == b"\n" else b"\n"
+                if handle.read(1) != b"\n":
+                    self.rows(repair_tail=True)
         with open(self.path, "ab") as handle:
-            handle.write(prefix + json.dumps(sanitize(row, self.path.parent)).encode() + b"\n")
+            handle.write(json.dumps(sanitize(row, self.path.parent)).encode() + b"\n")
             handle.flush()
             os.fsync(handle.fileno())
 
@@ -1365,7 +1360,7 @@ def reuse_snapshot(run_dir, freeze, previous, configs=None, dry_run=False, accep
     entries = selected(old["plan"])
     if reuse_plan(entries) != reuse_plan(selected(new["plan"])):
         raise ValueError("entry IDs, repetitions or measured lengths differ")
-    rows = [json.loads(line) for line in (previous / "journal.jsonl").read_text().splitlines()]
+    rows = read_results(previous / "journal.jsonl", allow_truncated=False)
     imported = reuse_rows(old, entries, rows)
     lines = [json.dumps({"kind": "legacy_harness_accepted", **r}) + "\n" for r in accepted]
     log_root = previous.resolve()
@@ -1815,7 +1810,11 @@ def ensure_saragossa(args, run_dir, freeze, journal, log):
 
 def loop(args, run_dir, freeze, journal, child, log):
     # A restart during cooldown must still pass the gate. Imported loads ran elsewhere.
-    rows = journal.rows()
+    try:
+        rows = journal.rows(repair_tail=True)
+    except ValueError as error:
+        log(f"resume refused: {error}")
+        return 2
     needs_cooldown = any(r["kind"] == "entry_start" and "reused_from" not in r for r in rows)
     warned = bool(freeze.get("missing_sensors")) or any(
         r["kind"] == "cooldown" and r["reason"] == "missing_sensor" for r in rows)
@@ -2294,6 +2293,12 @@ def _check_reuse(root, weights):
         write_freeze(old / "freeze.json", prior)
         reuse = ("--reuse", str(old))
         assert freeze_run(legacy, *reuse, "--dry-run") == 0
+        intact = journal.path.read_bytes()
+        journal.path.write_bytes(intact + b'{"kind":')
+        assert freeze_run(legacy, *reuse, "--dry-run") == 2
+        assert "journal.jsonl: invalid JSON on line" in output.call_args.args[0]
+        assert journal.path.read_bytes() == intact + b'{"kind":'
+        journal.path.write_bytes(intact)
         prior["engines"]["llama"]["harness_sha256"] = "f" * 64
         write_freeze(old / "freeze.json", prior)
         assert freeze_run(legacy, *reuse, "--accept-legacy-harness", "--dry-run") == 2
@@ -2574,6 +2579,7 @@ def _self_check():
     assert not integrity({**good, "status": client.TIMEOUT}, 9)["ok"]
     assert not integrity({"status": client.OK, "usage": {"completion_tokens": 0}}, 9)["ok"]
     import tempfile  # noqa: PLC0415
+    import warnings
     _check_cooldown()
     with tempfile.TemporaryDirectory() as tmp:
         _check_cooldown_loop(pathlib.Path(tmp))
@@ -2586,9 +2592,14 @@ def _self_check():
     with tempfile.TemporaryDirectory() as tmp:
         journal = Journal(tmp)
         journal.write({"kind": "a"})
+        fragment = b'{"kind": "trunc'
         with open(journal.path, "ab") as handle:
-            handle.write(b'{"kind": "trunc')
-        journal.write({"kind": "b"})
+            handle.write(fragment)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            journal.write({"kind": "b"})
+        assert "journal.jsonl" in str(caught[0].message) and "line 2" in str(caught[0].message)
+        assert [p.read_bytes() for p in pathlib.Path(tmp).glob("journal.jsonl.partial-*")] == [fragment]
         assert [r["kind"] for r in journal.rows()] == ["a", "b"]
         journal.write({"kind": "measure", "entry": "e", "attempt": 0, "integrity": integrity(good, 10)})
         journal.write({"kind": "entry_done", "entry": "e", "attempt": 0, "status": "ok"})
@@ -2596,6 +2607,12 @@ def _self_check():
         assert loop(None, pathlib.Path(tmp), freeze, journal, {}, lambda _: None) == 0
         summary = json.loads((pathlib.Path(tmp) / "summary.json").read_text())
         assert summary["measures_failed"] == summary["prompt_token_mismatches"] == 1
+        corrupt = journal.path.read_bytes().replace(b"\n", b"\n" + fragment + b"\n", 1)
+        journal.path.write_bytes(corrupt)
+        messages = []
+        assert loop(None, pathlib.Path(tmp), freeze, journal, {}, messages.append) == 2
+        assert "journal.jsonl: invalid JSON on line 2" in messages[0]
+        assert journal.path.read_bytes() == corrupt
     ext, root = pathlib.Path("/e"), pathlib.Path("/m")
     inv = inventory(ext, root, root)
     eng = engines(ext, pathlib.Path("/bin/saragossa"))
