@@ -122,7 +122,8 @@ therefore still flag a busy compositor as a perturbation. With all other
 checks passing, WindowServer alone at 6% is CLEAN; at 20% it is SUSPECT.
 
 JSON `coverage_gpu`, `coverage_load`, `coverage_thermal` and `coverage_mem`
-give each sensor's usable overlap seconds divided by the pass duration.
+give the fraction of the pass covered by each sensor's usable intervals.
+Overlapping intervals count once per sensor for coverage.
 `coverage` (table `COV`) is their minimum; missing readings reduce coverage
 and can cause `no_coverage`. JSON `sensor_n` gives usable sample counts.
 GPU, per-process and power means are weighted by usable overlap seconds and
@@ -134,7 +135,9 @@ Load includes the benchmark itself; adjust the threshold for CPU-heavy passes.
 
 `--abba` groups by `block` and compares `arm` (`--block-key`, `--arm-key` override).
 A block is MALFORMED unless it has four passes with exactly two distinct,
-non-null arm values. Pass order and the number of passes per arm are not checked.
+non-null arm values. CLEAN assesses perturbations only, regardless of pass
+order or balance. `bench/ab.py` checks each prompt's ABBA or BAAB order
+against the plan.
 A valid block is CLEAN when all passes are clean; CONTAMINATED when all are suspect
 with identical reason sets. MIXED means arms differ in suspect status, mean
 foreign GPU differs by more than `--abba-gpu-gap 2` points, or contamination

@@ -28,6 +28,7 @@ jobs:
       pull-requests: read
     outputs:
       codecov: ${{ steps.codecov.outputs.enabled }}
+      bench: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && 'true' || steps.filter.outputs.bench }}
       rust: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && 'true' || steps.filter.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,6 +37,10 @@ jobs:
         id: filter
         with:
           filters: |
+            bench:
+              - 'bench/**'
+              - 'tools/**'
+              - '.github/workflows/rust.yml'
             rust:
               - 'src/**'
               - 'xtask/**'
@@ -44,7 +49,6 @@ jobs:
               - 'assets/**'
               - 'tests/**'
               - 'examples/**'
-              - 'benches/**'
               - 'build.rs'
               - 'Cargo.*'
               - '.cargo/**'
@@ -64,6 +68,20 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "::notice::CODECOV_TOKEN missing: coverage is indicative, upload disabled."
           fi
+
+  bench:
+    name: Benchmark self-tests (CPU only)
+    needs: [changes]
+    if: needs.changes.outputs.bench == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          python3 -I -B tools/measure_audit.py --selftest
+          python3 -I -B bench/competitors/results.py
+          python3 -I -B bench/competitors/campaign.py
+          python3 -I -B bench/ab.py  # runs ab_test.py
 
   olala-v4:
     name: Olala v4 offline tests
@@ -332,7 +350,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [changes, prek, rust, feature-check, cpu, msrv, gitleaks, validate-yaml, coverage, release-build-check]
+    needs: [changes, bench, prek, rust, feature-check, cpu, msrv, gitleaks, validate-yaml, coverage, release-build-check]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

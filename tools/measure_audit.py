@@ -90,6 +90,14 @@ def overlap(row, run):
     return max(0, min(row["t"], run["t_end"]) - max(row["t"] - dt, run["t_start"]))
 
 
+def covered_seconds(intervals):
+    total, end = 0.0, -math.inf
+    for start, stop in sorted(intervals):
+        total += max(0, stop - max(start, end))
+        end = max(end, stop)
+    return total
+
+
 def mean(values, weights):
     if not values:
         return None
@@ -101,16 +109,18 @@ def audit(run, selected, args):
     gpu, load, thermal, watts, temps, mem = [], [], [], [], [], []
     ignored_gpu = []
     gpu_weights, watts_weights = [], []
-    seconds = dict.fromkeys(("gpu", "load", "thermal", "mem"), 0.0)
+    intervals = {key: [] for key in ("gpu", "load", "thermal", "mem")}
     processes, changes, previous_thermal = {}, 0, None
     for row in selected:
         weight = overlap(row, run)
         if weight <= 0:
             continue
+        end = min(row["t"], run["t_end"])
+        interval = (end - weight, end)
         n += 1
         if row.get("gpu_ok") and number(row.get("gpu_foreign_pct")):
             gpu_weights.append(weight)
-            seconds["gpu"] += weight
+            intervals["gpu"].append(interval)
             ignored_pct = 0
             for pid, item in (row.get("gpu") or {}).items():
                 if isinstance(item, dict) and number(item.get("pct")):
@@ -124,11 +134,11 @@ def audit(run, selected, args):
         loads = row.get("load")
         if isinstance(loads, list) and loads and number(loads[0]):
             load.append(loads[0])
-            seconds["load"] += weight
+            intervals["load"].append(interval)
         level = row.get("thermal")
         if number(level):
             thermal.append(level)
-            seconds["thermal"] += weight
+            intervals["thermal"].append(interval)
             if previous_thermal is not None and level != previous_thermal:
                 changes += 1
         previous_thermal = level if number(level) else None
@@ -140,11 +150,11 @@ def audit(run, selected, args):
         pressure = (row.get("mem") or {}).get("pressure")
         if number(pressure):
             mem.append(pressure)
-            seconds["mem"] += weight
+            intervals["mem"].append(interval)
     top = max(processes.values(), key=lambda item: item["total"], default=None)
     if top:
-        top = dict(name=top["name"], pid=top["pid"], mean_pct=top["total"] / seconds["gpu"])
-    coverage = {"coverage_" + key: value / duration for key, value in seconds.items()}
+        top = dict(name=top["name"], pid=top["pid"], mean_pct=top["total"] / sum(gpu_weights))
+    coverage = {"coverage_" + key: covered_seconds(spans) / duration for key, spans in intervals.items()}
     result = dict(run, n=n, duration_s=duration, **coverage, coverage=min(coverage.values()),
                   gpu_foreign_mean_pct=mean(gpu, gpu_weights), gpu_foreign_max_pct=max(gpu, default=None),
                   ignored_gpu_mean_pct=mean(ignored_gpu, gpu_weights),
@@ -169,6 +179,7 @@ def audit(run, selected, args):
 
 
 def abba(results, args):
+    """Assess perturbations. bench/ab.py checks pass order against the plan."""
     blocks = {}
     for row in results:
         if args.block_key in row:
@@ -395,6 +406,16 @@ def selftest():
             assert absent["coverage_" + sensor] == 0 and absent["reasons"] == ["no_coverage"]
         assert audit(window, covered[:1], args)["coverage"] == .25
         assert audit(window, covered, args)["coverage"] == 1
+
+        # [0, 5] and [1, 6] leave four seconds unread, even with ten sample-seconds.
+        first = dict(template, t=base + 5, dt=5, gpu_foreign_pct=1, gpu={"7": dict(name="game", pct=1)})
+        second = dict(first, t=base + 6)
+        overlapping = audit(runs[0], [first, second], args)
+        assert all(overlapping["coverage_" + key] == .6 for key in overlapping["sensor_n"])
+        assert overlapping["coverage"] == .6 and overlapping["reasons"] == ["no_coverage"]
+        assert overlapping["verdict"] == "SUSPECT" and overlapping["top_foreign"]["mean_pct"] == 1
+        joined = audit(runs[0], [first, dict(second, t=base + 10)], args)
+        assert joined["coverage"] == 1 and joined["verdict"] == "CLEAN"
 
         # Arm means use readable overlap seconds, even with equal sample counts.
         arm_a = [audit(dict(window, t_end=base + dt),
