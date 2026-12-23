@@ -230,16 +230,20 @@ fn cached_flag(name: &str, cached: &OnceLock<Option<bool>>) -> Option<bool> {
 }
 
 #[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_pipelined_override() -> Option<bool> {
+    static SCAN: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", &SCAN)
+}
+
+#[cfg(gpu_metal)]
 pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
     #[cfg(all(test, feature = "devtools"))]
     if DN_BASELINE.with(Cell::get) == Some(true) {
         return [false; 2];
     }
-    static SCAN: OnceLock<Option<bool>> = OnceLock::new();
     static PREWORK: OnceLock<bool> = OnceLock::new();
     [
-        cached_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", &SCAN)
-            .unwrap_or_else(qwen4_prefill_fast),
+        qwen4_dn_pipelined_override().unwrap_or_else(qwen4_prefill_fast),
         *PREWORK.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", false)),
     ]
 }

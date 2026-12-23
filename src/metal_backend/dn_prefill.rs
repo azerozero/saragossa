@@ -45,12 +45,14 @@ pub(super) fn select(
         return [false; 2];
     }
     if bf16_state {
-        BF16.call_once(|| {
-            stderrln!("saragossa: DeltaNet prefill options ignored with bf16 SSM state");
-        });
+        if scan && crate::runtime_flags::qwen4_dn_pipelined_override() == Some(true) {
+            BF16.call_once(|| {
+                stderrln!("saragossa: DN_PIPELINED ignored with bf16 SSM state");
+            });
+        }
         return [false; 2];
     }
-    if scan && !fused_seq {
+    if scan && !fused_seq && crate::runtime_flags::qwen4_dn_pipelined_override() == Some(true) {
         SEQ.call_once(|| {
             stderrln!(
                 "saragossa: DN_PIPELINED ignored because SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=0"
