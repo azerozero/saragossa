@@ -30,9 +30,22 @@ saragossa run mlx-community/Qwen3-4B-4bit --prompt "Bonjour"
 The first `run` downloads the model from Hugging Face when needed. It writes
 the generated text to stdout and diagnostics to stderr.
 
-> **TODO:** Insert a short, anonymized excerpt from a real `saragossa doctor` run.
->
-> **TODO:** Insert the actual stdout from the Qwen3-4B-4bit command above.
+An excerpt of the `doctor` health section on an M5 Max:
+
+```text
+## HEALTH
+- ✓ **backend rust-metal** - Metal device: Apple M5 Max; shader compilation and GPU execution not tested
+- ✓ **memory** - Unified memory: 128.0 GiB
+- ✓ **HF cache disk space** - 54.8 GiB available on the cache filesystem; download size not checked
+- ✓ **resident full decode** - full=on, linear=on (runtime setting; model eligibility not tested)
+- ✓ **prefix-cache** - enabled=on, cap=4 (runtime setting)
+```
+
+The `run` command prints only the reply on stdout:
+
+```text
+Bonjour ! Comment puis-je vous aider aujourd'hui ? 😊
+```
 
 Omit `--prompt` for interactive chat, or use `--prompt -` to read stdin.
 To download weights ahead of time, run `saragossa pull mlx-community/Qwen3-4B-4bit`.
@@ -58,8 +71,25 @@ curl --unix-socket /tmp/saragossa-serve.sock http://localhost/v1/chat/completion
 
 Read the reply in `choices[0].message.content`.
 
-> **TODO:** Insert the response excerpt containing `choices[0].message.content`
-> from a real run of this curl command.
+```json
+{
+  "object": "chat.completion",
+  "model": "chat",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Bonjour ! Comment puis-je vous aider aujourd'hui ? 😊"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": { "prompt_tokens": 13, "completion_tokens": 13, "total_tokens": 26 }
+}
+```
+
+The reply also carries `id` and `created`, omitted here.
 
 If curl cannot connect, check that the server is running and using the
 same socket. For a model 404, check that `chat` appears in `/v1/models`.
