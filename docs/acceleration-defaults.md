@@ -162,10 +162,11 @@ the verification rows path for short prefill chunks with
 shared projections when available and falls back to the rows path otherwise.
 
 Profiles that select tg128, tg256, dot4 or another shared u8 fusion take
-precedence. The executor warns once on stderr and skips the optional library
-for those profiles or when `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0`. If the
-library or any pipeline fails to compile, the executor warns and continues
-with separate projections.
+precedence and skip the optional library. The executor warns once on stderr
+only if you explicitly set `SARAGOSSA_RUST_MOE_SHARED_U8=1`. Setting
+`SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0` also skips the library and still
+warns once when shared u8 fusion is enabled. If the library or any pipeline
+fails to compile, the executor warns and continues with separate projections.
 
 ## Merged and renamed flags
 

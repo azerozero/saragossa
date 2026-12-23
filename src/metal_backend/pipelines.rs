@@ -198,13 +198,15 @@ fn optional_shared_u8<T>(
         return None;
     }
     if !profile.separate_shared_u8_qmv() {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            stderrln!(
-                "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8 ignored because the kernel profile \
-                 overrides the separate u8 shared projections"
-            );
-        });
+        if flags::moe_shared_u8_override() == Some(true) {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                stderrln!(
+                    "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8 ignored because the kernel profile \
+                     overrides the separate u8 shared projections"
+                );
+            });
+        }
         return None;
     }
     compile()
