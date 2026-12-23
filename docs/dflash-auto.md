@@ -1,7 +1,10 @@
 # DFlash drafter: automatic discovery
 
-`saragossa serve` and `saragossa run` load the DFlash 2 drafter without an
-environment variable. Search order, the first match wins:
+This search applies to the generic MTP path in `saragossa serve` and
+`saragossa run`. [Qwen4 Flash-Next](design/configuration.md#speculative-decoding)
+requires an explicit drafter and can use it without an MTP head.
+
+The generic path takes the first match in this order.
 
 1. `SARAGOSSA_RUST_DFLASH_DRAFT_DIR=<folder>`: always takes priority, with no
    compatibility check; an empty value or `0` disables the drafter (no further

@@ -1,8 +1,7 @@
 # Acceleration defaults
 
-Which accelerations are on by default, how to turn each one off (or on), and
-where it was validated. Every default below was checked in the code, at the
-function named in the last column when no perf doc exists.
+This guide covers selected kernel, cache and scheduling defaults. The last
+column links to measurements or identifies the implementation.
 
 Flags accept `1/true/on` and `0/false/off`. The legacy `RETI_` prefix still
 works for every `SARAGOSSA_` flag, with a one-time warning. Most kernel flags
@@ -23,16 +22,23 @@ skinny GEMM in `src/metal_backend/eligibility.rs`, a few Flash-Next flags in
 
 `run`, `serve` and `qwen4-greedy` accept `--profile NAME|FILE` (`--config`
 remains an alias). `SARAGOSSA_CONFIG` supplies the source when neither option
-is given. No profile leaves the kernel defaults below unchanged.
+is given. Without a profile the engine uses the kernel defaults below.
 
 | Profile | Explicit policy |
 |---|---|
 | `exact` | Qwen4 FAST, grouped MoE and dense QSA Steel off; exact-weight NA GEMM off too, since its accumulation differs from replay. Disables automatic model kernel presets and uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
-| `fast` | Qwen4 FAST (the default, `SARAGOSSA_QWEN4_PREFILL_FAST=1`), grouped MoE and dense QSA Steel on; dense bf16 GEMM, single-product X1 and b/a GEMMs on. These paths can change bits and are judged using KL. |
+| `fast` | Enables Qwen4 FAST, grouped MoE, dense QSA Steel, dense bf16 GEMM and b/a GEMMs. Single-product X1 stays automatic. These paths can change bits and are judged using KL. |
 | `low-mem` | Smaller server connection/queue/model/cache budgets and 4 GiB memory headroom. |
 | `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
 
-The fast policy is opt-in. See the [Qwen4 KL results and limits](perf/flashnext-row-prefill-na-exact.md)
+**Qwen4 FAST is on by default in the engine.** With no override,
+`saragossa config print` currently reports `acceleration.qwen4_prefill_fast`
+as `false`. The full `fast` preset is opt-in. Setting only
+`SARAGOSSA_QWEN4_PREFILL_FAST=0` leaves dense QSA Steel and NA GEMM
+eligible, so it cannot guarantee bitwise replay. For reference arithmetic
+use `--profile exact` without environment, file or command-line overrides.
+
+See the [Qwen4 KL results and limits](perf/flashnext-row-prefill-na-exact.md)
 (grouped MoE fails the original K2 closeness bound) and
 [dense bf16 prefill measurements](perf/prefill-bf16.md). The resource presets
 are unmeasured starting points.
@@ -54,10 +60,11 @@ separate maximum-token cap remains unchanged.
 | Acceleration | Default | Kill switch / opt-in flag | Model families | Validation |
 |---|---|---|---|---|
 | Olala Xp | Unpacked bf16 uses precise GEMM, tiled attention and fused single-token MoE and Mamba-3 decode. MoE can change logits. Packed u4/u8 keep `weights,reorg`. | Set `SARAGOSSA_OLALA_FAST=-moe_decode,-mamba_decode` to disable both or use either entry alone. A positive list replaces the defaults. `weights,reorg` selects E. `--profile exact` or `SARAGOSSA_OLALA_EXACT=1` selects the f32 oracle. | Olala | [Decode checks and v4 guard failures](perf/olala-v4.md) |
-| MTP speculative decode | On when a dense checkpoint has an MTP head; an MoE trunk also needs `SARAGOSSA_RUST_MTP_SIDECAR` pointing at the head | `SARAGOSSA_RUST_MTP_DECODE=0` | Models whose checkpoint ships an MTP head | [mtp-pairwise](perf/mtp-pairwise.md), [flashnext-mtp](perf/flashnext-mtp.md) |
+| MTP speculative decode | On when a dense checkpoint has an MTP head; an MoE trunk also needs `SARAGOSSA_RUST_MTP_SIDECAR` pointing at the head | `SARAGOSSA_RUST_MTP_DECODE=0` | Generic decoder with an MTP head | [mtp-pairwise](perf/mtp-pairwise.md) |
 | DFlash speculative decode | On when a drafter is found (`dflash/` subfolder or HF cache) and the target is dense BF16; otherwise MTP is kept | `SARAGOSSA_RUST_DFLASH_DRAFT_DIR=<dir>` forces a drafter, `=0` or empty turns DFlash off | Dense Qwen with a DFlash 2 drafter | [dflash-auto](dflash-auto.md), [mtp-pairwise](perf/mtp-pairwise.md) |
-| Spec-route (prose to MTP, code to DFlash) | On for greedy requests when a DFlash drafter is loaded | `SARAGOSSA_RUST_SPEC_ROUTE=0` | Same as DFlash | [spec-route](perf/spec-route.md) |
-| Sampled speculative decode (T > 0) | On, except on MoE trunks (they stay AR) | `SARAGOSSA_RUST_MTP_SAMPLED=0`; `SARAGOSSA_RUST_DFLASH_SAMPLED=0` sends sampled requests back to MTP | MTP and DFlash models | `mtp_sampled_enabled`, `dflash_sampled_enabled` in `runtime_flags.rs` |
+| Flash-Next speculative decode | Greedy MTP depth 1 with a usable head. DFlash requires an explicit drafter and temperature 0, with no MTP head required. | `--speculation off` or `--speculation dflash --draft-model PATH` | Qwen4 on Metal, `run` and `serve` | [Speculative decoding](design/configuration.md#speculative-decoding) |
+| Spec-route (prose to MTP, code to DFlash) | On for greedy requests when a DFlash drafter is loaded | `SARAGOSSA_RUST_SPEC_ROUTE=0` | Generic decoder with DFlash | [spec-route](perf/spec-route.md) |
+| Sampled speculative decode (T > 0) | On, except on MoE trunks (they stay AR) | `SARAGOSSA_RUST_MTP_SAMPLED=0`; `SARAGOSSA_RUST_DFLASH_SAMPLED=0` sends sampled requests back to MTP | Generic decoder with MTP or DFlash | `mtp_sampled_enabled`, `dflash_sampled_enabled` in `runtime_flags.rs` |
 | NAX attention in prefill | On (Apple GPUs with neural accelerators) | `SARAGOSSA_RUST_PREFILL_ATTN_NAX=0` (also `_SINKS=0`, `_WINDOW=0`) | All full-attention models | [attention-prefill-nax](perf/attention-prefill-nax.md) |
 | NAX gated-delta (linear attention) prefill | On for 16/48 heads (27B); the 16/32 shape (35B-A3B) stays off | `SARAGOSSA_RUST_PREFILL_LINEAR_NAX=0`; opt-in `SARAGOSSA_RUST_GATED_DELTA_NAX_HV32=1` for 16/32 | Qwen 3.5+/3.6 linear-attention layers | [moe-bm32-hv32](perf/moe-bm32-hv32.md) |
 | NAX verify rows | On from 16k tokens of context | `SARAGOSSA_RUST_VERIFY_ROWS_NAX=0`; threshold `SARAGOSSA_RUST_VERIFY_ROWS_NAX_MIN_LEN` | MTP / DFlash verify | `verify_rows_nax_enabled` in `runtime_flags.rs` |
@@ -66,13 +73,16 @@ separate maximum-token cap remains unchanged.
 | DFlash drafter skinny bf16 | On | `SARAGOSSA_RUST_DFLASH_SKINNY_BF16=0` | DFlash drafter only (verify keeps precise) | `SkinnyPolicy` in `metal_backend/eligibility.rs` |
 | KV cache in bf16 | On for sampled generation and for greedy prompts of 16k tokens or more; f32 otherwise | `SARAGOSSA_RUST_KV_BF16=0\|1` forces; threshold `SARAGOSSA_RUST_KV_BF16_MIN_TOKENS` | All resident decoders | `kv_bf16_for` in `decode_resident/utils.rs` |
 | Quantized KV cache | Off (bf16) | Opt-in `SARAGOSSA_RUST_KV_QUANT=8\|k8v4\|4` | Full-attention layers on a bf16 KV | [kv8-long-context](perf/kv8-long-context.md) |
-| Prefix cache (in-process) | On | `SARAGOSSA_RUST_PREFIX_CACHE=0` | All LLMs | [prefix-cache-agent](perf/prefix-cache-agent.md) |
-| Prefix cache (`serve`, block cache) | On | `SARAGOSSA_SERVE_PREFIX_CACHE=0` | All LLMs under `serve` | [serve-prefix-ssd](serve-prefix-ssd.md) |
+| Decoder prefix cache | On by default. With `--engines` above 1, `serve` disables this shared cache and the TTS prefill memo. | `SARAGOSSA_RUST_PREFIX_CACHE=0` | Generic decoder | [Prefix cache measurements](perf/archive/prefix-cache-agent.md), [server startup](../src/serve/mod.rs) |
+| Server block prefix cache | On per engine, including with multiple engines. Flint requires resident prefill extension. | `SARAGOSSA_SERVE_PREFIX_CACHE=0` | Generic decoder under `serve` | [SSD persistence](serve-prefix-ssd.md) |
+| Flash-Next resident prefix cache | Off. Reuse requires both an opt-in and a named session (`X-Saragossa-Session` or `user`). | `--qwen4-prefix-cache` or request `prefix_cache: true` unless disabled by the server | Qwen4 under `serve`, one engine | [Eligibility and budgets](design/configuration.md#flash-next-resident-prefix-cache) |
 | MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal_flags.rs` |
 | Fused u8 shared expert (gate, up and SwiGLU) | Off | Set `SARAGOSSA_RUST_MOE_SHARED_U8=1` before executor creation. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
-| Qwen4 row prefill | On, 1024 rows per chunk, 2048 with FAST, the default since card 46 (`SARAGOSSA_QWEN4_PREFILL_FAST=0` or `--profile exact` restores the bit-exact path and 1024 rows) (halved down to 16 under memory pressure) | `SARAGOSSA_QWEN4_PREFILL_ROWS=N`; `1` or `0` goes token by token, `16` with dense Steel off restores the replay bits | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
+| Flash-Next decode kernels | Parallel top-8 selection over 256 experts, fused routed/shared outputs without a residual, and the wide f32 router are on for eligible shapes. | Set `SARAGOSSA_QWEN4_DEC_TOPK_PAR`, `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` or `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE` to `0` to disable each kernel. | Qwen4 | [Runtime flags](../src/runtime_flags.rs) |
+| Reduced draft vocabulary | Off. The full head remains the fallback. | `SARAGOSSA_QWEN4_DRAFT_VOCAB=32k` or `64k` | Qwen4 resident u6 proposal heads | [Eligibility and measurements](perf/flashnext-draft-vocab.md) |
+| Qwen4 row prefill | On. Chunks start at 2048 rows with FAST (default) or 1024 without it and can halve down to 16 under memory pressure. | `SARAGOSSA_QWEN4_PREFILL_ROWS=N` (`0` or `1` for token-by-token replay). See [profiles](#profiles) for reference arithmetic. | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | [DeltaNet pipelined scan](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1` | Qwen4 FAST prefill, f32 state, no captures, sequence scan enabled, at least two rows | 1.097× TTFT speedup at 4k, 1.063× at 32k. Eight-lane reductions and fused updates can change bits. |
 | [DeltaNet vector prework](perf/flashnext-deltanet-prefill.md) | Off | `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=1` | Qwen4 FAST prefill, f32 state, no captures, at least three aligned rows | Neutral alone (0.998× at 4k, 1.017× at 32k). Fuses the history update into convolution and changes the normalization reduction order. |
 | HC Down 4x4 output rows in the Qwen4 row prefill (bit-identical) | On | `SARAGOSSA_QWEN4_HC_DOWN_OB=0` disables and restores rows8 | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md#hc-down-with-four-output-rows-per-simdgroup) |
@@ -85,6 +95,7 @@ separate maximum-token cap remains unchanged.
 | Indexed QSA pass 1 for AR decode | Off | `SARAGOSSA_QWEN4_QSA_INDEXED_AR=1` reads selected blocks and the tail directly from f32 KV. Sparse AR keeps the gather unless d256 GQA uses two-pass SDPA at the selected length. Prefill and verification are unchanged. | Qwen4 Flash-Next | [Synthetic bitwise oracle](../src/decode_resident/flash_next/tests/qsa_indexed_ar.rs) |
 | QSA index scores, 4×4 SIMD tiles (bit-identical) | On for two or more sparse d128 prefill queries, including exact mode | `SARAGOSSA_QWEN4_QSA_BATCH=0` restores row scores | Qwen4 Flash-Next prefill only | [Selection oracle](../src/decode_resident/flash_next/tests/qsa_scores.rs) |
 | Exact NA GEMM, variant `b` | On inside the Qwen4 row prefill only, from 32 rows (since #451); off elsewhere | `SARAGOSSA_RUST_NA_EXACT=off` turns it off; `=b\|a\|c` forces a variant everywhere | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
+| Yield on keyboard or mouse input | Off. Once enabled, the share varies from 10% to 50% by default, capped by the configured share. | `--auto-yield`. Add `--set serve.auto_yield_dynamic=false` to hold `serve.auto_yield_share` (default 25%) while yielding. | `serve` on macOS | [GPU sharing](design/configuration.md#gpu-sharing) |
 | Work-conserving GPU yield (`serve` auto-yield) | Off | Opt-in `--auto-yield-adaptive`, `serve.auto_yield_adaptive`, `SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE=1` | All, `serve` on macOS | `Adaptive` in `serve/auto_yield.rs`; [configuration](design/configuration.md) |
 | Thermal regulation (`--power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` and `run` | [thermal-guarded](perf/thermal-guarded.md) |
 

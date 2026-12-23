@@ -8,7 +8,9 @@
 
 - [Development guide](CLAUDE.md): architecture, Rust/Metal conventions and gates
 - [Contribution instructions](AGENTS.md): non-negotiable rules and fork-to-PR flow
-- [README](README.md): capabilities, getting started, server and performance
+- [README](README.md): capabilities, install and first request
+- [Server guide](docs/serve.md): sockets, TCP, endpoints and engines
+- [Performance](docs/performance.md): measured throughput, quantization and footprint
 
 ## Entry points
 

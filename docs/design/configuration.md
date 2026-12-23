@@ -3,9 +3,10 @@
 The Cargo [build features](../features.md) choose the code; a TOML profile then
 tunes the server and never re-enables a modality absent from the binary.
 Priority per key: dedicated CLI options > `--set` > environment > file > preset >
-default. `saragossa config print` shows the retained value and its origin.
+default. `saragossa config print` shows values and their origins. See the
+[Qwen4 FAST reporting caveat](../acceleration-defaults.md#profiles).
 
-## Commands, presets and reload
+## Speculative decoding
 
 `run`, one-shot (`--model-dir`) and `serve` accept `--speculation MODE`,
 `--draft-model PATH` and `--mtp-sidecar PATH`. These are aliases for
@@ -22,37 +23,191 @@ mode = "auto" # off | auto | mtp | dflash
 # mtp_sidecar = "/path/to/mtp.safetensors"
 ```
 
-`auto` keeps existing discovery and fallback behavior. `off` disables MTP and
-DFlash; `mtp` disables DFlash discovery. `dflash` requires an eligible Metal MTP
-path and a loadable drafter (including auto-discovery), otherwise loading fails
-with guidance. It does not skip a discovered drafter merely because MTP is faster.
+`auto` keeps the model's discovery and fallback policy. `off` disables both
+MTP and DFlash. `mtp` disables DFlash discovery. Explicit `dflash` requirements
+depend on the model.
+
+- **Qwen4 Flash-Next** uses the Metal trunk and a compatible drafter with
+  native bf16 projections. No MTP head is required. Pass
+  `--speculation dflash --draft-model PATH` to `run` or `serve`, or set both
+  `speculation.mode` and `speculation.draft_model`. Use `--temperature 0` for
+  `run` and `"temperature": 0` in each chat request. DFlash rejects sampling.
+  In `auto`, greedy generation uses MTP depth 1 when a head is available.
+  Otherwise it uses autoregressive (AR) decoding, as do sampled requests.
+- **Generic decoder** requires Metal, `devtools`, an active MTP head, supported
+  generation options and a loadable drafter. [Automatic discovery](../dflash-auto.md)
+  can supply the drafter. Explicit `dflash` fails if a requirement is missing
+  and keeps a compatible drafter even when MTP would be faster.
+- **Olala** accepts `off` and `auto` with AR decoding. It rejects explicit
+  MTP or DFlash modes and enabled draft or sidecar overrides.
+
+For example, point `MODEL` and `DRAFT` at local Flash-Next and drafter directories.
+Use one of these commands.
+
+```sh
+saragossa run "$MODEL" --backend metal --temperature 0 --prompt "Hello" \
+  --speculation dflash --draft-model "$DRAFT"
+saragossa serve --model chat="$MODEL" --backend metal \
+  --speculation dflash --draft-model "$DRAFT"
+```
+
 The path settings map to `SARAGOSSA_RUST_DFLASH_DRAFT_DIR` and
-`SARAGOSSA_RUST_MTP_SIDECAR`; an empty draft path or `"0"` disables DFlash.
-Within one profile layer, `off`/`mtp` disable DFlash even when a draft path is
-present. Environment values still override TOML defaults per key; use the CLI
-options or `--set` to override the environment. The selected path is logged once
-at load, with a fallback reason. Qwen4 Flash-Next supports `off`, `auto` and `mtp`
-(sampling stays on AR); DFlash and enabled draft-model overrides are rejected.
-Olala accepts `off` and `auto` with AR decoding; explicit MTP/DFlash modes and
-enabled draft or sidecar overrides are rejected. One-shot `dflash` mode cannot
-be combined with `SARAGOSSA_RUST_MTP_ACCEPTANCE` or
-`SARAGOSSA_RUST_DFLASH_ACCEPTANCE`; use `auto` for those diagnostic runs.
-Speculation settings require a restart. Existing presets retain their decode policy.
+`SARAGOSSA_RUST_MTP_SIDECAR`. An empty draft path or `"0"` disables DFlash.
+Within one profile layer, `off` and `mtp` disable DFlash even when a draft
+path is present. Environment values override TOML defaults per key. Use
+dedicated options or `--set` to override the environment. Restart the server
+after changing speculation settings.
+
+For one-shot diagnostics with `SARAGOSSA_RUST_MTP_ACCEPTANCE` or
+`SARAGOSSA_RUST_DFLASH_ACCEPTANCE`, choose `auto`. Explicit `dflash` is
+incompatible with these diagnostics.
+
+## Commands, presets and reload
 
 - `saragossa config check FILE|PRESET [--set k=v]...`: validates; syntax or schema error with line and column, exit code 2.
 - `saragossa config print [FILE|PRESET] [--set k=v]...`: one line `key = value  # origin` per key (`--set`, `env NAME`, `profile FILE`, `preset NAME`, `default`). The dedicated `serve` options (`--max-tokens-cap`...) and secrets are not covered.
-- `serve --set section.cle=valeur` (repeatable): CLI priority, so above the environment. TOML value, or plain text. An explicit dedicated option (`--read-timeout-secs`) wins over `--set` for the same key.
+- `serve --set section.key=value` (repeatable): CLI priority, so above the environment. TOML value, or plain text. An explicit dedicated option (`--read-timeout-secs`) wins over `--set` for the same key.
 - `run`, `serve` and `qwen4-greedy` accept `--profile NAME|FILE` (`--config` remains an alias), with `SARAGOSSA_CONFIG` as the fallback source. `config print --profile fast` shows a preset; without a source, `config print` also inherits `SARAGOSSA_CONFIG`. `config --help` and `config check --help` exit successfully without reading files.
 - Presets: `--profile exact|fast|low-mem|throughput` or `extends = "low-mem"` (a single level). `exact` selects reference arithmetic; `fast` opts into non-bit-identical kernels judged using KL (see the [profile table](../acceleration-defaults.md#profiles)). `low-mem`: 16 connections, queue 8, 2 streams, pool 1, 64 MiB in flight, prefix cache 2 GiB, 1 enhance stream, memory margin 4 GiB. `throughput`: 128 connections, queue 64, pool 4, 1 GiB in flight, prefix cache 32 GiB, 4 enhance streams. Values not measured. A local file named like a preset must be passed with a path (`./low-mem`).
 - On Unix, without a profile, `serve` preserves an inherited `SIG_IGN` for SIGHUP, as set by `nohup`. Otherwise SIGHUP stops `serve` from accepting new connections. It cancels a SIGUSR2 child only if the child has yet to report ready. The parent finishes requests in progress and exits after at most `serve.drain_timeout_secs` (30 seconds by default). A longer request is cut short. Using `--set` alone still selects this behavior.
 - With a profile from `--profile`, `--config` or `SARAGOSSA_CONFIG`, SIGHUP reloads it and keeps serving, even under `nohup`. A built-in preset counts as a profile. Changes to `serve.read_timeout_secs` affect new connections, `serve.max_tokens_cap` affects subsequent requests, and `serve.idle_unload_secs` affects the next idle wait. Changes to `serve.max_tok_s` and `serve.gpu_share` take effect at the next token or command buffer (sleep interrupted within 20 ms when going back to 100). The engine applies the `[[models]]` list (`id`, `path`) between requests. New models require a local path with `config.json`. A read error or a change to any other key leaves the entire configuration intact. The log lists keys that require a restart. Batch eligibility uses the token cap from launch.
   - With a profile, even under `nohup`, a SIGUSR2 relay child starts with the default SIGHUP disposition because `exec` resets the parent's reload handler. A SIGHUP delivered to the child before it installs its own handler terminates it. The parent keeps serving.
-- Working on the Mac during inference: `--gpu-share 10-100` (`run`, `serve`, `serve.gpu_share`) measures the GPU time of each command buffer (`GPUEndTime - GPUStartTime`) and then sleeps the remainder of `busy * 100 / share` after crediting wall time since the previous pause ended (same setting generation, within 1 s; otherwise `busy * (100 / share - 1)`), in decode (AR, MTP, DFlash, a speculative turn = its command buffers) as between prefill chunks. Below 100, the resident prefill commits one command buffer per chunk (4096 rows by default) instead of one for the whole prompt, so the sleep lands between chunks; the kernels and their order do not change and the output stays bit-identical (test `resident_prefill_chunk_split_under_share_is_bit_exact`). Per-chunk commits and their sleeps do not apply when prefill section profiling or kernel timing is enabled, because those paths own their command buffers. The sleep owed after a command buffer is no longer capped at 1 s: a 4 s buffer at share 25 owes 12 s, with a 60 s sanity bound on carried debt; oversleep credit remains capped at 250 ms. The 1 s inactivity expiry starts at the end of the sleep, so the long pause itself cannot expire the debt. Sleep is checked in slices of at most 20 ms and interrupted by a setting/share generation change (including realtime priority), cancellation of the request being served, a reset client connection, or a drain after SIGHUP without a profile or a successful SIGUSR2 handover. In a batch, a disconnect interrupts the sleep only once all clients of the batch have reset. A half-closed or quietly closed client does not shorten the pause: on Unix, the HTTP probe only interrupts on confirmed socket errors (ECONNRESET, ECONNABORTED, EPIPE, ENOTCONN), never on EOF alone. SIGTERM/SIGINT end the process, and the sleep with it. Each interruption clears the remaining debt, as a setting change does. Waking does not preempt a running GPU command buffer or make the serial engine admit a new request before the current job ends. A prompt of one chunk or less is still one command buffer. It also bounds the rayon pool to `share` % of the cores, set once at launch. At 100 or without the option, the path is unchanged (one atomic load); the greedy output does not change, only the timing does. The decode pipeline, which overlaps command buffers, is disabled under throttling; if the share drops below 100 after the pipeline is engaged (auto-yield, `--background-model`, SIGHUP), the pipeline rereads the share before each refill: once the command buffers already queued have drained, it keeps one in flight while the share is below 100 and goes back to four when it returns to 100, so the duty cycle holds (test `gpu_share_drop_mid_pipeline_holds_duty_synthetic`; before, the queued command buffers ran during the sleep: about 33 % achieved at share 25, 100 % at share 50). `--max-tok-s R` (`serve.max_tok_s`, formerly `SARAGOSSA_RUST_MAX_TOK_S`) additionally caps AR decode in tok/s; MTP and DFlash do not honor it (only `--gpu-share` throttles them). Limits: a decode pipeline already engaged does not see a `--max-tok-s` set afterwards; batched decode (lightbatch) ignores `--max-tok-s`. `max_tok_s` precedence: CLI > `SARAGOSSA_RUST_MAX_TOK_S` > profile, like the other keys. Out of scope: disk (read only at load time) and RAM, already bounded by `[memory] cap_bytes` / `headroom_bytes` (memory guard) and `serve.prefix_cache_bytes`, with no dedicated context cap.
-- Reloading the share and the cap: changing `serve.gpu_share` or `serve.max_tok_s` in the profile then `kill -HUP <pid>` applies them live: the share at the next command buffer, current generation included, the cap at the next AR token (same exceptions as above: a pipeline already engaged ignores a new `max_tok_s`, MTP, DFlash and batches ignore `max_tok_s`); removing the key restores the default value (100, unlimited). As for `serve.idle_unload_secs`, a CLI option (`--gpu-share`, `--max-tok-s`) or the variable `SARAGOSSA_RUST_MAX_TOK_S` (alias `RETI_`) pins the value: the reloaded profile does not change it. There is no HTTP admin endpoint: the signal, reserved to the process owner, is enough and opens no network surface.
-- Yielding the GPU when the Mac is in use (macOS, opt-in): `--auto-yield` (`serve.auto_yield = true`, `SARAGOSSA_SERVE_AUTO_YIELD=1`, precedence CLI > env > profile; off by default, path unchanged). A thread reads every second the time since the last keyboard or mouse input of the session (`CGEventSourceSecondsSinceLastEventType` on the HID hardware source, same counter as `HIDIdleTime`, no permission or dependency; synthetic events do not count). Input less than 5 s ago: the share drops to `serve.auto_yield_share` (25, 10 to 100, never above the configured share); after `serve.auto_yield_idle_secs` (60, at least 5) without input, the configured share returns. In between, the state does not change (hysteresis: no oscillation during a pause of a few seconds). Only the duty cycle changes, the rayon pool stays the one from launch; the tokens are identical (test `gpu_share_keeps_greedy_output_synthetic`, switching every 3 ms during generation). A SIGHUP during yielding records the new share, applied when idleness returns. These three keys require a restart. Limits: a game controller does not go through this counter (a game played only with a controller is not seen after 60 s), the foreground full-screen app is not detected, and typing your prompt in a local client also triggers yielding. Without a graphical session (system daemon), the counter is meaningless and the configured share stays.
-- Work-conserving yielding (macOS, opt-in, experimental): `--auto-yield-adaptive` (`serve.auto_yield_adaptive = true`, `SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE=1`, precedence CLI > env > profile, implies `--auto-yield`, restart required). Keyboard and mouse input no longer matter: a thread reads every second, all the time, the GPU time of each other process (`accumulatedGPUTime` of the `AGXDeviceUserClient` clients, our own pid excluded), in process through IOKit instead of an `ioreg` child. One sample at 15 % external GPU or more lowers the share at once to the dynamic share (`100 - theirs - 10`, 10 to 50, never above the configured share); the configured share comes back after 5 consecutive samples below 15 %. The threshold sits between the idle desktop (7.3 to 8.6 % on an M5 Max, WindowServer alone about 7.5 %) and the lightest load of the gpu-priority harness window (19 to 22 % total external, WindowServer included; measured at night with the window not presented, so its load was not paced at 100 Hz). Purpose: recover the throughput `--auto-yield` gives away while the user only types or reads, and keep yielding to another GPU job (a game, a render, another model) as before. It is not a smoothness feature: on an M5 Max, macOS already keeps a frontmost Metal window at its solo frame-interval p99 against a 100 % background GPU load, including a single 5 s command buffer, while `--gpu-share 25`/`50` cost 76/53 % of our throughput for no foreground gain (foreground harness of the gpu-priority campaign); the one exception seen is a dispatch whose threads each run about 1 s. Yielding therefore buys GPU time for other jobs, acoustics and heat, not frames. Without a measure (no AGX client, IOKit error), the share drops to `serve.auto_yield_share` (25) until a full idle window is measured again. Cost: the IOKit read replaces an `ioreg` child that took about 10 ms of CPU (240 M instructions) per sample; the in-process read costs about 0.5 ms of CPU per sample (M5 Max, 17 clients, debug build), about 0.05 % of one core at one sample per second (ignored test `in_process_gpu_time_matches_ioreg_and_is_cheap`, which also checks the clients against `ioreg`). The dynamic mode of `--auto-yield` uses the same reader. Limits: a burst shorter than the 1 s sampling period is seen one period late (a few frames), the 15 % threshold is calibrated on one machine and display (another refresh rate or resolution moves the WindowServer baseline), and a foreground app that only reaches the GPU after we release it (starved below 15 %) is not seen. The end-to-end throughput and foreground check comes from that harness (`serve` in place of the synthetic background load).
-- Launching as a service: prefixing with `taskpolicy -b` (`taskpolicy -b saragossa serve --auto-yield ...`, or `ProcessType = Background` in the launchd plist) puts the process in the background class: CPU and I/O scheduling behind interactive apps. This does not throttle the GPU, hence `--gpu-share` and `--auto-yield`.
-- Measurement protocol (to run outside benchmarks, machine idle): a game or GPU app with a frame counter (for example a looping game benchmark, fps read from the Metal overlay `MTL_HUD_ENABLED=1`) in the foreground, and `serve` generating continuously (looping 512-token chat requests, tok/s read from the response timings). Four 3-minute passes in ABBA order: A = `serve` without options, B = `serve --auto-yield` with the mouse moving (yielding active); plus two controls, the game alone and `serve` alone. Record median fps and 1% low, median tok/s, and the switch delay (`auto-yield:` log of `serve`). Criterion: fps under B close to the game alone, tok/s under B near 25% of `serve` alone, back to full speed 60 s after the last input.
+
+## GPU sharing
+
+### Fixed share and token rate
+
+Use `--gpu-share 10-100` with `run` or `serve` (profile key `serve.gpu_share`).
+The default is 100. At launch the share also limits the Rayon pool to that
+percentage of cores. Later share changes leave the pool size alone.
+
+The engine measures each command buffer's busy time
+(`GPUEndTime - GPUStartTime`). It budgets `busy * 100 / share` for the
+cycle and sleeps for the remainder after crediting elapsed wall time since
+the last pause ended. After a setting change or more than 1 s of inactivity,
+the sleep is `busy * (100 / share - 1)`. The inactivity timer starts when the
+sleep ends. At 25%, a 4 s buffer owes 12 s of sleep. Carried debt is bounded
+at 60 s and oversleep credit at 250 ms.
+
+- **Prefill.** Below 100%, resident prefill commits once per chunk (4096 rows
+  by default), so the engine can pause between chunks. A short prompt still
+  uses one buffer. Kernel timing and section profiling own their buffers and
+  skip these pauses. The kernel order and greedy output stay identical
+  (`resident_prefill_chunk_split_under_share_is_bit_exact`).
+- **Decode.** Pacing applies to AR, MTP and DFlash command buffers. Throttling
+  disables pipelining. If a running pipeline sees a lower share at refill,
+  it drains queued work and keeps one buffer in flight until the share returns
+  to 100%, then resumes with four. Before this change, queued work continued
+  during sleep and reached about 33% at share 25 and 100% at share 50
+  (`gpu_share_drop_mid_pipeline_holds_duty_synthetic`).
+- **Interruption.** The engine checks sleeps at least every 20 ms. A share
+  change (including realtime priority), cancellation, connection reset or
+  server drain clears the debt. A drain can follow SIGHUP without a profile
+  or a successful SIGUSR2 handover. On Unix, only confirmed socket errors
+  (`ECONNRESET`, `ECONNABORTED`, `EPIPE`, `ENOTCONN`) count as resets.
+  EOF alone leaves the pause intact. In a batch all clients must reset.
+  SIGTERM and SIGINT end the process. Waking cannot preempt a running GPU
+  buffer or admit another job on a busy serial engine.
+
+`--max-tok-s R` (`serve.max_tok_s`) additionally caps AR decode in tokens
+per second. MTP, DFlash and light batching ignore this cap. Flash-Next
+rejects it. A pipeline already in flight ignores a newly set token cap.
+For memory limits use `memory.cap_bytes`, `memory.headroom_bytes` and
+`serve.prefix_cache_bytes`. GPU sharing does not limit context length or disk I/O.
+
+With a profile, edit `serve.gpu_share` or `serve.max_tok_s` and send
+`kill -HUP <pid>`. Changes apply at the next command buffer or eligible AR
+token. Removing a key restores 100% or unlimited tokens per second.
+Explicit CLI settings and `SARAGOSSA_RUST_MAX_TOK_S` (also `RETI_`) take
+precedence over the reloaded file.
+
+### Yield on user input
+
+On macOS, `--auto-yield` is opt-in (`serve.auto_yield = true` or
+`SARAGOSSA_SERVE_AUTO_YIELD=1`). The server checks hardware keyboard and
+mouse activity once a second. Input within the last 5 s lowers the share.
+After `serve.auto_yield_idle_secs` without input (default 60, minimum 5),
+the configured share returns. Between thresholds the state stays unchanged.
+
+By default, the low share follows other processes' GPU use averaged over
+5 s. The server clamps `100 - external GPU percentage - 10` to **10–50%**
+and never exceeds the configured share. `serve.auto_yield_share` (default
+25, range 10–100) supplies the starting and fallback percentage. Set
+`serve.auto_yield_dynamic = false` or `SARAGOSSA_SERVE_AUTO_YIELD_DYNAMIC=0`
+to keep that percentage fixed while yielding.
+
+These settings require a restart. A share reloaded during yielding becomes
+the normal share when input stops. Greedy tokens stay identical
+(`gpu_share_keeps_greedy_output_synthetic`, switching every 3 ms).
+The HID counter includes typing into a local client. It misses synthetic
+events and game controllers and cannot detect full-screen apps. Without a
+graphical session the server keeps the configured share.
+
+### Yield to other GPU users
+
+On macOS, `--auto-yield-adaptive` enables experimental work-conserving
+yielding. The equivalent settings are `serve.auto_yield_adaptive = true`
+and `SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE=1`. This mode implies
+`--auto-yield`, ignores keyboard and mouse input and requires a restart.
+
+The server checks other processes' GPU time once per second. One sample at
+or above 15% triggers dynamic yielding (10–50%, capped by the configured
+share). Five consecutive samples below 15% restore the configured share.
+If a sample is unavailable, the controller falls back to
+`serve.auto_yield_share` (25% by default) until it measures a full idle window.
+
+Both dynamic modes read `accumulatedGPUTime` from other processes'
+`AGXDeviceUserClient` clients through IOKit. On an M5 Max with 17 clients,
+the debug build used about 0.5 ms of CPU per sample, or about 0.05% of one
+core. The previous `ioreg` child needed about 10 ms (240 M instructions).
+The ignored test `in_process_gpu_time_matches_ioreg_and_is_cheap` compares
+the clients and the cost.
+
+The GPU priority measurements have three limits.
+
+- On the test M5 Max, the idle desktop used 7.3 to 8.6% of the GPU
+  (WindowServer alone about 7.5%). The lightest test window brought total
+  external use to 19 to 22%, including WindowServer. This was measured at
+  night with the window not presented, so its load was not paced by the
+  100 Hz display.
+  The 15% threshold depends on resolution and refresh rate.
+- A burst shorter than 1 s can register a sampling period late. A competing
+  application that cannot reach 15% while the server is busy may go undetected.
+- In the foreground test, the frontmost Metal window kept its solo p99
+  frame interval under 100% background GPU load, even with a single 5 s
+  command buffer. The exception was a dispatch with threads lasting about
+  1 s. Shares of 25% and 50% cost 76% and 53% of server throughput respectively
+  without improving foreground performance. The end-to-end check replaced
+  the synthetic background load with `serve`.
+
+When running as a service, `taskpolicy -b` or `ProcessType = Background` in
+launchd lowers CPU and I/O priority. GPU pacing is controlled separately
+by `--gpu-share` and `--auto-yield`.
+
+### Measure a fixed 25% share
+
+On an otherwise idle machine, put a looping game benchmark or GPU app in
+the foreground. Read its frame counter (for example with `MTL_HUD_ENABLED=1`)
+and send continuous 512-token chat requests to the server. Compare four
+3-minute passes in ABBA order, moving the mouse to keep yielding active.
+Use the same model for both commands and leave adaptive yielding off.
+
+```sh
+# A
+saragossa serve --model chat="$MODEL"
+# B
+saragossa serve --model chat="$MODEL" --auto-yield \
+  --set serve.auto_yield_dynamic=false --set serve.auto_yield_share=25
+```
+
+Run the game alone and the server alone as controls. Record median fps,
+1% low, median tokens per second from response timings and the delay in
+the `auto-yield:` log. Check whether B approaches the game's solo fps and
+25% of the server's solo throughput, then returns to full speed 60 s after
+the last input.
+
+## Server lifecycle and priorities
+
 - Freeing RAM when nobody uses `serve`: `--idle-unload-secs N` (`serve.idle_unload_secs`, `SARAGOSSA_RUST_IDLE_UNLOAD_SECS`, 0 or absent = disabled, live-reloadable by SIGHUP). After N seconds without a request, with an empty queue and an idle engine (never during a generation or with a queued request), the engine unloads all models through the existing invalidation path: weights, GPU arenas, KV, RAM prefix caches, STT/embeddings. The next request reloads on the engine thread and waits, without error; two simultaneous requests queue up. `--preload` models are unloaded like the others (preloading only applies at startup). The SSD prefix cache stays on disk. The log writes `unloaded idle_secs=… in_ms=… freed_bytes=…` and `loaded model=… in_ms=…`. Precedence: CLI > `--set` > `SARAGOSSA_RUST_IDLE_UNLOAD_SECS` > profile.
 - SIGUSR2 (Unix), zero-downtime relay: `serve` relaunches the binary at the same path (or `--upgrade-binary PATH`) with the same arguments. The child inherits the TCP or Unix listening socket (`SARAGOSSA_LISTEN_FDS`, the only fd without FD_CLOEXEC), checks its address, adopts it and signals it over a socket pair (`SARAGOSSA_RELAY_READY_FD`). For a Unix socket, the child also checks that the path still names a socket with mode `0600` before announcing readiness. The old process then stops accepting, finishes its in-flight requests and exits, at the latest after `serve.drain_timeout_secs` (30, like `read_timeout_secs`): a streamed response longer than this delay is cut, tune accordingly. A child that does not report ready within 10 min is stopped. If the child exits before being ready, the old one continues and logs the error.
   - With an [SSD prefix cache](../serve-prefix-ssd.md), all relay modes refuse SIGUSR2 before spawning a child or draining connections. Stop the server and wait for it to release `cache.lock` before starting the new binary.

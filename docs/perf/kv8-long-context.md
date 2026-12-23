@@ -38,7 +38,7 @@ the bound.
 ### Threshold rationale
 
 - Q1 = 1e-3: the KL gate for kernel optimizations in the repo
-  (`flashnext-resident.md`, `flashnext-cpu-ref.md`, `flashnext-qsa-sparse.md`).
+  (`flashnext-resident.md`, [Flash-Next CPU reference](archive/flashnext-cpu-ref.md), `flashnext-qsa-sparse.md`).
   The "bf16 against f32" reference (`prefill-bf16.md`) is at ≤ 3e-5: q8 is a
   deliberate, larger loss, so we tolerate 30 times more, no further. For
   comparison, the KL of 4-bit weights against bf16 is 0.03 to 0.13: 1e-3

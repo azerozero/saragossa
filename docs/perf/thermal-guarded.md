@@ -172,7 +172,7 @@ stays alive, no silent truncation.
 ## C4: long context (what it measures)
 
 C4 is not a thermal test. It is the E0 quantization question of
-[quant-campagne-42bpw.md](quant-campagne-42bpw.md) re-asked at long context: D
+[quant-campagne-42bpw.md](archive/quant-campagne-42bpw.md) re-asked at long context: D
 (4.200 bpw) against `u4ls` (4.501 bpw) at 64k, 128k and 256k prompts, with KV
 bf16 and KV q8, 256 output tokens, ABBA (4 blocks at 64k/128k, 2 at 256k, so
 the 256k cells have no CI). Ratios D / u4ls on medians:
