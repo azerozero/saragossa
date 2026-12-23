@@ -23,7 +23,7 @@ const KV: usize = 2 * DIM;
 const LONG: usize = 32768;
 
 thread_local! {
-    static ONEPASS_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ONEPASS_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn record_onepass(rows: usize) {
@@ -381,10 +381,8 @@ fn qwen4_qsa_onepass_32k_microbench() -> Result<()> {
 #[ignore = "real weights, SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
 fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
     use super::super::session::FlashNextSession;
-    use super::super::speculative::{generate_speculative_streaming, SpecOptions};
     use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpLayerKind};
     use crate::runtime_flags as flags;
-    use std::time::Instant;
 
     assert!(flags::qwen4_qsa_onepass_enabled() && flags::qwen4_qsa_stage_enabled());
     assert!(!super::super::profile::profile_requested());
@@ -408,51 +406,24 @@ fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
         n + 1,
         Some(crate::memory_guard::process_memory_guard()),
     )?;
-    let mut run = |candidate| -> Result<f64> {
+    use super::super::tests::abba::{run, Observation};
+    use crate::test_support::abba::Arm;
+    // Warm B first to build the opt-in pipeline on the first FAST call.
+    run(&ids, "mtp1-qsa", 2, true, |slot| {
+        let candidate = slot.arm == Arm::B;
         ONEPASS_ROWS.set(0);
-        let mut ttft = None;
-        with_qwen4_qsa_onepass(candidate, || {
-            let started = Instant::now();
-            generate_speculative_streaming(
-                &mut session,
-                &ids,
-                1,
-                1,
-                &[],
-                &SpecOptions::default(),
-                |_, reused| {
-                    ttft = Some(started.elapsed());
-                    assert_eq!(reused, 0);
-                    true
-                },
-            )
+        let (ttft, first) = with_qwen4_qsa_onepass(candidate, || {
+            super::super::tests::prefill_ttft::mtp_first(&mut session, &ids)
         })?;
         assert_eq!(session.guarded_chunk_rows, 2048, "unmatched prefill shape");
         assert_eq!(ONEPASS_ROWS.get(), if candidate { sparse } else { 0 });
-        Ok(ttft
-            .expect("invariant: one callback per generation")
-            .as_secs_f64())
-    };
-    // Warm B first so the opt-in pipeline is built on the first FAST call.
-    run(true)?;
-    run(false)?;
-    let mut elapsed = [0.0; 2];
-    for round in 1..=2 {
-        for candidate in [false, true, true, false] {
-            let seconds = run(candidate)?;
-            let arm = usize::from(candidate);
-            elapsed[arm] += seconds;
-            eprintln!(
-                "QSA n={n} round={round} onepass={arm} ttft_ms={:.3} tok/s={:.2}",
-                seconds * 1000.0,
-                n as f64 / seconds
-            );
-        }
-    }
-    let [a, b] = elapsed.map(|seconds| 4.0 * n as f64 / seconds);
-    eprintln!(
-        "QSA n={n} rows=2048 MTP=1 staged={a:.2} onepass={b:.2} tok/s gain={:+.2}%",
-        (b / a - 1.0) * 100.0
-    );
-    Ok(())
+        Ok(Observation {
+            ttft,
+            first,
+            prefill: None,
+            rows: session.guarded_chunk_rows,
+            reused: session.reused_prefix_tokens,
+            dispatch: serde_json::json!({"onepass_rows": ONEPASS_ROWS.get()}),
+        })
+    })
 }

@@ -268,3 +268,6 @@ mod tests {
         std::env::remove_var(SET);
     }
 }
+
+#[cfg(all(gpu_metal, feature = "devtools"))]
+pub(crate) mod abba;

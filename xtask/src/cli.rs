@@ -1,0 +1,336 @@
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, env, path::PathBuf, time::SystemTime};
+
+pub type Flags = BTreeMap<String, String>;
+
+pub const HELP: &str = "cargo xtask abba --test PATH --arm A=KEY=VALUE,... --arm B=KEY=VALUE,... --len 4096,32768 --blocks 3|12 [--seed N] [--margin 1.05]
+cargo xtask profile [--test PATH] [--mode 1|2|both] [--len 4096,32768]
+cargo xtask oracle --test PATH [--test PATH ...] [--len 4096,32768]
+cargo xtask resume DIR/partial.json
+Common options: --timeout-secs 3600 --owner NAME --prio 15 --out NEW_DIR --bin LIBTEST --ids 'p{len}.ids' --env KEY=VALUE --allow-daemon NAME
+Use exact ignored library paths, SARAGOSSA_QWEN4EXP_DIR and --ids or SARAGOSSA_QWEN4_DIAG_IDS.
+Run outside gpulock. See docs/perf/methodology.md.";
+
+pub const PROFILE: &str = "decode_resident::flash_next::tests::profile_qwen4_row_prefill";
+pub const ROWS: &str = "SARAGOSSA_QWEN4_PREFILL_ROWS";
+pub const MODEL: &str = "SARAGOSSA_QWEN4EXP_DIR";
+pub const IDS: &str = "SARAGOSSA_QWEN4_DIAG_IDS";
+const MOE: &str = "SARAGOSSA_QWEN4_PREFILL_MOE_SEG";
+const QSA: &str = "SARAGOSSA_QWEN4_QSA_ONEPASS";
+const SCAN: &str = "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED";
+const PREWORK: &str = "SARAGOSSA_QWEN4_PREFILL_DN_PREWORK";
+const CLEAN: &[&str] = &[
+    "SARAGOSSA_FLASH_NEXT_PROFILE",
+    "SARAGOSSA_RUST_DECODE_PROFILE",
+    "SARAGOSSA_QWEN4_PREFILL_PROFILE",
+    "SARAGOSSA_RUST_GPU_TIMESTAMPS",
+    "SARAGOSSA_RUST_GPU_COUNTERS",
+    "SARAGOSSA_RUST_TRACE_DISPATCH_PATH",
+];
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Options {
+    pub command: String,
+    pub tests: Vec<String>,
+    pub arms: [Flags; 2],
+    pub flags: Flags,
+    pub lengths: Vec<usize>,
+    pub blocks: usize,
+    pub owner: String,
+    pub prio: u8,
+    pub out: PathBuf,
+    pub binary: Option<PathBuf>,
+    pub ids: Option<String>,
+    pub modes: Vec<u8>,
+    pub seed: u64,
+    pub margin: f64,
+    pub timeout_secs: u64,
+    pub allow_daemons: Vec<String>,
+}
+
+fn flag(s: &str) -> Result<(String, String)> {
+    let (key, value) = s.split_once('=').context("expected KEY=VALUE")?;
+    ensure!(
+        [
+            "SARAGOSSA_QWEN4_",
+            "SARAGOSSA_RUST_",
+            "SARAGOSSA_FLASH_NEXT_",
+            "SARAGOSSA_OLALA_"
+        ]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+            && key != IDS
+            && !CLEAN.contains(&key)
+            && key
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+            && !value.is_empty()
+            && !value.contains(['\n', '\r']),
+        "invalid or reserved engine setting: {key}"
+    );
+    Ok((key.into(), value.into()))
+}
+
+impl Options {
+    pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
+        let command = args.next().context(HELP)?;
+        ensure!(
+            matches!(command.as_str(), "abba" | "oracle" | "profile"),
+            "{HELP}"
+        );
+        let mut options = Self {
+            command,
+            tests: vec![],
+            arms: Default::default(),
+            flags: Flags::new(),
+            lengths: vec![],
+            blocks: 3,
+            owner: "xtask".into(),
+            prio: 15,
+            out: PathBuf::from(format!(
+                ".tmp/bench-{}",
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)?
+                    .as_nanos()
+            )),
+            binary: None,
+            ids: env::var(IDS).ok(),
+            modes: vec![1, 2],
+            seed: getrandom::u64()?,
+            margin: 1.0,
+            timeout_secs: 3600,
+            allow_daemons: vec![],
+        };
+        let mut explicit = Flags::new();
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(key) = args.next() {
+            let val = args
+                .next()
+                .with_context(|| format!("missing value for {key}"))?;
+            ensure!(
+                !val.is_empty() && !val.starts_with("--"),
+                "missing value for {key}"
+            );
+            ensure!(
+                matches!(
+                    key.as_str(),
+                    "--arm" | "--env" | "--test" | "--allow-daemon"
+                ) || seen.insert(key.clone()),
+                "duplicate {key}"
+            );
+            match key.as_str() {
+                "--test" => {
+                    ensure!(
+                        val.split("::").all(|part| !part.is_empty()
+                            && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                            && !options.tests.contains(&val),
+                        "invalid or duplicate exact path {val}"
+                    );
+                    options.tests.push(val);
+                }
+                "--timeout-secs" => options.timeout_secs = val.parse()?,
+                "--allow-daemon" => {
+                    ensure!(
+                        !val.contains(['/', '\n', '\r']) && !options.allow_daemons.contains(&val),
+                        "expected a unique daemon basename"
+                    );
+                    options.allow_daemons.push(val);
+                }
+                "--out" => options.out = val.into(),
+                "--bin" => options.binary = Some(PathBuf::from(val).canonicalize()?),
+                "--owner" => options.owner = val,
+                "--prio" => options.prio = val.parse()?,
+                "--ids" => options.ids = Some(val),
+                "--len" => {
+                    for s in val.split(',') {
+                        let n = s.parse()?;
+                        ensure!(
+                            n > 1 && !options.lengths.contains(&n),
+                            "invalid or duplicate length {n}"
+                        );
+                        options.lengths.push(n);
+                    }
+                }
+                "--env" => {
+                    let (k, v) = flag(&val)?;
+                    ensure!(explicit.insert(k, v).is_none(), "duplicate --env setting");
+                }
+                "--arm" if options.command == "abba" => {
+                    let (label, settings) =
+                        val.split_once('=').context("expected A=... or B=...")?;
+                    let arm = match label {
+                        "A" => &mut options.arms[0],
+                        "B" => &mut options.arms[1],
+                        _ => bail!("expected arm A or B"),
+                    };
+                    ensure!(arm.is_empty(), "duplicate arm {label}");
+                    for s in settings.split(',') {
+                        let (k, v) = flag(s)?;
+                        ensure!(arm.insert(k, v).is_none(), "duplicate arm setting");
+                    }
+                }
+                "--blocks" if options.command == "abba" => options.blocks = val.parse()?,
+                "--seed" if options.command == "abba" => options.seed = val.parse()?,
+                "--margin" if options.command == "abba" => options.margin = val.parse()?,
+                "--mode" if options.command == "profile" => {
+                    options.modes = match val.as_str() {
+                        "1" => vec![1],
+                        "2" => vec![2],
+                        "both" => vec![1, 2],
+                        _ => bail!("expected 1, 2 or both"),
+                    }
+                }
+                _ => bail!("unknown option {key} for {}", options.command),
+            }
+        }
+        let o = &mut options;
+        ensure!(
+            o.timeout_secs > 0
+                && o.prio < 100
+                && matches!(o.blocks, 3 | 12)
+                && o.margin.is_finite()
+                && o.margin > 0.0,
+            "invalid timeout, priority, block count or margin"
+        );
+        if o.command == "profile" && o.tests.is_empty() {
+            o.tests.push(PROFILE.into());
+        }
+        ensure!(
+            !o.tests.is_empty() && (o.command != "abba" || o.tests.len() == 1),
+            "provide exact --test path(s)"
+        );
+        if o.lengths.is_empty() {
+            ensure!(o.command != "abba", "abba requires --len");
+            o.lengths.push(
+                if o.command == "profile" && o.tests.iter().any(|t| t == PROFILE) {
+                    4096
+                } else {
+                    0
+                },
+            );
+        }
+        if o.lengths.len() > 1 {
+            ensure!(
+                o.ids.as_deref().is_some_and(|p| p.contains("{len}")),
+                "use --ids 'p{{len}}.ids' for multiple lengths"
+            );
+        }
+        for key in [
+            MODEL,
+            ROWS,
+            "SARAGOSSA_QWEN4_PREFILL_FAST",
+            "SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT",
+        ] {
+            if let Ok(v) = env::var(key) {
+                o.flags.insert(key.into(), v);
+            }
+        }
+        o.flags.entry(ROWS.into()).or_insert_with(|| "2048".into());
+        o.flags.extend(explicit);
+        for key in CLEAN {
+            o.flags.insert((*key).into(), "0".into());
+        }
+        for key in ["SARAGOSSA_REQUIRE_METAL", "SARAGOSSA_REQUIRE_REAL_MODELS"] {
+            o.flags.insert(key.into(), "1".into());
+        }
+        for flags in std::iter::once(&o.flags).chain(o.arms.iter()) {
+            if let Some(rows) = flags.get(ROWS) {
+                rows.parse::<usize>().context("invalid prefill rows")?;
+            }
+            if let Some(variant) = flags.get("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT") {
+                ensure!(
+                    matches!(variant.as_str(), "base" | "single" | "bm32" | "staged"),
+                    "unavailable segmented MoE schedule: {variant}"
+                );
+            }
+            for key in [MOE, QSA, SCAN, PREWORK, "SARAGOSSA_QWEN4_PREFILL_FAST"] {
+                if let Some(value) = flags.get(key) {
+                    ensure!(matches!(value.as_str(), "0" | "1"), "use 0 or 1 for {key}");
+                }
+            }
+        }
+        if o.command == "abba" {
+            let [a, b] = &o.arms;
+            ensure!(
+                !a.is_empty() && a.keys().eq(b.keys()),
+                "A and B must explicitly set the same keys"
+            );
+            let switches: &[&str] = match o.endpoint() {
+                "ar-moe" => &[MOE],
+                "mtp1-qsa" => &[QSA],
+                "ar-dn" => &[SCAN, PREWORK],
+                _ => &[],
+            };
+            if !switches.is_empty() {
+                ensure!(a != b, "the in-process probe needs an off/on contrast");
+                for (key, value) in a {
+                    if switches.contains(&key.as_str()) {
+                        ensure!(
+                            value == "0" && matches!(b[key].as_str(), "0" | "1"),
+                            "in-process probes require A=off, B=on"
+                        );
+                    } else {
+                        ensure!(value == &b[key], "in-process probe cannot vary {key}");
+                    }
+                }
+                for &key in switches {
+                    ensure!(!o.flags.contains_key(key), "pass {key} through --arm");
+                }
+            }
+        }
+        Ok(options)
+    }
+
+    pub fn endpoint(&self) -> &str {
+        match self.tests[0].rsplit("::").next() {
+            Some("qwen4_moe_seg_ttft_abba") => "ar-moe",
+            Some("qwen4_dn_abba") => "ar-dn",
+            Some("qwen4_qsa_onepass_ttft_abba") => "mtp1-qsa",
+            Some("qwen4_warm_prefill_ttft") => "ar",
+            Some("qwen4_warm_mtp_ttft") => "mtp1",
+            _ => &self.tests[0],
+        }
+    }
+
+    pub fn single(&self) -> bool {
+        !matches!(self.endpoint(), "ar-moe" | "ar-dn" | "mtp1-qsa")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_confounded_or_malformed_designs_before_locking() {
+        let valid = format!(
+            "abba --test qwen4_dn_abba --arm A={SCAN}=0 --arm B={SCAN}=1 --len 4096 --blocks 3"
+        );
+        let parse = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
+        assert!(parse(&valid).is_ok());
+        for key in ["SARAGOSSA_OLALA_EXACT", "SARAGOSSA_FLASH_NEXT_STEPS"] {
+            assert!(parse(
+                &valid
+                    .replace("qwen4_dn_abba", "external")
+                    .replace(SCAN, key)
+            )
+            .is_ok());
+        }
+        for command in [
+            valid.replace("--blocks 3", "--blocks 4"),
+            valid.replace("4096", "4096,4096"),
+            valid.replace(SCAN, QSA),
+            valid.replace(SCAN, CLEAN[1]),
+            valid.replace("A=", "B="),
+            valid.replace("=1 ", "=invalid "),
+            format!("{valid} --prio 100"),
+            format!("{valid} --timeout-secs 0"),
+            format!("{valid} --allow-daemon /opt/daemon"),
+            format!("{valid} --allow-daemon helper --allow-daemon helper"),
+            format!("{valid} --margin NaN"),
+            format!("{valid} --env {SCAN}=1"),
+        ] {
+            assert!(parse(&command).is_err(), "{command}");
+        }
+    }
+}

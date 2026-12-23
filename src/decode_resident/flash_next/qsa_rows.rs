@@ -39,6 +39,11 @@ use crate::{InferError, Result};
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, feature = "devtools"))]
+pub(super) fn take_onepass_rows() -> usize {
+    tests::ONEPASS_ROWS.replace(0)
+}
+
 /// Indexed twin of `attention_decode_2pass_1_d256_f32` (decode arena), in the
 /// form of the row twin of `rows.rs`: threadgroup (32, gqa) per (kv_head,
 /// split-K block, row). Row `row` sees `visible = dims.z + row` tokens; its

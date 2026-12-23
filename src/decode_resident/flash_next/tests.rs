@@ -1,6 +1,8 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
 #[cfg(feature = "devtools")]
+pub(super) mod abba;
+#[cfg(feature = "devtools")]
 mod dn_measure;
 mod draft_head;
 mod hc_decode;
@@ -11,7 +13,7 @@ mod moe_fast;
 mod moe_seg_ttft;
 mod ple_hc_rows;
 #[cfg(feature = "devtools")]
-mod prefill_ttft;
+pub(super) mod prefill_ttft;
 mod qsa_indexed_ar;
 mod qsa_scores;
 mod qsa_seed;
@@ -6659,39 +6661,92 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         .profiler_mut()
         .ok_or("SARAGOSSA_FLASH_NEXT_PROFILE=1 or 2 required")?
         .clear();
+    use crate::runtime_flags as flags;
     let before = crate::metal_backend::moe_seg_calls();
+    super::qsa_rows::take_onepass_rows();
     let started = std::time::Instant::now();
-    session.prefill_with_rows(&ids, rows)?;
+    let paths =
+        crate::metal_backend::capture_dispatch_paths(|| session.prefill_with_rows(&ids, rows))?;
     let wall = started.elapsed().as_secs_f64();
-    if crate::runtime_flags::qwen4_prefill_moe_seg() {
-        let calls = crate::metal_backend::moe_seg_calls() - before;
-        println!(
-            "MoE segments: {calls} calls, guarded rows={}",
-            session.guarded_chunk_rows
+    let actual = session.guarded_chunk_rows.max(1);
+    let calls = crate::metal_backend::moe_seg_calls() - before;
+    let onepass = super::qsa_rows::take_onepass_rows();
+    let layers = session.deltanet_and_moe();
+    let chunks = |min| ids.chunks(actual).filter(|c| c.len() >= min).count();
+    let fast = flags::qwen4_prefill_fast();
+    let [scan, prework] = flags::qwen4_dn_requested();
+    if fast && flags::env_flag("SARAGOSSA_QWEN4_PREFILL_COOP", true) {
+        let coop = paths
+            .iter()
+            .filter(|p| p.starts_with("moe_shared_rows_coop "))
+            .count();
+        assert!(coop > 0, "no eligible FAST cooperative prefill dispatch");
+        assert_eq!(
+            coop,
+            layers.moe.len() * chunks(2),
+            "FAST cooperative prefill fallback"
         );
+    }
+    for (name, requested, min) in [
+        ("dn_pipelined ", scan, 2),
+        ("dn_prework ", prework, 3),
+        ("dn_norm_gate ", prework, 3),
+    ] {
+        let count = paths.iter().filter(|path| path.starts_with(name)).count();
+        assert_eq!(
+            count,
+            if requested {
+                layers.linear.len() * chunks(min)
+            } else {
+                0
+            },
+            "{name}"
+        );
+        assert!(!requested || count > 0, "no eligible {name} dispatch");
+    }
+    assert_eq!(
+        onepass > 0,
+        flags::qwen4_qsa_onepass_requested(),
+        "QSA path"
+    );
+    assert_eq!(calls > 0, flags::qwen4_moe_seg_requested(), "MoE path");
+    if flags::qwen4_moe_seg_requested() {
+        assert_eq!(
+            calls,
+            layers.moe.len() * chunks(1024),
+            "segmented MoE fallback"
+        );
+        println!("MoE segments: {calls} calls, guarded rows={actual}");
+    }
+    println!("prefill_dispatch fast={fast} seg_calls={calls} onepass_rows={onepass} dn_scan={scan} dn_prework={prework}");
+    let expected = rows.max(1).min(ids.len());
+    if actual != expected {
+        eprintln!("warning: memory guard changed prefill rows from {expected} to {actual}");
     }
     let profiler = session.profiler_mut().ok_or("profile")?;
     profiler.report_moe_windows(ids.len());
     let report = profiler.report();
-    // Mode 1 retains its original output; mode 2 also supports replay-sized
-    // chunks and weights a short tail using the number of completed steps.
     let stages = profiler.stages_enabled();
-    let chunks = if stages {
-        profiler.steps() as f64
-    } else {
-        ids.len().div_ceil(rows) as f64
-    };
+    let steps = profiler.steps();
+    let chunks = steps as f64;
+    let tail = ids.len() % actual;
+    let invalid = profiler.invalid_pairs();
+    let valid = profiler.valid_pairs();
+    println!("prefill_partition requested={rows} actual={actual} steps={steps} tail={tail} invalid_pairs={invalid} valid_pairs={valid}");
+    if steps == 0 || valid == 0 {
+        return Err("no valid prefill timestamps".into());
+    }
     let scale = chunks / ids.len() as f64;
     report.print_header(
         format!(
-            "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token{}",
+            "prefill {} tokens, rows {actual}: {wall:.6} s wall, GPU {}{}",
             ids.len(),
-            report.sum_ms_per_step * chunks / ids.len() as f64,
+            super::profile::timing(report.sum_ms_per_step * scale, invalid, "token"),
             report.sum_suffix(),
         ),
         |line| println!("{line}"),
     );
-    if let Some(span) = report.wall_ms_per_step {
+    if let Some(span) = report.wall_ms_per_step.filter(|_| invalid == 0) {
         println!(
             "  GPU step wall {span:.6} ms/step, {:.6} ms/token",
             span * scale
@@ -6699,9 +6754,9 @@ fn profile_qwen4_row_prefill() -> DiagResult {
     }
     for row in report.rows {
         println!(
-            "  {:<24} {:.3} ms/token{}",
+            "  {:<24} {}{}",
             row.brick.label(),
-            row.ms_per_step * chunks / ids.len() as f64,
+            super::profile::timing(row.ms_per_step * scale, row.invalid_pairs, "token"),
             row.occupancy_suffix(stages, scale, "token"),
         );
         for stage in row.stages {
@@ -6829,7 +6884,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
             "verify",
             steps,
             wall,
-            Some(ar),
+            ar,
         )?;
     }
     Ok(())
@@ -6845,27 +6900,17 @@ fn print_decode_verify_profile(
     steps: usize,
     wall: std::time::Duration,
     ar_ms: Option<f64>,
-) -> std::result::Result<f64, Box<dyn std::error::Error>> {
+) -> std::result::Result<Option<f64>, Box<dyn std::error::Error>> {
     let profiler = session.profiler_mut().ok_or("missing profiler")?;
     if profiler.steps() != steps as u64 {
         return Err(format!("expected {steps} profile steps, got {}", profiler.steps()).into());
     }
-    // NOTE: Tiny decode encoders occasionally yield an invalid timestamp pair;
-    // the report skips them, so a few are tolerated and printed, not fatal.
-    if profiler.invalid_pairs() > steps as u64 {
-        return Err(format!(
-            "{label}: {} invalid GPU timestamp pairs",
-            profiler.invalid_pairs()
-        )
-        .into());
-    }
+    let invalid = profiler.invalid_pairs();
     let stages = profiler.stages_enabled();
-    if !stages && profiler.invalid_pairs() != 0 {
-        println!(
-            "{label}: {} invalid GPU timestamp pairs skipped",
-            profiler.invalid_pairs()
-        );
-    }
+    println!(
+        "{label}: invalid_pairs={invalid} valid_pairs={}",
+        profiler.valid_pairs()
+    );
     let report = profiler.report();
     let comparison_ms = report.comparison_ms_per_step();
     if comparison_ms <= 0.0 || !comparison_ms.is_finite() {
@@ -6877,32 +6922,33 @@ fn print_decode_verify_profile(
     }
     report.print_header(
         format!(
-            "{label}: {:.3} ms/{unit} wall (profiled), GPU {:.3} ms/{unit}{}, {:.2} dispatches/step",
+            "{label}: {:.3} ms/{unit} wall (profiled), GPU {}{}, {:.2} dispatches/step",
             wall.as_secs_f64() * 1e3 / steps as f64,
-            report.sum_ms_per_step,
+            super::profile::timing(report.sum_ms_per_step, invalid, unit),
             report.sum_suffix(),
             report.dispatches_per_step,
         ),
         |line| println!("{line}"),
     );
-    if let Some(span) = report.wall_ms_per_step {
+    if let Some(span) = report.wall_ms_per_step.filter(|_| invalid == 0) {
         println!("  GPU step wall {span:.6} ms/step");
     }
-    if let Some(ar) = ar_ms {
+    let complete = (invalid == 0).then_some(comparison_ms);
+    if let Some((comparison_ms, ar)) = complete.zip(ar_ms) {
         let basis = if stages { " (step wall)" } else { "" };
         let ratio = comparison_ms / ar;
         println!("  GPU verify / one AR token: {ratio:.3}x{basis}");
     }
     for row in report.rows {
         println!(
-            "  {:<24} {:.3} ms/{unit}{}",
+            "  {:<24} {}{}",
             row.brick.label(),
-            row.ms_per_step,
+            super::profile::timing(row.ms_per_step, row.invalid_pairs, unit),
             row.occupancy_suffix(stages, 1.0, unit),
         );
         for stage in row.stages {
             println!("{}", stage.line(1.0, unit));
         }
     }
-    Ok(comparison_ms)
+    Ok(complete)
 }

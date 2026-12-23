@@ -73,6 +73,7 @@ struct ProfileTotals {
     steps: u64,
     dispatches: u64,
     invalid_pairs: u64,
+    invalid_by_brick: [u64; Brick::ALL.len()],
     brick_dispatches: [u64; Brick::ALL.len()],
     stages: Vec<StageTotal>,
     #[cfg(test)]
@@ -127,6 +128,7 @@ struct StageTotal {
     label: &'static str,
     ns: u128,
     overlaps: bool,
+    invalid_pairs: u64,
     encoders: u64,
     dispatches: u64,
 }
@@ -185,6 +187,7 @@ pub(crate) struct ProfileRow {
     pub(crate) ms_per_step: f64,
     union_ms_per_step: f64,
     overlap_ms_per_step: f64,
+    pub(crate) invalid_pairs: u64,
     pub(crate) encoders_per_step: f64,
     pub(crate) dispatches_per_step: f64,
     pub(crate) stages: Vec<StageRow>,
@@ -194,6 +197,15 @@ pub(crate) struct ProfileRow {
 impl ProfileRow {
     /// The percentage is a share of the encoder sum, even when bricks overlap.
     pub(super) fn step_line(&self, stages: bool, percent: f64) -> String {
+        if self.invalid_pairs != 0 {
+            return format!(
+                "  {:24} {}  {:5.1} encoders/step  {:6.0} dispatches/step",
+                self.brick.label(),
+                timing(self.ms_per_step, self.invalid_pairs, "step"),
+                self.encoders_per_step,
+                self.dispatches_per_step
+            );
+        }
         format!(
             "  {:24} {:7.3} ms/step{}  {:5.1} %{}  {:5.1} encoders/step  {:6.0} dispatches/step",
             self.brick.label(),
@@ -208,7 +220,7 @@ impl ProfileRow {
 
     /// Append to the original summed duration, retaining the old line prefix.
     pub(crate) fn occupancy_suffix(&self, stages: bool, steps_per_unit: f64, unit: &str) -> String {
-        if !stages {
+        if !stages || self.invalid_pairs != 0 {
             return String::new();
         }
         format!(
@@ -229,8 +241,18 @@ pub(crate) struct StageRow {
     pub(crate) label: &'static str,
     pub(crate) ms_per_step: f64,
     overlaps: bool,
+    pub(crate) invalid_pairs: u64,
     pub(crate) encoders_per_step: f64,
     pub(crate) dispatches_per_step: f64,
+}
+
+#[cfg(test)]
+pub(crate) fn timing(ms: f64, invalid: u64, unit: &str) -> String {
+    if invalid == 0 {
+        format!("{ms:.3} ms/{unit}")
+    } else {
+        format!("unavailable (invalid_pairs={invalid})")
+    }
 }
 
 #[cfg(test)]
@@ -243,9 +265,9 @@ impl StageRow {
 
     pub(crate) fn line(&self, steps_per_unit: f64, unit: &str) -> String {
         format!(
-            "    {:<32} {:.3} ms/{unit}, {:.2} encoders/step, {:.2} dispatches/step{}",
+            "    {:<32} {}, {:.2} encoders/step, {:.2} dispatches/step{}",
             self.label,
-            self.ms_per_step * steps_per_unit,
+            timing(self.ms_per_step * steps_per_unit, self.invalid_pairs, unit),
             self.encoders_per_step,
             self.dispatches_per_step,
             if self.overlaps {
@@ -275,6 +297,7 @@ impl ProfileTotals {
                         label: pair.stage,
                         ns: 0,
                         overlaps: false,
+                        invalid_pairs: 0,
                         encoders: 0,
                         dispatches: 0,
                     });
@@ -283,12 +306,14 @@ impl ProfileTotals {
         });
         let ns = self.intervals.record(slot, stage, begin, end);
         self.invalid_pairs += u64::from(ns == 0);
+        self.invalid_by_brick[slot] += u64::from(ns == 0);
         self.total_ns[slot] += ns;
         self.encoders[slot] += 1;
         self.brick_dispatches[slot] += pair.dispatches;
         if let Some(index) = stage {
             let stage = &mut self.stages[index];
             stage.ns += ns;
+            stage.invalid_pairs += u64::from(ns == 0);
             stage.encoders += 1;
             stage.dispatches += pair.dispatches;
         }
@@ -343,6 +368,7 @@ impl ProfileTotals {
             .enumerate()
             .map(|(i, &brick)| ProfileRow {
                 brick,
+                invalid_pairs: self.invalid_by_brick[i],
                 ms_per_step: self.total_ns[i] as f64 / 1e6 / steps,
                 union_ms_per_step: self.occupancy[i].union_ns as f64 / 1e6 / steps,
                 overlap_ms_per_step: self.occupancy[i].overlap_ns as f64 / 1e6 / steps,
@@ -354,6 +380,7 @@ impl ProfileTotals {
                     .filter(|s| s.brick == brick)
                     .map(|s| StageRow {
                         label: s.label,
+                        invalid_pairs: s.invalid_pairs,
                         ms_per_step: s.ns as f64 / 1e6 / steps,
                         overlaps: s.overlaps,
                         encoders_per_step: s.encoders as f64 / steps,
@@ -440,6 +467,11 @@ impl StepProfiler {
     )]
     pub(crate) fn steps(&self) -> u64 {
         self.totals.steps
+    }
+
+    #[cfg(all(test, feature = "devtools"))]
+    pub(crate) fn valid_pairs(&self) -> u64 {
+        self.totals.encoders.iter().sum::<u64>() - self.totals.invalid_pairs
     }
 
     /// Diagnostics must not compare ratios from incomplete GPU timings.
@@ -745,6 +777,7 @@ mod tests {
                 .iter()
                 .find(|row| row.brick == Brick::Moe)
                 .expect("invariant: all bricks reported");
+            assert_eq!(moe.invalid_pairs, 8);
             assert_eq!(moe.ms_per_step, 1.0);
             assert_eq!(moe.union_ms_per_step, 1.0);
             assert_eq!(moe.overlap_ms_per_step, 0.0);
@@ -752,6 +785,9 @@ mod tests {
             assert_eq!(moe.dispatches_per_step, 9.0);
             if stages {
                 assert_eq!(moe.stages.len(), 1);
+                assert!(moe.stages[0]
+                    .per_token_line(1.0)
+                    .contains("unavailable (invalid_pairs=8)"));
                 assert_eq!(moe.stages[0].ms_per_step, 1.0);
                 assert!(!moe.stages[0].overlaps);
                 assert_eq!(moe.stages[0].encoders_per_step, 4.5);
