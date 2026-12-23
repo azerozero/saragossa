@@ -1,4 +1,101 @@
 use super::*;
+use std::process::Command;
+
+// Each child gets fresh profile and flag OnceLocks. No model or device is opened.
+fn flag_child(test: &str) -> Command {
+    let (_, module) = module_path!()
+        .split_once("::")
+        .expect("invariant: nested test module");
+    let exe = std::env::current_exe().expect("invariant: current test executable");
+    let mut command = Command::new(exe);
+    let path = format!("{module}::{test}");
+    command.args(["--exact", &path, "--test-threads=1"]);
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with("SARAGOSSA_") || n.starts_with("RETI_"))
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+fn check_child(command: &mut Command, key: &str, mode: &str) {
+    let output = command
+        .env(key, mode)
+        .output()
+        .expect("invariant: child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{mode}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn qwen4_default_kernels_and_controls() {
+    use crate::runtime_flags::{self as flags, metal_flags};
+    const CHILD: &str = "SARAGOSSA_TEST_QWEN4_DEFAULTS_CHILD";
+    const SWITCHES: [&str; 6] = [
+        "SARAGOSSA_QWEN4_QSA_ONEPASS",
+        "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
+        "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
+        "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
+        "SARAGOSSA_RUST_MOE_SHARED_U8",
+        "SARAGOSSA_QWEN4_HC_BOUNDARY",
+    ];
+    if let Ok(mode) = std::env::var(CHILD) {
+        let preset = (mode == "exact").then_some("exact");
+        let resolved = flags::Resolved::resolve(preset, &[]).expect("invariant: valid preset");
+        assert!(resolved.install());
+        let fast = !matches!(mode.as_str(), "E" | "exact");
+        assert_eq!(flags::qwen4_prefill_fast(), fast);
+        assert_eq!(prefill_rows(), if fast { 2048 } else { 1024 });
+        assert_eq!(prefill_coop_enabled(fast), fast);
+        assert_eq!(flags::qwen4_moe_seg_variant(), flags::MoeSegVariant::Bm32);
+        assert!(!flags::qwen4_hc_decode_fusion());
+        assert!(metal_flags::fused_shared_gate_up_enabled());
+        let [scan, prework] = flags::qwen4_dn_requested();
+        assert!(!prework);
+        // Reading the global switch for another executor first must not pin
+        // the Flash-Next default. Only explicit F opts both executors in.
+        assert_eq!(metal_flags::moe_shared_u8_enabled(false), mode == "F");
+        let actual = [
+            flags::qwen4_qsa_onepass_enabled(),
+            scan,
+            flags::qwen4_prefill_moe_seg(),
+            flags::qwen4_qsa_indexed_ar(),
+            metal_flags::moe_shared_u8_enabled(true),
+            flags::qwen4_hc_boundary(),
+        ];
+        let all_off = matches!(mode.as_str(), "A" | "E" | "exact");
+        assert_eq!(actual, SWITCHES.map(|name| !all_off && mode != name));
+        return;
+    }
+    let arms = ["default", "F", "A", "E", "exact"];
+    for mode in arms.into_iter().chain(SWITCHES) {
+        let mut command = flag_child("qwen4_default_kernels_and_controls");
+        if matches!(mode, "F" | "A" | "E") {
+            for name in SWITCHES {
+                command.env(name, if mode == "F" { "1" } else { "0" });
+            }
+            let (fast, rows) = match mode {
+                "E" => ("0", "1024"),
+                _ => ("1", "2048"),
+            };
+            command.env("SARAGOSSA_QWEN4_PREFILL_FAST", fast);
+            command.env("SARAGOSSA_QWEN4_PREFILL_ROWS", rows);
+            if mode == "F" {
+                command.env("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT", "bm32");
+            }
+        } else if SWITCHES.contains(&mode) {
+            command.env(mode, "0");
+        }
+        check_child(&mut command, CHILD, mode);
+    }
+}
 
 #[test]
 fn coop_overrides_win_over_fast() {
@@ -29,43 +126,14 @@ fn coop_overrides_win_over_fast() {
         }
         return;
     }
-    // Each child gets fresh profile and flag OnceLocks; no model or device is opened.
     for mode in ["unset", "preset", "set", "env"] {
-        let mut command = std::process::Command::new(
-            std::env::current_exe().expect("invariant: current test executable"),
-        );
-        command.args([
-            "--exact",
-            concat!(
-                "decode_resident::flash_next::session::prefill::tests::",
-                "coop_overrides_win_over_fast"
-            ),
-            "--test-threads=1",
-        ]);
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_str()
-                .is_some_and(|n| n.starts_with("SARAGOSSA_") || n.starts_with("RETI_"))
-            {
-                command.env_remove(name);
-            }
-        }
+        let mut command = flag_child("coop_overrides_win_over_fast");
         if mode == "env" {
             command.env("SARAGOSSA_QWEN4_PREFILL_COOP", "0");
         } else if mode == "set" {
             command.env("SARAGOSSA_QWEN4_PREFILL_COOP", "1");
         }
-        let output = command
-            .env(CHILD, mode)
-            .output()
-            .expect("invariant: child test");
-        assert!(
-            output.status.success(),
-            "{mode}: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        check_child(&mut command, CHILD, mode);
     }
 }
 
