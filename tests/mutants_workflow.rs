@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 #[test]
-fn only_surviving_mutants_are_nonfatal() {
+fn only_survivors_and_mutant_timeouts_are_nonfatal() {
     let workflow = include_str!("../.github/workflows/mutants.yml");
     let command = workflow
         .lines()
@@ -13,7 +13,8 @@ fn only_surviving_mutants_are_nonfatal() {
         .replace("${{ matrix.file }}", "module.rs")
         .replace("${{ matrix.shard }}", "0/1");
     assert!(!command.is_empty(), "missing cargo-mutants step");
-    for (code, expected) in [(0, 0), (2, 0), (1, 1), (3, 3), (127, 127)] {
+    // cargo-mutants 24.11.2, src/exit_code.rs: 4 is a failed baseline, 70 an internal error.
+    for (code, expected) in [(0, 0), (1, 1), (2, 0), (3, 0), (4, 4), (70, 70), (127, 127)] {
         let status = std::process::Command::new("bash")
             .args(["-ec", &format!("cargo() {{ return {code}; }}\n{command}")])
             .status()
