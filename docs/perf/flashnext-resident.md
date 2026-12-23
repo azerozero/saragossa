@@ -322,6 +322,63 @@ This selects the target's DFlash HC captures without loading an MTP head or
 the drafter. Only argmax ids are read back, as in resident DFlash; proposal,
 accept/rollback and context append remain outside the verify timing.
 
+### Qwen4 suffix drafts (2026-12-22)
+
+#### Round 1 (`a2aa58ea`, one ABBA block per pair)
+
+All four modes produced the same 128 greedy token IDs on each prompt.
+The trunk state matched AR and hybrid's MTP history matched MTP depth 1.
+Rates are mean decode tokens/s over two samples per mode after the
+identity runs, including the first step and excluding prefill. Ratios use
+the unrounded means.
+
+| Prompt | Tokens | AR → suffix only | Suffix / AR | MTP d1 → hybrid | Hybrid / MTP |
+|---|---:|---:|---:|---:|---:|
+| Code edit | 512 | 88.2 → 227.2 | **2.58×** | 122.8 → 216.7 | **1.77×** |
+| Code edit | 4096 | 78.6 → 78.5 | 0.999× | 99.0 → 100.7 | 1.018× |
+| Prose | 512 | 88.8 → 88.5 | 0.997× | 94.8 → 94.3 | 0.995× |
+| Prose | 4096 | 78.5 → 75.7 | 0.964× | 82.9 → 82.1 | 0.991× |
+
+Suffix-only accepted 102 draft tokens on the short code edit. The original
+4096-token edit repeated little of the input, with just nine suffix cycles
+and ten accepted drafts. On 4096-token prose, AR fell from 80.9 to 76.1
+tokens/s within the block. The cause of the slowdown is unknown.
+
+#### Follow-up (`code-edit-repeat`, three ABBA blocks per pair)
+
+The [paired test](../../src/decode_resident/flash_next/tests/suffix.rs)
+keeps the complete file and rename instruction at the end of a 4096-token
+prompt. See the
+[suffix settings](../design/configuration.md#qwen4-suffix-drafts).
+
+Round 3 (`9ffd51f3`, 2026-12-23): all modes kept greedy identity in every
+sample. Rates are median decode tokens/s over six samples per mode.
+
+| Prompt | Tokens | AR → suffix only | Suffix / AR | MTP d1 → hybrid | Hybrid / MTP |
+|---|---:|---:|---:|---:|---:|
+| Code edit, repeat | 4096 | 81.3 → 183.9 | **2.26×** | 113.1 → 177.7 | **1.57×** |
+| Code edit, neutral | 4096 | 81.5 → 205.0 | **2.51×** | 112.4 → 194.0 | **1.73×** |
+| Code edit (review tail) | 4096 | 82.0 → 82.2 | 1.00× | 108.4 → 111.1 | 1.02× |
+| Code edit | 512 | 88.0 → 228.2 | **2.59×** | 122.0 → 217.4 | **1.78×** |
+| Prose | 4096 | 81.7 → 81.6 | 1.00× | 89.8 → 89.6 | 1.00× |
+| Prose | 512 | 87.9 → 87.7 | 1.00× | 94.5 → 94.6 | 1.00× |
+
+The 4096-token slowdown in round 1 came from the prompt, not the length:
+its last tokens ask for a technical review, so the model writes new text
+and suffix drafts are rarely accepted. Once the tail asks for the edited
+file, suffix decoding gains as much at 4096 tokens as at 512. On prompts
+with no repetition, both suffix modes stay within 1% of their baseline.
+Thresholds `6:0.75` gave the same rates as `1` on both 4096-token code
+cases (neutral 205.3 vs 205.0, review tail 83.3 vs 82.2).
+
+For a separate control, `SARAGOSSA_QWEN4_SUFFIX_CASE=code-edit-neutral`
+with `SARAGOSSA_QWEN4_SUFFIX_ROWS=4096` replaces only the last five content
+IDs of the original edit. This removes the request for a technical review
+while preserving the chat delimiters and token count. The paired test
+reports cycle counts and mean phase times in microseconds by source,
+draft depth and accepted length. `draft_us` includes the pending token's
+lookup and `extend_us` covers indexing accepted drafts.
+
 ### DFlash verification width
 
 For Qwen4 `run` and `serve` with `--speculation dflash`, or for

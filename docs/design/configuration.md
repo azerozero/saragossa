@@ -125,8 +125,8 @@ within its encode scope and skips the optional cooperative prefill MoE: both
 change the replay bits. Its row-exact matmuls stay below the 32-row minimum
 of exact NA GEMM. Prefill's configured policies remain unchanged.
 
-`saragossa qwen4-greedy MODEL --input-ids 1,2,... --backend metal --mtp-depth N`
-uses greedy MTP speculation with 1 to 7 drafts per cycle (`N=0`: AR).
+By default, `saragossa qwen4-greedy MODEL --input-ids 1,2,... --backend metal --mtp-depth N`
+uses greedy MTP speculation with 1 to 7 drafts per cycle (`N=0` selects AR).
 Without `--mtp-depth`, it keeps the trunk-only AR path and does not load the
 MTP head. Use `--mtp-depth 1`: on M5 Max with Qwen4-35B-A3B oQ4e, at 256
 greedy tokens after a 512-token prompt, it is the best or tied depth (code
@@ -137,6 +137,42 @@ cycles, excluding the final unconsumed token (0 when there are no cycles;
 1 for nonempty AR at depth zero). The speculative `prefill_s` includes MTP
 history preparation; `first_step_s` measures the last prompt token's trunk
 step, and `decode_s` includes that step and all subsequent draft/verify cycles.
+
+### Qwen4 suffix drafts
+
+Set `SARAGOSSA_QWEN4_SUFFIX` before starting `run` or `serve`. Values are
+case-insensitive. For `qwen4-greedy`, pass `--mtp-depth 0` for `only` or
+`--mtp-depth 1` for `hybrid`. Omitting the depth keeps the AR reference.
+For `run` and `serve`, suffix selection applies only to greedy decoding
+with `speculation.mode` unset or `auto`. An explicit `--speculation mtp`
+or `speculation.mode = "mtp"` keeps MTP at the configured depth. Explicit
+`off`, DFlash and sampling also ignore suffix settings. In all three
+commands, `SARAGOSSA_RUST_MTP_DECODE=0` disables MTP and suffix drafts.
+
+| Value | Greedy decode |
+|---|---|
+| `off` (default) | Keep the existing speculation policy. |
+| `only` | Load the trunk without MTP. Use a single AR step on a miss. |
+| `hybrid` | Use a confident suffix chain or fall back to MTP. Zero MTP depth keeps AR. |
+
+Use `SARAGOSSA_QWEN4_SUFFIX_PARAMS` to tune Qwen4 independently of
+`SARAGOSSA_RUST_SUFFIX_DRAFT`, which controls classic Qwen lookups.
+Unset or `1` selects `4:0.1` (minimum match length and cumulative
+probability). Set `0` to disable suffixes and restore the ordinary policy.
+With a suffix mode selected, malformed settings or a probability outside
+`0..=1` cause a configuration error. Hybrid requires at least six matched
+tokens, probability 0.75 and a chain of at least three tokens or the MTP
+depth, whichever is longer. Stricter configured thresholds still apply.
+
+Each request indexes the last 32,768 prompt tokens and committed output
+on the CPU. Both modes can reuse cached 2,048-row prefill chunks. With
+FAST disabled, set `SARAGOSSA_QWEN4_PREFILL_ROWS=2048` for reuse.
+A hit restores the trunk and any MTP history. The request rebuilds its
+own tree, with at most 24 nodes per indexed token. If the memory guard
+declines the tree, a warning goes to stderr and decoding continues with
+AR in `only` or MTP in `hybrid`. The trunk still sees the full prompt.
+It checks up to seven proposals and accepts only the matching greedy
+prefix. Hybrid updates MTP history from verified rows even on a suffix hit.
 
 ## Early thermal protection (experimental)
 

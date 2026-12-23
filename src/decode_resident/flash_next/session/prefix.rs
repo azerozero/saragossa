@@ -41,7 +41,10 @@ impl FlashNextSession {
         let c = &self.ckpt.config;
         // A whole fresh session is a conservative upper bound for replacing
         // just the capacity-dependent buffers. Fall back to cold open on pressure.
-        let bytes = super::session_state_bytes(c, capacity);
+        let mut bytes = super::session_state_bytes(c, capacity);
+        if self.verify.is_some() && self.mtp.is_none() {
+            bytes = bytes.saturating_add(super::trunk_verifier_bytes(&self.ckpt, capacity));
+        }
         if guard.check_allocation(bytes).is_err()
             || crate::memory_guard::process_memory_guard()
                 .check_allocation(bytes)
@@ -157,13 +160,16 @@ impl FlashNextSession {
 
     /// Cache disabled, replay and legacy MTP keep their ordinary full reset.
     /// For row prefill defer reset until the guard selects the cold chunk size.
-    pub(in crate::decode_resident::flash_next) fn begin_prompt(&mut self, mtp: bool) -> Result<()> {
+    pub(in crate::decode_resident::flash_next) fn begin_prompt(
+        &mut self,
+        replay_mtp: bool,
+    ) -> Result<()> {
         self.reused_prefix_tokens = 0;
         if self.prefix.is_none()
             || self.poisoned
             || self.pending.is_some()
             || super::prefill::prefill_rows() <= 1
-            || (mtp && !crate::runtime_flags::qwen4_prefill_fast())
+            || replay_mtp
         {
             self.reset()?;
         }

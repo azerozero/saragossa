@@ -13,10 +13,6 @@ fn checkpoint(mtp: bool) -> Result<Qwen4ExpCheckpoint> {
     let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
     if mtp {
         assert_eq!(ckpt.config.mtp_layers, 1, "MTP weights required");
-        assert!(
-            crate::runtime_flags::qwen4_prefill_fast(),
-            "enable FAST MTP prefill"
-        );
     } else {
         ckpt.config.mtp_layers = 0;
     }
@@ -36,7 +32,7 @@ fn ids(len: usize) -> Vec<usize> {
 }
 
 fn prompt(session: &mut FlashNextSession, tokens: &[usize], mtp: bool, hit: usize) -> Result<()> {
-    session.begin_prompt(mtp)?;
+    session.begin_prompt(false)?;
     if mtp {
         session.prefill_mtp(tokens)?;
     } else {
@@ -139,6 +135,10 @@ fn qwen4_prefix_identity_ar_4k_24k_32k() -> Result<()> {
 #[test]
 #[ignore = "Metal and SARAGOSSA_QWEN4EXP_DIR with MTP"]
 fn qwen4_prefix_identity_mtp_4k_24k_32k() -> Result<()> {
+    assert!(
+        crate::runtime_flags::qwen4_prefill_fast(),
+        "enable FAST MTP prefill"
+    );
     identity(true)?;
     let tokens = ids(2 * N + 2);
     let mut session = open(true, tokens.len() + 8)?;
@@ -153,6 +153,37 @@ fn qwen4_prefix_identity_mtp_4k_24k_32k() -> Result<()> {
     assert_eq!(session.reused_prefix_tokens, 2 * N);
     assert_eq!(cold.tokens, hit.tokens);
     assert_eq!(cold.accepted, hit.accepted);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal and SARAGOSSA_QWEN4EXP_DIR with MTP, FAST=0 and PREFILL_ROWS=2048"]
+fn qwen4_hybrid_prefix_without_fast_matches_cold() -> Result<()> {
+    assert!(!crate::runtime_flags::qwen4_prefill_fast());
+    let mut tokens = ids(N + 1);
+    let mut session = open(true, tokens.len() + 4)?;
+    let options = SpecOptions {
+        suffix: Some(crate::runtime_flags::DEFAULT_SUFFIX_PARAMS),
+        ..Default::default()
+    };
+    let run = |s: &mut FlashNextSession, prompt: &[usize]| {
+        generate_speculative(s, prompt, 4, 1, &[], &options)
+    };
+    let cold = run(&mut session, &tokens)?;
+    let trunk = session.state_digest()?;
+    let history = session.mtp_state_digest()?;
+    session.configure_prefix_cache([1; 32], 1, 1 << 30);
+    // The last MTP pair must be reseeded with the new lookahead token.
+    tokens[N] += 1;
+    run(&mut session, &tokens)?;
+    assert_eq!(session.reused_prefix_tokens, 0);
+    tokens[N] -= 1;
+    let hit = run(&mut session, &tokens)?;
+    assert_eq!(session.reused_prefix_tokens, N);
+    assert_eq!(hit.tokens, cold.tokens);
+    assert_eq!(hit.accepted, cold.accepted);
+    assert!(session.state_digest()? == trunk);
+    assert!(session.mtp_state_digest()? == history);
     Ok(())
 }
 

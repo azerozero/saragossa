@@ -38,7 +38,7 @@ impl FlashNextGenerator {
         }
     }
 
-    /// Includes retained MTP weights, if present, and the full DFlash reserve.
+    /// Includes retained MTP weights, the trunk-only verifier or the DFlash reserve.
     ///
     /// # Errors
     /// Rejects invalid capacity or incompatible draft metadata before upload.
@@ -48,20 +48,25 @@ impl FlashNextGenerator {
         mode: &GenerationMode,
     ) -> Result<u64> {
         let weights = Self::resident_weight_bytes(checkpoint);
-        if let GenerationMode::DFlash { draft_model } = mode {
+        if matches!(mode, GenerationMode::Suffix | GenerationMode::DFlash { .. }) {
             if capacity > MAX_SESSION_CAPACITY {
                 return Err(InferError::Config("Qwen4 capacity too large".into()));
             }
             super::session::validate_resident_config(&checkpoint.config)?;
-            let extra = super::dflash::additional_bytes(checkpoint, draft_model, capacity.max(1))?;
-            // A trunk-only DFlash target attaches its draft head with the
-            // resident drafter. An MTP session already owns the same table.
-            let head = if checkpoint.config.mtp_layers == 0 {
-                super::draft_head::reserve(checkpoint)
+            let capacity = capacity.max(1);
+            let extra = if let GenerationMode::DFlash { draft_model } = mode {
+                let draft = super::dflash::additional_bytes(checkpoint, draft_model, capacity)?;
+                // A trunk-only DFlash target attaches its draft head with the
+                // resident drafter. An MTP session already owns the same table.
+                if checkpoint.config.mtp_layers == 0 {
+                    draft.saturating_add(super::draft_head::reserve(checkpoint))
+                } else {
+                    draft
+                }
             } else {
-                0
+                super::session::trunk_verifier_bytes(checkpoint, capacity)
             };
-            return Ok(weights.saturating_add(extra).saturating_add(head));
+            return Ok(weights.saturating_add(extra));
         }
         Ok(weights)
     }
@@ -71,8 +76,11 @@ impl FlashNextGenerator {
     ///
     /// # Errors
     /// Propagates checkpoint, capacity, memory guard and Metal failures.
-    pub fn open(checkpoint: Qwen4ExpCheckpoint, capacity: usize) -> Result<Self> {
+    pub fn open(mut checkpoint: Qwen4ExpCheckpoint, capacity: usize) -> Result<Self> {
         let mode = validate_speculation(crate::runtime_flags::env_var, 0.0, DEFAULT_MTP_DEPTH)?;
+        if mode == GenerationMode::Suffix {
+            checkpoint.config.mtp_layers = 0;
+        }
         let guard = crate::memory_guard::process_memory_guard();
         if matches!(mode, GenerationMode::DFlash { .. }) {
             guard
@@ -245,14 +253,19 @@ impl FlashNextGenerator {
                 tokens: output.tokens,
             });
         }
-        if let GenerationMode::Speculative { depth } = mode {
+        if matches!(
+            mode,
+            GenerationMode::Speculative { .. }
+                | GenerationMode::Suffix
+                | GenerationMode::Hybrid { .. }
+        ) {
             let generation = generate_speculative_streaming(
                 &mut self.session,
                 prompt,
                 max_tokens,
-                depth,
+                mode.mtp_depth(),
                 &options.stop_token_ids,
-                &SpecOptions::default(),
+                &SpecOptions::for_mode(&mode)?,
                 |token, reused| output.push(token, &mut |id| on_token(id, reused)),
             )?;
             return Ok(GenerationOutput {

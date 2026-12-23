@@ -185,9 +185,9 @@ pub(crate) fn qwen4_prefill_profile() -> bool {
 }
 
 /// Opt-in non-exact projections and grouped routed experts in Flash-Next row prefill.
-#[cfg(gpu_metal)]
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_fast() -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, gpu_metal))]
     if let Some(enabled) = QWEN4_PREFILL_FAST_TEST_OVERRIDE.with(Cell::get) {
         return enabled;
     }
@@ -2223,6 +2223,33 @@ pub(crate) fn lookup_greedy_draft_tokens() -> usize {
     })
 }
 
+/// Flash-Next greedy drafting: off by default, `only` for a trunk-only
+/// session or `hybrid` to fall back to the configured MTP depth.
+pub(crate) const QWEN4_SUFFIX_ENV: &str = "SARAGOSSA_QWEN4_SUFFIX";
+pub(crate) const QWEN4_SUFFIX_PARAMS_ENV: &str = "SARAGOSSA_QWEN4_SUFFIX_PARAMS";
+pub(crate) const SUFFIX_DRAFT_ENV: &str = "SARAGOSSA_RUST_SUFFIX_DRAFT";
+
+pub(crate) const DEFAULT_SUFFIX_PARAMS: crate::decoder::SuffixParams =
+    crate::decoder::SuffixParams {
+        min_match: 4,
+        min_prob: 0.1,
+    };
+
+/// Qwen4 shares the parser but never enables or reads classic Qwen lookups.
+pub(crate) fn qwen4_suffix_params(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> crate::Result<Option<crate::decoder::SuffixParams>> {
+    match lookup(QWEN4_SUFFIX_PARAMS_ENV) {
+        None => Ok(Some(DEFAULT_SUFFIX_PARAMS)),
+        Some(value) if env_flag_value(&value) == Some(false) => Ok(None),
+        Some(value) => parse_suffix_draft(&value).map(Some).ok_or_else(|| {
+            crate::InferError::Config(format!(
+                "{QWEN4_SUFFIX_PARAMS_ENV} must be 0, 1 or match:probability (probability in 0..=1)"
+            ))
+        }),
+    }
+}
+
 /// Suffix source (SuffixDecoding, `decoder::suffix`) in place of the n-grams
 /// for both lookups (greedy loop `SARAGOSSA_RUST_LOOKUP_GREEDY` and MTP
 /// lookup drafts `SARAGOSSA_RUST_MTP_LOOKUP_DRAFT`), opt-in:
@@ -2231,15 +2258,10 @@ pub(crate) fn lookup_greedy_draft_tokens() -> usize {
 /// cuts the draft where occurrences diverge). Default: n-grams.
 pub(crate) fn suffix_draft() -> Option<crate::decoder::SuffixParams> {
     static PARAMS: OnceLock<Option<crate::decoder::SuffixParams>> = OnceLock::new();
-    *PARAMS
-        .get_or_init(|| env_var("SARAGOSSA_RUST_SUFFIX_DRAFT").and_then(|v| parse_suffix_draft(&v)))
+    *PARAMS.get_or_init(|| env_var(SUFFIX_DRAFT_ENV).and_then(|v| parse_suffix_draft(&v)))
 }
 
-fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
-    let default = crate::decoder::SuffixParams {
-        min_match: 4,
-        min_prob: 0.1,
-    };
+pub(crate) fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
     match value.trim().split_once(':') {
         Some((min_match, min_prob)) => Some(crate::decoder::SuffixParams {
             min_match: min_match.trim().parse().ok()?,
@@ -2249,7 +2271,7 @@ fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
                 .ok()
                 .filter(|p| (0.0..=1.0).contains(p))?,
         }),
-        None => env_flag_value(value)?.then_some(default),
+        None => env_flag_value(value)?.then_some(DEFAULT_SUFFIX_PARAMS),
     }
 }
 
