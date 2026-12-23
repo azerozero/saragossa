@@ -468,7 +468,7 @@ mod tests {
     #[cfg(gpu_metal)]
     #[test]
     fn only_whole_bf16_prefill_view_is_adoptable() -> crate::Result<()> {
-        let Some(device) = metal::Device::system_default() else {
+        let Some(device) = crate::test_support::require_metal_device() else {
             return Ok(());
         };
         let buffer = device.new_buffer(64, metal::MTLResourceOptions::StorageModeShared);

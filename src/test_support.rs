@@ -1,15 +1,36 @@
-/// Only ordinary tests may skip a missing device.
 #[cfg(gpu_metal)]
-pub(crate) fn metal_executor() -> crate::Result<Option<crate::MetalExecutor>> {
-    metal_executor_result(
-        crate::MetalExecutor::new(),
-        crate::runtime_flags::env_var("SARAGOSSA_REQUIRE_METAL").as_deref() == Some("1"),
-    )
+fn metal_required() -> bool {
+    crate::runtime_flags::env_var("SARAGOSSA_REQUIRE_METAL").as_deref() == Some("1")
 }
 
-fn metal_executor_result<T>(result: crate::Result<T>, required: bool) -> crate::Result<Option<T>> {
+/// Buffer-only fixtures need a device without compiling an executor.
+#[cfg(gpu_metal)]
+pub(crate) fn require_metal_device() -> Option<metal::Device> {
+    require_metal_device_when(metal::Device::system_default(), metal_required())
+}
+
+fn require_metal_device_when<T>(device: Option<T>, required: bool) -> Option<T> {
+    assert!(
+        !required || device.is_some(),
+        "SARAGOSSA_REQUIRE_METAL=1: no Metal device available"
+    );
+    device
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn metal_executor() -> crate::Result<Option<crate::MetalExecutor>> {
+    metal_or_skip(crate::MetalExecutor::new())
+}
+
+/// Only ordinary tests may skip a missing device. Keep all other setup errors.
+#[cfg(gpu_metal)]
+pub(crate) fn metal_or_skip<T>(result: crate::Result<T>) -> crate::Result<Option<T>> {
+    metal_result_when(result, metal_required())
+}
+
+fn metal_result_when<T>(result: crate::Result<T>, required: bool) -> crate::Result<Option<T>> {
     match result {
-        Ok(executor) => Ok(Some(executor)),
+        Ok(value) => Ok(Some(value)),
         Err(crate::InferError::Metal(message))
             if !required && message.contains("no Metal device") =>
         {
@@ -163,15 +184,23 @@ mod tests {
     use super::*;
 
     #[test]
+    #[should_panic(expected = "SARAGOSSA_REQUIRE_METAL=1: no Metal device available")]
+    fn missing_raw_device_fails_in_required_runs() {
+        let _ = require_metal_device_when(None::<()>, true);
+    }
+
+    #[test]
     fn missing_metal_is_skippable_only_outside_required_runs() -> crate::Result<()> {
+        assert_eq!(require_metal_device_when(None::<()>, false), None);
         let missing = || Err::<(), _>(crate::InferError::Metal("no Metal device available".into()));
-        assert_eq!(metal_executor_result(missing(), false)?, None);
-        assert!(matches!(metal_executor_result(missing(), true),
+        assert_eq!(metal_result_when(missing(), false)?, None);
+        assert!(matches!(metal_result_when(missing(), true),
             Err(crate::InferError::Metal(message)) if message == "no Metal device available"));
         for required in [false, true] {
-            assert_eq!(metal_executor_result(Ok(42), required)?, Some(42));
+            assert_eq!(require_metal_device_when(Some(42), required), Some(42));
+            assert_eq!(metal_result_when(Ok(42), required)?, Some(42));
             let failed = Err::<(), _>(crate::InferError::Metal("pipeline failed".into()));
-            assert!(metal_executor_result(failed, required).is_err());
+            assert!(metal_result_when(failed, required).is_err());
         }
         Ok(())
     }

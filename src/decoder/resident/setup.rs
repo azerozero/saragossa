@@ -1510,7 +1510,7 @@ mod tests {
     /// allocation goes through the guard again instead of bypassing it.
     #[test]
     fn fallback_allocation_rechecks_budget_after_adoption_race() -> Result<()> {
-        let Some(device) = metal::Device::system_default() else {
+        let Some(device) = crate::test_support::require_metal_device() else {
             return Ok(());
         };
         if !crate::decode_resident::kv_bf16_dense_by_default() {

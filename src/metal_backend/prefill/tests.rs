@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use crate::test_support::metal_executor as test_executor;
 
 #[test]
 fn prefill_kv_reserve_bounds_growth_without_trimming_hint() {
@@ -19,14 +20,6 @@ fn prefill_kv_reserve_bounds_growth_without_trimming_hint() {
             expected,
             "seq={seq}, hint={hint}, ctx={ctx:?}"
         );
-    }
-}
-
-pub(super) fn test_executor() -> Result<Option<MetalExecutor>> {
-    match MetalExecutor::new() {
-        Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
-        Err(error) => Err(error),
     }
 }
 

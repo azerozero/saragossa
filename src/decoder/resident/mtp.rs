@@ -2917,7 +2917,7 @@ mod tests {
 
     #[test]
     fn late_append_oracle_checks_budget_before_allocation() -> Result<()> {
-        let Some(device) = metal::Device::system_default() else {
+        let Some(device) = crate::test_support::require_metal_device() else {
             eprintln!("MTP oracle budget not run: no Metal device");
             return Ok(());
         };

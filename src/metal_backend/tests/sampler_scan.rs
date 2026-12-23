@@ -7,10 +7,8 @@
 /// must sample through the scan.
 #[test]
 fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let mut seed = 0x2545_F491_4F6C_DD1D_u64;
     let mut next = move || {
@@ -165,10 +163,8 @@ fn sampler_topk_scan_matches_reference_bitwise() -> Result<()> {
 #[test]
 #[ignore = "GPU bench, run under the lock"]
 fn llm_sampler_bench() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let vocab = 248_320_usize;
     let rows = 16_usize;
