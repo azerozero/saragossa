@@ -9,7 +9,7 @@ use super::*;
     unsafe_code,
     reason = "read of a shared MTLBuffer after wait_until_completed"
 )]
-fn read_pod_buffer<T: SharedElement + Default>(
+fn read_pod_buffer<T: SharedElement>(
     buffer: &BufferRef,
     offset: usize,
     len: usize,
@@ -18,8 +18,7 @@ fn read_pod_buffer<T: SharedElement + Default>(
     // SAFETY: GPU writes are complete and the range stays frozen during
     // the copy; SharedRows checks the size and alignment of the Pod elements.
     let source = unsafe { SharedRows::<T>::borrow(buffer, offset, len)? };
-    let mut out = vec![T::default(); len];
-    out.copy_from_slice(source);
+    let out = source.to_vec();
     #[cfg(feature = "devtools")]
     crate::runtime_flags::pairwise::record_io(false, std::mem::size_of_val(out.as_slice()));
     if let Some(started) = read_started {
