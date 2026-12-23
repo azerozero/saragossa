@@ -81,8 +81,13 @@ fn qwen4_mtp_prefill_cli_p1_and_fast_first_token() -> CheckResult<()> {
             "FAST trunk first token: {prompt}"
         );
         let agreement = fast.iter().zip(&off).filter(|(a, b)| a == b).count();
+        let first = fast
+            .iter()
+            .zip(&off)
+            .position(|(a, b)| a != b)
+            .map(|i| (i, off[i], fast[i]));
         eprintln!(
-            "{prompt}: FAST agreement={agreement}/128 prefill_s={} tokens_per_cycle={}",
+            "{prompt}: FAST agreement={agreement}/128 first_divergence(step,off,fast)={first:?} prefill_s={} tokens_per_cycle={}",
             timings["prefill_s"], timings["tokens_per_cycle"]
         );
     }
