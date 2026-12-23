@@ -283,7 +283,7 @@ fn prefill_rows(flags: &Flags, n: usize) -> Result<usize> {
 }
 
 // With --nocapture the first print can share a line with libtest's banner.
-// Keep JSON records anchored so a marker in a diagnostic or payload is inert.
+// Keep records anchored so a marker in a diagnostic or payload is inert.
 fn output_lines<'a>(text: &'a str, test: &str) -> impl Iterator<Item = &'a str> {
     let banner = format!("test {test} ... ");
     text.lines()
@@ -330,16 +330,10 @@ fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<(
         }
         return Ok(());
     }
-    // Match whole labels anywhere, then interpret only the fields that follow
-    // on that line. A prefix cannot supply a missing dispatch or pair count.
-    let fields_after = |label: &str| {
-        text.lines().find_map(|line| {
-            let mut fields = line.split_whitespace();
-            fields.find(|&token| token == label)?;
-            Some(fields)
-        })
-    };
-    let partition = fields_after("prefill_partition").context("missing profile partition")?;
+    let partition = output_lines(text, test)
+        .find_map(|line| line.strip_prefix("prefill_partition "))
+        .context("missing profile partition")?
+        .split_whitespace();
     let count = |key: &str| -> Result<u64> {
         Ok(partition
             .clone()
@@ -356,7 +350,10 @@ fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<(
         text.contains(&format!("prefill {n} tokens,")),
         "profile length mismatch"
     );
-    let dispatch = fields_after("prefill_dispatch").context("missing profile dispatch evidence")?;
+    let dispatch = output_lines(text, test)
+        .find_map(|line| line.strip_prefix("prefill_dispatch "))
+        .context("missing profile dispatch evidence")?
+        .split_whitespace();
     for (flag, label) in [
         ("SARAGOSSA_QWEN4_PREFILL_FAST", "fast"),
         ("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", "dn_scan"),
@@ -623,6 +620,21 @@ Flash-Next profile: 1 invalid timestamp pairs skipped
             text.replace("valid_pairs=325", "valid_pairs=0"),
         ] {
             assert!(validate_profile(&bad, PROFILE, 4096, &flags).is_err());
+        }
+    }
+
+    #[test]
+    fn profile_ignores_labels_in_diagnostics() {
+        let text = "prefill_dispatch fast=true
+prefill_partition invalid_pairs=0 valid_pairs=10
+prefill 4 tokens, rows 2: 1.0 ms/token";
+        let flags = Flags::from([("SARAGOSSA_QWEN4_PREFILL_FAST".into(), "1".into())]);
+        for label in ["prefill_dispatch", "prefill_partition"] {
+            let prefixed = text.replace(label, &format!("diagnostic: {label}"));
+            assert!(validate_profile(&prefixed, PROFILE, 4, &flags).is_err());
+
+            let mentioned = format!("waiting for {label} output\n{text}");
+            validate_profile(&mentioned, PROFILE, 4, &flags).unwrap();
         }
     }
 
