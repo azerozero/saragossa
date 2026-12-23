@@ -149,6 +149,7 @@ pub(super) struct Pipelines {
     down_plain: ComputePipelineState,
     down_x: ComputePipelineState,
     combine: ComputePipelineState,
+    combine_shared: Option<ComputePipelineState>,
 }
 
 impl Pipelines {
@@ -164,7 +165,8 @@ impl Pipelines {
             }
             Ok(pipeline)
         };
-        let (gate_threads, down_threads) = match qwen4_moe_seg_variant() {
+        let variant = qwen4_moe_seg_variant();
+        let (gate_threads, down_threads) = match variant {
             MoeSegVariant::Base => (192, 192),
             MoeSegVariant::Single => (256, 192),
             MoeSegVariant::Bm32 | MoeSegVariant::Staged => (128, 128),
@@ -174,12 +176,15 @@ impl Pipelines {
             perm: load("moe_seg_perm", 256)?,
             gate_plain: load("moe_seg_gate_plain", 128)?,
             gate_x: load("moe_seg_gate_x", gate_threads)?,
-            gate128: (qwen4_moe_seg_variant() == MoeSegVariant::Base)
+            gate128: (variant == MoeSegVariant::Base)
                 .then(|| load("moe_seg_gate_128_x", 256))
                 .transpose()?,
             down_plain: load("moe_seg_down_plain", 128)?,
             down_x: load("moe_seg_down_x", down_threads)?,
             combine: load("moe_seg_weighted_sum", 256)?,
+            combine_shared: (variant == MoeSegVariant::Bm32)
+                .then(|| load("moe_seg_weighted_sum_shared", 256))
+                .transpose()?,
         })
     }
 }
@@ -384,6 +389,9 @@ impl Segments<'_> {
         dispatch(encoder, tile.grid(self.plan.slots, HIDDEN), tile.threads());
     }
 
+    /// Return whether this dispatch also added the shared expert. The
+    /// skip-shared diagnostic must never read the unwritten down buffer.
+    #[must_use]
     pub(super) fn combine(
         self,
         encoder: &ComputeCommandEncoderRef,
@@ -391,17 +399,28 @@ impl Segments<'_> {
         inverse: &BufferRef,
         scores: &BufferRef,
         output: &BufferRef,
-    ) {
+        shared: Option<(&BufferRef, &BufferRef)>,
+    ) -> bool {
         let rows = self.plan.slots / TOP_K;
-        encoder.set_compute_pipeline_state(&self.pso.combine);
+        let fused = self.pso.combine_shared.as_ref().zip(shared);
+        let name = if let Some((pipeline, (down, gate))) = fused {
+            encoder.set_compute_pipeline_state(pipeline);
+            encoder.set_buffer(4, Some(down), 0);
+            encoder.set_buffer(5, Some(gate), 0);
+            "moe_seg_weighted_sum_shared"
+        } else {
+            encoder.set_compute_pipeline_state(&self.pso.combine);
+            "moe_seg_weighted_sum"
+        };
         encoder.set_buffer(0, Some(sorted), 0);
         encoder.set_buffer(1, Some(inverse), 0);
         encoder.set_buffer(2, Some(scores), 0);
         encoder.set_buffer(3, Some(output), 0);
-        trace_dispatch_path("moe_seg_weighted_sum", rows, HIDDEN, TOP_K);
+        trace_dispatch_path(name, rows, HIDDEN, TOP_K);
         dispatch(encoder, MTLSize::new(rows as u64, 1, 1), 256);
         #[cfg(test)]
         CALLS.set(CALLS.get() + 1);
+        fused.is_some()
     }
 }
 
