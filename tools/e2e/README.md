@@ -177,7 +177,8 @@ python -I tools/e2e/run.py --target qwen38 --modes ar,mtp,dflash --list
 | same endpoint | `tools_roundtrip`, `tools_stream_order` | tool_use id/name/input, correlated tool_result then final response; input_json_delta fragments reassembled and block order checked |
 | `/v1/embeddings` | `single_dimensions_l2_float`, `list_dimensions_l2_float` | list/index/order/model, 384 finite numbers, L2 norm at 1 ± 0.001 |
 | same endpoint | `dimensions_override`, `encoding_base64`, `usage` | explicit limitations of the current protocol |
-| `/v1/audio/speech` | `wav`, `format_mp3/opus/aac/flac/pcm` | audio/wav MIME, non-empty mono PCM16 WAV, not silent, not truncated; the harness skips PCM and the four unsupported codecs |
+| `/v1/audio/speech` | `wav`, `wav_long`, `format_pcm` | Complete WAV or raw mono s16le, MIME type, sample rate, duration, truncation and silence |
+| same endpoint | `format_mp3/opus/aac/flac` | Each codec must return HTTP 400 with `error.param=response_format` |
 | `/v1/audio/transcriptions` | `roundtrip_json/text` or `fixture_json/text` | minimal text, MIME, SDK decoding, word similarity; TTS→STT round trip on the audio profile |
 | same endpoint | `format_verbose_json/srt/vtt` | explicit limitations |
 | chat + messages | `auth_missing`, `auth_invalid`, `model_unknown`, `body_invalid`, `body_type`, `body_excessive` | HTTP 401/404/400, error envelope and type of each API, non-empty message |
@@ -216,9 +217,9 @@ PR changes a capability. They are never inferred from a network exception.
 - [audio.rs](../../src/serve/audio.rs) accepts `response_format` values
   `wav` and `pcm` for both complete and streamed speech. Complete PCM is
   raw mono s16le with the rate in `X-Saragossa-Audio-Sample-Rate`.
-  [The matrix](matrix.py) still skips PCM along with `mp3`, `opus`, `aac`
-  and `flac`. Only those four codecs should return HTTP 400. Transcription
-  cases cover JSON and text.
+  On the `qwen3_tts` and `audio` profiles, [the matrix](matrix.py) checks
+  complete PCM and verifies that `mp3`, `opus`, `aac` and `flac` each return
+  HTTP 400. Transcription cases cover JSON and text.
 
 ### First real pass: harness and server
 

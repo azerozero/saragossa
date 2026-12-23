@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import contracts as c
 from launcher import configuration, diagnostic_text, log_tail, server, stop, verify_mode
-from matrix import CHAT, MESSAGES, Case, Matrix
+from matrix import CHAT, MESSAGES, SPEECH, Case, Matrix
 from run import FAIL, OK, UNSUPPORTED, execute_case, write_report
 from transport import Clients
 
@@ -221,6 +221,59 @@ class Runner(unittest.TestCase):
         matrix = Matrix(None, "test", "chat")
         case = next(case for case in matrix.cases if case.option == "n_rejected")
         self.assertFalse(case.unsupported)
+
+    def test_complete_pcm_runs_only_with_tts(self):
+        clients = Mock()
+        samples = b"\xff\x1f\x01\xe0" * 24000
+        clients.wire.return_value = (200, {"Content-Type": "audio/pcm", "Content-Length": str(len(samples)),
+                                           "X-Saragossa-Audio-Sample-Rate": "24000"}, samples)
+        for family in ("tts", "audio", "chat", "stt", "embed"):
+            clients.wire.reset_mock()
+            case = next(case for case in Matrix(clients, "test", family).cases if case.option == "format_pcm")
+            row = execute_case(case, "test", "ar")
+            if family in {"tts", "audio"}:
+                self.assertEqual(row["status"], OK, row)
+                self.assertEqual(row["metrics"], {"sample_rate": 24000, "duration_seconds": 2.0})
+                endpoint, body = clients.wire.call_args.args
+                self.assertEqual(endpoint, SPEECH)
+                self.assertEqual(body["response_format"], "pcm")
+                self.assertIs(body["stream"], False)
+            else:
+                self.assertEqual(row["status"], UNSUPPORTED)
+                clients.wire.assert_not_called()
+
+    def test_pcm_rejects_bad_headers_wav_truncation_and_silence(self):
+        clients = Mock()
+        matrix = Matrix(clients, "test", "tts")
+        samples = b"\x00\x80" * 48000
+        for overrides, audio in [
+            ({"content-type": "audio/wav"}, samples),
+            ({"x-saragossa-audio-sample-rate": ""}, samples),
+            ({"x-saragossa-audio-sample-rate": "0"}, samples),
+            ({"content-length": "4"}, samples),
+            ({}, b"RIFF" + samples), ({}, samples[:-1]), ({}, samples[:4]), ({}, bytes(len(samples))),
+        ]:
+            headers = {"content-type": "audio/pcm", "x-saragossa-audio-sample-rate": "24000",
+                       "content-length": str(len(audio)), **overrides}
+            clients.wire.return_value = (200, headers, audio)
+            with self.assertRaises(AssertionError):
+                matrix.speech_format("pcm")
+
+    def test_speech_codecs_require_individual_response_format_rejections(self):
+        clients = Mock()
+        cases = {case.option: case for case in Matrix(clients, "test", "audio").cases if case.endpoint == SPEECH}
+        for fmt in ("mp3", "opus", "aac", "flac"):
+            case = cases["format_" + fmt]
+            error = {"type": "invalid_request_error", "message": "codec unavailable", "param": "response_format"}
+            clients.wire.return_value = (400, {}, json.dumps({"error": error}).encode())
+            row = execute_case(case, "test", "ar")
+            self.assertTrue(row["executed"])
+            self.assertEqual(row["status"], UNSUPPORTED, row)
+            self.assertEqual(clients.wire.call_args.args[1]["response_format"], fmt)
+            for status, param in [(200, "response_format"), (400, "voice")]:
+                error["param"] = param
+                clients.wire.return_value = (status, {}, json.dumps({"error": error}).encode())
+                self.assertEqual(execute_case(case, "test", "ar")["status"], FAIL)
 
     def test_families_do_not_mislabel_tools(self):
         for flint in (False, True):

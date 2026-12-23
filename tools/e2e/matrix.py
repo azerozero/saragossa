@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import struct
 import wave
 
 from audio_quality import minimum_seconds, transcription_scores
@@ -245,6 +246,32 @@ class Matrix:
             c.require(len(frames) == wav.getnframes() * 2 and any(frames), "WAV truncated/silent")
         return audio
 
+    def speech_format(self, fmt):
+        body = dict(model=self.model, input=AUDIO_TEXT, voice="alloy", response_format=fmt, stream=False)
+        status, headers, audio = self.clients.wire(SPEECH, body)
+        if fmt != "pcm":
+            c.require(status == 400, f"{fmt}: expected HTTP 400, got {status}")
+            value = json.loads(audio)
+            c.error(value)
+            error = value["error"]
+            c.require(error["type"] == "invalid_request_error" and error.get("param") == "response_format",
+                      f"{fmt}: rejection unrelated to response_format")
+            return
+
+        c.require(status == 200, f"PCM: expected HTTP 200, got {status}")
+        headers = {key.lower(): value for key, value in headers.items()}
+        mime = headers.get("content-type", "").partition(";")[0].strip().lower()
+        c.require(mime == "audio/pcm", "Content-Type PCM")
+        rate = headers.get("x-saragossa-audio-sample-rate", "")
+        c.require(rate.isdecimal() and 8000 <= int(rate) <= 192000, "invalid or missing PCM sample rate")
+        c.require(headers.get("content-length") == str(len(audio)), "PCM Content-Length mismatch")
+        c.require(not audio.startswith(b"RIFF"), "expected raw PCM, received WAV")
+        c.require(audio and len(audio) % 2 == 0, "empty or partial s16le sample")
+        duration = len(audio) / (2 * int(rate))
+        c.require(duration >= minimum_seconds(AUDIO_TEXT), f"PCM too short: {duration:.3f}s")
+        c.require(any(sample for sample, in struct.iter_unpack("<h", audio)), "silent PCM")
+        return {"sample_rate": int(rate), "duration_seconds": duration}
+
     def transcribe(self, audio, expected, fmt):
         raw = self.clients.openai.audio.transcriptions.with_raw_response.create(
             model="whisper", file=("probe.wav", audio, "audio/wav"), language="fr", response_format=fmt)
@@ -395,15 +422,16 @@ class Matrix:
                      lambda m=many: self.embed(m), "" if self.family == "embed" else "Profile without the E5 embedder.")
         for option in ("dimensions_override", "encoding_base64", "usage"):
             self.add(EMBED, option, unsupported="src/serve/embeddings.rs: fixed dimension 384, float only, usage missing.")
-        self.add(SPEECH, "wav", self.speech, "" if self.family in {"tts", "audio"} else "Profile without Qwen3-TTS.")
-        self.add(SPEECH, "wav_long", lambda: self.speech(text=LONG_AUDIO_TEXT),
-                 "" if self.family in {"tts", "audio"} else "Profile without Qwen3-TTS.")
+        no_tts = "" if self.family in {"tts", "audio"} else "Profile without Qwen3-TTS."
+        self.add(SPEECH, "wav", self.speech, no_tts)
+        self.add(SPEECH, "wav_long", lambda: self.speech(text=LONG_AUDIO_TEXT), no_tts)
+        self.add(SPEECH, "format_pcm", lambda: self.speech_format("pcm"), no_tts)
         self.add(SPEECH, "voice_custom", self.custom_voice,
-                 "Profile without Qwen3-TTS." if self.family not in {"tts", "audio"}
-                 else "" if os.environ.get("E2E_CUSTOM_VOICE", "").strip() else "E2E_CUSTOM_VOICE not set.")
-        for fmt in ("mp3", "opus", "aac", "flac", "pcm"):
-            self.add(SPEECH, "format_" + fmt, unsupported=(
-                "src/serve/audio.rs SpeechRequest: response_format ignored, WAV; PCM only through the stream extension."))
+                 no_tts or ("" if os.environ.get("E2E_CUSTOM_VOICE", "").strip() else "E2E_CUSTOM_VOICE not set."))
+        for fmt in ("mp3", "opus", "aac", "flac"):
+            self.add(SPEECH, "format_" + fmt, lambda f=fmt: self.speech_format(f),
+                     no_tts or "src/serve/audio.rs AudioContainer: codec unavailable, HTTP 400 expected.",
+                     verify_rejection=not no_tts)
         for fmt in ("json", "text"):
             self.add(STT, "roundtrip_" + fmt if self.family == "audio" else "fixture_" + fmt,
                      lambda f=fmt: self.audio(f), "" if self.family in {"stt", "audio"} else (
