@@ -989,7 +989,7 @@ impl ServeState {
             .enumerate()
             .filter(|(_, model)| {
                 #[cfg(gpu_metal)]
-                if let Some(loaded) = &model.qwen4 {
+                if let Some(qwen4::Session::Metal(loaded)) = &model.qwen4 {
                     return loaded.has_evictable_cache();
                 }
                 model
@@ -1075,7 +1075,7 @@ struct ModelSlot {
     olala: Option<Box<saragossa::olala_chat::OlalaChat>>,
     /// Flash-Next weights and mutable session belong only to this engine.
     #[cfg(any(gpu_metal, test))]
-    qwen4: Option<Box<qwen4::LoadedQwen4>>,
+    qwen4: Option<qwen4::Session>,
     is_qwen4: bool,
     /// Olala family, read once from `config.json` when the slot is created.
     is_olala: bool,
@@ -1099,7 +1099,7 @@ impl ModelSlot {
 
     fn evict_prefix_block(&mut self) -> Option<usize> {
         #[cfg(gpu_metal)]
-        if let Some(loaded) = &mut self.qwen4 {
+        if let Some(qwen4::Session::Metal(loaded)) = &mut self.qwen4 {
             return loaded.evict_prefix_block();
         }
         self.loaded.as_mut()?.evict_prefix_block()

@@ -4,18 +4,26 @@ use super::*;
 use saragossa::qwen4_generation::{validate_speculation, DEFAULT_MTP_DEPTH};
 
 #[cfg(gpu_metal)]
-pub(super) use super::super::qwen4::LoadedQwen4;
+use super::super::qwen4::LoadedQwen4;
 
-// CPU tests need only the session lifetime, without a tokenizer or weights.
-#[cfg(all(test, not(gpu_metal)))]
-pub(super) struct LoadedQwen4 {
-    generator: Option<()>,
+#[cfg(any(gpu_metal, test))]
+pub(super) enum Session {
+    #[cfg(gpu_metal)]
+    Metal(Box<LoadedQwen4>),
+    // Exercise the same admission and cleanup paths without weights or a device.
+    #[cfg(test)]
+    Fixture(Option<()>),
 }
 
-#[cfg(all(test, not(gpu_metal)))]
-impl LoadedQwen4 {
+#[cfg(any(gpu_metal, test))]
+impl Session {
     fn is_loaded(&self) -> bool {
-        self.generator.is_some()
+        match self {
+            #[cfg(gpu_metal)]
+            Self::Metal(loaded) => loaded.is_loaded(),
+            #[cfg(test)]
+            Self::Fixture(generator) => generator.is_some(),
+        }
     }
 }
 
@@ -23,7 +31,7 @@ impl LoadedQwen4 {
 impl ModelSlot {
     fn with_qwen4<T>(
         &mut self,
-        run: impl FnOnce(&mut LoadedQwen4) -> ServeResult<T>,
+        run: impl FnOnce(&mut Session) -> ServeResult<T>,
     ) -> ServeResult<T> {
         let loaded = self
             .qwen4
@@ -67,7 +75,7 @@ impl ServeState {
     fn admit_qwen4(
         &mut self,
         index: usize,
-        load: impl FnOnce(&mut Self) -> ServeResult<LoadedQwen4>,
+        load: impl FnOnce(&mut Self) -> ServeResult<Session>,
     ) -> ServeResult<()> {
         if self.args.engines > 1 || self.backend != RuntimeKind::Metal {
             return Err(ServeError::Http(
@@ -77,7 +85,7 @@ impl ServeState {
         if self.models[index].qwen4.is_none() {
             self.enforce_model_pool_limit(index);
             let loaded = load(self)?;
-            self.models[index].qwen4 = Some(Box::new(loaded));
+            self.models[index].qwen4 = Some(loaded);
             self.models[index].status.set_loaded(true);
         }
         Ok(())
@@ -114,7 +122,7 @@ impl ServeState {
                 state.models[index].id,
                 started.elapsed().as_millis()
             );
-            Ok(loaded)
+            Ok(Session::Metal(Box::new(loaded)))
         })
     }
 
@@ -144,8 +152,12 @@ impl ServeState {
         self.clock = self.clock.saturating_add(1);
         self.models[index].last_used = self.clock;
         let prefix = super::super::qwen4::prefix_settings(request, &self.args, session_key);
-        let (completion, path) = self.models[index].with_qwen4(|loaded| {
-            loaded.complete(request, max_tokens, prefix, &self.memory_guard, on_event)
+        let (completion, path) = self.models[index].with_qwen4(|session| match session {
+            Session::Metal(loaded) => {
+                loaded.complete(request, max_tokens, prefix, &self.memory_guard, on_event)
+            }
+            #[cfg(test)]
+            Session::Fixture(_) => Err(ServeError::args("Qwen4 fixture cannot generate")),
         })?;
         self.models[index].status.metrics.record(
             completion.prompt_tokens,
@@ -176,7 +188,6 @@ impl ServeState {
 mod tests {
     use super::*;
 
-    #[cfg(not(gpu_metal))]
     #[test]
     fn discarded_generator_releases_pool_and_status_before_returning_error() -> crate::CliResult<()>
     {
@@ -199,9 +210,7 @@ mod tests {
         for (index, failure) in ["growth", "reset"].into_iter().enumerate() {
             state.admit_qwen4(0, |_| {
                 admissions += 1;
-                Ok(LoadedQwen4 {
-                    generator: Some(()),
-                })
+                Ok(Session::Fixture(Some(())))
             })?;
             assert_eq!(admissions, index + 1);
             // An error before dropping the generator must leave it reusable.
@@ -211,8 +220,8 @@ mod tests {
             assert_eq!(status.snapshot()["models"][0]["loaded"], true);
             state.admit_qwen4(0, |_| Err(ServeError::args("unexpected reload")))?;
 
-            let result = state.models[0].with_qwen4::<()>(|loaded| {
-                loaded.generator = None;
+            let result = state.models[0].with_qwen4::<()>(|session| {
+                *session = Session::Fixture(None);
                 Err(ServeError::args(failure))
             });
             assert!(matches!(result, Err(ServeError::Args(message)) if message == failure));
