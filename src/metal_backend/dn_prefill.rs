@@ -30,6 +30,24 @@ fn bf16_warning_target(
     }
 }
 
+#[test]
+fn bf16_warning_names_only_explicit_requests() {
+    assert_eq!(bf16_warning_target(true, false, None), None);
+    assert_eq!(bf16_warning_target(true, true, None), Some("DN_PREWORK"));
+    assert_eq!(
+        bf16_warning_target(false, true, Some(false)),
+        Some("DN_PREWORK")
+    );
+    assert_eq!(
+        bf16_warning_target(true, false, Some(true)),
+        Some("DN_PIPELINED")
+    );
+    assert_eq!(
+        bf16_warning_target(true, true, Some(true)),
+        Some("DN_PIPELINED and DN_PREWORK")
+    );
+}
+
 pub(super) fn select(
     [scan, prework]: [bool; 2],
     spec: LinearAttentionStepSpec,

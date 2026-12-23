@@ -72,12 +72,17 @@ fn qwen4_default_kernels_and_controls() {
         ];
         let all_off = matches!(mode.as_str(), "A" | "E" | "exact");
         assert_eq!(actual, SWITCHES.map(|name| !all_off && mode != name));
-        // Defaults and F enable the same kernels but handle build failures differently.
-        if matches!(mode.as_str(), "default" | "F") {
-            let forced = (mode == "F").then_some(true);
-            assert_eq!(flags::qwen4_qsa_onepass_override(), forced);
-            assert_eq!(flags::qwen4_dn_pipelined_override(), forced);
-            assert_eq!(flags::qwen4_hc_boundary_override(), forced);
+        // Only implicit defaults may fall back on a kernel build failure.
+        let overrides = [
+            flags::qwen4_qsa_onepass_override(),
+            flags::qwen4_dn_pipelined_override(),
+            flags::qwen4_hc_boundary_override(),
+        ];
+        match mode.as_str() {
+            "default" => assert_eq!(overrides, [None; 3]),
+            "F" => assert_eq!(overrides, [Some(true); 3]),
+            "A" | "E" | "exact" => assert_eq!(overrides, [Some(false); 3]),
+            _ => {}
         }
         return;
     }
