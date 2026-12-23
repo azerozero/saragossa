@@ -1,10 +1,7 @@
 //! Exercise the full grouped encoder with known, deliberately skewed routes.
 use super::*;
 use crate::linear_attention::tests::DeterministicF32;
-use crate::runtime_flags::{
-    qwen4_moe_seg_variant, with_qwen4_moe_seg, with_qwen4_prefill_fast, MoeSegVariant,
-};
-use crate::test_support::metal_executor;
+use crate::runtime_flags::{qwen4_moe_seg_variant, with_qwen4_moe_seg, MoeSegVariant};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -401,6 +398,9 @@ fn compare(rows: usize, reference: &[f32], actual: &[f32]) {
 #[test]
 #[ignore = "synthetic Metal: Qwen4 u4 segmented MoE requires MPP"]
 fn qwen4_moe_seg_matches_grouped() -> TestResult {
+    let grouped = moe_coop_tiled_trace_for_test();
+    let segmented = moe_seg_calls();
+    let mut comparisons = 0;
     run_fixtures(|ex, weights, input, rows| {
         if rows == 2048
             && matches!(
@@ -408,7 +408,7 @@ fn qwen4_moe_seg_matches_grouped() -> TestResult {
                 MetalLinearWeightBuffers::AffineQuantized { .. }
             )
         {
-            with_qwen4_moe_seg(true, || check_declines(ex, &weights.stacked, input));
+            check_declines(ex, &weights.stacked, input);
         }
         let reference = run(ex, weights, input, rows, false)?;
         let actual = run(ex, weights, input, rows, true)?;
@@ -421,8 +421,17 @@ fn qwen4_moe_seg_matches_grouped() -> TestResult {
             check_segments(ex, weights, rows)?;
         }
         compare(rows, &reference, &actual);
+        comparisons += 1;
         Ok(())
-    })
+    })?;
+    assert_eq!(comparisons, ROWS.len() * 2);
+    eprintln!(
+        "moe_seg variant={:?} comparisons={comparisons} grouped={} segmented={}",
+        qwen4_moe_seg_variant(),
+        moe_coop_tiled_trace_for_test() - grouped,
+        moe_seg_calls() - segmented
+    );
+    Ok(())
 }
 
 #[cfg(feature = "devtools")]
@@ -441,7 +450,7 @@ fn qwen4_moe_seg_dump_bits() -> TestResult {
         );
         let actual = run(ex, weights, input, rows, true)?;
         if rows >= 1024 {
-            with_qwen4_moe_seg(true, || check_two_pass_bits(ex, weights, rows, &actual))?;
+            check_two_pass_bits(ex, weights, rows, &actual)?;
         }
         // Keep the original dump layout for comparisons across revisions.
         // The bitwise check needs MPP even when no dump file is requested.
@@ -451,7 +460,6 @@ fn qwen4_moe_seg_dump_bits() -> TestResult {
         Ok(())
     })?;
     if let Some(file) = dump {
-        // A missing device can skip the synthetic suite, never a requested dump.
         let bytes = ROWS.iter().sum::<usize>() * 2 * H * size_of::<f32>();
         assert_eq!(file.metadata()?.len(), bytes as u64, "incomplete BM32 dump");
     }
@@ -461,45 +469,35 @@ fn qwen4_moe_seg_dump_bits() -> TestResult {
 fn run_fixtures(
     mut run_case: impl FnMut(&MetalExecutor, &MetalMoeSharedWeights, &BufferRef, usize) -> TestResult,
 ) -> TestResult {
-    let Some(ex) = with_qwen4_prefill_fast(true, || with_qwen4_moe_seg(true, metal_executor))?
-    else {
-        assert!(
-            !crate::runtime_flags::qwen4_prefill_moe_seg(),
-            "Metal required"
-        );
-        return Ok(());
-    };
-    if !ex.na_library_available_for_test() {
-        // Only an explicit segmented MoE request requires MPP.
-        assert!(
-            !crate::runtime_flags::qwen4_prefill_moe_seg(),
-            "MPP required"
-        );
-        eprintln!("skipped: no MPP");
-        return Ok(());
-    }
+    assert!(
+        crate::runtime_flags::qwen4_prefill_moe_seg(),
+        "set SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1 with FAST enabled"
+    );
+    let ex = MetalExecutor::new()?;
+    assert!(
+        ex.na_library_available_for_test(),
+        "segmented MoE requires MPP"
+    );
     let zero = weights(&ex)?;
     let shared = with_shared_u8(&ex, zero.clone())?;
     let mut rng = DeterministicF32::new(0x35b8);
-    with_qwen4_prefill_fast(true, || {
-        with_fast_matmuls(true, || {
-            // Reuse the executor after the largest chunk with a short, ragged tail.
-            for (index, rows) in ROWS.into_iter().enumerate() {
-                let _capacity = scratch::enter_scratch_row_capacity(
-                    rows,
-                    if index + 1 == ROWS.len() { 8192 } else { rows },
+    with_fast_matmuls(true, || {
+        // Reuse the executor after the largest chunk with a short, ragged tail.
+        for (index, rows) in ROWS.into_iter().enumerate() {
+            let _capacity = scratch::enter_scratch_row_capacity(
+                rows,
+                if index + 1 == ROWS.len() { 8192 } else { rows },
+            );
+            let input = ex.buffer_from_slice(&fixture_input(&mut rng, rows), "seg input")?;
+            for (fixture, weights) in [("zero", &zero), ("u8", &shared)] {
+                run_case(&ex, weights, &input, rows)?;
+                eprintln!(
+                    "moe_seg_ok rows={rows} fixture={fixture} variant={:?} fused={}",
+                    qwen4_moe_seg_variant(),
+                    rows >= 1024 && qwen4_moe_seg_variant() == MoeSegVariant::Bm32
                 );
-                let input = ex.buffer_from_slice(&fixture_input(&mut rng, rows), "seg input")?;
-                for (fixture, weights) in [("zero", &zero), ("u8", &shared)] {
-                    run_case(&ex, weights, &input, rows)?;
-                    eprintln!(
-                        "moe_seg_ok rows={rows} fixture={fixture} variant={:?} fused={}",
-                        qwen4_moe_seg_variant(),
-                        rows >= 1024 && qwen4_moe_seg_variant() == MoeSegVariant::Bm32
-                    );
-                }
             }
-            Ok(())
-        })
+        }
+        Ok(())
     })
 }

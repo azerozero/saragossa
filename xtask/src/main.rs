@@ -59,8 +59,10 @@ fn schedule(o: &Options) -> Result<Vec<Job>> {
                     flags.insert(IDS.into(), path.clone());
                     hash
                 });
-                if o.command == "oracle" && test.ends_with("::qwen4_moe_seg_matches_grouped") {
-                    // This probe can skip unsupported MPP unless explicitly requested.
+                if o.command == "oracle"
+                    && (test.ends_with("::qwen4_moe_seg_matches_grouped")
+                        || test.ends_with("::qwen4_moe_seg_dump_bits"))
+                {
                     flags.insert("SARAGOSSA_QWEN4_PREFILL_MOE_SEG".into(), "1".into());
                     flags.insert("SARAGOSSA_QWEN4_PREFILL_FAST".into(), "1".into());
                 }

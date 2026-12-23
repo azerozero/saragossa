@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/gpu-synthetic.yml
+      - tests/gpu_synthetic_list.rs
       - "src/**"
       - tests/support/resident_qwen.rs
       - "assets/**"
@@ -54,12 +55,20 @@ jobs:
         run: |
           set -euo pipefail
           # Closed list: no external model, sidecar, HF cache or manual bench.
-          # The three DFlash cases below build their data in memory.
-          # The two NAX oracles stay local to the M5; the two heavy tests follow.
+          # DFlash builds its own fixtures. Long contexts run in the heavy batch.
           # See tests/gpu_synthetic_list.rs for the GEMM NA exemptions.
           # A missing Metal device fails the job through the mandatory tests.
           # Keep the #[ignore] attributes until three stable CI passes.
           tests=(
+            decoder::tests::mtp_bf16_busy_claim_memory_guard_cleans_setup
+            decoder::tests::mtp_bf16_history_generation_adoption_and_f32_fallback
+            decoder::tests::mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once
+            decoder::tests::mtp_generation_publishes_shared_seed_history
+            decoder::tests::mtp_seed_shared_prefix_keeps_allocations
+            decoder::state_snapshot::persistent::tests::synthetic_metal_bf16_greedy_survives_restart
+            decoder::tests::dflash_decoder_entry_point_preserves_shared_storage
+            dflash::weights::tests::streamed_metal_weights_match_legacy_upload
+            metal_backend::tests::kernel_profiles_per_model_metal_parity
             serve::state::tests::agent_turn_prefills_only_new_tokens_and_matches_cold
             serve::state::tests::engines_sharing_decoder_match_serial_greedy
             serve::state::shared_prefix::mtp_tests::shared_ssd_metal_mtp_complete
@@ -140,8 +149,7 @@ jobs:
             metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
             metal_backend::tests::rows_exact_moe_tail
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
-            # macos-15 lacks MPP, so the NA library cannot compile and both tests skip.
-            # SARAGOSSA_REQUIRE_METAL=1 requires a device, but MPP stays optional.
+            # Always check the names. Run these separately where MPP is available.
             metal_backend::tests::moe_segments::qwen4_moe_seg_matches_grouped
             metal_backend::tests::moe_segments::qwen4_moe_seg_dump_bits
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_declines_before_writing
@@ -194,7 +202,7 @@ jobs:
             {
               printf '## Synthetic GPU tests\n\n'
               printf -- '- Runner : macos-15\n'
-              printf -- '- Selected tests: %s, single thread\n' "${#tests[@]}"
+              printf -- '- Listed tests: %s, single thread\n' "${#tests[@]}"
               printf -- '- Code de sortie : %s\n' "$status"
               printf -- '- Total duration (build, check and tests): %s s\n' "$total"
               if [[ -n "$gpu_start" ]]; then
@@ -218,15 +226,27 @@ jobs:
 
           gpu_start=$SECONDS
           suite=()
+          bf16=()
           for test in "${tests[@]}"; do
             case "$test" in
+              decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
               *::qwen4_moe_seg_matches_grouped) grouped="$test" ;;
               *::qwen4_moe_seg_dump_bits) dump_bits="$test" ;;
               *) suite+=("$test") ;;
             esac
           done
+          # Keep the fixed-depth fallback oracles independent of adaptive drafting.
+          SARAGOSSA_RUST_MTP_LOOKUP_DRAFT=0 SARAGOSSA_RUST_MTP_ADAPTIVE_DEPTH=0 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "${bf16[@]}" --test-threads=1
           cargo test --features metal,devtools -- --ignored --exact "${suite[@]}" --test-threads=1
 
+          version=$(sw_vers -productVersion)
+          if (( ${version%%.*} < 26 )); then
+            reason="Segmented MoE not run on macOS $version. MPP requires macOS 26 or later."
+            echo "::notice::$reason"
+            echo "- $reason" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           # The schedule is cached in a process-wide OnceLock.
           for variant in base single staged bm32; do
             oracles=("$grouped")
@@ -234,8 +254,12 @@ jobs:
               oracles+=("$dump_bits")
             fi
             echo "Qwen4 segmented MoE schedule: $variant"
-            SARAGOSSA_REQUIRE_METAL=1 SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT="$variant" \
-              cargo test --lib --features metal,devtools -- --ignored --exact "${oracles[@]}" --test-threads=1 --nocapture
+            log="$RUNNER_TEMP/moe-seg-$variant.log"
+            SARAGOSSA_QWEN4_PREFILL_FAST=1 SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1 \
+              SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT="$variant" \
+              cargo test --lib --features metal,devtools -- --ignored --exact "${oracles[@]}" \
+                --test-threads=1 --nocapture 2>&1 | tee "$log"
+            grep -F 'moe_seg variant=' "$log" >> "$GITHUB_STEP_SUMMARY"
           done
       - name: Check direct loading on Metal
         shell: bash
@@ -255,8 +279,8 @@ jobs:
           for single_copy in 0 1; do
             RETI_RUST_SINGLE_COPY_WEIGHTS="$single_copy" cargo test --lib --features metal -- --exact "${tests[@]}" --test-threads=1
           done
-      - name: Check and time the two heavy GPU tests
-        # About 7 min for the two: outside PRs and the queue, at night or on demand.
+      - name: Check and time the heavy GPU tests
+        # Outside PRs and the queue, at night or on demand.
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
@@ -265,6 +289,12 @@ jobs:
           tests=(
             decode_resident::tests::full_attn_rows_windowed_matches_naive_and_cpu
             decode_resident::rows_tree_tests::full_attn_rows_tree_matches_cpu
+            metal_backend::prefill::tests::mtp_seed_bf16_streamed_bit_exact_and_adopted
+            metal_backend::prefill::tests::mtp_seed_streamed_private_scratch_bit_exact
+            metal_backend::prefill::tests::mtp_seed_streamed_4097_bit_exact
+            metal_backend::prefill::tests::mtp_seed_streamed_8297_bit_exact
+            metal_backend::prefill::tests::mtp_seed_bf16_streamed_32768_bit_exact
+            metal_backend::prefill::tests::mtp_seed_streamed_32768_bit_exact
           )
 
           SECONDS=0
