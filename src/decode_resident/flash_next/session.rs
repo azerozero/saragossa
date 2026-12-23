@@ -340,7 +340,7 @@ pub(crate) struct FlashNextSession {
     /// Dedicated counters so prompt and target work cannot enter draft totals.
     #[cfg(all(test, feature = "devtools"))]
     pub(super) draft_profile: Option<super::profile::StepProfiler>,
-    /// True after a GPU execution error: states uncertain, not refused.
+    /// GPU and host state may disagree until a successful reset or restore.
     poisoned: bool,
     /// Chunk size selected by the last row prefill's memory guard.
     #[cfg(test)]
@@ -942,6 +942,36 @@ impl FlashNextSession {
         Ok(())
     }
 
+    #[cfg(feature = "devtools")]
+    fn resolve_profile(
+        &mut self,
+        profiler: Option<super::profile::StepProfiler>,
+        command: &metal::CommandBufferRef,
+    ) {
+        self.profiler = profiler;
+        if let Some(profiler) = &self.profiler {
+            profiler.encode_resolve(command);
+        }
+    }
+
+    // Once submitted, a failed wait or counter read cannot roll back the GPU.
+    // Discard only the incomplete samples and refuse reuse before a reset.
+    fn finish_submission(&mut self, result: Result<()>, end: usize) -> Result<()> {
+        #[cfg(feature = "devtools")]
+        let result = match &mut self.profiler {
+            Some(p) => result
+                .and_then(|()| p.end_step())
+                .inspect_err(|_| p.abort_step()),
+            None => result,
+        };
+        crate::qwen4_generation::publish_position(
+            result,
+            &mut self.poisoned,
+            &mut self.position,
+            end,
+        )
+    }
+
     /// Error if a verification is waiting for its [`Self::accept`].
     fn refuse_pending(&self) -> Result<()> {
         if self.pending.is_some() {
@@ -1171,25 +1201,11 @@ impl FlashNextSession {
         }
         encoders.end();
         #[cfg(feature = "devtools")]
-        if let Some(profiler) = profiler.as_ref() {
-            profiler.encode_resolve(command_buffer);
-        }
-        if let Err(error) = profile.submit("verify", command_buffer) {
-            self.poisoned = true;
-            return Err(error);
-        }
-        #[cfg(feature = "devtools")]
-        {
-            let measured = profile.span("counter_readback", |_| {
-                profiler.as_mut().map_or(Ok(()), |p| p.end_step())
-            });
-            self.profiler = profiler;
-            if let Err(error) = measured {
-                self.poisoned = true;
-                return Err(error);
-            }
-        }
-        self.position = base.0 + rows;
+        self.resolve_profile(profiler, command_buffer);
+        let submitted = profile.submit("verify", command_buffer);
+        profile.span("counter_readback", |_| {
+            self.finish_submission(submitted, base.0 + rows)
+        })?;
         Ok(PendingVerify {
             position: base.0,
             ple_step: base.1,
@@ -1681,6 +1697,12 @@ impl FlashNextSession {
     )]
     pub(crate) fn profiler_mut(&mut self) -> Option<&mut super::profile::StepProfiler> {
         self.profiler.as_mut()
+    }
+
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn enable_profiling(&mut self) -> Result<()> {
+        self.profiler = Some(super::profile::StepProfiler::new(self.executor.device())?);
+        Ok(())
     }
 
     /// Runs diagnostic setup without opening sampled encoders.
@@ -2303,23 +2325,9 @@ impl FlashNextSession {
         encoders.end();
         let encode = encode_started.elapsed();
         #[cfg(feature = "devtools")]
-        if let Some(profiler) = profiler.as_ref() {
-            profiler.encode_resolve(command_buffer);
-        }
-        if let Err(error) = profile.submit(command_buffer, None) {
-            // Partial GPU execution possible: recurrent states and KV uncertain.
-            self.poisoned = true;
-            return Err(error);
-        }
-        #[cfg(feature = "devtools")]
-        {
-            if let Some(profiler) = profiler.as_mut() {
-                profiler.end_step()?;
-            }
-            self.profiler = profiler;
-        }
+        self.resolve_profile(profiler, command_buffer);
+        self.finish_submission(profile.submit(command_buffer, None), self.position + 1)?;
         self.ple_state.context = context;
-        self.position += 1;
         let width = self.hc_dims.width();
         let (vocab, layer_count) = (self.ckpt.config.vocab, self.ckpt.config.layer_kinds.len());
         let argmax = if head {

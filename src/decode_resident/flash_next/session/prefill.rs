@@ -914,9 +914,7 @@ impl FlashNextSession {
         }
         encoders.end();
         #[cfg(feature = "devtools")]
-        if let Some(profiler) = profiler.as_ref() {
-            profiler.encode_resolve(command_buffer);
-        }
+        self.resolve_profile(profiler, command_buffer);
         let mut staged = Ok(());
         let committed = {
             let mut stage_next = || {
@@ -927,19 +925,8 @@ impl FlashNextSession {
             };
             profile.submit(command_buffer, Some(&mut stage_next))
         };
-        if let Err(error) = committed {
-            self.poisoned = true;
-            return Err(error);
-        }
-        #[cfg(feature = "devtools")]
-        {
-            if let Some(profiler) = profiler.as_mut() {
-                profiler.end_step()?;
-            }
-            self.profiler = profiler;
-        }
+        self.finish_submission(committed, base.0 + rows)?;
         self.ple_state.context = after_chunk;
-        self.position = base.0 + rows;
         staged?;
         encoded
     }

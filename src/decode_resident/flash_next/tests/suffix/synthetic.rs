@@ -7,7 +7,7 @@ use safetensors::tensor::TensorView;
 use safetensors::{serialize, SafeTensors};
 use std::{fs, path::Path};
 
-fn resident_fixture(dst: &Path) -> DiagResult {
+fn resident_fixture(dst: &Path, tie_head: bool) -> DiagResult {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4exp_mini/source");
     let src = tempfile::tempdir()?;
     for file in [
@@ -36,7 +36,7 @@ fn resident_fixture(dst: &Path) -> DiagResult {
     let mut tensors = Vec::new();
     for (name, tensor) in SafeTensors::deserialize(&bytes)?.iter() {
         let mut shape = tensor.shape().to_vec();
-        let data = if name == "lm_head.weight" {
+        let data = if tie_head && name == "lm_head.weight" {
             // Tied rows make argmax choose token zero. The trunk still has
             // distinct embeddings and nonzero recurrent, KV and PLE state.
             tensor.data()[..tensor.data().len() / shape[0]].repeat(shape[0])
@@ -79,7 +79,7 @@ fn resident_fixture(dst: &Path) -> DiagResult {
 #[ignore = "Metal suffix verification and rollback on synthetic weights"]
 fn qwen4_suffix_matches_ar() -> DiagResult {
     let dst = tempfile::tempdir()?;
-    resident_fixture(dst.path())?;
+    resident_fixture(dst.path(), true)?;
     // Pending zero completes [1, 2, 3, 0]. Accept two zeros, then reject 9.
     let prompt = [1, 2, 3, 0, 0, 0, 9, 10, 1, 2, 3];
     let count = 7;
@@ -106,4 +106,65 @@ fn qwen4_suffix_matches_ar() -> DiagResult {
         "suffix trunk differs from AR"
     );
     Ok(())
+}
+
+fn counter_failure(block: bool) -> DiagResult {
+    let dst = tempfile::tempdir()?;
+    resident_fixture(dst.path(), false)?;
+    let open = || FlashNextSession::open(Qwen4ExpCheckpoint::open(dst.path())?, 16, None);
+    let prompt = [1, 2, 3, 4, 8, 9];
+    let (cold_tokens, cold_state) = {
+        let mut session = open()?;
+        let tokens = generate_ar(&mut session, &prompt, 5, &[])?.tokens;
+        (tokens, session.state_digest()?)
+    };
+    let mut session = open()?;
+    session.enable_profiling()?;
+    session.step(7, false, false)?;
+    session
+        .profiler_mut()
+        .expect("invariant: profiling enabled")
+        .fail_next_readback = true;
+    let result = if block {
+        session.prefill_with_rows(&prompt, 3)
+    } else {
+        session.step(prompt[0], false, false).map(|_| ())
+    };
+    assert!(
+        matches!(result, Err(crate::InferError::Metal(ref message)) if message == "injected counter readback failure"),
+        "{result:?}"
+    );
+    assert_eq!(session.position(), 1);
+    assert_eq!(session.profiler_mut().map(|p| p.steps()), Some(1));
+    for rejected in [
+        session.step(2, false, false).map(|_| ()),
+        session.checkpoint(None).map(|_| ()),
+    ] {
+        assert!(rejected
+            .unwrap_err()
+            .to_string()
+            .contains("session invalidated"));
+    }
+    // generate_ar resets the session before consuming the prompt.
+    let recovered = generate_ar(&mut session, &prompt, 5, &[])?;
+    assert_eq!(recovered.tokens, cold_tokens);
+    assert!(
+        session.state_digest()? == cold_state,
+        "trunk differs from cold"
+    );
+    let steps = 1 + session.position() as u64;
+    assert_eq!(session.profiler_mut().map(|p| p.steps()), Some(steps));
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal counter readback on a synthetic Flash-Next token"]
+fn qwen4_step_counter_failure_requires_reset() -> DiagResult {
+    counter_failure(false)
+}
+
+#[test]
+#[ignore = "Metal counter readback on a synthetic Flash-Next prefill block"]
+fn qwen4_prefill_counter_failure_requires_reset() -> DiagResult {
+    counter_failure(true)
 }

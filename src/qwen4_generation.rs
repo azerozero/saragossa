@@ -15,6 +15,20 @@ mod suffix_loop;
 /// Flash-Next checkpoints cover complete prefill chunks only.
 pub const PREFIX_CHUNK_ROWS: usize = 2048;
 
+/// Publish the new position only after both execution and counter readback.
+/// A failed submission may already have modified the recurrent state.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn publish_position(
+    result: Result<()>,
+    poisoned: &mut bool,
+    position: &mut usize,
+    end: usize,
+) -> Result<()> {
+    result.inspect_err(|_| *poisoned = true)?;
+    *position = end;
+    Ok(())
+}
+
 /// Retry the cold shape after each eviction. A short prompt never grows.
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn prefill_retry_rows(rows: usize, evicted: bool) -> Option<usize> {
@@ -268,6 +282,24 @@ impl<'a> GeneratedTokens<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_submission_does_not_publish_a_token_or_block() -> Result<()> {
+        for rows in [1, 16] {
+            let (mut poisoned, mut position) = (false, 0);
+            publish_position(Ok(()), &mut poisoned, &mut position, rows)?;
+            assert!(!poisoned);
+            assert_eq!(position, rows);
+            let failed = Err(InferError::Metal("counter readback".into()));
+            let result = publish_position(failed, &mut poisoned, &mut position, 2 * rows);
+            assert!(
+                matches!(result, Err(InferError::Metal(message)) if message == "counter readback")
+            );
+            assert!(poisoned);
+            assert_eq!(position, rows);
+        }
+        Ok(())
+    }
 
     #[test]
     fn prefill_pressure_exhausts_evictions_then_stops_at_sixteen() {
