@@ -38,9 +38,12 @@ if "XTASK_PLAN" in env:
         print(plan["block"], single, file=calls)
     if Path("busy-once").exists() and single == 2:
         Path("busy-once").unlink()
-        print('XTASK_SENSOR {"phase":"end","peak_competitor_cpu":90}')
-        print('XTASK_VETO {"phase":"end","reason":"competitor exceeded 50% CPU",'
-              '"slot":{"block":1,"slot":2,"arm":"A","warm":false}}')
+        peak = dict(pid=42, ppid=1, comm="editor", cpu=90)
+        print("XTASK_SENSOR", json.dumps(dict(phase="end", peak_competitor_cpu=90,
+                                              peak_competitor=peak)))
+        reason = "competitor exceeded 50% CPU (pid=42 ppid=1 comm=editor cpu=90%)"
+        print("XTASK_VETO", json.dumps(dict(phase="end", reason=reason,
+                                            slot=dict(block=1, slot=2, arm="A", warm=False))))
         sys.exit(101)
     ids = list(map(int, Path(env["SARAGOSSA_QWEN4_DIAG_IDS"]).read_text().split(",")))
     slots = [(0, "A", True), (1, "B", True)] if single is None else []

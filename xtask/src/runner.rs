@@ -525,6 +525,9 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
     }
     cmd.env("XTASK_RECORD", &record)
         .env("XTASK_OUT", &o.out)
+        // Bound the gate's exclusion at this controller, before gpulock
+        // starts the worker. Its own launcher can be a real competitor.
+        .env("XTASK_HARNESS_PID", std::process::id().to_string())
         .env(
             "XTASK_ALLOW_DAEMONS",
             serde_json::to_string(&o.allow_daemons)?,

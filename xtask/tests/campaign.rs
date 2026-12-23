@@ -52,6 +52,7 @@ os.environ['GPU_LOCK_HELD'] = 'fake'
 cmd = sys.argv[sys.argv.index('--') + 1:]
 assert cmd[-1] == '__locked' and len(cmd) == 2, cmd
 assert 'CARGO_BUILD_JOBS' not in os.environ
+assert int(os.environ['XTASK_HARNESS_PID']) == os.getppid()
 if os.path.exists('late-signal'):
     import signal, subprocess
     subprocess.run(cmd, start_new_session=True, check=True)
@@ -97,6 +98,7 @@ fn command(dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
     cmd.current_dir(dir)
         .env_remove("GPU_LOCK_HELD")
+        .env("XTASK_HARNESS_PID", "1")
         .env("FIXTURE", dir)
         .env(
             "WORKSPACE",
@@ -376,10 +378,16 @@ fn competitor_discards_the_entire_block_and_replays_its_warmups() {
     let results = report(dir, "results");
     assert_eq!(results["valid_jobs"], 6);
     assert_eq!(results["excluded_jobs"], 1);
-    assert_eq!(results["exclusions"][0]["slot"]["slot"], 2);
+    let excluded = &results["exclusions"][0];
+    assert_eq!(excluded["slot"]["slot"], 2);
+    assert_eq!(excluded["sensors"][1]["peak_competitor_cpu"], 90);
     assert_eq!(
-        results["exclusions"][0]["sensors"][1]["peak_competitor_cpu"],
-        90
+        excluded["sensors"][1]["peak_competitor"],
+        serde_json::json!({"pid":42, "ppid":1, "comm":"editor", "cpu":90})
+    );
+    assert_eq!(
+        excluded["reason"],
+        "competitor exceeded 50% CPU (pid=42 ppid=1 comm=editor cpu=90%)"
     );
     assert_eq!(results["summary"]["4"]["a"]["samples"], 6);
     assert_eq!(read(dir, "tickets").lines().count(), 7);

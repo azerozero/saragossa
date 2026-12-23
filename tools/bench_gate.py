@@ -21,15 +21,28 @@ SENSOR_ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError,
                  LookupError, AttributeError, OverflowError)
 
 
+def harness_root(processes):
+    # Only widen the exclusion to a verified ancestor. Walking all the way
+    # to the shell or launchd would also hide unrelated work they launched.
+    probe = os.getppid()
+    root = int(os.environ.get("XTASK_HARNESS_PID", probe))
+    pid = probe
+    seen = set()
+    while pid > 1 and pid in processes and pid not in seen:
+        if pid == root:
+            return pid
+        seen.add(pid)
+        pid = processes[pid]["ppid"]
+    return probe if probe > 1 else os.getpid()
+
+
 def busiest(*, competitors_only=False):
-    # The caller is the measured libtest (or its worker for block gates).
-    # Resolve ancestry after reading the whole table, independent of ps order.
     raw = subprocess.check_output(["ps", "-A", "-ww", "-o", "pid=,ppid=,%cpu=,comm="],
                                   text=True, timeout=5)
     daemons = LAUNCHD_SERVICES.union(json.loads(os.environ.get("XTASK_ALLOW_DAEMONS", "[]")))
     daemons.discard("kernel_task")  # Only PID 0 can be the kernel.
     children = {}
-    loads = {}
+    processes = {}
     for line in raw.splitlines():
         pid, parent, percent, command = line.split(maxsplit=3)
         pid, parent = int(pid), int(parent)
@@ -37,17 +50,25 @@ def busiest(*, competitors_only=False):
         value = float(percent.replace(",", "."))
         if not math.isfinite(value) or value < 0:
             raise ValueError("invalid CPU reading")
-        name = os.path.basename(command)
-        if competitors_only and ((pid == 0 and name == "kernel_task")
-                                 or (parent == 1 and name in daemons)):
-            continue
-        loads[pid] = value
-    exclude = [os.getppid(), os.getpid()]
+        processes[pid] = dict(pid=pid, ppid=parent, comm=os.path.basename(command), cpu=value)
+    # Resolve the full tree after parsing, independent of ps order. Include
+    # the sampler itself even when its parent is missing from the snapshot.
+    exclude = [harness_root(processes), os.getpid()]
     while exclude:
         pid = exclude.pop()
-        loads.pop(pid, None)
+        processes.pop(pid, None)
         exclude.extend(children.pop(pid, []))
-    return max(loads.values())  # An empty process list is a failed sensor.
+    candidates = processes.values()
+    if competitors_only:
+        candidates = (p for p in candidates
+                      if not (p["pid"] == 0 and p["comm"] == "kernel_task")
+                      and not (p["ppid"] == 1 and p["comm"] in daemons))
+    # An empty process list is a failed sensor.
+    return max(candidates, key=lambda p: p["cpu"])
+
+
+def higher_cpu(peak, sample):
+    return sample if peak is None or sample["cpu"] > peak["cpu"] else peak
 
 
 def invalid_number(value):
@@ -61,12 +82,15 @@ def snapshot(phase):
         parse_constant=invalid_number)
     soc = sensors.decode(sample)
     thermal = sensors.thermal(SimpleNamespace(latest=lambda: (None, soc)))
+    busy = busiest(competitors_only=phase == "end")
     return dict(time_ns=time.time_ns(), on_ac=power["on_ac"], low_power=power["low_power"],
-                power_errors=power["errors"], **thermal, busiest_cpu=busiest(competitors_only=phase == "end"),
+                power_errors=power["errors"], **thermal, busiest_cpu=busy["cpu"], busiest=busy,
                 load1=os.getloadavg()[0])
 
 
-def veto(phase, reason):
+def veto(phase, reason, competitor=None):
+    if competitor is not None:
+        reason += " (pid={pid} ppid={ppid} comm={comm} cpu={cpu}%)".format(**competitor)
     record = dict(phase=phase, reason=reason, slot=json.loads(os.environ.get("XTASK_SLOT", "null")))
     print("\nXTASK_VETO", json.dumps(record), flush=True)
     raise SystemExit(reason)
@@ -76,7 +100,9 @@ def reading(phase, peak):
     try:
         state = snapshot(phase)
         if phase == "end":
-            state["peak_competitor_cpu"] = max(peak, state["busiest_cpu"])
+            peak = higher_cpu(peak, state["busiest"])
+            state["peak_competitor"] = peak
+            state["peak_competitor_cpu"] = peak["cpu"]
         record = json.dumps(dict(phase=phase, **state), allow_nan=False)
         if (state["power_errors"] or state["on_ac"] is None or state["low_power"] is None
                 or state.get("error") or not state["raw"] or state["pressure"] is None
@@ -96,7 +122,7 @@ def reading(phase, peak):
     return state, reason, record
 
 
-def admit(phase, peak=0):
+def admit(phase, peak=None):
     if not os.environ.get("GPU_LOCK_HELD"):
         raise SystemExit("bench gate requires gpulock")
     pause = Path(os.environ["XTASK_OUT"]) / "PAUSE"
@@ -113,7 +139,7 @@ def admit(phase, peak=0):
             if reason:
                 veto(phase, reason)
             if state["peak_competitor_cpu"] > 50:
-                veto(phase, "competitor exceeded 50% CPU")
+                veto(phase, "competitor exceeded 50% CPU", state["peak_competitor"])
             return  # The measured tree contributes to load1 and ordinary heat rise.
         now = time.monotonic()
         hot = state is not None and state["gpu_temp_c"] > 50
@@ -134,10 +160,12 @@ def admit(phase, peak=0):
         time.sleep(min(5, deadline - now))
         if time.monotonic() >= deadline:
             break
+    if not reason and state["busiest_cpu"] > 50:
+        veto(phase, "load gate timeout", state["busiest"])
     veto(phase, reason or "load gate timeout")
 
 
-def slot_gate(phase, peak=0):
+def slot_gate(phase, peak=None):
     # libtest relays these lines to the worker before and after each gate.
     prefix = os.environ.get("XTASK_GATE_PREFIX", "")
     print(f"\n{prefix}XTASK_GATE_WAIT", flush=True)
@@ -150,11 +178,11 @@ def slot_gate(phase, peak=0):
 def slot():
     slot_gate("start")
     print("XTASK_READY", flush=True)
-    peak = 0
+    peak = None
     # Sample while the test runs. A competitor may exit before the end snapshot.
     try:
         while not select.select([sys.stdin], [], [], 1.0)[0]:
-            peak = max(peak, busiest(competitors_only=True))
+            peak = higher_cpu(peak, busiest(competitors_only=True))
     except SENSOR_ERRORS:
         # Keep the pipe open until libtest asks for the closing evidence.
         # An early exit would lose the veto to a broken pipe in the probe.
