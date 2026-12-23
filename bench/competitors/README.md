@@ -33,8 +33,8 @@ Rerunning an interrupted night resumes it: plans already drawn are reused,
 finished entries are skipped, and a written freeze is not redone.
 Resume and analysis ignore, with a warning, a single truncated final JSON line
 of `results.jsonl` that has no line ending. Any corruption in the middle of
-the file stays fatal. Resume removes this fragment before appending results;
-the analysis leaves the journal untouched.
+the file stays fatal. Resume moves this fragment to `results.jsonl.partial-*`
+before appending results; the analysis leaves the journal untouched.
 
 Before night 1, the validation trial sets each engine's `usage_counts_eos`
 in `matrix.json`: without this convention, no throughput is exact and the
@@ -295,7 +295,9 @@ python3 -I -B bench/competitors/campaign.py run "$BENCH_SCRATCH/campagne/nuit"
 - **Resume**: rerun the same command. `journal.jsonl` is append-only;
   a closed entry (`entry_done`) is skipped, an interrupted entry is
   replayed with a new `attempt`. Two load failures of the same
-  configuration skip its remaining repeats.
+  configuration skip its remaining repeats. A truncated last line is moved to
+  `journal.jsonl.partial-*`; a broken line inside the journal refuses the
+  resume (exit 2) and names the file and line.
 - **Data**: `RUN_DIR/freeze.json`, `journal.jsonl` (loads, warmups,
   measurements with timestamped SSE events, integrity proofs, gates),
   `prompts/<model>.json`, `logs/` (server output), then `summary.json`
