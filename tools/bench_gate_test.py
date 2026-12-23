@@ -23,8 +23,8 @@ class Admission(unittest.TestCase):
         self.out.mkdir()
         stack = ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(patch.dict(os.environ, GPU_LOCK_HELD="fake", XTASK_OUT=str(self.out)))
-        os.environ.pop("XTASK_HARNESS_PID", None)
+        stack.enter_context(patch.dict(os.environ, clear=True, GPU_LOCK_HELD="fake",
+                                       XTASK_OUT=str(self.out)))
         stack.enter_context(patch.object(gate.os, "getppid", return_value=20))
         stack.enter_context(patch.object(gate.os, "getpid", return_value=30))
         stack.enter_context(redirect_stdout(io.StringIO()))
