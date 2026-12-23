@@ -446,52 +446,30 @@ impl MetalExecutor {
                 (ids.len(), embedding.shape().get(1).copied().unwrap_or(0))
             }
         };
-        if rows.checked_add(start) != Some(spec.seq) || hidden_dim != spec.hidden_dim {
-            return Err(InferError::Dimension(format!(
-                "resident prefill input=[{rows},{hidden_dim}] after {start}, spec seq={} hidden={}",
-                spec.seq, spec.hidden_dim
-            )));
-        }
-        if layers.is_empty() || rows == 0 {
-            return Err(InferError::Config(
-                "resident prefill without layer or without token".to_string(),
-            ));
-        }
-        if prefix.is_some_and(|prefix| prefix.layers.len() != layers.len())
-            || (start > 0 && !self.prefill_resident_extend_supported(layers))
-        {
-            return Err(InferError::Config(
-                "resident prefill extended out of scope".to_string(),
-            ));
-        }
+        admission::validate_input(
+            (rows, hidden_dim),
+            (spec.seq, spec.hidden_dim),
+            layers.len(),
+            start,
+            prefix.map(|prefix| prefix.layers.len()),
+            start > 0 && self.prefill_resident_extend_supported(layers),
+        )?;
         #[cfg(test)]
         let layout_override = PREFILL_KV_LAYOUT_OVERRIDE.with(Cell::get);
         #[cfg(test)]
         let chunk_tokens = layout_override.map_or(chunk_tokens, |(chunk, _)| chunk);
         let chunk_rows = self.resident_prefill_chunk_rows(layers, rows, chunk_tokens);
         let chunk_count = rows.div_ceil(chunk_rows);
-        if crate::runtime_flags::decision_noncausal()
-            && (chunk_count != 1 || start != 0 || last_row_only || mtp_seed.is_some())
-        {
-            return Err(InferError::Config(
-                "non-causal decision: whole prefill without required cache".into(),
-            ));
-        }
-        // Packed decision sequences: a single chunk, with no prefix or
-        // capture, each sequence with its own state (see `segments`).
         let segments = super::segments::decision_segments();
-        if !segments.is_empty()
-            && (!crate::runtime_flags::decision_noncausal()
-                || segments.contains(&0)
-                || segments.iter().sum::<usize>() != rows
-                || chunk_count != 1
-                || prefix.is_some()
-                || !capture_layer_ids.is_empty())
-        {
-            return Err(InferError::Config(
-                "packed decision: non-empty sequences covering a whole prefill".into(),
-            ));
-        }
+        admission::validate_decision(
+            crate::runtime_flags::decision_noncausal(),
+            rows,
+            chunk_count,
+            prefix.map(|prefix| prefix.rows),
+            last_row_only || mtp_seed.is_some(),
+            &segments,
+            capture_layer_ids,
+        )?;
         // With no shared output in the old path, the final norm was
         // on the CPU. Keeping this fallback avoids changing its bits on a single-chunk prefill.
         if mtp_seed.is_some() && chunk_count == 1 && !private_scratch_enabled() {
@@ -558,12 +536,7 @@ impl MetalExecutor {
             } else {
                 None
             };
-        if let Some(bad) = capture_layer_ids.iter().find(|&&id| id >= layers.len()) {
-            return Err(InferError::Config(format!(
-                "resident prefill capture layer {bad} outside the {} layers",
-                layers.len()
-            )));
-        }
+        admission::validate_captures(capture_layer_ids, layers.len())?;
         let capture_range = start.max(spec.seq.saturating_sub(keep_rows))..spec.seq;
         let capture_hidden_len = checked_len(
             capture_range.len(),

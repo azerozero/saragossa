@@ -115,6 +115,9 @@ pub(crate) use metal_backend::tests::oracle;
 #[path = "metal_backend/tests/oracle.rs"]
 pub(crate) mod oracle;
 #[cfg(all(test, not(gpu_metal)))]
+#[path = "metal_backend/prefill/admission.rs"]
+mod prefill_admission;
+#[cfg(all(test, not(gpu_metal)))]
 #[path = "decode_resident/flash_next/prefill_profile.rs"]
 mod prefill_profile;
 #[cfg(all(test, not(all(gpu_metal, feature = "devtools"))))]
