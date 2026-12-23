@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4](https://github.com/azerozero/saragossa/compare/v0.4.3...v0.4.4) - 2026-12-23
+
+### Fixed
+
+- *(serve)* release Qwen4 slots when the generator is lost
+- *(qwen4)* stop prefill retries at the 16-row floor
+
+### Other
+
+- Merge pull request #571 from azerozero/test/audit-priorities
+- report mutant timeouts alongside survivors
+- *(serve)* exercise Qwen4 slot cleanup in Metal builds
+- *(metal)* enforce required devices across test fixtures
+- *(tools)* reuse audit maxima and drop the six-bit alias
+- *(qwen4)* replace the private PLE sign trait with a function
+- *(serve)* share the two-session eviction fixture
+- *(serve)* bound realtime startup and reap failed servers
+- *(serve)* share text stop selection and truncate in place
+- require Metal in synthetic tests and surface mutation failures
+
 ## [0.4.3](https://github.com/azerozero/saragossa/compare/v0.4.2...v0.4.3) - 2026-12-23
 
 ### Added
