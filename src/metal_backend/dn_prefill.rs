@@ -16,6 +16,20 @@ fn cached_pipeline<T>(slot: &LazyPipeline<T>, build: impl FnOnce() -> Result<T>)
     .map_err(|error| InferError::Metal(error.clone()))
 }
 
+fn bf16_warning_target(
+    scan: bool,
+    prework: bool,
+    scan_override: Option<bool>,
+) -> Option<&'static str> {
+    // Prework is opt-in, while FAST can enable the scan implicitly.
+    match (scan && scan_override == Some(true), prework) {
+        (true, true) => Some("DN_PIPELINED and DN_PREWORK"),
+        (true, false) => Some("DN_PIPELINED"),
+        (false, true) => Some("DN_PREWORK"),
+        (false, false) => None,
+    }
+}
+
 pub(super) fn select(
     [scan, prework]: [bool; 2],
     spec: LinearAttentionStepSpec,
@@ -56,9 +70,10 @@ pub(super) fn select(
         return [false; 2];
     }
     if bf16_state {
-        if scan && crate::runtime_flags::qwen4_dn_pipelined_override() == Some(true) {
+        let scan_override = crate::runtime_flags::qwen4_dn_pipelined_override();
+        if let Some(target) = bf16_warning_target(scan, prework, scan_override) {
             BF16.call_once(|| {
-                stderrln!("saragossa: DN_PIPELINED ignored with bf16 SSM state");
+                stderrln!("saragossa: {target} ignored with bf16 SSM state");
             });
         }
         return [false; 2];
@@ -114,7 +129,8 @@ impl MetalExecutor {
                 &WARNED,
                 || self.compile_dn_pipeline(source, "dn_pipelined", 128),
             )
-        })? else {
+        })?
+        else {
             return Ok(false);
         };
         let scan = StatefulScan::new(rows, [spec.num_value_heads, 128, 128], state, output)?;
