@@ -936,9 +936,11 @@ impl CliArgs {
         .filter(|enabled| *enabled)
         .count();
         if mode_count > 1 {
-            return Err(cli_error(
-                "--check, --load-only, --prefill-only, --kl-record and --kl-compare are mutually exclusive",
-            ));
+            return Err(cli_error(if cfg!(feature = "devtools") {
+                "--check, --load-only, --prefill-only, --kl-record and --kl-compare are mutually exclusive"
+            } else {
+                "--check, --load-only and --prefill-only are mutually exclusive"
+            }));
         }
         if prefill_repeat.is_some() && !prefill_only {
             return Err(cli_error("--prefill-repeat requires --prefill-only"));
@@ -1080,7 +1082,7 @@ fn help_text() -> String {
     };
     help.push_str(&format!(
         "\nSpeculation (run, one-shot{serve}): --speculation off|auto|mtp|dflash, --draft-model PATH, --mtp-sidecar PATH (equivalent to --set speculation.*; DFlash must load a drafter).
-Profiles (run{serve}{greedy}): --profile NAME|FILE (--config alias), with exact, fast, low-mem and throughput presets.
+Profiles (run, one-shot{serve}{greedy}): --profile NAME|FILE (--config alias), with exact, fast, low-mem and throughput presets.
 Default max generated tokens (run, one-shot{serve}): 512.
 Default backend: metal when available, cpu otherwise.
 `pull` downloads without loading and prints the local snapshot path and total size. `run` accepts an existing local path or a Hugging Face org/repo id and downloads missing artifacts. With --prompt TEXT (or --prompt - for stdin), it writes only generated text to stdout; errors go to stderr with non-zero exit status. Without --prompt it opens a chat REPL. For `run` and `pull`, paths starting with ./, ../, / or ~ must exist. ~/ expands HOME. `list` shows the local HF snapshots containing config.json."

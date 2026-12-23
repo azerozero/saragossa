@@ -143,7 +143,7 @@ impl AccelerationSection {
             (
                 "acceleration.qwen4_prefill_fast",
                 "SARAGOSSA_QWEN4_PREFILL_FAST",
-                if qwen4_prefill_fast_value(None) {
+                if cfg!(gpu_metal) && qwen4_prefill_fast_value(None) {
                     "true"
                 } else {
                     "false"
