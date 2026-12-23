@@ -282,8 +282,16 @@ fn prefill_rows(flags: &Flags, n: usize) -> Result<usize> {
     Ok(rows.max(1).min(prefix))
 }
 
+// With --nocapture the first print can share a line with libtest's banner.
+// Keep JSON records anchored so a marker in a diagnostic or payload is inert.
+fn output_lines<'a>(text: &'a str, test: &str) -> impl Iterator<Item = &'a str> {
+    let banner = format!("test {test} ... ");
+    text.lines()
+        .map(move |line| line.strip_prefix(&banner).unwrap_or(line))
+}
+
 fn parse(text: &str, job: &Job, plan: Plan, revision: &str, flags: &Flags) -> Result<Vec<Take>> {
-    let mut lines = text.lines().filter_map(|line| line.strip_prefix(PREFIX));
+    let mut lines = output_lines(text, &job.test).filter_map(|line| line.strip_prefix(PREFIX));
     let line: ResultLine = serde_json::from_str(lines.next().context("missing ABBA result")?)?;
     ensure!(lines.next().is_none(), "multiple ABBA results");
     ensure!(
@@ -322,13 +330,19 @@ fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<(
         }
         return Ok(());
     }
-    let partition = text
-        .lines()
-        .find(|line| line.starts_with("prefill_partition "))
-        .context("missing profile partition")?;
+    // Match whole labels anywhere, then interpret only the fields that follow
+    // on that line. A prefix cannot supply a missing dispatch or pair count.
+    let fields_after = |label: &str| {
+        text.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            fields.find(|&token| token == label)?;
+            Some(fields)
+        })
+    };
+    let partition = fields_after("prefill_partition").context("missing profile partition")?;
     let count = |key: &str| -> Result<u64> {
         Ok(partition
-            .split_whitespace()
+            .clone()
             .find_map(|s| s.strip_prefix(key))
             .context("missing pair count")?
             .parse()?)
@@ -342,10 +356,7 @@ fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<(
         text.contains(&format!("prefill {n} tokens,")),
         "profile length mismatch"
     );
-    let dispatch = text
-        .lines()
-        .find(|line| line.starts_with("prefill_dispatch "))
-        .context("missing profile dispatch evidence")?;
+    let dispatch = fields_after("prefill_dispatch").context("missing profile dispatch evidence")?;
     for (flag, label) in [
         ("SARAGOSSA_QWEN4_PREFILL_FAST", "fast"),
         ("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", "dn_scan"),
@@ -354,7 +365,7 @@ fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<(
         if let Some(value) = flags.get(flag) {
             let expected = format!("{label}={}", value == "1");
             ensure!(
-                dispatch.split_whitespace().any(|token| token == expected),
+                dispatch.clone().any(|token| token == expected),
                 "profile dispatch mismatch for {flag}"
             );
         }
@@ -365,7 +376,7 @@ fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<(
     ] {
         if let Some(value) = flags.get(flag) {
             let calls = dispatch
-                .split_whitespace()
+                .clone()
                 .find_map(|s| s.strip_prefix(label))
                 .context("missing dispatch count")?
                 .parse::<usize>()?;
@@ -525,16 +536,15 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
         let _ = io::stderr().write_all(text.as_bytes());
     }
     let records = |prefix: &str| {
-        text.lines()
+        output_lines(&text, &job.test)
             .filter_map(|line| line.strip_prefix(prefix))
             .map(serde_json::from_str)
             .collect::<serde_json::Result<Vec<_>>>()
     };
     let sensors = records("XTASK_SENSOR ")?;
     if !status.success() {
-        if let Some(line) = text
-            .lines()
-            .find_map(|line| line.strip_prefix("XTASK_VETO "))
+        if let Some(line) =
+            output_lines(&text, &job.test).find_map(|line| line.strip_prefix("XTASK_VETO "))
         {
             let veto: Veto = serde_json::from_str(line)?;
             ensure!(
@@ -580,6 +590,37 @@ mod tests {
         assert!(prefill_rows(&flags, 0).is_err());
         assert!(prefill_rows(&flags, 1).is_err());
         assert_eq!(prefill_rows(&flags, 3).unwrap(), 2);
+    }
+
+    #[test]
+    fn profile_accepts_libtest_banner_and_partial_gpu_timings() {
+        let text = "test decode_resident::flash_next::tests::profile_qwen4_row_prefill ... prefill_dispatch fast=true seg_calls=0 onepass_rows=0 dn_scan=false dn_prework=false
+prefill_partition requested=2048 actual=2048 steps=2 tail=0 invalid_pairs=1 valid_pairs=325
+prefill 4096 tokens, rows 2048: 1.456557 s wall, GPU unavailable (invalid_pairs=1)
+  PLE                      0.003 ms/token
+Flash-Next profile: 1 invalid timestamp pairs skipped
+  hyper-connections        unavailable (invalid_pairs=1)
+  DeltaNet                 0.098 ms/token";
+        let flags = Flags::from([
+            ("SARAGOSSA_QWEN4_PREFILL_FAST".into(), "1".into()),
+            ("SARAGOSSA_QWEN4_PREFILL_MOE_SEG".into(), "0".into()),
+            ("SARAGOSSA_QWEN4_QSA_ONEPASS".into(), "0".into()),
+            ("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED".into(), "0".into()),
+        ]);
+        validate_profile(text, PROFILE, 4096, &flags).unwrap();
+        let prefixed = text.replace(
+            "prefill_partition",
+            &format!("test {PROFILE} ... prefill_partition"),
+        );
+        validate_profile(&prefixed, PROFILE, 4096, &flags).unwrap();
+        for bad in [
+            text.replace("prefill_dispatch", "other_prefill_dispatch"),
+            text.replace("prefill_partition", "other_prefill_partition"),
+            text.replace("prefill_dispatch fast=true", "fast=true prefill_dispatch"),
+            text.replace("valid_pairs=325", "valid_pairs=0"),
+        ] {
+            assert!(validate_profile(&bad, PROFILE, 4096, &flags).is_err());
+        }
     }
 
     #[test]

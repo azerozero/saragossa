@@ -12,9 +12,9 @@ assert "CARGO_BUILD_JOBS" not in env
 assert "RETI_QWEN4_PREFILL_PROFILE" not in env
 assert "--ignored" in sys.argv and "--nocapture" in sys.argv and "--test-threads=1" in sys.argv
 test = sys.argv[sys.argv.index("--exact") + 1]
-print("test", test, "...", flush=True)
+print("test", test, "...", end=" ", flush=True)
 if Path("admit").exists():
-    print(env["XTASK_GATE_PREFIX"] + "XTASK_GATE_WAIT", flush=True)
+    print("\n" + env["XTASK_GATE_PREFIX"] + "XTASK_GATE_WAIT", flush=True)
     time.sleep(1.25)
     print(env["XTASK_GATE_PREFIX"] + "XTASK_GATE_DONE", flush=True)
 if Path("hang").exists():
@@ -86,6 +86,6 @@ if "XTASK_PLAN" in env:
 if Path("skip").exists():
     print("skip: no device", file=sys.stderr)
 count = int(not Path("zero").exists())
-print(f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filtered out")
+print(f"\ntest result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 1 filtered out")
 if test == "bad" or Path("exit").exists():
     sys.exit(101)
