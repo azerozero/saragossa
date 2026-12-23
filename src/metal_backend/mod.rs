@@ -71,6 +71,8 @@ pub(crate) use encoder_stage::{at_encoder_stage, EncoderStageHook};
 pub(crate) use encoder_stage::{capture_dispatch_paths, time_encoder_stages};
 mod flags;
 mod kernel_timing;
+#[cfg(feature = "devtools")]
+#[cfg(feature = "devtools")]
 pub(crate) use kernel_timing::device_counter_sets;
 mod lightbatch_duo;
 mod lightbatch_multi;
