@@ -82,8 +82,9 @@ fn metal_tests_delegate_optional_setup_to_test_support() {
 }
 
 /// Synthetic tests deliberately kept out of GPU CI.
-/// The macos-15 runner lacks NA GEMM and Apple family 10. The BF16 kill
-/// switches need a working GEMM to prove that the switch caused the fallback.
+/// The macos-15 runner lacks NA GEMM, Apple family 10 and GPU counter sets.
+/// The BF16 kill switches need a working GEMM to prove that the switch caused
+/// the fallback.
 /// Benchmarks measure speed under an exclusive lock on reference hardware.
 const EXEMPT: &[(&str, &str)] = &[
     // The hosted runner's paravirtual GPU exposes no timestamp counter set.
