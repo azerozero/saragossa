@@ -182,15 +182,32 @@ contributes to the one-minute average.
 
 The gate samples competitors once a second during the slot and again at
 the end. It records the peak and vetoes a block if any competitor exceeds
-50% CPU. Short bursts between samples can escape detection. All CPU samples
-exclude the probe and its descendants. During measurement and at the end,
-the gate discounts `kernel_task` only at PID 0. For direct children of
-launchd (PPID 1), it ignores `MTLCompilerService`, `WindowServer`,
-`AGXCompilerService`, `com.apple.AGXCompilerService`,
-`com.apple.MTLCompilerService`, `powerd` and `thermalmonitord`. Use repeatable
+50% CPU. Short bursts between samples can escape detection.
+
+For each CPU sample, the gate walks the probe's parent chain to verify
+`XTASK_HARNESS_PID`. If it finds the xtask controller, it excludes the
+controller and all its descendants, including workers and log relays.
+The controller's launcher and its other children remain eligible. If the
+PID is absent or outside that chain, the exclusion covers only the probe
+and its descendants. The gate always excludes its own sampler.
+
+During measurement and at the end, the gate discounts `kernel_task`
+only at PID 0. For direct children of launchd (PPID 1), it ignores
+`MTLCompilerService`, `WindowServer`, `AGXCompilerService`,
+`com.apple.AGXCompilerService`, `com.apple.MTLCompilerService`, `powerd`
+and `thermalmonitord`. Use repeatable
 `--allow-daemon NAME` to add exact executable basenames for launchd services.
 The campaign saves these names in `options.json` and reuses them on resume.
 Rest and start checks still count system work.
+
+Each snapshot records the busiest eligible process in `busiest`. The
+`end` snapshot also records the highest CPU sample across the slot,
+including the closing reading, in `peak_competitor`. Both records contain
+`pid`, `ppid`, `comm` (executable basename) and `cpu` (percent).
+`busiest_cpu` and `peak_competitor_cpu` repeat the respective percentages.
+When CPU usage causes a load gate timeout or a closing veto, the gate
+appends the offending process to the `XTASK_VETO` reason, for example
+`(pid=44 ppid=2 comm=Busy App cpu=107.6%)`.
 
 At `rest` and `start`, the gate polls again after five seconds if a sensor
 fails, mains power drops, low-power mode is on, thermal pressure rises or
