@@ -122,6 +122,17 @@ pub(super) fn with_env<R>(name: &'static str, value: &str, f: impl FnOnce() -> R
 }
 
 impl ServeArgs {
+    /// The parser rejects options for modalities omitted from this build.
+    pub(super) fn has_non_chat_model(&self) -> bool {
+        self.embed_model.is_some()
+            || self.stt_model.is_some()
+            || self.tts_model.is_some()
+            || self.enhance_model.is_some()
+            || self.diar_model.is_some()
+            || self.decide_model.is_some()
+            || self.systemone_model.is_some()
+    }
+
     /// Parses the options without a profile.
     #[cfg(test)]
     pub(super) fn parse(args: impl IntoIterator<Item = String>) -> ServeResult<Self> {
@@ -636,8 +647,9 @@ pub(super) fn help_text() -> String {
          system/tool prefixes across sessions of one tenant. With any SSD cache, SIGUSR2 is refused. Stop and restart serve to upgrade.\n\
          Models: repeat --model to expose any supported checkpoint. A bare path \\
          gets its directory name as alias; ORG/REPO (also ID=ORG/REPO) is resolved through the local \\
-         Hugging Face cache and downloaded when incomplete. Use `saragossa pull ORG/REPO` to download first. Paths starting with ./, ../, / or ~ must exist; ~/ expands HOME. Without --model, a TTY \\
-         opens a local-model picker. \\
+         Hugging Face cache and downloaded when incomplete. Use `saragossa pull ORG/REPO` to download first. \
+         Local paths (./, ../, / or ~) need to exist only at load time (on first use or at startup with --preload). \
+         ~/ expands HOME. With no model configured, a TTY opens a local-model picker. \\
          Backward-compatible aliases: --model-27b registers reti-27b, \\
          --model-35b registers reti-35b.\n\
          {modality_help}Safety defaults: --read-timeout-secs {DEFAULT_READ_TIMEOUT_SECS}, \\
@@ -690,7 +702,7 @@ pub(super) fn help_text() -> String {
          true; never on disk) for GET|DELETE /v1/responses/ID, GET /v1/responses/ID/input_items \
          and previous_response_id; --responses-store-mib N (default 64, 0 disables) caps \
          its size, with at most 1024 responses kept 24 h each, least recently used evicted.\n\
-         Endpoints: GET /v1/models, POST /v1/chat/completions, POST /v1/responses, \\
+         Endpoints: GET /health, GET /ready, GET /v1/status, GET /v1/models, POST /v1/chat/completions, POST /v1/responses, \\
          POST /v1/audio/transcriptions, POST /v1/audio/translations, POST /v1/audio/transcriptions/stream, \
          POST /v1/audio/diarization, POST /v1/audio/speech, POST /v1/audio/enhance, POST /v1/embeddings, POST /v1/decide, POST /v1/systemone, \
          GET /v1/realtime (WebSocket)"
@@ -1066,6 +1078,15 @@ mod tests {
         .expect("invariant: parse without loading a model");
         assert_eq!(parsed.max_tokens_cap, 7);
         assert_eq!(parsed.backend, RuntimeKind::Metal);
+    }
+
+    #[test]
+    fn serve_help_describes_lazy_paths_and_status_routes() {
+        let help = help_text();
+        assert!(help.contains("only at load time"));
+        assert!(!help.contains("must exist"));
+        assert!(help.contains("GET /ready"));
+        assert!(help.contains("GET /v1/status"));
     }
 
     #[test]

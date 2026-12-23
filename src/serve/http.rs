@@ -2018,6 +2018,10 @@ mod tests {
     #[test]
     fn ready_route_accepts_configured_non_chat_models() {
         for (enabled, flag) in [
+            (cfg!(feature = "decision"), "--decide-model"),
+            (cfg!(feature = "decision"), "--systemone-model"),
+            (cfg!(feature = "diar"), "--diar-model"),
+            (cfg!(feature = "denoise"), "--enhance-model"),
             (cfg!(feature = "stt"), "--stt-model"),
             (cfg!(feature = "tts"), "--tts-model"),
             (cfg!(feature = "embed"), "--embed-model"),
@@ -2371,9 +2375,22 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "stt", feature = "tts", feature = "diar", feature = "embed"))]
+    #[cfg(any(
+        feature = "stt",
+        feature = "tts",
+        feature = "diar",
+        feature = "embed",
+        feature = "decision",
+        feature = "denoise"
+    ))]
     fn auxiliary_only_startup_keeps_llm_routes_explicitly_unavailable() {
         for flags in [
+            #[cfg(feature = "decision")]
+            vec!["--decide-model"],
+            #[cfg(feature = "decision")]
+            vec!["--systemone-model"],
+            #[cfg(feature = "denoise")]
+            vec!["--enhance-model"],
             #[cfg(feature = "diar")]
             vec!["--diar-model"],
             #[cfg(feature = "embed")]

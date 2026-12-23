@@ -67,7 +67,7 @@ macro_rules! row_stage {
 // down to 16 rows (`guarded_prefill_rows`).
 const DEFAULT_PREFILL_ROWS: usize = 1024;
 
-/// Default chunk size of the opt-in FAST prefill. Re-measured on 16 Dec 2026
+/// Default chunk size of the FAST prefill (on by default). Re-measured on 16 Dec 2026
 /// (main 61b558bd, Qwen4-35B-A3B, M5 Max, paired ABBA against 1024 rows):
 /// 1.021x at 4096 tokens (6 blocks) and 1.045x at 32768 (2 blocks), FAST
 /// teacher-forced logits byte-equal to 1024 rows on the three G prompts,

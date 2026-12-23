@@ -488,7 +488,7 @@ fn load_model_summary(path: &Path, scope: ModelScope) -> CliResult<ModelSummary>
     }
     issues.extend(models::missing_artifacts(path, role));
     let (normalized, assets) = if scope == ModelScope::Named && role.is_supported() {
-        models::validate_model(path, role, &mut issues)
+        models::validate_model(path, role, &raw, &mut issues)
     } else {
         (None, None)
     };
@@ -557,7 +557,13 @@ fn load_model_summary(path: &Path, scope: ModelScope) -> CliResult<ModelSummary>
                     kv,
                 )
             }
-            None => (None, None, None, None, None, "unknown".to_string(), None),
+            None => {
+                let arch = match role {
+                    ModelRole::Qwen4 => "Qwen4 Flash-Next MoE",
+                    _ => "unknown",
+                };
+                (None, None, None, None, None, arch.to_string(), None)
+            }
         };
     let quant = config
         .as_ref()
