@@ -1171,14 +1171,15 @@ impl MetalExecutor {
             encoder,
             &[("perm", &perm, max_m), ("tiles", &tile_expert, max_tiles)],
         )?;
-        if let Some(seg) = segments {
+        let shared_fused = if let Some(seg) = segments {
             seg.combine(
                 encoder,
                 &scratch.down,
                 &offsets,
                 &scratch.scores,
                 output_buffer,
-            );
+                (!skip_shared).then_some((&scratch.shared_down, &scratch.shared_gate)),
+            )
         } else {
             match residual {
                 Some(r) => self.encode_weighted_sum_add_grouped_topk(
@@ -1203,8 +1204,9 @@ impl MetalExecutor {
                     out_dim,
                 )?,
             }
-        }
-        if !skip_shared {
+            false
+        };
+        if !skip_shared && !shared_fused {
             self.encode_add_sigmoid_scaled_rows(
                 encoder,
                 &scratch.shared_down,

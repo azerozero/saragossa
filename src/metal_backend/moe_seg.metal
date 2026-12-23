@@ -369,3 +369,39 @@ kernel void moe_seg_weighted_sum(
     output[token * 512u + d] = sum;
   }
 }
+
+#ifdef SEG_BM32
+// Bit identity with add_sigmoid_scaled_rows_f32 relies on identical FMA
+// contraction across the two libraries. Only the GPU oracle proves it.
+kernel void moe_seg_weighted_sum_shared(
+    device const moe_seg::BF4* sorted [[buffer(0)]], device const uint* inverse [[buffer(1)]],
+    device const float* scores [[buffer(2)]], device float4* output [[buffer(3)]],
+    device const float4* shared [[buffer(4)]], device const float* gate [[buffer(5)]],
+    uint token [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup uint rows[8];
+  threadgroup float weights[8];
+  threadgroup float scale;
+  if (lid < 8u) {
+    rows[lid] = inverse[token * 8u + lid];
+    weights[lid] = scores[token * 8u + lid];
+  }
+  if (lid == 0u) { scale = 1.0f / (1.0f + fast::exp(-gate[token])); }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint d = lid; d < 512u; d += 256u) {
+    float4 sum = 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint r = 0; r < 8u; ++r) {
+      sum += float4(sorted[rows[r] * 512u + d]) * weights[r];
+    }
+    uint i = token * 512u + d;
+    float4 src = shared[i], result;
+    #pragma clang loop unroll(full)
+    for (uint c = 0; c < 4u; ++c) {
+      // Retain the f32 store boundary under fast math, as in decode.
+      volatile float routed = sum[c];
+      result[c] = routed + src[c] * scale;
+    }
+    output[i] = result;
+  }
+}
+#endif

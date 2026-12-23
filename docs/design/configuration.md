@@ -117,6 +117,21 @@ are chosen at load time: changing them requires at minimum draining,
 invalidating the caches and reloading the model. A profile never resets
 an already read `OnceLock` and never reinterprets a cache under another layout.
 
+Qwen4 FAST uses grouped MoE by default. To try compact routing, set
+`SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1` before starting the process. Set
+`SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32` to fuse the shared expert
+into the routed sum. The selector alone leaves compact routing off.
+It accepts `base` (the fallback), `single`, `bm32` and `staged`.
+Compact routing requires FAST and cooperative MoE, at least 1024 rows
+and the Qwen4 35B u4/gs64 expert shape. Exact mode, verification and
+decode keep their existing paths.
+
+With 2048 rows per chunk, [12 balanced blocks](../perf/flashnext-row-prefill-na-exact.md#bm32-shared-combine)
+measured a median TTFT speedup over grouped MoE of 1.0586× at 4k and
+1.0489× at 32k (`p_block=0.00049` at each length). The fused combine
+preserved the bits of the earlier two-pass BM32 implementation, which
+measured 1.043× and 1.042× in separate runs.
+
 `SARAGOSSA_QWEN4_VERIFY_BATCHED` defaults to `1`, read once through
 `runtime_flags`. Flash-Next / Qwen4 speculative verification uses the shared
 row prefill trunk for 1 to 8 tokens, with per-row rollback. `0` restores the
