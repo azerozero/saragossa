@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/azerozero/saragossa/compare/v0.4.2...v0.4.3) - 2026-12-23
+
+### Added
+
+- *(convert)* export Qwen4 MoE as affine u4 for Flash-Next
+- *(bench)* reuse verified competitor results across campaigns
+- *(bench)* adapt repetitions and cooldown for 32k campaigns
+- *(bench)* add pure u4 Qwen4 campaign rows
+- *(bench)* add Qwen4 to the December competitor campaign ([#560](https://github.com/azerozero/saragossa/pull/560))
+- *(serve)* share system and tool prefixes through the SSD cache ([#559](https://github.com/azerozero/saragossa/pull/559))
+
+### Fixed
+
+- *(convert)* report Qwen4 BF16 skips for each width option
+- *(convert)* validate Qwen4 width patterns across shards
+- *(convert)* reject width overrides for Qwen4 BF16 weights
+- *(convert)* preserve Qwen4 routing weights and legacy JSON resumes
+- *(qwen4)* guard compact draft selection and verify masked parity
+- *(bench)* keep waiting after transient sensor gaps
+- *(bench)* continue after cooldown and reuse legacy campaign rows
+- *(bench)* validate campaign reuse and retry incomplete pairs
+- *(qwen4)* report invalid pairs when the verify profile has no duration
+- *(qwen4)* distinguish profile sums from sampled GPU time
+- *(qwen4)* warn when overlap inflates profile sums
+- *(qwen4)* report encoder unions and overlap per prefill brick
+- *(moe)* share segment eligibility and reuse the NA library
+- *(qwen4)* report skipped DeltaNet prefill options once per reason
+- *(metal)* map DeltaNet scan rows from SIMD group indices
+- *(qwen4)* reject invalid DeltaNet prework dimensions
+- *(qwen4)* warn once per one-pass QSA fallback reason
+- *(qwen4)* warn on unbatched one-pass QSA prefill
+- *(qwen4)* report one-pass QSA fallback and align rescaling
+- *(devtools)* count one upload per staged prefill buffer
+- *(qwen4)* reclaim idle prefill buffers under memory pressure
+
+### Other
+
+- *(flash-next)* reject all-zero QSA seed cache rows
+- *(flash-next)* check QSA seed KV bits and dense dispatch
+- *(flash-next)* check dense QSA seed keys against replay and CPU
+- *(qwen4)* read profile rows from the union-aware report
+- *(qwen4)* record reduced draft vocabulary measurements
+- *(qwen4)* gather native u6 rows for draft predictions
+- *(qwen4)* sweep ranked vocabularies before draft selection
+- *(qwen4)* time MTP draft heads and DFlash proposals on GPU
+- *(qwen4)* measure MoE encoder overlap and balanced TTFT blocks
+- *(moe)* add three opt-in segmented prefill schedules
+- *(qwen4)* compare warm MoE prefill with a cold prefix
+- *(qwen4)* add opt-in segmented MoE prefill
+- Merge pull request #563 from azerozero/perf/qwen4-prefill-deltanet-pipelined
+- *(qwen4)* record DeltaNet prefill timings and oracle results
+- *(qwen4)* guard DeltaNet outputs and cover production head counts
+- *(qwen4)* drop the standalone DeltaNet rounding example
+- *(qwen4)* measure DeltaNet prefill and projection tiles
+- *(qwen4)* fuse DeltaNet prefill history into vector prework
+- *(qwen4)* pipeline the FAST DeltaNet prefill scan
+- *(qwen4)* tighten one-pass QSA oracle bounds
+- *(qwen4)* check both sparse QSA paths against f64 attention
+- *(qwen4)* exempt the NAX oracle and one-pass benchmark
+- *(qwen4)* opt in to one-pass NAX sparse prefill attention
+- *(qwen4)* check fixed prefill partitions and replay in TTFT runs
+- *(qwen4)* run the bitwise QSA selection test
+- *(qwen4)* reuse prefill buffers across session resets
+- *(qwen4)* enable tiled QSA index scores by default
+- *(qwen4)* read selected KV directly in sparse AR decode (opt-in) ([#558](https://github.com/azerozero/saragossa/pull/558))
+- *(olala)* fuse single-token MoE and Mamba decode by default ([#557](https://github.com/azerozero/saragossa/pull/557))
+
 ## [0.4.2](https://github.com/azerozero/saragossa/compare/v0.4.1...v0.4.2) - 2026-12-21
 
 ### Fixed
