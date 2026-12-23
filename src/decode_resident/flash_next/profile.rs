@@ -52,6 +52,8 @@ pub(crate) struct StepProfiler {
     step_dispatch_start: u64,
     /// Pair index and dispatch counter at the last encoder boundary.
     open_pair: Option<(usize, u64)>,
+    #[cfg(test)]
+    pub(super) fail_next_readback: bool,
 }
 
 /// One encoder's timestamps and dispatch count, committed only at `end_step`.
@@ -452,6 +454,8 @@ impl StepProfiler {
             totals: ProfileTotals::default(),
             step_dispatch_start: 0,
             open_pair: None,
+            #[cfg(test)]
+            fail_next_readback: false,
         })
     }
 
@@ -532,10 +536,11 @@ impl StepProfiler {
 
     /// Start of a step: reads the dispatch counter.
     pub(crate) fn begin_step(&mut self) {
+        debug_assert!(self.next == 0 && self.pairs.is_empty() && self.open_pair.is_none());
         self.step_dispatch_start = crate::metal_backend::decode_profile_thread_dispatches();
     }
 
-    /// Abandons an unsubmitted step.
+    /// Discards an incomplete step without losing earlier measurements.
     pub(crate) fn abort_step(&mut self) {
         self.open_pair = None;
         self.pairs.clear();
@@ -571,6 +576,12 @@ impl StepProfiler {
     /// Returns an error if reading back the resolved buffer fails.
     pub(crate) fn end_step(&mut self) -> Result<()> {
         self.close_pair();
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_readback) {
+            return Err(InferError::Metal(
+                "injected counter readback failure".into(),
+            ));
+        }
         let words = read_u32_buffer(&self.resolved, 2 * self.next)?;
         let at = |i: usize| u64::from(words[2 * i]) | (u64::from(words[2 * i + 1]) << 32);
         #[cfg(test)]

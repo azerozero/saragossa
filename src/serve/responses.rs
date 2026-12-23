@@ -496,18 +496,21 @@ impl<S: Write> CompletionSink for ResponsesSse<'_, S> {
     }
 
     fn finish(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()> {
+        super::http::finish_sse(self.started, self.write_end(result))
+    }
+}
+
+impl<S: Write> ResponsesSse<'_, S> {
+    fn write_end(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()> {
         if self.terminal {
             return Ok(());
         }
         let completion = match result {
             Ok(completion) => completion,
+            Err(error @ ServeError::Io { .. }) => return Err(error),
             Err(error) if self.started => {
                 return match super::http::thermal_pause_error(&error) {
-                    Some(error) => {
-                        // A failed SSE write cannot become another HTTP response.
-                        let _ = self.fail_with_error(error);
-                        Ok(())
-                    }
+                    Some(error) => self.fail_with_error(error),
                     None => self.fail(&error.to_string()),
                 };
             }

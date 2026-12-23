@@ -338,6 +338,19 @@ fn thermal_pause_is_retryable_before_and_after_stream_start() {
 }
 
 #[test]
+fn disconnect_after_headers_never_requests_another_http_response() -> crate::CliResult<()> {
+    for result in [Ok(completion("stop")), Err(ServeError::memory("full"))] {
+        let mut bytes = [0; 4096];
+        let mut writer = &mut bytes[..];
+        let mut sink = ResponsesSse::new(&mut writer, Response::new(&request(json!({}))), None);
+        sink.event(CompletionStreamEvent::Start(&start()))?;
+        *sink.stream = &mut [];
+        sink.finish(result)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn terminal_failure_is_once_and_prestart_error_stays_http() {
     let mut bytes = Vec::new();
     let mut sink = ResponsesSse::new(&mut bytes, Response::new(&request(json!({}))), None);

@@ -843,15 +843,19 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
     }
 
     fn finish(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()> {
+        finish_sse(self.started, self.write_end(result))
+    }
+}
+
+impl<S: Write> OpenAiSse<'_, S> {
+    fn write_end(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()> {
         let completion = match result {
             Ok(completion) => completion,
             Err(error) if self.started => {
                 serve_log!("saragossa serve stream interrompu: {error}");
-                if let Some(error) = thermal_pause_error(&error) {
-                    // Headers already went out: a disconnected client must not
-                    // make the caller append a second HTTP response.
-                    let _ = write_sse_event(self.stream, &serde_json::json!({"error": error}))
-                        .and_then(|()| self.flush());
+                if let Some(error) = generation_error_event(&error) {
+                    write_sse_event(self.stream, &serde_json::json!({"error": error}))?;
+                    self.flush()?;
                 }
                 return Ok(());
             }
@@ -897,6 +901,31 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
             .write_all(&sse_done())
             .map_err(|e| ServeError::io("writing SSE [DONE]", e))?;
         self.flush()
+    }
+}
+
+// Once headers have gone out, even a failed final write must not trigger
+// another HTTP response from the caller.
+pub(super) fn finish_sse(started: bool, result: ServeResult<()>) -> ServeResult<()> {
+    if !started {
+        return result;
+    }
+    if let Err(error) = result {
+        serve_log!("saragossa serve SSE final write failed: {error}");
+    }
+    Ok(())
+}
+
+pub(super) fn generation_error_event(error: &ServeError) -> Option<serde_json::Value> {
+    match error {
+        // These already sent TerminalError. A failed write must not be retried either.
+        ServeError::IncompleteJson(_) | ServeError::Batch(_) | ServeError::Io { .. } => None,
+        ServeError::Inference(saragossa::InferError::ThermalPaused) => thermal_pause_error(error),
+        _ => Some(serde_json::json!({
+            "message": error.to_string(),
+            "type": if error_status(error) < 500 { "invalid_request_error" } else { "server_error" },
+            "status": error_status(error)
+        })),
     }
 }
 
@@ -1441,6 +1470,8 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 #[cfg(test)]
 #[path = "http/qwen4_tests.rs"]
 mod qwen4_tests;
+#[cfg(test)]
+pub(super) use qwen4_tests::chat as test_chat;
 
 #[cfg(test)]
 mod tests {

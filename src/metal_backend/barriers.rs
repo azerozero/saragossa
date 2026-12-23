@@ -2,7 +2,7 @@
 
 use super::profiling::{DECODE_PROFILE_CB, DECODE_PROFILE_GPU_NS, DECODE_PROFILE_WAIT_NS};
 use super::*;
-use crate::runtime_flags::env_flag;
+use crate::runtime_flags::{commit_components_enabled, env_flag};
 
 thread_local! {
     static DISPATCH_BARRIER_SCOPE: Cell<bool> = const { Cell::new(false) };
@@ -397,11 +397,6 @@ thread_local! {
 static COMMIT_COMPONENTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<&'static str, (f64, u64)>>,
 > = std::sync::OnceLock::new();
-
-pub(crate) fn commit_components_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_COMPONENTS", false))
-}
 
 /// Sets the label of the next `commit_and_wait` (no-op if tracing is disabled).
 pub(crate) fn set_commit_label(label: &'static str) {

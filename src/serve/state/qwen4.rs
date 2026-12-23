@@ -152,21 +152,22 @@ impl ServeState {
         self.clock = self.clock.saturating_add(1);
         self.models[index].last_used = self.clock;
         let prefix = super::super::qwen4::prefix_settings(request, &self.args, session_key);
-        let (completion, path) = self.models[index].with_qwen4(|session| match session {
+        let result = self.models[index].with_qwen4(|session| match session {
             Session::Metal(loaded) => {
                 loaded.complete(request, max_tokens, prefix, &self.memory_guard, on_event)
             }
             #[cfg(test)]
             Session::Fixture(_) => Err(ServeError::args("Qwen4 fixture cannot generate")),
-        })?;
-        self.models[index].status.metrics.record(
-            completion.prompt_tokens,
-            completion.usage.completion_tokens(),
-            (max_tokens > 0).then_some(path),
-            None,
-        );
-        self.enforce_memory_budget(0, Some(index))?;
-        Ok(completion)
+        });
+        if let Ok((completion, path)) = &result {
+            self.models[index].status.metrics.record(
+                completion.prompt_tokens,
+                completion.usage.completion_tokens(),
+                (max_tokens > 0).then_some(*path),
+                None,
+            );
+        }
+        self.finish_generation(index, result.map(|(completion, _)| completion))
     }
 
     #[cfg(not(gpu_metal))]

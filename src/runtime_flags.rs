@@ -3452,7 +3452,7 @@ pub(crate) fn trace_dispatch_path_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_DISPATCH_PATH", false))
 }
 
-#[cfg(gpu_metal)]
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn decode_profile_enabled() -> bool {
     #[cfg(all(gpu_metal, feature = "devtools"))]
     if let Some(trace) = pairwise::traced() {
@@ -3460,6 +3460,59 @@ pub(crate) fn decode_profile_enabled() -> bool {
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_PROFILE", false))
+}
+
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn commit_components_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let trace = env_flag("SARAGOSSA_RUST_TRACE_COMPONENTS", false);
+        if trace && decode_profile_enabled() {
+            stderrln!(
+                "warning: SARAGOSSA_RUST_TRACE_COMPONENTS makes SARAGOSSA_RUST_DECODE_PROFILE command buffer, wait and GPU time counters incomplete"
+            );
+        }
+        trace
+    })
+}
+
+#[test]
+fn component_trace_warns_once_only_with_decode_profiling() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_COMPONENT_TRACE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        for _ in 0..2 {
+            assert_eq!(
+                commit_components_enabled(),
+                env_flag("SARAGOSSA_RUST_TRACE_COMPONENTS", false)
+            );
+            assert_eq!(
+                decode_profile_enabled(),
+                env_flag("SARAGOSSA_RUST_DECODE_PROFILE", false)
+            );
+        }
+        return Ok(());
+    }
+    // Each process gets fresh flag caches without mutating the test runner's environment.
+    for (trace, decode, warnings) in [("0", "0", 0), ("1", "0", 0), ("0", "1", 0), ("1", "1", 1)] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "runtime_flags::component_trace_warns_once_only_with_decode_profiling",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SARAGOSSA_RUST_TRACE_COMPONENTS", trace)
+            .env("SARAGOSSA_RUST_DECODE_PROFILE", decode)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("counters incomplete").count(),
+            warnings,
+            "{stderr}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(gpu_metal)]
