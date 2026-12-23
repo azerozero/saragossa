@@ -190,7 +190,7 @@ pub(crate) use self::byte_helpers::{
     write_u8_buffer,
 };
 use self::core::*;
-pub(crate) use self::dimensions::LinearAttentionStepSpec;
+pub(crate) use self::dimensions::{LinearAttentionStepSpec, LinearAttnResidentDims};
 #[cfg(feature = "devtools")]
 pub(crate) use self::eligibility::dflash_skinny_bf16;
 #[cfg(any(feature = "devtools", test))]
@@ -875,15 +875,6 @@ pub(crate) struct LinearAttnResidentWeights<'a> {
     pub a_log: &'a [f32],
     pub dt_bias: &'a [f32],
     pub norm_weight: &'a [f32],
-}
-
-/// Precomputed dimensions of a resident linear-attn step.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LinearAttnResidentDims {
-    pub in_dim: usize,
-    pub conv_dim: usize,
-    pub value_dim: usize,
-    pub key_dim: usize,
 }
 
 #[derive(Clone, Debug)]

@@ -1975,7 +1975,7 @@ fn materialize_feed_forward_weight_buffers(
 }
 
 impl CausalDecoder {
-    #[cfg(gpu_metal)]
+    #[cfg(any(test, gpu_metal))]
     fn has_resident_linear_attention_layer(&self) -> bool {
         self.layers
             .iter()

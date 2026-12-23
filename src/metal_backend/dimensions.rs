@@ -21,6 +21,15 @@ pub(crate) struct LinearAttentionStepSpec {
     pub l2_qk_sigmoid_gate: bool,
 }
 
+/// Precomputed dimensions of a resident linear-attn step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinearAttnResidentDims {
+    pub in_dim: usize,
+    pub conv_dim: usize,
+    pub value_dim: usize,
+    pub key_dim: usize,
+}
+
 impl LinearAttentionStepSpec {
     /// Widths of the key, value and concatenated QKV projections.
     pub(super) fn dimensions(self) -> Result<(usize, usize, usize)> {
