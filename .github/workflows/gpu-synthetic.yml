@@ -137,7 +137,7 @@ jobs:
             metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
             metal_backend::tests::rows_exact_moe_tail
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
-            # macos-15 lacks MPP, so SEG_BM32 cannot compile and both tests skip.
+            # macos-15 lacks MPP, so the NA library cannot compile and both tests skip.
             # SARAGOSSA_REQUIRE_METAL=1 requires a device, but MPP stays optional.
             metal_backend::tests::moe_segments::qwen4_moe_seg_matches_grouped
             metal_backend::tests::moe_segments::qwen4_moe_seg_dump_bits
