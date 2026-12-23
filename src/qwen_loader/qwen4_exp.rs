@@ -394,9 +394,7 @@ pub struct Qwen4ExpCheckpoint {
     shards: Vec<ShardHeader>,
     files: Vec<File>,
     index: HashMap<String, (usize, ShardTensorEntry)>,
-    group_size: usize,
-    default_bits: usize,
-    overrides: HashMap<String, (usize, usize)>,
+    layout: AffineLayout,
     ngram: NgramTable,
     pub ngram_params: Qwen4ExpNgramParams,
 }
@@ -657,21 +655,15 @@ fn dtype_size(dtype: Dtype) -> Option<usize> {
     }
 }
 
-impl Qwen4ExpCheckpoint {
-    /// Opens a Flash-Next folder from `convert-qwen4exp` or an MLX Qwen4-MoE checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on an invalid config, a missing, unexpected or
-    /// malformed tensor, bits inconsistent with the config, a range outside
-    /// the file, or an inconsistent n-gram table or hash parameters.
-    pub fn open(dir: &Path) -> Result<Self> {
-        let config_json = read_json(&dir.join("config.json"))?;
-        let config = Qwen4ExpConfig::from_json(&config_json)?;
-        let mlx = matches!(
-            config_json["model_type"].as_str(),
-            Some("qwen4_moe" | "qwen4_moe_text")
-        );
+/// Quantization and inventory checks shared by the reader and the HF dry plan.
+struct AffineLayout {
+    group_size: usize,
+    default_bits: usize,
+    overrides: HashMap<String, (usize, usize)>,
+}
+
+impl AffineLayout {
+    fn parse(config_json: &serde_json::Value, mlx: bool) -> Result<Self> {
         let quant = config_json
             .get("quantization")
             .and_then(|q| q.as_object())
@@ -720,6 +712,55 @@ impl Qwen4ExpCheckpoint {
                 overrides.insert(key.clone(), (bits as usize, gs));
             }
         }
+        Ok(Self {
+            group_size,
+            default_bits,
+            overrides,
+        })
+    }
+
+    fn quantization_of(&self, base: &str) -> (usize, usize) {
+        self.overrides
+            .get(base)
+            .copied()
+            .unwrap_or((self.default_bits, self.group_size))
+    }
+}
+
+/// Validate projected MLX headers without opening files or reading any weights.
+/// Hash buffer values and the actual scale are checked at checkpoint open.
+#[cfg(feature = "devtools")]
+pub(crate) fn validate_mlx_headers(
+    json: &serde_json::Value,
+    index: &HashMap<String, (usize, ShardTensorEntry)>,
+) -> Result<()> {
+    let config = Qwen4ExpConfig::from_json(json)?;
+    let layout = AffineLayout::parse(json, true)?;
+    let table = AffineNgrams::table(&config, json.get("text_config").unwrap_or(json), index)?;
+    layout.validate_inventory(&config, &table, index)?;
+    if let NgramStorage::Affine(parts) = &table.storage {
+        let sizes = head_vocab_sizes(config.ngram_vocab_base, config.ngram_heads());
+        parts.validate_padding(sizes.iter().sum::<i64>() as u64, table.rows)?;
+    }
+    Ok(())
+}
+
+impl Qwen4ExpCheckpoint {
+    /// Opens a Flash-Next folder from `convert-qwen4exp` or an MLX Qwen4-MoE checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an invalid config, a missing, unexpected or
+    /// malformed tensor, bits inconsistent with the config, a range outside
+    /// the file, or an inconsistent n-gram table or hash parameters.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let config_json = read_json(&dir.join("config.json"))?;
+        let config = Qwen4ExpConfig::from_json(&config_json)?;
+        let mlx = matches!(
+            config_json["model_type"].as_str(),
+            Some("qwen4_moe" | "qwen4_moe_text")
+        );
+        let layout = AffineLayout::parse(&config_json, mlx)?;
         let index = read_json(&dir.join("model.safetensors.index.json"))?;
         let weight_map = index
             .get("weight_map")
@@ -767,9 +808,7 @@ impl Qwen4ExpCheckpoint {
             shards,
             files,
             index: entries,
-            group_size,
-            default_bits,
-            overrides,
+            layout,
             ngram,
             ngram_params: Qwen4ExpNgramParams {
                 multipliers: Vec::new(),
@@ -777,7 +816,11 @@ impl Qwen4ExpCheckpoint {
                 offsets: Vec::new(),
             },
         };
-        checkpoint.validate_inventory()?;
+        checkpoint.layout.validate_inventory(
+            &checkpoint.config,
+            &checkpoint.ngram,
+            &checkpoint.index,
+        )?;
         checkpoint.ngram_params = checkpoint.verify_ngram_params()?;
         if !mlx && checkpoint.config.mtp_layers == 1 {
             checkpoint.attach_mtp_sidecar()?;
@@ -831,17 +874,24 @@ impl Qwen4ExpCheckpoint {
             scale,
         })
     }
+}
 
-    fn validate_inventory(&self) -> Result<()> {
-        let mut expected = expected_tensors(&self.config);
-        if let NgramStorage::Affine(table) = &self.ngram.storage {
-            if self.config.mtp_layers == 1 {
-                expected.extend(expected_mtp_tensors(&self.config));
+impl AffineLayout {
+    fn validate_inventory(
+        &self,
+        config: &Qwen4ExpConfig,
+        ngram: &NgramTable,
+        index: &HashMap<String, (usize, ShardTensorEntry)>,
+    ) -> Result<()> {
+        let mut expected = expected_tensors(config);
+        if let NgramStorage::Affine(table) = &ngram.storage {
+            if config.mtp_layers == 1 {
+                expected.extend(expected_mtp_tensors(config));
             }
-            table.extend_inventory(&mut expected, self.ngram.width);
-            mlx::adapt_inventory(&mut expected, &self.index)?;
+            table.extend_inventory(&mut expected, ngram.width);
+            mlx::adapt_inventory(&mut expected, index)?;
         }
-        self.validate_entries(&self.index, &expected)
+        self.validate_entries(index, &expected)
     }
 
     /// Checks that `index` contains exactly `expected` (shapes, dtypes, triplets).
@@ -919,7 +969,9 @@ impl Qwen4ExpCheckpoint {
         }
         Ok(())
     }
+}
 
+impl Qwen4ExpCheckpoint {
     fn verify_ngram_params(&mut self) -> Result<Qwen4ExpNgramParams> {
         let c = &self.config;
         let p = format!("{TRUNK}layers.{}.ple.ple_embedding.", c.ple_layer);
@@ -975,7 +1027,8 @@ impl Qwen4ExpCheckpoint {
         let shard = self.shards.len();
         let mut index = HashMap::new();
         index_shard(&header, len, shard, &mut index)?;
-        self.validate_entries(&index, &expected_mtp_tensors(&self.config))
+        self.layout
+            .validate_entries(&index, &expected_mtp_tensors(&self.config))
             .map_err(|e| cfg_err(format!("MTP: {e}")))?;
         if let Some(name) = index.keys().find(|name| self.index.contains_key(*name)) {
             return Err(cfg_err(format!("MTP: {name} already present in the trunk")));
@@ -1014,10 +1067,7 @@ impl Qwen4ExpCheckpoint {
     }
 
     pub(crate) fn quantization_of(&self, base: &str) -> (usize, usize) {
-        self.overrides
-            .get(base)
-            .copied()
-            .unwrap_or((self.default_bits, self.group_size))
+        self.layout.quantization_of(base)
     }
 
     /// Copied float tensor (BF16/F32), converted to f32.
@@ -1078,7 +1128,7 @@ impl Qwen4ExpCheckpoint {
         }
         let (total_rows, packed) = (weight.shape[rank - 2], weight.shape[rank - 1]);
         let groups = scales.shape[rank - 1];
-        let (bits, group_size) = self.quantization_of(base);
+        let (bits, group_size) = self.layout.quantization_of(base);
         if rows.end > total_rows || rows.is_empty() {
             return Err(InferError::Shape(format!(
                 "{base}: rows {rows:?} outside [0, {total_rows})"
@@ -1148,8 +1198,8 @@ impl Qwen4ExpCheckpoint {
                 vec![rows, groups],
                 bytes_to_dense_f32(&b, Dtype::BF16, base)?,
             )?,
-            self.quantization_of(base).1,
-            self.quantization_of(base).0,
+            self.layout.quantization_of(base).1,
+            self.layout.quantization_of(base).0,
         )
     }
 
@@ -1241,7 +1291,7 @@ impl Qwen4ExpCheckpoint {
                         if mlx::expanded_projection(base) {
                             // The budget treats floats as BF16, then counts the two f32
                             // copies at the load stage.
-                            sizes.2 += bytes * 8 / self.quantization_of(base).0 as u64 * 2;
+                            sizes.2 += bytes * 8 / self.layout.quantization_of(base).0 as u64 * 2;
                         }
                     }
                 }

@@ -382,6 +382,17 @@ impl FlashNextWeights {
                         "flash_next_attn",
                     )
                 };
+                let indexer = format!("{a}indexer.index_qk_proj");
+                let qk_proj = if ckpt.is_affine(&indexer)? {
+                    resolve("indexer.index_qk_proj")?
+                } else {
+                    MetalLinearWeightBuffers::Dense {
+                        rhs: f32_buffer(executor, &ckpt.floats(&format!("{indexer}.weight"))?),
+                        rhs_bf16: None,
+                        out_dim: (c.indexer_heads + 1) * c.indexer_head_dim,
+                        in_dim: c.hidden,
+                    }
+                };
                 MixerWeights::Full(Box::new(QsaLayerWeights {
                     q_proj: resolve("q_proj")?,
                     k_proj: resolve("k_proj")?,
@@ -401,7 +412,7 @@ impl FlashNextWeights {
                         &crate::rope::inv_freq(c.rotary_dim, c.rope_theta as f32),
                     ),
                     indexer: Some(IndexerWeights {
-                        qk_proj: resolve("indexer.index_qk_proj")?,
+                        qk_proj,
                         q_norm: f32_buffer(
                             executor,
                             &one_plus(ckpt.floats(&format!("{a}indexer.q_layernorm.weight"))?),

@@ -218,6 +218,8 @@ use self::pipelines::KernelSources;
 pub(crate) use self::pipelines::{compile_library, pipeline};
 #[cfg(feature = "devtools")]
 pub(crate) use self::profiling::decode_profile_thread_dispatches;
+#[cfg(test)]
+pub(crate) use self::profiling::take_dispatch_shapes_for_test;
 #[doc(hidden)]
 pub use self::profiling::{
     decode_profile_dispatch_shapes_snapshot, decode_profile_dispatch_sites_snapshot,

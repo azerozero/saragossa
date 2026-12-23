@@ -184,7 +184,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn take_dispatch_shapes_for_test() -> Vec<DispatchProfileShape> {
+pub(crate) fn take_dispatch_shapes_for_test() -> Vec<DispatchProfileShape> {
     TEST_DISPATCH_SHAPES.with(|shapes| std::mem::take(&mut *shapes.borrow_mut()))
 }
 

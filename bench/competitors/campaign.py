@@ -160,7 +160,13 @@ SOURCES = {
     # Qwen/Qwen4-35B-A3B. convert-hf hashes the original file bytes.
     "qwen4_u4_conversion": {
         "format": "saragossa-convert-hf/1", "bits": 4, "fit": "LeastSquares",
+        "recipe": "qwen4-moe-bf16-routing-v1", "ls_revision": 1,
         "keep_8bit": [], "keep_bf16": [],
+        "tokenizer": {
+            "file": "tiktoken.model",
+            "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+            "config_sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+        },
         "source_config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
     },
     "qwen4_gguf": {
@@ -342,8 +348,9 @@ def qwen4_mlx_dflash(w, eng, port, target):
 def u4_identity(target):
     identity = json.loads((target / "convert_manifest.json").read_text())["identity"]
     recipe = SOURCES["qwen4_u4_conversion"]
-    if not isinstance(identity, dict) or any(identity.get(k) != v for k, v in recipe.items()):
-        raise ValueError(f"{target}: expected a pure u4 LeastSquares conversion")
+    if (not isinstance(identity, dict) or any(identity.get(k) != v for k, v in recipe.items())
+            or identity.get("bits_for") or identity.get("imatrix_sha256")):
+        raise ValueError(f"{target}: expected default u4 LeastSquares with {recipe['recipe']}")
     for key in ("source_config_sha256", "source_index_sha256"):
         if not re.fullmatch("[0-9a-f]{64}", identity.get(key, "")):
             raise ValueError(f"{target}: invalid conversion {key}")
@@ -1940,8 +1947,16 @@ def _check_qwen4(root, eng):
     source_index = root / "Qwen4-35B-A3B-BF16/model.safetensors.index.json"
     source_index.parent.mkdir()
     source_index.write_bytes(b'{ "weight_map": {} }\n')
-    conversion = {**SOURCES["qwen4_u4_conversion"], "ls_revision": 1,
+    conversion = {**SOURCES["qwen4_u4_conversion"],
                   "source_index_sha256": sha256_file(source_index)}
+    legacy = {key: value for key, value in conversion.items() if key != "recipe"}
+    manifest.write_text(json.dumps({"identity": legacy}))
+    try:
+        u4_identity(u4)
+    except ValueError as error:
+        assert conversion["recipe"] in str(error)
+    else:
+        raise AssertionError("accepted a conversion with quantized routing weights")
     manifest.write_text(json.dumps({"identity": conversion}))
     config = (target / "config.json").read_text()
     (u4 / "config.json").write_text(config.replace("qwen4_moe", "qwen3_5_moe"))
@@ -1955,7 +1970,9 @@ def _check_qwen4(root, eng):
     assert rows["sar-u4-ar"]["files"] == [u4]
     assert rows["sar-u4-mtp"]["preflight_error"] and "MTP head" in rows["sar-u4-mtp"]["unsupported"]
     assert rows["sar-u4-dflash"]["preflight_error"]
-    for bad in ({"keep_8bit": ["attention"]}, {"bits": 8}, {"source_index_sha256": ""},
+    for bad in ({"recipe": "other"}, {"keep_bf16": ["gate"]}, {"ls_revision": 2}, {"tokenizer": {}},
+                {"bits_for": [["q_proj", 8]]}, {"imatrix_sha256": "a" * 64},
+                {"keep_8bit": ["attention"]}, {"bits": 8}, {"source_index_sha256": ""},
                 {"source_config_sha256": "b" * 64}, {"source_index_sha256": "a" * 64}):
         manifest.write_text(json.dumps({"identity": {**conversion, **bad}}))
         assert configs(QWEN4, w, eng)["sar-u4-ar"]["preflight_error"]

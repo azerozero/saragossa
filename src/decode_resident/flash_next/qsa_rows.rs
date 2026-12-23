@@ -382,8 +382,7 @@ pub(super) fn with_qsa_dense_steel<R>(enabled: bool, run: impl FnOnce() -> R) ->
 }
 
 impl QsaRowsLayer<'_> {
-    /// Append independent seed rows without projecting queries or evaluating
-    /// attention. Only the key suffix of the fused indexer is materialized.
+    /// Append independent seed rows without evaluating attention.
     pub(super) fn encode_seed(
         &mut self,
         encoder: &ComputeCommandEncoderRef,
@@ -396,11 +395,7 @@ impl QsaRowsLayer<'_> {
         let dims = self.dims;
         let kv_dim = dims.kv_heads * dims.head_dim;
         let d = self.idx.head_dim;
-        for (weight, output, first) in [
-            (&self.weights.k_proj, k, 0),
-            (&self.weights.v_proj, v, 0),
-            (&self.indexer.qk_proj, key, self.idx.heads * d),
-        ] {
+        for (weight, output) in [(&self.weights.k_proj, k), (&self.weights.v_proj, v)] {
             self.executor.encode_affine_qmv_rows(
                 encoder,
                 x,
@@ -408,9 +403,17 @@ impl QsaRowsLayer<'_> {
                 dims.hidden,
                 weight,
                 output,
-                first,
+                0,
             )?;
         }
+        let key_offset = self.indexer.encode_seed_key(
+            self.executor,
+            encoder,
+            x,
+            [rows, dims.hidden],
+            key,
+            self.idx,
+        )?;
         post_dispatch_barrier(encoder);
         self.norm_rope_rows(
             encoder,
@@ -422,7 +425,7 @@ impl QsaRowsLayer<'_> {
             base,
             rows,
         )?;
-        self.pool_rows(encoder, key, d, 0, base, rows)?;
+        self.pool_rows(encoder, key, key_offset + d, key_offset, base, rows)?;
         self.kv.encode_append_kv_rows(
             encoder,
             self.arena.rows_kernels()?,

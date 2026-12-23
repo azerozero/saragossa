@@ -243,7 +243,12 @@ impl Qwen4ExpReference {
             o_proj: self.ckpt.affine(&format!("{a}o_proj"))?,
             q_norm: self.ckpt.floats(&format!("{a}q_norm.weight"))?,
             k_norm: self.ckpt.floats(&format!("{a}k_norm.weight"))?,
-            index_qk: self.ckpt.affine(&format!("{a}indexer.index_qk_proj"))?,
+            index_qk: tensor(
+                (c.indexer_heads + 1) * c.indexer_head_dim,
+                c.hidden,
+                self.ckpt
+                    .floats(&format!("{a}indexer.index_qk_proj.weight"))?,
+            )?,
             index_q_norm: self
                 .ckpt
                 .floats(&format!("{a}indexer.q_layernorm.weight"))?,

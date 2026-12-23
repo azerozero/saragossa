@@ -1,5 +1,7 @@
 //! Synthetic tests for `saragossa convert` (no real weights, CPU only).
 
+mod qwen4;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -100,6 +102,51 @@ fn write_source_with(dir: &Path, split_mtp: bool, mtp: &str) {
         .expect("invariant: config written");
     std::fs::write(dir.join("tokenizer.json"), "{\"pre_tokenizer\":null}\n")
         .expect("invariant: tokenizer written");
+}
+
+#[test]
+fn non_qwen4_requires_json_and_resumes_with_legacy_identity(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let src = tempfile::tempdir()?;
+    let dst = src.path().join("out");
+    write_source(src.path());
+    let opts = options(src.path(), &dst);
+    let json = src.path().join("tokenizer.json");
+    std::fs::remove_file(&json)?;
+    std::fs::write(src.path().join("tiktoken.model"), "YQ== 0\n")?;
+    std::fs::write(src.path().join("tokenizer_config.json"), "{}")?;
+    let err = convert_hf(&opts).expect_err("non-Qwen4 requires tokenizer.json");
+    assert!(err.to_string().contains("tokenizer.json"));
+    assert!(!dst.exists());
+
+    std::fs::write(json, "{}")?;
+    convert_hf(&opts)?;
+    assert!(!dst.join("tiktoken.model").exists());
+    let manifest = dst.join("convert_manifest.json");
+    let before = std::fs::read(&manifest)?;
+    for path in [manifest.clone(), dst.join(super::JOURNAL)] {
+        let identity = &super::read_json(&path)?["identity"];
+        assert!(identity.get("tokenizer").is_none());
+        assert!(identity.get("recipe").is_none());
+    }
+    assert_eq!(convert_hf(&opts)?.units_resumed, SHARDS);
+    assert_eq!(std::fs::read(&manifest)?, before);
+
+    // A JSON pin written by the previous converter must still be checked.
+    let path = dst.join(super::JOURNAL);
+    let mut journal = super::read_json(&path)?;
+    journal["identity"]["tokenizer"] =
+        serde_json::to_value(super::side_files::Tokenizer::json(src.path(), false)?)?;
+    super::write_json(&path, &journal)?;
+    std::fs::write(src.path().join("tokenizer.json"), "changed")?;
+    assert!(convert_hf(&opts)
+        .expect_err("changed pin")
+        .to_string()
+        .contains("identity"));
+    std::fs::write(src.path().join("tokenizer.json"), "{}")?;
+    assert_eq!(convert_hf(&opts)?.units_resumed, SHARDS);
+    assert_eq!(std::fs::read(manifest)?, before);
+    Ok(())
 }
 
 /// Flips the least significant bit of every bf16 value (finite values,
