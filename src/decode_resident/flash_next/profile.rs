@@ -421,8 +421,7 @@ impl StepProfiler {
         let stages =
             crate::runtime_flags::env_var("SARAGOSSA_FLASH_NEXT_PROFILE").as_deref() == Some("2");
         let capacity = if stages { STAGE_SAMPLES } else { SAMPLES };
-        let set = device
-            .counter_sets()
+        let set = crate::metal_backend::device_counter_sets(device)
             .into_iter()
             .find(|set| set.name().to_ascii_lowercase().contains("timestamp"))
             .ok_or_else(|| InferError::Metal("no GPU timestamp counter".to_string()))?;

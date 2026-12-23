@@ -82,10 +82,14 @@ fn metal_tests_delegate_optional_setup_to_test_support() {
 }
 
 /// Synthetic tests deliberately kept out of GPU CI.
-/// The macos-15 runner lacks NA GEMM and Apple family 10. The BF16 kill
-/// switches need a working GEMM to prove that the switch caused the fallback.
+/// The macos-15 runner lacks NA GEMM, Apple family 10 and GPU counter sets.
+/// The BF16 kill switches need a working GEMM to prove that the switch caused
+/// the fallback.
 /// Benchmarks measure speed under an exclusive lock on reference hardware.
 const EXEMPT: &[(&str, &str)] = &[
+    // The hosted runner's paravirtual GPU exposes no timestamp counter set.
+    ("qwen4_step_counter_failure_requires_reset", "counters"),
+    ("qwen4_prefill_counter_failure_requires_reset", "counters"),
     ("dense_bf16_prefill_gemm_matches_f32", "na"),
     ("decision_dense_bf16_gemm_rounds_activation_once", "na"),
     ("dense_bf16_prefill_kill_switch_selects_qmv", "na"),
@@ -199,7 +203,7 @@ fn check_selection(
 ) {
     for &(name, reason) in exemptions {
         assert!(
-            matches!(reason, "na" | "family10" | "bench"),
+            matches!(reason, "na" | "family10" | "bench" | "counters"),
             "{name}: {reason}"
         );
         assert!(!listed.contains(name), "listed test still exempt: {name}");

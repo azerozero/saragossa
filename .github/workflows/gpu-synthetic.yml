@@ -93,8 +93,6 @@ jobs:
             decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise
             decode_resident::flash_next::tests::qsa_seed::qwen4_qsa_dense_indexer_seed_bitwise
             decode_resident::flash_next::tests::suffix::synthetic::qwen4_suffix_matches_ar
-            decode_resident::flash_next::tests::suffix::synthetic::qwen4_step_counter_failure_requires_reset
-            decode_resident::flash_next::tests::suffix::synthetic::qwen4_prefill_counter_failure_requires_reset
             decode_resident::olala::mamba::scan_tests::olala_mamba_decode_oracle_synthetic
             decode_resident::olala::mamba::scan_tests::olala_row_rotation_staged_matches_fused_bits_synthetic
             decode_resident::olala::mamba::row_norm_tests::olala_row_norm_output_bits_synthetic

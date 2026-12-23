@@ -304,10 +304,33 @@ where
     }
 }
 
+/// Lists the device counter sets, or none when Metal returns `nil`.
+///
+/// `metal::Device::counter_sets` dereferences the array without a null check,
+/// and paravirtual GPUs (hosted CI runners) return `nil`.
+#[expect(
+    unexpected_cfgs,
+    reason = "objc 0.2's msg_send! expands to a legacy cfg(feature = \"cargo-clippy\")"
+)]
+pub(crate) fn device_counter_sets(device: &metal::DeviceRef) -> Vec<metal::CounterSet> {
+    use objc::{msg_send, sel, sel_impl};
+    // SAFETY: `counterSets` is a read-only property of a live MTLDevice; the
+    // returned pointer is only compared with null here.
+    #[expect(
+        unsafe_code,
+        reason = "nil check before metal-rs dereferences counterSets"
+    )]
+    let sets: *mut objc::runtime::Object = unsafe { msg_send![device, counterSets] };
+    if sets.is_null() {
+        return Vec::new();
+    }
+    device.counter_sets()
+}
+
 fn select_timestamp_counter_set(device: &Device) -> (Option<metal::CounterSet>, Vec<String>) {
     let mut selected = None;
     let mut available = Vec::new();
-    for counter_set in device.counter_sets() {
+    for counter_set in device_counter_sets(device) {
         let name = counter_set.name().to_string();
         if selected.is_none() && name.to_ascii_lowercase().contains("timestamp") {
             selected = Some(counter_set);
