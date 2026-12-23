@@ -1,5 +1,5 @@
 #[test]
-#[ignore = "requires a Metal NAX device: TTS u5/u6/u8 selection, no model"]
+#[ignore = "requires a Metal NAX device: synthetic TTS u5/u6/u8 selection"]
 fn tts_qmm_na_dequant_scope_controls_selection() -> Result<()> {
     use crate::runtime_flags::install_tts_qmm_na_dequant_scope;
 
@@ -83,7 +83,7 @@ fn dequant_u56_bf16_transpose_matches_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a Metal NAX device: u5/u6 prefill, no model"]
+#[ignore = "requires a Metal NAX device: synthetic u5/u6 prefill"]
 fn qmm_u56_prefill_matches_bf16_cpu_and_routes() -> Result<()> {
     let metal = MetalExecutor::new()?;
     assert!(
@@ -151,7 +151,7 @@ fn qmm_u56_prefill_matches_bf16_cpu_and_routes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a Metal NAX device: tiled u3/u5/u6 prefill, no model"]
+#[ignore = "requires a Metal NAX device: synthetic tiled u3/u5/u6 prefill"]
 fn qmm_ub_tiled_prefill_matches_bf16_cpu_and_routes() -> Result<()> {
     // The numeric oracle assumes the defaults NA=1, U6=0, whatever the env.
     super::flags::with_qmm_na_override(true, || {

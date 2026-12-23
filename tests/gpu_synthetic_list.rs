@@ -82,8 +82,9 @@ fn metal_tests_delegate_optional_setup_to_test_support() {
 }
 
 /// Synthetic tests deliberately kept out of GPU CI.
-/// NOTE: `na` requires GEMM/NAX, absent from the macos-15 runner; `bench` measures
-/// speed; `a-trier` still has to be qualified (candidates for the list).
+/// The macos-15 runner lacks NA GEMM and Apple family 10. The BF16 kill
+/// switches need a working GEMM to prove that the switch caused the fallback.
+/// Benchmarks measure speed under an exclusive lock on reference hardware.
 const EXEMPT: &[(&str, &str)] = &[
     ("dense_bf16_prefill_gemm_matches_f32", "na"),
     ("decision_dense_bf16_gemm_rounds_activation_once", "na"),
@@ -98,37 +99,11 @@ const EXEMPT: &[(&str, &str)] = &[
     ("qmm_ub_tiled_prefill_matches_bf16_cpu_and_routes", "na"),
     ("affine_offsets_fast_kernels_bit_exact", "na"),
     ("affine_offsets_natural_selection_and_standalone", "na"),
-    ("qwen4_qsa_onepass_oracle", "na"),
-    (
-        "dflash_decoder_entry_point_preserves_shared_storage",
-        "a-trier",
-    ),
-    ("golden_clone_e2e_audio_matches_fixture", "a-trier"),
-    ("golden_voicedesign_e2e_audio_matches_fixture", "a-trier"),
-    ("kernel_profiles_per_model_metal_parity", "a-trier"),
+    ("qwen4_qsa_onepass_oracle", "family10"),
     ("moe_gather_overlap_cost_bench", "bench"),
     ("na_exact_error_and_cost", "bench"),
     ("qwen4_qsa_onepass_32k_microbench", "bench"),
     ("tts_u6_rows_cost_bench", "bench"),
-    ("mtp_bf16_busy_claim_memory_guard_cleans_setup", "a-trier"),
-    (
-        "mtp_bf16_history_generation_adoption_and_f32_fallback",
-        "a-trier",
-    ),
-    (
-        "mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once",
-        "a-trier",
-    ),
-    ("mtp_generation_publishes_shared_seed_history", "a-trier"),
-    ("mtp_seed_bf16_streamed_32768_bit_exact", "a-trier"),
-    ("mtp_seed_bf16_streamed_bit_exact_and_adopted", "a-trier"),
-    ("mtp_seed_shared_prefix_keeps_allocations", "a-trier"),
-    ("mtp_seed_streamed_32768_bit_exact", "a-trier"),
-    ("mtp_seed_streamed_4097_bit_exact", "a-trier"),
-    ("mtp_seed_streamed_8297_bit_exact", "a-trier"),
-    ("mtp_seed_streamed_private_scratch_bit_exact", "a-trier"),
-    ("streamed_metal_weights_match_legacy_upload", "a-trier"),
-    ("synthetic_metal_bf16_greedy_survives_restart", "a-trier"),
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -142,17 +117,12 @@ fn rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Names of `#[ignore]` functions whose reason contains "synth".
-fn synthetic_ignored() -> BTreeSet<String> {
-    let mut files = Vec::new();
-    rust_files(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut files,
-    );
+/// Match synthetic fixtures, excluding "synthesis" in real-weight TTS goldens.
+fn synthetic_ignored(sources: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    let mut ignored = BTreeSet::new();
     let mut names = BTreeSet::new();
-    for file in files {
-        let text = std::fs::read_to_string(&file).expect("invariant: source UTF-8");
-        let mut pending = false;
+    for text in sources {
+        let mut pending = None;
         let mut attr = String::new();
         let mut in_attr = false;
         for line in text.lines() {
@@ -165,20 +135,35 @@ fn synthetic_ignored() -> BTreeSet<String> {
                 attr.push_str(t);
                 if t.ends_with(']') {
                     in_attr = false;
-                    pending = attr.to_lowercase().contains("synth");
+                    pending = Some(
+                        attr.to_lowercase()
+                            .split(|c: char| !c.is_alphabetic())
+                            .any(|word| matches!(word, "synth" | "synthetic")),
+                    );
                 }
                 continue;
             }
-            if pending {
+            if let Some(synthetic) = pending {
                 if let Some(rest) = t.strip_prefix("fn ").or_else(|| t.strip_prefix("pub fn ")) {
+                    pending = None;
+                    // Real-weight golden macros declare `fn $test()`, not a literal name.
+                    if rest.starts_with('$') {
+                        assert!(!synthetic, "synthetic tests need literal names: {rest}");
+                        continue;
+                    }
                     let name: String = rest
                         .chars()
                         .take_while(|c| c.is_alphanumeric() || *c == '_')
                         .collect();
-                    names.insert(name);
-                    pending = false;
+                    assert!(
+                        ignored.insert(name.clone()),
+                        "ambiguous ignored test: {name}"
+                    );
+                    if synthetic {
+                        names.insert(name);
+                    }
                 } else if !t.starts_with('#') && !t.starts_with("//") && !t.is_empty() {
-                    pending = false;
+                    pending = None;
                 }
             }
         }
@@ -187,10 +172,7 @@ fn synthetic_ignored() -> BTreeSet<String> {
 }
 
 /// Names from the workflow's `tests=( ... )` list, last path segment.
-fn workflow_names() -> BTreeSet<String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/gpu-synthetic.yml");
-    let text = std::fs::read_to_string(path).expect("invariant: workflow present");
-    let mut paths = BTreeSet::new();
+fn workflow_names(text: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut inside = false;
     for line in text.lines() {
@@ -200,25 +182,69 @@ fn workflow_names() -> BTreeSet<String> {
         } else if t == ")" {
             inside = false;
         } else if inside && t.contains("::") {
-            assert!(paths.insert(t), "duplicate synthetic test in workflow: {t}");
-            names.insert(t.rsplit("::").next().unwrap_or(t).to_string());
+            let name = t.rsplit("::").next().unwrap_or(t);
+            assert!(
+                names.insert(name.to_owned()),
+                "ambiguous workflow test: {t}"
+            );
         }
     }
     names
 }
 
-#[test]
-fn every_synthetic_ignored_test_is_listed_or_exempt() {
-    let listed = workflow_names();
-    assert!(listed.len() > 40, "workflow list unreadable");
-    let exempt: BTreeSet<&str> = EXEMPT.iter().map(|(name, _)| *name).collect();
-    let missing: Vec<String> = synthetic_ignored()
-        .into_iter()
-        .filter(|name| !listed.contains(name) && !exempt.contains(name.as_str()))
-        .collect();
+fn check_selection(
+    mut ignored: BTreeSet<String>,
+    listed: &BTreeSet<String>,
+    exemptions: &[(&str, &str)],
+) {
+    for &(name, reason) in exemptions {
+        assert!(
+            matches!(reason, "na" | "family10" | "bench"),
+            "{name}: {reason}"
+        );
+        assert!(!listed.contains(name), "listed test still exempt: {name}");
+        assert!(
+            ignored.remove(name),
+            "orphan or duplicate exemption: {name}"
+        );
+    }
+    let missing: Vec<_> = ignored.difference(listed).cloned().collect();
     assert!(
         missing.is_empty(),
         "ignored synthetic tests missing from gpu-synthetic.yml (add them, or exempt them here):\n{}",
         missing.join("\n")
     );
+}
+
+#[test]
+#[should_panic(expected = "ambiguous ignored test: same")]
+fn source_rejects_homonyms() {
+    let source = "#[test]\n#[ignore = \"synthetic\"]\nfn same() {}".to_owned();
+    synthetic_ignored([source.clone(), source]);
+}
+
+#[test]
+#[should_panic(expected = "ambiguous workflow test")]
+fn workflow_rejects_homonyms() {
+    workflow_names("tests=(\na::same\nb::same\n)");
+}
+
+#[test]
+#[should_panic(expected = "orphan or duplicate exemption")]
+fn selection_rejects_orphan_exemptions() {
+    check_selection(BTreeSet::new(), &BTreeSet::new(), &[("gone", "na")]);
+}
+
+#[test]
+fn every_synthetic_ignored_test_is_listed_or_exempt() {
+    let listed = workflow_names(include_str!("../.github/workflows/gpu-synthetic.yml"));
+    assert!(listed.len() > 40, "workflow list unreadable");
+    let mut files = Vec::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    rust_files(&root.join("src"), &mut files);
+    rust_files(&root.join("tests"), &mut files);
+    let sources = files
+        .into_iter()
+        .map(|file| std::fs::read_to_string(file).expect("invariant: source UTF-8"));
+    check_selection(synthetic_ignored(sources), &listed, EXEMPT);
 }

@@ -6425,7 +6425,9 @@ fn mtp_generation_publishes_shared_seed_history() -> Result<()> {
     assert!(prefix_cache_enabled());
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
     const KV_DIM: usize = 2 * 256;
-    let (model, prompt) = mtp_seed_synthetic_model()?;
+    // This oracle checks one shared allocation, without an aligned anchor and tail.
+    let (model, prompt) =
+        crate::runtime_flags::with_prefix_align_for_test(None, mtp_seed_synthetic_model)?;
     let history = || -> Result<LayerKvCache> {
         let cache = model
             .prefix_cache

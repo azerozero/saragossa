@@ -6459,21 +6459,76 @@ fn prefill_diag_session(dir: &std::path::Path, capacity: usize) -> Result<FlashN
 }
 
 #[test]
-#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_PREFILL_FAST=0"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_PREFILL_FAST=0, optional SARAGOSSA_QWEN4_MTP_PROMPTS"]
 fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
-    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
-        return Ok(());
-    };
+    use super::session::MtpInput;
+    use super::speculative::{generate_speculative, SpecOptions};
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or("missing SARAGOSSA_QWEN4EXP_DIR")?;
     const ROWS: usize = 1024;
     const STEPS: usize = 8;
     assert!(
         !crate::runtime_flags::qwen4_prefill_fast(),
         "the reference run requires SARAGOSSA_QWEN4_PREFILL_FAST=0"
     );
+    let mut prompts = Vec::new();
+    if let Some(paths) = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_MTP_PROMPTS") {
+        for path in paths.split(',').map(str::trim) {
+            let ids = read_ids(std::path::Path::new(path))?;
+            assert!(!prompts.iter().any(|(_, p)| p == &ids), "duplicate {path}");
+            prompts.push((Some(path.to_owned()), ids));
+        }
+        let mut lengths: Vec<_> = prompts.iter().map(|(_, p)| p.len()).collect();
+        lengths.sort_unstable();
+        assert_eq!(lengths, [512, 512, 4096, 4096], "MTP prompt lengths");
+    }
     for n in [2047, 1025] {
-        let prompt: Vec<_> = (0..256).cycle().take(n + 1).collect();
+        prompts.push((None, (0..256).cycle().take(n + 1).collect()));
+    }
+    let mut failures = Vec::new();
+    for (path, prompt) in prompts {
         let (seed, prefix) = prompt.split_last().ok_or("missing prompt seed")?;
+        let n = prefix.len();
+        let label = path.as_deref().unwrap_or("trunk");
+        let open = || {
+            if path.is_some() {
+                FlashNextSession::open(
+                    Qwen4ExpCheckpoint::open(&dir)?,
+                    n + STEPS,
+                    Some(&crate::MemoryGuard::process()),
+                )
+            } else {
+                prefill_diag_session(&dir, n + STEPS)
+            }
+        };
         let prefill = |session: &mut FlashNextSession, arm: &str| -> DiagResult {
+            if path.is_some() {
+                // Leave the last prompt token for step() to read back its logits.
+                if crate::runtime_flags::qwen4_prefill_fast() {
+                    session.begin_prompt(false)?;
+                    session.prefill_mtp(&prompt)?;
+                    assert_eq!(
+                        session.guarded_chunk_rows,
+                        n.min(crate::qwen4_generation::PREFIX_CHUNK_ROWS)
+                    );
+                } else {
+                    // Replay the prefix, then pair its final residual with the seed.
+                    let replay =
+                        generate_speculative(session, prefix, 1, 1, &[], &SpecOptions::default())?;
+                    let h = replay.residuals.last().ok_or("missing prefix residual")?;
+                    session.mtp_step(MtpInput::Host(h), *seed, false, false)?;
+                    assert_eq!(session.guarded_chunk_rows, 0);
+                }
+                assert_eq!(session.position(), n);
+                assert_eq!(session.mtp_rows(), Some(n));
+                println!(
+                    "{label} {arm} rows={} mtp_rows={n}",
+                    session.guarded_chunk_rows
+                );
+                return Ok(());
+            }
             session.prefill_with_rows(prefix, ROWS)?;
             if session.guarded_chunk_rows != ROWS {
                 let shape = |rows| {
@@ -6492,7 +6547,7 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
             Ok(())
         };
         let reference = {
-            let mut session = prefill_diag_session(&dir, n + STEPS)?;
+            let mut session = open()?;
             prefill(&mut session, "flag-off reference")?;
             let mut input = *seed;
             let mut reference = Vec::with_capacity(STEPS);
@@ -6503,21 +6558,21 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
                     !logits.is_empty() && logits.iter().all(|v| v.is_finite()),
                     "invalid flag-off logits, N={n}, step={step}"
                 );
-                reference.push((input, logits));
+                reference.push((input, output.argmax, logits));
                 input = output.argmax as usize;
             }
             reference
         };
         for fast in [false, true] {
             crate::runtime_flags::with_qwen4_prefill_fast(fast, || -> DiagResult {
-                let mut session = prefill_diag_session(&dir, n + STEPS)?;
+                let mut session = open()?;
                 prefill(&mut session, if fast { "FAST" } else { "forced-off" })?;
+                let mut first_divergence = None;
+                let mut max_kl = 0.0_f64;
                 // Feed the flag-off greedy continuation to keep both histories aligned.
-                for (step, (input, off)) in reference.iter().enumerate() {
-                    let logits = session
-                        .step(*input, true, false)?
-                        .logits
-                        .ok_or("missing logits")?;
+                for (step, (input, expected, off)) in reference.iter().enumerate() {
+                    let output = session.step(*input, true, false)?;
+                    let logits = output.logits.ok_or("missing logits")?;
                     assert_eq!(logits.len(), off.len(), "fast={fast}, N={n}, step={step}");
                     if fast {
                         assert!(
@@ -6530,9 +6585,17 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
                             .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
                             .fold(0.0, f64::max);
                         let kl = kl_logits(off, &logits);
-                        println!("N={n}, step={step}, max |diff|={max_abs:.6e}, KL(off || FAST)={kl:.6e} nat");
-                        assert!(kl < 0.05, "N={n}, step={step}, KL={kl} nat");
+                        println!("{label} N={n}, step={step}, max |diff|={max_abs:.6e}, KL(off || FAST)={kl:.6e} nat");
+                        assert!(kl.is_finite(), "{label} step={step} KL={kl}");
+                        max_kl = max_kl.max(kl);
+                        if output.argmax != *expected {
+                            first_divergence.get_or_insert((step, *expected, output.argmax));
+                        }
+                        if kl >= 0.05 {
+                            failures.push(format!("{label} N={n} step={step} KL={kl} nat"));
+                        }
                     } else {
+                        assert_eq!(output.argmax, *expected, "{label} forced-off step={step}");
                         let mismatch = off
                             .iter()
                             .zip(&logits)
@@ -6543,10 +6606,17 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
                         );
                     }
                 }
+                if fast {
+                    println!("{label} N={n} forced_steps={STEPS} max_kl={max_kl:.6e} nat first_divergence(step,off,fast)={first_divergence:?}");
+                }
                 Ok(())
             })?;
         }
     }
+    assert!(
+        failures.is_empty(),
+        "KL must stay below 0.05 nat: {failures:?}"
+    );
     Ok(())
 }
 
