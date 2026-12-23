@@ -12,14 +12,18 @@ kernels. The switches are independent and cached at first use.
 | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1` | Stage 12 tokens, keep 16 value rows in registers per threadgroup and update each row with eight lanes. Requires the batched sequence scan. |
 | `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=1` | Process four adjacent channels per lane. Fuse the history write into convolution, SiLU, Q/K L2 normalization and beta/decay. Apply vector RMSNorm and sigmoid after the scan. Requires three or more aligned rows. |
 
-For an explicit `DN_PIPELINED=1` request, the dispatcher warns once per reason
-on stderr when FAST is off, the SSM state is bf16, or
-`SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=0` (the default is `1`). Captures,
-strict verification, unsupported geometry, chunks with fewer than two rows
-and non-Flash-Next executors fall back silently.
+The dispatcher warns once per reason on stderr. For an explicit
+`DN_PIPELINED=1` request it reports FAST off, a bf16 SSM state and
+`SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=0` (the default is `1`). For
+`DN_PREWORK=1`, which is always explicit, it reports FAST off, a bf16 SSM
+state and a misaligned projection layout. The FAST-off warning is checked
+before the executor, so it can also print on another model with a matching
+geometry. Captures, strict verification, unsupported geometry and other
+executors otherwise fall back silently, as does the scan below two rows and
+prework below three rows.
 
-Prework falls back silently below three rows. It requires QKV, gate and Z
-strides divisible by four floats and a 16-byte aligned Z offset.
+Prework requires QKV, gate and Z strides divisible by four floats and a
+16-byte aligned Z offset.
 
 ## Measurements
 
