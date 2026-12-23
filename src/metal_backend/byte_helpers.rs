@@ -1,5 +1,6 @@
 //! Size conversions and transfers for Metal buffers.
 
+pub(super) use super::dimensions::checked_len;
 use super::profiling::DECODE_PROFILE_READ_NS;
 use super::shared_rows::{SharedElement, SharedRows};
 use super::*;
@@ -199,11 +200,6 @@ pub(super) fn byte_offset_f32(elements: usize, label: &'static str) -> Result<u6
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or_else(|| InferError::Metal(format!("{label} overflows")))?;
     u64::try_from(bytes).map_err(|_| InferError::Metal(format!("{label} hors plage u64")))
-}
-
-pub(super) fn checked_len(left: usize, right: usize, label: &'static str) -> Result<usize> {
-    left.checked_mul(right)
-        .ok_or_else(|| InferError::Metal(format!("{label} too large")))
 }
 
 pub(super) fn checked_u32(value: usize, label: &'static str) -> Result<u32> {
