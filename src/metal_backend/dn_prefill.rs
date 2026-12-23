@@ -1,5 +1,4 @@
-//! Optional Flash-Next prefill kernels. Keep their compiler cost and errors
-//! local to the requested experiment, including on machines without NAX.
+//! Flash-Next prefill kernels. Compile only on the first eligible dispatch.
 
 use super::*;
 use std::sync::Once;
@@ -35,10 +34,14 @@ pub(super) fn select(
     static BF16: Once = Once::new();
     static SEQ: Once = Once::new();
     static LAYOUT: Once = Once::new();
-    if !crate::runtime_flags::qwen4_prefill_fast() || !eligibility::fast_prefill_matmuls_active() {
+    if !crate::runtime_flags::qwen4_prefill_fast() {
         FAST.call_once(|| {
             stderrln!("saragossa: DeltaNet prefill options ignored because FAST is off");
         });
+        return [false; 2];
+    }
+    // Other models also call the batched linear-attention dispatcher.
+    if !eligibility::fast_prefill_matmuls_active() {
         return [false; 2];
     }
     if bf16_state {

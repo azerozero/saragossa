@@ -408,7 +408,7 @@ fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
     )?;
     use super::super::tests::abba::{run, Observation};
     use crate::test_support::abba::Arm;
-    // Warm B first to build the opt-in pipeline on the first FAST call.
+    // Warm B first to build the one-pass pipeline on the first FAST call.
     run(&ids, "mtp1-qsa", 2, true, |slot| {
         let candidate = slot.arm == Arm::B;
         ONEPASS_ROWS.set(0);

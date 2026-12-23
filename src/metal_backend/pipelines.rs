@@ -140,8 +140,8 @@ fn read_runtime_kernel(root: &Path, names: &[&str]) -> Result<String> {
 /// its pipelines. `None` if MetalPerformancePrimitives is absent (macOS < 26)
 /// or if the source does not compile → f32 fallback, reported once on stderr:
 /// otherwise one faulty kernel would silently disable all NA GEMMs.
-fn compile_na_library(device: &Device, source: &str) -> Option<Library> {
-    if crate::runtime_flags::qwen4_prefill_moe_seg() {
+fn compile_na_library(device: &Device, source: &str, flash_next: bool) -> Option<Library> {
+    if flash_next && crate::runtime_flags::qwen4_prefill_moe_seg() {
         // NOTE: Keep the runtime NA override and prelude. If the optional
         // extension fails, retry the unmodified library for grouped MoE.
         let extended = moe_seg::source(source);
@@ -447,6 +447,15 @@ impl MetalExecutor {
     /// Returns an error if a removed flag is enabled or if the device or the
     /// Metal pipelines are unavailable.
     pub fn new_with_kernel_profile(kernel_profile: crate::KernelProfile) -> Result<Self> {
+        Self::new_for_model(kernel_profile, false)
+    }
+
+    /// Keep Flash-Next pipeline defaults local to its resident executor.
+    pub(crate) fn new_for_flash_next() -> Result<Self> {
+        Self::new_for_model(crate::KernelProfile::for_legacy_executor(), true)
+    }
+
+    fn new_for_model(kernel_profile: crate::KernelProfile, flash_next: bool) -> Result<Self> {
         super::flags::validate_linear_chunked_flag()?;
         let device = Device::system_default()
             .ok_or_else(|| InferError::Metal("no Metal device available".to_string()))?;
@@ -986,7 +995,7 @@ impl MetalExecutor {
             sources.na_gemm.as_ref()
         );
         let na_source = na_source.as_str();
-        let na_library = compile_na_library(&device, na_source);
+        let na_library = compile_na_library(&device, na_source, flash_next);
         let compile_na = |name: &str| na_pipeline(&device, na_library.as_ref(), name);
         let na_gemm_bf16 = compile_na("gemm_nax");
         let na_gemm_bf16_nt = compile_na("gemm_nax_bf16_nt");

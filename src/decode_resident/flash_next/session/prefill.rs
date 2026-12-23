@@ -50,7 +50,7 @@ macro_rules! row_stage {
     }};
 }
 
-/// Default chunk size; `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
+/// Chunk size outside FAST. `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
 /// token by token).
 // NOTE: The row encode runs in a row-exact matmul scope, where the exact NA
 // GEMM (b) is the default from 32 rows. With dense Steel off
@@ -90,12 +90,9 @@ struct ChunkOutput<'a> {
 #[cfg(test)]
 type SeedVisitor<'a> = dyn FnMut(&FlashNextSession, &BufferRef, &[usize]) -> Result<()> + 'a;
 
-/// Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1`: the routed experts of the row
-/// prefill run on the grouped bf16 NAX kernels instead of the row-exact gather
-/// (the shared expert keeps its matmul); without those kernels (no MPP) the
-/// gather stays. Faster, not exact: it fails the K2 criterion
-/// (docs/perf/flashnext-row-prefill-na-exact.md), so it defaults to FAST's policy.
-/// An explicit false overrides FAST too.
+/// Cooperative MoE follows FAST unless `SARAGOSSA_QWEN4_PREFILL_COOP` overrides
+/// it. Eligible FAST chunks use compact BM32, with grouped MoE as the fallback.
+/// Without cooperative kernels the row gather stays in use.
 fn prefill_coop_enabled(fast: bool) -> bool {
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     ON.get_or_init(|| {
@@ -106,7 +103,7 @@ fn prefill_coop_enabled(fast: bool) -> bool {
 }
 
 /// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
-pub(super) fn prefill_rows() -> usize {
+pub(in crate::decode_resident::flash_next) fn prefill_rows() -> usize {
     static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let rows = *ROWS.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS").and_then(|v| v.parse().ok())
@@ -1412,7 +1409,7 @@ impl FlashNextSession {
                 ],
             )?;
             if verify.is_none() && cooperative {
-                // Opt-in fast mode: grouped bf16 MoE, not exact (fails K2).
+                // Cooperative routing can change the prefill bits.
                 #[cfg(feature = "devtools")]
                 let mut stages = encoders.stage_hook(Brick::Moe);
                 self.executor.encode_moe_shared_rows_coop(

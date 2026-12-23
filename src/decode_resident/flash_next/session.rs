@@ -48,6 +48,8 @@ mod prefix;
 mod rebuild;
 
 pub(super) use prefill::is_row_prefill;
+#[cfg(all(test, feature = "devtools"))]
+pub(super) use prefill::prefill_rows;
 
 /// Recurrent state or KV cache of a layer.
 enum LayerState {
@@ -607,7 +609,7 @@ impl FlashNextSession {
             )));
         }
         let ple_bytes = ple_input_bytes(&ckpt);
-        let executor = MetalExecutor::new()?;
+        let executor = MetalExecutor::new_for_flash_next()?;
         let arena = DecodeResidentState::new(executor.device().clone())?;
         let kernels = FlashNextKernels::new(executor.device())?;
         let weights = FlashNextWeights::load(&executor, &ckpt, guard)?;
