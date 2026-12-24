@@ -1,4 +1,4 @@
-//! Guard the Metal requirement and the closed list in `gpu-synthetic.yml`.
+//! Guard the Metal requirement and the closed list in GPU CI.
 //! Every ignored synthetic test must be listed or explicitly exempted.
 
 use std::collections::BTreeSet;
@@ -13,6 +13,25 @@ fn synthetic_workflow_sets_required_metal_globally() {
     assert!(settings
         .lines()
         .any(|line| line == "  SARAGOSSA_REQUIRE_METAL: '1'"));
+}
+
+#[test]
+fn ordinary_metal_test_jobs_require_a_device() {
+    let workflow = include_str!("../.github/workflows/rust.yml");
+    for job in ["rust", "feature-check"] {
+        let (_, body) = workflow
+            .split_once(&format!("\n  {job}:\n"))
+            .unwrap_or_else(|| panic!("missing {job} job"));
+        let settings = body
+            .lines()
+            .take_while(|line| line.starts_with("    ") && *line != "    steps:");
+        let env = settings.skip_while(|line| *line != "    env:").skip(1);
+        assert!(
+            env.take_while(|line| line.starts_with("      "))
+                .any(|line| line == "      SARAGOSSA_REQUIRE_METAL: '1'"),
+            "{job} must fail if Metal is unavailable"
+        );
+    }
 }
 
 // Check local skips, including those in helpers shared by several tests.
