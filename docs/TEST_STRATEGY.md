@@ -57,7 +57,12 @@ The mini-embedder is built at runtime with the already-locked dependencies
 
 With `devtools` (enabled by default), set `SARAGOSSA_DEV_LAYER_LIMIT` for one
 command. Use a decimal integer `1 <= N < native depth`. Unset it for a full
-run. Builds without `devtools`, `serve` and conversion ignore the variable.
+run. `run`, `decide`, `qwen4-greedy`, `kl-eval` and decoder goldens honour the
+limit. For `paired`, the limit applies when generating the input reports with
+`kl-eval`. The comparison itself reads saved JSON. Each limited load reports
+the selected and native depth on stderr. `serve`, `convert` (including
+`--verify`) and builds without `devtools` ignore the variable.
+
 The loader checks the full checkpoint before loading the prefix for CPU or
 Metal. Qwen dense/MoE and Gemma keep their final norm and output head.
 Flash-Next also keeps the final HC mixer and any requested MTP head. N counts

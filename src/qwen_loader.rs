@@ -444,6 +444,7 @@ fn dev_decoder_config(
     let specs = decoder_specs(config, prefixes, catalog);
     let metas = decoder_contract_metas(config, &specs, headers, catalog)?;
     validate_decoder_meta_shapes(config, &metas)?;
+    crate::runtime_flags::report_dev_layer_limit(n, config.num_hidden_layers);
     let mut prefix = config.clone();
     prefix.num_hidden_layers = n;
     prefix.layer_types.truncate(n);

@@ -32,6 +32,7 @@ fn qwen4_layer_limit_cli_matches_physical_prefix() -> Result<(), Box<dyn std::er
     };
     let check = limited().arg("--check").output()?;
     assert!(check.status.success(), "{check:?}");
+    let notice = "saragossa: SARAGOSSA_DEV_LAYER_LIMIT=3, running 3 of 4 layers (development only)";
     let report: serde_json::Value = serde_json::from_slice(&check.stdout)?;
     assert_eq!(report["layers"], 3);
     assert_eq!(report["native_layers"], 4);
@@ -42,6 +43,15 @@ fn qwen4_layer_limit_cli_matches_physical_prefix() -> Result<(), Box<dyn std::er
     let oracle = greedy(prefix.path()).args(args).output()?;
     assert!(actual.status.success(), "{actual:?}");
     assert!(oracle.status.success(), "{oracle:?}");
+    for output in [&check, &actual] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let notices: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains("SARAGOSSA_DEV_LAYER_LIMIT"))
+            .collect();
+        assert_eq!(notices, [notice]);
+    }
+    assert!(!String::from_utf8_lossy(&oracle.stderr).contains("SARAGOSSA_DEV_LAYER_LIMIT"));
     assert_eq!(actual.stdout, oracle.stdout);
     let invalid = greedy(full.path())
         .env("SARAGOSSA_DEV_LAYER_LIMIT", "2")

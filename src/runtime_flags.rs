@@ -51,6 +51,15 @@ pub(crate) fn dev_layer_limit(native: usize) -> crate::Result<Option<usize>> {
 }
 
 #[cfg(feature = "devtools")]
+pub(crate) fn report_dev_layer_limit(n: usize, native: usize) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "saragossa: {DEV_LAYER_LIMIT}={n}, running {n} of {native} layers (development only)"
+    );
+}
+
+#[cfg(feature = "devtools")]
 fn parse_dev_layer_limit(
     value: Option<&std::ffi::OsStr>,
     native: usize,

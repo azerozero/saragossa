@@ -351,6 +351,7 @@ impl Qwen4ExpConfig {
                 self.ple_layer + 1
             )));
         }
+        crate::runtime_flags::report_dev_layer_limit(n, self.layer_kinds.len());
         self.layer_kinds.truncate(n);
         Ok(())
     }
