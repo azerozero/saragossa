@@ -234,6 +234,38 @@ fn new_math_mode_names_the_call() {
     scan("mode.rs", "fn f() {\n options.set_math_mode(mode); }");
 }
 
+fn check_policies(path: &str, sites: &[Site], policies: &[&str]) {
+    for (index, site) in sites.iter().enumerate() {
+        let policy = site.policy.as_str();
+        assert!(
+            matches!(
+                policy,
+                PRECISE | GLOBAL | "fast" | "fast_math" | "allow_fast_math"
+            ),
+            "{path}:{}: unrecognized fast-math policy: {policy}",
+            site.line
+        );
+        assert_eq!(
+            Some(policy),
+            policies.get(index).copied(),
+            "{path}:{}: unexpected fast-math policy at site {}",
+            site.line,
+            index + 1
+        );
+    }
+    assert_eq!(sites.len(), policies.len(), "{path}: missing compile sites");
+}
+
+#[test]
+#[should_panic(expected = "policy.rs:1: unrecognized fast-math policy: !fast_math")]
+fn listing_an_unknown_policy_does_not_authorize_it() {
+    let sites = scan(
+        "policy.rs",
+        "compile_kernels(device, src, names, !fast_math);",
+    );
+    check_policies("policy.rs", &sites, &["!fast_math"]);
+}
+
 #[test]
 fn compile_sites_preserve_fast_math_policy() {
     let mut expected = BTreeMap::from_iter(SITES.iter().copied());
@@ -251,18 +283,8 @@ fn compile_sites_preserve_fast_math_policy() {
             {
                 return;
             }
-            let sites = scan(path, text);
             let policies = expected.remove(path).unwrap_or_default();
-            for (index, site) in sites.iter().enumerate() {
-                assert_eq!(
-                    Some(site.policy.as_str()),
-                    policies.get(index).copied(),
-                    "{path}:{}: unexpected fast-math policy at site {}",
-                    site.line,
-                    index + 1
-                );
-            }
-            assert_eq!(sites.len(), policies.len(), "{path}: missing compile sites");
+            check_policies(path, &scan(path, text), policies);
         });
     }
     assert!(expected.is_empty(), "compile sites removed: {expected:?}");
@@ -285,19 +307,13 @@ fn effective_fast_math_requires_both_site_and_runtime_permission() {
     #[cfg(gpu_metal)]
     for enabled in [false, true] {
         crate::metal_backend::with_metal_fast_math_override(enabled, || {
-            for &(path, permissions) in SITES {
-                for &permission in permissions {
-                    let allowed: &[bool] = match permission {
-                        PRECISE => &[false],
-                        GLOBAL => &[true],
-                        "fast" | "fast_math" | "allow_fast_math" => &[false, true],
-                        _ => panic!("unrecognized fast-math policy in {path}"),
-                    };
-                    for &allow in allowed {
-                        let options = crate::metal_backend::compile_options(allow);
-                        assert_eq!(options.is_fast_math_enabled(), allow && enabled, "{path}");
-                    }
-                }
+            for allow in [false, true] {
+                let options = crate::metal_backend::compile_options(allow);
+                assert_eq!(
+                    options.is_fast_math_enabled(),
+                    allow && enabled,
+                    "src/metal_backend/pipelines.rs: site={allow}, runtime={enabled}"
+                );
             }
         });
     }
