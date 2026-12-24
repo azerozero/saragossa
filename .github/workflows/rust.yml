@@ -154,6 +154,9 @@ jobs:
     name: fmt, clippy, build, tests
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      # Same Metal runner as gpu-synthetic.yml. A missing device is a failure.
+      SARAGOSSA_REQUIRE_METAL: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust toolchain
@@ -187,6 +190,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 4
+      SARAGOSSA_REQUIRE_METAL: '1'
     strategy:
       fail-fast: false
       matrix:

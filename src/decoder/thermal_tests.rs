@@ -48,7 +48,7 @@ fn thermal_rejection_drains_pipeline_and_next_request_matches() -> Result<()> {
 }
 
 #[test]
-#[ignore = "needs Metal and the GPU lock"]
+#[ignore = "synthetic shared bf16 prefix requires NAX and changes process-wide power share"]
 fn shared_bf16_prefix_survives_rejected_pipeline() -> Result<()> {
     use crate::metal_backend::InPlaceClaim;
 

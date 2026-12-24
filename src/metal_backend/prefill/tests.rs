@@ -3722,7 +3722,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
 /// Under `--gpu-share` < 100 the resident prefill commits one command buffer
 /// per chunk; the output and the K/V stay bit-identical to the single-buffer path.
 #[test]
-#[ignore = "Metal device required, changes the process-wide GPU share"]
+#[ignore = "synthetic chunk split requires NAX d128 and changes process-wide GPU share"]
 fn resident_prefill_chunk_split_under_share_is_bit_exact() -> Result<()> {
     struct Reset;
     impl Drop for Reset {

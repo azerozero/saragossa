@@ -107,7 +107,7 @@ fn vision_cpu_chunking_decode_and_text_identity() -> Result<()> {
 
 #[cfg(gpu_metal)]
 #[test]
-#[ignore = "oracle Metal sous verrou GPU"]
+#[ignore = "synthetic Metal vision prefill and decode"]
 fn vision_resident_prefill_and_decode_match_cpu() -> Result<()> {
     let cpu = model()?;
     let gpu = model()?.with_metal_runtime()?;

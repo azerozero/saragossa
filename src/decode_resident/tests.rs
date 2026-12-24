@@ -3959,13 +3959,13 @@ mod dflash_resident {
     }
 
     #[test]
-    #[ignore = "Metal GPU required, DFLASH_WINDOWED_ROWS=1"]
+    #[ignore = "synthetic Metal DFlash requires SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=1"]
     fn dflash_fixed_base_rows_matches_full_bits() -> Result<()> {
         fixed_base_matrix(true)
     }
 
     #[test]
-    #[ignore = "Metal GPU required, DFLASH_WINDOWED_ROWS=0"]
+    #[ignore = "synthetic Metal DFlash requires SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=0"]
     fn dflash_fixed_base_fallback_matches_full_bits() -> Result<()> {
         fixed_base_matrix(false)
     }

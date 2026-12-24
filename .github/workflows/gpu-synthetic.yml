@@ -148,6 +148,9 @@ jobs:
             metal_backend::tests::dn_prefill::dn_pipelined_matches_current_scan
             metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
             metal_backend::tests::rows_exact_moe_tail
+            metal_backend::tests::moe_decode_fast::g0_moe_decode_topk_par_bitwise
+            metal_backend::tests::moe_decode_fast::g0_moe_decode_combine_fused_bitwise
+            metal_backend::tests::moe_decode_fast::g0_moe_decode_router_wide_bitwise
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_verify_rows_bitwise
             # Always check the names. Run these separately where MPP is available.
@@ -179,10 +182,16 @@ jobs:
             metal_backend::tests::gdn_storage_no_alias_without_retained_full
             metal_backend::tests::gdn_storage_alias_failure_keeps_caches_and_owners
             metal_backend::tests::affine_offsets_residual_bit_exact
+            metal_backend::tests::affine_qmv_suffix_matches_full_projection_bitwise
+            metal_backend::tests::affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows
+            metal_backend::tests::legacy_public_preset_api_applies_to_executor
             metal_backend::tests::qmv_u4_residual_matches_two_step_and_cpu
             metal_backend::tests::qmv_u4_residual_falls_back_without_mutation
             metal_backend::tests::bf16_rhs_cache_recovers_after_poisoning
             metal_backend::prefill::tests::prefill_resident_capture_tail_matches_full
+            metal_backend::mtp_control::tests::gpu_matches_cpu_oracle_two_decisions_one_command_buffer
+            decoder::resident::types::thermal_tests::inflight_drop_drains_under_rejection_and_unwind
+            decoder::vision::tests::vision_resident_prefill_and_decode_match_cpu
             decoder::tests::mtp_d1_resident_state_lease_survives_pool_reuse
             decoder::tests::mtp_fixed_depths_match_ar_synthetic
             decoder::tests::mtp_d2_u4_draft_head_matches_ar_synthetic
@@ -192,6 +201,8 @@ jobs:
             decoder::tests::llama3_rope_metal_matches_cpu_oracle
             decoder::tests::lookup_greedy_falls_back_without_output_gate
             decoder::tests::resident_llama3_rope_matches_cpu_oracle
+            qwen_loader::dense_bf16_tests::dense_bf16_file_storage_has_no_f32_copy
+            qwen_loader::dense_bf16_tests::dense_bf16_kill_switch_keeps_f32
             qwen_loader::flint_tests::synthetic_flint_kl_reference_roundtrip
           )
 
@@ -231,11 +242,21 @@ jobs:
           for test in "${tests[@]}"; do
             case "$test" in
               decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
+              *::affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows) qmm8="$test" ;;
+              *::dense_bf16_file_storage_has_no_f32_copy) single_copy_on="$test" ;;
+              *::dense_bf16_kill_switch_keeps_f32) single_copy_off="$test" ;;
               *::qwen4_moe_seg_matches_grouped) grouped="$test" ;;
               *::qwen4_moe_seg_dump_bits) dump_bits="$test" ;;
               *) suite+=("$test") ;;
             esac
           done
+          # Cached flags need fresh processes. Keep the rest of the suite on defaults.
+          SARAGOSSA_RUST_QMM8=1 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$qmm8" --test-threads=1
+          SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=1 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$single_copy_on" --test-threads=1
+          SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=0 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$single_copy_off" --test-threads=1
           # Keep the fixed-depth fallback oracles independent of adaptive drafting.
           SARAGOSSA_RUST_MTP_LOOKUP_DRAFT=0 SARAGOSSA_RUST_MTP_ADAPTIVE_DEPTH=0 \
             cargo test --lib --features metal,devtools -- --ignored --exact "${bf16[@]}" --test-threads=1
@@ -288,6 +309,10 @@ jobs:
           set -euo pipefail
           # Long oracles isolated so that their duration is visible in the job.
           tests=(
+            decode_resident::flash_next::tests::qsa_stage::qwen4_qsa_stage_pass1_g0_bitwise
+            decode_resident::tests::dflash_resident::dflash_fixed_base_rows_matches_full_bits
+            decode_resident::tests::dflash_resident::dflash_fixed_base_fallback_matches_full_bits
+            metal_backend::tests::affine_qmm_u6_matches_qmv_bitwise_and_routes
             decode_resident::tests::full_attn_rows_windowed_matches_naive_and_cpu
             decode_resident::rows_tree_tests::full_attn_rows_tree_matches_cpu
             metal_backend::prefill::tests::mtp_seed_bf16_streamed_bit_exact_and_adopted
@@ -329,4 +354,16 @@ jobs:
           diff -u "$RUNNER_TEMP/gpu-synthetic-heavy-expected.txt" "$RUNNER_TEMP/gpu-synthetic-heavy-actual.txt"
 
           gpu_start=$SECONDS
-          cargo test --features metal,devtools -- --ignored --exact "${tests[@]}" --test-threads=1
+          suite=()
+          for test in "${tests[@]}"; do
+            case "$test" in
+              *::dflash_fixed_base_rows_matches_full_bits) rows="$test" ;;
+              *::dflash_fixed_base_fallback_matches_full_bits) fallback="$test" ;;
+              *) suite+=("$test") ;;
+            esac
+          done
+          SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=1 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$rows" --test-threads=1
+          SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=0 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$fallback" --test-threads=1
+          cargo test --features metal,devtools -- --ignored --exact "${suite[@]}" --test-threads=1

@@ -62,7 +62,7 @@ fn assert_bits(got: &[f32], expected: &[f32], label: &str) {
 }
 
 #[test]
-#[ignore = "G0 GPU oracle; run only under the orchestrator's gpulock"]
+#[ignore = "synthetic HC mirror requires NAX reference pipelines"]
 fn hc_bf16_mirror_g0() -> Result<()> {
     let executor = card_executor()?;
     let mut kernels = FlashNextKernels::new(executor.device())?;
@@ -161,7 +161,7 @@ fn hc_bf16_mirror_g0() -> Result<()> {
 }
 
 #[test]
-#[ignore = "G0 GPU oracle; run only under the orchestrator's gpulock"]
+#[ignore = "synthetic HC projections require NAX reference pipelines"]
 fn hc_down_flags_g0() -> Result<()> {
     let executor = card_executor()?;
     let mut kernels = FlashNextKernels::new(executor.device())?;

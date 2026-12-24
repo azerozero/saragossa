@@ -2196,6 +2196,7 @@ dependencies = [
  "md5",
  "metal",
  "objc",
+ "proc-macro2",
  "proptest",
  "quinn",
  "rayon",

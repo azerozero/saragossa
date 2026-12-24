@@ -120,6 +120,7 @@ block = { version = "0.1", optional = true }
 mach-sys = "0.5"
 
 [dev-dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = "1"
 tempfile = "3"
 

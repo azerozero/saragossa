@@ -1042,7 +1042,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Metal oracle: requires a GPU device, fails explicitly otherwise"]
+    #[ignore = "synthetic Metal MTP control with two decisions per command buffer"]
     fn gpu_matches_cpu_oracle_two_decisions_one_command_buffer() -> Result<()> {
         let device = Device::system_default()
             .ok_or_else(|| InferError::Metal("no Metal device for the MTP D1 oracle".into()))?;

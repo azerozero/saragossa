@@ -1631,7 +1631,7 @@ fn matmul_via_selected_kernel(
 }
 
 #[test]
-#[ignore = "kernel opt-in : SARAGOSSA_RUST_QMM8=1 cargo test --all-features qmm8 -- --ignored"]
+#[ignore = "synthetic Metal QMM8 requires SARAGOSSA_RUST_QMM8=1"]
 fn affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -2765,7 +2765,7 @@ fn affine_embedding_u3_fallback_dequantizes_like_cpu_bit_exact() -> Result<()> {
 }
 
 #[test]
-#[ignore = "Metal GPU: scalar qmm u6 bit for bit, aligned qmv u4 epsilon"]
+#[ignore = "synthetic Metal u6 QMM routing and bitwise scalar parity"]
 fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
     use super::flags::with_qmm_u6_override;
     use super::profiling::take_dispatch_shapes_for_test;
@@ -5001,7 +5001,7 @@ fn sample_rows_with_states_match_isolated_and_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a Metal device; no model weights"]
+#[ignore = "synthetic Metal preset check in isolated processes"]
 #[allow(deprecated)]
 fn legacy_public_preset_api_applies_to_executor(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {

@@ -271,3 +271,38 @@ mod tests {
 
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod abba;
+
+mod cpu_oracles;
+mod fast_math;
+
+fn rust_tokens(path: &str, text: &str) -> proc_macro2::TokenStream {
+    text.parse::<proc_macro2::TokenStream>()
+        .unwrap_or_else(|error| {
+            let line = error.span().start().line;
+            panic!("{path}:{line}: cannot tokenize Rust source: {error}")
+        })
+}
+
+/// Read even the modules excluded by the current target or feature set.
+fn rust_sources(dir: &str, visit: &mut impl FnMut(&str, &str)) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let entries = std::fs::read_dir(root.join(dir))
+        .unwrap_or_else(|error| panic!("{dir}: cannot list sources: {error}"));
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|error| panic!("{dir}: cannot read directory entry: {error}"))
+            .path();
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+            .to_string_lossy()
+            .replace('\\', "/");
+        if path.is_dir() {
+            rust_sources(&relative, visit);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|error| panic!("{relative}: cannot read Rust source: {error}"));
+            visit(&relative, &text);
+        }
+    }
+}
