@@ -70,17 +70,15 @@ fn check_paths(stream: TokenStream, allowed: &[&str], mut importing: bool) -> Re
             TokenTree::Ident(id) => id.to_string(),
             _ => continue,
         };
-        // Also catch relative imports, renames and re-exports of the backend.
+        // The root allowlist handles crate::ops. A bare ops can refer to
+        // std::ops, including after a grouped import or a module import.
         let name = id.trim_start_matches("r#");
-        let standard = matches!(&tokens[..i], [.., TokenTree::Ident(prefix), _, _]
-            if prefix == "std" || prefix == "core");
         let qualified = matches!(&tokens[i + 1..], [TokenTree::Punct(a), TokenTree::Punct(b), _, ..]
             if a.as_char() == ':' && b.as_char() == ':');
         if (importing || qualified)
-            && !standard
             && matches!(
                 name,
-                "metal" | "metal_backend" | "decode_resident" | "MetalExecutor" | "gpu_ops" | "ops"
+                "metal" | "metal_backend" | "decode_resident" | "MetalExecutor" | "gpu_ops"
             )
         {
             return Err(format!("GPU dependency: {name}"));
@@ -94,6 +92,20 @@ fn check_paths(stream: TokenStream, allowed: &[&str], mut importing: bool) -> Re
         }
     }
     Ok(())
+}
+
+#[test]
+fn oracle_guard_distinguishes_standard_ops_from_crate_ops() {
+    let check = |text: &str| check_paths(text.parse().expect("valid test tokens"), OLALA, false);
+    for source in [
+        "use std::{fmt, ops::Range};",
+        "use std::ops; fn f<T: ops::Add>() {}",
+    ] {
+        assert!(check(source).is_ok(), "{source}");
+    }
+    for source in ["use crate::{Tensor, ops::Range};", "crate::ops::add();"] {
+        assert!(check(source).is_err(), "{source}");
+    }
 }
 
 #[test]
