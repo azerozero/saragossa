@@ -778,7 +778,7 @@ pub fn convert_hf(options: &HfConvertOptions) -> Result<HfConvertReport> {
     // The config last: without it, the output cannot be loaded.
     write_json(&dst.join("config.json"), &config)?;
     if options.verify && qwen4::applies(&config) {
-        crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint::open(dst)?;
+        crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint::open_full(dst)?;
     }
 
     let mut quantized = BTreeMap::new();

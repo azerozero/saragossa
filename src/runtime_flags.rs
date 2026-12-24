@@ -16,13 +16,106 @@ pub use profile::{
 mod diagnostics;
 pub use diagnostics::{diagnostic_settings, DiagnosticSettings, MetalSettings};
 
-#[cfg(gpu_metal)]
+#[cfg(any(gpu_metal, all(test, feature = "devtools")))]
 use std::cell::Cell;
 #[cfg(gpu_metal)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "devtools")]
+pub(crate) const DEV_LAYER_LIMIT: &str = "SARAGOSSA_DEV_LAYER_LIMIT";
+
+#[cfg(all(feature = "devtools", feature = "serve"))]
+static SERVE_FULL_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep all server engines and reloads at native depth, even in a developer shell.
+#[cfg(all(feature = "devtools", feature = "serve"))]
+pub fn disable_dev_layer_limit() {
+    SERVE_FULL_DEPTH.store(true, AtomicOrdering::Relaxed);
+}
+
+/// Read once per load. An unset flag is the only way to request the full trunk.
+#[cfg(feature = "devtools")]
+pub(crate) fn dev_layer_limit(native: usize) -> crate::Result<Option<usize>> {
+    #[cfg(feature = "serve")]
+    if SERVE_FULL_DEPTH.load(AtomicOrdering::Relaxed) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    if let Some(value) = DEV_LAYER_LIMIT_OVERRIDE.with(Cell::get) {
+        return parse_dev_layer_limit(Some(value.as_ref()), native);
+    }
+    parse_dev_layer_limit(env_var_os_exact(DEV_LAYER_LIMIT).as_deref(), native)
+}
+
+#[cfg(feature = "devtools")]
+fn parse_dev_layer_limit(
+    value: Option<&std::ffi::OsStr>,
+    native: usize,
+) -> crate::Result<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..native).contains(n))
+        .map(Some)
+        .ok_or_else(|| {
+            crate::InferError::Config(format!(
+                "{DEV_LAYER_LIMIT} must be a decimal integer 1 <= N < {native} (native layers)"
+            ))
+        })
+}
+
+#[cfg(all(test, feature = "devtools"))]
+thread_local! {
+    static DEV_LAYER_LIMIT_OVERRIDE: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "devtools"))]
+pub(crate) fn with_dev_layer_limit<R>(value: &'static str, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, value, run)
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn dev_layer_limit_requires_a_strict_nonempty_prefix() -> crate::Result<()> {
+    let parse = |s: &str| parse_dev_layer_limit(Some(s.as_ref()), 40);
+    assert_eq!(parse_dev_layer_limit(None, 40)?, None);
+    assert_eq!(parse("1")?, Some(1));
+    assert_eq!(parse("4")?, Some(4));
+    assert_eq!(parse("39")?, Some(39));
+    for bad in [
+        "",
+        "0",
+        "-1",
+        "+1",
+        " 4",
+        "4 ",
+        "4.5",
+        "x",
+        "40",
+        "41",
+        "18446744073709551616",
+    ] {
+        assert!(
+            matches!(parse(bad), Err(crate::InferError::Config(message))
+            if message.contains(DEV_LAYER_LIMIT)),
+            "{bad:?}"
+        );
+    }
+    assert!(parse_dev_layer_limit(Some("1".as_ref()), 1).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(parse_dev_layer_limit(Some(std::ffi::OsStr::from_bytes(&[0xff])), 40).is_err());
+    }
+    Ok(())
+}
 
 /// Independent single-row MoE switches with a legacy dispatch fallback.
 /// The resident caller also checks checkpoint shapes.
@@ -2011,24 +2104,21 @@ pub(crate) fn with_rope_append_kv_override<R>(enabled: bool, run: impl FnOnce() 
     with_test_override(&ROPE_APPEND_KV_TEST_OVERRIDE, enabled, run)
 }
 
-/// Runs `run` with `cell` forced to `Some(enabled)` on this thread, then
+/// Runs `run` with `cell` forced to `Some(value)` on this thread, then
 /// restores the previous setting, including on panic.
-#[cfg(all(test, gpu_metal))]
-fn with_test_override<R>(
-    cell: &'static std::thread::LocalKey<Cell<Option<bool>>>,
-    enabled: bool,
+#[cfg(all(test, any(gpu_metal, feature = "devtools")))]
+fn with_test_override<T: Copy + 'static, R>(
+    cell: &'static std::thread::LocalKey<Cell<Option<T>>>,
+    value: T,
     run: impl FnOnce() -> R,
 ) -> R {
-    struct Restore(
-        &'static std::thread::LocalKey<Cell<Option<bool>>>,
-        Option<bool>,
-    );
-    impl Drop for Restore {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<Cell<Option<T>>>, Option<T>);
+    impl<T: Copy> Drop for Restore<T> {
         fn drop(&mut self) {
             self.0.with(|value| value.set(self.1));
         }
     }
-    let _restore = Restore(cell, cell.with(|value| value.replace(Some(enabled))));
+    let _restore = Restore(cell, cell.with(|slot| slot.replace(Some(value))));
     run()
 }
 

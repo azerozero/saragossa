@@ -32,7 +32,11 @@ pub(crate) fn dflash_capture_layers(taps: &[usize], layers: usize) -> Result<Vec
             }
             tap.checked_add(DFLASH_TAP_LAYER_OFFSET)
                 .filter(|&layer| layer < layers)
-                .ok_or_else(|| InferError::Config(format!("DFlash tap {tap} outside target")))
+                .ok_or_else(|| {
+                    InferError::Config(format!(
+                        "DFlash tap {tap} needs the following layer in a {layers}-layer target"
+                    ))
+                })
         })
         .collect()
 }

@@ -18,6 +18,7 @@ Set a switch in the left column to 0 before startup to disable that kernel.
   SARAGOSSA_RUST_MOE_SHARED_U8          Fused u8 shared expert (default on for Flash-Next only)
   SARAGOSSA_QWEN4_HC_BOUNDARY           Two-dispatch hyper-connection boundaries
 Use --profile exact for reference arithmetic. Inspect settings with saragossa config print.
+SARAGOSSA_DEV_LAYER_LIMIT=N keeps the first N trunk layers for development only.
 SARAGOSSA_QWEN4_DFLASH_DIR opts into resident BF16 DFlash2 drafting with Metal verification (devtools feature, without --mtp-depth).
 SARAGOSSA_QWEN4_DFLASH_WIDTH accepts adaptive (default), 8 or 4. SARAGOSSA_QWEN4_DFLASH_CALIBRATED=0 restores the DF04 4/8 adaptive rule.
 SARAGOSSA_QWEN4_DFLASH_CALIB appends per-cycle JSONL to the given path. SARAGOSSA_QWEN4_DFLASH_ORACLE=1 restores the sequential oracle.";
@@ -137,10 +138,20 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
         ));
     }
     let checkpoint = Qwen4ExpCheckpoint::open(&dir)?;
+    let layers = checkpoint.config.layer_kinds.len();
+    let native_layers = checkpoint.native_layers;
+    let truncated = layers != native_layers;
     if check {
         println!(
             "{}",
-            serde_json::json!({"layers": checkpoint.config.layer_kinds.len(), "experts": checkpoint.config.experts, "experts_per_token": checkpoint.config.top_k, "ngram_width": checkpoint.ngram_width()})
+            serde_json::json!({
+                "layers": layers,
+                "native_layers": native_layers,
+                "truncated": truncated,
+                "experts": checkpoint.config.experts,
+                "experts_per_token": checkpoint.config.top_k,
+                "ngram_width": checkpoint.ngram_width(),
+            })
         );
         return Ok(());
     }
@@ -172,6 +183,9 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
             };
             if timings || dflash_report.is_some() {
                 let mut report = serde_json::json!({
+                    "layers": layers,
+                    "native_layers": native_layers,
+                    "truncated": truncated,
                     "prompt": ids.len(),
                     "tokens": run.tokens.len(),
                     "load_s": run.load.as_secs_f64(),
