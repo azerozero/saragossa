@@ -178,20 +178,27 @@ impl ItemsPage {
 /// response is enough to read or delete it, so it must not be guessable.
 fn identity(prefix: &str) -> String {
     format!(
-        "{prefix}_{}_{:016x}{:016x}",
+        "{prefix}_{}_{:032x}",
         ChatCompletionChunk::stream_id(),
-        random_u64(),
-        random_u64()
+        random_u128()
     )
 }
 
-/// 64 unpredictable bits without a dependency: SipHash with the process's random
-/// keys (`RandomState`), each instance deriving a distinct key.
-fn random_u64() -> u64 {
+/// 128 bits from the operating system's cryptographic random source.
+/// NOTE: falls back to SipHash with the process's random keys if the system
+/// refuses, so building a response never fails on its identifier.
+fn random_u128() -> u128 {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_ok() {
+        return u128::from_le_bytes(bytes);
+    }
     use std::hash::{BuildHasher, Hasher};
-    std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish()
+    let half = || {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    };
+    (u128::from(half()) << 64) | u128::from(half())
 }
 
 fn message(text: &str, status: &str) -> Value {
