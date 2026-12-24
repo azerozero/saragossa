@@ -81,6 +81,14 @@ export SARAGOSSA_RUST_MOE_SHARED_U8=0
 export SARAGOSSA_QWEN4_HC_BOUNDARY=0
 ```
 
+For a two-row comparison with the original Flash-Next verifier, keep
+`SARAGOSSA_QWEN4_QSA_ROWS=1` and `SARAGOSSA_QWEN4_QSA_INDEXED_AR=1`
+while disabling HC boundaries and shared u8. Sparse verification already
+used indexed reads in the original batched path. The indexed switch now
+also affects verification, so setting it to zero measures per-query gathers.
+The [verification tests](../src/decode_resident/flash_next/tests/verify_f.rs)
+also reproduce the original shared projection grid for longer batches.
+
 **`SARAGOSSA_QWEN4_PREFILL_FAST=0` alone does not select exact control E.**
 It leaves indexed QSA decode, shared u8 fusion and HC boundaries eligible.
 The campaign did not validate this configuration as a separate arm.
@@ -130,7 +138,7 @@ replay comparisons.
 | Routed MoE gather with two slots per threadgroup (bit-identical) | On within the expert-ordered gather (from 256 rows) | `SARAGOSSA_RUST_MOE_GATHER_SLOTS=1` | MoE row verify path (Qwen4 row prefill) | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | Batched QSA rows | On | `SARAGOSSA_QWEN4_QSA_ROWS=0` | Qwen4 Flash-Next | [flashnext-qsa-sparse](perf/flashnext-qsa-sparse.md) |
 | One-pass sparse QSA | On under FAST | `SARAGOSSA_QWEN4_QSA_ONEPASS=0` restores indexed split-K. | Flash-Next sparse prefill on Apple GPU family 10, 16 query heads, 2 KV heads, d256 | [Selection and bf16 arithmetic](perf/flashnext-qsa-sparse.md#sparse-prefill) |
-| Indexed QSA pass 1 for AR decode | On for sparse d256 GQA with two-pass SDPA | `SARAGOSSA_QWEN4_QSA_INDEXED_AR=0` restores the gather. | Qwen4 Flash-Next, resident AR only | [Synthetic bitwise oracle](../src/decode_resident/flash_next/tests/qsa_indexed_ar.rs) |
+| Indexed QSA pass 1 for AR and verification | On for sparse d256 GQA with two-pass SDPA | `SARAGOSSA_QWEN4_QSA_INDEXED_AR=0` restores the gather. | Qwen4 Flash-Next, resident AR and batched verification | [Synthetic bitwise oracle](../src/decode_resident/flash_next/tests/qsa_indexed_ar.rs) |
 | Two-dispatch HC boundaries | On for eligible u8/gs64 projections | `SARAGOSSA_QWEN4_HC_BOUNDARY=0` disables this path. The earlier `SARAGOSSA_QWEN4_HC_DECODE_FUSION` stays off by default. | Qwen4 Flash-Next, resident AR and batched verification (2–8 rows) | [Eligibility and rollback](perf/flashnext-resident.md#two-dispatch-hc-boundaries) |
 | QSA index scores, 4×4 SIMD tiles (bit-identical) | On for two or more sparse d128 prefill queries, including exact mode | `SARAGOSSA_QWEN4_QSA_BATCH=0` restores row scores | Qwen4 Flash-Next prefill only | [Selection oracle](../src/decode_resident/flash_next/tests/qsa_scores.rs) |
 | Exact NA GEMM, variant `b` | On inside the Qwen4 row prefill only, from 32 rows (since #451); off elsewhere | `SARAGOSSA_RUST_NA_EXACT=off` turns it off; `=b\|a\|c` forces a variant everywhere | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |

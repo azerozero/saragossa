@@ -1233,9 +1233,8 @@ impl FlashNextSession {
                     let indexer = w.indexer.as_ref().ok_or_else(|| {
                         InferError::Config(format!("layer {index}: QSA indexer missing"))
                     })?;
-                    // Projections and o_proj read their weights once for
-                    // all rows; the causal core stays per row, at its own
-                    // position, on the decode scratch (one copy in and out).
+                    // Keep the projections batched even when the causal core
+                    // needs to visit queries individually on decode scratch.
                     let [q_gate, k, v, qk, gated] = &buffers.qsa;
                     with_fast_matmuls(fast, || {
                         encode_qsa_projections(
@@ -1348,7 +1347,7 @@ impl FlashNextSession {
                                 scratch: &self.indexer_scratch,
                                 gathered: &mut self.gathered,
                                 dims: self.indexer_dims,
-                                resident_decode: false,
+                                allow_indexed: verify.is_some(),
                                 #[cfg(test)]
                                 skip_index_topk: false,
                                 #[cfg(test)]
@@ -1454,6 +1453,10 @@ impl FlashNextSession {
             } else {
                 #[cfg(feature = "devtools")]
                 let mut stages = encoders.stage_hook(Brick::Moe);
+                let flash_verify = verify.is_some();
+                #[cfg(test)]
+                let flash_verify = flash_verify
+                    && self.verify_mutation != Some(super::VerifyMutation::LegacySharedGrid);
                 self.executor.encode_moe_shared_buffers_verify_rows(
                     encoder,
                     &mut owned,
@@ -1464,7 +1467,7 @@ impl FlashNextSession {
                     hidden,
                     &layer.moe,
                     top_k,
-                    verify.is_some(),
+                    flash_verify,
                     prefill.then_some(&mut self.prefill_scratch),
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),

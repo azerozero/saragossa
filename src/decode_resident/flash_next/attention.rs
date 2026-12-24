@@ -4,7 +4,7 @@
 //! all complete blocks plus the tail: the selection is dense causal attention
 //! over the KV. Beyond that (sparse regime), the indexer scores the complete blocks,
 //! and keeps the best `budget / compress` (top-512, exact radix). Eligible AR
-//! steps read those rows in place in split-K pass 1, followed by the tail.
+//! and verification rows read those blocks in split-K pass 1, then the tail.
 //! `SARAGOSSA_QWEN4_QSA_INDEXED_AR=0` restores the compact gather (≤ 2051 rows).
 //!
 //! The indexer's pooled-key cache is fed from the dense regime on: a
@@ -136,8 +136,8 @@ pub(crate) struct QsaSparse<'a> {
     pub(crate) scratch: &'a IndexerScratch,
     pub(crate) gathered: &'a mut FullAttentionMetalState,
     pub(crate) dims: IndexerDims,
-    /// Only single-token trunk steps may bypass the gather.
-    pub(crate) resident_decode: bool,
+    /// AR and the per-query verification core can both bypass the gather.
+    pub(crate) allow_indexed: bool,
     /// Ceiling ablation: leave `selected` untouched, including oracle overrides.
     #[cfg(test)]
     pub(crate) skip_index_topk: bool,
@@ -579,7 +579,7 @@ fn encode_indexer<'a>(
         scratch,
         gathered,
         dims: idx,
-        resident_decode,
+        allow_indexed,
         #[cfg(test)]
         skip_index_topk,
         #[cfg(test)]
@@ -600,8 +600,7 @@ fn encode_indexer<'a>(
         position,
     )?;
     let visible = position + 1;
-    let Some(selection) =
-        SelectedKv::new(&scratch.selected, gathered, idx, visible, resident_decode)
+    let Some(selection) = SelectedKv::new(&scratch.selected, gathered, idx, visible, allow_indexed)
     else {
         return Ok(None);
     };
@@ -690,7 +689,7 @@ pub(super) struct SelectedKv<'a> {
     idx: IndexerDims,
     visible: usize,
     count: usize,
-    resident_decode: bool,
+    allow_indexed: bool,
 }
 
 impl<'a> SelectedKv<'a> {
@@ -699,7 +698,7 @@ impl<'a> SelectedKv<'a> {
         gathered: &'a mut FullAttentionMetalState,
         idx: IndexerDims,
         visible: usize,
-        resident_decode: bool,
+        allow_indexed: bool,
     ) -> Option<Self> {
         Some(Self {
             selected,
@@ -707,7 +706,7 @@ impl<'a> SelectedKv<'a> {
             idx,
             visible,
             count: idx.sparse_len(visible)?,
-            resident_decode,
+            allow_indexed,
         })
     }
 
@@ -724,10 +723,10 @@ impl<'a> SelectedKv<'a> {
             idx,
             visible,
             count,
-            resident_decode,
+            allow_indexed,
         } = self;
         let complete = visible / idx.compress;
-        if resident_decode
+        if allow_indexed
             && crate::runtime_flags::qwen4_qsa_indexed_ar()
             && kv.len() == visible
             && kv.try_encode_indexed_decode(
@@ -738,8 +737,12 @@ impl<'a> SelectedKv<'a> {
                 count,
             )?
         {
+            #[cfg(test)]
+            crate::metal_backend::trace_dispatch_path("qsa_indexed_single", 1, idx.keep, visible);
             return Ok(());
         }
+        #[cfg(test)]
+        crate::metal_backend::trace_dispatch_path("qsa_gather", 1, idx.keep, visible);
         let kv_dim = kv.kv_dim();
         let (keys, values) = kv.dense_f32_buffers()?;
         let (gathered_keys, gathered_values) = gathered.dense_f32_buffers()?;

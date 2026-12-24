@@ -161,6 +161,8 @@ pub(crate) enum VerifyMutation {
     AliasFirstRow,
     /// Residual read back from the wrong ping-pong buffer.
     WrongResidual,
+    /// Reproduce the original shared QMM2 or narrow QMV grid in the row trunk.
+    LegacySharedGrid,
 }
 
 /// Oracles: observable trunk state (valid prefixes only).
@@ -3274,7 +3276,7 @@ impl LayerEncoder<'_> {
                         scratch: self.indexer_scratch,
                         gathered,
                         dims: self.indexer_dims,
-                        resident_decode: self.qwen4_resident_decode,
+                        allow_indexed: self.qwen4_resident_decode,
                         #[cfg(test)]
                         skip_index_topk,
                         #[cfg(test)]

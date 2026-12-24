@@ -3203,7 +3203,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
                 state: &state,
                 scratch: &indexer_scratch,
                 gathered: &mut gathered,
-                resident_decode: true,
+                allow_indexed: true,
                 dims: IndexerDims {
                     heads: iheads,
                     head_dim: ihd,
