@@ -61,6 +61,7 @@ mod barriers;
 mod buffers;
 mod byte_helpers;
 mod core;
+mod dimensions;
 mod dn_prefill;
 mod eligibility;
 #[cfg(any(test, feature = "devtools"))]
@@ -191,6 +192,7 @@ pub(crate) use self::byte_helpers::{
     write_u8_buffer,
 };
 use self::core::*;
+pub(crate) use self::dimensions::{LinearAttentionStepSpec, LinearAttnResidentDims};
 #[cfg(feature = "devtools")]
 pub(crate) use self::eligibility::dflash_skinny_bf16;
 #[cfg(any(feature = "devtools", test))]
@@ -863,20 +865,6 @@ pub(crate) struct PrefillAttentionSpec {
     pub eps: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LinearAttentionStepSpec {
-    pub num_key_heads: usize,
-    pub num_value_heads: usize,
-    pub key_head_dim: usize,
-    pub value_head_dim: usize,
-    pub conv_kernel_dim: usize,
-    pub rms_eps: f32,
-    /// Flash-Next variant (`qwen4_exp`): q/k l2-normalized (`x/sqrt(sum(x^2)+eps)`) and
-    /// output gate sigma(z). Only the unit dk128/dv128 paths support it;
-    /// the others refuse it with an error.
-    pub l2_qk_sigmoid_gate: bool,
-}
-
 /// Weights of a resident linear-attn step (references; shared per-op <-> 1c).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LinearAttnResidentWeights<'a> {
@@ -889,15 +877,6 @@ pub(crate) struct LinearAttnResidentWeights<'a> {
     pub a_log: &'a [f32],
     pub dt_bias: &'a [f32],
     pub norm_weight: &'a [f32],
-}
-
-/// Precomputed dimensions of a resident linear-attn step.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LinearAttnResidentDims {
-    pub in_dim: usize,
-    pub conv_dim: usize,
-    pub value_dim: usize,
-    pub key_dim: usize,
 }
 
 #[derive(Clone, Debug)]

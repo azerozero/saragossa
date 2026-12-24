@@ -5,6 +5,7 @@ use crate::runtime_flags::trace_prefill_enabled;
 use super::kernel_timing::{time_prefill_pass, PrefillKernelTiming};
 use super::*;
 
+mod admission;
 mod gemma_dense;
 mod gemma_parallel;
 mod global_attention;

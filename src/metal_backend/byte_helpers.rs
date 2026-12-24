@@ -1,5 +1,6 @@
 //! Size conversions and transfers for Metal buffers.
 
+pub(super) use super::dimensions::checked_len;
 use super::profiling::DECODE_PROFILE_READ_NS;
 use super::shared_rows::{SharedElement, SharedRows};
 use super::*;
@@ -8,7 +9,7 @@ use super::*;
     unsafe_code,
     reason = "read of a shared MTLBuffer after wait_until_completed"
 )]
-fn read_pod_buffer<T: SharedElement + Default>(
+fn read_pod_buffer<T: SharedElement>(
     buffer: &BufferRef,
     offset: usize,
     len: usize,
@@ -17,8 +18,7 @@ fn read_pod_buffer<T: SharedElement + Default>(
     // SAFETY: GPU writes are complete and the range stays frozen during
     // the copy; SharedRows checks the size and alignment of the Pod elements.
     let source = unsafe { SharedRows::<T>::borrow(buffer, offset, len)? };
-    let mut out = vec![T::default(); len];
-    out.copy_from_slice(source);
+    let out = source.to_vec();
     #[cfg(feature = "devtools")]
     crate::runtime_flags::pairwise::record_io(false, std::mem::size_of_val(out.as_slice()));
     if let Some(started) = read_started {
@@ -199,11 +199,6 @@ pub(super) fn byte_offset_f32(elements: usize, label: &'static str) -> Result<u6
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or_else(|| InferError::Metal(format!("{label} overflows")))?;
     u64::try_from(bytes).map_err(|_| InferError::Metal(format!("{label} hors plage u64")))
-}
-
-pub(super) fn checked_len(left: usize, right: usize, label: &'static str) -> Result<usize> {
-    left.checked_mul(right)
-        .ok_or_else(|| InferError::Metal(format!("{label} too large")))
 }
 
 pub(super) fn checked_u32(value: usize, label: &'static str) -> Result<u32> {

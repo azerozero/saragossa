@@ -48,6 +48,9 @@ pub mod linear_attention;
 pub mod memory_guard;
 #[cfg(gpu_metal)]
 pub mod metal_backend;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "metal_backend/dimensions.rs"]
+mod metal_dimensions;
 pub mod mlp;
 pub mod norm;
 pub mod olala_chat;
@@ -114,6 +117,9 @@ pub(crate) use metal_backend::tests::oracle;
 #[cfg(all(test, not(gpu_metal)))]
 #[path = "metal_backend/tests/oracle.rs"]
 pub(crate) mod oracle;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "metal_backend/prefill/admission.rs"]
+mod prefill_admission;
 #[cfg(all(test, not(gpu_metal)))]
 #[path = "decode_resident/flash_next/prefill_profile.rs"]
 mod prefill_profile;

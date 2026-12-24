@@ -203,6 +203,85 @@ struct MtpVerifyResult {
     bonus: Option<(usize, Tensor)>,
 }
 
+/// Keep the primary token and the drafts preceding this target. A bonus
+/// row can require rollback even on rejection of the last draft.
+fn mtp_rollback_len(position: usize, verified_rows: usize) -> Option<usize> {
+    let kept = position + 1;
+    (kept < verified_rows).then_some(kept)
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+    use crate::decoder::tests::{hybrid_config, hybrid_weights};
+
+    #[test]
+    fn mtp_rollback_depends_on_verified_rows_including_bonus() {
+        assert_eq!(mtp_rollback_len(0, 1), None);
+        assert_eq!(mtp_rollback_len(0, 3), Some(1));
+        assert_eq!(mtp_rollback_len(2, 3), None);
+        assert_eq!(mtp_rollback_len(2, 4), Some(3));
+    }
+
+    #[test]
+    fn mtp_rollback_exits_match_cold_continuation() -> Result<()> {
+        let model = CausalDecoder::from_tensors(hybrid_weights(2, 2), hybrid_config(2))?;
+        let options = GenerationOptions::default();
+        let ar = model.generate_greedy_full_with_options(&[0, 1], 3, &options)?;
+        let wrong = |token| (token + 1) % 3;
+        // First rejection, last rejection, exhausted budget and accepted stop.
+        for (drafts, budget, stops, kept, emitted, rejected) in [
+            ([wrong(ar[0]), ar[1], ar[2]], 3, vec![], 1, 0, 1),
+            ([ar[0], ar[1], wrong(ar[2])], 3, vec![], 3, 2, 1),
+            ([ar[0], ar[1], ar[2]], 2, vec![], 2, 2, 0),
+            ([ar[0], ar[1], ar[2]], 3, vec![ar[0]], 1, 0, 0),
+        ] {
+            let mut cache = model.empty_cache();
+            let mut state = model.next_final_state_cached(&mut cache, 0)?;
+            let mut pending = 1;
+            let mut generated = Vec::new();
+            let mut stats = SpeculativeStats {
+                proposed_by_position: vec![0; 3],
+                accepted_by_position: vec![0; 3],
+                ..Default::default()
+            };
+            let result = model.verify_mtp_drafts_batched(MtpVerify {
+                cache: &mut cache,
+                final_state: &mut state,
+                pending: &mut pending,
+                generated: &mut generated,
+                drafts: drafts.to_vec(),
+                draft_distributions: vec![],
+                primary: 1,
+                max_new_tokens: budget,
+                options: &GenerationOptions {
+                    stop_token_ids: stops,
+                    ..Default::default()
+                },
+                sampler: &mut DeterministicSampler::new(0),
+                stats: &mut stats,
+            })?;
+            assert!(!result.accepted_all);
+            assert_eq!(generated, ar[..emitted]);
+            assert_eq!(result.accepted_history.len(), emitted);
+            assert_eq!(stats.rejected, rejected);
+            assert_eq!(stats.accepted, kept - rejected);
+            assert_eq!(pending, if emitted == kept { 1 } else { ar[kept - 1] });
+            assert_eq!(stats.rollbacks, usize::from(kept < 3));
+            assert_eq!(cache.position, 1 + kept);
+            let mut cold = model.empty_cache();
+            for token in [0, 1].into_iter().chain(ar[..kept - 1].iter().copied()) {
+                model.next_final_state_cached(&mut cold, token)?;
+            }
+            assert_eq!(
+                model.next_logits_cached(&mut cache, 2)?.data(),
+                model.next_logits_cached(&mut cold, 2)?.data()
+            );
+        }
+        Ok(())
+    }
+}
+
 /// `(states, argmax per row, resident captures, logits per row)`.
 type BatchedFinalStates = (
     Tensor,
@@ -2348,114 +2427,42 @@ impl CausalDecoder {
             stats.verifications += 1;
             stats.proposed += 1;
             stats.proposed_by_position[position] += 1;
-            if options.stop_token_ids.contains(&target) {
-                if accepted_now {
-                    stats.accepted += 1;
-                    stats.accepted_by_position[position] += 1;
-                } else {
-                    stats.rejected += 1;
-                }
-                *pending = target;
-                *final_state = target_state;
-                accepted_all = false;
-                if position + 1 < verify_tokens.len() {
-                    stats.rollbacks += 1;
-                    let replay_len = position + 1;
-                    #[cfg(gpu_metal)]
-                    if let Some(captures) = resident_captures.as_ref() {
-                        self.restore_mtp_resident_progress(cache, captures, replay_len)?;
-                    } else {
-                        self.restore_mtp_snapshot_replay(
-                            cache,
-                            &mut snapshot,
-                            &verify_tokens,
-                            replay_len,
-                            final_state,
-                        )?;
-                    }
-                    #[cfg(not(gpu_metal))]
-                    {
-                        self.restore_mtp_snapshot_replay(
-                            cache,
-                            &mut snapshot,
-                            &verify_tokens,
-                            replay_len,
-                            final_state,
-                        )?;
-                    }
-                }
-                break;
-            }
             if accepted_now {
                 stats.accepted += 1;
                 stats.accepted_by_position[position] += 1;
-                accepted_history.push((target_state.clone(), draft));
-                generated.push(draft);
-                *final_state = target_state;
-                verify_token = draft;
-                if generated.len() >= max_new_tokens {
-                    accepted_all = false;
-                    if position + 1 < verify_tokens.len() {
-                        stats.rollbacks += 1;
-                        let replay_len = position + 1;
-                        #[cfg(gpu_metal)]
-                        if let Some(captures) = resident_captures.as_ref() {
-                            self.restore_mtp_resident_progress(cache, captures, replay_len)?;
-                        } else {
-                            self.restore_mtp_snapshot_replay(
-                                cache,
-                                &mut snapshot,
-                                &verify_tokens,
-                                replay_len,
-                                final_state,
-                            )?;
-                        }
-                        #[cfg(not(gpu_metal))]
-                        {
-                            self.restore_mtp_snapshot_replay(
-                                cache,
-                                &mut snapshot,
-                                &verify_tokens,
-                                replay_len,
-                                final_state,
-                            )?;
-                        }
-                    }
-                    break;
-                }
             } else {
                 stats.rejected += 1;
-                *pending = target;
-                *final_state = target_state;
-                accepted_all = false;
-                if position + 1 < verify_tokens.len() {
-                    stats.rollbacks += 1;
-                    let replay_len = position + 1;
-                    #[cfg(gpu_metal)]
-                    if let Some(captures) = resident_captures.as_ref() {
-                        self.restore_mtp_resident_progress(cache, captures, replay_len)?;
-                    } else {
-                        self.restore_mtp_snapshot_replay(
-                            cache,
-                            &mut snapshot,
-                            &verify_tokens,
-                            replay_len,
-                            final_state,
-                        )?;
-                    }
-                    #[cfg(not(gpu_metal))]
-                    {
-                        self.restore_mtp_snapshot_replay(
-                            cache,
-                            &mut snapshot,
-                            &verify_tokens,
-                            replay_len,
-                            final_state,
-                        )?;
-                    }
-                }
-                break;
             }
+            *final_state = target_state;
+            if !accepted_now || options.stop_token_ids.contains(&target) {
+                *pending = target;
+            } else {
+                accepted_history.push((final_state.clone(), draft));
+                generated.push(draft);
+                verify_token = draft;
+                if generated.len() < max_new_tokens {
+                    continue;
+                }
+            }
+
+            accepted_all = false;
+            if let Some(replay_len) = mtp_rollback_len(position, verify_tokens.len()) {
+                stats.rollbacks += 1;
+                match resident_captures.as_ref() {
+                    #[cfg(gpu_metal)]
+                    Some(captures) => {
+                        self.restore_mtp_resident_progress(cache, captures, replay_len)?;
+                    }
+                    _ => self.restore_mtp_snapshot_replay(
+                        cache,
+                        &mut snapshot,
+                        &verify_tokens,
+                        replay_len,
+                        final_state,
+                    )?,
+                }
+            }
+            break;
         }
 
         let bonus = if accepted_all && bonus_row {

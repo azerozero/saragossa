@@ -417,7 +417,7 @@ impl MetalExecutor {
                 packed_cols,
                 groups,
             )?,
-            AffineMatmulKernel::Qmm8 => self.encode_resident_affine_qmm8(
+            AffineMatmulKernel::Qmm8 => self.encode_affine_qmm8(
                 encoder,
                 lhs_buffer,
                 packed,
@@ -719,7 +719,7 @@ impl MetalExecutor {
     }
 
     #[inline]
-    fn encode_resident_affine_qmm8(
+    pub(super) fn encode_affine_qmm8(
         &self,
         encoder: &ComputeCommandEncoderRef,
         lhs_buffer: &BufferRef,

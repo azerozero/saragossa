@@ -366,32 +366,7 @@ impl MetalExecutor {
                 "resident linear-attn Metal expects batch=1, got {batch}"
             )));
         }
-        if spec.num_key_heads == 0
-            || spec.num_value_heads == 0
-            || spec.key_head_dim == 0
-            || spec.value_head_dim == 0
-            || spec.conv_kernel_dim < 2
-            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
-        {
-            return Err(InferError::Dimension(format!(
-                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
-                spec.num_key_heads,
-                spec.num_value_heads,
-                spec.key_head_dim,
-                spec.value_head_dim,
-                spec.conv_kernel_dim
-            )));
-        }
-        let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "linear-attn key_dim")?;
-        let value_dim = checked_len(
-            spec.num_value_heads,
-            spec.value_head_dim,
-            "linear-attn value_dim",
-        )?;
-        let conv_dim = key_dim
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_add(value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
+        let (key_dim, value_dim, conv_dim) = spec.dimensions()?;
         let keep = spec.conv_kernel_dim - 1;
         let conv_len = checked_len(keep, conv_dim, "linear-attn conv state")?;
         let ssm_len = checked_len(
@@ -545,32 +520,7 @@ impl MetalExecutor {
                 "empty resident linear-attn batch".to_string(),
             ));
         }
-        if spec.num_key_heads == 0
-            || spec.num_value_heads == 0
-            || spec.key_head_dim == 0
-            || spec.value_head_dim == 0
-            || spec.conv_kernel_dim < 2
-            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
-        {
-            return Err(InferError::Dimension(format!(
-                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
-                spec.num_key_heads,
-                spec.num_value_heads,
-                spec.key_head_dim,
-                spec.value_head_dim,
-                spec.conv_kernel_dim
-            )));
-        }
-        let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "linear-attn key_dim")?;
-        let value_dim = checked_len(
-            spec.num_value_heads,
-            spec.value_head_dim,
-            "linear-attn value_dim",
-        )?;
-        let conv_dim = key_dim
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_add(value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
+        let (key_dim, value_dim, conv_dim) = spec.dimensions()?;
         let keep = spec.conv_kernel_dim - 1;
         let conv_len = checked_len(keep, conv_dim, "linear-attn conv state")?;
         let ssm_len = checked_len(
@@ -1045,39 +995,13 @@ impl MetalExecutor {
                 "empty resident linear-attn batch".to_string(),
             ));
         }
-        if spec.num_key_heads == 0
-            || spec.num_value_heads == 0
-            || spec.key_head_dim == 0
-            || spec.value_head_dim == 0
-            || spec.conv_kernel_dim < 2
-            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
-        {
-            return Err(InferError::Dimension(format!(
-                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
-                spec.num_key_heads,
-                spec.num_value_heads,
-                spec.key_head_dim,
-                spec.value_head_dim,
-                spec.conv_kernel_dim
-            )));
-        }
         let LinearAttnResidentDims {
             in_dim,
             conv_dim,
             value_dim,
             key_dim,
         } = dims;
-        let expected_key_dim =
-            checked_len(spec.num_key_heads, spec.key_head_dim, "linear-attn key_dim")?;
-        let expected_value_dim = checked_len(
-            spec.num_value_heads,
-            spec.value_head_dim,
-            "linear-attn value_dim",
-        )?;
-        let expected_conv_dim = expected_key_dim
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_add(expected_value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
+        let (expected_key_dim, expected_value_dim, expected_conv_dim) = spec.dimensions()?;
         if key_dim != expected_key_dim
             || value_dim != expected_value_dim
             || conv_dim != expected_conv_dim

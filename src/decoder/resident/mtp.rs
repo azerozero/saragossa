@@ -1,6 +1,8 @@
 use super::super::*;
 #[cfg(gpu_metal)]
 use crate::metal_backend::MetalExecutor;
+#[cfg(all(test, not(gpu_metal)))]
+use crate::metal_dimensions::{LinearAttentionStepSpec, LinearAttnResidentDims};
 
 #[cfg(gpu_metal)]
 type ResidentMtpSpecOneOutput = (usize, usize, MtpFinalState, Option<(usize, MtpFinalState)>);
@@ -87,7 +89,79 @@ impl ResidentMtpLayer {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn mtp_linear_dims_follow_the_trunk() -> Result<()> {
+    use crate::decoder::tests::{hybrid_config, hybrid_weights, test_weights};
+
+    let full = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())?;
+    assert!(full.mtp_linear_dims(2)?.is_none());
+
+    let mut model = CausalDecoder::from_tensors(hybrid_weights(2, 2), hybrid_config(2))?;
+    model.config.linear_num_value_heads = Some(3);
+    model.config.linear_value_head_dim = Some(5);
+    let (spec, dims) = model.mtp_linear_dims(7)?.expect("invariant: hybrid trunk");
+    assert_eq!((spec.num_key_heads, spec.num_value_heads), (1, 3));
+    assert_eq!((spec.key_head_dim, spec.value_head_dim), (2, 5));
+    assert_eq!(spec.conv_kernel_dim, 2);
+    assert_eq!(spec.rms_eps.to_bits(), model.config.rms_eps.to_bits());
+    assert!(!spec.l2_qk_sigmoid_gate);
+    assert_eq!(
+        (dims.in_dim, dims.key_dim, dims.value_dim, dims.conv_dim),
+        (7, 2, 15, 19)
+    );
+
+    model.config.linear_key_head_dim = Some(usize::MAX);
+    assert!(matches!(
+        model.mtp_linear_dims(7),
+        Err(InferError::Shape(_))
+    ));
+    model.config.linear_key_head_dim = None;
+    assert!(matches!(
+        model.mtp_linear_dims(7),
+        Err(InferError::Config(_))
+    ));
+    Ok(())
+}
+
 impl CausalDecoder {
+    #[cfg(any(test, gpu_metal))]
+    fn mtp_linear_dims(
+        &self,
+        in_dim: usize,
+    ) -> Result<Option<(LinearAttentionStepSpec, LinearAttnResidentDims)>> {
+        if !self.has_resident_linear_attention_layer() {
+            return Ok(None);
+        }
+        let la_config = self.config.linear_attention_config()?;
+        let la_spec = LinearAttentionStepSpec {
+            num_key_heads: la_config.num_key_heads,
+            num_value_heads: la_config.num_value_heads,
+            key_head_dim: la_config.key_head_dim,
+            value_head_dim: la_config.value_head_dim,
+            conv_kernel_dim: la_config.conv_kernel_dim,
+            rms_eps: la_config.rms_eps,
+            l2_qk_sigmoid_gate: false,
+        };
+        let key_dim = la_config.key_dim()?;
+        let value_dim = la_config.value_dim()?;
+        let conv_dim = key_dim
+            .checked_mul(2)
+            .and_then(|twice| twice.checked_add(value_dim))
+            .ok_or_else(|| {
+                InferError::Shape("conv_dim overflows (resident MTP verify)".to_string())
+            })?;
+        Ok(Some((
+            la_spec,
+            LinearAttnResidentDims {
+                in_dim,
+                conv_dim,
+                value_dim,
+                key_dim,
+            },
+        )))
+    }
+
     #[cfg(all(gpu_metal, feature = "devtools"))]
     fn reset_mtp_append_oracle(mtp: &mut ResidentMtpArena) {
         mtp.append_oracle_len = 0;
@@ -1328,29 +1402,7 @@ impl CausalDecoder {
         let mtp_history = if fresh { 0 } else { history_len };
         let primary_u32 = u32::try_from(primary)
             .map_err(|_| InferError::Dimension(format!("MTP token out of u32 range: {primary}")))?;
-        let linear_dims = if self.has_resident_linear_attention_layer() {
-            let la_config = self.config.linear_attention_config()?;
-            let la_spec = LinearAttentionStepSpec {
-                num_key_heads: la_config.num_key_heads,
-                num_value_heads: la_config.num_value_heads,
-                key_head_dim: la_config.key_head_dim,
-                value_head_dim: la_config.value_head_dim,
-                conv_kernel_dim: la_config.conv_kernel_dim,
-                rms_eps: la_config.rms_eps,
-                l2_qk_sigmoid_gate: false,
-            };
-            let key_dim = la_config.key_dim()?;
-            let value_dim = la_config.value_dim()?;
-            let conv_dim = key_dim
-                .checked_mul(2)
-                .and_then(|twice| twice.checked_add(value_dim))
-                .ok_or_else(|| {
-                    InferError::Shape("conv_dim overflows (resident MTP verify)".to_string())
-                })?;
-            Some((la_spec, key_dim, value_dim, conv_dim))
-        } else {
-            None
-        };
+        let linear_dims = self.mtp_linear_dims(hidden)?;
 
         let CausalDecoderCache {
             layers,
@@ -1668,16 +1720,10 @@ impl CausalDecoder {
                     other,
                 )?;
             } else {
-                let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
+                let Some((la_spec, res_dims)) = linear_dims else {
                     return Err(InferError::Config(
                         "resident linear-attn dims missing".to_string(),
                     ));
-                };
-                let res_dims = LinearAttnResidentDims {
-                    in_dim: hidden,
-                    conv_dim,
-                    value_dim,
-                    key_dim,
                 };
                 let captures = linear_captures
                     .as_ref()
@@ -2014,29 +2060,7 @@ impl CausalDecoder {
         let hidden = self.final_norm.data().len();
         let primary_u32 = u32::try_from(primary)
             .map_err(|_| InferError::Dimension(format!("MTP token out of u32 range: {primary}")))?;
-        let linear_dims = if self.has_resident_linear_attention_layer() {
-            let la_config = self.config.linear_attention_config()?;
-            let la_spec = LinearAttentionStepSpec {
-                num_key_heads: la_config.num_key_heads,
-                num_value_heads: la_config.num_value_heads,
-                key_head_dim: la_config.key_head_dim,
-                value_head_dim: la_config.value_head_dim,
-                conv_kernel_dim: la_config.conv_kernel_dim,
-                rms_eps: la_config.rms_eps,
-                l2_qk_sigmoid_gate: false,
-            };
-            let key_dim = la_config.key_dim()?;
-            let value_dim = la_config.value_dim()?;
-            let conv_dim = key_dim
-                .checked_mul(2)
-                .and_then(|twice| twice.checked_add(value_dim))
-                .ok_or_else(|| {
-                    InferError::Shape("conv_dim overflows (resident MTP verify)".to_string())
-                })?;
-            Some((la_spec, key_dim, value_dim, conv_dim))
-        } else {
-            None
-        };
+        let linear_dims = self.mtp_linear_dims(hidden)?;
 
         let CausalDecoderCache {
             layers,
@@ -2416,16 +2440,10 @@ impl CausalDecoder {
                     other,
                 )?;
             } else {
-                let Some((la_spec, key_dim, value_dim, conv_dim)) = linear_dims else {
+                let Some((la_spec, res_dims)) = linear_dims else {
                     return Err(InferError::Config(
                         "resident linear-attn dims missing".to_string(),
                     ));
-                };
-                let res_dims = LinearAttnResidentDims {
-                    in_dim: hidden,
-                    conv_dim,
-                    value_dim,
-                    key_dim,
                 };
                 let captures = linear_captures
                     .as_ref()
