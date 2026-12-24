@@ -218,9 +218,7 @@ fn compare_inner(name: &str, env: &str, comparison: Comparison) -> TestResult {
     check_model(&stem, &path)?;
     let fixture = load_fixture(name, float32)?;
     let assets = crate::ModelAssets::load_local(path)?;
-    let executor = crate::MetalExecutor::new()?;
-    let model =
-        crate::load_causal_decoder_for_metal(&assets, &executor)?.with_metal_executor(executor)?;
+    let model = super::load_decoder(&assets)?;
     let mut failures = Vec::new();
     let mut mismatches = 0;
     let mut metric_failures = 0;

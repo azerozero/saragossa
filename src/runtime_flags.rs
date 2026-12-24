@@ -16,13 +16,169 @@ pub use profile::{
 mod diagnostics;
 pub use diagnostics::{diagnostic_settings, DiagnosticSettings, MetalSettings};
 
-#[cfg(gpu_metal)]
+#[cfg(any(gpu_metal, all(test, feature = "devtools")))]
 use std::cell::Cell;
 #[cfg(gpu_metal)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "devtools")]
+pub(crate) const DEV_LAYER_LIMIT: &str = "SARAGOSSA_DEV_LAYER_LIMIT";
+
+#[cfg(all(feature = "devtools", feature = "serve"))]
+static SERVE_FULL_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep all server engines and reloads at native depth, even in a developer shell.
+#[cfg(all(feature = "devtools", feature = "serve"))]
+pub fn disable_dev_layer_limit() {
+    SERVE_FULL_DEPTH.store(true, AtomicOrdering::Relaxed);
+}
+
+/// Read once per load. Fixture tests use thread-local overrides only.
+#[cfg(feature = "devtools")]
+pub(crate) fn dev_layer_limit(native: usize) -> crate::Result<Option<usize>> {
+    #[cfg(feature = "serve")]
+    if SERVE_FULL_DEPTH.load(AtomicOrdering::Relaxed) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    match DEV_LAYER_LIMIT_OVERRIDE.with(Cell::get) {
+        None => return Ok(None),
+        Some(TestLayerLimit::Value(value)) => {
+            return parse_dev_layer_limit(Some(value.as_ref()), native);
+        }
+        Some(TestLayerLimit::Environment) => {}
+    }
+    parse_dev_layer_limit(env_var_os_exact(DEV_LAYER_LIMIT).as_deref(), native)
+}
+
+#[cfg(feature = "devtools")]
+pub(crate) fn report_dev_layer_limit(n: usize, native: usize) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "saragossa: {DEV_LAYER_LIMIT}={n}, running {n} of {native} layers (development only)"
+    );
+}
+
+#[cfg(feature = "devtools")]
+fn parse_dev_layer_limit(
+    value: Option<&std::ffi::OsStr>,
+    native: usize,
+) -> crate::Result<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..native).contains(n))
+        .map(Some)
+        .ok_or_else(|| {
+            crate::InferError::Config(format!(
+                "{DEV_LAYER_LIMIT} must be a decimal integer 1 <= N < {native} (native layers)"
+            ))
+        })
+}
+
+#[cfg(all(test, feature = "devtools"))]
+#[derive(Clone, Copy)]
+enum TestLayerLimit {
+    Value(&'static str),
+    Environment,
+}
+
+#[cfg(all(test, feature = "devtools"))]
+thread_local! {
+    static DEV_LAYER_LIMIT_OVERRIDE: Cell<Option<TestLayerLimit>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "devtools"))]
+pub(crate) fn with_dev_layer_limit<R>(value: &'static str, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, TestLayerLimit::Value(value), run)
+}
+
+/// Real decoder goldens opt into the same environment as CLI evaluations.
+#[cfg(all(test, feature = "devtools"))]
+pub(crate) fn with_env_dev_layer_limit<R>(run: impl FnOnce() -> R) -> R {
+    with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, TestLayerLimit::Environment, run)
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn fixtures_and_serve_ignore_dev_layer_limit() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    // The server switch is process-wide and permanent, including on reload.
+    const CHILD: &str = "SARAGOSSA_TEST_SERVE_FULL_DEPTH";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(dev_layer_limit(4)?, None);
+        assert_eq!(with_env_dev_layer_limit(|| dev_layer_limit(4))?, Some(3));
+        assert_eq!(dev_layer_limit(4)?, None);
+        #[cfg(feature = "serve")]
+        {
+            let read = |value| with_dev_layer_limit(value, || dev_layer_limit(4));
+            assert_eq!(read("2")?, Some(2));
+            disable_dev_layer_limit();
+            assert_eq!(read("2")?, None);
+            assert_eq!(read("invalid")?, None);
+            assert_eq!(with_env_dev_layer_limit(|| dev_layer_limit(4))?, None);
+        }
+        return Ok(());
+    }
+
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "runtime_flags::fixtures_and_serve_ignore_dev_layer_limit",
+        ])
+        .env(CHILD, "1")
+        .env(DEV_LAYER_LIMIT, "3")
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn dev_layer_limit_requires_a_strict_nonempty_prefix() -> crate::Result<()> {
+    let parse = |s: &str| parse_dev_layer_limit(Some(s.as_ref()), 40);
+    assert_eq!(parse_dev_layer_limit(None, 40)?, None);
+    assert_eq!(parse("1")?, Some(1));
+    assert_eq!(parse("4")?, Some(4));
+    assert_eq!(parse("39")?, Some(39));
+    for bad in [
+        "",
+        "0",
+        "-1",
+        "+1",
+        " 4",
+        "4 ",
+        "4.5",
+        "x",
+        "40",
+        "41",
+        "18446744073709551616",
+    ] {
+        assert!(
+            matches!(parse(bad), Err(crate::InferError::Config(message))
+            if message.contains(DEV_LAYER_LIMIT)),
+            "{bad:?}"
+        );
+    }
+    assert!(parse_dev_layer_limit(Some("1".as_ref()), 1).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(parse_dev_layer_limit(Some(std::ffi::OsStr::from_bytes(&[0xff])), 40).is_err());
+    }
+    Ok(())
+}
 
 /// Independent single-row MoE switches with a legacy dispatch fallback.
 /// The resident caller also checks checkpoint shapes.
@@ -2011,24 +2167,21 @@ pub(crate) fn with_rope_append_kv_override<R>(enabled: bool, run: impl FnOnce() 
     with_test_override(&ROPE_APPEND_KV_TEST_OVERRIDE, enabled, run)
 }
 
-/// Runs `run` with `cell` forced to `Some(enabled)` on this thread, then
+/// Runs `run` with `cell` forced to `Some(value)` on this thread, then
 /// restores the previous setting, including on panic.
-#[cfg(all(test, gpu_metal))]
-fn with_test_override<R>(
-    cell: &'static std::thread::LocalKey<Cell<Option<bool>>>,
-    enabled: bool,
+#[cfg(all(test, any(gpu_metal, feature = "devtools")))]
+fn with_test_override<T: Copy + 'static, R>(
+    cell: &'static std::thread::LocalKey<Cell<Option<T>>>,
+    value: T,
     run: impl FnOnce() -> R,
 ) -> R {
-    struct Restore(
-        &'static std::thread::LocalKey<Cell<Option<bool>>>,
-        Option<bool>,
-    );
-    impl Drop for Restore {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<Cell<Option<T>>>, Option<T>);
+    impl<T: Copy> Drop for Restore<T> {
         fn drop(&mut self) {
             self.0.with(|value| value.set(self.1));
         }
     }
-    let _restore = Restore(cell, cell.with(|value| value.replace(Some(enabled))));
+    let _restore = Restore(cell, cell.with(|slot| slot.replace(Some(value))));
     run()
 }
 

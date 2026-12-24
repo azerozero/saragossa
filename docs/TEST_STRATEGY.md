@@ -53,6 +53,42 @@ integrations run by the existing all-features gate.
 The mini-embedder is built at runtime with the already-locked dependencies
 (safetensors and tempfile). It uses no weights and no captured golden.
 
+## Iterate on the first N decoder layers
+
+With `devtools` (enabled by default), set `SARAGOSSA_DEV_LAYER_LIMIT` for one
+command. Use a decimal integer `1 <= N < native depth`. Unset it for a full
+run. `run`, `decide`, `qwen4-greedy`, `kl-eval` and decoder goldens honour the
+limit. For `paired`, the limit applies when generating the input reports with
+`kl-eval`. The comparison itself reads saved JSON. Each limited load reports
+the selected and native depth on stderr. `serve`, `convert` (including
+`--verify`) and builds without `devtools` ignore the variable.
+
+The loader checks the full checkpoint before loading the prefix for CPU or
+Metal. Qwen dense/MoE and Gemma keep their final norm and output head.
+Flint, Llama and Mistral reject the limit with a configuration error.
+Flash-Next also keeps the final HC mixer and any requested MTP head. N counts
+trunk layers only and must include DeltaNet, QSA and the original PLE layer.
+The standard DFlash2 taps require at least 37 layers.
+
+For the 40-layer Flash-Next model, four layers cover one complete block.
+With a local release build, check the reported depth and compare fixed inputs.
+
+```sh
+model=models/Qwen4-35B-A3B-oQ4e-mtp
+SARAGOSSA_DEV_LAYER_LIMIT=4 target/release/saragossa qwen4-greedy "$model" --check
+SARAGOSSA_DEV_LAYER_LIMIT=4 target/release/saragossa qwen4-greedy "$model" \
+  --input-ids 1,2,3,4 --max-tokens 4 --backend cpu
+SARAGOSSA_DEV_LAYER_LIMIT=4 target/release/saragossa qwen4-greedy "$model" \
+  --input-ids 1,2,3,4 --max-tokens 4 --backend metal --profile exact --timings
+```
+
+Add `--mtp-depth 1` to the Metal command to exercise the sidecar. Compare
+per-layer timings at matching shapes, routes and context lengths. For fixed
+tokens the retained CPU residuals should match the native prefix bit for bit.
+Use tolerances against the f32 CPU oracle and bit identity between equivalent
+exact Metal paths. Recheck quality, KL, draft acceptance, end-to-end latency
+and tokens/s at full depth.
+
 ## Real audio matrix
 
 The duration floor is `max(1, words / 5)` seconds, including for the long

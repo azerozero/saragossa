@@ -341,6 +341,20 @@ fn mini_reference(dst: &Path) -> Qwen4ExpReference {
     Qwen4ExpReference::new(Qwen4ExpCheckpoint::open(dst).expect("invariant: checkpoint q4e8"))
 }
 
+#[test]
+fn dflash_layer_limit_must_retain_the_layer_after_the_last_tap() -> crate::Result<()> {
+    let taps = [19, 23, 27, 31, 35];
+    assert!(matches!(
+        super::forward::dflash_capture_layers(&taps, 36),
+        Err(crate::InferError::Config(_))
+    ));
+    assert_eq!(
+        super::forward::dflash_capture_layers(&taps, 37)?,
+        [20, 24, 28, 32, 36]
+    );
+    Ok(())
+}
+
 #[cfg(feature = "devtools")]
 #[test]
 fn n1_dflash_taps_pack_attention_inputs_in_declared_order() {

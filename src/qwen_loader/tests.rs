@@ -5,6 +5,130 @@ use crate::{GenerationOptions, QuantConfig};
 use safetensors::serialize;
 use std::collections::HashMap;
 
+#[cfg(feature = "devtools")]
+fn check_layer_limit(
+    mut config: ModelConfig,
+    write: fn(&Path),
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::runtime_flags::with_dev_layer_limit;
+
+    // Build an independent one-layer checkpoint and a two-layer version.
+    // Gemma 4 already has two different attention geometries.
+    let file = tempfile::NamedTempFile::new()?;
+    write(file.path());
+    let bytes = std::fs::read(file.path())?;
+    let source = safetensors::SafeTensors::deserialize(&bytes)?;
+    let first = source
+        .iter()
+        .filter(|(name, _)| !name.contains(".layers.1."));
+    let second = source.iter().filter_map(|(name, tensor)| {
+        if config.num_hidden_layers == 1 && name.contains(".layers.0.") {
+            Some((name.replace(".layers.0.", ".layers.1."), tensor))
+        } else if name.contains(".layers.1.") {
+            Some((name.to_owned(), tensor))
+        } else {
+            None
+        }
+    });
+    let tail = tempfile::NamedTempFile::new()?;
+    std::fs::write(tail.path(), serialize(second, None)?)?;
+    std::fs::write(file.path(), serialize(first, None)?)?;
+    let shards = [file.path().to_path_buf(), tail.path().to_path_buf()];
+    let load = |config: &ModelConfig, shards: &[PathBuf]| {
+        load_causal_decoder_from_shards(config, shards, &WeightCatalog::from_shards(shards)?)
+    };
+    config.num_hidden_layers = 2;
+    let limited = with_dev_layer_limit("1", || load(&config, &shards))?;
+    let mut cache = limited.empty_cache();
+    assert_eq!(cache.layer_count(), 1);
+    assert_eq!(load(&config, &shards)?.empty_cache().layer_count(), 2);
+    // The omitted layer must still pass the native header contract.
+    let missing = with_dev_layer_limit("1", || load(&config, &shards[..1]));
+    assert!(matches!(missing, Err(InferError::MissingWeight(_))));
+    config.num_hidden_layers = 1;
+    config.layer_types.truncate(1);
+    let oracle = load(&config, &shards[..1])?;
+    let mut expected = oracle.empty_cache();
+    for token in [0, 1, 2, 1] {
+        let actual = limited.next_logits_cached(&mut cache, token)?;
+        let reference = oracle.next_logits_cached(&mut expected, token)?;
+        assert!(actual.data().iter().all(|v| v.is_finite()));
+        assert_eq!(
+            bytemuck::cast_slice::<f32, u32>(actual.data()),
+            bytemuck::cast_slice::<f32, u32>(reference.data())
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn layer_limit_reserves_only_retained_payloads(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::memory_guard::MemoryLimits;
+    use crate::runtime_flags::with_dev_layer_limit;
+
+    let file = tempfile::NamedTempFile::new()?;
+    write_layered_safetensors(file.path(), 2);
+    let shards = [file.path().to_path_buf()];
+    let catalog = WeightCatalog::from_shards(&shards)?;
+    let config = ModelConfig {
+        num_hidden_layers: 2,
+        ..test_config()
+    };
+    // Both layers share one shard with the embeddings, final norm and head.
+    let bytes = std::fs::read(file.path())?;
+    let retained = safetensors::SafeTensors::deserialize(&bytes)?
+        .iter()
+        .filter(|(name, _)| !name.starts_with("model.layers.1."))
+        .map(|(_, tensor)| tensor.data().len() as u64)
+        .sum::<u64>();
+    let load = |cap| {
+        let guard = MemoryGuard::from_limits(
+            true,
+            MemoryLimits {
+                static_cap: Some(cap),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            std::sync::Arc::new(|| Some(0)),
+        );
+        load_causal_decoder_from_shards_with_memory_guard(&config, &shards, &catalog, &guard)
+    };
+    assert!(matches!(load(retained), Err(InferError::MemoryGuard(error))
+        if error.requested == bytes.len() as u64));
+    with_dev_layer_limit("1", || -> Result<()> {
+        assert!(
+            matches!(load(retained - 1), Err(InferError::MemoryGuard(error))
+            if error.requested == retained)
+        );
+        assert_eq!(load(retained)?.empty_cache().layer_count(), 1);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn layer_limit_matches_physical_qwen_and_gemma_prefixes(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use super::gemma4_test_fixtures::{gemma4_moe_config, write_gemma4_moe_safetensors};
+
+    check_layer_limit(test_config(), write_safetensors_with_mlp)?;
+    let moe = ModelConfig {
+        model_type: "qwen3_5_moe".into(),
+        num_experts: Some(2),
+        num_experts_per_tok: Some(1),
+        moe_intermediate_size: Some(2),
+        shared_expert_intermediate_size: Some(2),
+        ..test_config()
+    };
+    check_layer_limit(moe, write_moe_safetensors)?;
+    check_layer_limit(gemma_test_config(), write_gemma_safetensors)?;
+    check_layer_limit(gemma4_moe_config(), write_gemma4_moe_safetensors)
+}
+
 #[test]
 fn prefill_context_limit_survives_decoder_config_resolution() -> Result<()> {
     for nested in [false, true] {
@@ -1062,6 +1186,22 @@ fn loads_hybrid_linear_attention_qwen_layers() {
     hybrid.linear_key_head_dim = Some(2);
     hybrid.linear_value_head_dim = Some(2);
     hybrid.linear_conv_kernel_dim = Some(2);
+    #[cfg(feature = "devtools")]
+    {
+        let limited = crate::runtime_flags::with_dev_layer_limit("1", || {
+            load_causal_decoder_from_shards(&hybrid, &[tmp.path().to_path_buf()], &catalog)
+        })
+        .expect("invariant: linear-only prefix loadable");
+        let mut cache = limited.empty_cache();
+        assert_eq!(cache.layer_count(), 1);
+        for token in [0, 1, 2] {
+            let logits = limited
+                .next_logits_cached(&mut cache, token)
+                .expect("invariant: recurrent prefix without KV");
+            assert!(logits.data().iter().all(|v| v.is_finite()));
+        }
+        assert_eq!(cache.position(), 3);
+    }
     let model =
         load_qwen_causal_decoder_from_shards(&hybrid, &[tmp.path().to_path_buf()], &catalog)
             .expect("invariant: hybrid linear-attn loadable");
@@ -1153,6 +1293,32 @@ fn accepts_micro_modes_and_checks_overrides() -> Result<()> {
             serde_json::json!({"bits":8,"group_size":64}),
         );
         assert_eq!(micro_mode_for(&quant, "model.proj.weight")?, None);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn llama_and_mistral_reject_dev_layer_limit() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    use crate::runtime_flags::{with_dev_layer_limit, DEV_LAYER_LIMIT};
+
+    let file = tempfile::NamedTempFile::new()?;
+    write_layered_safetensors(file.path(), 2);
+    let shards = [file.path().to_path_buf()];
+    let catalog = WeightCatalog::from_shards(&shards)?;
+    for family in ["llama", "mistral"] {
+        let config = ModelConfig {
+            model_type: family.into(),
+            num_hidden_layers: 2,
+            ..test_config()
+        };
+        let load = || load_causal_decoder_from_shards(&config, &shards, &catalog);
+        assert_eq!(load()?.empty_cache().layer_count(), 2);
+        assert!(
+            matches!(with_dev_layer_limit("1", load), Err(InferError::Config(message))
+            if message.contains(DEV_LAYER_LIMIT) && message.contains(family))
+        );
     }
     Ok(())
 }

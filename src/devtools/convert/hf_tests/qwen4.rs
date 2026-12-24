@@ -171,6 +171,26 @@ fn write_qwen4(src: &Path) -> TestResult {
 }
 
 #[test]
+fn convert_verify_ignores_dev_layer_limit() -> TestResult {
+    let src = tempfile::tempdir()?;
+    let dst = src.path().join("out");
+    write_qwen4(src.path())?;
+    let mut opts = options(src.path(), &dst);
+    opts.verify = true;
+    // Only the third layer has QSA, so an ordinary two-layer open must fail.
+    crate::runtime_flags::with_dev_layer_limit("2", || -> TestResult {
+        convert_hf(&opts)?;
+        let full = Qwen4ExpCheckpoint::open_full(&dst)?;
+        assert_eq!(full.config.layer_kinds.len(), 3);
+        assert!(matches!(
+            Qwen4ExpCheckpoint::open(&dst),
+            Err(crate::InferError::Config(message)) if message.contains("QSA")
+        ));
+        Ok(())
+    })
+}
+
+#[test]
 fn plan_matches_u4_checkpoint_and_flash_next_opens_it() -> TestResult {
     let src = tempfile::tempdir()?;
     let dst = src.path().join("out");

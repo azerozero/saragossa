@@ -11,6 +11,7 @@ on:
       - tests/gpu_synthetic_list.rs
       - "src/**"
       - tests/support/resident_qwen.rs
+      - tests/support/qwen4exp_mini.rs
       - "assets/**"
       - build.rs
       - Cargo.lock
@@ -90,6 +91,7 @@ jobs:
             decode_resident::flash_next::tests::draft_head::native_u6_subset_matches_masked_logits
             decode_resident::flash_next::tests::hc_decode::hc_boundary_intermediates_bitwise
             decode_resident::flash_next::tests::hc_decode::hc_boundary_verify_rows_bitwise
+            decode_resident::flash_next::tests::layer_limit::qwen4_layer_limit_matches_cpu_and_exact_replay
             decode_resident::flash_next::tests::qsa_indexed_ar::qwen4_qsa_indexed_ar_bitwise
             decode_resident::flash_next::qsa_rows::tests::qsa_indexed_verify_rows_bitwise
             decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise

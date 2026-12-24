@@ -176,6 +176,8 @@ fn take_config_args(
 /// Runs the local OpenAI-compatible server.
 #[cfg(feature = "serve")]
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
+    #[cfg(feature = "devtools")]
+    saragossa::runtime_flags::disable_dev_layer_limit();
     let raw_args = args.into_iter().collect::<Vec<_>>();
     if raw_args
         .iter()
