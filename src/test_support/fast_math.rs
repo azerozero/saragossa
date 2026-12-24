@@ -1,6 +1,10 @@
 //! Pin the permission at every Metal compile site, including cfg-disabled code.
 //! A shared library cache must key on the effective bit after the runtime veto.
 //! Explicit MSL fast:: operations and source defines are outside this contract.
+//! The token scan distinguishes crate-qualified calls to the resident
+//! compile_kernel wrapper from other functions and methods. For imports it
+//! can only match names (compile_kernel or kernels::compile_kernel). Renames
+//! can hide a call and shadowing can introduce a false positive.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::BTreeMap;
@@ -72,66 +76,103 @@ const SITES: &[(&str, &[&str])] = &[
     ("src/tts_codec_gpu/prefix.rs", &[PRECISE]),
 ];
 
-// Groups keep nested commas in arrays, calls and macros out of the argument list.
-fn argument(args: &TokenStream, index: usize) -> String {
-    let args: Vec<_> = args.clone().into_iter().collect();
-    args.split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
-        .nth(index)
-        .expect("invariant: compile argument")
-        .iter()
-        .map(TokenTree::to_string)
-        .collect()
+fn resident_kernel(mut prefix: &[TokenTree]) -> bool {
+    if matches!(prefix.last(), Some(TokenTree::Punct(p)) if p.as_char() == '.') {
+        return false;
+    }
+    let mut modules = Vec::new();
+    while let [rest @ .., TokenTree::Ident(id), TokenTree::Punct(a), TokenTree::Punct(b)] = prefix {
+        if a.as_char() != ':' || b.as_char() != ':' {
+            break;
+        }
+        modules.push(id.to_string());
+        prefix = rest;
+    }
+    modules.reverse();
+    match modules.first().map(String::as_str) {
+        Some("crate") => modules == ["crate", "decode_resident", "kernels"],
+        Some(_) => modules.last().is_some_and(|name| name == "kernels"),
+        None => true,
+    }
 }
 
-fn collect(stream: TokenStream, inherited: &str, sites: &mut Vec<String>) {
+struct Site {
+    line: usize,
+    policy: String,
+}
+
+fn scan(path: &str, text: &str) -> Vec<Site> {
+    let mut sites = Vec::new();
+    collect(path, super::rust_tokens(path, text), None, &mut sites);
+    sites
+}
+
+fn collect(path: &str, stream: TokenStream, inherited: Option<&str>, sites: &mut Vec<Site>) {
     // Direct compiles either borrow the local compile_options result (some
     // probes reuse it in a nested block) or construct the options inline.
-    let mut options = inherited.to_owned();
+    let mut options = inherited.map(str::to_owned);
     let tokens: Vec<_> = stream.into_iter().collect();
     for (i, token) in tokens.iter().enumerate() {
         let TokenTree::Group(group) = token else {
             continue;
         };
         let args = group.stream();
-        let name = match &tokens[..i] {
+        let call = match &tokens[..i] {
             [.., TokenTree::Ident(id), _] if id == "fn" => None,
-            [.., TokenTree::Ident(id)] if group.delimiter() == Delimiter::Parenthesis => {
-                Some(id.to_string())
+            [prefix @ .., TokenTree::Ident(id)] if group.delimiter() == Delimiter::Parenthesis => {
+                Some((prefix, id))
             }
             _ => None,
         };
-        match name.as_deref() {
-            Some("compile_kernel") => sites.push(GLOBAL.into()),
-            Some("compile_kernels") => sites.push(argument(&args, 3)),
-            Some("compile_library") => sites.push(argument(&args, 2)),
-            Some("compile_options") => options = argument(&args, 0),
-            Some("new_library_with_source") => {
-                let arg = argument(&args, 1);
+        let Some((prefix, callee)) = call else {
+            collect(path, args, options.as_deref(), sites);
+            continue;
+        };
+        let line = callee.span().start().line;
+        // Groups keep nested commas in arrays, calls and macros out of the argument list.
+        let argument = |index: usize| -> String {
+            let args: Vec<_> = args.clone().into_iter().collect();
+            args.split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+                .nth(index)
+                .filter(|arg| !arg.is_empty())
+                .unwrap_or_else(|| panic!("{path}:{line}: {callee} missing argument {}", index + 1))
+                .iter()
+                .map(TokenTree::to_string)
+                .collect()
+        };
+        let mut record = |policy| sites.push(Site { line, policy });
+        match callee.to_string().as_str() {
+            "compile_kernel" if resident_kernel(prefix) => record(GLOBAL.into()),
+            "compile_kernels" => record(argument(3)),
+            "compile_library" => record(argument(2)),
+            "compile_options" => options = Some(argument(0)),
+            "new_library_with_source" => {
+                let arg = argument(1);
                 let flag = match arg.as_str() {
-                    "&options" | "&opts" => options.clone(),
+                    "&options" | "&opts" => options.as_deref(),
                     _ => arg
                         .split_once("compile_options(")
-                        .and_then(|(_, flag)| flag.strip_suffix(')'))
-                        .unwrap_or_else(|| panic!("untracked Metal options: {arg}"))
-                        .to_owned(),
-                };
-                sites.push(flag);
+                        .and_then(|(_, flag)| flag.strip_suffix(')')),
+                }
+                .unwrap_or_else(|| panic!("{path}:{line}: untracked Metal options: {arg}"));
+                record(flag.to_owned());
             }
-            Some("set_fast_math_enabled") => assert_eq!(
-                argument(&args, 0),
-                "allow_fast_math&&flags::metal_fast_math_enabled()"
+            "set_fast_math_enabled" => assert_eq!(
+                argument(0),
+                "allow_fast_math&&flags::metal_fast_math_enabled()",
+                "{path}:{line}: fast math must respect the runtime veto"
             ),
-            Some("set_math_mode") => panic!("review the new Metal math mode"),
+            "set_math_mode" => panic!("{path}:{line}: review the new Metal math mode"),
             _ => {}
         }
-        collect(args, &options, sites);
+        collect(path, args, options.as_deref(), sites);
     }
 }
 
 #[test]
 fn nested_syntax_preserves_site_order_and_local_options() {
-    let mut sites = Vec::new();
-    collect(
+    let sites = scan(
+        "nested.rs",
         r#"
         fn compile_library() {}
         // compile_kernels(device, source, &names, true)
@@ -140,24 +181,57 @@ fn nested_syntax_preserves_site_order_and_local_options() {
         { let options = compile_options(false); device.new_library_with_source(s, &options); }
         device.new_library_with_source(s, &options);
         compile_kernels(device, source, &["a", "b"], !fast_math);
-    "#
-        .parse()
-        .expect("invariant: Rust tokens"),
-        "",
-        &mut sites,
+    "#,
     );
-    assert_eq!(sites, [PRECISE, PRECISE, GLOBAL, "!fast_math"]);
+    let policies: Vec<_> = sites.iter().map(|site| site.policy.as_str()).collect();
+    assert_eq!(policies, [PRECISE, PRECISE, GLOBAL, "!fast_math"]);
 }
 
 #[test]
-#[should_panic(expected = "untracked Metal options")]
+fn single_kernel_calls_exclude_unrelated_callees() {
+    let sites = scan(
+        "calls.rs",
+        r#"
+        device.compile_kernel();
+        crate::other::kernels::compile_kernel();
+        crate::decode_resident::kernels::compile_kernel(device, src, name);
+        kernels::compile_kernel(device, src, name);
+        compile_kernel(device, src, name);
+        "#,
+    );
+    let lines: Vec<_> = sites.iter().map(|site| site.line).collect();
+    assert_eq!(lines, [4, 5, 6]);
+}
+
+#[test]
+#[should_panic(expected = "tokens.rs:2: cannot tokenize Rust source")]
+fn invalid_tokens_name_the_source() {
+    scan("tokens.rs", "fn f() {}\n}");
+}
+
+#[test]
+#[should_panic(expected = "veto.rs:1: fast math must respect the runtime veto")]
+fn missing_runtime_veto_names_the_call() {
+    scan("veto.rs", "options.set_fast_math_enabled(true);");
+}
+
+#[test]
+#[should_panic(expected = "args.rs:2: compile_kernels missing argument 4")]
+fn missing_permission_names_the_call() {
+    scan("args.rs", "\ncompile_kernels(device, src, names,);");
+}
+
+#[test]
+#[should_panic(expected = "options.rs:1: untracked Metal options")]
 fn raw_options_cannot_bypass_the_global_veto() {
     let source = "device.new_library_with_source(source, &CompileOptions::new())";
-    collect(
-        source.parse().expect("invariant: Rust tokens"),
-        "",
-        &mut Vec::new(),
-    );
+    scan("options.rs", source);
+}
+
+#[test]
+#[should_panic(expected = "mode.rs:2: review the new Metal math mode")]
+fn new_math_mode_names_the_call() {
+    scan("mode.rs", "fn f() {\n options.set_math_mode(mode); }");
 }
 
 #[test]
@@ -177,13 +251,18 @@ fn compile_sites_preserve_fast_math_policy() {
             {
                 return;
             }
-            let mut sites = Vec::new();
-            collect(
-                text.parse().expect("invariant: Rust tokens"),
-                "",
-                &mut sites,
-            );
-            assert_eq!(sites, expected.remove(path).unwrap_or_default(), "{path}");
+            let sites = scan(path, text);
+            let policies = expected.remove(path).unwrap_or_default();
+            for (index, site) in sites.iter().enumerate() {
+                assert_eq!(
+                    Some(site.policy.as_str()),
+                    policies.get(index).copied(),
+                    "{path}:{}: unexpected fast-math policy at site {}",
+                    site.line,
+                    index + 1
+                );
+            }
+            assert_eq!(sites.len(), policies.len(), "{path}: missing compile sites");
         });
     }
     assert!(expected.is_empty(), "compile sites removed: {expected:?}");
@@ -192,9 +271,16 @@ fn compile_sites_preserve_fast_math_policy() {
 #[test]
 fn effective_fast_math_requires_both_site_and_runtime_permission() {
     let pipelines = include_str!("../metal_backend/pipelines.rs");
-    assert_eq!(pipelines.matches(".set_fast_math_enabled(").count(), 1);
+    assert_eq!(
+        pipelines.matches(".set_fast_math_enabled(").count(),
+        1,
+        "src/metal_backend/pipelines.rs: expected one fast-math setter"
+    );
     let micro = include_str!("../metal_backend/micro.rs");
-    assert!(micro.contains(r#"let fast = name.starts_with("micro_gemm_gate_up_swiglu_");"#));
+    assert!(
+        micro.contains(r#"let fast = name.starts_with("micro_gemm_gate_up_swiglu_");"#),
+        "src/metal_backend/micro.rs: review the micro kernel policy"
+    );
 
     #[cfg(gpu_metal)]
     for enabled in [false, true] {
