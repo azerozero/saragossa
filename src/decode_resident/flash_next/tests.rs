@@ -21,6 +21,8 @@ mod qsa_stage;
 mod shared_u8;
 #[cfg(feature = "devtools")]
 mod suffix;
+#[cfg(feature = "devtools")]
+mod verify_f;
 
 use metal::{Buffer, MTLResourceOptions};
 
@@ -139,6 +141,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
     let f = Tensor::from_vec(vec![1, dims.hidden], f_data.clone())?;
 
     let scratch = HcScratch {
+        normed_bf16: None,
         normed: zeros(&executor, width),
         low: zeros(&executor, dims.lowrank),
         up: zeros(&executor, width),
@@ -2491,6 +2494,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
     let norm = buffer(&executor, &rng.fill(width, -0.3, 0.3));
     let h = buffer(&executor, &rng.fill(width, -2.0, 2.0));
     let scratch = HcScratch {
+        normed_bf16: None,
         normed: zeros(&executor, width),
         low: zeros(&executor, dims.lowrank),
         up: zeros(&executor, width),

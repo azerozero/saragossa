@@ -89,6 +89,7 @@ jobs:
             decode_resident::flash_next::tests::hc_decode::hc_decode_fusion_intermediates_bitwise
             decode_resident::flash_next::tests::draft_head::native_u6_subset_matches_masked_logits
             decode_resident::flash_next::tests::hc_decode::hc_boundary_intermediates_bitwise
+            decode_resident::flash_next::tests::hc_decode::hc_boundary_verify_rows_bitwise
             decode_resident::flash_next::tests::qsa_indexed_ar::qwen4_qsa_indexed_ar_bitwise
             decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise
             decode_resident::flash_next::tests::qsa_seed::qwen4_qsa_dense_indexer_seed_bitwise

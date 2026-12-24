@@ -1,10 +1,10 @@
-//! Single-token HC. Split at the only cross-stream dependency: the eight
+//! Resident and verification HC. Split at the only cross-stream dependency: the eight
 //! down partials must all be visible before any group starts the up QMV.
 
 use metal::{BufferRef, ComputeCommandEncoderRef, ComputePipelineState, Device, MTLSize};
 
 use super::super::kernels::compile_kernels;
-use super::hc::{HcDims, HcScratch, HcWeights, DOWN_CHUNKS, INJECT_CHUNKS};
+use super::hc::{HcDims, HcRowsScratch, HcWeights, DOWN_CHUNKS, INJECT_CHUNKS};
 use super::set_value;
 use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers};
 use crate::{InferError, Result};
@@ -113,11 +113,12 @@ thread_local! {
 }
 
 /// Validate both projections before writing anything. A pending site belongs
-/// to the next mix of this token only, including across layer captures.
+/// to the next mix of this batch only, including across layer captures.
 pub(super) struct Site<'a> {
     kernels: &'a Kernels,
     pub(super) weights: &'a HcWeights,
     dims: HcDims,
+    rows: usize,
     down: Affine<'a>,
     up: Affine<'a>,
 }
@@ -128,14 +129,16 @@ impl<'a> Site<'a> {
         executor: &MetalExecutor,
         dims: HcDims,
         weights: &'a HcWeights,
+        rows: usize,
     ) -> Option<Self> {
-        if !supported(dims) || !executor.uses_u8_align64_qmv(dims.lowrank, dims.width()) {
+        if !supported(dims) || !executor.uses_u8_align64_qmv(rows, dims.lowrank, dims.width()) {
             return None;
         }
         Some(Self {
             kernels,
             weights,
             dims,
+            rows,
             down: Affine::new(&weights.down, dims.lowrank, dims.width())?,
             up: Affine::new(&weights.up, dims.width(), dims.lowrank)?,
         })
@@ -145,7 +148,7 @@ impl<'a> Site<'a> {
     pub(super) fn down(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        scratch: &HcScratch,
+        scratch: &HcRowsScratch,
         h: &BufferRef,
         combine: Option<(&BufferRef, &BufferRef)>,
     ) {
@@ -174,7 +177,11 @@ impl<'a> Site<'a> {
         set_value(encoder, 11, &dims.eps);
         crate::metal_backend::profile_dispatch();
         encoder.dispatch_thread_groups(
-            MTLSize::new(DOWN_CHUNKS as u64, (dims.lowrank / DOWN_ROWS) as u64, 1),
+            MTLSize::new(
+                DOWN_CHUNKS as u64,
+                (dims.lowrank / DOWN_ROWS) as u64,
+                self.rows as u64,
+            ),
             MTLSize::new(1024, 1, 1),
         );
         post_dispatch_barrier(encoder);
@@ -192,7 +199,7 @@ impl<'a> Site<'a> {
     pub(super) fn mix(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        scratch: &HcScratch,
+        scratch: &HcRowsScratch,
         x: &BufferRef,
     ) {
         let dims = self.dims;
@@ -207,7 +214,15 @@ impl<'a> Site<'a> {
         encoder.set_buffer(8, Some(&scratch.inject), 0);
         encoder.set_buffer(9, Some(&scratch.low), 0);
         encoder.set_buffer(10, Some(&scratch.up), 0);
-        super::dispatch_groups(encoder, mix_tiles(dims, inject.is_some()), 512);
+        crate::metal_backend::profile_dispatch();
+        encoder.dispatch_thread_groups(
+            MTLSize::new(
+                mix_tiles(dims, inject.is_some()) as u64,
+                self.rows as u64,
+                1,
+            ),
+            MTLSize::new(512, 1, 1),
+        );
         post_dispatch_barrier(encoder);
         #[cfg(test)]
         DISPATCHES.with(|counts| {

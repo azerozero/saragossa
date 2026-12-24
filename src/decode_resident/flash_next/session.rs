@@ -720,6 +720,7 @@ impl FlashNextSession {
             prefill_scratch: ScratchPool::default(),
             prefill_buffers: None,
             hc_scratch: HcScratch {
+                normed_bf16: None,
                 normed: zeros(&executor, width),
                 low: zeros(&executor, c.hc_lowrank),
                 up: zeros(&executor, width),

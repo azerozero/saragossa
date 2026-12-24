@@ -836,6 +836,14 @@ impl MetalExecutor {
                 "argmax rows projection outputs {projected_dim}, expected {out_dim}"
             )));
         }
+        #[cfg(all(test, feature = "devtools"))]
+        if row_trace::active() {
+            row_trace::save(
+                self,
+                encoder,
+                &[("verify_logits", &logits_buffer, logits_len)],
+            )?;
+        }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "argmax")?;
         let partial_count = out_dim.div_ceil(256);

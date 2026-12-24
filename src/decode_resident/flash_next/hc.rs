@@ -44,16 +44,8 @@ impl HcWeights {
     }
 }
 
-/// Intermediates reused from one layer to the next (sequential encoding).
-pub(crate) struct HcScratch {
-    pub(crate) normed: Buffer,
-    pub(crate) low: Buffer,
-    pub(crate) up: Buffer,
-    /// Partial sums of the injection `[hc, INJECT_CHUNKS]`.
-    pub(crate) inject: Buffer,
-    /// Partial sums of the Down `[lowrank, DOWN_CHUNKS]`.
-    pub(crate) down_partial: Buffer,
-}
+/// A single row uses the same partial-sum layout, without a bf16 mirror.
+pub(crate) type HcScratch = HcRowsScratch;
 
 /// Down slices in split-K (8 × 1280 columns at width 10240).
 pub(crate) const DOWN_CHUNKS: usize = 8;
@@ -132,11 +124,9 @@ impl<'a> HcDecode<'a> {
         next: Option<&'a HcWeights>,
     ) {
         debug_assert!(self.pending_norm.is_none() && self.pending_down.is_none());
-        if let Some(site) = self
-            .boundary
-            .zip(next)
-            .and_then(|(kernels, weights)| hc_boundary::Site::new(kernels, executor, dims, weights))
-        {
+        if let Some(site) = self.boundary.zip(next).and_then(|(kernels, weights)| {
+            hc_boundary::Site::new(kernels, executor, dims, weights, 1)
+        }) {
             site.down(encoder, scratch, h, Some((f, out)));
             self.pending_down = Some(site);
             return;
@@ -235,7 +225,7 @@ pub(super) fn encode_hc_mix<'encoder>(
             debug_assert!(std::ptr::eq(site.weights, weights));
             Some(site)
         } else if decode.pending_norm.is_none() {
-            hc_boundary::Site::new(kernels, executor, dims, weights).inspect(|site| {
+            hc_boundary::Site::new(kernels, executor, dims, weights, 1).inspect(|site| {
                 site.down(encoder, scratch, h, None);
             })
         } else {
