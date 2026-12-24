@@ -1,7 +1,8 @@
 //! Keep CPU oracles independent of the kernels they judge. They share data
 //! types, loaders and CPU math. GPU imports (metal_backend, decode_resident)
 //! and the planned ops facade would make comparisons circular.
-//! Check direct source dependencies, including inline tests and cfg-disabled code.
+//! Only direct dependencies are checked, including inline tests and cfg-disabled
+//! code. Transitive GPU use through allowed roots is outside this guard.
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
@@ -32,13 +33,48 @@ const QWEN: &[&str] = &[
     "safetensor",
 ];
 
-fn check_root(token: &TokenTree, allowed: &[&str]) -> Result<(), String> {
+// Both trees use the standard Rust file layout. A mod.rs names its parent
+// directory, whereas any other file introduces one more module.
+fn module_depth(path: &str) -> usize {
+    path.split('/')
+        .skip(1)
+        .filter(|part| *part != "mod.rs")
+        .count()
+}
+
+fn qualified_tail(tokens: &[TokenTree]) -> Option<&[TokenTree]> {
+    match tokens {
+        [TokenTree::Punct(a), TokenTree::Punct(b), tail @ ..]
+            if a.as_char() == ':' && b.as_char() == ':' =>
+        {
+            Some(tail)
+        }
+        _ => None,
+    }
+}
+
+fn check_root(path: &[TokenTree], depth: usize, allowed: &[&str]) -> Result<(), String> {
+    let Some((token, rest)) = path.split_first() else {
+        return Ok(());
+    };
     if let TokenTree::Group(group) = token {
-        assert_eq!(group.delimiter(), Delimiter::Brace);
+        if group.delimiter() != Delimiter::Brace {
+            return Err("expected a grouped import".into());
+        }
         let items: Vec<_> = group.stream().into_iter().collect();
         for entry in items.split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ',')) {
-            if let Some(first) = entry.first() {
-                check_root(first, allowed)?;
+            check_root(entry, depth, allowed)?;
+        }
+        return Ok(());
+    }
+    // Until the last super reaches the crate, the root is the oracle itself.
+    if depth > 0 {
+        if matches!(token, TokenTree::Ident(id) if id == "super") {
+            if let Some(tail) = qualified_tail(rest) {
+                return check_root(tail, depth - 1, allowed);
+            }
+            if depth == 1 {
+                return Err("crate alias".into());
             }
         }
         return Ok(());
@@ -51,12 +87,24 @@ fn check_root(token: &TokenTree, allowed: &[&str]) -> Result<(), String> {
     }
 }
 
-fn check_paths(stream: TokenStream, allowed: &[&str], mut importing: bool) -> Result<(), String> {
+fn check_paths(
+    stream: TokenStream,
+    allowed: &[&str],
+    depth: usize,
+    mut importing: bool,
+) -> Result<(), String> {
     let tokens: Vec<_> = stream.into_iter().collect();
     for (i, token) in tokens.iter().enumerate() {
         let id = match token {
             TokenTree::Group(group) => {
-                check_paths(group.stream(), allowed, importing)?;
+                let inline_module = group.delimiter() == Delimiter::Brace
+                    && matches!(&tokens[..i], [.., TokenTree::Ident(id), TokenTree::Ident(_)] if id == "mod");
+                check_paths(
+                    group.stream(),
+                    allowed,
+                    depth + usize::from(inline_module),
+                    importing,
+                )?;
                 continue;
             }
             TokenTree::Ident(id) if id == "use" => {
@@ -73,9 +121,8 @@ fn check_paths(stream: TokenStream, allowed: &[&str], mut importing: bool) -> Re
         // The root allowlist handles crate::ops. A bare ops can refer to
         // std::ops, including after a grouped import or a module import.
         let name = id.trim_start_matches("r#");
-        let qualified = matches!(&tokens[i + 1..], [TokenTree::Punct(a), TokenTree::Punct(b), _, ..]
-            if a.as_char() == ':' && b.as_char() == ':');
-        if (importing || qualified)
+        let tail = qualified_tail(&tokens[i + 1..]);
+        if (importing || tail.is_some())
             && matches!(
                 name,
                 "metal" | "metal_backend" | "decode_resident" | "MetalExecutor" | "gpu_ops"
@@ -83,12 +130,13 @@ fn check_paths(stream: TokenStream, allowed: &[&str], mut importing: bool) -> Re
         {
             return Err(format!("GPU dependency: {name}"));
         }
-        if name == "crate" && qualified {
-            check_root(&tokens[i + 3], allowed)?;
-        } else if name == "crate"
-            && matches!(tokens.get(i+1), Some(TokenTree::Ident(id)) if id == "as")
-        {
-            return Err("crate alias".into());
+        match (name, tail) {
+            ("crate", Some(path)) => check_root(path, 0, allowed)?,
+            ("super", _) if importing || tail.is_some() => {
+                check_root(&tokens[i..], depth, allowed)?
+            }
+            ("crate", None) if importing => return Err("crate alias".into()),
+            _ => {}
         }
     }
     Ok(())
@@ -96,7 +144,7 @@ fn check_paths(stream: TokenStream, allowed: &[&str], mut importing: bool) -> Re
 
 #[test]
 fn oracle_guard_distinguishes_standard_ops_from_crate_ops() {
-    let check = |text: &str| check_paths(text.parse().expect("valid test tokens"), OLALA, false);
+    let check = |text: &str| check_paths(text.parse().expect("valid test tokens"), OLALA, 2, false);
     for source in [
         "use std::{fmt, ops::Range};",
         "use std::ops; fn f<T: ops::Add>() {}",
@@ -109,11 +157,33 @@ fn oracle_guard_distinguishes_standard_ops_from_crate_ops() {
 }
 
 #[test]
+fn oracle_guard_resolves_parent_modules_before_checking_the_root() {
+    let check = |file: &str, text: &str| {
+        check_paths(
+            text.parse().expect("valid test tokens"),
+            QWEN,
+            module_depth(file),
+            false,
+        )
+    };
+    let root = "src/qwen4_exp/mod.rs";
+    let child = "src/qwen4_exp/moe.rs";
+    assert!(check(root, "use super::new_backend;").is_err());
+    assert!(check(child, "use super::math::linear;").is_ok());
+    assert!(check(child, "use super::super::{Tensor, rope};").is_ok());
+    assert!(check(child, "use super::{math, super::new_backend};").is_err());
+    assert!(check(child, "fn f() { super::super::ops::run(); }").is_err());
+    assert!(check(child, "use super::super as engine;").is_err());
+    assert!(check(child, "mod tests { use super::super::math; }").is_ok());
+    assert!(check(child, "mod tests { use super::super::super::new_backend; }").is_err());
+}
+
+#[test]
 fn cpu_oracles_keep_their_own_math() {
     for (dir, allowed) in [("src/olala_ref", OLALA), ("src/qwen4_exp", QWEN)] {
         super::rust_sources(dir, &mut |path, text| {
             let tokens = text.parse().expect("invariant: Rust tokens");
-            if let Err(reason) = check_paths(tokens, allowed, false) {
+            if let Err(reason) = check_paths(tokens, allowed, module_depth(path), false) {
                 panic!("{path}: {reason}");
             }
         });
@@ -122,8 +192,14 @@ fn cpu_oracles_keep_their_own_math() {
 
 #[test]
 fn oracle_guard_checks_groups_aliases_and_calls() {
-    let check =
-        |text: &str| check_paths(text.parse().expect("invariant: Rust tokens"), OLALA, false);
+    let check = |text: &str| {
+        check_paths(
+            text.parse().expect("invariant: Rust tokens"),
+            OLALA,
+            2,
+            false,
+        )
+    };
     for source in [
         "use crate::{Tensor, new_backend::{mul as product, add}};",
         "use super::super::{metal_backend as gpu, Tensor};",
