@@ -272,6 +272,7 @@ mod tests {
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod abba;
 
+mod cpu_oracles;
 mod fast_math;
 
 /// Read even the modules excluded by the current target or feature set.
