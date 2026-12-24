@@ -6705,7 +6705,7 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
 
 /// GPU profile per brick of the row prefill (`SARAGOSSA_FLASH_NEXT_PROFILE=1`)
 /// on the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`, in chunks of
-/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16). Mode 2 adds each brick's
+/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (2048 with FAST, 1024 otherwise). Mode 2 adds each brick's
 /// union and overlap, the sampled step wall, and stages with ms/token,
 /// encoders/step and dispatches/step (one step per chunk).
 /// Single-token tails use the resident decode stage labels.
@@ -6720,9 +6720,7 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         return Ok(());
     };
     let ids = diag_ids()?;
-    let rows: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16);
+    let rows = super::session::prefill_rows();
     let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
     ckpt.config.mtp_layers = 0;
     let mut session =

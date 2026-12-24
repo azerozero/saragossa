@@ -1292,10 +1292,14 @@ impl FlashNextKernels {
                 rms_norm_1p_groups.max_total_threads_per_threadgroup()
             )));
         }
+        static HC_WARNED: std::sync::Once = std::sync::Once::new();
         let kernels = Self {
-            hc_boundary: crate::runtime_flags::qwen4_hc_boundary()
-                .then(|| super::hc_boundary::Kernels::new(device))
-                .transpose()?,
+            hc_boundary: crate::runtime_flags::build_default_kernel(
+                "SARAGOSSA_QWEN4_HC_BOUNDARY",
+                crate::runtime_flags::qwen4_hc_boundary_override(),
+                &HC_WARNED,
+                || super::hc_boundary::Kernels::new(device),
+            )?,
             hc_decode: crate::runtime_flags::qwen4_hc_decode_fusion()
                 .then(|| HcDecodeKernels::new(device))
                 .transpose()?,

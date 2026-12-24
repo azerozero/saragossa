@@ -3234,8 +3234,8 @@ impl MetalExecutor {
                     "journaled linear-attn captures outside the fused scan ({capture_rows} captures, {rows} rows)"
                 )));
             }
-            if pipelined {
-                self.encode_dn_pipelined(
+            let scanned = pipelined
+                && self.try_encode_dn_pipelined(
                     encoder,
                     [
                         &conv_out_rows,
@@ -3249,7 +3249,7 @@ impl MetalExecutor {
                     rows,
                     spec,
                 )?;
-            } else if fused_seq {
+            if fused_seq && !scanned {
                 let ssm_captures: Vec<&BufferRef> = captures
                     .map(|c| {
                         let used = if journal { 2 } else { capture_rows };

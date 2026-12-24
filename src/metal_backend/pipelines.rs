@@ -140,8 +140,8 @@ fn read_runtime_kernel(root: &Path, names: &[&str]) -> Result<String> {
 /// its pipelines. `None` if MetalPerformancePrimitives is absent (macOS < 26)
 /// or if the source does not compile → f32 fallback, reported once on stderr:
 /// otherwise one faulty kernel would silently disable all NA GEMMs.
-fn compile_na_library(device: &Device, source: &str) -> Option<Library> {
-    if crate::runtime_flags::qwen4_prefill_moe_seg() {
+fn compile_na_library(device: &Device, source: &str, flash_next: bool) -> Option<Library> {
+    if flash_next && crate::runtime_flags::qwen4_prefill_moe_seg() {
         // NOTE: Keep the runtime NA override and prelude. If the optional
         // extension fails, retry the unmodified library for grouped MoE.
         let extended = moe_seg::source(source);
@@ -180,30 +180,33 @@ fn warn_na_once(message: &str) {
 /// Keep the profile's existing kernels available even if the optional library fails.
 fn optional_shared_u8<T>(
     profile: crate::KernelProfile,
+    flash_next: bool,
     fused_gate_up: bool,
     compile: impl FnOnce() -> Result<T>,
 ) -> Option<T> {
-    if !flags::moe_shared_u8_enabled() {
+    if !flags::moe_shared_u8_enabled(flash_next) {
         return None;
     }
     if !fused_gate_up {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             stderrln!(
-                "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8=1 ignored because \
+                "saragossa: shared u8 fusion disabled because \
                  SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0"
             );
         });
         return None;
     }
     if !profile.separate_shared_u8_qmv() {
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            stderrln!(
-                "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8 ignored because the kernel profile \
-                 overrides the separate u8 shared projections"
-            );
-        });
+        if flags::moe_shared_u8_override() == Some(true) {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                stderrln!(
+                    "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8 ignored because the kernel profile \
+                     overrides the separate u8 shared projections"
+                );
+            });
+        }
         return None;
     }
     compile()
@@ -447,6 +450,15 @@ impl MetalExecutor {
     /// Returns an error if a removed flag is enabled or if the device or the
     /// Metal pipelines are unavailable.
     pub fn new_with_kernel_profile(kernel_profile: crate::KernelProfile) -> Result<Self> {
+        Self::new_for_model(kernel_profile, false)
+    }
+
+    /// Keep Flash-Next pipeline defaults local to its resident executor.
+    pub(crate) fn new_for_flash_next() -> Result<Self> {
+        Self::new_for_model(crate::KernelProfile::for_legacy_executor(), true)
+    }
+
+    fn new_for_model(kernel_profile: crate::KernelProfile, flash_next: bool) -> Result<Self> {
         super::flags::validate_linear_chunked_flag()?;
         let device = Device::system_default()
             .ok_or_else(|| InferError::Metal("no Metal device available".to_string()))?;
@@ -466,6 +478,7 @@ impl MetalExecutor {
         let qwen4_dec_combine_f32 = pipeline(&library, &device, "qwen4_dec_combine_f32")?;
         let shared_u8 = optional_shared_u8(
             kernel_profile,
+            flash_next,
             flags::fused_shared_gate_up_enabled(),
             || moe_shared::shared_u8::pipelines(&device),
         );
@@ -986,7 +999,7 @@ impl MetalExecutor {
             sources.na_gemm.as_ref()
         );
         let na_source = na_source.as_str();
-        let na_library = compile_na_library(&device, na_source);
+        let na_library = compile_na_library(&device, na_source, flash_next);
         let compile_na = |name: &str| na_pipeline(&device, na_library.as_ref(), name);
         let na_gemm_bf16 = compile_na("gemm_nax");
         let na_gemm_bf16_nt = compile_na("gemm_nax_bf16_nt");
@@ -1349,16 +1362,16 @@ mod compile_options_tests {
             Err::<(), _>(crate::InferError::Metal("shared u8 test failure".into()))
         };
         with_moe_shared_u8(false, || {
-            assert!(optional_shared_u8(standard, true, &mut fail).is_none());
+            assert!(optional_shared_u8(standard, true, true, &mut fail).is_none());
         });
         with_moe_shared_u8(true, || {
-            for _ in 0..2 {
-                assert!(optional_shared_u8(standard, false, &mut fail).is_none());
+            for flash_next in [false, true] {
+                assert!(optional_shared_u8(standard, flash_next, false, &mut fail).is_none());
+                assert!(optional_shared_u8(alternate, flash_next, true, &mut fail).is_none());
             }
-            assert!(optional_shared_u8(alternate, true, &mut fail).is_none());
-            assert!(optional_shared_u8(alternate, true, &mut fail).is_none());
-            assert!(optional_shared_u8(standard, true, &mut fail).is_none());
-            assert_eq!(optional_shared_u8(standard, true, || Ok(42)), Some(42));
+            assert!(optional_shared_u8(standard, true, true, &mut fail).is_none());
+            let compiled = optional_shared_u8(standard, false, true, || Ok(42));
+            assert_eq!(compiled, Some(42));
         });
         assert_eq!(attempts, 1);
     }

@@ -1,10 +1,52 @@
-//! Optional Flash-Next prefill kernels. Keep their compiler cost and errors
-//! local to the requested experiment, including on machines without NAX.
+//! Flash-Next prefill kernels. Compile only on the first eligible dispatch.
 
 use super::*;
 use std::sync::Once;
 
-pub(super) type LazyPipeline = OnceLock<std::result::Result<ComputePipelineState, String>>;
+pub(super) type LazyPipeline<T = ComputePipelineState> = OnceLock<std::result::Result<T, String>>;
+
+fn cached_pipeline<T>(slot: &LazyPipeline<T>, build: impl FnOnce() -> Result<T>) -> Result<&T> {
+    slot.get_or_init(|| {
+        build().map_err(|error| match error {
+            InferError::Metal(message) => message,
+            other => other.to_string(),
+        })
+    })
+    .as_ref()
+    .map_err(|error| InferError::Metal(error.clone()))
+}
+
+fn bf16_warning_target(
+    scan: bool,
+    prework: bool,
+    scan_override: Option<bool>,
+) -> Option<&'static str> {
+    // Prework is opt-in, while FAST can enable the scan implicitly.
+    match (scan && scan_override == Some(true), prework) {
+        (true, true) => Some("DN_PIPELINED and DN_PREWORK"),
+        (true, false) => Some("DN_PIPELINED"),
+        (false, true) => Some("DN_PREWORK"),
+        (false, false) => None,
+    }
+}
+
+#[test]
+fn bf16_warning_names_only_explicit_requests() {
+    assert_eq!(bf16_warning_target(true, false, None), None);
+    assert_eq!(bf16_warning_target(true, true, None), Some("DN_PREWORK"));
+    assert_eq!(
+        bf16_warning_target(false, true, Some(false)),
+        Some("DN_PREWORK")
+    );
+    assert_eq!(
+        bf16_warning_target(true, false, Some(true)),
+        Some("DN_PIPELINED")
+    );
+    assert_eq!(
+        bf16_warning_target(true, true, Some(true)),
+        Some("DN_PIPELINED and DN_PREWORK")
+    );
+}
 
 pub(super) fn select(
     [scan, prework]: [bool; 2],
@@ -35,19 +77,26 @@ pub(super) fn select(
     static BF16: Once = Once::new();
     static SEQ: Once = Once::new();
     static LAYOUT: Once = Once::new();
-    if !crate::runtime_flags::qwen4_prefill_fast() || !eligibility::fast_prefill_matmuls_active() {
+    if !crate::runtime_flags::qwen4_prefill_fast() {
         FAST.call_once(|| {
             stderrln!("saragossa: DeltaNet prefill options ignored because FAST is off");
         });
         return [false; 2];
     }
-    if bf16_state {
-        BF16.call_once(|| {
-            stderrln!("saragossa: DeltaNet prefill options ignored with bf16 SSM state");
-        });
+    // Other models also call the batched linear-attention dispatcher.
+    if !eligibility::fast_prefill_matmuls_active() {
         return [false; 2];
     }
-    if scan && !fused_seq {
+    if bf16_state {
+        let scan_override = crate::runtime_flags::qwen4_dn_pipelined_override();
+        if let Some(target) = bf16_warning_target(scan, prework, scan_override) {
+            BF16.call_once(|| {
+                stderrln!("saragossa: {target} ignored with bf16 SSM state");
+            });
+        }
+        return [false; 2];
+    }
+    if scan && !fused_seq && crate::runtime_flags::qwen4_dn_pipelined_override() == Some(true) {
         SEQ.call_once(|| {
             stderrln!(
                 "saragossa: DN_PIPELINED ignored because SARAGOSSA_RUST_LINEAR_ROWS_SEQ_DELTA=0"
@@ -63,29 +112,24 @@ pub(super) fn select(
 }
 
 impl MetalExecutor {
-    fn dn_pipeline<'a>(
+    fn compile_dn_pipeline(
         &self,
-        slot: &'a LazyPipeline,
         source: &str,
         name: &str,
         threads: u64,
-    ) -> Result<&'a ComputePipelineState> {
-        slot.get_or_init(|| {
-            let library =
-                compile_library(&self.device, source, true, name).map_err(|e| e.to_string())?;
-            let pso = pipeline(&library, &self.device, name).map_err(|e| e.to_string())?;
-            if pso.thread_execution_width() != 32
-                || pso.max_total_threads_per_threadgroup() < threads
-            {
-                return Err(format!("{name} needs {threads} threads with SIMD width 32"));
-            }
-            Ok(pso)
-        })
-        .as_ref()
-        .map_err(|error| InferError::Metal(error.clone()))
+    ) -> Result<ComputePipelineState> {
+        let library = compile_library(&self.device, source, true, name)?;
+        let pso = pipeline(&library, &self.device, name)?;
+        if pso.thread_execution_width() != 32 || pso.max_total_threads_per_threadgroup() < threads {
+            return Err(InferError::Metal(format!(
+                "{name} needs {threads} threads with SIMD width 32"
+            )));
+        }
+        Ok(pso)
     }
 
-    pub(super) fn encode_dn_pipelined(
+    /// A declined scan leaves the encoder and recurrent state untouched.
+    pub(super) fn try_encode_dn_pipelined(
         &self,
         encoder: &ComputeCommandEncoderRef,
         inputs: [&BufferRef; 5],
@@ -93,7 +137,20 @@ impl MetalExecutor {
         output: &BufferRef,
         rows: usize,
         spec: LinearAttentionStepSpec,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let Some(pipeline) = cached_pipeline(&self.dn_pipelined, || {
+            static WARNED: Once = Once::new();
+            let source = include_str!("dn_pipelined.metal");
+            crate::runtime_flags::build_default_kernel(
+                "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
+                crate::runtime_flags::qwen4_dn_pipelined_override(),
+                &WARNED,
+                || self.compile_dn_pipeline(source, "dn_pipelined", 128),
+            )
+        })?
+        else {
+            return Ok(false);
+        };
         let scan = StatefulScan::new(rows, [spec.num_value_heads, 128, 128], state, output)?;
         let dims = [
             scan.steps,
@@ -101,12 +158,7 @@ impl MetalExecutor {
             checked_u32(spec.num_value_heads, "DeltaNet value heads")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(self.dn_pipeline(
-            &self.dn_pipelined,
-            include_str!("dn_pipelined.metal"),
-            "dn_pipelined",
-            128,
-        )?);
+        encoder.set_compute_pipeline_state(pipeline);
         for (index, input) in inputs.into_iter().enumerate() {
             encoder.set_buffer(index as u64, Some(input), 0);
         }
@@ -119,7 +171,7 @@ impl MetalExecutor {
             MTLSize::new(128, 1, 1),
         );
         post_dispatch_barrier(encoder);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -163,12 +215,9 @@ impl MetalExecutor {
             checked_u32(layout.qkv_stride / 4, "DeltaNet QKV stride")?,
             checked_u32(layout.gate_stride, "DeltaNet gate stride")?,
         ];
-        encoder.set_compute_pipeline_state(self.dn_pipeline(
-            &self.dn_prework,
-            include_str!("dn_prework.metal"),
-            "dn_prework",
-            32,
-        )?);
+        encoder.set_compute_pipeline_state(cached_pipeline(&self.dn_prework, || {
+            self.compile_dn_pipeline(include_str!("dn_prework.metal"), "dn_prework", 32)
+        })?);
         for (i, input) in inputs.into_iter().chain(outputs).enumerate() {
             let offset = match i {
                 1 => layout.beta_offset,
@@ -206,12 +255,9 @@ impl MetalExecutor {
             checked_u32(spec.num_value_heads * 32, "DeltaNet Y stride")?,
             checked_u32(z_stride / 4, "DeltaNet Z stride")?,
         ];
-        encoder.set_compute_pipeline_state(self.dn_pipeline(
-            &self.dn_norm_gate,
-            include_str!("dn_prework.metal"),
-            "dn_norm_gate",
-            32,
-        )?);
+        encoder.set_compute_pipeline_state(cached_pipeline(&self.dn_norm_gate, || {
+            self.compile_dn_pipeline(include_str!("dn_prework.metal"), "dn_norm_gate", 32)
+        })?);
         for (i, buffer) in buffers.into_iter().enumerate() {
             encoder.set_buffer(i as u64, Some(buffer), if i == 1 { z_offset } else { 0 });
         }

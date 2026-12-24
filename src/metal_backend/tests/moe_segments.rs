@@ -473,7 +473,7 @@ fn run_fixtures(
         crate::runtime_flags::qwen4_prefill_moe_seg(),
         "set SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1 with FAST enabled"
     );
-    let ex = MetalExecutor::new()?;
+    let ex = MetalExecutor::new_for_flash_next()?;
     assert!(
         ex.na_library_available_for_test(),
         "segmented MoE requires MPP"

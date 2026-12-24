@@ -397,6 +397,12 @@ fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
         "SARAGOSSA_QWEN4_PREFILL_FAST",
         "SARAGOSSA_QWEN4_PREFILL_COOP",
         "SARAGOSSA_QWEN4_QSA_DENSE_STEEL",
+        "SARAGOSSA_QWEN4_QSA_ONEPASS",
+        "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
+        "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
+        "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
+        "SARAGOSSA_RUST_MOE_SHARED_U8",
+        "SARAGOSSA_QWEN4_HC_BOUNDARY",
         "SARAGOSSA_RUST_DENSE_BF16_GEMM_X1",
         "SARAGOSSA_RUST_DENSE_BF16_LA_BA_GEMM",
         "SARAGOSSA_RUST_VERIFY_ROWS_NAX",
@@ -414,6 +420,7 @@ fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
     // The global override would also enable X1 for Gemma, drafters and
     // bf16 tensors in quantized models, outside the validated prefill scopes.
     assert!(!flags.contains_key("SARAGOSSA_RUST_DENSE_BF16_GEMM_X1"));
+    assert!(!flags.contains_key("SARAGOSSA_RUST_MOE_SHARED_U8"));
     for name in [
         "SARAGOSSA_QWEN4_PREFILL_FAST",
         "SARAGOSSA_QWEN4_PREFILL_COOP",
@@ -430,6 +437,7 @@ fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
     for bad in [
         "[acceleration]\nqwen4_prefill_fast = 1",
         "[acceleration]\nqwen4_prefill_fats = true",
+        "[acceleration]\nqwen4_prefill_moe_seg_variant = \"unknown\"",
         "[acceleration]\nna_exact = \"unknown\"",
         "[acceleration]\nsmall_nax_gemm = \"x2\"",
     ] {

@@ -11,14 +11,10 @@
 //! kernel by default (not bit-exact).
 //! `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it and restores the row
 //! attention of the MTP verify (`encode_attention_decode_rows_chunked`).
-//! By default sparse rows run an indexed twin of the split-K pass 1 that reads
-//! the selected K/V rows in place,
-//! with no gathered copy: same keys in the same order, same block count,
-//! hence the bits of the gathered attention. With exact NA and dense Steel
-//! off, the state after a prefill is bit-identical to the token-by-token
-//! replay (`qwen4_prefill_rows_match_replay`).
-//! `SARAGOSSA_QWEN4_QSA_ONEPASS=1` opts FAST prefill into BF16 tensor
-//! attention on supported GPUs. It shares the f32 cache and top-k selection.
+//! Eligible sparse FAST rows use one-pass BF16 tensor attention by default.
+//! `SARAGOSSA_QWEN4_QSA_ONEPASS=0` restores indexed split-K, also used
+//! outside FAST and on unsupported GPUs. Both read the same f32 cache and
+//! top-k selection. Split-K preserves the order and bits of gathered attention.
 
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
@@ -843,12 +839,14 @@ struct SparseRows<'a> {
 macro_rules! warn_onepass_fallback {
     ($reason:literal $(,)?) => {{
         static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            stderrln!(
-                "warning: SARAGOSSA_QWEN4_QSA_ONEPASS=1 ignored: {}",
-                $reason
-            );
-        });
+        if crate::runtime_flags::qwen4_qsa_onepass_override() == Some(true) {
+            WARNED.call_once(|| {
+                stderrln!(
+                    "warning: SARAGOSSA_QWEN4_QSA_ONEPASS=1 ignored: {}",
+                    $reason
+                );
+            });
+        }
     }};
 }
 

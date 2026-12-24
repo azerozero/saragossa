@@ -5,6 +5,7 @@ use serde::Deserialize;
 use super::{err, ProfileError, Row};
 use crate::runtime_flags::{
     env_flag_value, olala::OlalaFast, parse_olala_quant_bits, qwen4_prefill_fast_value,
+    MoeSegVariant,
 };
 
 /// Reference arithmetic for Qwen4, ordinary LLM prefill/verification and Olala.
@@ -14,6 +15,12 @@ pub(super) const EXACT: &str = "\
 qwen4_prefill_fast = false
 qwen4_prefill_coop = false
 qwen4_qsa_dense_steel = false
+qwen4_qsa_onepass = false
+qwen4_prefill_dn_pipelined = false
+qwen4_prefill_moe_seg = false
+qwen4_qsa_indexed_ar = false
+moe_shared_u8 = false
+qwen4_hc_boundary = false
 na_exact = \"off\"
 opt_profile = \"default\"
 prefill_resident = false
@@ -36,8 +43,8 @@ verify_strict = true
 olala_exact = true
 ";
 
-/// Paths judged using KL rather than bit identity. Qwen4 FAST is already the
-/// default (card 46, criterion v4); the other keys stay opt-in.
+/// Qwen4 FAST already includes one-pass QSA, pipelined DeltaNet and BM32.
+/// Leave shared u8 automatic so other model families keep their own defaults.
 /// See docs/perf/flashnext-row-prefill-na-exact.md and perf/prefill-bf16.md.
 /// Leave X1 unforced so it stays within dense Qwen resident and Qwen4 FAST prefill.
 pub(super) const FAST: &str = "\
@@ -53,12 +60,26 @@ dense_bf16_la_ba_gemm = true
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AccelerationSection {
-    /// Non-exact Qwen4 prefill projections and grouped experts.
+    /// Non-exact Qwen4 prefill projections and cooperative experts.
     pub qwen4_prefill_fast: Option<bool>,
-    /// Grouped bf16 routed experts, independent of the FAST umbrella.
+    /// Cooperative bf16 routed experts, independently overridable.
     pub qwen4_prefill_coop: Option<bool>,
     /// Dense QSA Steel attention, with a different f32 summation order.
     pub qwen4_qsa_dense_steel: Option<bool>,
+    /// One-pass bf16 attention on sparse FAST prefill rows.
+    pub qwen4_qsa_onepass: Option<bool>,
+    /// Pipelined DeltaNet scan during FAST prefill without captures.
+    pub qwen4_prefill_dn_pipelined: Option<bool>,
+    /// Compact expert routing for eligible cooperative FAST chunks.
+    pub qwen4_prefill_moe_seg: Option<bool>,
+    /// Compact routing schedule: `bm32` (default), `base`, `single` or `staged`.
+    pub qwen4_prefill_moe_seg_variant: Option<String>,
+    /// Read selected K/V rows in place on sparse AR steps.
+    pub qwen4_qsa_indexed_ar: Option<bool>,
+    /// Fuse eligible u8 shared experts across all executors when explicitly set.
+    pub moe_shared_u8: Option<bool>,
+    /// Two-dispatch hyper-connection boundaries for resident single-token steps.
+    pub qwen4_hc_boundary: Option<bool>,
     /// Exact-weight NA GEMM: `off`, `0`, `a`, `b`, `c` or `1` (= `b`).
     /// Exact weights do not imply bit-identical accumulation.
     pub na_exact: Option<String>,
@@ -105,6 +126,16 @@ pub struct AccelerationSection {
 
 impl AccelerationSection {
     pub(super) fn validate(&self) -> Result<(), ProfileError> {
+        if self
+            .qwen4_prefill_moe_seg_variant
+            .as_deref()
+            .is_some_and(|v| MoeSegVariant::parse(v).is_none())
+        {
+            return Err(err(
+                "acceleration.qwen4_prefill_moe_seg_variant",
+                "expected base, single, bm32 or staged",
+            ));
+        }
         if self
             .opt_profile
             .as_deref()
@@ -161,6 +192,42 @@ impl AccelerationSection {
                 "SARAGOSSA_QWEN4_QSA_DENSE_STEEL",
                 "true",
                 self.qwen4_qsa_dense_steel,
+            ),
+            (
+                "acceleration.qwen4_qsa_onepass",
+                "SARAGOSSA_QWEN4_QSA_ONEPASS",
+                "same as acceleration.qwen4_prefill_fast",
+                self.qwen4_qsa_onepass,
+            ),
+            (
+                "acceleration.qwen4_prefill_dn_pipelined",
+                "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
+                "same as acceleration.qwen4_prefill_fast",
+                self.qwen4_prefill_dn_pipelined,
+            ),
+            (
+                "acceleration.qwen4_prefill_moe_seg",
+                "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
+                "same as acceleration.qwen4_prefill_fast",
+                self.qwen4_prefill_moe_seg,
+            ),
+            (
+                "acceleration.qwen4_qsa_indexed_ar",
+                "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
+                "true",
+                self.qwen4_qsa_indexed_ar,
+            ),
+            (
+                "acceleration.moe_shared_u8",
+                "SARAGOSSA_RUST_MOE_SHARED_U8",
+                "true for Flash-Next, false elsewhere",
+                self.moe_shared_u8,
+            ),
+            (
+                "acceleration.qwen4_hc_boundary",
+                "SARAGOSSA_QWEN4_HC_BOUNDARY",
+                "true",
+                self.qwen4_hc_boundary,
             ),
             (
                 "acceleration.prefill_resident",
@@ -275,6 +342,12 @@ impl AccelerationSection {
             })
             .collect();
         rows.extend([
+            Row {
+                key: "acceleration.qwen4_prefill_moe_seg_variant",
+                env: Some("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT"),
+                default: MoeSegVariant::default().as_str(),
+                value: self.qwen4_prefill_moe_seg_variant.clone(),
+            },
             // Environment-only list. Never install a diagnostic as an override.
             Row {
                 key: "acceleration.olala_fast",

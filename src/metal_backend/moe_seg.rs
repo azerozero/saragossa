@@ -219,7 +219,7 @@ fn eligible(fast: bool, has_residual: bool, skip_gemm: bool) -> bool {
 impl MetalExecutor {
     pub(crate) fn note_moe_seg_declined(rows: usize, reason: impl std::fmt::Display) {
         static WARNED: std::sync::Once = std::sync::Once::new();
-        if rows >= 1024 && crate::runtime_flags::qwen4_moe_seg_requested() {
+        if rows >= 1024 && crate::runtime_flags::qwen4_moe_seg_override() == Some(true) {
             WARNED.call_once(|| {
                 stderrln!("saragossa: Qwen4 MoE segments declined for {rows} rows, {reason}");
             });

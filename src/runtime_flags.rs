@@ -67,12 +67,17 @@ pub(crate) fn qwen4_dec_router_wide() -> bool {
 /// earlier combine/norm and down/injection switch.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_boundary() -> bool {
+    qwen4_hc_boundary_override().unwrap_or(true)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_boundary_override() -> Option<bool> {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_HC_BOUNDARY_TEST_OVERRIDE.with(Cell::get) {
-        return enabled;
+        return Some(enabled);
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_HC_BOUNDARY", false))
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_HC_BOUNDARY", &ENABLED)
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -184,7 +189,7 @@ pub(crate) fn qwen4_prefill_profile() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_PROFILE", false))
 }
 
-/// Non-exact projections and grouped routed experts in Flash-Next row prefill.
+/// Non-exact projections and cooperative experts in Flash-Next row prefill.
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_fast() -> bool {
     #[cfg(all(test, gpu_metal))]
@@ -222,20 +227,85 @@ pub(crate) fn with_dn_baseline<R>(baseline: bool, run: impl FnOnce() -> R) -> R 
     with_test_override(&DN_BASELINE, baseline, run)
 }
 
-// NOTE: Keep the requests visible to the dispatcher even when FAST is off.
+// Cache the override, not the current FAST scope. An explicit request stays
+// visible to the dispatcher even when FAST is off.
+#[cfg(gpu_metal)]
+fn cached_flag(name: &str, cached: &OnceLock<Option<bool>>) -> Option<bool> {
+    *cached.get_or_init(|| env_var(name).as_deref().and_then(env_flag_value))
+}
+
+/// Only an implicit default may decline a failed build. Keep dispatch and
+/// buffer validation outside this decision so their errors always propagate.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn build_default_kernel<T>(
+    switch: &str,
+    setting: Option<bool>,
+    warned: &std::sync::Once,
+    build: impl FnOnce() -> crate::Result<T>,
+) -> crate::Result<Option<T>> {
+    if setting == Some(false) {
+        return Ok(None);
+    }
+    match build() {
+        Err(crate::InferError::Metal(error)) if setting.is_none() => {
+            warned.call_once(|| {
+                stderrln!("saragossa: {error}. Falling back to {switch}=0");
+            });
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
+#[test]
+fn default_kernel_build_policy() -> crate::Result<()> {
+    let switch = "SARAGOSSA_QWEN4_HC_BOUNDARY";
+    let warned = std::sync::Once::new();
+    for setting in [None, Some(true)] {
+        let pipeline = build_default_kernel(switch, setting, &warned, || Ok(42))?;
+        assert_eq!(pipeline, Some(42));
+    }
+    let invalid = build_default_kernel(switch, None, &warned, || {
+        Err::<(), _>(crate::InferError::Config("invalid setting".into()))
+    });
+    assert!(matches!(invalid, Err(crate::InferError::Config(_))));
+
+    let mut attempts = 0;
+    let mut unavailable = |setting| {
+        build_default_kernel(switch, setting, &warned, || {
+            attempts += 1;
+            Err::<(), _>(crate::InferError::Metal("unsupported pipeline".into()))
+        })
+    };
+    assert!(unavailable(Some(false))?.is_none());
+    assert!(matches!(
+        unavailable(Some(true)),
+        Err(crate::InferError::Metal(message)) if message == "unsupported pipeline"
+    ));
+    assert!(!warned.is_completed());
+    assert!(unavailable(None)?.is_none());
+    assert!(warned.is_completed());
+    assert_eq!(attempts, 2);
+    Ok(())
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_pipelined_override() -> Option<bool> {
+    static SCAN: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", &SCAN)
+}
+
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
     #[cfg(all(test, feature = "devtools"))]
     if DN_BASELINE.with(Cell::get) == Some(true) {
         return [false; 2];
     }
-    static REQUESTED: OnceLock<[bool; 2]> = OnceLock::new();
-    *REQUESTED.get_or_init(|| {
-        [
-            env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", false),
-            env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", false),
-        ]
-    })
+    static PREWORK: OnceLock<bool> = OnceLock::new();
+    [
+        qwen4_dn_pipelined_override().unwrap_or_else(qwen4_prefill_fast),
+        *PREWORK.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", false)),
+    ]
 }
 
 /// Compact single-expert tiles for Qwen4 FAST prefill only.
@@ -247,36 +317,78 @@ pub(crate) fn qwen4_prefill_moe_seg() -> bool {
 /// Keep an explicit request visible even when the FAST policy declines it.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_moe_seg_requested() -> bool {
+    qwen4_moe_seg_override().unwrap_or_else(qwen4_prefill_fast)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_seg_override() -> Option<bool> {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_MOE_SEG_TEST_OVERRIDE.with(Cell::get) {
-        return enabled;
+        return Some(enabled);
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_MOE_SEG", false))
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_PREFILL_MOE_SEG", &ENABLED)
 }
 
 /// One schedule per executor. The parent switch still controls eligibility.
-#[cfg(gpu_metal)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MoeSegVariant {
-    #[default]
     Base,
     Single,
+    #[default]
     Bm32,
     Staged,
+}
+
+impl MoeSegVariant {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "base" => Some(Self::Base),
+            "single" => Some(Self::Single),
+            "bm32" => Some(Self::Bm32),
+            "staged" => Some(Self::Staged),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Single => "single",
+            Self::Bm32 => "bm32",
+            Self::Staged => "staged",
+        }
+    }
+}
+
+fn qwen4_moe_seg_variant_value(value: Option<&str>) -> MoeSegVariant {
+    match value {
+        None => MoeSegVariant::default(),
+        // Keep the original fallback for explicit, unrecognized schedules.
+        Some(value) => MoeSegVariant::parse(value).unwrap_or(MoeSegVariant::Base),
+    }
 }
 
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_moe_seg_variant() -> MoeSegVariant {
     static VARIANT: OnceLock<MoeSegVariant> = OnceLock::new();
-    *VARIANT.get_or_init(
-        || match env_var("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT").as_deref() {
-            Some("single") => MoeSegVariant::Single,
-            Some("bm32") => MoeSegVariant::Bm32,
-            Some("staged") => MoeSegVariant::Staged,
-            _ => MoeSegVariant::Base,
-        },
-    )
+    *VARIANT.get_or_init(|| {
+        qwen4_moe_seg_variant_value(env_var("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT").as_deref())
+    })
+}
+
+#[test]
+fn qwen4_moe_seg_defaults_to_bm32_and_keeps_explicit_schedules() {
+    for (value, expected) in [
+        (None, MoeSegVariant::Bm32),
+        (Some("bm32"), MoeSegVariant::Bm32),
+        (Some("base"), MoeSegVariant::Base),
+        (Some("single"), MoeSegVariant::Single),
+        (Some("staged"), MoeSegVariant::Staged),
+        (Some("invalid"), MoeSegVariant::Base),
+    ] {
+        assert_eq!(qwen4_moe_seg_variant_value(value), expected);
+    }
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -332,15 +444,17 @@ pub(crate) fn qwen4_qsa_indexed_ar() -> bool {
 
 #[cfg(any(test, gpu_metal))]
 fn qwen4_qsa_indexed_ar_value(value: Option<&str>) -> bool {
-    value.and_then(env_flag_value).unwrap_or(false)
+    value.and_then(env_flag_value).unwrap_or(true)
 }
 
 #[test]
-fn qwen4_qsa_indexed_ar_requires_opt_in() {
-    for value in [None, Some(""), Some("0"), Some("off"), Some("invalid")] {
+fn qwen4_qsa_indexed_ar_defaults_on() {
+    for value in [None, Some(""), Some("invalid"), Some("1")] {
+        assert!(qwen4_qsa_indexed_ar_value(value));
+    }
+    for value in [Some("0"), Some("false"), Some("off")] {
         assert!(!qwen4_qsa_indexed_ar_value(value));
     }
-    assert!(qwen4_qsa_indexed_ar_value(Some("1")));
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -364,7 +478,7 @@ pub(crate) fn with_qwen4_qsa_batch<R>(enabled: bool, run: impl FnOnce() -> R) ->
     with_test_override(&QWEN4_QSA_BATCH_TEST_OVERRIDE, enabled, run)
 }
 
-/// Opt in to BF16 tensor attention for sparse FAST prefill only.
+/// Use BF16 tensor attention for eligible sparse FAST prefill by default.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_qsa_onepass_enabled() -> bool {
     qwen4_prefill_fast() && qwen4_qsa_onepass_requested()
@@ -372,12 +486,17 @@ pub(crate) fn qwen4_qsa_onepass_enabled() -> bool {
 
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_qsa_onepass_requested() -> bool {
+    qwen4_qsa_onepass_override().unwrap_or_else(qwen4_prefill_fast)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_onepass_override() -> Option<bool> {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_QSA_ONEPASS_TEST_OVERRIDE.with(Cell::get) {
-        return enabled;
+        return Some(enabled);
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_ONEPASS", false))
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_QSA_ONEPASS", &ENABLED)
 }
 
 #[cfg(all(test, gpu_metal))]
