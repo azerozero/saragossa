@@ -29,7 +29,7 @@ fn weight(mode: MicroMode, n: usize, k: usize) -> Result<MicroQuantizedTensor> {
 }
 
 #[test]
-#[ignore = "micro-scale oracle: needs Metal, run under the GPU lock"]
+#[ignore = "synthetic micro dequant and matmul require the NA library"]
 fn micro_dequant_and_matmul_bit_exact() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for mode in [MicroMode::Mxfp4, MicroMode::Nvfp4, MicroMode::Mxfp8] {
@@ -135,7 +135,7 @@ fn micro_dequant_and_matmul_bit_exact() -> Result<()> {
 /// to the separate prefill path: gate, up, `swiglu_f32`, bf16 conversion, down.
 /// Non-dyadic inputs and batches 16/65/130: M edges, exp and rounding exercised.
 #[test]
-#[ignore = "micro MLP oracle: needs Metal, run under the GPU lock"]
+#[ignore = "synthetic fused micro MLP requires NA GEMM"]
 fn micro_fused_mlp_bit_exact_vs_unfused() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let (hidden, inter) = (256_usize, 192_usize);
@@ -192,7 +192,7 @@ fn micro_fused_mlp_bit_exact_vs_unfused() -> Result<()> {
 }
 
 #[test]
-#[ignore = "scale oracle: needs Metal, run under the GPU lock"]
+#[ignore = "synthetic micro dequant requires the NA library"]
 fn micro_all_scale_bytes_bit_exact() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for mode in [MicroMode::Mxfp4, MicroMode::Nvfp4, MicroMode::Mxfp8] {
@@ -333,7 +333,7 @@ fn same_bits(a: &[f32], b: &[f32]) -> Option<usize> {
 /// Fused micro MLP, compiled in fast-math, against the separate path on the
 /// 256 scale bytes of gate and up (subnormals, overflows, NaN).
 #[test]
-#[ignore = "micro MLP oracle: needs Metal, run under the GPU lock"]
+#[ignore = "synthetic fused micro MLP requires NA GEMM"]
 fn micro_fused_mlp_all_scale_bytes_bit_exact() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let (hidden, inter, m) = (256_usize, 128_usize, 16_usize);
@@ -388,7 +388,7 @@ fn micro_fused_mlp_all_scale_bytes_bit_exact() -> Result<()> {
 /// Four-row micro QMV bit-equal to the one-row QMV: batches 1 and 3,
 /// N not a multiple of 16, all scale bytes.
 #[test]
-#[ignore = "micro QMV oracle: needs Metal, run under the GPU lock"]
+#[ignore = "synthetic micro QMV requires the NA library"]
 fn micro_qmv_rows4_bit_exact_vs_rows1() -> Result<()> {
     let metal = MetalExecutor::new()?;
     for mode in [MicroMode::Mxfp4, MicroMode::Nvfp4, MicroMode::Mxfp8] {

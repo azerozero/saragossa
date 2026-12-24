@@ -114,7 +114,7 @@ fn pass1(
 }
 
 #[test]
-#[ignore = "G0 GPU oracle; run only under the orchestrator's gpulock"]
+#[ignore = "synthetic staged Metal attention on a 32K cache"]
 fn qwen4_qsa_stage_pass1_g0_bitwise() -> Result<()> {
     // Fail explicitly when Metal is unavailable; an unrun oracle is not a pass.
     let executor = MetalExecutor::new()?;

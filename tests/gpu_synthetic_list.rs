@@ -109,6 +109,30 @@ const EXEMPT: &[(&str, &str)] = &[
     // The hosted runner's paravirtual GPU exposes no timestamp counter set.
     ("qwen4_step_counter_failure_requires_reset", "counters"),
     ("qwen4_prefill_counter_failure_requires_reset", "counters"),
+    // Even micro QMV and dequant compile na_gemm.metal with the micro source.
+    ("micro_dequant_and_matmul_bit_exact", "na"),
+    ("micro_fused_mlp_bit_exact_vs_unfused", "na"),
+    ("micro_all_scale_bytes_bit_exact", "na"),
+    ("micro_fused_mlp_all_scale_bytes_bit_exact", "na"),
+    ("micro_qmv_rows4_bit_exact_vs_rows1", "na"),
+    // The u8 and HC cases need tiled pipelines. Attention needs a working
+    // NAX reader, including the control for testing its kill switches.
+    ("qwen4_u8_g0_cpu_shapes", "na"),
+    ("qwen4_u8_g0_split_k_bound", "na"),
+    ("qwen4_u8_g0_loader_matches_t", "na"),
+    ("qwen4_u8_g0_unroll_matches_vec", "na"),
+    ("qwen4_u8_g0_flags_and_scratch", "na"),
+    ("hc_bf16_mirror_g0", "na"),
+    ("hc_down_flags_g0", "na"),
+    ("causal_attention_generic_nax_long_oracle", "na"),
+    ("causal_attention_generic_kill_switch", "na"),
+    (
+        "resident_prefill_chunk_split_under_share_is_bit_exact",
+        "na",
+    ),
+    ("shared_bf16_prefix_survives_rejected_pipeline", "na"),
+    ("verify_rows_nax_matches_cpu_oracle", "na"),
+    ("full_attn_rows_tree_nax_matches_cpu", "na"),
     ("dense_bf16_prefill_gemm_matches_f32", "na"),
     ("decision_dense_bf16_gemm_rounds_activation_once", "na"),
     ("dense_bf16_prefill_kill_switch_selects_qmv", "na"),

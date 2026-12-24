@@ -325,7 +325,7 @@ fn causal_attention_generic_nax_matches_naive_cpu() -> Result<()> {
 /// Explicit long matrix, with no benchmark repetitions. Fails if the GPU
 /// or the NAX is missing: a requested validation must not pass by skipping.
 #[test]
-#[ignore = "long GPU oracle, run under the GPU lock"]
+#[ignore = "synthetic long attention requires NAX d128 and d256"]
 fn causal_attention_generic_nax_long_oracle() -> Result<()> {
     let executor = MetalExecutor::new()?;
     for d in [128, 256] {
@@ -464,7 +464,7 @@ fn causal_attention_generic_nax_ab() -> Result<()> {
 
 /// To run in two distinct processes: NAX=0 then STEEL_D256=0.
 #[test]
-#[ignore = "explicit validation of the kill-switches"]
+#[ignore = "synthetic attention requires NAX hardware and separate kill-switch runs"]
 fn causal_attention_generic_kill_switch() -> Result<()> {
     assert!(
         !crate::runtime_flags::prefill_attn_nax_enabled()

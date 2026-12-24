@@ -66,7 +66,7 @@ mod thermal_tests {
     use super::*;
 
     #[test]
-    #[ignore = "needs a Metal device and the GPU lock"]
+    #[ignore = "synthetic Metal blit under rejection and unwind"]
     fn inflight_drop_drains_under_rejection_and_unwind() -> Result<()> {
         let device = metal::Device::system_default()
             .ok_or_else(|| InferError::Metal("Metal device missing".into()))?;

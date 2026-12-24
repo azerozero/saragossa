@@ -264,7 +264,7 @@ fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
 /// The MTP indexer needs only the key at the end of its fused projection.
 /// Start with nonzero offsets so replacing an existing view is detectable.
 #[test]
-#[ignore = "Metal device required; no model"]
+#[ignore = "synthetic Metal QMV with weight offsets"]
 fn affine_qmv_suffix_matches_full_projection_bitwise() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let _reset = OffsetKernelGuard;
