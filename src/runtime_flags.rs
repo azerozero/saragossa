@@ -81,6 +81,31 @@ pub(crate) fn with_dev_layer_limit<R>(value: &'static str, run: impl FnOnce() ->
     with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, value, run)
 }
 
+#[cfg(all(feature = "devtools", feature = "serve"))]
+#[test]
+fn serve_disables_dev_layer_limit() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    // The server switch is process-wide and permanent, including on reload.
+    const CHILD: &str = "SARAGOSSA_TEST_SERVE_FULL_DEPTH";
+    if std::env::var_os(CHILD).is_some() {
+        let read = |value| with_dev_layer_limit(value, || dev_layer_limit(4));
+        assert_eq!(read("2")?, Some(2));
+        disable_dev_layer_limit();
+        assert_eq!(read("2")?, None);
+        assert_eq!(read("invalid")?, None);
+        return Ok(());
+    }
+
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "runtime_flags::serve_disables_dev_layer_limit"])
+        .env(CHILD, "1")
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    Ok(())
+}
+
 #[cfg(feature = "devtools")]
 #[test]
 fn dev_layer_limit_requires_a_strict_nonempty_prefix() -> crate::Result<()> {
