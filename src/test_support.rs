@@ -271,3 +271,26 @@ mod tests {
 
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod abba;
+
+mod fast_math;
+
+/// Read even the modules excluded by the current target or feature set.
+fn rust_sources(dir: &str, visit: &mut impl FnMut(&str, &str)) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for entry in std::fs::read_dir(root.join(dir)).expect("invariant: source directory") {
+        let path = entry.expect("invariant: readable entry").path();
+        let relative = path
+            .strip_prefix(root)
+            .expect("invariant: project source")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if path.is_dir() {
+            rust_sources(&relative, visit);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            visit(
+                &relative,
+                &std::fs::read_to_string(path).expect("invariant: Rust source"),
+            );
+        }
+    }
+}
