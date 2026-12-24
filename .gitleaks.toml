@@ -62,3 +62,10 @@ condition = "AND"
 paths = ['''^tests/data/qwen4_tokenizer_goldens\.json$''']
 regexTarget = "line"
 regexes = ['''^\s*"(tiktoken\.model|tokenizer_config\.json|tokenization_qwen4\.py|encoding_qwen4\.py)": "[0-9a-f]{64}",?\s*$''']
+
+[[allowlists]]
+description = "TOML configuration key names in the runtime profile, not secrets"
+condition = "AND"
+paths = ['''^src/runtime_flags/profile(\.rs|/[^/]+\.rs)$''']
+regexTarget = "match"
+regexes = ['''key(:| ==) "acceleration\.[a-z0-9_]+"''']
