@@ -112,7 +112,7 @@ struct DecoderLoadContext<'a> {
     metal: Option<&'a crate::MetalExecutor>,
     /// LoRA adapter to merge into the targeted weights, see [`lora`].
     lora: Option<&'a LoraAdapter>,
-    marker: std::marker::PhantomData<&'a ()>,
+    guard: Option<&'a MemoryGuard>,
 }
 
 impl DecoderLoadContext<'_> {
@@ -121,7 +121,7 @@ impl DecoderLoadContext<'_> {
             #[cfg(gpu_metal)]
             metal: None,
             lora: None,
-            marker: std::marker::PhantomData,
+            guard: None,
         }
     }
 
@@ -130,12 +130,19 @@ impl DecoderLoadContext<'_> {
         DecoderLoadContext {
             metal: Some(executor),
             lora: None,
-            marker: std::marker::PhantomData,
+            guard: None,
         }
     }
 }
 
 impl<'a> DecoderLoadContext<'a> {
+    fn with_guard(self, guard: &'a MemoryGuard) -> Self {
+        Self {
+            guard: Some(guard),
+            ..self
+        }
+    }
+
     fn with_lora(self, lora: &'a LoraAdapter) -> Self {
         Self {
             lora: Some(lora),
@@ -285,10 +292,12 @@ pub fn load_causal_decoder_for_metal_with_memory_guard(
     executor: &crate::MetalExecutor,
     guard: &MemoryGuard,
 ) -> Result<CausalDecoder> {
-    let _reservation = guard
-        .reserve_allocation(estimate_paths_bytes(&assets.shards))
-        .map_err(InferError::MemoryGuard)?;
-    Ok(load_causal_decoder_for_metal(assets, executor)?.with_memory_guard(guard.clone()))
+    load_from_shards_with_context(
+        &assets.config,
+        &assets.shards,
+        &assets.catalog,
+        &DecoderLoadContext::metal(executor).with_guard(guard),
+    )
 }
 
 /// Backward-compatible alias of [`load_causal_decoder`] (old Qwen-specific name).
@@ -402,6 +411,18 @@ fn load_from_shards_with_context(
     catalog: &WeightCatalog,
     context: &DecoderLoadContext<'_>,
 ) -> Result<CausalDecoder> {
+    #[cfg(feature = "devtools")]
+    let limit = crate::runtime_flags::dev_layer_limit(config.num_hidden_layers)?;
+    #[cfg(not(feature = "devtools"))]
+    let limit: Option<usize> = None;
+    // Keep full-depth admission ahead of all header reads. A limited load
+    // needs the native headers to count retained layers and shared tensors.
+    let _full_reservation = context
+        .guard
+        .filter(|_| limit.is_none())
+        .map(|guard| guard.reserve_allocation(estimate_paths_bytes(shards)))
+        .transpose()
+        .map_err(InferError::MemoryGuard)?;
     // NOTE: the adapter enters the identity of the snapshots, since a state of the
     // base does not serve the merged model. Its fingerprint covers the bytes
     // read and merged by `LoraAdapter::load`, never a re-read.
@@ -414,15 +435,54 @@ fn load_from_shards_with_context(
     let prefixes = QwenPrefixes::detect(catalog);
     let headers = read_shard_headers(shards)?;
     #[cfg(feature = "devtools")]
-    let limited = dev_decoder_config(config, &headers, catalog, &prefixes)?;
+    let limited = limit
+        .map(|n| dev_decoder_config(config, &headers, catalog, &prefixes, n))
+        .transpose()?;
     #[cfg(feature = "devtools")]
-    let config = limited.as_ref().unwrap_or(config);
+    let _prefix_reservation = context
+        .guard
+        .zip(limit)
+        .map(|(guard, n)| guard.reserve_allocation(prefix_payload_bytes(&headers, &prefixes, n)))
+        .transpose()
+        .map_err(InferError::MemoryGuard)?;
+    #[cfg(feature = "devtools")]
+    let config = if let Some(prefix) = limited.as_ref() {
+        crate::runtime_flags::report_dev_layer_limit(
+            prefix.num_hidden_layers,
+            config.num_hidden_layers,
+        );
+        prefix
+    } else {
+        config
+    };
     let tensors = load_decoder_tensors_with_context(config, &headers, catalog, &prefixes, context)?;
     validate_decoder_shapes(config, &tensors)?;
     let hf_raw = qwen35_hf_raw(config, &tensors);
-    Ok(CausalDecoder::from_decoder_tensors(tensors, config.into())?
+    let decoder = CausalDecoder::from_decoder_tensors(tensors, config.into())?
         .with_snapshot_sources(sources)
-        .with_trunk_hf_raw_norms(hf_raw))
+        .with_trunk_hf_raw_norms(hf_raw);
+    Ok(match context.guard {
+        Some(guard) => decoder.with_memory_guard(guard.clone()),
+        None => decoder,
+    })
+}
+
+#[cfg(feature = "devtools")]
+fn prefix_payload_bytes(headers: &[ShardHeader], prefixes: &QwenPrefixes, n: usize) -> u64 {
+    // Exclude only the omitted trunk layers, including their quantization
+    // companions. Global tensors and sidecars keep their full byte counts.
+    let layers = prefixes.source_for("layers.");
+    headers
+        .iter()
+        .flat_map(|header| &header.tensors)
+        .filter(|(name, _)| {
+            name.strip_prefix(&layers)
+                .and_then(|tail| tail.split_once('.'))
+                .and_then(|(index, _)| index.parse::<usize>().ok())
+                .is_none_or(|index| index < n)
+        })
+        .map(|(_, entry)| (entry.data_offsets[1] - entry.data_offsets[0]) as u64)
+        .fold(0, u64::saturating_add)
 }
 
 #[cfg(feature = "devtools")]
@@ -431,12 +491,10 @@ fn dev_decoder_config(
     headers: &[ShardHeader],
     catalog: &WeightCatalog,
     prefixes: &QwenPrefixes,
-) -> Result<Option<ModelConfig>> {
-    use crate::runtime_flags::{dev_layer_limit, DEV_LAYER_LIMIT};
+    n: usize,
+) -> Result<ModelConfig> {
+    use crate::runtime_flags::DEV_LAYER_LIMIT;
 
-    let Some(n) = dev_layer_limit(config.num_hidden_layers)? else {
-        return Ok(None);
-    };
     if !config.model_type.starts_with("qwen") && !config.is_gemma() {
         return Err(InferError::Config(format!(
             "{DEV_LAYER_LIMIT} is not supported for model type {}",
@@ -449,11 +507,10 @@ fn dev_decoder_config(
     let specs = decoder_specs(config, prefixes, catalog);
     let metas = decoder_contract_metas(config, &specs, headers, catalog)?;
     validate_decoder_meta_shapes(config, &metas)?;
-    crate::runtime_flags::report_dev_layer_limit(n, config.num_hidden_layers);
     let mut prefix = config.clone();
     prefix.num_hidden_layers = n;
     prefix.layer_types.truncate(n);
-    Ok(Some(prefix))
+    Ok(prefix)
 }
 
 #[cfg(gpu_metal)]
@@ -485,10 +542,12 @@ pub fn load_causal_decoder_from_shards_with_memory_guard(
     catalog: &WeightCatalog,
     guard: &MemoryGuard,
 ) -> Result<CausalDecoder> {
-    let _reservation = guard
-        .reserve_allocation(estimate_paths_bytes(shards))
-        .map_err(InferError::MemoryGuard)?;
-    Ok(load_causal_decoder_from_shards(config, shards, catalog)?.with_memory_guard(guard.clone()))
+    load_from_shards_with_context(
+        config,
+        shards,
+        catalog,
+        &DecoderLoadContext::cpu().with_guard(guard),
+    )
 }
 
 /// Backward-compatible alias of [`load_causal_decoder_from_shards`].

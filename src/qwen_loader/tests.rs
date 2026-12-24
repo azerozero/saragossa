@@ -63,6 +63,54 @@ fn check_layer_limit(
 
 #[cfg(feature = "devtools")]
 #[test]
+fn layer_limit_reserves_only_retained_payloads(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::memory_guard::MemoryLimits;
+    use crate::runtime_flags::with_dev_layer_limit;
+
+    let file = tempfile::NamedTempFile::new()?;
+    write_layered_safetensors(file.path(), 2);
+    let shards = [file.path().to_path_buf()];
+    let catalog = WeightCatalog::from_shards(&shards)?;
+    let config = ModelConfig {
+        num_hidden_layers: 2,
+        ..test_config()
+    };
+    // Both layers share one shard with the embeddings, final norm and head.
+    let bytes = std::fs::read(file.path())?;
+    let retained = safetensors::SafeTensors::deserialize(&bytes)?
+        .iter()
+        .filter(|(name, _)| !name.starts_with("model.layers.1."))
+        .map(|(_, tensor)| tensor.data().len() as u64)
+        .sum::<u64>();
+    let load = |cap| {
+        let guard = MemoryGuard::from_limits(
+            true,
+            MemoryLimits {
+                static_cap: Some(cap),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            std::sync::Arc::new(|| Some(0)),
+        );
+        load_causal_decoder_from_shards_with_memory_guard(&config, &shards, &catalog, &guard)
+    };
+    assert!(matches!(load(retained), Err(InferError::MemoryGuard(error))
+        if error.requested == bytes.len() as u64));
+    with_dev_layer_limit("1", || -> Result<()> {
+        assert!(
+            matches!(load(retained - 1), Err(InferError::MemoryGuard(error))
+            if error.requested == retained)
+        );
+        assert_eq!(load(retained)?.empty_cache().layer_count(), 1);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(feature = "devtools")]
+#[test]
 fn layer_limit_matches_physical_qwen_and_gemma_prefixes(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     use super::gemma4_test_fixtures::{gemma4_moe_config, write_gemma4_moe_safetensors};

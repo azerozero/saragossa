@@ -36,7 +36,7 @@ pub fn disable_dev_layer_limit() {
     SERVE_FULL_DEPTH.store(true, AtomicOrdering::Relaxed);
 }
 
-/// Read once per load. An unset flag is the only way to request the full trunk.
+/// Read once per load. Fixture tests use thread-local overrides only.
 #[cfg(feature = "devtools")]
 pub(crate) fn dev_layer_limit(native: usize) -> crate::Result<Option<usize>> {
     #[cfg(feature = "serve")]
@@ -44,8 +44,12 @@ pub(crate) fn dev_layer_limit(native: usize) -> crate::Result<Option<usize>> {
         return Ok(None);
     }
     #[cfg(test)]
-    if let Some(value) = DEV_LAYER_LIMIT_OVERRIDE.with(Cell::get) {
-        return parse_dev_layer_limit(Some(value.as_ref()), native);
+    match DEV_LAYER_LIMIT_OVERRIDE.with(Cell::get) {
+        None => return Ok(None),
+        Some(TestLayerLimit::Value(value)) => {
+            return parse_dev_layer_limit(Some(value.as_ref()), native);
+        }
+        Some(TestLayerLimit::Environment) => {}
     }
     parse_dev_layer_limit(env_var_os_exact(DEV_LAYER_LIMIT).as_deref(), native)
 }
@@ -81,32 +85,57 @@ fn parse_dev_layer_limit(
 }
 
 #[cfg(all(test, feature = "devtools"))]
+#[derive(Clone, Copy)]
+enum TestLayerLimit {
+    Value(&'static str),
+    Environment,
+}
+
+#[cfg(all(test, feature = "devtools"))]
 thread_local! {
-    static DEV_LAYER_LIMIT_OVERRIDE: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static DEV_LAYER_LIMIT_OVERRIDE: Cell<Option<TestLayerLimit>> = const { Cell::new(None) };
 }
 
 #[cfg(all(test, feature = "devtools"))]
 pub(crate) fn with_dev_layer_limit<R>(value: &'static str, run: impl FnOnce() -> R) -> R {
-    with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, value, run)
+    with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, TestLayerLimit::Value(value), run)
 }
 
-#[cfg(all(feature = "devtools", feature = "serve"))]
+/// Real decoder goldens opt into the same environment as CLI evaluations.
+#[cfg(all(test, feature = "devtools"))]
+pub(crate) fn with_env_dev_layer_limit<R>(run: impl FnOnce() -> R) -> R {
+    with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, TestLayerLimit::Environment, run)
+}
+
+#[cfg(feature = "devtools")]
 #[test]
-fn serve_disables_dev_layer_limit() -> std::result::Result<(), Box<dyn std::error::Error>> {
+fn fixtures_and_serve_ignore_dev_layer_limit() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
     // The server switch is process-wide and permanent, including on reload.
     const CHILD: &str = "SARAGOSSA_TEST_SERVE_FULL_DEPTH";
     if std::env::var_os(CHILD).is_some() {
-        let read = |value| with_dev_layer_limit(value, || dev_layer_limit(4));
-        assert_eq!(read("2")?, Some(2));
-        disable_dev_layer_limit();
-        assert_eq!(read("2")?, None);
-        assert_eq!(read("invalid")?, None);
+        assert_eq!(dev_layer_limit(4)?, None);
+        assert_eq!(with_env_dev_layer_limit(|| dev_layer_limit(4))?, Some(3));
+        assert_eq!(dev_layer_limit(4)?, None);
+        #[cfg(feature = "serve")]
+        {
+            let read = |value| with_dev_layer_limit(value, || dev_layer_limit(4));
+            assert_eq!(read("2")?, Some(2));
+            disable_dev_layer_limit();
+            assert_eq!(read("2")?, None);
+            assert_eq!(read("invalid")?, None);
+            assert_eq!(with_env_dev_layer_limit(|| dev_layer_limit(4))?, None);
+        }
         return Ok(());
     }
 
     let output = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "runtime_flags::serve_disables_dev_layer_limit"])
+        .args([
+            "--exact",
+            "runtime_flags::fixtures_and_serve_ignore_dev_layer_limit",
+        ])
         .env(CHILD, "1")
+        .env(DEV_LAYER_LIMIT, "3")
         .output()?;
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
