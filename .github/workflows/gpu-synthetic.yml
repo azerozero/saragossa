@@ -319,8 +319,6 @@ jobs:
             metal_backend::prefill::tests::mtp_seed_streamed_private_scratch_bit_exact
             metal_backend::prefill::tests::mtp_seed_streamed_4097_bit_exact
             metal_backend::prefill::tests::mtp_seed_streamed_8297_bit_exact
-            metal_backend::prefill::tests::mtp_seed_bf16_streamed_32768_bit_exact
-            metal_backend::prefill::tests::mtp_seed_streamed_32768_bit_exact
           )
 
           SECONDS=0
