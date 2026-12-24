@@ -112,9 +112,14 @@ fn doctor_reports_invalid_prefix_limits_and_continues() -> std::io::Result<()> {
 #[test]
 fn print_tracks_qwen4_fast_default_presets_and_overrides() -> std::io::Result<()> {
     let flag = "SARAGOSSA_QWEN4_PREFILL_FAST";
+    let default = if cfg!(gpu_metal) {
+        "true  # default"
+    } else {
+        "false  # default"
+    };
     for (preset, value, expected) in [
-        (None, None, "true  # default"),
-        (None, Some("invalid"), "true  # default"),
+        (None, None, default),
+        (None, Some("invalid"), default),
         (Some("exact"), None, "false  # preset exact"),
         (Some("fast"), None, "true  # preset fast"),
         (
