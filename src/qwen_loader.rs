@@ -412,12 +412,44 @@ fn load_from_shards_with_context(
     );
     validate_supported_config(config, catalog)?;
     let prefixes = QwenPrefixes::detect(catalog);
-    let tensors = load_decoder_tensors_with_context(config, shards, catalog, &prefixes, context)?;
+    let headers = read_shard_headers(shards)?;
+    #[cfg(feature = "devtools")]
+    let limited = dev_decoder_config(config, &headers, catalog, &prefixes)?;
+    #[cfg(feature = "devtools")]
+    let config = limited.as_ref().unwrap_or(config);
+    let tensors = load_decoder_tensors_with_context(config, &headers, catalog, &prefixes, context)?;
     validate_decoder_shapes(config, &tensors)?;
     let hf_raw = qwen35_hf_raw(config, &tensors);
     Ok(CausalDecoder::from_decoder_tensors(tensors, config.into())?
         .with_snapshot_sources(sources)
         .with_trunk_hf_raw_norms(hf_raw))
+}
+
+#[cfg(feature = "devtools")]
+fn dev_decoder_config(
+    config: &ModelConfig,
+    headers: &[ShardHeader],
+    catalog: &WeightCatalog,
+    prefixes: &QwenPrefixes,
+) -> Result<Option<ModelConfig>> {
+    if !config.model_type.starts_with("qwen") && !config.is_gemma() {
+        return Ok(None);
+    }
+    let Some(n) = crate::runtime_flags::dev_layer_limit(config.num_hidden_layers)? else {
+        return Ok(None);
+    };
+    // Validate the native inventory, including the omitted suffix, before
+    // selecting the tensors to materialize. The plan, KV and recurrent state
+    // then all derive from the same prefix. Keep MTP and the final norm intact.
+    let specs = decoder_specs(config, prefixes, catalog);
+    let metas = decoder_contract_metas(config, &specs, headers, catalog)?;
+    validate_decoder_meta_shapes(config, &metas)?;
+    let mut prefix = config.clone();
+    prefix.num_hidden_layers = n;
+    prefix.layer_types.truncate(n);
+    prefix.mlp_only_layers.retain(|&layer| layer < n);
+    prefix.no_rope_layer_indices.retain(|&layer| layer < n);
+    Ok(Some(prefix))
 }
 
 #[cfg(gpu_metal)]
@@ -1001,7 +1033,7 @@ fn load_decoder_tensors(
 ) -> Result<HashMap<String, DecoderTensor>> {
     load_decoder_tensors_with_context(
         config,
-        shards,
+        &read_shard_headers(shards)?,
         catalog,
         prefixes,
         &DecoderLoadContext::cpu(),
@@ -1010,14 +1042,13 @@ fn load_decoder_tensors(
 
 fn load_decoder_tensors_with_context(
     config: &ModelConfig,
-    shards: &[PathBuf],
+    headers: &[ShardHeader],
     catalog: &WeightCatalog,
     prefixes: &QwenPrefixes,
     context: &DecoderLoadContext<'_>,
 ) -> Result<HashMap<String, DecoderTensor>> {
     let specs = decoder_specs(config, prefixes, catalog);
-    let headers = read_shard_headers(shards)?;
-    let entries = index_shard_entries(&headers)?;
+    let entries = index_shard_entries(headers)?;
     validate_no_orphan_tensors(config, &specs, &entries)?;
     if let Some(lora) = context.lora {
         validate_lora_targets(lora, &specs, &entries)?;
@@ -1042,7 +1073,7 @@ fn load_decoder_tensors_with_context(
                 spec.target, spec.source
             )));
         }
-        let tensor = tensor_from_entry(config, spec, entry_ref, &headers, &entries, context)?;
+        let tensor = tensor_from_entry(config, spec, entry_ref, headers, &entries, context)?;
         out.insert(spec.target.clone(), tensor);
     }
 
