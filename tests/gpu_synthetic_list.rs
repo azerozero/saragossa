@@ -17,11 +17,16 @@ fn synthetic_workflow_sets_required_metal_globally() {
 
 #[test]
 fn ordinary_metal_test_jobs_require_a_device() {
-    let workflow = include_str!("../.github/workflows/rust.yml");
-    for job in ["rust", "feature-check"] {
+    let rust = include_str!("../.github/workflows/rust.yml");
+    let nightly = include_str!("../.github/workflows/nightly.yml");
+    for (file, workflow, job) in [
+        ("rust.yml", rust, "rust"),
+        ("rust.yml", rust, "feature-check"),
+        ("nightly.yml", nightly, "check"),
+    ] {
         let (_, body) = workflow
             .split_once(&format!("\n  {job}:\n"))
-            .unwrap_or_else(|| panic!("missing {job} job"));
+            .unwrap_or_else(|| panic!("{file}: missing {job} job"));
         let settings = body
             .lines()
             .take_while(|line| line.starts_with("    ") && *line != "    steps:");
@@ -29,7 +34,7 @@ fn ordinary_metal_test_jobs_require_a_device() {
         assert!(
             env.take_while(|line| line.starts_with("      "))
                 .any(|line| line == "      SARAGOSSA_REQUIRE_METAL: '1'"),
-            "{job} must fail if Metal is unavailable"
+            "{file}: {job} must fail if Metal is unavailable"
         );
     }
 }
