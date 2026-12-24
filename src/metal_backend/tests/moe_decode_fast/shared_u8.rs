@@ -44,6 +44,7 @@ fn check<const K: usize, const N: usize>(
     scalar_gs: Option<usize>,
     rows: usize,
     offsets: [usize; 3],
+    flash_next_verify: bool,
 ) -> Result<()> {
     let weight = |n, group, seed| weight::<K>(ex, n, group, seed, offsets);
     let gate = weight(N, gs, 43)?;
@@ -83,7 +84,8 @@ fn check<const K: usize, const N: usize>(
             }
             ex.encode_swiglu(enc, &mut Vec::new(), &g, &u, &reference, rows * N)
         })?;
-        let qmv = format!("affine_qmv_fast_aligned_u8_gs{gs}_f32 M={rows} N={N} K={K}");
+        let kernel = if rows == 2 { "qmm2" } else { "qmv" };
+        let qmv = format!("affine_{kernel}_fast_aligned_u8_gs{gs}_f32 M={rows} N={N} K={K}");
         let one = format!("{one} M={rows} N=1 K={K}");
         assert_eq!(
             baseline,
@@ -104,11 +106,12 @@ fn check<const K: usize, const N: usize>(
                 &candidate,
                 &scalar_new,
                 rows,
-                K
+                K,
+                flash_next_verify,
             )?);
             Ok(())
         })?;
-        let wide = (rows, N, K, scalar_gs) == (1, 512, 2048, None);
+        let wide = (rows == 1 || flash_next_verify) && (N, K, scalar_gs) == (512, 2048, None);
         let suffix = if wide { "_wide" } else { "" };
         let name = format!("shared_u8_swiglu_gs{gs}{suffix} M={rows} N={N} K={K}");
         if wide || scalar_gs == Some(64) {
@@ -140,15 +143,35 @@ fn shared_u8_qmv_bitwise() -> Result<()> {
             ] {
                 if scalar.is_none() {
                     // The single-output tile must also accept scalar-aligned views.
-                    check::<2048, 512>(ex, gs, scalar, 1, [4, 8, 12])?;
+                    check::<2048, 512>(ex, gs, scalar, 1, [4, 8, 12], false)?;
                 }
                 for rows in [1, 3] {
-                    check::<2048, 512>(ex, gs, scalar, rows, FLASH_OFFSETS)?;
+                    check::<2048, 512>(ex, gs, scalar, rows, FLASH_OFFSETS, false)?;
                     // Three K blocks, N off the 32-column tile and scalar-aligned views.
-                    check::<1536, 24>(ex, gs, scalar, rows, [4, 8, 12])?;
+                    check::<1536, 24>(ex, gs, scalar, rows, [4, 8, 12], false)?;
                 }
             }
             Ok(())
+        })
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal shared verification against QMM2 and replicated QMV"]
+fn shared_u8_verify_rows_bitwise() -> Result<()> {
+    with_moe_shared_u8(true, || {
+        math_modes(|ex| {
+            crate::metal_backend::with_row_exact_matmuls(|| {
+                for gs in [64, 128] {
+                    for rows in [2, 3, 4, 8] {
+                        check::<2048, 512>(ex, gs, None, rows, FLASH_OFFSETS, true)?;
+                    }
+                    // Other widths keep the separate scalar and four-pair grid.
+                    check::<2560, 512>(ex, gs, None, 2, [4, 8, 12], true)?;
+                    check::<2048, 512>(ex, gs, Some(64), 2, FLASH_OFFSETS, true)?;
+                }
+                Ok(())
+            })
         })
     })
 }
@@ -182,18 +205,21 @@ fn shared_u8_declines_before_writing() -> Result<()> {
     let paths = capture_dispatch_paths(|| {
         with_moe_shared_u8(true, || {
             assert!(matches!(
-                ex.encode_shared_u8(enc, &x, &gate, &up, &short, &hidden, &s, 1, K),
+                ex.encode_shared_u8(enc, &x, &gate, &up, &short, &hidden, &s, 1, K, false),
                 Err(InferError::Dimension(_))
             ));
         });
-        for (enabled, rows, w) in [
-            (false, 1, &up),
-            (true, 2, &up),
-            (true, 1, &wrong),
-            (true, 1, &invalid),
+        for (enabled, rows, w, verify) in [
+            (false, 1, &up, false),
+            (true, 2, &up, false),
+            (true, 1, &wrong, false),
+            (true, 1, &invalid, false),
+            (false, 2, &up, true),
+            (true, 2, &wrong, true),
+            (true, 2, &invalid, true),
         ] {
             let used = with_moe_shared_u8(enabled, || {
-                ex.encode_shared_u8(enc, &x, &gate, w, &scalar, &hidden, &s, rows, K)
+                ex.encode_shared_u8(enc, &x, &gate, w, &scalar, &hidden, &s, rows, K, verify)
             })?;
             assert!(!used);
         }

@@ -18,12 +18,20 @@ kernel void flash_next_hc_boundary_down(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
-    uint2 tile [[threadgroup_position_in_grid]]
+    uint3 tile [[threadgroup_position_in_grid]]
 ) {
     threadgroup float gain;
     threadgroup float sums[32];
     threadgroup float slice[1280];
     const uint hidden = dims.x;
+    // A grid plane owns one token. All projections and gains stay shared.
+    const uint offset = tile.z * 4u * hidden;
+    h += offset;
+    residual += offset;
+    normed += offset;
+    down += tile.z * dims.y * 8u;
+    injection += tile.z * 4u * 16u;
+    f += tile.z * hidden;
     const uint stream = tile.x / 2u;
     const uint base = stream * hidden;
     const uint length = hidden / 2u;
@@ -128,11 +136,19 @@ kernel void flash_next_hc_boundary_mix(
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]],
-    uint tile [[threadgroup_position_in_grid]]
+    uint2 group [[threadgroup_position_in_grid]]
 ) {
     threadgroup float low[320];
     const uint hidden = dims.x;
     const uint rank = dims.y;
+    const uint tile = group.x;
+    const uint token = group.y;
+    down += token * rank * 8u;
+    normed += token * 4u * hidden;
+    injection += token * 4u * 16u;
+    low_out += token * rank;
+    up += token * 4u * hidden;
+    x += token * hidden;
     if (tile >= hidden / 16u) {
         // Both 256-thread halves reach the same barrier in hc_inject_partial.
         const uint half_id = tid / 256u;

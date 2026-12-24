@@ -14,7 +14,7 @@ struct Step {
     routes: Vec<Vec<u32>>,
 }
 
-fn capture<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Vec<String>)> {
+pub(super) fn capture<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Vec<String>)> {
     let mut output = None;
     let paths = capture_dispatch_paths(|| {
         output = Some(run()?);
@@ -23,7 +23,13 @@ fn capture<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Vec<String>)> {
     Ok((output.expect("invariant: captured output"), paths))
 }
 
-fn assert_fused(paths: &[String], rows: usize, expected: usize, phase: &str) {
+pub(super) fn assert_fused(
+    paths: &[String],
+    rows: usize,
+    expected: usize,
+    wide: bool,
+    phase: &str,
+) {
     let shape = format!(" M={rows} ");
     let mut count = 0;
     for path in paths
@@ -31,7 +37,7 @@ fn assert_fused(paths: &[String], rows: usize, expected: usize, phase: &str) {
         .filter(|p| p.starts_with("shared_u8_swiglu_gs"))
     {
         assert!(path.contains(&shape), "{phase}: unexpected batch in {path}");
-        let wide = path.ends_with(" M=1 N=512 K=2048");
+        let wide = wide && path.ends_with(" N=512 K=2048");
         assert_eq!(path.contains("_wide "), wide, "{phase}: {path}");
         count += 1;
     }
@@ -64,7 +70,7 @@ fn check_prefill(
                 if !fast {
                     assert_eq!(rows, layers, "exact prefill");
                 }
-                assert_fused(&paths, 3, if enabled { rows } else { 0 }, "prefill");
+                assert_fused(&paths, 3, if enabled { rows } else { 0 }, false, "prefill");
                 if enabled {
                     println!(
                         "shared u8 prefill FAST={fast} moe_shared_verify_rows={rows} \
@@ -130,6 +136,7 @@ fn shared_u8_resident_bitwise() -> DiagResult {
                     &paths,
                     1,
                     if enabled { layers } else { 0 },
+                    true,
                     &format!("decode step {i}"),
                 );
                 token = got.id as usize;
@@ -151,7 +158,7 @@ fn shared_u8_resident_bitwise() -> DiagResult {
             // Discard the two drafts, then compare committed KV, raw rings,
             // recurrent state, PLE and the first continuation after rollback.
             let (verified, paths) = capture(|| session.verify(&[token, 1, 2]))?;
-            assert_fused(&paths, 3, if enabled { layers } else { 0 }, "verify");
+            assert_fused(&paths, 3, if enabled { layers } else { 0 }, true, "verify");
             let rows: Vec<_> = verified
                 .into_iter()
                 .map(|row| {

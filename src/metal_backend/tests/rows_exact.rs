@@ -1024,6 +1024,7 @@ fn rows_exact_moe_tail_body() -> Result<()> {
                 hidden,
                 &weights,
                 top_k,
+                false,
                 None,
                 #[cfg(feature = "devtools")]
                 None,

@@ -21,6 +21,8 @@ mod qsa_stage;
 mod shared_u8;
 #[cfg(feature = "devtools")]
 mod suffix;
+#[cfg(feature = "devtools")]
+mod verify_f;
 
 use metal::{Buffer, MTLResourceOptions};
 
@@ -139,6 +141,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
     let f = Tensor::from_vec(vec![1, dims.hidden], f_data.clone())?;
 
     let scratch = HcScratch {
+        normed_bf16: None,
         normed: zeros(&executor, width),
         low: zeros(&executor, dims.lowrank),
         up: zeros(&executor, width),
@@ -2283,6 +2286,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                         hidden,
                         weights,
                         parts.top_k,
+                        true,
                         None,
                         #[cfg(feature = "devtools")]
                         None,
@@ -2311,6 +2315,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                     hidden,
                     weights,
                     parts.top_k,
+                    true,
                     None,
                     #[cfg(feature = "devtools")]
                     None,
@@ -2491,6 +2496,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
     let norm = buffer(&executor, &rng.fill(width, -0.3, 0.3));
     let h = buffer(&executor, &rng.fill(width, -2.0, 2.0));
     let scratch = HcScratch {
+        normed_bf16: None,
         normed: zeros(&executor, width),
         low: zeros(&executor, dims.lowrank),
         up: zeros(&executor, width),
@@ -3197,7 +3203,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
                 state: &state,
                 scratch: &indexer_scratch,
                 gathered: &mut gathered,
-                resident_decode: true,
+                allow_indexed: true,
                 dims: IndexerDims {
                     heads: iheads,
                     head_dim: ihd,

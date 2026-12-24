@@ -58,6 +58,119 @@ fn hc_boundary_intermediates_bitwise() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "Metal HC verification identity on synthetic inputs"]
+fn hc_boundary_verify_rows_bitwise() -> Result<()> {
+    for fast in [true, false] {
+        crate::metal_backend::with_metal_fast_math_override(fast, || {
+            with_qwen4_hc_boundary(true, || {
+                crate::metal_backend::with_row_exact_matmuls(check_verify_rows)
+            })
+        })?;
+    }
+    Ok(())
+}
+
+fn check_verify_rows() -> Result<()> {
+    use super::super::hc::{encode_hc_combine_rows_contig, encode_hc_mix_rows_contig};
+    use super::super::hc_boundary::Site;
+
+    let executor = MetalExecutor::new()?;
+    let kernels = FlashNextKernels::new(executor.device())?;
+    let boundary = kernels
+        .hc_boundary
+        .as_ref()
+        .expect("invariant: HC requested");
+    let queue = executor.device().new_command_queue();
+    let mut rng = DeterministicF32::new(0x431d_0042);
+    for (hidden, lowrank) in [(2048, 256), (2560, 320)] {
+        let dims = HcDims {
+            hidden,
+            hc: 4,
+            lowrank,
+            eps: 1e-6,
+        };
+        let width = dims.width();
+        let mut weights = HcWeights {
+            norm: buffer(&executor, &rng.fill(width, -0.3, 0.3)),
+            down: u8_weight(&executor, &mut rng, lowrank + 1, width, 0.02)?.0,
+            up: u8_weight(&executor, &mut rng, width + 1, lowrank, 0.05)?.0,
+            inject: None,
+            inject_bf16: None,
+        };
+        skip_first_row(&mut weights.down);
+        skip_first_row(&mut weights.up);
+        for (rows, combine, mixer) in [
+            (2, true, false),
+            (2, false, false),
+            (2, true, true),
+            (3, true, false),
+            (8, true, false),
+        ] {
+            weights.inject = (!mixer).then(|| buffer(&executor, &rng.fill(4 * width, -0.02, 0.02)));
+            let h = buffer(&executor, &rng.fill(rows * width, -2.0, 2.0));
+            let f = buffer(&executor, &rng.fill(rows * hidden, -1.0, 1.0));
+            let initial = rng.fill(rows * 4 * INJECT_CHUNKS, -1.0, 1.0);
+            let run = |fused: bool| -> Result<_> {
+                let mut scratch = super::ple_hc_rows::row_scratch(&executor, rows, dims);
+                scratch.inject = buffer(&executor, &initial);
+                let out = zeros(&executor, rows * width);
+                let x = zeros(&executor, rows * hidden);
+                let command = queue.new_command_buffer();
+                let encoder = command.new_compute_command_encoder();
+                if fused {
+                    let site = Site::new(boundary, &executor, dims, &weights, rows)
+                        .expect("invariant: eligible verification shape");
+                    site.down(encoder, &scratch, &h, combine.then_some((&f, &out)));
+                    site.mix(encoder, &scratch, &x);
+                } else {
+                    if combine {
+                        encode_hc_combine_rows_contig(
+                            &kernels, encoder, &scratch, dims, rows, &h, &f, &out,
+                        );
+                    }
+                    encode_hc_mix_rows_contig(
+                        &kernels,
+                        &executor,
+                        encoder,
+                        &weights,
+                        &scratch,
+                        dims,
+                        rows,
+                        if combine { &out } else { &h },
+                        &x,
+                        false,
+                        #[cfg(feature = "devtools")]
+                        None,
+                    )?;
+                }
+                encoder.end_encoding();
+                commit_and_wait(command)?;
+                Ok((scratch, out, x))
+            };
+            let (old, old_h, old_x) = run(false)?;
+            let (new, new_h, new_x) = run(true)?;
+            for (name, a, b) in [
+                ("residual", &new_h, &old_h),
+                ("norm", &new.normed, &old.normed),
+                ("down", &new.down_partial, &old.down_partial),
+                ("injection", &new.inject, &old.inject),
+                ("SiLU", &new.low, &old.low),
+                ("up", &new.up, &old.up),
+                ("mix", &new_x, &old_x),
+            ] {
+                let n = b.length() as usize / 4;
+                assert_bits(
+                    &format!("{name} R={rows} H={hidden} combine={combine} mixer={mixer}"),
+                    &read_f32_buffer(a, n)?,
+                    &read_f32_buffer(b, n)?,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 // The oracle and the fused kernels must bind the same byte offsets. Skip
 // a sentinel row in each backing allocation on the rank-320 case.
 fn skip_first_row(weight: &mut MetalLinearWeightBuffers) {
@@ -147,6 +260,7 @@ fn check_intermediates(mode: Mode) -> Result<()> {
         let initial = rng.fill(dims.hc * INJECT_CHUNKS, -1.0, 1.0);
         let run = || -> Result<_> {
             let scratch = HcScratch {
+                normed_bf16: None,
                 normed: zeros(&executor, width),
                 low: zeros(&executor, lowrank),
                 up: zeros(&executor, width),

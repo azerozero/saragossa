@@ -135,6 +135,107 @@ fn qsa_onepass_cpu_oracle_gathers_blocks_and_tail() {
     }
 }
 
+#[test]
+fn qsa_indexed_switch_only_gates_verification_rows() {
+    for enabled in [false, true] {
+        crate::runtime_flags::with_qwen4_qsa_indexed_ar(enabled, || {
+            assert!(indexed_rows_allowed(false));
+            assert_eq!(indexed_rows_allowed(true), enabled);
+        });
+    }
+}
+
+/// Compare the batched pass to both per-query routes. Each row has its own
+/// selection and visibility, even across a block or the dense/sparse cut.
+#[test]
+#[ignore = "synthetic Metal verification QSA against compact gather"]
+fn qsa_indexed_verify_rows_bitwise() -> Result<()> {
+    use super::super::attention::SelectedKv;
+    use crate::metal_backend::{install_dispatch_barrier_scope, EncoderEndGuard};
+    use crate::runtime_flags::with_qwen4_qsa_indexed_ar;
+
+    let _barriers = install_dispatch_barrier_scope();
+    for (position, first, rows) in [(2051, 1, 1), (2051, 0, 2), (4094, 0, 2), (4095, 0, 8)] {
+        let mut fixture = Fixture::exact(position, first, rows)?;
+        let [queries, _, _] = fixture.randomize(false)?;
+        let Fixture {
+            arena,
+            kernels,
+            kv,
+            scratch,
+            ..
+        } = &mut fixture;
+        let alloc = |n: usize| {
+            arena
+                .device()
+                .new_buffer((n * 4) as u64, MTLResourceOptions::StorageModeShared)
+        };
+        let guard = f32::from_bits(0x7fc0_dead);
+        let len = (first + rows + 1) * Q;
+        write_f32_buffer(&scratch.ctx, &vec![guard; len])?;
+        let command = arena.queue().new_command_buffer();
+        let encoder = EncoderEndGuard::new(command.new_compute_command_encoder());
+        with_qwen4_qsa_indexed_ar(true, || {
+            SparseRows {
+                kernels,
+                kv,
+                idx: INDEX,
+                is_verify: true,
+            }
+            .encode(
+                encoder.encoder(),
+                scratch,
+                position,
+                first,
+                rows,
+                #[cfg(feature = "devtools")]
+                &mut None,
+            )
+        })?;
+        encoder.end();
+        commit_and_wait(command)?;
+        let batch = read_f32_buffer(&scratch.ctx, len)?;
+        assert!(batch[..first * Q]
+            .iter()
+            .chain(&batch[len - Q..])
+            .all(|v| v.to_bits() == guard.to_bits()));
+        let mut gathered = arena.full_attention_f32_for_test(2051, 16, 2, DIM)?;
+        let (q, selected, scores, ctx) = (alloc(Q), alloc(INDEX.keep), alloc(16 * 2051), alloc(Q));
+        let chosen = selection(position, rows);
+        for r in (0..rows).rev() {
+            let visible = position + r + 1;
+            kv.truncate(visible)?;
+            let start = (first + r) * Q;
+            write_f32_buffer(&q, &queries[start..start + Q])?;
+            write_u32_buffer(&selected, &chosen[r * INDEX.keep..(r + 1) * INDEX.keep])?;
+            for indexed in [false, true] {
+                gathered.truncate(0)?;
+                write_f32_buffer(&ctx, &vec![guard; Q])?;
+                let command = arena.queue().new_command_buffer();
+                let encoder = EncoderEndGuard::new(command.new_compute_command_encoder());
+                with_qwen4_qsa_indexed_ar(indexed, || {
+                    SelectedKv::new(&selected, &mut gathered, INDEX, visible, true)
+                        .expect("invariant: sparse verification fixture")
+                        .encode(kernels, encoder.encoder(), kv, [&q, &scores, &ctx])
+                })?;
+                encoder.end();
+                commit_and_wait(command)?;
+                assert_eq!(gathered.len(), if indexed { 0 } else { 2048 + visible % 4 });
+                let single = read_f32_buffer(&ctx, Q)?;
+                for (i, (&a, &b)) in batch[start..start + Q].iter().zip(&single).enumerate() {
+                    assert!(a.is_finite());
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "V={visible} row={r} indexed={indexed} i={i}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 struct Fixture {
     arena: DecodeResidentState,
     kernels: FlashNextKernels,
@@ -147,14 +248,21 @@ struct Fixture {
 
 impl Fixture {
     fn new(position: usize, first: usize, rows: usize) -> Result<Self> {
-        let device = Device::system_default().ok_or_else(|| InferError::Metal("no GPU".into()))?;
-        let mut kernels = FlashNextKernels::new(&device)?;
-        kernels.prepare_fast_prefill(&device)?;
+        let mut fixture = Self::exact(position, first, rows)?;
+        fixture
+            .kernels
+            .prepare_fast_prefill(fixture.arena.device())?;
         assert!(
-            kernels.fast_prefill()?.qsa_onepass.is_some(),
+            fixture.kernels.fast_prefill()?.qsa_onepass.is_some(),
             "QSA requires NAX"
         );
-        assert!(kernels.attention_indexed_staged.is_some());
+        assert!(fixture.kernels.attention_indexed_staged.is_some());
+        Ok(fixture)
+    }
+
+    fn exact(position: usize, first: usize, rows: usize) -> Result<Self> {
+        let device = Device::system_default().ok_or_else(|| InferError::Metal("no GPU".into()))?;
+        let kernels = FlashNextKernels::new(&device)?;
         let arena = DecodeResidentState::new(device)?;
         let capacity = position + rows + 1;
         let kv = arena.full_attention_f32_for_test(capacity, 16, 2, DIM)?;

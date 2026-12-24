@@ -222,7 +222,8 @@ The profile charges each fused norm to the preceding combine.
 
 The boundary path defaults on. Set `SARAGOSSA_QWEN4_HC_BOUNDARY=0`
 before opening the session to disable it. It takes precedence over the
-earlier fusion for resident single-token sites with
+earlier fusion for resident single-token sites and also runs on batched
+verification (2–8 rows). Eligible sites have
 four streams, (hidden, rank) of (2048, 256) or (2560, 320), u8 gs64
 projections and the align64 up kernel. Other sites follow the existing
 settings. Set both HC switches to `0` for the separate-dispatch oracle.
@@ -240,6 +241,14 @@ The profile charges the final down projection to the trunk, giving 162
 trunk dispatches and one final mixer dispatch. This excludes optional
 captures. The ignored `hc_boundary_` tests check intermediate bits, site
 counts and rollback against the separate kernels.
+
+Verification adds a token axis to both grids. Each row owns its residual,
+norm, down and injection partials, low, up and branch input. The first
+site and the site after PLE start from a materialized residual. The last
+combine writes all pre-mixer residuals before verification captures them.
+The 40-layer dispatch count above applies per batch, saving 402 launches
+against the separate row kernels. Prefill, sequential replay and the MTP
+head keep their previous HC paths.
 
 ### Profile per block
 

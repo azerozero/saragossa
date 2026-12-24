@@ -63,7 +63,7 @@ pub(crate) fn qwen4_dec_router_wide() -> bool {
     qwen4_dec_flag(2, "SARAGOSSA_QWEN4_DEC_ROUTER_WIDE", &ENABLED, true)
 }
 
-/// Two dispatches per eligible single-token HC site, independent of the
+/// Two dispatches per eligible AR or verification HC site, independent of the
 /// earlier combine/norm and down/injection switch.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_boundary() -> bool {
@@ -429,7 +429,7 @@ pub(crate) fn with_qwen4_mtp_seed_batched<R>(enabled: bool, run: impl FnOnce() -
     with_test_override(&QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE, enabled, run)
 }
 
-/// Read selected K/V blocks in place on sparse, single-token trunk steps.
+/// Read selected K/V blocks in place during sparse AR and target verification.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_qsa_indexed_ar() -> bool {
     #[cfg(test)]

@@ -31,8 +31,9 @@ fn bind(encoder: &ComputeCommandEncoderRef, slot: u64, weight: &U8TiledWeight<'_
 }
 
 impl MetalExecutor {
-    /// Decline without encoding anything if either reference projection would
-    /// take another reduction (including QMM2, tiled prefill and dot4).
+    /// QMM2 shares the weights across two independent accumulators. Each
+    /// preserves aligned QMV's scalar loads, 512-value blocks and SIMD sum.
+    /// Keep QMM2 elsewhere, including short prefill chunks on this executor.
     #[expect(
         clippy::too_many_arguments,
         reason = "resident projections and their outputs"
@@ -48,6 +49,7 @@ impl MetalExecutor {
         scalar_out: &BufferRef,
         rows: usize,
         in_dim: usize,
+        flash_next_verify: bool,
     ) -> Result<bool> {
         let Some(pipelines) = &self.shared_u8 else {
             return Ok(false);
@@ -70,12 +72,15 @@ impl MetalExecutor {
             || !n.is_multiple_of(8)
             || !gate.valid_view(rows)
             || !up.valid_view(rows)
-            || self.select_resident_affine_matmul_kernel(rows, in_dim, n, gate.gs, 8, false)
-                != AffineMatmulKernel::FastQmvU8
             || self.linear_weight_out_dim(scalar) != 1
             || self.linear_weight_in_dim(scalar) != in_dim
         {
             return Ok(false);
+        }
+        match self.select_resident_affine_matmul_kernel(rows, in_dim, n, gate.gs, 8, false) {
+            AffineMatmulKernel::FastQmvU8 => {}
+            AffineMatmulKernel::Qmm2 if flash_next_verify && rows == 2 => {}
+            _ => return Ok(false),
         }
         // valid_view has already bounded both row products to u32.
         if input.length() < byte_len::<f32>(rows * in_dim)?
@@ -88,8 +93,10 @@ impl MetalExecutor {
         }
         // Flash-Next expands the scalar to f32. Its single-output reference
         // uses dense_matmul_rhs_t_f32 with one SIMD group, even at K=2048.
-        let dense: Option<&BufferRef> = match (rows, n, in_dim, scalar) {
-            (1, 512, 2048, MetalLinearWeightBuffers::Dense { rhs, .. }) => {
+        let dense: Option<&BufferRef> = match (n, in_dim, scalar) {
+            (512, 2048, MetalLinearWeightBuffers::Dense { rhs, .. })
+                if rows == 1 || flash_next_verify =>
+            {
                 if rhs.length() < byte_len::<f32>(in_dim)? {
                     return Err(InferError::Dimension("short shared dense gate".into()));
                 }

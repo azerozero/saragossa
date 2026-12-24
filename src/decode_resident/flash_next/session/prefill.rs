@@ -19,6 +19,7 @@ use super::super::hc::{
     encode_hc_mix_rows_contig_fast, hc_bf16_mirror_bytes, hc_combine_norm_supported, HcRowsScratch,
     HcWeights, DOWN_CHUNKS, INJECT_CHUNKS,
 };
+use super::super::hc_boundary;
 use super::super::ple::{
     encode_ple_at, encode_ple_rows, stage_rows, stage_rows_batch, PleRowsScratch,
 };
@@ -48,6 +49,16 @@ macro_rules! row_stage {
         let encoder = $encoders.at(Brick::$brick)?;
         encoder
     }};
+}
+
+/// Scratch readiness is local to one trunk call. Only prefill can prepare a
+/// bf16 norm, and only verification can carry down partials across a capture.
+#[derive(Default)]
+struct RowHc<'a> {
+    fast: bool,
+    norm_ready: bool,
+    boundary: Option<&'a hc_boundary::Kernels>,
+    pending: Option<hc_boundary::Site<'a>>,
 }
 
 /// Chunk size outside FAST. `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
@@ -941,6 +952,7 @@ impl FlashNextSession {
     ) -> Result<()> {
         debug_assert!((1..=VERIFY_ROWS).contains(&rows));
         let buffers = &verify.batched;
+        #[cfg(test)]
         let width = self.hc_dims.width();
         let encoder = row_stage!(encoders, Hc, "input staging");
         self.encode_embeddings(encoder, &buffers.input[0], &buffers.h[0], rows)?;
@@ -958,51 +970,7 @@ impl FlashNextSession {
             }
         }
         post_dispatch_barrier(encoder);
-        let cur = self.encode_rows(encoders, buffers, rows, base, 0, Some(verify))?;
-        #[cfg(test)]
-        if let Some(r) = self.fail_verify_row.filter(|&r| r < rows) {
-            return Err(InferError::Metal(format!(
-                "verification: injected encoding failure at row {r}"
-            )));
-        }
-        #[cfg(test)]
-        let source = if self.verify_mutation == Some(super::VerifyMutation::WrongResidual) {
-            1 - cur
-        } else {
-            cur
-        };
-        #[cfg(not(test))]
-        let source = cur;
-        let encoder = row_stage!(encoders, Mixer, "residual captures");
-        for (r, residual) in verify.residual.iter().enumerate().take(rows) {
-            self.executor.encode_copy_with_offsets(
-                encoder,
-                &buffers.h[source],
-                (r * width * 4) as u64,
-                residual,
-                0,
-                width,
-            )?;
-        }
-        let encoder = row_stage!(encoders, Mixer, "norm");
-        {
-            #[cfg(feature = "devtools")]
-            let mut stages = encoders.stage_hook(Brick::Mixer);
-            encode_hc_mix_rows_contig(
-                &self.kernels,
-                &self.executor,
-                encoder,
-                &self.weights.mixer,
-                &buffers.hc,
-                self.hc_dims,
-                rows,
-                &buffers.h[cur],
-                &buffers.x,
-                false,
-                #[cfg(feature = "devtools")]
-                stages.as_mut().map(|hook| hook as &mut _),
-            )?;
-        }
+        self.encode_rows(encoders, buffers, rows, base, 0, Some(verify))?;
         let encoder = row_stage!(encoders, LmHead, "projection (may fuse partial argmax)");
         // The row-exact scope selects the u6 qmv rows path. Reduction uses
         // the solo argmax kernels, including their lowest-index tie-break.
@@ -1028,6 +996,69 @@ impl FlashNextSession {
         Ok(())
     }
 
+    /// Capture every pre-mixer residual even when the last combine already
+    /// computed the mixer's down partials.
+    fn encode_verify_mixer(
+        &self,
+        encoders: &mut Encoders<'_>,
+        verify: &VerifyBuffers,
+        rows: usize,
+        cur: usize,
+        pending: Option<hc_boundary::Site<'_>>,
+    ) -> Result<()> {
+        let buffers = &verify.batched;
+        let width = self.hc_dims.width();
+        #[cfg(test)]
+        if let Some(r) = self.fail_verify_row.filter(|&r| r < rows) {
+            return Err(InferError::Metal(format!(
+                "verification: injected encoding failure at row {r}"
+            )));
+        }
+        #[cfg(test)]
+        let source = if self.verify_mutation == Some(super::VerifyMutation::WrongResidual) {
+            1 - cur
+        } else {
+            cur
+        };
+        #[cfg(not(test))]
+        let source = cur;
+        let encoder = row_stage!(encoders, Mixer, "residual captures");
+        for (r, residual) in verify.residual.iter().enumerate().take(rows) {
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                &buffers.h[source],
+                (r * width * 4) as u64,
+                residual,
+                0,
+                width,
+            )?;
+        }
+        if let Some(site) = pending {
+            debug_assert!(std::ptr::eq(site.weights, &self.weights.mixer));
+            let encoder = row_stage!(encoders, Mixer, "silu/up/mix/inject");
+            site.mix(encoder, &buffers.hc, &buffers.x);
+        } else {
+            let encoder = row_stage!(encoders, Mixer, "norm");
+            #[cfg(feature = "devtools")]
+            let mut stages = encoders.stage_hook(Brick::Mixer);
+            encode_hc_mix_rows_contig(
+                &self.kernels,
+                &self.executor,
+                encoder,
+                &self.weights.mixer,
+                &buffers.hc,
+                self.hc_dims,
+                rows,
+                &buffers.h[cur],
+                &buffers.x,
+                false,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Encodes the trunk layers of `rows` rows starting at `base`, returning
     /// the residual's ping-pong slot before the final mixer.
     fn encode_rows(
@@ -1049,7 +1080,13 @@ impl FlashNextSession {
         let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
         let mut cur = 0_usize;
-        let mut norm_ready = false;
+        let mut hc = RowHc {
+            fast,
+            boundary: self.kernels.hc_boundary.as_ref().filter(|_| {
+                verify.is_some() && rows > 1 && crate::runtime_flags::qwen4_hc_boundary()
+            }),
+            ..RowHc::default()
+        };
         let (mut linear_index, mut full_index) = (0, 0);
         for index in 0..self.weights.layers.len() {
             if index == ple_layer {
@@ -1113,20 +1150,13 @@ impl FlashNextSession {
                         }
                     }
                 }
-                norm_ready = false;
+                debug_assert!(hc.pending.is_none());
+                hc.norm_ready = false;
                 cur = 1 - cur;
             }
             let layer = &self.weights.layers[index];
             // Attention hyper-connection of all rows, into `x`.
-            self.mix_hc_rows(
-                encoders,
-                buffers,
-                &layer.attn_hc,
-                rows,
-                cur,
-                fast,
-                norm_ready,
-            )?;
+            self.mix_hc_rows(encoders, buffers, &layer.attn_hc, rows, cur, &mut hc)?;
             #[cfg(all(test, feature = "devtools"))]
             if row_trace::begin_layer(index) {
                 row_trace::save(
@@ -1203,9 +1233,8 @@ impl FlashNextSession {
                     let indexer = w.indexer.as_ref().ok_or_else(|| {
                         InferError::Config(format!("layer {index}: QSA indexer missing"))
                     })?;
-                    // Projections and o_proj read their weights once for
-                    // all rows; the causal core stays per row, at its own
-                    // position, on the decode scratch (one copy in and out).
+                    // Keep the projections batched even when the causal core
+                    // needs to visit queries individually on decode scratch.
                     let [q_gate, k, v, qk, gated] = &buffers.qsa;
                     with_fast_matmuls(fast, || {
                         encode_qsa_projections(
@@ -1318,7 +1347,7 @@ impl FlashNextSession {
                                 scratch: &self.indexer_scratch,
                                 gathered: &mut self.gathered,
                                 dims: self.indexer_dims,
-                                resident_decode: false,
+                                allow_indexed: verify.is_some(),
                                 #[cfg(test)]
                                 skip_index_topk: false,
                                 #[cfg(test)]
@@ -1359,26 +1388,18 @@ impl FlashNextSession {
                     )))
                 }
             }
-            norm_ready = self.combine_rows(
+            self.combine_rows(
                 encoders,
                 buffers,
                 rows,
                 cur,
-                fast,
-                Some(&self.weights.layers[index].mlp_hc.norm),
+                &mut hc,
+                Some(&self.weights.layers[index].mlp_hc),
             )?;
             cur = 1 - cur;
             // MLP hyper-connection of all rows, then the batched MoE.
             let layer = &self.weights.layers[index];
-            self.mix_hc_rows(
-                encoders,
-                buffers,
-                &layer.mlp_hc,
-                rows,
-                cur,
-                fast,
-                norm_ready,
-            )?;
+            self.mix_hc_rows(encoders, buffers, &layer.mlp_hc, rows, cur, &mut hc)?;
             let cooperative =
                 prefill_coop_enabled(fast) && self.executor.shared_rows_coop_ready(&layer.moe);
             if prefill && !cooperative {
@@ -1432,6 +1453,10 @@ impl FlashNextSession {
             } else {
                 #[cfg(feature = "devtools")]
                 let mut stages = encoders.stage_hook(Brick::Moe);
+                let flash_verify = verify.is_some();
+                #[cfg(test)]
+                let flash_verify = flash_verify
+                    && self.verify_mutation != Some(super::VerifyMutation::LegacySharedGrid);
                 self.executor.encode_moe_shared_buffers_verify_rows(
                     encoder,
                     &mut owned,
@@ -1442,6 +1467,7 @@ impl FlashNextSession {
                     hidden,
                     &layer.moe,
                     top_k,
+                    flash_verify,
                     prefill.then_some(&mut self.prefill_scratch),
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
@@ -1451,13 +1477,12 @@ impl FlashNextSession {
             let encoder = encoders.at(Brick::Moe)?;
             post_dispatch_barrier(encoder);
             // PLE transforms the residual before the next attention HC.
-            let next_norm = self
-                .weights
-                .layers
-                .get(index + 1)
-                .filter(|_| index + 1 != ple_layer)
-                .map(|next| &*next.attn_hc.norm);
-            norm_ready = self.combine_rows(encoders, buffers, rows, cur, fast, next_norm)?;
+            let next = match self.weights.layers.get(index + 1) {
+                Some(_) if index + 1 == ple_layer => None,
+                Some(next) => Some(&next.attn_hc),
+                None => verify.map(|_| &self.weights.mixer),
+            };
+            self.combine_rows(encoders, buffers, rows, cur, &mut hc, next)?;
             cur = 1 - cur;
             #[cfg(all(test, feature = "devtools"))]
             if row_trace::active() {
@@ -1471,15 +1496,13 @@ impl FlashNextSession {
                 )?;
             }
         }
+        if let Some(verify) = verify {
+            self.encode_verify_mixer(encoders, verify, rows, cur, hc.pending)?;
+        }
         Ok(cur)
     }
 
-    /// The reference wrapper stays shared with verify; only FAST skips a norm
-    /// already produced by the previous combine and selects the local mix.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit row HC inputs and execution mode"
-    )]
+    /// The initial mix and the one after PLE must start from the residual.
     fn mix_hc_rows(
         &self,
         encoders: &mut Encoders<'_>,
@@ -1487,17 +1510,35 @@ impl FlashNextSession {
         weights: &HcWeights,
         rows: usize,
         cur: usize,
-        fast: bool,
-        norm_ready: bool,
+        hc: &mut RowHc<'_>,
     ) -> Result<()> {
-        let encoder = if fast && norm_ready {
+        if let Some(boundary) = hc.boundary {
+            let site = if let Some(site) = hc.pending.take() {
+                debug_assert!(std::ptr::eq(site.weights, weights));
+                Some(site)
+            } else if let Some(site) =
+                hc_boundary::Site::new(boundary, &self.executor, self.hc_dims, weights, rows)
+            {
+                let encoder = row_stage!(encoders, Hc, "norm/down");
+                site.down(encoder, &buffers.hc, &buffers.h[cur], None);
+                Some(site)
+            } else {
+                None
+            };
+            if let Some(site) = site {
+                let encoder = row_stage!(encoders, Hc, "silu/up/mix/inject");
+                site.mix(encoder, &buffers.hc, &buffers.x);
+                return Ok(());
+            }
+        }
+        let encoder = if hc.norm_ready {
             row_stage!(encoders, Hc, "down/inject")
         } else {
             row_stage!(encoders, Hc, "norm")
         };
         #[cfg(feature = "devtools")]
         let mut stages = encoders.stage_hook(Brick::Hc);
-        if fast {
+        if hc.fast {
             encode_hc_mix_rows_contig_fast(
                 &self.kernels,
                 &self.executor,
@@ -1508,7 +1549,7 @@ impl FlashNextSession {
                 rows,
                 &buffers.h[cur],
                 &buffers.x,
-                norm_ready,
+                hc.norm_ready,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )
@@ -1530,20 +1571,32 @@ impl FlashNextSession {
         }
     }
 
-    /// Returns whether `hc.normed` now holds the next site's norm.
-    fn combine_rows(
+    /// Prepare the next site only when nothing changes the residual first.
+    fn combine_rows<'a>(
         &self,
         encoders: &mut Encoders<'_>,
         buffers: &RowBuffers,
         rows: usize,
         cur: usize,
-        fast: bool,
-        next_norm: Option<&BufferRef>,
-    ) -> Result<bool> {
+        hc: &mut RowHc<'a>,
+        next: Option<&'a HcWeights>,
+    ) -> Result<()> {
         // Keep the profile label stable: combine includes the fused norm,
         // while the following mix omits its standalone norm sample.
         let encoder = row_stage!(encoders, Hc, "combine");
-        if fast && hc_combine_norm_supported(self.hc_dims) {
+        debug_assert!(hc.pending.is_none());
+        hc.norm_ready = false;
+        if let Some(site) = hc.boundary.zip(next).and_then(|(kernels, weights)| {
+            hc_boundary::Site::new(kernels, &self.executor, self.hc_dims, weights, rows)
+        }) {
+            site.down(
+                encoder,
+                &buffers.hc,
+                &buffers.h[cur],
+                Some((&buffers.branch, &buffers.h[1 - cur])),
+            );
+            hc.pending = Some(site);
+        } else if hc.fast && hc_combine_norm_supported(self.hc_dims) {
             encode_hc_combine_norm_rows(
                 &self.kernels,
                 encoder,
@@ -1553,9 +1606,9 @@ impl FlashNextSession {
                 &buffers.h[cur],
                 &buffers.branch,
                 &buffers.h[1 - cur],
-                next_norm,
+                next.map(|weights| &*weights.norm),
             )?;
-            Ok(next_norm.is_some())
+            hc.norm_ready = next.is_some();
         } else {
             encode_hc_combine_rows_contig(
                 &self.kernels,
@@ -1567,8 +1620,8 @@ impl FlashNextSession {
                 &buffers.branch,
                 &buffers.h[1 - cur],
             );
-            Ok(false)
         }
+        Ok(())
     }
 }
 

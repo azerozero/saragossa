@@ -343,6 +343,10 @@ impl IndexRows {
     }
 }
 
+fn indexed_rows_allowed(is_verify: bool) -> bool {
+    !is_verify || crate::runtime_flags::qwen4_qsa_indexed_ar()
+}
+
 /// Kill switch: `SARAGOSSA_QWEN4_QSA_ROWS=0` keeps the per-row core.
 pub(super) fn qsa_rows_enabled() -> bool {
     use std::sync::OnceLock;
@@ -459,7 +463,9 @@ impl QsaRowsLayer<'_> {
             && q_heads > kv_heads
             && q_heads.is_multiple_of(kv_heads)
             && self.idx.keep * self.idx.compress >= sdpa_2pass_min_len();
-        plain && (!sparse || two_pass)
+        // The sparse row kernel already reads indexed KV. Select the existing
+        // per-query gather oracle before appending anything when opted out.
+        plain && (!sparse || (two_pass && indexed_rows_allowed(self.is_verify)))
     }
 
     /// Encodes the core of rows `[base, base + rows)`: projections are in
@@ -959,7 +965,16 @@ impl SparseRows<'_> {
             let q_offset = ((first + start) * q_heads * d * f32_size) as u64;
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, stages, "sparse attention pass 1")?;
-            // Verification keeps the reference pass 1 to preserve replay bits.
+            // Verification shares the AR pass with one selection per query.
+            #[cfg(test)]
+            if self.is_verify {
+                crate::metal_backend::trace_dispatch_path(
+                    "qsa_indexed_rows",
+                    count,
+                    idx.keep,
+                    position + start + 1,
+                );
+            }
             let pipeline = if self.is_verify {
                 &self.kernels.attention_indexed
             } else {
