@@ -65,6 +65,7 @@ the selected and native depth on stderr. `serve`, `convert` (including
 
 The loader checks the full checkpoint before loading the prefix for CPU or
 Metal. Qwen dense/MoE and Gemma keep their final norm and output head.
+Flint, Llama and Mistral reject the limit with a configuration error.
 Flash-Next also keeps the final HC mixer and any requested MTP head. N counts
 trunk layers only and must include DeltaNet, QSA and the original PLE layer.
 The standard DFlash2 taps require at least 37 layers.

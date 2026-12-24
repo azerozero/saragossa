@@ -1249,6 +1249,32 @@ fn accepts_micro_modes_and_checks_overrides() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "devtools")]
+#[test]
+fn llama_and_mistral_reject_dev_layer_limit() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    use crate::runtime_flags::{with_dev_layer_limit, DEV_LAYER_LIMIT};
+
+    let file = tempfile::NamedTempFile::new()?;
+    write_layered_safetensors(file.path(), 2);
+    let shards = [file.path().to_path_buf()];
+    let catalog = WeightCatalog::from_shards(&shards)?;
+    for family in ["llama", "mistral"] {
+        let config = ModelConfig {
+            model_type: family.into(),
+            num_hidden_layers: 2,
+            ..test_config()
+        };
+        let load = || load_causal_decoder_from_shards(&config, &shards, &catalog);
+        assert_eq!(load()?.empty_cache().layer_count(), 2);
+        assert!(
+            matches!(with_dev_layer_limit("1", load), Err(InferError::Config(message))
+            if message.contains(DEV_LAYER_LIMIT) && message.contains(family))
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn rejects_llama_family_sliding_window_set() {
     let tmp = tempfile::NamedTempFile::new().expect("invariant: temporary file");

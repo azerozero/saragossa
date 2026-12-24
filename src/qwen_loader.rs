@@ -432,12 +432,17 @@ fn dev_decoder_config(
     catalog: &WeightCatalog,
     prefixes: &QwenPrefixes,
 ) -> Result<Option<ModelConfig>> {
-    if !config.model_type.starts_with("qwen") && !config.is_gemma() {
-        return Ok(None);
-    }
-    let Some(n) = crate::runtime_flags::dev_layer_limit(config.num_hidden_layers)? else {
+    use crate::runtime_flags::{dev_layer_limit, DEV_LAYER_LIMIT};
+
+    let Some(n) = dev_layer_limit(config.num_hidden_layers)? else {
         return Ok(None);
     };
+    if !config.model_type.starts_with("qwen") && !config.is_gemma() {
+        return Err(InferError::Config(format!(
+            "{DEV_LAYER_LIMIT} is not supported for model type {}",
+            config.model_type
+        )));
+    }
     // Validate the native inventory, including the omitted suffix, before
     // selecting the tensors to materialize. The plan, KV and recurrent state
     // then all derive from the same prefix. Keep MTP and the final norm intact.
@@ -448,8 +453,6 @@ fn dev_decoder_config(
     let mut prefix = config.clone();
     prefix.num_hidden_layers = n;
     prefix.layer_types.truncate(n);
-    prefix.mlp_only_layers.retain(|&layer| layer < n);
-    prefix.no_rope_layer_indices.retain(|&layer| layer < n);
     Ok(Some(prefix))
 }
 
