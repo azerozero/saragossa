@@ -114,7 +114,7 @@ replay comparisons.
 | Server block prefix cache | On per engine, including with multiple engines. Flint requires resident prefill extension. | `SARAGOSSA_SERVE_PREFIX_CACHE=0` | Generic decoder under `serve` | [SSD persistence](serve-prefix-ssd.md) |
 | Flash-Next resident prefix cache | Off. Reuse requires both an opt-in and a named session (`X-Saragossa-Session` or `user`). | `--qwen4-prefix-cache` or request `prefix_cache: true` unless disabled by the server | Qwen4 under `serve`, one engine | [Eligibility and budgets](design/configuration.md#flash-next-resident-prefix-cache) |
 | MoE cooperative prefill (routed experts) | On | `SARAGOSSA_RUST_MOE_ROUTED_COOP_PREFILL=0`; shared expert `SARAGOSSA_RUST_MOE_COOP=0` | Qwen MoE, Flint | `moe_routed_coop_prefill_enabled` in `runtime_flags/metal_flags.rs` |
-| Fused u8 shared expert (gate, up and SwiGLU) | On for Flash-Next only | `SARAGOSSA_RUST_MOE_SHARED_U8=0` disables fusion. An explicit `1` opts in all eligible executors. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
+| Fused u8 shared expert (gate, up and SwiGLU) | On for Flash-Next only | `SARAGOSSA_RUST_MOE_SHARED_U8=0` disables fusion. An explicit `1` opts in all eligible executors. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs and Flash-Next verification with u8 QMM2 | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
 | Flash-Next decode kernels | Parallel top-8 selection over 256 experts, fused routed/shared outputs without a residual, and the wide f32 router are on for eligible shapes. | Set `SARAGOSSA_QWEN4_DEC_TOPK_PAR`, `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` or `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE` to `0` to disable each kernel. | Qwen4 | [Runtime flags](../src/runtime_flags.rs) |
@@ -154,13 +154,18 @@ and logits bit for bit with both switches requested at 4k and 32k.
 ### Shared u8 MoE
 
 The fusion applies to decode and eligible batches that use separate u8 QMVs.
-Flash-Next verification allows fusion up to 16 rows by default. Two-row QMM2
-and tiled GEMM keep their existing kernels.
+Flash-Next target verification also admits u8 QMM2. Each row accumulates
+the same 512-value blocks independently. Short prefill chunks and other
+models keep QMM2. Tiled GEMM remains ineligible. The verification fusion
+limit (`SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS`, default 16) still
+applies.
 
-For a single token with a dense f32 scalar gate, K = 2048 and N = 512,
+For AR and Flash-Next verification with a dense f32 scalar gate, K = 2048 and N = 512,
 the kernel assigns one gate/up pair to each of 512 threadgroups, up from
 128 groups of four pairs. An extra group computes the independent scalar
-in the same dispatch. Each projection keeps the original lane order, four
+in the same dispatch for each row. This saves three launches per layer
+against a separate scalar, gate, up and SwiGLU at two rows. Each
+projection keeps the original lane order, four
 512-element blocks and final SIMD sum. The down projection still runs
 separately because it needs the complete SwiGLU output. Other shapes
 keep the four-pair grid.

@@ -7,15 +7,28 @@ use crate::decode_resident::flash_next::session::VERIFY_ROWS;
 use crate::metal_backend::row_trace::{self, Capture};
 use crate::qwen4_generation::accepted_prefix;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+use crate::runtime_flags::metal_flags::with_moe_shared_u8;
 use crate::runtime_flags::with_qwen4_hc_boundary;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lever {
+    Boundary,
+    Shared,
+}
 
 #[test]
 #[ignore = "Metal oQ4e verification with SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
 fn hc_boundary_verify_and_rollback_bitwise() -> DiagResult {
-    check_verify()
+    check_verify(Lever::Boundary)
 }
 
-fn check_verify() -> DiagResult {
+#[test]
+#[ignore = "Metal oQ4e verification with SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
+fn shared_u8_verify_and_rollback_bitwise() -> DiagResult {
+    check_verify(Lever::Shared)
+}
+
+fn check_verify(lever: Lever) -> DiagResult {
     let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
         .ok_or("missing Qwen4 checkpoint")?;
     let ids = diag_ids()?;
@@ -29,7 +42,9 @@ fn check_verify() -> DiagResult {
     let cuts = usize::from((1..layers).contains(&c.ple_layer));
     let guard = crate::MemoryGuard::process();
     let mut session = with_qwen4_hc_boundary(true, || {
-        FlashNextSession::open(checkpoint, ids.len() + VERIFY_ROWS + 1, Some(&guard))
+        with_moe_shared_u8(true, || {
+            FlashNextSession::open(checkpoint, ids.len() + VERIFY_ROWS + 1, Some(&guard))
+        })
     })?;
     session.verify_batched = Some(true);
     session.prefill(prefix)?;
@@ -47,11 +62,24 @@ fn check_verify() -> DiagResult {
         let mut run = |enabled| -> Result<_, Box<dyn std::error::Error>> {
             session.restore(&base)?;
             DISPATCHES.take();
-            let (rows, trace) = with_qwen4_hc_boundary(enabled, || {
-                row_trace::capture(Capture::Free, || session.verify(&tokens))
+            let boundary = enabled && lever == Lever::Boundary;
+            let shared = enabled && lever == Lever::Shared;
+            let ((rows, trace), paths) = with_qwen4_hc_boundary(boundary, || {
+                with_moe_shared_u8(shared, || {
+                    super::shared_u8::capture(|| {
+                        row_trace::capture(Capture::Free, || session.verify(&tokens))
+                    })
+                })
             })?;
+            super::shared_u8::assert_fused(
+                &paths,
+                count,
+                if shared { layers } else { 0 },
+                true,
+                "verify",
+            );
             let sites = 2 * layers;
-            let expected = if enabled {
+            let expected = if boundary {
                 (sites - cuts, 1 + cuts, sites + 1)
             } else {
                 (0, 0, 0)

@@ -2146,6 +2146,7 @@ impl DecodeResidentState {
             hidden,
             moe,
             top_k,
+            false,
             None,
             #[cfg(feature = "devtools")]
             None,

@@ -7,6 +7,15 @@ use super::*;
 
 mod phases;
 
+/// Short prefill chunks and other models also use the verification tail.
+/// Only Flash-Next target verification may replace a pair of u8 QMM2s.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedGateUp {
+    Generic,
+    Rows,
+    FlashNextVerify,
+}
+
 struct MoeSharedBufferEncodeContext<'a, 'encoder> {
     encoder: &'encoder ComputeCommandEncoderRef,
     owned_buffers: &'a mut Vec<Buffer>,
@@ -424,6 +433,7 @@ impl MetalExecutor {
         in_dim: usize,
         weights: &MetalMoeSharedWeights,
         top_k: usize,
+        flash_next_verify: bool,
         mut pool: Option<&mut ScratchPool>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
@@ -617,7 +627,11 @@ impl MetalExecutor {
             weights,
             &scratch,
             shared_inter_dim,
-            true,
+            if flash_next_verify {
+                SharedGateUp::FlashNextVerify
+            } else {
+                SharedGateUp::Rows
+            },
         )?;
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "routed down")?;

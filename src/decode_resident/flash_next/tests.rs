@@ -2286,6 +2286,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                         hidden,
                         weights,
                         parts.top_k,
+                        true,
                         None,
                         #[cfg(feature = "devtools")]
                         None,
@@ -2314,6 +2315,7 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                     hidden,
                     weights,
                     parts.top_k,
+                    true,
                     None,
                     #[cfg(feature = "devtools")]
                     None,

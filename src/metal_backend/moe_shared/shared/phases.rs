@@ -342,6 +342,7 @@ impl MetalExecutor {
             &context.scratch.shared_gate,
             1,
             context.in_dim,
+            false,
         )? {
             return Ok(true);
         }
@@ -612,7 +613,7 @@ impl MetalExecutor {
             weights,
             scratch,
             shared_inter_dim,
-            false,
+            SharedGateUp::Generic,
         )?;
         let projected_shared_down_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -651,8 +652,9 @@ impl MetalExecutor {
         weights: &MetalMoeSharedWeights,
         scratch: &MoeSharedRowsScratch,
         shared_inter_dim: usize,
-        verify: bool,
+        mode: SharedGateUp,
     ) -> Result<()> {
+        let verify = mode != SharedGateUp::Generic;
         let allow_fusion =
             !verify || rows <= crate::runtime_flags::moe_verify_shared_fused_max_rows();
         if allow_fusion
@@ -666,6 +668,7 @@ impl MetalExecutor {
                 &scratch.shared_gate,
                 rows,
                 in_dim,
+                mode == SharedGateUp::FlashNextVerify,
             )?
         {
             return Ok(());

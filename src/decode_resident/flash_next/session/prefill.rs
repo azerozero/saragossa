@@ -1464,6 +1464,7 @@ impl FlashNextSession {
                     hidden,
                     &layer.moe,
                     top_k,
+                    verify.is_some(),
                     prefill.then_some(&mut self.prefill_scratch),
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
