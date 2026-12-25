@@ -89,6 +89,7 @@ tokens. For individual effects, set one candidate switch to zero.
 ```sh
 export SARAGOSSA_QWEN4_PREFILL_FAST=1 SARAGOSSA_QWEN4_PREFILL_ROWS=2048
 export SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1 SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=1
+export SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=0 SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX=0
 export SARAGOSSA_QWEN4_PREFILL_PROFILE=0 SARAGOSSA_RUST_TRACE_DISPATCH_PATH=0
 export SARAGOSSA_FLASH_NEXT_PROFILE=0 SARAGOSSA_RUST_DECODE_PROFILE=0
 cargo test --release --locked --lib --features metal,devtools qwen4_dn_abba \
@@ -143,23 +144,32 @@ their previous paths. A missing NAX pipeline falls back to the resident
 matmul.
 
 The kernel rounds activations and weights to bf16 and accumulates in f32.
-The 2048-row probe took 120 µs versus 264 µs for dense QMV, with a sampled
-maximum absolute difference of 0.0045. These are isolated projection times.
+It reuses the converted input from the preceding QKV+Z or Z projection
+when available. With the first layer's checkpoint weights and deterministic
+activations, the isolated 2048-row probe took 120 µs versus 264 µs for
+dense QMV. The maximum absolute difference on the sampled rows was 0.0045.
 **NOTE:** Enabling this path by default requires passing the held-out KL gate.
 
 Run the synthetic oracle under the GPU lock. It checks every output against
 an f32 CPU matmul with inputs in ±1 and weights in ±0.02. Maximum absolute
 error and relative L2 must each stay within 0.005 on NAX and 0.00001 on
-the f32 fallback. The controls must reproduce the flag-off output bitwise.
+the f32 fallback. The synthetic NAX run measured a maximum absolute error
+of 0.00231 against the CPU oracle. The fallback covers 31, 32 and 65 rows.
+NAX also covers 2047 and 2048 rows. The controls must reproduce the
+flag-off output bitwise.
 
 ```sh
 cargo test --locked --lib --features metal,devtools -- \
   --ignored --nocapture --test-threads=1 --exact \
-  metal_backend::tests::dn_prefill::dn_ba_nax_matches_cpu
+  metal_backend::tests::dn_prefill::dn_ba_nax_matches_cpu \
+  metal_backend::tests::dn_prefill::dn_ba_reuses_projection_input
 ```
 
 For end-to-end timing use the [separate-process AR probe](methodology.md#compare-the-combined-path)
 `qwen4_warm_prefill_ttft` with only the B+A flag changed between arms.
+Each discarded warm-up must issue one `gemm_nax_bf16_nt` with N=64 and
+K=2048 per DeltaNet layer and chunk of at least 32 rows when enabled,
+and none when disabled. A silent fallback fails the probe.
 
 ## Packed u8 projections
 
@@ -175,9 +185,12 @@ Only batched FAST prefill with 16 key heads and 32 value heads can select
 these kernels. They replace the aligned gs64 unrolled u8 tile for QKV and
 Z (joined or split) and the output projection, starting at 32 rows.
 Disabling the u8 loader or unrolled tile retains the original selector.
-Dense B/A, QSA, verification, captures, decode and exact prefill keep their
-usual kernels. The candidate library compiles on first eligible use. An
-explicitly requested kernel that fails to compile reports an error.
+Dense B/A, QSA, verification, rollback captures, DFlash taps, decode and
+exact prefill keep their usual kernels. Both schedules use one lazy library
+with the same NA source as FAST, including `SARAGOSSA_RUST_KERNELS_PATH`.
+Each pipeline compiles on first use. A compilation failure is an error.
+Schedule names are case-insensitive. Invalid settings and requests with
+FAST disabled warn once and leave the corresponding optimization off.
 
 The activation conversion, bf16 affine rounding, K16 accumulation order
 and f32 stores follow FAST. Check every output bit against FAST and
@@ -199,21 +212,35 @@ pipelined scan on, prework off and profiling off in both arms.
 ```sh
 export SARAGOSSA_QWEN4_PREFILL_FAST=1 SARAGOSSA_QWEN4_PREFILL_ROWS=2048
 export SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1 SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=0
-export SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=4x1
+export SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=4x1 SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX=0
 cargo test --release --locked --lib --features metal,devtools -- \
   --ignored --nocapture --test-threads=1 --exact \
   decode_resident::flash_next::tests::dn_measure::qwen4_dn_u8_identity \
   decode_resident::flash_next::tests::dn_measure::qwen4_dn_projection_tiles
 for layout in 4x1 2x2; do
   SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=$layout \
-    cargo test --release --locked --lib --features metal,devtools qwen4_dn_abba \
+    cargo test --release --locked --lib --features metal,devtools qwen4_dn_u8_abba \
     -- --ignored --nocapture --test-threads=1
 done
 ```
 
 The identity test compares trunk state and next-token logit bits with
 both layouts requested, first in exact mode and then in FAST. The tile
-sweep includes both schedules when the flag is set. In that case the
-ABBA probe varies only the GEMM, checks actual dispatch counts during
-warm-up and keeps the scan and prework fixed. Unset the flag to restore
-the scan and prework comparison.
+sweep includes both schedules when the flag is set. The u8 ABBA probe
+varies only the GEMM and counts dispatches during warm-up. The separate
+`qwen4_dn_abba` scan and prework probe rejects an active u8 schedule.
+
+At full depth, run the DFlash control with both candidates requested.
+It first checks that both kernels ran without taps. It then verifies zero
+candidate dispatches and compares the tap bytes with both flags off and on.
+Only the target checkpoint is needed.
+
+```sh
+unset SARAGOSSA_DEV_LAYER_LIMIT
+for layout in 4x1 2x2; do
+  SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=$layout SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX=1 \
+    cargo test --release --locked --lib --features metal,devtools -- \
+    --ignored --nocapture --test-threads=1 --exact \
+    decode_resident::flash_next::tests::dn_measure::qwen4_dn_tapped_prefill_identity
+done
+```

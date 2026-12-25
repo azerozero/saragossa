@@ -130,13 +130,15 @@ kernel actually ran. Reject a fallback, unexpected partition or reused prefix.
 
 | Test under `decode_resident::flash_next::` | Clock and warm-up | Arm controls |
 | --- | --- | --- |
-| `tests::prefill_ttft::qwen4_warm_prefill_ttft` | Fresh process per slot, one discarded request, then reset, prefix and last AR step. Prefix time is separate. | Process environment, including A/A controls |
+| `tests::prefill_ttft::qwen4_warm_prefill_ttft` | Fresh process per slot, one discarded request, then reset, prefix and last AR step. Prefix time is separate. | Process environment, including A/A controls. Vary only `SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX` for B+A. Warm-up checks the 64 × 2048 NAX count in each arm. |
 | `tests::prefill_ttft::qwen4_warm_mtp_ttft` | Same process policy, through the first callback including depth-one MTP seeding. One token performs no drafting cycle. | Process environment |
 | `tests::moe_seg_ttft::qwen4_moe_seg_ttft_abba` | One session per block, warm AB, AR, check segmented and tiled dispatches | `SARAGOSSA_QWEN4_PREFILL_MOE_SEG` |
-| `tests::dn_measure::qwen4_dn_abba` | One session, warm AB with dispatch counts, AR with explicit rows | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED` and/or `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK` |
+| `tests::dn_measure::qwen4_dn_abba` | One session, warm AB with dispatch counts, AR with explicit rows | Set `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED` in both arms. Optionally vary `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK`. Keep u8 GEMM off. |
+| `tests::dn_measure::qwen4_dn_u8_abba` | One session, warm AB with per-schedule dispatch counts, AR with explicit rows | `SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=0` in A and `4x1` or `2x2` in B. Keep scan, prework and B+A fixed. |
 | `qsa_rows::tests::qwen4_qsa_onepass_ttft_abba` | One session, warm BA, depth-one MTP to first callback, 2048 rows | `SARAGOSSA_QWEN4_QSA_ONEPASS` |
 
-For the last three probes, set the tested switch to 0 in A and 1 in B.
+For the four in-process probes, set the tested switch to 0 in A and
+enable it in B. Use a separate comparison for each u8 schedule.
 For a prework-only comparison, explicitly set the pipelined scan to 0
 in both arms because the in-process DeltaNet baseline suppresses both paths.
 They use thread-local overrides on a session opened with the candidate
