@@ -1253,7 +1253,7 @@ impl MetalExecutor {
             attention_prefill_nax_sink_d128_window,
             prefill_kv_bf16_mirror: crate::runtime_flags::prefill_kv_bf16_mirror_enabled(),
             prefill_kv_bf16_store_min_rows: (crate::runtime_flags::prefill_kv_bf16_store_enabled()
-                && crate::decode_resident::kv_bf16_dense_by_default())
+                && crate::runtime_flags::kv_bf16_dense_by_default())
             .then(crate::runtime_flags::kv_bf16_greedy_min_tokens),
             noncausal_attention_prefill_f32,
             decision_attention_nax,

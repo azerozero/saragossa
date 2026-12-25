@@ -569,53 +569,6 @@ impl DecodeResidentState {
     }
 }
 
-/// Block of K or V rows (arena seed, prefix of an extension):
-/// CPU slice, or view of a shared GPU buffer copied on the GPU, in f32 or in
-/// bits bf16.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum KvSegment<'a> {
-    Cpu(&'a [f32]),
-    CpuBf16(&'a [u16]),
-    Shared(&'a crate::metal_backend::SharedF32Rows),
-    SharedBf16(&'a crate::metal_backend::SharedBf16Rows),
-}
-
-impl<'a> KvSegment<'a> {
-    /// Values in f32: borrowed, or widened (exact) from bf16.
-    pub(crate) fn as_f32(&self) -> std::borrow::Cow<'a, [f32]> {
-        let bf16 = match *self {
-            Self::Cpu(data) => return std::borrow::Cow::Borrowed(data),
-            Self::Shared(rows) => return std::borrow::Cow::Borrowed(rows.as_slice()),
-            Self::CpuBf16(data) => data,
-            Self::SharedBf16(rows) => rows.as_slice(),
-        };
-        std::borrow::Cow::Owned(
-            bf16.iter()
-                .map(|&bits| f32::from_bits(u32::from(bits) << 16))
-                .collect(),
-        )
-    }
-
-    /// Number of elements, without reading the data.
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Cpu(data) => data.len(),
-            Self::CpuBf16(data) => data.len(),
-            Self::Shared(rows) => rows.len(),
-            Self::SharedBf16(rows) => rows.len(),
-        }
-    }
-
-    /// Source shared buffer, start byte and element, for a GPU copy.
-    pub(crate) fn shared(&self) -> Option<(&'a metal::BufferRef, u64, GpuElement)> {
-        match *self {
-            Self::Shared(rows) => Some((rows.buffer(), rows.byte_offset(), GpuElement::F32)),
-            Self::SharedBf16(rows) => Some((rows.buffer(), rows.byte_offset(), GpuElement::Bf16)),
-            Self::Cpu(_) | Self::CpuBf16(_) => None,
-        }
-    }
-}
-
 /// Reservation of a prefill buffer adopted by an arena. The drop waits for the
 /// end of the commands already submitted on the decode queue (executed in
 /// submission order) before giving back the right to write: an exit on

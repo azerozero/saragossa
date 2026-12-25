@@ -2,6 +2,12 @@
 
 pub(crate) mod kernel_profile;
 #[cfg(gpu_metal)]
+mod kv;
+#[cfg(all(test, gpu_metal))]
+pub(crate) use kv::with_kv_format_override;
+#[cfg(gpu_metal)]
+pub(crate) use kv::{kv_bf16_dense, kv_format_for, kv_quant_format, KvFormat};
+#[cfg(gpu_metal)]
 pub(crate) mod metal_flags;
 pub(crate) mod olala;
 #[cfg(all(gpu_metal, feature = "devtools"))]
@@ -4177,46 +4183,11 @@ pub(crate) fn kv_bf16_greedy_min_tokens() -> usize {
     })
 }
 
-/// Format of the full-attn resident KV where the resolved dtype is bf16
-/// (`SARAGOSSA_RUST_KV_QUANT`): `bf16` (default), `8`, `k8v4` or `4`. The
-/// f32 arenas (short greedy, extension, TTS, CPU DFlash loop,
-/// `SARAGOSSA_RUST_KV_BF16=0`) are never quantized; the long resident DFlash
-/// follows the greedy bf16 rule, hence this setting; a layer without quantized attention (sliding
-/// window, head_dim ≠ 128/256, GQA 1, flash or 2-pass off) stays bf16.
-/// An unknown value keeps bf16, with a warning.
-///
-/// NOTE: bf16 stays the default. Measured on M5 Max with Qwen3.8 27B in AR, the
-/// decode only gains 2 to 3% at 115k/256k and loses 1% at 32k: the 2-pass
-/// is bound by the latency of its row-by-row loop, not by the bytes
-/// read. Q8 changes the text at 32k (integrity intact) and does not reduce the peak
-/// RSS at 256k.
+/// Does an arena whose default is bf16 (long prompt) stay dense bf16, neither
+/// forced to f32 nor quantized? Condition for the prefill K/V stored as bf16.
 #[cfg(gpu_metal)]
-pub(crate) fn kv_quant_format() -> crate::decode_resident::KvFormat {
-    static FORMAT: OnceLock<crate::decode_resident::KvFormat> = OnceLock::new();
-    *FORMAT.get_or_init(|| {
-        let Some(value) = env_var("SARAGOSSA_RUST_KV_QUANT") else {
-            return crate::decode_resident::KvFormat::Bf16;
-        };
-        parse_kv_quant(&value).unwrap_or_else(|| {
-            stderrln!(
-                "saragossa: SARAGOSSA_RUST_KV_QUANT={value:?} unknown (bf16|8|k8v4|4), using bf16 KV"
-            );
-            crate::decode_resident::KvFormat::Bf16
-        })
-    })
-}
-
-/// Parses `SARAGOSSA_RUST_KV_QUANT` (case-insensitive, whitespace ignored).
-#[cfg(gpu_metal)]
-pub(crate) fn parse_kv_quant(value: &str) -> Option<crate::decode_resident::KvFormat> {
-    use crate::decode_resident::KvFormat;
-    match value.trim().to_ascii_lowercase().as_str() {
-        "bf16" => Some(KvFormat::Bf16),
-        "8" | "q8" => Some(KvFormat::Q8),
-        "k8v4" => Some(KvFormat::K8V4),
-        "4" | "q4" => Some(KvFormat::Q4),
-        _ => None,
-    }
+pub(crate) fn kv_bf16_dense_by_default() -> bool {
+    kv_bf16_dense(true)
 }
 
 /// Default byte budget for each of the decoder and server prefix caches.

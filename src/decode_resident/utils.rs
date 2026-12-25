@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::metal_backend::SharedRows;
-use crate::runtime_flags::{env_flag, env_flag_value};
+use crate::runtime_flags::env_flag;
+pub(super) use crate::runtime_flags::kv_format_for;
 use rayon::prelude::*;
 
 /// Size of the blocks converted in parallel into a shared bf16 buffer.
@@ -248,67 +249,6 @@ pub(super) fn flash_sdpa_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FLASH_SDPA", true))
 }
 
-/// Resolves the dtype of the resident full-attn KV according to the C1B product policy.
-///
-/// An explicit `SARAGOSSA_RUST_KV_BF16` (0/1) always wins. Otherwise
-/// `default_bf16`, chosen by the caller (`resident_kv_bf16`: sampled generation
-/// or long prompt; `false` for arenas whose rows are read back to the CPU).
-///
-/// Rationale: bf16 halves the KV bandwidth (long-context decode
-/// +12 % @32k → 89.8 tok/s) for a
-// NOTE: the "beats mlx 88.1" comparison was removed on 2026-07-22. The margin
-// (+1.9 %) is far below the machine's measurement noise (7-16 % range on a
-// single run), and the mlx reference itself varied by 12 % between readings.
-// The +12 % from bf16 is still supported (monotonic dose-response +
-// independent replication). It is the ranking against mlx that was not.
-/// **near-tie** perturbation (0.03 median logit ≪ the model's 4.5-6.0 margin;
-/// byte-identical at 30k), drowned by the sampling noise at T > 0.
-fn kv_bf16_for(default_bf16: bool) -> bool {
-    resolve_kv_bf16(kv_bf16_env_override(), default_bf16)
-}
-
-/// Resolves the format of the resident full-attn KV: the single decision point.
-/// f32/bf16 according to [`kv_bf16_for`] (`SARAGOSSA_RUST_KV_BF16=0` keeps f32),
-/// then, if bf16, the format of `SARAGOSSA_RUST_KV_QUANT` (bf16 by default).
-/// The layer's capabilities are checked afterwards ([`kv_quant_refusal`]).
-pub(super) fn kv_format_for(default_bf16: bool) -> KvFormat {
-    #[cfg(test)]
-    if let Some(format) = KV_FORMAT_OVERRIDE.with(Cell::get) {
-        return format;
-    }
-    resolve_kv_format(
-        kv_bf16_for(default_bf16),
-        crate::runtime_flags::kv_quant_format(),
-    )
-}
-
-#[cfg(test)]
-thread_local! {
-    static KV_FORMAT_OVERRIDE: Cell<Option<KvFormat>> = const { Cell::new(None) };
-}
-
-/// Test: forces the format returned by [`kv_format_for`] during `run`, on this
-/// thread. The flags are frozen by `OnceLock`: without this lever, one process
-/// cannot compare two formats. The capability fallbacks (`kv_quant_refusal`,
-/// sliding windows) still apply.
-#[cfg(test)]
-pub(crate) fn with_kv_format_override<R>(format: KvFormat, run: impl FnOnce() -> R) -> R {
-    let previous = KV_FORMAT_OVERRIDE.with(|cell| cell.replace(Some(format)));
-    let result = run();
-    KV_FORMAT_OVERRIDE.with(|cell| cell.set(previous));
-    result
-}
-
-/// Combines the resolved dtype and the requested quantized format: only a bf16
-/// KV is quantized, so exact f32 arenas stay f32.
-fn resolve_kv_format(bf16: bool, quant: KvFormat) -> KvFormat {
-    match (bf16, quant) {
-        (false, _) => KvFormat::F32,
-        (true, KvFormat::F32 | KvFormat::Bf16) => KvFormat::Bf16,
-        (true, quant @ (KvFormat::Q8 | KvFormat::K8V4 | KvFormat::Q4)) => quant,
-    }
-}
-
 /// Reason a layer cannot carry a quantized KV, `None` if it can. Only the
 /// d128/d256 split-K 2-pass reads the quantized KV. It assumes a real GQA (like
 /// its dense trigger), and the flash/2-pass kill-switches request the dense
@@ -335,23 +275,6 @@ pub(super) fn kv_quant_refusal(
     } else {
         None
     }
-}
-
-/// Combines the explicit override and the default: the override always wins.
-fn resolve_kv_bf16(env_override: Option<bool>, default_bf16: bool) -> bool {
-    env_override.unwrap_or(default_bf16)
-}
-
-/// Does an arena whose default is bf16 (long prompt) stay dense bf16, neither
-/// forced to f32 nor quantized? Condition for the prefill K/V stored as bf16.
-pub(crate) fn kv_bf16_dense_by_default() -> bool {
-    kv_bf16_dense(true)
-}
-
-/// Will the arena of a KV with default `default_bf16` be dense bf16, the only
-/// format that adopts a prefill's buffers?
-pub(crate) fn kv_bf16_dense(default_bf16: bool) -> bool {
-    kv_format_for(default_bf16) == KvFormat::Bf16
 }
 
 /// K/V format a full-attn arena allocates: `full_attention` (`dense` false,
@@ -404,23 +327,6 @@ pub(crate) fn kv_element_bytes(default_bf16: bool) -> usize {
         KvFormat::F32 => std::mem::size_of::<f32>(),
         KvFormat::Bf16 | KvFormat::Q8 | KvFormat::K8V4 | KvFormat::Q4 => std::mem::size_of::<u16>(),
     }
-}
-
-/// Explicit override of `SARAGOSSA_RUST_KV_BF16` (read once), see [`kv_bf16_for`].
-fn kv_bf16_env_override() -> Option<bool> {
-    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
-    *OVERRIDE.get_or_init(|| {
-        crate::runtime_flags::env_var("SARAGOSSA_RUST_KV_BF16")
-            .as_deref()
-            .and_then(parse_kv_bf16_override)
-    })
-}
-
-/// Parses an env value into a tri-state override: `Some(true)` for 1/true/on,
-/// `Some(false)` for 0/false/off (case-insensitive, whitespace ignored),
-/// `None` otherwise (→ default driven by the temperature).
-fn parse_kv_bf16_override(value: &str) -> Option<bool> {
-    env_flag_value(value)
 }
 
 /// Rounds `value` to bf16 precision while staying represented as f32.
@@ -484,78 +390,11 @@ pub(super) fn sdpa_2pass_blocks(len: usize) -> usize {
 }
 
 #[cfg(test)]
-mod kv_bf16_resolution_tests {
-    use super::{kv_quant_refusal, parse_kv_bf16_override, resolve_kv_bf16, resolve_kv_format};
-    use crate::decode_resident::KvFormat;
-    use crate::runtime_flags::parse_kv_quant;
+mod kv_quant_tests {
+    use super::kv_quant_refusal;
 
     #[test]
-    fn parse_reconnait_les_formes_explicites() {
-        for on in ["1", "true", "TRUE", "on", "On", " 1 "] {
-            assert_eq!(parse_kv_bf16_override(on), Some(true), "{on:?} -> true");
-        }
-        for off in ["0", "false", "FALSE", "off", "Off", " 0 "] {
-            assert_eq!(parse_kv_bf16_override(off), Some(false), "{off:?} -> false");
-        }
-        for none in ["", "2", "bf16", "yes", "no"] {
-            assert_eq!(parse_kv_bf16_override(none), None, "{none:?} -> None");
-        }
-    }
-
-    #[test]
-    fn precedence_env_explicite_puis_defaut() {
-        // An explicit override always wins, whatever the default.
-        assert!(
-            resolve_kv_bf16(Some(true), false),
-            "env=1 + default f32 -> bf16"
-        );
-        assert!(
-            !resolve_kv_bf16(Some(false), true),
-            "env=0 + default bf16 -> f32"
-        );
-        assert!(resolve_kv_bf16(None, true), "default bf16");
-        assert!(!resolve_kv_bf16(None, false), "default f32");
-    }
-
-    #[test]
-    fn table_de_verite_du_format_kv() {
-        // (SARAGOSSA_RUST_KV_BF16, caller default, SARAGOSSA_RUST_KV_QUANT) → format.
-        let cases = [
-            // Exact f32 arenas (short greedy, extension, TTS, CPU DFlash loop):
-            // never quantized.
-            (None, false, KvFormat::Q8, KvFormat::F32),
-            (None, false, KvFormat::Bf16, KvFormat::F32),
-            // KV_QUANT default: bf16 unchanged.
-            (None, true, KvFormat::Bf16, KvFormat::Bf16),
-            (None, true, KvFormat::Q8, KvFormat::Q8),
-            (None, true, KvFormat::K8V4, KvFormat::K8V4),
-            (None, true, KvFormat::Q4, KvFormat::Q4),
-            // KV_BF16=0 keeps f32 first; KV_BF16=1 extends quantization.
-            (Some(false), true, KvFormat::Q4, KvFormat::F32),
-            (Some(true), false, KvFormat::Q8, KvFormat::Q8),
-            (Some(true), false, KvFormat::Bf16, KvFormat::Bf16),
-        ];
-        for (bf16_override, default_bf16, quant, expected) in cases {
-            assert_eq!(
-                resolve_kv_format(resolve_kv_bf16(bf16_override, default_bf16), quant),
-                expected,
-                "KV_BF16={bf16_override:?} default={default_bf16} KV_QUANT={quant:?}"
-            );
-        }
-        for (value, expected) in [
-            ("bf16", Some(KvFormat::Bf16)),
-            ("8", Some(KvFormat::Q8)),
-            (" Q8 ", Some(KvFormat::Q8)),
-            ("k8v4", Some(KvFormat::K8V4)),
-            ("K8V4", Some(KvFormat::K8V4)),
-            ("4", Some(KvFormat::Q4)),
-            ("q4", Some(KvFormat::Q4)),
-            ("", None),
-            ("f32", None),
-            ("16", None),
-        ] {
-            assert_eq!(parse_kv_quant(value), expected, "{value:?}");
-        }
+    fn quantization_requires_supported_geometry_and_kernels() {
         // Layer capabilities: bf16 fallback outside the d128/d256 2-pass with real GQA.
         assert_eq!(kv_quant_refusal(16, 2, 256, true, true), None);
         assert_eq!(kv_quant_refusal(16, 4, 128, true, true), None);
