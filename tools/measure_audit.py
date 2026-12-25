@@ -46,9 +46,19 @@ def since_time(text):
 
 def windows(args):
     result = []
+    refused = set()
     for row in rows(pathlib.Path(args.runs or args.gpulock).expanduser()):
         if args.gpulock:
-            if row.get("event") != "release":
+            # Early mixed journals also logged releases after a preflight
+            # refusal. Exit status alone cannot distinguish a real child.
+            pid = row.get("pid")
+            if row.get("event") == "acquire":
+                refused.discard(pid)
+            if row.get("event") in ("refused_power", "refused_memory"):
+                refused.add(pid)
+            if row.get("event") != "release" or pid in refused:
+                continue
+            if row.get("class", "gpu") == "cpu" and not args.include_cpu:
                 continue
             end, duration = row.get("ts"), row.get("duration_s")
             if not number(end) or not number(duration) or duration <= 0:
@@ -265,6 +275,8 @@ def parser():
     source = cli.add_mutually_exclusive_group()
     source.add_argument("--runs")
     source.add_argument("--gpulock", nargs="?", const=LOCK_LOG)
+    cli.add_argument("--include-cpu", action="store_true",
+                     help="include CPU releases from the selected --gpulock journal")
     cli.add_argument("--watch-dir", default=WATCH_DIR)
     cli.add_argument("--since", type=since_time)
     cli.add_argument("--owner")
@@ -446,6 +458,17 @@ def selftest():
                                        owner="clean", pid=7)) + "\n")
         args.runs, args.gpulock, args.owner, args.since = None, str(log), "clean", base
         assert run_audit(args)[0]["verdict"] == "CLEAN"
+        with log.open("a") as out:
+            for kind, event, code in (("speed", "release", 0), ("shared", "release", 0),
+                                      ("cpu", "refused_memory", 4), ("cpu", "release", 4),
+                                      ("cpu", "acquire", None), ("cpu", "release", 4)):
+                row = dict(event=event, ts=base + 10, duration_s=10, owner="clean", pid=7,
+                           exit_code=code)
+                row["class"] = kind
+                print(json.dumps(row), file=out)
+        assert [r.get("class", "gpu") for r in windows(args)] == ["gpu", "speed", "shared"]
+        args.include_cpu = True
+        assert [r.get("class", "gpu") for r in windows(args)] == ["gpu", "speed", "shared", "cpu"]
     print("measure_audit selftest: OK (thresholds, ignored GPU, overlap, coverage, weighted means, ABBA, daily files, gpulock)")
     return 0
 

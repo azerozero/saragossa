@@ -227,17 +227,119 @@ fn synthetic_ignored(sources: impl IntoIterator<Item = String>) -> BTreeSet<Stri
     names
 }
 
-/// Names from the workflow's `tests=( ... )` list, last path segment.
+const GPU_WORKFLOW: &str = include_str!("../.github/workflows/gpu-synthetic.yml");
+
+// Keep the non-ignored and schedule-only inventories independent. Moving
+// a PR oracle to the heavy step would otherwise pass the union check.
+const DIRECT: &[&str] = &[
+    "metal_backend::weight_file_tests::direct_file_buffers_match_copies_and_reject_short_reads",
+    "metal_backend::weight_file_tests::direct_file_shared_f32_preserves_dense_dispatch_bits",
+    "qwen_loader::direct_file_tests::direct_file_dense_and_moe_match_old_buffers",
+    "decoder::mtp::tests::moe_head::metal::direct_file_mtp_and_draft_match_old_buffers",
+    "decoder::mtp::tests::moe_head::metal::direct_file_mtp_dense_and_quantized_linears_match_old_storage",
+];
+
+const HEAVY: &[&str] = &[
+    "decode_resident::flash_next::tests::qsa_stage::qwen4_qsa_stage_pass1_g0_bitwise",
+    "decode_resident::tests::dflash_resident::dflash_fixed_base_rows_matches_full_bits",
+    "decode_resident::tests::full_attn_rows_windowed_matches_naive_and_cpu",
+    "metal_backend::prefill::tests::mtp_seed_bf16_streamed_bit_exact_and_adopted",
+    "metal_backend::prefill::tests::mtp_seed_streamed_4097_bit_exact",
+    "decode_resident::tests::dflash_resident::dflash_fixed_base_fallback_matches_full_bits",
+    "metal_backend::tests::affine_qmm_u6_matches_qmv_bitwise_and_routes",
+    "decode_resident::rows_tree_tests::full_attn_rows_tree_matches_cpu",
+    "metal_backend::prefill::tests::mtp_seed_streamed_private_scratch_bit_exact",
+    "metal_backend::prefill::tests::mtp_seed_streamed_8297_bit_exact",
+];
+
+fn check_routing(text: &str) {
+    for (shard, steps) in [(1, "&gpu-steps"), (2, "*gpu-steps")] {
+        let job = text
+            .split_once(&format!("\n  gpu-{shard}:\n"))
+            .expect("invariant: both shard jobs")
+            .1
+            .split_once("\n    steps: ")
+            .expect("invariant: shared steps");
+        assert!(job.0.contains(&format!("      SHARD: '{shard}'\n")));
+        assert!(job.1.starts_with(steps));
+    }
+    let (_, direct) = text
+        .split_once("- name: Check direct loading on Metal")
+        .expect("invariant: direct loading step");
+    let (direct, heavy) = direct
+        .split_once("- name: Check and time the heavy GPU tests")
+        .expect("invariant: heavy step");
+    assert!(direct.contains("if: env.SHARD == '1'"));
+    assert!(heavy.contains(
+        "if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'"
+    ));
+    let paths = |step: &str| {
+        step.lines()
+            .map(str::trim)
+            .filter(|s| {
+                s.contains("::")
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b':'))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    for (step, inventory) in [(direct, DIRECT), (heavy, HEAVY)] {
+        let mut actual = paths(step);
+        actual.sort();
+        let mut expected = inventory.to_vec();
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
+    let dispatch = r#"if [[ "$SHARD" == 1 ]]; then
+            tests=("${tests_1[@]}")
+          else
+            tests=("${tests_2[@]}")
+          fi"#;
+    assert_eq!(text.matches(dispatch).count(), 2);
+}
+
+#[test]
+fn both_shards_route_the_expected_batches() {
+    check_routing(GPU_WORKFLOW);
+}
+
+#[test]
+fn routing_rejects_missing_misdirected_or_reclassified_tests() {
+    let ordinary = "decoder::tests::mtp_bf16_busy_claim_memory_guard_cleans_setup";
+    for changed in [
+        GPU_WORKFLOW.replace("  gpu-2:\n", "  missing:\n"),
+        GPU_WORKFLOW.replace("SHARD: '2'", "SHARD: '1'"),
+        GPU_WORKFLOW.replacen("${tests_2[@]}", "${tests_1[@]}", 1),
+        GPU_WORKFLOW.replace(DIRECT[0], ""),
+        GPU_WORKFLOW.replace(HEAVY[0], ordinary),
+    ] {
+        assert!(std::panic::catch_unwind(|| check_routing(&changed)).is_err());
+    }
+}
+
+/// Collect both shards of the ordinary and heavy ignored suites. The
+/// direct-loading step uses a separate, non-ignored `tests` array.
 fn workflow_names(text: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    let mut inside = false;
+    let mut batches = [0, 0];
+    let mut active = None;
     for line in text.lines() {
         let t = line.trim();
-        if t == "tests=(" {
-            inside = true;
-        } else if t == ")" {
-            inside = false;
-        } else if inside && t.contains("::") {
+        if let Some(shard) = ["tests_1=(", "tests_2=("].iter().position(|&s| s == t) {
+            assert!(active.is_none(), "unterminated test array");
+            active = Some((shard, names.len()));
+        } else if let Some((shard, start)) = active {
+            if t == ")" {
+                assert!(names.len() > start, "empty test array");
+                batches[shard] += 1;
+                active = None;
+                continue;
+            }
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            assert!(t.contains("::"), "expected a test path: {t}");
             let name = t.rsplit("::").next().unwrap_or(t);
             assert!(
                 names.insert(name.to_owned()),
@@ -245,6 +347,8 @@ fn workflow_names(text: &str) -> BTreeSet<String> {
             );
         }
     }
+    assert!(active.is_none(), "unterminated test array");
+    assert_eq!(batches, [2, 2], "expected two batches on each shard");
     names
 }
 
@@ -282,7 +386,13 @@ fn source_rejects_homonyms() {
 #[test]
 #[should_panic(expected = "ambiguous workflow test")]
 fn workflow_rejects_homonyms() {
-    workflow_names("tests=(\na::same\nb::same\n)");
+    workflow_names("tests_1=(\na::same\n)\ntests_2=(\nb::same\n)");
+}
+
+#[test]
+#[should_panic(expected = "expected two batches on each shard")]
+fn workflow_rejects_missing_shard() {
+    workflow_names("tests_1=(\na::one\n)\ntests_1=(\na::two\n)");
 }
 
 #[test]
@@ -293,8 +403,11 @@ fn selection_rejects_orphan_exemptions() {
 
 #[test]
 fn every_synthetic_ignored_test_is_listed_or_exempt() {
-    let listed = workflow_names(include_str!("../.github/workflows/gpu-synthetic.yml"));
-    assert!(listed.len() > 40, "workflow list unreadable");
+    let listed = workflow_names(GPU_WORKFLOW);
+    assert!(
+        listed.len() >= 144 + HEAVY.len(),
+        "lost an ignored GPU test"
+    );
     let mut files = Vec::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     rust_files(&root.join("src"), &mut files);

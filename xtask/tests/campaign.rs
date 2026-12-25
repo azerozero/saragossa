@@ -556,6 +556,17 @@ fn exhausted_veto_budget_stays_exhausted_after_resume() {
     assert!(!dir.join("run/job-2-retry-3.log").exists());
 }
 
+#[test]
+fn quiet_window_stops_before_first_ticket() {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("PAUSE.quiet.test"), "").unwrap();
+    let out = cli(dir, "oracle", "pass").output().unwrap();
+    assert!(!out.status.success());
+    assert!(read(dir, "run/failure.json").contains("campaign paused"));
+    assert!(!dir.join("tickets").exists());
+}
+
 fn pause_after_first_retry() -> TempDir {
     let temp = fixture();
     let dir = temp.path();

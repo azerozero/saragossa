@@ -1,7 +1,11 @@
 """Verrou GPU coopératif, sans démon ni dépendance ; sans argument : auto-tests.
 
 python3 -I -B tools/gpulock.py run --owner bench --prio 10 -- commande arguments
+python3 -I -B tools/gpulock.py run --class cpu --min-available-mib 4096 -- cargo check
 python3 -I -B tools/gpulock.py status   # release [--force] : confirmation au terminal
+--class gpu (défaut) et speed sont exclusifs. Seul shared (test GPU)
+accepte un travail CPU en parallèle. Un ticket speed bloque aussi les
+nouvelles admissions CPU. status et release acceptent --class cpu.
 GPU_LOCK choisit le chemin, sinon ~/.cache/saragossa/gpu.lock. Priorités 0..99,
 FIFO à priorité égale, priorité stricte sans vieillissement (famine possible),
 sans préemption ; --timeout borne seulement l'attente.
@@ -32,6 +36,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "bench/competitors"))
@@ -39,6 +44,34 @@ import sensors  # noqa: E402
 
 SURVIVOR_GRACE = float(os.environ.get("_GPU_LOCK_SURVIVOR_GRACE", "30"))
 SURVIVOR_TERM_GRACE = float(os.environ.get("_GPU_LOCK_SURVIVOR_TERM_GRACE", "10"))
+
+
+def gpu_path():
+    return pathlib.Path(os.environ.get("GPU_LOCK") or "~/.cache/saragossa/gpu.lock").expanduser().resolve()
+
+
+def cpu_path(lock):
+    return pathlib.Path(str(lock) + ".cpu")
+
+
+def quiet_path(lock):
+    return pathlib.Path(str(lock) + ".quiet")
+
+
+def available_mib():
+    """Admission estimate, including reclaimable pages, never a reservation."""
+    if sys.platform == "darwin":
+        raw = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+        size = re.search(r"page size of (\d+) bytes", raw)
+        pages = dict(re.findall(r"^Pages (free|speculative|inactive|purgeable):\s+(\d+)\.?$", raw, re.M))
+        if size and len(pages) == 4:
+            return sum(map(int, pages.values())) * int(size[1]) // (1 << 20)
+    else:
+        raw = pathlib.Path("/proc/meminfo").read_text()
+        match = re.search(r"^MemAvailable:\s+(\d+) kB$", raw, re.M)
+        if match:
+            return int(match[1]) // 1024
+    raise ValueError("available memory unknown")
 
 
 def alive(pid):
@@ -57,8 +90,11 @@ def metadata(lock):
             return (lock / name).read_text().strip()
         except FileNotFoundError:
             return ""
-    return {name: read(name) for name in
+    info = {name: read(name) for name in
             ("owner", "pid", "child_pid", "pgid", "cmd", "since", "prio", "boot")}
+    if job_class := read("class"):
+        info["class"] = job_class
+    return info
 
 
 def boot_id():
@@ -73,7 +109,7 @@ def boot_id():
     return ""
 
 
-def held(path):
+def held(path, marker=None):
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except OSError as error:
@@ -86,19 +122,20 @@ def held(path):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return True
+            return marker is None or os.read(fd, len(marker) + 1) == marker
         return False
     finally:
         os.close(fd)
 
 
-def occupied(lock, info):
+def occupied(lock, info, boot=None):
     # Incomplete or foreign metadata: stay conservative.
     if not info["pid"].isdigit() or int(info["pid"]) <= 0:
         return True
     if held(lock / "holder"):
         return True
-    boot = boot_id()
+    if boot is None:
+        boot = boot_id()
     # A change of sysctl source does not prove a reboot.
     if (boot and info["boot"].partition(":")[0] == boot.partition(":")[0]
             and info["boot"] != boot):
@@ -109,6 +146,42 @@ def occupied(lock, info):
                       alive(-int(value) if key == "pgid" else int(value))):
             return True
     return False
+
+
+def exclusive_pending(lock):
+    # The original ticket name and flock remain the source of truth. A dead
+    # waiter cannot block the CPU queue, even before its file is collected.
+    # Every live GPU ticket except a marked shared one reserves the machine,
+    # including class-less tickets from older copies of this script.
+    queue = pathlib.Path(str(lock) + ".queue")
+    return any(held(path) and not held(path, b"shared\n") for path in queue.glob("*")
+               if re.fullmatch(r"\d{2}-\d+-\d+", path.name))
+
+
+def compatible(lock, job_class, boot):
+    # Both queues make this decision under the original GPU mutation guard.
+    if job_class == "shared":
+        return True
+    if job_class == "cpu" and (os.path.lexists(quiet_path(lock)) or exclusive_pending(lock)):
+        return False
+    other = lock if job_class == "cpu" else cpu_path(lock)
+    if not other.exists():
+        return True
+    info = metadata(other)
+    if job_class == "cpu" and info.get("class") == "shared":
+        return True
+    return not occupied(other, info, boot)
+
+
+def publish_holder(directory, args, handles, boot):
+    holder = handles.enter_context((directory / "holder").open("x"))
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    if args.job_class != "gpu":
+        (directory / "class").write_text(args.job_class + "\n")
+    for key, value in dict(pid=os.getpid(), owner=args.owner, cmd=json.dumps(args.cmd),
+                           since=time.time(), prio=args.prio, boot=boot).items():
+        (directory / key).write_text(str(value) + "\n")
+    return holder
 
 
 @contextlib.contextmanager
@@ -134,18 +207,40 @@ def guard(lock, deadline=float("inf"), cancelled=lambda: False):
 
 def log(lock, event, args, start, acquired=None, code=None, **extra):
     now = time.monotonic()
+    if args.job_class != "gpu":
+        extra["class"] = args.job_class
     row = dict(ts=time.time(), event=event, owner=args.owner, pid=os.getpid(),
                prio=args.prio, cmd=args.cmd, wait_s=(acquired or now) - start,
                duration_s=now - acquired if acquired is not None else 0,
                exit_code=code, **extra)
-    with open(str(lock) + ".log.jsonl", "ab", buffering=0) as handle:
+    # Old audit readers treat every release in the GPU journal as a GPU run.
+    journal = cpu_path(lock) if args.job_class == "cpu" else lock
+    with open(str(journal) + ".log.jsonl", "ab", buffering=0) as handle:
         handle.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
 
 
 def run(lock, args):
+    resource = cpu_path(lock) if args.job_class == "cpu" else lock
+    if args.job_class == "cpu" and (
+            os.environ.get("CPU_LOCK_HELD") == str(resource) or
+            (os.environ.get("GPU_LOCK_HELD") == str(lock) and lock.exists()
+             and metadata(lock).get("class") != "shared")):
+        print("gpulock: nested CPU job would wait for its parent", file=sys.stderr)
+        return 2
     start, acquired, child, stopped = time.monotonic(), None, None, 0
     code, owned, ticket = 1, None, None
     handles = contextlib.ExitStack()
+    staging = None
+    low_memory = False
+    quiet_notice = False
+
+    def expired():
+        if low_memory:
+            log(lock, "timeout_memory", args, start, code=75,
+                available_mib=available, min_available_mib=args.min_available_mib)
+            return 75
+        log(lock, "timeout", args, start, code=124)
+        return 124
 
     def send(signum):
         if child is not None:
@@ -179,19 +274,39 @@ def run(lock, args):
         if not power_allowed():
             code = 3
             return code
-        queue = pathlib.Path(str(lock) + ".queue")
+        queue = pathlib.Path(str(resource) + ".queue")
         ticket = queue / f"{args.prio:02d}-{time.time_ns()}-{os.getpid()}"
         with guard(lock, start + args.timeout, lambda: stopped):
             queue.mkdir(exist_ok=True)
             handle = handles.enter_context(ticket.open("x"))
             fcntl.flock(handle, fcntl.LOCK_EX)
+            if args.job_class in ("speed", "shared"):
+                handle.write(args.job_class + "\n")
+                handle.flush()
+        # Neither sysctl nor vm_stat may monopolize the common guard.
+        boot = boot_id()
         first = True
         while not stopped:
             if not first and time.monotonic() - start >= args.timeout:
-                log(lock, "timeout", args, start, code=124)
-                return 124
+                return expired()
             first = False
+            available = None
+            if args.min_available_mib:
+                try:
+                    available = available_mib()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+            memory_wait = bool(args.min_available_mib and (
+                available is None or available < args.min_available_mib))
+            if memory_wait and not low_memory:
+                print(f"gpulock: waiting for {args.min_available_mib} MiB, available: {available}",
+                      file=sys.stderr)
+            low_memory = memory_wait
             with guard(lock, start + args.timeout, lambda: stopped):
+                if args.job_class == "cpu" and not quiet_notice and os.path.lexists(quiet_path(lock)):
+                    print(f"gpulock: CPU queue held by {quiet_path(lock)}, "
+                          "see quiet_window.py --report", file=sys.stderr)
+                    quiet_notice = True
                 tickets = [ticket.name]
                 for path in queue.iterdir():
                     if path == ticket or not re.fullmatch(r"\d{2}-\d+-\d+", path.name):
@@ -201,38 +316,53 @@ def run(lock, args):
                         tickets.append(path.name)
                     elif active is False:
                         path.unlink(missing_ok=True)
-                if ticket.name == min(tickets):
-                    info = metadata(lock)
-                    if lock.exists() and not occupied(lock, info):
-                        os.rename(lock, str(lock) + f".stale-{time.time_ns()}")
-                        log(lock, "reclaim", args, start, previous=info)
-                    try:
-                        os.mkdir(lock)
-                    except FileExistsError:
-                        pass
+                if (ticket.name == min(tickets) and not low_memory
+                        and compatible(lock, args.job_class, boot)):
+                    if resource.exists():
+                        info = metadata(resource)
+                        if not occupied(resource, info, boot):
+                            os.rename(resource, str(resource) + f".stale-{time.time_ns()}")
+                            log(lock, "reclaim", args, start, previous=info)
+                    if args.job_class == "cpu":
+                        if not resource.exists():
+                            # Publish complete metadata in one rename. A crash on
+                            # either side leaves no PID-less public directory.
+                            staging = pathlib.Path(tempfile.mkdtemp(
+                                dir=resource.parent, prefix=resource.name + ".tmp-"))
+                            holder = publish_holder(staging, args, handles, boot)
+                            owned = staging.stat()
+                            os.rename(staging, resource)
                     else:
-                        owned, acquired = lock.stat(), time.monotonic()
-                        holder = handles.enter_context((lock / "holder").open("x"))
-                        fcntl.flock(holder, fcntl.LOCK_EX)
-                        for key, value in dict(owner=args.owner, cmd=json.dumps(args.cmd),
-                                               since=time.time(), prio=args.prio,
-                                               boot=boot_id(),
-                                               pid=os.getpid()).items():
-                            (lock / key).write_text(str(value) + "\n")
+                        # Legacy night.sh uses mkdir without the guard. Never
+                        # rename over its directory, even when it is still empty.
+                        try:
+                            os.mkdir(resource)
+                        except FileExistsError:
+                            pass
+                        else:
+                            owned = resource.stat()
+                            holder = publish_holder(resource, args, handles, boot)
+                    if owned is not None:
+                        acquired = time.monotonic()
                         log(lock, "acquire", args, start, acquired)
                         break
             remaining = args.timeout - (time.monotonic() - start)
             if remaining <= 0:
-                log(lock, "timeout", args, start, code=124)
-                return 124
-            # NOTE: 2 s polling, latency and starvation possible under strict priority.
-            time.sleep(min(2, remaining))
+                return expired()
+            # Retry a short memory wait before its deadline, too.
+            time.sleep(min(0.25 if low_memory else 2, remaining))
         if stopped:
             code = 128 + stopped
             return code
         if not power_allowed():
             code = 3
             return code
+        env = os.environ.copy()
+        if args.job_class == "cpu":
+            env.pop("GPU_LOCK_HELD", None)
+            env["CPU_LOCK_HELD"] = str(resource)
+        else:
+            env["GPU_LOCK_HELD"] = str(lock.resolve())
         # Barrier pipe: if the launcher dies before publication, EOF forbids exec.
         reader, writer = os.pipe()
         try:
@@ -241,12 +371,12 @@ def run(lock, args):
                                       "os.close(f); b == b'1' or sys.exit(125); "
                                       "os.execvp(sys.argv[2],sys.argv[2:])", str(reader), *args.cmd],
                                      pass_fds=(reader, holder.fileno()), start_new_session=True,
-                                     env=dict(os.environ, GPU_LOCK_HELD=str(lock.resolve())))
+                                     env=env)
             with guard(lock):
-                if metadata(lock)["pid"] != str(os.getpid()):
+                if metadata(resource)["pid"] != str(os.getpid()):
                     raise RuntimeError("verrou retiré avant lancement")
-                (lock / "child_pid").write_text(f"{child.pid}\n")
-                (lock / "pgid").write_text(f"{child.pid}\n")
+                (resource / "child_pid").write_text(f"{child.pid}\n")
+                (resource / "pgid").write_text(f"{child.pid}\n")
                 if not stopped:
                     os.write(writer, b"1")
         finally:
@@ -257,36 +387,41 @@ def run(lock, args):
         result = child.wait()
         code = result if result >= 0 else 128 - result
         return code
-    except (TimeoutError, InterruptedError) as error:
-        code = 124 if isinstance(error, TimeoutError) else 128 + stopped
-        if code == 124:
-            log(lock, "timeout", args, start, code=code)
-        return code
+    except TimeoutError:
+        return expired()
+    except InterruptedError:
+        return 128 + stopped
     finally:
         if child is not None:
             if child.poll() is None:
                 send(signal.SIGTERM)
             child.wait()
-            for delay, signum in ((SURVIVOR_GRACE, signal.SIGTERM),
-                                  (SURVIVOR_TERM_GRACE, signal.SIGKILL)):
-                deadline = time.monotonic() + delay
-                while alive(-child.pid) and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                if not alive(-child.pid):
-                    break
-                send(signum)
-                log(lock, "killed_survivors", args, start, acquired, code, signal=signum)
+            escalation = iter(((SURVIVOR_TERM_GRACE, signal.SIGTERM),
+                               (float("inf"), signal.SIGKILL)))
+            deadline = time.monotonic() + SURVIVOR_GRACE
             while alive(-child.pid):
+                if time.monotonic() >= deadline:
+                    delay, signum = next(escalation)
+                    send(signum)
+                    log(lock, "killed_survivors", args, start, acquired, code, signal=signum)
+                    deadline = time.monotonic() + delay
                 time.sleep(0.1)
+            # A late signal during guard contention must never target a reused PGID.
+            child = None
         if owned is not None:
             with guard(lock):
                 try:
-                    current = lock.stat()
+                    current = resource.stat()
                 except FileNotFoundError:
                     current = None
                 if current is not None and os.path.samestat(owned, current):
-                    shutil.rmtree(lock)
+                    if staging is not None:
+                        os.rename(resource, staging)
+                    else:
+                        shutil.rmtree(resource)
                     log(lock, "release", args, start, acquired, code)
+        if staging is not None and staging.exists():
+            shutil.rmtree(staging)
         if ticket is not None:
             ticket.unlink(missing_ok=True)
         handles.close()
@@ -302,46 +437,64 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     job = sub.add_parser("run")
+    job.add_argument("--class", dest="job_class", choices=("gpu", "shared", "speed", "cpu"), default="gpu")
+    job.add_argument("--min-available-mib", type=int,
+                     help="CPU only: wait for available memory (exit 75 on timeout)")
     job.add_argument("--owner", default="gpulock")
     job.add_argument("--prio", type=int, choices=range(100), default=50)
     job.add_argument("--allow-battery", action="store_true")
     job.add_argument("--timeout", type=float, default=float("inf"))
     job.add_argument("cmd", nargs=argparse.REMAINDER)
-    sub.add_parser("status")
-    sub.add_parser("release").add_argument("--force", action="store_true")
+    status = sub.add_parser("status")
+    release = sub.add_parser("release")
+    release.add_argument("--force", action="store_true")
+    for action in (status, release):
+        action.add_argument("--class", dest="job_class", choices=("gpu", "cpu"), default="gpu")
     args = parser.parse_args()
-    lock = pathlib.Path(os.environ.get("GPU_LOCK") or "~/.cache/saragossa/gpu.lock").expanduser().resolve()
+    lock = gpu_path()
     lock.parent.mkdir(parents=True, exist_ok=True)
     if args.action == "run":
+        if args.min_available_mib is not None and (
+                args.min_available_mib < 0 or args.job_class != "cpu"):
+            parser.error("--min-available-mib requires --class cpu and a nonnegative value")
         args.cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
         if not args.cmd or math.isnan(args.timeout) or args.timeout < 0:
             parser.error("commande requise et timeout positif ou nul")
         return run(lock, args)
+    resource = cpu_path(lock) if args.job_class == "cpu" else lock
     confirmed = None
-    if args.action == "release" and args.force and lock.exists():
+    if args.action == "release" and args.force and resource.exists():
         with guard(lock):
-            confirmed = metadata(lock)
+            confirmed = metadata(resource)
         if not sys.stdin.isatty():
             print("gpulock: --force exige un terminal", file=sys.stderr)
             return 2
-        print(f"Forcer la libération de {lock} ? Saisir OUI : ", end="", file=sys.stderr, flush=True)
+        print(f"Forcer la libération de {resource} ? Saisir OUI : ", end="", file=sys.stderr, flush=True)
         if sys.stdin.readline().strip() != "OUI":
             return 1
     with guard(lock):
-        info = metadata(lock)
+        info = metadata(resource)
         if args.action == "status":
-            state = ("libre" if not lock.exists() else "propriétaire inconnu" if not info["pid"]
-                     else "occupé" if occupied(lock, info) else "orphelin")
+            state = ("libre" if not resource.exists() else "propriétaire inconnu" if not info["pid"]
+                     else "occupé" if occupied(resource, info) else "orphelin")
+            if args.job_class == "cpu":
+                info["exclusive_pending"] = exclusive_pending(lock)
+                info["gpu_class"] = metadata(lock).get("class", "gpu") if lock.exists() else None
+            elif cpu_path(lock).exists():
+                info["cpu"] = metadata(cpu_path(lock))
+            if os.path.lexists(quiet_path(lock)):
+                info["quiet"] = str(quiet_path(lock))
             print(json.dumps(dict(state=state, **info), ensure_ascii=False))
-        elif lock.exists():
+        elif resource.exists():
             if args.force:
                 if info != confirmed:
                     print("gpulock: tenant changé depuis la confirmation", file=sys.stderr)
                     return 1
-            elif occupied(lock, info):
+            elif occupied(resource, info):
                 print("gpulock: tenant vivant ou inconnu, libération refusée", file=sys.stderr)
                 return 1
-            os.rename(lock, str(lock) + f".stale-{time.time_ns()}")
+            os.rename(resource, str(resource) + f".stale-{time.time_ns()}")
+            args.job_class = info.get("class", args.job_class)
             args.owner, args.prio, args.cmd = info["owner"], info["prio"], info["cmd"]
             log(lock, "release", args, time.monotonic(), code=0, force=args.force, previous=info)
     return 0

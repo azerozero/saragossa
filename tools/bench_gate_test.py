@@ -271,6 +271,15 @@ class Admission(unittest.TestCase):
                           if line.startswith("XTASK_VETO ")]
                 self.assertEqual(vetoes, [dict(phase="start", reason="cooldown timeout", slot=slot)])
 
+    def test_independent_quiet_windows(self):
+        for directory in (self.out, self.out.parent):
+            marker = directory / "PAUSE.quiet.test"
+            marker.touch()
+            with self.assertRaisesRegex(SystemExit, "campaign paused"):
+                gate.admit("start")
+            marker.unlink()
+        self.sample.assert_not_called()
+
     def test_timeout_and_pause(self):
         self.sample.return_value = self.good
         with patch.object(gate.time, "monotonic", side_effect=[0, 1800]):
