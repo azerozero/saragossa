@@ -61,7 +61,7 @@ if not devices:
 for device in devices:
     print("GPU", device["_name"], device.get("spdisplays_metal", ""))
 '
-  echo 'profile=test features=metal,devtools timestamps=0'
+  echo "profile=${OLALA_CARGO_PROFILE:-test} features=metal,devtools timestamps=0"
   printf 'RUSTFLAGS=%s\n' "${RUSTFLAGS:-}"
 } > "$logs/environment.txt"
 
@@ -89,7 +89,11 @@ run_tests() {
   if [[ $mode == real || $log == "$logs"/tails-* ]]; then
     set -- "$@" decode_resident::olala::session_tests::witnesses::runner_selection_matches_process
   fi
-  local cmd=(cargo test --locked --lib --features 'metal,devtools' -- --include-ignored --exact
+  # NOTE: real weights in the debug profile take hours; both arms of a
+  # comparison always share one profile, recorded in environment.txt.
+  local profile=()
+  [[ ${OLALA_CARGO_PROFILE:-test} == release ]] && profile=(--release)
+  local cmd=(cargo test --locked ${profile[@]+"${profile[@]}"} --lib --features 'metal,devtools' -- --include-ignored --exact
     "$@" --test-threads=1 --nocapture)
   if [[ -n ${OLALA_GPU_LOCK:-} ]]; then
     cmd=(python3 -I -B "$OLALA_GPU_LOCK" run --owner "${OLALA_LOCK_OWNER:-olala-check}"
