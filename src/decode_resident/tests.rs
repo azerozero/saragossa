@@ -47,12 +47,17 @@ fn grouped_arena_pipelines_preserve_bits_synthetic() -> Result<()> {
 
     let device = crate::test_support::require_metal_device()
         .ok_or_else(|| InferError::Metal("grouped arena requires Metal".into()))?;
-    let run = |arena_compile| -> Result<Vec<u32>> {
+    let run = |arena_compile, fast: bool| -> Result<Vec<u32>> {
         let ops = SharedOps {
             arena_compile,
             ..SharedOps::default()
         };
-        let state = with_shared_ops(ops, || DecodeResidentState::new(device.clone()))?;
+        let (state, counts) = super::kernels::count_compiles(|| {
+            with_shared_ops(ops, || DecodeResidentState::new(device.clone()))
+        });
+        let state = state?;
+        let libraries = if arena_compile { 3 } else { 20 };
+        assert_eq!(counts, [libraries, 23, if fast { libraries } else { 0 }]);
         let input: Vec<_> = (0..1024).map(pseudo).collect();
         let (q, gate) = state.split_q_gate(&input, 4, 128)?;
         let rotated =
@@ -73,7 +78,7 @@ fn grouped_arena_pipelines_preserve_bits_synthetic() -> Result<()> {
     };
     for fast in [false, true] {
         crate::metal_backend::with_metal_fast_math_override(fast, || -> Result<()> {
-            assert_eq!(run(false)?, run(true)?);
+            assert_eq!(run(false, fast)?, run(true, fast)?);
             Ok(())
         })?;
     }

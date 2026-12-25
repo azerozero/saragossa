@@ -227,7 +227,11 @@ fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
     for e in 0..experts {
         offsets[e + 1] += offsets[e];
     }
-    let packed = moe::packed_pipelines(&executor).expect("invariant: affine pipelines");
+    let (packed, counts) =
+        crate::decode_resident::kernels::count_compiles(|| moe::packed_pipelines(&executor));
+    let packed = packed.expect("invariant: affine pipelines");
+    let grouped = crate::runtime_flags::shared_ops().expert_compile;
+    assert_eq!(counts, [if grouped { 1 } else { 2 }, 8, 0]);
     for (bits, [q_in, q_parts, q_in_seq, q_out_seq]) in [4, 8].into_iter().zip(packed) {
         let qi = quantize_rows(&w_in, latent, bits, false).expect("invariant: quantize in");
         let qo = quantize_rows(&w_out, inter, bits, false).expect("invariant: quantize out");
