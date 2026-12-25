@@ -2936,7 +2936,6 @@ fn check_mtp_seed_streamed(
     ] {
         let mut actual = create(&state, seq, Q_HEADS, KV_HEADS, HEAD_DIM)?;
         let mut expected = create(&state, seq, Q_HEADS, KV_HEADS, HEAD_DIM)?;
-        use crate::decode_resident::KvSegment;
         actual.seed_segments(&[KvSegment::Shared(&k)], &[KvSegment::Shared(&v)], seq - 1)?;
         expected.seed_segments(
             &[KvSegment::Cpu(&expected_k)],
@@ -3442,7 +3441,7 @@ fn check_mtp_bf16_adoption(
     (len, capacity): (usize, usize),
     (q_heads, kv_heads, head_dim): (usize, usize, usize),
 ) -> Result<()> {
-    use crate::decode_resident::{DecodeResidentState, KvSegment};
+    use crate::decode_resident::DecodeResidentState;
     let [PrefillKvRows::SharedBf16(k), PrefillKvRows::SharedBf16(v)] = rows else {
         return Err(InferError::Config("shared bf16 MTP seed expected".into()));
     };
