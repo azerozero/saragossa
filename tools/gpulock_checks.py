@@ -159,6 +159,9 @@ def dead(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        # NOTE: macOS answers EPERM for a group of unreaped zombies.
+        return False
     return False
 
 
@@ -345,7 +348,7 @@ def check():
                     process.terminate()
                     finish(process, 143)
                     assert not lock.exists() and not cpu.exists()
-                    assert json.loads(finish(spawn("status", "--class", "cpu"))[0])["speed_pending"]
+                    assert json.loads(finish(spawn("status", "--class", "cpu"))[0])["exclusive_pending"]
                     finish(spawn(*cpu_job, "--prio", "99", "--", "/usr/bin/true"), 124)
                     if cancel == "kill":
                         speed.kill()
@@ -357,6 +360,25 @@ def check():
                         finish(speed, 143 if cancel == "term" else 0)
                 finish(spawn(*cpu_job, "--", "/usr/bin/true"))
             print("gpulock: waiting speed, priority, drain, timeout, TERM and crash ok", flush=True)
+
+            # A waiting class-less ticket reserves the machine against new CPU
+            # jobs; a waiting shared ticket does not.
+            for kind, reserved in (("shared", False), (None, True)):
+                # A running holder keeps its own ticket: use a shared one.
+                process, pid = holder("shared")
+                options = ["--class", kind] if kind else []
+                waiter = spawn("run", *options, "--prio", "0", "--timeout", "10", "--",
+                               "/usr/bin/true")
+                waiting(waiter)
+                time.sleep(0.2)  # Let the waiter write its class after the flock.
+                spec = importlib.util.spec_from_file_location("gpulock", SCRIPT)
+                gpu = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(gpu)
+                assert gpu.exclusive_pending(lock) is reserved, kind
+                process.terminate()
+                finish(process, 143)
+                finish(waiter)
+            print("gpulock: waiting legacy ticket reserves, shared does not ok", flush=True)
 
             for kind in ("gpu", "shared", "speed"):
                 finish(spawn("run", "--class", kind, "--min-available-mib", "0", "/usr/bin/true"), 2)

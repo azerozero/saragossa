@@ -148,11 +148,13 @@ def occupied(lock, info, boot=None):
     return False
 
 
-def speed_pending(lock):
+def exclusive_pending(lock):
     # The original ticket name and flock remain the source of truth. A dead
     # waiter cannot block the CPU queue, even before its file is collected.
+    # Every live GPU ticket except a marked shared one reserves the machine,
+    # including class-less tickets from older copies of this script.
     queue = pathlib.Path(str(lock) + ".queue")
-    return any(held(path, b"speed\n") for path in queue.glob("*")
+    return any(held(path) and not held(path, b"shared\n") for path in queue.glob("*")
                if re.fullmatch(r"\d{2}-\d+-\d+", path.name))
 
 
@@ -160,7 +162,7 @@ def compatible(lock, job_class, boot):
     # Both queues make this decision under the original GPU mutation guard.
     if job_class == "shared":
         return True
-    if job_class == "cpu" and (os.path.lexists(quiet_path(lock)) or speed_pending(lock)):
+    if job_class == "cpu" and (os.path.lexists(quiet_path(lock)) or exclusive_pending(lock)):
         return False
     other = lock if job_class == "cpu" else cpu_path(lock)
     if not other.exists():
@@ -278,8 +280,8 @@ def run(lock, args):
             queue.mkdir(exist_ok=True)
             handle = handles.enter_context(ticket.open("x"))
             fcntl.flock(handle, fcntl.LOCK_EX)
-            if args.job_class == "speed":
-                handle.write("speed\n")
+            if args.job_class in ("speed", "shared"):
+                handle.write(args.job_class + "\n")
                 handle.flush()
         # Neither sysctl nor vm_stat may monopolize the common guard.
         boot = boot_id()
@@ -476,7 +478,7 @@ def main():
             state = ("libre" if not resource.exists() else "propriétaire inconnu" if not info["pid"]
                      else "occupé" if occupied(resource, info) else "orphelin")
             if args.job_class == "cpu":
-                info["speed_pending"] = speed_pending(lock)
+                info["exclusive_pending"] = exclusive_pending(lock)
                 info["gpu_class"] = metadata(lock).get("class", "gpu") if lock.exists() else None
             elif cpu_path(lock).exists():
                 info["cpu"] = metadata(cpu_path(lock))

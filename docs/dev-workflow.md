@@ -19,7 +19,8 @@ python3 -I -B tools/gpulock.py status --class cpu
 All GPU jobs use the original priority queue. Default `gpu` jobs and
 classless holders exclude CPU work. Only `shared` allows one CPU job to run
 alongside a GPU correctness test. Use `speed` for timing. As soon as any
-speed ticket is pending, new CPU jobs wait. Active builds finish normally.
+GPU ticket other than `shared` is waiting, including tickets from older
+copies of the script, new CPU jobs wait. Active builds finish normally.
 Each queue uses priority then FIFO, without preemption. Use `cpu` only for
 CPU-only commands. They receive `CPU_LOCK_HELD` and no GPU entitlement.
 Nesting CPU work inside an exclusive job on the same lock returns 2.
