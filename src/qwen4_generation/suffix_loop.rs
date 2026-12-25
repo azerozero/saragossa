@@ -309,7 +309,7 @@ fn hybrid_verifies_full_vocab_then_chains_compact_mtp_like_plain_mtp() -> Result
 fn legacy_prompt_ends_with_one_decode_verification(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "SARAGOSSA_TEST_LEGACY_PROMPT";
-    if std::env::var_os(CHILD).is_none() {
+    if crate::runtime_flags::env_var_os_exact(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
