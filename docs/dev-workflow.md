@@ -80,3 +80,26 @@ Leave the lock files in place and use the wrapper in every worktree.
 Avoid detached builds or killing the supervisor separately. Keep sealed
 timing builds in separate clean targets. Test with
 `python3 -I -B tools/build_slot_test.py`.
+
+## Verify the merge gate
+
+The Rust workflow runs on every PR and merge group. Its path filter selects
+both Metal shards for engine, test and build changes. Merge groups always
+run both. Each shard runs 72 ordinary ignored tests. Shard 1 also runs the
+five direct-loading tests. Scheduled and manual runs of Synthetic GPU add
+five heavy tests per shard.
+
+The reusable workflow reports `Synthetic-weight GPU tests` only after
+checking each shard separately. Both must succeed, except on a PR where
+the filter explicitly excluded GPU work and both were skipped. The Rust
+job named `Required checks` requires the workflow to succeed and return its
+verification output. Run `python3 -I -B tools/gpu_gate_test.py` and
+`cargo test --test gpu_synthetic_list` to check the gates and inventories.
+
+Before rollout, the owner should verify the effective rules for `main`
+require the GitHub Actions check `Required checks` and retain `CodeQL Rust`.
+Check that no other workflow publishes the same required name. On a test PR
+and merge group, fail, cancel or skip each selected shard in turn and
+confirm that `Required checks` blocks merging. Verify a docs-only PR gets
+a conclusive success without allocating the two Metal runners. Keep the
+90-minute ceiling until cold-build and long-context timings are available.
