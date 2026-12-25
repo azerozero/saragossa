@@ -159,6 +159,87 @@ fn read_output(buffer: &BufferRef, len: usize) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+#[test]
+#[ignore = "synthetic DeltaNet B+A projection on Metal, with NAX on Metal 4"]
+fn dn_ba_nax_matches_cpu() -> Result<()> {
+    use crate::runtime_flags::{with_dn_ba_nax, with_qwen4_prefill_fast};
+    const K: usize = 2048;
+    const N: usize = 64;
+    const PATTERNS: usize = 17;
+    let ex = MetalExecutor::new()?;
+    let nax = ex.na_gemm_bf16_nt.is_some();
+    assert!(nax || !ex.device.supports_family(metal::MTLGPUFamily::Metal4));
+
+    // Repeat 17 distinct rows across 64-row tile boundaries. The CPU oracle
+    // keeps both operands in f32 and covers every output, including the tail.
+    let x = Tensor::from_vec(vec![PATTERNS, K], samples(PATTERNS * K, 71, 1.0, 0.0))?;
+    let w = Tensor::from_vec(vec![N, K], samples(N * K, 73, 0.02, 0.0))?;
+    let repeats = 2048_usize.div_ceil(PATTERNS);
+    let cpu = x.matmul_rhs_t(&w)?.data().repeat(repeats);
+    let input = ex.buffer_from_slice(&x.data().repeat(repeats), "dn_ba_lhs")?;
+    let weight = MetalLinearWeightBuffers::Dense {
+        rhs: ex.buffer_from_slice(w.data(), "dn_ba_rhs")?,
+        rhs_bf16: None,
+        out_dim: N,
+        in_dim: K,
+    };
+    let run = |rows, captures, expect_nax| -> Result<Vec<f32>> {
+        let out = output_buffer(&ex, rows * N)?;
+        let cb = ex.queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        let paths = capture_dispatch_paths(|| {
+            ex.encode_dn_ba_projection(
+                guard.encoder(),
+                &input,
+                [rows, K],
+                &weight,
+                &out,
+                production_spec(),
+                captures,
+            )
+            .map(|_| ())
+        })?;
+        guard.end();
+        commit_and_wait(cb)?;
+        // Both bf16 roundings contribute to the error. Bound max absolute
+        // and relative L2 error for this fixture, including near-zero dots.
+        let (kernel, tolerance) = if expect_nax {
+            ("gemm_nax_bf16_nt", 5e-3)
+        } else {
+            ("dense_qmv_fast_f32", 1e-5)
+        };
+        let label = format!("{kernel} M={rows} N={N} K={K}");
+        assert_eq!(paths.last(), Some(&label), "{paths:?}");
+        assert_eq!(paths.len(), if expect_nax { 3 } else { 1 }, "{paths:?}");
+        let actual = read_output(&out, rows * N)?;
+        compare(&label, &cpu[..rows * N], &actual, tolerance);
+        Ok(actual)
+    };
+    with_qwen4_prefill_fast(true, || {
+        with_fast_matmuls(true, || {
+            let baseline = with_dn_ba_nax(false, || run(65, false, false))?;
+            with_dn_ba_nax(true, || {
+                let control = || run(65, false, false);
+                for actual in [
+                    with_qwen4_prefill_fast(false, control)?,
+                    with_row_exact_matmuls(control)?,
+                    run(65, true, false)?,
+                    {
+                        let _greedy = install_verify_greedy_scope(true);
+                        with_verify_strict_override(true, control)?
+                    },
+                ] {
+                    compare("B+A fallback", &baseline, &actual, 0.0);
+                }
+                for rows in [31, 32, 65, 2047, 2048] {
+                    run(rows, false, nax && rows >= 32)?;
+                }
+                Ok(())
+            })
+        })
+    })
+}
+
 fn scan(
     ex: &MetalExecutor,
     inputs: [&BufferRef; 5],

@@ -132,6 +132,35 @@ Dense f32 B/A bypass that selector. The probe compares the resident path
 with the 64×32 bf16 NAX path and reports the sampled error. Tile timings
 do not change production dispatch or establish end-to-end speedup.
 
+## Dense B+A projection
+
+`SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX=1` opts the joined f32 B+A projection
+into `gemm_nax_bf16_nt`. It defaults off. The selector requires batched
+FAST prefill with at least 32 rows, 16 key heads, 32 value heads and a
+64 × 2048 weight. Split gates, full input projections, exact prefill,
+decode, verification, rollback captures and DFlash tap collection keep
+their previous paths. A missing NAX pipeline falls back to the resident
+matmul.
+
+The kernel rounds activations and weights to bf16 and accumulates in f32.
+The 2048-row probe took 120 µs versus 264 µs for dense QMV, with a sampled
+maximum absolute difference of 0.0045. These are isolated projection times.
+**NOTE:** Enabling this path by default requires passing the held-out KL gate.
+
+Run the synthetic oracle under the GPU lock. It checks every output against
+an f32 CPU matmul with inputs in ±1 and weights in ±0.02. Maximum absolute
+error and relative L2 must each stay within 0.005 on NAX and 0.00001 on
+the f32 fallback. The controls must reproduce the flag-off output bitwise.
+
+```sh
+cargo test --locked --lib --features metal,devtools -- \
+  --ignored --nocapture --test-threads=1 --exact \
+  metal_backend::tests::dn_prefill::dn_ba_nax_matches_cpu
+```
+
+For end-to-end timing use the [separate-process AR probe](methodology.md#compare-the-combined-path)
+`qwen4_warm_prefill_ttft` with only the B+A flag changed between arms.
+
 ## Packed u8 projections
 
 `SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM` is off by default. Choose `4x1`
