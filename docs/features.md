@@ -7,17 +7,20 @@ their entry points and their dependencies.
 
 | Feature | Scope | Direct optional dependencies |
 |---|---|---|
-| `metal` | Apple Silicon GPU backend | `dep:metal` (macOS) |
+| `metal` | Apple Silicon GPU backend | `dep:metal`, `dep:block`, `dep:objc` (macOS) |
 | `devtools` | Diagnostics, conversion, oracles and DFlash draft | None |
-| `stt` | Whisper, transcription and incremental sessions | `dep:flate2`, `dep:rustfft`, `dep:hound` |
+| `stt` | Whisper, transcription and incremental sessions | `dep:flate2`, `dep:rustfft`, `dep:hound`, `dep:symphonia`, `dep:symphonia-opus` |
 | `tts` | Qwen3 talker, codec, Mimi, cloning and voices | `dep:rustfft`, `dep:hound` |
 | `diar` | Nemotron-3-Diarization, `diarize` command and `/v1/audio/diarization` route | `dep:rustfft`, `dep:hound` |
 | `vision` | CPU RGB preprocessing, internal image/embedding entry points and M-RoPE oracles | None |
 | `denoise` | CPU DeepFilterNet3, `enhance` command and `/v1/audio/enhance` route | `dep:rustfft`, `dep:hound` |
 | `embed` | e5-small text embedder | None |
-| `serve` | HTTP/Unix server and the `serve`, `bench-serve` commands | None |
+| `serve` | HTTP/Unix server and the `serve`, `bench-serve` commands | `dep:getrandom` |
 | `decision` | Decision heads, classifiers, `/v1/decide` and `/v1/systemone` routes | None |
-| `ws` | `serve` WebSocket: `/v1/realtime` and `/v1/audio/enhance/ws` | `dep:sha1_smol`, `dep:base64` |
+| `ws` | `serve` WebSocket: `/v1/realtime` and `/v1/audio/enhance/ws` | `dep:sha1_smol` |
+
+`ws` also enables `serve` and `denoise`. The Qwen4 tokenizer uses `base64`
+even in a minimal build, so it is an unconditional dependency.
 
 Three features stay out of `default`. The [macOS menu](menubar.md) uses
 `menubar` to build the separate `saragossa-menu` binary with `objc2`,
@@ -32,7 +35,10 @@ no modality implicitly. An STT/TTS/diarization/denoising/embeddings route that
 is not compiled answers HTTP **501** with the feature to enable, even for an
 invalid body; a modality that is compiled but not configured keeps its usual
 **400** error.
-Absent commands do not appear in the CLI help.
+
+Without `devtools`, the CLI help can still mention `qwen4-greedy` and KL
+diagnostics. Build with `devtools` to use those commands.
+
 Without `denoise`, `enhance` is absent and `serve --enhance-model` is
 rejected, like the STT/TTS/embeddings options. The `POST /v1/audio/enhance`
 route then answers **501** before decoding the body. With `denoise`, the DFN3
@@ -112,3 +118,35 @@ done
 Features choose the compiled code; the
 [TOML profiles](design/configuration.md) then tune the server and never
 re-enable a modality that is absent from the binary.
+
+## CPU builds on Linux and Windows
+
+Linux and Windows support the CPU reference backend (correctness first, slow
+for large models). No GPU backend is provided there. The default `metal`
+feature stays enabled for compatibility with macOS, but its dependency and
+implementation are compiled only on macOS. Existing Apple Silicon builds keep
+their Metal path.
+
+```sh
+cargo build
+cargo build --no-default-features                     # LLM core and CLI, no server
+cargo build --no-default-features --features devtools # plus diagnostics and conversion
+cargo test --lib --no-default-features --features devtools
+```
+
+Windows clients use TCP. Set `SARAGOSSA_API_KEY` in both terminals to the
+same secret. In the first terminal, replace `DIR` with the local weights
+directory. Start the benchmark in the second.
+
+```sh
+saragossa serve --backend cpu --port 8090 --model chat=DIR
+saragossa bench-serve --url 127.0.0.1:8090 --model chat
+```
+
+On Linux, the predictive memory guard reads total host RAM from
+`/proc/meminfo` and process RSS from `/proc/self/status`. It does not account
+for cgroup limits, swapped pages, or system-wide memory pressure; the pressure
+watcher remains macOS-only. On Windows, the system memory guard is disabled
+with a warning because no process footprint probe is available. CPU BF16
+weights use the existing f32 fallback, which needs more memory than compact
+Metal storage.

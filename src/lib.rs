@@ -7,6 +7,9 @@
 // Tests keep `unwrap()`, exempted by `cfg_attr(test, …)`.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+#[macro_use]
+mod diagnostic;
+
 pub mod activation;
 pub mod assets;
 #[cfg(any(feature = "stt", feature = "diar"))]
@@ -26,6 +29,10 @@ pub mod devtools;
 #[cfg(any(gpu_metal, feature = "devtools"))]
 #[path = "devtools/dflash.rs"]
 pub mod dflash;
+// Exercise the selector on CPU-only builds too.
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "decode_resident/flash_next/dflash/width.rs"]
+mod dflash_width;
 #[cfg(feature = "diar")]
 pub mod diarization;
 pub mod embedding;
@@ -41,9 +48,15 @@ pub mod linear_attention;
 pub mod memory_guard;
 #[cfg(gpu_metal)]
 pub mod metal_backend;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "metal_backend/dimensions.rs"]
+mod metal_dimensions;
 pub mod mlp;
 pub mod norm;
 pub mod olala_chat;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "decode_resident/olala/decode_limits.rs"]
+mod olala_decode_limits;
 pub mod olala_ref;
 pub mod quantization;
 pub mod qwen4_exp;
@@ -104,6 +117,15 @@ pub(crate) use metal_backend::tests::oracle;
 #[cfg(all(test, not(gpu_metal)))]
 #[path = "metal_backend/tests/oracle.rs"]
 pub(crate) mod oracle;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "metal_backend/prefill/admission.rs"]
+mod prefill_admission;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "decode_resident/flash_next/prefill_profile.rs"]
+mod prefill_profile;
+#[cfg(all(test, not(all(gpu_metal, feature = "devtools"))))]
+#[path = "decode_resident/flash_next/profile/intervals.rs"]
+mod profile_intervals;
 
 pub use activation::{gelu, gelu_tanh, silu};
 pub use assets::{ModelAssets, MtpWeightsInfo};

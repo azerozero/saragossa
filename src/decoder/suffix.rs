@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 /// Maximum tree depth: match plus continuation.
-// ponytail: O(N·MAX_DEPTH) nodes (≈ 400 MB at 256k prompt tokens); a real
+// NOTE: O(N·MAX_DEPTH) nodes (≈ 400 MB at 256k prompt tokens); a real
 // compressed suffix tree (Ukkonen) if the opt-in is used on long prompts.
 const MAX_DEPTH: usize = 24;
 /// Longest match considered: leaves at least 8 continuation tokens
@@ -40,7 +40,7 @@ struct Node {
     best: usize,
 }
 
-pub(super) struct SuffixTree {
+pub(crate) struct SuffixTree {
     params: SuffixParams,
     nodes: Vec<Node>,
     children: HashMap<(usize, usize), usize>,
@@ -50,7 +50,17 @@ pub(super) struct SuffixTree {
 }
 
 impl SuffixTree {
-    pub(super) fn new(params: SuffixParams) -> Self {
+    /// Conservative admission estimate for a session of at most `tokens`
+    /// indexed positions. Each push adds at most MAX_DEPTH nodes and edges.
+    /// Allow doubled node capacity and four buckets per edge during rehash.
+    #[cfg(any(test, gpu_metal))]
+    pub(crate) fn estimated_peak_bytes(tokens: usize) -> u64 {
+        let bucket = size_of::<((usize, usize), usize)>() + 1;
+        let per_node = 2 * size_of::<Node>() + 4 * bucket;
+        (tokens as u64).saturating_mul((MAX_DEPTH * per_node) as u64)
+    }
+
+    pub(crate) fn new(params: SuffixParams) -> Self {
         Self {
             params,
             nodes: vec![Node {
@@ -65,7 +75,7 @@ impl SuffixTree {
     }
 
     /// Adds a token: extends every active suffix (`MAX_DEPTH` insertions).
-    pub(super) fn push(&mut self, token: usize) {
+    pub(crate) fn push(&mut self, token: usize) {
         let mut next = std::mem::take(&mut self.scratch);
         next.clear();
         next.push(ROOT);
@@ -93,7 +103,7 @@ impl SuffixTree {
 
     /// Draft of at most `max_draft` tokens, `None` without a long enough
     /// match or if the first token does not reach `min_prob`.
-    pub(super) fn propose(&self, max_draft: usize) -> Option<Vec<usize>> {
+    pub(crate) fn propose(&self, max_draft: usize) -> Option<Vec<usize>> {
         let (depth, &start) = self
             .active
             .iter()
@@ -176,6 +186,7 @@ mod tests {
         assert_eq!(whole.nodes.len(), split.nodes.len());
         assert_eq!(whole.propose(8), split.propose(8));
         assert!(whole.active.len() <= super::MAX_DEPTH);
+        assert!(whole.nodes.len() <= 1 + seq.len() * super::MAX_DEPTH);
         // Each depth-1 node counts the occurrences of its token.
         let ones = seq.iter().filter(|&&token| token == 1).count();
         let node = whole.children[&(super::ROOT, 1)];

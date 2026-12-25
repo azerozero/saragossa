@@ -176,7 +176,7 @@ fn tree_fallback(
     if explicit {
         return Err(refusal);
     }
-    eprintln!("saragossa: default DFlash tree unavailable, chain ({refusal})");
+    stderrln!("saragossa: default DFlash tree unavailable, chain ({refusal})");
     *tree_mode = DFlashTreeMode::Off;
     Ok(())
 }
@@ -710,7 +710,7 @@ impl CausalDecoder {
             } else {
                 format!(" tree_build={:.2}", per_tour(segments[4]))
             };
-            eprintln!(
+            stderrln!(
                 "dflash_profile tours={tours} ms/tour draft={:.1} verify={:.1} rollback={:.1} append={:.1} total={:.1}{tree}",
                 per_tour(segments[0]),
                 per_tour(segments[1]),

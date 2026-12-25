@@ -48,7 +48,7 @@ pub(crate) fn ple(
                 .map(|(a, b)| a * b)
                 .sum::<f32>()
                 / root;
-            let g = sigmoid(dot.abs().max(1.0e-6).sqrt() * dot.signum_or_zero());
+            let g = sigmoid(dot.abs().max(1.0e-6).sqrt() * signum_or_zero(dot));
             let v = &value.data()[t * hidden..(t + 1) * hidden];
             for (out, x) in gated[range].iter_mut().zip(v) {
                 *out = g * x;
@@ -75,19 +75,28 @@ pub(crate) fn ple(
     Tensor::from_vec(vec![tokens, width], out)
 }
 
-trait SignumOrZero {
-    fn signum_or_zero(self) -> f32;
+/// Match `torch.sign`: both signed zeros and NaN give positive zero.
+fn signum_or_zero(value: f32) -> f32 {
+    if value > 0.0 {
+        1.0
+    } else if value < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
 }
 
-impl SignumOrZero for f32 {
-    /// `torch.sign`: 0 for 0 (f32::signum returns ±1).
-    fn signum_or_zero(self) -> f32 {
-        if self > 0.0 {
-            1.0
-        } else if self < 0.0 {
-            -1.0
-        } else {
-            0.0
-        }
+#[test]
+fn ple_sign_preserves_zero_nan_and_nonzero_bits() {
+    for (value, expected) in [
+        (-0.0, 0.0_f32),
+        (0.0, 0.0),
+        (f32::NAN, 0.0),
+        (f32::NEG_INFINITY, -1.0),
+        (f32::INFINITY, 1.0),
+        (-f32::from_bits(1), -1.0),
+        (f32::from_bits(1), 1.0),
+    ] {
+        assert_eq!(signum_or_zero(value).to_bits(), expected.to_bits());
     }
 }

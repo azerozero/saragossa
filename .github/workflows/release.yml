@@ -221,7 +221,10 @@ jobs:
 
                   saragossa run mlx-community/Qwen3-4B-4bit
                   saragossa list
-                  saragossa serve --model-dir ~/models --api-key local-dev
+
+                Serve the same model on the default Unix socket:
+
+                  saragossa serve --model chat=mlx-community/Qwen3-4B-4bit
               EOS
             end
 

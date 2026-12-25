@@ -181,6 +181,8 @@ pub fn dflash_qwen4_ids(
     let capacity = (prompt.len() - 1)
         .checked_add(count)
         .ok_or_else(|| InferError::Config("Qwen4 capacity too large".into()))?;
+    // Each tap captures the following layer. Reject a short trunk before upload.
+    crate::qwen4_exp::dflash_capture_layers(&TARGET_TAPS, checkpoint.config.layer_kinds.len())?;
     let options = Options::from_env(runtime_flags::qwen4_dflash_oracle())?;
     let started = Instant::now();
     let _prefetch = checkpoint.prefetch_ngrams();
@@ -485,7 +487,8 @@ fn generate_profiled(
     };
     run.tokens.push(anchor);
     run.first_step = started.elapsed();
-    let collect_gaps = policy == Width::Adaptive || calibration.is_some();
+    let collect_gaps =
+        matches!(policy, Width::Adaptive | Width::LegacyAdaptive) || calibration.is_some();
     let mut keep_going = on_token(anchor);
     while keep_going && run.tokens.len() < count {
         let limit = policy.draft_count(count - run.tokens.len());

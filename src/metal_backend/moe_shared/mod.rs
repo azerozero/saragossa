@@ -46,11 +46,10 @@
 //!
 //! # Scratch: memoization and aliasing invariants
 //!
-//! The scratch buffers come from `private_*_buffer`, memoized by (label, size,
-//! element, namespace): the same label returns the SAME `MTLBuffer` from one call
-//! to the next, so all the layers of a forward share a single set of
-//! scratch. This is valid because the phases of a layer are ordered by
-//! the barriers and the layers follow each other in the command buffer.
+//! The executor memoizes scratch by (label, size, element, namespace).
+//! Flash-Next prefill leases row buffers by role from its session pool, so a
+//! shorter tail can reuse the same storage. Both paths share a set across
+//! layers because barriers order the phases and the layers run in sequence.
 //! Invariants:
 //!
 //! - the routed and shared labels are pairwise DISJOINT (test
@@ -68,6 +67,7 @@ mod routed;
 mod scratch;
 mod shapes;
 mod shared;
+pub(super) mod shared_u8;
 
 /// Groups the validated dimensions of a shared MoE block.
 pub(super) struct MoeSharedBufferShape {
@@ -139,47 +139,35 @@ pub(super) struct MoeSharedScratch {
     pub(super) shared_down: Buffer,
 }
 
-/// Groups the GPU scratch of a batched shared MoE forward (`rows` tokens).
-///
-/// Same roles as [`MoeSharedScratch`], sized `rows × …`; the gating
-/// produces `rows × top_k` contiguous slots (row-major).
+/// Per-slot projections for the routed gather (`rows × top_k × inter_dim`).
+/// Cooperative kernels use padded expert tiles instead.
+struct MoeGatherRowsScratch {
+    gate: RowBuffer,
+    up: RowBuffer,
+    hidden: RowBuffer,
+}
+
+/// Batched shared MoE scratch common to the gather and cooperative paths.
+/// Gating produces `rows × top_k` contiguous slots (row-major).
 pub(super) struct MoeSharedRowsScratch {
     /// Router logits (`rows × expert_count`).
-    pub(super) router: Buffer,
+    pub(super) router: RowBuffer,
     /// u32 indices of the selected experts (`rows × top_k`).
-    pub(super) indices: Buffer,
+    pub(super) indices: RowBuffer,
     /// Softmax-top-k scores (`rows × top_k`, sum = 1 per row).
-    pub(super) scores: Buffer,
-    /// Routed gate outputs per slot (`rows × top_k × inter_dim`).
-    #[allow(
-        dead_code,
-        reason = "the coop path does not use these per-slot routed scratch buffers"
-    )]
-    pub(super) gate: Buffer,
-    /// Routed up outputs per slot (`rows × top_k × inter_dim`).
-    #[allow(
-        dead_code,
-        reason = "the coop path does not use these per-slot routed scratch buffers"
-    )]
-    pub(super) up: Buffer,
-    /// Routed SwiGLU activations per slot (`rows × top_k × inter_dim`).
-    #[allow(
-        dead_code,
-        reason = "the coop path does not use these per-slot routed scratch buffers"
-    )]
-    pub(super) hidden: Buffer,
+    pub(super) scores: RowBuffer,
     /// Down outputs per slot (`rows × top_k × out_dim`), before weighting.
-    pub(super) down: Buffer,
+    pub(super) down: RowBuffer,
     /// Scalar logits of the shared gates (`rows`).
-    pub(super) shared_gate: Buffer,
+    pub(super) shared_gate: RowBuffer,
     /// gate_proj outputs of the shared expert (`rows × shared_inter_dim`).
-    pub(super) shared_proj_gate: Buffer,
+    pub(super) shared_proj_gate: RowBuffer,
     /// up_proj outputs of the shared expert (`rows × shared_inter_dim`).
-    pub(super) shared_up: Buffer,
+    pub(super) shared_up: RowBuffer,
     /// SwiGLU activations of the shared expert (`rows × shared_inter_dim`).
-    pub(super) shared_hidden: Buffer,
+    pub(super) shared_hidden: RowBuffer,
     /// down_proj outputs of the shared expert (`rows × out_dim`).
-    pub(super) shared_down: Buffer,
+    pub(super) shared_down: RowBuffer,
 }
 
 /// Groups the validated dimensions of a routed-only MoE (no shared expert).

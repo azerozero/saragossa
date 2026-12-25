@@ -184,7 +184,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn take_dispatch_shapes_for_test() -> Vec<DispatchProfileShape> {
+pub(crate) fn take_dispatch_shapes_for_test() -> Vec<DispatchProfileShape> {
     TEST_DISPATCH_SHAPES.with(|shapes| std::mem::take(&mut *shapes.borrow_mut()))
 }
 
@@ -239,6 +239,6 @@ pub(crate) fn trace_dispatch_path(kernel: &str, batch: usize, out_dim: usize, in
         }
     });
     if crate::runtime_flags::trace_dispatch_path_enabled() {
-        eprintln!("[dispatch_path] {kernel} M={batch} N={out_dim} K={in_dim}");
+        stderrln!("[dispatch_path] {kernel} M={batch} N={out_dim} K={in_dim}");
     }
 }

@@ -456,9 +456,7 @@ fn compare_decode(
     let reference = load(name)?;
     let meta = &reference.meta;
     let assets = crate::ModelAssets::load_local(path)?;
-    let executor = crate::MetalExecutor::new()?;
-    let model =
-        crate::load_causal_decoder_for_metal(&assets, &executor)?.with_metal_executor(executor)?;
+    let model = super::load_decoder(&assets)?;
     let (mut kls, mut deltas, mut same) = (Vec::new(), Vec::new(), 0);
     // NOTE: opt-in per-position export (one "kl top1" per line) for the
     // paired comparisons between variants; no effect on the thresholds.

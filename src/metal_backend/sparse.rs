@@ -514,7 +514,7 @@ pub(crate) struct SparseKvStats {
 }
 
 /// A heap and its reservation with the memory guard, returned with it.
-// ponytail: a written heap is counted twice (reservation and
+// NOTE: a written heap is counted twice (reservation and
 // `phys_footprint`); conservative, to compensate in A2 if the guard refuses too early.
 struct PoolHeap {
     heap: Heap,
@@ -546,7 +546,7 @@ impl Drop for PoolState {
         // heap is never freed, even when the pool goes away.
         let leaked = self.ledger.take_leaked_heaps();
         if !leaked.is_empty() {
-            eprintln!(
+            stderrln!(
                 "saragossa: sparse K/V pool destroyed, {} heaps kept (lost tiles)",
                 leaked.len()
             );
@@ -948,7 +948,7 @@ impl SparseKvBuffer {
         drop(state);
         self.tiles.clear();
         std::mem::forget(self.buffer.clone());
-        eprintln!("saragossa: sparse K/V buffer leaked ({reason}, {tiles} tiles): never recycled");
+        stderrln!("saragossa: sparse K/V buffer leaked ({reason}, {tiles} tiles): never recycled");
     }
 }
 

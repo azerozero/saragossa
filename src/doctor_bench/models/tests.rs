@@ -66,6 +66,45 @@ fn roles_use_config_metadata_and_never_default_to_llm() {
 }
 
 #[test]
+fn qwen4_inventory_follows_the_runtime_without_opening_weights() -> CliResult<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    // Only named checks should parse these files.
+    std::fs::write(path.join("tiktoken.model"), b"inventory only")?;
+    std::fs::write(path.join("tokenizer_config.json"), b"{}")?;
+    std::fs::write(path.join("model.safetensors"), b"inventory only")?;
+    std::fs::write(
+        path.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"weight":"model.safetensors"}}"#,
+    )?;
+    for model_type in ["qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"] {
+        write_config(path, &json!({"model_type": model_type}))?;
+        assert!(saragossa::qwen4_generation::is_model_dir(path)?);
+        let summary = load_model_summary(path, ModelScope::Inventory)?;
+        assert_eq!(summary.role.label(), "LLM");
+        assert_eq!(summary.model_type, model_type);
+        assert_eq!(summary.arch, "Qwen4 Flash-Next MoE");
+        assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+        assert!(summary.validation_errors.is_empty());
+    }
+
+    let named = load_model_summary(path, ModelScope::Named)?;
+    for label in ["Qwen4 config", "Qwen4 tokenizer", "safetensors catalog"] {
+        assert!(named.validation_errors.iter().any(|e| e.starts_with(label)));
+    }
+
+    write_config(
+        path,
+        &json!({"model_type": "qwen4_unknown", "text_config": {"model_type": "qwen4_moe_text"}}),
+    )?;
+    assert!(!saragossa::qwen4_generation::is_model_dir(path)?);
+    let summary = load_model_summary(path, ModelScope::Inventory)?;
+    assert_eq!(summary.role, ModelRole::Unsupported);
+    assert_eq!(summary.arch, "unknown");
+    Ok(())
+}
+
+#[test]
 fn inventory_names_include_repo_and_short_revision() {
     for revision in ["123456789abcdef", "fedcba987654321", "short"] {
         let path = PathBuf::from(format!("hub/models--org--repo/snapshots/{revision}"));

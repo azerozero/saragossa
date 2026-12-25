@@ -536,6 +536,7 @@ fn rows_exact_linear_block_body() -> Result<()> {
                     None,
                     layer.spec,
                     layer.dims,
+                    None,
                     #[cfg(feature = "devtools")]
                     None,
                 )
@@ -1023,6 +1024,8 @@ fn rows_exact_moe_tail_body() -> Result<()> {
                 hidden,
                 &weights,
                 top_k,
+                false,
+                None,
                 #[cfg(feature = "devtools")]
                 None,
             )
@@ -1113,6 +1116,60 @@ fn rows_exact_dense_tail_body() -> Result<()> {
             &mono[..rows * hidden],
             &read_f32_buffer(&o, rows * hidden)?,
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "synthetic Metal: both f32 argmax reductions against the CPU"]
+fn argmax_f32_matches_cpu_at_block_boundaries() -> Result<()> {
+    let ex = rows_exact_executor()?;
+    for n in [1_usize, 2, 255, 256, 257] {
+        let blocks = n.div_ceil(256);
+        let ids = ex.buffer_from_slice(&(0..n as u32).collect::<Vec<_>>(), "ids")?;
+        let mask = f32::NEG_INFINITY;
+        let mut tied = vec![-1.0; n];
+        tied[n / 3] = -0.0;
+        tied[n - 1] = 0.0;
+        let mut masked = vec![mask; n];
+        masked[n - 1] = f32::MIN;
+        let mut nan = vec![f32::NAN; n];
+        nan[n - 1] = 1.0;
+        let mut inf = vec![f32::NAN; n];
+        inf[n / 2] = f32::INFINITY;
+        inf[n - 1] = f32::INFINITY;
+        for (case, logits) in [
+            ("tie", tied),
+            ("masked", masked),
+            ("nan", nan),
+            ("infinity", inf),
+            ("all masked", vec![mask; n]),
+            ("all nan", vec![f32::NAN; n]),
+        ] {
+            let input = ex.buffer_from_slice(&logits, "logits")?;
+            let values = ex.uncached_f32_buffer(blocks, "partial values")?;
+            let indices = ex.buffer_from_slice(&vec![u32::MAX - 1; blocks], "partial indices")?;
+            let out = ex.buffer_from_slice(&[u32::MAX], "argmax")?;
+            let direct = ex.buffer_from_slice(&[u32::MAX], "finalize")?;
+            rows_exact_cb(&ex, |enc| {
+                ex.encode_argmax(enc, &mut Vec::new(), &input, &values, &indices, &out, n)?;
+                // Exercise the finalizer's 256-lane stride independently of block packing.
+                ex.encode_argmax_finalize(enc, &input, &ids, &direct, n)
+            })?;
+            let partial = read_u32_buffer(&indices, blocks)?;
+            for (block, chunk) in logits.chunks(256).enumerate() {
+                let i = crate::argmax(chunk)?;
+                let expected = if chunk[i] > mask {
+                    (block * 256 + i) as u32
+                } else {
+                    u32::MAX
+                };
+                assert_eq!(partial[block], expected, "{case} n={n} block={block}");
+            }
+            let cpu = crate::argmax(&logits)? as u32;
+            assert_eq!(read_u32_buffer(&out, 1)?, [cpu], "{case} n={n}");
+            assert_eq!(read_u32_buffer(&direct, 1)?, [cpu], "finalize {case} n={n}");
+        }
     }
     Ok(())
 }

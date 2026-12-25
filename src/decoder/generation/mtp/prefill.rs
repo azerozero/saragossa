@@ -72,7 +72,7 @@ impl CausalDecoder {
                 (cache, final_state, None, reused)
             };
         if let Some(t) = t_prefill {
-            eprintln!(
+            stderrln!(
                 "mtp_setup prefill_us={} prompt_tokens={} committed_history={}",
                 t.elapsed().as_micros(),
                 prompt.len(),

@@ -173,7 +173,8 @@ def selected(config, rows):
         current = [r for r in group if r["attempt"] == attempt]
         excluded.extend(r for r in group if r["attempt"] != attempt)
         expected = [(p, i, side) for p in range(len(config["prompts"])) for i, side in enumerate(order)]
-        if ([(r["prompt"], r["slot"], r["side"]) for r in current] == expected
+        if (order in ("abba", "baab")
+                and [(r["prompt"], r["slot"], r["side"]) for r in current] == expected
                 and current[-1].get("block_done")):
             active[block] = current
         else:

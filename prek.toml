@@ -26,6 +26,14 @@ entry = "gitleaks protect --staged --no-banner"
 pass_filenames = false
 
 [[repos.hooks]]
+id = "no-ponytail-tag"
+name = "no ponytail tag"
+language = "system"
+# CLAUDE.md allows TODO:, FIXME:, HACK:, NOTE: and SAFETY: only.
+entry = "sh -c 'if grep -n -i \"ponytai[l]:\" \"$@\"; then echo \"use NOTE: instead\" >&2; exit 1; fi' --"
+types = ["text"]
+
+[[repos.hooks]]
 id = "cargo-fmt"
 name = "cargo fmt"
 language = "system"
@@ -38,7 +46,7 @@ pass_filenames = false
 id = "cargo-clippy"
 name = "cargo clippy"
 language = "system"
-entry = "cargo clippy --all-targets --all-features -- -D warnings"
+entry = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
 types = ["rust"]
 pass_filenames = false
 

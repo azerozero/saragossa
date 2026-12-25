@@ -2,11 +2,12 @@
 
 use metal::{ComputePipelineState, Device};
 
-use super::super::kernels::compile_kernels;
+use super::super::kernels::{compile_kernel, compile_kernels};
 use crate::{InferError, Result};
 
-/// PLE batching and HC fusion pipelines, separate from decode and verification.
+/// FAST pipelines, separate from decode and verification.
 pub(crate) struct FastPrefillKernels {
+    pub(super) qsa_onepass: Option<ComputePipelineState>,
     pub(super) hc_mix_rows_local: ComputePipelineState,
     pub(super) hc_combine_norm_rows: ComputePipelineState,
     pub(super) hc_norm_mirror_rows: ComputePipelineState,
@@ -18,7 +19,10 @@ impl FastPrefillKernels {
     pub(super) fn new(device: &Device) -> Result<Self> {
         let mut pipelines = compile_kernels(
             device,
-            include_str!("prefill_kernels.metal"),
+            concat!(
+                include_str!("prefill_kernels.metal"),
+                include_str!("hc_combine_norm.metal")
+            ),
             &[
                 "flash_next_hc_mix_rows_local_f32",
                 "flash_next_hc_combine_norm_rows_f32",
@@ -35,6 +39,19 @@ impl FastPrefillKernels {
                 .ok_or_else(|| InferError::Metal("FAST prefill pipeline missing".into()))
         };
         let kernels = Self {
+            qsa_onepass: if crate::runtime_flags::qwen4_qsa_onepass_enabled()
+                && supports_qsa_nax(device)
+            {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                crate::runtime_flags::build_default_kernel(
+                    "SARAGOSSA_QWEN4_QSA_ONEPASS",
+                    crate::runtime_flags::qwen4_qsa_onepass_override(),
+                    &WARNED,
+                    || compile_qsa_onepass(device),
+                )?
+            } else {
+                None
+            },
             hc_mix_rows_local: next()?,
             hc_combine_norm_rows: next()?,
             hc_norm_mirror_rows: next()?,
@@ -53,4 +70,34 @@ impl FastPrefillKernels {
         }
         Ok(kernels)
     }
+}
+
+fn compile_qsa_onepass(device: &Device) -> Result<ComputePipelineState> {
+    let pso = compile_kernel(
+        device,
+        include_str!("qsa_onepass.metal"),
+        "flash_next_qsa_onepass_d256_gqa8",
+    )?;
+    if pso.thread_execution_width() != 32 || pso.max_total_threads_per_threadgroup() < 64 {
+        return Err(InferError::Metal(
+            "one-pass QSA requires two 32-lane SIMD groups".into(),
+        ));
+    }
+    Ok(pso)
+}
+
+/// The cooperative tensor lane layout requires Apple family 10. Metal 4
+/// alone also admits older GPUs that emulate the matrix operations.
+#[expect(unsafe_code, reason = "metal-rs 0.33 lacks MTLGPUFamilyApple10")]
+fn supports_qsa_nax(device: &Device) -> bool {
+    use metal::objc::runtime::{Sel, BOOL, YES};
+    use metal::objc::Message;
+
+    if !device.supports_family(metal::MTLGPUFamily::Metal4) {
+        return false;
+    }
+    // SAFETY: The borrowed MTLDevice lives through this synchronous call.
+    // supportsFamily: takes an NSInteger (Apple10 = 1010) and returns BOOL.
+    unsafe { device.send_message::<_, BOOL>(Sel::register("supportsFamily:"), (1010_isize,)) }
+        .is_ok_and(|supported| supported == YES)
 }

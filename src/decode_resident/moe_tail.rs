@@ -23,7 +23,7 @@ impl DecodeResidentState {
         if crate::runtime_flags::trace_resident_enabled() {
             static TRACED: OnceLock<()> = OnceLock::new();
             TRACED.get_or_init(|| {
-                eprintln!("resident decode: Gemma4 parallel tail active");
+                stderrln!("resident decode: Gemma4 parallel tail active");
             });
         }
         let hidden_len = rows.checked_mul(hidden).ok_or_else(|| {

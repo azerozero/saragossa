@@ -347,7 +347,7 @@ fn metal_test_model(qkv_bias: bool) -> Result<DiarizationModel> {
 #[cfg(gpu_metal)]
 #[test]
 fn metal_rope_encoder_matches_cpu_oracle() -> Result<()> {
-    let Ok(metal) = crate::MetalExecutor::new() else {
+    let Some(metal) = crate::test_support::metal_executor()? else {
         return Ok(());
     };
     let rows = 37;
@@ -378,7 +378,7 @@ fn metal_rope_encoder_matches_cpu_oracle() -> Result<()> {
 #[test]
 #[ignore = "GPU Metal"]
 fn metal_fused_qkv_matches_separate_projections() -> Result<()> {
-    let Ok(metal) = crate::MetalExecutor::new() else {
+    let Some(metal) = crate::test_support::metal_executor()? else {
         return Ok(());
     };
     let (d, rows) = (128, 37);

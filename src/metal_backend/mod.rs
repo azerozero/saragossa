@@ -50,7 +50,8 @@ const U6_QMM_BATCH_TILE: usize = 8;
 
 mod attention;
 pub(crate) use attention::{
-    DifferentialOutput, OnlineAttention, OnlineAttentionSpec, TiledAttention,
+    check_kv_ring, dispatch_row_groups, DifferentialOutput, OnlineAttention, OnlineAttentionSpec,
+    RowRmsNorm, TiledAttention,
 };
 mod attention_checks;
 mod micro;
@@ -60,6 +61,8 @@ mod barriers;
 mod buffers;
 mod byte_helpers;
 mod core;
+mod dimensions;
+mod dn_prefill;
 mod eligibility;
 #[cfg(any(test, feature = "devtools"))]
 mod encoder_stage;
@@ -69,6 +72,8 @@ pub(crate) use encoder_stage::{at_encoder_stage, EncoderStageHook};
 pub(crate) use encoder_stage::{capture_dispatch_paths, time_encoder_stages};
 mod flags;
 mod kernel_timing;
+#[cfg(feature = "devtools")]
+pub(crate) use kernel_timing::device_counter_sets;
 mod lightbatch_duo;
 mod lightbatch_multi;
 mod linear_attention;
@@ -95,6 +100,7 @@ mod moe_encode;
 #[cfg(test)]
 pub(crate) use self::moe_encode::{force_next_topk, forced_topk_pending, take_last_topk_indices};
 mod moe_na;
+mod moe_seg;
 mod moe_shared;
 mod moe_slot_order;
 pub(crate) mod mtp_control;
@@ -133,6 +139,8 @@ pub(crate) use self::matmul::with_concat_vram_fraction_override;
 #[cfg(test)]
 pub(crate) use self::moe_na::moe_coop_tiled_trace_for_test;
 #[cfg(test)]
+pub(crate) use self::moe_seg::moe_seg_calls;
+#[cfg(test)]
 pub(crate) use self::prefill::routed_coop_trace_for_test;
 #[cfg(feature = "decision")]
 pub(crate) use self::prefill::with_decision_segments;
@@ -144,6 +152,7 @@ pub(crate) use self::prefill::{with_router_capture, RouterCapture};
 mod profiling;
 pub(crate) mod rope;
 mod scratch;
+pub(crate) use scratch::{ScratchLease, ScratchPool};
 // Foundation of the sparse K/V: only its tests use it before A2 (outside
 // `checked_buffer`, the shared checked allocation).
 mod bf16_encode;
@@ -168,8 +177,9 @@ pub(crate) use self::barriers::command_buffer_gpu_ns;
 #[doc(hidden)]
 pub use self::barriers::dump_commit_components;
 pub(crate) use self::barriers::{
-    commit_and_wait, commit_and_wait_with, commit_nonblocking, duty_pause,
-    install_dispatch_barrier_scope, post_dispatch_barrier, wait_for_completion, EncoderEndGuard,
+    commit_and_wait, commit_and_wait_measured, commit_and_wait_with, commit_and_wait_with_measured,
+    commit_nonblocking, duty_pause, install_dispatch_barrier_scope, post_dispatch_barrier,
+    wait_for_completion, EncoderEndGuard,
 };
 #[cfg(test)]
 pub(crate) use self::barriers::{take_duty_trace, TRACE_UNTHROTTLED_DUTY};
@@ -178,9 +188,11 @@ pub(crate) use self::byte_helpers::read_u16_buffer;
 pub(crate) use self::byte_helpers::shared_f32_buffer;
 pub(crate) use self::byte_helpers::{read_f32_buffer, read_f32_buffer_at, read_u32_buffer};
 pub(crate) use self::byte_helpers::{
-    write_f32_buffer, write_f32_buffer_at, write_u16_buffer_at, write_u32_buffer, write_u8_buffer,
+    write_f32_buffer, write_f32_buffer_at, write_f32_rows, write_u16_buffer_at, write_u32_buffer,
+    write_u8_buffer,
 };
 use self::core::*;
+pub(crate) use self::dimensions::{LinearAttentionStepSpec, LinearAttnResidentDims};
 #[cfg(feature = "devtools")]
 pub(crate) use self::eligibility::dflash_skinny_bf16;
 #[cfg(any(feature = "devtools", test))]
@@ -210,6 +222,8 @@ use self::pipelines::KernelSources;
 pub(crate) use self::pipelines::{compile_library, pipeline};
 #[cfg(feature = "devtools")]
 pub(crate) use self::profiling::decode_profile_thread_dispatches;
+#[cfg(test)]
+pub(crate) use self::profiling::take_dispatch_shapes_for_test;
 #[doc(hidden)]
 pub use self::profiling::{
     decode_profile_dispatch_shapes_snapshot, decode_profile_dispatch_sites_snapshot,
@@ -291,6 +305,7 @@ pub struct MetalExecutor {
     qwen4_dec_router_wide_f32: ComputePipelineState,
     qwen4_dec_topk8_par_f32: ComputePipelineState,
     qwen4_dec_combine_f32: ComputePipelineState,
+    shared_u8: Option<moe_shared::shared_u8::Pipelines>,
     dense_gemm_rhs_t_f32: ComputePipelineState,
     affine_matmul_rhs_t_u32_f32: ComputePipelineState,
     affine_qmv_fast_u4_gs64_f32: ComputePipelineState,
@@ -366,6 +381,9 @@ pub struct MetalExecutor {
     linear_attn_gated_delta_tree_journal_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_f32: ComputePipelineState,
     linear_attn_gated_delta_dk128_tg4_f32: ComputePipelineState,
+    dn_pipelined: dn_prefill::LazyPipeline<Option<ComputePipelineState>>,
+    dn_prework: dn_prefill::LazyPipeline,
+    dn_norm_gate: dn_prefill::LazyPipeline,
     linear_attn_gated_delta_seq_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_seq_capture_dk128_tg4_f32: ComputePipelineState,
     linear_attn_gated_delta_replay_dk128_tg4_f32: ComputePipelineState,
@@ -566,8 +584,13 @@ pub struct MetalExecutor {
     #[cfg(test)]
     na_gemm_coop_qb_grouped: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_gather: Option<ComputePipelineState>,
+    /// Retain the same library (including runtime overrides) for lazy Olala pipelines.
+    na_library: Option<metal::Library>,
+    moe_seg: OnceLock<Option<moe_seg::Pipelines>>,
     /// Gather + ReLU² and scatter share a compact bf16 intermediate.
-    na_grouped_relu2: Option<[ComputePipelineState; 2]>,
+    na_grouped_relu2: OnceLock<Option<[ComputePipelineState; 2]>>,
+    /// Split inputs with a compact f32 intermediate.
+    na_grouped_relu2_precise: OnceLock<Option<[ComputePipelineState; 2]>>,
     na_gemm_coop_qb_grouped_gate_up_swiglu: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_gate_up_swiglu_u4: Option<ComputePipelineState>,
     na_gemm_coop_qb_grouped_scatter: Option<ComputePipelineState>,
@@ -842,20 +865,6 @@ pub(crate) struct PrefillAttentionSpec {
     pub eps: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LinearAttentionStepSpec {
-    pub num_key_heads: usize,
-    pub num_value_heads: usize,
-    pub key_head_dim: usize,
-    pub value_head_dim: usize,
-    pub conv_kernel_dim: usize,
-    pub rms_eps: f32,
-    /// Flash-Next variant (`qwen4_exp`): q/k l2-normalized (`x/sqrt(sum(x^2)+eps)`) and
-    /// output gate sigma(z). Only the unit dk128/dv128 paths support it;
-    /// the others refuse it with an error.
-    pub l2_qk_sigmoid_gate: bool,
-}
-
 /// Weights of a resident linear-attn step (references; shared per-op <-> 1c).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LinearAttnResidentWeights<'a> {
@@ -868,15 +877,6 @@ pub(crate) struct LinearAttnResidentWeights<'a> {
     pub a_log: &'a [f32],
     pub dt_bias: &'a [f32],
     pub norm_weight: &'a [f32],
-}
-
-/// Precomputed dimensions of a resident linear-attn step.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LinearAttnResidentDims {
-    pub in_dim: usize,
-    pub conv_dim: usize,
-    pub value_dim: usize,
-    pub key_dim: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1070,6 +1070,8 @@ pub(crate) enum PrefillInput<'a> {
 pub(crate) struct PrefillResidentPrefix<'a> {
     pub rows: usize,
     pub layers: Vec<PrefillResidentPrefixLayer<'a>>,
+    /// Recheck shared prefill admission once the in-place claims are held.
+    pub copy_guard: Option<&'a crate::memory_guard::MemoryGuard>,
 }
 
 pub(crate) enum PrefillResidentPrefixLayer<'a> {

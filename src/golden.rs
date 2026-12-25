@@ -30,6 +30,15 @@ mod logits;
 #[cfg(feature = "vision")]
 mod vision;
 
+#[cfg(gpu_metal)]
+fn load_decoder(assets: &crate::ModelAssets) -> Result<crate::CausalDecoder> {
+    let executor = crate::MetalExecutor::new()?;
+    let load = || crate::load_causal_decoder_for_metal(assets, &executor);
+    #[cfg(feature = "devtools")]
+    let load = || crate::runtime_flags::with_env_dev_layer_limit(load);
+    load()?.with_metal_executor(executor)
+}
+
 /// reti SHA (HEAD at capture): the vendored mlx-rs fork is frozen on MLX 0.31.2.
 pub const MLX_SHA: &str = "be456e2";
 /// Golden capture date (ISO).

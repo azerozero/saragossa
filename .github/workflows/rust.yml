@@ -28,6 +28,7 @@ jobs:
       pull-requests: read
     outputs:
       codecov: ${{ steps.codecov.outputs.enabled }}
+      bench: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && 'true' || steps.filter.outputs.bench }}
       rust: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && 'true' || steps.filter.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,12 +37,18 @@ jobs:
         id: filter
         with:
           filters: |
+            bench:
+              - 'bench/**'
+              - 'tools/**'
+              - '.github/workflows/rust.yml'
             rust:
               - 'src/**'
+              - 'xtask/**'
+              - 'tools/bench_gate.py'
+              - 'tools/bench_gate_test.py'
               - 'assets/**'
               - 'tests/**'
               - 'examples/**'
-              - 'benches/**'
               - 'build.rs'
               - 'Cargo.*'
               - '.cargo/**'
@@ -62,6 +69,33 @@ jobs:
             echo "::notice::CODECOV_TOKEN missing: coverage is indicative, upload disabled."
           fi
 
+  bench:
+    name: Benchmark self-tests (CPU only)
+    needs: [changes]
+    if: needs.changes.outputs.bench == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          python3 -I -B tools/measure_audit.py --selftest
+          python3 -I -B bench/competitors/results.py
+          python3 -I -B bench/competitors/campaign.py
+          python3 -I -B bench/ab.py  # runs ab_test.py
+
+  olala-v4:
+    name: Olala v4 offline tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run pilot fixtures with NumPy
+        run: |
+          python -m venv "$RUNNER_TEMP/olala"
+          source "$RUNNER_TEMP/olala/bin/activate"
+          python -m pip install --only-binary=:all: numpy==2.5.5
+          python -I -m unittest discover -s scripts/olala_v4 -p 'test_*.py'
+
   prek:
     name: Quality gate (prek)
     runs-on: ubuntu-latest
@@ -71,7 +105,7 @@ jobs:
       - name: Rust toolchain
         run: rustup default stable
       # The system hooks use the same tools as the local workstation.
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-deny,cargo-machete,cargo-audit
       - uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
@@ -120,6 +154,9 @@ jobs:
     name: fmt, clippy, build, tests
     runs-on: macos-15
     timeout-minutes: 90
+    env:
+      # Same Metal runner as gpu-synthetic.yml. A missing device is a failure.
+      SARAGOSSA_REQUIRE_METAL: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust toolchain
@@ -135,7 +172,11 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Measurement harness (CPU only)
+        run: |
+          cargo test --locked -p xtask
+          python3 -I -B tools/bench_gate_test.py
       - name: Documentation
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features --document-private-items
       - name: Tests
@@ -149,6 +190,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 4
+      SARAGOSSA_REQUIRE_METAL: '1'
     strategy:
       fail-fast: false
       matrix:
@@ -161,7 +203,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: features-macos-${{ matrix.partition }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-hack
       - name: Each feature with Metal
@@ -296,7 +338,7 @@ jobs:
         with:
           shared-key: coverage-cpu-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
         with:
           tool: cargo-llvm-cov
       - name: CPU test coverage
@@ -312,7 +354,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [changes, prek, rust, feature-check, cpu, msrv, gitleaks, validate-yaml, coverage, release-build-check]
+    needs: [changes, bench, prek, rust, feature-check, cpu, msrv, gitleaks, validate-yaml, coverage, release-build-check]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

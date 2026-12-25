@@ -152,7 +152,7 @@ impl CausalDecoder {
         };
         if let Some(reason) = reason {
             if crate::decoder::flags::trace_resident_enabled() {
-                eprintln!("full resident decode: MTP arena disabled, MoE head: {reason}");
+                stderrln!("full resident decode: MTP arena disabled, MoE head: {reason}");
             }
             return false;
         }
@@ -291,7 +291,7 @@ impl CausalDecoder {
         let unsupported = self.resident_full_decode_unsupported_reason();
         if let Some(reason) = unsupported.as_ref() {
             if crate::decoder::flags::trace_resident_enabled() {
-                eprintln!("full resident decode disabled: {reason}");
+                stderrln!("full resident decode disabled: {reason}");
             }
             return false;
         }
@@ -574,7 +574,7 @@ impl CausalDecoder {
                     || layer_cache.values.len() != prefill_len * kv_dim
                 {
                     if crate::decoder::flags::trace_resident_enabled() {
-                        eprintln!(
+                        stderrln!(
                             "full resident decode setup disabled: layer {index} KV full len keys={} values={} expected={}",
                             layer_cache.keys.len(),
                             layer_cache.values.len(),
@@ -585,7 +585,7 @@ impl CausalDecoder {
                 }
             } else if layer_cache.linear.metal_state().is_none() {
                 if crate::decoder::flags::trace_resident_enabled() {
-                    eprintln!(
+                    stderrln!(
                         "full resident decode setup disabled: layer {index} Metal linear-attn state missing"
                     );
                 }
@@ -605,7 +605,7 @@ impl CausalDecoder {
             mtp_history,
         ) {
             if crate::decoder::flags::trace_resident_enabled() {
-                eprintln!("full resident decode setup disabled: memory budget ({error})");
+                stderrln!("full resident decode setup disabled: memory budget ({error})");
             }
             return Ok(false);
         }
@@ -955,7 +955,7 @@ impl CausalDecoder {
                         / 1e6
                 })
                 .unwrap_or(0.0);
-            eprintln!(
+            stderrln!(
                 "mtp_setup weight_buffers_us={} concat_us={concat_us} concat_count={concat_count} layers={} gpu_alloc_delta_mb={gpu_alloc_delta_mb:.1}",
                 t.elapsed().as_micros(),
                 self.layers.len()
@@ -964,7 +964,7 @@ impl CausalDecoder {
         let t_arena_new = trace_setup.then(std::time::Instant::now);
         let mut arena = DecodeResidentState::new(metal.device().clone())?;
         if let Some(t) = t_arena_new {
-            eprintln!("mtp_setup arena_new_kernels_us={}", t.elapsed().as_micros());
+            stderrln!("mtp_setup arena_new_kernels_us={}", t.elapsed().as_micros());
         }
         arena.set_scratch_namespace(slot);
         if self.config.parallel_moe {
@@ -1011,7 +1011,7 @@ impl CausalDecoder {
                         layer_cache.full = None;
                     }
                     if crate::decoder::flags::trace_resident_enabled() {
-                        eprintln!("full resident decode setup disabled: memory budget ({error})");
+                        stderrln!("full resident decode setup disabled: memory budget ({error})");
                     }
                     return Ok(false);
                 }
@@ -1019,7 +1019,7 @@ impl CausalDecoder {
             }
         }
         if let Some(t) = t_kv_seed {
-            eprintln!(
+            stderrln!(
                 "mtp_setup kv_seed_us={} kv_bf16={kv_bf16}",
                 t.elapsed().as_micros()
             );
@@ -1096,7 +1096,7 @@ impl CausalDecoder {
                             }
                             cache.resident = None;
                             if crate::decoder::flags::trace_resident_enabled() {
-                                eprintln!("resident MTP setup disabled: memory budget ({error})");
+                                stderrln!("resident MTP setup disabled: memory budget ({error})");
                             }
                             return Ok(false);
                         }
@@ -1112,7 +1112,7 @@ impl CausalDecoder {
                     )?
                 };
                 if let (Some(start), Some(history)) = (t_seed, mtp_history) {
-                    eprintln!(
+                    stderrln!(
                         "mtp_setup seed_mtp_history_us={} history_len={}",
                         start.elapsed().as_micros(),
                         history.len(),
@@ -1209,7 +1209,7 @@ impl CausalDecoder {
             tts_fused_qkv: None,
         });
         if let Some(t) = t_mtp_arena {
-            eprintln!("mtp_setup mtp_arena_us={}", t.elapsed().as_micros());
+            stderrln!("mtp_setup mtp_arena_us={}", t.elapsed().as_micros());
         }
         Ok(true)
     }
@@ -1399,7 +1399,7 @@ fn resident_full_attention_state(
     let kv_dim = kv_heads * head_dim;
     // K/V bounded to the window (sliding layer with sinks): the arena seeds the
     // tail at row 0 of its buffer and translates the absolute positions.
-    // ponytail: no adoption in v1, the tail (≈ 0.5 MiB per layer) is
+    // NOTE: no adoption in v1, the tail (≈ 0.5 MiB per layer) is
     // copied; adopting would require a reserve behind the tail buffer.
     let base = layer_cache.base_rows();
     let capacity = arena_rows(layer_cache, capacity)?;
@@ -1428,7 +1428,7 @@ fn resident_full_attention_state(
             let floor = full.len();
             full.seed_segments(&keys[1..], &values[1..], prefill_len)?;
             if crate::decoder::flags::trace_resident_enabled() {
-                eprintln!(
+                stderrln!(
                     "adopted resident kv: prefix {floor} rows, {} seeded",
                     prefill_len - floor
                 );
@@ -1510,7 +1510,7 @@ mod tests {
     /// allocation goes through the guard again instead of bypassing it.
     #[test]
     fn fallback_allocation_rechecks_budget_after_adoption_race() -> Result<()> {
-        let Some(device) = metal::Device::system_default() else {
+        let Some(device) = crate::test_support::require_metal_device() else {
             return Ok(());
         };
         if !crate::decode_resident::kv_bf16_dense_by_default() {

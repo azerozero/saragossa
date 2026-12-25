@@ -1,8 +1,10 @@
 //! Second disk level: one write in flight, atomic publication and priority LRU.
 use super::*;
 use fs2::FileExt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex, OnceLock,
@@ -10,23 +12,68 @@ use std::sync::{
 use std::time::{Instant, SystemTime};
 
 static STORE: OnceLock<Store> = OnceLock::new();
+
+#[derive(Default)]
+struct Scope {
+    session: String,
+    prefix: Vec<usize>,
+}
+
 thread_local! {
-    static SESSION: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static SESSION: std::cell::RefCell<Scope> = const {
+        std::cell::RefCell::new(Scope { session: String::new(), prefix: Vec::new() })
+    };
 }
 
 /// Isolates a request's persistent snapshots by session hash.
 pub struct PrefixDiskSession {
-    previous: String,
+    previous: Scope,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 impl PrefixDiskSession {
     /// Enters the session; no network value is used as a path.
     pub fn enter(session: Option<&str>) -> Self {
-        let hash = storage::digest(session.unwrap_or_default().as_bytes());
+        Self::enter_with_prefix(session, &[])
+    }
+
+    /// Authorizes exactly the independently rendered system/tool prefix for
+    /// this request. A shared store rejects every other snapshot, including
+    /// calls on threads without a guard. Ordinary stores ignore the prefix.
+    pub fn enter_with_prefix(session: Option<&str>, prefix: &[usize]) -> Self {
+        let scope = Scope {
+            session: storage::digest(session.unwrap_or_default().as_bytes()),
+            prefix: if Self::sharing() {
+                prefix.to_vec()
+            } else {
+                Vec::new()
+            },
+        };
         Self {
-            previous: SESSION.replace(hash),
+            previous: SESSION.replace(scope),
             _thread: std::marker::PhantomData,
         }
+    }
+
+    /// Whether this process was configured for system/tool snapshots only.
+    pub fn sharing() -> bool {
+        store().is_some_and(|store| store.shared_namespace.is_some())
+    }
+
+    /// Exact authorized boundary, including the prefix itself.
+    pub(crate) fn shared_boundary(prompt: &[usize]) -> Option<usize> {
+        SESSION.with(|scope| {
+            let scope = scope.borrow();
+            (!scope.prefix.is_empty() && prompt.starts_with(&scope.prefix))
+                .then_some(scope.prefix.len())
+        })
+    }
+
+    pub(crate) fn split(prompt: &[usize]) -> Option<usize> {
+        Self::shared_boundary(prompt).filter(|&boundary| boundary < prompt.len())
+    }
+
+    pub(crate) fn allows(prompt: &[usize]) -> bool {
+        !Self::sharing() || Self::shared_boundary(prompt) == Some(prompt.len())
     }
 }
 impl Drop for PrefixDiskSession {
@@ -41,7 +88,31 @@ impl Drop for PrefixDiskSession {
 /// # Errors
 /// Rejects a zero budget, a shared directory or a second initialization.
 pub fn configure_prefix_disk_cache(root: &Path, budget: u64, priority_tokens: usize) -> Result<()> {
-    let store = Store::open(root, budget, priority_tokens)?;
+    configure_serve_prefix_disk_cache(root, budget, priority_tokens, None, None)
+}
+
+/// Installs one store for all engines. Pass their common allocation guard
+/// only for concurrent engines. A single engine keeps its own SSD guard.
+/// A namespace must be a server-derived digest bound to the tenant. When
+/// present, only prefixes authorized by [`PrefixDiskSession::enter_with_prefix`]
+/// can be read or published, even by implicit decoder snapshot hooks.
+///
+/// # Errors
+/// Rejects invalid storage settings or a second initialization.
+pub fn configure_serve_prefix_disk_cache(
+    root: &Path,
+    budget: u64,
+    priority_tokens: usize,
+    concurrent_guard: Option<MemoryGuard>,
+    shared_namespace: Option<[u8; 32]>,
+) -> Result<()> {
+    let mut store = Store::open(root, budget, priority_tokens)?;
+    if let Some(guard) = concurrent_guard {
+        store.memory_guard = guard;
+        store.read_copies = CONCURRENT_READ_COPIES;
+    }
+    store.shared_namespace =
+        shared_namespace.map(|digest| format!("shared-v1:{}", crate::hex(digest)));
     STORE
         .set(store)
         .map_err(|_| invalid("SSD cache already initialized"))
@@ -66,14 +137,17 @@ pub fn flush_prefix_disk_cache(timeout: std::time::Duration) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn enabled() -> bool {
+/// Whether this process holds the exclusive lock for a persistent prefix cache.
+pub fn enabled() -> bool {
     STORE.get().is_some()
 }
 pub(super) fn store() -> Option<&'static Store> {
     STORE.get()
 }
 pub(super) fn session() -> String {
-    SESSION.with(|session| session.borrow().clone())
+    store()
+        .and_then(|store| store.shared_namespace.clone())
+        .unwrap_or_else(|| SESSION.with(|scope| scope.borrow().session.clone()))
 }
 
 pub(super) struct Payload {
@@ -145,6 +219,8 @@ impl Drop for Permit {
 }
 
 struct Entry {
+    // Readers pin the publication while the index is unlocked.
+    readers: Arc<()>,
     path: PathBuf,
     tokens: usize,
     bytes: u64,
@@ -153,15 +229,19 @@ struct Entry {
 }
 pub(super) struct Store {
     pub(super) root: PathBuf,
+    shared_namespace: Option<String>,
     pub(super) budget: u64,
     priority_tokens: usize,
     staging_limit: u64,
     memory_guard: crate::memory_guard::MemoryGuard,
+    read_copies: u64,
     busy: Arc<AtomicBool>,
     tx: Option<mpsc::SyncSender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
     disk: Arc<Mutex<Disk>>,
 }
+// Concurrent engines can overlap serialized rows and the decoded state.
+const CONCURRENT_READ_COPIES: u64 = 2;
 const REFUSAL_CAPACITY: usize = 1024;
 const REFUSAL_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -176,6 +256,21 @@ struct Disk {
     write_failed: bool,
     _lock: File,
 }
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn check_private_root(root: &Path) -> Result<()> {
+    let metadata = io(root, fs::symlink_metadata(root))?;
+    // SAFETY: geteuid takes no arguments and returns the effective uid by value.
+    let uid = unsafe { libc::geteuid() };
+    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 || metadata.uid() != uid {
+        return Err(invalid(
+            "SSD directory must be private (chmod 700), owned by the current user, with no symlink",
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     fn open(root: &Path, budget: u64, priority_tokens: usize) -> Result<Self> {
         let staging_limit = crate::runtime_flags::serve_prefix_ssd_staging_bytes()?;
@@ -184,36 +279,18 @@ impl Store {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
             let mut builder = fs::DirBuilder::new();
             builder.recursive(true).mode(0o700);
             io(root, builder.create(root))?;
-            if io(root, fs::symlink_metadata(root))?
-                .file_type()
-                .is_symlink()
-                || io(root, fs::metadata(root))?.permissions().mode() & 0o077 != 0
-            {
-                return Err(invalid(
-                    "SSD directory must be private (chmod 700), with no symlink",
-                ));
-            }
+            check_private_root(root)?;
         }
         #[cfg(not(unix))]
         io(root, fs::create_dir_all(root))?;
         let root = io(root, fs::canonicalize(root))?;
+        #[cfg(unix)]
+        check_private_root(&root)?;
         let lock_path = root.join("cache.lock");
-        if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
-            return Err(invalid("SSD lock is not a regular file"));
-        }
-        let lock = io(
-            &lock_path,
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path),
-        )?;
+        let lock = storage::open_entry_file(&root, Path::new("cache.lock"), storage::Access::Lock)?;
         io(&lock_path, lock.try_lock_exclusive())?;
         let mut disk = Disk {
             refused: std::collections::VecDeque::new(),
@@ -247,7 +324,7 @@ impl Store {
                     continue;
                 }
             };
-            if !manifest.is_file() || bytes > budget {
+            if bytes > budget {
                 discard_startup_entry(&path);
                 continue;
             }
@@ -264,12 +341,13 @@ impl Store {
                     continue;
                 }
             };
-            let used = io(&manifest, fs::metadata(&manifest))?
+            let used = io(&manifest, fs::symlink_metadata(&manifest))?
                 .modified()
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             disk.entries.push(Entry {
+                readers: Arc::default(),
                 tokens: header.key.tokens,
-                priority: path.join("priority").is_file(),
+                priority: fs::symlink_metadata(path.join("priority")).is_ok_and(|m| m.is_file()),
                 path,
                 bytes,
                 used,
@@ -306,22 +384,24 @@ impl Store {
                                     .and_then(|mut disk| disk.write(&worker_root, budget, &job))
                             });
                         match result {
-                            Ok(()) => eprintln!(
+                            Ok(()) => stderrln!(
                                 "prefix_ssd written bytes={} write_ms={:.3}",
                                 job.payload.bytes(),
                                 start.elapsed().as_secs_f64() * 1000.0
                             ),
-                            Err(error) => eprintln!("prefix_ssd write_refused: {error}"),
+                            Err(error) => stderrln!("prefix_ssd write_refused: {error}"),
                         }
                     }
                 }),
         )?;
         Ok(Self {
             root,
+            shared_namespace: None,
             budget,
             priority_tokens,
             staging_limit,
             memory_guard: crate::memory_guard::MemoryGuard::serve(),
+            read_copies: 1,
             busy: Arc::new(AtomicBool::new(false)),
             tx: Some(tx),
             worker: Some(worker),
@@ -407,7 +487,7 @@ impl Store {
             return true;
         }
         if let Some(reason) = disk.refusal(&request.root, Instant::now()) {
-            eprintln!("prefix_ssd skipped memo={reason}");
+            stderrln!("prefix_ssd skipped memo={reason}");
             return true;
         }
         false
@@ -455,26 +535,52 @@ impl Store {
     }
     pub(super) fn read(&self, model: &CausalDecoder, request: &Request) -> Option<State> {
         // A write never makes the engine wait; this pass restarts cold.
-        let mut disk = self.disk.try_lock().ok()?;
-        let index = disk
-            .entries
-            .iter()
-            .position(|entry| entry.path == request.root)?;
+        let (reader, bytes) = {
+            let disk = self.disk.try_lock().ok()?;
+            let entry = disk
+                .entries
+                .iter()
+                .find(|entry| entry.path == request.root)?;
+            (Arc::clone(&entry.readers), entry.bytes)
+        };
+        let memory = match self
+            .memory_guard
+            .reserve_allocation(bytes.saturating_mul(self.read_copies))
+        {
+            Ok(memory) => memory,
+            Err(error) => {
+                stderrln!("prefix_ssd read_deferred: {error}");
+                return None;
+            }
+        };
         let start = Instant::now();
-        let result = tree_bytes(&request.root).and_then(|bytes| {
-            if bytes > self.budget {
-                return Err(invalid("SSD entry grew beyond the budget"));
+        let result = tree_bytes(&request.root).and_then(|actual| {
+            if actual > bytes || actual > self.budget {
+                return Err(invalid("SSD entry grew beyond the reserved size"));
             }
             verify_manifest(&request.root).and_then(|_| model.snapshot_read(request))
         });
+        drop(memory);
         match result {
             Ok(state) => {
-                disk.entries[index].used = SystemTime::now();
-                let manifest = request.root.join("manifest.json");
-                if let Ok(file) = OpenOptions::new().write(true).open(&manifest) {
-                    let _ = file.set_modified(disk.entries[index].used);
+                let used = SystemTime::now();
+                if let Ok(mut disk) = self.disk.try_lock() {
+                    if let Some(entry) = disk
+                        .entries
+                        .iter_mut()
+                        .find(|entry| Arc::ptr_eq(&entry.readers, &reader))
+                    {
+                        entry.used = used;
+                    }
                 }
-                eprintln!(
+                if let Ok(file) = storage::open_entry_file(
+                    &request.root,
+                    Path::new("manifest.json"),
+                    storage::Access::Touch,
+                ) {
+                    let _ = file.set_modified(used);
+                }
+                stderrln!(
                     "prefix_ssd hit tokens={} reload_ms={:.3}",
                     request.key.tokens,
                     start.elapsed().as_secs_f64() * 1000.0
@@ -486,16 +592,23 @@ impl Store {
                 // a corruption; a missing file makes the entry unusable.
                 // Keeping the entry counted allows a resume after recovery.
                 if !invalidates_entry(&error) {
-                    eprintln!("prefix_ssd read_deferred: {error}");
+                    stderrln!("prefix_ssd read_deferred: {error}");
                     return None;
                 }
+                // Another reader may already have rejected this publication.
+                // Never remove a replacement with the same content address.
+                let mut disk = self.disk.try_lock().ok()?;
+                let index = disk
+                    .entries
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(&entry.readers, &reader))?;
                 if let Err(cleanup) = remove(&disk.entries[index].path) {
                     // The bytes stay counted if the disk refuses the removal.
-                    eprintln!("prefix_ssd cleanup_refused: {cleanup}");
+                    stderrln!("prefix_ssd cleanup_refused: {cleanup}");
                 } else {
                     disk.entries.remove(index);
                 }
-                eprintln!("prefix_ssd rejected: {error}");
+                stderrln!("prefix_ssd rejected: {error}");
                 None
             }
         }
@@ -550,15 +663,16 @@ impl Disk {
             .saturating_add(incoming)
             > budget
         {
-            if self
+            let victim = self
                 .entries
-                .first()
-                .is_none_or(|entry| incoming > 0 && entry.priority && !priority)
-            {
+                .iter()
+                .position(|entry| Arc::strong_count(&entry.readers) == 1)
+                .ok_or_else(|| invalid("SSD entries in use"))?;
+            if incoming > 0 && self.entries[victim].priority && !priority {
                 return Err(invalid("budget reserved for priority prefixes"));
             }
-            remove(&self.entries[0].path)?;
-            self.entries.remove(0);
+            remove(&self.entries[victim].path)?;
+            self.entries.remove(victim);
         }
         Ok(())
     }
@@ -583,22 +697,24 @@ impl Disk {
         }
         self.evict(budget, bytes, job.priority)?;
         let pending = root.join("pending");
-        if pending.exists() {
+        if fs::symlink_metadata(&pending).is_ok() {
             remove(&pending)?;
         }
-        io(&pending, fs::create_dir(&pending))?;
+        // NOTE: rename publishes this same directory, preserving its mode.
+        create_private_dir(&pending)?;
         let result = (|| {
-            io(&pending, fs::create_dir(pending.join("state-buffered")))?;
+            create_private_dir(&pending.join("state-buffered"))?;
             for (name, data) in &job.payload.blobs {
-                write_file(&pending.join(name), data)?;
+                write_file(&pending, name, data)?;
             }
-            write_file(&pending.join("manifest.json"), &job.payload.manifest)?;
+            write_file(&pending, Path::new("manifest.json"), &job.payload.manifest)?;
             write_file(
-                &pending.join("manifest.sha256"),
+                &pending,
+                Path::new("manifest.sha256"),
                 storage::digest(&job.payload.manifest).as_bytes(),
             )?;
             if job.priority {
-                write_file(&pending.join("priority"), &[])?;
+                write_file(&pending, Path::new("priority"), &[])?;
             }
             sync_dir(&pending.join("state-buffered"))?;
             sync_dir(&pending)?;
@@ -610,15 +726,12 @@ impl Disk {
             // A parent fsync can fail after the rename. Do not forget these
             // bytes and then exceed the budget on a later publication.
             self.write_failed = true;
-            if pending.exists() {
-                let _ = remove(&pending);
-            }
-            if path.exists() {
-                let _ = remove(&path);
-            }
+            let _ = remove(&pending);
+            let _ = remove(&path);
             return result;
         }
         self.entries.push(Entry {
+            readers: Arc::default(),
             path,
             tokens: job.tokens,
             bytes,
@@ -652,18 +765,31 @@ fn check_staging_limits(disk: u64, ram: u64, budget: u64, staging: u64, free: u6
     Ok(())
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = io(
-        path,
-        OpenOptions::new().write(true).create_new(true).open(path),
-    )?;
-    io(path, file.write_all(bytes))?;
-    io(path, file.sync_all())
+fn create_private_dir(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or_else(|| invalid("missing SSD parent"))?;
+    if !io(parent, fs::symlink_metadata(parent))?.is_dir() {
+        return Err(invalid("invalid SSD parent directory"));
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    io(path, builder.create(path))
+}
+
+fn write_file(entry: &Path, name: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = storage::open_entry_file(entry, name, storage::Access::Create)?;
+    let path = entry.join(name);
+    io(&path, file.write_all(bytes))?;
+    io(&path, file.sync_all())
 }
 fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    let dir = storage::open_no_follow(path, libc::O_DIRECTORY);
+    #[cfg(not(any(unix, windows)))]
+    let dir = File::open(path);
     #[cfg(not(windows))]
     {
-        io(path, File::open(path).and_then(|f| f.sync_all()))
+        io(path, dir.and_then(|f| f.sync_all()))
     }
     #[cfg(windows)]
     {
@@ -675,10 +801,17 @@ fn discard_startup_entry(path: &Path) {
     // An unusable leftover must not prevent the server from starting.
     // The caller excludes it from the index even if its cleanup is refused.
     if let Err(error) = remove(path) {
-        eprintln!("prefix_ssd cleanup_refused: {error}");
+        stderrln!("prefix_ssd cleanup_refused: {error}");
     }
 }
 fn remove(path: &Path) -> Result<()> {
+    // The root was canonical at startup. If an ancestor has since become a
+    // link, path-based removal would follow it: keep the entry instead.
+    if let Some(parent) = path.parent() {
+        if io(parent, fs::canonicalize(parent))? != parent {
+            return Err(invalid("SSD cache root moved behind a symlink"));
+        }
+    }
     if io(path, fs::symlink_metadata(path))?.is_dir() {
         io(path, fs::remove_dir_all(path))
     } else {
@@ -708,13 +841,12 @@ fn verify_manifest(root: &Path) -> Result<Manifest> {
     use std::io::Read;
     let read = |name: &str, cap: u64| -> Result<Vec<u8>> {
         let path = root.join(name);
-        let meta = io(&path, fs::symlink_metadata(&path))?;
-        if !meta.is_file() || meta.len() > cap {
+        let file = storage::open_entry_file(root, Path::new(name), storage::Access::CacheHeader)?;
+        if io(&path, file.metadata())?.len() > cap {
             return Err(invalid("invalid SSD header"));
         }
         let mut bytes = Vec::new();
-        io(&path, File::open(&path))?
-            .take(cap + 1)
+        file.take(cap + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| invalid(e.to_string()))?;
         if bytes.len() as u64 > cap {

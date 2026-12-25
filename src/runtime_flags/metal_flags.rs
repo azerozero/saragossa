@@ -655,6 +655,38 @@ pub(crate) fn fused_shared_gate_up_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_FUSED_SHARED_GATE_UP", true))
 }
 
+/// Only Flash-Next defaults to fusion. An explicit setting applies to every executor.
+pub(crate) fn moe_shared_u8_enabled(flash_next: bool) -> bool {
+    moe_shared_u8_override().unwrap_or(flash_next)
+}
+
+pub(crate) fn moe_shared_u8_override() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = MOE_SHARED_U8_OVERRIDE.with(Cell::get) {
+        return Some(enabled);
+    }
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    super::cached_flag("SARAGOSSA_RUST_MOE_SHARED_U8", &ENABLED)
+}
+
+#[cfg(test)]
+thread_local! {
+    static MOE_SHARED_U8_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Replay the same resident state with both paths without changing process flags.
+#[cfg(test)]
+pub(crate) fn with_moe_shared_u8<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOE_SHARED_U8_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(MOE_SHARED_U8_OVERRIDE.with(|cell| cell.replace(Some(enabled))));
+    run()
+}
+
 pub(crate) fn moe_shared_route_overlap_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_MOE_SHARED_ROUTE_OVERLAP", true))

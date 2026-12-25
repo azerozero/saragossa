@@ -28,7 +28,7 @@ fn nax(state: &DecodeResidentState, head_dim: usize) -> Result<RowsNax> {
     clippy::too_many_arguments,
     reason = "CPU test oracle: queries, K/V and geometry are explicit"
 )]
-fn cpu_row_f64(
+pub(super) fn cpu_row_f64(
     q_prefix: &[f32],
     q_diag: &[f32],
     keys: &[f32],
@@ -216,7 +216,7 @@ fn run_nax_case(
 /// than a block (no full block), rows 1 to 16 (diagonal), d128 (2 Q tiles)
 /// and d256.
 #[test]
-#[ignore = "NAX required: run locally on M5 with --ignored"]
+#[ignore = "synthetic NAX verification requires a local M5"]
 fn verify_rows_nax_matches_cpu_oracle() -> Result<()> {
     let state = gpu_state()?;
     // Tolerance for equal inputs (K/V from the bf16 KV, prefix Q rounded to

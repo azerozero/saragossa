@@ -257,7 +257,7 @@ mod tests {
             llm: std::sync::Arc::new(llm),
             json_token_catalog: std::sync::OnceLock::new(),
             schema_token_catalog: std::sync::OnceLock::new(),
-            prefix_cache: super::super::BlockAwarePrefixCache::from_runtime_flags(),
+            prefix_cache: super::super::BlockAwarePrefixCache::from_runtime_flags().unwrap(),
         };
         let decoder = &loaded.llm.decoder;
         let options = GenerationOptions {

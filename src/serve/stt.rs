@@ -45,11 +45,9 @@ const MAX_STT_SESSIONS: usize = 8;
 const STT_SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
 
 /// Open sessions; the oldest is evicted beyond the bound.
-// ponytail: sequential identifiers, protected only by the server's bearer;
-// switch to random identifiers if the server leaves the local machine.
 #[derive(Default)]
 pub(super) struct SttSessions {
-    next_id: u64,
+    clock: u64,
     open: HashMap<String, SttSession>,
 }
 
@@ -64,8 +62,8 @@ struct SttSession {
 
 impl SttSessions {
     fn tick(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+        self.clock += 1;
+        self.clock
     }
 
     fn evict_idle(&mut self, now: Instant) {
@@ -73,7 +71,17 @@ impl SttSessions {
             .retain(|_, session| now.duration_since(session.touched) < STT_SESSION_IDLE_TTL);
     }
 
-    fn open(&mut self, language: String, now: Instant) -> (String, SttSession) {
+    fn open(&mut self, language: String, now: Instant) -> ServeResult<(String, SttSession)> {
+        // Draw before eviction so an entropy failure leaves active sessions intact.
+        let id = loop {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes)
+                .map_err(|error| ServeError::io("STT session ID", error.into()))?;
+            let id = format!("stt-{:032x}", u128::from_be_bytes(bytes));
+            if !self.open.contains_key(&id) {
+                break id;
+            }
+        };
         if self.open.len() >= MAX_STT_SESSIONS {
             let oldest = self
                 .open
@@ -84,14 +92,13 @@ impl SttSessions {
                 self.open.remove(&id);
             }
         }
-        let id = self.tick();
         let session = SttSession {
             stream: WhisperStream::new(),
             language,
-            last_used: id,
+            last_used: self.tick(),
             touched: now,
         };
-        (format!("stt-{id}"), session)
+        Ok((id, session))
     }
 }
 
@@ -436,24 +443,24 @@ fn serve_stream_chunk<S: Write>(
                 message: "unknown, closed, expired or evicted STT session",
             })?;
             existing.stream.admit(chunk.len()).map_err(limit_error)?;
-            let session = sessions
+            let mut session = sessions
                 .open
                 .remove(id)
                 .ok_or(ServeError::InvalidParameter {
                     param: "X-Saragossa-STT-Session",
                     message: "unknown, closed, expired or evicted STT session",
                 })?;
+            session.last_used = sessions.tick();
+            session.touched = now;
             (id.to_string(), session)
         }
         None => {
             WhisperStream::new()
                 .admit(chunk.len())
                 .map_err(limit_error)?;
-            sessions.open(headers.language.unwrap_or("auto").to_string(), now)
+            sessions.open(headers.language.unwrap_or("auto").to_string(), now)?
         }
     };
-    session.last_used = sessions.tick();
-    session.touched = now;
     let language = session.language.clone();
     let mut transcribe = |samples: &[f32]| transcribe(samples, &language);
     let audio_seconds = (session.stream.received_samples() + chunk.len()) as f32 / 16_000.0;
@@ -515,7 +522,8 @@ mod tests {
             .stt_sessions
             .lock()
             .expect("invariant: sessions saines")
-            .open("fr".into(), Instant::now());
+            .open("fr".into(), Instant::now())
+            .expect("invariant: session opened");
         audio
             .stt_sessions
             .lock()
@@ -658,6 +666,24 @@ mod tests {
     }
 
     #[test]
+    fn session_ids_are_independent_of_the_lru_clock() -> ServeResult<()> {
+        let now = Instant::now();
+        let first = || {
+            SttSessions::default()
+                .open("fr".into(), now)
+                .map(|(id, _)| id)
+        };
+        let (a, b) = (first()?, first()?);
+        assert_ne!(a, b);
+        for id in [a, b] {
+            let suffix = id.strip_prefix("stt-").expect("invariant: STT prefix");
+            assert_eq!(suffix.len(), 32);
+            assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn stream_session_http_round_trip_reaches_final_text() -> ServeResult<()> {
         let calls = std::cell::Cell::new(0);
         let mut transcribe = fake(&calls);
@@ -674,15 +700,16 @@ mod tests {
             &mut transcribe,
         )?;
         let first = json_body(&response);
-        assert_eq!(first["session"], "stt-1");
+        let id = first["session"].as_str().expect("invariant: session ID");
         assert_eq!(first["final"], false);
         assert_eq!(first["partial"], "mot");
-        assert!(String::from_utf8_lossy(&response).contains("X-Saragossa-STT-Session: stt-1"));
+        assert!(String::from_utf8_lossy(&response)
+            .contains(&format!("X-Saragossa-STT-Session: {id}\r\n")));
         let mut response = Vec::new();
         serve_stream_chunk(
             &mut response,
             &mut sessions,
-            &headers(Some("stt-1"), false),
+            &headers(Some(id), false),
             &quarter,
             now,
             &mut transcribe,
@@ -694,7 +721,7 @@ mod tests {
         serve_stream_chunk(
             &mut response,
             &mut sessions,
-            &headers(Some("stt-1"), false),
+            &headers(Some(id), false),
             &[],
             now,
             &mut transcribe,
@@ -709,7 +736,7 @@ mod tests {
         serve_stream_chunk(
             &mut response,
             &mut sessions,
-            &headers(Some("stt-1"), true),
+            &headers(Some(id), true),
             &quarter,
             now,
             &mut transcribe,
@@ -726,7 +753,7 @@ mod tests {
         let error = serve_stream_chunk(
             &mut Vec::new(),
             &mut sessions,
-            &headers(Some("stt-1"), false),
+            &headers(Some(id), false),
             &[],
             now,
             &mut transcribe,
@@ -741,16 +768,19 @@ mod tests {
         let mut transcribe = fake(&calls);
         let mut sessions = SttSessions::default();
         let now = Instant::now();
+        let mut response = Vec::new();
         serve_stream_chunk(
-            &mut Vec::new(),
+            &mut response,
             &mut sessions,
             &headers(None, false),
             &[0.0; 4_000],
             now,
             &mut transcribe,
         )?;
+        let first = json_body(&response);
+        let id = first["session"].as_str().expect("invariant: session ID");
         let too_big = vec![0.0; MAX_CHUNK_SAMPLES + 1];
-        for session in [None, Some("stt-1")] {
+        for session in [None, Some(id)] {
             let error = serve_stream_chunk(
                 &mut Vec::new(),
                 &mut sessions,
@@ -766,7 +796,7 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert_eq!(sessions.open.len(), 1);
-        assert_eq!(sessions.open["stt-1"].stream.received_samples(), 4_000);
+        assert_eq!(sessions.open[id].stream.received_samples(), 4_000);
         Ok(())
     }
 
@@ -857,8 +887,13 @@ mod tests {
             &mut transcribe,
         );
         assert!(matches!(error, Err(ServeError::Io { .. })));
-        // State is advanced: the client can resume with the next identifier.
-        assert_eq!(sessions.open["stt-1"].stream.received_samples(), 4_000);
+        assert_eq!(sessions.open.len(), 1);
+        let session = sessions
+            .open
+            .values()
+            .next()
+            .expect("invariant: one session");
+        assert_eq!(session.stream.received_samples(), 4_000);
         Ok(())
     }
 
@@ -868,21 +903,29 @@ mod tests {
         let mut transcribe = fake(&calls);
         let mut sessions = SttSessions::default();
         let now = Instant::now();
+        let mut ids = Vec::new();
         for _ in 0..MAX_STT_SESSIONS {
+            let mut response = Vec::new();
             serve_stream_chunk(
-                &mut Vec::new(),
+                &mut response,
                 &mut sessions,
                 &headers(None, false),
                 &[],
                 now,
                 &mut transcribe,
             )?;
+            ids.push(
+                json_body(&response)["session"]
+                    .as_str()
+                    .expect("invariant: session ID")
+                    .to_owned(),
+            );
         }
-        // stt-1 is the oldest; an access makes it the most recent.
+        // Refresh the oldest session so the second one is evicted.
         serve_stream_chunk(
             &mut Vec::new(),
             &mut sessions,
-            &headers(Some("stt-1"), false),
+            &headers(Some(&ids[0]), false),
             &[],
             now,
             &mut transcribe,
@@ -895,9 +938,9 @@ mod tests {
             now,
             &mut transcribe,
         )?;
-        assert!(sessions.open.contains_key("stt-1"));
+        assert!(sessions.open.contains_key(&ids[0]));
         assert!(
-            !sessions.open.contains_key("stt-2"),
+            !sessions.open.contains_key(&ids[1]),
             "the least recent is evicted"
         );
         assert_eq!(sessions.open.len(), MAX_STT_SESSIONS);
@@ -905,7 +948,7 @@ mod tests {
         let error = serve_stream_chunk(
             &mut Vec::new(),
             &mut sessions,
-            &headers(Some("stt-1"), false),
+            &headers(Some(&ids[0]), false),
             &[],
             later,
             &mut transcribe,
@@ -1065,17 +1108,18 @@ mod tests {
     }
 
     #[test]
-    fn sessions_evict_the_least_recently_used() {
+    fn sessions_evict_the_least_recently_used() -> ServeResult<()> {
         let mut sessions = SttSessions::default();
+        let mut ids = Vec::new();
         for _ in 0..MAX_STT_SESSIONS + 2 {
-            let (id, session) = sessions.open("fr".to_string(), Instant::now());
+            let (id, session) = sessions.open("fr".to_string(), Instant::now())?;
+            ids.push(id.clone());
             sessions.open.insert(id, session);
         }
         assert_eq!(sessions.open.len(), MAX_STT_SESSIONS);
-        assert!(!sessions.open.contains_key("stt-1"));
-        assert!(!sessions.open.contains_key("stt-2"));
-        assert!(sessions
-            .open
-            .contains_key(&format!("stt-{}", MAX_STT_SESSIONS + 2)));
+        assert!(!sessions.open.contains_key(&ids[0]));
+        assert!(!sessions.open.contains_key(&ids[1]));
+        assert!(ids[2..].iter().all(|id| sessions.open.contains_key(id)));
+        Ok(())
     }
 }

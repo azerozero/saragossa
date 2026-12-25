@@ -197,6 +197,59 @@ Official gate on 501e922: 46.3 / 46.8 / 46.8 tok/s, i.e. 21.6 ms per token for
 the slowest. CPU preparation (embedding, PLE) 0.2–0.3 ms and encoding 0.46 ms
 per step. Bench memory peak: 76.2 GB.
 
+### Opt-in hyper-connection fusion
+
+To isolate the earlier fusion, set `SARAGOSSA_QWEN4_HC_DECODE_FUSION=1`
+and `SARAGOSSA_QWEN4_HC_BOUNDARY=0` before opening the session.
+The earlier fusion defaults off. Row prefill, replay,
+verification and the MTP head keep their existing dispatches.
+
+For streams of up to 4096 values, combine writes the residual and the
+next site's grouped RMSNorm together. The last layer feeds the final
+mixer. PLE changes the residual, so the first mix after PLE always
+normalizes it again. The split-K u8 gs64 down projection and f32
+injection share a grid while retaining separate partial sums. Other
+down projections keep their original dispatches.
+
+The ignored `hc_decode_fusion_` Metal tests compare intermediate bits and
+check the fused dispatch counts. The trunk test needs an MTP checkpoint
+in `SARAGOSSA_QWEN4EXP_DIR` and comma-separated token IDs in the file
+named by `SARAGOSSA_QWEN4_DIAG_IDS`. With 40 layers and one interior PLE
+boundary, the expected savings are 79 norms and 80 injections per token.
+The profile charges each fused norm to the preceding combine.
+
+### Two-dispatch HC boundaries
+
+The boundary path defaults on. Set `SARAGOSSA_QWEN4_HC_BOUNDARY=0`
+before opening the session to disable it. It takes precedence over the
+earlier fusion for resident single-token sites and also runs on batched
+verification (2–8 rows). Eligible sites have
+four streams, (hidden, rank) of (2048, 256) or (2560, 320), u8 gs64
+projections and the align64 up kernel. Other sites follow the existing
+settings. Set both HC switches to `0` for the separate-dispatch oracle.
+
+Each down group reconstructs one stream's residual and RMS reduction
+locally, then projects half the stream. One group per half writes the
+residual and normalized row. The second grid reduces down partials in
+order, applies SiLU, projects and mixes four streams per column. Separate
+tiles in that grid can now overwrite the previous injection. The design
+trades repeated RMS and SiLU work for fewer dependent launches.
+
+With 40 layers and one interior PLE, 81 mixes including the final mixer
+take 162 dispatches. One extra combine materializes the input to PLE.
+The profile charges the final down projection to the trunk, giving 162
+trunk dispatches and one final mixer dispatch. This excludes optional
+captures. The ignored `hc_boundary_` tests check intermediate bits, site
+counts and rollback against the separate kernels.
+
+Verification adds a token axis to both grids. Each row owns its residual,
+norm, down and injection partials, low, up and branch input. The first
+site and the site after PLE start from a materialized residual. The last
+combine writes all pre-mixer residuals before verification captures them.
+The 40-layer dispatch count above applies per batch, saving 402 launches
+against the separate row kernels. Prefill, sequential replay and the MTP
+head keep their previous HC paths.
+
 ### Profile per block
 
 `profile_resident_decode_after_1k_context` (devtools):
@@ -224,9 +277,33 @@ update, QSA projections/indexing/attention, and MoE router/experts/combine.
 Resident decode and single-token replay also name HC and MoE stages;
 their DeltaNet and QSA drivers retain explicitly merged decode labels.
 Fallback and cooperative paths keep their merged labels. Each stage reports
-GPU ms/token and encoders/step; dispatches/step additionally require
-`SARAGOSSA_RUST_DECODE_PROFILE=1`. More encoders add profiling overhead, so
-the stage split is useful for prioritizing, rather than the absolute total.
+summed GPU ms/token and encoders/step. Dispatches/step additionally require
+`SARAGOSSA_RUST_DECODE_PROFILE=1`.
+
+In mode 2, the GPU total marked `(sum)` adds all encoder durations.
+The 1K and long-context decode tables show each brick's share of that sum.
+Use **union** for each brick's sampled occupancy. It counts concurrent
+encoders within the brick once. **Overlap with other bricks** is the part
+of that union shared with at least one other brick, counted once even
+when three bricks overlap. Brick unions can therefore still add up to more
+than the **GPU step wall**, which runs from the earliest valid begin to
+the latest valid end in each step, including idle gaps. The report averages
+these spans over completed steps and divides their sum by the token count
+for ms/token. Inter-step gaps are excluded.
+
+Each mode 2 measurement lists overlap warnings below its header, once per
+affected brick when its summed encoder time exceeds its union and once for
+the whole step when the sum of brick unions exceeds the GPU step wall.
+Each warning shows both values in ms/step and appears only if
+the excess is greater than both 2% of the reference (union or wall) and
+1 µs per completed step.
+
+The stage marker `[overlaps another stage]` means at least one interval
+overlapped a different (brick, stage) pair for a positive duration.
+Invalid pairs retain their encoder and dispatch counts but contribute no
+time. The host wall includes work outside the sampled encoders, and splitting
+encoders can itself change GPU scheduling.
+
 Mode 2 allows 32,768 timestamp samples per chunk across eight counter buffers
 of 4,096 samples each, within Metal's 32 KiB limit per buffer (16,384 encoders
 at two samples each). Exceeding this capacity returns an error without
@@ -244,8 +321,10 @@ forces the session's exact batched path, including state captures, at the
 original context checkpoint; AR advances its context over N tokens. Restores
 and acceptance are excluded. The nested prefill-style report gives GPU
 ms/token for AR, ms/call for verification, and verify-call/one-AR-token ratios.
-Mode 1 reports bricks; mode 2 adds stages. Greedy argmax is reported separately
-as sampling; any fused projection/partial argmax remains in `lm_head`.
+Mode 1 compares summed encoder durations. Mode 2 adds stages and divides the
+mean GPU step wall per verify call by the mean GPU step wall per AR token.
+Greedy argmax is reported separately as sampling. Any fused projection/partial
+argmax remains in `lm_head`.
 Weight bytes are omitted because routed expert traffic is data-dependent.
 Use the same profiling mode for comparisons; encoder boundaries add overhead.
 
@@ -254,23 +333,86 @@ This selects the target's DFlash HC captures without loading an MTP head or
 the drafter. Only argmax ids are read back, as in resident DFlash; proposal,
 accept/rollback and context append remain outside the verify timing.
 
+### Qwen4 suffix drafts (2026-12-22)
+
+#### Round 1 (`a2aa58ea`, one ABBA block per pair)
+
+All four modes produced the same 128 greedy token IDs on each prompt.
+The trunk state matched AR and hybrid's MTP history matched MTP depth 1.
+Rates are mean decode tokens/s over two samples per mode after the
+identity runs, including the first step and excluding prefill. Ratios use
+the unrounded means.
+
+| Prompt | Tokens | AR → suffix only | Suffix / AR | MTP d1 → hybrid | Hybrid / MTP |
+|---|---:|---:|---:|---:|---:|
+| Code edit | 512 | 88.2 → 227.2 | **2.58×** | 122.8 → 216.7 | **1.77×** |
+| Code edit | 4096 | 78.6 → 78.5 | 0.999× | 99.0 → 100.7 | 1.018× |
+| Prose | 512 | 88.8 → 88.5 | 0.997× | 94.8 → 94.3 | 0.995× |
+| Prose | 4096 | 78.5 → 75.7 | 0.964× | 82.9 → 82.1 | 0.991× |
+
+Suffix-only accepted 102 draft tokens on the short code edit. The original
+4096-token edit repeated little of the input, with just nine suffix cycles
+and ten accepted drafts. On 4096-token prose, AR fell from 80.9 to 76.1
+tokens/s within the block. The cause of the slowdown is unknown.
+
+#### Follow-up (`code-edit-repeat`, three ABBA blocks per pair)
+
+The [paired test](../../src/decode_resident/flash_next/tests/suffix.rs)
+keeps the complete file and rename instruction at the end of a 4096-token
+prompt. See the
+[suffix settings](../design/configuration.md#qwen4-suffix-drafts).
+
+Round 3 (`9ffd51f3`, 2026-12-23): all modes kept greedy identity in every
+sample. Rates are median decode tokens/s over six samples per mode.
+
+| Prompt | Tokens | AR → suffix only | Suffix / AR | MTP d1 → hybrid | Hybrid / MTP |
+|---|---:|---:|---:|---:|---:|
+| Code edit, repeat | 4096 | 81.3 → 183.9 | **2.26×** | 113.1 → 177.7 | **1.57×** |
+| Code edit, neutral | 4096 | 81.5 → 205.0 | **2.51×** | 112.4 → 194.0 | **1.73×** |
+| Code edit (review tail) | 4096 | 82.0 → 82.2 | 1.00× | 108.4 → 111.1 | 1.02× |
+| Code edit | 512 | 88.0 → 228.2 | **2.59×** | 122.0 → 217.4 | **1.78×** |
+| Prose | 4096 | 81.7 → 81.6 | 1.00× | 89.8 → 89.6 | 1.00× |
+| Prose | 512 | 87.9 → 87.7 | 1.00× | 94.5 → 94.6 | 1.00× |
+
+The 4096-token slowdown in round 1 came from the prompt, not the length:
+its last tokens ask for a technical review, so the model writes new text
+and suffix drafts are rarely accepted. Once the tail asks for the edited
+file, suffix decoding gains as much at 4096 tokens as at 512. On prompts
+with no repetition, both suffix modes stay within 1% of their baseline.
+Thresholds `6:0.75` gave the same rates as `1` on both 4096-token code
+cases (neutral 205.3 vs 205.0, review tail 83.3 vs 82.2).
+
+For a separate control, `SARAGOSSA_QWEN4_SUFFIX_CASE=code-edit-neutral`
+with `SARAGOSSA_QWEN4_SUFFIX_ROWS=4096` replaces only the last five content
+IDs of the original edit. This removes the request for a technical review
+while preserving the chat delimiters and token count. The paired test
+reports cycle counts and mean phase times in microseconds by source,
+draft depth and accepted length. `draft_us` includes the pending token's
+lookup and `extend_us` covers indexing accepted drafts.
+
 ### DFlash verification width
 
 For Qwen4 `run` and `serve` with `--speculation dflash`, or for
 `qwen4-greedy` with `SARAGOSSA_QWEN4_DFLASH_DIR`, set
 `SARAGOSSA_QWEN4_DFLASH_WIDTH` to `adaptive` (default), `8` or `4`. The width
 includes the anchor. Fixed four drafts up to three tokens. Adaptive drafts
-up to seven, then compares the expected committed tokens per millisecond for
-four and eight rows. Both estimates include the full proposal. Every mode
-caps the block at the remaining output budget and reserves one prediction
-for the replacement or bonus. The target checks only the chosen prefix.
+up to seven, then chooses the prefix with the most expected committed tokens
+per millisecond among widths 2 through 8. The cycle cost includes 5.76 ms
+for proposal, rollback and append plus `11.3 + 2.26 × width` ms for verification.
+Every mode caps the block at the remaining output budget and reserves one
+prediction for the replacement or bonus. Only the target decides which
+proposals match. A single remaining output needs just the anchor.
 
-The initial rule uses the top-two score gap after the selector transition
-to estimate each conditional match probability. The temperature (2.0) was
-fitted on a calibration split only. On a held-out 4096-token corpus (code,
-prose and math in English, French and Chinese; six ABBA blocks, identical
-token IDs), adaptive beat fixed eight by 25.9% on code and prose and 24.5%
-on math, with every block in the same direction.
+The conditional match estimate is `sigmoid(-1.1605558 + 0.7841223 × gap)`,
+using the top-two score gap after the selector transition. Set
+`SARAGOSSA_QWEN4_DFLASH_CALIBRATED=0` to restore the original DF04 adaptive
+rule (four or eight rows, `sigmoid(gap / 2)`). Fixed widths ignore this flag.
+If any gap is negative or nonfinite, or the gap and proposal counts differ,
+both adaptive rules fall back to four rows (fewer near the output limit).
+The original rule beat fixed eight by 25.9% on code and prose and 24.5% on
+math on a held-out 4096-token corpus in English, French and Chinese. All six
+ABBA blocks agreed on the direction and produced identical token IDs.
+
 For offline calibration, run fixed eight (`8`) on calibration prompts with
 `SARAGOSSA_QWEN4_DFLASH_CALIB=/path/to/cycles.jsonl`. Each completed cycle
 appends one JSON object with the one-based `cycle`, all drafted `gaps` in
@@ -279,6 +421,12 @@ cycle has empty gaps. When `accepted == width - 1`, agreement beyond that
 prefix is unknown. Use separate files for each arm and unset the trace
 for speed measurements. Cycle numbers restart with each request. Only
 `qwen4-greedy` supports the sequential oracle (`SARAGOSSA_QWEN4_DFLASH_ORACLE=1`).
+
+Run `python3 -I -B tools/flashnext/fit_dflash_width.py /path/to/cycles.jsonl`
+to refit and replay full-width cycles. On 849 DF04 cycles, leave-one-request-out
+replay improved 17 of 18 requests over the original rule, with a geometric
+mean gain of 5.02%. Replay holds cycle boundaries fixed. Live throughput and token
+identity require a separate paired measurement.
 
 ### DFlash cycle phases
 

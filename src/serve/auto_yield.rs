@@ -63,7 +63,7 @@ const WINDOW: usize = 5;
 /// External GPU use (%) from which another process counts as busy in
 /// adaptive mode. Measured on an M5 Max: the idle desktop reads 7.3 to
 /// 8.6 % (WindowServer alone, about 7.5 %), a light Metal window 19 to 22 %.
-// ponytail: one fixed threshold between those two; a per-display baseline
+// NOTE: one fixed threshold between those two; a per-display baseline
 // learned at idle would follow other refresh rates and resolutions.
 const BUSY: f64 = 15.0;
 
@@ -90,6 +90,8 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
 /// Read both values under the same lock as the yield controller.
 pub(super) fn shares() -> (u8, u8) {
     let state = lock();
+    // NOTE: gpu_share already includes the power cap. Guarded thermal pauses
+    // are independent of duty cycle and cannot be cleared by a menu edit.
     (state.configured, saragossa::gpu_share())
 }
 

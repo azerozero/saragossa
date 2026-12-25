@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::decoder::attention_probs_in_place;
+use crate::test_support::metal_executor as test_executor;
 
 /// GQA 8 and d = 128 like flint, with fewer Q heads to keep the CPU oracle
 /// fast in debug: the kernel depends on the number of heads only through the grid.
@@ -15,14 +16,6 @@ const WINDOW: usize = 513;
 /// Sink negative enough for a null `exp` and an unchanged max, without `-inf`
 /// (the kernels are compiled with fast-math).
 const NEUTRAL_SINK: f32 = -1.0e30;
-
-fn test_executor() -> Result<Option<MetalExecutor>> {
-    match MetalExecutor::new() {
-        Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
-        Err(error) => Err(error),
-    }
-}
 
 fn pattern(len: usize, modulo: usize, scale: f32) -> Vec<f32> {
     (0..len)

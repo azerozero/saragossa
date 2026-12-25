@@ -1,4 +1,4 @@
-//! `saragossa config check|print` : exit codes and effective output, with no model.
+//! Configuration, startup errors and diagnostic output without model weights.
 
 use std::process::Command;
 
@@ -7,8 +7,13 @@ fn run(args: &[&str]) -> std::process::Output {
 }
 
 fn command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_saragossa"));
+    let mut command = cli();
     command.arg("config");
+    command
+}
+
+fn cli() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_saragossa"));
     // Test only the supplied configuration, without mutating the parent process.
     for (name, _) in std::env::vars_os() {
         if name
@@ -19,6 +24,167 @@ fn command() -> Command {
         }
     }
     command
+}
+
+const PREFIX_LIMITS: [&str; 3] = [
+    "SARAGOSSA_RUST_PREFIX_CACHE_CAP",
+    "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
+    "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
+];
+
+#[test]
+fn malformed_prefix_limits_fail_before_model_resolution() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for args in [
+        &["run", "./missing"][..],
+        &["run", "./missing", "--prompt", "hello"],
+        &["--model-dir", "./missing", "--prompt", "hello"],
+        &["bench", "--model-dir", "./missing"],
+        #[cfg(feature = "serve")]
+        &[
+            "serve",
+            "--model",
+            "a=./missing",
+            "--preload",
+            "--socket",
+            "./test.sock",
+            "--set",
+            "serve.prefix_cache_bytes=512",
+            "--qwen4-prefix-cache-bytes",
+            "1024",
+        ],
+    ] {
+        for name in PREFIX_LIMITS {
+            let output = cli()
+                .current_dir(dir.path())
+                .args(args)
+                .env("SARAGOSSA_RUST_PREFIX_CACHE_CAP", "0")
+                .env(name, "bad")
+                .output()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(stderr.contains(name), "{args:?}: {stderr}");
+            assert!(!stderr.contains("missing"), "{args:?}: {stderr}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn doctor_reports_invalid_prefix_limits_and_continues() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for name in PREFIX_LIMITS {
+        let output = cli()
+            .current_dir(dir.path())
+            .args(["doctor", "--json", "--model-dir", "./missing"])
+            .env(name, "-1")
+            .output()?;
+        assert_eq!(output.status.code(), Some(2));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["ok"], false);
+        let checks = report["health"]
+            .as_array()
+            .expect("invariant: health array");
+        let prefix: Vec<_> = checks
+            .iter()
+            .filter(|c| c["name"] == "prefix-cache")
+            .collect();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0]["result"], "fail");
+        assert!(prefix[0]["detail"]
+            .as_str()
+            .is_some_and(|s| s.contains(name)));
+        assert!(checks.iter().any(|c| c["name"] == "model missing"));
+    }
+    let output = cli()
+        .current_dir(dir.path())
+        .args(["doctor", "--model-dir", "."])
+        .env(PREFIX_LIMITS[0], "bad")
+        .output()?;
+    assert_eq!(output.status.code(), Some(2));
+    let markdown = String::from_utf8_lossy(&output.stdout);
+    assert!(markdown.contains("✗ **prefix-cache**"));
+    assert!(markdown.contains(PREFIX_LIMITS[0]));
+    assert!(markdown.contains("### FIT-CHECK"));
+    Ok(())
+}
+
+#[test]
+fn print_tracks_qwen4_fast_default_presets_and_overrides() -> std::io::Result<()> {
+    let flag = "SARAGOSSA_QWEN4_PREFILL_FAST";
+    let default = if cfg!(gpu_metal) {
+        "true  # default"
+    } else {
+        "false  # default"
+    };
+    for (preset, value, expected) in [
+        (None, None, default),
+        (None, Some("invalid"), default),
+        (Some("exact"), None, "false  # preset exact"),
+        (Some("fast"), None, "true  # preset fast"),
+        (
+            Some("fast"),
+            Some("0"),
+            "false  # env SARAGOSSA_QWEN4_PREFILL_FAST",
+        ),
+        (
+            Some("exact"),
+            Some("1"),
+            "true  # env SARAGOSSA_QWEN4_PREFILL_FAST",
+        ),
+    ] {
+        let mut cmd = command();
+        cmd.arg("print");
+        if let Some(name) = preset {
+            cmd.args(["--profile", name]);
+        }
+        if let Some(value) = value {
+            cmd.env(flag, value);
+        }
+        let output = cmd.output()?;
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        let line = format!("acceleration.qwen4_prefill_fast = {expected}");
+        assert!(
+            text.lines().any(|row| row == line),
+            "missing {line}: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
+    let output = run(&["print"]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    let follows_fast = "same as acceleration.qwen4_prefill_fast  # default";
+    for key in [
+        "qwen4_qsa_onepass",
+        "qwen4_prefill_dn_pipelined",
+        "qwen4_prefill_moe_seg",
+    ] {
+        let line = format!("acceleration.{key} = {follows_fast}");
+        assert!(text.contains(&line), "{text}");
+    }
+    for line in [
+        "acceleration.qwen4_prefill_moe_seg_variant = bm32  # default",
+        "acceleration.qwen4_qsa_indexed_ar = true  # default",
+        "acceleration.moe_shared_u8 = true for Flash-Next, false elsewhere  # default",
+        "acceleration.qwen4_hc_boundary = true  # default",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    let output = command()
+        .args(["print", "--profile", "fast"])
+        .env("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT", "base")
+        .env("SARAGOSSA_RUST_MOE_SHARED_U8", "0")
+        .output()?;
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("acceleration.qwen4_prefill_moe_seg_variant = base  # env"));
+    assert!(text.contains("acceleration.moe_shared_u8 = false  # env"));
+    Ok(())
 }
 
 #[test]

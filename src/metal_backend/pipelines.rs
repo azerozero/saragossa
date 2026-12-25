@@ -116,7 +116,7 @@ fn read_runtime_kernel(root: &Path, names: &[&str]) -> Result<String> {
                 path: path.clone(),
                 source,
             })?;
-            eprintln!(
+            stderrln!(
                 "source runtime : {} (md5 {:x})",
                 path.display(),
                 md5::compute(&bytes)
@@ -140,7 +140,16 @@ fn read_runtime_kernel(root: &Path, names: &[&str]) -> Result<String> {
 /// its pipelines. `None` if MetalPerformancePrimitives is absent (macOS < 26)
 /// or if the source does not compile → f32 fallback, reported once on stderr:
 /// otherwise one faulty kernel would silently disable all NA GEMMs.
-fn compile_na_library(device: &Device, source: &str) -> Option<Library> {
+fn compile_na_library(device: &Device, source: &str, flash_next: bool) -> Option<Library> {
+    if flash_next && crate::runtime_flags::qwen4_prefill_moe_seg() {
+        // NOTE: Keep the runtime NA override and prelude. If the optional
+        // extension fails, retry the unmodified library for grouped MoE.
+        let extended = moe_seg::source(source);
+        match compile_library(device, &extended, true, "NA with Qwen4 MoE segments") {
+            Ok(library) => return Some(library),
+            Err(error) => stderrln!("saragossa: {error}, retrying without segments"),
+        }
+    }
     device
         .new_library_with_source(source, &compile_options(true))
         .map_err(|error| warn_na_once(&format!("NA library not compiled: {error}")))
@@ -148,7 +157,7 @@ fn compile_na_library(device: &Device, source: &str) -> Option<Library> {
 }
 
 /// Pipeline `name` of the NA library, `None` (reported once) if missing.
-fn na_pipeline(
+pub(super) fn na_pipeline(
     device: &Device,
     library: Option<&Library>,
     name: &str,
@@ -164,8 +173,47 @@ fn na_pipeline(
 fn warn_na_once(message: &str) {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
-        eprintln!("saragossa: {message}; affected NA GEMMs disabled (f32 fallback)");
+        stderrln!("saragossa: {message}; affected NA GEMMs disabled (f32 fallback)");
     });
+}
+
+/// Keep the profile's existing kernels available even if the optional library fails.
+fn optional_shared_u8<T>(
+    profile: crate::KernelProfile,
+    flash_next: bool,
+    fused_gate_up: bool,
+    compile: impl FnOnce() -> Result<T>,
+) -> Option<T> {
+    if !flags::moe_shared_u8_enabled(flash_next) {
+        return None;
+    }
+    if !fused_gate_up {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!(
+                "saragossa: shared u8 fusion disabled because \
+                 SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0"
+            );
+        });
+        return None;
+    }
+    if !profile.separate_shared_u8_qmv() {
+        if flags::moe_shared_u8_override() == Some(true) {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                stderrln!(
+                    "saragossa: SARAGOSSA_RUST_MOE_SHARED_U8 ignored because the kernel profile \
+                     overrides the separate u8 shared projections"
+                );
+            });
+        }
+        return None;
+    }
+    compile()
+        .inspect_err(|error| {
+            stderrln!("saragossa: {error}. Falling back to separate u8 shared projections");
+        })
+        .ok()
 }
 
 #[cfg(gpu_metal)]
@@ -356,7 +404,7 @@ pub(super) fn compile_nax_function(
 #[cfg(gpu_metal)]
 fn trace_steel_compile_error(kernel: &str, stage: &str, message: &str) {
     if crate::runtime_flags::trace_prefill_enabled() {
-        eprintln!("{kernel} {stage}: {message}");
+        stderrln!("{kernel} {stage}: {message}");
     }
 }
 
@@ -402,6 +450,15 @@ impl MetalExecutor {
     /// Returns an error if a removed flag is enabled or if the device or the
     /// Metal pipelines are unavailable.
     pub fn new_with_kernel_profile(kernel_profile: crate::KernelProfile) -> Result<Self> {
+        Self::new_for_model(kernel_profile, false)
+    }
+
+    /// Keep Flash-Next pipeline defaults local to its resident executor.
+    pub(crate) fn new_for_flash_next() -> Result<Self> {
+        Self::new_for_model(crate::KernelProfile::for_legacy_executor(), true)
+    }
+
+    fn new_for_model(kernel_profile: crate::KernelProfile, flash_next: bool) -> Result<Self> {
         super::flags::validate_linear_chunked_flag()?;
         let device = Device::system_default()
             .ok_or_else(|| InferError::Metal("no Metal device available".to_string()))?;
@@ -419,6 +476,12 @@ impl MetalExecutor {
         let qwen4_dec_router_wide_f32 = pipeline(&library, &device, "qwen4_dec_router_wide_f32")?;
         let qwen4_dec_topk8_par_f32 = pipeline(&library, &device, "qwen4_dec_topk8_par_f32")?;
         let qwen4_dec_combine_f32 = pipeline(&library, &device, "qwen4_dec_combine_f32")?;
+        let shared_u8 = optional_shared_u8(
+            kernel_profile,
+            flash_next,
+            flags::fused_shared_gate_up_enabled(),
+            || moe_shared::shared_u8::pipelines(&device),
+        );
         let dense_gemm_rhs_t_f32 = pipeline(&library, &device, "dense_gemm_rhs_t_f32")?;
         let affine_matmul_rhs_t_u32_f32 =
             pipeline(&library, &device, "affine_matmul_rhs_t_u32_f32")?;
@@ -818,7 +881,7 @@ impl MetalExecutor {
                 attention::NAX_CAUSAL_ATTN_D128,
             );
             if pipeline.is_none() {
-                eprintln!("NAX d128 prefill attention unavailable: falling back to naive");
+                stderrln!("NAX d128 prefill attention unavailable: falling back to naive");
             }
             pipeline
         } else {
@@ -832,7 +895,7 @@ impl MetalExecutor {
                     attention::NaxCausalAttnShape::from_flags(),
                 );
                 if pipeline.is_none() {
-                    eprintln!("NAX prefill attention unavailable: falling back to Steel f32");
+                    stderrln!("NAX prefill attention unavailable: falling back to Steel f32");
                 }
                 pipeline
             } else {
@@ -847,7 +910,7 @@ impl MetalExecutor {
                     false,
                 );
                 if pipeline.is_none() {
-                    eprintln!(
+                    stderrln!(
                         "NAX prefill attention with sinks unavailable: falling back to Steel d128"
                     );
                 }
@@ -864,7 +927,7 @@ impl MetalExecutor {
                     true,
                 );
                 if pipeline.is_none() {
-                    eprintln!(
+                    stderrln!(
                         "windowed NAX prefill attention unavailable: falling back to naive bf16"
                     );
                 }
@@ -936,7 +999,7 @@ impl MetalExecutor {
             sources.na_gemm.as_ref()
         );
         let na_source = na_source.as_str();
-        let na_library = compile_na_library(&device, na_source);
+        let na_library = compile_na_library(&device, na_source, flash_next);
         let compile_na = |name: &str| na_pipeline(&device, na_library.as_ref(), name);
         let na_gemm_bf16 = compile_na("gemm_nax");
         let na_gemm_bf16_nt = compile_na("gemm_nax_bf16_nt");
@@ -948,7 +1011,7 @@ impl MetalExecutor {
                 GATED_DELTA_NAX_HK16_HV48,
             );
             if pipeline.is_none() {
-                eprintln!("NAX gated delta unavailable: falling back to chunk-delta");
+                stderrln!("NAX gated delta unavailable: falling back to chunk-delta");
             }
             pipeline
         } else {
@@ -961,7 +1024,7 @@ impl MetalExecutor {
                 GATED_DELTA_NAX_HK16_HV32,
             );
             if pipeline.is_none() {
-                eprintln!("NAX hv32 gated delta unavailable: falling back to sequential");
+                stderrln!("NAX hv32 gated delta unavailable: falling back to sequential");
             }
             pipeline
         } else {
@@ -994,9 +1057,6 @@ impl MetalExecutor {
         #[cfg(test)]
         let na_gemm_coop_qb_grouped = compile_na("gemm_nax_coop_qb_grouped");
         let na_gemm_coop_qb_grouped_gather = compile_na("gemm_nax_coop_qb_grouped_gather");
-        let na_grouped_relu2 = compile_na("gemm_nax_grouped_bf16_relu2")
-            .zip(compile_na("gemm_nax_grouped_bf16_scatter"))
-            .map(|(gather, scatter)| [gather, scatter]);
         let na_gemm_coop_qb_grouped_gate_up_swiglu =
             compile_na("gemm_nax_coop_qb_grouped_gate_up_swiglu");
         let na_gemm_coop_qb_grouped_gate_up_swiglu_u4 =
@@ -1026,6 +1086,7 @@ impl MetalExecutor {
             qwen4_dec_router_wide_f32,
             qwen4_dec_topk8_par_f32,
             qwen4_dec_combine_f32,
+            shared_u8,
             dense_gemm_rhs_t_f32,
             affine_matmul_rhs_t_u32_f32,
             affine_qmv_fast_u4_gs64_f32,
@@ -1092,6 +1153,9 @@ impl MetalExecutor {
             linear_attn_gated_delta_tree_journal_dk128_tg4_f32,
             linear_attn_gated_delta_f32,
             linear_attn_gated_delta_dk128_tg4_f32,
+            dn_pipelined: OnceLock::new(),
+            dn_prework: OnceLock::new(),
+            dn_norm_gate: OnceLock::new(),
             linear_attn_gated_delta_seq_dk128_tg4_f32,
             linear_attn_gated_delta_seq_capture_dk128_tg4_f32,
             linear_attn_gated_delta_replay_dk128_tg4_f32,
@@ -1248,7 +1312,10 @@ impl MetalExecutor {
             #[cfg(test)]
             na_gemm_coop_qb_grouped,
             na_gemm_coop_qb_grouped_gather,
-            na_grouped_relu2,
+            na_library,
+            moe_seg: OnceLock::new(),
+            na_grouped_relu2: OnceLock::new(),
+            na_grouped_relu2_precise: OnceLock::new(),
             na_gemm_coop_qb_grouped_gate_up_swiglu,
             na_gemm_coop_qb_grouped_gate_up_swiglu_u4,
             na_gemm_coop_qb_grouped_scatter,
@@ -1280,6 +1347,34 @@ impl MetalExecutor {
 mod compile_options_tests {
     use super::compile_options;
     use crate::metal_backend::with_metal_fast_math_override;
+
+    #[test]
+    fn shared_u8_compilation_is_optional() {
+        use super::optional_shared_u8;
+        use crate::runtime_flags::metal_flags::with_moe_shared_u8;
+
+        let standard = crate::KernelProfile::without_overrides(std::path::Path::new("default"));
+        let mut alternate = standard;
+        alternate.qmv_u8_tg128 = true;
+        let mut attempts = 0;
+        let mut fail = || {
+            attempts += 1;
+            Err::<(), _>(crate::InferError::Metal("shared u8 test failure".into()))
+        };
+        with_moe_shared_u8(false, || {
+            assert!(optional_shared_u8(standard, true, true, &mut fail).is_none());
+        });
+        with_moe_shared_u8(true, || {
+            for flash_next in [false, true] {
+                assert!(optional_shared_u8(standard, flash_next, false, &mut fail).is_none());
+                assert!(optional_shared_u8(alternate, flash_next, true, &mut fail).is_none());
+            }
+            assert!(optional_shared_u8(standard, true, true, &mut fail).is_none());
+            let compiled = optional_shared_u8(standard, false, true, || Ok(42));
+            assert_eq!(compiled, Some(42));
+        });
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn fast_math_override_preserves_precise_kernels_and_restores() {

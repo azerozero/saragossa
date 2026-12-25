@@ -12923,6 +12923,13 @@ kernel void sample_topk_topp_f32(
     }
 }
 
+// CPU argmax only accepts scores above -infinity. Check bits under fast math
+// so neither a NaN nor a masked logit can hide a valid lane in the tree.
+static inline bool argmax_candidate(float value) {
+    const uint bits = as_type<uint>(value);
+    return (bits & 0x7fffffffu) <= 0x7f800000u && bits != 0xff800000u;
+}
+
 kernel void argmax_blocks_f32(
     device const float* logits [[buffer(0)]],
     device float* partial_values [[buffer(1)]],
@@ -12935,9 +12942,9 @@ kernel void argmax_blocks_f32(
     threadgroup uint indices[256];
 
     const uint idx = group * 256u + tid;
-    float value = -3.402823466e38f;
-    uint best_idx = 0u;
-    if (idx < count) {
+    float value = -INFINITY;
+    uint best_idx = 0xffffffffu;
+    if (idx < count && argmax_candidate(logits[idx])) {
         value = logits[idx];
         best_idx = idx;
     }
@@ -12949,8 +12956,7 @@ kernel void argmax_blocks_f32(
         if (tid < stride) {
             const float other_value = values[tid + stride];
             const uint other_index = indices[tid + stride];
-            if (other_value > values[tid] ||
-                (other_value == values[tid] && other_index < indices[tid])) {
+            if (topk_better(other_value, other_index, values[tid], indices[tid])) {
                 values[tid] = other_value;
                 indices[tid] = other_index;
             }
@@ -12974,12 +12980,12 @@ kernel void argmax_finalize_f32(
     threadgroup float values[256];
     threadgroup uint indices[256];
 
-    float best_value = -3.402823466e38f;
-    uint best_index = 0u;
+    float best_value = -INFINITY;
+    uint best_index = 0xffffffffu;
     for (uint idx = tid; idx < count; idx += 256u) {
         const float value = partial_values[idx];
         const uint index = partial_indices[idx];
-        if (value > best_value || (value == best_value && index < best_index)) {
+        if (argmax_candidate(value) && topk_better(value, index, best_value, best_index)) {
             best_value = value;
             best_index = index;
         }
@@ -12992,8 +12998,7 @@ kernel void argmax_finalize_f32(
         if (tid < stride) {
             const float other_value = values[tid + stride];
             const uint other_index = indices[tid + stride];
-            if (other_value > values[tid] ||
-                (other_value == values[tid] && other_index < indices[tid])) {
+            if (topk_better(other_value, other_index, values[tid], indices[tid])) {
                 values[tid] = other_value;
                 indices[tid] = other_index;
             }
@@ -13002,7 +13007,8 @@ kernel void argmax_finalize_f32(
     }
 
     if (tid == 0u) {
-        out_index[0] = indices[0];
+        // The CPU leaves its initial index unchanged if every lane is invalid.
+        out_index[0] = indices[0] == 0xffffffffu ? 0u : indices[0];
     }
 }
 

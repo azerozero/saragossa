@@ -10,11 +10,9 @@ use super::super::kernels::compile_kernels;
 use super::prefill_kernels::FastPrefillKernels;
 use crate::Result;
 
-const SOURCE: &str = r#"
-#include <metal_stdlib>
-#include <metal_simdgroup>
-using namespace metal;
-
+const SOURCE: &str = concat!(
+    include_str!("hc_partials.metal"),
+    r#"
 // RMS norm per group of `group` values, gain `1 + w` (w of the full
 // width): one 1024-thread threadgroup per group, simd reduction.
 // The kernels below with a `_rows` twin share one inline body: the twin only
@@ -74,36 +72,6 @@ kernel void flash_next_rms_norm_1p_groups_rows_f32(
     threadgroup float partial[32];
     const uint offset = tg.y * stride;
     rms_norm_1p_group(x + offset, w, out + offset, group, eps, tid, lane, simd, tg.x, partial);
-}
-
-// Injection, partial sums: `partial[s, c] = Σ_{d ∈ slice c} W[s, d]·n[d]`,
-// one contiguous slice of about `width / chunks` values per threadgroup (256).
-static inline void hc_inject_partial(
-    device const float* normed, device const float* w, device float* partial, uint2 dims,
-    uint tid, uint lane, uint simd, uint2 tg, threadgroup float* shared
-) {
-    const uint width = dims.x;
-    const uint chunks = dims.y;
-    // Slices [c·width/chunks, (c+1)·width/chunks) cover the whole row.
-    const uint start = tg.x * width / chunks;
-    const uint end = (tg.x + 1u) * width / chunks;
-    const uint row = tg.y * width;
-    float acc = 0.0f;
-    for (uint d = start + tid; d < end; d += 256u) {
-        acc += w[row + d] * normed[d];
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) {
-        shared[simd] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float total = 0.0f;
-        for (uint k = 0u; k < 8u; ++k) {
-            total += shared[k];
-        }
-        partial[tg.y * chunks + tg.x] = total;
-    }
 }
 
 kernel void flash_next_hc_inject_partial_f32(
@@ -194,11 +162,6 @@ kernel void flash_next_hc_silu_scale_rows_f32(
     hc_silu_scale(partial + gid.y * n * chunks, low + gid.y * n, hc, chunks, gid.x);
 }
 
-// Split-K qmv u8 gs64 (Down of the hyper-connections, few rows, long
-// input): one simdgroup per (row, word slice), 8 rows per
-// threadgroup; `partial[row, c]`. Dequantization of
-// `affine_qmv_fast_aligned_u8_gs64_f32`: `float(q)·scale + bias`.
-// dims = (out_dim, in_dim, packed_cols, groups), `chunks` divides `packed_cols`.
 kernel void flash_next_qmv_u8_gs64_splitk_f32(
     device const float* lhs [[buffer(0)]],
     device const uint* packed [[buffer(1)]],
@@ -211,31 +174,7 @@ kernel void flash_next_qmv_u8_gs64_splitk_f32(
     uint lane [[thread_index_in_simdgroup]],
     uint2 tile [[threadgroup_position_in_grid]]
 ) {
-    const uint out_dim = dims.x;
-    const uint packed_cols = dims.z;
-    const uint groups = dims.w;
-    const uint row = tile.y * 8u + simd_gid;
-    if (row >= out_dim) {
-        return;
-    }
-    const uint words = packed_cols / chunks;
-    const uint first = tile.x * words;
-    float acc = 0.0f;
-    for (uint w = first + lane; w < first + words; w += 32u) {
-        const uint word = packed[row * packed_cols + w];
-        const uint col = w * 4u;
-        const uint affine_index = row * groups + min(col / 64u, groups - 1u);
-        const float scale = scales[affine_index];
-        const float bias = biases[affine_index];
-        for (uint k = 0u; k < 4u; ++k) {
-            const float q = float((word >> (8u * k)) & 0xffu);
-            acc += lhs[col + k] * ((q * scale) + bias);
-        }
-    }
-    acc = simd_sum(acc);
-    if (lane == 0u) {
-        partial[row * chunks + tile.x] = acc;
-    }
+    hc_down_partial(lhs, packed, scales, biases, partial, dims, chunks, simd_gid, lane, tile);
 }
 
 // Rows variant (D3): `RB` rows per threadgroup (grid z = row tiles) share each
@@ -1151,7 +1090,8 @@ kernel void flash_next_gather_kv_f32(
     gathered_keys[row * kv_dim + col] = keys[token * kv_dim + col];
     gathered_values[row * kv_dim + col] = values[token * kv_dim + col];
 }
-"#;
+"#
+);
 
 /// Oracle-only kernels.
 #[cfg(test)]
@@ -1172,8 +1112,49 @@ kernel void flash_next_copy_u32(
 }
 "#;
 
+/// Decode has no dependency on the FAST prefill profile or its bf16 scratch.
+pub(super) struct HcDecodeKernels {
+    pub(super) combine_norm: ComputePipelineState,
+    pub(super) down_inject: ComputePipelineState,
+}
+
+impl HcDecodeKernels {
+    fn new(device: &Device) -> Result<Self> {
+        let [combine_norm, down_inject]: [ComputePipelineState; 2] = compile_kernels(
+            device,
+            concat!(
+                include_str!("hc_partials.metal"),
+                include_str!("hc_combine_norm.metal"),
+                include_str!("hc_down_inject.metal"),
+            ),
+            &[
+                "flash_next_hc_combine_norm_rows_f32",
+                "flash_next_hc_down_inject_f32",
+            ],
+            false,
+        )?
+        .try_into()
+        .map_err(|_| crate::InferError::Metal("missing HC decode pipelines".into()))?;
+        for (pipeline, threads) in [(&combine_norm, 1024), (&down_inject, 256)] {
+            if pipeline.thread_execution_width() != 32
+                || pipeline.max_total_threads_per_threadgroup() < threads
+            {
+                return Err(crate::InferError::Metal(format!(
+                    "HC decode requires 32 lanes and {threads} threads per group"
+                )));
+            }
+        }
+        Ok(Self {
+            combine_norm,
+            down_inject,
+        })
+    }
+}
+
 /// Pipelines of the Flash-Next kernels.
 pub(crate) struct FlashNextKernels {
+    pub(super) hc_decode: Option<HcDecodeKernels>,
+    pub(super) hc_boundary: Option<super::hc_boundary::Kernels>,
     /// Empty until multi-row FAST prefill; decode and MTP steps never compile it.
     fast_prefill: Option<FastPrefillKernels>,
     pub(super) rms_norm_1p_groups: ComputePipelineState,
@@ -1197,6 +1178,8 @@ pub(crate) struct FlashNextKernels {
     pub(super) norm_rope_rows: ComputePipelineState,
     pub(super) index_pool_rows: ComputePipelineState,
     pub(super) index_scores_rows: ComputePipelineState,
+    /// Absent on opt-out or when the device cannot run the 4x4 tile.
+    pub(super) index_scores_batch: Option<ComputePipelineState>,
     pub(super) index_topk_rows: ComputePipelineState,
     pub(super) attention_indexed: ComputePipelineState,
     /// Absent when staging is disabled; the reference pipeline stays available.
@@ -1309,7 +1292,17 @@ impl FlashNextKernels {
                 rms_norm_1p_groups.max_total_threads_per_threadgroup()
             )));
         }
+        static HC_WARNED: std::sync::Once = std::sync::Once::new();
         let kernels = Self {
+            hc_boundary: crate::runtime_flags::build_default_kernel(
+                "SARAGOSSA_QWEN4_HC_BOUNDARY",
+                crate::runtime_flags::qwen4_hc_boundary_override(),
+                &HC_WARNED,
+                || super::hc_boundary::Kernels::new(device),
+            )?,
+            hc_decode: crate::runtime_flags::qwen4_hc_decode_fusion()
+                .then(|| HcDecodeKernels::new(device))
+                .transpose()?,
             fast_prefill: None,
             rms_norm_1p_groups,
             hc_silu_scale: next()?,
@@ -1336,6 +1329,23 @@ impl FlashNextKernels {
             norm_rope_rows: next()?,
             index_pool_rows: next()?,
             index_scores_rows: next()?,
+            index_scores_batch: if crate::runtime_flags::qwen4_qsa_batch_enabled() {
+                let pipeline = compile_kernels(
+                    device,
+                    include_str!("qsa_scores.metal"),
+                    &["flash_next_index_scores_batch_d128_f32"],
+                    false,
+                )?
+                .pop()
+                .ok_or_else(|| {
+                    crate::InferError::Metal("pipeline index_scores_batch absent".into())
+                })?;
+                (pipeline.thread_execution_width() == 32
+                    && pipeline.max_total_threads_per_threadgroup() >= 256)
+                    .then_some(pipeline)
+            } else {
+                None
+            },
             index_topk_rows: next()?,
             qmv_u8_splitk_rows_ob: next()?,
             index_topk_decode_hist: next()?,

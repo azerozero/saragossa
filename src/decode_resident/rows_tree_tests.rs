@@ -262,7 +262,7 @@ fn full_attn_rows_tree_matches_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "NAX required: run locally on M5 with --ignored"]
+#[ignore = "synthetic NAX tree attention requires a local M5"]
 fn full_attn_rows_tree_nax_matches_cpu() -> Result<()> {
     let state = gpu_state()?;
     // Prefix in bf16 Q (like `verify_rows_nax_matches_cpu_oracle`), diagonal

@@ -483,7 +483,7 @@ fn typed_argument(tools: &[Value], name: &str, key: &str, raw: &str) -> Value {
     if declared == Some("string") {
         return Value::String(raw.to_string());
     }
-    // ponytail: no Python `ast.literal_eval` fallback (`True`, `'x'`); a
+    // NOTE: no Python `ast.literal_eval` fallback (`True`, `'x'`); a
     // non-JSON value stays a string.
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()))
 }

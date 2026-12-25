@@ -24,6 +24,8 @@ pub(in crate::decode_resident::flash_next) struct ResidentDraft {
     valid: bool,
     #[cfg(all(test, feature = "devtools"))]
     pub(in crate::decode_resident::flash_next) candidates: Vec<Vec<usize>>,
+    #[cfg(all(test, feature = "devtools"))]
+    pub(in crate::decode_resident::flash_next) draft_vocab: Option<Vec<bool>>,
 }
 
 /// Conservative scratch bound, including all terminal block widths and append
@@ -114,10 +116,11 @@ fn require_bf16(draft: &DFlashDraft) -> Result<()> {
 
 impl FlashNextSession {
     pub(in crate::decode_resident::flash_next) fn load_dflash_draft(
-        &self,
+        &mut self,
         directory: &Path,
         oracle: bool,
     ) -> Result<DFlashDraft> {
+        self.prefill_buffers = None;
         let runtime = if oracle {
             ForwardRuntime::cpu()
         } else {
@@ -146,10 +149,24 @@ impl ResidentDraft {
         draft: &DFlashDraft,
     ) -> Result<Self> {
         require_bf16(draft)?;
+        if !session.draft_head_checked {
+            let guard = session
+                .memory_guard
+                .as_ref()
+                .unwrap_or_else(|| crate::memory_guard::process_memory_guard());
+            session.draft_head = super::DraftHead::load(
+                &session.executor,
+                &session.ckpt,
+                &session.weights.lm_head,
+                Some(guard),
+            )?;
+            session.draft_head_checked = true;
+        }
         let capacity = session
             .capacity
             .checked_add(draft.info.block_size)
             .ok_or_else(|| InferError::Shape("DFlash capacity overflow".into()))?;
+        session.prefill_buffers = None;
         if session.weights.embedding.is_none() {
             super::super::weights::embedding_stage(&session.ckpt)
                 .check(Some(crate::memory_guard::process_memory_guard()))?;
@@ -177,6 +194,8 @@ impl ResidentDraft {
             valid: true,
             #[cfg(all(test, feature = "devtools"))]
             candidates: Vec::new(),
+            #[cfg(all(test, feature = "devtools"))]
+            draft_vocab: None,
         })
     }
 
@@ -382,6 +401,20 @@ impl ResidentDraft {
         let command = session.queue.new_command_buffer();
         let _namespace =
             crate::metal_backend::install_scratch_namespace(session.arena.scratch_namespace());
+        let head = session.draft_head.as_ref();
+        // The GPU top-k overwrites winning logits. The acceptance oracle needs
+        // an intact projection, including replacements below the first k.
+        #[cfg(all(test, feature = "devtools"))]
+        let oracle = self
+            .draft_vocab
+            .as_ref()
+            .map(|_| {
+                session.arena.scratch().lease(
+                    block * session.ckpt.config.vocab,
+                    crate::decode_resident::GpuElement::F32,
+                )
+            })
+            .transpose()?;
         // Serial encoder: the scratch leases can be reused after their last
         // encoded dispatch; the command retains all buffers through completion.
         let encoder = command.new_compute_command_encoder();
@@ -406,6 +439,18 @@ impl ResidentDraft {
                 block,
                 &self.states,
             )?;
+            #[cfg(all(test, feature = "devtools"))]
+            if let Some(logits) = &oracle {
+                session.executor.encode_matmul_weight_buffers(
+                    encoder,
+                    &self.states,
+                    block,
+                    draft.info.hidden_size,
+                    &session.weights.lm_head,
+                    logits.tensor().buffer(),
+                    false,
+                )?;
+            }
             self.drafter.encode_block_candidates(
                 &session.arena,
                 &session.executor,
@@ -413,7 +458,7 @@ impl ResidentDraft {
                 &mut owned,
                 &self.states,
                 block,
-                &session.weights.lm_head,
+                head.map_or(&session.weights.lm_head, |h| &h.weight),
                 selector.top_k,
                 &self.index,
                 &self.value,
@@ -428,9 +473,18 @@ impl ResidentDraft {
         }
         // Only the small selector inputs cross to the CPU, as in the existing
         // resident drafter. Target taps and per-layer context K/V stay on GPU.
-        let indices = profile.span("draft_indices_readback", |_| {
+        let mut indices = profile.span("draft_indices_readback", |_| {
             read_u32_buffer(&self.index, count * selector.top_k)
         })?;
+        // The selector's predecessor and successor codebooks use global IDs.
+        if let Some(head) = head {
+            for id in &mut indices {
+                *id = head.global(*id).inspect_err(|_| {
+                    self.valid = false;
+                    session.poisoned = true;
+                })?;
+            }
+        }
         let values = profile.span("draft_values_readback", |_| {
             read_f32_buffer(&self.value, indices.len())
         })?;
@@ -445,15 +499,42 @@ impl ResidentDraft {
             })
             .collect();
         #[cfg(all(test, feature = "devtools"))]
-        {
+        let candidates = {
+            let candidates = if let (Some(mask), Some(logits)) = (&self.draft_vocab, oracle) {
+                let vocab = session.ckpt.config.vocab;
+                read_f32_buffer(logits.tensor().buffer(), block * vocab)?
+                    .chunks_exact(vocab)
+                    .skip(1)
+                    .map(|row| {
+                        crate::qwen4_generation::draft_vocab::restricted_candidates(
+                            row,
+                            mask,
+                            selector.top_k,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                candidates
+            };
             self.candidates = candidates
                 .iter()
                 .map(|row| row.iter().map(|&(id, _)| id).collect())
                 .collect();
-        }
+            candidates
+        };
         let projected = profile.span("draft_projected_readback", |_| {
             read_f32_buffer(&self.projected, block * selector.rank)
         })?;
-        selector.select_projected_with_gaps(&projected[selector.rank..], &candidates, anchor, gaps)
+        let proposals = selector.select_projected_with_gaps(
+            &projected[selector.rank..],
+            &candidates,
+            anchor,
+            gaps,
+        )?;
+        #[cfg(all(test, feature = "devtools"))]
+        if let Some(head) = head.filter(|_| self.draft_vocab.is_none()) {
+            head.used.set(true);
+        }
+        Ok(proposals)
     }
 }

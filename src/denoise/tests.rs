@@ -395,7 +395,7 @@ fn multicore_stream_is_bit_exact() {
 #[cfg(gpu_metal)]
 #[test]
 fn gpu_enhance_is_bit_exact_against_cpu_common_math() {
-    if metal::Device::system_default().is_none() {
+    if crate::test_support::require_metal_device().is_none() {
         return;
     }
     let model = synthetic::recurrent_model();

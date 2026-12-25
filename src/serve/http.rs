@@ -887,15 +887,19 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
     }
 
     fn finish(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()> {
+        finish_sse(self.started, self.write_end(result))
+    }
+}
+
+impl<S: Write> OpenAiSse<'_, S> {
+    fn write_end(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()> {
         let completion = match result {
             Ok(completion) => completion,
             Err(error) if self.started => {
                 serve_log!("saragossa serve stream interrompu: {error}");
-                if let Some(error) = thermal_pause_error(&error) {
-                    // Headers already went out: a disconnected client must not
-                    // make the caller append a second HTTP response.
-                    let _ = write_sse_event(self.stream, &serde_json::json!({"error": error}))
-                        .and_then(|()| self.flush());
+                if let Some(error) = generation_error_event(&error) {
+                    write_sse_event(self.stream, &serde_json::json!({"error": error}))?;
+                    self.flush()?;
                 }
                 return Ok(());
             }
@@ -941,6 +945,31 @@ impl<S: Write> CompletionSink for OpenAiSse<'_, S> {
             .write_all(&sse_done())
             .map_err(|e| ServeError::io("writing SSE [DONE]", e))?;
         self.flush()
+    }
+}
+
+// Once headers have gone out, even a failed final write must not trigger
+// another HTTP response from the caller.
+pub(super) fn finish_sse(started: bool, result: ServeResult<()>) -> ServeResult<()> {
+    if !started {
+        return result;
+    }
+    if let Err(error) = result {
+        serve_log!("saragossa serve SSE final write failed: {error}");
+    }
+    Ok(())
+}
+
+pub(super) fn generation_error_event(error: &ServeError) -> Option<serde_json::Value> {
+    match error {
+        // These already sent TerminalError. A failed write must not be retried either.
+        ServeError::IncompleteJson(_) | ServeError::Batch(_) | ServeError::Io { .. } => None,
+        ServeError::Inference(saragossa::InferError::ThermalPaused) => thermal_pause_error(error),
+        _ => Some(serde_json::json!({
+            "message": error.to_string(),
+            "type": if error_status(error) < 500 { "invalid_request_error" } else { "server_error" },
+            "status": error_status(error)
+        })),
     }
 }
 
@@ -1291,6 +1320,28 @@ pub(super) fn read_request<S: Read>(
     Ok(Some(request))
 }
 
+/// A signal can interrupt a timed socket read, including SIGCONT on Linux.
+/// Retry against the same deadline so neither signals nor slow clients can
+/// keep the connection open indefinitely.
+fn read_request_chunk(
+    stream: &mut impl Read,
+    chunk: &mut [u8],
+    deadline: Instant,
+    context: &'static str,
+) -> ServeResult<usize> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(ServeError::Http(
+                "request read timeout exceeded".to_string(),
+            ));
+        }
+        match stream.read(chunk) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result.map_err(|error| ServeError::io(context, error)),
+        }
+    }
+}
+
 /// Reads the headers only: the body stays on the socket so that an
 /// unauthenticated client never makes the server allocate its 16 MiB. The body of the
 /// returned request holds only the bytes already received; the announced length follows.
@@ -1307,16 +1358,7 @@ pub(super) fn read_head<S: Read>(
         if buffer.len() > MAX_HEADER_BYTES {
             return Err(ServeError::Http("headers too large".to_string()));
         }
-        // NOTE: the socket timeout bounds only EACH read; without an absolute
-        // deadline, a drip-feeding client pins the single-threaded server.
-        if Instant::now() >= deadline {
-            return Err(ServeError::Http(
-                "request read timeout exceeded".to_string(),
-            ));
-        }
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|e| ServeError::io("reading HTTP request", e))?;
+        let read = read_request_chunk(stream, &mut chunk, deadline, "reading HTTP request")?;
         if read == 0 {
             if buffer.is_empty() {
                 return Ok(None);
@@ -1365,14 +1407,7 @@ pub(super) fn read_body<S: Read>(
     let mut chunk = [0_u8; 1024];
     let body = &mut request.body;
     while body.len() < content_length {
-        if Instant::now() >= deadline {
-            return Err(ServeError::Http(
-                "request read timeout exceeded".to_string(),
-            ));
-        }
-        let read = stream
-            .read(&mut chunk)
-            .map_err(|e| ServeError::io("lecture body HTTP", e))?;
+        let read = read_request_chunk(stream, &mut chunk, deadline, "lecture body HTTP")?;
         if read == 0 {
             return Err(ServeError::Http("truncated HTTP body".to_string()));
         }
@@ -1482,6 +1517,8 @@ fn find_header_end(buffer: &[u8]) -> Option<usize> {
 #[cfg(test)]
 #[path = "http/qwen4_tests.rs"]
 mod qwen4_tests;
+#[cfg(test)]
+pub(super) use qwen4_tests::chat as test_chat;
 
 #[cfg(test)]
 mod tests {
@@ -1777,6 +1814,30 @@ mod tests {
                 assert_eq!(body["error"]["type"], "invalid_request_error");
             }
         }
+    }
+
+    #[test]
+    fn read_request_resumes_interrupted_headers_and_body() {
+        struct InterruptedRequest(usize);
+
+        impl Read for InterruptedRequest {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => b"POST /test HTTP/1.1\r\n".as_slice().read(buf),
+                    2 | 4 => Err(std::io::ErrorKind::Interrupted.into()),
+                    3 => b"Content-Length: 4\r\n\r\nab".as_slice().read(buf),
+                    5 => b"cd".as_slice().read(buf),
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        let request = read_request(&mut InterruptedRequest(0), far_deadline())
+            .expect("interrupted read")
+            .expect("request");
+        assert_eq!(request.route(), "/test");
+        assert_eq!(request.body, b"abcd");
     }
 
     /// Drip-feeding client: one useful byte every 5 ms, never an
@@ -2078,6 +2139,10 @@ mod tests {
     #[test]
     fn ready_route_accepts_configured_non_chat_models() {
         for (enabled, flag) in [
+            (cfg!(feature = "decision"), "--decide-model"),
+            (cfg!(feature = "decision"), "--systemone-model"),
+            (cfg!(feature = "diar"), "--diar-model"),
+            (cfg!(feature = "denoise"), "--enhance-model"),
             (cfg!(feature = "stt"), "--stt-model"),
             (cfg!(feature = "tts"), "--tts-model"),
             (cfg!(feature = "embed"), "--embed-model"),
@@ -2432,9 +2497,22 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(feature = "stt", feature = "tts", feature = "diar", feature = "embed"))]
+    #[cfg(any(
+        feature = "stt",
+        feature = "tts",
+        feature = "diar",
+        feature = "embed",
+        feature = "decision",
+        feature = "denoise"
+    ))]
     fn auxiliary_only_startup_keeps_llm_routes_explicitly_unavailable() {
         for flags in [
+            #[cfg(feature = "decision")]
+            vec!["--decide-model"],
+            #[cfg(feature = "decision")]
+            vec!["--systemone-model"],
+            #[cfg(feature = "denoise")]
+            vec!["--enhance-model"],
             #[cfg(feature = "diar")]
             vec!["--diar-model"],
             #[cfg(feature = "embed")]

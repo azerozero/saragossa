@@ -19,6 +19,8 @@ jobs:
     runs-on: macos-15
     continue-on-error: ${{ matrix.toolchain == 'nightly' }}
     timeout-minutes: 90
+    env:
+      SARAGOSSA_REQUIRE_METAL: '1'
     strategy:
       fail-fast: false
       matrix:

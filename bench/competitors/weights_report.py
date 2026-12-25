@@ -8,6 +8,7 @@ Usage: python3 -I weights_report.py FILE_OR_DIRECTORY... > weights.json
 
 import hashlib
 import json
+import math
 import pathlib
 import struct
 import sys
@@ -16,6 +17,16 @@ GGUF_TYPES = {
     0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0",
     10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K",
     20: "IQ4_NL", 23: "IQ4_XS", 30: "BF16",
+}
+
+# (elements, bytes) per block, from llama.cpp gguf-py/gguf/constants.py.
+# The end of the last tensor cannot be inferred from the next offset.
+_BLOCKS = {
+    "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2),
+    "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24),
+    "Q8_0": (32, 34), "Q2_K": (256, 84), "Q3_K": (256, 110), "Q4_K": (256, 144),
+    "Q5_K": (256, 176), "Q6_K": (256, 210), "Q8_K": (256, 292),
+    "IQ4_NL": (32, 18), "IQ4_XS": (256, 136),
 }
 
 # Fixed size of GGUF scalars, by value type id.
@@ -81,12 +92,28 @@ def gguf_tensors(path):
         for _ in range(n_tensors):
             name = reader.string()
             (n_dims,) = reader.unpack("I")
+            if not 1 <= n_dims <= 4:
+                raise ValueError(f"{path}: invalid dimensions for {name}")
             dims = reader.unpack("Q" * n_dims)
             kind, offset = reader.unpack("IQ")
             infos.append((name, kind, offset, dims))
         alignment = int(meta.get("general.alignment", 32))
+        if alignment <= 0 or alignment & (alignment - 1):
+            raise ValueError(f"{path}: invalid GGUF alignment")
         data_start = -(-handle.tell() // alignment) * alignment
     infos.sort(key=lambda info: info[2])
+    if not infos:
+        raise ValueError(f"{path}: empty GGUF tensor directory")
+    name, kind, offset, dims = infos[-1]
+    layout = _BLOCKS.get(GGUF_TYPES.get(kind))
+    if not layout:
+        raise ValueError(f"{path}: cannot verify final tensor type {kind}")
+    elements, nbytes = layout
+    if not all(dims) or dims[0] % elements:
+        raise ValueError(f"{path}: invalid block dimensions for {name}")
+    required = data_start + offset + math.prod(dims) // elements * nbytes
+    if required > size:
+        raise ValueError(f"{path}: truncated GGUF at {name}, need {required} bytes, found {size}")
     ends = [info[2] for info in infos[1:]] + [size - data_start]
     tensors = [
         (name, GGUF_TYPES.get(kind, str(kind)), end - offset, dims)

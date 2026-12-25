@@ -30,10 +30,8 @@ fn dense_gemm_tiled_matches_cpu() -> Result<()> {
 
 #[test]
 fn affine_matmul_matches_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let packed = vec![
         pack_lanes(&[255, 0, 0, 0], 8),
@@ -58,10 +56,8 @@ fn affine_matmul_matches_cpu() -> Result<()> {
 
 #[test]
 fn moe_gather_fast_matches_cpu_for_short_k() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let experts = vec![
         test_expert(0.001, 0.0005, -0.0003)?,
@@ -94,10 +90,8 @@ fn moe_gather_fast_matches_cpu_for_short_k() -> Result<()> {
 
 #[test]
 fn affine_argmax_matches_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let weight = test_affine(16, 512, 0.0009)?;
     let linear = Linear::from_weight(LinearWeight::AffineQuantized(weight), None)?;
@@ -125,10 +119,8 @@ fn affine_argmax_matches_cpu() -> Result<()> {
 
 #[test]
 fn sample_topk_topp_matches_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let out_dim = 64_usize;
     let in_dim = 32_usize;
@@ -157,10 +149,8 @@ fn sample_topk_topp_matches_cpu() -> Result<()> {
 
 #[test]
 fn sample_topk32_topp_multiblock_matches_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let out_dim = 769_usize;
     let in_dim = 32_usize;
@@ -220,10 +210,8 @@ fn cpu_gumbel_argmax_for_test(logits: &[f32], temperature: f32, seed: u64) -> us
 
 #[test]
 fn sample_gumbel_matches_cpu_and_distribution() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let logits = vec![1.1_f32, 0.4, -0.2, -0.8];
     let temperature = 0.9_f32;
@@ -264,10 +252,8 @@ fn sample_gumbel_matches_cpu_and_distribution() -> Result<()> {
 
 #[test]
 fn shared_gate_up_swiglu_fast_matches_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     // Shared-expert dims: in_dim % 512 == 0, out_dim a multiple of 8, 4-bit gs64.
     let in_dim = 512_usize;
@@ -767,10 +753,8 @@ fn moe_down_weighted_shared_fused_matches_two_step() -> Result<()> {
 
 #[test]
 fn dense_resident_tail_affine_matches_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
 
     // Dimensions that are multiples of 64 but not of 512, to force
@@ -888,10 +872,8 @@ fn dense_resident_tail_affine_matches_cpu() -> Result<()> {
 
 #[test]
 fn dense_resident_tail_fast_gate_up_matches_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
 
     let hidden = 512_usize;
@@ -992,10 +974,8 @@ fn dense_resident_tail_fast_gate_up_matches_cpu() -> Result<()> {
 
 #[test]
 fn resident_dense_large_qmv_matches_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
 
     let in_dim = 512_usize;
@@ -1651,7 +1631,7 @@ fn matmul_via_selected_kernel(
 }
 
 #[test]
-#[ignore = "kernel opt-in : SARAGOSSA_RUST_QMM8=1 cargo test --all-features qmm8 -- --ignored"]
+#[ignore = "synthetic Metal QMM8 requires SARAGOSSA_RUST_QMM8=1"]
 fn affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows() -> Result<()> {
     let Some(executor) = test_executor()? else {
         return Ok(());
@@ -2785,7 +2765,7 @@ fn affine_embedding_u3_fallback_dequantizes_like_cpu_bit_exact() -> Result<()> {
 }
 
 #[test]
-#[ignore = "Metal GPU: scalar qmm u6 bit for bit, aligned qmv u4 epsilon"]
+#[ignore = "synthetic Metal u6 QMM routing and bitwise scalar parity"]
 fn affine_qmm_u6_matches_qmv_bitwise_and_routes() -> Result<()> {
     use super::flags::with_qmm_u6_override;
     use super::profiling::take_dispatch_shapes_for_test;
@@ -4909,10 +4889,8 @@ fn qmv_u4_residual_falls_back_without_mutation() -> Result<()> {
 /// hold only thanks to the barriers.
 #[test]
 fn sample_rows_with_states_match_isolated_and_cpu() -> Result<()> {
-    let executor = match MetalExecutor::new() {
-        Ok(executor) => executor,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let Some(executor) = test_executor()? else {
+        return Ok(());
     };
     let vocab = 300_usize;
     let depths = [0_usize, 1, 1, 2, 3, 3];
@@ -5023,7 +5001,7 @@ fn sample_rows_with_states_match_isolated_and_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires a Metal device; no model weights"]
+#[ignore = "synthetic Metal preset check in isolated processes"]
 #[allow(deprecated)]
 fn legacy_public_preset_api_applies_to_executor(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {

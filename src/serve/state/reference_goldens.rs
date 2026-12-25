@@ -60,7 +60,7 @@ fn template_model(path: &std::path::Path) -> TestResult<LoadedModel> {
         }),
         json_token_catalog: OnceLock::new(),
         schema_token_catalog: OnceLock::new(),
-        prefix_cache: BlockAwarePrefixCache::from_runtime_flags(),
+        prefix_cache: BlockAwarePrefixCache::from_runtime_flags()?,
     })
 }
 

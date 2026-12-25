@@ -32,7 +32,11 @@ pub(crate) fn dflash_capture_layers(taps: &[usize], layers: usize) -> Result<Vec
             }
             tap.checked_add(DFLASH_TAP_LAYER_OFFSET)
                 .filter(|&layer| layer < layers)
-                .ok_or_else(|| InferError::Config(format!("DFlash tap {tap} outside target")))
+                .ok_or_else(|| {
+                    InferError::Config(format!(
+                        "DFlash tap {tap} needs the following layer in a {layers}-layer target"
+                    ))
+                })
         })
         .collect()
 }
@@ -243,7 +247,12 @@ impl Qwen4ExpReference {
             o_proj: self.ckpt.affine(&format!("{a}o_proj"))?,
             q_norm: self.ckpt.floats(&format!("{a}q_norm.weight"))?,
             k_norm: self.ckpt.floats(&format!("{a}k_norm.weight"))?,
-            index_qk: self.ckpt.affine(&format!("{a}indexer.index_qk_proj"))?,
+            index_qk: tensor(
+                (c.indexer_heads + 1) * c.indexer_head_dim,
+                c.hidden,
+                self.ckpt
+                    .floats(&format!("{a}indexer.index_qk_proj.weight"))?,
+            )?,
             index_q_norm: self
                 .ckpt
                 .floats(&format!("{a}indexer.q_layernorm.weight"))?,

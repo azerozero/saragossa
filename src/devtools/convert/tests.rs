@@ -463,6 +463,39 @@ fn converts_synthetic_checkpoint_end_to_end() {
 }
 
 #[test]
+fn flash_next_requires_json_and_preserves_legacy_identity() -> Result<(), Box<dyn std::error::Error>>
+{
+    let src = tempfile::tempdir()?;
+    let dst = tempfile::tempdir()?;
+    write_source(src.path(), |_| {});
+    std::fs::remove_file(src.path().join("tokenizer.json"))?;
+    std::fs::write(src.path().join("tiktoken.model"), "YQ== 0\n")?;
+    let opts = options(src.path(), dst.path());
+    assert!(plan_error(src.path()).contains("tokenizer.json"));
+    let error = convert_qwen4exp(&opts).expect_err("Flash-Next requires tokenizer.json");
+    assert!(error.to_string().contains("tokenizer.json"));
+    assert!(!dst.path().join(super::JOURNAL).exists());
+    std::fs::write(src.path().join("tokenizer.json"), "{}")?;
+    std::fs::remove_file(src.path().join("tokenizer_config.json"))?;
+    assert!(plan_error(src.path()).contains("tokenizer_config.json"));
+    std::fs::write(src.path().join("tokenizer_config.json"), "{}")?;
+    convert_qwen4exp(&opts)?;
+    let manifest = super::read_json(&dst.path().join("convert_manifest.json"))?;
+    assert_eq!(
+        manifest["source"]["tokenizer_sha256"],
+        super::sha256_bytes(b"{}")
+    );
+    assert!(manifest["identity"].get("tokenizer").is_none());
+    assert_eq!(
+        super::read_json(&dst.path().join(super::JOURNAL))?["identity"],
+        manifest["identity"]
+    );
+    assert!(!dst.path().join("tiktoken.model").exists());
+    assert!(convert_qwen4exp(&opts)?.units_written.is_empty());
+    Ok(())
+}
+
+#[test]
 fn resume_after_partial_run_is_byte_identical() {
     let src = tempfile::tempdir().expect("invariant: temporary directory");
     write_source(src.path(), |_| {});

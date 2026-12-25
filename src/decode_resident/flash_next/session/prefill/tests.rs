@@ -1,4 +1,113 @@
 use super::*;
+use std::process::Command;
+
+// Each child gets fresh profile and flag OnceLocks. No model or device is opened.
+fn flag_child(test: &str) -> Command {
+    let (_, module) = module_path!()
+        .split_once("::")
+        .expect("invariant: nested test module");
+    let exe = std::env::current_exe().expect("invariant: current test executable");
+    let mut command = Command::new(exe);
+    let path = format!("{module}::{test}");
+    command.args(["--exact", &path, "--test-threads=1"]);
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with("SARAGOSSA_") || n.starts_with("RETI_"))
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+fn check_child(command: &mut Command, key: &str, mode: &str) {
+    let output = command
+        .env(key, mode)
+        .output()
+        .expect("invariant: child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{mode}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn qwen4_default_kernels_and_controls() {
+    use crate::runtime_flags::{self as flags, metal_flags};
+    const CHILD: &str = "SARAGOSSA_TEST_QWEN4_DEFAULTS_CHILD";
+    const SWITCHES: [&str; 6] = [
+        "SARAGOSSA_QWEN4_QSA_ONEPASS",
+        "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
+        "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
+        "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
+        "SARAGOSSA_RUST_MOE_SHARED_U8",
+        "SARAGOSSA_QWEN4_HC_BOUNDARY",
+    ];
+    if let Ok(mode) = std::env::var(CHILD) {
+        let preset = (mode == "exact").then_some("exact");
+        let resolved = flags::Resolved::resolve(preset, &[]).expect("invariant: valid preset");
+        assert!(resolved.install());
+        let fast = !matches!(mode.as_str(), "E" | "exact");
+        assert_eq!(flags::qwen4_prefill_fast(), fast);
+        assert_eq!(prefill_rows(), if fast { 2048 } else { 1024 });
+        assert_eq!(prefill_coop_enabled(fast), fast);
+        assert_eq!(flags::qwen4_moe_seg_variant(), flags::MoeSegVariant::Bm32);
+        assert!(!flags::qwen4_hc_decode_fusion());
+        assert!(metal_flags::fused_shared_gate_up_enabled());
+        let [scan, prework] = flags::qwen4_dn_requested();
+        assert!(!prework);
+        // Reading the global switch for another executor first must not pin
+        // the Flash-Next default. Only explicit F opts both executors in.
+        assert_eq!(metal_flags::moe_shared_u8_enabled(false), mode == "F");
+        let actual = [
+            flags::qwen4_qsa_onepass_enabled(),
+            scan,
+            flags::qwen4_prefill_moe_seg(),
+            flags::qwen4_qsa_indexed_ar(),
+            metal_flags::moe_shared_u8_enabled(true),
+            flags::qwen4_hc_boundary(),
+        ];
+        let all_off = matches!(mode.as_str(), "A" | "E" | "exact");
+        assert_eq!(actual, SWITCHES.map(|name| !all_off && mode != name));
+        // Only implicit defaults may fall back on a kernel build failure.
+        let overrides = [
+            flags::qwen4_qsa_onepass_override(),
+            flags::qwen4_dn_pipelined_override(),
+            flags::qwen4_hc_boundary_override(),
+        ];
+        match mode.as_str() {
+            "default" => assert_eq!(overrides, [None; 3]),
+            "F" => assert_eq!(overrides, [Some(true); 3]),
+            "A" | "E" | "exact" => assert_eq!(overrides, [Some(false); 3]),
+            _ => {}
+        }
+        return;
+    }
+    let arms = ["default", "F", "A", "E", "exact"];
+    for mode in arms.into_iter().chain(SWITCHES) {
+        let mut command = flag_child("qwen4_default_kernels_and_controls");
+        if matches!(mode, "F" | "A" | "E") {
+            for name in SWITCHES {
+                command.env(name, if mode == "F" { "1" } else { "0" });
+            }
+            let (fast, rows) = match mode {
+                "E" => ("0", "1024"),
+                _ => ("1", "2048"),
+            };
+            command.env("SARAGOSSA_QWEN4_PREFILL_FAST", fast);
+            command.env("SARAGOSSA_QWEN4_PREFILL_ROWS", rows);
+            if mode == "F" {
+                command.env("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT", "bm32");
+            }
+        } else if SWITCHES.contains(&mode) {
+            command.env(mode, "0");
+        }
+        check_child(&mut command, CHILD, mode);
+    }
+}
 
 #[test]
 fn coop_overrides_win_over_fast() {
@@ -29,43 +138,14 @@ fn coop_overrides_win_over_fast() {
         }
         return;
     }
-    // Each child gets fresh profile and flag OnceLocks; no model or device is opened.
     for mode in ["unset", "preset", "set", "env"] {
-        let mut command = std::process::Command::new(
-            std::env::current_exe().expect("invariant: current test executable"),
-        );
-        command.args([
-            "--exact",
-            concat!(
-                "decode_resident::flash_next::session::prefill::tests::",
-                "coop_overrides_win_over_fast"
-            ),
-            "--test-threads=1",
-        ]);
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_str()
-                .is_some_and(|n| n.starts_with("SARAGOSSA_") || n.starts_with("RETI_"))
-            {
-                command.env_remove(name);
-            }
-        }
+        let mut command = flag_child("coop_overrides_win_over_fast");
         if mode == "env" {
             command.env("SARAGOSSA_QWEN4_PREFILL_COOP", "0");
         } else if mode == "set" {
             command.env("SARAGOSSA_QWEN4_PREFILL_COOP", "1");
         }
-        let output = command
-            .env(CHILD, mode)
-            .output()
-            .expect("invariant: child test");
-        assert!(
-            output.status.success(),
-            "{mode}: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        check_child(&mut command, CHILD, mode);
     }
 }
 
@@ -88,6 +168,137 @@ fn default_prefill_rows_reach_the_exact_na() {
     const {
         assert!(DEFAULT_PREFILL_ROWS >= crate::metal_backend::NA_EXACT_MIN_BATCH);
     }
+}
+
+/// Compare each chunk layout with itself because changing the row count can
+/// switch GEMM kernels. Only the single-chunk oracle never reuses a full
+/// chunk's storage for a shorter tail.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR"]
+fn qwen4_prefill_scratch_reuse_matches_cold_rows_bitwise() -> Result<()> {
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or_else(|| InferError::Config("SARAGOSSA_QWEN4EXP_DIR is required".into()))?;
+    for fast in [false, true] {
+        crate::runtime_flags::with_qwen4_prefill_fast(fast, || -> Result<()> {
+            let open = || {
+                let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
+                ckpt.config.mtp_layers = 0;
+                FlashNextSession::open(ckpt, 40, Some(crate::memory_guard::process_memory_guard()))
+            };
+            let prompt: Vec<_> = (1..=35).collect();
+            let run = |session: &mut FlashNextSession, rows| -> Result<_> {
+                session.reset()?;
+                session.prefill_with_rows(&prompt, rows)?;
+                assert_eq!(session.guarded_chunk_rows, rows);
+                let state = session.state_digest()?;
+                let step = session.step(36, true, true)?;
+                let logits: Vec<_> = step
+                    .logits
+                    .expect("invariant: requested logits")
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect();
+                Ok((
+                    state,
+                    step.routing.expect("invariant: requested routes"),
+                    logits,
+                ))
+            };
+            // Drop the cold session before loading another copy of the weights.
+            let single = run(&mut open()?, prompt.len())?;
+            let mut session = open()?;
+            let ragged = run(&mut session, 32)?;
+            let initial = session.prefill_scratch.allocations();
+            assert!(initial > 0);
+            session.reset()?;
+            session.prefill_with_rows(&[37; 40], 40)?;
+            assert_eq!(session.guarded_chunk_rows, 40);
+            let grown = session.prefill_scratch.allocations();
+            assert!(grown > initial);
+            let cached = session
+                .prefill_buffers
+                .as_ref()
+                .expect("invariant: completed prefill");
+            assert_eq!(cached.allocated_bytes(), session.prefill_buffer_bytes(40));
+            assert_eq!(cached.ple_bytes[0].len(), if fast { 0 } else { 40 });
+            let retained = cached.h[0].clone();
+            let warm_bytes = session.row_prefill_bytes(32, prompt.len())?;
+            let cached = session.prefill_buffers.take();
+            assert_eq!(
+                session.row_prefill_bytes(32, prompt.len())?,
+                warm_bytes + session.prefill_buffer_bytes(32),
+            );
+            session.prefill_buffers = cached;
+            for (rows, cold) in [(32, ragged), (prompt.len(), single)] {
+                let warm = run(&mut session, rows)?;
+                assert_eq!(session.prefill_scratch.allocations(), grown);
+                let buffers = session
+                    .prefill_buffers
+                    .as_ref()
+                    .expect("invariant: warm prefill");
+                assert_eq!(
+                    crate::metal_backend::allocation_identity(&buffers.h[0]),
+                    crate::metal_backend::allocation_identity(&retained),
+                );
+                assert!(
+                    cold.0 == warm.0,
+                    "prefill state differs, fast={fast}, rows={rows}"
+                );
+                assert_eq!(
+                    cold.1, warm.1,
+                    "next-token routes differ, fast={fast}, rows={rows}"
+                );
+                assert!(
+                    cold.2 == warm.2,
+                    "next-token logits differ, fast={fast}, rows={rows}"
+                );
+            }
+            drop(retained);
+            assert_eq!(session.prefix_bytes(), 0);
+            assert!(session.has_evictable_cache());
+            let bytes = session.prefill_buffer_bytes(40) as usize;
+            assert_eq!(session.evict_prefix(), Some(bytes));
+            assert!(!session.has_evictable_cache());
+            // Catch a fallback to exact keys in either encoder even when the
+            // other one still grows and reuses the session pool.
+            let storage = crate::runtime_flags::metal_flags::scratch_resource_options();
+            let c = &session.ckpt.config;
+            for (role, width) in [
+                ("linear_attn_rows_gated", session.linear_dims.value_dim),
+                ("moe_shared_rows_indices", c.top_k),
+                ("moe_shared_rows_down", c.top_k * c.hidden),
+            ] {
+                assert_eq!(
+                    session.prefill_scratch.capacity_bytes(role, storage),
+                    (40 * width * 4) as u64,
+                    "{role}, fast={fast}"
+                );
+            }
+            // A single fallback layer needs the gather buffers for the session.
+            let uses_gather = !prefill_coop_enabled(fast)
+                || session
+                    .weights
+                    .layers
+                    .iter()
+                    .any(|layer| !session.executor.shared_rows_coop_ready(&layer.moe));
+            for role in [
+                "moe_shared_rows_gate",
+                "moe_shared_rows_up",
+                "moe_shared_rows_hidden",
+            ] {
+                assert_eq!(
+                    session.prefill_scratch.capacity_bytes(role, storage) > 0,
+                    uses_gather,
+                    "{role}, fast={fast}"
+                );
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// Exercises checkpoint-backed staging and the production chunk/replay loop.
@@ -170,6 +381,8 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
             for (chunk, chunk_tokens) in prefix.chunks(ROWS).enumerate() {
                 let slot = chunk % 2;
                 let mut contexts = Vec::new();
+                #[cfg(feature = "devtools")]
+                let _trace = crate::runtime_flags::pairwise::Guard::set(Default::default(), true)?;
                 // This selects stage_rows_batch, including its E4M3/affine branch.
                 session.stage_chunk(
                     &buffers,
@@ -178,6 +391,12 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
                     &mut staged_context,
                     Some(&mut contexts),
                 )?;
+                #[cfg(feature = "devtools")]
+                {
+                    let bytes =
+                        chunk_tokens.len() as u64 * (input_bytes + (c.hc_width() * 4) as u64);
+                    assert_eq!(crate::runtime_flags::pairwise::io(), [0, 0, 2, bytes]);
+                }
                 assert_eq!(contexts.len(), chunk_tokens.len());
                 let mut expected_words = Vec::new();
                 for (row, &token) in chunk_tokens.iter().enumerate() {
@@ -259,6 +478,7 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
             .prefill_with_rows(&tokens, ROWS)
             .expect_err("the one-token tail must use replay");
         assert!(error.to_string().contains("n-gram read failure (injected)"));
+        assert!(session.prefill_buffers.is_none());
         assert!(!session.fail_next_ngram_read);
         assert_eq!(session.position, warmup.len() + prefix.len());
         assert_eq!(session.ple_state.step, session.position);

@@ -212,9 +212,12 @@ fn cache_disk_space(path: &Path) -> io::Result<u64> {
     }
 }
 
-pub(super) fn runtime_checks(settings: &DiagnosticSettings, macos: Option<&str>) -> Vec<Check> {
+pub(super) fn runtime_checks(
+    settings: &saragossa::Result<DiagnosticSettings>,
+    macos: Option<&str>,
+) -> Vec<Check> {
     let mut checks = Vec::new();
-    if let Some(metal) = settings.metal {
+    if let Some(metal) = super::metal_settings(settings) {
         let na_os = macos
             .and_then(|version| version.split('.').next()?.parse::<u64>().ok())
             .is_some_and(|major| major >= 26);
@@ -270,15 +273,18 @@ pub(super) fn runtime_checks(settings: &DiagnosticSettings, macos: Option<&str>)
             "Device and kernel support not tested; no shaders compiled.",
         ));
     }
-    checks.push(Check::new(
-        Status::Pass,
-        "prefix-cache",
-        format!(
-            "enabled={}, cap={} (runtime setting)",
-            flag_text(settings.prefix_cache),
-            settings.prefix_cache_capacity
+    checks.push(match settings {
+        Ok(settings) => Check::new(
+            Status::Pass,
+            "prefix-cache",
+            format!(
+                "enabled={}, cap={} (runtime setting)",
+                flag_text(settings.prefix_cache),
+                settings.prefix_cache_capacity
+            ),
         ),
-    ));
+        Err(error) => Check::new(Status::Fail, "prefix-cache", error.to_string()),
+    });
     checks.push(Check::new(
         Status::Warn,
         "ANE",

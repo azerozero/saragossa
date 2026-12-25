@@ -46,6 +46,7 @@ use super::warmup;
 use crate::RuntimeKind;
 
 mod qwen4;
+mod shared_prefix;
 
 /// Inference response ready to serialize as OpenAI.
 #[derive(Debug)]
@@ -446,13 +447,7 @@ impl ServeState {
     /// next request.
     pub(super) fn invalidate_models(&mut self) {
         for slot in &mut self.models {
-            slot.status.set_loaded(false);
-            slot.loaded = None;
-            #[cfg(gpu_metal)]
-            {
-                slot.olala = None;
-                slot.qwen4 = None;
-            }
+            slot.unload();
         }
         #[cfg(any(
             feature = "stt",
@@ -485,6 +480,22 @@ impl ServeState {
             .begin(1)
     }
 
+    // Eviction needs the whole pool back, including the just-used model's caches.
+    fn finish_generation(
+        &mut self,
+        index: usize,
+        result: ServeResult<ServedCompletion>,
+    ) -> ServeResult<ServedCompletion> {
+        self.publish_cache(index);
+        if let Err(error) = self.enforce_memory_budget(0, Some(index)) {
+            if result.is_ok() {
+                return Err(error);
+            }
+            serve_log!("saragossa serve memory guard after failed generation: {error}");
+        }
+        result
+    }
+
     /// Runs an OpenAI chat completion.
     pub(super) fn complete(
         &mut self,
@@ -495,10 +506,11 @@ impl ServeState {
         let max_tokens = request.validate(max_tokens_cap)?;
         let _active = self.begin_request(&request.model);
         if self.validate_qwen4(&request)? {
-            return self.complete_qwen4(&request, max_tokens, &mut |_| Ok(()));
+            return self.complete_qwen4(&request, max_tokens, session_key, &mut |_| Ok(()));
         }
         if let Some(index) = self.olala_index(&request.model)? {
-            return self.complete_olala(index, &request, max_tokens, &mut |_| Ok(()));
+            let result = self.complete_olala(index, &request, max_tokens, &mut |_| Ok(()));
+            return self.finish_generation(index, result);
         }
         let index = self
             .models
@@ -515,10 +527,7 @@ impl ServeState {
             .as_mut()
             .ok_or_else(|| ServeError::args(format!("model {model_id} missing after loading")))?
             .complete(request, max_tokens, session_key, &memory_guard);
-        self.publish_cache(index);
-        let completion = completion?;
-        self.enforce_memory_budget(0, Some(index))?;
-        Ok(completion)
+        self.finish_generation(index, completion)
     }
 
     /// Runs a chat completion, sending the deltas through `on_event`.
@@ -532,10 +541,11 @@ impl ServeState {
         let max_tokens = request.validate(max_tokens_cap)?;
         let _active = self.begin_request(&request.model);
         if self.validate_qwen4(&request)? {
-            return self.complete_qwen4(&request, max_tokens, &mut on_event);
+            return self.complete_qwen4(&request, max_tokens, session_key, &mut on_event);
         }
         if let Some(index) = self.olala_index(&request.model)? {
-            return self.complete_olala(index, &request, max_tokens, &mut on_event);
+            let result = self.complete_olala(index, &request, max_tokens, &mut on_event);
+            return self.finish_generation(index, result);
         }
         let index = self
             .models
@@ -558,10 +568,7 @@ impl ServeState {
                 &memory_guard,
                 &mut on_event,
             );
-        self.publish_cache(index);
-        let completion = completion?;
-        self.enforce_memory_budget(0, Some(index))?;
-        Ok(completion)
+        self.finish_generation(index, completion)
     }
 
     /// Can the model `model` serve a dense multi-stream batch? Loads it if
@@ -799,7 +806,7 @@ impl ServeState {
             .iter()
             .map(|tool| tool.json.clone())
             .collect();
-        let effort = (request.enable_thinking()? == Some(false)).then_some("none");
+        let effort = request.olala_reasoning_effort()?;
         let options = GenerationOptions {
             stop_token_ids: Vec::new(),
             stop_sequences: Vec::new(),
@@ -846,10 +853,14 @@ impl ServeState {
                     false
                 }
             }
-        })?;
+        });
         if let Some(error) = failure {
+            if let Err(second) = &out {
+                serve_log!("saragossa serve Olala generation also failed after the client failure: {second}");
+            }
             return Err(error);
         }
+        let out = out?;
         if !start_sent {
             on_event(CompletionStreamEvent::Start(&start(&model)))?;
         }
@@ -917,7 +928,7 @@ impl ServeState {
             let slot = &self.models[index];
             load_shared_llm(&slot.id, &slot.path, slot.backend, &weights.memory_guard)
         })?;
-        self.models[index].attach(llm);
+        self.models[index].attach(llm)?;
         serve_log!(
             "saragossa serve loaded model={} in_ms={}",
             self.models[index].id,
@@ -937,13 +948,7 @@ impl ServeState {
         let before = process_footprint_bytes();
         let mut any = self.loaded_count() > 0;
         for slot in &mut self.models {
-            slot.status.set_loaded(false);
-            slot.loaded = None;
-            #[cfg(gpu_metal)]
-            {
-                slot.olala = None;
-                slot.qwen4 = None;
-            }
+            slot.unload();
         }
         #[cfg(any(
             feature = "stt",
@@ -970,7 +975,7 @@ impl ServeState {
         }
         // The purgeables (decoder prefix caches, including the TTS talker) also
         // serve the audio lanes: the idle purge stops as soon as a lane is working.
-        // ponytail: a lane job starting during a `purge_one` sees at most one
+        // NOTE: a lane job starting during a `purge_one` sees at most one
         // purged entry (under the cache lock).
         while self.lanes_idle()
             && process_purge_registry()
@@ -1018,6 +1023,10 @@ impl ServeState {
         // Avoid walking retained prompt state when no admin listener exists.
         if self.args.admin || self.args.admin_socket.is_some() {
             let slot = &mut self.models[index];
+            #[cfg(gpu_metal)]
+            if let Some(qwen4::Session::Metal(loaded)) = &slot.qwen4 {
+                slot.status.set_kv(loaded.kv_bytes());
+            }
             if let Some(loaded) = &slot.loaded {
                 let bytes = (loaded.prefix_cache_bytes() as u64)
                     .saturating_add(loaded.llm.decoder.cached_prefix_bytes());
@@ -1038,8 +1047,11 @@ impl ServeState {
             .models
             .iter()
             .enumerate()
-            .filter(|(_, model)| model.loaded.is_some())
             .filter(|(_, model)| {
+                #[cfg(gpu_metal)]
+                if let Some(qwen4::Session::Metal(loaded)) = &model.qwen4 {
+                    return loaded.has_evictable_cache();
+                }
                 model
                     .loaded
                     .as_ref()
@@ -1047,8 +1059,7 @@ impl ServeState {
             })
             .min_by_key(|(_, model)| model.last_used)
             .map(|(index, _)| index)?;
-        let loaded = self.models[index].loaded.as_mut()?;
-        let bytes = loaded.evict_prefix_block()?;
+        let bytes = self.models[index].evict_prefix_block()?;
         self.publish_cache(index);
         serve_log!(
             "saragossa serve evicted prefix block model={} bytes={}",
@@ -1070,13 +1081,7 @@ impl ServeState {
             .min_by_key(|(_, model)| model.last_used)
             .map(|(index, _)| index)?;
         let id = self.models[index].id.clone();
-        self.models[index].status.set_loaded(false);
-        self.models[index].loaded = None;
-        #[cfg(gpu_metal)]
-        {
-            self.models[index].olala = None;
-            self.models[index].qwen4 = None;
-        }
+        self.models[index].unload();
         serve_log!("saragossa serve evicted model={id} reason=lru-memory");
         Some(id)
     }
@@ -1130,8 +1135,8 @@ struct ModelSlot {
     #[cfg(gpu_metal)]
     olala: Option<Box<saragossa::olala_chat::OlalaChat>>,
     /// Flash-Next weights and mutable session belong only to this engine.
-    #[cfg(gpu_metal)]
-    qwen4: Option<Box<super::qwen4::LoadedQwen4>>,
+    #[cfg(any(gpu_metal, test))]
+    qwen4: Option<qwen4::Session>,
     is_qwen4: bool,
     /// Olala family, read once from `config.json` when the slot is created.
     is_olala: bool,
@@ -1140,6 +1145,27 @@ struct ModelSlot {
 }
 
 impl ModelSlot {
+    fn unload(&mut self) {
+        self.status.set_loaded(false);
+        self.loaded = None;
+        #[cfg(gpu_metal)]
+        {
+            self.olala = None;
+        }
+        #[cfg(any(gpu_metal, test))]
+        {
+            self.qwen4 = None;
+        }
+    }
+
+    fn evict_prefix_block(&mut self) -> Option<usize> {
+        #[cfg(gpu_metal)]
+        if let Some(qwen4::Session::Metal(loaded)) = &mut self.qwen4 {
+            return loaded.evict_prefix_block();
+        }
+        self.loaded.as_mut()?.evict_prefix_block()
+    }
+
     fn new(model: &ServeModelConfig, backend: RuntimeKind) -> Self {
         Self {
             id: model.id.clone(),
@@ -1149,7 +1175,7 @@ impl ModelSlot {
             loaded: None,
             #[cfg(gpu_metal)]
             olala: None,
-            #[cfg(gpu_metal)]
+            #[cfg(any(gpu_metal, test))]
             qwen4: None,
             is_qwen4: super::qwen4::is_model_dir(&model.path),
             is_olala: saragossa::olala_chat::is_olala_model_dir(&model.path),
@@ -1172,7 +1198,11 @@ impl ModelSlot {
     /// Weights present in memory: generic decoder or engine-owned session.
     fn is_occupied(&self) -> bool {
         #[cfg(gpu_metal)]
-        if self.olala.is_some() || self.qwen4.is_some() {
+        if self.olala.is_some() {
+            return true;
+        }
+        #[cfg(any(gpu_metal, test))]
+        if self.qwen4.is_some() {
             return true;
         }
         self.loaded.is_some()
@@ -1193,17 +1223,18 @@ impl ModelSlot {
     }
 
     /// Attaches loaded or shared weights to the slot; fresh caches.
-    fn attach(&mut self, llm: Arc<SharedLlm>) {
+    fn attach(&mut self, llm: Arc<SharedLlm>) -> ServeResult<()> {
         self.loaded = Some(LoadedModel {
             id: self.id.clone(),
             metrics: Arc::clone(&self.status.metrics),
             llm,
             json_token_catalog: OnceLock::new(),
             schema_token_catalog: OnceLock::new(),
-            prefix_cache: BlockAwarePrefixCache::from_runtime_flags(),
+            prefix_cache: BlockAwarePrefixCache::from_runtime_flags()?,
         });
         let weights = self.estimated_model_bytes();
         self.status.publish(weights, 0);
+        Ok(())
     }
 }
 
@@ -1396,8 +1427,9 @@ impl LoadedModel {
         session_key: Option<&str>,
         memory_guard: &MemoryGuard,
     ) -> ServeResult<ServedCompletion> {
-        let _disk_session = saragossa::decoder::PrefixDiskSession::enter(session_key);
         let prepared = self.prepare(&request, max_tokens)?;
+        let use_mtp = self.routes_mtp(&request, &prepared);
+        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key, use_mtp)?;
         let PreparedRequest {
             tokens: prompt_tokens_ids,
             options,
@@ -1412,7 +1444,6 @@ impl LoadedModel {
                 .decoder
                 .cold_prefill_kv_bytes(prompt_tokens_ids.len()),
         );
-        let use_mtp = self.routes_mtp(&request, &prepared);
         let mut logprobs = None;
         let (output, reused_prefix_tokens, prefix_cache, speculative) = if use_mtp {
             // NOTE: v1 MTP does its own prefill through the decoder's prefix cache
@@ -1521,8 +1552,9 @@ impl LoadedModel {
         memory_guard: &MemoryGuard,
         on_event: &mut impl FnMut(CompletionStreamEvent<'_>) -> ServeResult<()>,
     ) -> ServeResult<ServedCompletion> {
-        let _disk_session = saragossa::decoder::PrefixDiskSession::enter(session_key);
         let prepared = self.prepare(&request, max_tokens)?;
+        let use_mtp = self.routes_mtp(&request, &prepared);
+        let _disk_session = self.disk_session(&request, &prepared.tokens, session_key, use_mtp)?;
         let PreparedRequest {
             tokens: prompt_tokens_ids,
             options,
@@ -1538,7 +1570,6 @@ impl LoadedModel {
                 .decoder
                 .cold_prefill_kv_bytes(prompt_tokens_ids.len()),
         );
-        let use_mtp = self.routes_mtp(&request, &prepared);
         let (prompt_state, mut reused_prefix_tokens, prefill) = if use_mtp {
             (None, 0, Duration::ZERO)
         } else {
@@ -1668,6 +1699,9 @@ impl LoadedModel {
                     },
                 )?
         };
+        if let Some(error) = stream_error {
+            return Err(error);
+        }
         if !stream_started {
             let start = StreamingCompletionStart {
                 model: self.id.clone(),
@@ -1676,9 +1710,6 @@ impl LoadedModel {
                 prefill: output.timings.prefill,
             };
             on_event(CompletionStreamEvent::Start(&start))?;
-        }
-        if let Some(error) = stream_error {
-            return Err(error);
         }
         if let Err(error) = ensure_guided_finished(token_constraint.as_deref()) {
             if let Some(message) = error.incomplete_json_message() {
@@ -2025,7 +2056,7 @@ impl LoadedModel {
     /// threshold, so the bound then overestimates), recurrent state of the
     /// linear-attention layers and a fixed margin for the per-stream scratch.
     ///
-    /// ponytail: analytic estimate, not a measurement of the arena; replace it
+    /// NOTE: analytic estimate, not a measurement of the arena; replace it
     /// with the real arena size if the guard turns out wrong.
     fn stream_bytes_upper(&self, prompt_tokens: usize, max_tokens: usize) -> u64 {
         const F32: u64 = 4;
@@ -2121,7 +2152,7 @@ impl LoadedModel {
         let root = BlockHash::for_session(session_key);
         let hit = self
             .prefix_cache
-            .match_prefix(root, tokens)
+            .match_prefix(root, &tokens[..full_block_tokens])
             .filter(|hit| cheap_extend || hit.tokens.saturating_mul(2) >= full_block_tokens);
         let minimum = hit
             .as_ref()
@@ -2131,6 +2162,16 @@ impl LoadedModel {
             } else {
                 full_block_tokens.div_ceil(2).saturating_sub(1)
             });
+        let shared = self.llm.decoder.shared_prefill_split(tokens)?;
+        if shared.is_some() {
+            // Only a usable block discounts rows here. Each extension below
+            // also checks any prefix copy before allocating Metal K/V buffers.
+            let resident = hit.as_ref().map_or(0, |hit| hit.tokens);
+            self.llm
+                .decoder
+                .ensure_prefill_kv_fits(tokens.len(), resident)?;
+        }
+        let split = shared_prefix::block_split(shared, minimum, full_block_tokens);
         let persistent = self.llm.decoder.load_persistent_prefix(
             &tokens[..full_block_tokens],
             block_tokens,
@@ -2144,9 +2185,6 @@ impl LoadedModel {
         // NOTE: a single boundary is remembered per prompt, the last complete one.
         // A snapshot per block shared the KV Arc with the live state: each extension
         // copied the whole prefix, i.e. O(n^2) retained (~65 GiB at 16k).
-        // ponytail: a common prefix shorter than the served prompt (shared system
-        // prompt) is only reused if it was served alone; add a declared boundary
-        // (end of the system message) if that case matters.
         let mut state = if let Some(state) = persistent {
             self.extend_persistent_prefix(root, &tokens[..full_block_tokens], state, memory_guard)?
         } else if let Some(hit) = hit {
@@ -2159,9 +2197,21 @@ impl LoadedModel {
             self.llm
                 .decoder
                 .restore_prompt_state_metal(&mut state, metal)?;
+            // A shorter session block can seed a still-unpublished shared
+            // boundary. Freeze it before private rows enter the live state.
+            let mut covered = hit.tokens;
+            if let Some(boundary) = split.filter(|&end| end < full_block_tokens) {
+                self.llm
+                    .decoder
+                    .extend_prompt_state(&mut state, &tokens[covered..boundary])?;
+                self.llm
+                    .decoder
+                    .persist_prompt(&tokens[..boundary], &state)?;
+                covered = boundary;
+            }
             self.llm
                 .decoder
-                .extend_prompt_state(&mut state, &tokens[hit.tokens..full_block_tokens])?;
+                .extend_prompt_state(&mut state, &tokens[covered..full_block_tokens])?;
             // Extension that copied the whole K/V into a fresh buffer: the session's
             // blocks holding the old buffer would retain a second full copy of the
             // conversation on every turn. Removed before the memory guard, so that
@@ -2172,9 +2222,22 @@ impl LoadedModel {
             }
             state
         } else if full_block_tokens > 0 {
-            self.llm
-                .decoder
-                .prefill_prompt_state_uncached(&tokens[..full_block_tokens])?
+            let blocks = &tokens[..full_block_tokens];
+            let decoder = &self.llm.decoder;
+            if saragossa::decoder::persistent_prefix_enabled() {
+                // NOTE: a busy index can become readable after the miss above.
+                // A second probe here would reuse rows without counting them.
+                let boundary = split.unwrap_or(full_block_tokens);
+                let mut state = decoder.prefill_prompt_state_cold(&blocks[..boundary])?;
+                if boundary < full_block_tokens {
+                    decoder.persist_prompt(&blocks[..boundary], &state)?;
+                    decoder.extend_prompt_state(&mut state, &blocks[boundary..])?;
+                }
+                state
+            } else {
+                // Standalone diagnostic snapshots still use the uncached hooks.
+                decoder.prefill_prompt_state_uncached(blocks)?
+            }
         } else {
             let state = self.llm.decoder.prefill_prompt_state_uncached(tokens)?;
             return Ok((state, 0, started.elapsed()));
@@ -2474,53 +2537,29 @@ fn prefix_blocks_usable(flint: bool, resident_extend: bool) -> bool {
     serve_prefix_cache_enabled() && (!flint || resident_extend)
 }
 
-fn strip_empty_think(text: String) -> String {
-    text.strip_prefix(saragossa::QWEN_EMPTY_THINK_BLOCK)
-        .map_or(text.clone(), ToString::to_string)
-}
-
 /// Common visible-text and finish-reason policy for every text generator.
 pub(super) fn completion_text(
-    decoded: String,
+    mut decoded: String,
     stop_texts: &[String],
     generated_tokens: usize,
     max_tokens: usize,
     completed_json_object: bool,
 ) -> (String, &'static str, Option<String>) {
-    let decoded = strip_empty_think(decoded);
-    let matched_stop = matched_text_stop(&decoded, stop_texts);
+    if decoded.starts_with(saragossa::QWEN_EMPTY_THINK_BLOCK) {
+        decoded.drain(..saragossa::QWEN_EMPTY_THINK_BLOCK.len());
+    }
+    let matched_stop =
+        super::streaming::first_text_stop(&decoded, stop_texts).map(|(index, stop)| {
+            decoded.truncate(index);
+            stop.to_owned()
+        });
     let finish_reason =
         if generated_tokens >= max_tokens && matched_stop.is_none() && !completed_json_object {
             "length"
         } else {
             "stop"
         };
-    (
-        strip_text_stops(decoded, stop_texts),
-        finish_reason,
-        matched_stop,
-    )
-}
-
-fn strip_text_stops(text: String, stop_texts: &[String]) -> String {
-    let Some(index) = stop_texts
-        .iter()
-        .filter(|stop| !stop.is_empty())
-        .filter_map(|stop| text.find(stop))
-        .min()
-    else {
-        return text;
-    };
-    text[..index].to_string()
-}
-
-fn matched_text_stop(text: &str, stop_texts: &[String]) -> Option<String> {
-    stop_texts
-        .iter()
-        .filter(|stop| !stop.is_empty())
-        .filter_map(|stop| text.find(stop).map(|index| (index, stop)))
-        .min_by_key(|(index, _)| *index)
-        .map(|(_, stop)| stop.clone())
+    (decoded, finish_reason, matched_stop)
 }
 
 fn tokens_to_usize(ids: &[u32]) -> ServeResult<Vec<usize>> {
@@ -2937,10 +2976,30 @@ mod tests {
     }
 
     #[test]
+    fn completion_truncates_in_place_and_breaks_stop_ties_in_request_order() {
+        for (first, second) in [("é🌍", "é"), ("é", "é🌍")] {
+            let mut decoded = String::with_capacity(128);
+            decoded.push_str("Bonjouré🌍 suite");
+            let allocation = decoded.as_ptr();
+            let capacity = decoded.capacity();
+            let stops = [String::new(), "suite".into(), first.into(), second.into()];
+            let (content, reason, matched) = completion_text(decoded, &stops, 8, 8, false);
+            assert_eq!(content, "Bonjour");
+            assert_eq!(reason, "stop");
+            assert_eq!(matched.as_deref(), Some(first));
+            assert_eq!(content.capacity(), capacity);
+            assert_eq!(content.as_ptr(), allocation);
+        }
+    }
+
+    #[test]
     fn stop_texts_strip_first_match() {
-        let text = strip_text_stops(
+        let (text, _, _) = completion_text(
             "abc STOP def END".to_string(),
             &["END".into(), "STOP".into()],
+            1,
+            2,
+            false,
         );
 
         assert_eq!(text, "abc ");
@@ -2965,6 +3024,87 @@ mod tests {
             fitting_streams(&MemoryGuard::disabled(), &rest, |bytes| *bytes),
             4
         );
+    }
+
+    #[test]
+    fn generation_checks_memory_after_success_error_and_disconnect() -> crate::CliResult<()> {
+        use crate::serve::http::test_chat;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let args =
+            ServeArgs::parse(["--model", "tiny=./tiny", "--backend", "cpu"].map(String::from))?;
+        let mut state = ServeState::new(&args);
+        let mut loaded =
+            super::json_tests::tiny_loaded_model_with_vocab(r#"{"{":0,"}":1,"<eos>":2}"#, "{");
+        // No prefix snapshot for this short prompt. Only the final check probes memory.
+        loaded.prefix_cache = BlockAwarePrefixCache::new(1024, 0);
+        state.models[0].loaded = Some(loaded);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&probes);
+        state.memory_guard = MemoryGuard::from_limits(
+            true,
+            saragossa::memory_guard::MemoryLimits {
+                static_cap: Some(1),
+                host_memory: None,
+                headroom_bytes: 0,
+                metal_cap: None,
+            },
+            Arc::new(move || {
+                count.fetch_add(1, Relaxed);
+                Some(2)
+            }),
+        );
+        let request = |stream, guided| {
+            let mut body = serde_json::json!({
+                "model":"tiny", "messages":[{"role":"user","content":"JSON"}],
+                "temperature":0, "max_tokens":1, "stream":stream
+            });
+            if guided {
+                body["response_format"] = serde_json::json!({"type":"json_object"});
+            }
+            body
+        };
+        for stream in [false, true] {
+            for guided in [false, true] {
+                let wire = test_chat(&mut state, &request(stream, guided));
+                assert_eq!(wire.matches("HTTP/1.1").count(), 1, "{wire}");
+                assert_eq!(wire.matches("\"error\":").count(), 1, "{wire}");
+                assert_eq!(wire.contains("insufficient memory"), !guided, "{wire}");
+                assert_eq!(
+                    wire.contains("structured JSON output incomplete"),
+                    guided,
+                    "{wire}"
+                );
+                if stream {
+                    assert!(wire.contains("text/event-stream") && !wire.contains("[DONE]"));
+                } else {
+                    let status = if guided { 400 } else { 503 };
+                    assert!(wire.starts_with(&format!("HTTP/1.1 {status} ")), "{wire}");
+                }
+                // A purge elsewhere in the process may cause an extra probe.
+                assert!(probes.swap(0, Relaxed) > 0);
+            }
+        }
+        let mut writes = 0;
+        let chat = serde_json::from_value(request(true, false))?;
+        let result = state.complete_streaming(chat, None, |event| {
+            assert_eq!(probes.load(Relaxed), 0);
+            if matches!(event, CompletionStreamEvent::Delta(_)) {
+                writes += 1;
+                return Err(ServeError::io(
+                    "writing SSE",
+                    std::io::ErrorKind::BrokenPipe.into(),
+                ));
+            }
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(ServeError::Io { source, .. }) if source.kind() == std::io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(writes, 1);
+        assert!(probes.load(Relaxed) > 0);
+        assert_eq!(state.loaded_count(), 1);
+        Ok(())
     }
 
     #[test]
@@ -3208,7 +3348,13 @@ mod tests {
 
     #[test]
     fn matched_text_stop_returns_first_match() {
-        let matched = matched_text_stop("abc STOP def END", &["END".into(), "STOP".into()]);
+        let (_, _, matched) = completion_text(
+            "abc STOP def END".into(),
+            &["END".into(), "STOP".into()],
+            1,
+            2,
+            false,
+        );
 
         assert_eq!(matched.as_deref(), Some("STOP"));
     }

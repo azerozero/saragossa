@@ -23,6 +23,25 @@ STREAM_INCOMPLETE = "stream_incomplete"
 STREAM_ERROR = "stream_error"
 
 
+def port_free(port):
+    """True if the port can be bound without SO_REUSEADDR (TIME_WAIT included)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def wait_port_free(port, timeout_s=180):
+    deadline = time.monotonic() + timeout_s
+    while not port_free(port):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(2)
+    return True
+
+
 class _StreamError(Exception):
     pass
 

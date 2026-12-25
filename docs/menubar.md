@@ -88,7 +88,9 @@ grow beyond 1 MiB during a session.
 - **GPU 25%**, **GPU 50%**, **GPU 75%** and **GPU 100%** change the GPU
   duty cycle immediately on any same-user server with admin enabled.
   Live changes leave the Rayon CPU thread pool untouched. Automatic
-  yielding or power limits can lower the effective share.
+  yielding or power limits can lower the effective share. With
+  `--power guarded`, a thermal pause can still suspend work at any share.
+  Changing the share leaves that protection in place.
 - **Profile for Next Start** selects `exact`, `fast`, `low-mem` or
   `throughput` while stopped. **Start** launches the server. With a
   running child, **Profile (Restart)** applies the new preset immediately.
@@ -195,6 +197,7 @@ The server omits unobserved values. All series use the `saragossa_` prefix.
 Memory counts shared weights once per alias and adds each engine's caches.
 The generic decoder publishes retained prefix state plus a bf16 estimate
 for active prompts. Olala and Flash-Next use allocated KV dimensions.
+Flash-Next also counts retained prefix checkpoints.
 Estimates can differ from process footprint due to scratch buffers,
 cache sharing, quantization and memory pressure.
 

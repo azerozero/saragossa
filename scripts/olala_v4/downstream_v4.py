@@ -7,8 +7,10 @@ gates first. Only the graded answer and tool calls are retained.
 """
 
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 import http.client
+import math
 from pathlib import Path
 import random
 import socket
@@ -22,6 +24,17 @@ from common import (BOOT_SEED, DRAWS, LOSS, MODEL, arm_env, bootstrap, digest, e
                     manifest, parse, require, seal, sha, unseal, verify_model)
 
 KINDS = ("arithmetic", "extraction", "code", "tools")
+REASONING_EFFORT = "medium"
+MAX_TOKENS = 1024
+
+
+def wire_request(request):
+    """This pinned serve binary accepts medium only as the Olala template default."""
+    require(REASONING_EFFORT == "medium" and
+            request.get("chat_template_kwargs") == {"reasoning_effort": REASONING_EFFORT}
+            and request["max_tokens"] == MAX_TOKENS and request["temperature"] == 0
+            and request["seed"] == 0 and request["stream"] is False, "wrong generation protocol")
+    return {k: v for k, v in request.items() if k != "chat_template_kwargs"}
 
 
 def task(kind, rng):
@@ -41,19 +54,35 @@ def task(kind, rng):
         answer = str((2 * ((2 * a + b) % 97) + c) % 97)
     else:
         item, count = f"P{rng.getrandbits(24):06X}", rng.randint(1, 50)
-        text = f"Call reserve once for item {item}, quantity {count}. Return only the tool call."
+        # "Return only the tool call" made the model print the arguments as final text.
+        text = f"Call reserve once for item {item}, quantity {count}."
         properties = {"item": {"type": "string"}, "quantity": {"type": "integer"}}
         tools = [{"type": "function", "function": {
             "name": "reserve", "description": "Reserve warehouse stock.",
             "parameters": {"type": "object", "properties": properties,
                            "required": list(properties), "additionalProperties": False}}}]
         answer = {"name": "reserve", "arguments": {"item": item, "quantity": count}}
-    request = dict(model="olala", messages=[{"role": "user", "content": text}],
-                   temperature=0, max_tokens=128, stream=False,
-                   chat_template_kwargs={"enable_thinking": False})
+    # Closing analysis alone did not prevent explanations in visible output.
+    # Specify the answer form without giving the model a worked example.
+    messages = []
+    if not tools:
+        form = ("exactly eight uppercase hexadecimal characters" if kind == "extraction"
+                else "one decimal integer")
+        messages.append(dict(role="developer", content=(
+            f"Your final answer must be {form}. Omit labels, calculations, explanations "
+            "and formatting. End the turn immediately after the value.")))
+    messages.append(dict(role="user", content=text))
+    request = dict(model="olala", messages=messages, temperature=0, seed=0,
+                   max_tokens=MAX_TOKENS, stream=False,
+                   chat_template_kwargs={"reasoning_effort": REASONING_EFFORT})
     if tools:
         request["tools"] = tools
     return dict(kind=kind, request=request, answer=answer)
+
+
+def task_key(request):
+    """Keep earlier pilots excluded across changes to the generation envelope."""
+    return digest(encoded([m for m in request["messages"] if m["role"] == "user"]))
 
 
 def make_tasks(n, seed, excluded):
@@ -65,8 +94,8 @@ def make_tasks(n, seed, excluded):
         kind = KINDS[i % 4]
         for _ in range(1000):
             t = task(kind, rng)
-            key = digest(encoded(t["request"]))
-            if key not in seen:
+            key = task_key(t["request"])
+            if key not in seen and digest(encoded(t["request"])) not in seen:
                 seen.add(key)
                 tasks[f"{kind}-{i // 4:05d}"] = t
                 break
@@ -86,7 +115,10 @@ def visible(response):
     calls = message.get("tool_calls", [])
     require((content is None or isinstance(content, str)) and isinstance(calls, list),
             "invalid response channels")
-    return dict(content=(content or "").strip(), calls=calls, finish=choice["finish_reason"])
+    tokens = response["usage"]["completion_tokens"]
+    require(type(tokens) is int and 0 <= tokens <= MAX_TOKENS, "bad completion token count")
+    return dict(content=(content or "").strip(), calls=calls, finish=choice["finish_reason"],
+                completion_tokens=tokens)
 
 
 def grade(t, result):
@@ -120,7 +152,7 @@ class LocalConnection(http.client.HTTPConnection):
 def complete(path, request):
     conn = LocalConnection(path)
     try:
-        conn.request("POST", "/v1/chat/completions", encoded(request),
+        conn.request("POST", "/v1/chat/completions", encoded(wire_request(request)),
                      {"Content-Type": "application/json", "Connection": "close"})
         reply = conn.getresponse()
         require(reply.status == 200, f"generation failed: HTTP {reply.status}")
@@ -151,6 +183,17 @@ def serve(binary, model, arm):
                 proc.wait()
 
 
+def diagnostics(names, scores, results, arm):
+    finishes = Counter(results[arm][name]["finish"] for name in names)
+    tokens = sorted(results[arm][name]["completion_tokens"] for name in names)
+    n = len(names)
+    require(all(type(t) is int and 0 <= t <= MAX_TOKENS for t in tokens), "bad saved usage")
+    quantiles = {f"p{q}": tokens[math.ceil(q * n / 100) - 1] for q in (50, 95, 99)}
+    return dict(n=n, correct=sum(scores[name][arm] for name in names),
+                finishes=dict(finishes), length_rate=finishes["length"] / n,
+                completion_tokens=dict(mean=sum(tokens) / n, max=tokens[-1], **quantiles))
+
+
 def evaluate(tasks, results):
     scores, sample, groups = {}, [], []
     for name, t in sorted(tasks.items()):
@@ -161,24 +204,31 @@ def evaluate(tasks, results):
     require(set(groups) == set(KINDS) and len({groups.count(k) for k in KINDS}) == 1,
             "incomplete downstream strata")
     (e, x, loss, discordance), upper = bootstrap(sample, groups)
-    return dict(tasks=scores, accuracy_E=e, accuracy_X=x, loss=loss, loss_ub95=upper[2],
+    by_kind = {}
+    for kind in KINDS:
+        names = [name for name, t in tasks.items() if t["kind"] == kind]
+        by_kind[kind] = {arm: diagnostics(names, scores, results, arm) for arm in ("E", "X")}
+    return dict(tasks=scores, by_kind=by_kind, reasoning_effort=REASONING_EFFORT, max_tokens=MAX_TOKENS,
+                accuracy_E=e, accuracy_X=x, loss=loss, loss_ub95=upper[2],
                 discordance=discordance, downstream_pass=upper[2] <= LOSS,
                 draws=DRAWS, bootstrap_seed=BOOT_SEED)
 
 
 def run(args):
     m, key = manifest(args.corpus)
+    require(m["split"] in ("pilot", "sealed"), "no downstream tasks for long development")
     require(sha(args.binary) == m["binaries"]["serve"], "wrong server binary")
     sealed = m["split"] == "sealed"
     if sealed:
         require(args.kl is not None, "sealed downstream requires passing KL report")
-        kl = unseal(args.kl)
-        require(kl["manifest_sha256"] == key and kl["split"] == "sealed" and kl["kl_pass"]
-                and kl["controls_complete"], "KL gates or controls incomplete")
+        from sequential_v4 import require_final
+        require_final(args.kl, m, key)
     expected = {f"{kind}-{i:05d}": kind for kind in KINDS
                 for i in range(len(m["tasks"]) // len(KINDS))}
     require(expected and {k: v["kind"] for k, v in m["tasks"].items()} == expected,
             "invalid task names or unbalanced tasks")
+    for t in m["tasks"].values():
+        wire_request(t["request"])
     verify_model(args.model)
     args.out.mkdir(parents=True, exist_ok=True)
     results = {}

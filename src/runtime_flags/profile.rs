@@ -27,11 +27,10 @@ pub use acceleration::AccelerationSection;
 pub const PRESETS: [(&str, &str); 4] = [
     // Reference paths: Qwen4 replay arithmetic (including NA and dense Steel off),
     // sequential prefill, f32 state/KV, per-row matmuls, strict verification and
-    // Olala's f32 oracle. Bit-preserving kernels keep their existing defaults.
+    // Olala's f32 oracle. Keep the previous Flash-Next decode paths too.
     ("exact", acceleration::EXACT),
-    // Opt-in non-bit-identical Qwen4 FAST/grouped MoE/dense Steel and dense bf16
-    // b/a GEMMs; X1 keeps its existing scope. Evidence is in acceleration-defaults.md;
-    // this is a performance policy, not a claim of bit identity or universal K2.
+    // Explicit Qwen4 FAST, cooperative MoE, dense Steel and dense bf16 b/a GEMMs.
+    // X1 and shared u8 keep their model-specific defaults.
     ("fast", acceleration::FAST),
     // Smaller server admission, model/cache budgets and larger memory headroom.
     (
@@ -133,6 +132,8 @@ pub struct ServeSection {
     pub max_inflight_bytes: Option<u64>,
     /// `SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`.
     pub prefix_cache_bytes: Option<u64>,
+    /// Opt in to a dedicated persistent prefix cache under the user cache directory.
+    pub prefix_ssd: Option<bool>,
     /// Équivalent de `--read-timeout-secs`.
     pub read_timeout_secs: Option<u64>,
     /// Équivalent de `--max-tokens-cap`.
@@ -238,9 +239,14 @@ struct Row {
 impl Row {
     /// Mirror the owning reader, including zero/disable and fractional values.
     fn normalize_env(&self, value: &str) -> Option<String> {
+        if self.key == "acceleration.qwen4_prefill_moe_seg_variant" {
+            // The runtime matches this selector verbatim, including whitespace.
+            let variant = super::qwen4_moe_seg_variant_value(Some(value));
+            return Some(variant.as_str().into());
+        }
         if matches!(
             self.key,
-            "speculation.draft_model" | "speculation.mtp_sidecar"
+            "speculation.draft_model" | "speculation.mtp_sidecar" | "acceleration.olala_fast"
         ) {
             return Some(value.into());
         }
@@ -512,6 +518,12 @@ impl Profile {
                 Some("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES"),
                 "17179869184",
                 num(s.prefix_cache_bytes),
+            ),
+            r(
+                "serve.prefix_ssd",
+                None,
+                "false",
+                s.prefix_ssd.map(|v| v.to_string()),
             ),
             r(
                 "serve.read_timeout_secs",
@@ -858,7 +870,13 @@ impl Resolved {
             } else {
                 from_profile()
             };
-            let shown = value.unwrap_or_else(|| row.default.to_string());
+            let shown = if row.key == "acceleration.olala_fast" {
+                acceleration::olala_fast_report(value.as_deref(), |name| {
+                    self.env_var_with(name, read)
+                })
+            } else {
+                value.unwrap_or_else(|| row.default.to_string())
+            };
             out.push_str(&format!("{} = {shown}  # {origin}\n", row.key));
         }
         out

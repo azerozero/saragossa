@@ -1,0 +1,537 @@
+//! Sparse attention with frozen selections, independent of the indexer.
+
+use super::*;
+use crate::decode_resident::rows_nax_tests::cpu_row_f64;
+use crate::decode_resident::utils::bf16_round_f32;
+use crate::linear_attention::tests::DeterministicF32;
+use crate::metal_backend::{
+    command_buffer_gpu_ns, commit_and_wait, read_f32_buffer, write_f32_buffer, write_u32_buffer,
+};
+use crate::qwen4_exp::math::relative_error;
+use crate::runtime_flags::{with_qwen4_prefill_fast, with_qwen4_qsa_onepass, with_qwen4_qsa_stage};
+use metal::{Device, MTLResourceOptions};
+
+const INDEX: IndexerDims = IndexerDims {
+    heads: 4,
+    head_dim: 128,
+    keep: 512,
+    compress: 4,
+};
+const DIM: usize = 256;
+const Q: usize = 16 * DIM;
+const KV: usize = 2 * DIM;
+const LONG: usize = 32768;
+
+thread_local! {
+    pub(super) static ONEPASS_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn record_onepass(rows: usize) {
+    ONEPASS_ROWS.set(ONEPASS_ROWS.get() + rows);
+}
+
+#[test]
+fn qsa_onepass_requires_fast_sparse_prefill_geometry() {
+    let eligible = || onepass_eligible((16, 2, DIM), INDEX, 2, false);
+    with_qwen4_qsa_onepass(true, || {
+        with_qwen4_prefill_fast(false, || assert!(!eligible()));
+        with_qwen4_prefill_fast(true, || {
+            assert!(eligible());
+            assert!(!onepass_eligible((16, 2, DIM), INDEX, 1, false));
+            assert!(!onepass_eligible((16, 2, DIM), INDEX, 2, true));
+            for heads in [(16, 2, 128), (24, 2, DIM), (16, 4, DIM)] {
+                assert!(!onepass_eligible(heads, INDEX, 2, false));
+            }
+            for idx in [
+                IndexerDims { keep: 511, ..INDEX },
+                IndexerDims {
+                    compress: 8,
+                    ..INDEX
+                },
+            ] {
+                assert!(!onepass_eligible((16, 2, DIM), idx, 2, false));
+            }
+            with_qwen4_qsa_onepass(false, || assert!(!eligible()));
+            assert!(eligible());
+        });
+    });
+}
+
+/// Include both ends of the cache and vary the interior by query. One block
+/// per non-overlapping interval keeps the list unique and chronological.
+fn selection(position: usize, rows: usize) -> Vec<u32> {
+    (0..rows)
+        .flat_map(|row| {
+            let complete = (position + row + 1) / INDEX.compress;
+            (0..INDEX.keep).map(move |i| {
+                let lo = i * complete / INDEX.keep;
+                let end = (i + 1) * complete / INDEX.keep;
+                match i {
+                    0 => 0,
+                    511 => (end - 1) as u32,
+                    _ => (lo + (row * 37 + i * 13) % (end - lo)) as u32,
+                }
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn qsa_onepass_fixtures_are_causal() {
+    for (position, rows) in [(2051, 65), (LONG - 2048, 2048)] {
+        for (row, selected) in selection(position, rows)
+            .chunks_exact(INDEX.keep)
+            .enumerate()
+        {
+            assert!(selected.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(selected[0], 0);
+            assert_eq!(selected[511] as usize + 1, (position + row + 1) / 4);
+        }
+    }
+}
+
+/// Gather the frozen blocks and the incomplete causal block for the dense
+/// f64 oracle. Round only the final context to the output buffer's f32.
+fn cpu_row(q: &[f32], k: &[f32], v: &[f32], blocks: &[u32], visible: usize) -> Vec<f32> {
+    let c = INDEX.compress;
+    let tokens = blocks
+        .iter()
+        .flat_map(|&block| block as usize * c..(block as usize + 1) * c)
+        .chain(visible / c * c..visible);
+    let gather = |cache: &[f32]| {
+        tokens
+            .clone()
+            .flat_map(|t| &cache[t * KV..(t + 1) * KV])
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let (keys, values) = (gather(k), gather(v));
+    let prefix = keys.len() / KV - 1;
+    cpu_row_f64(q, q, &keys, &values, 16, 2, DIM, prefix, 0, false)
+        .into_iter()
+        .map(|x| x as f32)
+        .collect()
+}
+
+#[test]
+fn qsa_onepass_cpu_oracle_gathers_blocks_and_tail() {
+    let mut q = vec![0.0; Q];
+    for head in q.chunks_exact_mut(DIM) {
+        head[0] = 16.0;
+    }
+    let mut k = vec![0.0; 10 * KV];
+    let mut v = vec![f32::NAN; 10 * KV];
+    v[4 * KV..8 * KV].fill(0.0);
+    for head in 0..2 {
+        let start = 8 * KV + head * DIM;
+        k[start] = 1.0;
+        v[start..start + DIM].fill((head + 1) as f32);
+    }
+    let context = cpu_row(&q, &k, &v, &[1], 9);
+    let p = std::f64::consts::E / (4.0 + std::f64::consts::E);
+    for (head, row) in context.chunks_exact(DIM).enumerate() {
+        let expected = (p * (1 + head / 8) as f64) as f32;
+        assert!(row.iter().all(|&x| x == expected));
+    }
+}
+
+#[test]
+fn qsa_indexed_switch_only_gates_verification_rows() {
+    for enabled in [false, true] {
+        crate::runtime_flags::with_qwen4_qsa_indexed_ar(enabled, || {
+            assert!(indexed_rows_allowed(false));
+            assert_eq!(indexed_rows_allowed(true), enabled);
+        });
+    }
+}
+
+/// Compare the batched pass to both per-query routes. Each row has its own
+/// selection and visibility, even across a block or the dense/sparse cut.
+#[test]
+#[ignore = "synthetic Metal verification QSA against compact gather"]
+fn qsa_indexed_verify_rows_bitwise() -> Result<()> {
+    use super::super::attention::SelectedKv;
+    use crate::metal_backend::{install_dispatch_barrier_scope, EncoderEndGuard};
+    use crate::runtime_flags::with_qwen4_qsa_indexed_ar;
+
+    let _barriers = install_dispatch_barrier_scope();
+    for (position, first, rows) in [(2051, 1, 1), (2051, 0, 2), (4094, 0, 2), (4095, 0, 8)] {
+        let mut fixture = Fixture::exact(position, first, rows)?;
+        let [queries, _, _] = fixture.randomize(false)?;
+        let Fixture {
+            arena,
+            kernels,
+            kv,
+            scratch,
+            ..
+        } = &mut fixture;
+        let alloc = |n: usize| {
+            arena
+                .device()
+                .new_buffer((n * 4) as u64, MTLResourceOptions::StorageModeShared)
+        };
+        let guard = f32::from_bits(0x7fc0_dead);
+        let len = (first + rows + 1) * Q;
+        write_f32_buffer(&scratch.ctx, &vec![guard; len])?;
+        let command = arena.queue().new_command_buffer();
+        let encoder = EncoderEndGuard::new(command.new_compute_command_encoder());
+        with_qwen4_qsa_indexed_ar(true, || {
+            SparseRows {
+                kernels,
+                kv,
+                idx: INDEX,
+                is_verify: true,
+            }
+            .encode(
+                encoder.encoder(),
+                scratch,
+                position,
+                first,
+                rows,
+                #[cfg(feature = "devtools")]
+                &mut None,
+            )
+        })?;
+        encoder.end();
+        commit_and_wait(command)?;
+        let batch = read_f32_buffer(&scratch.ctx, len)?;
+        assert!(batch[..first * Q]
+            .iter()
+            .chain(&batch[len - Q..])
+            .all(|v| v.to_bits() == guard.to_bits()));
+        let mut gathered = arena.full_attention_f32_for_test(2051, 16, 2, DIM)?;
+        let (q, selected, scores, ctx) = (alloc(Q), alloc(INDEX.keep), alloc(16 * 2051), alloc(Q));
+        let chosen = selection(position, rows);
+        for r in (0..rows).rev() {
+            let visible = position + r + 1;
+            kv.truncate(visible)?;
+            let start = (first + r) * Q;
+            write_f32_buffer(&q, &queries[start..start + Q])?;
+            write_u32_buffer(&selected, &chosen[r * INDEX.keep..(r + 1) * INDEX.keep])?;
+            for indexed in [false, true] {
+                gathered.truncate(0)?;
+                write_f32_buffer(&ctx, &vec![guard; Q])?;
+                let command = arena.queue().new_command_buffer();
+                let encoder = EncoderEndGuard::new(command.new_compute_command_encoder());
+                with_qwen4_qsa_indexed_ar(indexed, || {
+                    SelectedKv::new(&selected, &mut gathered, INDEX, visible, true)
+                        .expect("invariant: sparse verification fixture")
+                        .encode(kernels, encoder.encoder(), kv, [&q, &scores, &ctx])
+                })?;
+                encoder.end();
+                commit_and_wait(command)?;
+                assert_eq!(gathered.len(), if indexed { 0 } else { 2048 + visible % 4 });
+                let single = read_f32_buffer(&ctx, Q)?;
+                for (i, (&a, &b)) in batch[start..start + Q].iter().zip(&single).enumerate() {
+                    assert!(a.is_finite());
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "V={visible} row={r} indexed={indexed} i={i}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Fixture {
+    arena: DecodeResidentState,
+    kernels: FlashNextKernels,
+    kv: FullAttentionMetalState,
+    scratch: QsaRowsScratch,
+    position: usize,
+    first: usize,
+    rows: usize,
+}
+
+impl Fixture {
+    fn new(position: usize, first: usize, rows: usize) -> Result<Self> {
+        let mut fixture = Self::exact(position, first, rows)?;
+        fixture
+            .kernels
+            .prepare_fast_prefill(fixture.arena.device())?;
+        assert!(
+            fixture.kernels.fast_prefill()?.qsa_onepass.is_some(),
+            "QSA requires NAX"
+        );
+        assert!(fixture.kernels.attention_indexed_staged.is_some());
+        Ok(fixture)
+    }
+
+    fn exact(position: usize, first: usize, rows: usize) -> Result<Self> {
+        let device = Device::system_default().ok_or_else(|| InferError::Metal("no GPU".into()))?;
+        let kernels = FlashNextKernels::new(&device)?;
+        let arena = DecodeResidentState::new(device)?;
+        let capacity = position + rows + 1;
+        let kv = arena.full_attention_f32_for_test(capacity, 16, 2, DIM)?;
+        let dims = QsaDecodeDims {
+            hidden: 2560,
+            heads: 16,
+            kv_heads: 2,
+            head_dim: DIM,
+            rotary_dim: 64,
+            eps: 1e-6,
+            dense_max: 2051,
+            query_offset: 0,
+            index_query_offset: 0,
+        };
+        let scratch = QsaRowsScratch::new(
+            |len| {
+                arena
+                    .device()
+                    .new_buffer((len * 4) as u64, MTLResourceOptions::StorageModeShared)
+            },
+            first + rows + 1,
+            dims,
+            INDEX,
+            capacity,
+        );
+        write_u32_buffer(&scratch.selected, &selection(position, rows))?;
+        Ok(Self {
+            arena,
+            kernels,
+            kv,
+            scratch,
+            position,
+            first,
+            rows,
+        })
+    }
+
+    fn randomize(&mut self, rounded: bool) -> Result<[Vec<f32>; 3]> {
+        let mut rng = DeterministicF32::new(0x35b0_0512);
+        let mut data = |len, scale: f32| {
+            let mut values = rng.fill(len, -scale, scale);
+            if rounded {
+                for v in &mut values {
+                    *v = bf16_round_f32(*v);
+                }
+            }
+            values
+        };
+        let len = self.position + self.rows;
+        let q = data((self.first + self.rows) * Q, 1.75);
+        let k = data(len * KV, 1.75);
+        let v = data(len * KV, 1.0);
+        write_f32_buffer(&self.scratch.q_roped, &q)?;
+        self.kv.seed(&k, &v, len)?;
+        Ok([q, k, v])
+    }
+
+    fn run(&self, candidate: bool) -> Result<u64> {
+        let command = self.arena.queue().new_command_buffer();
+        let encoder = command.new_compute_command_encoder();
+        ONEPASS_ROWS.set(0);
+        with_qwen4_qsa_onepass(candidate, || {
+            SparseRows {
+                kernels: &self.kernels,
+                kv: &self.kv,
+                idx: INDEX,
+                is_verify: false,
+            }
+            .encode(
+                encoder,
+                &self.scratch,
+                self.position,
+                self.first,
+                self.rows,
+                #[cfg(feature = "devtools")]
+                &mut None,
+            )
+        })?;
+        encoder.end_encoding();
+        commit_and_wait(command)?;
+        assert_eq!(ONEPASS_ROWS.get(), if candidate { self.rows } else { 0 });
+        Ok(command_buffer_gpu_ns(command))
+    }
+
+    fn output(&self, candidate: bool) -> Result<Vec<f32>> {
+        let start = self.first * Q;
+        let end = start + self.rows * Q;
+        let guard = f32::from_bits(0x7fc0_dead);
+        write_f32_buffer(&self.scratch.ctx, &vec![guard; end + Q])?;
+        self.run(candidate)?;
+        let out = read_f32_buffer(&self.scratch.ctx, end + Q)?;
+        assert!(out[..start]
+            .iter()
+            .chain(&out[end..])
+            .all(|x| x.to_bits() == guard.to_bits()));
+        assert!(out[start..end].iter().all(|x| x.is_finite()));
+        Ok(out[start..end].to_vec())
+    }
+
+    fn compare(
+        &self,
+        label: &str,
+        limits: (f64, f64),
+        inputs: Option<[Vec<f32>; 3]>,
+    ) -> Result<Vec<f32>> {
+        let reference = self.output(false)?;
+        let got = self.output(true)?;
+        let check = |pair: &str, a: &[f32], b: &[f32], (max_abs, rel_l2): (f64, f64)| {
+            assert_eq!(a.len(), b.len());
+            let mut worst = (0.0_f64, 0.0_f64);
+            for (x, y) in a.chunks_exact(Q).zip(b.chunks_exact(Q)) {
+                let (rel, abs) = relative_error(x, y);
+                assert!(rel.is_finite() && abs.is_finite());
+                worst = (worst.0.max(abs), worst.1.max(rel));
+            }
+            eprintln!(
+                "QSA {label} position={} {pair} worst row max_abs={:.6e} rel_l2={:.6e}",
+                self.position, worst.0, worst.1
+            );
+            assert!(worst.0 <= max_abs && worst.1 <= rel_l2, "{label} {pair}");
+        };
+        check("one-pass vs two-pass", &got, &reference, limits);
+        if let Some([q, k, v]) = inputs {
+            // Cover every tail length and cross the 64-row split-K boundary.
+            let start = self.rows - INDEX.compress;
+            let selected = selection(self.position, self.rows);
+            let mut cpu = Vec::with_capacity(INDEX.compress * Q);
+            for row in start..self.rows {
+                let offset = (self.first + row) * Q;
+                let blocks = &selected[row * INDEX.keep..(row + 1) * INDEX.keep];
+                cpu.extend(cpu_row(
+                    &q[offset..offset + Q],
+                    &k,
+                    &v,
+                    blocks,
+                    self.position + row + 1,
+                ));
+            }
+            check(
+                "two-pass vs CPU",
+                &reference[start * Q..],
+                &cpu,
+                (5e-6, 5e-5),
+            );
+            check("one-pass vs CPU", &got[start * Q..], &cpu, limits);
+        }
+        Ok(got)
+    }
+}
+
+fn synthetic(run: impl FnOnce() -> Result<()>) -> Result<()> {
+    with_qwen4_prefill_fast(true, || {
+        with_qwen4_qsa_stage(true, || with_qwen4_qsa_onepass(true, run))
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal oracle, requires Apple family 10 and the GPU lock"]
+fn qwen4_qsa_onepass_oracle() -> Result<()> {
+    synthetic(|| {
+        // A mixed dense/sparse pass and a long suffix crossing the reference
+        // path's 64-row scratch boundary. Separate accumulation error from
+        // the additional BF16 rounding of real f32 inputs.
+        for (position, first) in [(2051, 3), (LONG - 65, 0)] {
+            let mut case = Fixture::new(position, first, 65)?;
+            // NOTE: Bounds are about twice the worst row errors measured on
+            // an Apple family 10 GPU on 2026-12-22. The extra f32 input error
+            // comes from the BF16 cast inside the one-pass kernel.
+            let inputs = case.randomize(true)?;
+            case.compare("BF16 inputs", (3e-7, 2e-6), Some(inputs))?;
+            let inputs = case.randomize(false)?;
+            case.compare("f32 inputs", (7e-4, 6e-3), Some(inputs))?;
+        }
+
+        // Uniform logits. A dropped or repeated tail token shifts every
+        // component by at least 0.49. The first future V is poisoned.
+        let mut case = Fixture::new(LONG - 5, 0, 4)?;
+        let mut v = vec![0.0; LONG * KV];
+        for t in 0..3 {
+            let start = (LONG - 4 + t) * KV;
+            v[start..start + KV].fill((1024 << t) as f32);
+        }
+        v[(LONG - 1) * KV..].fill(f32::NAN);
+        case.kv.seed(&vec![0.0; LONG * KV], &v, LONG)?;
+        write_f32_buffer(&case.scratch.q_roped, &vec![0.0; 4 * Q])?;
+        let got = case.compare("tail", (0.0, 0.0), None)?;
+        for (tail, row) in got.chunks_exact(Q).enumerate() {
+            // NOTE: The kernel multiplies by the f32 reciprocal. Direct
+            // division rounds differently for the three-token tail.
+            let inv = 1.0 / (2048 + tail) as f32;
+            let expected = (1024 * ((1 << tail) - 1)) as f32 * inv;
+            assert!(row.iter().all(|&x| x == expected));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "synthetic Metal microbench, requires Apple family 10 and the GPU lock"]
+fn qwen4_qsa_onepass_32k_microbench() -> Result<()> {
+    synthetic(|| {
+        let mut case = Fixture::new(LONG - 2048, 0, 2048)?;
+        case.randomize(false)?;
+        let mut ns = [0_u64; 2];
+        for round in 0..=3 {
+            for candidate in [false, true, true, false] {
+                let elapsed = case.run(candidate)?;
+                assert!(elapsed > 0, "missing Metal timestamps");
+                if round > 0 {
+                    ns[usize::from(candidate)] += elapsed;
+                }
+            }
+        }
+        let [a, b] = ns.map(|total| total as f64 / (6.0 * case.rows as f64 * 1000.0));
+        eprintln!("QSA 32k, 2048 queries, GPU us/query/layer: staged={a:.3} onepass={b:.3} speedup={:.3}x", a / b);
+        Ok(())
+    })
+}
+
+/// Keep weights and compiled pipelines resident. Each generation resets the
+/// session and includes the MTP seed and final prompt step in TTFT.
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "real weights, SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
+fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
+    use super::super::session::FlashNextSession;
+    use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpLayerKind};
+    use crate::runtime_flags as flags;
+
+    assert!(flags::qwen4_qsa_onepass_enabled() && flags::qwen4_qsa_stage_enabled());
+    assert!(!super::super::profile::profile_requested());
+    assert!(!flags::qwen4_prefill_profile() && !flags::decode_profile_enabled());
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR").ok_or("missing weights")?;
+    let ids = super::super::tests::diag_ids()?;
+    let n = ids.len();
+    assert!(matches!(n, 4096 | 32768));
+    let checkpoint = Qwen4ExpCheckpoint::open(&dir)?;
+    let layers = checkpoint
+        .config
+        .layer_kinds
+        .iter()
+        .filter(|kind| matches!(kind, Qwen4ExpLayerKind::Full))
+        .count();
+    let sparse = (n - 1 - 2051) * layers;
+    assert!(sparse > 0);
+    let _prefetch = checkpoint.prefetch_ngrams();
+    let mut session = FlashNextSession::open(
+        checkpoint,
+        n + 1,
+        Some(crate::memory_guard::process_memory_guard()),
+    )?;
+    use super::super::tests::abba::{run, Observation};
+    use crate::test_support::abba::Arm;
+    // Warm B first to build the one-pass pipeline on the first FAST call.
+    run(&ids, "mtp1-qsa", 2, true, |slot| {
+        let candidate = slot.arm == Arm::B;
+        ONEPASS_ROWS.set(0);
+        let (ttft, first) = with_qwen4_qsa_onepass(candidate, || {
+            super::super::tests::prefill_ttft::mtp_first(&mut session, &ids)
+        })?;
+        assert_eq!(session.guarded_chunk_rows, 2048, "unmatched prefill shape");
+        assert_eq!(ONEPASS_ROWS.get(), if candidate { sparse } else { 0 });
+        Ok(Observation {
+            ttft,
+            first,
+            prefill: None,
+            rows: session.guarded_chunk_rows,
+            reused: session.reused_prefix_tokens,
+            dispatch: serde_json::json!({"onepass_rows": ONEPASS_ROWS.get()}),
+        })
+    })
+}

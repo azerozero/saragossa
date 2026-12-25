@@ -64,7 +64,7 @@ commit, so their commits must stay readable individually.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --document-private-items
 cargo build
 cargo test --all-features

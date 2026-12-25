@@ -1,6 +1,6 @@
 # Quantization campaign ≤ 4.2 bpw: Qwen3.8-27B (Nov 21, 2026)
 
-Plan v2 reviewed by Astra, stop criteria written before each measurement.
+Plan v2 set the stop criteria before each measurement.
 Measured result: **D (3-bit base, 4.200 bpw) fails the runtime criterion**
 (ratio ≥ 0.97, prefill ≤ 1.10 × u4ls). It passes the engine kld gate and greedy
 identity. D therefore triggered the pre-registered stop of the campaign at E0.

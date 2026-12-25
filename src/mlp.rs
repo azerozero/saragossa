@@ -453,7 +453,7 @@ impl MoeMlp {
                             Ok(output) => return Ok(output),
                             Err(error) => {
                                 if trace_moe_enabled() {
-                                    eprintln!("moe shared router gpu fallback: {error}");
+                                    stderrln!("moe shared router gpu fallback: {error}");
                                 }
                             }
                         }
@@ -467,7 +467,7 @@ impl MoeMlp {
                             Ok(output) => return Ok(output),
                             Err(error) => {
                                 if trace_moe_enabled() {
-                                    eprintln!("moe router gpu fallback: {error}");
+                                    stderrln!("moe router gpu fallback: {error}");
                                 }
                             }
                         }
@@ -488,7 +488,7 @@ impl MoeMlp {
                             Ok(output) => return Ok(output),
                             Err(error) => {
                                 if trace_moe_enabled() {
-                                    eprintln!("moe shared batch2 gpu fallback: {error}");
+                                    stderrln!("moe shared batch2 gpu fallback: {error}");
                                 }
                             }
                         }
@@ -509,7 +509,7 @@ impl MoeMlp {
                             Ok(output) => return Ok(output),
                             Err(error) => {
                                 if trace_moe_enabled() {
-                                    eprintln!("moe shared rows gpu fallback: {error}");
+                                    stderrln!("moe shared rows gpu fallback: {error}");
                                 }
                             }
                         }
@@ -551,7 +551,7 @@ impl MoeMlp {
                     Ok(output) => return Ok(output),
                     Err(error) => {
                         if trace_moe_enabled() {
-                            eprintln!("moe batch gpu fallback: {error}");
+                            stderrln!("moe batch gpu fallback: {error}");
                         }
                     }
                 }

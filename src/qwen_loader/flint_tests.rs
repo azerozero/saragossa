@@ -299,6 +299,14 @@ fn synthetic_flint_teacher_forced_logits_match_prefix_forwards() {
     assert!(model.teacher_forced_logits(&[]).is_err());
 }
 
+#[cfg(feature = "devtools")]
+#[test]
+fn flint_rejects_dev_layer_limit() {
+    let result = crate::runtime_flags::with_dev_layer_limit("1", || load(flint_tensors(true)));
+    assert!(matches!(result, Err(InferError::Config(message))
+        if message.contains(crate::runtime_flags::DEV_LAYER_LIMIT) && message.contains("flint")));
+}
+
 #[test]
 fn synthetic_flint_loads_and_generates_on_cpu() {
     let model = load(flint_tensors(true)).expect("invariant: synthetic flint loadable");

@@ -1,4 +1,5 @@
 use super::*;
+pub(super) use crate::test_support::metal_executor as test_executor;
 
 #[test]
 fn prefill_kv_reserve_bounds_growth_without_trimming_hint() {
@@ -19,14 +20,6 @@ fn prefill_kv_reserve_bounds_growth_without_trimming_hint() {
             expected,
             "seq={seq}, hint={hint}, ctx={ctx:?}"
         );
-    }
-}
-
-pub(super) fn test_executor() -> Result<Option<MetalExecutor>> {
-    match MetalExecutor::new() {
-        Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
@@ -1516,6 +1509,7 @@ fn check_prefill_resident_chunks<
                 prefix_spec,
             )?;
             let prefix = PrefillResidentPrefix {
+                copy_guard: None,
                 rows: PREFIX_ROWS,
                 layers: prefix_caches
                     .iter()
@@ -1858,6 +1852,7 @@ fn check_prefill_resident_chunks<
                 false,
             )?;
             let prefix = PrefillResidentPrefix {
+                copy_guard: None,
                 rows: prefix_rows,
                 layers: prefix_caches
                     .iter()
@@ -2282,6 +2277,7 @@ fn prefill_kv_extends_in_place_across_serve_turns() -> Result<()> {
             _ => None,
         };
         let prefix = PrefillResidentPrefix {
+            copy_guard: None,
             rows: from,
             layers: vec![PrefillResidentPrefixLayer::Full {
                 key: vec![state.0.segment()],
@@ -2530,6 +2526,7 @@ fn prefill_resident_capture_tail_matches_full() -> Result<()> {
                 .1
         };
         let prefix = PrefillResidentPrefix {
+            copy_guard: None,
             rows: start,
             layers: prefix_caches
                 .iter()
@@ -3671,6 +3668,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
             prefix_spec,
         )?;
         let prefix = PrefillResidentPrefix {
+            copy_guard: None,
             rows: prefix_rows,
             layers: prefix_caches
                 .iter()
@@ -3724,7 +3722,7 @@ fn prefill_resident_aligned_prefix_matches_cold_nax_linear() -> Result<()> {
 /// Under `--gpu-share` < 100 the resident prefill commits one command buffer
 /// per chunk; the output and the K/V stay bit-identical to the single-buffer path.
 #[test]
-#[ignore = "Metal device required, changes the process-wide GPU share"]
+#[ignore = "synthetic chunk split requires NAX d128 and changes process-wide GPU share"]
 fn resident_prefill_chunk_split_under_share_is_bit_exact() -> Result<()> {
     struct Reset;
     impl Drop for Reset {

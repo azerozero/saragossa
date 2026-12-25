@@ -16,8 +16,8 @@
 //! Metal scratch, block prefix cache), on a single copy of the LLM, Whisper,
 //! TTS, diarization and embedding weights (see `shared`); the memory guard is
 //! common. From N > 1: the decoder's internal prefix cache (MTP, DFlash) and
-//! the TTS prefill memo, both carried by the shared weights, are disabled, the
-//! SSD cache (a process singleton) is refused, and so are batches; a request
+//! the TTS prefill memo, both carried by the shared weights, are disabled,
+//! as are batches. The optional SSD store has a single writer. A request
 //! panic stops the process, since the shared state is no longer safe. Known
 //! limits: the Metal command queue of a model (prefill, Whisper, diarization,
 //! TTS codec) is shared, so the first-audio latency grows roughly linearly with
@@ -52,19 +52,17 @@
 //!
 //! SIGUSR2 relays without downtime to the binary at the same path (or
 //! `--upgrade-binary PATH`): the child inherits the listening socket, then the
-//! old process drains its connections and exits (see `relay`).
+//! old process drains its connections and exits (see `relay`). With an SSD
+//! prefix cache, SIGUSR2 is refused and the current process keeps serving.
 //!
 //! Outside duplex denoising (`enhance`), the parser accepts `Content-Length`
 //! bodies. `Transfer-Encoding` alone answers 501; with `Content-Length`, or a
 //! repeated or non-numeric `Content-Length`, the ambiguous framing answers 400.
 
-// A hangup can close stderr while the engine is still serving requests.
-// Keep each line together and let a failed write leave the request alone.
 macro_rules! serve_log {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
+    ($($arg:tt)*) => {
+        stderrln!($($arg)*)
+    };
 }
 
 #[cfg(feature = "serve")]
@@ -184,6 +182,8 @@ fn take_config_args(
 /// Runs the local OpenAI-compatible server.
 #[cfg(feature = "serve")]
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
+    #[cfg(feature = "devtools")]
+    saragossa::runtime_flags::disable_dev_layer_limit();
     let raw_args = args.into_iter().collect::<Vec<_>>();
     if raw_args
         .iter()
@@ -203,11 +203,19 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let admin_profile = (args.admin || args.admin_socket.is_some())
         .then(|| admin::profile_name(config_path.as_deref()));
     reload::watch(config_path, args.models_file, sets, raw_args, profile);
+    let shared = shared::EngineShared {
+        responses: std::sync::Arc::new(responses::store::ResponseStore::new(
+            args.responses_store_mib << 20,
+        )),
+        ..Default::default()
+    };
     if let Some(root) = &args.prefix_ssd.directory {
-        saragossa::decoder::configure_prefix_disk_cache(
+        saragossa::decoder::configure_serve_prefix_disk_cache(
             root,
             args.prefix_ssd.bytes()?,
             args.prefix_ssd.priority_tokens,
+            (args.engines > 1).then(|| shared.weights.memory_guard.clone()),
+            args.prefix_ssd_namespace,
         )?;
     }
     model_selection::select_if_missing(&mut args).map_err(boxed_error)?;
@@ -246,12 +254,6 @@ pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
             args.engines
         );
     }
-    let shared = shared::EngineShared {
-        responses: std::sync::Arc::new(responses::store::ResponseStore::new(
-            args.responses_store_mib << 20,
-        )),
-        ..Default::default()
-    };
     let mut state = state::ServeState::with_shared(&args, shared.clone());
     // NOTE: in sequential relay, the engine preloads after the parent exits.
     #[cfg(unix)]

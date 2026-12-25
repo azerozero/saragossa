@@ -1,9 +1,9 @@
 //! MTP history rebuilds share one submission without producing predictions.
 
-use super::{zeros, Brick, Encoders, FlashNextSession, LayerState, MtpInput, MtpWork};
-use crate::metal_backend::{
-    commit_and_wait, post_dispatch_barrier, write_f32_buffer, write_f32_buffer_at,
+use super::{
+    zeros, Brick, Encoders, FlashNextSession, LayerState, MtpInput, MtpWork, PrefillProfile,
 };
+use crate::metal_backend::{post_dispatch_barrier, write_f32_buffer, write_f32_buffer_at};
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 use crate::{InferError, Result};
 
@@ -28,6 +28,7 @@ impl FlashNextSession {
                 .iter()
                 .map(|&(h, token)| (MtpInput::Host(h), 0, token)),
             false,
+            &mut (),
             #[cfg(test)]
             fail_at,
         )
@@ -46,6 +47,7 @@ impl FlashNextSession {
         &mut self,
         residuals: &metal::BufferRef,
         tokens: &[usize],
+        profile: &mut impl PrefillProfile,
     ) -> Result<()> {
         let stride = (self.hc_dims.width() * std::mem::size_of::<f32>()) as u64;
         self.mtp_rebuild_inputs(
@@ -54,6 +56,7 @@ impl FlashNextSession {
                 .enumerate()
                 .map(|(i, &token)| (MtpInput::Resident(residuals), i as u64 * stride, token)),
             crate::runtime_flags::qwen4_mtp_seed_state_only(),
+            profile,
             #[cfg(test)]
             None,
         )
@@ -65,6 +68,7 @@ impl FlashNextSession {
         &mut self,
         pairs: impl ExactSizeIterator<Item = (MtpInput<'a>, u64, usize)>,
         state_only_prefix: bool,
+        profile: &mut impl PrefillProfile,
         #[cfg(test)] fail_at: Option<usize>,
     ) -> Result<()> {
         let rows = self.mtp_history_start()?;
@@ -77,7 +81,7 @@ impl FlashNextSession {
         // rewriting embed or h[0] on the host would alias pending rows.
         let embeddings = zeros(&self.executor, count * self.ckpt.config.hidden);
         let mut inputs = Vec::with_capacity(count);
-        self.submit_mtp_history(rows, |session, encoders| {
+        self.submit_mtp_history(rows, profile, |session, encoders| {
             for (i, (h, offset, token)) in pairs.enumerate() {
                 #[cfg(test)]
                 if fail_at == Some(i) {
@@ -174,6 +178,7 @@ impl FlashNextSession {
     pub(super) fn submit_mtp_history(
         &mut self,
         rows: usize,
+        profile: &mut impl PrefillProfile,
         encode: impl FnOnce(&mut Self, &mut Encoders<'_>) -> Result<()>,
     ) -> Result<()> {
         let queue = self.queue.clone();
@@ -191,7 +196,7 @@ impl FlashNextSession {
             return Err(error);
         }
         encoders.end();
-        let completed = commit_and_wait(command_buffer);
+        let completed = profile.submit(command_buffer, None);
         #[cfg(test)]
         let completed = completed.and_then(|()| {
             if std::mem::take(&mut self.fail_mtp_rebuild_completion) {

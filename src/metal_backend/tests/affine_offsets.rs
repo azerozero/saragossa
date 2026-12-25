@@ -125,7 +125,7 @@ fn affine_offsets_alignment_without_device() {
 }
 
 #[test]
-#[ignore = "Metal device with NA pipelines required; no model"]
+#[ignore = "Metal device with NA pipelines required; synthetic weights"]
 fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
     use AffineMatmulKernel::*;
     let metal = MetalExecutor::new()?;
@@ -264,7 +264,7 @@ fn affine_offsets_fast_kernels_bit_exact() -> Result<()> {
 /// The MTP indexer needs only the key at the end of its fused projection.
 /// Start with nonzero offsets so replacing an existing view is detectable.
 #[test]
-#[ignore = "Metal device required; no model"]
+#[ignore = "synthetic Metal QMV with weight offsets"]
 fn affine_qmv_suffix_matches_full_projection_bitwise() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let _reset = OffsetKernelGuard;
@@ -310,7 +310,7 @@ fn affine_qmv_suffix_matches_full_projection_bitwise() -> Result<()> {
 }
 
 #[test]
-#[ignore = "Metal device required; real selection with no override"]
+#[ignore = "Metal device with NA pipelines required; synthetic weights, no override"]
 fn affine_offsets_natural_selection_and_standalone() -> Result<()> {
     let metal = MetalExecutor::new()?;
     let _reset = OffsetKernelGuard;

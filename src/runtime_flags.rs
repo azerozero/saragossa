@@ -3,6 +3,7 @@
 pub(crate) mod kernel_profile;
 #[cfg(gpu_metal)]
 pub(crate) mod metal_flags;
+pub(crate) mod olala;
 #[cfg(all(gpu_metal, feature = "devtools"))]
 pub(crate) mod pairwise;
 
@@ -15,13 +16,169 @@ pub use profile::{
 mod diagnostics;
 pub use diagnostics::{diagnostic_settings, DiagnosticSettings, MetalSettings};
 
-#[cfg(gpu_metal)]
+#[cfg(any(gpu_metal, all(test, feature = "devtools")))]
 use std::cell::Cell;
 #[cfg(gpu_metal)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "devtools")]
+pub(crate) const DEV_LAYER_LIMIT: &str = "SARAGOSSA_DEV_LAYER_LIMIT";
+
+#[cfg(all(feature = "devtools", feature = "serve"))]
+static SERVE_FULL_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keep all server engines and reloads at native depth, even in a developer shell.
+#[cfg(all(feature = "devtools", feature = "serve"))]
+pub fn disable_dev_layer_limit() {
+    SERVE_FULL_DEPTH.store(true, AtomicOrdering::Relaxed);
+}
+
+/// Read once per load. Fixture tests use thread-local overrides only.
+#[cfg(feature = "devtools")]
+pub(crate) fn dev_layer_limit(native: usize) -> crate::Result<Option<usize>> {
+    #[cfg(feature = "serve")]
+    if SERVE_FULL_DEPTH.load(AtomicOrdering::Relaxed) {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    match DEV_LAYER_LIMIT_OVERRIDE.with(Cell::get) {
+        None => return Ok(None),
+        Some(TestLayerLimit::Value(value)) => {
+            return parse_dev_layer_limit(Some(value.as_ref()), native);
+        }
+        Some(TestLayerLimit::Environment) => {}
+    }
+    parse_dev_layer_limit(env_var_os_exact(DEV_LAYER_LIMIT).as_deref(), native)
+}
+
+#[cfg(feature = "devtools")]
+pub(crate) fn report_dev_layer_limit(n: usize, native: usize) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "saragossa: {DEV_LAYER_LIMIT}={n}, running {n} of {native} layers (development only)"
+    );
+}
+
+#[cfg(feature = "devtools")]
+fn parse_dev_layer_limit(
+    value: Option<&std::ffi::OsStr>,
+    native: usize,
+) -> crate::Result<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (1..native).contains(n))
+        .map(Some)
+        .ok_or_else(|| {
+            crate::InferError::Config(format!(
+                "{DEV_LAYER_LIMIT} must be a decimal integer 1 <= N < {native} (native layers)"
+            ))
+        })
+}
+
+#[cfg(all(test, feature = "devtools"))]
+#[derive(Clone, Copy)]
+enum TestLayerLimit {
+    Value(&'static str),
+    Environment,
+}
+
+#[cfg(all(test, feature = "devtools"))]
+thread_local! {
+    static DEV_LAYER_LIMIT_OVERRIDE: Cell<Option<TestLayerLimit>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "devtools"))]
+pub(crate) fn with_dev_layer_limit<R>(value: &'static str, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, TestLayerLimit::Value(value), run)
+}
+
+/// Real decoder goldens opt into the same environment as CLI evaluations.
+#[cfg(all(test, feature = "devtools"))]
+pub(crate) fn with_env_dev_layer_limit<R>(run: impl FnOnce() -> R) -> R {
+    with_test_override(&DEV_LAYER_LIMIT_OVERRIDE, TestLayerLimit::Environment, run)
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn fixtures_and_serve_ignore_dev_layer_limit() -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    // The server switch is process-wide and permanent, including on reload.
+    const CHILD: &str = "SARAGOSSA_TEST_SERVE_FULL_DEPTH";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(dev_layer_limit(4)?, None);
+        assert_eq!(with_env_dev_layer_limit(|| dev_layer_limit(4))?, Some(3));
+        assert_eq!(dev_layer_limit(4)?, None);
+        #[cfg(feature = "serve")]
+        {
+            let read = |value| with_dev_layer_limit(value, || dev_layer_limit(4));
+            assert_eq!(read("2")?, Some(2));
+            disable_dev_layer_limit();
+            assert_eq!(read("2")?, None);
+            assert_eq!(read("invalid")?, None);
+            assert_eq!(with_env_dev_layer_limit(|| dev_layer_limit(4))?, None);
+        }
+        return Ok(());
+    }
+
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "runtime_flags::fixtures_and_serve_ignore_dev_layer_limit",
+        ])
+        .env(CHILD, "1")
+        .env(DEV_LAYER_LIMIT, "3")
+        .output()?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn dev_layer_limit_requires_a_strict_nonempty_prefix() -> crate::Result<()> {
+    let parse = |s: &str| parse_dev_layer_limit(Some(s.as_ref()), 40);
+    assert_eq!(parse_dev_layer_limit(None, 40)?, None);
+    assert_eq!(parse("1")?, Some(1));
+    assert_eq!(parse("4")?, Some(4));
+    assert_eq!(parse("39")?, Some(39));
+    for bad in [
+        "",
+        "0",
+        "-1",
+        "+1",
+        " 4",
+        "4 ",
+        "4.5",
+        "x",
+        "40",
+        "41",
+        "18446744073709551616",
+    ] {
+        assert!(
+            matches!(parse(bad), Err(crate::InferError::Config(message))
+            if message.contains(DEV_LAYER_LIMIT)),
+            "{bad:?}"
+        );
+    }
+    assert!(parse_dev_layer_limit(Some("1".as_ref()), 1).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(parse_dev_layer_limit(Some(std::ffi::OsStr::from_bytes(&[0xff])), 40).is_err());
+    }
+    Ok(())
+}
 
 /// Independent single-row MoE switches with a legacy dispatch fallback.
 /// The resident caller also checks checkpoint shapes.
@@ -62,6 +219,59 @@ pub(crate) fn qwen4_dec_router_wide() -> bool {
     qwen4_dec_flag(2, "SARAGOSSA_QWEN4_DEC_ROUTER_WIDE", &ENABLED, true)
 }
 
+/// Two dispatches per eligible AR or verification HC site, independent of the
+/// earlier combine/norm and down/injection switch.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_boundary() -> bool {
+    qwen4_hc_boundary_override().unwrap_or(true)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_boundary_override() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_HC_BOUNDARY_TEST_OVERRIDE.with(Cell::get) {
+        return Some(enabled);
+    }
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_HC_BOUNDARY", &ENABLED)
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_hc_boundary<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_HC_BOUNDARY_TEST_OVERRIDE, enabled, run)
+}
+
+/// Fuse hyper-connections only on resident, single-token trunk steps.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_hc_decode_fusion() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_HC_DECODE_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        qwen4_hc_decode_fusion_value(env_var("SARAGOSSA_QWEN4_HC_DECODE_FUSION").as_deref())
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_hc_decode_fusion_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(false)
+}
+
+#[test]
+fn qwen4_hc_decode_fusion_requires_opt_in() {
+    for value in [None, Some("0"), Some("invalid")] {
+        assert!(!qwen4_hc_decode_fusion_value(value));
+    }
+    assert!(qwen4_hc_decode_fusion_value(Some("1")));
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_hc_decode_fusion<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_HC_DECODE_TEST_OVERRIDE, enabled, run)
+}
+
 #[cfg(all(test, gpu_metal))]
 thread_local! {
     static QWEN4_DEC_TEST_OVERRIDE: Cell<Option<[bool; 3]>> = const { Cell::new(None) };
@@ -79,6 +289,47 @@ pub(crate) fn with_qwen4_dec_flags<R>(flags: [bool; 3], run: impl FnOnce() -> R)
     run()
 }
 
+/// Only resident u6 proposal heads support a compact vocabulary. Keep 16k
+/// confined to the acceptance oracle.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_draft_vocab() -> Option<usize> {
+    draft_vocab_rows(env_var("SARAGOSSA_QWEN4_DRAFT_VOCAB").as_deref()).unwrap_or_else(|reason| {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!("SARAGOSSA_QWEN4_DRAFT_VOCAB {reason}, using the full head");
+        });
+        None
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn draft_vocab_rows(value: Option<&str>) -> Result<Option<usize>, &'static str> {
+    match value.map(str::trim) {
+        None | Some("0") => Ok(None),
+        Some("64000" | "64k") => Ok(Some(64_000)),
+        Some("32000" | "32k") => Ok(Some(32_000)),
+        Some(_) => Err("expects 0, 32000 (32k) or 64000 (64k)"),
+    }
+}
+
+#[test]
+fn qwen4_draft_vocab_requires_a_supported_size() {
+    for value in [None, Some("0")] {
+        assert_eq!(draft_vocab_rows(value), Ok(None));
+    }
+    for value in ["", "1", "16k", "65536"] {
+        assert!(draft_vocab_rows(Some(value)).is_err());
+    }
+    for (value, rows) in [
+        ("64000", 64_000),
+        ("64k", 64_000),
+        ("32000", 32_000),
+        ("32k", 32_000),
+    ] {
+        assert_eq!(draft_vocab_rows(Some(value)), Ok(Some(rows)));
+    }
+}
+
 /// Flash-Next verification shares the exact row prefill trunk by default.
 /// `0` keeps the single-row replay and its full per-row captures.
 #[cfg(gpu_metal)]
@@ -87,10 +338,17 @@ pub(crate) fn qwen4_verify_batched_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_VERIFY_BATCHED", true))
 }
 
-/// Opt-in non-exact projections and grouped routed experts in Flash-Next row prefill.
+/// Report one wall, wait and GPU breakdown per Qwen4 AR or FAST MTP prefill.
 #[cfg(gpu_metal)]
+pub(crate) fn qwen4_prefill_profile() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_PROFILE", false))
+}
+
+/// Non-exact projections and cooperative experts in Flash-Next row prefill.
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_fast() -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, gpu_metal))]
     if let Some(enabled) = QWEN4_PREFILL_FAST_TEST_OVERRIDE.with(Cell::get) {
         return enabled;
     }
@@ -100,10 +358,9 @@ pub(crate) fn qwen4_prefill_fast() -> bool {
     })
 }
 
-#[cfg(any(test, gpu_metal))]
 fn qwen4_prefill_fast_value(value: Option<&str>) -> bool {
     // NOTE: FAST is the default since card 46 (criterion v4 PASS on the fresh set G46,
-    // R 0.511, UB 0.564); `0` or `--profile exact` restores the bit-exact path.
+    // R 0.511, UB 0.564). The exact preset also disables Steel and NA GEMM.
     value.and_then(env_flag_value).unwrap_or(true)
 }
 
@@ -118,6 +375,181 @@ fn qwen4_prefill_fast_defaults_on() {
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn with_qwen4_prefill_fast<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     with_test_override(&QWEN4_PREFILL_FAST_TEST_OVERRIDE, enabled, run)
+}
+
+/// Suppress both candidate kernels for the reference arm on this test thread.
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+pub(crate) fn with_dn_baseline<R>(baseline: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DN_BASELINE, baseline, run)
+}
+
+// Cache the override, not the current FAST scope. An explicit request stays
+// visible to the dispatcher even when FAST is off.
+#[cfg(gpu_metal)]
+fn cached_flag(name: &str, cached: &OnceLock<Option<bool>>) -> Option<bool> {
+    *cached.get_or_init(|| env_var(name).as_deref().and_then(env_flag_value))
+}
+
+/// Only an implicit default may decline a failed build. Keep dispatch and
+/// buffer validation outside this decision so their errors always propagate.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn build_default_kernel<T>(
+    switch: &str,
+    setting: Option<bool>,
+    warned: &std::sync::Once,
+    build: impl FnOnce() -> crate::Result<T>,
+) -> crate::Result<Option<T>> {
+    if setting == Some(false) {
+        return Ok(None);
+    }
+    match build() {
+        Err(crate::InferError::Metal(error)) if setting.is_none() => {
+            warned.call_once(|| {
+                stderrln!("saragossa: {error}. Falling back to {switch}=0");
+            });
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
+#[test]
+fn default_kernel_build_policy() -> crate::Result<()> {
+    let switch = "SARAGOSSA_QWEN4_HC_BOUNDARY";
+    let warned = std::sync::Once::new();
+    for setting in [None, Some(true)] {
+        let pipeline = build_default_kernel(switch, setting, &warned, || Ok(42))?;
+        assert_eq!(pipeline, Some(42));
+    }
+    let invalid = build_default_kernel(switch, None, &warned, || {
+        Err::<(), _>(crate::InferError::Config("invalid setting".into()))
+    });
+    assert!(matches!(invalid, Err(crate::InferError::Config(_))));
+
+    let mut attempts = 0;
+    let mut unavailable = |setting| {
+        build_default_kernel(switch, setting, &warned, || {
+            attempts += 1;
+            Err::<(), _>(crate::InferError::Metal("unsupported pipeline".into()))
+        })
+    };
+    assert!(unavailable(Some(false))?.is_none());
+    assert!(matches!(
+        unavailable(Some(true)),
+        Err(crate::InferError::Metal(message)) if message == "unsupported pipeline"
+    ));
+    assert!(!warned.is_completed());
+    assert!(unavailable(None)?.is_none());
+    assert!(warned.is_completed());
+    assert_eq!(attempts, 2);
+    Ok(())
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_pipelined_override() -> Option<bool> {
+    static SCAN: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", &SCAN)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
+    #[cfg(all(test, feature = "devtools"))]
+    if DN_BASELINE.with(Cell::get) == Some(true) {
+        return [false; 2];
+    }
+    static PREWORK: OnceLock<bool> = OnceLock::new();
+    [
+        qwen4_dn_pipelined_override().unwrap_or_else(qwen4_prefill_fast),
+        *PREWORK.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", false)),
+    ]
+}
+
+/// Compact single-expert tiles for Qwen4 FAST prefill only.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_prefill_moe_seg() -> bool {
+    qwen4_prefill_fast() && qwen4_moe_seg_requested()
+}
+
+/// Keep an explicit request visible even when the FAST policy declines it.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_seg_requested() -> bool {
+    qwen4_moe_seg_override().unwrap_or_else(qwen4_prefill_fast)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_seg_override() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_MOE_SEG_TEST_OVERRIDE.with(Cell::get) {
+        return Some(enabled);
+    }
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_PREFILL_MOE_SEG", &ENABLED)
+}
+
+/// One schedule per executor. The parent switch still controls eligibility.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MoeSegVariant {
+    Base,
+    Single,
+    #[default]
+    Bm32,
+    Staged,
+}
+
+impl MoeSegVariant {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "base" => Some(Self::Base),
+            "single" => Some(Self::Single),
+            "bm32" => Some(Self::Bm32),
+            "staged" => Some(Self::Staged),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Single => "single",
+            Self::Bm32 => "bm32",
+            Self::Staged => "staged",
+        }
+    }
+}
+
+fn qwen4_moe_seg_variant_value(value: Option<&str>) -> MoeSegVariant {
+    match value {
+        None => MoeSegVariant::default(),
+        // Keep the original fallback for explicit, unrecognized schedules.
+        Some(value) => MoeSegVariant::parse(value).unwrap_or(MoeSegVariant::Base),
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_seg_variant() -> MoeSegVariant {
+    static VARIANT: OnceLock<MoeSegVariant> = OnceLock::new();
+    *VARIANT.get_or_init(|| {
+        qwen4_moe_seg_variant_value(env_var("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT").as_deref())
+    })
+}
+
+#[test]
+fn qwen4_moe_seg_defaults_to_bm32_and_keeps_explicit_schedules() {
+    for (value, expected) in [
+        (None, MoeSegVariant::Bm32),
+        (Some("bm32"), MoeSegVariant::Bm32),
+        (Some("base"), MoeSegVariant::Base),
+        (Some("single"), MoeSegVariant::Single),
+        (Some("staged"), MoeSegVariant::Staged),
+        (Some("invalid"), MoeSegVariant::Base),
+    ] {
+        assert_eq!(qwen4_moe_seg_variant_value(value), expected);
+    }
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_moe_seg<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_MOE_SEG_TEST_OVERRIDE, enabled, run)
 }
 
 /// Skip unused MTP outputs inside a prefill chunk. The last row still
@@ -151,6 +583,81 @@ pub(crate) fn qwen4_mtp_seed_batched() -> bool {
 #[cfg(all(test, gpu_metal))]
 pub(crate) fn with_qwen4_mtp_seed_batched<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
     with_test_override(&QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE, enabled, run)
+}
+
+/// Read selected K/V blocks in place during sparse AR and target verification.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_indexed_ar() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        qwen4_qsa_indexed_ar_value(env_var("SARAGOSSA_QWEN4_QSA_INDEXED_AR").as_deref())
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_qsa_indexed_ar_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(true)
+}
+
+#[test]
+fn qwen4_qsa_indexed_ar_defaults_on() {
+    for value in [None, Some(""), Some("invalid"), Some("1")] {
+        assert!(qwen4_qsa_indexed_ar_value(value));
+    }
+    for value in [Some("0"), Some("false"), Some("off")] {
+        assert!(!qwen4_qsa_indexed_ar_value(value));
+    }
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_qsa_indexed_ar<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE, enabled, run)
+}
+
+/// Tile sparse Flash-Next prefill scores by default. Set to 0 for row scores.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_batch_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_BATCH_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_BATCH", true))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_qsa_batch<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_QSA_BATCH_TEST_OVERRIDE, enabled, run)
+}
+
+/// Use BF16 tensor attention for eligible sparse FAST prefill by default.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_onepass_enabled() -> bool {
+    qwen4_prefill_fast() && qwen4_qsa_onepass_requested()
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_onepass_requested() -> bool {
+    qwen4_qsa_onepass_override().unwrap_or_else(qwen4_prefill_fast)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_onepass_override() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_ONEPASS_TEST_OVERRIDE.with(Cell::get) {
+        return Some(enabled);
+    }
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_QSA_ONEPASS", &ENABLED)
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_qsa_onepass<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_QSA_ONEPASS_TEST_OVERRIDE, enabled, run)
 }
 
 /// Share f32 K/V stages across the eight GQA heads in sparse QSA row prefill.
@@ -447,7 +954,7 @@ fn legacy_alias(name: &str) -> Option<String> {
 /// per name, to avoid polluting a decode loop.
 fn warn_legacy_env_once(legacy: &str, canonical: &str) {
     if claim_legacy_warning(legacy) {
-        eprintln!(
+        stderrln!(
             "saragossa: {legacy} is deprecated, use {canonical} (the fallback will be removed)"
         );
     }
@@ -664,6 +1171,12 @@ pub fn qwen4_dflash_oracle() -> bool {
 #[cfg(gpu_metal)]
 pub(crate) const QWEN4_DFLASH_WIDTH_ENV: &str = "SARAGOSSA_QWEN4_DFLASH_WIDTH";
 
+/// Set to 0 to restore the DF04 adaptive four/eight-row selector.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn qwen4_dflash_calibrated() -> bool {
+    env_flag("SARAGOSSA_QWEN4_DFLASH_CALIBRATED", true)
+}
+
 /// Append selector margins and target acceptance for offline calibration.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dflash_calib_path() -> Option<std::path::PathBuf> {
@@ -816,7 +1329,7 @@ pub(super) fn mtp_history_policy() -> MtpHistoryPolicy {
                 // for the operator. We warn, without panicking: this flag is read at
                 // startup of a measurement binary, not in a hot loop.
                 other => {
-                    eprintln!(
+                    stderrln!(
                         "SARAGOSSA_RUST_MTP_HISTORY: valeur inconnue {other:?} \
                          (attendu committed|full|cycle|reset) — repli sur committed"
                     );
@@ -1626,10 +2139,18 @@ thread_local! {
     // Per thread: the tests compare the fused and historical paths in
     // parallel (`OnceLock` cannot be set in the test process).
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    #[cfg(feature = "devtools")]
+    static DN_BASELINE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_MOE_SEG_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_BATCHED_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_QSA_BATCH_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_QSA_ONEPASS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_HC_BOUNDARY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static ROPE_APPEND_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static TTS_TALKER_FUSED_KERNELS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -1642,24 +2163,21 @@ pub(crate) fn with_rope_append_kv_override<R>(enabled: bool, run: impl FnOnce() 
     with_test_override(&ROPE_APPEND_KV_TEST_OVERRIDE, enabled, run)
 }
 
-/// Runs `run` with `cell` forced to `Some(enabled)` on this thread, then
+/// Runs `run` with `cell` forced to `Some(value)` on this thread, then
 /// restores the previous setting, including on panic.
-#[cfg(all(test, gpu_metal))]
-fn with_test_override<R>(
-    cell: &'static std::thread::LocalKey<Cell<Option<bool>>>,
-    enabled: bool,
+#[cfg(all(test, any(gpu_metal, feature = "devtools")))]
+fn with_test_override<T: Copy + 'static, R>(
+    cell: &'static std::thread::LocalKey<Cell<Option<T>>>,
+    value: T,
     run: impl FnOnce() -> R,
 ) -> R {
-    struct Restore(
-        &'static std::thread::LocalKey<Cell<Option<bool>>>,
-        Option<bool>,
-    );
-    impl Drop for Restore {
+    struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<Cell<Option<T>>>, Option<T>);
+    impl<T: Copy> Drop for Restore<T> {
         fn drop(&mut self) {
             self.0.with(|value| value.set(self.1));
         }
     }
-    let _restore = Restore(cell, cell.with(|value| value.replace(Some(enabled))));
+    let _restore = Restore(cell, cell.with(|slot| slot.replace(Some(value))));
     run()
 }
 
@@ -1903,7 +2421,7 @@ pub(crate) fn verify_skip(part: &str) -> bool {
                     })
                     .unwrap_or_default();
                 if !parts.is_empty() {
-                    eprintln!(
+                    stderrln!(
                         "SARAGOSSA_RUST_VERIFY_SKIP={parts:?}: ablation active, outputs are wrong"
                     );
                 }
@@ -1972,6 +2490,33 @@ pub(crate) fn lookup_greedy_draft_tokens() -> usize {
     })
 }
 
+/// Flash-Next greedy drafting: off by default, `only` for a trunk-only
+/// session or `hybrid` to fall back to the configured MTP depth.
+pub(crate) const QWEN4_SUFFIX_ENV: &str = "SARAGOSSA_QWEN4_SUFFIX";
+pub(crate) const QWEN4_SUFFIX_PARAMS_ENV: &str = "SARAGOSSA_QWEN4_SUFFIX_PARAMS";
+pub(crate) const SUFFIX_DRAFT_ENV: &str = "SARAGOSSA_RUST_SUFFIX_DRAFT";
+
+pub(crate) const DEFAULT_SUFFIX_PARAMS: crate::decoder::SuffixParams =
+    crate::decoder::SuffixParams {
+        min_match: 4,
+        min_prob: 0.1,
+    };
+
+/// Qwen4 shares the parser but never enables or reads classic Qwen lookups.
+pub(crate) fn qwen4_suffix_params(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> crate::Result<Option<crate::decoder::SuffixParams>> {
+    match lookup(QWEN4_SUFFIX_PARAMS_ENV) {
+        None => Ok(Some(DEFAULT_SUFFIX_PARAMS)),
+        Some(value) if env_flag_value(&value) == Some(false) => Ok(None),
+        Some(value) => parse_suffix_draft(&value).map(Some).ok_or_else(|| {
+            crate::InferError::Config(format!(
+                "{QWEN4_SUFFIX_PARAMS_ENV} must be 0, 1 or match:probability (probability in 0..=1)"
+            ))
+        }),
+    }
+}
+
 /// Suffix source (SuffixDecoding, `decoder::suffix`) in place of the n-grams
 /// for both lookups (greedy loop `SARAGOSSA_RUST_LOOKUP_GREEDY` and MTP
 /// lookup drafts `SARAGOSSA_RUST_MTP_LOOKUP_DRAFT`), opt-in:
@@ -1980,15 +2525,10 @@ pub(crate) fn lookup_greedy_draft_tokens() -> usize {
 /// cuts the draft where occurrences diverge). Default: n-grams.
 pub(crate) fn suffix_draft() -> Option<crate::decoder::SuffixParams> {
     static PARAMS: OnceLock<Option<crate::decoder::SuffixParams>> = OnceLock::new();
-    *PARAMS
-        .get_or_init(|| env_var("SARAGOSSA_RUST_SUFFIX_DRAFT").and_then(|v| parse_suffix_draft(&v)))
+    *PARAMS.get_or_init(|| env_var(SUFFIX_DRAFT_ENV).and_then(|v| parse_suffix_draft(&v)))
 }
 
-fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
-    let default = crate::decoder::SuffixParams {
-        min_match: 4,
-        min_prob: 0.1,
-    };
+pub(crate) fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
     match value.trim().split_once(':') {
         Some((min_match, min_prob)) => Some(crate::decoder::SuffixParams {
             min_match: min_match.trim().parse().ok()?,
@@ -1998,7 +2538,7 @@ fn parse_suffix_draft(value: &str) -> Option<crate::decoder::SuffixParams> {
                 .ok()
                 .filter(|p| (0.0..=1.0).contains(p))?,
         }),
-        None => env_flag_value(value)?.then_some(default),
+        None => env_flag_value(value)?.then_some(DEFAULT_SUFFIX_PARAMS),
     }
 }
 
@@ -2738,8 +3278,8 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
 
 /// Exact Olala kernels (`SARAGOSSA_OLALA_EXACT=1`): f32 weights, sequential
 /// sums and f32 order of the CPU reference, bit-identical token
-/// by token; oracle of the fast kernels (default), held to
-/// pre-registered tolerances.
+/// by token. The exact profile sets this flag. It overrides every Olala
+/// lever, including both fused decode kernels.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_exact_kernels() -> bool {
     static EXACT: OnceLock<bool> = OnceLock::new();
@@ -2751,17 +3291,22 @@ pub(crate) fn olala_exact_kernels() -> bool {
 /// and refused when the checkpoint is opened.
 pub(crate) fn olala_quant_bits() -> Option<usize> {
     static BITS: OnceLock<Option<usize>> = OnceLock::new();
-    *BITS.get_or_init(|| {
-        env_var("SARAGOSSA_OLALA_QUANT")
-            .filter(|v| !v.trim().is_empty())
-            .map(|v| v.trim().parse::<usize>().unwrap_or(usize::MAX))
-            .filter(|&bits| bits != 0)
-    })
+    *BITS.get_or_init(|| parse_olala_quant_bits(env_var("SARAGOSSA_OLALA_QUANT").as_deref()))
 }
 
-/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,scan,grouped_experts,attention_tiled`)
+fn parse_olala_quant_bits(value: Option<&str>) -> Option<usize> {
+    value
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().parse::<usize>().unwrap_or(usize::MAX))
+        .filter(|&bits| bits != 0)
+}
+
+/// Forced Olala levers (`weights,reorg,linear,attention,geodesic,router,experts,moe_decode,mamba_decode,scan,grouped_experts,attention_tiled`)
 /// and the legacy `reductions` bundle.
-/// An empty list disables all levers. An unset list selects the session default.
+/// Unset selects Xp for bf16 and `weights,reorg` for packed checkpoints.
+/// A list of only `-moe_decode` and/or `-mamba_decode` removes those fusions
+/// from the checkpoint default. Positive entries replace the default list.
+/// An empty list starts from exact. Individual switches can still add levers.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_levers() -> Option<&'static str> {
     static LEVERS: OnceLock<Option<String>> = OnceLock::new();
@@ -2772,42 +3317,53 @@ pub(crate) fn olala_fast_levers() -> Option<&'static str> {
 
 /// Add NAX prefill projections to the selected Olala levers, unless exact.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_linear() -> bool {
-    static LINEAR: OnceLock<bool> = OnceLock::new();
-    *LINEAR.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_LINEAR", false))
+pub(crate) fn olala_fast_linear() -> Option<TiledPrecision> {
+    static LINEAR: OnceLock<Option<TiledPrecision>> = OnceLock::new();
+    *LINEAR.get_or_init(|| TiledPrecision::read("SARAGOSSA_OLALA_FAST_LINEAR"))
 }
 
-/// Add online attention to the selected Olala levers, unless exact.
-#[cfg(gpu_metal)]
-pub(crate) fn olala_fast_attention() -> bool {
-    static ATTENTION: OnceLock<bool> = OnceLock::new();
-    *ATTENTION.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false))
-}
-
-/// Precision of the softmax numerator in the tiled NAX value product.
-#[cfg(gpu_metal)]
+/// Precision of the left operand in a tiled NAX product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize))]
+#[cfg_attr(test, derive(serde::Serialize), serde(rename_all = "lowercase"))]
 pub(crate) enum TiledPrecision {
     Fast,
     Precise,
 }
 
-#[cfg(gpu_metal)]
 impl TiledPrecision {
     /// Precise costs 1.2x fast on V.2 at 4096 rows (50 vs 42 ms) and keeps
     /// the KL smoke mean at or below 3.8e-4, against 1.0e-2 for fast.
-    /// The lever itself remains off by default.
+    /// Xp uses precise tiled attention and both precise GEMMs. Splitting
+    /// both projection and grouped expert inputs costs about
+    /// 9% at 4096 prefill tokens (3030 to 2748 tok/s). Explicit fast keeps
+    /// the single-plane variant available for pilot comparisons.
     pub(crate) const DEFAULT: Self = Self::Precise;
 
-    fn parse(value: &str) -> Option<Self> {
+    // Each flag reads its value and emits any warning once, inside its OnceLock.
+    #[cfg(gpu_metal)]
+    fn read(name: &str) -> Option<Self> {
+        let value = env_var(name)?;
+        Self::parse(&value).unwrap_or_else(|()| {
+            stderrln!(
+                "saragossa: {name}={value:?} unknown (fast|precise|1|true|on|0|false|off), ignoring override"
+            );
+            None
+        })
+    }
+
+    #[cfg(any(test, gpu_metal))]
+    fn parse(value: &str) -> Result<Option<Self>, ()> {
         let value = value.trim();
         if value.eq_ignore_ascii_case("precise") {
-            Some(Self::Precise)
+            Ok(Some(Self::Precise))
         } else if value.eq_ignore_ascii_case("fast") {
-            Some(Self::Fast)
+            Ok(Some(Self::Fast))
+        } else if value.is_empty() {
+            Ok(None)
         } else {
-            (env_flag_value(value) == Some(true)).then_some(Self::DEFAULT)
+            env_flag_value(value)
+                .map(|enabled| enabled.then_some(Self::DEFAULT))
+                .ok_or(())
         }
     }
 }
@@ -2817,73 +3373,139 @@ impl TiledPrecision {
 #[cfg(gpu_metal)]
 pub(crate) fn olala_fast_attention_tiled() -> Option<TiledPrecision> {
     static TILED: OnceLock<Option<TiledPrecision>> = OnceLock::new();
-    *TILED.get_or_init(|| {
-        env_var("SARAGOSSA_OLALA_FAST_ATTENTION_TILED")
-            .as_deref()
-            .and_then(TiledPrecision::parse)
-    })
+    *TILED.get_or_init(|| TiledPrecision::read("SARAGOSSA_OLALA_FAST_ATTENTION_TILED"))
 }
 
-#[cfg(all(test, gpu_metal))]
 #[test]
 fn olala_tiled_precision_preserves_boolean_switch() {
     use TiledPrecision as P;
     for value in ["1", " ON ", "true"] {
-        assert_eq!(P::parse(value), Some(P::DEFAULT));
+        assert_eq!(P::parse(value), Ok(Some(P::Precise)));
     }
-    for value in ["0", "false", "off", "", "invalid"] {
-        assert_eq!(P::parse(value), None);
+    for value in ["0", "false", "off", "", "  "] {
+        assert_eq!(P::parse(value), Ok(None));
     }
-    assert_eq!(P::parse("fast"), Some(P::Fast));
-    assert_eq!(P::parse(" Precise "), Some(P::Precise));
+    for value in ["invalid", "precsie", "2"] {
+        assert_eq!(P::parse(value), Err(()));
+    }
+    assert_eq!(P::parse("fast"), Ok(Some(P::Fast)));
+    assert_eq!(P::parse(" Precise "), Ok(Some(P::Precise)));
 }
 
-/// Tiled rank-4 Mamba prefill, unless exact.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_scan() -> bool {
-    static SCAN: OnceLock<bool> = OnceLock::new();
-    *SCAN.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_SCAN", false))
+#[test]
+fn olala_tiled_precision_warns_once_per_flag() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_OLALA_PRECISION_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        for _ in 0..2 {
+            assert_eq!(olala_fast_linear(), None);
+            assert_eq!(olala_fast_attention_tiled(), None);
+            assert_eq!(olala_fast_grouped_experts(), None);
+        }
+        return Ok(());
+    }
+
+    // Isolate both the environment and the cached values from concurrent tests.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "runtime_flags::olala_tiled_precision_warns_once_per_flag",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("SARAGOSSA_OLALA_FAST_LINEAR", "precsie")
+        .env("SARAGOSSA_OLALA_FAST_ATTENTION_TILED", "off")
+        .env("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS", "invalid")
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("SARAGOSSA_OLALA_FAST_LINEAR=").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS=")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("SARAGOSSA_OLALA_FAST_ATTENTION_TILED="),
+        "{stderr}"
+    );
+    Ok(())
 }
 
-/// Compensated single-row geodesic reductions, unless exact.
+/// Additive boolean switches, all overridden by exact mode.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_geodesic() -> bool {
-    static GEODESIC: OnceLock<bool> = OnceLock::new();
-    *GEODESIC.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_GEODESIC", false))
+pub(crate) struct OlalaSwitches {
+    pub(crate) attention: bool,
+    pub(crate) scan: bool,
+    pub(crate) geodesic: bool,
+    pub(crate) router: bool,
+    pub(crate) experts: bool,
 }
 
-/// Compensated single-row router dots, unless exact.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_router() -> bool {
-    static ROUTER: OnceLock<bool> = OnceLock::new();
-    *ROUTER.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_ROUTER", false))
-}
-
-/// Single-row SIMD products for routed experts, unless exact.
-#[cfg(gpu_metal)]
-pub(crate) fn olala_fast_experts() -> bool {
-    static EXPERTS: OnceLock<bool> = OnceLock::new();
-    *EXPERTS.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_EXPERTS", false))
+pub(crate) fn olala_fast_switches() -> &'static OlalaSwitches {
+    static SWITCHES: OnceLock<OlalaSwitches> = OnceLock::new();
+    SWITCHES.get_or_init(|| OlalaSwitches {
+        attention: env_flag("SARAGOSSA_OLALA_FAST_ATTENTION", false),
+        scan: env_flag("SARAGOSSA_OLALA_FAST_SCAN", false),
+        geodesic: env_flag("SARAGOSSA_OLALA_FAST_GEODESIC", false),
+        router: env_flag("SARAGOSSA_OLALA_FAST_ROUTER", false),
+        experts: env_flag("SARAGOSSA_OLALA_FAST_EXPERTS", false),
+    })
 }
 
 /// Grouped NAX products for bf16 routed experts during prefill, unless exact.
 #[cfg(gpu_metal)]
-pub(crate) fn olala_fast_grouped_experts() -> bool {
-    static GROUPED_EXPERTS: OnceLock<bool> = OnceLock::new();
-    *GROUPED_EXPERTS.get_or_init(|| env_flag("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS", false))
+pub(crate) fn olala_fast_grouped_experts() -> Option<TiledPrecision> {
+    static GROUPED_EXPERTS: OnceLock<Option<TiledPrecision>> = OnceLock::new();
+    *GROUPED_EXPERTS.get_or_init(|| TiledPrecision::read("SARAGOSSA_OLALA_FAST_GROUPED_EXPERTS"))
 }
 
-/// At most this many tokens per command buffer of the Olala prefill
-/// (`SARAGOSSA_OLALA_PREFILL_CHUNK`, default 256, clamped to [1, 1024]). `1`
-/// replays the prefill token by token, oracle of the chunked prefill.
+/// Embedding IDs (u32) and query log positions (f32) each occupy a
+/// separate Metal inline binding of at most 4 KiB. Admission budgets this cap.
+pub(crate) const OLALA_PREFILL_MAX_ROWS: usize = 4096 / size_of::<u32>();
+
+#[cfg(any(test, gpu_metal))]
+pub(crate) const OLALA_PREFILL_DEFAULT: usize = 1024;
+
+#[cfg(any(test, gpu_metal))]
+fn olala_prefill_chunk_value(value: Option<&str>) -> usize {
+    value
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(OLALA_PREFILL_DEFAULT)
+        .clamp(1, OLALA_PREFILL_MAX_ROWS)
+}
+
+/// Tokens per Olala prefill command buffer (`SARAGOSSA_OLALA_PREFILL_CHUNK`,
+/// default 1024, clamped to [1, 1024]). Use 1 for token-by-token replay.
 #[cfg(gpu_metal)]
 pub(crate) fn olala_prefill_chunk_tokens() -> usize {
     static CHUNK: OnceLock<usize> = OnceLock::new();
     *CHUNK.get_or_init(|| {
-        env_var("SARAGOSSA_OLALA_PREFILL_CHUNK")
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .map_or(256, |chunk| chunk.clamp(1, 1024))
+        olala_prefill_chunk_value(env_var("SARAGOSSA_OLALA_PREFILL_CHUNK").as_deref())
     })
+}
+
+#[test]
+fn olala_prefill_chunk_defaults_and_bounds() {
+    for (value, rows) in [
+        (None, 1024),
+        (Some("invalid"), 1024),
+        (Some("0"), 1),
+        (Some("1"), 1),
+        (Some(" 256 "), 256),
+        (Some("1024"), 1024),
+        (Some("2048"), 1024),
+        (Some("4096"), 1024),
+    ] {
+        assert_eq!(olala_prefill_chunk_value(value), rows, "{value:?}");
+    }
 }
 
 /// Forced cap on the length of a flint prompt, cold prefill or extended
@@ -3098,7 +3720,7 @@ pub(crate) fn trace_dispatch_path_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_DISPATCH_PATH", false))
 }
 
-#[cfg(gpu_metal)]
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn decode_profile_enabled() -> bool {
     #[cfg(all(gpu_metal, feature = "devtools"))]
     if let Some(trace) = pairwise::traced() {
@@ -3106,6 +3728,59 @@ pub(crate) fn decode_profile_enabled() -> bool {
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_PROFILE", false))
+}
+
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn commit_components_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let trace = env_flag("SARAGOSSA_RUST_TRACE_COMPONENTS", false);
+        if trace && decode_profile_enabled() {
+            stderrln!(
+                "warning: SARAGOSSA_RUST_TRACE_COMPONENTS makes SARAGOSSA_RUST_DECODE_PROFILE command buffer, wait and GPU time counters incomplete"
+            );
+        }
+        trace
+    })
+}
+
+#[test]
+fn component_trace_warns_once_only_with_decode_profiling() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_COMPONENT_TRACE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        for _ in 0..2 {
+            assert_eq!(
+                commit_components_enabled(),
+                env_flag("SARAGOSSA_RUST_TRACE_COMPONENTS", false)
+            );
+            assert_eq!(
+                decode_profile_enabled(),
+                env_flag("SARAGOSSA_RUST_DECODE_PROFILE", false)
+            );
+        }
+        return Ok(());
+    }
+    // Each process gets fresh flag caches without mutating the test runner's environment.
+    for (trace, decode, warnings) in [("0", "0", 0), ("1", "0", 0), ("0", "1", 0), ("1", "1", 1)] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "runtime_flags::component_trace_warns_once_only_with_decode_profiling",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("SARAGOSSA_RUST_TRACE_COMPONENTS", trace)
+            .env("SARAGOSSA_RUST_DECODE_PROFILE", decode)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.matches("counters incomplete").count(),
+            warnings,
+            "{stderr}"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(gpu_metal)]
@@ -3438,13 +4113,56 @@ pub(crate) fn dflash_tree_trace_path() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
-pub(super) fn prefix_cache_capacity() -> usize {
+/// Read a prefix cache limit before applying the caller's default. Blank
+/// environment values leave lower-priority settings in effect.
+///
+/// # Errors
+/// Rejects non-Unicode, malformed and out-of-range values.
+pub fn prefix_cache_limit(name: &str) -> crate::Result<Option<usize>> {
+    environment_sha256();
+    // Validate the environment even when --set supplies the effective limit.
+    let value = env_var_os_with(
+        name,
+        None,
+        |key| env_var_os_exact(key).filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty())),
+        profile::lookup,
+    );
+    let parse = |v: std::ffi::OsString| {
+        v.to_str()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| {
+                crate::InferError::Config(format!("{name}: expected a non-negative integer"))
+            })
+    };
+    let limit = value.map(parse).transpose()?;
+    match profile::forced(name) {
+        Some(forced) => parse(forced.into()).map(Some),
+        None => Ok(limit),
+    }
+}
+
+fn cached_prefix_limit(slot: &OnceLock<usize>, name: &str, default: usize) -> crate::Result<usize> {
+    if let Some(&limit) = slot.get() {
+        return Ok(limit);
+    }
+    let limit = prefix_cache_limit(name)?.unwrap_or(default);
+    Ok(*slot.get_or_init(|| limit))
+}
+
+/// Validate and freeze all prefix cache limits before loading a model.
+///
+/// # Errors
+/// Returns a configuration error if any limit is malformed or out of range.
+pub fn validate_prefix_cache_limits() -> crate::Result<()> {
+    prefix_cache_capacity()?;
+    prefix_cache_max_bytes()?;
+    serve_prefix_cache_bytes()?;
+    Ok(())
+}
+
+pub(super) fn prefix_cache_capacity() -> crate::Result<usize> {
     static CAPACITY: OnceLock<usize> = OnceLock::new();
-    *CAPACITY.get_or_init(|| {
-        crate::runtime_flags::env_var("SARAGOSSA_RUST_PREFIX_CACHE_CAP")
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(4)
-    })
+    cached_prefix_limit(&CAPACITY, "SARAGOSSA_RUST_PREFIX_CACHE_CAP", 4)
 }
 
 /// Prompt size from which the greedy decode switches to a resident bf16 KV
@@ -3480,7 +4198,7 @@ pub(crate) fn kv_quant_format() -> crate::decode_resident::KvFormat {
             return crate::decode_resident::KvFormat::Bf16;
         };
         parse_kv_quant(&value).unwrap_or_else(|| {
-            eprintln!(
+            stderrln!(
                 "saragossa: SARAGOSSA_RUST_KV_QUANT={value:?} unknown (bf16|8|k8v4|4), using bf16 KV"
             );
             crate::decode_resident::KvFormat::Bf16
@@ -3501,19 +4219,22 @@ pub(crate) fn parse_kv_quant(value: &str) -> Option<crate::decode_resident::KvFo
     }
 }
 
+/// Default byte budget for each of the decoder and server prefix caches.
+pub const DEFAULT_PREFIX_CACHE_BYTES: usize = 16 << 30;
+
 /// Byte cap of the decoder prefix cache
 /// (`SARAGOSSA_RUST_PREFIX_CACHE_BYTES`, 16 GiB by default). KV segments
 /// shared between entries count once; without this cap, 4 distinct
 /// 64k conversations kept ~35 GiB of f32 KV. It adds to the serve one
 /// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`): MTP fills this cache, AR the serve
 /// one, i.e. up to 32 GiB of CPU KV on a server that serves both.
-pub(super) fn prefix_cache_max_bytes() -> u64 {
-    static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        crate::runtime_flags::env_var("SARAGOSSA_RUST_PREFIX_CACHE_BYTES")
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(16 << 30)
-    })
+pub(super) fn prefix_cache_max_bytes() -> crate::Result<u64> {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    Ok(cached_prefix_limit(
+        &BYTES,
+        "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
+        DEFAULT_PREFIX_CACHE_BYTES,
+    )? as u64)
 }
 
 /// Routes sampled requests (temperature > 0) to the MTP decode
@@ -3733,13 +4454,16 @@ pub fn serve_prefix_block_tokens() -> usize {
 /// (`SARAGOSSA_SERVE_PREFIX_CACHE_BYTES`, 16 GiB by default). An entry carries
 /// the whole f32 KV of its prefix, ~4 GiB at 32k on the 27B: the cap in
 /// blocks alone let the cache grow up to the process OOM guard.
-pub fn serve_prefix_cache_bytes() -> usize {
+///
+/// # Errors
+/// Returns a configuration error for an invalid byte cap.
+pub fn serve_prefix_cache_bytes() -> crate::Result<usize> {
     static BYTES: OnceLock<usize> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        crate::runtime_flags::env_var("SARAGOSSA_SERVE_PREFIX_CACHE_BYTES")
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or(16 << 30)
-    })
+    cached_prefix_limit(
+        &BYTES,
+        "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
+        DEFAULT_PREFIX_CACHE_BYTES,
+    )
 }
 
 /// Returns the capacity of the server prefix cache in blocks.
@@ -3811,7 +4535,7 @@ pub(super) fn print_layer_profile(
     let Some(tail) = tail else {
         return;
     };
-    eprintln!(
+    stderrln!(
         "profile_layer norm_us={} attention_us={} tail_us={} total_us={}",
         norm.as_micros(),
         attention.as_micros(),
@@ -4333,6 +5057,55 @@ mod tests {
         assert_eq!(select(true, true, true), 3, "greedy strict, bf16");
         assert_eq!(super::parse_dflash_tree_budget(" 8 "), Some(8));
         assert_eq!(super::parse_dflash_tree_budget("huit"), None);
+    }
+
+    #[test]
+    fn prefix_cache_caps_share_strict_parsing() -> std::io::Result<()> {
+        const CHILD: &str = "PREFIX_CACHE_CAPS_CHILD";
+        const NAMES: [&str; 3] = [
+            "SARAGOSSA_RUST_PREFIX_CACHE_CAP",
+            "SARAGOSSA_RUST_PREFIX_CACHE_BYTES",
+            "SARAGOSSA_SERVE_PREFIX_CACHE_BYTES",
+        ];
+        if let Ok(value) = std::env::var(CHILD) {
+            let caps = [
+                super::prefix_cache_capacity().map(|n| n as u64),
+                super::prefix_cache_max_bytes(),
+                super::serve_prefix_cache_bytes().map(|n| n as u64),
+            ];
+            for ((name, cap), default) in NAMES.into_iter().zip(caps).zip([4, 16 << 30, 16 << 30]) {
+                match value.trim() {
+                    "" => assert_eq!(cap.unwrap(), default),
+                    "0" => assert_eq!(cap.unwrap(), 0),
+                    _ => assert!(matches!(
+                        cap,
+                        Err(crate::InferError::Config(message)) if message.contains(name)
+                    )),
+                }
+            }
+            return Ok(());
+        }
+        // Each case needs fresh OnceLocks and an isolated environment.
+        for value in ["", " \t", " 0 ", "bad", "-1", "18446744073709551616"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child.args([
+                "--exact",
+                "runtime_flags::tests::prefix_cache_caps_share_strict_parsing",
+            ]);
+            for name in NAMES {
+                child
+                    .env(name, value)
+                    .env_remove(super::legacy_alias(name).unwrap());
+            }
+            let output = child.env(CHILD, value).output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
     }
 
     #[test]

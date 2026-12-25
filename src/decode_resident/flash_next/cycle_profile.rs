@@ -62,6 +62,21 @@ mod enabled {
         cycles: Vec<Cycle>,
     }
 
+    #[cfg(test)]
+    impl DFlashProfiler {
+        pub(in crate::decode_resident::flash_next) fn proposal_gpu_ms(&self) -> f64 {
+            let mut ns = 0;
+            for cycle in &self.cycles {
+                // A terminal anchor without any mask rows needs no proposal.
+                if let Some(sample) = cycle.sync.get("propose") {
+                    assert!(sample.gpu_ns > 0, "missing proposal GPU timestamps");
+                    ns += sample.gpu_ns;
+                }
+            }
+            ns as f64 / 1e6 / self.cycles.len() as f64
+        }
+    }
+
     impl Measurement {
         fn add(&mut self, other: Self) {
             self.wall += other.wall;
@@ -177,7 +192,7 @@ mod enabled {
         }
 
         fn report(&self) {
-            eprintln!(
+            stderrln!(
                 "dflash_profile mode=resident cycles={} \
                  (prefill/first step excluded; sync/readback included in phases; \
                  sync includes commit, wait and any thermal/duty pacing)",
@@ -185,7 +200,7 @@ mod enabled {
             );
             let mut total = Cycle::default();
             for (index, cycle) in self.cycles.iter().enumerate() {
-                eprintln!(
+                stderrln!(
                     "dflash_cycle cycle={} rows={} {}",
                     index + 1,
                     cycle.rows,
@@ -194,13 +209,13 @@ mod enabled {
                 total.add(cycle);
             }
             let count = self.cycles.len().max(1) as f64;
-            eprintln!(
+            stderrln!(
                 "dflash_profile mean_per_cycle rows={:.2} {}",
                 total.rows as f64 / count,
                 total.fields(count),
             );
             for (label, value) in &total.sync {
-                eprintln!(
+                stderrln!(
                     "dflash_profile point={label}_sync calls_per_cycle={:.2} \
                      wall_ms_per_cycle={:.3} gpu_ms_per_cycle={:.3}",
                     value.calls as f64 / count,
@@ -210,7 +225,7 @@ mod enabled {
             }
             for (label, value) in &total.spans {
                 if label.ends_with("_readback") {
-                    eprintln!(
+                    stderrln!(
                         "dflash_profile point={label} calls_per_cycle={:.2} wall_ms_per_cycle={:.3}",
                         value.calls as f64 / count,
                         ms(value.wall) / count,

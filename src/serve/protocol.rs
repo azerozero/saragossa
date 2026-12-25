@@ -61,9 +61,7 @@ pub(super) struct ChatCompletionRequest {
     /// OpenAI signed seed; when absent or null, the historical seed 0.
     #[serde(default)]
     pub(super) seed: Option<i64>,
-    /// Chat template arguments (vLLM / llama.cpp extension): only
-    /// `enable_thinking` is recognized (and only as `false`, see `validate`),
-    /// any other key is rejected.
+    /// Chat template arguments. Only explicit reasoning disablement is supported.
     #[serde(default)]
     pub(super) chat_template_kwargs: Option<serde_json::Map<String, Value>>,
     /// SSE stream options (OpenAI `stream_options`).
@@ -240,7 +238,7 @@ impl ChatCompletionRequest {
             }
         }
         self.response_format_mode()?;
-        if self.enable_thinking()? == Some(true) {
+        if !self.olala_effort_none() && self.enable_thinking()? == Some(true) {
             return Err(ServeError::Http(
                 "chat_template_kwargs.enable_thinking: type JSON boolean not supported (thinking disabled)".into(),
             ));
@@ -313,9 +311,16 @@ impl ChatCompletionRequest {
         }
     }
 
+    /// Only Olala renders this key. Other renderers still validate their own
+    /// options through `enable_thinking` and reject unknown keys.
+    fn olala_effort_none(&self) -> bool {
+        self.chat_template_kwargs.as_ref().is_some_and(|kwargs| {
+            kwargs.len() == 1
+                && kwargs.get("reasoning_effort").and_then(Value::as_str) == Some("none")
+        })
+    }
+
     /// Requested `chat_template_kwargs.enable_thinking`, `None` if absent.
-    /// Any other key or a non-boolean value is rejected: a silently ignored
-    /// template argument would change the prompt without saying so.
     pub(super) fn enable_thinking(&self) -> ServeResult<Option<bool>> {
         let Some(kwargs) = &self.chat_template_kwargs else {
             return Ok(None);
@@ -336,6 +341,11 @@ impl ChatCompletionRequest {
             }
         }
         Ok(thinking)
+    }
+
+    #[cfg(any(gpu_metal, test))]
+    pub(super) fn olala_reasoning_effort(&self) -> ServeResult<Option<&'static str>> {
+        Ok((self.olala_effort_none() || self.enable_thinking()? == Some(false)).then_some("none"))
     }
 
     /// Rejects a filter or penalty the sampler does not apply: a non-neutral
@@ -593,7 +603,7 @@ pub(super) struct WireMessage {
 }
 
 impl WireMessage {
-    fn content_text(&self) -> String {
+    pub(super) fn content_text(&self) -> String {
         match &self.content {
             Some(Value::String(text)) => text.clone(),
             Some(Value::Array(items)) => items
@@ -1346,6 +1356,49 @@ mod tests {
     }
 
     #[test]
+    fn olala_default_effort_opens_analysis_on_the_wire() {
+        let wire = br#"{"model":"olala","messages":[{"role":"user","content":"42"}],"temperature":0,"seed":0,"stream":false,"max_tokens":1024}"#;
+        let request = ChatCompletionRequest::parse(wire).expect("valid v4 request");
+        request.validate(1024).expect("default reasoning");
+        let rendered = saragossa::chat_template::render_olala_chat(
+            &request.template_messages(),
+            &[],
+            true,
+            request.olala_reasoning_effort().expect("effort"),
+        );
+        assert!(rendered.contains("Reasoning effort: medium\n"));
+        assert!(rendered.ends_with("<|im_start|>assistant<|channel_start|>analysis<|content|>"));
+    }
+
+    #[test]
+    fn olala_disabled_effort_closes_analysis_on_the_wire() {
+        for kwargs in [
+            r#"{"reasoning_effort":"none"}"#,
+            r#"{"enable_thinking":false}"#,
+        ] {
+            let wire = format!(
+                r#"{{"model":"olala","messages":[{{"role":"user","content":"42"}}],"chat_template_kwargs":{kwargs}}}"#
+            );
+            let request = ChatCompletionRequest::parse(wire.as_bytes()).expect("valid request");
+            request.validate(1024).expect("disabled reasoning");
+            assert_eq!(
+                request.enable_thinking().is_err(),
+                kwargs.contains("reasoning_effort")
+            );
+            let rendered = saragossa::chat_template::render_olala_chat(
+                &request.template_messages(),
+                &[],
+                true,
+                request.olala_reasoning_effort().expect("effort"),
+            );
+            assert!(rendered.contains("Reasoning effort: none\n"));
+            assert!(rendered.ends_with(
+                "<|im_start|>assistant<|channel_start|>analysis<|content|><|channel_end|>"
+            ));
+        }
+    }
+
+    #[test]
     fn chat_template_kwargs_validates_only_disabled_thinking() {
         let parse = |kwargs: &str| -> ChatCompletionRequest {
             serde_json::from_str(&format!(
@@ -1371,6 +1424,9 @@ mod tests {
         for refused in [
             r#"{"enable_thinking":"no"}"#,
             r#"{"reasoning_effort":"low"}"#,
+            r#"{"reasoning_effort":false}"#,
+            r#"{"reasoning_effort":"none","enable_thinking":true}"#,
+            r#"{"reasoning_effort":"none","extra":0}"#,
         ] {
             assert!(parse(refused).validate(1024).is_err(), "{refused}");
         }

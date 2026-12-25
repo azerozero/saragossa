@@ -183,11 +183,22 @@ SARAGOSSA_DECISION_CLEF_MODEL=DOSSIER cargo test --release --all-features \
 
 ## Server
 
-`saragossa serve --decide-model DOSSIER` exposes `POST /v1/decide` (body
-`Decider.decide` plus `tta` and `joint`; optional `model`, returned as is).
-By default one reading per question (THX rules), `"joint": true` as opt-in.
-`--systemone-model DOSSIER` exposes `POST /v1/systemone` (Jev/SystemOne body
-`{model, state, questions}`). Both models are loaded on the first call.
+Either decision option starts the server without a chat model or a terminal.
+Replace the directories below with your checkpoints. Omit either option
+if you only need one endpoint.
+
+```sh
+saragossa serve --decide-model ./models/thx-02 --systemone-model ./models/clef-flash
+```
+
+- `--decide-model` exposes `POST /v1/decide`. Send a `Decider.decide` body
+  with optional `tta`, `joint` and `model`. The server echoes `model` and
+  reads each question separately by default. Set `"joint": true` to opt in
+  to joint reading.
+- `--systemone-model` exposes `POST /v1/systemone` with the Jev/SystemOne
+  body `{model, state, questions}`.
+
+Each decision model loads on its first request.
 
 ## d3-flash
 

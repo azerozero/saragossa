@@ -2,6 +2,44 @@
 
 use crate::{GenerationOptions, InferError, Result};
 
+#[cfg(any(test, gpu_metal))]
+pub(crate) mod draft_vocab;
+
+#[cfg(any(test, gpu_metal))]
+pub(crate) mod prefix;
+#[cfg(any(test, gpu_metal))]
+pub(crate) mod suffix;
+#[cfg(all(test, not(gpu_metal)))]
+mod suffix_loop;
+
+/// Flash-Next checkpoints cover complete prefill chunks only.
+pub const PREFIX_CHUNK_ROWS: usize = 2048;
+
+/// Publish the new position only after both execution and counter readback.
+/// A failed submission may already have modified the recurrent state.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn publish_position(
+    result: Result<()>,
+    poisoned: &mut bool,
+    position: &mut usize,
+    end: usize,
+) -> Result<()> {
+    result.inspect_err(|_| *poisoned = true)?;
+    *position = end;
+    Ok(())
+}
+
+/// Retry the cold shape after each eviction. A short prompt never grows.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn prefill_retry_rows(rows: usize, evicted: bool) -> Option<usize> {
+    if evicted {
+        Some(rows)
+    } else {
+        const MIN_ROWS: usize = 16;
+        (rows > MIN_ROWS).then_some((rows / 2).max(MIN_ROWS))
+    }
+}
+
 #[cfg(gpu_metal)]
 pub use crate::decode_resident::FlashNextGenerator;
 
@@ -41,7 +79,7 @@ pub fn validate_speculation(
     temperature: f32,
     depth: usize,
 ) -> Result<GenerationMode> {
-    use crate::runtime_flags::{dflash_draft_dir_is_off, env_flag_value, DFLASH_DRAFT_DIR_ENV};
+    use crate::runtime_flags::{dflash_draft_dir_is_off, DFLASH_DRAFT_DIR_ENV};
 
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(InferError::Config("invalid sampling temperature".into()));
@@ -83,25 +121,86 @@ pub fn validate_speculation(
             )))
         }
     }
-    let mtp = lookup("SARAGOSSA_RUST_MTP_DECODE")
+    if temperature != 0.0 {
+        return Ok(GenerationMode::Sampled);
+    }
+    greedy_mode(lookup, depth)
+}
+
+/// The kill switch also applies to the fixed-count diagnostic. A missing
+/// MTP head (depth zero) still permits trunk-only suffix drafting.
+pub(crate) fn greedy_mode(
+    lookup: impl Fn(&str) -> Option<String>,
+    depth: usize,
+) -> Result<GenerationMode> {
+    use crate::runtime_flags::{env_flag_value, qwen4_suffix_params, QWEN4_SUFFIX_ENV};
+
+    let mode = lookup("speculation.mode");
+    let enabled = lookup("SARAGOSSA_RUST_MTP_DECODE")
         .as_deref()
         .and_then(env_flag_value)
         .unwrap_or(mode.as_deref() != Some("off"));
-    Ok(if temperature != 0.0 {
-        GenerationMode::Sampled
-    } else if depth == 0 || !mtp {
+    if !enabled {
+        return Ok(GenerationMode::Greedy);
+    }
+    let ordinary = if depth == 0 {
         GenerationMode::Greedy
     } else {
         GenerationMode::Speculative { depth }
-    })
+    };
+    if matches!(mode.as_deref(), Some("mtp" | "off" | "dflash")) {
+        return Ok(ordinary);
+    }
+    let value = lookup(QWEN4_SUFFIX_ENV).unwrap_or_default();
+    let selected = match value.trim().to_ascii_lowercase().as_str() {
+        "" | "off" | "0" => return Ok(ordinary),
+        "only" => GenerationMode::Suffix,
+        "hybrid" if depth > 0 => GenerationMode::Hybrid { depth },
+        "hybrid" => GenerationMode::Greedy,
+        _ => {
+            return Err(InferError::Config(format!(
+                "{QWEN4_SUFFIX_ENV} must be off, only or hybrid"
+            )))
+        }
+    };
+    if qwen4_suffix_params(lookup)?.is_none() {
+        return Ok(ordinary);
+    }
+    Ok(selected)
+}
+
+/// Row i predicts draft i. A matched stop stays pending so the trunk never
+/// consumes it. Row k supplies the correction or bonus after k matches.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn accepted_prefix(
+    drafts: &[usize],
+    predictions: impl Iterator<Item = usize>,
+    stop: &[usize],
+) -> usize {
+    drafts
+        .iter()
+        .copied()
+        .zip(predictions)
+        .take_while(|(draft, target)| draft == target && !stop.contains(draft))
+        .count()
 }
 
 /// Effective decoding path for one Flash-Next request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GenerationMode {
     Greedy,
-    Speculative { depth: usize },
-    DFlash { draft_model: std::path::PathBuf },
+    Speculative {
+        depth: usize,
+    },
+    /// CPU suffix proposals, no MTP head.
+    Suffix,
+    /// Prefer a confident suffix chain, otherwise draft with MTP.
+    Hybrid {
+        depth: usize,
+    },
+    DFlash {
+        draft_model: std::path::PathBuf,
+    },
     Sampled,
 }
 
@@ -112,6 +211,8 @@ impl GenerationMode {
         match self {
             Self::Greedy | Self::Sampled => "ar",
             Self::Speculative { .. } => "mtp",
+            Self::Suffix => "suffix",
+            Self::Hybrid { .. } => "hybrid",
             Self::DFlash { .. } => "dflash",
         }
     }
@@ -120,7 +221,7 @@ impl GenerationMode {
     #[must_use]
     pub fn mtp_depth(&self) -> usize {
         match self {
-            Self::Speculative { depth } => *depth,
+            Self::Speculative { depth } | Self::Hybrid { depth } => *depth,
             _ => 0,
         }
     }
@@ -181,6 +282,146 @@ impl<'a> GeneratedTokens<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_submission_does_not_publish_a_token_or_block() -> Result<()> {
+        for rows in [1, 16] {
+            let (mut poisoned, mut position) = (false, 0);
+            publish_position(Ok(()), &mut poisoned, &mut position, rows)?;
+            assert!(!poisoned);
+            assert_eq!(position, rows);
+            let failed = Err(InferError::Metal("counter readback".into()));
+            let result = publish_position(failed, &mut poisoned, &mut position, 2 * rows);
+            assert!(
+                matches!(result, Err(InferError::Metal(message)) if message == "counter readback")
+            );
+            assert!(poisoned);
+            assert_eq!(position, rows);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_pressure_exhausts_evictions_then_stops_at_sixteen() {
+        for (start, expected) in [
+            (15, &[15][..]),
+            (16, &[16]),
+            (17, &[17, 16]),
+            (31, &[31, 16]),
+            (32, &[32, 16]),
+            (33, &[33, 16]),
+            (63, &[63, 31, 16]),
+        ] {
+            let mut attempts = vec![start];
+            let mut rows = start;
+            loop {
+                assert_eq!(prefill_retry_rows(rows, true), Some(rows));
+                let Some(next) = prefill_retry_rows(rows, false) else {
+                    break;
+                };
+                assert!(next < rows);
+                attempts.push(next);
+                rows = next;
+            }
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[test]
+    fn acceptance_stops_at_the_first_disagreement_or_stop() {
+        let count = |drafts: &[usize], stop: &[usize]| {
+            accepted_prefix(drafts, [2, 3, 4, 5].into_iter(), stop)
+        };
+        assert_eq!(count(&[], &[]), 0);
+        assert_eq!(count(&[0, 3, 4], &[]), 0);
+        assert_eq!(count(&[2, 0, 4], &[]), 1);
+        assert_eq!(count(&[2, 3, 4], &[3]), 1);
+        assert_eq!(count(&[2, 3, 4], &[5]), 3);
+    }
+
+    #[test]
+    fn suffix_modes_are_opt_in_and_greedy_only() -> Result<()> {
+        use crate::runtime_flags::{QWEN4_SUFFIX_ENV, QWEN4_SUFFIX_PARAMS_ENV, SUFFIX_DRAFT_ENV};
+        let resolve = |mode: Option<&str>, params: Option<&str>, profile, temperature, depth| {
+            validate_speculation(
+                |name| match name {
+                    QWEN4_SUFFIX_ENV => mode.map(str::to_owned),
+                    QWEN4_SUFFIX_PARAMS_ENV => params.map(str::to_owned),
+                    SUFFIX_DRAFT_ENV => Some("0".into()),
+                    "speculation.mode" => Some(String::from(profile)),
+                    crate::runtime_flags::DFLASH_DRAFT_DIR_ENV => Some("draft".into()),
+                    _ => None,
+                },
+                temperature,
+                depth,
+            )
+        };
+        let mtp = GenerationMode::Speculative { depth: 1 };
+        assert_eq!(resolve(None, Some("1"), "auto", 0.0, 1)?, mtp);
+        assert_eq!(resolve(Some("OFF"), None, "auto", 0.0, 1)?, mtp);
+        assert_eq!(resolve(Some("only"), Some("0"), "auto", 0.0, 1)?, mtp);
+        for value in ["", "typo", "6:2", "6:NaN", "4:", "x:0.5", "4:0.5:1"] {
+            for (mode, depth) in [("only", 0), ("hybrid", 1), ("hybrid", 0)] {
+                assert!(matches!(
+                    resolve(Some(mode), Some(value), "auto", 0.0, depth),
+                    Err(InferError::Config(message)) if message.contains(QWEN4_SUFFIX_PARAMS_ENV)
+                ));
+            }
+        }
+        assert!(resolve(Some("unknown"), None, "auto", 0.0, 1).is_err());
+        for depth in [0, 1] {
+            let only = resolve(Some(" Only "), None, "auto", 0.0, depth)?;
+            assert_eq!(only, GenerationMode::Suffix);
+            assert_eq!(only.mtp_depth(), 0);
+            assert_eq!(only.decode_path(), "suffix");
+        }
+        let hybrid = resolve(Some("HyBrId"), Some("6:1"), "auto", 0.0, 2)?;
+        assert_eq!(hybrid.mtp_depth(), 2);
+        assert_eq!(hybrid.decode_path(), "hybrid");
+        assert_eq!(
+            resolve(Some("hybrid"), None, "auto", 0.0, 0)?,
+            GenerationMode::Greedy
+        );
+        for mode in ["only", "hybrid"] {
+            assert_eq!(resolve(Some(mode), None, "mtp", 0.0, 1)?, mtp);
+            assert_eq!(
+                resolve(Some(mode), Some("invalid"), "mtp", 0.0, 0)?,
+                GenerationMode::Greedy
+            );
+            assert_eq!(
+                resolve(Some(mode), None, "auto", 0.7, 1)?,
+                GenerationMode::Sampled
+            );
+            assert_eq!(
+                resolve(Some(mode), None, "off", 0.0, 1)?,
+                GenerationMode::Greedy
+            );
+            assert_eq!(
+                resolve(Some(mode), None, "dflash", 0.0, 1)?.decode_path(),
+                "dflash"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_ar_overrides_both_suffix_modes() -> Result<()> {
+        for mode in ["only", "hybrid"] {
+            let lookup = |name: &str| match name {
+                crate::runtime_flags::QWEN4_SUFFIX_ENV => Some(mode.into()),
+                "SARAGOSSA_RUST_MTP_DECODE" => Some("0".into()),
+                _ => None,
+            };
+            for depth in [0, 1] {
+                assert_eq!(greedy_mode(lookup, depth)?, GenerationMode::Greedy);
+                assert_eq!(
+                    validate_speculation(lookup, 0.0, depth)?,
+                    GenerationMode::Greedy
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn explicit_dflash_requires_a_draft_and_greedy_decoding() -> Result<()> {

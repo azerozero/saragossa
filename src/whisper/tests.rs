@@ -123,7 +123,7 @@ fn golden_encoder_matches_fixture() -> Result<()> {
     let (max_abs, mean_abs) = drift(got.data(), &ref_data);
 
     #[cfg(gpu_metal)]
-    if let Ok(metal) = crate::MetalExecutor::new() {
+    if let Some(metal) = crate::test_support::metal_executor()? {
         let got_metal = encoder.encode_mel(&mel_tensor, ForwardRuntime::metal(&metal))?;
         assert_eq!(got_metal.shape(), &[ref_seq, ref_dim]);
         let (metal_max_abs, metal_mean_abs) = drift(got_metal.data(), &ref_data);

@@ -278,7 +278,7 @@ impl AudioState {
 
     /// Like [`Self::with_stt`], also lending the incremental sessions.
     ///
-    /// ponytail: the sessions lock is held during the inference of the
+    /// NOTE: the sessions lock is held during the inference of the
     /// chunk (streamed STT serialized between engines); take the session out of the
     /// lock if several incremental STT streams must progress in parallel.
     ///

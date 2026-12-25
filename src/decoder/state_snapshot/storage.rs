@@ -17,6 +17,155 @@ pub(super) fn io<T>(path: &Path, result: std::io::Result<T>) -> Result<T> {
 pub(super) fn invalid(message: impl Into<String>) -> InferError {
     InferError::Config(format!("post-prefill snapshot: {}", message.into()))
 }
+
+pub(super) enum Access {
+    Read,
+    // NOTE: startup verifies the cache before the global store is installed.
+    CacheHeader,
+    Touch,
+    Lock,
+    Create,
+}
+
+/// Check the entry and each directory on the way to a snapshot file.
+/// Canonical containment alone would allow links back into the same entry.
+pub(super) fn open_entry_file(entry: &Path, relative: &Path, access: Access) -> Result<File> {
+    let entry_error = |source: std::io::Error| {
+        // NOTE: a replacement between the metadata check and open can make
+        // the kernel report a link as either ELOOP or ENOTDIR.
+        #[cfg(unix)]
+        if matches!(source.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+            return invalid("snapshot path contains a symlink or a non-directory");
+        }
+        // NOTE: report the requested file even when a parent is missing.
+        // A missing manifest is a cold miss. A missing blob invalidates the entry.
+        InferError::Io {
+            path: entry.join(relative),
+            source,
+        }
+    };
+    let mut path = entry.to_owned();
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(invalid("invalid snapshot path"));
+        };
+        let directory = fs::symlink_metadata(&path).map_err(entry_error)?;
+        if !directory.is_dir() {
+            return Err(invalid("snapshot path must contain only real directories"));
+        }
+        path.push(name);
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.is_file() => return Err(invalid("snapshot file must be regular")),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(entry_error(error))
+        }
+        _ => {}
+    }
+    #[cfg(unix)]
+    let file = {
+        let flags = match access {
+            Access::Read | Access::CacheHeader => libc::O_RDONLY,
+            Access::Touch => libc::O_WRONLY,
+            Access::Lock => libc::O_RDWR | libc::O_CREAT,
+            Access::Create => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        };
+        // NOTE: a FIFO swapped in after the type check must not block open.
+        let flags = flags | libc::O_NONBLOCK;
+        // NOTE: only diagnostic reads allow symlinks above the entry.
+        // Pin the entry itself before walking its relative path.
+        let opened = if matches!(access, Access::Read) && !super::persistent::enabled() {
+            open_at(None, entry, DIR_FLAGS)
+                .and_then(|dir| open_components(Some(dir), relative, flags))
+        } else {
+            open_no_follow(&path, flags)
+        };
+        opened.map_err(entry_error)?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let mut options = OpenOptions::new();
+        match access {
+            Access::Read | Access::CacheHeader => options.read(true),
+            Access::Touch => options.write(true),
+            Access::Lock => options.read(true).write(true).create(true).truncate(false),
+            Access::Create => options.write(true).create_new(true),
+        };
+        options.open(&path).map_err(entry_error)?
+    };
+    if !io(&path, file.metadata())?.is_file() {
+        return Err(invalid("snapshot file must be regular"));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+pub(super) fn open_no_follow(path: &Path, flags: libc::c_int) -> std::io::Result<File> {
+    #[cfg(target_os = "macos")]
+    {
+        open_at(None, path, flags | libc::O_NOFOLLOW_ANY)
+    }
+    #[cfg(not(target_os = "macos"))]
+    open_components(None, path, flags)
+}
+
+#[cfg(unix)]
+const DIR_FLAGS: libc::c_int = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let access = libc::O_PATH;
+    // NOTE: without O_PATH, walking a directory requires read permission.
+    // Search-only ancestors (0711 for non-owners) can fail on these systems.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let access = libc::O_RDONLY;
+    libc::O_DIRECTORY | libc::O_NOFOLLOW | access
+};
+
+#[cfg(unix)]
+fn open_components(
+    mut parent: Option<File>,
+    path: &Path,
+    flags: libc::c_int,
+) -> std::io::Result<File> {
+    if parent.is_some()
+        && path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut components = path.components();
+    let name = components
+        .next_back()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    // NOTE: keep each parent pinned until the next descriptor is open.
+    for component in components {
+        parent = Some(open_at(parent.as_ref(), component.as_ref(), DIR_FLAGS)?);
+    }
+    open_at(parent.as_ref(), name.as_ref(), flags | libc::O_NOFOLLOW)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn open_at(parent: Option<&File>, path: &Path, flags: libc::c_int) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let dir = parent.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    loop {
+        // SAFETY: the directory and NUL-terminated name outlive openat.
+        // The variadic mode is a promoted integer, used only with O_CREAT.
+        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, 0o600) };
+        if fd >= 0 {
+            // SAFETY: openat returned a new descriptor owned only by this File.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 pub(super) fn digest(data: &[u8]) -> String {
     crate::hex(Sha256::digest(data))
 }
@@ -71,21 +220,11 @@ impl Blob {
 
     pub(super) fn read(&self, root: &Path) -> Result<Vec<u8>> {
         // The manifest stays an external file: never follow its arbitrary paths.
-        if self.file.components().count() != 2
-            || !self
-                .file
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-        {
+        if self.file.components().count() != 2 {
             return Err(invalid("invalid blob path"));
         }
         let path = root.join(&self.file);
-        let canonical = io(&path, fs::canonicalize(&path))?;
-        let canonical_root = io(root, fs::canonicalize(root))?;
-        if !canonical.starts_with(canonical_root) {
-            return Err(invalid("blob outside the directory"));
-        }
-        let mut file = io(&path, File::open(&path))?;
+        let mut file = open_entry_file(root, &self.file, Access::Read)?;
         if io(&path, file.metadata())?.len() != self.bytes as u64 {
             return Err(invalid("incorrect blob size"));
         }
@@ -275,4 +414,71 @@ impl Drop for Writer {
             let _ = fs::remove_file(self.root.join(format!("{}.json.tmp", self.generation)));
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn diagnostic_snapshot_reads_through_a_symlink_above_the_entry() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let mut writer = Writer::new(&root.join("snapshots/entry"))?;
+    let blob = writer.f32(&[42.0])?;
+    writer.publish(&blob)?;
+
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink("snapshots", &alias).unwrap();
+    let entry = alias.join("entry");
+    let name = Path::new("manifest.json");
+    let manifest = open_entry_file(&entry, name, Access::Read)?;
+    let restored: Blob = serde_json::from_reader(manifest).unwrap();
+    assert_eq!(restored.f32(&entry)?, [42.0]);
+    assert!(matches!(
+        open_entry_file(&alias, Path::new("entry/manifest.json"), Access::Read),
+        Err(InferError::Config(_))
+    ));
+    assert!(matches!(
+        open_entry_file(&entry, name, Access::CacheHeader),
+        Err(InferError::Config(_))
+    ));
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn pinned_walk_rejects_non_normal_components() {
+    let temp = tempfile::tempdir().unwrap();
+    let paths = [
+        "/",
+        "/file",
+        ".",
+        "./file",
+        "..",
+        "../file",
+        "dir/../file",
+        "dir/..",
+    ];
+    for path in paths {
+        let parent = File::open(temp.path()).unwrap();
+        let error = open_components(Some(parent), Path::new(path), libc::O_RDONLY).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{path}");
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn component_walk_refuses_a_replaced_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let dir = root.join("state");
+    fs::create_dir(&dir).unwrap();
+    let blob = dir.join("0.bin");
+    fs::write(&blob, b"data").unwrap();
+    open_components(None, &blob, libc::O_RDONLY).unwrap();
+
+    fs::rename(&dir, root.join("original")).unwrap();
+    std::os::unix::fs::symlink("original", &dir).unwrap();
+    assert!(open_components(None, &blob, libc::O_RDONLY).is_err());
+    let create = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    assert!(open_components(None, &dir.join("new"), create).is_err());
+    assert!(!root.join("original/new").exists());
 }

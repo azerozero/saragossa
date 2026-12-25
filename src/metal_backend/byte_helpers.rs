@@ -1,5 +1,6 @@
 //! Size conversions and transfers for Metal buffers.
 
+pub(super) use super::dimensions::checked_len;
 use super::profiling::DECODE_PROFILE_READ_NS;
 use super::shared_rows::{SharedElement, SharedRows};
 use super::*;
@@ -8,7 +9,7 @@ use super::*;
     unsafe_code,
     reason = "read of a shared MTLBuffer after wait_until_completed"
 )]
-fn read_pod_buffer<T: SharedElement + Default>(
+fn read_pod_buffer<T: SharedElement>(
     buffer: &BufferRef,
     offset: usize,
     len: usize,
@@ -17,8 +18,7 @@ fn read_pod_buffer<T: SharedElement + Default>(
     // SAFETY: GPU writes are complete and the range stays frozen during
     // the copy; SharedRows checks the size and alignment of the Pod elements.
     let source = unsafe { SharedRows::<T>::borrow(buffer, offset, len)? };
-    let mut out = vec![T::default(); len];
-    out.copy_from_slice(source);
+    let out = source.to_vec();
     #[cfg(feature = "devtools")]
     crate::runtime_flags::pairwise::record_io(false, std::mem::size_of_val(out.as_slice()));
     if let Some(started) = read_started {
@@ -55,7 +55,7 @@ pub(crate) fn read_u16_buffer(buffer: &BufferRef, len: usize) -> Result<Vec<u16>
     unsafe_code,
     reason = "write to a shared MTLBuffer before the command buffer commit"
 )]
-fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
+fn copy_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
     // SAFETY: the shared range is initialized, with no concurrent access before commit;
     // `data` is distinct. SharedRows checks the size and alignment of the Pod.
     unsafe {
@@ -63,8 +63,32 @@ fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &
             out.copy_from_slice(data);
         })?;
     }
+    Ok(())
+}
+
+fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
+    copy_pod_buffer(buffer, offset, data)?;
     #[cfg(feature = "devtools")]
     crate::runtime_flags::pairwise::record_io(true, std::mem::size_of_val(data));
+    Ok(())
+}
+
+/// Stage one logical upload without collecting the expanded chunk on the host.
+pub(crate) fn write_f32_rows(
+    buffer: &BufferRef,
+    rows: impl Iterator<Item = Result<Vec<f32>>>,
+    repeats: usize,
+) -> Result<()> {
+    let mut offset = 0;
+    for row in rows {
+        let row = row?;
+        for _ in 0..repeats {
+            copy_pod_buffer(buffer, offset, &row)?;
+            offset += row.len();
+        }
+    }
+    #[cfg(feature = "devtools")]
+    crate::runtime_flags::pairwise::record_io(true, offset * size_of::<f32>());
     Ok(())
 }
 
@@ -175,11 +199,6 @@ pub(super) fn byte_offset_f32(elements: usize, label: &'static str) -> Result<u6
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or_else(|| InferError::Metal(format!("{label} overflows")))?;
     u64::try_from(bytes).map_err(|_| InferError::Metal(format!("{label} hors plage u64")))
-}
-
-pub(super) fn checked_len(left: usize, right: usize, label: &'static str) -> Result<usize> {
-    left.checked_mul(right)
-        .ok_or_else(|| InferError::Metal(format!("{label} too large")))
 }
 
 pub(super) fn checked_u32(value: usize, label: &'static str) -> Result<u32> {

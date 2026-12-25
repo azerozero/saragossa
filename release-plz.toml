@@ -22,3 +22,7 @@ git_release_name = "v{{ version }}"
 
 # Distribution through Git tags and Homebrew only; no crates.io publishing.
 # git_only avoids comparing versions against a crate absent from the registry.
+
+[[package]]
+name = "xtask"
+release = false

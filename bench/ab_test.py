@@ -112,6 +112,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert all(abs(x - 1.2) < 1e-12 for x in metric["interval"])
         rows, tail = ab.journal(path)
         assert not tail and len(rows) == 16 and rows[0]["env"]["SARAGOSSA_RUST_ORACLE_DUMP_IDS"] == "1"
+        for order in ("abba", "baab", "abab"):
+            block = [dict(row, side=side) for row, side in zip(rows, order)]
+            for planned in ("abba", "baab", "abab"):
+                accepted = order == planned and planned != "abab"
+                assert ab.selected(dict(config, orders=[planned]), block) == (
+                    ({0: block}, []) if accepted else ({}, block))
         assert 'été metrics' in (path / rows[0]["stdout"]).read_text()
         assert rows[0]["sensors"]["gpu_freq_mhz_median"] == 900
         assert config["sides"]["a"]["sha256"] == ab.digest(binary)

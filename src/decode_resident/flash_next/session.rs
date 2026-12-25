@@ -14,15 +14,18 @@ use super::attention::{
     QsaDecodeDims, QsaScratch, QsaSparse,
 };
 use super::cycle_profile::CycleProfile;
+use super::draft_head::DraftHead;
 use super::encoders::{Brick, Encoders};
-use super::hc::{encode_hc_combine, encode_hc_mix, encode_hc_mix_rows, HcDims, HcScratch};
+use super::hc::{encode_hc_mix, encode_hc_mix_rows, HcDecode, HcDims, HcScratch, HcWeights};
 use super::kernels::FlashNextKernels;
 use super::ple::{encode_ple, encode_rms_norm_1p, stage_rows, PleScratch, PleState};
+use super::prefill_profile::PrefillProfile;
 use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
-    commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer, LinearAttentionMetalState,
-    LinearAttentionStepSpec, LinearAttnResidentDims, MetalExecutor,
+    checked_buffer, commit_and_wait, read_f32_buffer, read_u32_buffer, write_f32_buffer,
+    write_f32_rows, EncoderEndGuard, LinearAttentionMetalState, LinearAttentionStepSpec,
+    LinearAttnResidentDims, MetalExecutor, ScratchPool,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
@@ -30,7 +33,7 @@ use crate::{InferError, MemoryGuard, Result};
 
 /// Devtools labels disappear from the production encoder path.
 macro_rules! step_stage {
-    ($encoders:expr, $brick:ident, $label:literal) => {{
+    ($encoders:expr, $brick:ident, $label:expr) => {{
         #[cfg(feature = "devtools")]
         let encoder = $encoders.at_stage(Brick::$brick, $label)?;
         #[cfg(not(feature = "devtools"))]
@@ -41,7 +44,12 @@ macro_rules! step_stage {
 
 pub(super) mod dflash;
 mod prefill;
+mod prefix;
 mod rebuild;
+
+pub(super) use prefill::is_row_prefill;
+#[cfg(all(test, feature = "devtools"))]
+pub(super) use prefill::prefill_rows;
 
 /// Recurrent state or KV cache of a layer.
 enum LayerState {
@@ -77,7 +85,7 @@ pub(crate) enum MtpInput<'a> {
 enum MtpWork {
     SeedState,
     Residual,
-    Predict { logits: bool },
+    Predict { logits: bool, reduced: bool },
 }
 
 /// Output of an MTP step.
@@ -88,6 +96,9 @@ enum MtpWork {
 pub(crate) struct MtpOutput {
     /// Draft: argmax of the shared lm_head over the head mixer.
     pub(crate) argmax: u32,
+    /// Only a mapped argmax consumed by the proposal loop counts as usage.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) compact_argmax: bool,
     pub(crate) logits: Option<Vec<f32>>,
     /// Output hc residual (`[hc·hidden]`), read back on demand.
     pub(crate) hidden: Option<Vec<f32>>,
@@ -150,6 +161,8 @@ pub(crate) enum VerifyMutation {
     AliasFirstRow,
     /// Residual read back from the wrong ping-pong buffer.
     WrongResidual,
+    /// Reproduce the original shared QMM2 or narrow QMV grid in the row trunk.
+    LegacySharedGrid,
 }
 
 /// Oracles: observable trunk state (valid prefixes only).
@@ -262,7 +275,7 @@ struct DFlashTapCapture {
     buffer: Buffer,
 }
 
-/// Flash-Next resident decode of one sequence (<= 2051 tokens).
+/// Flash-Next resident decode of one sequence up to [`MAX_CAPACITY`].
 pub(crate) struct FlashNextSession {
     ckpt: Qwen4ExpCheckpoint,
     executor: MetalExecutor,
@@ -270,6 +283,11 @@ pub(crate) struct FlashNextSession {
     kernels: FlashNextKernels,
     queue: CommandQueue,
     weights: FlashNextWeights,
+    /// Only proposal encoders can substitute this head for the target.
+    pub(super) draft_head: Option<DraftHead>,
+    /// A trunk-only session defers the decision until its first resident draft.
+    draft_head_checked: bool,
+    memory_guard: Option<MemoryGuard>,
     /// States of the trunk layers, then, last, that of the MTP layer if
     /// the head is loaded: `reset`, resume points and budgets thus cover it
     /// automatically, the trunk encoding stopping at the layers.
@@ -291,6 +309,10 @@ pub(crate) struct FlashNextSession {
     index: Buffer,
     capture: Buffer,
     dflash_taps: Option<DFlashTapCapture>,
+    /// Keep one high-water mark per row role across chunks and session resets.
+    prefill_scratch: ScratchPool,
+    /// One idle trunk workspace. A prefill owns it until the last consumer finishes.
+    prefill_buffers: Option<Box<prefill::RowBuffers>>,
     hc_scratch: HcScratch,
     ple_scratch: PleScratch,
     qsa_scratch: QsaScratch,
@@ -311,12 +333,18 @@ pub(crate) struct FlashNextSession {
     base_checkpoint: Option<u64>,
     /// Id counter for resume points.
     next_checkpoint: std::cell::Cell<u64>,
+    /// Only this session can own references to its append-only KV rows.
+    prefix: Option<crate::qwen4_generation::prefix::History<prefix::PrefixPoint>>,
+    pub(super) reused_prefix_tokens: usize,
     /// Initial (zero) DeltaNet states, for [`Self::reset`].
     initial_linear: Vec<Option<LinearAttentionMetalState>>,
     /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
     #[cfg(feature = "devtools")]
     profiler: Option<super::profile::StepProfiler>,
-    /// True after a GPU execution error: states uncertain, not refused.
+    /// Dedicated counters so prompt and target work cannot enter draft totals.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) draft_profile: Option<super::profile::StepProfiler>,
+    /// GPU and host state may disagree until a successful reset or restore.
     poisoned: bool,
     /// Chunk size selected by the last row prefill's memory guard.
     #[cfg(test)]
@@ -552,13 +580,17 @@ fn ple_input_bytes(ckpt: &Qwen4ExpCheckpoint) -> u64 {
     (ckpt.config.ple_dim * element) as u64
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no production entry point yet (serve, step 9): exercised by the oracles"
-    )
-)]
+/// The MTP estimate also includes its head state, so this bounds the
+/// verifier allocation even for a target with no MTP loaded.
+pub(super) fn trunk_verifier_bytes(ckpt: &Qwen4ExpCheckpoint, capacity: usize) -> u64 {
+    let mut config = ckpt.config.clone();
+    config.mtp_layers = 1;
+    let with_verify = session_state_bytes(&config, capacity);
+    config.mtp_layers = 0;
+    with_verify.saturating_sub(session_state_bytes(&config, capacity))
+        + 2 * VERIFY_ROWS as u64 * ple_input_bytes(ckpt)
+}
+
 impl FlashNextSession {
     /// Opens the checkpoint, loads the trunk onto the GPU and allocates the states for
     /// `capacity` tokens (within the limit of [`MAX_CAPACITY`]).
@@ -579,10 +611,15 @@ impl FlashNextSession {
             )));
         }
         let ple_bytes = ple_input_bytes(&ckpt);
-        let executor = MetalExecutor::new()?;
+        let executor = MetalExecutor::new_for_flash_next()?;
         let arena = DecodeResidentState::new(executor.device().clone())?;
         let kernels = FlashNextKernels::new(executor.device())?;
         let weights = FlashNextWeights::load(&executor, &ckpt, guard)?;
+        let draft_head = if weights.mtp.is_some() {
+            DraftHead::load(&executor, &ckpt, &weights.lm_head, guard)?
+        } else {
+            None
+        };
         let c = &ckpt.config;
         LoadStage {
             resident: session_state_bytes(c, capacity)
@@ -657,7 +694,10 @@ impl FlashNextSession {
                 out: zeros(&executor, width),
                 raw_snapshot: zeros(&executor, c.indexer_compress * c.indexer_head_dim),
             }),
+            draft_head_checked: weights.mtp.is_some(),
+            memory_guard: guard.cloned(),
             weights,
+            draft_head,
             verify: None,
             pending: None,
             mtp_raw_rows: None,
@@ -679,7 +719,10 @@ impl FlashNextSession {
                 .new_buffer(4, MTLResourceOptions::StorageModeShared),
             capture: zeros(&executor, c.layer_kinds.len() * width),
             dflash_taps: None,
+            prefill_scratch: ScratchPool::default(),
+            prefill_buffers: None,
             hc_scratch: HcScratch {
+                normed_bf16: None,
                 normed: zeros(&executor, width),
                 low: zeros(&executor, c.hc_lowrank),
                 up: zeros(&executor, width),
@@ -736,6 +779,8 @@ impl FlashNextSession {
             epoch: 0,
             base_checkpoint: None,
             next_checkpoint: std::cell::Cell::new(0),
+            prefix: None,
+            reused_prefix_tokens: 0,
             initial_linear: Vec::new(),
             #[cfg(feature = "devtools")]
             profiler: if super::profile::profile_requested() {
@@ -744,6 +789,8 @@ impl FlashNextSession {
                 None
             },
             poisoned: false,
+            #[cfg(all(test, feature = "devtools"))]
+            draft_profile: None,
             #[cfg(test)]
             guarded_chunk_rows: 0,
             #[cfg(test)]
@@ -809,7 +856,7 @@ impl FlashNextSession {
                 LayerState::Full(_) => Ok(None),
             })
             .collect::<Result<_>>()?;
-        // Verifications are only used for MTP speculation.
+        // Trunk-only sessions admit a verifier on demand for suffix or DFlash.
         if session.weights.mtp.is_some() {
             session.verify = Some(session.verify_buffers()?);
         }
@@ -898,6 +945,36 @@ impl FlashNextSession {
             ));
         }
         Ok(())
+    }
+
+    #[cfg(feature = "devtools")]
+    fn resolve_profile(
+        &mut self,
+        profiler: Option<super::profile::StepProfiler>,
+        command: &metal::CommandBufferRef,
+    ) {
+        self.profiler = profiler;
+        if let Some(profiler) = &self.profiler {
+            profiler.encode_resolve(command);
+        }
+    }
+
+    // Once submitted, a failed wait or counter read cannot roll back the GPU.
+    // Discard only the incomplete samples and refuse reuse before a reset.
+    fn finish_submission(&mut self, result: Result<()>, end: usize) -> Result<()> {
+        #[cfg(feature = "devtools")]
+        let result = match &mut self.profiler {
+            Some(p) => result
+                .and_then(|()| p.end_step())
+                .inspect_err(|_| p.abort_step()),
+            None => result,
+        };
+        crate::qwen4_generation::publish_position(
+            result,
+            &mut self.poisoned,
+            &mut self.position,
+            end,
+        )
     }
 
     /// Error if a verification is waiting for its [`Self::accept`].
@@ -1129,25 +1206,11 @@ impl FlashNextSession {
         }
         encoders.end();
         #[cfg(feature = "devtools")]
-        if let Some(profiler) = profiler.as_ref() {
-            profiler.encode_resolve(command_buffer);
-        }
-        if let Err(error) = profile.submit("verify", command_buffer) {
-            self.poisoned = true;
-            return Err(error);
-        }
-        #[cfg(feature = "devtools")]
-        {
-            let measured = profile.span("counter_readback", |_| {
-                profiler.as_mut().map_or(Ok(()), |p| p.end_step())
-            });
-            self.profiler = profiler;
-            if let Err(error) = measured {
-                self.poisoned = true;
-                return Err(error);
-            }
-        }
-        self.position = base.0 + rows;
+        self.resolve_profile(profiler, command_buffer);
+        let submitted = profile.submit("verify", command_buffer);
+        profile.span("counter_readback", |_| {
+            self.finish_submission(submitted, base.0 + rows)
+        })?;
         Ok(PendingVerify {
             position: base.0,
             ple_step: base.1,
@@ -1454,6 +1517,24 @@ impl FlashNextSession {
         Ok(())
     }
 
+    fn full_storage(&self, capacity: usize) -> Result<(FullAttentionMetalState, Buffer)> {
+        let c = &self.ckpt.config;
+        // Flash-Next pins KV to f32, including when a session grows.
+        let kv = self.arena.full_attention_with_format(
+            capacity,
+            c.heads,
+            c.kv_heads,
+            c.head_dim,
+            crate::decode_resident::KvFormat::F32,
+            None,
+        )?;
+        let pooled = zeros(
+            &self.executor,
+            (capacity / c.indexer_compress + 1) * c.indexer_head_dim,
+        );
+        Ok((kv, pooled))
+    }
+
     fn fresh_states(&self, capacity: usize) -> Result<Vec<LayerState>> {
         let c = &self.ckpt.config;
         let spec = self.linear_spec;
@@ -1485,21 +1566,9 @@ impl FlashNextSession {
                     })
                 }
                 crate::qwen_loader::qwen4_exp::Qwen4ExpLayerKind::Full => {
-                    // KV pinned to f32: neither `SARAGOSSA_RUST_KV_BF16` nor the
-                    // quantized KV applies (the N2 oracle compares at 1e-5).
-                    let kv = self.arena.full_attention_with_format(
-                        capacity,
-                        c.heads,
-                        c.kv_heads,
-                        c.head_dim,
-                        crate::decode_resident::KvFormat::F32,
-                        None,
-                    )?;
+                    let (kv, pooled) = self.full_storage(capacity)?;
                     let indexer = IndexerState {
-                        pooled: zeros(
-                            &self.executor,
-                            (capacity / c.indexer_compress + 1) * c.indexer_head_dim,
-                        ),
+                        pooled,
                         raw: zeros(&self.executor, c.indexer_compress * c.indexer_head_dim),
                     };
                     Ok(LayerState::Full(Box::new((kv, indexer))))
@@ -1627,8 +1696,18 @@ impl FlashNextSession {
 
     /// Accumulated GPU profile, if active.
     #[cfg(feature = "devtools")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only the profiling oracles read the profiler")
+    )]
     pub(crate) fn profiler_mut(&mut self) -> Option<&mut super::profile::StepProfiler> {
         self.profiler.as_mut()
+    }
+
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn enable_profiling(&mut self) -> Result<()> {
+        self.profiler = Some(super::profile::StepProfiler::new(self.executor.device())?);
+        Ok(())
     }
 
     /// Runs diagnostic setup without opening sampled encoders.
@@ -1766,6 +1845,7 @@ impl FlashNextSession {
     ///
     /// Returns a Metal copy or KV truncation error.
     pub(crate) fn reset(&mut self) -> Result<()> {
+        self.clear_prefixes();
         // Invalidated during the restore: a partial failure leaves mixed states,
         // which only a complete `reset` rehabilitates.
         self.poisoned = true;
@@ -1812,6 +1892,31 @@ impl FlashNextSession {
         Ok(())
     }
 
+    fn checkpoint_buffer_bytes(&self) -> u64 {
+        self.states
+            .iter()
+            .map(|state| match state {
+                LayerState::Linear(state) => MetalExecutor::linear_attn_state_bytes(state),
+                LayerState::Full(full) => full.1.raw.length(),
+            })
+            .sum::<u64>()
+            + self.ple_state.ring.length()
+    }
+
+    fn checkpoint_buffer(&self, bytes: u64) -> Result<Buffer> {
+        checked_buffer(
+            self.executor.device(),
+            bytes,
+            MTLResourceOptions::StorageModeShared,
+        )
+    }
+
+    fn snapshot_ring(&self, source: &Buffer) -> Result<Buffer> {
+        let copy = self.checkpoint_buffer(source.length())?;
+        self.copy_f32(source, &copy, (source.length() / 4) as usize)?;
+        Ok(copy)
+    }
+
     /// Resume point at the current position: DeltaNet states, KV lengths,
     /// ring and PLE context. The KV and pooled keys of earlier positions
     /// are not copied: the resume is valid as long as the
@@ -1822,33 +1927,24 @@ impl FlashNextSession {
     ///
     /// Returns a Metal copy error, or if the session is invalidated: its
     /// state is partial and a later `restore` would pass it off as sound.
-    pub(crate) fn checkpoint(&self, guard: Option<&MemoryGuard>) -> Result<SessionCheckpoint> {
+    pub(crate) fn checkpoint(&mut self, guard: Option<&MemoryGuard>) -> Result<SessionCheckpoint> {
         self.refuse_pending()?;
         self.refuse_poisoned()?;
         if let Some(guard) = guard {
-            let bytes: u64 = self
-                .states
-                .iter()
-                .map(|state| match state {
-                    LayerState::Linear(state) => MetalExecutor::linear_attn_state_bytes(state),
-                    LayerState::Full(full) => full.1.raw.length(),
-                })
-                .sum::<u64>()
-                + self.ple_state.ring.length();
+            self.prefill_buffers = None;
             guard
-                .check_allocation(bytes)
+                .check_allocation(self.checkpoint_buffer_bytes())
                 .map_err(InferError::MemoryGuard)?;
         }
-        let linear = self
+        let states: Vec<_> = self
             .states
             .iter()
             .map(|state| match state {
-                LayerState::Linear(state) => {
-                    self.executor.snapshot_linear_attn_state(state).map(Some)
-                }
-                LayerState::Full(_) => Ok(None),
+                LayerState::Linear(state) => Some(state),
+                LayerState::Full(_) => None,
             })
-            .collect::<Result<_>>()?;
+            .collect();
+        let linear = self.executor.snapshot_linear_attn_states(&states)?;
         let kv_lens = self
             .states
             .iter()
@@ -1857,18 +1953,12 @@ impl FlashNextSession {
                 LayerState::Linear(_) => None,
             })
             .collect();
-        let ring_len = (self.ple_state.ring.length() / 4) as usize;
-        let ple_ring = zeros(&self.executor, ring_len);
-        self.copy_f32(&self.ple_state.ring, &ple_ring, ring_len)?;
+        let ple_ring = self.snapshot_ring(&self.ple_state.ring)?;
         let indexer_raw = self
             .states
             .iter()
             .map(|state| match state {
-                LayerState::Full(full) => {
-                    let len = (full.1.raw.length() / 4) as usize;
-                    let copy = zeros(&self.executor, len);
-                    self.copy_f32(&full.1.raw, &copy, len).map(|()| Some(copy))
-                }
+                LayerState::Full(full) => self.snapshot_ring(&full.1.raw).map(Some),
                 LayerState::Linear(_) => Ok(None),
             })
             .collect::<Result<_>>()?;
@@ -1903,7 +1993,9 @@ impl FlashNextSession {
                 "stale Flash-Next resume point (other history branch)".to_string(),
             ));
         }
+        self.clear_prefixes();
         self.poisoned = true;
+        let mut pairs = Vec::new();
         for ((state, linear), len) in self
             .states
             .iter_mut()
@@ -1912,7 +2004,7 @@ impl FlashNextSession {
         {
             match (state, linear, len) {
                 (LayerState::Linear(state), Some(snapshot), None) => {
-                    self.executor.restore_linear_attn_state(state, snapshot)?;
+                    pairs.push((&*state, snapshot));
                 }
                 (LayerState::Full(full), None, Some(len)) => full.0.truncate(*len)?,
                 _ => {
@@ -1922,6 +2014,7 @@ impl FlashNextSession {
                 }
             }
         }
+        self.executor.restore_linear_attn_states(&pairs)?;
         for (state, raw) in self.states.iter().zip(&checkpoint.indexer_raw) {
             if let (LayerState::Full(full), Some(raw)) = (state, raw) {
                 let len = (raw.length() / 4) as usize;
@@ -1944,14 +2037,25 @@ impl FlashNextSession {
     fn copy_f32(&self, src: &Buffer, dst: &Buffer, len: usize) -> Result<()> {
         let command_buffer = self.queue.new_command_buffer();
         let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(encoder);
         self.executor
             .encode_copy_with_offsets(encoder, src, 0, dst, 0, len)?;
-        encoder.end_encoding();
+        guard.end();
         commit_and_wait(command_buffer)
     }
 
     pub(super) fn draft_target(&self) -> &Qwen4ExpCheckpoint {
         &self.ckpt
+    }
+
+    pub(super) fn ensure_verifier(&mut self) -> Result<()> {
+        if self.verify.is_none() {
+            crate::memory_guard::process_memory_guard()
+                .check_allocation(trunk_verifier_bytes(&self.ckpt, self.capacity))
+                .map_err(InferError::MemoryGuard)?;
+            self.verify = Some(self.verify_buffers()?);
+        }
+        Ok(())
     }
 
     /// Enables selected HC taps on a fresh sequence; no allocation in ordinary AR.
@@ -1974,15 +2078,10 @@ impl FlashNextSession {
             return Ok(());
         }
         let tap_bytes = ((VERIFY_ROWS + 1) * layers.len() * self.ckpt.config.hidden * 4) as u64;
-        // The MTP estimate also includes its head state, so this bounds the
-        // verifier allocation even for an AR-only target with no MTP loaded.
+        // The row capture width is part of the prefill layout.
+        self.prefill_buffers = None;
         let verify_bytes = if self.verify.is_none() {
-            let mut config = self.ckpt.config.clone();
-            config.mtp_layers = 1;
-            let with_verify = session_state_bytes(&config, self.capacity);
-            config.mtp_layers = 0;
-            with_verify.saturating_sub(session_state_bytes(&config, self.capacity))
-                + 2 * VERIFY_ROWS as u64 * ple_input_bytes(&self.ckpt)
+            trunk_verifier_bytes(&self.ckpt, self.capacity)
         } else {
             0
         };
@@ -2045,18 +2144,15 @@ impl FlashNextSession {
                 .collect();
             crate::metal_backend::write_u32_buffer(output, &indices)
         } else {
-            let mut streams = Vec::with_capacity(tokens.len() * c.hc_width());
-            for &token in tokens {
-                let row = self.ckpt.affine_rows(
-                    &Qwen4ExpCheckpoint::trunk("embed_tokens"),
-                    None,
-                    token..token + 1,
-                )?;
-                for _ in 0..c.hc_count {
-                    streams.extend_from_slice(row.data());
-                }
-            }
-            write_f32_buffer(output, &streams)
+            // Write directly into the idle shared slot. A second host copy
+            // of 2048 × 8192 f32 streams would allocate 64 MiB per pass.
+            let table = Qwen4ExpCheckpoint::trunk("embed_tokens");
+            let rows = tokens.iter().map(|&token| {
+                self.ckpt
+                    .affine_rows(&table, None, token..token + 1)
+                    .map(crate::Tensor::into_data)
+            });
+            write_f32_rows(output, rows, c.hc_count)
         }
     }
 
@@ -2100,7 +2196,7 @@ impl FlashNextSession {
     /// Returns an error if the capacity is reached, on an n-gram read or
     /// on Metal encoding and execution.
     pub(crate) fn step(&mut self, token: usize, logits: bool, layers: bool) -> Result<StepOutput> {
-        self.step_with(token, logits, layers, true, true)
+        self.step_with(token, logits, layers, true, true, &mut ())
     }
 
     /// Replays `token` (context) without final mixer or lm_head: states, KV and
@@ -2110,7 +2206,11 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::step`].
     pub(crate) fn replay(&mut self, token: usize) -> Result<()> {
-        self.step_with(token, false, false, false, false)
+        self.replay_profiled(token, &mut ())
+    }
+
+    fn replay_profiled(&mut self, token: usize, profile: &mut impl PrefillProfile) -> Result<()> {
+        self.step_with(token, false, false, false, false, profile)
             .map(|_| ())
     }
 
@@ -2121,6 +2221,7 @@ impl FlashNextSession {
         layers: bool,
         head: bool,
         qwen4_resident_decode: bool,
+        profile: &mut impl PrefillProfile,
     ) -> Result<StepOutput> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -2229,23 +2330,9 @@ impl FlashNextSession {
         encoders.end();
         let encode = encode_started.elapsed();
         #[cfg(feature = "devtools")]
-        if let Some(profiler) = profiler.as_ref() {
-            profiler.encode_resolve(command_buffer);
-        }
-        if let Err(error) = commit_and_wait(command_buffer) {
-            // Partial GPU execution possible: recurrent states and KV uncertain.
-            self.poisoned = true;
-            return Err(error);
-        }
-        #[cfg(feature = "devtools")]
-        {
-            if let Some(profiler) = profiler.as_mut() {
-                profiler.end_step()?;
-            }
-            self.profiler = profiler;
-        }
+        self.resolve_profile(profiler, command_buffer);
+        self.finish_submission(profile.submit(command_buffer, None), self.position + 1)?;
         self.ple_state.context = context;
-        self.position += 1;
         let width = self.hc_dims.width();
         let (vocab, layer_count) = (self.ckpt.config.vocab, self.ckpt.config.layer_kinds.len());
         let argmax = if head {
@@ -2434,6 +2521,29 @@ impl FlashNextSession {
         logits: bool,
         hidden: bool,
     ) -> Result<MtpOutput> {
+        self.mtp_step_with(h, token, logits, hidden, false)
+    }
+
+    /// The mask oracle reads full logits. Only ordinary speculative predictions
+    /// may return a local index, which must be mapped before chaining.
+    pub(super) fn mtp_draft(
+        &mut self,
+        h: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+    ) -> Result<MtpOutput> {
+        let reduced = !logits && self.draft_head.is_some();
+        self.mtp_step_with(h, token, logits, false, reduced)
+    }
+
+    fn mtp_step_with(
+        &mut self,
+        h: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+        hidden: bool,
+        reduced: bool,
+    ) -> Result<MtpOutput> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -2469,6 +2579,17 @@ impl FlashNextSession {
         write_f32_buffer(&buffers.embed, row.data())?;
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
+        #[cfg(all(test, feature = "devtools"))]
+        let mut profile = self.draft_profile.take();
+        #[cfg(all(test, feature = "devtools"))]
+        let mut encoders = match profile.as_mut() {
+            Some(p) => {
+                p.begin_step();
+                Encoders::profiled(command_buffer, p)
+            }
+            None => Encoders::single(command_buffer),
+        };
+        #[cfg(not(all(test, feature = "devtools")))]
         let mut encoders = Encoders::single(command_buffer);
         let encoded = match h {
             MtpInput::Host(h) => write_f32_buffer(&buffers.h[0], h),
@@ -2485,9 +2606,14 @@ impl FlashNextSession {
                 Ok(())
             }),
         }
-        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits }));
+        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits, reduced }));
         if let Err(error) = encoded {
             drop(encoders);
+            #[cfg(all(test, feature = "devtools"))]
+            if let Some(mut p) = profile {
+                p.abort_step();
+                self.draft_profile = Some(p);
+            }
             // Nothing is submitted: only the KV length advanced.
             if let Some(LayerState::Full(full)) = self.states.last_mut() {
                 if full.0.truncate(rows).is_err() {
@@ -2497,7 +2623,18 @@ impl FlashNextSession {
             return Err(error);
         }
         encoders.end();
+        #[cfg(all(test, feature = "devtools"))]
+        {
+            self.draft_profile = profile;
+            if let Some(p) = &self.draft_profile {
+                p.encode_resolve(command_buffer);
+            }
+        }
         if let Err(error) = commit_and_wait(command_buffer) {
+            #[cfg(all(test, feature = "devtools"))]
+            if let Some(p) = &mut self.draft_profile {
+                p.abort_step();
+            }
             self.poisoned = true;
             return Err(error);
         }
@@ -2508,7 +2645,26 @@ impl FlashNextSession {
                 "MTP step committed (row {rows} appended), read-back failed: {error}"
             ))
         };
-        self.mtp_post_commit(rows, logits, hidden).map_err(engaged)
+        #[cfg(all(test, feature = "devtools"))]
+        if let Some(p) = &mut self.draft_profile {
+            p.end_step()
+                .inspect_err(|_| p.abort_step())
+                .map_err(engaged)?;
+        }
+        let mut output = self
+            .mtp_post_commit(rows, logits, hidden)
+            .map_err(engaged)?;
+        if let Some(head) = self.draft_head.as_ref().filter(|_| reduced) {
+            output.argmax = head.global(output.argmax).map_err(|error| {
+                self.poisoned = true;
+                engaged(error)
+            })?;
+            #[cfg(all(test, feature = "devtools"))]
+            {
+                output.compact_argmax = true;
+            }
+        }
+        Ok(output)
     }
 
     /// Read-backs of a submitted, finished MTP step.
@@ -2526,6 +2682,8 @@ impl FlashNextSession {
         let slot = c.layer_kinds.len();
         Ok(MtpOutput {
             argmax,
+            #[cfg(all(test, feature = "devtools"))]
+            compact_argmax: false,
             logits: logits
                 .then(|| read_f32_buffer(&self.logits, c.vocab))
                 .transpose()?,
@@ -2648,6 +2806,7 @@ impl FlashNextSession {
                 &[&buffers.h[1]],
                 &self.x,
                 None,
+                &mut HcDecode::default(),
                 #[cfg(feature = "devtools")]
                 None,
             )?;
@@ -2723,6 +2882,8 @@ impl FlashNextSession {
             &mut cur,
             rows,
             c.layer_kinds.len(),
+            &mut HcDecode::default(),
+            None,
             #[cfg(test)]
             hooks,
         )?;
@@ -2735,7 +2896,7 @@ impl FlashNextSession {
             0,
             width,
         )?;
-        let MtpWork::Predict { logits } = work else {
+        let MtpWork::Predict { logits, reduced } = work else {
             // Protect the exposed residual before a rebuild reuses h.
             crate::metal_backend::post_dispatch_barrier(encoder);
             return Ok(());
@@ -2749,6 +2910,7 @@ impl FlashNextSession {
             self.hc_dims,
             &buffers.h[cur],
             &self.x,
+            &mut HcDecode::default(),
             #[cfg(feature = "devtools")]
             None,
         )?;
@@ -2764,11 +2926,16 @@ impl FlashNextSession {
                 true,
             )?;
         }
+        let head = self
+            .draft_head
+            .as_ref()
+            .filter(|_| reduced)
+            .map_or(&self.weights.lm_head, |head| &head.weight);
         self.executor.encode_lm_head_argmax_buffers(
             encoder,
             &mut owned,
             &self.x,
-            &self.weights.lm_head,
+            head,
             &self.index,
             c.hidden,
         )?;
@@ -2789,6 +2956,7 @@ impl FlashNextSession {
         let mut owned = Vec::new();
         let width = self.hc_dims.width();
         let mut cur = 0_usize;
+        let mut decode = HcDecode::new(&self.kernels, qwen4_resident_decode);
         let ctx = LayerEncoder {
             kernels: &self.kernels,
             executor: &self.executor,
@@ -2844,6 +3012,13 @@ impl FlashNextSession {
                     stride: self.capacity / self.indexer_dims.compress + 1,
                 }),
             };
+            // PLE rewrites the residual before the next attention mix.
+            // The final combine can feed the head mixer directly.
+            let next_hc = match self.weights.layers.get(index + 1) {
+                Some(_) if index + 1 == c.ple_layer => None,
+                Some(next) => Some(&next.attn_hc),
+                None => head.then_some(&self.weights.mixer),
+            };
             ctx.encode(
                 encoders,
                 &mut owned,
@@ -2854,6 +3029,8 @@ impl FlashNextSession {
                 &mut cur,
                 self.position,
                 index,
+                &mut decode,
+                next_hc,
                 #[cfg(test)]
                 hooks,
             )?;
@@ -2901,7 +3078,7 @@ impl FlashNextSession {
         if !head {
             return Ok(());
         }
-        let encoder = step_stage!(encoders, Mixer, "norm");
+        let encoder = step_stage!(encoders, Mixer, decode.mix_stage());
         {
             #[cfg(feature = "devtools")]
             let mut stages = encoders.stage_hook(Brick::Mixer);
@@ -2914,6 +3091,7 @@ impl FlashNextSession {
                 self.hc_dims,
                 &self.h[cur],
                 &self.x,
+                &mut decode,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;
@@ -3010,17 +3188,19 @@ impl LayerEncoder<'_> {
         clippy::too_many_arguments,
         reason = "Metal encoding: explicit state, compact KV, residuals and oracles"
     )]
-    fn encode(
+    fn encode<'weights>(
         &self,
         encoders: &mut Encoders<'_>,
         owned: &mut Vec<Buffer>,
         gathered: &mut FullAttentionMetalState,
-        layer: &LayerWeights,
+        layer: &'weights LayerWeights,
         state: &mut LayerState,
         h: &[Buffer; 2],
         cur: &mut usize,
         position: usize,
         index: usize,
+        decode: &mut HcDecode<'weights>,
+        next_hc: Option<&'weights HcWeights>,
         #[cfg(test)] hooks: LayerHooks<'_>,
     ) -> Result<()> {
         #[cfg(test)]
@@ -3030,7 +3210,7 @@ impl LayerEncoder<'_> {
             forced_routing,
             capture,
         } = hooks;
-        let encoder = step_stage!(encoders, Hc, "norm");
+        let encoder = step_stage!(encoders, Hc, decode.mix_stage());
         {
             #[cfg(feature = "devtools")]
             let mut stages = encoders.stage_hook(Brick::Hc);
@@ -3043,6 +3223,7 @@ impl LayerEncoder<'_> {
                 self.hc_dims,
                 &h[*cur],
                 self.x,
+                decode,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;
@@ -3095,6 +3276,7 @@ impl LayerEncoder<'_> {
                         scratch: self.indexer_scratch,
                         gathered,
                         dims: self.indexer_dims,
+                        allow_indexed: self.qwen4_resident_decode,
                         #[cfg(test)]
                         skip_index_topk,
                         #[cfg(test)]
@@ -3134,17 +3316,19 @@ impl LayerEncoder<'_> {
         }
         let encoder = step_stage!(encoders, Hc, "combine");
         crate::metal_backend::post_dispatch_barrier(encoder);
-        encode_hc_combine(
+        decode.combine(
             self.kernels,
+            self.executor,
             encoder,
             self.hc_scratch,
             self.hc_dims,
             &h[*cur],
             self.branch,
             &h[1 - *cur],
+            Some(&layer.mlp_hc),
         );
         *cur = 1 - *cur;
-        let encoder = step_stage!(encoders, Hc, "norm");
+        let encoder = step_stage!(encoders, Hc, decode.mix_stage());
         {
             #[cfg(feature = "devtools")]
             let mut stages = encoders.stage_hook(Brick::Hc);
@@ -3157,6 +3341,7 @@ impl LayerEncoder<'_> {
                 self.hc_dims,
                 &h[*cur],
                 self.x,
+                decode,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;
@@ -3209,14 +3394,16 @@ impl LayerEncoder<'_> {
         }
         let encoder = step_stage!(encoders, Hc, "combine");
         crate::metal_backend::post_dispatch_barrier(encoder);
-        encode_hc_combine(
+        decode.combine(
             self.kernels,
+            self.executor,
             encoder,
             self.hc_scratch,
             self.hc_dims,
             &h[*cur],
             self.branch,
             &h[1 - *cur],
+            next_hc,
         );
         *cur = 1 - *cur;
         Ok(())

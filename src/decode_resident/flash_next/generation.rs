@@ -25,13 +25,20 @@ impl FlashNextGenerator {
     /// Estimated resident weight bytes, excluding disk-only n-gram tables.
     #[must_use]
     pub fn resident_weight_bytes(checkpoint: &Qwen4ExpCheckpoint) -> u64 {
-        super::weights::load_plan(checkpoint)
+        let weights: u64 = super::weights::load_plan(checkpoint)
             .iter()
             .map(|stage| stage.resident)
-            .sum()
+            .sum();
+        // Budget the full requested subset without reading tokenizer files.
+        // This safely over-reserves if the tokenizer or EOS check later declines it.
+        if checkpoint.config.mtp_layers > 0 {
+            weights.saturating_add(super::draft_head::reserve(checkpoint))
+        } else {
+            weights
+        }
     }
 
-    /// Includes retained MTP weights, if present, and the full DFlash reserve.
+    /// Includes retained MTP weights, the trunk-only verifier or the DFlash reserve.
     ///
     /// # Errors
     /// Rejects invalid capacity or incompatible draft metadata before upload.
@@ -41,12 +48,24 @@ impl FlashNextGenerator {
         mode: &GenerationMode,
     ) -> Result<u64> {
         let weights = Self::resident_weight_bytes(checkpoint);
-        if let GenerationMode::DFlash { draft_model } = mode {
+        if matches!(mode, GenerationMode::Suffix | GenerationMode::DFlash { .. }) {
             if capacity > MAX_SESSION_CAPACITY {
                 return Err(InferError::Config("Qwen4 capacity too large".into()));
             }
             super::session::validate_resident_config(&checkpoint.config)?;
-            let extra = super::dflash::additional_bytes(checkpoint, draft_model, capacity.max(1))?;
+            let capacity = capacity.max(1);
+            let extra = if let GenerationMode::DFlash { draft_model } = mode {
+                let draft = super::dflash::additional_bytes(checkpoint, draft_model, capacity)?;
+                // A trunk-only DFlash target attaches its draft head with the
+                // resident drafter. An MTP session already owns the same table.
+                if checkpoint.config.mtp_layers == 0 {
+                    draft.saturating_add(super::draft_head::reserve(checkpoint))
+                } else {
+                    draft
+                }
+            } else {
+                super::session::trunk_verifier_bytes(checkpoint, capacity)
+            };
             return Ok(weights.saturating_add(extra));
         }
         Ok(weights)
@@ -57,8 +76,11 @@ impl FlashNextGenerator {
     ///
     /// # Errors
     /// Propagates checkpoint, capacity, memory guard and Metal failures.
-    pub fn open(checkpoint: Qwen4ExpCheckpoint, capacity: usize) -> Result<Self> {
+    pub fn open(mut checkpoint: Qwen4ExpCheckpoint, capacity: usize) -> Result<Self> {
         let mode = validate_speculation(crate::runtime_flags::env_var, 0.0, DEFAULT_MTP_DEPTH)?;
+        if mode == GenerationMode::Suffix {
+            checkpoint.config.mtp_layers = 0;
+        }
         let guard = crate::memory_guard::process_memory_guard();
         if matches!(mode, GenerationMode::DFlash { .. }) {
             guard
@@ -91,6 +113,48 @@ impl FlashNextGenerator {
         self.session.capacity()
     }
 
+    /// Opt in to same-session checkpoints. Change the scope when switching
+    /// clients or adapters. A zero limit or budget disables reuse and purges it.
+    pub fn configure_prefix_cache(&mut self, scope: [u8; 32], limit: usize, budget: usize) {
+        self.session.configure_prefix_cache(scope, limit, budget);
+    }
+
+    /// Grow in place when checkpoints exist and the memory guard admits the
+    /// replacement buffers. A false result requires an ordinary cold reopen.
+    ///
+    /// # Errors
+    /// Propagates allocation and Metal copy failures.
+    pub fn grow_prefix_capacity(
+        &mut self,
+        capacity: usize,
+        guard: &crate::MemoryGuard,
+    ) -> Result<bool> {
+        self.session.grow_prefix_capacity(capacity, guard)
+    }
+
+    /// Estimated additional bytes held by resident prefix checkpoints.
+    #[must_use]
+    pub fn prefix_cache_bytes(&self) -> usize {
+        self.session.prefix_bytes()
+    }
+
+    /// An idle prefill workspace is reclaimable even without checkpoints.
+    #[must_use]
+    pub fn has_evictable_cache(&self) -> bool {
+        self.session.has_evictable_cache()
+    }
+
+    /// Release idle prefill storage first, then the least recently used checkpoint.
+    pub fn evict_prefix_block(&mut self) -> Option<usize> {
+        self.session.evict_prefix()
+    }
+
+    /// Actual hit length of the last generation, including a suppressed EOS.
+    #[must_use]
+    pub fn reused_prefix_tokens(&self) -> usize {
+        self.session.reused_prefix_tokens
+    }
+
     /// Clears request history while retaining the weights and allocated buffers.
     ///
     /// # Errors
@@ -110,7 +174,7 @@ impl FlashNextGenerator {
     ///
     /// # Errors
     /// Rejects invalid prompts/options, insufficient capacity or a missing MTP
-    /// head, and propagates Metal failures. The next call resets all history.
+    /// head, and propagates Metal failures. A poisoned session resets on retry.
     pub fn generate(
         &mut self,
         prompt: &[usize],
@@ -118,6 +182,23 @@ impl FlashNextGenerator {
         options: &GenerationOptions,
         depth: usize,
         mut on_token: impl FnMut(usize) -> bool,
+    ) -> Result<GenerationOutput> {
+        self.generate_with_reuse(prompt, max_tokens, options, depth, |token, _| {
+            on_token(token)
+        })
+    }
+
+    /// Like [`Self::generate`], reporting restored prompt rows with each token.
+    ///
+    /// # Errors
+    /// Propagates validation, prefill, restore and decode failures.
+    pub fn generate_with_reuse(
+        &mut self,
+        prompt: &[usize],
+        max_tokens: usize,
+        options: &GenerationOptions,
+        depth: usize,
+        mut on_token: impl FnMut(usize, usize) -> bool,
     ) -> Result<GenerationOutput> {
         let mode = GenerationMode::from_options(options, depth)?;
         let (&last, prefix) = prompt
@@ -160,7 +241,7 @@ impl FlashNextGenerator {
                 resident,
                 prompt,
                 max_tokens,
-                |token| output.push(token, &mut on_token),
+                |token| output.push(token, &mut |id| on_token(id, 0)),
             )?;
             return Ok(GenerationOutput {
                 timings: GenerationTimings {
@@ -172,15 +253,20 @@ impl FlashNextGenerator {
                 tokens: output.tokens,
             });
         }
-        if let GenerationMode::Speculative { depth } = mode {
+        if matches!(
+            mode,
+            GenerationMode::Speculative { .. }
+                | GenerationMode::Suffix
+                | GenerationMode::Hybrid { .. }
+        ) {
             let generation = generate_speculative_streaming(
                 &mut self.session,
                 prompt,
                 max_tokens,
-                depth,
+                mode.mtp_depth(),
                 &options.stop_token_ids,
-                &SpecOptions::default(),
-                |token| output.push(token, &mut on_token),
+                &SpecOptions::for_mode(&mode)?,
+                |token, reused| output.push(token, &mut |id| on_token(id, reused)),
             )?;
             return Ok(GenerationOutput {
                 tokens: output.tokens,
@@ -192,7 +278,7 @@ impl FlashNextGenerator {
             });
         }
 
-        self.session.reset()?;
+        self.session.begin_prompt(false)?;
         let started = Instant::now();
         // Match qwen4-greedy's chunking and final prompt step exactly.
         self.session.prefill(prefix)?;
@@ -226,7 +312,7 @@ impl FlashNextGenerator {
                 decode += started.elapsed();
                 decode_tokens += 1;
             }
-            if !output.push(token, &mut on_token) {
+            if !output.push(token, &mut |id| on_token(id, self.reused_prefix_tokens())) {
                 break;
             }
             input = token;

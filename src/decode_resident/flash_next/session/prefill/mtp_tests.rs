@@ -303,7 +303,7 @@ fn trunk_outputs(
     let mut outputs = Vec::new();
     for chunk in tokens.chunks(rows) {
         if chunk.len() == 1 {
-            let step = session.step_with(chunk[0], false, true, false, false)?;
+            let step = session.step_with(chunk[0], false, true, false, false, &mut ())?;
             outputs.push(
                 step.layers
                     .and_then(|mut layers| layers.pop())
@@ -312,7 +312,7 @@ fn trunk_outputs(
         } else {
             let mut context = session.ple_state.context.clone();
             session.stage_chunk(&buffers, 0, chunk, &mut context, None)?;
-            let cur = session.prefill_chunk(&buffers, 0, chunk, &mut context, None)?;
+            let cur = session.prefill_chunk(&buffers, 0, chunk, &mut context, None, &mut ())?;
             let all = read_f32_buffer(&buffers.h[cur], chunk.len() * width)?;
             outputs.extend(all.chunks_exact(width).map(<[f32]>::to_vec));
         }
@@ -571,13 +571,13 @@ fn check_seed_projections(session: &mut FlashNextSession, rows: usize) -> Result
     let indices = zeros(&session.executor, rows);
     write_u32_buffer(&indices, &ids)?;
     let embeddings = zeros(&session.executor, rows * dims.hidden);
-    session.submit_mtp_history(0, |s, encoders| {
+    session.submit_mtp_history(0, &mut (), |s, encoders| {
         let encoder = encoders.at(Brick::Hc)?;
         s.gather_seed_embeddings(encoder, &indices, &embeddings, rows)?;
         s.encode_seed_fc(encoder, &buffers, residuals, &embeddings, input, rows)
     })?;
     let fh = read_u32_buffer(&buffers.hc.up, rows * width)?;
-    session.submit_mtp_history(0, |s, encoders| {
+    session.submit_mtp_history(0, &mut (), |s, encoders| {
         s.encode_seed_mixer(encoders.at(Brick::Hc)?, &buffers, input, rows)
     })?;
     let history = session.mtp_state_digest()?;
@@ -592,7 +592,7 @@ fn check_seed_projections(session: &mut FlashNextSession, rows: usize) -> Result
         let m = session.mtp.as_ref().expect("invariant: MTP session");
         write_f32_buffer(&m.embed, e.data())?;
         write_f32_buffer(&m.h[0], &h[r * width..(r + 1) * width])?;
-        session.submit_mtp_history(r, |s, encoders| {
+        session.submit_mtp_history(r, &mut (), |s, encoders| {
             s.encode_mtp(encoders, r, MtpWork::SeedState)
         })?;
         let m = session.mtp.as_ref().expect("invariant: MTP session");
@@ -641,14 +641,16 @@ fn seed_chunk_failures() -> Result<()> {
     write_f32_buffer(&residuals, &vec![0.25; 2 * width])?;
     let buffers = session.row_buffers(2);
     let spare = Some((&buffers, &*buffers.h[1]));
-    session.mtp_seed_chunk(&residuals, &[1], None)?;
+    session.mtp_seed_chunk(&residuals, &[1], None, &mut ())?;
     let before = snapshot(&session)?;
 
     // The per-row path discovers these errors after encoding earlier rows.
     // The batch must reject them before gathering or reading the last row.
     let invalid_token = session.ckpt.config.vocab;
     for tokens in [&[2, invalid_token][..], &[2, 3, 4][..]] {
-        assert!(session.mtp_seed_chunk(&residuals, tokens, spare).is_err());
+        assert!(session
+            .mtp_seed_chunk(&residuals, tokens, spare, &mut ())
+            .is_err());
         assert_eq!(session.mtp_rows(), Some(1));
         assert!(!session.poisoned);
         assert!(snapshot(&session)? == before, "unsubmitted seed state");
@@ -657,7 +659,7 @@ fn seed_chunk_failures() -> Result<()> {
     if crate::runtime_flags::qwen4_mtp_seed_batched() {
         // Fail after the batched KV append advanced the host length but
         // before encoding the final full row. No commands may be submitted.
-        let error = session.submit_mtp_history(1, |s, encoders| {
+        let error = session.submit_mtp_history(1, &mut (), |s, encoders| {
             s.encode_seed_mixer(encoders.at(Brick::Hc)?, &buffers, &residuals, 1)?;
             assert_eq!(s.mtp_rows(), Some(2));
             Err(InferError::Metal("injected final-row failure".into()))
@@ -670,12 +672,14 @@ fn seed_chunk_failures() -> Result<()> {
 
     session.fail_mtp_rebuild_completion = true;
     let error = session
-        .mtp_seed_chunk(&residuals, &[2, 3], spare)
+        .mtp_seed_chunk(&residuals, &[2, 3], spare, &mut ())
         .expect_err("invariant: injected seed completion failure");
     assert!(error.to_string().contains("injected"));
     assert!(session.poisoned);
     assert!(!session.fail_mtp_rebuild_completion);
-    assert!(session.mtp_seed_chunk(&residuals, &[1], None).is_err());
+    assert!(session
+        .mtp_seed_chunk(&residuals, &[1], None, &mut ())
+        .is_err());
     session.reset()?;
     session.prefill_mtp_with_rows(&[1, 2], 2, None)?;
     assert_eq!(session.position(), 1);

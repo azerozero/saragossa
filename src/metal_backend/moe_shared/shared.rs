@@ -7,6 +7,15 @@ use super::*;
 
 mod phases;
 
+/// Short prefill chunks and other models also use the verification tail.
+/// Only Flash-Next target verification may replace a pair of u8 QMM2s.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedGateUp {
+    Generic,
+    Rows,
+    FlashNextVerify,
+}
+
 struct MoeSharedBufferEncodeContext<'a, 'encoder> {
     encoder: &'encoder ComputeCommandEncoderRef,
     owned_buffers: &'a mut Vec<Buffer>,
@@ -293,6 +302,7 @@ impl MetalExecutor {
         in_dim: usize,
         weights: &MetalMoeSharedWeights,
         top_k: usize,
+        mut pool: Option<&mut ScratchPool>,
     ) -> Result<()> {
         if rows == 0 {
             return Err(InferError::Dimension(
@@ -321,14 +331,9 @@ impl MetalExecutor {
         let shared_inter_dim = shape.shared_inter_dim;
         trace_dispatch_path("moe_shared_rows", rows, out_dim, in_dim);
         let total_topk = checked_len(rows, top_k, "moe shared rows topk total")?;
-        let scratch = self.allocate_moe_shared_rows_scratch(
-            rows,
-            top_k,
-            expert_count,
-            inter_dim,
-            out_dim,
-            shared_inter_dim,
-        )?;
+        let scratch =
+            self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool.as_deref_mut())?;
+        let gather = self.allocate_moe_gather_rows_scratch(total_topk, inter_dim, pool)?;
 
         let router_out_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -361,9 +366,9 @@ impl MetalExecutor {
             rows,
             stacked: &weights.stacked,
             indices: &scratch.indices,
-            gate: &scratch.gate,
-            up: &scratch.up,
-            hidden: &scratch.hidden,
+            gate: &gather.gate,
+            up: &gather.up,
+            hidden: &gather.hidden,
             down: &scratch.down,
             slots: total_topk,
             inter_dim,
@@ -428,6 +433,8 @@ impl MetalExecutor {
         in_dim: usize,
         weights: &MetalMoeSharedWeights,
         top_k: usize,
+        flash_next_verify: bool,
+        mut pool: Option<&mut ScratchPool>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let level = crate::runtime_flags::moe_verify_tail_level();
@@ -444,6 +451,7 @@ impl MetalExecutor {
                 in_dim,
                 weights,
                 top_k,
+                pool,
             );
         }
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
@@ -453,14 +461,9 @@ impl MetalExecutor {
         let shared_inter_dim = shape.shared_inter_dim;
         trace_dispatch_path("moe_shared_verify_rows", rows, out_dim, in_dim);
         let total_topk = checked_len(rows, top_k, "moe shared verify rows topk total")?;
-        let scratch = self.allocate_moe_shared_rows_scratch(
-            rows,
-            top_k,
-            expert_count,
-            inter_dim,
-            out_dim,
-            shared_inter_dim,
-        )?;
+        let scratch =
+            self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool.as_deref_mut())?;
+        let gather = self.allocate_moe_gather_rows_scratch(total_topk, inter_dim, pool)?;
 
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
@@ -498,9 +501,9 @@ impl MetalExecutor {
                 rows,
                 stacked: &weights.stacked,
                 indices: &scratch.indices,
-                gate: &scratch.gate,
-                up: &scratch.up,
-                hidden: &scratch.hidden,
+                gate: &gather.gate,
+                up: &gather.up,
+                hidden: &gather.hidden,
                 down: &scratch.down,
                 slots: total_topk,
                 inter_dim,
@@ -543,9 +546,9 @@ impl MetalExecutor {
             rows,
             stacked: &weights.stacked,
             indices: &scratch.indices,
-            gate: &scratch.gate,
-            up: &scratch.up,
-            hidden: &scratch.hidden,
+            gate: &gather.gate,
+            up: &gather.up,
+            hidden: &gather.hidden,
             down: &scratch.down,
             slots: total_topk,
             inter_dim,
@@ -595,7 +598,7 @@ impl MetalExecutor {
                 &scratch.indices,
                 order,
                 total_topk,
-                &scratch.hidden,
+                &gather.hidden,
             )?,
             None => false,
         };
@@ -607,54 +610,29 @@ impl MetalExecutor {
             self.encode_swiglu(
                 encoder,
                 owned_buffers,
-                &scratch.gate,
-                &scratch.up,
-                &scratch.hidden,
+                &gather.gate,
+                &gather.up,
+                &gather.hidden,
                 checked_len(total_topk, inter_dim, "moe shared verify rows swiglu")?,
             )?;
         }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
-        let projected_gate_dim = self.encode_matmul_weight_buffers(
+        self.encode_moe_shared_rows_gate_up(
             encoder,
+            owned_buffers,
             input_buffer,
             rows,
             in_dim,
-            &weights.shared_gate,
-            &scratch.shared_gate,
-            false,
+            weights,
+            &scratch,
+            shared_inter_dim,
+            if flash_next_verify {
+                SharedGateUp::FlashNextVerify
+            } else {
+                SharedGateUp::Rows
+            },
         )?;
-        if projected_gate_dim != 1 {
-            return Err(InferError::Dimension(format!(
-                "shared gate verify rows Metal outputs {projected_gate_dim}, expected 1"
-            )));
-        }
-        let shared_fused = rows <= crate::runtime_flags::moe_verify_shared_fused_max_rows()
-            && self.can_fuse_shared_gate_up_buffers(
-                &weights.shared_gate_proj,
-                &weights.shared_up_proj,
-            )
-            && self.encode_gate_up_swiglu_fast_buffers_rows(
-                encoder,
-                input_buffer,
-                &weights.shared_gate_proj,
-                &weights.shared_up_proj,
-                &scratch.shared_hidden,
-                rows,
-                in_dim,
-            )?;
-        if !shared_fused {
-            self.encode_moe_shared_rows_gate_up(
-                encoder,
-                owned_buffers,
-                input_buffer,
-                rows,
-                in_dim,
-                weights,
-                &scratch,
-                shared_inter_dim,
-            )?;
-        }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "routed down")?;
         let mut routed_phase = MoeRoutedSharedPhase {
@@ -664,9 +642,9 @@ impl MetalExecutor {
             rows,
             stacked: &weights.stacked,
             indices: &scratch.indices,
-            gate: &scratch.gate,
-            up: &scratch.up,
-            hidden: &scratch.hidden,
+            gate: &gather.gate,
+            up: &gather.up,
+            hidden: &gather.hidden,
             down: &scratch.down,
             slots: total_topk,
             inter_dim,
@@ -675,7 +653,7 @@ impl MetalExecutor {
         let ordered_down = match &order {
             Some(order) => self.encode_gather_matmul_ordered(
                 encoder,
-                &scratch.hidden,
+                &gather.hidden,
                 total_topk,
                 &weights.stacked.down,
                 &scratch.indices,

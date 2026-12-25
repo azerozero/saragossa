@@ -1,0 +1,656 @@
+//! One gpulock child owns the complete block, including all warmups.
+use crate::{
+    abba::{hex, prompt_hash, Plan, ResultLine, Take, PREFIX},
+    cli::{Flags, Options, IDS, MODEL, PROFILE, ROWS},
+    process,
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("invariant: xtask is a workspace member")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Artifact {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub revision: String,
+    pub model_sha256: Option<String>,
+    pub model_files: Vec<(PathBuf, u64, u128)>,
+    pub device: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Job {
+    pub test: String,
+    pub flags: Flags,
+    pub arms: [Flags; 2],
+    pub plan: Option<Plan>,
+    pub endpoint: String,
+    pub n: usize,
+    pub prompt: Option<String>,
+    pub mode: u8,
+    pub artifact: Option<Artifact>,
+    pub timeout_secs: u64,
+    pub expected_first: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Completed {
+    pub artifact: Artifact,
+    pub takes: Vec<Take>,
+    pub sensors: Vec<serde_json::Value>,
+}
+
+fn sha(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut input = File::open(path)?;
+    let mut buf = vec![0; 1024 * 1024];
+    loop {
+        process::check()?;
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hex(hash.finalize()))
+}
+
+fn model_files(flags: &Flags) -> Result<Vec<(PathBuf, u64, u128)>> {
+    let mut files = vec![];
+    if let Some(dir) = flags.get(MODEL) {
+        for entry in fs::read_dir(dir).context("checkpoint directory")? {
+            let path = entry?.path();
+            if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("safetensors" | "json" | "bin")
+            ) {
+                let info = path.metadata()?;
+                files.push((
+                    path,
+                    info.len(),
+                    info.modified()?
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_nanos(),
+                ));
+            }
+        }
+        files.sort();
+        ensure!(!files.is_empty(), "no checkpoint files");
+    }
+    Ok(files)
+}
+
+fn output(cmd: &mut Command) -> Result<String> {
+    let out = cmd.current_dir(root()).output()?;
+    ensure!(
+        out.status.success(),
+        "{cmd:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+fn build() -> Result<PathBuf> {
+    let mut stdout = tempfile::tempfile()?;
+    // The build runs in a background process group. Keep all three file
+    // descriptors off the terminal, including when TOSTOP is set.
+    let mut stderr = tempfile::tempfile()?;
+    let status = process::run(
+        Command::new("nice")
+            .current_dir(root())
+            .args([
+                "-n",
+                "10",
+                "env",
+                "CARGO_BUILD_JOBS=2",
+                "cargo",
+                "test",
+                "--locked",
+                "--release",
+                "--lib",
+                "-p",
+                "saragossa",
+                "--features",
+                "metal,devtools",
+                "--no-run",
+                "--message-format=json-render-diagnostics",
+            ])
+            .stdin(Stdio::null())
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?),
+        process::Group::Build,
+    );
+    stderr.rewind()?;
+    let _ = io::copy(&mut stderr, &mut io::stderr());
+    let status = status?;
+    ensure!(status.success(), "release build failed");
+    stdout.rewind()?;
+    let mut text = String::new();
+    stdout.read_to_string(&mut text)?;
+    let mut paths = vec![];
+    for line in text.lines() {
+        let row: serde_json::Value = serde_json::from_str(line)?;
+        if row["reason"] == "compiler-artifact"
+            && row["profile"]["test"] == true
+            && row["target"]["name"] == "saragossa"
+        {
+            if let Some(path) = row["executable"].as_str() {
+                paths.push(PathBuf::from(path));
+            }
+        }
+    }
+    ensure!(paths.len() == 1, "expected one library test executable");
+    Ok(paths.remove(0))
+}
+
+pub fn prepare(o: &Options) -> Result<Artifact> {
+    let path = match &o.binary {
+        Some(path) => path.clone(),
+        None => build()?,
+    };
+    let mut revision = output(Command::new("git").args(["rev-parse", "HEAD"]))?;
+    if !output(Command::new("git").args(["status", "--porcelain", "--untracked-files=no"]))?
+        .is_empty()
+    {
+        revision.push_str("-dirty");
+    }
+    let files = model_files(&o.flags)?;
+    let model_sha256 = if files.is_empty() {
+        None
+    } else {
+        let mut hash = Sha256::new();
+        for (file, _, _) in &files {
+            hash.update(
+                file.file_name()
+                    .context("missing filename")?
+                    .as_encoded_bytes(),
+            );
+            hash.update(sha(file)?);
+        }
+        Some(hex(hash.finalize()))
+    };
+    let device = output(Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]))?;
+    Ok(Artifact {
+        sha256: sha(&path)?,
+        path,
+        revision,
+        model_sha256,
+        model_files: files,
+        device,
+    })
+}
+
+pub fn prompt(path: &str, n: usize) -> Result<String> {
+    let text = fs::read_to_string(path).with_context(|| format!("read IDs at {path}"))?;
+    let ids = text
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect::<Result<Vec<usize>, _>>()?;
+    ensure!(
+        !ids.is_empty() && (n == 0 || ids.len() == n),
+        "wrong prompt length for {n}"
+    );
+    Ok(prompt_hash(&ids))
+}
+
+fn gate(phase: &str) -> Result<()> {
+    ensure!(
+        Command::new("python3")
+            .args(["-I", "-B"])
+            .arg(root().join("tools/bench_gate.py"))
+            .arg(phase)
+            .status()?
+            .success(),
+        "gate failed at {phase}"
+    );
+    Ok(())
+}
+
+fn libtest(binary: &Path, job: &Job, flags: &Flags, plan: Option<Plan>) -> Result<String> {
+    let test = &job.test;
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        // Keep peak footprint and RSS in the log, outside the test's clock.
+        let mut time = Command::new("/usr/bin/time");
+        time.arg("-l").arg(binary);
+        time
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = Command::new(binary);
+    cmd.args([
+        "--ignored",
+        "--exact",
+        test,
+        "--nocapture",
+        "--test-threads=1",
+        "--color=never",
+    ]);
+    cmd.envs(flags);
+    if let Some(p) = plan {
+        cmd.env("XTASK_PLAN", serde_json::to_string(&p)?);
+    }
+    let out =
+        process::timed_output(&mut cmd, test, job.timeout_secs).context("execute library test")?;
+    ensure!(out.status.success(), "{test} failed ({})", out.status);
+    let stdout = String::from_utf8(out.stdout)?;
+    let stderr = String::from_utf8(out.stderr)?;
+    let summaries: Vec<_> = stdout
+        .lines()
+        .filter(|l| l.starts_with("test result:"))
+        .collect();
+    ensure!(
+        summaries.len() == 1
+            && summaries[0].starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;")
+            && stdout.contains(&format!("test {test} ...")),
+        "expected exactly one passing ignored test: {test}"
+    );
+    ensure!(
+        !stdout
+            .lines()
+            .chain(stderr.lines())
+            .any(|l| l.contains("skip:")),
+        "skipped oracle in {test}"
+    );
+    ensure!(!stderr.contains(PREFIX), "unexpected result on stderr");
+    Ok(stdout)
+}
+
+fn prefill_rows(flags: &Flags, n: usize) -> Result<usize> {
+    let prefix = n
+        .checked_sub(1)
+        .filter(|n| *n > 0)
+        .context("empty prefill prefix")?;
+    let rows = flags
+        .get(ROWS)
+        .context("missing prefill rows")?
+        .parse::<usize>()?;
+    Ok(rows.max(1).min(prefix))
+}
+
+// With --nocapture the first print can share a line with libtest's banner.
+// Keep records anchored so a marker in a diagnostic or payload is inert.
+fn output_lines<'a>(text: &'a str, test: &str) -> impl Iterator<Item = &'a str> {
+    let banner = format!("test {test} ... ");
+    text.lines()
+        .map(move |line| line.strip_prefix(&banner).unwrap_or(line))
+}
+
+fn parse(text: &str, job: &Job, plan: Plan, revision: &str, flags: &Flags) -> Result<Vec<Take>> {
+    let mut lines = output_lines(text, &job.test).filter_map(|line| line.strip_prefix(PREFIX));
+    let line: ResultLine = serde_json::from_str(lines.next().context("missing ABBA result")?)?;
+    ensure!(lines.next().is_none(), "multiple ABBA results");
+    ensure!(
+        line.revision == revision
+            && line.endpoint == job.endpoint
+            && line.n == job.n
+            && Some(&line.prompt_sha256) == job.prompt.as_ref(),
+        "revision, endpoint or prompt identity mismatch"
+    );
+    line.validate(plan).map_err(anyhow::Error::msg)?;
+    let rows = prefill_rows(flags, job.n)?;
+    ensure!(
+        line.takes.iter().all(|t| t.rows == rows),
+        "memory guard changed partition"
+    );
+    Ok(line.takes)
+}
+
+fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<()> {
+    if test != PROFILE {
+        let counts = text
+            .split_whitespace()
+            .filter_map(|s| s.strip_prefix("valid_pairs="))
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()?;
+        if counts.is_empty() {
+            ensure!(
+                text.contains("ms/token") || text.contains("ms/step"),
+                "missing profile measurements"
+            );
+        } else {
+            ensure!(
+                counts.iter().any(|&count| count > 0),
+                "no valid profile timestamps"
+            );
+        }
+        return Ok(());
+    }
+    let partition = output_lines(text, test)
+        .find_map(|line| line.strip_prefix("prefill_partition "))
+        .context("missing profile partition")?
+        .split_whitespace();
+    let count = |key: &str| -> Result<u64> {
+        Ok(partition
+            .clone()
+            .find_map(|s| s.strip_prefix(key))
+            .context("missing pair count")?
+            .parse()?)
+    };
+    ensure!(count("valid_pairs=")? > 0, "no valid profile timestamps");
+    ensure!(
+        count("invalid_pairs=")? == 0 || text.contains("unavailable"),
+        "incomplete profile reported as valid"
+    );
+    ensure!(
+        text.contains(&format!("prefill {n} tokens,")),
+        "profile length mismatch"
+    );
+    let dispatch = output_lines(text, test)
+        .find_map(|line| line.strip_prefix("prefill_dispatch "))
+        .context("missing profile dispatch evidence")?
+        .split_whitespace();
+    for (flag, label) in [
+        ("SARAGOSSA_QWEN4_PREFILL_FAST", "fast"),
+        ("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED", "dn_scan"),
+        ("SARAGOSSA_QWEN4_PREFILL_DN_PREWORK", "dn_prework"),
+    ] {
+        if let Some(value) = flags.get(flag) {
+            let expected = format!("{label}={}", value == "1");
+            ensure!(
+                dispatch.clone().any(|token| token == expected),
+                "profile dispatch mismatch for {flag}"
+            );
+        }
+    }
+    for (flag, label) in [
+        ("SARAGOSSA_QWEN4_PREFILL_MOE_SEG", "seg_calls="),
+        ("SARAGOSSA_QWEN4_QSA_ONEPASS", "onepass_rows="),
+    ] {
+        if let Some(value) = flags.get(flag) {
+            let calls = dispatch
+                .clone()
+                .find_map(|s| s.strip_prefix(label))
+                .context("missing dispatch count")?
+                .parse::<usize>()?;
+            ensure!(
+                (calls > 0) == (value == "1"),
+                "profile dispatch mismatch for {flag}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
+    let mut flags = job.flags.clone();
+    if job.mode != 0 {
+        flags.insert("SARAGOSSA_FLASH_NEXT_PROFILE".into(), job.mode.to_string());
+        flags.insert("SARAGOSSA_RUST_DECODE_PROFILE".into(), "1".into());
+    }
+    let Some(plan) = job.plan else {
+        let text = libtest(&artifact.path, job, &flags, None)?;
+        if job.mode != 0 {
+            validate_profile(&text, &job.test, job.n, &flags)?;
+        }
+        return Ok(vec![]);
+    };
+    let mut takes = vec![];
+    let mut first = job.expected_first;
+    for index in 0..if plan.single.is_some() { 4 } else { 1 } {
+        let current = Plan {
+            single: plan.single.map(|_| index),
+            ..plan
+        };
+        // Single-session probes apply the A override in the test. Open
+        // their session with B so opt-in pipelines are available.
+        let arm = current
+            .single
+            .map_or(1, |i| usize::from(current.order().as_bytes()[i] == b'B'));
+        flags.extend(job.arms[arm].clone());
+        let text = libtest(&artifact.path, job, &flags, Some(current))?;
+        for t in parse(&text, job, current, &artifact.revision, &flags)? {
+            ensure!(
+                *first.get_or_insert(t.first) == t.first,
+                "first token identity mismatch"
+            );
+            takes.push(t);
+        }
+    }
+    Ok(takes)
+}
+
+pub fn worker() -> Result<()> {
+    ensure!(
+        env::var_os("GPU_LOCK_HELD").is_some(),
+        "worker requires gpulock"
+    );
+    let job: Job = serde_json::from_reader(io::stdin().lock())?;
+    let artifact = job.artifact.as_ref().context("missing prepared artifact")?;
+    ensure!(
+        sha(&artifact.path)? == artifact.sha256 && model_files(&job.flags)? == artifact.model_files,
+        "binary or checkpoint changed between blocks"
+    );
+    if let Some(path) = job.flags.get(IDS) {
+        ensure!(Some(prompt(path, job.n)?) == job.prompt, "prompt changed");
+    }
+    gate("rest")?;
+    let takes = run_tests(&job, artifact)?;
+    gate("end")?;
+    ensure!(
+        model_files(&job.flags)? == artifact.model_files && sha(&artifact.path)? == artifact.sha256,
+        "checkpoint or executable changed during block"
+    );
+    let file = File::create_new(env::var_os("XTASK_RECORD").context("missing block path")?)?;
+    serde_json::to_writer_pretty(
+        file,
+        &Completed {
+            artifact: artifact.clone(),
+            takes,
+            sensors: vec![],
+        },
+    )?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Exclusion {
+    pub job: usize,
+    pub log: String,
+    pub reason: String,
+    pub phase: String,
+    pub slot: Option<crate::abba::Slot>,
+    pub sensors: Vec<serde_json::Value>,
+    pub gate_faults: Vec<serde_json::Value>,
+}
+
+impl Exclusion {
+    pub fn is_admission(&self) -> bool {
+        self.phase == "rest"
+            || (self.phase == "start" && self.slot.is_some_and(|s| s.slot == 0 && s.warm))
+    }
+}
+
+#[derive(Deserialize)]
+struct Veto {
+    reason: String,
+    phase: String,
+    slot: Option<crate::abba::Slot>,
+}
+
+pub enum Attempt {
+    Passed(Completed),
+    Excluded(Exclusion),
+}
+
+pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attempt> {
+    let record = o.out.join(format!("{stem}.json"));
+    let log_path = o.out.join(format!("{stem}.log"));
+    let log = File::create_new(&log_path)?;
+    // A large job can fill a pipe while gpulock waits for its ticket.
+    // Keep the parent free to forward interruptions during that wait.
+    let mut input = tempfile::tempfile()?;
+    serde_json::to_writer(&mut input, job)?;
+    input.rewind()?;
+    let mut cmd = Command::new("python3");
+    cmd.args(["-I", "-B"])
+        .arg(root().join("tools/gpulock.py"))
+        .args([
+            "run",
+            "--owner",
+            &o.owner,
+            "--prio",
+            &o.prio.to_string(),
+            "--",
+        ])
+        .env_remove("CARGO_BUILD_JOBS")
+        .arg(env::current_exe()?)
+        .arg("__locked")
+        .stdin(input)
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    for (name, _) in env::vars_os() {
+        if name.to_str().is_some_and(|k| {
+            k.starts_with("SARAGOSSA_") || k.starts_with("RETI_") || k.starts_with("XTASK_")
+        }) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.env("XTASK_RECORD", &record)
+        .env("XTASK_OUT", &o.out)
+        // Bound the gate's exclusion at this controller, before gpulock
+        // starts the worker. Its own launcher can be a real competitor.
+        .env("XTASK_HARNESS_PID", std::process::id().to_string())
+        .env(
+            "XTASK_ALLOW_DAEMONS",
+            serde_json::to_string(&o.allow_daemons)?,
+        );
+    let status = process::run(&mut cmd, process::Group::GpuLock)?;
+    let text = fs::read_to_string(&log_path)?;
+    if job.mode != 0 || !status.success() {
+        // The job log remains authoritative if SIGHUP closed the terminal.
+        let _ = io::stderr().write_all(text.as_bytes());
+    }
+    let records = |prefix: &str| {
+        output_lines(&text, &job.test)
+            .filter_map(|line| line.strip_prefix(prefix))
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<Vec<_>>>()
+    };
+    let sensors = records("XTASK_SENSOR ")?;
+    if !status.success() {
+        if let Some(line) =
+            output_lines(&text, &job.test).find_map(|line| line.strip_prefix("XTASK_VETO "))
+        {
+            let veto: Veto = serde_json::from_str(line)?;
+            ensure!(
+                matches!(veto.phase.as_str(), "rest" | "start" | "slot" | "end"),
+                "unknown veto phase: {}",
+                veto.phase
+            );
+            return Ok(Attempt::Excluded(Exclusion {
+                job: index,
+                log: format!("{stem}.log"),
+                reason: veto.reason,
+                phase: veto.phase,
+                slot: veto.slot,
+                sensors,
+                gate_faults: records("XTASK_GATE_FAULT ")?,
+            }));
+        }
+        let cause = text
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("Error:"))
+            .unwrap_or("worker failed");
+        bail!(
+            "{} ({status}): {cause}, see {}",
+            job.test,
+            log_path.display()
+        );
+    }
+    let mut completed: Completed = serde_json::from_reader(File::open(record)?)?;
+    completed.sensors = sensors;
+    Ok(Attempt::Passed(completed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefill_partition_rejects_missing_rows_and_empty_prefixes() {
+        let mut flags = Flags::new();
+        assert!(prefill_rows(&flags, 4).is_err());
+        flags.insert(ROWS.into(), "3".into());
+        assert!(prefill_rows(&flags, 0).is_err());
+        assert!(prefill_rows(&flags, 1).is_err());
+        assert_eq!(prefill_rows(&flags, 3).unwrap(), 2);
+    }
+
+    #[test]
+    fn profile_accepts_libtest_banner_and_partial_gpu_timings() {
+        let text = "test decode_resident::flash_next::tests::profile_qwen4_row_prefill ... prefill_dispatch fast=true seg_calls=0 onepass_rows=0 dn_scan=false dn_prework=false
+prefill_partition requested=2048 actual=2048 steps=2 tail=0 invalid_pairs=1 valid_pairs=325
+prefill 4096 tokens, rows 2048: 1.456557 s wall, GPU unavailable (invalid_pairs=1)
+  PLE                      0.003 ms/token
+Flash-Next profile: 1 invalid timestamp pairs skipped
+  hyper-connections        unavailable (invalid_pairs=1)
+  DeltaNet                 0.098 ms/token";
+        let flags = Flags::from([
+            ("SARAGOSSA_QWEN4_PREFILL_FAST".into(), "1".into()),
+            ("SARAGOSSA_QWEN4_PREFILL_MOE_SEG".into(), "0".into()),
+            ("SARAGOSSA_QWEN4_QSA_ONEPASS".into(), "0".into()),
+            ("SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED".into(), "0".into()),
+        ]);
+        validate_profile(text, PROFILE, 4096, &flags).unwrap();
+        let prefixed = text.replace(
+            "prefill_partition",
+            &format!("test {PROFILE} ... prefill_partition"),
+        );
+        validate_profile(&prefixed, PROFILE, 4096, &flags).unwrap();
+        for bad in [
+            text.replace("prefill_dispatch", "other_prefill_dispatch"),
+            text.replace("prefill_partition", "other_prefill_partition"),
+            text.replace("prefill_dispatch fast=true", "fast=true prefill_dispatch"),
+            text.replace("valid_pairs=325", "valid_pairs=0"),
+        ] {
+            assert!(validate_profile(&bad, PROFILE, 4096, &flags).is_err());
+        }
+    }
+
+    #[test]
+    fn profile_ignores_labels_in_diagnostics() {
+        let text = "prefill_dispatch fast=true
+prefill_partition invalid_pairs=0 valid_pairs=10
+prefill 4 tokens, rows 2: 1.0 ms/token";
+        let flags = Flags::from([("SARAGOSSA_QWEN4_PREFILL_FAST".into(), "1".into())]);
+        for label in ["prefill_dispatch", "prefill_partition"] {
+            let prefixed = text.replace(label, &format!("diagnostic: {label}"));
+            assert!(validate_profile(&prefixed, PROFILE, 4, &flags).is_err());
+
+            let mentioned = format!("waiting for {label} output\n{text}");
+            validate_profile(&mentioned, PROFILE, 4, &flags).unwrap();
+        }
+    }
+
+    #[test]
+    fn profile_cannot_silently_substitute_a_fallback() {
+        let text = "prefill_dispatch fast=true seg_calls=0 onepass_rows=0 dn_scan=false dn_prework=false\nprefill_partition invalid_pairs=0 valid_pairs=10\nprefill 4 tokens, rows 2: 1.0 ms/token";
+        for key in [
+            "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
+            "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
+            "SARAGOSSA_QWEN4_QSA_ONEPASS",
+        ] {
+            let mut flags = Flags::new();
+            flags.insert(key.into(), "1".into());
+            assert!(validate_profile(text, PROFILE, 4, &flags).is_err());
+            flags.insert(key.into(), "0".into());
+            assert!(validate_profile(text, PROFILE, 4, &flags).is_ok());
+        }
+    }
+}

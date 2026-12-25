@@ -636,7 +636,7 @@ impl DecoderLayer {
                             };
                             cache.append_batch(&key, &value, &layout)?;
                             if let Some(total_started) = total_started {
-                                eprintln!(
+                                stderrln!(
                                     "profile_layer prefill_gpu_total_us={}",
                                     total_started.elapsed().as_micros()
                                 );
@@ -646,7 +646,7 @@ impl DecoderLayer {
                         Err(error) => {
                             crate::thermal_guard::check_fallback(&error)?;
                             if trace_prefill_enabled() {
-                                eprintln!("prefill gpu fallback: {error}");
+                                stderrln!("prefill gpu fallback: {error}");
                             }
                         }
                     }
@@ -737,7 +737,7 @@ impl DecoderLayer {
                             Err(error) => {
                                 crate::thermal_guard::check_fallback(&error)?;
                                 if trace_prefill_enabled() {
-                                    eprintln!("prefill gpu gated fallback: {error}");
+                                    stderrln!("prefill gpu gated fallback: {error}");
                                 }
                             }
                         }

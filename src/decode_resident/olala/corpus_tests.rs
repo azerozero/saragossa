@@ -37,7 +37,7 @@
 //!   margin of the gaps between exact kernels and CPU reference); agreement
 //!   rates at 32 and 128 tokens reported.
 //!
-//! The default is the fastest configuration that meets v3.
+//! This historical test keeps the v3 baseline fixed. The Xp decision is in `docs/perf/olala-v4.md`.
 //!
 //! v3 verdict of 30 Nov 2026 (`olala_corpus_v3_real`, same corpus):
 //!
@@ -72,7 +72,7 @@
 //! Neither the online softmax (renormalization `exp(m − m')`) nor the tree
 //! sums have a variant bit-identical to the sequential order of the exact one;
 //! their gaps stay those of the floor (expert flips), but v3, fixed
-//! at this floor, rejects them. Default: bf16 weights (qmv) + reorganizations.
+//! at this floor, rejects them. The v3 baseline uses bf16 weights (qmv) and reorganizations.
 //!
 //! The historical tree-sum result covers the whole bundle, including
 //! prefill and MIMO. It does not isolate a single MoE operation. The current
@@ -296,14 +296,9 @@ fn reference() -> OlalaReference {
 }
 
 fn open(reference: &OlalaReference, mode: OlalaStateMode, fast: OlalaFast) -> OlalaSession {
-    OlalaSession::with_chunk(
-        reference,
-        mode,
-        &MemoryGuard::disabled(),
-        crate::runtime_flags::olala_prefill_chunk_tokens(),
-        fast,
-    )
-    .expect("invariant: session Olala")
+    // Keep the v3 floor, lever statistics and quantization comparisons at 256 rows.
+    OlalaSession::with_chunk(reference, mode, &MemoryGuard::disabled(), 256, fast)
+        .expect("invariant: session Olala")
 }
 
 /// Log-distributions of the exact kernels (upstream mode) at each step of each
@@ -428,7 +423,7 @@ fn v3_failures(label: &str, stats: &Stats, exact: &Stats) -> Vec<String> {
 }
 
 /// Levers judged at the v3 tolerances on the corpus; requires that
-/// [`OlalaFast::DEFAULT`] passes.
+/// [`OlalaFast::BASELINE`] passes.
 #[test]
 #[ignore = "real weights and corpus: SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_CORPUS"]
 fn olala_corpus_v3_real() {
@@ -436,11 +431,7 @@ fn olala_corpus_v3_real() {
     let corpus = corpus();
     let (want, exact) = exact_runs(&reference, &corpus);
     exact.print("exact");
-    let base = OlalaFast {
-        weights: true,
-        reorg: true,
-        ..OlalaFast::EXACT
-    };
+    let base = OlalaFast::BASELINE;
     let configs = [
         (
             "reorg only",
@@ -467,7 +458,7 @@ fn olala_corpus_v3_real() {
         ),
         ("all", OlalaFast::ALL),
     ];
-    let mut default_failures = Vec::new();
+    let mut baseline_failures = Vec::new();
     for (label, fast) in configs {
         let stats = config_stats(&reference, &corpus, &want, OlalaStateMode::Upstream, fast);
         stats.print(label);
@@ -476,18 +467,18 @@ fn olala_corpus_v3_real() {
             "v3 verdict {label}: {} failures {failures:#?}",
             failures.len()
         );
-        if fast == OlalaFast::DEFAULT {
-            default_failures.extend(failures);
+        if fast == OlalaFast::BASELINE {
+            baseline_failures.extend(failures);
         }
     }
     assert!(
-        default_failures.is_empty(),
-        "default: {default_failures:#?}"
+        baseline_failures.is_empty(),
+        "v3 baseline: {baseline_failures:#?}"
     );
 }
 
 /// Load-time quantization (`quant.rs`), measurement without threshold: u4
-/// and u8 defaults against the bf16 default, lockstep on the forced fork
+/// and u8 against the same bf16 E baseline, lockstep on the forced fork
 /// greedy of every case (no stored distributions). Full KL(bf16‖quant) per
 /// token, top-1 agreement with bf16, fork statistics; per-prompt JSON to
 /// `SARAGOSSA_OLALA_QUANT_JSON` for the paired bootstrap.
@@ -505,10 +496,10 @@ fn olala_corpus_quant_real() {
             (bits, OlalaReference::new(ckpt))
         })
         .collect();
-    let mut base = open(&bf16, OlalaStateMode::Upstream, OlalaFast::DEFAULT);
+    let mut base = open(&bf16, OlalaStateMode::Upstream, OlalaFast::BASELINE);
     let mut gpus: Vec<OlalaSession> = quantized
         .iter()
-        .map(|(_, r)| open(r, OlalaStateMode::Upstream, OlalaFast::DEFAULT))
+        .map(|(_, r)| open(r, OlalaStateMode::Upstream, OlalaFast::BASELINE))
         .collect();
     let mut base_stats = Stats::default();
     let mut stats: Vec<Stats> = quantized.iter().map(|_| Stats::default()).collect();

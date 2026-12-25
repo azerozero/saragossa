@@ -3,7 +3,7 @@ use super::external::TestResult;
 #[cfg(gpu_metal)]
 use crate::vision::prompt::SuppliedImage;
 #[cfg(gpu_metal)]
-use crate::{CausalDecoder, Tensor};
+use crate::Tensor;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -228,9 +228,7 @@ fn vision_llm_logits_against_frozen_transformers() -> TestResult {
         "BF16 calibration requires the native checkpoint, without quantization"
     );
     let assets = crate::ModelAssets::load_local(model_path)?;
-    let executor = crate::MetalExecutor::new()?;
-    let model: CausalDecoder =
-        crate::load_causal_decoder_for_metal(&assets, &executor)?.with_metal_executor(executor)?;
+    let model = super::load_decoder(&assets)?;
     for (index, (case, calibrated)) in inputs.cases.iter().zip(&calibration.cases).enumerate() {
         validate(calibrated);
         let reference = read_payload(&root(), &calibrated.payloads.f32)?;

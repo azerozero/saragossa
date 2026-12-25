@@ -316,7 +316,7 @@ impl WhisperEncoder {
             }
         };
         if timing {
-            eprintln!("[enc] conv1+conv2: {} ms", tc.elapsed().as_millis());
+            stderrln!("[enc] conv1+conv2: {} ms", tc.elapsed().as_millis());
         }
 
         // RESIDENT path (default on Metal): the layers in one command buffer,
@@ -330,7 +330,7 @@ impl WhisperEncoder {
                 let tr = std::time::Instant::now();
                 let out = metal.encode_whisper_encoder(&h, &enc)?;
                 if timing {
-                    eprintln!("[enc] resident 32 layers: {} ms", tr.elapsed().as_millis());
+                    stderrln!("[enc] resident 32 layers: {} ms", tr.elapsed().as_millis());
                 }
                 return Ok(out);
             }
@@ -353,7 +353,7 @@ impl WhisperEncoder {
             t_ffn += tf.elapsed().as_micros();
         }
         if timing {
-            eprintln!(
+            stderrln!(
                 "[enc] {} layers: attn={} ms, ffn={} ms",
                 self.layers.len(),
                 t_attn / 1000,
@@ -546,12 +546,12 @@ impl WhisperEncoder {
         let t_mel = std::time::Instant::now();
         let mel = self.log_mel_spectrogram(samples)?;
         if timing {
-            eprintln!("[stt] mel: {} ms", t_mel.elapsed().as_millis());
+            stderrln!("[stt] mel: {} ms", t_mel.elapsed().as_millis());
         }
         let t_encode_mel = std::time::Instant::now();
         let encoded = self.encode_mel(&mel, runtime)?;
         if timing {
-            eprintln!(
+            stderrln!(
                 "[stt] encode_mel: {} ms",
                 t_encode_mel.elapsed().as_millis()
             );
@@ -577,7 +577,7 @@ impl WhisperEncoder {
         let t_mel = std::time::Instant::now();
         let mel = self.log_mel_spectrogram(samples)?;
         if timing {
-            eprintln!("[stt] mel: {} us", t_mel.elapsed().as_micros());
+            stderrln!("[stt] mel: {} us", t_mel.elapsed().as_micros());
         }
         let t_enc = std::time::Instant::now();
         let nlc = transpose_mel_to_nlc(&mel)?;
@@ -585,7 +585,7 @@ impl WhisperEncoder {
         let enc = self.build_resident(metal)?;
         let features = metal.encode_whisper_features_resident(&nlc, &conv, &enc)?;
         if timing {
-            eprintln!("[stt] resident encode: {} us", t_enc.elapsed().as_micros());
+            stderrln!("[stt] resident encode: {} us", t_enc.elapsed().as_micros());
         }
         Ok(Some(features))
     }

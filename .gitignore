@@ -1,11 +1,18 @@
 /target
 /models
+/ai_model/
+/ext-engines/
 .DS_Store
 
-# Recette d'environnement du sandbox agent (chemins machine locaux).
+# Local environment and machine-specific paths.
 /orca.yaml
+/.venv/
+/.env
 __pycache__/
 
-# Sorties locales de campagne et temporaires de compilation.
+# Local benchmark, lint, build and audio output.
+/runs/
+/.lycheecache
+/clean.wav
 /mutants.out*/
 /.tmp/

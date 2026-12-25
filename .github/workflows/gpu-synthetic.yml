@@ -8,7 +8,10 @@ on:
   pull_request:
     paths:
       - .github/workflows/gpu-synthetic.yml
+      - tests/gpu_synthetic_list.rs
       - "src/**"
+      - tests/support/resident_qwen.rs
+      - tests/support/qwen4exp_mini.rs
       - "assets/**"
       - build.rs
       - Cargo.lock
@@ -24,6 +27,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  SARAGOSSA_REQUIRE_METAL: '1'
   # The prefill captures test returns without computing if timestamps are active.
   SARAGOSSA_RUST_GPU_TIMESTAMPS: '0'
 
@@ -52,15 +56,25 @@ jobs:
         run: |
           set -euo pipefail
           # Closed list: no external model, sidecar, HF cache or manual bench.
-          # The three DFlash cases below build their data in memory.
-          # The two NAX oracles stay local to the M5; the two heavy tests follow.
-          # Tests requiring GEMM NA (macos-15 has no MPP) are excluded; the exact
-          # list of exemptions lives in tests/gpu_synthetic_list.rs.
+          # DFlash builds its own fixtures. Long contexts run in the heavy batch.
+          # See tests/gpu_synthetic_list.rs for the GEMM NA exemptions.
           # A missing Metal device fails the job through the mandatory tests.
           # Keep the #[ignore] attributes until three stable CI passes.
           tests=(
+            decoder::tests::mtp_bf16_busy_claim_memory_guard_cleans_setup
+            decoder::tests::mtp_bf16_history_generation_adoption_and_f32_fallback
+            decoder::tests::mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once
+            decoder::tests::mtp_generation_publishes_shared_seed_history
+            decoder::tests::mtp_seed_shared_prefix_keeps_allocations
+            decoder::state_snapshot::persistent::tests::synthetic_metal_bf16_greedy_survives_restart
+            decoder::tests::dflash_decoder_entry_point_preserves_shared_storage
+            dflash::weights::tests::streamed_metal_weights_match_legacy_upload
+            metal_backend::tests::kernel_profiles_per_model_metal_parity
             serve::state::tests::agent_turn_prefills_only_new_tokens_and_matches_cold
             serve::state::tests::engines_sharing_decoder_match_serial_greedy
+            serve::state::shared_prefix::mtp_tests::shared_ssd_metal_mtp_complete
+            decoder::state_snapshot::persistent::tests::shared_ssd_metal_ram_admission
+            decoder::state_snapshot::persistent::tests::shared_ssd_metal_mtp_matches_cold_after_restart
             qwen_loader::flint_tests::synthetic_flint_resident_decode_without_fast_math_matches_cpu_oracle
             qwen_loader::flint_tests::synthetic_flint_greedy_identical_after_unload_and_reload
             decode_resident::rope_tests::rope_decode_matches_common_cpu_at_long_positions
@@ -72,14 +86,35 @@ jobs:
             decode_resident::olala::tests::olala_v_layers_metal_match_cpu_reference_synthetic
             decode_resident::olala::tests::olala_m_layers_metal_match_cpu_reference_synthetic
             decode_resident::olala::mamba::scan_tests::olala_mamba_tiled_scan_synthetic
-            decode_resident::olala::moe::olala_router_compensated_margin_synthetic
+            decode_resident::olala::session_tests::olala_moe_decode_determinism_synthetic
+            decode_resident::flash_next::tests::hc_decode::hc_decode_fusion_intermediates_bitwise
+            decode_resident::flash_next::tests::draft_head::native_u6_subset_matches_masked_logits
+            decode_resident::flash_next::tests::hc_decode::hc_boundary_intermediates_bitwise
+            decode_resident::flash_next::tests::hc_decode::hc_boundary_verify_rows_bitwise
+            decode_resident::flash_next::tests::layer_limit::qwen4_layer_limit_matches_cpu_and_exact_replay
+            decode_resident::flash_next::tests::qsa_indexed_ar::qwen4_qsa_indexed_ar_bitwise
+            decode_resident::flash_next::qsa_rows::tests::qsa_indexed_verify_rows_bitwise
+            decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise
+            decode_resident::flash_next::tests::qsa_seed::qwen4_qsa_dense_indexer_seed_bitwise
+            decode_resident::flash_next::tests::suffix::synthetic::qwen4_suffix_matches_ar
+            decode_resident::olala::mamba::scan_tests::olala_mamba_decode_oracle_synthetic
+            decode_resident::olala::mamba::scan_tests::olala_row_rotation_staged_matches_fused_bits_synthetic
+            decode_resident::olala::mamba::row_norm_tests::olala_row_norm_output_bits_synthetic
+            decode_resident::olala::olala_kv_row_norm_ring_bits_synthetic
+            decode_resident::olala::moe::tests::olala_router_compensated_margin_synthetic
+            decode_resident::olala::tests::olala_linear_precision_synthetic
             decode_resident::olala::quant_tests::olala_linear_ragged_tiles_synthetic
             decode_resident::olala::session::olala_session_profile_reconciles_synthetic
+            decode_resident::olala::session::olala_session_scratch_reuse_synthetic
+            decode_resident::olala::session::olala_moe_decode_prefill_synthetic
+            decode_resident::olala::tests::olala_moe_decode_oracle_synthetic
+            decode_resident::olala::moe::decode::tests::olala_moe_decode_dispatches_synthetic
             decode_resident::olala::tests::olala_blocks_metal_match_cpu_reference_synthetic
-            decode_resident::olala::moe::olala_grouped_experts_synthetic
+            decode_resident::olala::moe::tests::olala_grouped_experts_synthetic
             decode_resident::olala::session_tests::olala_session_exact_matches_cpu_reference_synthetic
             decode_resident::olala::session_tests::olala_session_upstream_matches_cpu_reference_synthetic
             decode_resident::olala::session_tests::olala_session_generate_reuses_prefix_synthetic
+            decode_resident::olala::session_tests::olala_session_top_p_without_top_k_samples_full_vocab_synthetic
             decode_resident::olala::session_tests::olala_session_rejects_before_dispatch_and_resets_after_failure_synthetic
             decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_token_by_token_synthetic
             decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_cpu_reference_synthetic
@@ -112,9 +147,21 @@ jobs:
             metal_backend::tests::rows_exact_norms_and_prologue
             metal_backend::tests::rows_exact_linear_block
             metal_backend::tests::rows_exact_linear_stages
+            metal_backend::tests::dn_prefill::dn_pipelined_matches_current_scan
+            metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
             metal_backend::tests::rows_exact_moe_tail
+            metal_backend::tests::moe_decode_fast::g0_moe_decode_topk_par_bitwise
+            metal_backend::tests::moe_decode_fast::g0_moe_decode_combine_fused_bitwise
+            metal_backend::tests::moe_decode_fast::g0_moe_decode_router_wide_bitwise
+            metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
+            metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_verify_rows_bitwise
+            # Always check the names. Run these separately where MPP is available.
+            metal_backend::tests::moe_segments::qwen4_moe_seg_matches_grouped
+            metal_backend::tests::moe_segments::qwen4_moe_seg_dump_bits
+            metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_declines_before_writing
             metal_backend::tests::rows_exact_dense_tail
             metal_backend::tests::rows_exact_argmax_ties
+            metal_backend::tests::argmax_f32_matches_cpu_at_block_boundaries
             metal_backend::tests::rows_exact_full_attn_qkv_prologue
             metal_backend::tests::rows_exact_qmv_contract_cpu_oracle
             metal_backend::tests::rows_exact_rms_prologue_u8
@@ -137,10 +184,16 @@ jobs:
             metal_backend::tests::gdn_storage_no_alias_without_retained_full
             metal_backend::tests::gdn_storage_alias_failure_keeps_caches_and_owners
             metal_backend::tests::affine_offsets_residual_bit_exact
+            metal_backend::tests::affine_qmv_suffix_matches_full_projection_bitwise
+            metal_backend::tests::affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows
+            metal_backend::tests::legacy_public_preset_api_applies_to_executor
             metal_backend::tests::qmv_u4_residual_matches_two_step_and_cpu
             metal_backend::tests::qmv_u4_residual_falls_back_without_mutation
             metal_backend::tests::bf16_rhs_cache_recovers_after_poisoning
             metal_backend::prefill::tests::prefill_resident_capture_tail_matches_full
+            metal_backend::mtp_control::tests::gpu_matches_cpu_oracle_two_decisions_one_command_buffer
+            decoder::resident::types::thermal_tests::inflight_drop_drains_under_rejection_and_unwind
+            decoder::vision::tests::vision_resident_prefill_and_decode_match_cpu
             decoder::tests::mtp_d1_resident_state_lease_survives_pool_reuse
             decoder::tests::mtp_fixed_depths_match_ar_synthetic
             decoder::tests::mtp_d2_u4_draft_head_matches_ar_synthetic
@@ -150,6 +203,8 @@ jobs:
             decoder::tests::llama3_rope_metal_matches_cpu_oracle
             decoder::tests::lookup_greedy_falls_back_without_output_gate
             decoder::tests::resident_llama3_rope_matches_cpu_oracle
+            qwen_loader::dense_bf16_tests::dense_bf16_file_storage_has_no_f32_copy
+            qwen_loader::dense_bf16_tests::dense_bf16_kill_switch_keeps_f32
             qwen_loader::flint_tests::synthetic_flint_kl_reference_roundtrip
           )
 
@@ -161,7 +216,7 @@ jobs:
             {
               printf '## Synthetic GPU tests\n\n'
               printf -- '- Runner : macos-15\n'
-              printf -- '- Selected tests: %s, single thread\n' "${#tests[@]}"
+              printf -- '- Listed tests: %s, single thread\n' "${#tests[@]}"
               printf -- '- Code de sortie : %s\n' "$status"
               printf -- '- Total duration (build, check and tests): %s s\n' "$total"
               if [[ -n "$gpu_start" ]]; then
@@ -184,11 +239,54 @@ jobs:
           diff -u "$RUNNER_TEMP/gpu-synthetic-expected.txt" "$RUNNER_TEMP/gpu-synthetic-actual.txt"
 
           gpu_start=$SECONDS
-          cargo test --features metal,devtools -- --ignored --exact "${tests[@]}" --test-threads=1
+          suite=()
+          bf16=()
+          for test in "${tests[@]}"; do
+            case "$test" in
+              decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
+              *::affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows) qmm8="$test" ;;
+              *::dense_bf16_file_storage_has_no_f32_copy) single_copy_on="$test" ;;
+              *::dense_bf16_kill_switch_keeps_f32) single_copy_off="$test" ;;
+              *::qwen4_moe_seg_matches_grouped) grouped="$test" ;;
+              *::qwen4_moe_seg_dump_bits) dump_bits="$test" ;;
+              *) suite+=("$test") ;;
+            esac
+          done
+          # Cached flags need fresh processes. Keep the rest of the suite on defaults.
+          SARAGOSSA_RUST_QMM8=1 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$qmm8" --test-threads=1
+          SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=1 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$single_copy_on" --test-threads=1
+          SARAGOSSA_RUST_SINGLE_COPY_WEIGHTS=0 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$single_copy_off" --test-threads=1
+          # Keep the fixed-depth fallback oracles independent of adaptive drafting.
+          SARAGOSSA_RUST_MTP_LOOKUP_DRAFT=0 SARAGOSSA_RUST_MTP_ADAPTIVE_DEPTH=0 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "${bf16[@]}" --test-threads=1
+          cargo test --features metal,devtools -- --ignored --exact "${suite[@]}" --test-threads=1
+
+          version=$(sw_vers -productVersion)
+          if (( ${version%%.*} < 26 )); then
+            reason="Segmented MoE not run on macOS $version. MPP requires macOS 26 or later."
+            echo "::notice::$reason"
+            echo "- $reason" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # The schedule is cached in a process-wide OnceLock.
+          for variant in base single staged bm32; do
+            oracles=("$grouped")
+            if [[ "$variant" == bm32 ]]; then
+              oracles+=("$dump_bits")
+            fi
+            echo "Qwen4 segmented MoE schedule: $variant"
+            log="$RUNNER_TEMP/moe-seg-$variant.log"
+            SARAGOSSA_QWEN4_PREFILL_FAST=1 SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1 \
+              SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT="$variant" \
+              cargo test --lib --features metal,devtools -- --ignored --exact "${oracles[@]}" \
+                --test-threads=1 --nocapture 2>&1 | tee "$log"
+            grep -F 'moe_seg variant=' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
       - name: Check direct loading on Metal
         shell: bash
-        env:
-          SARAGOSSA_REQUIRE_METAL: '1'
         run: |
           set -euo pipefail
           tests=(
@@ -205,16 +303,24 @@ jobs:
           for single_copy in 0 1; do
             RETI_RUST_SINGLE_COPY_WEIGHTS="$single_copy" cargo test --lib --features metal -- --exact "${tests[@]}" --test-threads=1
           done
-      - name: Check and time the two heavy GPU tests
-        # About 7 min for the two: outside PRs and the queue, at night or on demand.
+      - name: Check and time the heavy GPU tests
+        # Outside PRs and the queue, at night or on demand.
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           set -euo pipefail
           # Long oracles isolated so that their duration is visible in the job.
           tests=(
+            decode_resident::flash_next::tests::qsa_stage::qwen4_qsa_stage_pass1_g0_bitwise
+            decode_resident::tests::dflash_resident::dflash_fixed_base_rows_matches_full_bits
+            decode_resident::tests::dflash_resident::dflash_fixed_base_fallback_matches_full_bits
+            metal_backend::tests::affine_qmm_u6_matches_qmv_bitwise_and_routes
             decode_resident::tests::full_attn_rows_windowed_matches_naive_and_cpu
             decode_resident::rows_tree_tests::full_attn_rows_tree_matches_cpu
+            metal_backend::prefill::tests::mtp_seed_bf16_streamed_bit_exact_and_adopted
+            metal_backend::prefill::tests::mtp_seed_streamed_private_scratch_bit_exact
+            metal_backend::prefill::tests::mtp_seed_streamed_4097_bit_exact
+            metal_backend::prefill::tests::mtp_seed_streamed_8297_bit_exact
           )
 
           SECONDS=0
@@ -248,4 +354,16 @@ jobs:
           diff -u "$RUNNER_TEMP/gpu-synthetic-heavy-expected.txt" "$RUNNER_TEMP/gpu-synthetic-heavy-actual.txt"
 
           gpu_start=$SECONDS
-          cargo test --features metal,devtools -- --ignored --exact "${tests[@]}" --test-threads=1
+          suite=()
+          for test in "${tests[@]}"; do
+            case "$test" in
+              *::dflash_fixed_base_rows_matches_full_bits) rows="$test" ;;
+              *::dflash_fixed_base_fallback_matches_full_bits) fallback="$test" ;;
+              *) suite+=("$test") ;;
+            esac
+          done
+          SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=1 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$rows" --test-threads=1
+          SARAGOSSA_RUST_DFLASH_WINDOWED_ROWS=0 \
+            cargo test --lib --features metal,devtools -- --ignored --exact "$fallback" --test-threads=1
+          cargo test --features metal,devtools -- --ignored --exact "${suite[@]}" --test-threads=1

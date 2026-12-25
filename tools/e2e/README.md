@@ -69,17 +69,14 @@ contain a remote repository identifier. LLMs are registered through an explicit
 
 Target names are campaign profiles; they prove neither the size nor the
 quantization of the weights supplied. The operator selects the checkpoints. The
-runner reads only the LLM's `config.json`, to detect `model_type=flint`, the
-current condition for OpenAI tool support.
+runner reads the LLM's `config.json` to select the Flint tool cases.
 
-**Current server blocker for profiles without an LLM:** the exact options are
-`--embed-model DIR`, `--stt-model DIR` and `--tts-model DIR`
-(`src/serve/args.rs:112`, `:115`, `:118`). Parsing accepts them without
-`--model`, but the selector called afterwards still requires an LLM: see the
-confirmed gaps below. These profiles are still launched with only their dedicated
-options and fail explicitly with a diagnostic; no dummy LLM or extra loading
-hides this defect. Do not read this startup failure as a result about embedding
-or audio quality.
+The `e5`, `whisper`, `qwen3_tts` and `audio` profiles can start without
+`--model`, even without a terminal. They use `--embed-model DIR`,
+`--stt-model DIR`, `--tts-model DIR` or both audio options. The corresponding
+[build features](../../docs/features.md) must be enabled. The
+[model selector](../../src/serve/model_selection.rs) skips the LLM picker
+for these configurations.
 
 ```sh
 python -I tools/e2e/run.py --binary "$SARAGOSSA_BIN" --target qwen38 --report-dir tools/e2e/reports/qwen38
@@ -180,7 +177,8 @@ python -I tools/e2e/run.py --target qwen38 --modes ar,mtp,dflash --list
 | same endpoint | `tools_roundtrip`, `tools_stream_order` | tool_use id/name/input, correlated tool_result then final response; input_json_delta fragments reassembled and block order checked |
 | `/v1/embeddings` | `single_dimensions_l2_float`, `list_dimensions_l2_float` | list/index/order/model, 384 finite numbers, L2 norm at 1 ± 0.001 |
 | same endpoint | `dimensions_override`, `encoding_base64`, `usage` | explicit limitations of the current protocol |
-| `/v1/audio/speech` | `wav`, `format_mp3/opus/aac/flac/pcm` | audio/wav MIME, non-empty mono PCM16 WAV, not silent, not truncated; other formats marked unsupported |
+| `/v1/audio/speech` | `wav`, `wav_long`, `format_pcm` | Complete WAV or raw mono s16le, MIME type, sample rate, duration, truncation and silence |
+| same endpoint | `format_mp3/opus/aac/flac` | Each codec must return HTTP 400 with `error.param=response_format` |
 | `/v1/audio/transcriptions` | `roundtrip_json/text` or `fixture_json/text` | minimal text, MIME, SDK decoding, word similarity; TTS→STT round trip on the audio profile |
 | same endpoint | `format_verbose_json/srt/vtt` | explicit limitations |
 | chat + messages | `auth_missing`, `auth_invalid`, `model_unknown`, `body_invalid`, `body_type`, `body_excessive` | HTTP 401/404/400, error envelope and type of each API, non-empty message |
@@ -206,11 +204,9 @@ PR changes a capability. They are never inferred from a network exception.
 
 - [protocol.rs](../../src/serve/protocol.rs): `json_object` is available,
   `json_schema` constrains required keys and enums.
-- [http.rs](../../src/serve/http.rs): the OpenAI tool parser is reserved for
-  `model_type=flint`. The Qwen and Gemma families ignore `tools/tool_choice`.
-  Their OpenAI tool cases are therefore explicitly not executed/unsupported,
-  with the reason on each row. On flint, auto/none, round trip and streaming are
-  exercised; required/named are tested as HTTP 400 refusals.
+- [tool_output.rs](../../src/serve/tool_output.rs) parses tool calls for
+  Flint, Qwen3.5/3.6/3.8 and Gemma 4. The harness selects the OpenAI tool
+  cases only for Flint. A skipped case says nothing about server support.
 - [anthropic.rs](../../src/serve/anthropic.rs): tools rendered in the prompt and an
   XML/JSON parser are available; `tool_choice` is not deserialized. Auto checks
   implicit selection; any/tool/none are unsupported. A missing tool_use on the
@@ -218,9 +214,12 @@ PR changes a capability. They are never inferred from a network exception.
 - [embeddings.rs](../../src/serve/embeddings.rs): float output, fixed dimension,
   no `usage`, no model selection through the `model` field. Vector checks stay
   active; the missing usage capability has its own row.
-- [audio.rs](../../src/serve/audio.rs): WAV for synthesis, JSON/text for
-  transcription. TTS `response_format` is ignored. PCM exists only through the
-  local `stream=true` extension, outside the SDK format contract tested here.
+- [audio.rs](../../src/serve/audio.rs) accepts `response_format` values
+  `wav` and `pcm` for both complete and streamed speech. Complete PCM is
+  raw mono s16le with the rate in `X-Saragossa-Audio-Sample-Rate`.
+  On the `qwen3_tts` and `audio` profiles, [the matrix](matrix.py) checks
+  complete PCM and verifies that `mp3`, `opus`, `aac` and `flac` each return
+  HTTP 400. Transcription cases cover JSON and text.
 
 ### First real pass: harness and server
 
@@ -239,12 +238,11 @@ last lines of both outputs.
 | `/v1/messages`, `body_excessive` | `src/serve/http.rs:761` refuses the body in `read_head`. `src/serve/dispatch.rs:362` goes through `read_or_reject` (`src/serve/http.rs:137`), which calls `send_error` (`src/serve/http.rs:597`) without route information. The envelope lacks the root field `type: "error"` required by Anthropic. | `missing field: type` remains a FAIL. |
 | Chat SSE, `stream` / `stream_usage` | `src/serve/protocol.rs:695`, `:755`, `:771` recompute `created_now()` for the usage, final and content/role chunks. `with_id` (`:677`) stabilizes only the identifier. A stream that crosses a second boundary can therefore change `created`, contrary to the OpenAI contract. | Identifier and timestamp are still checked separately; the diagnostic now says which one varies. The Gemma3 report alone did not distinguish them. |
 | Chat, `n_rejected` | `src/serve/protocol.rs:16` does not deserialize `n`, and the response builds a single choice (`:568`). `n=2` is silently accepted with a single output. | FAIL if the explicit HTTP 400 refusal required by the campaign does not happen. |
-| `e5`, `whisper`, `qwen3_tts`, `audio` alone | `src/main.rs:109` delegates to `serve`; `src/serve/mod.rs:62` always calls `select_if_missing`. `src/serve/model_selection.rs:14` tests only `args.models`, ignores auxiliary models, then refuses a non-TTY stdin (`:18`). | Lifecycle FAIL; command, exit code and log tail in both reports. |
+| `e5`, `whisper`, `qwen3_tts`, `audio` alone | At `228a335` the selector required an LLM even with auxiliary models. The current selector accepts these profiles. | Lifecycle failures include the command, exit code and log tail in both reports. |
 
-The first pass did not keep the stderr of the four auxiliary startups: the code
-proves this blocker, but the next campaign must confirm the actual message of the
-binary used. The envelope and SSE stability assertions are covered by local
-negative fixtures and have not been relaxed.
+The first pass did not keep stderr from the four auxiliary startups.
+The envelope and SSE stability assertions are covered by local negative
+fixtures and have not been relaxed.
 
 The Gemma3 `json_object` failure ("JSON object/content expected") came from the
 content: the 4B answered `{}`, a valid JSON object. `json_object` enforces a JSON

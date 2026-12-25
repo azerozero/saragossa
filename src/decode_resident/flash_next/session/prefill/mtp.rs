@@ -5,18 +5,22 @@ use metal::{BufferRef, ComputeCommandEncoderRef};
 use super::super::super::hc::{encode_hc_seed_rows, encode_mtp_add_streams, HcDims};
 use super::super::super::ple::encode_rms_norm_1p_rows;
 use super::super::MtpWork;
-use super::{zeros, Brick, FlashNextSession, LayerState, MixerWeights, QsaRowsLayer, RowBuffers};
+use super::{
+    zeros, Brick, FlashNextSession, LayerState, MixerWeights, PrefillProfile, QsaRowsLayer,
+    RowBuffers,
+};
 use crate::metal_backend::{post_dispatch_barrier, write_u32_buffer};
 use crate::{InferError, Result};
 
 impl FlashNextSession {
     /// Gather all successor embeddings once. Only the last pair needs the
     /// complete layer. Its attention must see every preceding seed write.
-    pub(super) fn mtp_seed_chunk(
+    pub(in crate::decode_resident::flash_next::session) fn mtp_seed_chunk(
         &mut self,
         residuals: &BufferRef,
         tokens: &[usize],
         spare: Option<(&RowBuffers, &BufferRef)>,
+        profile: &mut impl PrefillProfile,
     ) -> Result<()> {
         let count = tokens.len();
         if count == 0
@@ -28,7 +32,7 @@ impl FlashNextSession {
                     .uses_replicated_qmv(&weights.fc_hidden, self.hc_dims.hc)
             })
         {
-            return self.mtp_seed_per_row(residuals, tokens);
+            return self.mtp_seed_per_row(residuals, tokens, profile);
         }
 
         let base = self.mtp_history_start()?;
@@ -42,11 +46,21 @@ impl FlashNextSession {
             return Err(InferError::Shape("invalid MTP seed chunk".into()));
         }
         let rows = count - 1;
-        let indices = zeros(&self.executor, count);
+        // The completed trunk no longer reads Q|gate or gated attention.
+        // Seed projects only K, V and the index key, leaving both free through
+        // the final row copy. Replay and prefix restore have no row workspace.
+        let reuse = |slot: usize, words: usize| {
+            spare
+                .map(|(buffers, _)| &buffers.qsa[slot])
+                .filter(|b| b.length() as usize / bytes >= words)
+                .cloned()
+                .unwrap_or_else(|| zeros(&self.executor, words))
+        };
+        let indices = reuse(4, count);
         let ids: Vec<_> = tokens.iter().map(|&id| id as u32).collect();
         write_u32_buffer(&indices, &ids)?;
-        let embeddings = zeros(&self.executor, count * hidden);
-        self.submit_mtp_history(base, |session, encoders| {
+        let embeddings = reuse(0, count * hidden);
+        self.submit_mtp_history(base, profile, |session, encoders| {
             let encoder = encoders.at(Brick::Hc)?;
             session.gather_seed_embeddings(encoder, &indices, &embeddings, count)?;
             if rows > 0 {

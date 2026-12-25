@@ -121,7 +121,7 @@ pub fn first_loadable<'a, T, E: std::fmt::Display>(
     candidates.into_iter().find_map(|dir| match load(dir) {
         Ok(value) => Some((dir, value)),
         Err(err) => {
-            eprintln!(
+            stderrln!(
                 "saragossa DFlash: drafter {} unusable ({err})",
                 dir.display()
             );

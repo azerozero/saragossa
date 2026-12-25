@@ -4,6 +4,8 @@
 use super::*;
 use crate::runtime_flags::with_qwen4_dec_flags;
 
+mod shared_u8;
+
 const GUARD: u32 = 0x7fc0_dead;
 const GUARD_LEN: usize = 8;
 
@@ -161,7 +163,7 @@ fn topk_case(ex: &MetalExecutor, logits: &[f32]) -> Result<(Vec<u32>, Vec<f32>)>
 }
 
 #[test]
-#[ignore = "G0 bitwise Metal gate; run explicitly under the campaign GPU lock"]
+#[ignore = "synthetic Metal top-k in both math modes"]
 fn g0_moe_decode_topk_par_bitwise() -> Result<()> {
     math_modes(|ex| {
         topk_case(ex, &inputs(256, 0))?;
@@ -241,7 +243,7 @@ fn g0_moe_decode_topk_par_bitwise() -> Result<()> {
 }
 
 #[test]
-#[ignore = "G0 bitwise Metal gate; run explicitly under the campaign GPU lock"]
+#[ignore = "synthetic Metal combine in both math modes"]
 fn g0_moe_decode_combine_fused_bitwise() -> Result<()> {
     math_modes(|ex| {
         let n = 2048;
@@ -297,7 +299,7 @@ fn g0_moe_decode_combine_fused_bitwise() -> Result<()> {
 }
 
 #[test]
-#[ignore = "G0 bitwise Metal gate; run explicitly under the campaign GPU lock"]
+#[ignore = "synthetic Metal router in both math modes"]
 fn g0_moe_decode_router_wide_bitwise() -> Result<()> {
     math_modes(|ex| {
         let (n, k) = (256, 2048);

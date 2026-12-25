@@ -7,6 +7,9 @@
 //! the bits, the n-gram table and its hash parameters. The MTP head is
 //! validated on its metadata only.
 
+#[cfg(all(test, feature = "devtools"))]
+#[path = "../../tests/support/qwen4exp_mini.rs"]
+pub(crate) mod fixture;
 mod mlx;
 #[cfg(all(test, feature = "devtools"))]
 mod mlx_tests;
@@ -325,6 +328,34 @@ impl Qwen4ExpConfig {
         Ok(())
     }
 
+    #[cfg(feature = "devtools")]
+    fn apply_dev_layer_limit(&mut self) -> Result<()> {
+        use crate::runtime_flags::{dev_layer_limit, DEV_LAYER_LIMIT};
+
+        let Some(n) = dev_layer_limit(self.layer_kinds.len())? else {
+            return Ok(());
+        };
+        let prefix = &self.layer_kinds[..n];
+        if !prefix.contains(&Qwen4ExpLayerKind::Linear)
+            || !prefix.contains(&Qwen4ExpLayerKind::Full)
+        {
+            return Err(cfg_err(format!(
+                "{DEV_LAYER_LIMIT}={n} must retain both DeltaNet and QSA trunk layers"
+            )));
+        }
+        // The resident PLE ring and n-gram table belong to this exact layer.
+        // Moving the injection would change the retained prefix on both backends.
+        if self.ple_layer >= n {
+            return Err(cfg_err(format!(
+                "{DEV_LAYER_LIMIT}={n} excludes required PLE layer {} (one-based)",
+                self.ple_layer + 1
+            )));
+        }
+        crate::runtime_flags::report_dev_layer_limit(n, self.layer_kinds.len());
+        self.layer_kinds.truncate(n);
+        Ok(())
+    }
+
     /// Number of n-gram heads (bigrams, then trigrams, ...).
     pub fn ngram_heads(&self) -> usize {
         (self.ngram_size - 1) * self.heads_per_ngram
@@ -390,13 +421,14 @@ impl Drop for NgramPrefetch {
 /// Opened and validated `qwen4_exp` q4e8 checkpoint.
 pub struct Qwen4ExpCheckpoint {
     pub config: Qwen4ExpConfig,
+    /// Validated trunk depth before applying the optional development limit.
+    #[cfg(feature = "devtools")]
+    pub native_layers: usize,
     dir: PathBuf,
     shards: Vec<ShardHeader>,
     files: Vec<File>,
     index: HashMap<String, (usize, ShardTensorEntry)>,
-    group_size: usize,
-    default_bits: usize,
-    overrides: HashMap<String, (usize, usize)>,
+    layout: AffineLayout,
     ngram: NgramTable,
     pub ngram_params: Qwen4ExpNgramParams,
 }
@@ -657,21 +689,15 @@ fn dtype_size(dtype: Dtype) -> Option<usize> {
     }
 }
 
-impl Qwen4ExpCheckpoint {
-    /// Opens a Flash-Next folder from `convert-qwen4exp` or an MLX Qwen4-MoE checkpoint.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on an invalid config, a missing, unexpected or
-    /// malformed tensor, bits inconsistent with the config, a range outside
-    /// the file, or an inconsistent n-gram table or hash parameters.
-    pub fn open(dir: &Path) -> Result<Self> {
-        let config_json = read_json(&dir.join("config.json"))?;
-        let config = Qwen4ExpConfig::from_json(&config_json)?;
-        let mlx = matches!(
-            config_json["model_type"].as_str(),
-            Some("qwen4_moe" | "qwen4_moe_text")
-        );
+/// Quantization and inventory checks shared by the reader and the HF dry plan.
+struct AffineLayout {
+    group_size: usize,
+    default_bits: usize,
+    overrides: HashMap<String, (usize, usize)>,
+}
+
+impl AffineLayout {
+    fn parse(config_json: &serde_json::Value, mlx: bool) -> Result<Self> {
         let quant = config_json
             .get("quantization")
             .and_then(|q| q.as_object())
@@ -720,6 +746,68 @@ impl Qwen4ExpCheckpoint {
                 overrides.insert(key.clone(), (bits as usize, gs));
             }
         }
+        Ok(Self {
+            group_size,
+            default_bits,
+            overrides,
+        })
+    }
+
+    fn quantization_of(&self, base: &str) -> (usize, usize) {
+        self.overrides
+            .get(base)
+            .copied()
+            .unwrap_or((self.default_bits, self.group_size))
+    }
+}
+
+/// Validate projected MLX headers without opening files or reading any weights.
+/// Hash buffer values and the actual scale are checked at checkpoint open.
+#[cfg(feature = "devtools")]
+pub(crate) fn validate_mlx_headers(
+    json: &serde_json::Value,
+    index: &HashMap<String, (usize, ShardTensorEntry)>,
+) -> Result<()> {
+    let config = Qwen4ExpConfig::from_json(json)?;
+    let layout = AffineLayout::parse(json, true)?;
+    let table = AffineNgrams::table(&config, json.get("text_config").unwrap_or(json), index)?;
+    layout.validate_inventory(&config, &table, index)?;
+    if let NgramStorage::Affine(parts) = &table.storage {
+        let sizes = head_vocab_sizes(config.ngram_vocab_base, config.ngram_heads());
+        parts.validate_padding(sizes.iter().sum::<i64>() as u64, table.rows)?;
+    }
+    Ok(())
+}
+
+impl Qwen4ExpCheckpoint {
+    /// Opens a Flash-Next folder from `convert-qwen4exp` or an MLX Qwen4-MoE checkpoint.
+    /// With `devtools`, apply the development limit only after validating the
+    /// entire checkpoint, including the n-gram table and any MTP sidecar.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an invalid config, a missing, unexpected or
+    /// malformed tensor, bits inconsistent with the config, a range outside
+    /// the file, or an inconsistent n-gram table or hash parameters.
+    pub fn open(dir: &Path) -> Result<Self> {
+        #[cfg(feature = "devtools")]
+        {
+            let mut checkpoint = Self::open_full(dir)?;
+            checkpoint.config.apply_dev_layer_limit()?;
+            Ok(checkpoint)
+        }
+        #[cfg(not(feature = "devtools"))]
+        Self::open_full(dir)
+    }
+
+    pub(crate) fn open_full(dir: &Path) -> Result<Self> {
+        let config_json = read_json(&dir.join("config.json"))?;
+        let config = Qwen4ExpConfig::from_json(&config_json)?;
+        let mlx = matches!(
+            config_json["model_type"].as_str(),
+            Some("qwen4_moe" | "qwen4_moe_text")
+        );
+        let layout = AffineLayout::parse(&config_json, mlx)?;
         let index = read_json(&dir.join("model.safetensors.index.json"))?;
         let weight_map = index
             .get("weight_map")
@@ -762,14 +850,14 @@ impl Qwen4ExpCheckpoint {
             Self::open_ngram(dir, &config)?
         };
         let mut checkpoint = Self {
+            #[cfg(feature = "devtools")]
+            native_layers: config.layer_kinds.len(),
             config,
             dir: dir.to_path_buf(),
             shards,
             files,
             index: entries,
-            group_size,
-            default_bits,
-            overrides,
+            layout,
             ngram,
             ngram_params: Qwen4ExpNgramParams {
                 multipliers: Vec::new(),
@@ -777,7 +865,11 @@ impl Qwen4ExpCheckpoint {
                 offsets: Vec::new(),
             },
         };
-        checkpoint.validate_inventory()?;
+        checkpoint.layout.validate_inventory(
+            &checkpoint.config,
+            &checkpoint.ngram,
+            &checkpoint.index,
+        )?;
         checkpoint.ngram_params = checkpoint.verify_ngram_params()?;
         if !mlx && checkpoint.config.mtp_layers == 1 {
             checkpoint.attach_mtp_sidecar()?;
@@ -831,17 +923,24 @@ impl Qwen4ExpCheckpoint {
             scale,
         })
     }
+}
 
-    fn validate_inventory(&self) -> Result<()> {
-        let mut expected = expected_tensors(&self.config);
-        if let NgramStorage::Affine(table) = &self.ngram.storage {
-            if self.config.mtp_layers == 1 {
-                expected.extend(expected_mtp_tensors(&self.config));
+impl AffineLayout {
+    fn validate_inventory(
+        &self,
+        config: &Qwen4ExpConfig,
+        ngram: &NgramTable,
+        index: &HashMap<String, (usize, ShardTensorEntry)>,
+    ) -> Result<()> {
+        let mut expected = expected_tensors(config);
+        if let NgramStorage::Affine(table) = &ngram.storage {
+            if config.mtp_layers == 1 {
+                expected.extend(expected_mtp_tensors(config));
             }
-            table.extend_inventory(&mut expected, self.ngram.width);
-            mlx::adapt_inventory(&mut expected, &self.index)?;
+            table.extend_inventory(&mut expected, ngram.width);
+            mlx::adapt_inventory(&mut expected, index)?;
         }
-        self.validate_entries(&self.index, &expected)
+        self.validate_entries(index, &expected)
     }
 
     /// Checks that `index` contains exactly `expected` (shapes, dtypes, triplets).
@@ -919,7 +1018,9 @@ impl Qwen4ExpCheckpoint {
         }
         Ok(())
     }
+}
 
+impl Qwen4ExpCheckpoint {
     fn verify_ngram_params(&mut self) -> Result<Qwen4ExpNgramParams> {
         let c = &self.config;
         let p = format!("{TRUNK}layers.{}.ple.ple_embedding.", c.ple_layer);
@@ -975,7 +1076,8 @@ impl Qwen4ExpCheckpoint {
         let shard = self.shards.len();
         let mut index = HashMap::new();
         index_shard(&header, len, shard, &mut index)?;
-        self.validate_entries(&index, &expected_mtp_tensors(&self.config))
+        self.layout
+            .validate_entries(&index, &expected_mtp_tensors(&self.config))
             .map_err(|e| cfg_err(format!("MTP: {e}")))?;
         if let Some(name) = index.keys().find(|name| self.index.contains_key(*name)) {
             return Err(cfg_err(format!("MTP: {name} already present in the trunk")));
@@ -1008,11 +1110,13 @@ impl Qwen4ExpCheckpoint {
         Ok(buf)
     }
 
-    fn quantization_of(&self, base: &str) -> (usize, usize) {
-        self.overrides
-            .get(base)
-            .copied()
-            .unwrap_or((self.default_bits, self.group_size))
+    #[cfg(gpu_metal)]
+    pub(crate) fn directory(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) fn quantization_of(&self, base: &str) -> (usize, usize) {
+        self.layout.quantization_of(base)
     }
 
     /// Copied float tensor (BF16/F32), converted to f32.
@@ -1073,7 +1177,7 @@ impl Qwen4ExpCheckpoint {
         }
         let (total_rows, packed) = (weight.shape[rank - 2], weight.shape[rank - 1]);
         let groups = scales.shape[rank - 1];
-        let (bits, group_size) = self.quantization_of(base);
+        let (bits, group_size) = self.layout.quantization_of(base);
         if rows.end > total_rows || rows.is_empty() {
             return Err(InferError::Shape(format!(
                 "{base}: rows {rows:?} outside [0, {total_rows})"
@@ -1143,8 +1247,8 @@ impl Qwen4ExpCheckpoint {
                 vec![rows, groups],
                 bytes_to_dense_f32(&b, Dtype::BF16, base)?,
             )?,
-            self.quantization_of(base).1,
-            self.quantization_of(base).0,
+            self.layout.quantization_of(base).1,
+            self.layout.quantization_of(base).0,
         )
     }
 
@@ -1236,7 +1340,7 @@ impl Qwen4ExpCheckpoint {
                         if mlx::expanded_projection(base) {
                             // The budget treats floats as BF16, then counts the two f32
                             // copies at the load stage.
-                            sizes.2 += bytes * 8 / self.quantization_of(base).0 as u64 * 2;
+                            sizes.2 += bytes * 8 / self.layout.quantization_of(base).0 as u64 * 2;
                         }
                     }
                 }
@@ -1313,7 +1417,7 @@ impl Qwen4ExpCheckpoint {
         let ranges = match self.ngram_file_ranges() {
             Ok(ranges) => ranges,
             Err(error) => {
-                eprintln!("qwen4 n-gram prefetch skipped: {error}");
+                stderrln!("qwen4 n-gram prefetch skipped: {error}");
                 return None;
             }
         };
@@ -1347,7 +1451,7 @@ impl Qwen4ExpCheckpoint {
                 thread: Some(thread),
             }),
             Err(error) => {
-                eprintln!("qwen4 n-gram prefetch not started: {error}");
+                stderrln!("qwen4 n-gram prefetch not started: {error}");
                 None
             }
         }
@@ -1419,6 +1523,76 @@ mod tests {
         let mut config = mini_config();
         edit(&mut config["text_config"]);
         Qwen4ExpConfig::from_json(&config)
+    }
+
+    #[cfg(feature = "devtools")]
+    #[test]
+    fn layer_limit_rejects_missing_mixers_and_ple_before_truncating() -> Result<()> {
+        use crate::runtime_flags::with_dev_layer_limit;
+        use Qwen4ExpLayerKind::{Full, Linear};
+
+        for (kinds, ple, reason) in [
+            ([Linear, Linear, Full], 1, "QSA"),
+            ([Full, Full, Linear], 2, "DeltaNet"),
+            ([Full, Linear, Linear], 2, "PLE layer 3"),
+        ] {
+            let mut config = with_text(|_| {})?;
+            config.layer_kinds = kinds.to_vec();
+            config.ple_layer = ple;
+            config.mtp_layers = 1;
+            let result = with_dev_layer_limit("2", || config.apply_dev_layer_limit());
+            assert!(
+                matches!(result, Err(InferError::Config(ref msg)) if msg.contains(reason)),
+                "{result:?}"
+            );
+            assert_eq!(config.layer_kinds, kinds);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "devtools")]
+    #[test]
+    fn layer_limit_keeps_cpu_prefix_bits_final_mixer_and_mtp(
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use crate::qwen4_exp::Qwen4ExpReference;
+        use crate::runtime_flags::with_dev_layer_limit;
+
+        let dst = tempfile::tempdir()?;
+        fixture::resident_fixture(dst.path(), false, 4)?;
+        let config_path = dst.path().join("config.json");
+        edit_json(&config_path, |c| {
+            c["text_config"]["mtp_num_hidden_layers"] = 1.into()
+        });
+        let config = Qwen4ExpConfig::from_json(&read_json(&config_path)?)?;
+        let mtp = dst.path().join("mtp.safetensors");
+        let expected = expected_mtp_tensors(&config);
+        write_inventory(&mtp, &expected, 64, "");
+        let open = || with_dev_layer_limit("3", || Qwen4ExpCheckpoint::open(dst.path()));
+        let limited = open()?;
+        assert_eq!(limited.native_layers, 4);
+        assert_eq!(limited.config.layer_kinds, config.layer_kinds[..3]);
+        assert_eq!(limited.config.ple_layer, 1);
+        assert_eq!(limited.config.mtp_layers, 1);
+        let limited = Qwen4ExpReference::new(limited);
+        let full = Qwen4ExpReference::new(Qwen4ExpCheckpoint::open_full(dst.path())?);
+        let ids = [1, 2, 3, 4, 8, 9];
+        let mut h = full.embed(&ids)?;
+        let mut prefix = limited.embed(&ids)?;
+        let bits = |t: &Tensor| t.data().iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for layer in 0..3 {
+            h = full.layer(layer, &h, &ids)?.hidden;
+            prefix = limited.layer(layer, &prefix, &ids)?.hidden;
+            assert_eq!(bits(&prefix), bits(&h));
+        }
+        assert!(limited.layer(3, &prefix, &ids).is_err());
+        let logits = full.logits(&full.final_mixer(&h)?)?;
+        assert_eq!(bits(&limited.forward_logits(&ids)?), bits(&logits));
+        assert_eq!(limited.mtp_input(&prefix, &ids)?.shape(), h.shape());
+
+        // A missing sidecar tensor must still fail at native inventory validation.
+        write_inventory(&mtp, &expected, 64, "mtp.layers.0.self_attn.o_proj.scales");
+        assert!(open().is_err());
+        Ok(())
     }
 
     #[test]

@@ -7,11 +7,13 @@ use super::matmul_encode::TILED_U8_LHS;
 use super::matmul_select::AffineMatmulKernel;
 use super::matmul_u8::{U8TiledPlan, U8TiledWeight};
 use super::*;
+use crate::runtime_flags::TiledPrecision;
 
 const DENSE_RHS: &str = "linear_nax_rhs_bf16";
 
 #[cfg(test)]
 thread_local! {
+    static LINEAR_NAX_PRECISE: Cell<usize> = const { Cell::new(0) };
     static LINEAR_NAX_DISPATCHES: Cell<usize> = const { Cell::new(0) };
     static LINEAR_NAX_LHS_CONVERSIONS: Cell<usize> = const { Cell::new(0) };
 }
@@ -98,6 +100,27 @@ impl<'a> LinearNaxInput<'a> {
         }
         prepared
     }
+
+    /// The router, routed gate/up and shared expert all read the same token rows.
+    pub(super) fn bf16_input(
+        &mut self,
+        executor: &MetalExecutor,
+        encoder: &ComputeCommandEncoderRef,
+    ) -> Result<&Buffer> {
+        let lhs = match &mut self.bf16 {
+            Some(lhs) => lhs,
+            slot @ None => {
+                let lhs =
+                    executor.private_bf16_buffer(self.rows.lhs_len(self.in_dim)?, TILED_U8_LHS)?;
+                let len = checked_len(self.rows.active, self.in_dim, "linear NAX lhs")?;
+                executor.encode_f32_to_bf16(encoder, self.input, &lhs, len)?;
+                #[cfg(test)]
+                LINEAR_NAX_LHS_CONVERSIONS.with(|count| count.set(count.get() + 1));
+                slot.insert(lhs)
+            }
+        };
+        Ok(lhs)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +139,8 @@ fn linear_nax_shape(policy: LinearPolicy, layout: LinearLayout, kind: LinearNaxK
     } = layout;
     // NOTE: K=320 is legal: the u8 loader consumes complete 64-column groups,
     // not 512-column qmv blocks. M tails are masked; keep N tiles whole for u8.
-    policy == LinearPolicy::Fast
+    (policy == LinearPolicy::Fast
+        || (policy == LinearPolicy::Precise && kind == LinearNaxKind::Bf16))
         && rows >= 32
         && input > 0
         && input.is_multiple_of(64)
@@ -210,6 +234,11 @@ impl MetalExecutor {
     }
 
     #[cfg(test)]
+    pub(crate) fn linear_precise_dispatches(&self) -> usize {
+        LINEAR_NAX_PRECISE.with(Cell::get)
+    }
+
+    #[cfg(test)]
     pub(crate) fn linear_by_quant_shape_lhs_conversions(&self) -> usize {
         LINEAR_NAX_LHS_CONVERSIONS.with(Cell::get)
     }
@@ -226,6 +255,14 @@ impl MetalExecutor {
         available
     }
 
+    fn linear_precise_pipeline(&self, out_dim: usize) -> Option<&ComputePipelineState> {
+        if out_dim.is_multiple_of(64) {
+            self.na_gemm_bf16_nt_tiled_x2.as_ref()
+        } else {
+            self.na_gemm_bf16_nt_tiled_x2_maskn.as_ref()
+        }
+    }
+
     fn linear_by_quant_shape_kind(
         &self,
         weight: &MetalLinearWeightBuffers,
@@ -234,13 +271,32 @@ impl MetalExecutor {
     ) -> Option<LinearNaxKind> {
         // NOTE: Exit before inspecting weights or allocating scratch when the
         // caller keeps the exact policy (decode and verification never opt in).
-        if policy != LinearPolicy::Fast {
-            return None;
-        }
-        if let Some(plan) = self.fast_u8_linear_plan(weight, rows) {
-            return Some(LinearNaxKind::U8Tiled(plan));
-        }
-        let kind = match weight {
+        let kind = match policy {
+            LinearPolicy::Exact | LinearPolicy::Verify => return None,
+            LinearPolicy::Precise => {
+                if !matches!(weight, MetalLinearWeightBuffers::DenseBf16 { .. }) {
+                    return None;
+                }
+                LinearNaxKind::Bf16
+            }
+            LinearPolicy::Fast => {
+                if let Some(plan) = self.fast_u8_linear_plan(weight, rows) {
+                    return Some(LinearNaxKind::U8Tiled(plan));
+                }
+                self.fast_linear_kind(weight)?
+            }
+        };
+        let layout = LinearLayout::rhs_t(
+            rows,
+            self.linear_weight_in_dim(weight),
+            self.linear_weight_out_dim(weight),
+        );
+        (linear_nax_shape(policy, layout, kind) && self.linear_weight_span_fits(weight))
+            .then_some(kind)
+    }
+
+    fn fast_linear_kind(&self, weight: &MetalLinearWeightBuffers) -> Option<LinearNaxKind> {
+        Some(match weight {
             MetalLinearWeightBuffers::AffineQuantized {
                 bits: 8,
                 group_size: 64,
@@ -270,16 +326,7 @@ impl MetalExecutor {
                 LinearNaxKind::F32
             }
             _ => return None,
-        };
-        let layout = LinearLayout::rhs_t(
-            rows,
-            self.linear_weight_in_dim(weight),
-            self.linear_weight_out_dim(weight),
-        );
-        if !linear_nax_shape(policy, layout, kind) {
-            return None;
-        }
-        self.linear_weight_span_fits(weight).then_some(kind)
+        })
     }
 
     fn linear_weight_span_fits(&self, weight: &MetalLinearWeightBuffers) -> bool {
@@ -402,12 +449,12 @@ impl MetalExecutor {
         output: &BufferRef,
         approximate: bool,
     ) -> Result<bool> {
-        self.encode_linear_by_quant_shape_prepared(
+        self.encode_linear_by_quant_shape_with_precision(
             encoder,
             &mut LinearNaxInput::new(input, rows, in_dim),
             weight,
             output,
-            approximate,
+            approximate.then_some(TiledPrecision::Fast),
         )
     }
 
@@ -421,12 +468,12 @@ impl MetalExecutor {
         output: &BufferRef,
         approximate: bool,
     ) -> Result<usize> {
-        if self.encode_linear_by_quant_shape_prepared(
+        if self.encode_linear_by_quant_shape_with_precision(
             encoder,
             input,
             weight,
             output,
-            approximate,
+            approximate.then_some(TiledPrecision::Fast),
         )? {
             return Ok(self.linear_weight_out_dim(weight));
         }
@@ -451,16 +498,17 @@ impl MetalExecutor {
     }
 
     /// A declined projection leaves the prepared input untouched.
-    pub(crate) fn encode_linear_by_quant_shape_prepared(
+    /// Callers select precision explicitly, independent of Olala flags.
+    pub(crate) fn encode_linear_by_quant_shape_with_precision(
         &self,
         encoder: &ComputeCommandEncoderRef,
         input: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
-        approximate: bool,
+        precision: Option<TiledPrecision>,
     ) -> Result<bool> {
         let (rows, in_dim) = (input.rows.active, input.in_dim);
-        let policy = LinearPolicy::projection(approximate);
+        let policy = LinearPolicy::tiled(precision);
         let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, policy) else {
             return Ok(false);
         };
@@ -476,22 +524,50 @@ impl MetalExecutor {
         {
             return Ok(false);
         }
-        let lhs = match &mut input.bf16 {
-            Some(lhs) => lhs,
-            slot @ None => {
-                let lhs = self.private_bf16_buffer(input.rows.lhs_len(in_dim)?, TILED_U8_LHS)?;
-                self.encode_f32_to_bf16(encoder, input.input, &lhs, lhs_len)?;
-                #[cfg(test)]
-                LINEAR_NAX_LHS_CONVERSIONS.with(|count| count.set(count.get() + 1));
-                slot.insert(lhs)
+        // Consume the original f32 buffer, even if a one-plane mirror exists.
+        // The x2 kernels split in registers and reuse each loaded weight.
+        if policy == LinearPolicy::Precise {
+            let MetalLinearWeightBuffers::DenseBf16 { rhs, .. } = weight else {
+                return Err(InferError::Config(
+                    "split linear requires bf16 weights".into(),
+                ));
+            };
+            let Some(pipeline) = self.linear_precise_pipeline(out_dim) else {
+                return Ok(false);
+            };
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                "linear_nax_bf16_nt_precise",
+                rows,
+                in_dim,
+                out_dim,
+                0,
+                16,
+            ));
+            self.encode_dense_bf16_gemm(
+                encoder,
+                pipeline,
+                input.input,
+                rhs,
+                output,
+                rows,
+                out_dim,
+                in_dim,
+            )?;
+            #[cfg(test)]
+            {
+                LINEAR_NAX_DISPATCHES.with(|count| count.set(count.get() + 1));
+                LINEAR_NAX_PRECISE.with(|count| count.set(count.get() + 1));
             }
-        };
+            return Ok(true);
+        }
+        let layout = input.rows;
+        let lhs = input.bf16_input(self, encoder)?;
         match (kind, weight) {
             (LinearNaxKind::U8Tiled(plan), _) => {
                 let view = U8TiledWeight::from_weight(weight).ok_or_else(|| {
                     InferError::Config("linear FAST u8 selection mismatch".into())
                 })?;
-                self.dispatch_u8_tiled(encoder, lhs, &view, output, input.rows, plan)?;
+                self.dispatch_u8_tiled(encoder, lhs, &view, output, layout, plan)?;
             }
             (
                 LinearNaxKind::U8Gs64,
@@ -594,10 +670,8 @@ mod tests {
 
     #[test]
     fn dense_projection_bridge_only_dispatches_inside_fast_prefill() -> Result<()> {
-        let executor = match MetalExecutor::new() {
-            Ok(executor) => executor,
-            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(executor) = crate::test_support::metal_executor()? else {
+            return Ok(());
         };
         if !executor.linear_nax_test_pipelines_available() {
             return Ok(());
@@ -652,10 +726,8 @@ mod tests {
 
     #[test]
     fn linear_by_quant_shape_declines_misaligned_and_short_spans() -> Result<()> {
-        let executor = match MetalExecutor::new() {
-            Ok(executor) => executor,
-            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(executor) = crate::test_support::metal_executor()? else {
+            return Ok(());
         };
         if !executor.linear_nax_test_pipelines_available() {
             return Ok(());
@@ -721,12 +793,12 @@ mod tests {
             executor.linear_by_quant_shape_scratch_keys(&weight, rows, true, &mut keys);
             assert!(keys.is_empty(), "{label}: requested unused scratch");
             assert!(
-                !executor.encode_linear_by_quant_shape_prepared(
+                !executor.encode_linear_by_quant_shape_with_precision(
                     guard.encoder(),
                     &mut prepared,
                     &weight,
                     &output,
-                    true,
+                    Some(TiledPrecision::Fast),
                 )?,
                 "{label}: must return to the caller's fallback"
             );
@@ -752,12 +824,12 @@ mod tests {
             let mut keys = std::collections::HashSet::new();
             executor.linear_by_quant_shape_scratch_keys(&weight, rows, true, &mut keys);
             assert!(keys.is_empty());
-            assert!(!executor.encode_linear_by_quant_shape_prepared(
+            assert!(!executor.encode_linear_by_quant_shape_with_precision(
                 guard.encoder(),
                 &mut prepared,
                 &weight,
                 &output,
-                true,
+                Some(TiledPrecision::Fast),
             )?);
         }
         let short_input =
@@ -805,10 +877,8 @@ mod tests {
 
     #[test]
     fn short_rows_use_the_projection_fallback() -> Result<()> {
-        let executor = match MetalExecutor::new() {
-            Ok(executor) => executor,
-            Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-            Err(error) => return Err(error),
+        let Some(executor) = crate::test_support::metal_executor()? else {
+            return Ok(());
         };
         if !executor.linear_nax_test_pipelines_available() {
             return Ok(());
@@ -847,6 +917,35 @@ mod tests {
             .iter()
             .all(|&x| x == 20.0));
         Ok(())
+    }
+
+    #[test]
+    fn linear_precision_is_explicit_and_bf16_only() {
+        let split = Some(TiledPrecision::Precise);
+        assert_eq!(LinearPolicy::tiled(None), LinearPolicy::Exact);
+        assert_eq!(
+            LinearPolicy::tiled(Some(TiledPrecision::Fast)),
+            LinearPolicy::Fast
+        );
+        assert_eq!(LinearPolicy::tiled(split), LinearPolicy::Precise);
+        assert_eq!(LinearPolicy::projection(true), LinearPolicy::Fast);
+        with_verify_strict_override(true, || {
+            let _greedy = install_verify_greedy_scope(true);
+            assert_eq!(LinearPolicy::tiled(split), LinearPolicy::Verify);
+        });
+        for rows in [1, 31, 32, 65, 256] {
+            let layout = LinearLayout::rhs_t(rows, 1536, 11908);
+            for kind in [
+                LinearNaxKind::Bf16,
+                LinearNaxKind::F32,
+                LinearNaxKind::U8Gs64,
+            ] {
+                assert_eq!(
+                    linear_nax_shape(LinearPolicy::Precise, layout, kind),
+                    rows >= 32 && kind == LinearNaxKind::Bf16
+                );
+            }
+        }
     }
 
     #[test]
@@ -903,38 +1002,30 @@ mod tests {
         use super::super::matmul_u8::U8_PARTIALS;
 
         for capacity in [256, 1024] {
-            // Simulate the separate attention, Mamba and MoE caches, starting
-            // cold with a tail. Only the narrow u8 latent projection splits K.
-            for (widths, split_k) in [
-                ([1536, 4608], false),
-                ([1536, 3072], false),
-                ([1536, 384], true),
-            ] {
-                let mut cache = std::collections::HashSet::new();
-                for rows in (32..=capacity).chain((32..capacity).rev()) {
-                    let batch = LinearNaxRows::new(rows, capacity);
-                    assert_eq!(batch.active, rows);
-                    for width in widths {
-                        cache.insert(ScratchBufferKey::current(
-                            TILED_U8_LHS,
-                            batch.lhs_len(width)?,
-                            MetalBufferElement::Bf16,
-                        ));
-                    }
-                    if split_k {
-                        cache.insert(ScratchBufferKey::current(
-                            U8_PARTIALS,
-                            batch.partials_len(384, 2)?,
-                            MetalBufferElement::F32,
-                        ));
-                    }
-                    assert_eq!(cache.len(), widths.len() + usize::from(split_k));
+            // A single executor serves attention, Mamba and MoE. All three
+            // share the hidden-width input. Only the narrow u8 latent
+            // projection splits K. Start cold with a short tail.
+            let mut cache = std::collections::HashSet::new();
+            for rows in (32..=capacity).chain((32..capacity).rev()) {
+                let batch = LinearNaxRows::new(rows, capacity);
+                assert_eq!(batch.active, rows);
+                for width in [1536, 4608, 1536, 3072, 1536, 384] {
+                    cache.insert(ScratchBufferKey::current(
+                        TILED_U8_LHS,
+                        batch.lhs_len(width)?,
+                        MetalBufferElement::Bf16,
+                    ));
                 }
-                let bytes: u64 = cache.into_iter().map(ScratchBufferKey::bytes).sum();
-                let partials = if split_k { 384 * 2 * 4 } else { 0 };
-                let row_bytes = 2 * widths.iter().sum::<usize>() + partials;
-                assert_eq!(bytes, (capacity * row_bytes) as u64);
+                cache.insert(ScratchBufferKey::current(
+                    U8_PARTIALS,
+                    batch.partials_len(384, 2)?,
+                    MetalBufferElement::F32,
+                ));
+                assert_eq!(cache.len(), 5);
             }
+            let bytes: u64 = cache.into_iter().map(ScratchBufferKey::bytes).sum();
+            let row_bytes = 2 * (1536 + 4608 + 3072 + 384) + 384 * 2 * 4;
+            assert_eq!(bytes, (capacity * row_bytes) as u64);
         }
         Ok(())
     }
@@ -956,9 +1047,12 @@ mod tests {
                     LinearPolicy::Exact,
                     LinearPolicy::Verify,
                     LinearPolicy::Fast,
+                    LinearPolicy::Precise,
                 ] {
                     let fast = policy == LinearPolicy::Fast && rows >= 32;
-                    assert_eq!(linear_nax_shape(policy, layout, LinearNaxKind::Bf16), fast);
+                    let dense =
+                        matches!(policy, LinearPolicy::Fast | LinearPolicy::Precise) && rows >= 32;
+                    assert_eq!(linear_nax_shape(policy, layout, LinearNaxKind::Bf16), dense);
                     assert_eq!(
                         linear_nax_shape(policy, layout, LinearNaxKind::U8Gs64),
                         fast && !matches!(n, 7344 | 11908)

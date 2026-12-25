@@ -7,7 +7,21 @@ use saragossa::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 
 use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
-const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...\nProfiles: exact, fast, low-mem, throughput or a TOML file; --config is an alias. SARAGOSSA_CONFIG supplies the default profile.\nSARAGOSSA_QWEN4_DFLASH_DIR opts into resident BF16 DFlash2 drafting with Metal verification (devtools feature, without --mtp-depth).\nSARAGOSSA_QWEN4_DFLASH_WIDTH accepts adaptive (default), 8 or 4. SARAGOSSA_QWEN4_DFLASH_CALIB appends per-cycle JSONL to the given path. SARAGOSSA_QWEN4_DFLASH_ORACLE=1 restores the sequential oracle.";
+const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...
+Profiles: exact, fast, low-mem, throughput or a TOML file. --config is an alias. SARAGOSSA_CONFIG supplies the default profile.
+Flash-Next Metal defaults to FAST prefill (2048 rows) and the following eligible kernels.
+Set a switch in the left column to 0 before startup to disable that kernel.
+  SARAGOSSA_QWEN4_QSA_ONEPASS           One-pass sparse prefill
+  SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED  Pipelined DeltaNet scan
+  SARAGOSSA_QWEN4_PREFILL_MOE_SEG       Compact MoE (SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32)
+  SARAGOSSA_QWEN4_QSA_INDEXED_AR        Indexed sparse AR attention
+  SARAGOSSA_RUST_MOE_SHARED_U8          Fused u8 shared expert (default on for Flash-Next only)
+  SARAGOSSA_QWEN4_HC_BOUNDARY           Two-dispatch hyper-connection boundaries
+Use --profile exact for reference arithmetic. Inspect settings with saragossa config print.
+SARAGOSSA_DEV_LAYER_LIMIT=N keeps the first N trunk layers for development only.
+SARAGOSSA_QWEN4_DFLASH_DIR opts into resident BF16 DFlash2 drafting with Metal verification (devtools feature, without --mtp-depth).
+SARAGOSSA_QWEN4_DFLASH_WIDTH accepts adaptive (default), 8 or 4. SARAGOSSA_QWEN4_DFLASH_CALIBRATED=0 restores the DF04 4/8 adaptive rule.
+SARAGOSSA_QWEN4_DFLASH_CALIB appends per-cycle JSONL to the given path. SARAGOSSA_QWEN4_DFLASH_ORACLE=1 restores the sequential oracle.";
 
 pub(super) fn run(args: impl IntoIterator<Item = String>) -> CliResult<()> {
     let raw: Vec<_> = args.into_iter().collect();
@@ -124,10 +138,20 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
         ));
     }
     let checkpoint = Qwen4ExpCheckpoint::open(&dir)?;
+    let layers = checkpoint.config.layer_kinds.len();
+    let native_layers = checkpoint.native_layers;
+    let truncated = layers != native_layers;
     if check {
         println!(
             "{}",
-            serde_json::json!({"layers": checkpoint.config.layer_kinds.len(), "experts": checkpoint.config.experts, "experts_per_token": checkpoint.config.top_k, "ngram_width": checkpoint.ngram_width()})
+            serde_json::json!({
+                "layers": layers,
+                "native_layers": native_layers,
+                "truncated": truncated,
+                "experts": checkpoint.config.experts,
+                "experts_per_token": checkpoint.config.top_k,
+                "ngram_width": checkpoint.ngram_width(),
+            })
         );
         return Ok(());
     }
@@ -159,6 +183,9 @@ fn execute(args: Qwen4Args) -> CliResult<()> {
             };
             if timings || dflash_report.is_some() {
                 let mut report = serde_json::json!({
+                    "layers": layers,
+                    "native_layers": native_layers,
+                    "truncated": truncated,
                     "prompt": ids.len(),
                     "tokens": run.tokens.len(),
                     "load_s": run.load.as_secs_f64(),

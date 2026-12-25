@@ -415,7 +415,7 @@ impl CausalDecoder {
         // outside the prod path when the flag is OFF).
         if adaptive_depth {
             let summary = state.depth_ctl.summary();
-            eprintln!(
+            stderrln!(
                 "mtp_adaptive_depth steps={} deep_steps={} avg_depth={:.4} ema_deep={:.4} cap={} threshold={:.3} alpha={:.3} probe={}",
                 summary.steps,
                 summary.deep_steps,

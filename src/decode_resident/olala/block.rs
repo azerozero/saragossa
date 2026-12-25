@@ -1,62 +1,105 @@
-//! Complete Olala blocks on Metal: mixer (V or M), geodesics and MoE
-//! in a single command buffer, with no CPU readback between mixer and MoE.
-//!
-//! [`OlalaBlocksMetal::encode_layers`] chains all the layers of a token in
-//! one command buffer; [`super::OlalaSession`] adds embeddings and lm_head on top.
+//! Complete Olala blocks on Metal. Resident and timed passes share the
+//! same layer walk and residuals. Only submission boundaries differ.
 
-use metal::{Buffer, CommandQueue};
+use std::sync::Arc;
+
+use metal::{Buffer, CommandQueueRef, ComputeCommandEncoderRef, MTLResourceOptions};
 
 use super::mamba::OlalaMambaMetal;
-use super::moe::OlalaMoeMetal;
-use super::{f32_buffer, OlalaAttnMetal, OlalaFast};
-use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard};
+use super::moe::{self, OlalaMoeMetal};
+use super::{OlalaAttnMetal, OlalaFast, Pass};
+use crate::metal_backend::{
+    commit_and_wait, EncoderEndGuard, MetalExecutor, ScratchLease, ScratchPool,
+};
+#[cfg(test)]
+use crate::metal_backend::{
+    read_f32_buffer, time_encoder_stages, write_f32_buffer, EncoderStageHook,
+};
 use crate::olala_ref::OlalaReference;
-use crate::{InferError, Result, Tensor};
+#[cfg(test)]
+use crate::Tensor;
+use crate::{InferError, Result};
 
-/// Output of a block per token: residual `[T, hidden]`, chosen experts and
-/// router margin per token.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "layer-by-layer path of the tests")
-)]
+#[cfg(test)]
+pub(super) type Timings = std::collections::BTreeMap<&'static str, u64>;
+
+/// An ordinary chunk keeps one encoder through the head. The profiler
+/// submits a command buffer per stage and waits before reading the clock.
+pub(super) enum Execution<'a> {
+    Resident(&'a ComputeCommandEncoderRef),
+    #[cfg(test)]
+    Profile(&'a CommandQueueRef, &'a mut Timings),
+}
+
+impl Execution<'_> {
+    pub(super) fn submit<T>(
+        queue: &CommandQueueRef,
+        #[cfg(test)] timings: Option<&mut Timings>,
+        encode: impl FnOnce(&mut Execution<'_>) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(test)]
+        if let Some(acc) = timings {
+            return encode(&mut Execution::Profile(queue, acc));
+        }
+        let cb = queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        let output = encode(&mut Execution::Resident(guard.encoder()))?;
+        guard.end();
+        commit_and_wait(cb)?;
+        Ok(output)
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        _label: &'static str,
+        encode: impl FnOnce(&ComputeCommandEncoderRef) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Resident(e) => encode(e),
+            #[cfg(test)]
+            Self::Profile(queue, acc) => time_encoder_stages(
+                queue,
+                _label,
+                |label, ns| *acc.entry(label).or_default() += ns,
+                |e, _| encode(e),
+            ),
+        }
+    }
+}
+
+/// Residual `[T, hidden]`, chosen experts and router margin per token.
+#[cfg(test)]
 pub(crate) struct BlockOutput {
     pub(crate) hidden: Tensor,
     pub(crate) routes: Vec<Vec<usize>>,
     pub(crate) margins: Vec<f32>,
 }
 
-/// V, M and block-end layers of Olala on Metal.
+/// V and M mixers, geodesics and MoE tails for one resident Olala session.
 pub(crate) struct OlalaBlocksMetal {
     pub(super) v: OlalaAttnMetal,
     pub(super) m: OlalaMambaMetal,
     pub(super) moe: OlalaMoeMetal,
-    pub(super) queue: CommandQueue,
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
+    pub(super) pool: ScratchPool,
     hidden: usize,
-    layers: usize,
-    /// Residuals alternated between layers, then the mixer output.
-    io: [Buffer; 2],
-    y: Buffer,
-    /// Measurement: chosen experts (row 0) and router margin of each
-    /// layer, appended by [`Self::profile_layers`] if present.
+    /// Experts and router margin of row zero in each profiled layer.
     #[cfg(test)]
     pub(super) trace_routes: Option<Vec<(Vec<usize>, f32)>>,
+    #[cfg(test)]
+    last_trace: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
 }
 
 impl OlalaBlocksMetal {
-    /// Loads all the layers of `reference` for passes of at most
-    /// `rows` tokens (KV ring of `W + rows` rows); `fast` chooses the
-    /// fast-kernel levers ([`OlalaFast::EXACT`]: oracle).
+    /// Loads all layers and reserves block scratch for up to `rows` tokens
+    /// per pass. The KV ring holds `window + rows` positions and `fast`
+    /// selects the kernels ([`OlalaFast::EXACT`] for the oracle).
     ///
     /// # Errors
     ///
-    /// Returns an error on a config, read or Metal compilation failure.
+    /// Returns an error on invalid dimensions, a checkpoint read failure,
+    /// or a Metal compilation or allocation failure.
     pub(crate) fn new(reference: &OlalaReference, rows: usize, fast: OlalaFast) -> Result<Self> {
-        // Single guard: `ln(min(pos + 1, W))` of each row goes out as
-        // `set_bytes` (4 KiB, `MAX_ROWS` rows); the layers rely on it.
+        // Each row contributes a log position to a single 4 KiB set_bytes.
         if rows == 0 || rows > super::MAX_ROWS {
             return Err(InferError::Config(format!(
                 "olala Metal: chunk of {rows} tokens outside [1, {}]",
@@ -64,237 +107,172 @@ impl OlalaBlocksMetal {
             )));
         }
         let c = &reference.checkpoint().config;
-        let v = OlalaAttnMetal::new(reference, rows, fast)?;
-        let m = OlalaMambaMetal::new(reference, rows, fast)?;
-        let moe = OlalaMoeMetal::new(reference, rows, fast)?;
-        let queue = v.executor.device().new_command_queue();
-        let zeros = vec![0.0; rows * c.hidden];
-        let io = [0, 1].map(|_| f32_buffer(&v.executor, &zeros));
-        let y = f32_buffer(&v.executor, &zeros);
-        Ok(Self {
+        // V, M and MoE can share one executor and its label-keyed NAX
+        // scratch cache because their dispatches run serially in one encoder.
+        // Profiling waits for each stage before submitting the next.
+        let executor = Arc::new(MetalExecutor::new()?);
+        let v = OlalaAttnMetal::with_executor(executor.clone(), reference, rows, fast)?;
+        let m = OlalaMambaMetal::with_executor(executor.clone(), reference, rows, fast)?;
+        let moe = OlalaMoeMetal::new(executor, reference, rows, fast)?;
+        let mut pool = ScratchPool::default();
+        // Neither mixer carries contents across a re-lease. Reserving the
+        // larger width first keeps one allocation per shared role.
+        let [proj, q] = m.scratch_widths();
+        for (label, width) in [
+            ("mixer.proj", proj.max(v.layout.stride)),
+            ("mixer.q", q.max(v.layout.heads * v.layout.d)),
+        ] {
+            pool.lease::<f32>(
+                v.executor.device(),
+                label,
+                MTLResourceOptions::StorageModePrivate,
+                [rows, width],
+            )?;
+        }
+        let mut blocks = Self {
             v,
             m,
             moe,
-            queue,
+            pool,
             hidden: c.hidden,
-            layers: c.layer_kinds.len(),
-            io,
-            y,
             #[cfg(test)]
             trace_routes: None,
-        })
+            #[cfg(test)]
+            last_trace: None,
+        };
+        // Pay for block scratch at load and report allocation failures
+        // before the first request. Release each mixer before leasing the next.
+        drop(blocks.residuals()?);
+        drop(blocks.mixer_output()?);
+        drop(blocks.v.scratch(&mut blocks.pool)?);
+        drop(blocks.m.scratch(&mut blocks.pool)?);
+        drop(blocks.moe.scratch(&mut blocks.pool)?);
+        Ok(blocks)
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    fn rows<'a>(&self, x: &'a Tensor) -> Result<std::slice::ChunksExact<'a, f32>> {
-        let (_, width) = x.as_matrix()?;
-        if width != self.hidden {
-            return Err(InferError::Shape(format!("olala Metal: width {width}")));
-        }
-        Ok(x.data().chunks_exact(width))
+    fn activation(&mut self, label: &'static str) -> Result<ScratchLease> {
+        self.pool.lease::<f32>(
+            self.v.executor.device(),
+            label,
+            MTLResourceOptions::StorageModeShared,
+            [self.v.rows, self.hidden],
+        )
     }
 
-    /// Runs `encode` in a command buffer, then reads `out` and the route.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    fn run(
+    /// The embedding is the first residual. Layer 1 can overwrite it once
+    /// layer 0 has finished its mixer and both geodesics.
+    pub(super) fn residuals(&mut self) -> Result<[ScratchLease; 2]> {
+        Ok([
+            self.activation("residual.even")?,
+            self.activation("residual.odd")?,
+        ])
+    }
+
+    pub(super) fn mixer_output(&mut self) -> Result<ScratchLease> {
+        self.activation("mixer.y")
+    }
+
+    /// Encodes all layers from the `[rows, hidden]` embedding in `io[0]`.
+    /// Returns the final residual of the same shape in the alternating pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `rows` exceeds capacity, a scratch lease conflicts,
+    /// or a layer fails to encode.
+    pub(super) fn encode_layers<'a>(
         &mut self,
-        out: &Buffer,
-        encode: impl FnOnce(&mut Self, &metal::ComputeCommandEncoderRef) -> Result<()>,
-    ) -> Result<(Vec<f32>, Vec<usize>, f32)> {
-        let command_buffer = self.queue.new_command_buffer().to_owned();
-        let encoder = command_buffer.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
-        encode(self, encoder)?;
-        guard.end();
-        commit_and_wait(&command_buffer)?;
-        let (route, margin) = self.moe.route()?;
-        Ok((read_f32_buffer(out, self.hidden)?, route, margin))
-    }
-
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    fn collect(
-        rows: usize,
-        width: usize,
-        parts: Vec<(Vec<f32>, Vec<usize>, f32)>,
-    ) -> Result<BlockOutput> {
-        let mut hidden = Vec::with_capacity(rows * width);
-        let mut routes = Vec::with_capacity(rows);
-        let mut margins = Vec::with_capacity(rows);
-        for (h, r, m) in parts {
-            hidden.extend(h);
-            routes.push(r);
-            margins.push(m);
+        pass: &mut Execution<'_>,
+        io: &'a [ScratchLease; 2],
+        chunk: Pass,
+    ) -> Result<&'a Buffer> {
+        let [mut src, mut dst] = [&io[0], &io[1]];
+        for layer in 0..self.v.layers.len() {
+            let y = self.mixer_output()?;
+            self.mixer(pass, layer, [src, &y], chunk)?;
+            let scratch = self.moe.scratch(&mut self.pool)?;
+            self.tail(pass, layer, [src, &y, dst], chunk, &scratch)?;
+            std::mem::swap(&mut src, &mut dst);
         }
-        Ok(BlockOutput {
-            hidden: Tensor::from_vec(vec![rows, width], hidden)?,
-            routes,
-            margins,
-        })
+        Ok(src)
     }
 
-    /// Complete block `layer` on `x` `[T, hidden]`, one command buffer per token
-    /// (prefill played token by token).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on shape, missing layer or Metal failure.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    pub(crate) fn block(&mut self, layer: usize, x: &Tensor) -> Result<BlockOutput> {
-        let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
-        let out = self.io[1].clone();
-        let mut parts = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let x_buf = f32_buffer(&self.v.executor, row);
-            parts.push(self.run(&out, |s, encoder| {
-                let y = s.y.clone();
-                s.encode_mixer(encoder, layer, &x_buf, &y, 1)?;
-                s.moe.encode(encoder, layer, &x_buf, &y, &out, 1)
-            })?);
-        }
-        Self::collect(rows.len(), self.hidden, parts)
-    }
-
-    /// Block end alone (geodesics and MoE) on `x` and the mixer output `y`,
-    /// `[T, hidden]` each; the mixer state is untouched.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on shape, missing layer or Metal failure.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "layer-by-layer path of the tests")
-    )]
-    pub(crate) fn finish(&mut self, layer: usize, x: &Tensor, y: &Tensor) -> Result<BlockOutput> {
-        if x.shape() != y.shape() {
-            return Err(InferError::Shape("olala Metal: shapes diverge".into()));
-        }
-        let pairs: Vec<(Vec<f32>, Vec<f32>)> = self
-            .rows(x)?
-            .zip(self.rows(y)?)
-            .map(|(a, b)| (a.to_vec(), b.to_vec()))
-            .collect();
-        let out = self.io[1].clone();
-        let mut parts = Vec::with_capacity(pairs.len());
-        for (xr, yr) in &pairs {
-            let x_buf = f32_buffer(&self.v.executor, xr);
-            let y_buf = f32_buffer(&self.v.executor, yr);
-            parts.push(self.run(&out, |s, encoder| {
-                s.moe.encode(encoder, layer, &x_buf, &y_buf, &out, 1)
-            })?);
-        }
-        Self::collect(pairs.len(), self.hidden, parts)
-    }
-
-    /// Input, logits and router σ of the last token run.
-    #[cfg(test)]
-    pub(crate) fn router_trace(&self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-        self.moe.router_trace()
-    }
-
-    /// All layers on the embeddings `x` `[T, hidden]`, one command
-    /// buffer per token → final residual `[T, hidden]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on shape or Metal failure.
-    #[cfg(test)]
-    pub(crate) fn forward(&mut self, x: &Tensor) -> Result<Tensor> {
-        let rows: Vec<Vec<f32>> = self.rows(x)?.map(<[f32]>::to_vec).collect();
-        let out = self.io[self.layers % 2].clone();
-        let mut hidden = Vec::with_capacity(rows.len() * self.hidden);
-        for row in &rows {
-            let input = f32_buffer(&self.v.executor, row);
-            let (h, _, _) = self.run(&out, |s, encoder| {
-                s.encode_layers(encoder, &input, 1).map(drop)
-            })?;
-            hidden.extend(h);
-        }
-        Tensor::from_vec(vec![rows.len(), self.hidden], hidden)
-    }
-
-    /// Encodes all layers of `rows` tokens on `input` `[rows, hidden]`
-    /// and returns the final residual buffer `[rows, hidden]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on encoding failure or if `rows` exceeds the capacity.
-    pub(super) fn encode_layers(
+    fn mixer<'a>(
         &mut self,
-        encoder: &metal::ComputeCommandEncoderRef,
-        input: &Buffer,
-        rows: usize,
-    ) -> Result<Buffer> {
-        let y = self.y.clone();
-        for layer in 0..self.layers {
-            let src = if layer == 0 {
-                input.clone()
-            } else {
-                self.io[layer % 2].clone()
+        pass: &mut Execution<'a>,
+        layer: usize,
+        io: [&Buffer; 2],
+        chunk: Pass,
+    ) -> Result<()> {
+        let attention = self.v.is_attention(layer);
+        let mut encode =
+            |e: &'a ComputeCommandEncoderRef,
+             #[cfg(test)] stages: Option<&mut EncoderStageHook<'a, '_>>| {
+                if attention {
+                    let s = self.v.scratch(&mut self.pool)?;
+                    self.v.encode(
+                        e,
+                        layer,
+                        io,
+                        &s,
+                        chunk.rows(),
+                        #[cfg(test)]
+                        stages,
+                    )
+                } else {
+                    let s = self.m.scratch(&mut self.pool)?;
+                    self.m.encode(
+                        e,
+                        layer,
+                        io,
+                        &s,
+                        chunk,
+                        #[cfg(test)]
+                        stages,
+                    )
+                }
             };
-            let dst = self.io[(layer + 1) % 2].clone();
-            self.encode_mixer(encoder, layer, &src, &y, rows)?;
-            self.moe.encode(encoder, layer, &src, &y, &dst, rows)?;
-        }
-        Ok(self.io[self.layers % 2].clone())
-    }
-
-    /// GPU durations (ns) by stage. Dotted steps stay outside the grand total.
-    /// M and V sum their steps because replay would advance the state twice.
-    /// The stateless MoE tail keeps its independent whole-block measurement.
-    #[cfg(test)]
-    pub(super) fn profile_layers(
-        &mut self,
-        input: &Buffer,
-        rows: usize,
-        acc: &mut std::collections::BTreeMap<&'static str, u64>,
-        steps: bool,
-    ) -> Result<Buffer> {
-        let y = self.y.clone();
-        for layer in 0..self.layers {
-            let src = if layer == 0 {
-                input.clone()
-            } else {
-                self.io[layer % 2].clone()
-            };
-            let dst = self.io[(layer + 1) % 2].clone();
-            let attention = self.v.is_attention(layer);
-            let (label, first) = if attention {
-                ("V", "V.0 in_proj")
-            } else {
-                ("M", "M.0 in_proj")
-            };
-            if steps {
-                crate::metal_backend::time_encoder_stages(
-                    &self.queue,
-                    first,
+        match pass {
+            Execution::Resident(e) => encode(
+                e,
+                #[cfg(test)]
+                None,
+            ),
+            #[cfg(test)]
+            Execution::Profile(queue, acc) => {
+                let (label, first) = if attention {
+                    ("V", "V.0 in_proj")
+                } else {
+                    ("M", "M.0 in_proj")
+                };
+                let split = self.trace_routes.is_none();
+                // Sum the substeps. Replaying a whole mixer advances state twice.
+                time_encoder_stages(
+                    queue,
+                    if split { first } else { label },
                     |step, ns| {
-                        *acc.entry(step).or_default() += ns;
+                        if split {
+                            *acc.entry(step).or_default() += ns;
+                        }
                         *acc.entry(label).or_default() += ns;
                     },
-                    |e, stages| {
-                        if attention {
-                            self.v.encode(e, layer, &src, &y, rows, Some(stages))
-                        } else {
-                            self.m.encode(e, layer, &src, &y, rows, Some(stages))
-                        }
-                    },
-                )?;
-            } else {
-                *acc.entry(label).or_default() +=
-                    self.timed(|s, e| s.encode_mixer(e, layer, &src, &y, rows))?;
+                    |e, stages| encode(e, split.then_some(stages)),
+                )
             }
+        }
+    }
+
+    fn tail(
+        &mut self,
+        pass: &mut Execution<'_>,
+        layer: usize,
+        io: [&Buffer; 3],
+        chunk: Pass,
+        scratch: &moe::Scratch,
+    ) -> Result<()> {
+        let encode = |e: &ComputeCommandEncoderRef| self.moe.encode(e, layer, io, scratch, chunk);
+        #[cfg(test)]
+        if matches!(pass, Execution::Profile(..)) && self.trace_routes.is_none() {
+            // Measure the stateless substeps separately from the whole tail.
             const STEPS: [&str; 8] = [
                 "MoE.0 geodesic",
                 "MoE.1 router",
@@ -305,67 +283,105 @@ impl OlalaBlocksMetal {
                 "MoE.6 shared",
                 "MoE.7 geodesic",
             ];
-            if steps {
-                for (k, name) in STEPS.iter().enumerate() {
-                    self.moe.only.set(Some(k as u32));
-                    *acc.entry(name).or_default() +=
-                        self.timed(|s, e| s.moe.encode(e, layer, &src, &y, &dst, rows))?;
-                }
+            let labels = self.moe.fused_steps(chunk, layer).unwrap_or(&STEPS);
+            for (k, &name) in labels.iter().enumerate() {
+                self.moe.only.set(Some(k as u32));
+                let result = pass.stage(name, encode);
                 self.moe.only.set(None);
-            }
-            *acc.entry("MoE").or_default() +=
-                self.timed(|s, e| s.moe.encode(e, layer, &src, &y, &dst, rows))?;
-            if self.trace_routes.is_some() {
-                let route = self.moe.route()?;
-                self.trace_routes.get_or_insert_with(Vec::new).push(route);
+                result?;
             }
         }
-        Ok(self.io[self.layers % 2].clone())
+        pass.stage("MoE", encode)?;
+        #[cfg(test)]
+        if matches!(pass, Execution::Profile(..)) {
+            if let Some(routes) = &mut self.trace_routes {
+                routes.push(self.moe.route(scratch)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl OlalaBlocksMetal {
+    fn rows<'a>(&self, x: &'a Tensor) -> Result<std::slice::ChunksExact<'a, f32>> {
+        let (_, width) = x.as_matrix()?;
+        if width != self.hidden {
+            return Err(InferError::Shape(format!("olala Metal: width {width}")));
+        }
+        Ok(x.data().chunks_exact(width))
     }
 
-    /// GPU duration (ns) of a command buffer encoded by `encode`.
-    #[cfg(test)]
-    pub(super) fn timed(
-        &mut self,
-        encode: impl FnOnce(&mut Self, &metal::ComputeCommandEncoderRef) -> Result<()>,
-    ) -> Result<u64> {
-        let command_buffer = self.queue.new_command_buffer().to_owned();
-        let encoder = command_buffer.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
-        encode(self, encoder)?;
-        guard.end();
-        commit_and_wait(&command_buffer)?;
-        Ok(crate::metal_backend::command_buffer_gpu_ns(&command_buffer))
+    pub(crate) fn block(&mut self, layer: usize, x: &Tensor) -> Result<BlockOutput> {
+        self.run_rows(layer, x, None)
     }
 
-    fn encode_mixer(
+    pub(crate) fn finish(&mut self, layer: usize, x: &Tensor, y: &Tensor) -> Result<BlockOutput> {
+        if x.shape() != y.shape() {
+            return Err(InferError::Shape("olala Metal: shapes diverge".into()));
+        }
+        self.run_rows(layer, x, Some(y))
+    }
+
+    /// The tail-only oracle supplies the mixer output for each token.
+    fn run_rows(
         &mut self,
-        encoder: &metal::ComputeCommandEncoderRef,
         layer: usize,
-        x: &Buffer,
-        y: &Buffer,
-        rows: usize,
-    ) -> Result<()> {
-        if self.v.is_attention(layer) {
-            self.v.encode(
-                encoder,
-                layer,
-                x,
-                y,
-                rows,
-                #[cfg(test)]
-                None,
-            )
-        } else {
-            self.m.encode(
-                encoder,
-                layer,
-                x,
-                y,
-                rows,
-                #[cfg(test)]
-                None,
-            )
+        x: &Tensor,
+        supplied: Option<&Tensor>,
+    ) -> Result<BlockOutput> {
+        let rows = self.rows(x)?;
+        let count = rows.len();
+        let mut hidden = Vec::with_capacity(count * self.hidden);
+        let mut routes = Vec::with_capacity(count);
+        let mut margins = Vec::with_capacity(count);
+        let queue = self.v.queue.clone();
+        let [input, out] = self.residuals()?;
+        let y = self.mixer_output()?;
+        let scratch = self.moe.scratch(&mut self.pool)?;
+        for (t, row) in rows.enumerate() {
+            write_f32_buffer(&input, row)?;
+            if let Some(supplied) = supplied {
+                write_f32_buffer(&y, &supplied.data()[t * self.hidden..(t + 1) * self.hidden])?;
+            }
+            Execution::submit(&queue, None, |pass| {
+                if supplied.is_none() {
+                    self.mixer(pass, layer, [&input, &y], Pass::Decode)?;
+                }
+                self.tail(pass, layer, [&input, &y, &out], Pass::Decode, &scratch)
+            })?;
+            let (route, margin) = self.moe.route(&scratch)?;
+            hidden.extend(read_f32_buffer(&out, self.hidden)?);
+            routes.push(route);
+            margins.push(margin);
         }
+        self.last_trace = Some(self.moe.router_trace(&scratch)?);
+        Ok(BlockOutput {
+            hidden: Tensor::from_vec(vec![count, self.hidden], hidden)?,
+            routes,
+            margins,
+        })
+    }
+
+    pub(crate) fn router_trace(&mut self) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        self.last_trace
+            .take()
+            .ok_or_else(|| InferError::Metal("no block trace".into()))
+    }
+
+    pub(crate) fn forward(&mut self, x: &Tensor) -> Result<Tensor> {
+        let rows = self.rows(x)?;
+        let count = rows.len();
+        let queue = self.v.queue.clone();
+        let io = self.residuals()?;
+        let mut hidden = Vec::with_capacity(count * self.hidden);
+        for row in rows {
+            write_f32_buffer(&io[0], row)?;
+            let out = Execution::submit(&queue, None, |pass| {
+                self.encode_layers(pass, &io, Pass::Decode)
+            })?;
+            hidden.extend(read_f32_buffer(out, self.hidden)?);
+        }
+        Tensor::from_vec(vec![count, self.hidden], hidden)
     }
 }

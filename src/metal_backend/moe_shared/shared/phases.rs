@@ -332,6 +332,20 @@ impl MetalExecutor {
         &self,
         context: &mut MoeSharedBufferEncodeContext<'_, '_>,
     ) -> Result<bool> {
+        if self.encode_shared_u8(
+            context.encoder,
+            context.input_buffer,
+            &context.weights.shared_gate_proj,
+            &context.weights.shared_up_proj,
+            &context.weights.shared_gate,
+            &context.scratch.shared_hidden,
+            &context.scratch.shared_gate,
+            1,
+            context.in_dim,
+            false,
+        )? {
+            return Ok(true);
+        }
         // Ladder of shared fusions (from most to least fused): scalar
         // qmv+gate, then gate+up+SwiGLU+gate, then gate+up+SwiGLU alone;
         // each stage removes serial micro-dispatches of the shared expert;
@@ -590,20 +604,6 @@ impl MetalExecutor {
         shared_inter_dim: usize,
         out_dim: usize,
     ) -> Result<()> {
-        let projected_gate_dim = self.encode_matmul_weight_buffers(
-            encoder,
-            input_buffer,
-            rows,
-            in_dim,
-            &weights.shared_gate,
-            &scratch.shared_gate,
-            false,
-        )?;
-        if projected_gate_dim != 1 {
-            return Err(InferError::Dimension(format!(
-                "shared gate rows Metal outputs {projected_gate_dim}, expected 1"
-            )));
-        }
         self.encode_moe_shared_rows_gate_up(
             encoder,
             owned_buffers,
@@ -613,6 +613,7 @@ impl MetalExecutor {
             weights,
             scratch,
             shared_inter_dim,
+            SharedGateUp::Generic,
         )?;
         let projected_shared_down_dim = self.encode_matmul_weight_buffers(
             encoder,
@@ -631,8 +632,8 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Encodes gate_proj and up_proj of the batched shared expert (two row-wise
-    /// matmuls) then the SwiGLU into `scratch.shared_hidden`.
+    /// Encodes the scalar gate and the batched shared expert up to SwiGLU.
+    /// Only verification used the legacy row fusion before the u8 path.
     ///
     /// # Errors
     ///
@@ -651,7 +652,59 @@ impl MetalExecutor {
         weights: &MetalMoeSharedWeights,
         scratch: &MoeSharedRowsScratch,
         shared_inter_dim: usize,
+        mode: SharedGateUp,
     ) -> Result<()> {
+        let verify = mode != SharedGateUp::Generic;
+        let allow_fusion =
+            !verify || rows <= crate::runtime_flags::moe_verify_shared_fused_max_rows();
+        if allow_fusion
+            && self.encode_shared_u8(
+                encoder,
+                input_buffer,
+                &weights.shared_gate_proj,
+                &weights.shared_up_proj,
+                &weights.shared_gate,
+                &scratch.shared_hidden,
+                &scratch.shared_gate,
+                rows,
+                in_dim,
+                mode == SharedGateUp::FlashNextVerify,
+            )?
+        {
+            return Ok(());
+        }
+        let projected_gate_dim = self.encode_matmul_weight_buffers(
+            encoder,
+            input_buffer,
+            rows,
+            in_dim,
+            &weights.shared_gate,
+            &scratch.shared_gate,
+            false,
+        )?;
+        if projected_gate_dim != 1 {
+            return Err(InferError::Dimension(format!(
+                "shared gate rows Metal outputs {projected_gate_dim}, expected 1"
+            )));
+        }
+        let shared_fused = verify
+            && allow_fusion
+            && self.can_fuse_shared_gate_up_buffers(
+                &weights.shared_gate_proj,
+                &weights.shared_up_proj,
+            )
+            && self.encode_gate_up_swiglu_fast_buffers_rows(
+                encoder,
+                input_buffer,
+                &weights.shared_gate_proj,
+                &weights.shared_up_proj,
+                &scratch.shared_hidden,
+                rows,
+                in_dim,
+            )?;
+        if shared_fused {
+            return Ok(());
+        }
         let projected_shared_gate_dim = self.encode_matmul_weight_buffers(
             encoder,
             input_buffer,

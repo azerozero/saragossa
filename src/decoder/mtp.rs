@@ -238,7 +238,7 @@ impl MtpHead {
                 "ambiguous MTP sidecar: fused and unstacked experts both present".to_string(),
             ));
         }
-        // ponytail: the layout stands in for the producer (transformers fused,
+        // NOTE: the layout stands in for the producer (transformers fused,
         // MLX unstacked); read the safetensors `format` metadata if a fused MLX
         // or unstacked transformers head ever shows up.
         let convention = if fused {
@@ -751,7 +751,7 @@ fn load_mtp_fused_experts(
 /// quantized with any group size. Each projection is dequantized to f32 and
 /// requantized like the fused path, because the resident MoE stack only
 /// serves affine u4 gs64 experts.
-// ponytail: CPU requantization then `move_packed_to_metal_shared`, without the
+// NOTE: CPU requantization then `move_packed_to_metal_shared`, without the
 // direct-to-Metal single copy of the fused path; port it if load time or the
 // load-time footprint of these heads matters.
 #[allow(
@@ -1545,7 +1545,7 @@ mod draft_head_u4_tests {
     use crate::{DenseBf16Tensor, Linear, LinearWeight, Tensor};
 
     fn bf16_head(rows: usize, cols: usize, bias: bool) -> Option<(Linear, Vec<f32>)> {
-        let device = metal::Device::system_default()?;
+        let device = crate::test_support::require_metal_device()?;
         let bits: Vec<u16> = (0..rows * cols)
             .map(|i| {
                 let x = i as f32;
@@ -2587,13 +2587,7 @@ mod tests {
                 model.plan = std::sync::Arc::new(crate::decoder::layer_plan::ModelPlan::build(
                     &model.config,
                 ));
-                match model.with_metal_runtime() {
-                    Ok(model) => Ok(Some(model)),
-                    Err(InferError::Metal(message)) if message.contains("no Metal device") => {
-                        Ok(None)
-                    }
-                    Err(error) => Err(error),
-                }
+                crate::test_support::metal_or_skip(model.with_metal_runtime())
             }
 
             /// Quantized linears of the head, in a fixed order.

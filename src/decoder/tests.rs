@@ -7,6 +7,11 @@ use super::*;
 #[cfg(gpu_metal)]
 #[path = "gemma4_oracles.rs"]
 mod gemma4_oracles;
+#[cfg(gpu_metal)]
+#[path = "../../tests/support/resident_qwen.rs"]
+mod resident_qwen;
+#[cfg(gpu_metal)]
+use resident_qwen::resident_bf16_qwen_weights;
 #[path = "mtp_generation_tests.rs"]
 mod mtp_generation_tests;
 #[cfg(all(gpu_metal, feature = "devtools"))]
@@ -441,17 +446,15 @@ fn hybrid_snapshot_prompt_state_greedy_matches_cold_prefill() {
 
 #[cfg(gpu_metal)]
 #[test]
-fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() {
+fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() -> Result<()> {
     let config = CausalDecoderConfig {
         head_dim: Some(2),
         ..hybrid_config(4)
     };
     let model =
         CausalDecoder::from_tensors(hybrid_weights(4, 2), config).expect("invariant: hybrid");
-    let model = match model.with_metal_runtime() {
-        Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return,
-        Err(error) => panic!("Metal runtime unavailable: {error:?}"),
+    let Some(model) = crate::test_support::metal_or_skip(model.with_metal_runtime())? else {
+        return Ok(());
     };
     let prompt = [0_usize, 1, 2, 1, 0, 2];
     let cold_state = model
@@ -488,6 +491,7 @@ fn hybrid_cloned_prompt_state_metal_matches_cold_prefill() {
         .expect("invariant: valid Metal hybrid suffix extension");
 
     assert_eq!(warm_state.final_state.data(), cold_state.final_state.data());
+    Ok(())
 }
 
 #[test]
@@ -651,6 +655,35 @@ fn prefix_cache_byte_cap_counts_shared_segments_once() {
     assert_eq!(cache.entries.len(), 2, "shared segments counted once");
     cache.enforce_byte_cap(0);
     assert_eq!(cache.entries.len(), 1, "most recent entry kept");
+}
+
+#[test]
+fn prefix_cache_put_skips_byte_limit_when_disabled(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "PREFIX_CACHE_DISABLED_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let model = CausalDecoder::from_tensors(test_weights(), CausalDecoderConfig::default())?;
+        let state = (model.empty_cache(), Tensor::row(vec![0.0])?);
+        model.prefix_cache_put(&[1], &state, None, None)?;
+        assert!(model.prefix_cache.lock().unwrap().entries.is_empty());
+        return Ok(());
+    }
+    // The library can skip a disabled cache even though CLI startup checks all limits.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "decoder::tests::prefix_cache_put_skips_byte_limit_when_disabled",
+        ])
+        .env(CHILD, "1")
+        .env("SARAGOSSA_RUST_PREFIX_CACHE_CAP", "0")
+        .env("SARAGOSSA_RUST_PREFIX_CACHE_BYTES", "bad")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    Ok(())
 }
 
 /// `prefix_cache_put` removes the entry whose extension copied the K/V and
@@ -2404,8 +2437,7 @@ pub(super) fn tensor_views(tensors: HashMap<String, Tensor>) -> Vec<(String, F32
 
 // --- 1b.3: oracle of the resident full-attn decode (GPU) vs CPU ---
 
-/// Synthetic GQA model (q=2, kv=1, hd=2) **Metal-enabled**, or `None` if
-/// there is no Metal device (clean skip, like the `metal_backend` tests).
+/// Synthetic GQA model (q=2, kv=1, hd=2) on Metal when available or required.
 #[cfg(gpu_metal)]
 fn resident_test_model() -> Option<CausalDecoder> {
     let config = CausalDecoderConfig {
@@ -2417,11 +2449,8 @@ fn resident_test_model() -> Option<CausalDecoder> {
     };
     let model =
         CausalDecoder::from_tensors(gqa_weights(), config).expect("invariant: valid GQA model");
-    match model.with_metal_runtime() {
-        Ok(model) => Some(model),
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => None,
-        Err(error) => panic!("Metal runtime unavailable: {error:?}"),
-    }
+    crate::test_support::metal_or_skip(model.with_metal_runtime())
+        .expect("invariant: Metal setup succeeds or the device is optional")
 }
 
 /// The model cap must reach the non-resident sampler shared with MTP.
@@ -4590,78 +4619,6 @@ fn kv_quant_logit_drift_vs_bf16_real_model() -> Result<()> {
     Ok(())
 }
 
-/// Weights of a synthetic dense Qwen with one d256 full-attention layer
-/// (16 Q heads, 2 K/V, QK-norm, SwiGLU MLP): the shape taken by the
-/// chunked resident prefill with K/V stored in bf16 (NAX d256).
-#[cfg(gpu_metal)]
-fn resident_bf16_qwen_weights(
-    vocab: usize,
-    hidden: usize,
-    attn_output_gate: bool,
-) -> Result<HashMap<String, Tensor>> {
-    let (q_heads, kv_heads, head_dim, inter) = (16, 2, 256, 32);
-    let q_proj_dim = q_heads * head_dim * if attn_output_gate { 2 } else { 1 };
-    let tensor = |rows: usize, cols: usize, seed: usize, scale: f32| {
-        let data = (0..rows * cols)
-            .map(|i| ((i * 7919 + seed * 104_729) as f32 * 0.000_37).sin() * scale)
-            .collect();
-        if cols == 1 {
-            Tensor::from_vec(vec![rows], data)
-        } else {
-            Tensor::from_vec(vec![rows, cols], data)
-        }
-    };
-    let norm = |dim: usize, seed: usize| {
-        Tensor::from_vec(
-            vec![dim],
-            (0..dim)
-                .map(|i| 1.0 + ((i + seed) as f32 * 0.37).sin() * 0.1)
-                .collect(),
-        )
-    };
-    let mut weights = HashMap::new();
-    for (name, value) in [
-        ("embed_tokens.weight", tensor(vocab, hidden, 1, 0.5)?),
-        ("layers.0.input_layernorm.weight", norm(hidden, 2)?),
-        (
-            "layers.0.self_attn.q_proj.weight",
-            tensor(q_proj_dim, hidden, 3, 0.06)?,
-        ),
-        (
-            "layers.0.self_attn.k_proj.weight",
-            tensor(kv_heads * head_dim, hidden, 4, 0.06)?,
-        ),
-        (
-            "layers.0.self_attn.v_proj.weight",
-            tensor(kv_heads * head_dim, hidden, 5, 0.06)?,
-        ),
-        (
-            "layers.0.self_attn.o_proj.weight",
-            tensor(hidden, q_heads * head_dim, 6, 0.02)?,
-        ),
-        ("layers.0.self_attn.q_norm.weight", norm(head_dim, 7)?),
-        ("layers.0.self_attn.k_norm.weight", norm(head_dim, 8)?),
-        ("layers.0.post_attention_layernorm.weight", norm(hidden, 9)?),
-        (
-            "layers.0.mlp.gate_proj.weight",
-            tensor(inter, hidden, 10, 0.1)?,
-        ),
-        (
-            "layers.0.mlp.up_proj.weight",
-            tensor(inter, hidden, 11, 0.1)?,
-        ),
-        (
-            "layers.0.mlp.down_proj.weight",
-            tensor(hidden, inter, 12, 0.1)?,
-        ),
-        ("norm.weight", norm(hidden, 13)?),
-        ("lm_head.weight", tensor(vocab, hidden, 14, 0.1)?),
-    ] {
-        weights.insert(name.to_string(), value);
-    }
-    Ok(weights)
-}
-
 /// Multi-turn walk through the decoder's real prefix cache
 /// (`prefill_cache_state` → `prefix_cache_get`/`prefix_cache_put`,
 /// `PrefillKvPlacement` wired to `replace_prefill`), alignment of 64 active
@@ -4679,7 +4636,7 @@ fn resident_bf16_qwen_weights(
 #[test]
 fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
     if !prefix_cache_enabled()
-        || prefix_cache_capacity() < 2
+        || prefix_cache_capacity()? < 2
         || !crate::runtime_flags::prefill_kv_shared_enabled()
     {
         return Ok(());
@@ -4695,14 +4652,11 @@ fn prefix_cache_extends_bf16_kv_in_place_across_turns() -> Result<()> {
         ..CausalDecoderConfig::default()
     };
     // Alignment of 64 set at load: anchors and tails on 64 rows.
-    let model = match crate::runtime_flags::with_prefix_align_for_test(Some(64), || {
+    let model = crate::runtime_flags::with_prefix_align_for_test(Some(64), || {
         CausalDecoder::from_tensors(resident_bf16_qwen_weights(VOCAB, HIDDEN, false)?, config)
-    })?
-    .with_metal_runtime()
-    {
-        Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    })?;
+    let Some(model) = crate::test_support::metal_or_skip(model.with_metal_runtime())? else {
+        return Ok(());
     };
     if model.prefix_resume_align().map(|(align, _)| align) != Some(64) {
         eprintln!("in-place extension skipped: alignment of 64 unavailable");
@@ -4847,7 +4801,7 @@ fn prefix_cache_aligned_hits_match_cold_prefill_dense_bf16() -> Result<()> {
 
 #[cfg(gpu_metal)]
 fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
-    if !prefix_cache_enabled() || prefix_cache_capacity() < 2 {
+    if !prefix_cache_enabled() || prefix_cache_capacity()? < 2 {
         return Ok(());
     }
     const VOCAB: usize = 97;
@@ -4858,7 +4812,7 @@ fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
         rope_theta: Some(10_000_000.0),
         ..CausalDecoderConfig::default()
     };
-    let Some(device) = metal::Device::system_default() else {
+    let Some(device) = crate::test_support::require_metal_device() else {
         return Ok(());
     };
     let mut tensors: HashMap<String, DecoderTensor> = resident_bf16_qwen_weights(VOCAB, 64, false)?
@@ -4891,10 +4845,9 @@ fn check_prefix_cache_aligned_hits(dense_bf16: bool) -> Result<()> {
             );
         }
     }
-    let model = match CausalDecoder::from_decoder_tensors(tensors, config)?.with_metal_runtime() {
-        Ok(model) => model,
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => return Ok(()),
-        Err(error) => return Err(error),
+    let model = CausalDecoder::from_decoder_tensors(tensors, config)?;
+    let Some(model) = crate::test_support::metal_or_skip(model.with_metal_runtime())? else {
+        return Ok(());
     };
     let Some((align, tail)) = model.prefix_resume_align() else {
         return Ok(());
@@ -6472,7 +6425,9 @@ fn mtp_generation_publishes_shared_seed_history() -> Result<()> {
     assert!(prefix_cache_enabled());
     assert_eq!(mtp_history_policy(), MtpHistoryPolicy::Committed);
     const KV_DIM: usize = 2 * 256;
-    let (model, prompt) = mtp_seed_synthetic_model()?;
+    // This oracle checks one shared allocation, without an aligned anchor and tail.
+    let (model, prompt) =
+        crate::runtime_flags::with_prefix_align_for_test(None, mtp_seed_synthetic_model)?;
     let history = || -> Result<LayerKvCache> {
         let cache = model
             .prefix_cache

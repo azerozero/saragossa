@@ -267,8 +267,7 @@ pub(super) fn run(
     }
     let device = metal::Device::system_default()
         .ok_or_else(|| InferError::Metal("no device for the harness".into()))?;
-    let counter_sets: Vec<String> = device
-        .counter_sets()
+    let counter_sets: Vec<String> = crate::metal_backend::device_counter_sets(&device)
         .iter()
         .map(|set| set.name().to_owned())
         .collect();

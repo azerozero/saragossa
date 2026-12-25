@@ -105,7 +105,7 @@ impl ResponseStore {
         if let Some(old) = inner.entries.remove(&id) {
             inner.bytes -= old.bytes;
         }
-        // ponytail: linear LRU search, O(n) with n <= 1024; switch to an
+        // NOTE: linear LRU search, O(n) with n <= 1024; switch to an
         // ordered list if the entry cap grows.
         while inner.entries.len() >= MAX_ENTRIES || inner.bytes + bytes > self.max_bytes {
             let Some(oldest) = inner

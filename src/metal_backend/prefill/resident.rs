@@ -34,7 +34,7 @@ pub(super) struct ResidentPrefillChunk {
 /// prompt (less than one block of the serve prefix cache, 256 by default) extends
 /// in place there. Without it, the extension copied the whole f32 KV of the
 /// prefix into a new buffer: +30 GB transient at 256k on the 27B.
-// ponytail: minimal reserve, ~34 MB on the 27B; a longer tail
+// NOTE: minimal reserve, ~34 MB on the 27B; a longer tail
 // (enlarged serve block, extension over several blocks) falls back to the copy.
 const PREFILL_KV_RESERVE_ROWS: usize = 256;
 /// Share of the prompt added to the reserve of an adoptable bf16 K/V: one copy
@@ -68,7 +68,7 @@ thread_local! {
 /// (`max_tokens` + speculative margin) fit in it, and the decode arena can
 /// adopt the buffers instead of copying them
 /// (`FullAttentionMetalState`). Outside `run`, the reserve goes back to 256.
-// ponytail: per-thread setting rather than a parameter threaded through serve,
+// NOTE: per-thread setting rather than a parameter threaded through serve,
 // decoder and prefill; a prefill started elsewhere keeps the minimal reserve.
 pub(crate) fn with_prefill_kv_reserve<R>(rows: usize, run: impl FnOnce() -> R) -> R {
     /// Restores the previous reserve, panic included.
@@ -446,52 +446,30 @@ impl MetalExecutor {
                 (ids.len(), embedding.shape().get(1).copied().unwrap_or(0))
             }
         };
-        if rows.checked_add(start) != Some(spec.seq) || hidden_dim != spec.hidden_dim {
-            return Err(InferError::Dimension(format!(
-                "resident prefill input=[{rows},{hidden_dim}] after {start}, spec seq={} hidden={}",
-                spec.seq, spec.hidden_dim
-            )));
-        }
-        if layers.is_empty() || rows == 0 {
-            return Err(InferError::Config(
-                "resident prefill without layer or without token".to_string(),
-            ));
-        }
-        if prefix.is_some_and(|prefix| prefix.layers.len() != layers.len())
-            || (start > 0 && !self.prefill_resident_extend_supported(layers))
-        {
-            return Err(InferError::Config(
-                "resident prefill extended out of scope".to_string(),
-            ));
-        }
+        admission::validate_input(
+            (rows, hidden_dim),
+            (spec.seq, spec.hidden_dim),
+            layers.len(),
+            start,
+            prefix.map(|prefix| prefix.layers.len()),
+            start > 0 && self.prefill_resident_extend_supported(layers),
+        )?;
         #[cfg(test)]
         let layout_override = PREFILL_KV_LAYOUT_OVERRIDE.with(Cell::get);
         #[cfg(test)]
         let chunk_tokens = layout_override.map_or(chunk_tokens, |(chunk, _)| chunk);
         let chunk_rows = self.resident_prefill_chunk_rows(layers, rows, chunk_tokens);
         let chunk_count = rows.div_ceil(chunk_rows);
-        if crate::runtime_flags::decision_noncausal()
-            && (chunk_count != 1 || start != 0 || last_row_only || mtp_seed.is_some())
-        {
-            return Err(InferError::Config(
-                "non-causal decision: whole prefill without required cache".into(),
-            ));
-        }
-        // Packed decision sequences: a single chunk, with no prefix or
-        // capture, each sequence with its own state (see `segments`).
         let segments = super::segments::decision_segments();
-        if !segments.is_empty()
-            && (!crate::runtime_flags::decision_noncausal()
-                || segments.contains(&0)
-                || segments.iter().sum::<usize>() != rows
-                || chunk_count != 1
-                || prefix.is_some()
-                || !capture_layer_ids.is_empty())
-        {
-            return Err(InferError::Config(
-                "packed decision: non-empty sequences covering a whole prefill".into(),
-            ));
-        }
+        admission::validate_decision(
+            crate::runtime_flags::decision_noncausal(),
+            rows,
+            chunk_count,
+            prefix.map(|prefix| prefix.rows),
+            last_row_only || mtp_seed.is_some(),
+            &segments,
+            capture_layer_ids,
+        )?;
         // With no shared output in the old path, the final norm was
         // on the CPU. Keeping this fallback avoids changing its bits on a single-chunk prefill.
         if mtp_seed.is_some() && chunk_count == 1 && !private_scratch_enabled() {
@@ -558,12 +536,7 @@ impl MetalExecutor {
             } else {
                 None
             };
-        if let Some(bad) = capture_layer_ids.iter().find(|&&id| id >= layers.len()) {
-            return Err(InferError::Config(format!(
-                "resident prefill capture layer {bad} outside the {} layers",
-                layers.len()
-            )));
-        }
+        admission::validate_captures(capture_layer_ids, layers.len())?;
         let capture_range = start.max(spec.seq.saturating_sub(keep_rows))..spec.seq;
         let capture_hidden_len = checked_len(
             capture_range.len(),
@@ -650,7 +623,7 @@ impl MetalExecutor {
             && kv_bf16_readable
             && bf16_min_rows.is_some_and(|min_rows| spec.seq >= min_rows);
         if trace_prefill_enabled() {
-            eprintln!(
+            stderrln!(
                 "prefill layout rows={rows} chunk_rows={chunk_rows} chunks={chunk_count} kv_bf16_store={bf16_store}"
             );
         }
@@ -675,14 +648,8 @@ impl MetalExecutor {
         } else {
             PREFILL_KV_RESERVE_ROWS
         };
-        // GPU copies of the shared segments of the prefix, encoded before the
-        // first chunk: a CPU write into the new buffer paid one
-        // page fault per 16 KiB.
-        let mut prefix_copies = Vec::new();
-        let mut layer_cache_buffers = Vec::with_capacity(layers.len());
-        for (layer_index, layer) in layers.iter().enumerate() {
-            let (_, kv_dim, layer_shape) =
-                self.resident_prefill_layer_shape(layer, layer_index, spec, hidden_dim)?;
+        let plan_kv = |layer_index: usize, kv_dim: usize| -> Result<_> {
+            let layer = &layers[layer_index];
             let prefix_layer = prefix.map(|prefix| &prefix.layers[layer_index]);
             // Sliding sink layer: K/V bounded to the window, with no reserve
             // or in-place extension; the prefix only contributes its tail.
@@ -692,32 +659,94 @@ impl MetalExecutor {
                 }
                 _ => None,
             };
-            let cache = match (window_keep, prefix_layer, &layer_shape.attention) {
+            let window = if let Some(keep) = window_keep {
+                let prefix_rows = start.min(keep);
+                let capacity = keep
+                    .checked_mul(2)
+                    .and_then(|rows| rows.checked_add(chunk_rows))
+                    .ok_or_else(|| InferError::Shape("windowed K/V overflows".to_string()))?
+                    .min(prefix_rows + rows);
+                Some(PrefillWindowKv {
+                    keep,
+                    capacity,
+                    base: Cell::new(start - prefix_rows),
+                })
+            } else {
+                None
+            };
+            let reuse = match prefix_layer {
+                Some(PrefillResidentPrefixLayer::Full {
+                    key,
+                    value,
+                    in_place,
+                    base: 0,
+                }) if window.is_none() => prefix_kv_in_place(
+                    in_place.as_ref(),
+                    key,
+                    value,
+                    spec.seq,
+                    (kv_dim, bf16_store),
+                )?,
+                _ => None,
+            };
+            Ok((window, reuse))
+        };
+        // Only guarded extensions need a prepass. Hold every successful claim
+        // through publication: capacity alone can race with another extension.
+        let mut plans = Vec::new();
+        if let Some(guard) = prefix.and_then(|prefix| prefix.copy_guard) {
+            let mut extension_bytes = 0u64;
+            plans.reserve(layers.len());
+            for (index, layer) in layers.iter().enumerate() {
+                let attn = layer.attention_spec;
+                let kv_dim = checked_len(attn.kv_heads, attn.head_dim, "resident extension K/V")?;
+                let (window, reuse) = plan_kv(index, kv_dim)?;
+                if matches!(layer.attention, PrefillAttentionLayer::Full { .. }) {
+                    // Fresh buffers hold the whole sequence (bounded for
+                    // sinks). Unwritten growth reserve stays untouched.
+                    let fresh = reuse
+                        .is_none()
+                        .then(|| window.as_ref().map_or(spec.seq, |w| w.capacity));
+                    extension_bytes = extension_bytes.saturating_add(
+                        crate::memory_guard::extension_kv_bytes(rows, kv_dim, fresh, bf16_store),
+                    );
+                }
+                plans.push((window, reuse));
+            }
+            guard
+                .check_allocation(extension_bytes)
+                .map_err(InferError::MemoryGuard)?;
+        }
+        let mut plans = plans.into_iter();
+        // GPU copies of the shared segments of the prefix, encoded before the
+        // first chunk: a CPU write into the new buffer paid one
+        // page fault per 16 KiB.
+        let mut prefix_copies = Vec::new();
+        let mut layer_cache_buffers = Vec::with_capacity(layers.len());
+        for (layer_index, layer) in layers.iter().enumerate() {
+            let (_, kv_dim, layer_shape) =
+                self.resident_prefill_layer_shape(layer, layer_index, spec, hidden_dim)?;
+            let prefix_layer = prefix.map(|prefix| &prefix.layers[layer_index]);
+            let (window, reuse) = match plans.next() {
+                Some(plan) => plan,
+                None => plan_kv(layer_index, kv_dim)?,
+            };
+            let cache = match (window, prefix_layer, &layer_shape.attention) {
                 (
-                    Some(keep),
+                    Some(plan),
                     None | Some(PrefillResidentPrefixLayer::Full { .. }),
                     PrefillResidentAttentionShape::Full { .. },
                 ) => {
-                    let prefix_rows = start.min(keep);
-                    let capacity = keep
-                        .checked_mul(2)
-                        .and_then(|rows| rows.checked_add(chunk_rows))
-                        .ok_or_else(|| InferError::Shape("windowed K/V overflows".to_string()))?
-                        .min(prefix_rows + rows);
                     let mut cache = self.allocate_prefill_resident_layer_cache(
                         &layer_shape,
-                        capacity,
+                        plan.capacity,
                         kv_dim,
                         false,
                         bf16_store,
                         None,
                     )?;
                     if let PrefillResidentLayerCacheBuffer::Full { window, .. } = &mut cache {
-                        *window = Some(PrefillWindowKv {
-                            keep,
-                            capacity,
-                            base: Cell::new(start - prefix_rows),
-                        });
+                        *window = Some(plan);
                     }
                     cache
                 }
@@ -742,21 +771,12 @@ impl MetalExecutor {
                         Some(PrefillResidentPrefixLayer::Full {
                             key,
                             value,
-                            in_place,
                             base: 0,
+                            ..
                         }),
                         PrefillResidentAttentionShape::Full { .. },
                     ) => {
-                        // Reserve held (claim) until the new rows are read back or
-                        // published, at the end of the function.
-                        let (in_place, reuse) = prefix_kv_in_place(
-                            in_place.as_ref(),
-                            key,
-                            value,
-                            spec.seq,
-                            (kv_dim, bf16_store),
-                        )?
-                        .unzip();
+                        let (in_place, reuse) = reuse.unzip();
                         // Prefix copied into a new buffer: if it is already entirely
                         // bf16, the buffer takes the reserve of a cold prefill and
                         // replaces the cache prefix (whole view, adoptable and
@@ -1364,7 +1384,7 @@ impl MetalExecutor {
             ensure_completed(command_buffer.status())?;
             if let Some(timing) = kernel_timing.as_ref() {
                 if let Err(error) = timing.dump_report() {
-                    eprintln!("gpu_timestamps report_error={error}");
+                    stderrln!("gpu_timestamps report_error={error}");
                 }
             }
             wait_started.map(|started| started.elapsed())
@@ -1560,7 +1580,7 @@ impl MetalExecutor {
             section_profile.add("readback", started.elapsed().as_micros(), 0);
         }
         if let Some(total_started) = total_started {
-            eprintln!(
+            stderrln!(
                 "prefill_resident profile encode_us={} wait_us={} read_us={} total_us={}",
                 encode_elapsed.map_or(0, |elapsed| elapsed.as_micros()),
                 wait_elapsed.map_or(0, |elapsed| elapsed.as_micros()),
@@ -1571,7 +1591,7 @@ impl MetalExecutor {
         if let Some(profile_total_started) = profile_total_started {
             let conversion_shapes = take_prefill_f32_to_bf16_shapes();
             self.profile_f32_to_bf16_conversions(&mut section_profile, &conversion_shapes)?;
-            eprintln!(
+            stderrln!(
                 "prefill_section_run seq={} layers={} total_wall_us={}",
                 spec.seq,
                 layers.len(),
@@ -2168,6 +2188,7 @@ impl MetalExecutor {
                                 top_k,
                                 false,
                                 false,
+                                None,
                                 #[cfg(feature = "devtools")]
                                 None,
                             )
@@ -2188,6 +2209,7 @@ impl MetalExecutor {
                                 hidden_dim,
                                 &weights,
                                 top_k,
+                                None,
                             )
                         },
                     )

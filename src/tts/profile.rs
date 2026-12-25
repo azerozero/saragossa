@@ -154,14 +154,14 @@ impl FrameProfile {
                 per(totals.gpu_ns as f64 / 1e6),
             ));
         }
-        eprintln!("{line}");
+        stderrln!("{line}");
         #[cfg(gpu_metal)]
         if let Some(sites) = &self.sites {
             for ((name, _), counts) in PHASES.iter().zip(sites) {
                 let mut rows = counts.iter().collect::<Vec<_>>();
                 rows.sort_by(|left, right| right.1.cmp(left.1));
                 for (site, count) in rows {
-                    eprintln!(
+                    stderrln!(
                         "perf tts.frame.site phase={name} per_frame={:.1} at {}:{}",
                         per(*count as f64),
                         site.file,

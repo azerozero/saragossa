@@ -11,7 +11,7 @@ use super::{
     cli_error, encode_prompt_ids, generate_benchmark_prompt, load_decoder_with_runtime, CliResult,
     RuntimeKind,
 };
-use saragossa::runtime_flags::{diagnostic_settings, DiagnosticSettings};
+use saragossa::runtime_flags::{diagnostic_settings, DiagnosticSettings, MetalSettings};
 use saragossa::{GenerationOptions, ModelAssets, ModelConfig};
 
 mod health;
@@ -93,7 +93,14 @@ struct DoctorReport {
     models: Vec<ModelSummary>,
     checks: Vec<Check>,
     memory: Option<u64>,
-    settings: DiagnosticSettings,
+    settings: saragossa::Result<DiagnosticSettings>,
+}
+
+// A bad cache limit must not hide the independent Metal checks.
+fn metal_settings(settings: &saragossa::Result<DiagnosticSettings>) -> Option<MetalSettings> {
+    settings
+        .as_ref()
+        .map_or_else(|_| MetalSettings::current(), |s| s.metal)
 }
 
 impl DoctorReport {
@@ -234,16 +241,16 @@ pub(crate) fn run_doctor(args: impl IntoIterator<Item = String>) -> CliResult<()
         return Ok(());
     };
     let machine = MachineInfo::collect();
-    let settings = diagnostic_settings();
     let mut report = DoctorReport {
         models: Vec::new(),
         checks: machine.checks(),
         memory: machine.memory,
-        settings,
+        settings: diagnostic_settings(),
     };
-    report
-        .checks
-        .extend(health::runtime_checks(&settings, machine.os.as_deref()));
+    report.checks.extend(health::runtime_checks(
+        &report.settings,
+        machine.os.as_deref(),
+    ));
     let model_dirs = resolve_model_dirs(
         &args,
         machine.cache_dir.as_ref().ok().map(PathBuf::as_path),
@@ -265,6 +272,7 @@ pub(crate) fn run_bench(args: impl IntoIterator<Item = String>) -> CliResult<()>
     let Some(args) = BenchArgs::parse(args)? else {
         return Ok(());
     };
+    saragossa::runtime_flags::validate_prefix_cache_limits()?;
     if let Some(preset) = saragossa::runtime_preset_for_model_dir(&args.model_dir) {
         if args.format == OutputFormat::Markdown {
             eprintln!(
@@ -480,7 +488,7 @@ fn load_model_summary(path: &Path, scope: ModelScope) -> CliResult<ModelSummary>
     }
     issues.extend(models::missing_artifacts(path, role));
     let (normalized, assets) = if scope == ModelScope::Named && role.is_supported() {
-        models::validate_model(path, role, &mut issues)
+        models::validate_model(path, role, &raw, &mut issues)
     } else {
         (None, None)
     };
@@ -549,7 +557,13 @@ fn load_model_summary(path: &Path, scope: ModelScope) -> CliResult<ModelSummary>
                     kv,
                 )
             }
-            None => (None, None, None, None, None, "unknown".to_string(), None),
+            None => {
+                let arch = match role {
+                    ModelRole::Qwen4 => "Qwen4 Flash-Next MoE",
+                    _ => "unknown",
+                };
+                (None, None, None, None, None, arch.to_string(), None)
+            }
         };
     let quant = config
         .as_ref()
@@ -997,6 +1011,11 @@ fn print_doctor_markdown(report: &DoctorReport) {
         "| model | weight footprint | KV max context | resident decode | prefix-cache | GPU % |"
     );
     println!("| --- | ---: | ---: | --- | --- | --- |");
+    let metal = metal_settings(&report.settings);
+    let prefix_cache = report
+        .settings
+        .as_ref()
+        .map_or("invalid", |s| flag_text(s.prefix_cache));
     for model in models {
         println!(
             "| {} | {} | {} | {} | {} | n/a |",
@@ -1006,8 +1025,8 @@ fn print_doctor_markdown(report: &DoctorReport) {
                 .kv_bytes_at_context
                 .map(format_bytes)
                 .unwrap_or_else(|| "n/a".to_string()),
-            resident_status(model, &report.settings),
-            flag_text(report.settings.prefix_cache),
+            resident_status(model, metal),
+            prefix_cache,
         );
     }
     println!();
@@ -1091,8 +1110,8 @@ fn model_json(model: &ModelSummary) -> Value {
     })
 }
 
-fn resident_status(model: &ModelSummary, settings: &DiagnosticSettings) -> String {
-    let Some(metal) = settings.metal else {
+fn resident_status(model: &ModelSummary, metal: Option<MetalSettings>) -> String {
+    let Some(metal) = metal else {
         return "unavailable (no Metal backend)".to_string();
     };
     let full = metal.resident_full;
@@ -1335,11 +1354,11 @@ mod tests {
             models: Vec::new(),
             checks: vec![Check::new(Status::Pass, "machine", "available")],
             memory: Some(16 * 1024 * 1024 * 1024),
-            settings: DiagnosticSettings {
+            settings: Ok(DiagnosticSettings {
                 metal: None,
                 prefix_cache: true,
                 prefix_cache_capacity: 4,
-            },
+            }),
         }
     }
 
@@ -1434,8 +1453,7 @@ mod tests {
 
     #[test]
     fn runtime_report_displays_linear_and_prefix_capacity_from_snapshot() {
-        let mut settings = report_fixture().settings;
-        settings.metal = Some(saragossa::runtime_flags::MetalSettings {
+        let mut metal = MetalSettings {
             qmm_na: true,
             resident_full: true,
             resident_linear: true,
@@ -1443,15 +1461,15 @@ mod tests {
             gpu_sampler: true,
             lightbatch_qmm2: true,
             lightbatch_moe2: true,
-        });
+        };
         for (linear, cap) in [(true, 4), (false, 0), (true, 19)] {
-            settings
-                .metal
-                .as_mut()
-                .expect("invariant: Metal settings fixture")
-                .resident_linear = linear;
-            settings.prefix_cache_capacity = cap;
-            let checks = health::runtime_checks(&settings, Some("26.0"));
+            metal.resident_linear = linear;
+            let settings = DiagnosticSettings {
+                metal: Some(metal),
+                prefix_cache: true,
+                prefix_cache_capacity: cap,
+            };
+            let checks = health::runtime_checks(&Ok(settings), Some("26.0"));
             assert!(checks
                 .iter()
                 .any(|check| check.name == "resident full decode"

@@ -41,20 +41,10 @@ const CHANNEL_END: &str = "<|channel_end|>";
 pub enum OlalaChannel {
     /// Private reasoning (`analysis`).
     Analysis,
-    /// Visible answer (`final`, and any text outside a channel).
+    /// Visible answer (only the `final` channel).
     Final,
     /// Appels d'outils XML (`tools`).
     Tools,
-}
-
-impl OlalaChannel {
-    fn from_name(name: &str) -> Self {
-        match name.trim() {
-            "analysis" => Self::Analysis,
-            "tools" => Self::Tools,
-            _ => Self::Final,
-        }
-    }
 }
 
 enum Cursor {
@@ -127,22 +117,22 @@ impl OlalaChannels {
                 Cursor::In(_) if marker == CHANNEL_START => Cursor::Header,
                 Cursor::In(_) => Cursor::Between,
                 Cursor::Between => Cursor::Header,
-                Cursor::Header => {
-                    Cursor::In(OlalaChannel::from_name(&std::mem::take(&mut self.name)))
-                }
+                Cursor::Header => match std::mem::take(&mut self.name).trim() {
+                    "analysis" => Cursor::In(OlalaChannel::Analysis),
+                    "tools" => Cursor::In(OlalaChannel::Tools),
+                    "final" => Cursor::In(OlalaChannel::Final),
+                    _ => Cursor::Between,
+                },
             };
         }
     }
 
-    /// Flushes the remainder (partial marker included) into the current channel; a
-    /// channel name left open is rendered as the answer.
+    /// Flush text only inside a recognized channel. An unfinished header is
+    /// framing, even when generation stops at the token limit.
     pub fn finish(&mut self) -> Vec<(OlalaChannel, String)> {
         let mut out = Vec::new();
         let text = std::mem::take(&mut self.pending);
         self.emit(text, &mut out);
-        if matches!(self.cursor, Cursor::Header) && !self.name.is_empty() {
-            out.push((OlalaChannel::Final, std::mem::take(&mut self.name)));
-        }
         out
     }
 
@@ -152,8 +142,14 @@ impl OlalaChannels {
         }
         match self.cursor {
             Cursor::In(channel) => out.push((channel, text)),
-            // Text outside a channel: kept as the answer rather than lost.
-            Cursor::Between if !text.trim().is_empty() => out.push((OlalaChannel::Final, text)),
+            // Warn once across streaming deltas without exposing generated text.
+            #[cfg(debug_assertions)]
+            Cursor::Between if !text.trim().is_empty() => {
+                static DROPPED: std::sync::Once = std::sync::Once::new();
+                DROPPED.call_once(|| {
+                    stderrln!("saragossa: Olala dropped text outside a recognized channel");
+                });
+            }
             Cursor::Between => {}
             Cursor::Header => self.name.push_str(&text),
         }
@@ -214,6 +210,45 @@ pub fn parse_olala_tool_calls(text: &str) -> Vec<OlalaToolCall> {
     calls
 }
 
+/// Accumulates exactly the stable text delivered to the chat callback.
+#[cfg(any(gpu_metal, test))]
+struct OlalaText<'a> {
+    tokenizer: &'a crate::RustTokenizer,
+    stream: Option<crate::tokenizer::ByteLevelDecodeStream<'a>>,
+    fallback_ids: Vec<u32>,
+    text: String,
+}
+
+#[cfg(any(gpu_metal, test))]
+impl<'a> OlalaText<'a> {
+    fn new(tokenizer: &'a crate::RustTokenizer) -> Self {
+        Self {
+            tokenizer,
+            // Channel markers are special tokens and belong in the output.
+            stream: tokenizer.byte_level_decode_stream(false),
+            fallback_ids: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    fn push(&mut self, id: u32) -> crate::Result<&str> {
+        let start = self.text.len();
+        if let Some(stream) = &mut self.stream {
+            if let Some(delta) = stream.step(id)? {
+                self.text.push_str(&delta);
+            }
+        } else {
+            // Custom decoders can apply context-dependent whitespace cleanup.
+            self.fallback_ids.push(id);
+            let all = self.tokenizer.decode(&self.fallback_ids, false)?;
+            if !all.ends_with('\u{fffd}') {
+                self.text = all;
+            }
+        }
+        Ok(self.text.get(start..).unwrap_or_default())
+    }
+}
+
 #[cfg(gpu_metal)]
 pub use engine::{OlalaChat, OlalaCompletion};
 
@@ -222,6 +257,7 @@ mod engine {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use super::OlalaText;
     use crate::decode_resident::{OlalaSampling, OlalaSession, OlalaStateMode};
     use crate::olala_ref::OlalaReference;
     use crate::qwen_loader::olala::OlalaCheckpoint;
@@ -314,7 +350,7 @@ mod engine {
         ///
         /// # Errors
         ///
-        /// Returns a config error outside the GPU sampler domain.
+        /// Returns a config error outside the sampler domain.
         pub fn check_options(&self, options: &GenerationOptions) -> Result<()> {
             sampling(options).map_or(Ok(()), |s| s.check())
         }
@@ -357,25 +393,15 @@ mod engine {
             let sampling = sampling(options);
             let started = Instant::now();
             let mut first = None;
-            let mut text = String::new();
-            let mut ids: Vec<u32> = Vec::new();
+            let mut output = OlalaText::new(&self.tokenizer);
             let mut failure = None;
             let stop = self.stop.clone();
-            let tokenizer = &self.tokenizer;
             let tokens = self
                 .session
                 .generate(prompt, max_tokens, &stop, sampling, |token| {
                     first.get_or_insert_with(Instant::now);
-                    ids.push(token as u32);
-                    // ponytail: full decode at every token (O(n²));
-                    // incremental detokenizer if answers get longer.
-                    match tokenizer.decode(&ids, false) {
-                        Ok(all) if !all.ends_with('\u{fffd}') => {
-                            let delta = all.get(text.len()..).unwrap_or("").to_owned();
-                            text = all;
-                            delta.is_empty() || on_text(&delta)
-                        }
-                        Ok(_) => true,
+                    match output.push(token as u32) {
+                        Ok(delta) => delta.is_empty() || on_text(delta),
                         Err(error) => {
                             failure = Some(error);
                             false
@@ -388,7 +414,7 @@ mod engine {
             let stopped = tokens.last().is_some_and(|t| stop.contains(t));
             let first = first.unwrap_or_else(Instant::now);
             Ok(OlalaCompletion {
-                text,
+                text: output.text,
                 tokens,
                 stopped,
                 prefill: first.duration_since(started),
@@ -401,6 +427,43 @@ mod engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_text_keeps_markers_and_waits_for_complete_utf8() -> crate::Result<()> {
+        let tokenizer = crate::RustTokenizer::from_json(
+            "tokenizer.json",
+            &serde_json::json!({
+                "version": "1.0",
+                "added_tokens": [{"id": 0, "content": CHANNEL_END, "special": true,
+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}],
+                "decoder": {"type": "ByteLevel", "add_prefix_space": true,
+                    "trim_offsets": true, "use_regex": true},
+                "model": {"type": "WordLevel", "unk_token": "x",
+                    "vocab": {(CHANNEL_END): 0, "Ġcaf": 1, "Ã": 2, "©": 3, "x": 4}}
+            })
+            .to_string(),
+        )?;
+        let mut output = OlalaText::new(&tokenizer);
+        let mut streamed = String::new();
+        // The last token is an unfinished character at the generation limit.
+        let ids = [4, 0, 1, 2, 3, 2];
+        for (i, &id) in ids.iter().enumerate() {
+            let delta = output.push(id)?;
+            assert!(!delta.contains('\u{fffd}'));
+            if id == 2 {
+                assert!(delta.is_empty());
+            }
+            streamed.push_str(delta);
+            let full = tokenizer.decode(&ids[..=i], false)?;
+            if !full.ends_with('\u{fffd}') {
+                assert_eq!(streamed, full);
+            }
+        }
+        assert_eq!(streamed, "x<|channel_end|> café");
+        assert_eq!(output.text, streamed);
+        assert!(output.fallback_ids.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn channels_split_across_deltas() {
@@ -451,9 +514,23 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_header_is_kept_as_answer() {
+    fn discarded_text_never_enters_a_recognized_channel() {
+        let mut parser = OlalaChannels::default();
+        assert!(parser.push("<|channel_end|>outside").is_empty());
+        assert!(parser
+            .push("<|channel_start|>other<|content|>private")
+            .is_empty());
+        assert_eq!(
+            parser.push("more<|channel_start|>final<|content|>answer"),
+            [(OlalaChannel::Final, "answer".to_owned())]
+        );
+        assert!(parser.finish().is_empty());
+    }
+
+    #[test]
+    fn unfinished_header_is_not_an_answer() {
         let (reasoning, answer, _) = OlalaChannels::split("r<|channel_end|><|channel_start|>fin");
-        assert_eq!((reasoning.as_str(), answer.as_str()), ("r", "fin"));
+        assert_eq!((reasoning.as_str(), answer.as_str()), ("r", ""));
     }
 
     fn by_channel(parts: &[(OlalaChannel, String)]) -> (String, String) {

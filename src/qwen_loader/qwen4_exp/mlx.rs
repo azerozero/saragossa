@@ -127,6 +127,24 @@ pub(super) fn adapt_inventory(
     index: &HashMap<String, (usize, ShardTensorEntry)>,
 ) -> Result<()> {
     for (name, role) in expected {
+        // Qwen4 BF16 exports keep the fused QSA routing projection dense.
+        // Existing MLX checkpoints still supply its affine triplet.
+        if let Expect::Affine {
+            rows,
+            cols,
+            stack: None,
+        } = role
+        {
+            if name.ends_with(".indexer.index_qk_proj")
+                && index
+                    .get(&format!("{name}.weight"))
+                    .is_some_and(|(_, e)| e.dtype == Dtype::BF16)
+            {
+                *role = Expect::Float(vec![*rows, *cols]);
+                name.push_str(".weight");
+            }
+            continue;
+        }
         let Expect::Float(shape) = role else { continue };
         if let [_, one, kernel] = shape.as_mut_slice() {
             if name.ends_with("conv1d.weight") {
@@ -151,6 +169,12 @@ pub(super) fn adapt_inventory(
 }
 
 impl Qwen4ExpCheckpoint {
+    /// Keep existing affine indexers packed on the resident path.
+    #[cfg(gpu_metal)]
+    pub(crate) fn is_affine(&self, base: &str) -> Result<bool> {
+        Ok(self.entry(&format!("{base}.weight"))?.1.dtype == Dtype::U32)
+    }
+
     pub(crate) fn affine_ngram_rows(&self, ids: &[u64]) -> Result<Vec<f32>> {
         let NgramStorage::Affine(table) = &self.ngram.storage else {
             return Err(cfg_err("affine n-gram table expected"));

@@ -52,6 +52,13 @@ impl MetalExecutor {
         Ok(true)
     }
 
+    /// The fused HC up projection mirrors only the align64 tail on each row.
+    /// Respect the same selector, including overrides that disable fast QMV.
+    pub(crate) fn uses_u8_align64_qmv(&self, rows: usize, in_dim: usize, out_dim: usize) -> bool {
+        self.select_resident_affine_matmul_kernel(rows, in_dim, out_dim, 64, 8, true)
+            == AffineMatmulKernel::FastQmvU8Align64
+    }
+
     /// Encodes a resident matmul with pre-resolved weight buffers.
     #[inline]
     pub(crate) fn encode_matmul_weight_buffers(
@@ -410,7 +417,7 @@ impl MetalExecutor {
                 packed_cols,
                 groups,
             )?,
-            AffineMatmulKernel::Qmm8 => self.encode_resident_affine_qmm8(
+            AffineMatmulKernel::Qmm8 => self.encode_affine_qmm8(
                 encoder,
                 lhs_buffer,
                 packed,
@@ -712,7 +719,7 @@ impl MetalExecutor {
     }
 
     #[inline]
-    fn encode_resident_affine_qmm8(
+    pub(super) fn encode_affine_qmm8(
         &self,
         encoder: &ComputeCommandEncoderRef,
         lhs_buffer: &BufferRef,

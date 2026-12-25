@@ -4,7 +4,7 @@
 use super::*;
 use crate::metal_backend::matmul_linear::LinearNaxInput;
 use crate::metal_backend::matmul_u8::{U8TiledPlan, U8TiledWeight, U8_PIPELINES};
-use crate::runtime_flags::{with_qwen4_prefill_fast, with_qwen4_u8_flags};
+use crate::runtime_flags::{with_qwen4_prefill_fast, with_qwen4_u8_flags, TiledPrecision};
 
 const ROW_PATTERNS: usize = 7;
 const GUARD: u32 = 0x7fc0_dead;
@@ -189,7 +189,7 @@ fn run_plan(
 }
 
 #[test]
-#[ignore = "G0 full Qwen4 shapes; orchestrator runs under gpulock"]
+#[ignore = "synthetic full Qwen4 shapes require tiled u8 NA pipelines"]
 fn qwen4_u8_g0_cpu_shapes() -> Result<()> {
     let Some(executor) = executor()? else {
         return Ok(());
@@ -216,7 +216,7 @@ fn qwen4_u8_g0_cpu_shapes() -> Result<()> {
 }
 
 #[test]
-#[ignore = "G0 split-K oracle; orchestrator runs under gpulock"]
+#[ignore = "synthetic split-K bound requires tiled u8 NA pipelines"]
 fn qwen4_u8_g0_split_k_bound() -> Result<()> {
     let Some(executor) = executor()? else {
         return Ok(());
@@ -250,7 +250,7 @@ fn qwen4_u8_g0_split_k_bound() -> Result<()> {
 }
 
 #[test]
-#[ignore = "G0 legacy T identity; orchestrator runs under gpulock"]
+#[ignore = "synthetic loader identity requires tiled u8 NA pipelines"]
 fn qwen4_u8_g0_loader_matches_t() -> Result<()> {
     let Some(executor) = executor()? else {
         return Ok(());
@@ -308,7 +308,7 @@ fn qwen4_u8_g0_loader_matches_t() -> Result<()> {
 }
 
 #[test]
-#[ignore = "G0 card 39 bit identity; orchestrator runs under gpulock"]
+#[ignore = "synthetic unroll identity requires tiled u8 NA pipelines"]
 fn qwen4_u8_g0_unroll_matches_vec() -> Result<()> {
     let Some(mut executor) = executor()? else {
         return Ok(());
@@ -368,7 +368,7 @@ fn qwen4_u8_g0_unroll_matches_vec() -> Result<()> {
 }
 
 #[test]
-#[ignore = "G0 dispatch and scratch oracle; orchestrator runs under gpulock"]
+#[ignore = "synthetic dispatch and scratch require tiled u8 NA pipelines"]
 fn qwen4_u8_g0_flags_and_scratch() -> Result<()> {
     let Some(mut executor) = executor()? else {
         return Ok(());
@@ -446,12 +446,12 @@ fn qwen4_u8_g0_flags_and_scratch() -> Result<()> {
             )?);
             let mut prepared = LinearNaxInput::new(&shared_input, m, gate.k);
             for (case, output) in [(&gate, &gate_out), (&up, &up_out)] {
-                assert!(executor.encode_linear_by_quant_shape_prepared(
+                assert!(executor.encode_linear_by_quant_shape_with_precision(
                     guard.encoder(),
                     &mut prepared,
                     &case.weight,
                     output,
-                    true,
+                    Some(TiledPrecision::Fast),
                 )?);
             }
             assert!(executor.encode_linear_by_quant_shape(

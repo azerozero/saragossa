@@ -9,15 +9,9 @@ use crate::hf_resolve::{self, CachedModel};
 
 const DEFAULT_MODELS_DIR: &str = "models";
 
-/// Selects a model when no `--model` was provided.
+/// Selects a chat model only when no model of any kind was configured.
 pub(super) fn select_if_missing(args: &mut ServeArgs) -> ServeResult<()> {
-    if !args.models.is_empty()
-        || (cfg!(feature = "embed") && args.embed_model.is_some())
-        || (cfg!(feature = "stt") && args.stt_model.is_some())
-        || (cfg!(feature = "tts") && args.tts_model.is_some())
-        || (cfg!(feature = "denoise") && args.enhance_model.is_some())
-        || (cfg!(feature = "diar") && args.diar_model.is_some())
-    {
+    if !args.models.is_empty() || args.has_non_chat_model() {
         return Ok(());
     }
     let models = discover_models()?;

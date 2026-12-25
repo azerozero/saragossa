@@ -11,7 +11,7 @@ use metal::CommandQueueRef;
 const MIB: u64 = 1 << 20;
 
 fn sparse_pool(test: &str) -> Option<(Device, SparseKvPool)> {
-    let device = Device::system_default()?;
+    let device = crate::test_support::require_metal_device()?;
     if supports(&device).is_none() {
         eprintln!("{test} skipped: sparse placement unavailable on this device");
         return None;
@@ -433,7 +433,7 @@ fn poisoned_buffer_refuses_work_and_leaks() -> Result<()> {
 
 #[test]
 fn refused_budget_is_a_typed_error() -> Result<()> {
-    let Some(device) = Device::system_default() else {
+    let Some(device) = crate::test_support::require_metal_device() else {
         return Ok(());
     };
     if supports(&device).is_none() {
@@ -458,7 +458,7 @@ fn refused_budget_is_a_typed_error() -> Result<()> {
 
 #[test]
 fn second_heap_is_refused_while_the_first_is_unseen() -> Result<()> {
-    let Some(device) = Device::system_default() else {
+    let Some(device) = crate::test_support::require_metal_device() else {
         return Ok(());
     };
     if supports(&device).is_none() {

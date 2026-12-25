@@ -186,23 +186,6 @@ impl<'a> LinearAttnCoreWeights<'a> {
     reason = "Metal encoding wrappers: buffers, dimensions and offsets stay explicit"
 )]
 impl MetalExecutor {
-    fn uncached_linear_ssm_buffer(
-        &self,
-        len: usize,
-        bf16: bool,
-        label: &'static str,
-    ) -> Result<metal::Buffer> {
-        if bf16 {
-            if len == 0 {
-                return Err(InferError::Metal(format!("buffer {label} is empty")));
-            }
-            return Ok(self
-                .device
-                .new_buffer(byte_len::<u16>(len)?, MTLResourceOptions::StorageModeShared));
-        }
-        self.uncached_f32_buffer(len, label)
-    }
-
     fn buffer_from_linear_ssm_seed(
         &self,
         seed: &[f32],
@@ -383,32 +366,7 @@ impl MetalExecutor {
                 "resident linear-attn Metal expects batch=1, got {batch}"
             )));
         }
-        if spec.num_key_heads == 0
-            || spec.num_value_heads == 0
-            || spec.key_head_dim == 0
-            || spec.value_head_dim == 0
-            || spec.conv_kernel_dim < 2
-            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
-        {
-            return Err(InferError::Dimension(format!(
-                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
-                spec.num_key_heads,
-                spec.num_value_heads,
-                spec.key_head_dim,
-                spec.value_head_dim,
-                spec.conv_kernel_dim
-            )));
-        }
-        let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "linear-attn key_dim")?;
-        let value_dim = checked_len(
-            spec.num_value_heads,
-            spec.value_head_dim,
-            "linear-attn value_dim",
-        )?;
-        let conv_dim = key_dim
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_add(value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
+        let (key_dim, value_dim, conv_dim) = spec.dimensions()?;
         let keep = spec.conv_kernel_dim - 1;
         let conv_len = checked_len(keep, conv_dim, "linear-attn conv state")?;
         let ssm_len = checked_len(
@@ -562,32 +520,7 @@ impl MetalExecutor {
                 "empty resident linear-attn batch".to_string(),
             ));
         }
-        if spec.num_key_heads == 0
-            || spec.num_value_heads == 0
-            || spec.key_head_dim == 0
-            || spec.value_head_dim == 0
-            || spec.conv_kernel_dim < 2
-            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
-        {
-            return Err(InferError::Dimension(format!(
-                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
-                spec.num_key_heads,
-                spec.num_value_heads,
-                spec.key_head_dim,
-                spec.value_head_dim,
-                spec.conv_kernel_dim
-            )));
-        }
-        let key_dim = checked_len(spec.num_key_heads, spec.key_head_dim, "linear-attn key_dim")?;
-        let value_dim = checked_len(
-            spec.num_value_heads,
-            spec.value_head_dim,
-            "linear-attn value_dim",
-        )?;
-        let conv_dim = key_dim
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_add(value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
+        let (key_dim, value_dim, conv_dim) = spec.dimensions()?;
         let keep = spec.conv_kernel_dim - 1;
         let conv_len = checked_len(keep, conv_dim, "linear-attn conv state")?;
         let ssm_len = checked_len(
@@ -1062,39 +995,13 @@ impl MetalExecutor {
                 "empty resident linear-attn batch".to_string(),
             ));
         }
-        if spec.num_key_heads == 0
-            || spec.num_value_heads == 0
-            || spec.key_head_dim == 0
-            || spec.value_head_dim == 0
-            || spec.conv_kernel_dim < 2
-            || !spec.num_value_heads.is_multiple_of(spec.num_key_heads)
-        {
-            return Err(InferError::Dimension(format!(
-                "resident linear-attn Metal invalid dims: key_heads={}, value_heads={}, key_dim={}, value_dim={}, kernel={}",
-                spec.num_key_heads,
-                spec.num_value_heads,
-                spec.key_head_dim,
-                spec.value_head_dim,
-                spec.conv_kernel_dim
-            )));
-        }
         let LinearAttnResidentDims {
             in_dim,
             conv_dim,
             value_dim,
             key_dim,
         } = dims;
-        let expected_key_dim =
-            checked_len(spec.num_key_heads, spec.key_head_dim, "linear-attn key_dim")?;
-        let expected_value_dim = checked_len(
-            spec.num_value_heads,
-            spec.value_head_dim,
-            "linear-attn value_dim",
-        )?;
-        let expected_conv_dim = expected_key_dim
-            .checked_mul(2)
-            .and_then(|twice| twice.checked_add(expected_value_dim))
-            .ok_or_else(|| InferError::Shape("linear-attn conv_dim too large".to_string()))?;
+        let (expected_key_dim, expected_value_dim, expected_conv_dim) = spec.dimensions()?;
         if key_dim != expected_key_dim
             || value_dim != expected_value_dim
             || conv_dim != expected_conv_dim
@@ -2795,6 +2702,7 @@ impl MetalExecutor {
         captures: Option<&[LinearAttentionMetalState]>,
         spec: LinearAttentionStepSpec,
         dims: LinearAttnResidentDims,
+        pool: Option<&mut ScratchPool>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         if rows == 0 {
@@ -2862,18 +2770,22 @@ impl MetalExecutor {
             value_dim,
             key_dim,
         } = dims;
+        let mut scratch = RowScratch {
+            executor: self,
+            pool,
+        };
         enum PairOutput {
             // `offset`: byte offset of the pair within the row (non-zero
             // only for beta/gate read from the full projection).
             Concat {
-                buffer: Buffer,
+                buffer: RowBuffer,
                 stride: usize,
                 offset: u64,
             },
             Split {
-                first: Buffer,
+                first: RowBuffer,
                 first_stride: usize,
-                second: Buffer,
+                second: RowBuffer,
                 second_stride: usize,
             },
         }
@@ -2926,10 +2838,7 @@ impl MetalExecutor {
             self.private_f32_buffer(spec.num_value_heads, "linear_attn_rows_decay")?;
         let y_buffer = self.private_f32_buffer(value_dim, "linear_attn_rows_y")?;
         let gated_row_buffer = self.private_f32_buffer(value_dim, "linear_attn_rows_gated_row")?;
-        let gated_batch_buffer = self.private_f32_buffer(
-            checked_len(rows, value_dim, "linear-attn rows gated")?,
-            "linear_attn_rows_gated",
-        )?;
+        let gated_batch_buffer = scratch.f32([rows, value_dim], "linear_attn_rows_gated")?;
 
         let qkv_z_concat_len = conv_dim
             .checked_add(value_dim)
@@ -2965,10 +2874,7 @@ impl MetalExecutor {
                     .ok_or_else(|| {
                         InferError::Dimension("linear-attn full in_proj overflows".to_string())
                     })?;
-                let buffer = self.private_f32_buffer(
-                    checked_len(rows, stride, "linear-attn rows in_proj complet")?,
-                    "linear_attn_rows_in_proj_full",
-                )?;
+                let buffer = scratch.f32([rows, stride], "linear_attn_rows_in_proj_full")?;
                 let projected = self.encode_prefill_projection_buffers(
                     encoder,
                     matmul_input,
@@ -2987,19 +2893,18 @@ impl MetalExecutor {
             }
             None => None,
         };
+        // Both views of a full projection borrow its capacity for the entire
+        // scan. Only the Metal handles are cloned, the lease stays here.
         let qkv_z = if let Some((buffer, stride)) = &full_projection {
             PairOutput::Concat {
-                buffer: buffer.clone(),
+                buffer: RowBuffer::Handle(Buffer::clone(buffer)),
                 stride: *stride,
                 offset: 0,
             }
         } else {
             match &weights.qkv_z {
                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
-                    let buffer = self.private_f32_buffer(
-                        checked_len(rows, qkv_z_concat_len, "linear-attn rows qkv+z")?,
-                        "linear_attn_rows_qkv_z",
-                    )?;
+                    let buffer = scratch.f32([rows, qkv_z_concat_len], "linear_attn_rows_qkv_z")?;
                     self.encode_prefill_projection_buffers(
                         encoder,
                         matmul_input,
@@ -3016,14 +2921,8 @@ impl MetalExecutor {
                     }
                 }
                 MetalLinearAttnResidentPairWeights::Split { first, second } => {
-                    let qkv_buffer = self.private_f32_buffer(
-                        checked_len(rows, conv_dim, "linear-attn rows qkv")?,
-                        "linear_attn_rows_qkv",
-                    )?;
-                    let z_buffer = self.private_f32_buffer(
-                        checked_len(rows, value_dim, "linear-attn rows z")?,
-                        "linear_attn_rows_z",
-                    )?;
+                    let qkv_buffer = scratch.f32([rows, conv_dim], "linear_attn_rows_qkv")?;
+                    let z_buffer = scratch.f32([rows, value_dim], "linear_attn_rows_z")?;
                     self.encode_prefill_projection_buffers(
                         encoder,
                         matmul_input,
@@ -3054,15 +2953,15 @@ impl MetalExecutor {
 
         let beta_gate = if let Some((buffer, stride)) = &full_projection {
             PairOutput::Concat {
-                buffer: buffer.clone(),
+                buffer: RowBuffer::Handle(Buffer::clone(buffer)),
                 stride: *stride,
                 offset: byte_offset_f32(qkv_z_concat_len, "linear-attn rows beta offset")?,
             }
         } else {
             match &weights.beta_gate {
                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
-                    let buffer = self.private_f32_buffer(
-                        checked_len(rows, beta_gate_concat_len, "linear-attn rows beta+gate")?,
+                    let buffer = scratch.f32(
+                        [rows, beta_gate_concat_len],
                         "linear_attn_rows_beta_gate_input",
                     )?;
                     self.encode_matmul_weight_buffers(
@@ -3081,14 +2980,10 @@ impl MetalExecutor {
                     }
                 }
                 MetalLinearAttnResidentPairWeights::Split { first, second } => {
-                    let beta_input_buffer = self.private_f32_buffer(
-                        checked_len(rows, spec.num_value_heads, "linear-attn rows beta input")?,
-                        "linear_attn_rows_beta_input",
-                    )?;
-                    let gate_input_buffer = self.private_f32_buffer(
-                        checked_len(rows, spec.num_value_heads, "linear-attn rows gate input")?,
-                        "linear_attn_rows_gate_input",
-                    )?;
+                    let beta_input_buffer =
+                        scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_beta_input")?;
+                    let gate_input_buffer =
+                        scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_gate_input")?;
                     self.encode_matmul_weight_buffers(
                         encoder,
                         matmul_input,
@@ -3178,30 +3073,14 @@ impl MetalExecutor {
                     },
                 ),
             };
-            let conv_out_rows = self.private_f32_buffer(
-                checked_len(rows, conv_dim, "linear-attn rows conv_out")?,
-                "linear_attn_rows_conv_out_batch",
-            )?;
-            let q_norm_rows = self.private_f32_buffer(
-                checked_len(rows, key_dim, "linear-attn rows q_norm")?,
-                "linear_attn_rows_q_norm_batch",
-            )?;
-            let k_norm_rows = self.private_f32_buffer(
-                checked_len(rows, key_dim, "linear-attn rows k_norm")?,
-                "linear_attn_rows_k_norm_batch",
-            )?;
-            let beta_rows = self.private_f32_buffer(
-                checked_len(rows, spec.num_value_heads, "linear-attn rows beta")?,
-                "linear_attn_rows_beta_batch",
-            )?;
-            let decay_rows = self.private_f32_buffer(
-                checked_len(rows, spec.num_value_heads, "linear-attn rows decay")?,
-                "linear_attn_rows_decay_batch",
-            )?;
-            let y_rows = self.private_f32_buffer(
-                checked_len(rows, value_dim, "linear-attn rows y")?,
-                "linear_attn_rows_y_batch",
-            )?;
+            let conv_out_rows = scratch.f32([rows, conv_dim], "linear_attn_rows_conv_out_batch")?;
+            let q_norm_rows = scratch.f32([rows, key_dim], "linear_attn_rows_q_norm_batch")?;
+            let k_norm_rows = scratch.f32([rows, key_dim], "linear_attn_rows_k_norm_batch")?;
+            let beta_rows =
+                scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_beta_batch")?;
+            let decay_rows =
+                scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_decay_batch")?;
+            let y_rows = scratch.f32([rows, value_dim], "linear_attn_rows_y_batch")?;
             if let (Some((captures, data)), Some(tree)) = (&tree_captures, &tree) {
                 #[cfg(feature = "devtools")]
                 let encoder =
@@ -3282,34 +3161,68 @@ impl MetalExecutor {
             // and gates; an encoder boundary cannot separate that arithmetic.
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "conv/norm/gates")?;
-            self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
-                encoder,
-                qkv_buffer,
-                beta_input,
-                gate_input,
-                &weights.conv_weight,
-                &state.conv,
-                &weights.a_log,
-                &weights.dt_bias,
-                &conv_out_rows,
-                &q_norm_rows,
-                &k_norm_rows,
-                &beta_rows,
-                &decay_rows,
-                rows,
-                spec,
-                layout,
-                false,
-                None,
-            )?;
-            #[cfg(feature = "devtools")]
-            let encoder = at_encoder_stage(encoder, &mut stages, "scan/captures")?;
-            // Delta: one dispatch per sequence that also writes the SSM captures
-            // (f32, at most 8 captures), otherwise the per-row loop with copies.
             let capture_rows = captures.map_or(0, |c| c.len().min(rows.saturating_sub(1)));
             let fused_seq = !state.ssm_bf16
                 && capture_rows <= Self::LINEAR_ATTN_SEQ_MAX_CAPTURES
                 && linear_rows_seq_delta_enabled();
+            let [pipelined, prework] = dn_prefill::select(
+                crate::runtime_flags::qwen4_dn_requested(),
+                spec,
+                rows,
+                captures.is_some(),
+                state.ssm_bf16,
+                fused_seq,
+                dn_prefill::vector_prework(rows, layout, z_offset, z_stride),
+            );
+            if prework {
+                self.encode_dn_prework(
+                    encoder,
+                    [
+                        qkv_buffer,
+                        beta_input,
+                        gate_input,
+                        &weights.conv_weight,
+                        &state.conv,
+                        &weights.a_log,
+                        &weights.dt_bias,
+                    ],
+                    [
+                        &conv_out_rows,
+                        &q_norm_rows,
+                        &k_norm_rows,
+                        &beta_rows,
+                        &decay_rows,
+                    ],
+                    rows,
+                    spec,
+                    layout,
+                )?;
+            } else {
+                self.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
+                    encoder,
+                    qkv_buffer,
+                    beta_input,
+                    gate_input,
+                    &weights.conv_weight,
+                    &state.conv,
+                    &weights.a_log,
+                    &weights.dt_bias,
+                    &conv_out_rows,
+                    &q_norm_rows,
+                    &k_norm_rows,
+                    &beta_rows,
+                    &decay_rows,
+                    rows,
+                    spec,
+                    layout,
+                    false,
+                    None,
+                )?;
+            }
+            #[cfg(feature = "devtools")]
+            let encoder = at_encoder_stage(encoder, &mut stages, "scan/captures")?;
+            // Delta: one dispatch per sequence that also writes the SSM captures
+            // (f32, at most 8 captures), otherwise the per-row loop with copies.
             // Journal mode (decided at allocation): capture 0 = input state, capture 1
             // = journal; only the fused scan can write it, over at most
             // `LINEAR_ATTN_JOURNAL_ROWS` rows.
@@ -3321,7 +3234,22 @@ impl MetalExecutor {
                     "journaled linear-attn captures outside the fused scan ({capture_rows} captures, {rows} rows)"
                 )));
             }
-            if fused_seq {
+            let scanned = pipelined
+                && self.try_encode_dn_pipelined(
+                    encoder,
+                    [
+                        &conv_out_rows,
+                        &q_norm_rows,
+                        &k_norm_rows,
+                        &beta_rows,
+                        &decay_rows,
+                    ],
+                    &state.ssm,
+                    &y_rows,
+                    rows,
+                    spec,
+                )?;
+            if fused_seq && !scanned {
                 let ssm_captures: Vec<&BufferRef> = captures
                     .map(|c| {
                         let used = if journal { 2 } else { capture_rows };
@@ -3374,30 +3302,43 @@ impl MetalExecutor {
                     }
                 }
             }
-            #[cfg(feature = "devtools")]
-            let encoder = at_encoder_stage(encoder, &mut stages, "state update")?;
-            self.encode_linear_attn_conv_state_shift(
-                encoder,
-                qkv_buffer,
-                layout.qkv_stride,
-                &state.conv,
-                &state.conv,
-                conv_dim,
-                rows,
-            )?;
+            if !prework {
+                #[cfg(feature = "devtools")]
+                let encoder = at_encoder_stage(encoder, &mut stages, "state update")?;
+                self.encode_linear_attn_conv_state_shift(
+                    encoder,
+                    qkv_buffer,
+                    layout.qkv_stride,
+                    &state.conv,
+                    &state.conv,
+                    conv_dim,
+                    rows,
+                )?;
+            }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "norm/gate")?;
-            self.encode_linear_attn_rms_gate_batch(
-                encoder,
-                &y_rows,
-                z_buffer,
-                z_offset,
-                z_stride,
-                &weights.norm_weight,
-                &gated_batch_buffer,
-                rows,
-                spec,
-            )?;
+            if prework {
+                self.encode_dn_norm_gate(
+                    encoder,
+                    [&y_rows, z_buffer, &weights.norm_weight, &gated_batch_buffer],
+                    z_offset,
+                    z_stride,
+                    rows,
+                    spec,
+                )?;
+            } else {
+                self.encode_linear_attn_rms_gate_batch(
+                    encoder,
+                    &y_rows,
+                    z_buffer,
+                    z_offset,
+                    z_stride,
+                    &weights.norm_weight,
+                    &gated_batch_buffer,
+                    rows,
+                    spec,
+                )?;
+            }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
             return self
@@ -3627,32 +3568,16 @@ impl MetalExecutor {
         Ok(())
     }
 
-    /// Snapshot (deep copy, blit) of the resident GDN/linear-attn state.
-    ///
-    /// MTP: before a speculative verify batched over M positions, the state is captured
-    /// (`conv` + `ssm`, about 3.27 MB/layer) so it can be replayed J steps after
-    /// partial acceptance (rollback without re-matmul). The blit takes about 0.4 ms for the
-    /// 48 layers (157 MB @ ~400 GB/s) → < 1% overhead.
-    ///
-    /// # Errors
-    ///
-    /// Returns a Metal allocation or submission error.
-    pub(crate) fn snapshot_linear_attn_state(
+    fn allocate_linear_attn_snapshot(
         &self,
         state: &LinearAttentionMetalState,
     ) -> Result<LinearAttentionMetalState> {
         let conv = self.uncached_f32_buffer(state.conv_len, "linear_attn_snapshot_conv")?;
-        let ssm = self.uncached_linear_ssm_buffer(
-            state.ssm_len,
-            state.ssm_bf16,
-            "linear_attn_snapshot_ssm",
-        )?;
-        let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
-        blit.copy_from_buffer(&state.conv, 0, &conv, 0, byte_len::<f32>(state.conv_len)?);
-        blit.copy_from_buffer(&state.ssm, 0, &ssm, 0, linear_ssm_byte_len(state)?);
-        blit.end_encoding();
-        commit_and_wait(command_buffer)?;
+        let ssm = if state.ssm_bf16 {
+            self.uncached_bf16_buffer(state.ssm_len, "linear_attn_snapshot_ssm")?
+        } else {
+            self.uncached_f32_buffer(state.ssm_len, "linear_attn_snapshot_ssm")?
+        };
         Ok(LinearAttentionMetalState {
             conv,
             ssm,
@@ -3669,47 +3594,54 @@ impl MetalExecutor {
         })
     }
 
+    /// Only open the encoder once every allocation and byte count has succeeded.
+    fn blit_linear_attn_buffers(&self, copies: &[(&Buffer, &Buffer, u64)]) -> Result<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let command_buffer = self.queue.new_command_buffer();
+        encode_linear_attn_copies(command_buffer, copies);
+        commit_and_wait(command_buffer)
+    }
+
+    /// Snapshot (deep copy, blit) of the resident GDN/linear-attn state.
+    ///
+    /// MTP: before a speculative verify batched over M positions, the state is captured
+    /// (`conv` + `ssm`, about 3.27 MB/layer) so it can be replayed J steps after
+    /// partial acceptance (rollback without re-matmul). The blit takes about 0.4 ms for the
+    /// 48 layers (157 MB @ ~400 GB/s) → < 1% overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Metal allocation or submission error.
+    pub(crate) fn snapshot_linear_attn_state(
+        &self,
+        state: &LinearAttentionMetalState,
+    ) -> Result<LinearAttentionMetalState> {
+        let snapshot = self.allocate_linear_attn_snapshot(state)?;
+        self.blit_linear_attn_buffers(&linear_state_copies(state, &snapshot)?)?;
+        Ok(snapshot)
+    }
+
     pub(crate) fn snapshot_linear_attn_states(
         &self,
         states: &[Option<&LinearAttentionMetalState>],
     ) -> Result<Vec<Option<LinearAttentionMetalState>>> {
-        let mut snapshots = Vec::with_capacity(states.len());
-        let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
-        let mut copied = false;
-        for state in states {
-            let Some(state) = state else {
-                snapshots.push(None);
-                continue;
-            };
-            let conv = self.uncached_f32_buffer(state.conv_len, "linear_attn_snapshot_conv")?;
-            let ssm = self.uncached_linear_ssm_buffer(
-                state.ssm_len,
-                state.ssm_bf16,
-                "linear_attn_snapshot_ssm",
-            )?;
-            blit.copy_from_buffer(&state.conv, 0, &conv, 0, byte_len::<f32>(state.conv_len)?);
-            blit.copy_from_buffer(&state.ssm, 0, &ssm, 0, linear_ssm_byte_len(state)?);
-            copied = true;
-            snapshots.push(Some(LinearAttentionMetalState {
-                conv,
-                ssm,
-                conv_len: state.conv_len,
-                ssm_len: state.ssm_len,
-                conv_dim: state.conv_dim,
-                conv_kernel_dim: state.conv_kernel_dim,
-                num_value_heads: state.num_value_heads,
-                value_head_dim: state.value_head_dim,
-                key_head_dim: state.key_head_dim,
-                ssm_bf16: state.ssm_bf16,
-                ssm_journal: false,
-                tree: false,
-            }));
+        let snapshots = states
+            .iter()
+            .map(|state| {
+                state
+                    .map(|s| self.allocate_linear_attn_snapshot(s))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut copies = Vec::with_capacity(2 * states.len());
+        for (state, snapshot) in states.iter().zip(&snapshots) {
+            if let (Some(state), Some(snapshot)) = (state, snapshot) {
+                copies.extend(linear_state_copies(state, snapshot)?);
+            }
         }
-        blit.end_encoding();
-        if copied {
-            commit_and_wait(command_buffer)?;
-        }
+        self.blit_linear_attn_buffers(&copies)?;
         Ok(snapshots)
     }
 
@@ -3777,33 +3709,7 @@ impl MetalExecutor {
         state: &LinearAttentionMetalState,
         snapshot: &LinearAttentionMetalState,
     ) -> Result<()> {
-        if state.conv_len != snapshot.conv_len
-            || state.ssm_len != snapshot.ssm_len
-            || state.ssm_bf16 != snapshot.ssm_bf16
-        {
-            return Err(InferError::Shape(format!(
-                "restore linear-attn: snapshot conv={}/ssm={}/bf16={} ≠ state conv={}/ssm={}/bf16={}",
-                snapshot.conv_len,
-                snapshot.ssm_len,
-                snapshot.ssm_bf16,
-                state.conv_len,
-                state.ssm_len,
-                state.ssm_bf16
-            )));
-        }
-        let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
-        blit.copy_from_buffer(
-            &snapshot.conv,
-            0,
-            &state.conv,
-            0,
-            byte_len::<f32>(state.conv_len)?,
-        );
-        blit.copy_from_buffer(&snapshot.ssm, 0, &state.ssm, 0, linear_ssm_byte_len(state)?);
-        blit.end_encoding();
-        commit_and_wait(command_buffer)?;
-        Ok(())
+        self.blit_linear_attn_buffers(&linear_state_copies(snapshot, state)?)
     }
 
     /// Restores each linear state to its capture `row` (state after row `row` of
@@ -3822,7 +3728,7 @@ impl MetalExecutor {
         if layers.is_empty() {
             return Ok(());
         }
-        let mut copies = Vec::with_capacity(layers.len());
+        let mut copies = Vec::with_capacity(2 * layers.len());
         let mut replays = Vec::new();
         for (state, captures) in layers {
             let capture = captures.get(row).ok_or_else(|| {
@@ -3846,6 +3752,7 @@ impl MetalExecutor {
                 ));
             }
             let journal = captures.first().is_some_and(|first| first.ssm_journal);
+            copies.push((&capture.conv, &state.conv, byte_len::<f32>(state.conv_len)?));
             if journal {
                 if captures.len() < 2 || state.ssm_len != captures[0].ssm_len {
                     return Err(InferError::Shape(
@@ -3853,8 +3760,9 @@ impl MetalExecutor {
                     ));
                 }
                 replays.push((*state, &captures[0], &captures[1]));
+            } else {
+                copies.push((&capture.ssm, &state.ssm, linear_ssm_byte_len(state)?));
             }
-            copies.push((*state, capture, !journal));
         }
         // Chain: journal steps `0..=row`, in order.
         let chain_rows = (0..=row)
@@ -3862,10 +3770,10 @@ impl MetalExecutor {
             .collect::<Result<Vec<_>>>()?;
         let command_buffer = self.queue.new_command_buffer();
         if !replays.is_empty() {
-            let encoder = command_buffer.new_compute_command_encoder();
+            let guard = EncoderEndGuard::new(command_buffer.new_compute_command_encoder());
             for (state, initial, journal) in &replays {
                 self.encode_linear_attn_gated_delta_replay_dk128(
-                    encoder,
+                    guard.encoder(),
                     &initial.ssm,
                     &journal.ssm,
                     &state.ssm,
@@ -3874,22 +3782,9 @@ impl MetalExecutor {
                     &chain_rows,
                 )?;
             }
-            encoder.end_encoding();
+            guard.end();
         }
-        let blit = command_buffer.new_blit_command_encoder();
-        for (state, capture, copy_ssm) in copies {
-            blit.copy_from_buffer(
-                &capture.conv,
-                0,
-                &state.conv,
-                0,
-                byte_len::<f32>(state.conv_len)?,
-            );
-            if copy_ssm {
-                blit.copy_from_buffer(&capture.ssm, 0, &state.ssm, 0, linear_ssm_byte_len(state)?);
-            }
-        }
-        blit.end_encoding();
+        encode_linear_attn_copies(command_buffer, &copies);
         commit_and_wait(command_buffer)
     }
 
@@ -3920,6 +3815,7 @@ impl MetalExecutor {
             .iter()
             .map(|&row| checked_u32(row, "restore linear-attn tree row"))
             .collect::<Result<Vec<_>>>()?;
+        let mut copies = Vec::with_capacity(layers.len());
         for (state, captures) in layers {
             if leaf >= captures.len()
                 || !captures.iter().all(|capture| capture.tree)
@@ -3931,12 +3827,17 @@ impl MetalExecutor {
                     captures.len()
                 )));
             }
+            copies.push((
+                &captures[leaf].conv,
+                &state.conv,
+                byte_len::<f32>(state.conv_len)?,
+            ));
         }
         let command_buffer = self.queue.new_command_buffer();
-        let encoder = command_buffer.new_compute_command_encoder();
+        let guard = EncoderEndGuard::new(command_buffer.new_compute_command_encoder());
         for (state, captures) in layers {
             self.encode_linear_attn_gated_delta_replay_dk128(
-                encoder,
+                guard.encoder(),
                 &state.ssm,
                 &captures[0].ssm,
                 &state.ssm,
@@ -3945,18 +3846,8 @@ impl MetalExecutor {
                 &rows,
             )?;
         }
-        encoder.end_encoding();
-        let blit = command_buffer.new_blit_command_encoder();
-        for (state, captures) in layers {
-            blit.copy_from_buffer(
-                &captures[leaf].conv,
-                0,
-                &state.conv,
-                0,
-                byte_len::<f32>(state.conv_len)?,
-            );
-        }
-        blit.end_encoding();
+        guard.end();
+        encode_linear_attn_copies(command_buffer, &copies);
         commit_and_wait(command_buffer)
     }
 
@@ -3964,38 +3855,39 @@ impl MetalExecutor {
         &self,
         pairs: &[(&LinearAttentionMetalState, &LinearAttentionMetalState)],
     ) -> Result<()> {
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        let command_buffer = self.queue.new_command_buffer();
-        let blit = command_buffer.new_blit_command_encoder();
+        let mut copies = Vec::with_capacity(2 * pairs.len());
         for (state, snapshot) in pairs {
-            if state.conv_len != snapshot.conv_len
-                || state.ssm_len != snapshot.ssm_len
-                || state.ssm_bf16 != snapshot.ssm_bf16
-            {
-                return Err(InferError::Shape(format!(
-                    "restore linear-attn batch: snapshot conv={}/ssm={}/bf16={} ≠ state conv={}/ssm={}/bf16={}",
-                    snapshot.conv_len,
-                    snapshot.ssm_len,
-                    snapshot.ssm_bf16,
-                    state.conv_len,
-                    state.ssm_len,
-                    state.ssm_bf16
-                )));
-            }
-            blit.copy_from_buffer(
-                &snapshot.conv,
-                0,
-                &state.conv,
-                0,
-                byte_len::<f32>(state.conv_len)?,
-            );
-            blit.copy_from_buffer(&snapshot.ssm, 0, &state.ssm, 0, linear_ssm_byte_len(state)?);
+            copies.extend(linear_state_copies(snapshot, state)?);
         }
-        blit.end_encoding();
-        commit_and_wait(command_buffer)
+        self.blit_linear_attn_buffers(&copies)
     }
+}
+
+fn encode_linear_attn_copies(
+    command_buffer: &metal::CommandBufferRef,
+    copies: &[(&Buffer, &Buffer, u64)],
+) {
+    let blit = command_buffer.new_blit_command_encoder();
+    for &(src, dst, bytes) in copies {
+        blit.copy_from_buffer(src, 0, dst, 0, bytes);
+    }
+    blit.end_encoding();
+}
+
+fn linear_state_copies<'a>(
+    src: &'a LinearAttentionMetalState,
+    dst: &'a LinearAttentionMetalState,
+) -> Result<[(&'a Buffer, &'a Buffer, u64); 2]> {
+    if src.conv_len != dst.conv_len || src.ssm_len != dst.ssm_len || src.ssm_bf16 != dst.ssm_bf16 {
+        return Err(InferError::Shape(format!(
+            "copy linear-attn: source conv={}/ssm={}/bf16={} ≠ destination conv={}/ssm={}/bf16={}",
+            src.conv_len, src.ssm_len, src.ssm_bf16, dst.conv_len, dst.ssm_len, dst.ssm_bf16
+        )));
+    }
+    Ok([
+        (&src.conv, &dst.conv, byte_len::<f32>(src.conv_len)?),
+        (&src.ssm, &dst.ssm, linear_ssm_byte_len(src)?),
+    ])
 }
 
 #[cfg(feature = "devtools")]

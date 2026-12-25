@@ -477,6 +477,11 @@ impl CausalDecoder {
         if crate::runtime_flags::state_snapshot_warmup() {
             return Ok(None);
         }
+        if !persistent::PrefixDiskSession::allows(prompt)
+            || (positions.is_some() && persistent::PrefixDiskSession::sharing())
+        {
+            return Ok(None);
+        }
         let Some(root) = persistent::store()
             .map(|store| store.root.as_path())
             .or_else(crate::runtime_flags::state_snapshot_dir)
@@ -486,7 +491,7 @@ impl CausalDecoder {
         let sources = match self.snapshot_sources.verified() {
             Ok(sources) => sources,
             Err(error) => {
-                eprintln!("state_snapshot refused: {error}; normal prefill, no write");
+                stderrln!("state_snapshot refused: {error}; normal prefill, no write");
                 return Ok(None);
             }
         };
@@ -500,7 +505,10 @@ impl CausalDecoder {
             Self::resident_kv_bf16(false, prompt.len()),
             crate::runtime_flags::kv_quant_format(),
             crate::runtime_flags::prefill_kv_bf16_store_enabled(),
-            super::mtp_history::bf16_capacity().is_some()
+            // Shared prefixes use an f32 seed regardless of the private
+            // request's length, sampling mode and decode reserve.
+            !persistent::PrefixDiskSession::sharing()
+                && super::mtp_history::bf16_capacity().is_some()
         );
         #[cfg(not(gpu_metal))]
         let kv_dtype = "f32".to_string();
@@ -582,7 +590,7 @@ impl CausalDecoder {
                         .push_str(&format!(";draft={:?};quant={:?}", draft.info, draft.quant));
                 }
                 Err(error) => {
-                    eprintln!("state_snapshot refused: {error}; normal prefill, no write");
+                    stderrln!("state_snapshot refused: {error}; normal prefill, no write");
                     return Ok(None);
                 }
             }
@@ -617,9 +625,10 @@ impl CausalDecoder {
             Ok(state) => {
                 #[cfg(test)]
                 HITS.set(HITS.get() + 1);
-                eprintln!(
+                stderrln!(
                     "state_snapshot hit mode={} tokens={} (prefill skipped)",
-                    request.key.mode, request.key.tokens
+                    request.key.mode,
+                    request.key.tokens
                 );
                 Some(state)
             }
@@ -627,14 +636,15 @@ impl CausalDecoder {
                 if path == request.root.join("manifest.json")
                     && source.kind() == std::io::ErrorKind::NotFound =>
             {
-                eprintln!(
+                stderrln!(
                     "state_snapshot missing mode={} tokens={}",
-                    request.key.mode, request.key.tokens
+                    request.key.mode,
+                    request.key.tokens
                 );
                 None
             }
             Err(error) => {
-                eprintln!("state_snapshot refused: {error}; normal prefill");
+                stderrln!("state_snapshot refused: {error}; normal prefill");
                 None
             }
         }
@@ -646,7 +656,11 @@ impl CausalDecoder {
             source.verify()?;
         }
         let path = request.root.join("manifest.json");
-        let file = io(&path, std::fs::File::open(&path))?;
+        let file = storage::open_entry_file(
+            &request.root,
+            Path::new("manifest.json"),
+            storage::Access::Read,
+        )?;
         if io(&path, file.metadata())?.len() > MAX_MANIFEST_BYTES {
             return Err(invalid("manifest too large"));
         }
@@ -751,12 +765,24 @@ impl CausalDecoder {
         let Some(request) = request else {
             return;
         };
+        if persistent::PrefixDiskSession::sharing() && cache.position != request.key.tokens {
+            stderrln!("prefix_ssd refused: state position differs from the authorized boundary");
+            return;
+        }
+        // A RAM entry may carry history from a private bf16 extension. It
+        // cannot be published under the shared f32 storage contract.
+        if persistent::PrefixDiskSession::sharing()
+            && history.is_some_and(|h| h.keys.has_bf16() || h.values.has_bf16())
+        {
+            stderrln!("prefix_ssd refused: shared history requires f32");
+            return;
+        }
         if position_digest(cache.vision_positions.as_ref(), cache.position)
             .ok()
             .as_ref()
             != Some(&request.key.position_sha256)
         {
-            eprintln!("state_snapshot refused: positional context differs from the key");
+            stderrln!("state_snapshot refused: positional context differs from the key");
             return;
         }
         let store = persistent::store().filter(|store| request.root.starts_with(&store.root));
@@ -766,7 +792,7 @@ impl CausalDecoder {
                 return;
             }
             let Some(permit) = store.reserve() else {
-                eprintln!("prefix_ssd skipped reason=writer_busy");
+                stderrln!("prefix_ssd skipped reason=writer_busy");
                 return;
             };
             let (disk_bytes, ram_bytes) = staging_estimate(cache, final_state, history, captures);
@@ -774,7 +800,7 @@ impl CausalDecoder {
                 Ok(memory) => reservation = Some(memory),
                 Err(error) => {
                     store.refuse(request, &error.to_string());
-                    eprintln!("prefix_ssd skipped before_copy: {error}");
+                    stderrln!("prefix_ssd skipped before_copy: {error}");
                     return;
                 }
             }
@@ -837,9 +863,10 @@ impl CausalDecoder {
                 );
             }
             writer.publish(&manifest)?;
-            eprintln!(
+            stderrln!(
                 "state_snapshot written mode={} tokens={}",
-                request.key.mode, cache.position
+                request.key.mode,
+                cache.position
             );
             Ok(())
         })();
@@ -847,7 +874,7 @@ impl CausalDecoder {
             if let Some(store) = store {
                 store.refuse(request, &error.to_string());
             }
-            eprintln!("state_snapshot refused: {error}; no write");
+            stderrln!("state_snapshot refused: {error}; no write");
         }
     }
 }
@@ -899,6 +926,15 @@ impl CausalDecoder {
         let Some(store) = persistent::store() else {
             return Ok(None);
         };
+        if persistent::PrefixDiskSession::sharing() {
+            let Some(length) = persistent::PrefixDiskSession::shared_boundary(tokens) else {
+                return Ok(None);
+            };
+            if length <= minimum || !length.is_multiple_of(block.max(1)) {
+                return Ok(None);
+            }
+            return Ok(self.snapshot_load(&self.snapshot_request(&tokens[..length], mode)?));
+        }
         for length in store.boundaries(tokens.len(), block, minimum) {
             let request = self.snapshot_request(&tokens[..length], mode.clone())?;
             if let Some(state) = self.snapshot_load(&request) {

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use saragossa::qwen_loader::qwen4_exp::Qwen4ExpConfig;
 use serde_json::Value;
 
 use super::{
@@ -40,6 +41,7 @@ pub(super) struct ModelTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ModelRole {
     Llm,
+    Qwen4,
     Whisper,
     Tts,
     Embedder,
@@ -48,11 +50,12 @@ pub(super) enum ModelRole {
 
 impl ModelRole {
     pub fn detect(name: &str, raw: &Value) -> Self {
-        let model_type = raw
-            .get("model_type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let model_type = raw["model_type"].as_str().unwrap_or_default();
+        // Flash-Next has its own tokenizer and config, even for causal LM exports.
+        if Qwen4ExpConfig::supports_model_type(model_type) {
+            return Self::Qwen4;
+        }
+        let model_type = model_type.to_ascii_lowercase();
         let architectures = raw.get("architectures").and_then(Value::as_array);
         let has_arch = |needle: &str| {
             architectures.is_some_and(|items| {
@@ -128,7 +131,7 @@ impl ModelRole {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Llm => "LLM",
+            Self::Llm | Self::Qwen4 => "LLM",
             Self::Whisper => "STT Whisper",
             Self::Tts => "TTS Qwen3",
             Self::Embedder => "embedder",
@@ -138,7 +141,7 @@ impl ModelRole {
 
     pub fn is_supported(self) -> bool {
         match self {
-            Self::Llm => true,
+            Self::Llm | Self::Qwen4 => true,
             Self::Whisper => cfg!(feature = "stt"),
             Self::Tts => cfg!(feature = "tts"),
             Self::Embedder => cfg!(feature = "embed"),
@@ -223,6 +226,11 @@ fn inventory_entries(path: &Path, checks: &mut Vec<Check>) -> Vec<PathBuf> {
 pub(super) fn missing_artifacts(path: &Path, role: ModelRole) -> Vec<String> {
     let required: &[&str] = match role {
         ModelRole::Llm | ModelRole::Whisper => &["tokenizer.json"],
+        ModelRole::Qwen4 => &[
+            "tiktoken.model",
+            "tokenizer_config.json",
+            "model.safetensors.index.json",
+        ],
         ModelRole::Tts => &[
             "vocab.json",
             "merges.txt",
@@ -238,7 +246,7 @@ pub(super) fn missing_artifacts(path: &Path, role: ModelRole) -> Vec<String> {
         .filter(|file| !path.join(file).is_file())
         .map(|file| format!("incomplete download: missing {file}"))
         .collect::<Vec<_>>();
-    if role == ModelRole::Llm {
+    if matches!(role, ModelRole::Llm | ModelRole::Qwen4) {
         if let Ok(shards) = super::list_safetensors(path) {
             if !shards.iter().any(|shard| shard.is_file()) {
                 missing.push("incomplete download: missing *.safetensors".to_string());
@@ -278,6 +286,7 @@ pub(super) fn missing_artifacts(path: &Path, role: ModelRole) -> Vec<String> {
 pub(super) fn validate_model(
     path: &Path,
     role: ModelRole,
+    raw: &Value,
     errors: &mut Vec<String>,
 ) -> (Option<ModelConfig>, Option<ModelAssets>) {
     match role {
@@ -289,6 +298,19 @@ pub(super) fn validate_model(
             );
             let assets = record(ModelAssets::load_local(path), "LLM assets", errors);
             return (config, assets);
+        }
+        ModelRole::Qwen4 => {
+            let config = record(Qwen4ExpConfig::from_json(raw), "Qwen4 config", errors);
+            let tokenizer = record(
+                saragossa::qwen4_tokenizer::Qwen4Tokenizer::from_dir(path),
+                "Qwen4 tokenizer",
+                errors,
+            );
+            if let (Some(config), Some(tokenizer)) = (config, tokenizer) {
+                if tokenizer.vocab_size() != config.vocab {
+                    errors.push("Qwen4 tokenizer/model vocabulary mismatch".into());
+                }
+            }
         }
         #[cfg(feature = "stt")]
         ModelRole::Whisper => {

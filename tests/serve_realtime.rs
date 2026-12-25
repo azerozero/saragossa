@@ -13,13 +13,17 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+#[path = "support/realtime_startup.rs"]
+mod startup;
+use startup::Serve;
 
 const KEY: &str = "k";
 
@@ -34,21 +38,11 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} requis"))
 }
 
-struct Serve(Child, u16);
-
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn serve() -> Serve {
+fn serve() -> std::io::Result<Serve> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("port libre")
+        .and_then(|l| l.local_addr())?
         .port();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_saragossa"))
+    let child = Command::new(env!("CARGO_BIN_EXE_saragossa"))
         .args(["serve", "--port", &port.to_string()])
         .args(["--model", &format!("m={}", env("SARAGOSSA_REALTIME_LLM"))])
         .args(["--stt-model", &env("SARAGOSSA_WHISPER_DIR")])
@@ -56,20 +50,19 @@ fn serve() -> Serve {
         .env("SARAGOSSA_API_KEY", KEY)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .expect("lancement serve");
-    let stderr = child.stderr.take().expect("stderr");
+        .spawn()?;
+    let mut server = Serve(child, port);
+    let stderr = server
+        .0
+        .stderr
+        .take()
+        .expect("invariant: piped server stderr");
     thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             eprintln!("[serve] {line}");
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while http(port, "GET", "/health", "", &[]).is_none() {
-        assert!(Instant::now() < deadline, "serve is not answering");
-        thread::sleep(Duration::from_millis(200));
-    }
-    Serve(child, port)
+    server.wait_ready(Duration::from_secs(120), KEY)
 }
 
 /// HTTP/1.1 request closed after the response: (headers, raw body).
@@ -186,7 +179,7 @@ impl Ws {
 
 #[test]
 #[ignore = "poids LLM, Whisper et TTS requis"]
-fn realtime_turn_matches_http_chain_at_temperature_zero() {
+fn realtime_turn_matches_http_chain_at_temperature_zero() -> std::io::Result<()> {
     let wav = std::fs::read(env("SARAGOSSA_REALTIME_WAV")).expect("WAV");
     let reader = hound::WavReader::new(std::io::Cursor::new(&wav)).expect("WAV lisible");
     let spec = reader.spec();
@@ -199,7 +192,7 @@ fn realtime_turn_matches_http_chain_at_temperature_zero() {
         .into_samples::<i16>()
         .flat_map(|s| s.expect("sample").to_le_bytes())
         .collect();
-    let serve = serve();
+    let serve = serve()?;
     let port = serve.1;
 
     // Realtime: manual turn (VAD off), like a push-to-talk client.
@@ -304,4 +297,5 @@ fn realtime_turn_matches_http_chain_at_temperature_zero() {
     }
     assert_eq!(audio.len(), reference.len());
     assert_eq!(hex(&audio), hex(&reference));
+    Ok(())
 }

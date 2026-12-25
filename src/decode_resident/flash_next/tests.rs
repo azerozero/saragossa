@@ -1,15 +1,35 @@
 //! CPU oracles of the resident Flash-Next bricks, at real dimensions.
 
+#[cfg(feature = "devtools")]
+pub(super) mod abba;
+#[cfg(feature = "devtools")]
+mod dn_measure;
+mod draft_head;
+mod hc_decode;
 mod hc_down;
 mod hc_fast;
+#[cfg(feature = "devtools")]
+mod layer_limit;
 mod moe_fast;
+#[cfg(feature = "devtools")]
+mod moe_seg_ttft;
 mod ple_hc_rows;
+#[cfg(feature = "devtools")]
+pub(super) mod prefill_ttft;
+mod qsa_indexed_ar;
+mod qsa_scores;
+mod qsa_seed;
 mod qsa_stage;
+mod shared_u8;
+#[cfg(feature = "devtools")]
+mod suffix;
+#[cfg(feature = "devtools")]
+mod verify_f;
 
 use metal::{Buffer, MTLResourceOptions};
 
 use super::attention::{dense_max_visible, encode_qsa, QsaDecodeDims, QsaLayerWeights, QsaScratch};
-use super::hc::{encode_hc_combine, encode_hc_mix, HcDims, HcScratch, HcWeights};
+use super::hc::{encode_hc_combine, encode_hc_mix, HcDecode, HcDims, HcScratch, HcWeights};
 use super::kernels::FlashNextKernels;
 use super::ple::{encode_ple, PleScratch, PleState, PleWeights};
 use super::session::FlashNextSession;
@@ -20,6 +40,7 @@ use crate::metal_backend::{
 };
 use crate::qwen4_exp::math::relative_error;
 use crate::qwen4_exp::residual::{combine, GatedResidual};
+use crate::test_support::metal_executor as executor;
 use crate::{AffineQuantizedTensor, InferError, LinearWeight, Result, Tensor};
 
 /// Length of a brick oracle: `default`, or `SARAGOSSA_FLASH_NEXT_STEPS`
@@ -28,14 +49,6 @@ fn oracle_steps(default: usize) -> usize {
     crate::runtime_flags::env_var("SARAGOSSA_FLASH_NEXT_STEPS")
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
-}
-
-fn executor() -> Result<Option<MetalExecutor>> {
-    match MetalExecutor::new() {
-        Ok(executor) => Ok(Some(executor)),
-        Err(InferError::Metal(message)) if message.contains("no Metal device") => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 fn buffer(executor: &MetalExecutor, data: &[f32]) -> Buffer {
@@ -130,6 +143,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
     let f = Tensor::from_vec(vec![1, dims.hidden], f_data.clone())?;
 
     let scratch = HcScratch {
+        normed_bf16: None,
         normed: zeros(&executor, width),
         low: zeros(&executor, dims.lowrank),
         up: zeros(&executor, width),
@@ -176,6 +190,7 @@ fn flash_next_hc_mix_and_combine_match_cpu_at_real_dims() -> Result<()> {
             dims,
             &h_buf,
             &x_buf,
+            &mut HcDecode::default(),
             #[cfg(feature = "devtools")]
             None,
         )?;
@@ -346,6 +361,23 @@ fn flash_next_ple_steps_match_cpu_sequence_and_reset() -> Result<()> {
     Ok(())
 }
 
+fn qsa_scratch(executor: &MetalExecutor, dims: QsaDecodeDims, capacity: usize) -> QsaScratch {
+    let q_dim = dims.heads * dims.head_dim;
+    let kv_dim = dims.kv_heads * dims.head_dim;
+    QsaScratch {
+        q_gate: zeros(executor, 2 * q_dim),
+        q_raw: zeros(executor, q_dim),
+        gate: zeros(executor, q_dim),
+        q_roped: zeros(executor, q_dim),
+        k_raw: zeros(executor, kv_dim),
+        k_roped: zeros(executor, kv_dim),
+        v: zeros(executor, kv_dim),
+        scores: zeros(executor, dims.heads * capacity),
+        ctx: zeros(executor, q_dim),
+        gated: zeros(executor, q_dim),
+    }
+}
+
 /// Resident QSA attention in the dense regime (24 heads, 2 KV, d256, RoPE 64,
 /// θ = 1e7, interleaved `q_proj`) step by step against the uncached CPU `qsa` over
 /// 40 tokens; then explicit refusal of a position ≥ 2051.
@@ -424,18 +456,7 @@ fn flash_next_qsa_dense_steps_match_cpu_sequence() -> Result<()> {
         indexer: None,
     };
     let capacity = tokens.max(64);
-    let scratch = QsaScratch {
-        q_gate: zeros(&executor, 2 * q_dim),
-        q_raw: zeros(&executor, q_dim),
-        gate: zeros(&executor, q_dim),
-        q_roped: zeros(&executor, q_dim),
-        k_raw: zeros(&executor, kv_dim),
-        k_roped: zeros(&executor, kv_dim),
-        v: zeros(&executor, kv_dim),
-        scores: zeros(&executor, 24 * capacity),
-        ctx: zeros(&executor, q_dim),
-        gated: zeros(&executor, q_dim),
-    };
+    let scratch = qsa_scratch(&executor, dims, capacity);
     let mut kv = arena.full_attention_dense(capacity, 24, 2, 256, false)?;
     let queue = executor.device().new_command_queue();
     for t in 0..tokens {
@@ -1989,7 +2010,8 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
 }
 
 /// GPU profile per brick after a 1024-token context (128 greedy steps).
-/// Run with `SARAGOSSA_FLASH_NEXT_PROFILE=1` (time per brick) and
+/// Run with `SARAGOSSA_FLASH_NEXT_PROFILE=1` (time per brick) or `2`
+/// (also show unions and step wall), and
 /// `SARAGOSSA_RUST_DECODE_PROFILE=1` (dispatches per step), idle machine.
 #[cfg(feature = "devtools")]
 #[test]
@@ -2019,7 +2041,7 @@ fn profile_resident_decode_after_1k_context() {
     }
     session
         .profiler_mut()
-        .expect("invariant: SARAGOSSA_FLASH_NEXT_PROFILE=1 required")
+        .expect("invariant: SARAGOSSA_FLASH_NEXT_PROFILE=1 or 2 required")
         .clear();
     let started = std::time::Instant::now();
     for _ in 0..generated {
@@ -2029,18 +2051,27 @@ fn profile_resident_decode_after_1k_context() {
             .argmax as usize;
     }
     let wall = started.elapsed().as_secs_f64() * 1e3 / generated as f64;
-    let (rows, dispatches) = session.profiler_mut().expect("invariant: profile").report();
-    let gpu: f64 = rows.iter().map(|r| r.ms_per_step).sum();
-    eprintln!("profile after {context} tokens, {generated} steps: {wall:.2} ms/step wall (profiled), GPU {gpu:.2} ms, {dispatches:.0} dispatches/step");
-    for row in rows {
-        eprintln!(
-            "  {:24} {:7.3} ms/step  {:5.1} %  {:5.1} encoders/step  {:6.0} dispatches/step",
-            row.brick.label(),
-            row.ms_per_step,
-            100.0 * row.ms_per_step / gpu,
-            row.encoders_per_step,
-            row.dispatches_per_step
-        );
+    let report = session.profiler_mut().expect("invariant: profile").report();
+    let gpu = report.sum_ms_per_step;
+    report.print_header(
+        format!(
+            "profile after {context} tokens, {generated} steps: {wall:.2} ms/step wall (profiled), GPU {gpu:.2} ms{}, {:.0} dispatches/step",
+            report.sum_suffix(),
+            report.dispatches_per_step,
+        ),
+        |line| eprintln!("{line}"),
+    );
+    if let Some(span) = report.wall_ms_per_step {
+        eprintln!("  GPU step wall {span:.6} ms/step");
+    }
+    let stages = report.wall_ms_per_step.is_some();
+    for row in report.rows {
+        let percent = if stages && gpu == 0.0 {
+            0.0
+        } else {
+            100.0 * row.ms_per_step / gpu
+        };
+        eprintln!("{}", row.step_line(stages, percent));
     }
     profile_rows_rest(&session).expect("invariant: profile of the rest");
     profile_rows_deltanet_moe(&session).expect("invariant: DeltaNet and MoE profile");
@@ -2257,6 +2288,8 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                         hidden,
                         weights,
                         parts.top_k,
+                        true,
+                        None,
                         #[cfg(feature = "devtools")]
                         None,
                     )?;
@@ -2284,6 +2317,8 @@ fn profile_rows_deltanet_moe(session: &FlashNextSession) -> Result<()> {
                     hidden,
                     weights,
                     parts.top_k,
+                    true,
+                    None,
                     #[cfg(feature = "devtools")]
                     None,
                 )?;
@@ -2463,6 +2498,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
     let norm = buffer(&executor, &rng.fill(width, -0.3, 0.3));
     let h = buffer(&executor, &rng.fill(width, -2.0, 2.0));
     let scratch = HcScratch {
+        normed_bf16: None,
         normed: zeros(&executor, width),
         low: zeros(&executor, dims.lowrank),
         up: zeros(&executor, width),
@@ -2532,6 +2568,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
             dims,
             &h,
             &x,
+            &mut HcDecode::default(),
             #[cfg(feature = "devtools")]
             None,
         )
@@ -2546,6 +2583,7 @@ fn bench_hc_pieces_at_real_dims() -> Result<()> {
             dims,
             &h,
             &x,
+            &mut HcDecode::default(),
             #[cfg(feature = "devtools")]
             None,
         )
@@ -3127,18 +3165,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
             k_norm: buffer(&executor, &one_plus(&norms[3])),
         }),
     };
-    let scratch = QsaScratch {
-        q_gate: zeros(&executor, 2 * q_dim),
-        q_raw: zeros(&executor, q_dim),
-        gate: zeros(&executor, q_dim),
-        q_roped: zeros(&executor, q_dim),
-        k_raw: zeros(&executor, kv_dim),
-        k_roped: zeros(&executor, kv_dim),
-        v: zeros(&executor, kv_dim),
-        scores: zeros(&executor, 4 * tokens),
-        ctx: zeros(&executor, q_dim),
-        gated: zeros(&executor, q_dim),
-    };
+    let scratch = qsa_scratch(&executor, dims, tokens);
     let state = IndexerState {
         pooled: zeros(&executor, (tokens / compress + 1) * ihd),
         raw: zeros(&executor, compress * ihd),
@@ -3178,6 +3205,7 @@ fn flash_next_qsa_sparse_steps_match_cpu_sequence() -> Result<()> {
                 state: &state,
                 scratch: &indexer_scratch,
                 gathered: &mut gathered,
+                allow_indexed: true,
                 dims: IndexerDims {
                     heads: iheads,
                     head_dim: ihd,
@@ -6439,21 +6467,76 @@ fn prefill_diag_session(dir: &std::path::Path, capacity: usize) -> Result<FlashN
 }
 
 #[test]
-#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_PREFILL_FAST=0"]
+#[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4_PREFILL_FAST=0, optional SARAGOSSA_QWEN4_MTP_PROMPTS"]
 fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
-    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
-        return Ok(());
-    };
+    use super::session::MtpInput;
+    use super::speculative::{generate_speculative, SpecOptions};
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .ok_or("missing SARAGOSSA_QWEN4EXP_DIR")?;
     const ROWS: usize = 1024;
     const STEPS: usize = 8;
     assert!(
         !crate::runtime_flags::qwen4_prefill_fast(),
         "the reference run requires SARAGOSSA_QWEN4_PREFILL_FAST=0"
     );
+    let mut prompts = Vec::new();
+    if let Some(paths) = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_MTP_PROMPTS") {
+        for path in paths.split(',').map(str::trim) {
+            let ids = read_ids(std::path::Path::new(path))?;
+            assert!(!prompts.iter().any(|(_, p)| p == &ids), "duplicate {path}");
+            prompts.push((Some(path.to_owned()), ids));
+        }
+        let mut lengths: Vec<_> = prompts.iter().map(|(_, p)| p.len()).collect();
+        lengths.sort_unstable();
+        assert_eq!(lengths, [512, 512, 4096, 4096], "MTP prompt lengths");
+    }
     for n in [2047, 1025] {
-        let prompt: Vec<_> = (0..256).cycle().take(n + 1).collect();
+        prompts.push((None, (0..256).cycle().take(n + 1).collect()));
+    }
+    let mut failures = Vec::new();
+    for (path, prompt) in prompts {
         let (seed, prefix) = prompt.split_last().ok_or("missing prompt seed")?;
+        let n = prefix.len();
+        let label = path.as_deref().unwrap_or("trunk");
+        let open = || {
+            if path.is_some() {
+                FlashNextSession::open(
+                    Qwen4ExpCheckpoint::open(&dir)?,
+                    n + STEPS,
+                    Some(&crate::MemoryGuard::process()),
+                )
+            } else {
+                prefill_diag_session(&dir, n + STEPS)
+            }
+        };
         let prefill = |session: &mut FlashNextSession, arm: &str| -> DiagResult {
+            if path.is_some() {
+                // Leave the last prompt token for step() to read back its logits.
+                if crate::runtime_flags::qwen4_prefill_fast() {
+                    session.begin_prompt(false)?;
+                    session.prefill_mtp(&prompt)?;
+                    assert_eq!(
+                        session.guarded_chunk_rows,
+                        n.min(crate::qwen4_generation::PREFIX_CHUNK_ROWS)
+                    );
+                } else {
+                    // Replay the prefix, then pair its final residual with the seed.
+                    let replay =
+                        generate_speculative(session, prefix, 1, 1, &[], &SpecOptions::default())?;
+                    let h = replay.residuals.last().ok_or("missing prefix residual")?;
+                    session.mtp_step(MtpInput::Host(h), *seed, false, false)?;
+                    assert_eq!(session.guarded_chunk_rows, 0);
+                }
+                assert_eq!(session.position(), n);
+                assert_eq!(session.mtp_rows(), Some(n));
+                println!(
+                    "{label} {arm} rows={} mtp_rows={n}",
+                    session.guarded_chunk_rows
+                );
+                return Ok(());
+            }
             session.prefill_with_rows(prefix, ROWS)?;
             if session.guarded_chunk_rows != ROWS {
                 let shape = |rows| {
@@ -6472,7 +6555,7 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
             Ok(())
         };
         let reference = {
-            let mut session = prefill_diag_session(&dir, n + STEPS)?;
+            let mut session = open()?;
             prefill(&mut session, "flag-off reference")?;
             let mut input = *seed;
             let mut reference = Vec::with_capacity(STEPS);
@@ -6483,21 +6566,21 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
                     !logits.is_empty() && logits.iter().all(|v| v.is_finite()),
                     "invalid flag-off logits, N={n}, step={step}"
                 );
-                reference.push((input, logits));
+                reference.push((input, output.argmax, logits));
                 input = output.argmax as usize;
             }
             reference
         };
         for fast in [false, true] {
             crate::runtime_flags::with_qwen4_prefill_fast(fast, || -> DiagResult {
-                let mut session = prefill_diag_session(&dir, n + STEPS)?;
+                let mut session = open()?;
                 prefill(&mut session, if fast { "FAST" } else { "forced-off" })?;
+                let mut first_divergence = None;
+                let mut max_kl = 0.0_f64;
                 // Feed the flag-off greedy continuation to keep both histories aligned.
-                for (step, (input, off)) in reference.iter().enumerate() {
-                    let logits = session
-                        .step(*input, true, false)?
-                        .logits
-                        .ok_or("missing logits")?;
+                for (step, (input, expected, off)) in reference.iter().enumerate() {
+                    let output = session.step(*input, true, false)?;
+                    let logits = output.logits.ok_or("missing logits")?;
                     assert_eq!(logits.len(), off.len(), "fast={fast}, N={n}, step={step}");
                     if fast {
                         assert!(
@@ -6510,9 +6593,17 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
                             .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
                             .fold(0.0, f64::max);
                         let kl = kl_logits(off, &logits);
-                        println!("N={n}, step={step}, max |diff|={max_abs:.6e}, KL(off || FAST)={kl:.6e} nat");
-                        assert!(kl < 0.05, "N={n}, step={step}, KL={kl} nat");
+                        println!("{label} N={n}, step={step}, max |diff|={max_abs:.6e}, KL(off || FAST)={kl:.6e} nat");
+                        assert!(kl.is_finite(), "{label} step={step} KL={kl}");
+                        max_kl = max_kl.max(kl);
+                        if output.argmax != *expected {
+                            first_divergence.get_or_insert((step, *expected, output.argmax));
+                        }
+                        if kl >= 0.05 {
+                            failures.push(format!("{label} N={n} step={step} KL={kl} nat"));
+                        }
                     } else {
+                        assert_eq!(output.argmax, *expected, "{label} forced-off step={step}");
                         let mismatch = off
                             .iter()
                             .zip(&logits)
@@ -6523,10 +6614,17 @@ fn qwen4_prefill_fast_greedy_logits_are_finite() -> DiagResult {
                         );
                     }
                 }
+                if fast {
+                    println!("{label} N={n} forced_steps={STEPS} max_kl={max_kl:.6e} nat first_divergence(step,off,fast)={first_divergence:?}");
+                }
                 Ok(())
             })?;
         }
     }
+    assert!(
+        failures.is_empty(),
+        "KL must stay below 0.05 nat: {failures:?}"
+    );
     Ok(())
 }
 
@@ -6615,8 +6713,9 @@ fn qwen4_prefill_rows_match_replay_off() -> DiagResult {
 
 /// GPU profile per brick of the row prefill (`SARAGOSSA_FLASH_NEXT_PROFILE=1`)
 /// on the sequence in `SARAGOSSA_QWEN4_DIAG_IDS`, in chunks of
-/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (default 16). Mode 2 adds stages with
-/// ms/token, encoders/step and dispatches/step (one step per chunk).
+/// `SARAGOSSA_QWEN4_PREFILL_ROWS` rows (2048 with FAST, 1024 otherwise). Mode 2 adds each brick's
+/// union and overlap, the sampled step wall, and stages with ms/token,
+/// encoders/step and dispatches/step (one step per chunk).
 /// Single-token tails use the resident decode stage labels.
 /// Stages share their brick's timestamp pairs; dispatch counts need
 /// `SARAGOSSA_RUST_DECODE_PROFILE=1`.
@@ -6629,9 +6728,7 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         return Ok(());
     };
     let ids = diag_ids()?;
-    let rows: usize = crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(16);
+    let rows = super::session::prefill_rows();
     let mut ckpt = Qwen4ExpCheckpoint::open(&dir)?;
     ckpt.config.mtp_layers = 0;
     let mut session =
@@ -6640,32 +6737,106 @@ fn profile_qwen4_row_prefill() -> DiagResult {
         .profiler_mut()
         .ok_or("SARAGOSSA_FLASH_NEXT_PROFILE=1 or 2 required")?
         .clear();
+    use crate::runtime_flags as flags;
+    let before = crate::metal_backend::moe_seg_calls();
+    super::qsa_rows::take_onepass_rows();
     let started = std::time::Instant::now();
-    session.prefill_with_rows(&ids, rows)?;
+    let paths =
+        crate::metal_backend::capture_dispatch_paths(|| session.prefill_with_rows(&ids, rows))?;
     let wall = started.elapsed().as_secs_f64();
-    let profiler = session.profiler_mut().ok_or("profile")?;
-    let (report, _) = profiler.report();
-    // Mode 1 retains its original output; mode 2 also supports replay-sized
-    // chunks and weights a short tail using the number of completed steps.
-    let chunks = if profiler.stages_enabled() {
-        profiler.steps() as f64
-    } else {
-        ids.len().div_ceil(rows) as f64
-    };
-    let gpu: f64 = report.iter().map(|r| r.ms_per_step).sum();
-    println!(
-        "prefill {} tokens, rows {rows}: {wall:.2} s wall, GPU {:.3} ms/token",
-        ids.len(),
-        gpu * chunks / ids.len() as f64
+    let actual = session.guarded_chunk_rows.max(1);
+    let calls = crate::metal_backend::moe_seg_calls() - before;
+    let onepass = super::qsa_rows::take_onepass_rows();
+    let layers = session.deltanet_and_moe();
+    let chunks = |min| ids.chunks(actual).filter(|c| c.len() >= min).count();
+    let fast = flags::qwen4_prefill_fast();
+    let [scan, prework] = flags::qwen4_dn_requested();
+    if fast && flags::env_flag("SARAGOSSA_QWEN4_PREFILL_COOP", true) {
+        let coop = paths
+            .iter()
+            .filter(|p| p.starts_with("moe_shared_rows_coop "))
+            .count();
+        assert!(coop > 0, "no eligible FAST cooperative prefill dispatch");
+        assert_eq!(
+            coop,
+            layers.moe.len() * chunks(2),
+            "FAST cooperative prefill fallback"
+        );
+    }
+    for (name, requested, min) in [
+        ("dn_pipelined ", scan, 2),
+        ("dn_prework ", prework, 3),
+        ("dn_norm_gate ", prework, 3),
+    ] {
+        let count = paths.iter().filter(|path| path.starts_with(name)).count();
+        assert_eq!(
+            count,
+            if requested {
+                layers.linear.len() * chunks(min)
+            } else {
+                0
+            },
+            "{name}"
+        );
+        assert!(!requested || count > 0, "no eligible {name} dispatch");
+    }
+    assert_eq!(
+        onepass > 0,
+        flags::qwen4_qsa_onepass_requested(),
+        "QSA path"
     );
-    for row in report {
+    assert_eq!(calls > 0, flags::qwen4_moe_seg_requested(), "MoE path");
+    if flags::qwen4_moe_seg_requested() {
+        assert_eq!(
+            calls,
+            layers.moe.len() * chunks(1024),
+            "segmented MoE fallback"
+        );
+        println!("MoE segments: {calls} calls, guarded rows={actual}");
+    }
+    println!("prefill_dispatch fast={fast} seg_calls={calls} onepass_rows={onepass} dn_scan={scan} dn_prework={prework}");
+    let expected = rows.max(1).min(ids.len());
+    if actual != expected {
+        eprintln!("warning: memory guard changed prefill rows from {expected} to {actual}");
+    }
+    let profiler = session.profiler_mut().ok_or("profile")?;
+    profiler.report_moe_windows(ids.len());
+    let report = profiler.report();
+    let stages = profiler.stages_enabled();
+    let steps = profiler.steps();
+    let chunks = steps as f64;
+    let tail = ids.len() % actual;
+    let invalid = profiler.invalid_pairs();
+    let valid = profiler.valid_pairs();
+    println!("prefill_partition requested={rows} actual={actual} steps={steps} tail={tail} invalid_pairs={invalid} valid_pairs={valid}");
+    if steps == 0 || valid == 0 {
+        return Err("no valid prefill timestamps".into());
+    }
+    let scale = chunks / ids.len() as f64;
+    report.print_header(
+        format!(
+            "prefill {} tokens, rows {actual}: {wall:.6} s wall, GPU {}{}",
+            ids.len(),
+            super::profile::timing(report.sum_ms_per_step * scale, invalid, "token"),
+            report.sum_suffix(),
+        ),
+        |line| println!("{line}"),
+    );
+    if let Some(span) = report.wall_ms_per_step.filter(|_| invalid == 0) {
         println!(
-            "  {:<24} {:.3} ms/token",
+            "  GPU step wall {span:.6} ms/step, {:.6} ms/token",
+            span * scale
+        );
+    }
+    for row in report.rows {
+        println!(
+            "  {:<24} {}{}",
             row.brick.label(),
-            row.ms_per_step * chunks / ids.len() as f64
+            super::profile::timing(row.ms_per_step * scale, row.invalid_pairs, "token"),
+            row.occupancy_suffix(stages, scale, "token"),
         );
         for stage in row.stages {
-            println!("{}", stage.per_token_line(chunks / ids.len() as f64));
+            println!("{}", stage.per_token_line(scale));
         }
     }
     Ok(())
@@ -6789,14 +6960,14 @@ fn profile_qwen4_decode_verify() -> DiagResult {
             "verify",
             steps,
             wall,
-            Some(ar),
+            ar,
         )?;
     }
     Ok(())
 }
 
 /// Same nested brick/stage layout as the row-prefill profile. A verify step
-/// is a whole call; its ratio deliberately uses one AR token, not R tokens.
+/// is a whole call. Mode 2 compares its sampled GPU span to one AR token's span.
 #[cfg(feature = "devtools")]
 fn print_decode_verify_profile(
     session: &mut FlashNextSession,
@@ -6805,50 +6976,55 @@ fn print_decode_verify_profile(
     steps: usize,
     wall: std::time::Duration,
     ar_ms: Option<f64>,
-) -> std::result::Result<f64, Box<dyn std::error::Error>> {
+) -> std::result::Result<Option<f64>, Box<dyn std::error::Error>> {
     let profiler = session.profiler_mut().ok_or("missing profiler")?;
     if profiler.steps() != steps as u64 {
         return Err(format!("expected {steps} profile steps, got {}", profiler.steps()).into());
     }
-    // NOTE: Tiny decode encoders occasionally yield an invalid timestamp pair;
-    // the report skips them, so a few are tolerated and printed, not fatal.
-    if profiler.invalid_pairs() > steps as u64 {
+    let invalid = profiler.invalid_pairs();
+    let stages = profiler.stages_enabled();
+    println!(
+        "{label}: invalid_pairs={invalid} valid_pairs={}",
+        profiler.valid_pairs()
+    );
+    let report = profiler.report();
+    let comparison_ms = report.comparison_ms_per_step();
+    if comparison_ms <= 0.0 || !comparison_ms.is_finite() {
         return Err(format!(
-            "{label}: {} invalid GPU timestamp pairs",
+            "{label}: GPU timestamps did not produce a positive duration ({} invalid pairs)",
             profiler.invalid_pairs()
         )
         .into());
     }
-    if profiler.invalid_pairs() != 0 {
-        println!(
-            "{label}: {} invalid GPU timestamp pairs skipped",
-            profiler.invalid_pairs()
-        );
-    }
-    let (report, dispatches) = profiler.report();
-    let gpu: f64 = report.iter().map(|row| row.ms_per_step).sum();
-    if gpu <= 0.0 || !gpu.is_finite() {
-        return Err(format!("{label}: GPU timestamps did not produce a positive duration").into());
-    }
-    println!(
-        "{label}: {:.3} ms/{unit} wall (profiled), GPU {gpu:.3} ms/{unit}, {dispatches:.2} dispatches/step",
-        wall.as_secs_f64() * 1e3 / steps as f64,
+    report.print_header(
+        format!(
+            "{label}: {:.3} ms/{unit} wall (profiled), GPU {}{}, {:.2} dispatches/step",
+            wall.as_secs_f64() * 1e3 / steps as f64,
+            super::profile::timing(report.sum_ms_per_step, invalid, unit),
+            report.sum_suffix(),
+            report.dispatches_per_step,
+        ),
+        |line| println!("{line}"),
     );
-    if let Some(ar) = ar_ms {
-        println!("  GPU verify / one AR token: {:.3}x", gpu / ar);
+    if let Some(span) = report.wall_ms_per_step.filter(|_| invalid == 0) {
+        println!("  GPU step wall {span:.6} ms/step");
     }
-    for row in report {
+    let complete = (invalid == 0).then_some(comparison_ms);
+    if let Some((comparison_ms, ar)) = complete.zip(ar_ms) {
+        let basis = if stages { " (step wall)" } else { "" };
+        let ratio = comparison_ms / ar;
+        println!("  GPU verify / one AR token: {ratio:.3}x{basis}");
+    }
+    for row in report.rows {
         println!(
-            "  {:<24} {:.3} ms/{unit}",
+            "  {:<24} {}{}",
             row.brick.label(),
-            row.ms_per_step
+            super::profile::timing(row.ms_per_step, row.invalid_pairs, unit),
+            row.occupancy_suffix(stages, 1.0, unit),
         );
         for stage in row.stages {
-            println!(
-                "    {:<32} {:.3} ms/{unit}, {:.2} encoders/step, {:.2} dispatches/step",
-                stage.label, stage.ms_per_step, stage.encoders_per_step, stage.dispatches_per_step,
-            );
+            println!("{}", stage.line(1.0, unit));
         }
     }
-    Ok(gpu)
+    Ok(complete)
 }

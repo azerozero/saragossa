@@ -125,6 +125,17 @@ impl KernelProfile {
     pub(crate) fn linear_delta_tg_rows(self, ssm_bf16: bool) -> u64 {
         self.delta_tg_rows.unwrap_or(if ssm_bf16 { 8 } else { 4 })
     }
+
+    /// Only the standard, separate u8 projections are an oracle for shared fusion.
+    #[cfg(any(gpu_metal, test))]
+    pub(crate) fn separate_shared_u8_qmv(self) -> bool {
+        !self.qmv_u8_dot4
+            && !self.qmv_u8_tg128
+            && !self.qmv_u8_tg256
+            && !self.fused_shared_gate_qmv_u8
+            && !self.fused_shared_gate_scalar_u8
+            && !self.fused_shared_gate_up_u8
+    }
 }
 
 struct KernelEnvironment {
@@ -263,6 +274,25 @@ mod tests {
 
     const MODEL_A: &str = "models/Qwen3.6-35B-A3B-oQ8";
     const MODEL_B: &str = "models/Qwen3.6-35B-A3B-4bit";
+
+    #[test]
+    fn shared_u8_preserves_alternate_qmv_and_fusion_choices() {
+        let standard = KernelProfile::resolve(KernelOptProfile::Default, &|_| None);
+        assert!(standard.separate_shared_u8_qmv());
+        for key in [
+            "SARAGOSSA_RUST_QMV_U8_DOT4",
+            "SARAGOSSA_RUST_QMV_U8_TG128",
+            "SARAGOSSA_RUST_QMV_U8_TG256",
+            "SARAGOSSA_RUST_FUSED_SHARED_GATE_QMV_U8",
+            "SARAGOSSA_RUST_FUSED_SHARED_GATE_SCALAR_U8",
+            "SARAGOSSA_RUST_FUSED_SHARED_GATE_UP_U8",
+        ] {
+            let profile = KernelProfile::resolve(KernelOptProfile::Default, &|name| {
+                (name == key).then(|| "1".into())
+            });
+            assert!(!profile.separate_shared_u8_qmv(), "{key}");
+        }
+    }
 
     #[test]
     fn model_profiles_are_independent_of_load_order() {

@@ -19,17 +19,21 @@ use super::super::hc::{
     encode_hc_mix_rows_contig_fast, hc_bf16_mirror_bytes, hc_combine_norm_supported, HcRowsScratch,
     HcWeights, DOWN_CHUNKS, INJECT_CHUNKS,
 };
+use super::super::hc_boundary;
 use super::super::ple::{
     encode_ple_at, encode_ple_rows, stage_rows, stage_rows_batch, PleRowsScratch,
 };
-use super::super::qsa_rows::{qsa_rows_enabled, QsaRowsLayer, QsaRowsScratch};
+use super::super::prefill_profile::{Phase, PrefillProfile, PrefillTimings};
+use super::super::qsa_rows::{
+    qsa_rows_enabled, warn_unbatched_onepass, QsaRowsLayer, QsaRowsScratch,
+};
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
 #[cfg(all(test, feature = "devtools"))]
 use crate::metal_backend::row_trace;
 use crate::metal_backend::{
-    commit_and_wait_with, post_dispatch_barrier, with_fast_matmuls,
-    MetalLinearAttnResidentPairWeights, MetalLinearWeightBuffers,
+    post_dispatch_barrier, with_fast_matmuls, MetalExecutor, MetalLinearAttnResidentPairWeights,
+    MetalLinearWeightBuffers,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpConfig;
@@ -47,9 +51,20 @@ macro_rules! row_stage {
     }};
 }
 
-/// Default chunk size; `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
+/// Scratch readiness is local to one trunk call. Only prefill can prepare a
+/// bf16 norm, and only verification can carry down partials across a capture.
+#[derive(Default)]
+struct RowHc<'a> {
+    fast: bool,
+    norm_ready: bool,
+    boundary: Option<&'a hc_boundary::Kernels>,
+    pending: Option<hc_boundary::Site<'a>>,
+}
+
+/// Chunk size outside FAST. `SARAGOSSA_QWEN4_PREFILL_ROWS` overrides it (`<= 1`:
 /// token by token).
-// NOTE: The row encode runs in a row-exact matmul scope, where the exact NA
+// NOTE: With FAST and cooperative MoE off, the row encode runs in a
+// row-exact matmul scope, where the exact NA
 // GEMM (b) is the default from 32 rows. With dense Steel off
 // (`SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0`), turning the NA off
 // (`SARAGOSSA_RUST_NA_EXACT=off`) or using fewer than 32 rows per chunk makes
@@ -64,17 +79,17 @@ macro_rules! row_stage {
 // down to 16 rows (`guarded_prefill_rows`).
 const DEFAULT_PREFILL_ROWS: usize = 1024;
 
-/// Default chunk size of the opt-in FAST prefill. Re-measured on 16 Dec 2026
+/// Default chunk size of the FAST prefill (on by default). Re-measured on 16 Dec 2026
 /// (main 61b558bd, Qwen4-35B-A3B, M5 Max, paired ABBA against 1024 rows):
 /// 1.021x at 4096 tokens (6 blocks) and 1.045x at 32768 (2 blocks), FAST
 /// teacher-forced logits byte-equal to 1024 rows on the three G prompts,
 /// peak footprint +1.1 GB at 4096 and +1.3 GB at 32768.
-const DEFAULT_FAST_PREFILL_ROWS: usize = 2048;
+const DEFAULT_FAST_PREFILL_ROWS: usize = crate::qwen4_generation::PREFIX_CHUNK_ROWS;
 
 /// A completed chunk's pre-mixer residuals, base index and row count. Called
 /// outside the row matmul scope; must finish before the GPU buffer is reused.
-type ResidualVisitor<'a> =
-    dyn FnMut(&mut FlashNextSession, usize, usize, ChunkOutput<'_>) -> Result<()> + 'a;
+type ResidualVisitor<'a, P> =
+    dyn FnMut(&mut FlashNextSession, usize, usize, ChunkOutput<'_>, &mut P) -> Result<()> + 'a;
 
 struct ChunkOutput<'a> {
     residuals: &'a BufferRef,
@@ -87,12 +102,9 @@ struct ChunkOutput<'a> {
 #[cfg(test)]
 type SeedVisitor<'a> = dyn FnMut(&FlashNextSession, &BufferRef, &[usize]) -> Result<()> + 'a;
 
-/// Opt-in `SARAGOSSA_QWEN4_PREFILL_COOP=1`: the routed experts of the row
-/// prefill run on the grouped bf16 NAX kernels instead of the row-exact gather
-/// (the shared expert keeps its matmul); without those kernels (no MPP) the
-/// gather stays. Faster, not exact: it fails the K2 criterion
-/// (docs/perf/flashnext-row-prefill-na-exact.md), so it defaults to FAST's policy.
-/// An explicit false overrides FAST too.
+/// Cooperative MoE follows FAST unless `SARAGOSSA_QWEN4_PREFILL_COOP` overrides
+/// it. Eligible FAST chunks use compact BM32, with grouped MoE as the fallback.
+/// Without cooperative kernels the row gather stays in use.
 fn prefill_coop_enabled(fast: bool) -> bool {
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     ON.get_or_init(|| {
@@ -103,7 +115,7 @@ fn prefill_coop_enabled(fast: bool) -> bool {
 }
 
 /// Rows per prefill chunk, frozen at first use (docs/design/configuration.md).
-fn prefill_rows() -> usize {
+pub(in crate::decode_resident::flash_next) fn prefill_rows() -> usize {
     static ROWS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let rows = *ROWS.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_QWEN4_PREFILL_ROWS").and_then(|v| v.parse().ok())
@@ -117,8 +129,9 @@ fn prefill_rows() -> usize {
     })
 }
 
-/// Row trunk storage: temporary for prefill, resident for verification.
+/// Row trunk storage. Prefill and verification own separate allocations.
 pub(super) struct RowBuffers {
+    rows: usize,
     /// Packed DFlash attention HC inputs; shared with VerifyBuffers for verification.
     pub(super) dflash_taps: Option<Buffer>,
     /// Ping-pong hc residuals `[rows, width]`.
@@ -146,14 +159,15 @@ pub(super) struct RowBuffers {
     qsa_rows: QsaRowsScratch,
 }
 
-/// Upper bound of the executor's lazy row scratch (MoE, DeltaNet, exact NA
-/// pieces) per prefill row.
-// ponytail: measured bound, not derived: the peak footprint grew by 0.9 MB per
+/// Upper bound per row for lazy scratch, including the session's MoE and
+/// DeltaNet leases and the executor's exact NA pieces. Budget a cold pool
+/// even on growth because the previous allocation survives until replacement.
+// NOTE: measured bound, not derived: the peak footprint grew by 0.9 MB per
 // row from 256 to 1024 rows (Qwen4-35B-A3B, 4096 and 32768 tokens), row
 // buffers included. Derive it from the executor if another model needs more.
 pub(super) const EXECUTOR_ROW_BYTES: u64 = 1 << 20;
 
-/// Row storage shared by prefill's temporary budget and verify's resident
+/// Row storage shared by prefill's workspace budget and verify's resident
 /// budget; PLE input bytes may include more than one embedding table.
 pub(super) fn row_buffers_bytes(
     c: &Qwen4ExpConfig,
@@ -192,8 +206,11 @@ pub(super) fn row_buffers_bytes(
         + QsaRowsScratch::bytes(rows, dims, idx, capacity)
 }
 
-#[cfg(test)]
 impl RowBuffers {
+    fn fits(&self, rows: usize) -> bool {
+        self.rows >= rows && self.ple.is_some() == fast_prefill_projections(rows, false)
+    }
+
     pub(super) fn allocated_bytes(&self) -> u64 {
         self.h
             .iter()
@@ -227,30 +244,37 @@ impl RowBuffers {
 }
 
 impl FlashNextSession {
-    /// Bytes a prefill of `rows`-row chunks adds: [`Self::row_buffers`] plus
-    /// [`EXECUTOR_ROW_BYTES`] per row, plus fast-path scratch missing from the cache.
-    fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> Result<u64> {
-        let mut base = row_buffers_bytes(
+    /// FAST stages PLE directly into its contiguous pair of input buffers.
+    fn prefill_buffer_bytes(&self, rows: usize) -> u64 {
+        let fast = fast_prefill_projections(rows, false);
+        let ple_bytes = self.ple_state.bytes.length();
+        let base = row_buffers_bytes(
             &self.ckpt.config,
             self.capacity,
             rows,
-            self.ple_state.bytes.length(),
-        ) + rows as u64 * EXECUTOR_ROW_BYTES
-            + self.dflash_taps.as_ref().map_or(0, |taps| {
-                (rows * taps.layers.len() * self.ckpt.config.hidden * 4) as u64
-            });
-        if rows < 2 || !crate::runtime_flags::qwen4_prefill_fast() {
+            if fast { 0 } else { ple_bytes },
+        ) + self.dflash_taps.as_ref().map_or(0, |taps| {
+            (rows * taps.layers.len() * self.ckpt.config.hidden * 4) as u64
+        });
+        if !fast {
+            return base;
+        }
+        base + hc_bf16_mirror_bytes(self.hc_dims, rows)
+            + PleRowsScratch::bytes(rows, self.hc_dims, self.weights.ple.ple_dim, ple_bytes)
+    }
+
+    /// The process footprint already includes a retained workspace. Keep
+    /// the conservative executor budget even when its own pool is warm.
+    fn row_prefill_bytes(&self, rows: usize, tokens: usize) -> Result<u64> {
+        let mut base = rows as u64 * EXECUTOR_ROW_BYTES;
+        if !self.prefill_buffers.as_ref().is_some_and(|b| b.fits(rows)) {
+            base = base.saturating_add(self.prefill_buffer_bytes(rows));
+        }
+        if !fast_prefill_projections(rows, false) {
             return Ok(base);
         }
-        base = base.saturating_add(hc_bf16_mirror_bytes(self.hc_dims, rows));
-        base = base.saturating_add(PleRowsScratch::bytes(
-            rows,
-            self.hc_dims,
-            self.weights.ple.ple_dim,
-            self.ple_state.bytes.length(),
-        ));
-        // The executor keeps one allocation per label and length across layers
-        // and chunks. A one-row tail goes through replay.
+        // The extra FAST matmul and grouping buffers still use exact cache
+        // keys. Budget both lengths here. A one-row tail goes through replay.
         let mut scratch = std::collections::HashSet::new();
         with_fast_matmuls(true, || {
             for batch in [rows, tokens % rows].into_iter().filter(|&n| n >= 2) {
@@ -328,6 +352,7 @@ impl FlashNextSession {
                         batch,
                         self.ckpt.config.top_k,
                         true,
+                        None,
                         &mut scratch,
                     );
                 }
@@ -336,46 +361,54 @@ impl FlashNextSession {
         Ok(base.saturating_add(self.executor.missing_scratch_bytes(&scratch)?))
     }
 
-    /// Largest chunk from `rows` down to 16 whose [`Self::row_prefill_bytes`]
+    /// First chunk tried by halving down to 16 whose [`Self::row_prefill_bytes`]
     /// plus the consumer's staging fits under the process memory guard. The
     /// row buffers already budget both GPU residuals, retained through MTP
     /// seeding; only embeddings and buffer handles need additional storage.
     ///
     /// # Errors
     ///
-    /// Returns [`InferError::MemoryGuard`] if 16 rows do not fit either,
+    /// Returns [`InferError::MemoryGuard`] if 16 rows (or a shorter initial chunk) do not fit,
     /// or a Metal error if the FAST scratch cache is poisoned.
     fn guarded_prefill_rows(
-        &self,
+        &mut self,
         mut rows: usize,
         tokens: usize,
         extra_bytes: impl Fn(usize) -> u64,
     ) -> Result<usize> {
         let guard = crate::memory_guard::process_memory_guard();
-        while rows > 16
-            && guard
-                .check_allocation(
-                    self.row_prefill_bytes(rows, tokens)?
-                        .saturating_add(extra_bytes(rows)),
-                )
-                .is_err()
-        {
-            rows /= 2;
+        if rows > 1 {
+            self.prefill_buffers.take_if(|b| !b.fits(rows));
         }
-        guard
-            .check_allocation(
-                self.row_prefill_bytes(rows, tokens)?
-                    .saturating_add(extra_bytes(rows)),
-            )
-            .map_err(InferError::MemoryGuard)?;
-        Ok(rows)
+        loop {
+            // NOTE: Each eviction repeats the scratch estimate for the same
+            // row count. Cache it per size if guard retries show up in profiles.
+            let bytes = self
+                .row_prefill_bytes(rows, tokens)?
+                .saturating_add(extra_bytes(rows));
+            // Release optional checkpoints before changing the cold shape.
+            match guard.check_allocation(bytes) {
+                Ok(()) => return Ok(rows),
+                Err(error) => {
+                    rows = crate::qwen4_generation::prefill_retry_rows(
+                        rows,
+                        self.evict_prefix().is_some(),
+                    )
+                    .ok_or(InferError::MemoryGuard(error))?;
+                }
+            }
+        }
     }
 
     /// Row buffers for a prefill of `rows`-row chunks: under FAST, also the
     /// prepared FAST pipelines and the PLE row scratch the chunk loop reads.
-    pub(super) fn prefill_row_buffers(&mut self, rows: usize) -> Result<RowBuffers> {
-        let mut buffers = self.row_buffers(rows);
-        if rows >= 2 && crate::runtime_flags::qwen4_prefill_fast() {
+    fn prefill_row_buffers(&mut self, rows: usize) -> Result<Box<RowBuffers>> {
+        if let Some(buffers) = self.prefill_buffers.take().filter(|b| b.fits(rows)) {
+            return Ok(buffers);
+        }
+        let fast = fast_prefill_projections(rows, false);
+        let mut buffers = Box::new(self.allocate_row_buffers(rows, fast));
+        if fast {
             self.kernels.prepare_fast_prefill(self.executor.device())?;
             let mirror_bytes = hc_bf16_mirror_bytes(self.hc_dims, rows);
             if mirror_bytes > 0 {
@@ -397,10 +430,16 @@ impl FlashNextSession {
     }
 
     pub(super) fn row_buffers(&self, rows: usize) -> RowBuffers {
+        self.allocate_row_buffers(rows, false)
+    }
+
+    fn allocate_row_buffers(&self, rows: usize, fast: bool) -> RowBuffers {
         let c = &self.ckpt.config;
         let width = self.hc_dims.width();
         let ple_len = self.ple_state.bytes.length();
+        let scalar_rows = if fast { 0 } else { rows };
         RowBuffers {
+            rows,
             dflash_taps: self
                 .dflash_taps
                 .as_ref()
@@ -422,7 +461,7 @@ impl FlashNextSession {
                 zeros(&self.executor, rows * width),
             ],
             ple_bytes: [(); 2].map(|()| {
-                (0..rows)
+                (0..scalar_rows)
                     .map(|_| {
                         self.executor
                             .device()
@@ -477,7 +516,13 @@ impl FlashNextSession {
     ///
     /// Same errors as [`Self::prefill`].
     pub(crate) fn prefill_with_rows(&mut self, tokens: &[usize], rows: usize) -> Result<()> {
-        self.prefill_with_residuals(tokens, rows, None)
+        if crate::runtime_flags::qwen4_prefill_profile() {
+            PrefillTimings::run("ar", tokens.len(), |profile| {
+                self.prefill_with_residuals(tokens, rows, None, None, profile)
+            })
+        } else {
+            self.prefill_with_residuals(tokens, rows, None, None, &mut ())
+        }
     }
 
     /// Prefills all but the last prompt token and seeds the MTP history with
@@ -488,7 +533,8 @@ impl FlashNextSession {
     ///
     /// # Errors
     ///
-    /// Returns prefill or MTP errors, an empty prompt or nonempty session error.
+    /// Returns prefill or MTP errors, an empty prompt or unexpected live state.
+    /// A configured history resolves its own reset or restore after admission.
     /// A partial seed invalidates the session; a new generation must reset it.
     pub(crate) fn prefill_mtp(&mut self, prompt: &[usize]) -> Result<()> {
         self.prefill_mtp_with_rows(
@@ -503,6 +549,34 @@ impl FlashNextSession {
         &mut self,
         prompt: &[usize],
         rows: usize,
+        #[cfg(test)] observe_seed: Option<&mut SeedVisitor<'_>>,
+    ) -> Result<()> {
+        if crate::runtime_flags::qwen4_prefill_profile() {
+            PrefillTimings::run("mtp", prompt.len().saturating_sub(1), |profile| {
+                self.prefill_mtp_profiled(
+                    prompt,
+                    rows,
+                    profile,
+                    #[cfg(test)]
+                    observe_seed,
+                )
+            })
+        } else {
+            self.prefill_mtp_profiled(
+                prompt,
+                rows,
+                &mut (),
+                #[cfg(test)]
+                observe_seed,
+            )
+        }
+    }
+
+    fn prefill_mtp_profiled<P: PrefillProfile>(
+        &mut self,
+        prompt: &[usize],
+        rows: usize,
+        profile: &mut P,
         #[cfg(test)] mut observe_seed: Option<&mut SeedVisitor<'_>>,
     ) -> Result<()> {
         self.refuse_poisoned()?;
@@ -510,7 +584,9 @@ impl FlashNextSession {
         let (_, prefix) = prompt
             .split_last()
             .ok_or_else(|| InferError::Config("empty MTP prompt".to_string()))?;
-        if self.position != 0 || self.mtp_rows() != Some(0) {
+        if self.mtp_rows().is_none()
+            || (self.prefix.is_none() && (self.position != 0 || self.mtp_rows() != Some(0)))
+        {
             return Err(InferError::Config(
                 "MTP prefill requires an empty trunk and MTP history".to_string(),
             ));
@@ -519,20 +595,27 @@ impl FlashNextSession {
             return Err(InferError::Config("invalid MTP prompt".to_string()));
         }
         if prefix.is_empty() {
+            if self.prefix.is_some() {
+                self.reset()?;
+            }
             return Ok(());
         }
         let result = self.prefill_with_residuals(
             prefix,
             rows,
-            Some(&mut |session, base, count, output| {
+            Some(prompt),
+            Some(&mut |session, base, count, output, profile: &mut P| {
                 let tokens = &prompt[base + 1..base + count + 1];
-                session.mtp_seed_chunk(output.residuals, tokens, output.spare)?;
+                profile.span(Phase::Seed, |profile| {
+                    session.mtp_seed_chunk(output.residuals, tokens, output.spare, profile)
+                })?;
                 #[cfg(test)]
                 if let Some(observe) = observe_seed.as_deref_mut() {
                     observe(session, output.residuals, tokens)?;
                 }
                 Ok(())
             }),
+            profile,
         );
         if result.is_err() {
             // The trunk may have committed a whole chunk while only a prefix
@@ -564,12 +647,14 @@ impl FlashNextSession {
         let result = self.prefill_with_residuals(
             tokens,
             rows,
-            Some(&mut |session, _, rows, output| {
+            None,
+            Some(&mut |session, _, rows, output, _| {
                 let taps = output
                     .taps
                     .ok_or_else(|| InferError::Metal("DFlash prompt taps missing".into()))?;
                 visit(session, rows, taps)
             }),
+            &mut (),
         );
         // The target may have advanced farther than its capture consumer.
         if result.is_err() {
@@ -578,11 +663,13 @@ impl FlashNextSession {
         result
     }
 
-    fn prefill_with_residuals(
+    fn prefill_with_residuals<P: PrefillProfile>(
         &mut self,
         tokens: &[usize],
         rows: usize,
-        mut visit: Option<&mut ResidualVisitor<'_>>,
+        mtp_prompt: Option<&[usize]>,
+        mut visit: Option<&mut ResidualVisitor<'_, P>>,
+        profile: &mut P,
     ) -> Result<()> {
         let seed = visit.is_some();
         let embedding_bytes = (self.ckpt.config.hidden * std::mem::size_of::<f32>()) as u64;
@@ -598,15 +685,17 @@ impl FlashNextSession {
             }
         };
         if rows <= 1 {
+            profile.rows(1);
             if seed {
+                self.prefill_buffers = None;
                 crate::memory_guard::process_memory_guard()
                     .check_allocation(extra_bytes(1))
                     .map_err(InferError::MemoryGuard)?;
             }
             for (j, &token) in tokens.iter().enumerate() {
-                self.replay(token)?;
+                self.replay_profiled(token, profile)?;
                 if let Some(visit) = visit.as_deref_mut() {
-                    self.visit_replayed_residual(j, visit)?;
+                    self.visit_replayed_residual(j, visit, profile)?;
                 }
             }
             return Ok(());
@@ -615,63 +704,104 @@ impl FlashNextSession {
         // exact NA applies (chunks of 32 rows or more), within K2.
         let rows =
             self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len(), extra_bytes)?;
+        profile.rows(rows);
         #[cfg(test)]
         {
             self.guarded_chunk_rows = rows;
         }
+        // Guard the full cold shape first. A smaller guarded chunk can select
+        // different kernels, even when it divides a checkpoint exactly.
+        let reused = self.rewind_prefix(tokens, rows, mtp_prompt)?;
+        if reused == tokens.len() {
+            return Ok(());
+        }
+        if tokens.len() - reused == 1 {
+            self.replay_profiled(tokens[reused], profile)?;
+            if let Some(visit) = visit.as_deref_mut() {
+                self.visit_replayed_residual(reused, visit, profile)?;
+            }
+            return Ok(());
+        }
         let buffers = self.prefill_row_buffers(rows)?;
-        let chunks: Vec<&[usize]> = tokens.chunks(rows).collect();
+        let mut chunks = tokens[reused..].chunks(rows).enumerate().peekable();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
         // (slot i % 2); a single-token chunk (only the last) is a replay.
         let mut context = self.ple_state.context.clone();
-        if chunks.first().is_some_and(|chunk| chunk.len() > 1) {
-            self.stage_chunk(&buffers, 0, chunks[0], &mut context, None)?;
+        if let Some((_, first)) = chunks.peek() {
+            self.stage_chunk(&buffers, 0, first, &mut context, None)?;
         }
-        for (i, chunk) in chunks.iter().enumerate() {
+        while let Some((i, chunk)) = chunks.next() {
             if chunk.len() == 1 {
-                self.replay(chunk[0])?;
+                self.replay_profiled(chunk[0], profile)?;
                 if let Some(visit) = visit.as_deref_mut() {
-                    self.visit_replayed_residual(i * rows, visit)?;
+                    self.visit_replayed_residual(reused + i * rows, visit, profile)?;
                 }
                 continue;
             }
             let next = chunks
-                .get(i + 1)
-                .filter(|next| next.len() > 1)
-                .map(|next| (*next, (i + 1) % 2));
-            let cur = self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next)?;
+                .peek()
+                .filter(|(_, next)| next.len() > 1)
+                .map(|(_, next)| (*next, (i + 1) % 2));
+            let cur = self.prefill_chunk(&buffers, i % 2, chunk, &mut context, next, profile)?;
             if let Some(visit) = visit.as_deref_mut() {
-                visit(
-                    self,
-                    i * rows,
-                    chunk.len(),
-                    ChunkOutput {
-                        residuals: &buffers.h[cur],
-                        taps: buffers.dflash_taps.as_ref(),
-                        spare: Some((&buffers, &buffers.h[1 - cur])),
-                    },
-                )?;
+                profile.span(Phase::Residual, |profile| {
+                    visit(
+                        self,
+                        reused + i * rows,
+                        chunk.len(),
+                        ChunkOutput {
+                            residuals: &buffers.h[cur],
+                            taps: buffers.dflash_taps.as_ref(),
+                            spare: Some((&buffers, &buffers.h[1 - cur])),
+                        },
+                        profile,
+                    )
+                })?;
+            }
+            if self.prefix.is_some() && rows == DEFAULT_FAST_PREFILL_ROWS && chunk.len() == rows {
+                if let Err(error) = self.save_prefix(
+                    &tokens[..self.position],
+                    mtp_prompt.map(|_| &*buffers.h[cur]),
+                ) {
+                    // A failed save drops the detached history. The live rows
+                    // are still valid, so finish the prompt without checkpoints.
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        stderrln!("warning: Qwen4 prefix checkpoint failed, continuing without cache: {error}");
+                    });
+                }
             }
         }
+        // All submissions and visitors are synchronous. Discard the workspace
+        // on any error above, including staging or a failed completion.
+        self.prefill_buffers = Some(buffers);
         Ok(())
     }
 
-    fn visit_replayed_residual(&mut self, j: usize, visit: &mut ResidualVisitor<'_>) -> Result<()> {
-        // Each layer swaps twice (attention, MoE); PLE alone swaps once.
-        // replay leaves this pre-mixer residual intact, as does mtp_seed_chunk.
-        let cur = usize::from(self.ckpt.config.ple_layer < self.weights.layers.len());
-        let h = self.h[cur].clone();
-        let taps = self.dflash_taps.as_ref().map(|taps| taps.buffer.clone());
-        visit(
-            self,
-            j,
-            1,
-            ChunkOutput {
-                residuals: &h,
-                taps: taps.as_ref(),
-                spare: None,
-            },
-        )
+    fn visit_replayed_residual<P: PrefillProfile>(
+        &mut self,
+        j: usize,
+        visit: &mut ResidualVisitor<'_, P>,
+        profile: &mut P,
+    ) -> Result<()> {
+        profile.span(Phase::Residual, |profile| {
+            // Each layer swaps twice (attention, MoE); PLE alone swaps once.
+            // replay leaves this pre-mixer residual intact, as does mtp_seed_chunk.
+            let cur = usize::from(self.ckpt.config.ple_layer < self.weights.layers.len());
+            let h = self.h[cur].clone();
+            let taps = self.dflash_taps.as_ref().map(|taps| taps.buffer.clone());
+            visit(
+                self,
+                j,
+                1,
+                ChunkOutput {
+                    residuals: &h,
+                    taps: taps.as_ref(),
+                    spare: None,
+                },
+                profile,
+            )
+        })
     }
 
     /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE
@@ -727,6 +857,7 @@ impl FlashNextSession {
         tokens: &[usize],
         context: &mut NgramContext,
         next: Option<(&[usize], usize)>,
+        profile: &mut impl PrefillProfile,
     ) -> Result<usize> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -792,9 +923,7 @@ impl FlashNextSession {
         }
         encoders.end();
         #[cfg(feature = "devtools")]
-        if let Some(profiler) = profiler.as_ref() {
-            profiler.encode_resolve(command_buffer);
-        }
+        self.resolve_profile(profiler, command_buffer);
         let mut staged = Ok(());
         let committed = {
             let mut stage_next = || {
@@ -803,21 +932,10 @@ impl FlashNextSession {
                 }
                 true
             };
-            commit_and_wait_with(command_buffer, &mut stage_next)
+            profile.submit(command_buffer, Some(&mut stage_next))
         };
-        if let Err(error) = committed {
-            self.poisoned = true;
-            return Err(error);
-        }
-        #[cfg(feature = "devtools")]
-        {
-            if let Some(profiler) = profiler.as_mut() {
-                profiler.end_step()?;
-            }
-            self.profiler = profiler;
-        }
+        self.finish_submission(committed, base.0 + rows)?;
         self.ple_state.context = after_chunk;
-        self.position = base.0 + rows;
         staged?;
         encoded
     }
@@ -834,6 +952,7 @@ impl FlashNextSession {
     ) -> Result<()> {
         debug_assert!((1..=VERIFY_ROWS).contains(&rows));
         let buffers = &verify.batched;
+        #[cfg(test)]
         let width = self.hc_dims.width();
         let encoder = row_stage!(encoders, Hc, "input staging");
         self.encode_embeddings(encoder, &buffers.input[0], &buffers.h[0], rows)?;
@@ -851,51 +970,7 @@ impl FlashNextSession {
             }
         }
         post_dispatch_barrier(encoder);
-        let cur = self.encode_rows(encoders, buffers, rows, base, 0, Some(verify))?;
-        #[cfg(test)]
-        if let Some(r) = self.fail_verify_row.filter(|&r| r < rows) {
-            return Err(InferError::Metal(format!(
-                "verification: injected encoding failure at row {r}"
-            )));
-        }
-        #[cfg(test)]
-        let source = if self.verify_mutation == Some(super::VerifyMutation::WrongResidual) {
-            1 - cur
-        } else {
-            cur
-        };
-        #[cfg(not(test))]
-        let source = cur;
-        let encoder = row_stage!(encoders, Mixer, "residual captures");
-        for (r, residual) in verify.residual.iter().enumerate().take(rows) {
-            self.executor.encode_copy_with_offsets(
-                encoder,
-                &buffers.h[source],
-                (r * width * 4) as u64,
-                residual,
-                0,
-                width,
-            )?;
-        }
-        let encoder = row_stage!(encoders, Mixer, "norm");
-        {
-            #[cfg(feature = "devtools")]
-            let mut stages = encoders.stage_hook(Brick::Mixer);
-            encode_hc_mix_rows_contig(
-                &self.kernels,
-                &self.executor,
-                encoder,
-                &self.weights.mixer,
-                &buffers.hc,
-                self.hc_dims,
-                rows,
-                &buffers.h[cur],
-                &buffers.x,
-                false,
-                #[cfg(feature = "devtools")]
-                stages.as_mut().map(|hook| hook as &mut _),
-            )?;
-        }
+        self.encode_rows(encoders, buffers, rows, base, 0, Some(verify))?;
         let encoder = row_stage!(encoders, LmHead, "projection (may fuse partial argmax)");
         // The row-exact scope selects the u6 qmv rows path. Reduction uses
         // the solo argmax kernels, including their lowest-index tie-break.
@@ -921,6 +996,69 @@ impl FlashNextSession {
         Ok(())
     }
 
+    /// Capture every pre-mixer residual even when the last combine already
+    /// computed the mixer's down partials.
+    fn encode_verify_mixer(
+        &self,
+        encoders: &mut Encoders<'_>,
+        verify: &VerifyBuffers,
+        rows: usize,
+        cur: usize,
+        pending: Option<hc_boundary::Site<'_>>,
+    ) -> Result<()> {
+        let buffers = &verify.batched;
+        let width = self.hc_dims.width();
+        #[cfg(test)]
+        if let Some(r) = self.fail_verify_row.filter(|&r| r < rows) {
+            return Err(InferError::Metal(format!(
+                "verification: injected encoding failure at row {r}"
+            )));
+        }
+        #[cfg(test)]
+        let source = if self.verify_mutation == Some(super::VerifyMutation::WrongResidual) {
+            1 - cur
+        } else {
+            cur
+        };
+        #[cfg(not(test))]
+        let source = cur;
+        let encoder = row_stage!(encoders, Mixer, "residual captures");
+        for (r, residual) in verify.residual.iter().enumerate().take(rows) {
+            self.executor.encode_copy_with_offsets(
+                encoder,
+                &buffers.h[source],
+                (r * width * 4) as u64,
+                residual,
+                0,
+                width,
+            )?;
+        }
+        if let Some(site) = pending {
+            debug_assert!(std::ptr::eq(site.weights, &self.weights.mixer));
+            let encoder = row_stage!(encoders, Mixer, "silu/up/mix/inject");
+            site.mix(encoder, &buffers.hc, &buffers.x);
+        } else {
+            let encoder = row_stage!(encoders, Mixer, "norm");
+            #[cfg(feature = "devtools")]
+            let mut stages = encoders.stage_hook(Brick::Mixer);
+            encode_hc_mix_rows_contig(
+                &self.kernels,
+                &self.executor,
+                encoder,
+                &self.weights.mixer,
+                &buffers.hc,
+                self.hc_dims,
+                rows,
+                &buffers.h[cur],
+                &buffers.x,
+                false,
+                #[cfg(feature = "devtools")]
+                stages.as_mut().map(|hook| hook as &mut _),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Encodes the trunk layers of `rows` rows starting at `base`, returning
     /// the residual's ping-pong slot before the final mixer.
     fn encode_rows(
@@ -934,11 +1072,21 @@ impl FlashNextSession {
     ) -> Result<usize> {
         let c = &self.ckpt.config;
         let (hidden, top_k, ple_layer) = (c.hidden, c.top_k, c.ple_layer);
+        // Each layer finishes reading its scratch before the next writes it.
+        // The session keeps the storage through commit_and_wait_with, so only
+        // a completed chunk can give way to a different row count.
+        let prefill = is_row_prefill(rows, verify.is_some());
         let fast = fast_prefill_projections(rows, verify.is_some());
         let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
         let mut cur = 0_usize;
-        let mut norm_ready = false;
+        let mut hc = RowHc {
+            fast,
+            boundary: self.kernels.hc_boundary.as_ref().filter(|_| {
+                verify.is_some() && rows > 1 && crate::runtime_flags::qwen4_hc_boundary()
+            }),
+            ..RowHc::default()
+        };
         let (mut linear_index, mut full_index) = (0, 0);
         for index in 0..self.weights.layers.len() {
             if index == ple_layer {
@@ -1002,20 +1150,13 @@ impl FlashNextSession {
                         }
                     }
                 }
-                norm_ready = false;
+                debug_assert!(hc.pending.is_none());
+                hc.norm_ready = false;
                 cur = 1 - cur;
             }
             let layer = &self.weights.layers[index];
             // Attention hyper-connection of all rows, into `x`.
-            self.mix_hc_rows(
-                encoders,
-                buffers,
-                &layer.attn_hc,
-                rows,
-                cur,
-                fast,
-                norm_ready,
-            )?;
+            self.mix_hc_rows(encoders, buffers, &layer.attn_hc, rows, cur, &mut hc)?;
             #[cfg(all(test, feature = "devtools"))]
             if row_trace::begin_layer(index) {
                 row_trace::save(
@@ -1059,8 +1200,8 @@ impl FlashNextSession {
                     {
                         #[cfg(feature = "devtools")]
                         let mut stages = encoders.stage_hook(Brick::DeltaNet);
-                        // Only the input and output projections select matmuls here.
-                        // The conv, scan and gates dispatch their own kernels.
+                        // The FAST scope also gates the optional DeltaNet scan and prework.
+                        // Verification and replay keep their exact kernels.
                         with_fast_matmuls(fast, || {
                             self.executor
                                 .encode_linear_attn_resident_dense_buffers_rows(
@@ -1074,6 +1215,7 @@ impl FlashNextSession {
                                     captures.as_deref(),
                                     self.linear_spec,
                                     self.linear_dims,
+                                    prefill.then_some(&mut self.prefill_scratch),
                                     #[cfg(feature = "devtools")]
                                     stages.as_mut().map(|hook| hook as &mut _),
                                 )
@@ -1091,9 +1233,8 @@ impl FlashNextSession {
                     let indexer = w.indexer.as_ref().ok_or_else(|| {
                         InferError::Config(format!("layer {index}: QSA indexer missing"))
                     })?;
-                    // Projections and o_proj read their weights once for
-                    // all rows; the causal core stays per row, at its own
-                    // position, on the decode scratch (one copy in and out).
+                    // Keep the projections batched even when the causal core
+                    // needs to visit queries individually on decode scratch.
                     let [q_gate, k, v, qk, gated] = &buffers.qsa;
                     with_fast_matmuls(fast, || {
                         encode_qsa_projections(
@@ -1153,7 +1294,8 @@ impl FlashNextSession {
                         idx: self.indexer_dims,
                         is_verify: verify.is_some(),
                     };
-                    let batched = qsa_rows_enabled() && layer.supported(base, rows);
+                    let rows_enabled = qsa_rows_enabled();
+                    let batched = rows_enabled && layer.supported(base, rows);
                     if batched {
                         #[cfg(feature = "devtools")]
                         let encoder = encoders.at_stage(Brick::Qsa, "split/norm/rope")?;
@@ -1169,6 +1311,8 @@ impl FlashNextSession {
                             #[cfg(feature = "devtools")]
                             stages.as_mut().map(|hook| hook as &mut _),
                         )?;
+                    } else if prefill && crate::runtime_flags::qwen4_qsa_onepass_requested() {
+                        warn_unbatched_onepass(rows_enabled);
                     }
                     let kv = layer.kv;
                     for r in (0..rows).filter(|_| !batched) {
@@ -1203,6 +1347,7 @@ impl FlashNextSession {
                                 scratch: &self.indexer_scratch,
                                 gathered: &mut self.gathered,
                                 dims: self.indexer_dims,
+                                allow_indexed: verify.is_some(),
                                 #[cfg(test)]
                                 skip_index_topk: false,
                                 #[cfg(test)]
@@ -1243,28 +1388,23 @@ impl FlashNextSession {
                     )))
                 }
             }
-            norm_ready = self.combine_rows(
+            self.combine_rows(
                 encoders,
                 buffers,
                 rows,
                 cur,
-                fast,
-                Some(&self.weights.layers[index].mlp_hc.norm),
+                &mut hc,
+                Some(&self.weights.layers[index].mlp_hc),
             )?;
             cur = 1 - cur;
             // MLP hyper-connection of all rows, then the batched MoE.
             let layer = &self.weights.layers[index];
-            self.mix_hc_rows(
-                encoders,
-                buffers,
-                &layer.mlp_hc,
-                rows,
-                cur,
-                fast,
-                norm_ready,
-            )?;
+            self.mix_hc_rows(encoders, buffers, &layer.mlp_hc, rows, cur, &mut hc)?;
             let cooperative =
                 prefill_coop_enabled(fast) && self.executor.shared_rows_coop_ready(&layer.moe);
+            if prefill && !cooperative {
+                MetalExecutor::note_moe_seg_declined(rows, "cooperative prefill unavailable");
+            }
             #[cfg(feature = "devtools")]
             let encoder = {
                 // Match the backend's first stage so merged paths do not
@@ -1291,7 +1431,7 @@ impl FlashNextSession {
                 ],
             )?;
             if verify.is_none() && cooperative {
-                // Opt-in fast mode: grouped bf16 MoE, not exact (fails K2).
+                // Cooperative routing can change the prefill bits.
                 #[cfg(feature = "devtools")]
                 let mut stages = encoders.stage_hook(Brick::Moe);
                 self.executor.encode_moe_shared_rows_coop(
@@ -1306,12 +1446,17 @@ impl FlashNextSession {
                     top_k,
                     fast && crate::runtime_flags::moe_verify_tail_level() != 0,
                     fast,
+                    prefill.then_some(&mut self.prefill_scratch),
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
             } else {
                 #[cfg(feature = "devtools")]
                 let mut stages = encoders.stage_hook(Brick::Moe);
+                let flash_verify = verify.is_some();
+                #[cfg(test)]
+                let flash_verify = flash_verify
+                    && self.verify_mutation != Some(super::VerifyMutation::LegacySharedGrid);
                 self.executor.encode_moe_shared_buffers_verify_rows(
                     encoder,
                     &mut owned,
@@ -1322,6 +1467,8 @@ impl FlashNextSession {
                     hidden,
                     &layer.moe,
                     top_k,
+                    flash_verify,
+                    prefill.then_some(&mut self.prefill_scratch),
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
@@ -1330,13 +1477,12 @@ impl FlashNextSession {
             let encoder = encoders.at(Brick::Moe)?;
             post_dispatch_barrier(encoder);
             // PLE transforms the residual before the next attention HC.
-            let next_norm = self
-                .weights
-                .layers
-                .get(index + 1)
-                .filter(|_| index + 1 != ple_layer)
-                .map(|next| &*next.attn_hc.norm);
-            norm_ready = self.combine_rows(encoders, buffers, rows, cur, fast, next_norm)?;
+            let next = match self.weights.layers.get(index + 1) {
+                Some(_) if index + 1 == ple_layer => None,
+                Some(next) => Some(&next.attn_hc),
+                None => verify.map(|_| &self.weights.mixer),
+            };
+            self.combine_rows(encoders, buffers, rows, cur, &mut hc, next)?;
             cur = 1 - cur;
             #[cfg(all(test, feature = "devtools"))]
             if row_trace::active() {
@@ -1350,15 +1496,13 @@ impl FlashNextSession {
                 )?;
             }
         }
+        if let Some(verify) = verify {
+            self.encode_verify_mixer(encoders, verify, rows, cur, hc.pending)?;
+        }
         Ok(cur)
     }
 
-    /// The reference wrapper stays shared with verify; only FAST skips a norm
-    /// already produced by the previous combine and selects the local mix.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Explicit row HC inputs and execution mode"
-    )]
+    /// The initial mix and the one after PLE must start from the residual.
     fn mix_hc_rows(
         &self,
         encoders: &mut Encoders<'_>,
@@ -1366,17 +1510,35 @@ impl FlashNextSession {
         weights: &HcWeights,
         rows: usize,
         cur: usize,
-        fast: bool,
-        norm_ready: bool,
+        hc: &mut RowHc<'_>,
     ) -> Result<()> {
-        let encoder = if fast && norm_ready {
+        if let Some(boundary) = hc.boundary {
+            let site = if let Some(site) = hc.pending.take() {
+                debug_assert!(std::ptr::eq(site.weights, weights));
+                Some(site)
+            } else if let Some(site) =
+                hc_boundary::Site::new(boundary, &self.executor, self.hc_dims, weights, rows)
+            {
+                let encoder = row_stage!(encoders, Hc, "norm/down");
+                site.down(encoder, &buffers.hc, &buffers.h[cur], None);
+                Some(site)
+            } else {
+                None
+            };
+            if let Some(site) = site {
+                let encoder = row_stage!(encoders, Hc, "silu/up/mix/inject");
+                site.mix(encoder, &buffers.hc, &buffers.x);
+                return Ok(());
+            }
+        }
+        let encoder = if hc.norm_ready {
             row_stage!(encoders, Hc, "down/inject")
         } else {
             row_stage!(encoders, Hc, "norm")
         };
         #[cfg(feature = "devtools")]
         let mut stages = encoders.stage_hook(Brick::Hc);
-        if fast {
+        if hc.fast {
             encode_hc_mix_rows_contig_fast(
                 &self.kernels,
                 &self.executor,
@@ -1387,7 +1549,7 @@ impl FlashNextSession {
                 rows,
                 &buffers.h[cur],
                 &buffers.x,
-                norm_ready,
+                hc.norm_ready,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )
@@ -1409,20 +1571,32 @@ impl FlashNextSession {
         }
     }
 
-    /// Returns whether `hc.normed` now holds the next site's norm.
-    fn combine_rows(
+    /// Prepare the next site only when nothing changes the residual first.
+    fn combine_rows<'a>(
         &self,
         encoders: &mut Encoders<'_>,
         buffers: &RowBuffers,
         rows: usize,
         cur: usize,
-        fast: bool,
-        next_norm: Option<&BufferRef>,
-    ) -> Result<bool> {
+        hc: &mut RowHc<'a>,
+        next: Option<&'a HcWeights>,
+    ) -> Result<()> {
         // Keep the profile label stable: combine includes the fused norm,
         // while the following mix omits its standalone norm sample.
         let encoder = row_stage!(encoders, Hc, "combine");
-        if fast && hc_combine_norm_supported(self.hc_dims) {
+        debug_assert!(hc.pending.is_none());
+        hc.norm_ready = false;
+        if let Some(site) = hc.boundary.zip(next).and_then(|(kernels, weights)| {
+            hc_boundary::Site::new(kernels, &self.executor, self.hc_dims, weights, rows)
+        }) {
+            site.down(
+                encoder,
+                &buffers.hc,
+                &buffers.h[cur],
+                Some((&buffers.branch, &buffers.h[1 - cur])),
+            );
+            hc.pending = Some(site);
+        } else if hc.fast && hc_combine_norm_supported(self.hc_dims) {
             encode_hc_combine_norm_rows(
                 &self.kernels,
                 encoder,
@@ -1432,9 +1606,9 @@ impl FlashNextSession {
                 &buffers.h[cur],
                 &buffers.branch,
                 &buffers.h[1 - cur],
-                next_norm,
+                next.map(|weights| &*weights.norm),
             )?;
-            Ok(next_norm.is_some())
+            hc.norm_ready = next.is_some();
         } else {
             encode_hc_combine_rows_contig(
                 &self.kernels,
@@ -1446,15 +1620,21 @@ impl FlashNextSession {
                 &buffers.branch,
                 &buffers.h[1 - cur],
             );
-            Ok(false)
         }
+        Ok(())
     }
+}
+
+// The same encoder serves verification. Neither its rollback rows nor
+// single-token replay participate in the prefill scratch lifetime.
+pub(in crate::decode_resident::flash_next) fn is_row_prefill(rows: usize, verifying: bool) -> bool {
+    !verifying && rows >= 2
 }
 
 // NOTE: The same row encoder serves speculative verification. The flag alone
 // must never open approximate projections for that caller or a decode row.
 fn fast_prefill_projections(rows: usize, verifying: bool) -> bool {
-    !verifying && rows >= 2 && crate::runtime_flags::qwen4_prefill_fast()
+    is_row_prefill(rows, verifying) && crate::runtime_flags::qwen4_prefill_fast()
 }
 
 mod mtp;

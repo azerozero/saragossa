@@ -30,26 +30,39 @@ pub struct MetalSettings {
     pub lightbatch_moe2: bool,
 }
 
-/// Reads the runtime accessors, including their defaults and effective overrides.
-#[must_use]
-pub fn diagnostic_settings() -> DiagnosticSettings {
-    #[cfg(gpu_metal)]
-    let metal = Some(MetalSettings {
-        qmm_na: super::metal_flags::qmm_na_enabled(),
-        resident_full: super::decode_resident_full_enabled(),
-        resident_linear: super::decode_resident_full_linear_enabled(),
-        resident_prefill: super::prefill_resident_enabled(),
-        gpu_sampler: super::gpu_sampler_enabled(),
-        lightbatch_qmm2: super::lightbatch_qmm2_enabled(),
-        lightbatch_moe2: super::lightbatch_moe2_enabled(),
-    });
-    #[cfg(not(gpu_metal))]
-    let metal = None;
-    DiagnosticSettings {
-        metal,
-        prefix_cache: super::prefix_cache_enabled(),
-        prefix_cache_capacity: super::prefix_cache_capacity(),
+impl MetalSettings {
+    /// Read the Metal switches independently of prefix cache configuration.
+    pub fn current() -> Option<Self> {
+        #[cfg(gpu_metal)]
+        {
+            Some(Self {
+                qmm_na: super::metal_flags::qmm_na_enabled(),
+                resident_full: super::decode_resident_full_enabled(),
+                resident_linear: super::decode_resident_full_linear_enabled(),
+                resident_prefill: super::prefill_resident_enabled(),
+                gpu_sampler: super::gpu_sampler_enabled(),
+                lightbatch_qmm2: super::lightbatch_qmm2_enabled(),
+                lightbatch_moe2: super::lightbatch_moe2_enabled(),
+            })
+        }
+        #[cfg(not(gpu_metal))]
+        {
+            None
+        }
     }
+}
+
+/// Reads the runtime accessors, including their defaults and effective overrides.
+///
+/// # Errors
+/// Returns a configuration error for an invalid prefix cache limit.
+pub fn diagnostic_settings() -> crate::Result<DiagnosticSettings> {
+    super::validate_prefix_cache_limits()?;
+    Ok(DiagnosticSettings {
+        metal: MetalSettings::current(),
+        prefix_cache: super::prefix_cache_enabled(),
+        prefix_cache_capacity: super::prefix_cache_capacity()?,
+    })
 }
 
 #[cfg(test)]
@@ -57,12 +70,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn diagnostics_use_runtime_accessors_without_loading_a_backend() {
-        let settings = diagnostic_settings();
+    fn diagnostics_use_runtime_accessors_without_loading_a_backend() -> crate::Result<()> {
+        let settings = diagnostic_settings()?;
         assert_eq!(settings.prefix_cache, super::super::prefix_cache_enabled());
         assert_eq!(
             settings.prefix_cache_capacity,
-            super::super::prefix_cache_capacity()
+            super::super::prefix_cache_capacity()?
         );
         #[cfg(gpu_metal)]
         {
@@ -92,5 +105,6 @@ mod tests {
         }
         #[cfg(not(gpu_metal))]
         assert!(settings.metal.is_none());
+        Ok(())
     }
 }

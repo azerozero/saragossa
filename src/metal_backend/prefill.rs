@@ -5,6 +5,7 @@ use crate::runtime_flags::trace_prefill_enabled;
 use super::kernel_timing::{time_prefill_pass, PrefillKernelTiming};
 use super::*;
 
+mod admission;
 mod gemma_dense;
 mod gemma_parallel;
 mod global_attention;
@@ -355,11 +356,11 @@ impl PrefillSectionProfile {
             } else {
                 0.0
             };
-            eprintln!(
+            stderrln!(
                 "prefill_section label={label} count={count} encode_us={encode_us} wait_us={wait_us} total_us={section_total_us} pct={pct:.1}"
             );
         }
-        eprintln!("prefill_section_total total_us={total_us}");
+        stderrln!("prefill_section_total total_us={total_us}");
     }
 }
 
@@ -866,6 +867,7 @@ impl MetalExecutor {
                 hidden_dim,
                 &moe_shared,
                 top_k,
+                None,
             )?;
             encoder_guard.end();
             set_commit_label("fa_layer_nocoop");

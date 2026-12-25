@@ -1,9 +1,10 @@
-//! Grouped MoE prefill on NAX. The quantized SwiGLU path groups and pads
-//! slots on the GPU and reads packed weights directly (`SARAGOSSA_RUST_MOE_COOP`).
+//! Grouped MoE prefill on NAX. Quantized SwiGLU reads packed weights directly.
+//! Qwen4 FAST can use compact segments instead of padding each expert's rows.
 //! The bf16 ReLU² pair consumes compact tiles from the Olala GPU prefix scan.
 //! Each projection takes one dispatch and shares the same slot permutation.
 
 use super::*;
+use crate::runtime_flags::TiledPrecision;
 
 /// N columns (and K step) of a tile of the tiled grouped kernels.
 const COOP_TILED_BN: usize = 64;
@@ -97,10 +98,39 @@ fn check_coop_tiled_shape(bits: usize, max_m: usize, n: usize, k: usize) -> Resu
 }
 
 impl MetalExecutor {
+    #[cfg(test)]
+    pub(crate) fn grouped_relu2_cached_for_test(&self) -> [bool; 2] {
+        [
+            self.na_grouped_relu2.get().is_some(),
+            self.na_grouped_relu2_precise.get().is_some(),
+        ]
+    }
+
     /// Both halves must be available before the caller can switch from
-    /// slot-major f32 to expert-major bf16 hidden rows.
-    pub(crate) fn grouped_relu2_pipelines(&self) -> Option<&[ComputePipelineState; 2]> {
-        self.na_grouped_relu2.as_ref()
+    /// slot-major to expert-major hidden rows of the selected width.
+    pub(crate) fn grouped_relu2_pipelines(
+        &self,
+        precision: TiledPrecision,
+    ) -> Option<&[ComputePipelineState; 2]> {
+        let (cache, gather, scatter) = match precision {
+            TiledPrecision::Fast => (
+                &self.na_grouped_relu2,
+                "gemm_nax_grouped_bf16_relu2",
+                "gemm_nax_grouped_bf16_scatter",
+            ),
+            TiledPrecision::Precise => (
+                &self.na_grouped_relu2_precise,
+                "gemm_nax_grouped_bf16_relu2_precise",
+                "gemm_nax_grouped_bf16_scatter_precise",
+            ),
+        };
+        cache
+            .get_or_init(|| {
+                let compile =
+                    |name| pipelines::na_pipeline(&self.device, self.na_library.as_ref(), name);
+                Some([compile(gather)?, compile(scatter)?])
+            })
+            .as_ref()
     }
 
     /// Grouped GEMM + fused GATHER (gate/up): reads f32 `input[token]` via `perm`, no a_padded.
@@ -455,6 +485,7 @@ impl MetalExecutor {
         rows: usize,
         top_k: usize,
         fast_router: bool,
+        residual: Option<&BufferRef>,
         keys: &mut std::collections::HashSet<ScratchBufferKey>,
     ) {
         if !self.shared_rows_coop_ready(weights) {
@@ -464,18 +495,28 @@ impl MetalExecutor {
         let tile = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm);
         let experts = weights.stacked.gate.experts;
         let slots = rows.saturating_mul(top_k);
-        let tiles = slots.div_ceil(tile).saturating_add(experts);
-        let padded = tiles.saturating_mul(tile);
+        let segments = self.moe_segments(&weights.stacked, rows, top_k, fast_router, residual);
+        let (tiles, padded) = if let Some(seg) = segments {
+            (seg.descriptor_words(), slots)
+        } else {
+            let tiles = slots.div_ceil(tile).saturating_add(experts);
+            (tiles, tiles.saturating_mul(tile))
+        };
         let activations = padded.saturating_mul(weights.stacked.gate.out_dim);
         let mut insert = |label, len, element| {
             keys.insert(ScratchBufferKey::current(label, len, element));
         };
-        for label in [
-            "moe_coop_counts",
-            "moe_coop_padded_offset",
-            "moe_coop_cursor",
-        ] {
-            insert(label, experts, MetalBufferElement::U32);
+        insert("moe_coop_counts", experts, MetalBufferElement::U32);
+        insert("moe_coop_cursor", experts, MetalBufferElement::U32);
+        if segments.is_some() {
+            insert("moe_seg_inverse", slots, MetalBufferElement::U32);
+            insert(
+                super::matmul_encode::TILED_U8_LHS,
+                rows * weights.stacked.gate.in_dim,
+                MetalBufferElement::Bf16,
+            );
+        } else {
+            insert("moe_coop_padded_offset", experts, MetalBufferElement::U32);
         }
         insert("moe_coop_tile_expert", tiles, MetalBufferElement::U32);
         insert("moe_coop_perm", padded, MetalBufferElement::U32);
@@ -801,7 +842,7 @@ impl MetalExecutor {
     ///
     /// # Errors
     ///
-    /// Returns an error if shapes diverge, NA is unavailable, quant ≠ u8 gs64, or Metal fails.
+    /// Returns an error on incompatible shapes or quantization, missing NA or a Metal failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "hot MoE encoder: buffers, dimensions and weights stay aligned with the Metal bindings"
@@ -822,6 +863,7 @@ impl MetalExecutor {
         top_k: usize,
         use_verify_row_topk: bool,
         fast_router: bool,
+        pool: Option<&mut ScratchPool>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
@@ -832,29 +874,38 @@ impl MetalExecutor {
         let hidden = in_dim;
         trace_dispatch_path("moe_shared_rows_coop", rows, out_dim, in_dim);
         let total = checked_len(rows, top_k, "moe coop total")?;
-        let scratch = self.allocate_moe_shared_rows_scratch(
-            rows,
-            top_k,
-            experts,
-            inter,
-            out_dim,
-            shared_inter,
-        )?;
+        let scratch = self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool)?;
 
         let skip_gemm = crate::runtime_flags::moe_coop_skip_gemm();
         let tile_m = self.shared_rows_coop_tile_m(weights, rows, top_k, skip_gemm);
-        let tiled = tile_m == MOE_COOP_TILED_BM;
+        let segments = self.moe_segments(&weights.stacked, rows, top_k, fast_router, residual);
+        if segments.is_none() {
+            Self::note_moe_seg_declined(rows, "using grouped MoE");
+        }
+        let tiled = segments.is_none() && tile_m == MOE_COOP_TILED_BM;
         #[cfg(test)]
         if tiled {
             MOE_COOP_TILED_TRACE.with(|trace| trace.set(trace.get() + 1));
         }
-        // Worst case without readback: at most one partial tile per expert.
-        let max_tiles = total.div_ceil(tile_m) + experts;
-        let max_m = checked_len(max_tiles, tile_m, "moe coop max_m")?;
+        // The compact route only pads its descriptor capacity. The original
+        // route reserves a full partial activation tile per expert.
+        let (max_tiles, max_m, offsets) = if let Some(seg) = segments {
+            (
+                seg.descriptor_words(),
+                total,
+                self.private_u32_buffer(total, "moe_seg_inverse")?,
+            )
+        } else {
+            let tiles = total.div_ceil(tile_m) + experts;
+            (
+                tiles,
+                checked_len(tiles, tile_m, "moe coop max_m")?,
+                self.private_u32_buffer(experts, "moe_coop_padded_offset")?,
+            )
+        };
         const SENTINEL: u32 = 0xFFFF_FFFF;
         // GPU grouping buffers.
         let counts = self.private_u32_buffer(experts, "moe_coop_counts")?;
-        let padded_offset = self.private_u32_buffer(experts, "moe_coop_padded_offset")?;
         let cursor = self.private_u32_buffer(experts, "moe_coop_cursor")?;
         let tile_expert = self.private_u32_buffer(max_tiles, "moe_coop_tile_expert")?;
         let perm = self.private_u32_buffer(max_m, "moe_coop_perm")?;
@@ -864,8 +915,7 @@ impl MetalExecutor {
         // Router and row-major top-k.
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
-        // The grouped routed kernels read f32 directly and do not overwrite
-        // TILED_U8_LHS. Keep the router conversion alive for shared gate/up.
+        // Keep the router's bf16 token mirror live through both gate/up sites.
         let mut prepared = super::matmul_linear::LinearNaxInput::new(input_buffer, rows, in_dim);
         let router_out = self.encode_linear_prepared_or_fallback(
             encoder,
@@ -896,31 +946,52 @@ impl MetalExecutor {
         )?;
         #[cfg(all(test, feature = "devtools"))]
         row_trace::before_grouping(self, encoder, &scratch, total, experts)?;
-        // Grouping GPU : zero/sentinel → histogram → scan offsets → build perm.
+        // Only the padded kernels need sentinels. Compact descriptors carry live row counts.
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "grouping/offsets")?;
         self.encode_moe_g_fill(encoder, &counts, experts, 0)?;
-        self.encode_moe_g_fill(encoder, &tile_expert, max_tiles, SENTINEL)?;
-        self.encode_moe_g_fill(encoder, &perm, max_m, SENTINEL)?;
+        if segments.is_none() {
+            self.encode_moe_g_fill(encoder, &tile_expert, max_tiles, SENTINEL)?;
+            self.encode_moe_g_fill(encoder, &perm, max_m, SENTINEL)?;
+        }
         self.encode_moe_g_histogram(encoder, &scratch.indices, &counts, total)?;
-        self.encode_moe_g_offsets(
-            encoder,
-            &counts,
-            &padded_offset,
-            &tile_expert,
-            &cursor,
-            experts,
-            tile_m,
-        )?;
-        self.encode_moe_g_perm(encoder, &scratch.indices, &cursor, &perm, total)?;
-        // gate/up: GEMM + fused GATHER (reads input via perm). Padded swiglu.
-        // down: GEMM + fused SCATTER (writes scratch.down[slot] via perm).
+        if let Some(seg) = segments {
+            seg.group(
+                encoder,
+                &scratch.indices,
+                &counts,
+                &cursor,
+                &tile_expert,
+                &perm,
+                &offsets,
+            )?;
+        } else {
+            self.encode_moe_g_offsets(
+                encoder,
+                &counts,
+                &offsets,
+                &tile_expert,
+                &cursor,
+                experts,
+                tile_m,
+            )?;
+            self.encode_moe_g_perm(encoder, &scratch.indices, &cursor, &perm, total)?;
+        }
         // DIAGNOSTIC perf: SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM skips the 3 grouped GEMMs
         // (WRONG output) → the delta vs the full version = the cost of the routed GEMM.
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "gate/up")?;
         let fused_swiglu = !skip_gemm && moe_coop_fused_swiglu_enabled();
-        if fused_swiglu {
+        if let Some(seg) = segments {
+            seg.gate_up(
+                encoder,
+                &weights.stacked,
+                prepared.bf16_input(self, encoder)?,
+                &tile_expert,
+                &perm,
+                &hidden2_bf16,
+            );
+        } else if fused_swiglu {
             self.encode_coop_qb_grouped_gate_up_swiglu(
                 encoder,
                 input_buffer,
@@ -973,18 +1044,28 @@ impl MetalExecutor {
         if !skip_gemm {
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "down")?;
-            self.encode_coop_qb_grouped_scatter(
-                encoder,
-                &hidden2_bf16,
-                &weights.stacked.down,
-                &scratch.down,
-                &tile_expert,
-                &perm,
-                max_m,
-                hidden,
-                inter,
-                tiled,
-            )?;
+            if let Some(seg) = segments {
+                seg.down(
+                    encoder,
+                    &weights.stacked.down,
+                    &hidden2_bf16,
+                    &tile_expert,
+                    &scratch.down,
+                );
+            } else {
+                self.encode_coop_qb_grouped_scatter(
+                    encoder,
+                    &hidden2_bf16,
+                    &weights.stacked.down,
+                    &scratch.down,
+                    &tile_expert,
+                    &perm,
+                    max_m,
+                    hidden,
+                    inter,
+                    tiled,
+                )?;
+            }
         }
         // Shared expert. DIAGNOSTIC: SKIP_SHARED skips
         // the 3 shared projections (per-token, qmv) → the delta = their cost.
@@ -1006,6 +1087,11 @@ impl MetalExecutor {
             )));
         }
         if !skip_shared {
+            #[cfg(all(test, feature = "devtools"))]
+            let before = (
+                self.linear_by_quant_shape_dispatches(),
+                self.linear_by_quant_shape_lhs_conversions(),
+            );
             let fast_shared = |weight: &MetalLinearWeightBuffers| {
                 fast_router
                     && crate::runtime_flags::qwen4_shared_tiled()
@@ -1061,6 +1147,19 @@ impl MetalExecutor {
             if sd != out_dim {
                 return Err(InferError::Dimension(format!("shared down coop sort {sd}")));
             }
+            #[cfg(all(test, feature = "devtools"))]
+            if stages.is_some() && fast_router && rows >= 1024 {
+                // NOTE: Validate the shared selector without inserting any
+                // dispatch or timestamp between the routed and shared work.
+                static REPORTED: std::sync::Once = std::sync::Once::new();
+                REPORTED.call_once(|| {
+                    eprintln!(
+                        "moe_shared rows={rows} fast_projections={} lhs_conversions={}",
+                        self.linear_by_quant_shape_dispatches() - before.0,
+                        self.linear_by_quant_shape_lhs_conversions() - before.1,
+                    );
+                });
+            }
         }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
@@ -1072,30 +1171,42 @@ impl MetalExecutor {
             encoder,
             &[("perm", &perm, max_m), ("tiles", &tile_expert, max_tiles)],
         )?;
-        match residual {
-            Some(r) => self.encode_weighted_sum_add_grouped_topk(
+        let shared_fused = if let Some(seg) = segments {
+            seg.combine(
                 encoder,
-                owned_buffers,
                 &scratch.down,
-                &scratch.scores,
-                r,
-                output_buffer,
-                rows,
-                top_k,
-                out_dim,
-            )?,
-            None => self.encode_weighted_sum_grouped_topk(
-                encoder,
-                owned_buffers,
-                &scratch.down,
+                &offsets,
                 &scratch.scores,
                 output_buffer,
-                rows,
-                top_k,
-                out_dim,
-            )?,
-        }
-        if !skip_shared {
+                (!skip_shared).then_some((&scratch.shared_down, &scratch.shared_gate)),
+            )
+        } else {
+            match residual {
+                Some(r) => self.encode_weighted_sum_add_grouped_topk(
+                    encoder,
+                    owned_buffers,
+                    &scratch.down,
+                    &scratch.scores,
+                    r,
+                    output_buffer,
+                    rows,
+                    top_k,
+                    out_dim,
+                )?,
+                None => self.encode_weighted_sum_grouped_topk(
+                    encoder,
+                    owned_buffers,
+                    &scratch.down,
+                    &scratch.scores,
+                    output_buffer,
+                    rows,
+                    top_k,
+                    out_dim,
+                )?,
+            }
+            false
+        };
+        if !skip_shared && !shared_fused {
             self.encode_add_sigmoid_scaled_rows(
                 encoder,
                 &scratch.shared_down,
@@ -1113,7 +1224,7 @@ impl MetalExecutor {
     ///
     /// # Errors
     ///
-    /// Returns an error if shapes diverge, NA is unavailable, quant ≠ u8 gs64, or Metal fails.
+    /// Returns an error on incompatible shapes or quantization, missing NA or a Metal failure.
     #[allow(
         clippy::too_many_arguments,
         reason = "hot MoE wrapper: grouping buffers and dimensions would add an intermediate object to the prefill"
@@ -1144,6 +1255,7 @@ impl MetalExecutor {
             top_k,
             false,
             false,
+            None,
             #[cfg(feature = "devtools")]
             None,
         )?;

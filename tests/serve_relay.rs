@@ -83,6 +83,8 @@ fn spawn_serve(
     }
     owned.extend(stray);
     command
+        // The upgrade wrapper can wait for the test on inherited stdin.
+        .stdin(Stdio::piped())
         .args(["serve", "--port", &port.to_string(), "--api-key", "k"])
         .args(["--model", "t=/nonexistent", "--backend", "cpu"])
         .args(["--set", "serve.drain_timeout_secs=60"])
@@ -261,6 +263,33 @@ fn health_clients(
 struct Server(Child);
 
 impl Server {
+    fn wait_stopped(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "parent did not stop");
+            assert!(self.0.try_wait().expect("parent status").is_none());
+            // SAFETY: siginfo_t is a plain C record. Zero it for WNOHANG and
+            // pass it only for this call. WSTOPPED leaves exit status to Child.
+            let (result, code) = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let result = libc::waitid(
+                    libc::P_PID,
+                    self.0.id() as libc::id_t,
+                    &mut info,
+                    libc::WSTOPPED | libc::WNOHANG,
+                );
+                (result, info.si_code)
+            };
+            if result == -1 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+            } else if code == libc::CLD_STOPPED {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn wait_exit(&mut self) -> ExitStatus {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -464,13 +493,14 @@ fn sighup_keeps_a_ready_child_before_the_parent_finishes_handover() {
     let target = dir.path().join("upgrade.server");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_saragossa"), target)
         .expect("link server binary");
-    // Freeze the parent before the successor writes its byte. Only the
-    // successor can answer /health while the parent is stopped.
+    // Sending SIGSTOP does not mean every parent thread has stopped. Gate
+    // exec so the parent cannot consume the ready byte or take the probe.
     std::fs::write(
         &binary,
         r#"#!/bin/sh
 kill -STOP "$PPID" || exit 1
 echo "starting child pid $$" >&2
+read -r go || exit 1
 exec "$0.server" "$@"
 "#,
     )
@@ -487,13 +517,28 @@ exec "$0.server" "$@"
     assert!(health(port));
     signal("-USR2", old.0.id());
     let _child = RelayChild::from_line(&wait_line(&rx, "starting child pid")).expect("child pid");
+    old.wait_stopped();
+    old.0
+        .stdin
+        .take()
+        .expect("upgrade pipe")
+        .write_all(b"go\n")
+        .expect("release successor");
+    // The listener is already bound. Only the successor can take this queued
+    // request, and it writes its ready byte before accepting.
     assert!(health(port), "successor did not start accepting");
     // Both the hangup and the ready byte await the parent when it resumes.
     signal("-HUP", old.0.id());
     signal("-CONT", old.0.id());
     wait_line(&rx, "accept stopped");
     assert!(old.0.try_wait().expect("parent status").is_none());
-    drop(idle);
+    idle.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    assert_eq!(
+        get_status(idle, "/health"),
+        Some(200),
+        "parent lost its request"
+    );
     assert!(old.wait_exit().success());
     assert!(health(port), "hangup killed the ready successor");
 }
@@ -677,10 +722,45 @@ fn undeclared_inherited_socket_is_closed() {
 }
 
 #[test]
+fn sigusr2_with_ssd_keeps_parent_serving() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let cache = dir.path().join("cache");
+    for shared in [false, true] {
+        let mut args = vec![
+            "--prefix-cache-ssd-dir",
+            cache.to_str().expect("cache path"),
+        ];
+        if shared {
+            args.extend([
+                "--prefix-cache-ssd-share",
+                "team",
+                "--set",
+                "serve.relay_mode=sequential",
+            ]);
+        }
+        let (mut server, port, rx) = serve(&args);
+        signal("-USR2", server.0.id());
+        assert_eq!(
+            wait_line(&rx, "upgrade refused"),
+            "saragossa serve SIGUSR2 upgrade refused: SSD cache locked (cache.lock), service kept, restart required"
+        );
+        assert!(server.0.try_wait().expect("try_wait").is_none());
+        assert!(health(port));
+        let lock = std::fs::File::open(cache.join("cache.lock")).expect("cache lock");
+        assert_eq!(
+            fs2::FileExt::try_lock_exclusive(&lock).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(server);
+        fs2::FileExt::try_lock_exclusive(&lock).expect("lock released on exit");
+    }
+}
+
+#[test]
 fn failed_child_keeps_parent_serving() {
     let (mut server, port, rx) = serve(&["--upgrade-binary", "/usr/bin/false"]);
     signal("-USR2", server.0.id());
-    wait_line(&rx, "service kept");
+    wait_line(&rx, "relay failed, service kept");
     let still_running = server.0.try_wait().expect("try_wait").is_none();
     let alive = health(port);
     assert!(still_running && alive);

@@ -1,6 +1,7 @@
 //! Zero-downtime relay: SIGUSR2 replaces the served binary without closing the listener.
 //!
-//! On SIGUSR2, the process relaunches the binary at the same path (or
+//! An active SSD prefix cache prevents relay because its exclusive lock lasts
+//! until exit. Otherwise SIGUSR2 relaunches the binary at the same path (or
 //! `--upgrade-binary PATH`) with the same arguments. The child inherits the
 //! listening socket (`SARAGOSSA_LISTEN_FDS`; only the passed fds lose
 //! FD_CLOEXEC, together with one end of a socket pair
@@ -553,20 +554,40 @@ pub(super) fn watch(listener: RawFd) {
             serve_log!("saragossa serve relay refused: not configured");
             continue;
         };
-        let sequential = config.sequential.unwrap_or_else(over_budget);
-        if sequential {
-            serve_log!(
-                "saragossa serve sequential relay: the child will wait for this process to exit"
-            );
-        }
-        match hand_over(&config.binary, listener, sequential) {
+        match try_relay(config, listener) {
             Ok(Some(pid)) => exit_after_drain(&format!("relay: child pid {pid} ready")),
             Ok(None) => return,
             Err(error) => {
-                serve_log!("saragossa serve relay failed, service kept: {error}");
+                let _ = writeln!(io::stderr(), "saragossa serve {error}");
             }
         }
     });
+}
+
+#[derive(Debug, thiserror::Error)]
+enum RelayError {
+    #[error(
+        "SIGUSR2 upgrade refused: SSD cache locked (cache.lock), service kept, restart required"
+    )]
+    SsdCacheLocked,
+    #[error("relay failed, service kept: {0}")]
+    Handover(#[from] ServeError),
+}
+
+fn try_relay(config: &Config, listener: RawFd) -> Result<Option<u32>, RelayError> {
+    // NOTE: even a sequential child opens the store before announcing readiness.
+    // The parent cannot release its lock until after that announcement.
+    if saragossa::decoder::persistent_prefix_enabled() {
+        return Err(RelayError::SsdCacheLocked);
+    }
+    let sequential = config.sequential.unwrap_or_else(over_budget);
+    if sequential {
+        let _ = writeln!(
+            io::stderr(),
+            "saragossa serve sequential relay: the child will wait for this process to exit"
+        );
+    }
+    Ok(hand_over(&config.binary, listener, sequential)?)
 }
 
 /// True if the `serve` memory guard refuses a second process of the same

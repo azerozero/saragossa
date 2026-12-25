@@ -1,0 +1,404 @@
+//! Compare the FAST kernels to the actual no-capture row path.
+
+use super::*;
+
+fn spec() -> LinearAttentionStepSpec {
+    LinearAttentionStepSpec {
+        num_key_heads: 2,
+        num_value_heads: 4,
+        key_head_dim: 128,
+        value_head_dim: 128,
+        conv_kernel_dim: 4,
+        rms_eps: 1e-6,
+        l2_qk_sigmoid_gate: true,
+    }
+}
+
+fn production_spec() -> LinearAttentionStepSpec {
+    LinearAttentionStepSpec {
+        num_key_heads: 16,
+        num_value_heads: 32,
+        ..spec()
+    }
+}
+
+#[test]
+fn dn_prefill_scope_cpu() {
+    use crate::metal_backend::dn_prefill::select;
+    let eligible = |s, rows, captures, bf16| {
+        crate::runtime_flags::with_qwen4_prefill_fast(true, || {
+            select([true; 2], s, rows, captures, bf16, true, true)[0]
+        })
+    };
+    let s = spec();
+    assert!(!eligible(s, 12, false, false));
+    with_fast_matmuls(true, || {
+        assert!(eligible(s, 12, false, false));
+        assert!(!eligible(s, 1, false, false));
+        assert!(!eligible(s, 12, true, false));
+        assert!(!eligible(s, 12, false, true));
+        assert!(!eligible(
+            LinearAttentionStepSpec {
+                l2_qk_sigmoid_gate: false,
+                ..s
+            },
+            12,
+            false,
+            false
+        ));
+        assert!(!eligible(
+            LinearAttentionStepSpec {
+                num_key_heads: 3,
+                ..s
+            },
+            12,
+            false,
+            false
+        ));
+        with_row_exact_matmuls(|| assert!(!eligible(s, 12, false, false)));
+        let _greedy = install_verify_greedy_scope(true);
+        with_verify_strict_override(true, || assert!(!eligible(s, 12, false, false)));
+    });
+}
+
+#[test]
+fn dn_prefill_selection_cpu() {
+    use crate::metal_backend::dn_prefill::select;
+    with_fast_matmuls(true, || {
+        let run =
+            |flags, rows, seq, aligned| select(flags, spec(), rows, false, false, seq, aligned);
+        crate::runtime_flags::with_qwen4_prefill_fast(false, || {
+            assert_eq!(run([true; 2], 3, true, true), [false; 2]);
+        });
+        crate::runtime_flags::with_qwen4_prefill_fast(true, || {
+            assert_eq!(run([false; 2], 3, true, true), [false; 2]);
+            assert_eq!(run([true; 2], 1, true, true), [false; 2]);
+            assert_eq!(run([true; 2], 2, true, false), [true, false]);
+            assert_eq!(run([true; 2], 3, true, true), [true; 2]);
+            assert_eq!(run([true; 2], 3, false, true), [false, true]);
+            assert_eq!(run([true; 2], 3, true, false), [true, false]);
+        });
+    });
+}
+
+fn samples(len: usize, mut seed: u32, scale: f32, bias: f32) -> Vec<f32> {
+    (0..len)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32 as f32 / 2147483648.0) * scale + bias
+        })
+        .collect()
+}
+
+fn compare(label: &str, reference: &[f32], actual: &[f32], tolerance: f64) {
+    assert_eq!(reference.len(), actual.len());
+    let (mut bits, mut peak, mut sq, mut norm) = (0, 0.0_f64, 0.0, 0.0);
+    for (&a, &b) in reference.iter().zip(actual) {
+        assert!(a.is_finite() && b.is_finite(), "{label} non-finite {a} {b}");
+        bits += usize::from(a.to_bits() != b.to_bits());
+        let delta = f64::from(a) - f64::from(b);
+        peak = peak.max(delta.abs());
+        sq += delta * delta;
+        norm += f64::from(a).powi(2);
+    }
+    let rel = (sq / norm.max(f64::MIN_POSITIVE)).sqrt();
+    eprintln!(
+        "{label} changed={bits}/{} max_abs={peak:.4e} rel_l2={rel:.4e}",
+        reference.len()
+    );
+    if tolerance == 0.0 {
+        assert_eq!(bits, 0, "{label}");
+    }
+    assert!(peak <= tolerance && rel <= tolerance, "{label}");
+}
+
+const TAIL: usize = 16;
+
+fn output_buffer(ex: &MetalExecutor, len: usize) -> Result<Buffer> {
+    // NOTE: Equal-sized outputs need distinct storage even when the labels match.
+    ex.buffer_from_slice(&vec![f32::NAN; len + TAIL], "dn_output")
+}
+
+#[track_caller]
+fn read_output(buffer: &BufferRef, len: usize) -> Result<Vec<f32>> {
+    let mut out = read_f32_buffer(buffer, len + TAIL)?;
+    assert!(
+        out[len..].iter().all(|v| v.is_nan()),
+        "overrun after {len} floats"
+    );
+    out.truncate(len);
+    Ok(out)
+}
+
+fn scan(
+    ex: &MetalExecutor,
+    inputs: [&BufferRef; 5],
+    seed: &[f32],
+    rows: usize,
+    s: LinearAttentionStepSpec,
+    pipelined: bool,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let state = output_buffer(ex, seed.len())?;
+    write_f32_buffer(&state, seed)?;
+    let len = rows * s.num_value_heads * 128;
+    let y = output_buffer(ex, len)?;
+    let cb = ex.queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    if pipelined {
+        assert!(ex.try_encode_dn_pipelined(guard.encoder(), inputs, &state, &y, rows, s)?);
+    } else {
+        let [v, q, k, b, d] = inputs;
+        ex.encode_linear_attn_gated_delta_seq_captures_dk128(
+            guard.encoder(),
+            v,
+            q,
+            k,
+            b,
+            d,
+            &state,
+            &y,
+            rows,
+            &[],
+            false,
+            s,
+        )?;
+    }
+    guard.end();
+    commit_and_wait(cb)?;
+    Ok((read_output(&y, len)?, read_output(&state, seed.len())?))
+}
+
+#[test]
+#[ignore = "synthetic Metal DeltaNet scan, no weights"]
+fn dn_pipelined_matches_current_scan() -> Result<()> {
+    let ex = MetalExecutor::new()?;
+    // Exercise every remainder, multiple complete tiles and production GQA.
+    for rows in (2..=25).chain([127, 2048]) {
+        let s = match rows {
+            25 => production_spec(),
+            13 => LinearAttentionStepSpec {
+                num_key_heads: 4,
+                ..spec()
+            },
+            _ => spec(),
+        };
+        let kd = s.num_key_heads * 128;
+        let vd = s.num_value_heads * 128;
+        let mut v = samples(rows * (2 * kd + vd), 7, 0.8, 0.0);
+        let mut q = samples(rows * kd, 11, 0.013, 0.0);
+        let mut k = samples(rows * kd, 13, 0.15, 0.0);
+        let mut b = samples(rows * s.num_value_heads, 17, 0.4, 0.5);
+        let mut d = samples(rows * s.num_value_heads, 19, 0.01, 0.99);
+        let mut seed = samples(vd * 128, 23, 0.1, 0.0);
+        if rows == 12 {
+            k[..128].fill(0.0);
+            k[0] = 1.0 - f32::EPSILON;
+            q[..128].fill(0.0);
+            q[0] = 1.0;
+            seed[0] = -1.0;
+            v[2 * kd] = 2.0 * f32::EPSILON;
+            b[0] = 1.0;
+            d[0] = 1.0;
+        }
+        let buffers = [
+            ex.upload_f32_buffer(&v, "dn_v")?,
+            ex.upload_f32_buffer(&q, "dn_q")?,
+            ex.upload_f32_buffer(&k, "dn_k")?,
+            ex.upload_f32_buffer(&b, "dn_beta")?,
+            ex.upload_f32_buffer(&d, "dn_decay")?,
+        ];
+        let inputs = buffers.each_ref().map(|b| b.as_ref());
+        let (y, state) = scan(&ex, inputs, &seed, rows, s, false)?;
+        let (actual, next) = scan(&ex, inputs, &seed, rows, s, true)?;
+        compare(&format!("scan rows={rows} y"), &y, &actual, 1e-5);
+        compare(&format!("scan rows={rows} state"), &state, &next, 1e-5);
+        if rows == 12 {
+            assert_eq!(y[0], 0.0);
+            assert_eq!(actual[0], -f32::EPSILON * f32::EPSILON);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dn_vector_prework_layout_cpu() {
+    use crate::metal_backend::dn_prefill::vector_prework;
+    let mut layout = LinearAttnBatchLayout::contiguous(spec());
+    for rows in 0..3 {
+        assert!(!vector_prework(rows, layout, 0, 512));
+    }
+    assert!(vector_prework(3, layout, 0, 512));
+    assert!(!vector_prework(12, layout, 4, 512));
+    assert!(!vector_prework(12, layout, 0, 513));
+    layout.gate_stride += 1;
+    assert!(!vector_prework(12, layout, 0, 512));
+    layout.gate_stride -= 1;
+    layout.qkv_stride += 1;
+    assert!(!vector_prework(12, layout, 0, 512));
+}
+
+#[test]
+#[ignore = "synthetic Metal DeltaNet convolution, state and norm-gate, no weights"]
+fn dn_prework_matches_current_rows() -> Result<()> {
+    let ex = MetalExecutor::new()?;
+    let cases = [
+        (3, false),
+        (4, true),
+        (11, false),
+        (12, true),
+        (25, true),
+        (257, false),
+    ];
+    check_prework(&ex, spec(), &cases)?;
+    check_prework(&ex, production_spec(), &[(25, true)])
+}
+
+fn check_prework(
+    ex: &MetalExecutor,
+    s: LinearAttentionStepSpec,
+    cases: &[(usize, bool)],
+) -> Result<()> {
+    let kd = s.num_key_heads * 128;
+    let vd = s.num_value_heads * 128;
+    let cd = 2 * kd + vd;
+    let vh = s.num_value_heads;
+    let upload = |len, seed, scale, bias| {
+        ex.buffer_from_slice(&samples(len, seed, scale, bias), "dn_prework_test")
+    };
+    let w = upload(4 * cd, 7, 0.6, 0.0)?;
+    let norm = upload(128, 11, 0.3, 1.0)?;
+    let log = upload(vh, 13, 0.5, -2.0)?;
+    let bias = upload(vh, 17, 0.5, -1.0)?;
+    let initial = samples(vd * 128, 19, 0.2, 0.0);
+    for &(rows, packed) in cases {
+        let layout = LinearAttnBatchLayout {
+            qkv_stride: if packed { cd + vd } else { cd },
+            beta_offset: 0,
+            gate_offset: if packed { vh as u64 * 4 } else { 0 },
+            gate_stride: if packed { vh * 2 } else { vh },
+        };
+        let qkv = upload(rows * layout.qkv_stride, 23, 1.0, 0.0)?;
+        let z = if packed {
+            qkv.clone()
+        } else {
+            upload(rows * vd, 29, 4.0, 0.0)?
+        };
+        let z_offset = if packed { cd as u64 * 4 } else { 0 };
+        let z_stride = if packed { cd + vd } else { vd };
+        let b = upload(rows * layout.gate_stride, 31, 2.0, 0.0)?;
+        let a = if packed {
+            b.clone()
+        } else {
+            upload(rows * vh, 37, 2.0, 0.0)?
+        };
+        let run = |prework, pipelined| -> Result<_> {
+            let blank = |n| output_buffer(ex, n);
+            let history = blank(3 * cd)?;
+            write_f32_buffer(&history, &samples(3 * cd, 41, 1.0, 0.0))?;
+            let v = blank(rows * cd)?;
+            let q = blank(rows * kd)?;
+            let k = blank(rows * kd)?;
+            let beta = blank(rows * vh)?;
+            let decay = blank(rows * vh)?;
+            let prepared: [&BufferRef; 5] = [&v, &q, &k, &beta, &decay];
+            let cb = ex.queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            if prework {
+                ex.encode_dn_prework(
+                    guard.encoder(),
+                    [&qkv, &b, &a, &w, &history, &log, &bias],
+                    prepared,
+                    rows,
+                    s,
+                    layout,
+                )?;
+            } else {
+                ex.encode_linear_attn_conv_norm_gates_k4_dk128_batch(
+                    guard.encoder(),
+                    &qkv,
+                    &b,
+                    &a,
+                    &w,
+                    &history,
+                    &log,
+                    &bias,
+                    &v,
+                    &q,
+                    &k,
+                    &beta,
+                    &decay,
+                    rows,
+                    s,
+                    layout,
+                    true,
+                    None,
+                )?;
+            }
+            guard.end();
+            commit_and_wait(cb)?;
+            let (y, state) = scan(ex, prepared, &initial, rows, s, pipelined)?;
+            let y_buf = ex.buffer_from_slice(&y, "dn_norm_input")?;
+            let out = blank(rows * vd)?;
+            let cb = ex.queue.new_command_buffer();
+            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+            if prework {
+                ex.encode_dn_norm_gate(
+                    guard.encoder(),
+                    [&y_buf, &z, &norm, &out],
+                    z_offset,
+                    z_stride,
+                    rows,
+                    s,
+                )?;
+            } else {
+                ex.encode_linear_attn_rms_gate_batch(
+                    guard.encoder(),
+                    &y_buf,
+                    &z,
+                    z_offset,
+                    z_stride,
+                    &norm,
+                    &out,
+                    rows,
+                    s,
+                )?;
+            }
+            guard.end();
+            commit_and_wait(cb)?;
+            let values = read_output(&v, rows * cd)?
+                .chunks_exact(cd)
+                .flat_map(|row| row[2 * kd..].iter().copied())
+                .collect::<Vec<_>>();
+            Ok([
+                ("history", read_output(&history, 3 * cd)?),
+                ("q", read_output(&q, rows * kd)?),
+                ("k", read_output(&k, rows * kd)?),
+                ("v", values),
+                ("beta", read_output(&beta, rows * vh)?),
+                ("decay", read_output(&decay, rows * vh)?),
+                ("y", y),
+                ("state", state),
+                ("gated", read_output(&out, rows * vd)?),
+            ])
+        };
+        let reference = run(false, false)?;
+        for pipelined in [false, true] {
+            for ((label, expected), (_, actual)) in reference.iter().zip(run(true, pipelined)?) {
+                let tolerance = match *label {
+                    "history" => 0.0,
+                    "gated" => 5e-5,
+                    _ => 1e-5,
+                };
+                compare(
+                    &format!(
+                        "prework hv={vh} rows={rows} packed={packed} pipe={pipelined} {label}"
+                    ),
+                    expected,
+                    &actual,
+                    tolerance,
+                );
+            }
+        }
+    }
+    Ok(())
+}

@@ -80,7 +80,7 @@ fn assert_same(case: &str, (gather, tiled): (Vec<f32>, Vec<f32>)) {
 
 #[test]
 fn tiled_convolutions_match_gather_bitwise() -> Result<()> {
-    if Device::system_default().is_none() {
+    if crate::test_support::require_metal_device().is_none() {
         eprintln!("no Metal device: test skipped");
         return Ok(());
     }

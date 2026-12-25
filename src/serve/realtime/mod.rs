@@ -310,7 +310,7 @@ impl Outbox {
     /// Message from the reader: waits for a slot (backpressure on the
     /// client); `false` if the session is gone.
     ///
-    /// ponytail: polls every 5 ms; use a `Condvar` if the reader latency under
+    /// NOTE: polls every 5 ms; use a `Condvar` if the reader latency under
     /// backpressure matters.
     fn send_waiting(&self, msg: Msg) -> bool {
         while !self.reserve() {
@@ -626,7 +626,7 @@ impl Memory {
         }
     }
 
-    // ponytail: estimate of 3 bytes per token, no tokenizer on this thread;
+    // NOTE: estimate of 3 bytes per token, no tokenizer on this thread;
     // count with the model tokenizer if the bound must be exact.
     fn tokens(&self) -> usize {
         self.items.iter().map(|e| e.text.len().div_ceil(3)).sum()

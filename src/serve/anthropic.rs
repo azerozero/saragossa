@@ -723,17 +723,23 @@ impl<S: Write> CompletionSink for AnthropicSse<'_, S> {
     }
 
     fn finish(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()> {
+        super::http::finish_sse(self.started, self.write_end(result))
+    }
+}
+
+impl<S: Write> AnthropicSse<'_, S> {
+    fn write_end(&mut self, result: ServeResult<ServedCompletion>) -> ServeResult<()> {
         let completion = match result {
             Ok(completion) => completion,
             Err(error) if self.started => {
                 serve_log!("saragossa serve stream Anthropic interrompu: {error}");
-                if let Some(error) = super::http::thermal_pause_error(&error) {
-                    let _ = write_anthropic_sse_event(
+                if let Some(error) = super::http::generation_error_event(&error) {
+                    write_anthropic_sse_event(
                         self.stream,
                         "error",
                         &json!({"type": "error", "error": error}),
-                    )
-                    .and_then(|()| self.flush());
+                    )?;
+                    self.flush()?;
                 }
                 return Ok(());
             }

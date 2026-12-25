@@ -23,12 +23,32 @@ step:
    - scores `s_b = Σ_h ReLU(q_h·k̄_b)/√128 + 0` over the complete blocks
      (`+ 0` normalizes signed zeros);
    - exact top-512 (`flash_next_index_topk_f32`).
-4. **Gather.** The K/V rows of the selected blocks, then the tail
-   `[4·complete, V)`, are copied into a compact f32 KV of at most 2051 rows.
-   The existing attention kernel runs on this KV.
-   - This choice reuses an already validated kernel, instead of a new indexed
-     attention.
-   - Cost: at most 2051 × 512 × 2 floats copied per layer and per token.
+4. **Indexed attention.** Eligible AR and verification rows read selected
+   blocks and then the tail `[4·complete, V)` directly from f32 KV in
+   pass 1 of two-pass d256 GQA attention. The order matches the gather.
+   Set `SARAGOSSA_QWEN4_QSA_INDEXED_AR=0` to restore the compact copy.
+   Ineligible steps keep the gather of at most 2051 × 512 × 2 floats
+   per layer and token.
+
+### Speculative verification
+
+Batched sparse verification already uses the AR indexed kernel with one
+selection and causal tail per query. It saves no further launches on that
+path. With `SARAGOSSA_QWEN4_QSA_ROWS=0`, eligible verification queries now
+also bypass the gather, saving one dispatch per sparse query per QSA layer.
+Setting `SARAGOSSA_QWEN4_QSA_INDEXED_AR=0` selects the existing per-query
+core for verification batches that touch the sparse regime. Projections
+remain batched. Dense-only batches, prefill, sequential replay and the MTP
+head keep their previous paths.
+
+### Sparse prefill
+
+FAST uses one-pass bf16 tensor attention for batched sparse prefill on
+Apple family 10 GPUs with 16 query heads, 2 KV heads, d256 and 512 selected
+blocks of four tokens. It preserves top-k selection and the f32 KV cache.
+The bf16 arithmetic can change attention outputs. Set
+`SARAGOSSA_QWEN4_QSA_ONEPASS=0` for the indexed split-K path also used
+outside FAST. Disabling one-pass prefill leaves indexed AR unchanged.
 
 ### Exact top-512
 

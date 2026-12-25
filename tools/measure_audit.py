@@ -90,14 +90,18 @@ def overlap(row, run):
     return max(0, min(row["t"], run["t_end"]) - max(row["t"] - dt, run["t_start"]))
 
 
+def covered_seconds(intervals):
+    total, end = 0.0, -math.inf
+    for start, stop in sorted(intervals):
+        total += max(0, stop - max(start, end))
+        end = max(end, stop)
+    return total
+
+
 def mean(values, weights):
     if not values:
         return None
     return sum(value * weight for value, weight in zip(values, weights)) / sum(weights)
-
-
-def maximum(values):
-    return max(values) if values else None
 
 
 def audit(run, selected, args):
@@ -105,16 +109,18 @@ def audit(run, selected, args):
     gpu, load, thermal, watts, temps, mem = [], [], [], [], [], []
     ignored_gpu = []
     gpu_weights, watts_weights = [], []
-    seconds = dict.fromkeys(("gpu", "load", "thermal", "mem"), 0.0)
+    intervals = {key: [] for key in ("gpu", "load", "thermal", "mem")}
     processes, changes, previous_thermal = {}, 0, None
     for row in selected:
         weight = overlap(row, run)
         if weight <= 0:
             continue
+        end = min(row["t"], run["t_end"])
+        interval = (end - weight, end)
         n += 1
         if row.get("gpu_ok") and number(row.get("gpu_foreign_pct")):
             gpu_weights.append(weight)
-            seconds["gpu"] += weight
+            intervals["gpu"].append(interval)
             ignored_pct = 0
             for pid, item in (row.get("gpu") or {}).items():
                 if isinstance(item, dict) and number(item.get("pct")):
@@ -128,11 +134,11 @@ def audit(run, selected, args):
         loads = row.get("load")
         if isinstance(loads, list) and loads and number(loads[0]):
             load.append(loads[0])
-            seconds["load"] += weight
+            intervals["load"].append(interval)
         level = row.get("thermal")
         if number(level):
             thermal.append(level)
-            seconds["thermal"] += weight
+            intervals["thermal"].append(interval)
             if previous_thermal is not None and level != previous_thermal:
                 changes += 1
         previous_thermal = level if number(level) else None
@@ -144,28 +150,28 @@ def audit(run, selected, args):
         pressure = (row.get("mem") or {}).get("pressure")
         if number(pressure):
             mem.append(pressure)
-            seconds["mem"] += weight
+            intervals["mem"].append(interval)
     top = max(processes.values(), key=lambda item: item["total"], default=None)
     if top:
-        top = dict(name=top["name"], pid=top["pid"], mean_pct=top["total"] / seconds["gpu"])
-    coverage = {"coverage_" + key: value / duration for key, value in seconds.items()}
+        top = dict(name=top["name"], pid=top["pid"], mean_pct=top["total"] / sum(gpu_weights))
+    coverage = {"coverage_" + key: covered_seconds(spans) / duration for key, spans in intervals.items()}
     result = dict(run, n=n, duration_s=duration, **coverage, coverage=min(coverage.values()),
-                  gpu_foreign_mean_pct=mean(gpu, gpu_weights), gpu_foreign_max_pct=maximum(gpu),
+                  gpu_foreign_mean_pct=mean(gpu, gpu_weights), gpu_foreign_max_pct=max(gpu, default=None),
                   ignored_gpu_mean_pct=mean(ignored_gpu, gpu_weights),
-                  ignored_gpu_max_pct=maximum(ignored_gpu),
-                  top_foreign=top, load_max=maximum(load), thermal_levels=sorted(set(thermal)),
-                  thermal_changes=changes, watts_mean=mean(watts, watts_weights), watts_max=maximum(watts),
-                  gpu_temp_max=maximum(temps), mem_pressure_max=maximum(mem),
+                  ignored_gpu_max_pct=max(ignored_gpu, default=None),
+                  top_foreign=top, load_max=max(load, default=None), thermal_levels=sorted(set(thermal)),
+                  thermal_changes=changes, watts_mean=mean(watts, watts_weights), watts_max=max(watts, default=None),
+                  gpu_temp_max=max(temps, default=None), mem_pressure_max=max(mem, default=None),
                   sensor_n=dict(gpu=len(gpu), load=len(load), thermal=len(thermal), mem=len(mem)))
     reasons = []
     for hit, reason in (
         (result["coverage"] < args.min_coverage, "no_coverage"),
         (bool(gpu) and result["gpu_foreign_mean_pct"] > args.gpu_mean, "gpu_mean"),
-        (bool(gpu) and max(gpu) > args.gpu_max, "gpu_spike"),
+        (bool(gpu) and result["gpu_foreign_max_pct"] > args.gpu_max, "gpu_spike"),
         (bool(ignored_gpu) and result["ignored_gpu_mean_pct"] > args.ignored_gpu_mean, "ambient_gpu"),
-        (bool(load) and max(load) >= args.load_max, "load"),
+        (bool(load) and result["load_max"] >= args.load_max, "load"),
         (any(level > args.thermal_max for level in thermal), "thermal"),
-        (bool(mem) and max(mem) >= args.mem_pressure, "mem_pressure"),
+        (bool(mem) and result["mem_pressure_max"] >= args.mem_pressure, "mem_pressure"),
     ):
         if hit:
             reasons.append(reason)
@@ -173,6 +179,7 @@ def audit(run, selected, args):
 
 
 def abba(results, args):
+    """Assess perturbations. bench/ab.py checks pass order against the plan."""
     blocks = {}
     for row in results:
         if args.block_key in row:
@@ -317,6 +324,11 @@ def selftest():
             assert row["ignored_gpu_mean_pct"] == row["ignored_gpu_max_pct"] == pct
         assert result[0]["ignored_gpu_mean_pct"] == result[0]["ignored_gpu_max_pct"] == 0
         assert result[5]["ignored_gpu_mean_pct"] is result[5]["ignored_gpu_max_pct"] is None
+        for field in ("gpu_foreign_max_pct", "load_max", "watts_max", "gpu_temp_max", "mem_pressure_max"):
+            assert result[5][field] is None
+        assert result[1]["gpu_foreign_max_pct"] == 11
+        assert result[2]["load_max"] == args.load_max
+        assert result[4]["mem_pressure_max"] == args.mem_pressure
         assert abba(result[:2] * 2, args)[0]["verdict"] == "MIXED"
         assert abba([result[1], dict(result[1], arm="A")] * 2, args)[0]["verdict"] == "CONTAMINATED"
         clean_block = [result[0], dict(result[0], arm="B")] * 2
@@ -394,6 +406,16 @@ def selftest():
             assert absent["coverage_" + sensor] == 0 and absent["reasons"] == ["no_coverage"]
         assert audit(window, covered[:1], args)["coverage"] == .25
         assert audit(window, covered, args)["coverage"] == 1
+
+        # [0, 5] and [1, 6] leave four seconds unread, even with ten sample-seconds.
+        first = dict(template, t=base + 5, dt=5, gpu_foreign_pct=1, gpu={"7": dict(name="game", pct=1)})
+        second = dict(first, t=base + 6)
+        overlapping = audit(runs[0], [first, second], args)
+        assert all(overlapping["coverage_" + key] == .6 for key in overlapping["sensor_n"])
+        assert overlapping["coverage"] == .6 and overlapping["reasons"] == ["no_coverage"]
+        assert overlapping["verdict"] == "SUSPECT" and overlapping["top_foreign"]["mean_pct"] == 1
+        joined = audit(runs[0], [first, dict(second, t=base + 10)], args)
+        assert joined["coverage"] == 1 and joined["verdict"] == "CLEAN"
 
         # Arm means use readable overlap seconds, even with equal sample counts.
         arm_a = [audit(dict(window, t_end=base + dt),

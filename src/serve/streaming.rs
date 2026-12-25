@@ -446,11 +446,19 @@ fn contains_stop(text: &str, stop_texts: &[String]) -> bool {
 }
 
 pub(crate) fn first_stop(text: &str, stop_texts: &[String]) -> Option<usize> {
+    first_text_stop(text, stop_texts).map(|(index, _)| index)
+}
+
+/// At equal byte offsets, keep the first stop in request order.
+pub(super) fn first_text_stop<'a>(
+    text: &str,
+    stop_texts: &'a [String],
+) -> Option<(usize, &'a str)> {
     stop_texts
         .iter()
         .filter(|stop| !stop.is_empty())
-        .filter_map(|stop| text.find(stop))
-        .min()
+        .filter_map(|stop| text.find(stop).map(|index| (index, stop.as_str())))
+        .min_by_key(|(index, _)| *index)
 }
 
 #[cfg(test)]
@@ -542,7 +550,11 @@ mod tests {
     fn streamed_deltas_match_non_stream_oracle_without_model() {
         let stop_texts = vec![" STOP".to_string()];
         let final_decoded = format!("{}Bonjour STOP ignoré", saragossa::QWEN_EMPTY_THINK_BLOCK);
-        let final_content = strip_text_stops(strip_empty_think(final_decoded.clone()), &stop_texts);
+        #[cfg(feature = "serve")]
+        assert_eq!(
+            crate::serve::state::completion_text(final_decoded.clone(), &stop_texts, 8, 8, false),
+            ("Bonjour".into(), "stop", Some(" STOP".into()))
+        );
         let snapshots = [
             "<think>".to_string(),
             format!("{}Bon", saragossa::QWEN_EMPTY_THINK_BLOCK),
@@ -551,9 +563,29 @@ mod tests {
             final_decoded,
         ];
 
-        let streamed = collect_visible_deltas(&snapshots, &final_content, &stop_texts);
+        let streamed = collect_visible_deltas(&snapshots, "Bonjour", &stop_texts);
 
-        assert_eq!(streamed, final_content);
+        assert_eq!(streamed, "Bonjour");
+    }
+
+    #[test]
+    fn split_utf8_stop_is_hidden_from_the_first_byte() -> ServeResult<()> {
+        let assets = incremental_tests::synthetic();
+        let stops = ["é🌍".into(), "é🌍!".into()];
+        let mut stream = StreamingTextDetokenizer::new(&assets, &stops, 32);
+        let mut output = String::new();
+        for byte in "Bonjour".bytes().chain("é🌍".bytes()) {
+            stream.push_token(usize::from(byte), &mut |event| {
+                if let CompletionStreamEvent::Delta(text) = event {
+                    output.push_str(text);
+                }
+                Ok(())
+            })?;
+            assert!("Bonjour".starts_with(&output));
+        }
+        assert!(stream.stopped());
+        assert_eq!(output, "Bonjour");
+        Ok(())
     }
 
     #[test]
@@ -668,22 +700,5 @@ mod tests {
                 Ok(())
             })
             .expect("invariant: valid final snapshot");
-    }
-
-    fn strip_empty_think(text: String) -> String {
-        text.strip_prefix(saragossa::QWEN_EMPTY_THINK_BLOCK)
-            .map_or(text.clone(), ToString::to_string)
-    }
-
-    fn strip_text_stops(text: String, stop_texts: &[String]) -> String {
-        let Some(index) = stop_texts
-            .iter()
-            .filter(|stop| !stop.is_empty())
-            .filter_map(|stop| text.find(stop))
-            .min()
-        else {
-            return text;
-        };
-        text[..index].to_string()
     }
 }

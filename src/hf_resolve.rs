@@ -257,7 +257,7 @@ fn pull_hf_model(repo_id: &str, options: &ResolveOptions) -> Result<PathBuf, HfR
     let files = files_to_download(repo_id, &sibling_names)?;
     let mut snapshot = None;
     for file in files {
-        eprintln!("saragossa pull {repo_id} --revision {revision}: {file}");
+        stderrln!("saragossa pull {repo_id} --revision {revision}: {file}");
         let path = repo
             .get(&file)
             .map_err(|source| map_hf_error(repo_id, format!("downloading {file}"), source))?;

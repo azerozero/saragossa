@@ -33,7 +33,7 @@ serve as a reference and as a measurable fallback.
 | `src/serve/` | local transport and OpenAI-compatible API; features `ws` (default), `h2` and `webtransport` (opt-in) for `enhance` streaming |
 | `src/runtime_flags.rs` | single source of runtime flags and diagnostics |
 | `src/kernels.metal` | general Metal kernels |
-| `build.rs` | copies the frozen preamble `assets/steel_attention.metal` into `OUT_DIR` |
+| `build.rs` | embeds the Git revision and prepares `assets/steel_attention.metal` in `OUT_DIR` |
 
 ## Rust and Metal conventions
 
@@ -52,7 +52,7 @@ serve as a reference and as a measurable fallback.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --all-features --document-private-items
 cargo build
 cargo test --all-features
@@ -61,7 +61,12 @@ cargo audit
 cargo machete
 ```
 
-`build.rs` copies the frozen Metal preamble into `OUT_DIR` for the `metal`
+`build.rs` embeds `SARAGOSSA_GIT_SHA` for `saragossa --version --verbose`.
+It watches tracked files, the index, HEAD and loose or packed refs. Staged
+or unstaged tracked changes append `-dirty`. Untracked files are ignored.
+If Git or the checkout is unavailable, Cargo warns and embeds `unknown`.
+
+The script copies the frozen Metal preamble into `OUT_DIR` for the `metal`
 feature on an Apple Darwin target; otherwise it writes an empty file. It
 compiles no shader. Shaders are compiled at runtime by
 `new_library_with_source`; running them requires a compatible Metal device.

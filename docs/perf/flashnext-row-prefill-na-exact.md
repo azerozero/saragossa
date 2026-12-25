@@ -1,32 +1,31 @@
 # Qwen4-35B Flash-Next: exact NA GEMM by default in the row prefill
 
-The row prefill of the Flash-Next trunk (`prefill_with_rows`, chunks of
-`SARAGOSSA_QWEN4_PREFILL_ROWS` rows) runs in the row-exact matmul scope. Until
-this change every quantized projection there went through the one-row qmv
-kernels, so a chunk gave the bits of the token-by-token replay. The exact-weight
+With FAST off, the Flash-Next trunk runs `prefill_with_rows` in the
+row-exact matmul scope. Before #448 every quantized projection there went
+through the one-row QMV kernels, so a chunk gave the bits of the
+token-by-token replay. The exact-weight
 NA GEMM variant `b` (#448: integer codes through the MMA, two f16 activation
 pieces with a power-of-two row prescale, affine factor per group in f32) is now
 the default inside that scope, from 32 rows and when the NA library is
 available (`metal_tensor`).
 
-The default chunk is 1024 rows (it was 16, below the 32-row minimum of the
-exact NA, so #451 changed nothing unless the chunk was raised). See "Chunk
-size" below.
+FAST now starts at 2048 rows and uses compact BM32 MoE on eligible chunks.
+With FAST off, the default is 1024 rows. The historical NA measurements
+below predate FAST. See [Flash-Next controls](../acceleration-defaults.md#flash-next-controls)
+for current defaults and the 1024-row campaign control.
 
 ## Switches
 
 | `SARAGOSSA_RUST_NA_EXACT` | row prefill | other paths |
 |---|---|---|
 | unset | `b` | off |
-| `off` or `0` | off: bit identity with the replay when dense Steel is also off | off |
+| `off` or `0` | Off. Replay bits require FAST, cooperative MoE and dense Steel off too. | off |
 | `b` or `1`, `a`, `c` | that variant | that variant |
 
-`SARAGOSSA_RUST_NA_EXACT=off` is the kill switch for the exact NA, and
-`SARAGOSSA_QWEN4_PREFILL_ROWS=16` restores the previous default chunk (no exact
-NA). Dense Steel is default on; `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it.
-Replay bit identity requires dense Steel off as well as exact NA off (or fewer
-than 32 rows per chunk). The replay identity test
-(`qwen4_prefill_rows_match_replay`) turns both off itself.
+`SARAGOSSA_RUST_NA_EXACT=off` disables exact NA. Dense Steel defaults on
+and `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it. Use `--profile exact`
+without overrides for reference arithmetic. The replay identity test
+(`qwen4_prefill_rows_match_replay`) disables FAST, dense Steel and exact NA.
 
 ## Numerical gate: K2
 
@@ -108,14 +107,14 @@ fails with a memory guard error. The row buffers grow
 with the chunk; the QSA block scores are `rows × capacity / 4` f32, about
 268 MB at 1024 rows for a 256k context.
 
-## Opt-in fast mode: grouped bf16 MoE (`SARAGOSSA_QWEN4_PREFILL_COOP=1`)
+## Cooperative prefill and the grouped bf16 MoE fallback
 
-Off by default and **not exact**. With the flag, the routed experts of the
-row prefill run on the grouped bf16 NAX kernels instead of the row-exact
-gather: rows are sorted by expert, and the u4 weights are dequantized to bf16
-per tile. The shared expert keeps its usual matmul. Without the grouped
-kernels (no MPP), the flag has no effect. It is for users who choose prefill speed over
-closeness to the exact path. Decode is unchanged.
+Cooperative MoE follows FAST unless `SARAGOSSA_QWEN4_PREFILL_COOP` overrides
+it. Set the switch to `0` to disable both compact and grouped kernels.
+With compact routing disabled or ineligible, the grouped bf16 NAX kernels
+sort rows by expert and dequantize u4 weights to bf16 per tile. The shared
+expert keeps its usual matmul. Without MPP the row gather stays in use.
+The measurements below cover grouped MoE alone.
 
 K2 at 1024 rows with the flag on (main d3e18108 + flag, M5 Max, 12 Dec 2026).
 Bounds as in the K2 table above:
@@ -147,21 +146,116 @@ rows, 3 ABBA blocks per size:
 The 128 greedy ids after the prompt were identical with the flag on and off,
 at both sizes.
 
-`SARAGOSSA_QWEN4_PREFILL_FAST=1` also enables grouped routed MoE where
-available. For prefill chunks of at least two rows it uses ordinary matmul
+For prefill chunks of at least two rows FAST uses ordinary matmul
 selection for the DeltaNet input and output projections and the QSA q/gate,
-k, v, indexer qk and output projections. This non-exact mode is the
-default since card 46: on a fresh held-out set its KL to the f32 reference is
-0.51 of mlx bf16's (one-sided 95 % bound 0.56; exact path 0.47), with no
-degenerate greedy continuation. `SARAGOSSA_QWEN4_PREFILL_FAST=0` or
-`--profile exact` restores the exact path. Set it before the first row prefill. The measurements above cover
-`SARAGOSSA_QWEN4_PREFILL_COOP=1` alone.
+k, v, indexer qk and output projections. When FAST first became the default
+on card 46, its KL to the f32 reference on a fresh held-out set was 0.51
+times that of MLX bf16 (one-sided 95% bound 0.56, exact path 0.47), with
+no degenerate greedy continuation.
+
+### Compact routing
+
+FAST cooperative prefill defaults to compact BM32 routing on the Qwen4 35B
+u4/gs64 shape with 256 experts, top-8, hidden width 2048 and expert width
+512. Set `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0` to restore grouped routing.
+Other shapes, chunks below 1024 rows, exact mode, verification and decode
+keep their existing kernels. A failed optional compilation also falls back.
+
+The GPU histogram gives each expert a contiguous range in the sorted output.
+Gate/up reads the router's bf16 token mirror through a row map and writes
+SwiGLU directly. Down writes sorted bf16 rows. The f32 weighted sum reads
+those rows in rank order through the inverse map. Extra bf16 rounding in
+SwiGLU and down can change logits relative to grouped routing.
+
+| Mean routes per expert in the current chunk | Gate/up BM × BK | Down BM × BK |
+|---|---|---|
+| Below 36 | 64 × 64 | 64 × 64 |
+| 36 to <48 | 64 × 64, tile on x | 64 × 64 |
+| 48 to <96 | 96 × 64, tile on x | 64 × 64 |
+| 96 to <120 | 128 × 128, tile on x | 64 × 64 |
+| 120 and above | 128 × 128, tile on x | 96 × 128, tile on x |
+
+The table describes the `base` schedule. Each tile has 64 columns,
+counting both projections for gate/up.
+BK64 double-buffers the weights. BK128 uses one tile and two barriers.
+At 2048 rows the mean is 64. Use 8192 as the row limit to exercise both
+BK128 projections at 4k and 32k. Compare equal limits in both arms of
+`qwen4_moe_seg_ttft_abba`. Run `profile_qwen4_row_prefill` separately
+with stage profiling enabled to check the dispatch count and per-block time.
+
+Set `SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT` before creating the first
+executor. The process caches the schedule. An unset selector uses `bm32`.
+An unrecognized environment value retains the previous `base` fallback.
+The chosen shader joins the Flash-Next executor's NA source and compile
+options. An explicit request that falls back at 1024 rows or more emits
+one diagnostic.
+
+| Schedule | Projection tiles | Trade-off | Combine |
+|---|---|---|---|
+| `base` | Use the table above | Larger tiles amortize weight loads across more rows | Two passes |
+| `single` | One BK64 weight bank, same row heights and grid order as `base` | 9 KiB per group, two barriers per K step | Two passes |
+| `bm32` | Four simdgroups, each covering 16 × 32, at both projections | Fewer idle rows on short tiles, more weight loads | Routed sum and shared add in one pass |
+| `staged` | Share one bf16 input tile across 64 gate and 64 up columns, keep the BM32 down kernel | Eight gate groups per row tile, 22.5 KiB per group | Two passes |
+
+Run `qwen4_moe_seg_matches_grouped` for each schedule before measuring.
+
+#### BM32 shared combine
+
+BM32 computes the shared gate sigmoid once per token. The same dispatch
+adds the scaled shared output to the weighted sum of the eight routed
+experts. The sum is rounded to f32 before the add, preserving the previous
+store boundary under fast math. Skipping the shared expert still runs the
+routed sum alone.
+
+On 23 December 2026, Qwen4-35B-A3B oQ4e ran with FAST, cooperative MoE
+and a 2048-row cap in both arms. The table gives median time to first
+token (TTFT) for a warm engine with no prefix reuse. Speedup is grouped
+TTFT divided by fused BM32 TTFT.
+
+| Prompt tokens | Grouped (control) | Fused BM32 | Speedup | Earlier two-pass BM32 vs grouped | `p_block` for fused BM32 |
+|---|---|---|---|---|---|
+| 4096 | 1.570773 s | 1.483888 s | 1.0586× | 1.043× | 0.00049 |
+| 32768 | 13.546148 s | 12.914469 s | 1.0489× | 1.042× | 0.00049 |
+
+The earlier two-pass ratios came from separate runs. Both arms of the
+fused comparison produced the same first token at each length. Run
+`qwen4_moe_seg_ttft_abba` with profiling off. After warming both arms,
+the test alternates ABBA and BAAB. Set `SARAGOSSA_QWEN4_MOE_ABBA_CONFIRM=1`
+for 12 blocks and 24 samples per arm. The two-sided permutation test
+swaps whole blocks and uses the mean difference. The default three
+blocks are a sanity check only.
+
+All ten trial schedules passed the grouped oracle through 8192 rows.
+Changing grid order, specializing down alone or fusing only the combine
+preserved the previous BM32 bits. Specializing gate/up changed bits both
+alone and together with down and combine. The latter reached 1.050× at
+32k and was dropped. Only the shared combine was folded into BM32.
+
+With `SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1` and
+`SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32`, run both synthetic tests
+with `metal,devtools` on an MPP-capable device.
+
+- `qwen4_moe_seg_matches_grouped` checks the grouped fallback at 1023 rows,
+  routing, tile boundaries and a 1153-row tail after 8192 rows. The compact
+  path must stay within 1% relative L2 error and 5% of the reference RMS
+  for the largest absolute error.
+- `qwen4_moe_seg_dump_bits` replays the original BM32 weighted sum and
+  sigmoid add on the same buffers and checks every output bit. Both tests
+  use zero and u8/gs128 shared weights. Optionally set
+  `SARAGOSSA_QWEN4_MOE_SEG_DUMP` to a new file to save the native f32
+  outputs in fixture order for comparison across revisions.
+
+Mode 2 also prints `moe_windows` for complete gate/up, down and shared
+encoder triples. Their intervals can overlap. Use `union` for the time
+covered by at least one of the three. `shared_outside` measures shared
+encoder time outside both routed intervals. Neither measure isolates
+kernel execution from resource waits. Check `skipped` before comparing.
 
 ## Default: dense QSA rows on the Steel kernel
 
 On by default; `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it. It is **not
 bit-identical** to the token replay because of another f32 summation order,
-but it passed the K2 v2 tier-1 criterion against the shipped default.
+but it passed the K2 v2 tier-1 criterion against the default at the time.
 For changes declared numerically equivalent to the shipped default, K2 v2
 tier 1 requires, on each of the four prompts, zero argmax differences from the
 default, mean per-row `KL(default || candidate)` below a bound derived from
