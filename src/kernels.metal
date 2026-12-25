@@ -275,9 +275,10 @@ DENSE_QMV_BF16_ROWS_ALL(14) DENSE_QMV_BF16_ROWS_ALL(15) DENSE_QMV_BF16_ROWS_ALL(
 
 // Dense f32 QMV batch>=1, out_dim multiple of 8, in_dim multiple of 512.
 // Reuses each activation block for 8 weight rows (2 simdgroups x 4
-// rows), useful for the dense MoE routers [256, 2048]. The per-row/lane
-// accumulation order stays that of the scalar dense kernel:
-// lane, lane+32, lane+64, ...
+// rows), useful for the dense MoE routers [256, 2048]. Each lane visits
+// lane, lane+32, ... but adds a fresh 16-product subtotal per 512 columns.
+// dense_matmul_rhs_t_f32 carries one sum across the row. The two orders
+// can round differently before simd_sum.
 kernel void dense_qmv_fast_f32(
     device const float* lhs [[buffer(0)]],
     device const float* rhs [[buffer(1)]],

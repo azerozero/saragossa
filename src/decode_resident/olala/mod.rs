@@ -629,7 +629,7 @@ pub(crate) struct OlalaAttnMetal {
     #[cfg(test)]
     max_wrapping_rows: usize,
     eps: f32,
-    fast_linear: Option<TiledPrecision>,
+    projections: ProjectionMode,
     /// One entry per model layer, `Some` for the V layers.
     layers: Vec<Option<VLayer>>,
 }
@@ -745,12 +745,32 @@ fn fused_affine(ckpt: &OlalaCheckpoint, names: &[String]) -> Result<Option<Olala
     OlalaAffine::concat(&refs, rows).map(Some)
 }
 
+/// Only the oracle bypasses the shared f32 selector. A lever such as
+/// `reorg` alone also uploads f32 weights and must keep the usual dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectionMode {
+    Exact,
+    Qmv,
+    Nax(TiledPrecision),
+}
+
+impl OlalaFast {
+    fn projection_mode(self) -> ProjectionMode {
+        if self == Self::EXACT {
+            ProjectionMode::Exact
+        } else {
+            self.linear.map_or(ProjectionMode::Qmv, ProjectionMode::Nax)
+        }
+    }
+}
+
 /// V, M and the MoE tail project the same active rows. The NAX scratch
 /// cache must keep its session capacity even when the first chunk is short.
 struct Projections<'a> {
     executor: &'a MetalExecutor,
     rows: usize,
-    nax: Option<(TiledPrecision, usize)>,
+    capacity: usize,
+    mode: ProjectionMode,
     shared: Option<ProjectionRows>,
 }
 
@@ -762,7 +782,7 @@ impl<'a> Projections<'a> {
         executor: &'a MetalExecutor,
         rows: usize,
         capacity: usize,
-        precision: Option<TiledPrecision>,
+        mode: ProjectionMode,
     ) -> Result<Self> {
         if rows == 0 || rows > capacity {
             return Err(InferError::Shape(format!(
@@ -772,10 +792,20 @@ impl<'a> Projections<'a> {
         Ok(Self {
             executor,
             rows,
-            nax: precision.filter(|_| rows > 1).map(|p| (p, capacity)),
+            capacity,
+            mode: match mode {
+                ProjectionMode::Nax(_) if rows == 1 => ProjectionMode::Qmv,
+                _ => mode,
+            },
             shared: crate::runtime_flags::shared_ops()
                 .linear
-                .then(|| ProjectionRows::new(rows, capacity, precision))
+                .then(|| {
+                    let precision = match mode {
+                        ProjectionMode::Nax(precision) => Some(precision),
+                        _ => None,
+                    };
+                    ProjectionRows::new(rows, capacity, precision, mode == ProjectionMode::Exact)
+                })
                 .transpose()?,
         })
     }
@@ -823,8 +853,8 @@ impl<'a> Projections<'a> {
             post_dispatch_barrier(encoder);
             return Ok(());
         }
-        if let Some((precision, capacity)) = self.nax {
-            let mut input = LinearNaxInput::with_row_capacity(x, rows, k, capacity);
+        if let ProjectionMode::Nax(precision) = self.mode {
+            let mut input = LinearNaxInput::with_row_capacity(x, rows, k, self.capacity);
             if executor.encode_linear_by_quant_shape_with_precision(
                 encoder,
                 &mut input,
@@ -840,6 +870,16 @@ impl<'a> Projections<'a> {
         // The generic bf16 fallback can select an approximate GEMM. Olala
         // needs decode's QMV reduction order on every declined prefill row.
         match weight {
+            // Match bf16 QMV's single accumulator per lane through the
+            // entire row, even when K and N admit the blocked f32 kernel.
+            MetalLinearWeightBuffers::Dense {
+                rhs,
+                out_dim,
+                in_dim,
+                ..
+            } if self.mode == ProjectionMode::Exact && *in_dim == k => {
+                executor.encode_resident_dense_fallback(encoder, x, rhs, y, rows, k, *out_dim)?;
+            }
             MetalLinearWeightBuffers::DenseBf16 {
                 rhs,
                 out_dim,
@@ -1186,7 +1226,7 @@ impl OlalaAttnMetal {
             #[cfg(test)]
             max_wrapping_rows: 0,
             eps: c.norm_eps,
-            fast_linear: fast.linear,
+            projections: fast.projection_mode(),
             layers,
         })
     }
@@ -1302,7 +1342,7 @@ impl OlalaAttnMetal {
     ) -> Result<()> {
         let lay = self.layout;
         let (window, ring) = (self.window, self.ring);
-        let linear = Projections::new(&self.executor, rows, self.rows, self.fast_linear)?;
+        let linear = Projections::new(&self.executor, rows, self.rows, self.projections)?;
         let kernels = &self.kernels;
         let state = self
             .layers

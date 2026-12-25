@@ -702,7 +702,7 @@ fn olala_blocks_metal_chain_routes_real() {
 #[test]
 #[ignore = "Metal GPU, synthetic shared projections and rejected spans"]
 fn olala_ops_linear_synthetic() -> crate::Result<()> {
-    use super::{upload, weights, Projections, TiledPrecision};
+    use super::{upload, weights, ProjectionMode, Projections, TiledPrecision};
     use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
     use crate::runtime_flags::{with_shared_ops, SharedOps};
 
@@ -723,7 +723,8 @@ fn olala_ops_linear_synthetic() -> crate::Result<()> {
         let cb = queue.new_command_buffer();
         let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
         for rows in [1, 31, 32] {
-            let plan = Projections::new(&executor, rows, 33, Some(TiledPrecision::Fast))?;
+            let mode = ProjectionMode::Nax(TiledPrecision::Fast);
+            let plan = Projections::new(&executor, rows, 33, mode)?;
             assert!(plan
                 .encode(guard.encoder(), &short, 64, &weight, &out)
                 .is_err());
@@ -737,9 +738,31 @@ fn olala_ops_linear_synthetic() -> crate::Result<()> {
 }
 
 #[test]
+fn olala_exact_projection_selection() {
+    use super::{OlalaFast as Fast, ProjectionMode, TiledPrecision};
+
+    let resolve = |exact, list| {
+        Fast::DEFAULT
+            .resolve(exact, list, Fast::EXACT)
+            .projection_mode()
+    };
+    assert_eq!(resolve(true, Some("linear,reorg")), ProjectionMode::Exact);
+    assert_eq!(Fast::EXACT.projection_mode(), ProjectionMode::Exact);
+    for list in ["weights", "weights,reorg", "reorg", "grouped_experts"] {
+        assert_eq!(resolve(false, Some(list)), ProjectionMode::Qmv, "{list}");
+    }
+    for fast in [Fast::DEFAULT, Fast::XP] {
+        assert_eq!(
+            fast.projection_mode(),
+            ProjectionMode::Nax(TiledPrecision::Precise)
+        );
+    }
+}
+
+#[test]
 #[ignore = "Metal GPU, synthetic bf16 weights with NAX or QMV fallback"]
 fn olala_linear_precision_synthetic() -> crate::Result<()> {
-    use super::{upload, weights, Projections, TiledPrecision};
+    use super::{upload, weights, ProjectionMode, Projections, TiledPrecision};
     use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
     use crate::olala_ref::tests::gemm::{relative_l2, rhs, samples};
 
@@ -759,7 +782,8 @@ fn olala_linear_precision_synthetic() -> crate::Result<()> {
             let casts = executor.linear_by_quant_shape_lhs_conversions();
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-            Projections::new(&executor, rows, 128, precision)?.encode(
+            let mode = precision.map_or(ProjectionMode::Qmv, ProjectionMode::Nax);
+            Projections::new(&executor, rows, 128, mode)?.encode(
                 guard.encoder(),
                 &input,
                 k,

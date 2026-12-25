@@ -750,6 +750,10 @@ fn olala_projection_routing_golden_real() -> Result<()> {
     let reference = OlalaReference::new(OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))?);
     for mode in [
         OlalaFast::EXACT,
+        OlalaFast {
+            reorg: true,
+            ..OlalaFast::EXACT
+        },
         OlalaFast::V4_X,
         OlalaFast::XP,
         OlalaFast::BASELINE,
@@ -785,18 +789,21 @@ fn olala_projection_routing_golden_real() -> Result<()> {
             );
             assert_eq!(dispatches, if nax { 6 * layers.len() } else { 0 });
             eprintln!("{mode:?}, rows {rows}: {dispatches} shared NAX projections");
-            let (aligned, fallback) = match (mode, rows) {
-                (OlalaFast::EXACT, _) => ("dense_qmv_fast_f32", "dense_matmul_rhs_t_f32"),
-                (_, 1) => ("dense_qmv_rhs_bf16_stage_f32", "dense_qmv_rhs_bf16_f32"),
-                _ => ("dense_qmv_rhs_bf16_rows_f32", "dense_qmv_rhs_bf16_f32"),
+            let (aligned, fallback) = if !mode.weights {
+                let dense = "dense_matmul_rhs_t_f32";
+                let blocked = mode != OlalaFast::EXACT
+                    && crate::runtime_flags::metal_flags::dense_qmv_fast_enabled();
+                (if blocked { "dense_qmv_fast_f32" } else { dense }, dense)
+            } else if rows == 1 {
+                ("dense_qmv_rhs_bf16_stage_f32", "dense_qmv_rhs_bf16_f32")
+            } else {
+                ("dense_qmv_rhs_bf16_rows_f32", "dense_qmv_rhs_bf16_f32")
             };
             let mut paths = paths.iter();
             for (layer, kind) in layers.iter().enumerate() {
                 let (input, n, k) = match kind {
                     OlalaLayerKind::Mamba => (aligned, 7344, 3072),
-                    OlalaLayerKind::Attention if mode == OlalaFast::EXACT => {
-                        (fallback, 11908, 4608)
-                    }
+                    OlalaLayerKind::Attention if !mode.weights => (fallback, 11908, 4608),
                     OlalaLayerKind::Attention => (aligned, 11908, 4608),
                 };
                 let projections = [
