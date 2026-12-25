@@ -114,6 +114,8 @@ jobs:
           python3 -I -B tools/gpu_gate_test.py
           python3 -I -B tools/test_trace_to_perfetto.py
           python3 -I -B tools/measure_audit.py --selftest
+          python3 -I -B tools/test_metal_trace_export.py
+          python3 -I -B tools/test_metal_trace.py
           python3 -I -B bench/competitors/results.py
           python3 -I -B bench/competitors/campaign.py
           python3 -I -B bench/ab.py  # runs ab_test.py

@@ -219,7 +219,7 @@ def log(lock, event, args, start, acquired=None, code=None, **extra):
         handle.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
 
 
-def run(lock, args):
+def run(lock, args, *, after_child=None):
     resource = cpu_path(lock) if args.job_class == "cpu" else lock
     if args.job_class == "cpu" and (
             os.environ.get("CPU_LOCK_HELD") == str(resource) or
@@ -396,6 +396,10 @@ def run(lock, args):
             if child.poll() is None:
                 send(signal.SIGTERM)
             child.wait()
+            # A launch service can place the target outside the child's group.
+            # Keep its cleanup in the lock holder even after a second signal.
+            if after_child is not None:
+                after_child()
             escalation = iter(((SURVIVOR_TERM_GRACE, signal.SIGTERM),
                                (float("inf"), signal.SIGKILL)))
             deadline = time.monotonic() + SURVIVOR_GRACE
@@ -429,7 +433,7 @@ def run(lock, args):
             signal.signal(signum, handler)
 
 
-def main():
+def main(*, after_child=None):
     if len(sys.argv) == 1:
         import runpy
         runpy.run_path(str(pathlib.Path(__file__).with_name("gpulock_checks.py")), run_name="__main__")
@@ -460,7 +464,7 @@ def main():
         args.cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
         if not args.cmd or math.isnan(args.timeout) or args.timeout < 0:
             parser.error("commande requise et timeout positif ou nul")
-        return run(lock, args)
+        return run(lock, args, after_child=after_child)
     resource = cpu_path(lock) if args.job_class == "cpu" else lock
     confirmed = None
     if args.action == "release" and args.force and resource.exists():
