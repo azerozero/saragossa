@@ -57,7 +57,9 @@ witness=decode_resident::olala::session_tests::witnesses::olala_session_bits_dig
 import json, sys
 devices = json.load(sys.stdin)["SPDisplaysDataType"]
 if not devices:
-    raise SystemExit("missing GPU metadata")
+    # NOTE: hosted macOS runners expose a paravirtual GPU with no display
+    # entry; both arms still run on that one device, so this stays a record.
+    print("GPU unlisted by system_profiler")
 for device in devices:
     print("GPU", device["_name"], device.get("spdisplays_metal", ""))
 '
