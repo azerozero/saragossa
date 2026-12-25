@@ -89,6 +89,14 @@ impl<T> ScratchPool<T> {
     }
 
     #[cfg(test)]
+    pub(crate) fn live_leases(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|slot| Arc::strong_count(&slot.value) > 1)
+            .count()
+    }
+
+    #[cfg(test)]
     pub(crate) fn allocations(&self) -> usize {
         self.allocations
     }
@@ -257,6 +265,7 @@ mod lease_tests {
                 let layer = pool.acquire("y", SHARED, 4, || Ok(3))?;
                 let private = pool.acquire("y", PRIVATE, 4, || Ok(4))?;
                 assert_eq!((*result, *input, *layer, *private), (1, 2, 3, 4));
+                assert_eq!(pool.live_leases(), 4);
                 for label in ["id", "input", "y"] {
                     for bytes in [4, 8] {
                         assert!(pool.acquire(label, SHARED, bytes, || Ok(0)).is_err());

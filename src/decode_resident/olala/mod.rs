@@ -47,6 +47,8 @@ mod session_tests;
 mod tests;
 #[cfg(test)]
 mod v4_tests;
+#[cfg(test)]
+mod witness_paths;
 
 use crate::runtime_flags::olala::{KernelLever, OlalaFast};
 use crate::runtime_flags::{TiledPrecision, OLALA_PREFILL_MAX_ROWS as MAX_ROWS};
@@ -150,6 +152,8 @@ use metal::{
 };
 
 use super::kernels::compile_kernels;
+use crate::metal_backend::ops::linear::ProjectionRows;
+use crate::metal_backend::ops::norm::{ProjectionNorm, ShiftedKv};
 #[cfg(test)]
 use crate::metal_backend::{
     at_encoder_stage, commit_and_wait, read_f32_buffer, EncoderEndGuard, EncoderStageHook,
@@ -747,6 +751,7 @@ struct Projections<'a> {
     executor: &'a MetalExecutor,
     rows: usize,
     nax: Option<(TiledPrecision, usize)>,
+    shared: Option<ProjectionRows>,
 }
 
 impl<'a> Projections<'a> {
@@ -768,6 +773,10 @@ impl<'a> Projections<'a> {
             executor,
             rows,
             nax: precision.filter(|_| rows > 1).map(|p| (p, capacity)),
+            shared: crate::runtime_flags::shared_ops()
+                .linear
+                .then(|| ProjectionRows::new(rows, capacity, precision))
+                .transpose()?,
         })
     }
 
@@ -786,7 +795,34 @@ impl<'a> Projections<'a> {
         weight: &MetalLinearWeightBuffers,
         y: &Buffer,
     ) -> Result<()> {
+        self.encode_selected(encoder, x, k, weight, y)?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::save(
+            self.executor,
+            encoder,
+            &[(
+                "linear",
+                y,
+                self.rows * self.executor.linear_weight_out_dim(weight),
+            )],
+        )?;
+        Ok(())
+    }
+
+    fn encode_selected(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        k: usize,
+        weight: &MetalLinearWeightBuffers,
+        y: &Buffer,
+    ) -> Result<()> {
         let (executor, rows) = (self.executor, self.rows);
+        if let Some(plan) = self.shared {
+            plan.encode(executor, encoder, x, k, weight, y)?;
+            post_dispatch_barrier(encoder);
+            return Ok(());
+        }
         if let Some((precision, capacity)) = self.nax {
             let mut input = LinearNaxInput::with_row_capacity(x, rows, k, capacity);
             if executor.encode_linear_by_quant_shape_with_precision(
@@ -871,6 +907,14 @@ fn encode_kv_ring(
     eps: f32,
     rows: [usize; 4],
 ) -> Result<()> {
+    if crate::runtime_flags::shared_ops().kv_ring {
+        return ShiftedKv {
+            dims,
+            factors: tpa,
+            shift,
+        }
+        .encode(encoder, [proj, gain, prev, keys, values, last], rows, eps);
+    }
     let (heads, dim) = (dims[0] as usize, dims[2] as usize);
     let layout = check_kv_ring([heads, dim], rows, [gain, keys, values])?;
     bind(encoder, &[proj, gain, prev, keys, values]);
@@ -898,6 +942,17 @@ impl Kernels {
     ) -> Result<()> {
         let pos = state.pos;
         let kv = [state.keys.as_ref(), state.values.as_ref()];
+        #[cfg(test)]
+        witness_paths::record(
+            match &self.attention {
+                _ if rows > 1 && self.tiled.is_some() => "v.tiled",
+                Attention::Online(_) => "v.online",
+                Attention::Ordered { .. } => "v.ordered",
+            },
+            rows,
+            lay.heads,
+            lay.d,
+        );
         if let Some(op) = self.tiled.as_ref().filter(|_| rows > 1) {
             return op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx);
         }
@@ -1260,24 +1315,36 @@ impl OlalaAttnMetal {
         // Ordered attention binds every position as a uint, including the final row.
         u32::try_from(pos + rows)
             .map_err(|_| InferError::Config("olala Metal: position exceeds u32".into()))?;
-        let log_pos: Vec<f32> = (pos..pos + rows)
-            .map(|p| ((p + 1).min(window) as f32).ln())
-            .collect();
         linear.encode(encoder, x_buf, lay.hidden, &state.proj, &scratch.proj)?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.1 prep")?;
         // Q is already rounded after scaling. K stays fused with the shift
         // below so the raw history never passes through a bf16 store.
-        RowRmsNorm::ScaledBf16 {
-            heads: lay.heads,
-            row_scale: &log_pos,
+        let shape = [rows, lay.stride, lay.d];
+        let buffers: [&metal::BufferRef; 4] =
+            [&scratch.proj, &state.q_norm, &state.scaler, &scratch.q];
+        if crate::runtime_flags::shared_ops().norm {
+            ProjectionNorm::Query {
+                heads: lay.heads,
+                position: pos,
+                window,
+            }
+            .encode(encoder, &kernels.q_prep, shape, buffers, self.eps)?;
+        } else {
+            let log_pos: Vec<f32> = (pos..pos + rows)
+                .map(|p| ((p + 1).min(window) as f32).ln())
+                .collect();
+            RowRmsNorm::ScaledBf16 {
+                heads: lay.heads,
+                row_scale: &log_pos,
+            }
+            .encode(encoder, &kernels.q_prep, shape, buffers, self.eps)?;
         }
-        .encode(
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::save(
+            &self.executor,
             encoder,
-            &kernels.q_prep,
-            [rows, lay.stride, lay.d],
-            [&scratch.proj, &state.q_norm, &state.scaler, &scratch.q],
-            self.eps,
+            &[("V.norm", &scratch.q, rows * lay.heads * lay.d)],
         )?;
         encoder.set_compute_pipeline_state(&kernels.kv_prep);
         encode_kv_ring(
@@ -1307,6 +1374,12 @@ impl OlalaAttnMetal {
             post_dispatch_barrier(encoder);
         }
         #[cfg(test)]
+        crate::metal_backend::ops::shadow::save(
+            &self.executor,
+            encoder,
+            &[("V.raw KV", &state.prev, 2 * lay.kv * lay.d)],
+        )?;
+        #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "V.2 attention")?;
         kernels.encode_attention(encoder, state, scratch, lay, rows, [window, ring])?;
         #[cfg(test)]
@@ -1324,6 +1397,22 @@ impl OlalaAttnMetal {
         state.pos += rows;
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic shifted KV ring and exact rows"]
+fn olala_ops_norm_ring_synthetic() -> Result<()> {
+    use crate::runtime_flags::{with_shared_ops, SharedOps};
+    let ops = SharedOps {
+        norm: true,
+        kv_ring: true,
+        ..SharedOps::default()
+    };
+    with_shared_ops(ops, || {
+        olala_kv_row_norm_ring_bits_synthetic()?;
+        session_tests::check_chunk_boundaries();
+        Ok(())
+    })
 }
 
 #[test]

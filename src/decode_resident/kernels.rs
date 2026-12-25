@@ -1434,6 +1434,21 @@ pub(super) fn compile_kernel(
         .ok_or_else(|| InferError::Metal(format!("pipeline kernel {name} absent")))
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPILED: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Count actual library builds, entry points and libraries with effective
+/// fast math on the calling thread. No cache or cross-test reset is needed.
+#[cfg(test)]
+pub(super) fn count_compiles<T>(build: impl FnOnce() -> T) -> (T, [usize; 3]) {
+    let before = COMPILED.get();
+    let result = build();
+    let after = COMPILED.get();
+    (result, std::array::from_fn(|i| after[i] - before[i]))
+}
+
 /// Compiles a Metal source ONCE and returns the pipelines of `names`, in
 /// order. `fast_math = false` is for kernels whose division and rounding
 /// must reproduce a CPU oracle bit for bit (KV quantization).
@@ -1452,6 +1467,15 @@ pub(super) fn compile_kernels(
     let library = device
         .new_library_with_source(source, &options)
         .map_err(|error| InferError::Metal(format!("compilation kernels {names:?}: {error}")))?;
+    #[cfg(test)]
+    {
+        let [libraries, entries, fast] = COMPILED.get();
+        COMPILED.set([
+            libraries + 1,
+            entries + names.len(),
+            fast + usize::from(options.is_fast_math_enabled()),
+        ]);
+    }
     names
         .iter()
         .map(|name| {

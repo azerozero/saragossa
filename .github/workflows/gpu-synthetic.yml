@@ -28,6 +28,32 @@ env:
   SARAGOSSA_RUST_GPU_TIMESTAMPS: '0'
 
 jobs:
+  olala-identity:
+    name: Olala pre-migration identity
+    if: github.event_name != 'pull_request' || inputs.selected == 'true'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the formatted witness before the operations migration
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: cf4498faca0355debc4d54e1e5788546d629dc5f
+          path: .tmp/olala-before
+          persist-credentials: false
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: synthetic-macos
+          save-if: false
+      - name: Compare both math modes on the same device
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/test_olala_witnesses.py
+          export CARGO_TARGET_DIR="$PWD/target"
+          bash scripts/check_olala_ops.sh identity "$RUNNER_TEMP/olala" .tmp/olala-before
+
   # Separate job results expose a skipped or cancelled sibling to the gate.
   gpu-1:
     name: Synthetic GPU shard 1/2
@@ -132,6 +158,11 @@ jobs:
             decoder::state_snapshot::persistent::tests::process_restart_mtp_aligned_resume_matches_cold_greedy_synthetic
             decoder::tests::llama3_rope_metal_matches_cpu_oracle
             decoder::tests::resident_llama3_rope_matches_cpu_oracle
+            decode_resident::olala::olala_ops_norm_ring_synthetic
+            decode_resident::tests::grouped_arena_pipelines_preserve_bits_synthetic
+            decode_resident::olala::moe::tests::olala_ops_grouped_simd_synthetic
+            decode_resident::olala::session_tests::witnesses::olala_session_bits_digest_synthetic
+            decode_resident::olala::session_tests::witnesses::olala_ops_quantized_session_synthetic
           )
           tests_2=(
             decoder::tests::mtp_generation_publishes_shared_seed_history
@@ -206,6 +237,11 @@ jobs:
             qwen_loader::dense_bf16_tests::dense_bf16_file_storage_has_no_f32_copy
             qwen_loader::dense_bf16_tests::dense_bf16_kill_switch_keeps_f32
             qwen_loader::flint_tests::synthetic_flint_kl_reference_roundtrip
+            decode_resident::olala::mamba::scan_tests::olala_ops_scan_continuation_synthetic
+            decode_resident::olala::tests::olala_ops_linear_synthetic
+            decode_resident::olala::quant_tests::grouped_affine_experts_match_dequantized_synthetic
+            decode_resident::olala::moe::tests::olala_ops_packed_experts_synthetic
+            decode_resident::olala::session_tests::witnesses::olala_ops_shadow_synthetic
           )
           if [[ "$SHARD" == 1 ]]; then
             tests=("${tests_1[@]}")

@@ -1,5 +1,16 @@
 use super::super::mamba;
 use super::*;
+use crate::runtime_flags::{with_shared_ops, SharedOps};
+
+fn shared_experts() -> SharedOps {
+    SharedOps {
+        expert_compile: true,
+        moe_plan: true,
+        moe_products: true,
+        moe_combine: true,
+        ..SharedOps::default()
+    }
+}
 
 fn synthetic_expert_dims() -> Dims {
     Dims {
@@ -35,6 +46,161 @@ fn grouped_plan_without_nax_keeps_tile_capacity() {
     }
 }
 
+// Both halves are quiet NaNs, including when Fast writes compact bf16 H.
+const POISON: u32 = 0x7fc1_7fc1;
+
+struct Products {
+    h: Vec<u32>,
+    partial: Vec<u32>,
+    sum: Vec<u32>,
+}
+
+impl Products {
+    fn compare(&self, other: &Self) {
+        for (name, a, b) in [
+            ("H", &self.h, &other.h),
+            ("partials", &self.partial, &other.partial),
+            ("sum", &self.sum, &other.sum),
+        ] {
+            assert_eq!(a.len(), b.len(), "{name}");
+            let first = a.iter().zip(b).position(|(x, y)| x != y);
+            assert_eq!(first, None, "{name}: first differing word");
+        }
+    }
+
+    fn sums(&self) -> Vec<f32> {
+        self.sum.iter().copied().map(f32::from_bits).collect()
+    }
+}
+
+fn guarded_words(buf: &metal::BufferRef, len: usize, bf16: bool) -> Result<Vec<u32>> {
+    use crate::metal_backend::{read_u16_buffer, read_u32_buffer};
+    let mut words = if bf16 {
+        read_u16_buffer(buf, buf.length() as usize / 2)?
+            .into_iter()
+            .map(|v| u32::from(v) << 16)
+            .collect()
+    } else {
+        read_u32_buffer(buf, buf.length() as usize / 4)?
+    };
+    let guard = if bf16 { POISON & 0xffff_0000 } else { POISON };
+    assert!(
+        words.len() > len && words[len..].iter().all(|&x| x == guard),
+        "expert suffix"
+    );
+    words.truncate(len);
+    assert!(
+        words.iter().all(|&x| f32::from_bits(x).is_finite()),
+        "unwritten expert output"
+    );
+    Ok(words)
+}
+
+fn restore_slots(compact: &[u32], slots: &[u32], width: usize) -> Vec<u32> {
+    assert_eq!(compact.len(), slots.len() * width);
+    let mut restored = vec![POISON; compact.len()];
+    let mut seen = vec![false; slots.len()];
+    for (row, &slot) in compact.chunks_exact(width).zip(slots) {
+        let slot = slot as usize;
+        assert!(
+            !std::mem::replace(&mut seen[slot], true),
+            "duplicate slot {slot}"
+        );
+        let begin = slot * width;
+        restored[begin..begin + width].copy_from_slice(row);
+    }
+    restored
+}
+
+#[test]
+fn compact_h_uses_each_runs_permutation() {
+    assert_eq!(
+        restore_slots(&[5, 6, 1, 2, 3, 4], &[2, 0, 1], 2),
+        restore_slots(&[3, 4, 5, 6, 1, 2], &[1, 2, 0], 2)
+    );
+}
+
+fn expert_products(
+    moe: &OlalaMoeMetal,
+    s: &Scratch,
+    w: &Experts,
+    rows: usize,
+    path: ExpertDispatch,
+    ops: SharedOps,
+) -> Result<Products> {
+    use crate::metal_backend::{
+        commit_and_wait, read_u32_buffer, write_u32_buffer, EncoderEndGuard,
+    };
+    let d = moe.dims;
+    let slots = rows * d.top_k;
+    for buf in [&s.h, &s.partial, &s.routed_latent, &s.slots] {
+        write_u32_buffer(buf, &vec![POISON; buf.length() as usize / 4])?;
+    }
+    moe.encoded_products.set([None; 2]);
+    let queue = moe.executor.device().new_command_queue();
+    let cb = queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    with_shared_ops(ops, || moe.encode_experts(s, guard.encoder(), w, rows))?;
+    guard.end();
+    commit_and_wait(cb)?;
+    let scatter = path != ExpertDispatch::Direct;
+    assert_eq!(
+        moe.encoded_products.get(),
+        [Some(path), scatter.then_some(path)]
+    );
+    let nax = path == ExpertDispatch::GroupedNax;
+    let bf16 = nax && moe.fast.grouped_experts == Some(TiledPrecision::Fast);
+    let mut h = guarded_words(&s.h, slots * d.inter, bf16)?;
+    if nax {
+        h = restore_slots(&h, &read_u32_buffer(&s.slots, slots)?, d.inter);
+    }
+    let partial = if scatter {
+        guarded_words(&s.partial, slots * d.latent, false)?
+    } else {
+        Vec::new()
+    };
+    let sum = guarded_words(&s.routed_latent, rows * d.latent, false)?;
+    assert!(sum.iter().any(|&v| f32::from_bits(v) != 0.0));
+    Ok(Products { h, partial, sum })
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic grouped SIMD products with ragged widths"]
+fn olala_ops_grouped_simd_synthetic() -> Result<()> {
+    use crate::metal_backend::{write_f32_buffer, write_u32_buffer};
+    let d = Dims {
+        experts: 4,
+        top_k: 2,
+        latent: 61,
+        inter: 93,
+        ..synthetic_expert_dims()
+    };
+    let rows = 33;
+    let fast = OlalaFast {
+        grouped_experts: None,
+        ..OlalaFast::REDUCTIONS
+    };
+    let executor = MetalExecutor::new()?;
+    let kernels = Kernels::new(&executor, fast, false)?;
+    let moe = OlalaMoeMetal::from_layers(executor.into(), kernels, d, 1.0, vec![], rows + 1, fast);
+    let s = moe.scratch(&mut ScratchPool::default())?;
+    let samples = |n: usize, salt: usize| {
+        (0..n)
+            .map(|i| ((i * 13 + salt) % 31) as f32 / 32.0 - 0.375)
+            .collect::<Vec<_>>()
+    };
+    let n = d.experts * d.latent * d.inter;
+    let weights = experts_buffers(&moe.executor, &samples(n, 2), &samples(n, 3));
+    write_f32_buffer(&s.latent, &samples(rows * d.latent, 5))?;
+    let ids: Vec<_> = (0..rows as u32).flat_map(|i| [0, 1 + i % 3]).collect();
+    write_u32_buffer(&s.ids, &ids)?;
+    write_f32_buffer(&s.weights, &[0.25, 0.75, -100.0].repeat(rows))?;
+    let run = |ops| expert_products(&moe, &s, &weights, rows, ExpertDispatch::GroupedSimd, ops);
+    let legacy = run(SharedOps::default())?;
+    legacy.compare(&run(shared_experts())?);
+    Ok(())
+}
+
 #[test]
 #[ignore = "Metal GPU, synthetic bf16 experts with skewed routing"]
 fn olala_grouped_experts_synthetic() -> Result<()> {
@@ -51,7 +217,9 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
         ..OlalaFast::BASELINE
     };
     let kernels = Kernels::new(&executor, fast, false)?;
-    let mut moe = OlalaMoeMetal::from_layers(executor.into(), kernels, d, 1.0, vec![], rows, fast);
+    // NOTE: Leave at least one full tile after each active product.
+    let mut moe =
+        OlalaMoeMetal::from_layers(executor.into(), kernels, d, 1.0, vec![], rows + 3, fast);
     let scratch = moe.scratch(&mut ScratchPool::default())?;
     assert_eq!(moe.executor.grouped_relu2_cached_for_test(), [true, false]);
     let candidate = moe.fast;
@@ -156,12 +324,15 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
         crate::metal_backend::write_f32_buffer(&scratch.latent, &x)?;
         let mut run = |mode| -> Result<_> {
             moe.fast = mode;
-            let cb = queue.new_command_buffer();
-            let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-            moe.encode_experts(&scratch, guard.encoder(), &w, rows);
-            guard.end();
-            commit_and_wait(cb)?;
-            read_f32_buffer(&scratch.routed_latent, rows * d.latent)
+            let path = if mode.grouped_experts.is_some() {
+                ExpertDispatch::GroupedNax
+            } else {
+                ExpertDispatch::Direct
+            };
+            let run = |ops| expert_products(&moe, &scratch, &w, rows, path, ops);
+            let legacy = run(SharedOps::default())?;
+            legacy.compare(&run(shared_experts())?);
+            Ok(legacy.sums())
         };
         let got = run(candidate)?;
         let split = run(precise)?;
@@ -183,8 +354,13 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
             assert_eq!(split, want);
         }
     }
-    assert_eq!(moe.grouped_products.get(), if nax { 8 } else { 0 });
-    assert_eq!(moe.grouped_precise.get(), if nax { 4 } else { 0 });
+    eprintln!(
+        "olala-grouped-nax dispatched={} fallback={}",
+        moe.grouped_products.get(),
+        !nax
+    );
+    assert_eq!(moe.grouped_products.get(), if nax { 16 } else { 0 });
+    assert_eq!(moe.grouped_precise.get(), if nax { 8 } else { 0 });
     Ok(())
 }
 
@@ -390,4 +566,119 @@ fn expert_dispatch_by_shape() {
     assert_eq!(d.max_tiles(2), 12);
     assert_eq!(d.max_tiles(256), 336);
     assert_eq!(d.max_tiles(1024), 624);
+}
+
+#[test]
+fn shared_expert_plans_match_every_legacy_dispatch() -> Result<()> {
+    for (latent, inter) in [(16, 32), (384, 768), (384, 752), (513, 768), (512, 1025)] {
+        let dims = Dims {
+            experts: 256,
+            latent,
+            inter,
+            ..synthetic_expert_dims()
+        };
+        for rows in [
+            1, 2, 8, 31, 32, 33, 255, 256, 257, 341, 342, 1023, 1024, 1025,
+        ] {
+            let shape = dims.expert_shape(rows)?;
+            assert_eq!(shape.max_tiles(), dims.max_tiles(rows));
+            for fast in [
+                OlalaFast::EXACT,
+                OlalaFast::BASELINE,
+                OlalaFast::REDUCTIONS,
+                OlalaFast::XP,
+                OlalaFast::ALL,
+            ] {
+                for bf16 in [false, true] {
+                    let path = dims.expert_dispatch(rows, bf16, fast);
+                    for gather in [false, true] {
+                        assert_eq!(
+                            shape.product_dims(path, gather),
+                            dims.product_dims(path, rows, gather)
+                        );
+                    }
+                    assert_eq!(
+                        shape.select(dims.expert_policy(rows, bf16, fast)),
+                        dims.expert_dispatch(rows, bf16, fast),
+                        "rows={rows}, latent={latent}, inter={inter}, bf16={bf16}, {fast:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic packed expert products and sums"]
+fn olala_ops_packed_experts_synthetic() -> Result<()> {
+    use crate::metal_backend::{
+        commit_and_wait, read_u32_buffer, write_f32_buffer, write_u32_buffer, EncoderEndGuard,
+    };
+    use crate::qwen_loader::olala::quantize_rows;
+
+    // NOTE: Mini's routed widths are below gs64. Supply compatible stacks
+    // and fixed sorted IDs to isolate each product and the ordered sum.
+    let d = Dims {
+        experts: 4,
+        top_k: 2,
+        inter: 128,
+        ..synthetic_expert_dims()
+    };
+    let capacity = 33;
+    let executor = MetalExecutor::new()?;
+    let fast = OlalaFast::BASELINE;
+    let kernels = with_shared_ops(shared_experts(), || Kernels::new(&executor, fast, true))?;
+    let moe = OlalaMoeMetal::from_layers(executor.into(), kernels, d, 1.0, vec![], capacity, fast);
+    let s = moe.scratch(&mut ScratchPool::default())?;
+    let queue = moe.executor.device().new_command_queue();
+    let values = |n: usize, salt: usize| {
+        (0..n)
+            .map(|i: usize| ((i * 13 + salt) % 31) as f32 / 37.0 - 0.4)
+            .collect::<Vec<_>>()
+    };
+    let n = d.experts * d.latent * d.inter;
+    write_f32_buffer(&s.latent, &values(capacity * d.latent, 5))?;
+    write_u32_buffer(&s.ids, &[0, 3].repeat(capacity))?;
+    write_f32_buffer(&s.weights, &[0.25, 0.75, -100.0].repeat(capacity))?;
+    for bits in [4, 8] {
+        let a = quantize_rows(&values(n, 2), d.latent, bits, false)?;
+        let b = quantize_rows(&values(n, 3), d.inter, bits, false)?;
+        let packed = affine_experts(&moe.executor, &a, &b);
+        let plain = Experts {
+            w_in: upload(&moe.executor, &a.dequantize(0..a.rows)),
+            w_out: upload(&moe.executor, &b.dequantize(0..b.rows)),
+            bf16: false,
+            affine: None,
+        };
+        for rows in [1, 2, 31, 32, 33] {
+            let run = |ops, weights: &Experts| -> Result<_> {
+                let cb = queue.new_command_buffer();
+                let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+                with_shared_ops(ops, || {
+                    moe.encode_experts(&s, guard.encoder(), weights, rows)
+                })?;
+                guard.end();
+                commit_and_wait(cb)?;
+                Ok([
+                    read_u32_buffer(&s.h, rows * d.top_k * d.inter)?,
+                    read_u32_buffer(&s.partial, rows * d.top_k * d.latent)?,
+                    read_u32_buffer(&s.routed_latent, rows * d.latent)?,
+                ])
+            };
+            let oracle = run(SharedOps::default(), &plain)?;
+            assert!(oracle[2].iter().any(|&v| v != 0));
+            for ops in [SharedOps::default(), shared_experts()] {
+                for buf in [&s.h, &s.partial, &s.routed_latent] {
+                    write_f32_buffer(buf, &vec![f32::NAN; buf.length() as usize / 4])?;
+                }
+                let got = run(ops, &packed)?;
+                for (i, (a, b)) in got.iter().zip(&oracle).enumerate() {
+                    let first = a.iter().zip(b).position(|(x, y)| x != y);
+                    assert_eq!(first, None, "u{bits} rows={rows} product={i} {ops:?}");
+                }
+            }
+        }
+    }
+    Ok(())
 }

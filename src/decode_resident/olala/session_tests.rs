@@ -165,6 +165,8 @@
 //! the boundary hinges on an expert flip on a near-tie, the default
 //! is not changed on this draw.
 
+mod witnesses;
+
 use super::v4_tests::Dispatches;
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
@@ -468,6 +470,10 @@ fn length_scenarios(ids: &[usize], lengths: &[usize], decode: usize) -> Vec<Vec<
 #[test]
 #[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_chunked_prefill_matches_token_by_token_synthetic() {
+    check_chunk_boundaries();
+}
+
+pub(super) fn check_chunk_boundaries() {
     let (reference, _) = mini();
     let c = reference.checkpoint().config.clone();
     let ids: Vec<usize> = (0..400).map(|i| (i * 37 + 11) % c.vocab).collect();
@@ -734,12 +740,26 @@ const NEAR_TIE: f32 = 1.0e-2;
 /// of `want`; returns the failures against the thresholds `tol`.
 fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -> Vec<String> {
     let mut failures = Vec::new();
+    assert_eq!(want.len(), got.len(), "{label}: scenarios");
+    assert!(!want.is_empty(), "{label}: no scenarios");
     for (index, (w, g)) in want.iter().zip(got).enumerate() {
+        assert_eq!(w.len(), g.len(), "{label}: scenario {index} calls");
+        assert!(!w.is_empty(), "{label}: empty scenario {index}");
         let (mut rel, mut worst, mut sum) = (0.0_f64, 0.0_f64, 0.0_f64);
         let mut flips = Vec::new();
         for (call, (a, b)) in w.iter().zip(g).enumerate() {
-            rel = rel.max(relative_error(b, a).0);
+            assert_eq!(a.len(), b.len(), "{label}: scenario {index} call {call}");
+            assert!(
+                a.len() >= 2 && a.iter().chain(b).all(|x| x.is_finite()),
+                "{label}: invalid logits in scenario {index} call {call}"
+            );
+            let error = relative_error(b, a).0;
             let k = kl(a, b);
+            assert!(
+                error.is_finite() && k.is_finite(),
+                "{label}: invalid metrics in scenario {index} call {call}"
+            );
+            rel = rel.max(error);
             worst = worst.max(k);
             sum += k;
             if argmax(a) != argmax(b) {
@@ -748,14 +768,18 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
                 flips.push((call, argmax(a), argmax(b), sorted[0] - sorted[1]));
             }
         }
-        let mean = sum / w.len().max(1) as f64;
+        let mean = sum / w.len() as f64;
+        assert!(
+            mean.is_finite(),
+            "{label}: invalid mean in scenario {index}"
+        );
         eprintln!(
             "  {label}, scenario {index}: logits rel={rel:.3e}, max KL={worst:.3e}, \
              mean={mean:.3e}, argmax ≠ (call, exact, fast, margin) {flips:?}"
         );
         let failed = match tol {
             Tol::None => false,
-            Tol::PreciseSmoke => !mean.is_finite() || mean > KL_MEAN_TOL_PRECISE,
+            Tol::PreciseSmoke => mean > KL_MEAN_TOL_PRECISE,
             Tol::PerCall => rel >= LOGITS_TOL || worst >= KL_TOL || !flips.is_empty(),
             Tol::Routing => {
                 worst >= KL_CALL_TOL_V2
@@ -771,6 +795,23 @@ fn drift(label: &str, want: &[Vec<Vec<f32>>], got: &[Vec<Vec<f32>>], tol: Tol) -
         }
     }
     failures
+}
+
+#[test]
+#[should_panic(expected = "invalid logits")]
+fn drift_rejects_non_finite_logits() {
+    drift(
+        "probe",
+        &[vec![vec![0.0, 1.0]]],
+        &[vec![vec![f32::NAN, 1.0]]],
+        Tol::PerCall,
+    );
+}
+
+#[test]
+#[should_panic(expected = "scenario 0 calls")]
+fn drift_rejects_missing_calls() {
+    drift("probe", &[vec![vec![0.0, 1.0]]], &[vec![]], Tol::PerCall);
 }
 
 #[test]
@@ -792,7 +833,7 @@ fn olala_tiled_smoke_checks_each_scenario_mean() {
 /// Levers `configs` against exact kernels over `scenarios` (upstream mode),
 /// in chunks of `chunk` then token by token, and noise floor of the upstream
 /// states; prints the verdict of each configuration and requires
-/// [`OlalaFast::BASELINE`] to pass (it must be in `configs`).
+/// [`OlalaFast::BASELINE`] and, for per-call checks, [`OlalaFast::XP`].
 fn fast_vs_exact(
     reference: &OlalaReference,
     scenarios: &[Vec<Vec<usize>>],
@@ -838,12 +879,20 @@ fn fast_vs_exact(
     assert!(verdicts
         .iter()
         .any(|(config, _)| *config == OlalaFast::BASELINE));
+    if tol == Tol::PerCall {
+        assert!(
+            verdicts.iter().any(|(config, _)| *config == OlalaFast::XP),
+            "missing required Xp comparison"
+        );
+    }
     let failures: Vec<&String> = verdicts
         .iter()
-        .filter(|(config, _)| *config == OlalaFast::BASELINE)
+        .filter(|(config, _)| {
+            *config == OlalaFast::BASELINE || (tol == Tol::PerCall && *config == OlalaFast::XP)
+        })
         .flat_map(|(_, f)| f)
         .collect();
-    assert!(failures.is_empty(), "E baseline: {failures:#?}");
+    assert!(failures.is_empty(), "required fast arms: {failures:#?}");
 }
 
 #[test]
@@ -1647,7 +1696,7 @@ fn olala_bits_fingerprint_requires_reference_inputs() -> std::io::Result<()> {
     Ok(())
 }
 
-fn fingerprint(value: &impl std::hash::Hash) -> u64 {
+pub(super) fn fingerprint(value: &impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);

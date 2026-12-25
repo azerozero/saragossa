@@ -116,6 +116,7 @@ pub(crate) use self::shared_rows::{
 mod na_gemm;
 mod nax_rows;
 pub(crate) use self::nax_rows::{NaxRowsAttention, NaxRowsBuffers, NaxRowsDispatch};
+pub(crate) mod ops;
 mod pipelines;
 #[cfg(test)]
 pub(crate) use self::flags::with_metal_fast_math_override;
@@ -221,7 +222,7 @@ pub(crate) use self::na_exact::NA_EXACT_MIN_BATCH;
 use self::na_gemm::NA_GEMM_SRC;
 #[cfg(test)]
 use self::pipelines::KernelSources;
-pub(crate) use self::pipelines::{compile_library, pipeline};
+pub(crate) use self::pipelines::{compile_batches, compile_library, pipeline};
 #[cfg(feature = "devtools")]
 pub(crate) use self::profiling::decode_profile_thread_dispatches;
 #[cfg(test)]

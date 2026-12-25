@@ -272,6 +272,9 @@ out-of-range overrides. The registered v4 scripts explicitly set 256.
 
 ## Registered arms
 
+For the migration switches and the same-device PR checks, see the
+[Olala operations migration](olala-ops.md).
+
 All splits use upstream state, 256-token chunks, unquantized weights and
 `reductions` off. E keeps the previous default `weights,reorg`. X is the
 pilot's original, unfused Xp and adds

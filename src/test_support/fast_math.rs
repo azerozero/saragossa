@@ -15,7 +15,8 @@ const GLOBAL: &str = "true";
 const PRECISE: &str = "false";
 const SITES: &[(&str, &[&str])] = &[
     ("examples/mtp_qmm_gate.rs", &[GLOBAL]),
-    ("src/decode_resident/arena.rs", &[GLOBAL; 20]),
+    // NOTE: All 23 attention, gate, RoPE and copy kernels allow the global policy.
+    ("src/decode_resident/arena.rs", &[GLOBAL; 3]),
     ("src/decode_resident/attention.rs", &[GLOBAL]),
     ("src/decode_resident/dflash.rs", &[GLOBAL; 2]),
     ("src/decode_resident/flash_next/hc_boundary.rs", &[PRECISE]),
@@ -33,7 +34,8 @@ const SITES: &[(&str, &[&str])] = &[
     ("src/decode_resident/kernels.rs", &[GLOBAL, "fast_math"]),
     ("src/decode_resident/kv_quant.rs", &[PRECISE, GLOBAL]),
     ("src/decode_resident/olala/mod.rs", &[PRECISE]),
-    ("src/decode_resident/olala/moe.rs", &[PRECISE]),
+    // NOTE: The base library and the u4/u8 group both veto fast math.
+    ("src/decode_resident/olala/moe.rs", &[PRECISE; 2]),
     ("src/decode_resident/olala/moe/decode.rs", &[PRECISE]),
     ("src/decode_resident/rope_tests.rs", &[GLOBAL]),
     ("src/decode_resident/rows.rs", &[GLOBAL; 2]),

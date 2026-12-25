@@ -1091,12 +1091,26 @@ impl OlalaMambaMetal {
             .ok_or_else(|| InferError::Config(format!("olala Metal: layer {layer} is not M")))?;
         // Validate the scan buffers before head preparation encodes the angle update.
         let scan = StatefulScan::new(rows, [lay.heads, lay.p, lay.n], &state.ssm, &scratch.inner)?;
-        let end = state.pos + rows;
+        let plan = crate::runtime_flags::shared_ops()
+            .scan
+            .then(|| {
+                crate::metal_backend::ops::scan::MimoScan::new(
+                    state.pos,
+                    scan.steps,
+                    [lay.heads, lay.p, lay.n, lay.rank, lay.stride],
+                )
+            })
+            .transpose()?;
+        let end = plan
+            .as_ref()
+            .map_or_else(|| state.pos + rows, |plan| plan.end);
         linear.encode(encoder, x_buf, lay.hidden, &state.proj, &scratch.proj)?;
         let encoder = if let Some(decode) = kernels.decode.as_ref().filter(|_| pass == Pass::Decode)
         {
             #[cfg(test)]
             let encoder = at_encoder_stage(encoder, &mut stages, "M.1 fused decode")?;
+            #[cfg(test)]
+            super::witness_paths::record("scan.fused", rows, lay.n, lay.p);
             decode.encode(encoder, state, &scratch.proj, &scan, self.eps, self.mode);
             #[cfg(test)]
             {
@@ -1104,7 +1118,10 @@ impl OlalaMambaMetal {
             }
             encoder
         } else {
-            let (prev, last) = (factor_slot(state.pos), factor_slot(end));
+            let (prev, last) = match &plan {
+                Some(plan) => (plan.previous, plan.last),
+                None => (factor_slot(state.pos), factor_slot(end)),
+            };
             // One token writes `k`/`x` directly into the state. A chunk goes through
             // the scratch, with the last row copied after the recurrence.
             let (k_rows, x_rows): (&Buffer, &Buffer) = if rows == 1 {
@@ -1114,16 +1131,27 @@ impl OlalaMambaMetal {
             };
             #[cfg(test)]
             let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
-            RowRmsNorm::Paired {
-                rank: lay.rank,
-                offset: lay.dyn_off,
+            let shape = [rows, lay.stride, lay.n];
+            let buffers: [&metal::BufferRef; 4] =
+                [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc];
+            if crate::runtime_flags::shared_ops().norm {
+                crate::metal_backend::ops::norm::ProjectionNorm::Factors {
+                    rank: lay.rank,
+                    offset: lay.dyn_off,
+                }
+                .encode(encoder, &kernels.bc_norm, shape, buffers, self.eps)?;
+            } else {
+                RowRmsNorm::Paired {
+                    rank: lay.rank,
+                    offset: lay.dyn_off,
+                }
+                .encode(encoder, &kernels.bc_norm, shape, buffers, self.eps)?;
             }
-            .encode(
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::save(
+                &self.executor,
                 encoder,
-                &kernels.bc_norm,
-                [rows, lay.stride, lay.n],
-                [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc],
-                self.eps,
+                &[("M.norm", &scratch.bc, rows * 2 * lay.rank * lay.n)],
             )?;
             kernels.encode_heads(encoder, state, scratch, lay, scan.steps, [k_rows, x_rows])?;
             #[cfg(test)]
@@ -1139,31 +1167,52 @@ impl OlalaMambaMetal {
                 let (groups, threads) = kernels.state_grid;
                 (&kernels.state, groups, threads)
             };
-            encoder.set_compute_pipeline_state(pipeline);
-            bind(
-                encoder,
-                &[
-                    &scratch.proj,
-                    &scratch.coef,
-                    &scratch.q,
-                    k_rows,
-                    x_rows,
-                    &state.k[prev],
-                    &state.x[prev],
-                    &state.mimo_x,
-                    &state.mimo_z,
-                    &state.mimo_out,
-                    &state.d,
-                ],
+            #[cfg(test)]
+            super::witness_paths::record(
+                if tiled.is_some() {
+                    "scan.tiled"
+                } else if kernels.split {
+                    "scan.split"
+                } else {
+                    "scan.ordered"
+                },
+                rows,
+                lay.n,
+                lay.p,
             );
-            scan.bind_in_place(encoder, [11, 11], 12);
-            set_value(encoder, 13, &lay.dims(usize::from(state.pos > 0)));
-            set_value(
-                encoder,
-                14,
-                &[scan.steps, lay.stride as u32, lay.heads as u32, 0],
-            );
-            dispatch(encoder, (groups, lay.heads), threads);
+            let inputs: [&Buffer; 11] = [
+                &scratch.proj,
+                &scratch.coef,
+                &scratch.q,
+                k_rows,
+                x_rows,
+                &state.k[prev],
+                &state.x[prev],
+                &state.mimo_x,
+                &state.mimo_z,
+                &state.mimo_out,
+                &state.d,
+            ];
+            if let Some(plan) = plan {
+                plan.encode(
+                    &scan,
+                    encoder,
+                    pipeline,
+                    [groups, threads],
+                    inputs.map(|b| b.as_ref()),
+                )?;
+            } else {
+                encoder.set_compute_pipeline_state(pipeline);
+                bind(encoder, &inputs);
+                scan.bind_in_place(encoder, [11, 11], 12);
+                set_value(encoder, 13, &lay.dims(usize::from(state.pos > 0)));
+                set_value(
+                    encoder,
+                    14,
+                    &[scan.steps, lay.stride as u32, lay.heads as u32, 0],
+                );
+                dispatch(encoder, (groups, lay.heads), threads);
+            }
             if rows > 1 {
                 #[cfg(test)]
                 {
@@ -1179,6 +1228,21 @@ impl OlalaMambaMetal {
             }
             encoder
         };
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::save(
+            &self.executor,
+            encoder,
+            &[
+                ("M.scan", &scratch.inner, rows * lay.inner()),
+                ("M.state", &state.ssm, lay.heads * lay.p * lay.n),
+                (
+                    "M.k",
+                    &state.k[factor_slot(end)],
+                    lay.heads * lay.rank * lay.n,
+                ),
+                ("M.x", &state.x[factor_slot(end)], lay.inner()),
+            ],
+        )?;
         #[cfg(test)]
         let encoder = at_encoder_stage(encoder, &mut stages, "M.4 out_proj")?;
         linear.encode(encoder, &scratch.inner, lay.inner(), &state.mixer_proj, y)?;

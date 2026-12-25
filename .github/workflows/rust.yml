@@ -49,6 +49,9 @@ jobs:
               - '.github/workflows/gpu-synthetic.yml'
               - '.github/workflows/rust.yml'
               - 'tools/gpu_gate_test.py'
+              - 'scripts/check_olala_ops.sh'
+              - 'scripts/compare_olala_witnesses.py'
+              - 'scripts/test_olala_witnesses.py'
             bench:
               - '.github/workflows/gpu-synthetic.yml'
               - 'bench/**'

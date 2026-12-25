@@ -442,6 +442,18 @@ impl OlalaSession {
         rows: usize,
         request: &mut Request,
     ) -> Result<()> {
+        #[cfg(test)]
+        super::witness_paths::record(
+            match request.head {
+                Head::Token(None) => "head.argmax",
+                Head::Token(Some((s, _))) if s.top_k == 0 && s.top_p >= 1.0 => "head.gumbel",
+                Head::Token(Some(_)) => "head.topk",
+                Head::Logits => "head.logits",
+            },
+            rows,
+            self.vocab,
+            self.hidden,
+        );
         self.blocks.m.encode_round(encoder, request.prefill);
         let executor = &self.blocks.v.executor;
         let hidden = if rows > 1 {
@@ -551,13 +563,37 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
             assert_ne!(io[0].as_ptr(), y.as_ptr());
             assert_ne!(io[1].as_ptr(), y.as_ptr());
         }
+        // NOTE: Fail late in tail allocation while both head leases are live.
+        let conflict = gpu.blocks.pool.lease::<u32>(
+            gpu.blocks.v.executor.device(),
+            "moe.offsets",
+            MTLResourceOptions::StorageModeShared,
+            [1, 1],
+        )?;
+        let error = gpu
+            .logits(&ids[..1])
+            .expect_err("invariant: conflicting tail lease");
+        assert!(error
+            .to_string()
+            .contains("conflicting scratch lease: moe.offsets"));
+        assert_eq!(gpu.blocks.pool.live_leases(), 1);
+        drop(conflict);
+        assert_eq!(gpu.blocks.pool.live_leases(), 0);
         let mut replay = |chunk| -> Result<_> {
             gpu.reset()?;
             gpu.set_chunk(chunk);
             gpu.blocks.moe.capture_routes(ids.len());
             let mut logits = Vec::new();
             for call in [&ids[..ids.len() - 1], &ids[ids.len() - 1..]] {
+                gpu.blocks.tail_leases = 0;
                 logits.extend(gpu.logits(call)?.into_iter().map(f32::to_bits));
+                // NOTE: Two head buffers, two residuals, mixer output,
+                // thirteen expert roles and the optional tile plan.
+                assert_eq!(
+                    gpu.blocks.tail_leases,
+                    18 + usize::from(mode.grouped_experts.is_some())
+                );
+                assert_eq!(gpu.blocks.pool.live_leases(), 0);
             }
             assert_eq!(
                 gpu.blocks.pool.allocations(),

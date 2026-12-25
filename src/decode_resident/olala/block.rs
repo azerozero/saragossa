@@ -87,6 +87,8 @@ pub(crate) struct OlalaBlocksMetal {
     pub(super) trace_routes: Option<Vec<(Vec<usize>, f32)>>,
     #[cfg(test)]
     last_trace: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    #[cfg(test)]
+    pub(super) tail_leases: usize,
 }
 
 impl OlalaBlocksMetal {
@@ -139,6 +141,8 @@ impl OlalaBlocksMetal {
             trace_routes: None,
             #[cfg(test)]
             last_trace: None,
+            #[cfg(test)]
+            tail_leases: 0,
         };
         // Pay for block scratch at load and report allocation failures
         // before the first request. Release each mixer before leasing the next.
@@ -187,9 +191,15 @@ impl OlalaBlocksMetal {
     ) -> Result<&'a Buffer> {
         let [mut src, mut dst] = [&io[0], &io[1]];
         for layer in 0..self.v.layers.len() {
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::layer(layer);
             let y = self.mixer_output()?;
             self.mixer(pass, layer, [src, &y], chunk)?;
             let scratch = self.moe.scratch(&mut self.pool)?;
+            #[cfg(test)]
+            {
+                self.tail_leases = self.pool.live_leases();
+            }
             self.tail(pass, layer, [src, &y, dst], chunk, &scratch)?;
             std::mem::swap(&mut src, &mut dst);
         }
