@@ -14,7 +14,7 @@
 
 use metal::Buffer;
 
-use super::{bind, dispatch, moe, pipelines, quant, set_value, upload as buffer};
+use super::{bind, dispatch, moe, pipelines, set_value, upload as buffer};
 use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
 use crate::qwen_loader::olala::{quantize_rows, OlalaAffine};
 
@@ -223,7 +223,8 @@ fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
     for e in 0..experts {
         offsets[e + 1] += offsets[e];
     }
-    for bits in [4, 8] {
+    let packed = moe::packed_pipelines(&executor).expect("invariant: affine pipelines");
+    for (bits, [q_in, q_parts, q_in_seq, q_out_seq]) in [4, 8].into_iter().zip(packed) {
         let qi = quantize_rows(&w_in, latent, bits, false).expect("invariant: quantize in");
         let qo = quantize_rows(&w_out, inter, bits, false).expect("invariant: quantize out");
         let di = qi.dequantize(0..qi.rows);
@@ -239,17 +240,6 @@ fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
             ],
         )
         .expect("invariant: f32 pipelines");
-        let [q_in, q_parts, q_in_seq, q_out_seq] = pipelines(
-            &executor,
-            quant::SOURCE,
-            [
-                format!("olala_expert_in_q{bits}").as_str(),
-                format!("olala_expert_out_parts_q{bits}").as_str(),
-                format!("olala_expert_in_seq_q{bits}").as_str(),
-                format!("olala_expert_out_seq_q{bits}").as_str(),
-            ],
-        )
-        .expect("invariant: affine pipelines");
         let b = |d: &[f32]| buffer(&executor, d);
         let (xb, hb, idb) = (b(&x), b(&h), buffer(&executor, &ids));
         let (offb, slb) = (buffer(&executor, &offsets), buffer(&executor, &slots));
@@ -346,6 +336,17 @@ fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
         check("expert_out_seq", &want, &got, pairs * latent);
         assert!(failures.is_empty(), "{failures:?}");
     }
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic u4 and u8 experts"]
+fn grouped_affine_experts_match_dequantized_synthetic() {
+    use crate::runtime_flags::{with_shared_ops, SharedOps};
+    let ops = SharedOps {
+        expert_compile: true,
+        ..SharedOps::default()
+    };
+    with_shared_ops(ops, affine_expert_kernels_match_f32_on_dequantized_bitwise);
 }
 
 /// Real weights: quantized default against the exact kernels on the same

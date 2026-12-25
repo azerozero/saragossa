@@ -103,6 +103,8 @@ jobs:
             decode_resident::olala::olala_kv_row_norm_ring_bits_synthetic
             decode_resident::olala::moe::tests::olala_router_compensated_margin_synthetic
             decode_resident::olala::tests::olala_linear_precision_synthetic
+            decode_resident::tests::grouped_arena_pipelines_preserve_bits_synthetic
+            decode_resident::olala::quant_tests::grouped_affine_experts_match_dequantized_synthetic
             decode_resident::olala::quant_tests::olala_linear_ragged_tiles_synthetic
             decode_resident::olala::session::olala_session_profile_reconciles_synthetic
             decode_resident::olala::session::olala_session_scratch_reuse_synthetic

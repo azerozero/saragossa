@@ -40,6 +40,46 @@ pub(super) fn try_state() -> Result<Option<DecodeResidentState>> {
         .transpose()
 }
 
+#[test]
+#[ignore = "Metal GPU, synthetic resident arena"]
+fn grouped_arena_pipelines_preserve_bits_synthetic() -> Result<()> {
+    use crate::runtime_flags::{with_shared_ops, SharedOps};
+
+    let device = crate::test_support::require_metal_device()
+        .ok_or_else(|| InferError::Metal("grouped arena requires Metal".into()))?;
+    let run = |arena_compile| -> Result<Vec<u32>> {
+        let ops = SharedOps {
+            arena_compile,
+            ..SharedOps::default()
+        };
+        let state = with_shared_ops(ops, || DecodeResidentState::new(device.clone()))?;
+        let input: Vec<_> = (0..1024).map(pseudo).collect();
+        let (q, gate) = state.split_q_gate(&input, 4, 128)?;
+        let rotated =
+            state.rms_norm_rope_decode(&q, &[1.0; 128], 4, 128, 64, 128, 17, 1.0e-6, 10_000.0)?;
+        let mut results = Vec::new();
+        for bf16 in [false, true] {
+            let mut kv = state.full_attention(2, 4, 2, 128, bf16)?;
+            kv.seed(&q, &gate, 2)?;
+            let ctx = kv.attention_decode(&rotated)?;
+            results.extend(
+                state
+                    .apply_attn_gate(&ctx, &gate)?
+                    .into_iter()
+                    .map(f32::to_bits),
+            );
+        }
+        Ok(results)
+    };
+    for fast in [false, true] {
+        crate::metal_backend::with_metal_fast_math_override(fast, || -> Result<()> {
+            assert_eq!(run(false)?, run(true)?);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 fn build_pipeline(device: &Device, name: &str) -> ComputePipelineState {
     let options = crate::metal_backend::compile_options(true);
     let library = device

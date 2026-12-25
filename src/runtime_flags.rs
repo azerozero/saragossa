@@ -3280,6 +3280,38 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
     })
 }
 
+/// Independent migration switches. Resolve once per process, with isolated
+/// thread-local overrides for comparisons of two sessions in the same test.
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedOps {
+    pub(crate) arena_compile: bool,
+    pub(crate) expert_compile: bool,
+}
+
+#[cfg(all(test, gpu_metal))]
+thread_local! {
+    static OPS_OVERRIDE: Cell<Option<SharedOps>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_shared_ops<R>(ops: SharedOps, run: impl FnOnce() -> R) -> R {
+    with_test_override(&OPS_OVERRIDE, ops, run)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn shared_ops() -> SharedOps {
+    #[cfg(test)]
+    if let Some(ops) = OPS_OVERRIDE.with(Cell::get) {
+        return ops;
+    }
+    static OPS: OnceLock<SharedOps> = OnceLock::new();
+    *OPS.get_or_init(|| SharedOps {
+        arena_compile: env_flag("SARAGOSSA_OPS_ARENA_COMPILE", false),
+        expert_compile: env_flag("SARAGOSSA_OPS_EXPERT_COMPILE", false),
+    })
+}
+
 /// Exact Olala kernels (`SARAGOSSA_OLALA_EXACT=1`): f32 weights, sequential
 /// sums and f32 order of the CPU reference, bit-identical token
 /// by token. The exact profile sets this flag. It overrides every Olala

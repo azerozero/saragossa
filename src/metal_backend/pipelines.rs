@@ -19,6 +19,75 @@ pub fn compile_options(allow_fast_math: bool) -> CompileOptions {
     options
 }
 
+/// Resolve related entry points in declaration order. The closure captures
+/// one device, effective source and math policy. No library or failure can
+/// escape to another group, session or runtime override.
+pub(crate) fn compile_batches<T, const N: usize>(
+    names: [&str; N],
+    legacy: &[usize],
+    grouped: bool,
+    mut load: impl FnMut(&[&str]) -> Result<Vec<T>>,
+) -> Result<[T; N]> {
+    let mut remaining = names.as_slice();
+    let mut pipelines = Vec::with_capacity(N);
+    for &count in if grouped { &[N][..] } else { legacy } {
+        let Some((batch, rest)) = remaining.split_at_checked(count) else {
+            return Err(InferError::Metal("invalid pipeline batch".into()));
+        };
+        let loaded = load(batch)?;
+        if loaded.len() != count {
+            return Err(InferError::Metal(format!(
+                "incomplete pipelines for {batch:?}"
+            )));
+        }
+        pipelines.extend(loaded);
+        remaining = rest;
+    }
+    pipelines
+        .try_into()
+        .map_err(|_| InferError::Metal("incomplete pipeline group".into()))
+}
+
+#[test]
+fn pipeline_batches_preserve_order_counts_and_errors() -> Result<()> {
+    fn batches<const N: usize>(legacy: &[usize], grouped: bool) -> Result<Vec<usize>> {
+        let mut calls = Vec::new();
+        let mut next = 0;
+        let result = compile_batches(["entry"; N], legacy, grouped, |batch| {
+            calls.push(batch.len());
+            Ok(batch
+                .iter()
+                .map(|_| {
+                    next += 1;
+                    next
+                })
+                .collect())
+        })?;
+        assert_eq!(result, std::array::from_fn(|i| i + 1));
+        Ok(calls)
+    }
+    for grouped in [false, true] {
+        let mut arena = batches::<12>(&[1; 12], grouped)?;
+        arena.extend(batches::<2>(&[1; 2], grouped)?);
+        arena.extend(batches::<9>(&[1, 1, 1, 1, 1, 4], grouped)?);
+        assert_eq!(arena.len(), if grouped { 3 } else { 20 });
+        assert_eq!(arena.iter().sum::<usize>(), 23);
+        let packed = batches::<8>(&[4, 4], grouped)?;
+        assert_eq!(packed.len(), if grouped { 1 } else { 2 });
+        assert_eq!(packed.iter().sum::<usize>(), 8);
+    }
+    let missing = compile_batches(["x"], &[1], true, |_| Ok(Vec::<()>::new()));
+    assert!(missing.is_err());
+    let mut calls = 0;
+    let failed = compile_batches::<(), 2>(["x", "y"], &[1, 1], false, |_| {
+        calls += 1;
+        Err(InferError::Metal("compile failed".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(calls, 1);
+    Ok(())
+}
+
 /// Compiles a standalone MSL source (micro kernels, denoising, TTS codec)
 /// with the shared options of [`compile_options`].
 ///

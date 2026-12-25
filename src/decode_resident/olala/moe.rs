@@ -25,9 +25,11 @@ use std::sync::Arc;
 
 use metal::{Buffer, ComputeCommandEncoderRef, ComputePipelineState, MTLResourceOptions};
 
+#[cfg(test)]
+use super::pipelines;
 use super::{
-    bind, dispatch, exact_bf16, pipelines, quant, set_value, upload, weights, KernelLever,
-    OlalaFast, Pass, Projections, TiledPrecision,
+    bind, dispatch, exact_bf16, quant, set_value, upload, weights, KernelLever, OlalaFast, Pass,
+    Projections, TiledPrecision,
 };
 #[cfg(test)]
 use crate::metal_backend::read_f32_buffer;
@@ -510,25 +512,46 @@ fn quant_kernels(
             "olala: packed experts require `reorg` without `reductions` or `experts`".into(),
         ));
     }
-    let kernels = |bits: usize| -> Result<QuantKernels> {
-        let [expert_in, expert_out_parts, expert_in_seq, expert_out_seq] = pipelines(
-            executor,
-            quant::SOURCE,
+    let [in4, parts4, gather4, scatter4, in8, parts8, gather8, scatter8] =
+        crate::metal_backend::compile_batches(
             [
-                format!("olala_expert_in_q{bits}").as_str(),
-                format!("olala_expert_out_parts_q{bits}").as_str(),
-                format!("olala_expert_in_seq_q{bits}").as_str(),
-                format!("olala_expert_out_seq_q{bits}").as_str(),
+                "olala_expert_in_q4",
+                "olala_expert_out_parts_q4",
+                "olala_expert_in_seq_q4",
+                "olala_expert_out_seq_q4",
+                "olala_expert_in_q8",
+                "olala_expert_out_parts_q8",
+                "olala_expert_in_seq_q8",
+                "olala_expert_out_seq_q8",
             ],
+            &[4, 4],
+            crate::runtime_flags::shared_ops().expert_compile,
+            |names| super::compile_kernels(executor.device(), quant::SOURCE, names, false),
         )?;
-        Ok(QuantKernels {
-            expert_in,
-            expert_out_parts,
-            expert_in_seq,
-            expert_out_seq,
-        })
+    let kernels = |expert_in, expert_out_parts, expert_in_seq, expert_out_seq| QuantKernels {
+        expert_in,
+        expert_out_parts,
+        expert_in_seq,
+        expert_out_seq,
     };
-    Ok(Some([kernels(4)?, kernels(8)?]))
+    Ok(Some([
+        kernels(in4, parts4, gather4, scatter4),
+        kernels(in8, parts8, gather8, scatter8),
+    ]))
+}
+
+#[cfg(test)]
+pub(super) fn packed_pipelines(executor: &MetalExecutor) -> Result<[[ComputePipelineState; 4]; 2]> {
+    Ok(quant_kernels(executor, true, OlalaFast::BASELINE)?
+        .ok_or_else(|| InferError::Metal("packed pipelines missing".into()))?
+        .map(|q| {
+            [
+                q.expert_in,
+                q.expert_out_parts,
+                q.expert_in_seq,
+                q.expert_out_seq,
+            ]
+        }))
 }
 
 impl OlalaMoeMetal {

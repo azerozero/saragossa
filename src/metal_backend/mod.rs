@@ -219,7 +219,7 @@ pub(crate) use self::na_exact::NA_EXACT_MIN_BATCH;
 use self::na_gemm::NA_GEMM_SRC;
 #[cfg(test)]
 use self::pipelines::KernelSources;
-pub(crate) use self::pipelines::{compile_library, pipeline};
+pub(crate) use self::pipelines::{compile_batches, compile_library, pipeline};
 #[cfg(feature = "devtools")]
 pub(crate) use self::profiling::decode_profile_thread_dispatches;
 #[cfg(test)]
