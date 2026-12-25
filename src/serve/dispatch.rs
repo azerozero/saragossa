@@ -1710,14 +1710,22 @@ mod tests {
     #[test]
     fn admin_refuses_tcp_even_with_a_valid_bearer() {
         let (mut dispatcher, rx) = dispatcher_with(Some("test"), 4, usize::MAX, 1);
-        let head = b"GET /admin/status HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n";
-        assert!(response(connect(&dispatcher, head)).starts_with("HTTP/1.1 404"));
+        let requests = [
+            "GET /admin/status HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n",
+            "GET /metrics HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n",
+            "POST /admin/menu HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 0\r\n\r\n",
+            "POST /admin/gpu_share HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 12\r\n\r\n{\"value\":25}",
+        ];
+        for request in requests {
+            assert!(response(connect(&dispatcher, request.as_bytes())).starts_with("HTTP/1.1 404"));
+        }
+        settle(&dispatcher);
         // Even a misconfigured TCP front cannot grant the Unix capability.
         let mut front = Front::new(Some("test".into()), Vec::new());
         front.admin_profile = Some("exact");
         dispatcher.front = Arc::new(front);
-        for request in [head.as_slice(), b"POST /admin/menu HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 0\r\n\r\n", b"GET /metrics HTTP/1.1\r\nAuthorization: Bearer test\r\n\r\n", b"POST /admin/gpu_share HTTP/1.1\r\nAuthorization: Bearer test\r\nContent-Length: 12\r\n\r\n"] {
-            assert!(response(connect(&dispatcher, request)).starts_with("HTTP/1.1 403"));
+        for request in requests {
+            assert!(response(connect(&dispatcher, request.as_bytes())).starts_with("HTTP/1.1 403"));
         }
         assert!(rx.try_recv().is_err());
     }
@@ -1849,7 +1857,17 @@ mod tests {
             ] {
                 assert!(metrics.lines().any(|l| l == line), "{metrics}");
             }
+            // Simulate the power regulator without a device or a sensor thread.
+            saragossa::runtime_flags::set_power_share(20);
             set_share(100);
+            let status = json_body(&probe(&dispatcher));
+            assert_eq!(status["gpu_share"]["effective"], 20);
+            assert!(scrape(&dispatcher).contains("saragossa_gpu_share_effective_percent 20\n"));
+            saragossa::runtime_flags::set_power_share(100);
+            assert_eq!(
+                json_body(&probe(&dispatcher))["gpu_share"]["effective"],
+                100
+            );
         }));
         assert_eq!(json_body(&probe(&dispatcher))["active"], false);
         rayon::ThreadPoolBuilder::new()
