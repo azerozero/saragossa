@@ -187,6 +187,8 @@ impl OlalaBlocksMetal {
     ) -> Result<&'a Buffer> {
         let [mut src, mut dst] = [&io[0], &io[1]];
         for layer in 0..self.v.layers.len() {
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::layer(layer);
             let y = self.mixer_output()?;
             self.mixer(pass, layer, [src, &y], chunk)?;
             let scratch = self.moe.scratch(&mut self.pool)?;

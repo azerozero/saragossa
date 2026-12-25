@@ -792,6 +792,28 @@ impl<'a> Projections<'a> {
         weight: &MetalLinearWeightBuffers,
         y: &Buffer,
     ) -> Result<()> {
+        self.encode_selected(encoder, x, k, weight, y)?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::save(
+            self.executor,
+            encoder,
+            &[(
+                "linear",
+                y,
+                self.rows * self.executor.linear_weight_out_dim(weight),
+            )],
+        )?;
+        Ok(())
+    }
+
+    fn encode_selected(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        x: &Buffer,
+        k: usize,
+        weight: &MetalLinearWeightBuffers,
+        y: &Buffer,
+    ) -> Result<()> {
         let (executor, rows) = (self.executor, self.rows);
         if let Some(plan) = self.shared {
             plan.encode(executor, encoder, x, k, weight, y)?;

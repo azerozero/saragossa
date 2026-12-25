@@ -122,6 +122,7 @@ jobs:
             decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_token_by_token_synthetic
             decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_cpu_reference_synthetic
             decode_resident::olala::session_tests::witnesses::olala_session_bits_digest_synthetic
+            decode_resident::olala::session_tests::witnesses::olala_ops_shadow_synthetic
             decode_resident::olala::session_tests::olala_session_fast_matches_exact_synthetic
             decode_resident::olala::session_tests::olala_session_attention_tiled_matches_exact_synthetic
             metal_backend::tests::attention_online::tiled_attention_ring_window_and_softcap_synthetic

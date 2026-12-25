@@ -3300,6 +3300,13 @@ pub(crate) fn with_shared_ops<R>(ops: SharedOps, run: impl FnOnce() -> R) -> R {
     with_test_override(&OPS_OVERRIDE, ops, run)
 }
 
+/// Test-only replay against a separate legacy session. Never double-encode
+/// a stateful layer or read back scratch in a serving process.
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn ops_shadow() -> bool {
+    env_flag("SARAGOSSA_OPS_SHADOW", false)
+}
+
 #[cfg(gpu_metal)]
 pub(crate) fn shared_ops() -> SharedOps {
     #[cfg(test)]

@@ -42,6 +42,8 @@ impl ProjectionRows {
         weight: &MetalLinearWeightBuffers,
         y: &BufferRef,
     ) -> Result<()> {
+        #[cfg(test)]
+        super::shadow::visit("linear");
         let layout = LinearLayout::rhs_t(self.active, k, executor.linear_weight_out_dim(weight));
         executor.validate_linear_fallback_buffers(x, layout.rows, k, weight, y)?;
         if matches!(self.policy, LinearPolicy::Fast | LinearPolicy::Precise) {

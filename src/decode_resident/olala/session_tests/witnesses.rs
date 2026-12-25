@@ -4,6 +4,7 @@
 use super::*;
 use crate::decode_resident::olala::OlalaSampling;
 use crate::metal_backend::{capture_dispatch_paths, MetalLinearWeightBuffers};
+use crate::runtime_flags::{ops_shadow, shared_ops, with_shared_ops, SharedOps};
 use crate::Result;
 
 const CHUNK: usize = 32;
@@ -136,6 +137,9 @@ fn replay(gpu: &mut OlalaSession, fast: OlalaFast, bits: Option<usize>) -> Resul
 #[test]
 #[ignore = "Metal GPU, synthetic Olala session witnesses"]
 fn olala_session_bits_digest_synthetic() -> Result<()> {
+    if ops_shadow() {
+        return olala_ops_shadow_synthetic();
+    }
     for (arm, fast, bits) in ARMS {
         let reference = reference(bits)?;
         for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
@@ -149,6 +153,51 @@ fn olala_session_bits_digest_synthetic() -> Result<()> {
                 fingerprint(&cold.words),
                 fingerprint(&cold.paths)
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic legacy and shared Olala operations"]
+fn olala_ops_shadow_synthetic() -> Result<()> {
+    use crate::metal_backend::ops::shadow;
+
+    let mut candidate = shared_ops();
+    if candidate == SharedOps::default() {
+        candidate = SharedOps {
+            arena_compile: false,
+            expert_compile: true,
+            linear: true,
+        };
+    }
+    for (arm, fast, bits) in ARMS {
+        let reference = reference(bits)?;
+        for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
+            let run = |ops| {
+                with_shared_ops(ops, || {
+                    let mut session = OlalaSession::with_chunk(
+                        &reference,
+                        mode,
+                        &MemoryGuard::disabled(),
+                        CHUNK,
+                        fast,
+                    )?;
+                    shadow::capture(|| replay(&mut session, fast, bits))
+                })
+            };
+            let old = run(SharedOps::default())?;
+            let new = run(candidate)?;
+            let label = format!("{arm} {mode:?} {candidate:?}");
+            assert!(old.visited.is_empty(), "{label}");
+            assert_eq!(candidate.linear, new.visited.contains("linear"), "{label}");
+            assert!(!old.words.is_empty(), "{label}: missing snapshots");
+            let intermediates = |words| Witness {
+                words,
+                paths: Vec::new(),
+            };
+            intermediates(old.words).compare(&intermediates(new.words), &label);
+            old.output.compare(&new.output, &label);
         }
     }
     Ok(())
