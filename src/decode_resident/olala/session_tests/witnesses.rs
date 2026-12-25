@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::decode_resident::olala::OlalaSampling;
-use crate::metal_backend::{capture_dispatch_paths, MetalLinearWeightBuffers};
+use crate::metal_backend::MetalLinearWeightBuffers;
 use crate::runtime_flags::{ops_shadow, shared_ops, with_shared_ops, SharedOps};
 use crate::Result;
 
@@ -74,7 +74,7 @@ fn replay(gpu: &mut OlalaSession, fast: OlalaFast, bits: Option<usize>) -> Resul
     let before = Dispatches::snapshot(gpu);
     let fused = gpu.blocks.moe.fused_tails.get();
     let mut pos = 0;
-    let paths = capture_dispatch_paths(|| {
+    let paths = super::super::witness_paths::capture(|| {
         for (call, len) in CALLS.into_iter().enumerate() {
             let ids: Vec<_> = (pos..pos + len).map(|i| (i * 37 + 11) % 256).collect();
             let logits = gpu.logits(&ids)?;

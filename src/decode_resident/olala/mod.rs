@@ -47,6 +47,8 @@ mod session_tests;
 mod tests;
 #[cfg(test)]
 mod v4_tests;
+#[cfg(test)]
+mod witness_paths;
 
 use crate::runtime_flags::olala::{KernelLever, OlalaFast};
 use crate::runtime_flags::{TiledPrecision, OLALA_PREFILL_MAX_ROWS as MAX_ROWS};
@@ -941,7 +943,7 @@ impl Kernels {
         let pos = state.pos;
         let kv = [state.keys.as_ref(), state.values.as_ref()];
         #[cfg(test)]
-        crate::metal_backend::trace_dispatch_path(
+        witness_paths::record(
             match &self.attention {
                 _ if rows > 1 && self.tiled.is_some() => "v.tiled",
                 Attention::Online(_) => "v.online",

@@ -443,7 +443,7 @@ impl OlalaSession {
         request: &mut Request,
     ) -> Result<()> {
         #[cfg(test)]
-        crate::metal_backend::trace_dispatch_path(
+        super::witness_paths::record(
             match request.head {
                 Head::Token(None) => "head.argmax",
                 Head::Token(Some((s, _))) if s.top_k == 0 && s.top_p >= 1.0 => "head.gumbel",
