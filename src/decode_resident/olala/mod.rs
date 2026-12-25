@@ -898,6 +898,17 @@ impl Kernels {
     ) -> Result<()> {
         let pos = state.pos;
         let kv = [state.keys.as_ref(), state.values.as_ref()];
+        #[cfg(test)]
+        crate::metal_backend::trace_dispatch_path(
+            match &self.attention {
+                _ if rows > 1 && self.tiled.is_some() => "v.tiled",
+                Attention::Online(_) => "v.online",
+                Attention::Ordered { .. } => "v.ordered",
+            },
+            rows,
+            lay.heads,
+            lay.d,
+        );
         if let Some(op) = self.tiled.as_ref().filter(|_| rows > 1) {
             return op.encode(encoder, pos, rows, &scratch.q, kv, &scratch.ctx);
         }

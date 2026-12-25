@@ -69,12 +69,12 @@ fn configuration() -> TestResult<Arm> {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(super) struct Dispatches {
-    linear_nax: usize,
-    linear_precise: usize,
-    tiled_scan: usize,
-    grouped_products: usize,
+    pub(super) linear_nax: usize,
+    pub(super) linear_precise: usize,
+    pub(super) tiled_scan: usize,
+    pub(super) grouped_products: usize,
     grouped_precise: usize,
-    tiled_attention_steel: usize,
+    pub(super) tiled_attention_steel: usize,
     tiled_attention_nax: usize,
 }
 

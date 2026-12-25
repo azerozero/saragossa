@@ -1,0 +1,155 @@
+//! Same-device witnesses. A different GPU or compiler can change the absolute
+//! bits. Compare the printed rows from two revisions with identical settings.
+
+use super::*;
+use crate::decode_resident::olala::OlalaSampling;
+use crate::metal_backend::{capture_dispatch_paths, MetalLinearWeightBuffers};
+use crate::Result;
+
+const CHUNK: usize = 32;
+const CALLS: [usize; 7] = [2, 8, 31, 32, 33, 1, 1];
+const ARMS: [(&str, OlalaFast, Option<usize>); 6] = [
+    ("exact", OlalaFast::EXACT, None),
+    ("E", OlalaFast::BASELINE, None),
+    ("Xp", OlalaFast::XP, None),
+    ("v4-X", OlalaFast::V4_X, None),
+    ("u4", OlalaFast::BASELINE, Some(4)),
+    ("u8", OlalaFast::BASELINE, Some(8)),
+];
+
+fn reference(bits: Option<usize>) -> Result<OlalaReference> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/olala_mini");
+    let checkpoint = OlalaCheckpoint::open(&path)?;
+    Ok(OlalaReference::new(match bits {
+        Some(bits) => checkpoint.with_quant_bits(bits)?,
+        None => checkpoint,
+    }))
+}
+
+#[derive(Default, Hash, PartialEq, Eq)]
+struct Witness {
+    words: Vec<(String, Vec<u32>)>,
+    paths: Vec<String>,
+}
+
+impl Witness {
+    fn record(&mut self, label: impl Into<String>, words: Vec<u32>) {
+        self.words.push((label.into(), words));
+    }
+
+    fn compare(&self, other: &Self, arm: &str) {
+        assert_eq!(self.words.len(), other.words.len(), "{arm}: trace length");
+        for ((label, a), (name, b)) in self.words.iter().zip(&other.words) {
+            assert_eq!(label, name, "{arm}: trace order");
+            assert_eq!(a.len(), b.len(), "{arm}: {label} length");
+            if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+                assert_eq!(
+                    a[i], b[i],
+                    "{arm}: {label} word {i}: {:08x} vs {:08x}",
+                    a[i], b[i]
+                );
+            }
+        }
+        assert_eq!(self.paths, other.paths, "{arm}: dispatch paths");
+    }
+}
+
+fn replay(gpu: &mut OlalaSession, fast: OlalaFast, bits: Option<usize>) -> Result<Witness> {
+    gpu.reset()?;
+    assert_attention_route(gpu, fast);
+    for layer in gpu.blocks.v.layers.iter().flatten() {
+        match (&layer.proj, bits) {
+            (MetalLinearWeightBuffers::AffineQuantized { bits, .. }, Some(width)) => {
+                assert_eq!(*bits, width);
+            }
+            (MetalLinearWeightBuffers::DenseBf16 { .. }, None) => assert!(fast.weights),
+            (MetalLinearWeightBuffers::Dense { .. }, None) => assert!(!fast.weights),
+            _ => return Err(crate::InferError::Config("unexpected V projection".into())),
+        }
+    }
+    let tokens = CALLS.iter().sum::<usize>() + 2;
+    gpu.blocks.moe.capture_routes(tokens);
+    let mut trace = Witness::default();
+    let before = Dispatches::snapshot(gpu);
+    let fused = gpu.blocks.moe.fused_tails.get();
+    let mut pos = 0;
+    let paths = capture_dispatch_paths(|| {
+        for (call, len) in CALLS.into_iter().enumerate() {
+            let ids: Vec<_> = (pos..pos + len).map(|i| (i * 37 + 11) % 256).collect();
+            let logits = gpu.logits(&ids)?;
+            assert!(logits.iter().all(|v| v.is_finite()));
+            trace.record(
+                format!("call {call} logits"),
+                logits.into_iter().map(f32::to_bits).collect(),
+            );
+            for (name, words) in gpu.snapshot()? {
+                trace.record(format!("call {call} {name}"), words);
+            }
+            pos += len;
+            assert_eq!(gpu.position(), pos);
+        }
+        let sampling = OlalaSampling {
+            temperature: 0.8,
+            top_p: 0.9,
+            top_k: 8,
+            seed: 0x51ad,
+        };
+        for (i, request) in [None, Some((sampling, 3))].into_iter().enumerate() {
+            let token = gpu.next_token(&[17 + i], request)?;
+            trace.record(format!("head {i}"), vec![token as u32]);
+        }
+        Ok(())
+    })?;
+    trace.paths = paths;
+    trace.words.extend(gpu.snapshot()?);
+    trace.record("routes", gpu.blocks.moe.take_routes()?);
+    assert_eq!(gpu.position(), tokens);
+    assert!(gpu.blocks.v.max_wrapping_rows > 1);
+    // NOTE: Mini's d16 attention uses Steel. Its N=16 scan and 16-wide
+    // expert input cannot use the tiled scan or grouped NAX products.
+    let counts = Dispatches::snapshot(gpu).since(before);
+    let v_layers = gpu.blocks.v.layers.iter().flatten().count();
+    let tiled = if fast.attention_tiled.is_some() {
+        5 * v_layers
+    } else {
+        0
+    };
+    assert_eq!(counts.tiled_attention_steel, tiled);
+    assert_eq!((counts.tiled_scan, counts.grouped_products), (0, 0));
+    let nax = fast.linear.is_some() && gpu.blocks.v.executor.linear_nax_test_pipelines_available();
+    assert_eq!(counts.linear_precise > 0, nax);
+    assert_eq!(counts.linear_nax, counts.linear_precise);
+    let fused = gpu.blocks.moe.fused_tails.get() - fused;
+    // NOTE: Two decode calls plus two head probes. A 32+1 prefill never fuses.
+    assert_eq!(
+        fused,
+        if fast.moe_decode {
+            4 * gpu.blocks.v.layers.len()
+        } else {
+            0
+        }
+    );
+    trace.paths.push(format!("{counts:?} fused={fused}"));
+    Ok(trace)
+}
+
+#[test]
+#[ignore = "Metal GPU, synthetic Olala session witnesses"]
+fn olala_session_bits_digest_synthetic() -> Result<()> {
+    for (arm, fast, bits) in ARMS {
+        let reference = reference(bits)?;
+        for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
+            let mut session =
+                OlalaSession::with_chunk(&reference, mode, &MemoryGuard::disabled(), CHUNK, fast)?;
+            let cold = replay(&mut session, fast, bits)?;
+            let warm = replay(&mut session, fast, bits)?;
+            cold.compare(&warm, arm);
+            eprintln!(
+                "olala-witness {arm} {mode:?} {:016x} {:016x}",
+                fingerprint(&cold.words),
+                fingerprint(&cold.paths)
+            );
+        }
+    }
+    Ok(())
+}

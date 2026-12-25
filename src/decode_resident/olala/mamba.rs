@@ -1097,6 +1097,8 @@ impl OlalaMambaMetal {
         {
             #[cfg(test)]
             let encoder = at_encoder_stage(encoder, &mut stages, "M.1 fused decode")?;
+            #[cfg(test)]
+            crate::metal_backend::trace_dispatch_path("scan.fused", rows, lay.n, lay.p);
             decode.encode(encoder, state, &scratch.proj, &scan, self.eps, self.mode);
             #[cfg(test)]
             {
@@ -1139,6 +1141,19 @@ impl OlalaMambaMetal {
                 let (groups, threads) = kernels.state_grid;
                 (&kernels.state, groups, threads)
             };
+            #[cfg(test)]
+            crate::metal_backend::trace_dispatch_path(
+                if tiled.is_some() {
+                    "scan.tiled"
+                } else if kernels.split {
+                    "scan.split"
+                } else {
+                    "scan.ordered"
+                },
+                rows,
+                lay.n,
+                lay.p,
+            );
             encoder.set_compute_pipeline_state(pipeline);
             bind(
                 encoder,

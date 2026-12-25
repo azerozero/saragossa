@@ -165,6 +165,8 @@
 //! the boundary hinges on an expert flip on a near-tie, the default
 //! is not changed on this draw.
 
+mod witnesses;
+
 use super::v4_tests::Dispatches;
 use super::{OlalaFast, OlalaSession, OlalaStateMode};
 use crate::olala_ref::tests::{argmax, env_dir, kl, mini};
@@ -840,10 +842,12 @@ fn fast_vs_exact(
         .any(|(config, _)| *config == OlalaFast::BASELINE));
     let failures: Vec<&String> = verdicts
         .iter()
-        .filter(|(config, _)| *config == OlalaFast::BASELINE)
+        .filter(|(config, _)| {
+            *config == OlalaFast::BASELINE || (tol == Tol::PerCall && *config == OlalaFast::XP)
+        })
         .flat_map(|(_, f)| f)
         .collect();
-    assert!(failures.is_empty(), "E baseline: {failures:#?}");
+    assert!(failures.is_empty(), "required fast arms: {failures:#?}");
 }
 
 #[test]

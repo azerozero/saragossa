@@ -843,6 +843,8 @@ impl OlalaMoeMetal {
             .get(layer)
             .ok_or_else(|| InferError::Config(format!("olala Metal: layer {layer} missing")))?;
         if let Some(plan) = self.fused_plan(pass, w) {
+            #[cfg(test)]
+            crate::metal_backend::trace_dispatch_path("moe.fused", rows, d.inter, d.latent);
             return self.encode_fused(encoder, layer, plan, [x, y, out], s);
         }
         if self.step(0) {
@@ -936,6 +938,13 @@ impl OlalaMoeMetal {
         } else {
             path
         };
+        #[cfg(test)]
+        crate::metal_backend::trace_dispatch_path(
+            &format!("moe.{path:?}.{:?}", self.kernels.for_rows(rows).plan),
+            rows,
+            d.inter,
+            d.latent,
+        );
         if self.step(3) {
             if path.grouped() {
                 self.encode_group(s, encoder, rows, path);

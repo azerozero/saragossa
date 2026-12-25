@@ -442,6 +442,18 @@ impl OlalaSession {
         rows: usize,
         request: &mut Request,
     ) -> Result<()> {
+        #[cfg(test)]
+        crate::metal_backend::trace_dispatch_path(
+            match request.head {
+                Head::Token(None) => "head.argmax",
+                Head::Token(Some((s, _))) if s.top_k == 0 && s.top_p >= 1.0 => "head.gumbel",
+                Head::Token(Some(_)) => "head.topk",
+                Head::Logits => "head.logits",
+            },
+            rows,
+            self.vocab,
+            self.hidden,
+        );
         self.blocks.m.encode_round(encoder, request.prefill);
         let executor = &self.blocks.v.executor;
         let hidden = if rows > 1 {
