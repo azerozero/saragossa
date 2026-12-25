@@ -266,8 +266,16 @@ fn stop_reports_a_signal_the_supervisor_did_not_send() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut menu = supervisor(&dir)?;
     menu.child = Some(child_with_term_trap("kill -KILL $$")?);
+    menu.wait_for_exit = |child, timeout| {
+        // TERM can arrive as sh enters `read`, leaving the trap pending until
+        // the builtin returns. Now that stop sent TERM, give `read` EOF.
+        drop(child.stdin.take());
+        let exit = Supervisor::wait_for_exit(child, timeout)?;
+        assert_eq!(timeout, STOP_TIMEOUT, "stop escalated to SIGKILL");
+        Ok(exit)
+    };
     let view = menu.update(Action::Stop);
-    assert!(view.can_start && !view.owned);
+    assert!(view.can_start && !view.owned && menu.child.is_none());
     let error = view.message.expect("invariant: unexpected SIGKILL");
     assert!(error.contains("signal: 9"), "{error}");
     assert_eq!(menu.update(Action::Refresh).message, Some(error));
