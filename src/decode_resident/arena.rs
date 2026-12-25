@@ -297,50 +297,51 @@ impl DecodeResidentState {
         let scratch = ScratchPool::new(device.clone(), options);
         use crate::metal_backend::compile_batches;
         let grouped = crate::runtime_flags::shared_ops().arena_compile;
-        let [attention_decode_naive, attention_decode_flash, attention_decode_flash_d256, attention_decode_2pass_1, attention_decode_2pass_1_d128, attention_decode_naive_bf16, attention_decode_flash_bf16, attention_decode_flash_d256_bf16, attention_decode_2pass_1_bf16, attention_decode_2pass_1_d128_bf16, attention_decode_2pass_2, attention_decode_2pass_2_d128] =
-            compile_batches(
-                [
-                    "attention_decode_naive_f32",
-                    "attention_decode_flash_f32",
-                    "attention_decode_flash_d256_f32",
-                    "attention_decode_2pass_1_d256_f32",
-                    "attention_decode_2pass_1_d128_f32",
-                    "attention_decode_naive_bf16",
-                    "attention_decode_flash_bf16",
-                    "attention_decode_flash_d256_bf16",
-                    "attention_decode_2pass_1_d256_bf16",
-                    "attention_decode_2pass_1_d128_bf16",
-                    "attention_decode_2pass_2_d256_f32",
-                    "attention_decode_2pass_2_d128_f32",
-                ],
-                &[1; 12],
-                grouped,
-                |names| compile_kernels(&device, ATTENTION_DECODE_KERNEL, names, true),
-            )?;
+        let attention = compile_batches(
+            [
+                "attention_decode_naive_f32",
+                "attention_decode_flash_f32",
+                "attention_decode_flash_d256_f32",
+                "attention_decode_2pass_1_d256_f32",
+                "attention_decode_2pass_1_d128_f32",
+                "attention_decode_naive_bf16",
+                "attention_decode_flash_bf16",
+                "attention_decode_flash_d256_bf16",
+                "attention_decode_2pass_1_d256_bf16",
+                "attention_decode_2pass_1_d128_bf16",
+                "attention_decode_2pass_2_d256_f32",
+                "attention_decode_2pass_2_d128_f32",
+            ],
+            &[1; 12],
+            grouped,
+            |names| compile_kernels(&device, ATTENTION_DECODE_KERNEL, names, true),
+        )?;
+        let [naive, flash, d256, p1, p128, b_naive, b_flash, b256, bp1, bp128, p2, p2_128] =
+            attention;
         let [split_q_gate_kernel, attn_gate_kernel] = compile_batches(
             ["split_q_gate_f32", "attn_gate_f32"],
             &[1; 2],
             grouped,
             |names| compile_kernels(&device, GATE_KERNELS, names, true),
         )?;
-        let [rope_decode_kernel, copy_at_kernel, copy_at_f32_to_bf16_kernel, copy_at_bf16_kernel, copy_at_bf16_to_f32_kernel, append0, append1, append2, append3] =
-            compile_batches(
-                [
-                    "rms_norm_rope_heads_decode_f32",
-                    "copy_at_f32",
-                    "copy_at_f32_to_bf16",
-                    "copy_at_bf16",
-                    "copy_at_bf16_to_f32",
-                    "rms_norm_rope_append_kv_f32",
-                    "rms_norm_rope_append_kv_bf16",
-                    "rms_norm_rope_qk_append_kv_f32",
-                    "rms_norm_rope_qk_append_kv_bf16",
-                ],
-                &[1, 1, 1, 1, 1, 4],
-                grouped,
-                |names| compile_kernels(&device, ROPE_DECODE_COPY_KERNELS, names, true),
-            )?;
-        let rope_append_kv_kernels = [append0, append1, append2, append3];
+        let rope_and_copy = compile_batches(
+            [
+                "rms_norm_rope_heads_decode_f32",
+                "copy_at_f32",
+                "copy_at_f32_to_bf16",
+                "copy_at_bf16",
+                "copy_at_bf16_to_f32",
+                "rms_norm_rope_append_kv_f32",
+                "rms_norm_rope_append_kv_bf16",
+                "rms_norm_rope_qk_append_kv_f32",
+                "rms_norm_rope_qk_append_kv_bf16",
+            ],
+            &[1, 1, 1, 1, 1, 4],
+            grouped,
+            |names| compile_kernels(&device, ROPE_DECODE_COPY_KERNELS, names, true),
+        )?;
+        let [rope, copy, to_bf16, copy_bf16, to_f32, a0, a1, a2, a3] = rope_and_copy;
+        let rope_append_kv_kernels = [a0, a1, a2, a3];
         let timer = GpuSectionTimer::try_new();
         Ok(Self {
             device,
@@ -349,25 +350,25 @@ impl DecodeResidentState {
             persistent: Vec::new(),
             scratch,
             pipeline_scratch: Vec::new(),
-            attention_decode_naive,
-            attention_decode_flash,
-            attention_decode_flash_d256,
-            attention_decode_2pass_1,
-            attention_decode_2pass_1_d128,
-            attention_decode_naive_bf16,
-            attention_decode_flash_bf16,
-            attention_decode_flash_d256_bf16,
-            attention_decode_2pass_1_bf16,
-            attention_decode_2pass_1_d128_bf16,
-            attention_decode_2pass_2,
-            attention_decode_2pass_2_d128,
+            attention_decode_naive: naive,
+            attention_decode_flash: flash,
+            attention_decode_flash_d256: d256,
+            attention_decode_2pass_1: p1,
+            attention_decode_2pass_1_d128: p128,
+            attention_decode_naive_bf16: b_naive,
+            attention_decode_flash_bf16: b_flash,
+            attention_decode_flash_d256_bf16: b256,
+            attention_decode_2pass_1_bf16: bp1,
+            attention_decode_2pass_1_d128_bf16: bp128,
+            attention_decode_2pass_2: p2,
+            attention_decode_2pass_2_d128: p2_128,
             split_q_gate_kernel,
             attn_gate_kernel,
-            rope_decode_kernel,
-            copy_at_kernel,
-            copy_at_f32_to_bf16_kernel,
-            copy_at_bf16_kernel,
-            copy_at_bf16_to_f32_kernel,
+            rope_decode_kernel: rope,
+            copy_at_kernel: copy,
+            copy_at_f32_to_bf16_kernel: to_bf16,
+            copy_at_bf16_kernel: copy_bf16,
+            copy_at_bf16_to_f32_kernel: to_f32,
             rope_append_kv_kernels,
             gpu_position_kernels: OnceLock::new(),
             rows_kernels: OnceLock::new(),
