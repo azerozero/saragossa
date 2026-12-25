@@ -61,6 +61,10 @@ pub(crate) struct LinearNaxInput<'a> {
 }
 
 impl<'a> LinearNaxInput<'a> {
+    pub(super) fn source(&self) -> (&'a BufferRef, [usize; 2]) {
+        (self.input, [self.rows.active, self.in_dim])
+    }
+
     pub(crate) fn new(input: &'a BufferRef, rows: usize, in_dim: usize) -> Self {
         Self::with_row_capacity(input, rows, in_dim, rows)
     }

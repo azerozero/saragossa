@@ -192,9 +192,7 @@ fn run_plan(
 #[ignore = "synthetic DeltaNet u8 projections require Metal 4 NAX"]
 fn dn_u8_gemm_matches_fast_and_cpu() -> Result<()> {
     use crate::runtime_flags::DnU8Gemm;
-    let Some(ex) = executor()? else {
-        return Ok(());
-    };
+    let ex = executor()?.ok_or_else(|| InferError::Metal("DeltaNet u8 requires NAX".into()))?;
     let run = |case: &Case, m: usize, mode, label: &str| -> Result<Vec<f32>> {
         let input = case.input(&ex, m)?;
         let len = m * case.n;
@@ -204,17 +202,18 @@ fn dn_u8_gemm_matches_fast_and_cpu() -> Result<()> {
         let paths = capture_dispatch_paths(|| {
             ex.encode_dn_projection(
                 guard.encoder(),
-                &input,
-                [m, case.k],
+                &mut LinearNaxInput::new(&input, m, case.k),
                 &case.weight,
                 &out,
                 mode,
             )
         })?;
         assert_eq!(
-            paths.iter().filter(|p| p.starts_with(label)).count(),
-            1,
-            "expected {label}, got {paths:?}"
+            paths,
+            [
+                format!("f32_to_bf16 M={} N=1 K=0", m * case.k),
+                format!("{label}M={m} N={} K={}", case.n, case.k),
+            ]
         );
         guard.end();
         commit_and_wait(cb)?;
@@ -240,6 +239,7 @@ fn dn_u8_gemm_matches_fast_and_cpu() -> Result<()> {
                         "gemm_nax_u8_gs64_m64n64_vec ",
                     )
                 })?;
+                assert!(ex.dn_u8_library.get().is_none());
                 assert!(ex.dn_u8_gemm.iter().all(|slot| slot.get().is_none()));
             }
             let rows: &[usize] = if shape == SHAPES[5] || shape == SHAPES[6] {

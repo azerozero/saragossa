@@ -89,7 +89,7 @@ timing builds in separate clean targets. Test with
 
 The Rust workflow runs on every PR and merge group. Its path filter selects
 both Metal shards for engine, test and build changes. Merge groups always
-run both. Each shard runs 72 ordinary ignored tests. Shard 1 also runs the
+run both. Each shard runs 73 ordinary ignored tests. Shard 1 also runs the
 five direct-loading tests. Scheduled and manual runs of Synthetic GPU add
 five heavy tests per shard.
 

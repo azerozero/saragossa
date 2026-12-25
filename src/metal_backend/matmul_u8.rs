@@ -207,29 +207,35 @@ impl MetalExecutor {
     pub(super) fn encode_dn_projection(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        input: &BufferRef,
-        [rows, k]: [usize; 2],
+        prepared: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
         mode: Option<DnU8Gemm>,
     ) -> Result<()> {
+        let (input, [rows, k]) = prepared.source();
         let candidate = mode.and_then(|mode| {
             let plan = self.fast_u8_linear_plan(weight, rows)?;
             let view = U8TiledWeight::from_weight(weight)?;
             (plan.pipeline == U8_UNROLL_BASE
+                && plan.split_k == 1
                 && matches!((view.n, view.k), (12288 | 8192 | 4096, 2048) | (2048, 4096)))
             .then_some((mode, plan, view))
         });
         let Some((mode, plan, view)) = candidate else {
             return self
-                .encode_prefill_projection_buffers(encoder, input, rows, k, weight, output, false)
+                .encode_linear_prepared_or_fallback(
+                    encoder,
+                    prepared,
+                    weight,
+                    output,
+                    eligibility::fast_prefill_matmuls_active(),
+                )
                 .map(|_| ());
         };
         self.validate_linear_fallback_buffers(input, rows, k, weight, output)?;
         let kernel = self.dn_u8_pipeline(mode)?;
-        let mut prepared = LinearNaxInput::new(input, rows, k);
         let lhs = prepared.bf16_input(self, encoder)?;
-        self.dispatch_u8_kernel(encoder, lhs, &view, output, rows.into(), plan, kernel)
+        self.dispatch_u8_kernel(encoder, lhs, &view, output, rows.into(), plan, Some(kernel))
     }
 
     pub(super) fn u8_tiled_scratch_key(
@@ -258,18 +264,7 @@ impl MetalExecutor {
         batch: super::matmul_linear::LinearNaxRows,
         plan: U8TiledPlan,
     ) -> Result<()> {
-        let pso = self.qwen4_u8_tiled[plan.pipeline]
-            .as_ref()
-            .ok_or_else(|| InferError::Config("FAST u8 pipeline unavailable".into()))?;
-        self.dispatch_u8_kernel(
-            encoder,
-            lhs,
-            weight,
-            output,
-            batch,
-            plan,
-            (U8_PIPELINES[plan.pipeline], pso),
-        )
+        self.dispatch_u8_kernel(encoder, lhs, weight, output, batch, plan, None)
     }
 
     #[expect(
@@ -284,7 +279,7 @@ impl MetalExecutor {
         output: &BufferRef,
         batch: super::matmul_linear::LinearNaxRows,
         plan: U8TiledPlan,
-        (label, pso): (&'static str, &ComputePipelineState),
+        dn_kernel: Option<(&'static str, &ComputePipelineState)>,
     ) -> Result<()> {
         let rows = batch.active;
         if !weight.valid(rows)
@@ -294,6 +289,22 @@ impl MetalExecutor {
         {
             return Err(InferError::Dimension("FAST u8 buffer span mismatch".into()));
         }
+        let (label, pso) = if let Some(kernel) = dn_kernel {
+            // NOTE: DeltaNet kernels ignore the split index and write the full tile.
+            if plan.split_k != 1 {
+                return Err(InferError::Config(
+                    "DeltaNet u8 does not support split-K".into(),
+                ));
+            }
+            kernel
+        } else {
+            let pso = self
+                .qwen4_u8_tiled
+                .get(plan.pipeline)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| InferError::Config("FAST u8 pipeline unavailable".into()))?;
+            (U8_PIPELINES[plan.pipeline], pso)
+        };
         let count = checked_len(rows, weight.n, "u8 output")?;
         let partials = if plan.split_k > 1 {
             Some(self.private_f32_buffer(batch.partials_len(weight.n, plan.split_k)?, U8_PARTIALS)?)

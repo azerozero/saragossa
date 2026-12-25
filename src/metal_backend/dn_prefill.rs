@@ -147,8 +147,12 @@ pub(super) fn u8_gemm(
     captures: bool,
 ) -> Option<DnU8Gemm> {
     let mode = crate::runtime_flags::qwen4_dn_u8_gemm()?;
-    (crate::runtime_flags::qwen4_prefill_fast() && fast_projection(spec, rows, batched, captures))
-        .then_some(mode)
+    if !crate::runtime_flags::qwen4_prefill_fast() {
+        static WARNED: Once = Once::new();
+        WARNED.call_once(|| stderrln!("saragossa: DN_U8_GEMM ignored because FAST is off"));
+        return None;
+    }
+    fast_projection(spec, rows, batched, captures).then_some(mode)
 }
 
 impl MetalLinearWeightBuffers {
@@ -173,22 +177,18 @@ impl MetalLinearWeightBuffers {
 }
 
 impl MetalExecutor {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "projection buffers and row policy"
-    )]
     pub(super) fn encode_dn_ba_projection(
         &self,
         encoder: &ComputeCommandEncoderRef,
-        input: &BufferRef,
-        [rows, k]: [usize; 2],
+        prepared: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
         spec: LinearAttentionStepSpec,
         captures: bool,
     ) -> Result<usize> {
+        let (input, [rows, k]) = prepared.source();
         if weight.dn_ba_nax(spec, rows, captures) {
-            self.encode_prefill_projection_buffers(encoder, input, rows, k, weight, output, false)
+            self.encode_linear_prepared_or_fallback(encoder, prepared, weight, output, true)
         } else {
             self.encode_matmul_weight_buffers(encoder, input, rows, k, weight, output, false)
         }
@@ -205,13 +205,16 @@ impl MetalExecutor {
         // NOTE: Keep the shared NA library byte-for-byte unchanged, even
         // when comparing these schedules against the current FAST pipeline.
         let pso = cached_pipeline(&self.dn_u8_gemm[index], || {
-            let source = format!(
-                "{}{}\n{}",
-                flags::nax_source_prelude(),
-                NA_GEMM_SRC,
-                include_str!("dn_u8.metal")
-            );
-            self.compile_dn_pipeline(&source, name, 128)
+            let library = cached_pipeline(&self.dn_u8_library, || {
+                let source = format!(
+                    "{}{}\n{}",
+                    flags::nax_source_prelude(),
+                    self.dn_na_source,
+                    include_str!("dn_u8.metal")
+                );
+                compile_library(&self.device, &source, true, "DeltaNet u8")
+            })?;
+            self.checked_dn_pipeline(library, name, 128)
         })?;
         Ok((name, pso))
     }
@@ -223,7 +226,16 @@ impl MetalExecutor {
         threads: u64,
     ) -> Result<ComputePipelineState> {
         let library = compile_library(&self.device, source, true, name)?;
-        let pso = pipeline(&library, &self.device, name)?;
+        self.checked_dn_pipeline(&library, name, threads)
+    }
+
+    fn checked_dn_pipeline(
+        &self,
+        library: &metal::Library,
+        name: &str,
+        threads: u64,
+    ) -> Result<ComputePipelineState> {
+        let pso = pipeline(library, &self.device, name)?;
         if pso.thread_execution_width() != 32 || pso.max_total_threads_per_threadgroup() < threads {
             return Err(InferError::Metal(format!(
                 "{name} needs {threads} threads with SIMD width 32"

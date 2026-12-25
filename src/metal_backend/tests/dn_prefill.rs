@@ -160,6 +160,56 @@ fn read_output(buffer: &BufferRef, len: usize) -> Result<Vec<f32>> {
 }
 
 #[test]
+#[ignore = "synthetic DeltaNet projections on Metal with optional NAX"]
+fn dn_ba_reuses_projection_input() -> Result<()> {
+    use crate::runtime_flags::{with_dn_ba_nax, with_qwen4_prefill_fast};
+    let ex = MetalExecutor::new()?;
+    let (rows, k, n) = (33, 2048, 64);
+    let input = ex.buffer_from_slice(&samples(rows * k, 71, 1.0, 0.0), "dn_pair_lhs")?;
+    let weight = MetalLinearWeightBuffers::Dense {
+        rhs: ex.buffer_from_slice(&samples(n * k, 73, 0.02, 0.0), "dn_pair_rhs")?,
+        rhs_bf16: None,
+        out_dim: n,
+        in_dim: k,
+    };
+    let reference = output_buffer(&ex, rows * n)?;
+    let actual = output_buffer(&ex, rows * n)?;
+    let cb = ex.queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    let before = ex.linear_by_quant_shape_lhs_conversions();
+    let mut prepared = LinearNaxInput::new(&input, rows, k);
+    with_qwen4_prefill_fast(true, || {
+        with_fast_matmuls(true, || {
+            // NOTE: Project the same matrix twice to compare fresh and reused inputs bitwise.
+            ex.encode_dn_projection(guard.encoder(), &mut prepared, &weight, &reference, None)?;
+            with_dn_ba_nax(true, || {
+                ex.encode_dn_ba_projection(
+                    guard.encoder(),
+                    &mut prepared,
+                    &weight,
+                    &actual,
+                    production_spec(),
+                    false,
+                )
+            })
+        })
+    })?;
+    guard.end();
+    commit_and_wait(cb)?;
+    assert_eq!(
+        ex.linear_by_quant_shape_lhs_conversions() - before,
+        usize::from(ex.na_gemm_bf16_nt.is_some())
+    );
+    compare(
+        "B+A reuse",
+        &read_output(&reference, rows * n)?,
+        &read_output(&actual, rows * n)?,
+        0.0,
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "synthetic DeltaNet B+A projection on Metal, with NAX on Metal 4"]
 fn dn_ba_nax_matches_cpu() -> Result<()> {
     use crate::runtime_flags::{with_dn_ba_nax, with_qwen4_prefill_fast};
@@ -174,7 +224,13 @@ fn dn_ba_nax_matches_cpu() -> Result<()> {
     // keeps both operands in f32 and covers every output, including the tail.
     let x = Tensor::from_vec(vec![PATTERNS, K], samples(PATTERNS * K, 71, 1.0, 0.0))?;
     let w = Tensor::from_vec(vec![N, K], samples(N * K, 73, 0.02, 0.0))?;
-    let repeats = 2048_usize.div_ceil(PATTERNS);
+    // NOTE: Keep the hosted f32 control small. Only NAX needs the long tile tails.
+    let sizes: &[usize] = if nax {
+        &[31, 32, 65, 2047, 2048]
+    } else {
+        &[31, 32, 65]
+    };
+    let repeats = sizes[sizes.len() - 1].div_ceil(PATTERNS);
     let cpu = x.matmul_rhs_t(&w)?.data().repeat(repeats);
     let input = ex.buffer_from_slice(&x.data().repeat(repeats), "dn_ba_lhs")?;
     let weight = MetalLinearWeightBuffers::Dense {
@@ -190,8 +246,7 @@ fn dn_ba_nax_matches_cpu() -> Result<()> {
         let paths = capture_dispatch_paths(|| {
             ex.encode_dn_ba_projection(
                 guard.encoder(),
-                &input,
-                [rows, K],
+                &mut LinearNaxInput::new(&input, rows, K),
                 &weight,
                 &out,
                 production_spec(),
@@ -231,7 +286,7 @@ fn dn_ba_nax_matches_cpu() -> Result<()> {
                 ] {
                     compare("B+A fallback", &baseline, &actual, 0.0);
                 }
-                for rows in [31, 32, 65, 2047, 2048] {
+                for &rows in sizes {
                     run(rows, false, nax && rows >= 32)?;
                 }
                 Ok(())

@@ -474,13 +474,33 @@ pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
 /// Enabling this by default requires passing the held-out KL gate.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dn_ba_nax() -> bool {
+    if !qwen4_dn_ba_nax_requested() {
+        return false;
+    }
+    if !qwen4_prefill_fast() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| stderrln!("saragossa: DN_BA_NAX ignored because FAST is off"));
+        return false;
+    }
+    true
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_ba_nax_requested() -> bool {
     #[cfg(test)]
     if let Some(enabled) = DN_BA_NAX_TEST_OVERRIDE.with(Cell::get) {
-        return enabled && qwen4_prefill_fast();
+        return enabled;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX", false))
-        && qwen4_prefill_fast()
+    *ENABLED.get_or_init(|| {
+        let Some(value) = env_var("SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX") else {
+            return false;
+        };
+        env_flag_value(&value).unwrap_or_else(|| {
+            stderrln!("saragossa: invalid DN_BA_NAX setting, expected 0 or 1. Leaving it off");
+            false
+        })
+    })
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -498,11 +518,20 @@ pub(crate) enum DnU8Gemm {
 
 #[cfg(any(test, gpu_metal))]
 fn dn_u8_gemm_value(value: Option<&str>) -> Option<DnU8Gemm> {
-    match value?.trim() {
-        "2x2" => Some(DnU8Gemm::Simd2x2),
-        "4x1" => Some(DnU8Gemm::Simd4x1),
-        v if env_flag_value(v) == Some(true) => Some(DnU8Gemm::Simd4x1),
-        _ => None,
+    let value = value?.trim();
+    if value.eq_ignore_ascii_case("2x2") {
+        return Some(DnU8Gemm::Simd2x2);
+    }
+    match env_flag_value(value) {
+        Some(false) => None,
+        Some(true) => Some(DnU8Gemm::Simd4x1),
+        None if value.eq_ignore_ascii_case("4x1") => Some(DnU8Gemm::Simd4x1),
+        None => {
+            stderrln!(
+                "saragossa: invalid DN_U8_GEMM setting, expected 0, 1, 4x1 or 2x2. Leaving it off"
+            );
+            None
+        }
     }
 }
 
@@ -523,13 +552,22 @@ pub(crate) fn with_dn_u8_gemm<R>(mode: Option<DnU8Gemm>, run: impl FnOnce() -> R
 
 #[test]
 fn dn_u8_gemm_requires_explicit_opt_in() {
-    for value in [None, Some("0"), Some("off"), Some(""), Some("4x2")] {
+    for value in [
+        None,
+        Some("0"),
+        Some("OFF"),
+        Some("false"),
+        Some(""),
+        Some("4x2"),
+    ] {
         assert_eq!(dn_u8_gemm_value(value), None);
     }
-    for value in ["1", "on", "true", "4x1"] {
+    for value in ["1", "on", "true", "4x1", " 4X1 "] {
         assert_eq!(dn_u8_gemm_value(Some(value)), Some(DnU8Gemm::Simd4x1));
     }
-    assert_eq!(dn_u8_gemm_value(Some("2x2")), Some(DnU8Gemm::Simd2x2));
+    for value in ["2x2", " 2X2 "] {
+        assert_eq!(dn_u8_gemm_value(Some(value)), Some(DnU8Gemm::Simd2x2));
+    }
 }
 
 /// Compact single-expert tiles for Qwen4 FAST prefill only.

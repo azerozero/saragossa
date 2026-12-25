@@ -1223,6 +1223,8 @@ impl MetalExecutor {
             linear_attn_gated_delta_f32,
             linear_attn_gated_delta_dk128_tg4_f32,
             dn_pipelined: OnceLock::new(),
+            dn_na_source: sources.na_gemm,
+            dn_u8_library: OnceLock::new(),
             dn_u8_gemm: std::array::from_fn(|_| OnceLock::new()),
             dn_prework: OnceLock::new(),
             dn_norm_gate: OnceLock::new(),
