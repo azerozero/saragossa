@@ -35,3 +35,28 @@ CPU tickets live in `gpu.lock.cpu.queue`, the holder in `gpu.lock.cpu` and
 the CPU journal in `gpu.lock.cpu.log.jsonl`. GPU jobs retain the original
 ticket names and `gpu.lock.log.jsonl`. A missing class means `gpu`. Run
 `python3 -I -B tools/gpulock.py` for isolated self-tests.
+
+## Prepare a quiet window
+
+```sh
+python3 -I -B tools/quiet_window.py --pause "$QUALITY_DIR/PAUSE" --target "$BUILD_DIR"
+python3 -I -B tools/quiet_window.py --report --target "$BUILD_DIR"
+# Wait for active jobs to drain and run the timing protocol.
+python3 -I -B tools/quiet_window.py --restore
+```
+
+Repeat `--pause` for each updated campaign and `--target` for each build
+directory. The path selects a directory. Each window creates its own
+`PAUSE.quiet.<id>` marker and private `.hold` directory there. Both xtask
+and bench_gate check these alongside the operator's independent `PAUSE`
+in the run directory and its parent. **Old or external readers that check
+only PAUSE need a manual pause.** Confirm every campaign has stopped.
+
+New CPU jobs wait while `gpu.lock.quiet` exists. Active jobs finish normally.
+Check load, foreign processes, Firefox and Spotlight before starting.
+The report changes no processes or settings. The timing gate still applies.
+The creator PID is diagnostic. The hold survives exit and never expires.
+Run `--restore` with the same `GPU_LOCK` even after interruption. Edited or
+replaced markers stay in place. If the state is corrupt, inspect the
+campaigns and their markers before manually moving the state file aside.
+Test with `python3 -I -B tools/quiet_window_test.py` in temporary directories.

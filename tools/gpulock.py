@@ -54,6 +54,10 @@ def cpu_path(lock):
     return pathlib.Path(str(lock) + ".cpu")
 
 
+def quiet_path(lock):
+    return pathlib.Path(str(lock) + ".quiet")
+
+
 def available_mib():
     """Admission estimate, including reclaimable pages, never a reservation."""
     if sys.platform == "darwin":
@@ -156,7 +160,7 @@ def compatible(lock, job_class, boot):
     # Both queues make this decision under the original GPU mutation guard.
     if job_class == "shared":
         return True
-    if job_class == "cpu" and speed_pending(lock):
+    if job_class == "cpu" and (os.path.lexists(quiet_path(lock)) or speed_pending(lock)):
         return False
     other = lock if job_class == "cpu" else cpu_path(lock)
     if not other.exists():
@@ -226,6 +230,7 @@ def run(lock, args):
     handles = contextlib.ExitStack()
     staging = None
     low_memory = False
+    quiet_notice = False
 
     def expired():
         if low_memory:
@@ -296,6 +301,10 @@ def run(lock, args):
                       file=sys.stderr)
             low_memory = memory_wait
             with guard(lock, start + args.timeout, lambda: stopped):
+                if args.job_class == "cpu" and not quiet_notice and os.path.lexists(quiet_path(lock)):
+                    print(f"gpulock: CPU queue held by {quiet_path(lock)}, "
+                          "see quiet_window.py --report", file=sys.stderr)
+                    quiet_notice = True
                 tickets = [ticket.name]
                 for path in queue.iterdir():
                     if path == ticket or not re.fullmatch(r"\d{2}-\d+-\d+", path.name):
@@ -471,6 +480,8 @@ def main():
                 info["gpu_class"] = metadata(lock).get("class", "gpu") if lock.exists() else None
             elif cpu_path(lock).exists():
                 info["cpu"] = metadata(cpu_path(lock))
+            if os.path.lexists(quiet_path(lock)):
+                info["quiet"] = str(quiet_path(lock))
             print(json.dumps(dict(state=state, **info), ensure_ascii=False))
         elif resource.exists():
             if args.force:
