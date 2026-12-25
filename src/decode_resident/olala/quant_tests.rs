@@ -205,8 +205,8 @@ pub(super) fn check_ragged_tiles() -> crate::Result<()> {
 }
 
 #[test]
-fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
-    let executor = MetalExecutor::new().expect("invariant: Metal");
+fn affine_expert_kernels_match_f32_on_dequantized_bitwise() -> crate::Result<()> {
+    let executor = MetalExecutor::new()?;
     let (experts, top_k, rows) = (8_usize, 2_usize, 20_usize);
     let (latent, inter) = (192_usize, 128_usize);
     let w_in = values(experts * inter * latent, 3);
@@ -229,7 +229,7 @@ fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
     }
     let (packed, counts) =
         crate::decode_resident::kernels::count_compiles(|| moe::packed_pipelines(&executor));
-    let packed = packed.expect("invariant: affine pipelines");
+    let packed = packed?;
     let grouped = crate::runtime_flags::shared_ops().expert_compile;
     assert_eq!(counts, [if grouped { 1 } else { 2 }, 8, 0]);
     for (bits, [q_in, q_parts, q_in_seq, q_out_seq]) in [4, 8].into_iter().zip(packed) {
@@ -246,8 +246,7 @@ fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
                 "olala_expert_in_seq_f32",
                 "olala_expert_out_seq_f32",
             ],
-        )
-        .expect("invariant: f32 pipelines");
+        )?;
         let b = |d: &[f32]| buffer(&executor, d);
         let (xb, hb, idb) = (b(&x), b(&h), buffer(&executor, &ids));
         let (offb, slb) = (buffer(&executor, &offsets), buffer(&executor, &slots));
@@ -344,24 +343,26 @@ fn affine_expert_kernels_match_f32_on_dequantized_bitwise() {
         check("expert_out_seq", &want, &got, pairs * latent);
         assert!(failures.is_empty(), "{failures:?}");
     }
+    Ok(())
 }
 
 #[test]
 #[ignore = "Metal GPU, synthetic u4 and u8 experts"]
-fn grouped_affine_experts_match_dequantized_synthetic() {
+fn grouped_affine_experts_match_dequantized_synthetic() -> crate::Result<()> {
     use crate::runtime_flags::{with_shared_ops, SharedOps};
     let ops = SharedOps {
         expert_compile: true,
         ..SharedOps::default()
     };
-    with_shared_ops(ops, affine_expert_kernels_match_f32_on_dequantized_bitwise);
+    with_shared_ops(ops, affine_expert_kernels_match_f32_on_dequantized_bitwise)
 }
 
 /// Real weights: quantized default against the exact kernels on the same
 /// dequantized weights (tolerances in the module header).
 #[test]
 #[ignore = "real weights: SARAGOSSA_OLALA_DIR, SARAGOSSA_OLALA_GREEDY, SARAGOSSA_OLALA_QUANT_TEST=4|8"]
-fn olala_quantized_session_matches_dequantized_exact_real() {
+fn olala_quantized_session_matches_dequantized_exact_real() -> crate::Result<()> {
+    use super::session_tests::fingerprint;
     use super::{OlalaFast, OlalaSession, OlalaStateMode};
     use crate::olala_ref::tests::{argmax, env_dir, kl};
     use crate::olala_ref::OlalaReference;
@@ -373,35 +374,73 @@ fn olala_quantized_session_matches_dequantized_exact_real() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(4);
     let reference = OlalaReference::new(
-        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))
-            .and_then(|c| c.with_quant_bits(bits))
-            .expect("invariant: weights"),
+        OlalaCheckpoint::open(&env_dir("SARAGOSSA_OLALA_DIR"))?.with_quant_bits(bits)?,
     );
     let text: Vec<usize> = super::session_tests::real_text()
         .into_iter()
         .cycle()
-        .take(608)
+        .take(609)
         .collect();
     let mut calls = vec![text[..600].to_vec()];
-    calls.extend(text[600..].iter().map(|&t| vec![t]));
-    let play = |fast: OlalaFast| -> Vec<Vec<f32>> {
+    calls.extend(text[600..608].iter().map(|&t| vec![t]));
+    assert!(matches!(bits, 4 | 8));
+    let play = |fast: OlalaFast| -> crate::Result<Vec<Vec<f32>>> {
         let mut gpu = OlalaSession::with_chunk(
             &reference,
             OlalaStateMode::Upstream,
             &MemoryGuard::disabled(),
             256,
             fast,
-        )
-        .expect("invariant: Olala session");
-        calls
+        )?;
+        let mut logits = Vec::new();
+        let mut states = Vec::new();
+        let mut token = None;
+        gpu.blocks.moe.capture_routes(text.len());
+        let paths = super::witness_paths::capture(|| {
+            for ids in &calls {
+                let output = gpu.logits(ids)?;
+                assert!(output.iter().all(|v| v.is_finite()));
+                logits.push(output);
+                states.push(fingerprint(&gpu.snapshot()?));
+            }
+            token = Some(gpu.next_token(&text[608..], None)?);
+            states.push(fingerprint(&gpu.snapshot()?));
+            Ok(())
+        })?;
+        assert_eq!(gpu.position(), text.len());
+        let routes = gpu.blocks.moe.take_routes()?;
+        let arm = if fast == OlalaFast::BASELINE {
+            for product in ["gather", "scatter"] {
+                for (path, count) in [("GroupedSeq", 3), ("Parts", 9)] {
+                    let prefix = format!("u{bits}.{product}.{path} ");
+                    assert_eq!(
+                        paths.iter().filter(|s| s.starts_with(&prefix)).count(),
+                        count * reference.checkpoint().config.layer_kinds.len(),
+                        "{prefix}"
+                    );
+                }
+            }
+            "packed"
+        } else {
+            "exact"
+        };
+        let forced: Vec<Vec<_>> = logits
             .iter()
-            .map(|ids| gpu.logits(ids).expect("invariant: logits"))
-            .collect()
+            .map(|row| row.iter().map(|x| x.to_bits()).collect())
+            .collect();
+        let words = fingerprint(&(forced, states, routes, token));
+        eprintln!(
+            "olala-quant u{bits} {arm} {words:016x} {:016x}",
+            fingerprint(&paths)
+        );
+        Ok(logits)
     };
-    let (exact, quant) = (play(OlalaFast::EXACT), play(OlalaFast::BASELINE));
+    let (exact, quant) = (play(OlalaFast::EXACT)?, play(OlalaFast::BASELINE)?);
+    assert_eq!(exact.len(), quant.len());
     let mut kls = Vec::new();
     let mut failures = Vec::new();
     for (call, (e, q)) in exact.iter().zip(&quant).enumerate() {
+        assert_eq!(e.len(), q.len(), "call {call}: logits length");
         let d = kl(e, q);
         kls.push(d);
         let (ae, aq) = (argmax(e), argmax(q));
@@ -427,6 +466,7 @@ fn olala_quantized_session_matches_dequantized_exact_real() {
         failures.push(format!("KL mean {mean:.3e} ≥ 1e-4"));
     }
     assert!(failures.is_empty(), "{failures:?}");
+    Ok(())
 }
 
 /// Converted checkpoint (`saragossa convert <hf> <out> --bits B --keep-bf16

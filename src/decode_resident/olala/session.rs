@@ -562,14 +562,22 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
             assert_ne!(io[0].as_ptr(), io[1].as_ptr());
             assert_ne!(io[0].as_ptr(), y.as_ptr());
             assert_ne!(io[1].as_ptr(), y.as_ptr());
-            let _tail = gpu.blocks.moe.scratch(&mut gpu.blocks.pool)?;
-            // NOTE: Two residuals, mixer output, thirteen tail roles, and
-            // the optional tile plan are live together before head leases.
-            assert_eq!(
-                gpu.blocks.pool.live_leases(),
-                16 + usize::from(mode.grouped_experts.is_some())
-            );
         }
+        // NOTE: Fail late in tail allocation while both head leases are live.
+        let conflict = gpu.blocks.pool.lease::<u32>(
+            gpu.blocks.v.executor.device(),
+            "moe.offsets",
+            MTLResourceOptions::StorageModeShared,
+            [1, 1],
+        )?;
+        let error = gpu
+            .logits(&ids[..1])
+            .expect_err("invariant: conflicting tail lease");
+        assert!(error
+            .to_string()
+            .contains("conflicting scratch lease: moe.offsets"));
+        assert_eq!(gpu.blocks.pool.live_leases(), 1);
+        drop(conflict);
         assert_eq!(gpu.blocks.pool.live_leases(), 0);
         let mut replay = |chunk| -> Result<_> {
             gpu.reset()?;
@@ -577,7 +585,15 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
             gpu.blocks.moe.capture_routes(ids.len());
             let mut logits = Vec::new();
             for call in [&ids[..ids.len() - 1], &ids[ids.len() - 1..]] {
+                gpu.blocks.tail_leases = 0;
                 logits.extend(gpu.logits(call)?.into_iter().map(f32::to_bits));
+                // NOTE: Two head buffers, two residuals, mixer output,
+                // thirteen expert roles and the optional tile plan.
+                assert_eq!(
+                    gpu.blocks.tail_leases,
+                    18 + usize::from(mode.grouped_experts.is_some())
+                );
+                assert_eq!(gpu.blocks.pool.live_leases(), 0);
             }
             assert_eq!(
                 gpu.blocks.pool.allocations(),

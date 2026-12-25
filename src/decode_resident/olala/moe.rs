@@ -313,6 +313,9 @@ pub(super) struct OlalaMoeMetal {
     /// Replay the former default for the digest and segment profile.
     #[cfg(test)]
     pub(super) force_grouped_prefill: bool,
+    /// Record completed encodes separately for gather and scatter.
+    #[cfg(test)]
+    encoded_products: std::cell::Cell<[Option<ExpertDispatch>; 2]>,
     /// Count both NAX products to catch silent fallbacks in the KL probe.
     #[cfg(test)]
     pub(super) grouped_products: std::cell::Cell<usize>,
@@ -659,6 +662,8 @@ impl OlalaMoeMetal {
             only: std::cell::Cell::new(None),
             #[cfg(test)]
             force_grouped_prefill: false,
+            #[cfg(test)]
+            encoded_products: std::cell::Cell::new([None; 2]),
             #[cfg(test)]
             grouped_products: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -1116,6 +1121,39 @@ impl OlalaMoeMetal {
         path: ExpertDispatch,
         gather: bool,
     ) -> Result<()> {
+        self.dispatch_product(s, encoder, w, rows, path, gather)?;
+        #[cfg(test)]
+        {
+            let mut products = self.encoded_products.get();
+            products[usize::from(!gather)] = Some(path);
+            self.encoded_products.set(products);
+            if path == ExpertDispatch::GroupedNax {
+                self.grouped_products.set(self.grouped_products.get() + 1);
+                if self.fast.grouped_experts == Some(TiledPrecision::Precise) {
+                    self.grouped_precise.set(self.grouped_precise.get() + 1);
+                }
+            }
+            if let (Some(_), Some(a)) = (&self.kernels.quant, &w.affine) {
+                let (stage, bits, n, k) = if gather {
+                    ("gather", a.in_bits, self.dims.inter, self.dims.latent)
+                } else {
+                    ("scatter", a.out_bits, self.dims.latent, self.dims.inter)
+                };
+                super::witness_paths::record(&format!("u{bits}.{stage}.{path:?}"), rows, n, k);
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_product(
+        &self,
+        s: &Scratch,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Experts,
+        rows: usize,
+        path: ExpertDispatch,
+        gather: bool,
+    ) -> Result<()> {
         use ExpertDispatch::{Direct, GroupedNax, GroupedSeq, GroupedSimd, Parts};
 
         let d = self.dims;
@@ -1152,13 +1190,6 @@ impl OlalaMoeMetal {
                 let [relu2, scatter] = self.executor.grouped_relu2_pipelines(precision).expect(
                     "invariant: from_layers disables grouped experts without both pipelines",
                 );
-                #[cfg(test)]
-                {
-                    self.grouped_products.set(self.grouped_products.get() + 1);
-                    if precision == TiledPrecision::Precise {
-                        self.grouped_precise.set(self.grouped_precise.get() + 1);
-                    }
-                }
                 if gather {
                     relu2
                 } else {
