@@ -507,24 +507,8 @@ impl MetalExecutor {
         output: &BufferRef,
         precision: Option<TiledPrecision>,
     ) -> Result<bool> {
-        self.encode_linear_with_policy(
-            encoder,
-            input,
-            weight,
-            output,
-            LinearPolicy::tiled(precision),
-        )
-    }
-
-    pub(super) fn encode_linear_with_policy(
-        &self,
-        encoder: &ComputeCommandEncoderRef,
-        input: &mut LinearNaxInput<'_>,
-        weight: &MetalLinearWeightBuffers,
-        output: &BufferRef,
-        policy: LinearPolicy,
-    ) -> Result<bool> {
         let (rows, in_dim) = (input.rows.active, input.in_dim);
+        let policy = LinearPolicy::tiled(precision);
         let Some(kind) = self.linear_by_quant_shape_kind(weight, rows, policy) else {
             return Ok(false);
         };

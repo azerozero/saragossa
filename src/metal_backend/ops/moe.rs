@@ -52,6 +52,9 @@ impl ExpertShape {
         }
         let slots = checked_len(rows, top_k, "expert slots")?;
         checked_u32(slots, "expert slots")?;
+        // NOTE: Each preceding row adds a margin after its top-k weights.
+        // The folded and ordered sums index the last weight with a uint.
+        checked_u32((slots - 1) + (rows - 1), "expert weight index")?;
         checked_u32(experts, "expert count")?;
         checked_u32(latent, "expert input")?;
         checked_u32(inter, "expert output")?;
@@ -133,6 +136,22 @@ pub(crate) enum Combination<'a> {
 }
 
 impl ExpertShape {
+    /// Match each shader's uint guards. Sequential and SIMD grouping use
+    /// ulong offsets for H and partials, even when those exceed 2^32 words.
+    pub(crate) fn validate_dispatch(self, path: ExpertDispatch) -> Result<()> {
+        use ExpertDispatch::{Direct, GroupedNax, Parts};
+        let check =
+            |rows, width, label| checked_u32(checked_len(rows, width, label)?, label).map(|_| ());
+        check(self.rows, self.latent, "expert sum")?;
+        if matches!(path, Direct | Parts | GroupedNax) {
+            check(self.slots, self.inter, "expert H")?;
+        }
+        if matches!(path, Parts | GroupedNax) {
+            check(self.slots, self.latent, "expert partials")?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn product_dims(self, path: ExpertDispatch, gather: bool) -> [u32; 4] {
         let mut dims = [self.latent, self.inter, self.top_k, self.rows];
         if matches!(
@@ -250,4 +269,31 @@ fn expert_shapes_reject_empty_and_overflowing_slots() {
     for rows in [0, usize::MAX, u32::MAX as usize] {
         assert!(ExpertShape::new(rows, [8, 2, 64, 64]).is_err());
     }
+}
+
+#[test]
+fn expert_dispatch_checks_only_shader_uint_spans() -> Result<()> {
+    use ExpertDispatch::{Direct, GroupedNax, GroupedSeq, GroupedSimd, Parts};
+    let shape = |latent, inter| ExpertShape::new(1024, [64, 64, latent, inter]);
+    let h = shape(16, 65536)?;
+    let partial = shape(65536, 16)?;
+    for path in [Direct, Parts, GroupedNax] {
+        shape(65535, 65535)?.validate_dispatch(path)?;
+        assert!(h.validate_dispatch(path).is_err());
+    }
+    for path in [Parts, GroupedNax] {
+        assert!(partial.validate_dispatch(path).is_err());
+    }
+    partial.validate_dispatch(Direct)?;
+    for path in [GroupedSeq, GroupedSimd] {
+        h.validate_dispatch(path)?;
+        partial.validate_dispatch(path)?;
+        assert!(shape(1 << 22, 16)?.validate_dispatch(path).is_err());
+    }
+    let limit = u32::MAX as usize;
+    let rows = limit / 2 + 1;
+    ExpertShape::new(rows, [1, 1, 1, 1])?.validate_dispatch(Direct)?;
+    assert!(ExpertShape::new(rows + 1, [1, 1, 1, 1]).is_err());
+    ExpertShape::new(1, [1, 1, limit, limit])?.validate_dispatch(Parts)?;
+    Ok(())
 }

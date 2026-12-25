@@ -1,6 +1,6 @@
 //! Row projections whose bf16 fallback must use the decode reduction order.
 
-use crate::metal_backend::eligibility::{LinearLayout, LinearPolicy};
+use crate::metal_backend::eligibility::LinearLayout;
 use crate::metal_backend::{LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers};
 use crate::runtime_flags::TiledPrecision;
 use crate::{InferError, Result};
@@ -10,7 +10,7 @@ use metal::{BufferRef, ComputeCommandEncoderRef};
 pub(crate) struct ProjectionRows {
     active: usize,
     capacity: usize,
-    policy: LinearPolicy,
+    precision: Option<TiledPrecision>,
 }
 
 impl ProjectionRows {
@@ -27,7 +27,7 @@ impl ProjectionRows {
         Ok(Self {
             active,
             capacity,
-            policy: LinearPolicy::tiled(precision.filter(|_| active > 1)),
+            precision: precision.filter(|_| active > 1),
         })
     }
 
@@ -45,17 +45,24 @@ impl ProjectionRows {
         #[cfg(test)]
         super::shadow::visit("linear");
         let layout = LinearLayout::rhs_t(self.active, k, executor.linear_weight_out_dim(weight));
-        executor.validate_linear_fallback_buffers(x, layout.rows, k, weight, y)?;
-        if matches!(self.policy, LinearPolicy::Fast | LinearPolicy::Precise) {
+        if self.precision.is_some() {
             // NOTE: A scratch role can hold a different activation at the next
             // projection. Never retain a conversion across these boundaries.
             let mut input = LinearNaxInput::with_row_capacity(x, layout.rows, k, self.capacity);
-            if executor.encode_linear_with_policy(encoder, &mut input, weight, y, self.policy)? {
+            if executor.encode_linear_by_quant_shape_with_precision(
+                encoder,
+                &mut input,
+                weight,
+                y,
+                self.precision,
+            )? {
                 return Ok(());
             }
         }
+        // NOTE: A singleton skips NAX but still needs a safe QMV input span.
+        executor.validate_linear_fallback_buffers(x, layout.rows, k, weight, y)?;
         match weight {
-            MetalLinearWeightBuffers::DenseBf16 { rhs, .. } => {
+            MetalLinearWeightBuffers::DenseBf16 { rhs, in_dim, .. } if *in_dim == k => {
                 executor.encode_dense_qmv_rhs_bf16(
                     encoder,
                     x,
@@ -95,12 +102,7 @@ fn projection_rows_keep_capacity_and_singleton_policy() -> Result<()> {
         ] {
             let plan = ProjectionRows::new(active, 33, precision)?;
             assert_eq!((plan.active, plan.capacity), (active, 33));
-            let expected = match (active, precision) {
-                (1, _) | (_, None) => LinearPolicy::Exact,
-                (_, Some(TiledPrecision::Fast)) => LinearPolicy::Fast,
-                (_, Some(TiledPrecision::Precise)) => LinearPolicy::Precise,
-            };
-            assert_eq!(plan.policy, expected);
+            assert_eq!(plan.precision, if active == 1 { None } else { precision });
         }
     }
     Ok(())

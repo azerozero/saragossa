@@ -571,6 +571,7 @@ impl OlalaMoeMetal {
         let ckpt = reference.checkpoint();
         let c = &ckpt.config;
         let dims = Dims::new(c)?;
+        dims.expert_shape(rows)?;
         let kernels = Kernels::new(&executor, fast, ckpt.quant_bits().is_some())?;
         let mut layers = Vec::with_capacity(c.layer_kinds.len());
         for index in 0..c.layer_kinds.len() {
@@ -976,8 +977,8 @@ impl OlalaMoeMetal {
         rows: usize,
     ) -> Result<()> {
         let d = self.dims;
+        let shape = d.expert_shape(rows)?;
         let path = if crate::runtime_flags::shared_ops().moe_plan {
-            let shape = d.expert_shape(rows)?;
             let path = shape.select(d.expert_policy(rows, w.bf16, self.fast));
             if path == ExpertDispatch::GroupedNax
                 && self
@@ -998,6 +999,9 @@ impl OlalaMoeMetal {
         } else {
             path
         };
+        // NOTE: Both encoders target the same uint bounds. Reject invalid
+        // flattened ranges before grouping or writing either product.
+        shape.validate_dispatch(path)?;
         #[cfg(test)]
         super::witness_paths::record(
             &format!("moe.{path:?}.{:?}", self.kernels.for_rows(rows).plan),
