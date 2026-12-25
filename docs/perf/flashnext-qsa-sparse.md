@@ -2,8 +2,8 @@
 
 Follows the resident decode of step 4 ([flashnext-resident.md](flashnext-resident.md)).
 Beyond `budget + compress − 1` visible tokens (2051), the indexer of each QSA
-layer discards blocks. The session now accepts up to 262 144 tokens. The KV
-stays in f32 up to 256k; the bf16 KV will come later, as a measured option.
+layer discards blocks. The session accepts up to 262 144 tokens and keeps
+the canonical KV cache in f32.
 
 ## Resident path
 
@@ -49,6 +49,31 @@ blocks of four tokens. It preserves top-k selection and the f32 KV cache.
 The bf16 arithmetic can change attention outputs. Set
 `SARAGOSSA_QWEN4_QSA_ONEPASS=0` for the indexed split-K path also used
 outside FAST. Disabling one-pass prefill leaves indexed AR unchanged.
+
+#### Experimental bf16 KV mirror
+
+Set `SARAGOSSA_QWEN4_QSA_BF16_KV=1` before startup to test the separate
+one-pass reader. The switch defaults to off. It requires the same hardware,
+shape and FAST settings as one-pass QSA. The default shader converts K and V
+from f32 on each read. The mirror uses the same native bf16 cast once per
+element and supplies eight adjacent values per aligned 16-byte pair.
+Queries, the indexer, dense attention and the f32 output keep their usual
+paths. Decode and verification continue to read the canonical cache.
+
+The first sparse chunk converts all visible K/V, including any restored
+prefix. Later chunks convert only appended rows. The prefill memory guard
+budgets 2,048 extra bytes per visible token per full trunk layer, or 80 MiB
+at 4,096 tokens and 640 MiB at 32,768 for ten layers. These buffers are
+released after prefill. Under pressure the guard can reduce the chunk size,
+so compare runs with the same actual partition.
+
+On Apple family 10, `qwen4_qsa_onepass_oracle` checks context bits against
+the original reader with frozen selections and checks error against the CPU
+oracle. `qwen4_qsa_bf16_kv_prefill_identity` checks live selection, prefix
+restore and AR logits with local weights. With the switch enabled,
+`qwen4_qsa_onepass_32k_microbench` compares the two readers, including the
+last chunk's conversions. Use the `kv bf16 mirror` stage alongside sparse
+attention in a stage profile. Measure end-to-end TTFT separately.
 
 ### Exact top-512
 
