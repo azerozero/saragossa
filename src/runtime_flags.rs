@@ -3288,6 +3288,8 @@ pub(crate) struct SharedOps {
     pub(crate) arena_compile: bool,
     pub(crate) expert_compile: bool,
     pub(crate) linear: bool,
+    pub(crate) norm: bool,
+    pub(crate) kv_ring: bool,
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -3318,6 +3320,8 @@ pub(crate) fn shared_ops() -> SharedOps {
         arena_compile: env_flag("SARAGOSSA_OPS_ARENA_COMPILE", false),
         expert_compile: env_flag("SARAGOSSA_OPS_EXPERT_COMPILE", false),
         linear: env_flag("SARAGOSSA_OPS_LINEAR", false),
+        norm: env_flag("SARAGOSSA_OPS_NORM", false),
+        kv_ring: env_flag("SARAGOSSA_OPS_KV_RING", false),
     })
 }
 

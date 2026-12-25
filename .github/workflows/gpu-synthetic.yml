@@ -101,6 +101,7 @@ jobs:
             decode_resident::olala::mamba::scan_tests::olala_row_rotation_staged_matches_fused_bits_synthetic
             decode_resident::olala::mamba::row_norm_tests::olala_row_norm_output_bits_synthetic
             decode_resident::olala::olala_kv_row_norm_ring_bits_synthetic
+            decode_resident::olala::olala_ops_norm_ring_synthetic
             decode_resident::olala::moe::tests::olala_router_compensated_margin_synthetic
             decode_resident::olala::tests::olala_ops_linear_synthetic
             decode_resident::olala::tests::olala_linear_precision_synthetic

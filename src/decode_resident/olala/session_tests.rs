@@ -470,6 +470,10 @@ fn length_scenarios(ids: &[usize], lengths: &[usize], decode: usize) -> Vec<Vec<
 #[test]
 #[ignore = "Metal GPU, synthetic weights"]
 fn olala_session_chunked_prefill_matches_token_by_token_synthetic() {
+    check_chunk_boundaries();
+}
+
+pub(super) fn check_chunk_boundaries() {
     let (reference, _) = mini();
     let c = reference.checkpoint().config.clone();
     let ids: Vec<usize> = (0..400).map(|i| (i * 37 + 11) % c.vocab).collect();

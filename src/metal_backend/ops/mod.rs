@@ -2,5 +2,6 @@
 //! encoders and submission boundaries.
 
 pub(crate) mod linear;
+pub(crate) mod norm;
 #[cfg(test)]
 pub(crate) mod shadow;

@@ -169,6 +169,8 @@ fn olala_ops_shadow_synthetic() -> Result<()> {
             arena_compile: false,
             expert_compile: true,
             linear: true,
+            norm: true,
+            kv_ring: true,
         };
     }
     for (arm, fast, bits) in ARMS {
@@ -190,6 +192,12 @@ fn olala_ops_shadow_synthetic() -> Result<()> {
             let new = run(candidate)?;
             let label = format!("{arm} {mode:?} {candidate:?}");
             assert!(old.visited.is_empty(), "{label}");
+            assert_eq!(candidate.norm, new.visited.contains("norm"), "{label}");
+            assert_eq!(
+                candidate.kv_ring,
+                new.visited.contains("kv_ring"),
+                "{label}"
+            );
             assert_eq!(candidate.linear, new.visited.contains("linear"), "{label}");
             assert!(!old.words.is_empty(), "{label}: missing snapshots");
             let intermediates = |words| Witness {

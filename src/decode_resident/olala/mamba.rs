@@ -1116,16 +1116,27 @@ impl OlalaMambaMetal {
             };
             #[cfg(test)]
             let encoder = at_encoder_stage(encoder, &mut stages, "M.1 prep")?;
-            RowRmsNorm::Paired {
-                rank: lay.rank,
-                offset: lay.dyn_off,
+            let shape = [rows, lay.stride, lay.n];
+            let buffers: [&metal::BufferRef; 4] =
+                [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc];
+            if crate::runtime_flags::shared_ops().norm {
+                crate::metal_backend::ops::norm::ProjectionNorm::Factors {
+                    rank: lay.rank,
+                    offset: lay.dyn_off,
+                }
+                .encode(encoder, &kernels.bc_norm, shape, buffers, self.eps)?;
+            } else {
+                RowRmsNorm::Paired {
+                    rank: lay.rank,
+                    offset: lay.dyn_off,
+                }
+                .encode(encoder, &kernels.bc_norm, shape, buffers, self.eps)?;
             }
-            .encode(
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::save(
+                &self.executor,
                 encoder,
-                &kernels.bc_norm,
-                [rows, lay.stride, lay.n],
-                [&scratch.proj, &state.b_norm, &state.c_norm, &scratch.bc],
-                self.eps,
+                &[("M.norm", &scratch.bc, rows * 2 * lay.rank * lay.n)],
             )?;
             kernels.encode_heads(encoder, state, scratch, lay, scan.steps, [k_rows, x_rows])?;
             #[cfg(test)]
