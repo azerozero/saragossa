@@ -2858,6 +2858,7 @@ impl MetalExecutor {
             && spec.value_head_dim == 128
             && linear_delta_dk128_enabled()
             && linear_rows_batched_enabled();
+        let dn_u8 = dn_prefill::u8_gemm(spec, rows, batched, captures.is_some());
         // Full qkv|z|beta|gate projection in ONE row-wise matmul, like the
         // single-row path (`weights.full`, `SARAGOSSA_RUST_LINEAR_FULL_CONCAT`): four
         // dispatches (two of them 32-output qmm, pure latency) in one. The
@@ -2905,14 +2906,13 @@ impl MetalExecutor {
             match &weights.qkv_z {
                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
                     let buffer = scratch.f32([rows, qkv_z_concat_len], "linear_attn_rows_qkv_z")?;
-                    self.encode_prefill_projection_buffers(
+                    self.encode_dn_projection(
                         encoder,
                         matmul_input,
-                        rows,
-                        in_dim,
+                        [rows, in_dim],
                         weight,
                         &buffer,
-                        false,
+                        dn_u8,
                     )?;
                     PairOutput::Concat {
                         buffer,
@@ -2923,23 +2923,21 @@ impl MetalExecutor {
                 MetalLinearAttnResidentPairWeights::Split { first, second } => {
                     let qkv_buffer = scratch.f32([rows, conv_dim], "linear_attn_rows_qkv")?;
                     let z_buffer = scratch.f32([rows, value_dim], "linear_attn_rows_z")?;
-                    self.encode_prefill_projection_buffers(
+                    self.encode_dn_projection(
                         encoder,
                         matmul_input,
-                        rows,
-                        in_dim,
+                        [rows, in_dim],
                         first,
                         &qkv_buffer,
-                        false,
+                        dn_u8,
                     )?;
-                    self.encode_prefill_projection_buffers(
+                    self.encode_dn_projection(
                         encoder,
                         matmul_input,
-                        rows,
-                        in_dim,
+                        [rows, in_dim],
                         second,
                         &z_buffer,
-                        false,
+                        dn_u8,
                     )?;
                     PairOutput::Split {
                         first: qkv_buffer,
@@ -3341,17 +3339,14 @@ impl MetalExecutor {
             }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
-            return self
-                .encode_prefill_projection_buffers(
-                    encoder,
-                    &gated_batch_buffer,
-                    rows,
-                    value_dim,
-                    &weights.out_proj,
-                    output_buffer,
-                    false,
-                )
-                .map(|_| ());
+            return self.encode_dn_projection(
+                encoder,
+                &gated_batch_buffer,
+                [rows, value_dim],
+                &weights.out_proj,
+                output_buffer,
+                dn_u8,
+            );
         }
         // Keep the scalar fallback together: per-row boundaries would make
         // the sample count grow with tokens times layers.

@@ -23,6 +23,35 @@ fn production_spec() -> LinearAttentionStepSpec {
 }
 
 #[test]
+fn dn_u8_gemm_scope_cpu() {
+    use crate::metal_backend::dn_prefill::u8_gemm;
+    use crate::runtime_flags::{with_dn_u8_gemm, with_qwen4_prefill_fast, DnU8Gemm};
+    let s = production_spec();
+    let selected = || u8_gemm(s, 2048, true, false);
+    for mode in [DnU8Gemm::Simd4x1, DnU8Gemm::Simd2x2] {
+        with_dn_u8_gemm(Some(mode), || {
+            assert_eq!(selected(), None);
+            with_fast_matmuls(true, || {
+                with_qwen4_prefill_fast(false, || assert_eq!(selected(), None));
+                with_qwen4_prefill_fast(true, || {
+                    with_dn_u8_gemm(None, || assert_eq!(selected(), None));
+                    assert_eq!(selected(), Some(mode));
+                    assert_eq!(u8_gemm(s, 31, true, false), None);
+                    assert_eq!(u8_gemm(s, 32, true, false), Some(mode));
+                    assert_eq!(u8_gemm(s, 2047, true, false), Some(mode));
+                    assert_eq!(u8_gemm(s, 2048, false, false), None);
+                    assert_eq!(u8_gemm(s, 2048, true, true), None);
+                    assert_eq!(u8_gemm(spec(), 2048, true, false), None);
+                    with_row_exact_matmuls(|| assert_eq!(selected(), None));
+                    let _greedy = install_verify_greedy_scope(true);
+                    with_verify_strict_override(true, || assert_eq!(selected(), None));
+                });
+            });
+        });
+    }
+}
+
+#[test]
 fn dn_prefill_scope_cpu() {
     use crate::metal_backend::dn_prefill::select;
     let eligible = |s, rows, captures, bf16| {

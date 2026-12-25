@@ -122,6 +122,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("micro_qmv_rows4_bit_exact_vs_rows1", "na"),
     // The u8 and HC cases need tiled pipelines. Attention needs a working
     // NAX reader, including the control for testing its kill switches.
+    ("dn_u8_gemm_matches_fast_and_cpu", "na"),
     ("qwen4_u8_g0_cpu_shapes", "na"),
     ("qwen4_u8_g0_split_k_bound", "na"),
     ("qwen4_u8_g0_loader_matches_t", "na"),

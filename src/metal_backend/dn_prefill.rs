@@ -1,6 +1,7 @@
 //! Flash-Next prefill kernels. Compile only on the first eligible dispatch.
 
 use super::*;
+use crate::runtime_flags::DnU8Gemm;
 use std::sync::Once;
 
 pub(super) type LazyPipeline<T = ComputePipelineState> = OnceLock<std::result::Result<T, String>>;
@@ -111,7 +112,50 @@ pub(super) fn select(
     [scan && fused_seq, prework && aligned]
 }
 
+/// NOTE: QSA has the same output projection dimensions. Only the batched
+/// Flash-Next DeltaNet caller can opt in, before it resolves individual weights.
+pub(super) fn u8_gemm(
+    spec: LinearAttentionStepSpec,
+    rows: usize,
+    batched: bool,
+    captures: bool,
+) -> Option<DnU8Gemm> {
+    let mode = crate::runtime_flags::qwen4_dn_u8_gemm()?;
+    (batched
+        && rows >= 32
+        && !captures
+        && spec.l2_qk_sigmoid_gate
+        && spec.num_key_heads == 16
+        && spec.num_value_heads == 32
+        && crate::runtime_flags::qwen4_prefill_fast()
+        && eligibility::fast_prefill_matmuls_active()
+        && !verify_strict_active())
+    .then_some(mode)
+}
+
 impl MetalExecutor {
+    pub(super) fn dn_u8_pipeline(
+        &self,
+        mode: DnU8Gemm,
+    ) -> Result<(&'static str, &ComputePipelineState)> {
+        let (index, name) = match mode {
+            DnU8Gemm::Simd4x1 => (0, "dn_u8_gemm_4x1"),
+            DnU8Gemm::Simd2x2 => (1, "dn_u8_gemm_2x2"),
+        };
+        // NOTE: Keep the shared NA library byte-for-byte unchanged, even
+        // when comparing these schedules against the current FAST pipeline.
+        let pso = cached_pipeline(&self.dn_u8_gemm[index], || {
+            let source = format!(
+                "{}{}\n{}",
+                flags::nax_source_prelude(),
+                NA_GEMM_SRC,
+                include_str!("dn_u8.metal")
+            );
+            self.compile_dn_pipeline(&source, name, 128)
+        })?;
+        Ok((name, pso))
+    }
+
     fn compile_dn_pipeline(
         &self,
         source: &str,

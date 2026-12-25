@@ -470,6 +470,50 @@ pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
     ]
 }
 
+/// SIMD groups along M and N in one 64 × 64 DeltaNet projection tile.
+#[cfg(any(test, gpu_metal))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DnU8Gemm {
+    Simd4x1,
+    Simd2x2,
+}
+
+#[cfg(any(test, gpu_metal))]
+fn dn_u8_gemm_value(value: Option<&str>) -> Option<DnU8Gemm> {
+    match value?.trim() {
+        "2x2" => Some(DnU8Gemm::Simd2x2),
+        "4x1" => Some(DnU8Gemm::Simd4x1),
+        v if env_flag_value(v) == Some(true) => Some(DnU8Gemm::Simd4x1),
+        _ => None,
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_u8_gemm() -> Option<DnU8Gemm> {
+    #[cfg(test)]
+    if let Some(mode) = DN_U8_TEST_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: OnceLock<Option<DnU8Gemm>> = OnceLock::new();
+    *MODE.get_or_init(|| dn_u8_gemm_value(env_var("SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM").as_deref()))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_dn_u8_gemm<R>(mode: Option<DnU8Gemm>, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DN_U8_TEST_OVERRIDE, mode, run)
+}
+
+#[test]
+fn dn_u8_gemm_requires_explicit_opt_in() {
+    for value in [None, Some("0"), Some("off"), Some(""), Some("4x2")] {
+        assert_eq!(dn_u8_gemm_value(value), None);
+    }
+    for value in ["1", "on", "true", "4x1"] {
+        assert_eq!(dn_u8_gemm_value(Some(value)), Some(DnU8Gemm::Simd4x1));
+    }
+    assert_eq!(dn_u8_gemm_value(Some("2x2")), Some(DnU8Gemm::Simd2x2));
+}
+
 /// Compact single-expert tiles for Qwen4 FAST prefill only.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_prefill_moe_seg() -> bool {
@@ -2168,6 +2212,7 @@ thread_local! {
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     #[cfg(feature = "devtools")]
     static DN_BASELINE: Cell<Option<bool>> = const { Cell::new(None) };
+    static DN_U8_TEST_OVERRIDE: Cell<Option<Option<DnU8Gemm>>> = const { Cell::new(None) };
     static QWEN4_MOE_SEG_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
