@@ -61,11 +61,17 @@ Queries, the indexer, dense attention and the f32 output keep their usual
 paths. Decode and verification continue to read the canonical cache.
 
 The first sparse chunk converts all visible K/V, including any restored
-prefix. Later chunks convert only appended rows. The prefill memory guard
-budgets 2,048 extra bytes per visible token per full trunk layer, or 80 MiB
-at 4,096 tokens and 640 MiB at 32,768 for ten layers. These buffers are
-released after prefill. Under pressure the guard can reduce the chunk size,
-so compare runs with the same actual partition.
+prefix. Later chunks convert only appended rows. A single trailing token
+uses replay, so it never extends the mirror. If only that token crosses
+the dense boundary, prefill allocates no mirror.
+
+The memory guard budgets 2,048 extra bytes per visible token through the
+last batched row per full trunk layer, or 80 MiB at 4,096 tokens and 640 MiB
+at 32,768 for ten layers. If the mirror does not fit, the guard retries
+the same chunk size with the original f32 reader before evicting cached
+buffers or checkpoints. If the required workspace still needs a smaller
+chunk, the guard recalculates the mirror budget for that partition.
+Prefill releases the mirrors on completion.
 
 On Apple family 10, `qwen4_qsa_onepass_oracle` checks context bits against
 the original reader with frozen selections and checks error against the CPU
