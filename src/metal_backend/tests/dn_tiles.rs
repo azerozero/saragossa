@@ -88,6 +88,13 @@ fn projection(
             }
         }
         routes.push(("dn_m128n64", Route::Tile(large, 128, 64)));
+        if crate::runtime_flags::qwen4_dn_u8_gemm().is_some() {
+            use crate::runtime_flags::DnU8Gemm;
+            for mode in [DnU8Gemm::Simd4x1, DnU8Gemm::Simd2x2] {
+                let (name, pso) = ex.dn_u8_pipeline(mode)?;
+                routes.push((name, Route::Tile(pso, 64, 64)));
+            }
+        }
     } else {
         assert!(matches!(weight, MetalLinearWeightBuffers::Dense { .. }));
         routes.push(("gemm_nax_bf16_nt", Route::DenseNax));
@@ -174,7 +181,13 @@ fn projection(
                         .fold(0.0, f32::max);
                     println!("{label} {name} sampled_max_abs={peak:e}");
                     if view.is_some() {
-                        assert_eq!(peak, 0.0, "{label} {name}");
+                        assert!(
+                            values
+                                .iter()
+                                .zip(&reference)
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{label} {name} changed sampled bits"
+                        );
                     }
                 }
             } else {
