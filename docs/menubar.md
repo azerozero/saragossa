@@ -34,8 +34,9 @@ both inference and control. Its default is `/tmp/saragossa-serve.sock`.
 The same build includes [stdio tools for Claude Code](mcp.md).
 
 - **Models** shows each registered alias. A grey row means its weights
-  are unloaded. Loaded rows include the latest decode rate, AR, MTP or
-  DFlash, estimated memory including KV, and active generation requests.
+  are unloaded. Loaded rows include the latest decode rate, the decode
+  path (AR, MTP, DFlash, Suffix or Hybrid), estimated memory including
+  KV, and active generation requests.
   A dash means no observation yet.
 - **Copy Address** copies the inference endpoint shown in the menu.
 - **Configuration → Listen Address… ↻** accepts an absolute Unix socket
@@ -95,6 +96,8 @@ grow beyond 1 MiB during a session.
   `throughput` while stopped. **Start** launches the server. With a
   running child, **Profile (Restart)** applies the new preset immediately.
   The initial preset comes from `extends` and defaults to `exact`.
+  This selects reference arithmetic even though an unconfigured server
+  now uses [Qwen4 FAST defaults](acceleration-defaults.md#profiles).
 - **Stop** sends SIGTERM to the child. After 10 seconds, the menu sends
   SIGKILL and waits up to 2 more seconds for the child to exit. **Restart**
   and profile changes validate the configuration first, then use the same
@@ -117,7 +120,9 @@ Combining `--admin` with `--port` fails at startup. A TCP server can opt
 into a separate Unix listener with `--admin-socket PATH`. That socket
 accepts only administration and metrics. The TCP port never serves them,
 even with a valid bearer. The Unix socket has mode 0600.
-On SIGUSR2 the replacement inherits both listeners. With `--port 0`,
+On SIGUSR2 the replacement inherits both listeners. If the
+[SSD prefix cache](serve-prefix-ssd.md) is active, the server refuses
+the relay and keeps serving until you restart it. With `--port 0`,
 `/admin/status` reports the port chosen by the kernel.
 The server refuses to unlink a live socket. It removes a stale socket
 only after a refused connection and a second check of its device and inode.
@@ -231,7 +236,7 @@ cache sharing, quantization and memory pressure.
    2 seconds apart while open or busy.
 6. When inference is available, repeat with a real generation. Check
    that share changes work mid-stream and that the final rate and
-   AR, MTP or DFlash badge match the decode path.
+   badge match the decode path.
 
 7. Use two temporary directories containing only a readable `config.json`
    with `{}`. Start with one alias, then add, rename and remove the second.

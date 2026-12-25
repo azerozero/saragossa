@@ -217,6 +217,8 @@ fn badge(path: &str) -> &'static str {
     match path {
         "dflash" => "DFlash",
         "mtp" => "MTP",
+        "suffix" => "Suffix",
+        "hybrid" => "Hybrid",
         _ => "AR",
     }
 }

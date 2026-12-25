@@ -159,8 +159,7 @@ fn forward_to_menu(socket: &std::os::unix::net::UnixStream, body: &[u8]) -> std:
     static BUSY: Mutex<()> = Mutex::new(());
     let refused = || io::Error::other("no launching menu");
     let parent = rustix::process::getppid().ok_or_else(refused)?;
-    if std::env::var("SARAGOSSA_MENU_PARENT")
-        .ok()
+    if saragossa::runtime_flags::env_var_exact("SARAGOSSA_MENU_PARENT")
         .and_then(|v| v.parse().ok())
         != Some(parent.as_raw_pid())
     {
@@ -264,7 +263,14 @@ mod tests {
         let initial = status.admin_snapshot("fast");
         assert!(initial.loaded_model.is_none() && initial.last_generation.is_none());
         load.set_loaded(true);
-        for (path, badge) in [("ar", "AR"), ("mtp", "MTP"), ("dflash", "DFlash")] {
+        use saragossa::qwen4_generation::GenerationMode;
+        for (path, badge) in [
+            ("ar", "AR"),
+            ("mtp", "MTP"),
+            ("dflash", "DFlash"),
+            (GenerationMode::Suffix.decode_path(), "Suffix"),
+            (GenerationMode::Hybrid { depth: 2 }.decode_path(), "Hybrid"),
+        ] {
             load.metrics.record(
                 3,
                 5,
@@ -286,6 +292,7 @@ mod tests {
             assert_eq!(value["loaded_model"], "chat");
             assert_eq!(value["last_generation"]["tok_s"], 16.0);
             assert_eq!(value["last_generation"]["badge"], badge);
+            assert_eq!(value["models"][0]["badge"], badge);
             assert!(!value.to_string().contains("/nonexistent"));
         }
         drop(load);

@@ -161,7 +161,8 @@ impl ServeState {
         let mut first_token = None;
         let result = self.models[index].with_qwen4(|session| match session {
             Session::Metal(loaded) => {
-                let result = loaded.complete(request, max_tokens, prefix, &self.memory_guard, on_event);
+                let result =
+                    loaded.complete(request, max_tokens, prefix, &self.memory_guard, on_event);
                 first_token = loaded.first_token;
                 result
             }
