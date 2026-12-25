@@ -135,6 +135,10 @@ fn affine_concat_and_dequantize_match_fused_quantization() {
 #[test]
 #[ignore = "Metal GPU, synthetic bf16 and affine weights"]
 fn olala_linear_ragged_tiles_synthetic() -> crate::Result<()> {
+    check_ragged_tiles()
+}
+
+pub(super) fn check_ragged_tiles() -> crate::Result<()> {
     use crate::quantization::bf16_bits;
     use crate::runtime_flags::metal_flags::qmm_na_fused_tiled_enabled;
 

@@ -115,6 +115,7 @@ pub(crate) use self::shared_rows::{
 mod na_gemm;
 mod nax_rows;
 pub(crate) use self::nax_rows::{NaxRowsAttention, NaxRowsBuffers, NaxRowsDispatch};
+pub(crate) mod ops;
 mod pipelines;
 #[cfg(test)]
 pub(crate) use self::flags::with_metal_fast_math_override;

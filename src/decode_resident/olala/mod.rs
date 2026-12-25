@@ -150,6 +150,7 @@ use metal::{
 };
 
 use super::kernels::compile_kernels;
+use crate::metal_backend::ops::linear::ProjectionRows;
 #[cfg(test)]
 use crate::metal_backend::{
     at_encoder_stage, commit_and_wait, read_f32_buffer, EncoderEndGuard, EncoderStageHook,
@@ -747,6 +748,7 @@ struct Projections<'a> {
     executor: &'a MetalExecutor,
     rows: usize,
     nax: Option<(TiledPrecision, usize)>,
+    shared: Option<ProjectionRows>,
 }
 
 impl<'a> Projections<'a> {
@@ -768,6 +770,10 @@ impl<'a> Projections<'a> {
             executor,
             rows,
             nax: precision.filter(|_| rows > 1).map(|p| (p, capacity)),
+            shared: crate::runtime_flags::shared_ops()
+                .linear
+                .then(|| ProjectionRows::new(rows, capacity, precision))
+                .transpose()?,
         })
     }
 
@@ -787,6 +793,11 @@ impl<'a> Projections<'a> {
         y: &Buffer,
     ) -> Result<()> {
         let (executor, rows) = (self.executor, self.rows);
+        if let Some(plan) = self.shared {
+            plan.encode(executor, encoder, x, k, weight, y)?;
+            post_dispatch_barrier(encoder);
+            return Ok(());
+        }
         if let Some((precision, capacity)) = self.nax {
             let mut input = LinearNaxInput::with_row_capacity(x, rows, k, capacity);
             if executor.encode_linear_by_quant_shape_with_precision(

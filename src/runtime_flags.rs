@@ -3287,6 +3287,7 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
 pub(crate) struct SharedOps {
     pub(crate) arena_compile: bool,
     pub(crate) expert_compile: bool,
+    pub(crate) linear: bool,
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -3309,6 +3310,7 @@ pub(crate) fn shared_ops() -> SharedOps {
     *OPS.get_or_init(|| SharedOps {
         arena_compile: env_flag("SARAGOSSA_OPS_ARENA_COMPILE", false),
         expert_compile: env_flag("SARAGOSSA_OPS_EXPERT_COMPILE", false),
+        linear: env_flag("SARAGOSSA_OPS_LINEAR", false),
     })
 }
 

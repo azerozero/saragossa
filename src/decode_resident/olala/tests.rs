@@ -700,6 +700,43 @@ fn olala_blocks_metal_chain_routes_real() {
 }
 
 #[test]
+#[ignore = "Metal GPU, synthetic shared projections and rejected spans"]
+fn olala_ops_linear_synthetic() -> crate::Result<()> {
+    use super::{upload, weights, Projections, TiledPrecision};
+    use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
+    use crate::runtime_flags::{with_shared_ops, SharedOps};
+
+    let ops = SharedOps {
+        linear: true,
+        ..SharedOps::default()
+    };
+    with_shared_ops(ops, || {
+        olala_linear_precision_synthetic()?;
+        super::quant_tests::check_ragged_tiles()?;
+
+        let executor = MetalExecutor::new()?;
+        let queue = executor.device().new_command_queue();
+        let short = upload(&executor, &[1.0_f32; 63]);
+        let weight = weights(&executor, 64, 64, &[1.0; 4096], true, None)?;
+        let out = upload(&executor, &[-1.0_f32; 32 * 64]);
+        let before = executor.linear_by_quant_shape_lhs_conversions();
+        let cb = queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        for rows in [1, 31, 32] {
+            let plan = Projections::new(&executor, rows, 33, Some(TiledPrecision::Fast))?;
+            assert!(plan
+                .encode(guard.encoder(), &short, 64, &weight, &out)
+                .is_err());
+        }
+        guard.end();
+        commit_and_wait(cb)?;
+        assert_eq!(executor.linear_by_quant_shape_lhs_conversions(), before);
+        assert!(read_f32_buffer(&out, 32 * 64)?.iter().all(|&x| x == -1.0));
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "Metal GPU, synthetic bf16 weights with NAX or QMV fallback"]
 fn olala_linear_precision_synthetic() -> crate::Result<()> {
     use super::{upload, weights, Projections, TiledPrecision};
