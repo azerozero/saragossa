@@ -60,3 +60,23 @@ Run `--restore` with the same `GPU_LOCK` even after interruption. Edited or
 replaced markers stay in place. If the state is corrupt, inspect the
 campaigns and their markers before manually moving the state file aside.
 Test with `python3 -I -B tools/quiet_window_test.py` in temporary directories.
+
+## Reuse a build slot
+
+```sh
+python3 -I -B tools/gpulock.py run --class cpu -- \
+  env CARGO_BUILD_JOBS=2 tools/build_slot.sh --wait cargo check
+```
+
+The wrapper sets `CARGO_TARGET_DIR` to `slot-1` through `slot-4` under
+`$HOME/workspace/cargo-target.noindex`. Set `BUILD_SLOT_ROOT` to change the
+shared root. The resolved worktree path selects a stable slot. Outside Git
+the current directory selects it. Worktrees can collide. Use `BUILD_SLOT=1`
+through `4` to pin explicitly or `BUILD_SLOT=auto` for the first free slot.
+A busy selection returns 75 unless `--wait` is set.
+
+The supervisor holds a sibling lock until the foreground command exits.
+Leave the lock files in place and use the wrapper in every worktree.
+Avoid detached builds or killing the supervisor separately. Keep sealed
+timing builds in separate clean targets. Test with
+`python3 -I -B tools/build_slot_test.py`.
