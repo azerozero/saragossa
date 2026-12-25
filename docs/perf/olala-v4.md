@@ -306,6 +306,59 @@ The pilot labels Xp, X1p and X2p are development-only. Sealed manifests
 use X for the original Xp configuration. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
 
+## Exact projection order and fingerprints
+
+Only `OlalaFast::EXACT` forces `dense_matmul_rhs_t_f32` for the six dense
+projections per layer, in both prefill and decode. With fast QMV enabled
+this replaces `dense_qmv_fast_f32` where K is a multiple of 512 and N a
+multiple of 8. On Olala-v1.0-mini-7A1B that changes 173 of 216 dispatches
+per pass. Dimensions below are [N, K].
+
+| Projection | Shape | Changed per pass |
+|---|---|---:|
+| Mamba fused input and mixer output | [7344, 1536], [1536, 3072] | 58 |
+| Attention mixer output | [1536, 4608] | 7 |
+| MoE down projection | [384, 1536] | 36 |
+| Shared expert fc_1 and fc_2 | [1536, 1536] each | 72 |
+
+The attention input [11908, 1536] and MoE up projection [1536, 384]
+already use this kernel. The bf16 head, routing and routed expert products
+are separate. The oracle trades row reuse for reproducibility. E, Xp,
+serving defaults and even f32 `reorg` alone keep their existing selectors.
+
+The blocked kernel starts a new subtotal every 16 products per lane.
+Exact and lossless bf16 QMV instead accumulate columns `lane + 32*i` in
+order across the whole row, then call `simd_sum` once. This removes a
+source of drift when fast math is off. As in the
+[CPU comparisons](../../src/decode_resident/olala/tests.rs), the final
+SIMD reduction can still round differently from a scalar CPU dot product.
+
+On the reference M5, `olala_session_bits_digest_real` requires one pair
+for exact, E, grouped E and weights on the pinned bf16 inputs. Logits and
+state hash to `a69ace60dacc1a50`, routes to `f125a04f196fbc4f`. Metal
+compiles the shared library at runtime. The macOS build and its Metal
+compiler can affect contraction and reassociation. Rust's `DefaultHasher`
+can also change with the toolchain.
+
+### Recheck a fingerprint after a toolchain change
+
+1. Record the revision, GPU, `sw_vers`, Xcode and Metal compiler versions
+   where available, and `rustc -Vv`. Verify config, greedy fixture and
+   checkpoint against `BF16_INPUTS_SHA256` in
+   [session_tests.rs](../../src/decode_resident/olala/session_tests.rs).
+   Set `SARAGOSSA_OLALA_QUANT=0` and use the original 113-case v3 corpus.
+2. Run `olala_projection_routing_golden_real`, `olala_session_bits_digest_real`
+   and `olala_corpus_v3_real` with fast math and fast QMV set to (1, 1),
+   (0, 1) and (0, 0). Use fresh processes for
+   `SARAGOSSA_RUST_METAL_FAST_MATH` and `SARAGOSSA_RUST_DENSE_QMV_FAST`.
+   Both flags are cached. The thread-local math override cannot replace
+   compiled pipelines or reset the QMV flag.
+3. Repeat on the same inputs and compare the same revision on the old
+   and new toolchains. Investigate any split by arm, chunk or mode and
+   any routing or v3 failure. Only after explaining a reproducible common
+   shift, update `BF16_EXACT` and `BF16_ROUTES` together with the recorded
+   evidence and rerun the matrix. Keep the bit comparisons and v3 limits.
+
 ## Single-token Mamba-3 decode
 
 Xp uses `mamba_decode` for heads with P=64, N=128, rank 4 and 32 angles.
