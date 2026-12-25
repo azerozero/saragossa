@@ -21,6 +21,9 @@ classless holders exclude CPU work. Only `shared` allows one CPU job to run
 alongside a GPU correctness test. Use `speed` for timing. As soon as any
 GPU ticket other than `shared` is waiting, including tickets from older
 copies of the script, new CPU jobs wait. Active builds finish normally.
+Do not nest a `cpu` job inside a `shared` one without `--timeout`: a GPU
+ticket queued meanwhile would wait on the shared holder while the CPU child
+waits on that ticket.
 Each queue uses priority then FIFO, without preemption. Use `cpu` only for
 CPU-only commands. They receive `CPU_LOCK_HELD` and no GPU entitlement.
 Nesting CPU work inside an exclusive job on the same lock returns 2.

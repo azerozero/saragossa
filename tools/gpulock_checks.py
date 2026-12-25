@@ -370,11 +370,12 @@ def check():
                 waiter = spawn("run", *options, "--prio", "0", "--timeout", "10", "--",
                                "/usr/bin/true")
                 waiting(waiter)
-                time.sleep(0.2)  # Let the waiter write its class after the flock.
                 spec = importlib.util.spec_from_file_location("gpulock", SCRIPT)
                 gpu = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(gpu)
-                assert gpu.exclusive_pending(lock) is reserved, kind
+                # The ticket is created, locked and marked under the guard.
+                with gpu.guard(lock):
+                    assert gpu.exclusive_pending(lock) is reserved, kind
                 process.terminate()
                 finish(process, 143)
                 finish(waiter)
