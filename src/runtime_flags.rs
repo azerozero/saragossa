@@ -666,6 +666,23 @@ pub(crate) fn with_qwen4_qsa_onepass<R>(enabled: bool, run: impl FnOnce() -> R) 
     with_test_override(&QWEN4_QSA_ONEPASS_TEST_OVERRIDE, enabled, run)
 }
 
+/// Keep a temporary bf16 copy of K/V for one-pass sparse FAST prefill only.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_bf16_kv_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_BF16_KV_TEST_OVERRIDE.with(Cell::get) {
+        return enabled && qwen4_qsa_onepass_enabled();
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_BF16_KV", false))
+        && qwen4_qsa_onepass_enabled()
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_qsa_bf16_kv<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_QSA_BF16_KV_TEST_OVERRIDE, enabled, run)
+}
+
 /// Share f32 K/V stages across the eight GQA heads in sparse QSA row prefill.
 /// Default ON in both exact and FAST prefill; `0` restores the indexed kernel.
 /// Staging preserves the split, token order and per-head arithmetic.
@@ -2158,6 +2175,7 @@ thread_local! {
     static QWEN4_QSA_BATCH_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_INDEXED_AR_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_ONEPASS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_QSA_BF16_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_BOUNDARY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

@@ -25,7 +25,7 @@ use super::super::ple::{
 };
 use super::super::prefill_profile::{Phase, PrefillProfile, PrefillTimings};
 use super::super::qsa_rows::{
-    qsa_rows_enabled, warn_unbatched_onepass, QsaRowsLayer, QsaRowsScratch,
+    qsa_rows_enabled, warn_unbatched_onepass, KvMirror, MirrorPlan, QsaRowsLayer, QsaRowsScratch,
 };
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
@@ -157,6 +157,8 @@ pub(super) struct RowBuffers {
     qsa: [Buffer; 5],
     /// Intermediates of the batched QSA core.
     qsa_rows: QsaRowsScratch,
+    /// Full trunk layers only. Released before caching the row buffers.
+    qsa_mirrors: Vec<KvMirror>,
 }
 
 /// Upper bound per row for lazy scratch, including the session's MoE and
@@ -244,6 +246,38 @@ impl RowBuffers {
 }
 
 impl FlashNextSession {
+    fn qsa_mirror_plan(&mut self, rows: usize, tokens: usize) -> Result<MirrorPlan> {
+        // NOTE: With prefix reuse the input describes the whole prompt.
+        // Otherwise a prefill can append to a live decode or restored prefix.
+        let base = if self.prefix.is_some() {
+            0
+        } else {
+            self.position
+        };
+        let end = base.saturating_add(tokens).min(self.capacity);
+        if !MirrorPlan::eligible(self.qsa_dims, self.indexer_dims, rows.min(tokens), end) {
+            return Ok(MirrorPlan::default());
+        }
+        let device = self.executor.device();
+        if !self
+            .kernels
+            .prepare_fast_prefill(device)?
+            .prepare_qsa_bf16_kv(device)?
+        {
+            return Ok(MirrorPlan::default());
+        }
+        let layers = self
+            .weights
+            .layers
+            .iter()
+            .filter(|layer| matches!(layer.mixer, MixerWeights::Full(_)))
+            .count();
+        Ok(MirrorPlan {
+            tokens: end,
+            layers,
+        })
+    }
+
     /// FAST stages PLE directly into its contiguous pair of input buffers.
     fn prefill_buffer_bytes(&self, rows: usize) -> u64 {
         let fast = fast_prefill_projections(rows, false);
@@ -470,6 +504,7 @@ impl FlashNextSession {
                     .collect()
             }),
             ple: None,
+            qsa_mirrors: Vec::new(),
             x: zeros(&self.executor, rows * c.hidden),
             branch: zeros(&self.executor, rows * c.hidden),
             zero: zeros(&self.executor, rows * c.hidden),
@@ -702,8 +737,11 @@ impl FlashNextSession {
         }
         // A smaller chunk under memory pressure changes the bits only where the
         // exact NA applies (chunks of 32 rows or more), within K2.
+        let mirrors = self.qsa_mirror_plan(rows, tokens.len())?;
         let rows =
-            self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len(), extra_bytes)?;
+            self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len(), |rows| {
+                extra_bytes(rows).saturating_add(mirrors.bytes())
+            })?;
         profile.rows(rows);
         #[cfg(test)]
         {
@@ -722,7 +760,8 @@ impl FlashNextSession {
             }
             return Ok(());
         }
-        let buffers = self.prefill_row_buffers(rows)?;
+        let mut buffers = self.prefill_row_buffers(rows)?;
+        buffers.qsa_mirrors = mirrors.allocate(self.executor.device())?;
         let mut chunks = tokens[reused..].chunks(rows).enumerate().peekable();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
         // (slot i % 2); a single-token chunk (only the last) is a replay.
@@ -774,6 +813,7 @@ impl FlashNextSession {
         }
         // All submissions and visitors are synchronous. Discard the workspace
         // on any error above, including staging or a failed completion.
+        buffers.qsa_mirrors.clear();
         self.prefill_buffers = Some(buffers);
         Ok(())
     }
@@ -1306,8 +1346,8 @@ impl FlashNextSession {
                             &buffers.qsa_rows,
                             [q_gate, k, v, qk],
                             gated,
-                            base,
-                            rows,
+                            (base, rows),
+                            buffers.qsa_mirrors.get(full_index),
                             #[cfg(feature = "devtools")]
                             stages.as_mut().map(|hook| hook as &mut _),
                         )?;

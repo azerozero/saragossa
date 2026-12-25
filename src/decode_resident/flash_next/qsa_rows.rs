@@ -13,8 +13,9 @@
 //! attention of the MTP verify (`encode_attention_decode_rows_chunked`).
 //! Eligible sparse FAST rows use one-pass BF16 tensor attention by default.
 //! `SARAGOSSA_QWEN4_QSA_ONEPASS=0` restores indexed split-K, also used
-//! outside FAST and on unsupported GPUs. Both read the same f32 cache and
-//! top-k selection. Split-K preserves the order and bits of gathered attention.
+//! outside FAST and on unsupported GPUs. Both use the same f32 cache and
+//! top-k selection. One-pass can mirror that cache with
+//! `SARAGOSSA_QWEN4_QSA_BF16_KV=1` to amortize the bf16 casts across queries.
 
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
@@ -31,6 +32,9 @@ use super::set_value;
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, PrefillAttentionSpec};
 use crate::{InferError, Result};
+
+mod mirror;
+pub(super) use mirror::{KvMirror, MirrorPlan};
 
 #[cfg(test)]
 mod tests;
@@ -347,6 +351,14 @@ fn indexed_rows_allowed(is_verify: bool) -> bool {
     !is_verify || crate::runtime_flags::qwen4_qsa_indexed_ar()
 }
 
+fn split_k_supported(q_heads: usize, kv_heads: usize, idx: IndexerDims) -> bool {
+    sdpa_2pass_enabled()
+        && kv_heads > 0
+        && q_heads > kv_heads
+        && q_heads.is_multiple_of(kv_heads)
+        && idx.keep * idx.compress >= sdpa_2pass_min_len()
+}
+
 /// Kill switch: `SARAGOSSA_QWEN4_QSA_ROWS=0` keeps the per-row core.
 pub(super) fn qsa_rows_enabled() -> bool {
     use std::sync::OnceLock;
@@ -458,11 +470,7 @@ impl QsaRowsLayer<'_> {
             && kv.dense_f32_buffers().is_ok()
             && flash_sdpa_enabled();
         let sparse = base + rows > self.dims.dense_max;
-        let two_pass = sdpa_2pass_enabled()
-            && kv_heads > 0
-            && q_heads > kv_heads
-            && q_heads.is_multiple_of(kv_heads)
-            && self.idx.keep * self.idx.compress >= sdpa_2pass_min_len();
+        let two_pass = split_k_supported(q_heads, kv_heads, self.idx);
         // The sparse row kernel already reads indexed KV. Select the existing
         // per-query gather oracle before appending anything when opted out.
         plain && (!sparse || (two_pass && indexed_rows_allowed(self.is_verify)))
@@ -485,8 +493,8 @@ impl QsaRowsLayer<'_> {
         scratch: &QsaRowsScratch,
         [q_gate, k, v, qk]: [&BufferRef; 4],
         gated: &BufferRef,
-        base: usize,
-        rows: usize,
+        (base, rows): (usize, usize),
+        mirror: Option<&KvMirror>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let dims = self.dims;
@@ -585,6 +593,7 @@ impl QsaRowsLayer<'_> {
             SparseRows {
                 kernels: self.kernels,
                 kv: self.kv,
+                mirror: mirror.map(|m| (self.executor, m)),
                 idx,
                 is_verify: self.is_verify,
             }
@@ -837,6 +846,7 @@ impl QsaRowsLayer<'_> {
 struct SparseRows<'a> {
     kernels: &'a FlashNextKernels,
     kv: &'a FullAttentionMetalState,
+    mirror: Option<(&'a MetalExecutor, &'a KvMirror)>,
     idx: IndexerDims,
     is_verify: bool,
 }
@@ -920,6 +930,34 @@ impl SparseRows<'_> {
             None
         };
         if let Some(pipeline) = onepass {
+            #[cfg(feature = "devtools")]
+            let encoder = if self.mirror.is_some() {
+                at_encoder_stage(encoder, stages, "kv bf16 mirror")?
+            } else {
+                encoder
+            };
+            let (pipeline, keys, values) = if let Some((executor, mirror)) = self.mirror {
+                let reader = self
+                    .kernels
+                    .fast_prefill()?
+                    .qsa_onepass_bf16_kv
+                    .as_ref()
+                    .ok_or_else(|| InferError::Metal("QSA bf16 KV reader missing".into()))?;
+                let end = position + rows;
+                if end > self.kv.len() {
+                    return Err(InferError::Dimension("QSA mirror beyond live KV".into()));
+                }
+                crate::metal_backend::trace_dispatch_path(
+                    "qsa_onepass_bf16_kv",
+                    rows,
+                    end,
+                    end.saturating_sub(mirror.filled.get()),
+                );
+                mirror.extend(executor, encoder, keys, values, end)?;
+                (reader, &*mirror.keys, &*mirror.values)
+            } else {
+                (pipeline, keys, values)
+            };
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, stages, "sparse attention one-pass")?;
             // Q and context include the dense prefix. Selection starts at
