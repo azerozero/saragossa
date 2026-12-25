@@ -119,6 +119,7 @@ jobs:
           python3 -I -B bench/competitors/results.py
           python3 -I -B bench/competitors/campaign.py
           python3 -I -B bench/ab.py  # runs ab_test.py
+          python3 -I -B tools/test_perf_history.py
 
   olala-v4:
     name: Olala v4 offline tests
