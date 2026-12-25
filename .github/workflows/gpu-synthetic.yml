@@ -116,6 +116,7 @@ jobs:
             decode_resident::olala::moe::decode::tests::olala_moe_decode_dispatches_synthetic
             decode_resident::olala::tests::olala_blocks_metal_match_cpu_reference_synthetic
             decode_resident::olala::moe::tests::olala_grouped_experts_synthetic
+            decode_resident::olala::moe::tests::olala_ops_packed_experts_synthetic
             decode_resident::olala::session_tests::olala_session_exact_matches_cpu_reference_synthetic
             decode_resident::olala::session_tests::olala_session_upstream_matches_cpu_reference_synthetic
             decode_resident::olala::session_tests::olala_session_generate_reuses_prefix_synthetic
