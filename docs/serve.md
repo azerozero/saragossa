@@ -351,7 +351,7 @@ See the [Qwen4 FAST caveat](acceleration-defaults.md#profiles).
 To keep the Mac usable during inference, `--gpu-share`,
 `--auto-yield`, `--power quiet|auto|guarded` and `--background-model`
 (priority classes) lower the GPU duty cycle without changing output tokens.
-`--idle-unload-secs` frees memory when idle. On Unix, SIGHUP reloads the
+`--idle-unload-secs` frees memory when idle. On Unix, SIGHUP reloads
 the profile's hot keys and model list, even under `nohup`. With `--models-file`,
 SIGHUP reads the model list from that file, even without a profile. With
 neither source, SIGHUP drains connections and exits unless the launcher
