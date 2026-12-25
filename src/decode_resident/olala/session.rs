@@ -562,7 +562,15 @@ fn olala_session_scratch_reuse_synthetic() -> Result<()> {
             assert_ne!(io[0].as_ptr(), io[1].as_ptr());
             assert_ne!(io[0].as_ptr(), y.as_ptr());
             assert_ne!(io[1].as_ptr(), y.as_ptr());
+            let _tail = gpu.blocks.moe.scratch(&mut gpu.blocks.pool)?;
+            // NOTE: Two residuals, mixer output, thirteen tail roles, and
+            // the optional tile plan are live together before head leases.
+            assert_eq!(
+                gpu.blocks.pool.live_leases(),
+                16 + usize::from(mode.grouped_experts.is_some())
+            );
         }
+        assert_eq!(gpu.blocks.pool.live_leases(), 0);
         let mut replay = |chunk| -> Result<_> {
             gpu.reset()?;
             gpu.set_chunk(chunk);
