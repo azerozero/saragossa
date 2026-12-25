@@ -3,5 +3,6 @@
 
 pub(crate) mod linear;
 pub(crate) mod norm;
+pub(crate) mod scan;
 #[cfg(test)]
 pub(crate) mod shadow;

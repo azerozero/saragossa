@@ -373,3 +373,40 @@ fn olala_mamba_tiled_scan_synthetic() -> Result<()> {
     assert_eq!(exact.tiled_dispatches, 0);
     check_state(&tiled, &final_state)
 }
+
+#[test]
+#[ignore = "Metal GPU, synthetic MIMO continuation and tiled scan"]
+fn olala_ops_scan_continuation_synthetic() -> Result<()> {
+    use crate::runtime_flags::{with_shared_ops, SharedOps};
+
+    let lay = layout(64)?;
+    let input = DeterministicF32::new(0x3716).fill(33 * lay.hidden, -1.0, 1.0);
+    let play = |fast, scan, chunks: &[usize]| -> Result<_> {
+        let ops = SharedOps {
+            scan,
+            ..SharedOps::default()
+        };
+        with_shared_ops(ops, || {
+            let mut gpu = synthetic_layer(lay, 33, fast)?;
+            gpu.mode = OlalaStateMode::Exact;
+            let mut output = Vec::new();
+            let mut start = 0;
+            for &rows in chunks {
+                let end = start + rows * lay.hidden;
+                let values = run_pass(&mut gpu, &input[start..end], Pass::Prefill(rows))?;
+                output.extend(values.into_iter().map(f32::to_bits));
+                start = end;
+            }
+            assert_eq!(start, input.len());
+            Ok((output, gpu.snapshot()?, gpu.tiled_dispatches))
+        })
+    };
+    let whole = play(OlalaFast::EXACT, false, &[33])?;
+    for chunks in [&[32, 1][..], &[1, 2, 30], &[31, 2]] {
+        assert_eq!(play(OlalaFast::EXACT, true, chunks)?, whole);
+        let tiled = play(OlalaFast::BASELINE_SCAN, true, chunks)?;
+        assert_eq!(tiled.2, chunks.iter().filter(|&&n| n > 1).count());
+        assert_eq!(tiled, play(OlalaFast::BASELINE_SCAN, false, chunks)?);
+    }
+    Ok(())
+}
