@@ -110,7 +110,8 @@ pub(crate) mod row_trace;
 mod shared_rows;
 pub(crate) use self::mtp_seed::{MtpPrefillSeed, MtpSeedStates, MtpSeedWeights};
 pub(crate) use self::shared_rows::{
-    allocation_identity, InPlaceClaim, PrefillKvRows, SharedBf16Rows, SharedF32Rows, SharedRows,
+    allocation_identity, InPlaceClaim, KvSegment, PrefillKvRows, SharedBf16Rows, SharedF32Rows,
+    SharedRows,
 };
 mod na_gemm;
 mod nax_rows;
@@ -150,6 +151,7 @@ pub(crate) use self::prefill::with_prefill_kv_reserve;
 #[cfg(test)]
 pub(crate) use self::prefill::{with_router_capture, RouterCapture};
 mod profiling;
+pub(crate) mod resident_buffers;
 pub(crate) mod rope;
 mod scratch;
 pub(crate) use scratch::{ScratchLease, ScratchPool};
@@ -1083,8 +1085,8 @@ pub(crate) enum PrefillResidentPrefixLayer<'a> {
     /// `base`: rows absent in front of the segments (sliding layer bounded to
     /// its window), which then cover `[base, rows)`.
     Full {
-        key: Vec<crate::decode_resident::KvSegment<'a>>,
-        value: Vec<crate::decode_resident::KvSegment<'a>>,
+        key: Vec<KvSegment<'a>>,
+        value: Vec<KvSegment<'a>>,
         in_place: Option<[metal::Buffer; 2]>,
         base: usize,
     },

@@ -5071,7 +5071,10 @@ fn readback_logits_reuse_pool_without_aliasing_or_changing_bits() -> Result<()> 
     let Some(executor) = test_executor()? else {
         return Ok(());
     };
-    let arena = crate::decode_resident::DecodeResidentState::new(executor.device.clone())?;
+    let pool = resident_buffers::ScratchPool::new(
+        executor.device.clone(),
+        MTLResourceOptions::StorageModeShared,
+    );
     let vocab = 257;
     let linear = Linear::new(
         Tensor::from_vec(
@@ -5093,17 +5096,13 @@ fn readback_logits_reuse_pool_without_aliasing_or_changing_bits() -> Result<()> 
     let mut pointer = None;
     for values in [[1.0, 2.0], [-3.0, 0.5], [0.0, -1.0]] {
         let input = executor.buffer_from_f32(&values, "readback_input")?;
-        let lease = arena
-            .scratch()
-            .lease(vocab, crate::decode_resident::GpuElement::F32)?;
+        let lease = pool.lease(vocab, resident_buffers::GpuElement::F32)?;
         let buffer = lease.tensor().buffer();
         if let Some(pointer) = pointer {
             assert_eq!(buffer.contents(), pointer);
         }
         pointer = Some(buffer.contents());
-        let overlapping = arena
-            .scratch()
-            .lease(vocab, crate::decode_resident::GpuElement::F32)?;
+        let overlapping = pool.lease(vocab, resident_buffers::GpuElement::F32)?;
         assert_ne!(buffer.contents(), overlapping.tensor().buffer().contents());
         let fresh = executor.uncached_f32_buffer(vocab, "readback_reference")?;
         let expected = project(&input, &fresh)?;

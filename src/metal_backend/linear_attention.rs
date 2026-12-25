@@ -3,6 +3,7 @@
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 
+use super::resident_buffers::GpuElement;
 use super::*;
 
 /// Rows reserved in the SSM journal (`LINEAR_ATTN_JOURNAL_ROWS` in
@@ -111,7 +112,7 @@ pub(crate) fn linear_tree_journal_supported(
 
 type LinearAttentionStateCaptures = (
     Vec<Option<Vec<LinearAttentionMetalState>>>,
-    Vec<crate::decode_resident::ScratchLease>,
+    Vec<resident_buffers::ScratchLease>,
 );
 
 /// Sources `(buffer, byte offset)` of ONE row of the linear-attn step: qkv (conv
@@ -204,7 +205,7 @@ impl MetalExecutor {
     /// support it ([`linear_tree_journal_supported`]).
     pub(crate) fn lease_linear_attn_state_captures(
         &self,
-        scratch: &crate::decode_resident::ScratchPool,
+        scratch: &resident_buffers::ScratchPool,
         states: &[Option<&LinearAttentionMetalState>],
         rows: usize,
         tree: bool,
@@ -231,12 +232,11 @@ impl MetalExecutor {
             let journal = !tree && linear_capture_journal(state, rows);
             let mut rows_out: Vec<LinearAttentionMetalState> = Vec::with_capacity(rows);
             for row in 0..rows {
-                let conv =
-                    scratch.lease(state.conv_len, crate::decode_resident::GpuElement::F32)?;
+                let conv = scratch.lease(state.conv_len, GpuElement::F32)?;
                 let ssm_element = if state.ssm_bf16 {
-                    crate::decode_resident::GpuElement::Bf16
+                    GpuElement::Bf16
                 } else {
-                    crate::decode_resident::GpuElement::F32
+                    GpuElement::F32
                 };
                 // Tree: only the `ssm` of capture 0 (journal) is used; the others
                 // share it without ever touching it (no extra lease or memory).
