@@ -31,7 +31,9 @@ use super::{
     bind, dispatch, exact_bf16, quant, set_value, upload, weights, KernelLever, OlalaFast, Pass,
     Projections, TiledPrecision,
 };
-use crate::metal_backend::ops::moe::{ExpertDispatch, ExpertPolicy, ExpertShape};
+use crate::metal_backend::ops::moe::{
+    Combination, ExpertDispatch, ExpertPolicy, ExpertShape, Product, SlotMap,
+};
 #[cfg(test)]
 use crate::metal_backend::read_f32_buffer;
 use crate::metal_backend::{
@@ -506,6 +508,11 @@ fn quant_kernels(
             "olala: packed experts require `reorg` without `reductions` or `experts`".into(),
         ));
     }
+    let grouped = crate::runtime_flags::shared_ops().expert_compile;
+    #[cfg(test)]
+    if grouped {
+        crate::metal_backend::ops::shadow::visit("expert_compile");
+    }
     let [in4, parts4, gather4, scatter4, in8, parts8, gather8, scatter8] =
         crate::metal_backend::compile_batches(
             [
@@ -519,7 +526,7 @@ fn quant_kernels(
                 "olala_expert_out_seq_q8",
             ],
             &[4, 4],
-            crate::runtime_flags::shared_ops().expert_compile,
+            grouped,
             |names| super::compile_kernels(executor.device(), quant::SOURCE, names, false),
         )?;
     let kernels = |expert_in, expert_out_parts, expert_in_seq, expert_out_seq| QuantKernels {
@@ -870,6 +877,15 @@ impl OlalaMoeMetal {
         if self.step(1) {
             self.encode_router(s, encoder, w, rows);
             #[cfg(test)]
+            crate::metal_backend::ops::shadow::save(
+                &self.executor,
+                encoder,
+                &[
+                    ("MoE.ids", &s.ids, rows * d.top_k),
+                    ("MoE.weights", &s.weights, rows * (d.top_k + 1)),
+                ],
+            )?;
+            #[cfg(test)]
             if let Some(capture) = &self.route_capture {
                 self.record_routes(s, encoder, layer, rows, capture)?;
             }
@@ -882,12 +898,7 @@ impl OlalaMoeMetal {
             linear.encode(encoder, &s.routed_latent, d.latent, &w.up, &s.routed)?;
         }
         if self.step(6) {
-            linear.encode(encoder, &s.mid, d.hidden, &w.fc_1, &s.shared_h)?;
-            encoder.set_compute_pipeline_state(&self.kernels.relu2);
-            bind(encoder, &[&s.shared_h]);
-            set_value(encoder, 1, &((rows * d.shared_inter) as u32));
-            dispatch(encoder, ((rows * d.shared_inter).div_ceil(256), 1), 256);
-            linear.encode(encoder, &s.shared_h, d.shared_inter, &w.fc_2, &s.shared)?;
+            self.encode_shared(encoder, &linear, s, w)?;
         }
         if self.step(7) {
             self.encode_geodesic(
@@ -900,6 +911,23 @@ impl OlalaMoeMetal {
             );
         }
         Ok(())
+    }
+
+    fn encode_shared(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        linear: &Projections<'_>,
+        s: &Scratch,
+        w: &Layer,
+    ) -> Result<()> {
+        let d = self.dims;
+        let len = linear.rows * d.shared_inter;
+        linear.encode(encoder, &s.mid, d.hidden, &w.fc_1, &s.shared_h)?;
+        encoder.set_compute_pipeline_state(&self.kernels.relu2);
+        bind(encoder, &[&s.shared_h]);
+        set_value(encoder, 1, &(len as u32));
+        dispatch(encoder, (len.div_ceil(256), 1), 256);
+        linear.encode(encoder, &s.shared_h, d.shared_inter, &w.fc_2, &s.shared)
     }
 
     /// Router: chosen experts `ids`, weights and margin `weights`, logits and σ
@@ -981,37 +1009,94 @@ impl OlalaMoeMetal {
             if path.grouped() {
                 self.encode_group(s, encoder, rows, path);
             }
-            self.encode_product(s, encoder, w, rows, path, true);
+            self.encode_product(s, encoder, w, rows, path, true)?;
+            #[cfg(test)]
+            if path != ExpertDispatch::GroupedNax {
+                // NOTE: Only the slot-major paths expose a dense H prefix.
+                crate::metal_backend::ops::shadow::save(
+                    &self.executor,
+                    encoder,
+                    &[("MoE.h", &s.h, rows * d.top_k * d.inter)],
+                )?;
+            }
         }
         if !self.step(4) {
             return Ok(());
         }
+        if path != ExpertDispatch::Direct {
+            self.encode_product(s, encoder, w, rows, path, false)?;
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::save(
+                &self.executor,
+                encoder,
+                &[("MoE.partial", &s.partial, rows * d.top_k * d.latent)],
+            )?;
+        }
+        #[cfg(test)]
+        if w.bf16 {
+            if rows == 256 && path == ExpertDispatch::Direct {
+                self.direct_256.set(self.direct_256.get() + 1);
+            }
+            if rows == 1024 && path == ExpertDispatch::GroupedSeq {
+                self.grouped_seq_1024.set(self.grouped_seq_1024.get() + 1);
+            }
+        }
+        self.encode_sum(s, encoder, w, rows, path)?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::save(
+            &self.executor,
+            encoder,
+            &[("MoE.sum", &s.routed_latent, rows * d.latent)],
+        )?;
+        Ok(())
+    }
+
+    fn encode_sum(
+        &self,
+        s: &Scratch,
+        encoder: &ComputeCommandEncoderRef,
+        w: &Experts,
+        rows: usize,
+        path: ExpertDispatch,
+    ) -> Result<()> {
+        let d = self.dims;
+        let shared = crate::runtime_flags::shared_ops().moe_combine;
         if path == ExpertDispatch::Direct {
-            // Only the direct output folds the weighted sum into the dot products.
             let kernels = self.kernels.for_rows(rows);
+            let pipeline = &kernels.expert_out[usize::from(w.bf16)];
+            if shared {
+                return d.expert_shape(rows)?.combine(
+                    encoder,
+                    pipeline,
+                    [&s.h, &s.weights, &s.routed_latent],
+                    Combination::Folded {
+                        weights: &w.w_out,
+                        ids: &s.ids,
+                        simd: kernels.plan.simd_experts,
+                    },
+                );
+            }
             let per_group = if kernels.plan.simd_experts { 8 } else { 256 };
-            encoder.set_compute_pipeline_state(&kernels.expert_out[usize::from(w.bf16)]);
+            encoder.set_compute_pipeline_state(pipeline);
             bind(
                 encoder,
                 &[&s.h, &w.w_out, &s.ids, &s.weights, &s.routed_latent],
             );
             set_value(encoder, 5, &d.moe(rows));
             dispatch(encoder, ((rows * d.latent).div_ceil(per_group), 1), 256);
-            #[cfg(test)]
-            if w.bf16 && rows == 256 {
-                self.direct_256.set(self.direct_256.get() + 1);
-            }
-            return Ok(());
+        } else if shared {
+            return d.expert_shape(rows)?.combine(
+                encoder,
+                &self.kernels.combine,
+                [&s.partial, &s.weights, &s.routed_latent],
+                Combination::Ordered,
+            );
+        } else {
+            encoder.set_compute_pipeline_state(&self.kernels.combine);
+            bind(encoder, &[&s.partial, &s.weights, &s.routed_latent]);
+            set_value(encoder, 3, &d.moe(rows));
+            dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
         }
-        self.encode_product(s, encoder, w, rows, path, false);
-        #[cfg(test)]
-        if w.bf16 && rows == 1024 && path == ExpertDispatch::GroupedSeq {
-            self.grouped_seq_1024.set(self.grouped_seq_1024.get() + 1);
-        }
-        encoder.set_compute_pipeline_state(&self.kernels.combine);
-        bind(encoder, &[&s.partial, &s.weights, &s.routed_latent]);
-        set_value(encoder, 3, &d.moe(rows));
-        dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
         Ok(())
     }
 
@@ -1026,7 +1111,7 @@ impl OlalaMoeMetal {
         rows: usize,
         path: ExpertDispatch,
         gather: bool,
-    ) {
+    ) -> Result<()> {
         use ExpertDispatch::{Direct, GroupedNax, GroupedSeq, GroupedSimd, Parts};
 
         let d = self.dims;
@@ -1054,7 +1139,7 @@ impl OlalaMoeMetal {
         // Only Parts and GroupedSeq have kernels that unpack affine codes
         // and consume the trailing scale and bias buffers.
         debug_assert!(affine.is_none() || matches!(path, Parts | GroupedSeq));
-        let (pipeline, groups, threads) = match path {
+        let pipeline = match path {
             GroupedNax => {
                 let precision = self
                     .fast
@@ -1070,43 +1155,66 @@ impl OlalaMoeMetal {
                         self.grouped_precise.set(self.grouped_precise.get() + 1);
                     }
                 }
-                (
-                    if gather { relu2 } else { scatter },
-                    (n / 32, d.max_tiles(rows)),
-                    32,
-                )
+                if gather {
+                    relu2
+                } else {
+                    scatter
+                }
             }
-            GroupedSeq => {
-                let pipeline = match (affine, gather) {
-                    (Some((q, ..)), true) => &q.expert_in_seq,
-                    (Some((q, ..)), false) => &q.expert_out_seq,
-                    (None, true) => &kernels.expert_in_seq[variant],
-                    (None, false) => &kernels.expert_out_seq[variant],
-                };
-                (pipeline, (d.experts, n.div_ceil(128)), 128)
-            }
+            GroupedSeq => match (affine, gather) {
+                (Some((q, ..)), true) => &q.expert_in_seq,
+                (Some((q, ..)), false) => &q.expert_out_seq,
+                (None, true) => &kernels.expert_in_seq[variant],
+                (None, false) => &kernels.expert_out_seq[variant],
+            },
             GroupedSimd => {
-                let pipeline = if gather {
+                if gather {
                     &kernels.expert_in_grouped[variant]
                 } else {
                     &kernels.expert_out_grouped[variant]
-                };
-                (pipeline, (d.experts, n.div_ceil(8)), 256)
+                }
             }
             Direct | Parts => {
                 let row = kernels.for_rows(rows);
-                let pipeline = match (affine, gather) {
+                match (affine, gather) {
                     (Some((q, ..)), true) => &q.expert_in,
                     (Some((q, ..)), false) => &q.expert_out_parts,
                     (None, true) => &row.expert_in[variant],
                     (None, false) => &kernels.expert_out_parts[variant],
-                };
-                let per_group = if gather && row.plan.simd_experts {
+                }
+            }
+        };
+        if crate::runtime_flags::shared_ops().moe_products {
+            let slots = if path.grouped() {
+                SlotMap::Grouped {
+                    index: s.group_index(path),
+                    slots: &s.slots,
+                }
+            } else {
+                SlotMap::Ids(&s.ids)
+            };
+            let product = Product {
+                path,
+                gather,
+                slots,
+                simd: kernels.for_rows(rows).plan.simd_experts,
+                affine: affine.map(|(_, scales, biases)| [scales.as_ref(), biases.as_ref()]),
+            };
+            return d
+                .expert_shape(rows)?
+                .product(encoder, pipeline, [x, weight, y], product);
+        }
+        let (groups, threads) = match path {
+            GroupedNax => ((n / 32, d.max_tiles(rows)), 32),
+            GroupedSeq => ((d.experts, n.div_ceil(128)), 128),
+            GroupedSimd => ((d.experts, n.div_ceil(8)), 256),
+            Direct | Parts => {
+                let per_group = if gather && kernels.for_rows(rows).plan.simd_experts {
                     8
                 } else {
                     256
                 };
-                (pipeline, ((rows * d.top_k * n).div_ceil(per_group), 1), 256)
+                (((rows * d.top_k * n).div_ceil(per_group), 1), 256)
             }
         };
         encoder.set_compute_pipeline_state(pipeline);
@@ -1123,6 +1231,7 @@ impl OlalaMoeMetal {
             encoder.set_buffer(at + 2, Some(biases), 0);
         }
         dispatch(encoder, groups, threads);
+        Ok(())
     }
 
     /// (row, rank) pairs grouped by expert with offsets or a tile plan.

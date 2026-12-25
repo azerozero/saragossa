@@ -190,11 +190,15 @@ fn olala_ops_shadow_synthetic() -> Result<()> {
     use crate::metal_backend::ops::shadow;
 
     let mut candidate = shared_ops();
+    // NOTE: Arena compilation has its own witness outside Olala.
+    candidate.arena_compile = false;
     if candidate == SharedOps::default() {
         candidate = SharedOps {
             arena_compile: false,
             expert_compile: true,
             linear: true,
+            moe_products: true,
+            moe_combine: true,
             moe_plan: true,
             scan: true,
             norm: true,
@@ -206,20 +210,37 @@ fn olala_ops_shadow_synthetic() -> Result<()> {
         for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
             let run = |ops| {
                 with_shared_ops(ops, || {
-                    let mut session = OlalaSession::with_chunk(
-                        &reference,
-                        mode,
-                        &MemoryGuard::disabled(),
-                        CHUNK,
-                        fast,
-                    )?;
-                    shadow::capture(|| replay(&mut session, fast, bits))
+                    shadow::capture(|| {
+                        let mut session = OlalaSession::with_chunk(
+                            &reference,
+                            mode,
+                            &MemoryGuard::disabled(),
+                            CHUNK,
+                            fast,
+                        )?;
+                        replay(&mut session, fast, bits)
+                    })
                 })
             };
             let old = run(SharedOps::default())?;
             let new = run(candidate)?;
             let label = format!("{arm} {mode:?} {candidate:?}");
             assert!(old.visited.is_empty(), "{label}");
+            assert_eq!(
+                candidate.expert_compile && bits.is_some(),
+                new.visited.contains("expert_compile"),
+                "{label}"
+            );
+            assert_eq!(
+                candidate.moe_products,
+                new.visited.contains("moe_products"),
+                "{label}"
+            );
+            assert_eq!(
+                candidate.moe_combine,
+                new.visited.contains("moe_combine"),
+                "{label}"
+            );
             assert_eq!(
                 candidate.moe_plan,
                 new.visited.contains("moe_plan"),

@@ -3288,6 +3288,8 @@ pub(crate) struct SharedOps {
     pub(crate) arena_compile: bool,
     pub(crate) expert_compile: bool,
     pub(crate) linear: bool,
+    pub(crate) moe_products: bool,
+    pub(crate) moe_combine: bool,
     pub(crate) moe_plan: bool,
     pub(crate) scan: bool,
     pub(crate) norm: bool,
@@ -3318,15 +3320,91 @@ pub(crate) fn shared_ops() -> SharedOps {
         return ops;
     }
     static OPS: OnceLock<SharedOps> = OnceLock::new();
-    *OPS.get_or_init(|| SharedOps {
-        arena_compile: env_flag("SARAGOSSA_OPS_ARENA_COMPILE", false),
-        expert_compile: env_flag("SARAGOSSA_OPS_EXPERT_COMPILE", false),
-        linear: env_flag("SARAGOSSA_OPS_LINEAR", false),
-        moe_plan: env_flag("SARAGOSSA_OPS_MOE_PLAN", false),
-        scan: env_flag("SARAGOSSA_OPS_SCAN", false),
-        norm: env_flag("SARAGOSSA_OPS_NORM", false),
-        kv_ring: env_flag("SARAGOSSA_OPS_KV_RING", false),
-    })
+    *OPS.get_or_init(|| read_shared_ops(|name| env_flag(name, false)))
+}
+
+#[cfg(gpu_metal)]
+fn read_shared_ops(enabled: impl Fn(&str) -> bool) -> SharedOps {
+    SharedOps {
+        arena_compile: enabled("SARAGOSSA_OPS_ARENA_COMPILE"),
+        expert_compile: enabled("SARAGOSSA_OPS_EXPERT_COMPILE"),
+        linear: enabled("SARAGOSSA_OPS_LINEAR"),
+        moe_products: enabled("SARAGOSSA_OPS_MOE_PRODUCTS"),
+        moe_combine: enabled("SARAGOSSA_OPS_MOE_COMBINE"),
+        moe_plan: enabled("SARAGOSSA_OPS_MOE_PLAN"),
+        scan: enabled("SARAGOSSA_OPS_SCAN"),
+        norm: enabled("SARAGOSSA_OPS_NORM"),
+        kv_ring: enabled("SARAGOSSA_OPS_KV_RING"),
+    }
+}
+
+#[cfg(gpu_metal)]
+#[test]
+fn shared_ops_switches_are_independent_and_scoped() {
+    let off = SharedOps::default();
+    assert_eq!(read_shared_ops(|_| false), off);
+    let switches = [
+        (
+            "ARENA_COMPILE",
+            SharedOps {
+                arena_compile: true,
+                ..off
+            },
+        ),
+        (
+            "EXPERT_COMPILE",
+            SharedOps {
+                expert_compile: true,
+                ..off
+            },
+        ),
+        (
+            "LINEAR",
+            SharedOps {
+                linear: true,
+                ..off
+            },
+        ),
+        ("NORM", SharedOps { norm: true, ..off }),
+        (
+            "KV_RING",
+            SharedOps {
+                kv_ring: true,
+                ..off
+            },
+        ),
+        ("SCAN", SharedOps { scan: true, ..off }),
+        (
+            "MOE_PLAN",
+            SharedOps {
+                moe_plan: true,
+                ..off
+            },
+        ),
+        (
+            "MOE_PRODUCTS",
+            SharedOps {
+                moe_products: true,
+                ..off
+            },
+        ),
+        (
+            "MOE_COMBINE",
+            SharedOps {
+                moe_combine: true,
+                ..off
+            },
+        ),
+    ];
+    with_shared_ops(off, || {
+        for (suffix, expected) in switches {
+            let key = format!("SARAGOSSA_OPS_{suffix}");
+            let enabled = read_shared_ops(|name| name == key);
+            assert_eq!(enabled, expected);
+            assert_eq!(with_shared_ops(enabled, shared_ops), expected);
+            assert_eq!(shared_ops(), off);
+        }
+    });
 }
 
 /// Exact Olala kernels (`SARAGOSSA_OLALA_EXACT=1`): f32 weights, sequential

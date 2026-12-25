@@ -1,10 +1,12 @@
 //! Routed ReLU² expert plans. The router owns selection and rank order.
 //! Grouping never reads indices back to the CPU.
 
-use crate::metal_backend::byte_helpers::checked_u32;
+use crate::metal_backend::byte_helpers::{checked_u32, set_u32_bytes};
 use crate::metal_backend::dimensions::checked_len;
+use crate::metal_backend::dispatch_row_groups;
 use crate::metal_backend::MOE_COOP_TILE_M;
 use crate::{InferError, Result};
+use metal::{BufferRef, ComputeCommandEncoderRef, ComputePipelineState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExpertDispatch {
@@ -38,6 +40,7 @@ pub(crate) struct ExpertShape {
     rows: usize,
     experts: usize,
     slots: usize,
+    top_k: usize,
     latent: usize,
     inter: usize,
 }
@@ -56,6 +59,7 @@ impl ExpertShape {
             rows,
             experts,
             slots,
+            top_k,
             latent,
             inter,
         })
@@ -97,6 +101,144 @@ impl ExpertShape {
         } else {
             ExpertDispatch::GroupedSeq
         }
+    }
+}
+
+/// The slot map is either the router's IDs or a device-computed permutation.
+pub(crate) enum SlotMap<'a> {
+    Ids(&'a BufferRef),
+    Grouped {
+        index: &'a BufferRef,
+        slots: &'a BufferRef,
+    },
+}
+
+pub(crate) struct Product<'a> {
+    pub(crate) path: ExpertDispatch,
+    pub(crate) gather: bool,
+    pub(crate) simd: bool,
+    pub(crate) slots: SlotMap<'a>,
+    pub(crate) affine: Option<[&'a BufferRef; 2]>,
+}
+
+pub(crate) enum Combination<'a> {
+    /// Direct output performs the weighted sum in the product itself.
+    Folded {
+        weights: &'a BufferRef,
+        ids: &'a BufferRef,
+        simd: bool,
+    },
+    /// Scatter has already restored slot order. Do not sort the sums again.
+    Ordered,
+}
+
+impl ExpertShape {
+    pub(crate) fn product_dims(self, path: ExpertDispatch, gather: bool) -> [u32; 4] {
+        let mut dims = [self.latent, self.inter, self.top_k, self.rows];
+        if matches!(
+            path,
+            ExpertDispatch::GroupedNax | ExpertDispatch::GroupedSeq
+        ) {
+            dims[3] = 0;
+            if !gather {
+                dims.swap(0, 1);
+            }
+        }
+        dims.map(|n| n as u32)
+    }
+
+    pub(crate) fn product(
+        self,
+        encoder: &ComputeCommandEncoderRef,
+        pipeline: &ComputePipelineState,
+        [x, weight, y]: [&BufferRef; 3],
+        product: Product<'_>,
+    ) -> Result<()> {
+        use ExpertDispatch::{Direct, GroupedNax, GroupedSeq, GroupedSimd, Parts};
+        let path = product.path;
+        let n = if product.gather {
+            self.inter
+        } else {
+            self.latent
+        };
+        let (groups, threads) = match path {
+            GroupedNax => ((n / 32, self.max_tiles()), 32),
+            GroupedSeq => ((self.experts, n.div_ceil(128)), 128),
+            GroupedSimd => ((self.experts, n.div_ceil(8)), 256),
+            Direct | Parts => {
+                let lanes = if product.gather && product.simd {
+                    8
+                } else {
+                    256
+                };
+                let outputs = checked_len(self.slots, n, "expert product")?;
+                ((outputs.div_ceil(lanes), 1), 256)
+            }
+        };
+        if product.affine.is_some() && !matches!(path, Parts | GroupedSeq) {
+            return Err(InferError::Shape("packed expert kernel mismatch".into()));
+        }
+        #[cfg(test)]
+        super::shadow::visit("moe_products");
+        encoder.set_compute_pipeline_state(pipeline);
+        encoder.set_buffer(0, Some(x), 0);
+        encoder.set_buffer(1, Some(weight), 0);
+        let at = match product.slots {
+            SlotMap::Ids(ids) => {
+                encoder.set_buffer(2, Some(ids), 0);
+                3
+            }
+            SlotMap::Grouped { index, slots } => {
+                encoder.set_buffer(2, Some(index), 0);
+                encoder.set_buffer(3, Some(slots), 0);
+                4
+            }
+        };
+        encoder.set_buffer(at, Some(y), 0);
+        set_u32_bytes(
+            encoder,
+            at + 1,
+            &self.product_dims(path, product.gather),
+            "expert product",
+        )?;
+        if let Some([scales, biases]) = product.affine {
+            encoder.set_buffer(at + 2, Some(scales), 0);
+            encoder.set_buffer(at + 3, Some(biases), 0);
+        }
+        dispatch_row_groups(encoder, groups, threads);
+        Ok(())
+    }
+
+    pub(crate) fn combine(
+        self,
+        encoder: &ComputeCommandEncoderRef,
+        pipeline: &ComputePipelineState,
+        [input, scores, output]: [&BufferRef; 3],
+        mode: Combination<'_>,
+    ) -> Result<()> {
+        let outputs = checked_len(self.rows, self.latent, "expert sum")?;
+        #[cfg(test)]
+        super::shadow::visit("moe_combine");
+        encoder.set_compute_pipeline_state(pipeline);
+        encoder.set_buffer(0, Some(input), 0);
+        let (at, lanes) = match mode {
+            Combination::Folded { weights, ids, simd } => {
+                encoder.set_buffer(1, Some(weights), 0);
+                encoder.set_buffer(2, Some(ids), 0);
+                (3, if simd { 8 } else { 256 })
+            }
+            Combination::Ordered => (1, 256),
+        };
+        encoder.set_buffer(at, Some(scores), 0);
+        encoder.set_buffer(at + 1, Some(output), 0);
+        set_u32_bytes(
+            encoder,
+            at + 2,
+            &self.product_dims(ExpertDispatch::Direct, false),
+            "expert sum",
+        )?;
+        dispatch_row_groups(encoder, (outputs.div_ceil(lanes), 1), 256);
+        Ok(())
     }
 }
 
