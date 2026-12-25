@@ -159,8 +159,7 @@ fn forward_to_menu(socket: &std::os::unix::net::UnixStream, body: &[u8]) -> std:
     static BUSY: Mutex<()> = Mutex::new(());
     let refused = || io::Error::other("no launching menu");
     let parent = rustix::process::getppid().ok_or_else(refused)?;
-    if saragossa::runtime_flags::env_var_exact("SARAGOSSA_MENU_PARENT")
-        .and_then(|v| v.parse().ok())
+    if saragossa::runtime_flags::env_var_exact("SARAGOSSA_MENU_PARENT").and_then(|v| v.parse().ok())
         != Some(parent.as_raw_pid())
     {
         return Err(refused());
