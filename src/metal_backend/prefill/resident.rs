@@ -2,7 +2,6 @@
 
 use super::buffers::embedding_indices;
 use super::*;
-use crate::decode_resident::KvSegment;
 
 /// `'q` is the queue-owned command buffer and encoder, swapped at each chunk
 /// boundary under `--gpu-share` < 100; `'a` the borrowed profiling state.

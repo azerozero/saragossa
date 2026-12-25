@@ -103,10 +103,18 @@ pub fn open_log(o: &Options, resume: bool) -> Result<File> {
 }
 
 pub fn check_pause(o: &Options) -> Result<()> {
-    ensure!(
-        !o.out.join("PAUSE").exists() && !o.out.join("../PAUSE").exists(),
-        "campaign paused"
-    );
+    for dir in [o.out.clone(), o.out.join("..")] {
+        ensure!(!dir.join("PAUSE").try_exists()?, "campaign paused");
+        for entry in fs::read_dir(dir)? {
+            ensure!(
+                !entry?
+                    .file_name()
+                    .as_encoded_bytes()
+                    .starts_with(b"PAUSE.quiet."),
+                "campaign paused"
+            );
+        }
+    }
     Ok(())
 }
 

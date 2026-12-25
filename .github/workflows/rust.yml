@@ -28,6 +28,7 @@ jobs:
       pull-requests: read
     outputs:
       codecov: ${{ steps.codecov.outputs.enabled }}
+      gpu: ${{ github.event_name == 'merge_group' && 'true' || steps.filter.outputs.gpu }}
       bench: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && 'true' || steps.filter.outputs.bench }}
       rust: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && 'true' || steps.filter.outputs.rust }}
     steps:
@@ -37,7 +38,22 @@ jobs:
         id: filter
         with:
           filters: |
+            gpu:
+              - 'src/**'
+              - 'assets/**'
+              - 'tests/**'
+              - 'build.rs'
+              - 'Cargo.*'
+              - '.cargo/**'
+              - 'rust-toolchain*'
+              - '.github/workflows/gpu-synthetic.yml'
+              - '.github/workflows/rust.yml'
+              - 'tools/gpu_gate_test.py'
+              - 'scripts/check_olala_ops.sh'
+              - 'scripts/compare_olala_witnesses.py'
+              - 'scripts/test_olala_witnesses.py'
             bench:
+              - '.github/workflows/gpu-synthetic.yml'
               - 'bench/**'
               - 'tools/**'
               - '.github/workflows/rust.yml'
@@ -69,6 +85,26 @@ jobs:
             echo "::notice::CODECOV_TOKEN missing: coverage is indicative, upload disabled."
           fi
 
+  gpu:
+    needs: changes
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    uses: ./.github/workflows/gpu-synthetic.yml
+    with:
+      selected: ${{ needs.changes.outputs.gpu }}
+
+  tool-locks:
+    name: Local queue and lease self-tests
+    needs: changes
+    if: needs.changes.outputs.bench == 'true'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          python3 -I -B tools/gpulock.py
+          python3 -I -B tools/quiet_window_test.py
+          python3 -I -B tools/build_slot_test.py
+
   bench:
     name: Benchmark self-tests (CPU only)
     needs: [changes]
@@ -78,6 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
+          python3 -I -B tools/gpu_gate_test.py
           python3 -I -B tools/measure_audit.py --selftest
           python3 -I -B bench/competitors/results.py
           python3 -I -B bench/competitors/campaign.py
@@ -354,20 +391,31 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [changes, bench, prek, rust, feature-check, cpu, msrv, gitleaks, validate-yaml, coverage, release-build-check]
+    needs: [changes, gpu, tool-locks, bench, prek, rust, feature-check, cpu, msrv, gitleaks, validate-yaml, coverage, release-build-check]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Check required jobs
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          EVENT: ${{ github.event_name }}
+          CHANGES: ${{ needs.changes.result }}
+          GPU: ${{ needs.gpu.result }}
+          VERIFIED: ${{ needs.gpu.outputs.verified }}
+          BENCH: ${{ needs.changes.outputs.bench }}
+          LOCKS: ${{ needs.tool-locks.result }}
         run: |
-          # Only this aggregated status should be required by the ruleset.
-          # Skipped or cancelled jobs stay non-fatal, as in grob.
+          set -euo pipefail
+          # The main ruleset requires this aggregate. Demand evidence that
+          # the reusable workflow ran its gate even on a docs-only PR.
+          [[ "$CHANGES" == success ]] || exit 1
+          if [[ "$EVENT" == pull_request || "$EVENT" == merge_group ]]; then
+            [[ "$GPU" == success && "$VERIFIED" == true ]] || exit 1
+          fi
+          if [[ "$BENCH" == true && "$LOCKS" != success ]]; then exit 1; fi
           for result in $RESULTS; do
-            if [[ "$result" == "failure" ]]; then
-              echo "::error::A mandatory check failed."
-              exit 1
-            fi
+            case "$result" in
+              success|skipped) ;;
+              *) echo "::error::Mandatory check ended with $result"; exit 1 ;;
+            esac
           done
-          echo "Checks passed; skipped or cancelled jobs are non-fatal."

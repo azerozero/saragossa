@@ -64,20 +64,6 @@ impl KvEncoding {
     }
 }
 
-/// Format of the resident KV of a full-attn layer.
-///
-/// K and V each carry their own encoding: an error on K distorts the scores
-/// before the softmax, an error on V only the weighted mean, hence the
-/// mixed K8V4 mode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum KvFormat {
-    F32,
-    Bf16,
-    Q8,
-    K8V4,
-    Q4,
-}
-
 impl KvFormat {
     /// Encoding of the keys.
     pub(crate) const fn keys(self) -> KvEncoding {
@@ -869,7 +855,6 @@ mod tests {
 
     #[test]
     fn resident_kv_bytes_follow_dense_and_refusal_fallbacks() {
-        use super::super::utils::{resident_kv_bytes, with_kv_format_override};
         // 27B geometry (24 Q heads, 4 K/V, d256), 1024 rows.
         let heads = (24, 4, 256);
         let cells = 1024 * 4 * 256;

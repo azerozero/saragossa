@@ -274,6 +274,7 @@ pub(crate) mod abba;
 
 mod cpu_oracles;
 mod fast_math;
+mod metal_dependencies;
 
 fn rust_tokens(path: &str, text: &str) -> proc_macro2::TokenStream {
     text.parse::<proc_macro2::TokenStream>()

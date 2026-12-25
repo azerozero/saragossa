@@ -73,7 +73,11 @@ python3 -I -B tools/measure_audit.py --runs runs.jsonl --json >audit.jsonl
 
 `--gpulock` uses release events in `~/.cache/saragossa/gpu.lock.log.jsonl`:
 start is `ts - duration_s`, end is `ts`, label is owner. Zero-duration manual
-releases are skipped. These windows cover the whole holding interval, which
+releases and preflight refusals are skipped. Legacy entries without a class,
+speed runs and shared GPU tests are included. CPU jobs have their own journal.
+Use `--gpulock ~/.cache/saragossa/gpu.lock.cpu.log.jsonl --include-cpu` to
+audit builds explicitly. The same flag includes CPU jobs in mixed logs.
+These windows cover the whole holding interval, which
 may include setup or teardown. `--since` accepts an epoch or `30m`, `2h`, `1d`
 and filters by window end. `--owner` matches owner (or label for run files).
 

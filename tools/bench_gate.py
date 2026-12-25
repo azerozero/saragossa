@@ -125,13 +125,14 @@ def reading(phase, peak):
 def admit(phase, peak=None):
     if not os.environ.get("GPU_LOCK_HELD"):
         raise SystemExit("bench gate requires gpulock")
-    pause = Path(os.environ["XTASK_OUT"]) / "PAUSE"
+    out = Path(os.environ["XTASK_OUT"])
     if phase == "rest":
         time.sleep(45)
     deadline = time.monotonic() + 1800
     hot_since = None
     while True:
-        if pause.exists() or pause.parent.parent.joinpath("PAUSE").exists():
+        if any((directory / "PAUSE").exists() or any(directory.glob("PAUSE.quiet.*"))
+               for directory in (out, out.parent)):
             raise SystemExit("campaign paused")
         state, reason, record = reading(phase, peak)
         if phase == "end":

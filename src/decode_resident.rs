@@ -7,9 +7,7 @@
 //! intermediate tensors staying **GPU-resident** and a single CPU read
 //! at the end (the token id).
 //!
-//! This module isolates the **ownership/liveness discipline of Metal buffers** out of
-//! the `metal_backend` module and locks it down with differential tests.
-//! It answers three reservations from the Codex review:
+//! Differential tests cover three invariants of resident Metal buffers:
 //!  - **(B) scratch aliasing.** `MetalExecutor::scratch_buffer` returns the SAME
 //!    `MTLBuffer` per label (`metal_backend`), so two live
 //!    tensors sharing a label alias silently. Here the scratch is **leased**
@@ -41,7 +39,7 @@ use metal::{
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 
 mod arena;
 mod attention;
@@ -79,14 +77,11 @@ mod sink_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use self::arena::{
-    install_pipeline_scratch_slot, GpuElement, GpuTensor, ScratchLease, ScratchPool,
-};
+pub(crate) use self::arena::install_pipeline_scratch_slot;
+pub(crate) use self::attention::FullAttentionMetalState;
 #[cfg(test)]
 pub(crate) use self::attention::ROPE_APPEND_KV_HITS;
-pub(crate) use self::attention::{FullAttentionMetalState, KvSegment};
 pub(crate) use self::gpu_position::{check_gpu_position_rows, GpuPosition};
-pub(crate) use self::kv_quant::KvFormat;
 #[cfg(test)]
 pub(crate) use self::layers::QKV_CONCAT_NO_GATE_HITS;
 pub(crate) use self::multi::MultiFullAttnStream;
@@ -99,11 +94,14 @@ pub(crate) use self::types::{
     GemmaDenseTailWeights, GemmaMoeTailWeights, GemmaParallelMoeTailWeights, GpuSectionTimer,
     LinearAttnDenseLayerWeights, LinearAttnLayerWeights, MtpD2Segments,
 };
-#[cfg(test)]
-pub(crate) use self::utils::with_kv_format_override;
-pub(crate) use self::utils::{
-    kv_bf16_dense, kv_bf16_dense_by_default, kv_element_bytes, resident_kv_bytes,
+pub(crate) use self::utils::{kv_element_bytes, resident_kv_bytes};
+pub(crate) use crate::metal_backend::resident_buffers::{
+    GpuElement, GpuTensor, ScratchLease, ScratchPool,
 };
+pub(crate) use crate::metal_backend::KvSegment;
+pub(crate) use crate::runtime_flags::{kv_bf16_dense, KvFormat};
+#[cfg(test)]
+pub(crate) use crate::runtime_flags::{kv_bf16_dense_by_default, with_kv_format_override};
 
 /// Resident state of ONE decode (reservations C/D).
 ///
