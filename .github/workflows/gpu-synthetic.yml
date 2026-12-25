@@ -38,6 +38,8 @@ env:
 jobs:
   olala-identity:
     name: Olala pre-migration identity
+    # The release PR only changes the version, changelog and lock after main's CI.
+    if: github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-plz-')
     runs-on: macos-15
     timeout-minutes: 45
     steps:
