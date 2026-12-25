@@ -194,7 +194,10 @@ suite=(
   decode_resident::olala::corpus_tests::olala_corpus_v3_real
   decode_resident::olala::corpus_tests::olala_corpus_quant_real
 )
-for math in 0 1; do
+# NOTE: olala_session_bits_digest_real and olala_corpus_v3_real assume fast
+# math on: with SARAGOSSA_RUST_METAL_FAST_MATH=0, main itself gives another
+# exact digest and fails them. OLALA_REAL_MATH="1" runs the production mode.
+for math in ${OLALA_REAL_MATH:-0 1}; do
   export SARAGOSSA_RUST_METAL_FAST_MATH=$math
   for arm in off all; do
     select_ops "$arm"
