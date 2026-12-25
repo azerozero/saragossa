@@ -158,6 +158,32 @@ fn olala_session_bits_digest_synthetic() -> Result<()> {
     Ok(())
 }
 
+/// Quantizing once gives both sessions and the CPU oracle the same codes,
+/// scales and biases. Only compare bits within one reduction policy.
+#[test]
+#[ignore = "Metal GPU, synthetic packed and dequantized Olala sessions"]
+fn olala_ops_quantized_session_synthetic() -> Result<()> {
+    for bits in [4, 8] {
+        let reference = reference(Some(bits))?;
+        let ids = synthetic_chunks(49, reference.checkpoint().config.vocab);
+        for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
+            for fast in [OlalaFast::EXACT, OlalaFast::BASELINE] {
+                let mut session = OlalaSession::with_chunk(
+                    &reference,
+                    mode,
+                    &MemoryGuard::disabled(),
+                    CHUNK,
+                    fast,
+                )?;
+                let (failures, outputs) = compare(&reference, &mut session, mode, &ids);
+                assert!(outputs.iter().flatten().all(|v| v.is_finite()));
+                assert!(failures.is_empty(), "u{bits} {fast:?} {failures:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "Metal GPU, synthetic legacy and shared Olala operations"]
 fn olala_ops_shadow_synthetic() -> Result<()> {
