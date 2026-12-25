@@ -1,5 +1,6 @@
 """gpulock self-tests: real processes, fake power source, no GPU."""
 
+import contextlib
 import fcntl
 import importlib.util
 import json
@@ -26,8 +27,16 @@ def check_local(root):
     with patch.object(gpu.os, "open", side_effect=PermissionError):
         assert gpu.held(root) is None
     lock = root / "partial.lock"
-    args = SimpleNamespace(owner="test", prio=50, timeout=.3,
+    args = SimpleNamespace(owner="test", prio=50, timeout=.3, job_class="gpu", min_available_mib=0,
                            allow_battery=False, cmd=["/usr/bin/true"])
+    sample = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" \
+             "Pages free: 128.\nPages inactive: 64000.\nPages speculative: 64.\nPages purgeable: 128.\n"
+    with patch.object(gpu.sys, "platform", "darwin"), \
+            patch.object(gpu.subprocess, "check_output", return_value=sample):
+        assert gpu.available_mib() == 1005
+    with patch.object(gpu.sys, "platform", "linux"), \
+            patch.object(pathlib.Path, "read_text", return_value="MemAvailable: 8192 kB\n"):
+        assert gpu.available_mib() == 8
     power = dict(on_ac=True, low_power=False, errors=[])
     with patch.object(gpu.subprocess, "run", side_effect=[OSError(), SimpleNamespace(stdout="boot\n")]):
         assert gpu.boot_id() == "kern.boottime:boot"
@@ -63,6 +72,21 @@ def check_local(root):
                 (lock / "pid").unlink()
                 lock.rmdir()
             assert gpu.run(lock, args) == 0 and not lock.exists()
+        # Simulate PGID reuse while release is waiting for the guard. Signals
+        # can arrive here long after the last group member has exited.
+        guard = gpu.guard
+
+        @contextlib.contextmanager
+        def delayed(*a, **kw):
+            if (lock / "pgid").exists():
+                for _ in range(2):
+                    signal.raise_signal(signal.SIGTERM)
+            with guard(*a, **kw):
+                yield
+
+        with patch.object(gpu, "guard", delayed), patch.object(os, "killpg") as killpg:
+            assert gpu.run(lock, args) == 0
+            killpg.assert_not_called()
         # Mains power can vanish between the pre-check and the acquisition.
         with patch.object(gpu.sensors, "power_state", side_effect=[power, dict(power, on_ac=False)]):
             assert gpu.run(lock, args) == 3 and not lock.exists()
@@ -157,7 +181,7 @@ def check():
         sysctl.chmod(0o700)
         env = dict(os.environ, GPU_LOCK=str(lock), PATH=f"{root}:/usr/bin:/bin",
                    POWER_TEST="ac", LOW_TEST="0")
-        processes, groups = [], set()
+        processes = []
 
         def spawn(*args, extra=None, inject=None, **kwargs):
             command = (["-c", "import runpy,sys; from unittest.mock import patch; "
@@ -173,8 +197,9 @@ def check():
             assert process.returncode == expected, (process.args, process.returncode, out, err)
             return out.decode(), err.decode()
 
-        def rows(event=None):
-            records = [json.loads(line) for line in journal.read_text().splitlines()]
+        def rows(event=None, *, cpu_log=False):
+            path = root / "gpu.lock.cpu.log.jsonl" if cpu_log else journal
+            records = [json.loads(line) for line in path.read_text().splitlines()]
             required = {"ts", "event", "owner", "pid", "prio", "cmd", "wait_s", "duration_s", "exit_code"}
             assert all(required <= row.keys() for row in records)
             return [r for r in records if event is None or r["event"] == event]
@@ -187,20 +212,23 @@ def check():
                 fcntl.flock(handle, fcntl.LOCK_EX)
                 os.kill(process.pid, signal.SIGSTOP)
 
-        def holder():
+        cpu = root / "gpu.lock.cpu"
+
+        def holder(job_class=None):
+            resource = cpu if job_class == "cpu" else lock
+            options = ["--class", job_class] if job_class else []
             ready = root / "ready"
             ready.unlink(missing_ok=True)
-            process = spawn("run", "--owner", "tenant", "--", *PYTHON, "-c",
+            process = spawn("run", "--owner", "tenant", *options, "--", *PYTHON, "-c",
                             "import pathlib,time,os; pathlib.Path('ready').touch(); time.sleep(60)",
                             cwd=root)
             eventually(lambda: ready.exists())
-            assert (lock / "owner").read_text() == "tenant\n"
-            assert int((lock / "pid").read_text()) == process.pid
-            assert (lock / "holder").exists()
-            assert (lock / "boot").read_text().strip() == "kern.bootsessionuuid:test-boot"
-            pid = int((lock / "child_pid").read_text())
-            assert int((lock / "pgid").read_text()) == pid
-            groups.add(pid)
+            assert (resource / "owner").read_text() == "tenant\n"
+            assert int((resource / "pid").read_text()) == process.pid
+            assert (resource / "holder").exists()
+            assert (resource / "boot").read_text().strip() == "kern.bootsessionuuid:test-boot"
+            pid = int((resource / "child_pid").read_text())
+            assert int((resource / "pgid").read_text()) == pid
             return process, pid
 
         def attendant(name, priority):
@@ -230,6 +258,151 @@ def check():
                              cwd=root))
                 assert not expected.exists()
             print("gpulock: empty GPU_LOCK and absolute GPU_LOCK_HELD exported ok", flush=True)
+
+            cpu_job = ["run", "--class", "cpu", "--timeout", "0.3"]
+            for kind in (None, "gpu"):
+                process, pid = holder(kind)
+                assert not (lock / "class").exists() and "class" not in rows("acquire")[-1]
+                finish(spawn(*cpu_job, "--", "/usr/bin/true"), 124)
+                finish(spawn("run", "--timeout", "0.3", "--", "/usr/bin/true"), 124)
+                process.terminate()
+                finish(process, 143)
+            process, pid = holder("shared")
+            finish(spawn(*cpu_job, "--", *PYTHON, "-c",
+                         "import os; assert 'GPU_LOCK_HELD' not in os.environ; "
+                         f"assert os.environ['CPU_LOCK_HELD'] == {str(cpu.resolve())!r}",
+                         extra=dict(GPU_LOCK_HELD=str(lock.resolve()))))
+            assert rows("release", cpu_log=True)[-1]["class"] == "cpu"
+            assert all(row.get("class") != "cpu" for row in rows())
+            assert process.poll() is None and not dead(pid)
+            process.terminate()
+            finish(process, 143)
+            for kind in ("cpu", "speed"):
+                process, pid = holder(kind)
+                status = ["status", "--class", "cpu"] if kind == "cpu" else ["status"]
+                assert json.loads(finish(spawn(*status))[0])["class"] == kind
+                finish(spawn(*cpu_job, "--", "/usr/bin/true"), 124)
+                if kind == "speed":
+                    finish(spawn(*cpu_job, "--", "/usr/bin/true",
+                                 extra=dict(GPU_LOCK_HELD=str(lock.resolve()))), 2)
+                finish(spawn("run", "--class", "speed", "--timeout", "0.3",
+                             "--", "/usr/bin/true"), 124)
+                finish(spawn("run", "--timeout", "0.3", "--", "/usr/bin/true"), 124)
+                if kind == "cpu":
+                    finish(spawn("run", "--class", "shared", "--timeout", "0.3", "/usr/bin/true"))
+                process.terminate()
+                finish(process, 143)
+            assert not list((root / "gpu.lock.cpu.queue").iterdir())
+            assert not list(queue.iterdir()) and not cpu.exists() and not lock.exists()
+            print("gpulock: only explicit shared jobs allow CPU overlap, nested speed rejected", flush=True)
+
+            # Even a speed waiter behind the active shared ticket closes
+            # admission. The GPU holder itself stays compatible throughout.
+            shared, _ = holder("shared")
+            speed = spawn("run", "--class", "speed", "--prio", "99", "--", "/usr/bin/true")
+            waiting(speed)
+            finish(spawn(*cpu_job, "--prio", "0", "--", "/usr/bin/true"), 124)
+            speed.terminate()
+            finish(speed, 143)
+            finish(spawn(*cpu_job, "--", "/usr/bin/true"))
+            shared.terminate()
+            finish(shared, 143)
+
+            # The other queue must respect a published child even after its
+            # launcher and ticket flock have disappeared.
+            for kind, other in (("speed", "cpu"), ("cpu", "speed")):
+                process, pid = holder(kind)
+                process.kill()
+                assert process.wait(timeout=3) == -signal.SIGKILL
+                try:
+                    finish(spawn("run", "--class", other, "--timeout", "0",
+                                 "--", "/usr/bin/true"), 124)
+                finally:
+                    os.killpg(pid, signal.SIGTERM)
+                eventually(lambda: dead(-pid))
+                finish(process, -signal.SIGKILL)
+                for job_class in (other, kind):
+                    finish(spawn("run", "--class", job_class, "--timeout", "1",
+                                 "--", "/usr/bin/true"))
+            print("gpulock: orphaned CPU and speed children protect the other queue ok", flush=True)
+
+            # A stopped waiter retains priority and intent, even behind a
+            # higher-priority shared ticket. Cancellation must drop both.
+            for cancel in ("drain", "term", "kill", "timeout"):
+                process, pid = holder("cpu")
+                speed = spawn("run", "--class", "speed", "--prio", "20", "--timeout",
+                              "0.5" if cancel == "timeout" else "10", "--", "/usr/bin/true")
+                waiting(speed)
+                if cancel == "timeout":
+                    finish(speed, 124)
+                    process.terminate()
+                    finish(process, 143)
+                else:
+                    suspend(speed)
+                    shared = spawn("run", "--class", "shared", "--prio", "1",
+                                   "--timeout", "4", "--", "/usr/bin/true")
+                    finish(shared)
+                    process.terminate()
+                    finish(process, 143)
+                    assert not lock.exists() and not cpu.exists()
+                    assert json.loads(finish(spawn("status", "--class", "cpu"))[0])["speed_pending"]
+                    finish(spawn(*cpu_job, "--prio", "99", "--", "/usr/bin/true"), 124)
+                    if cancel == "kill":
+                        speed.kill()
+                        finish(speed, -signal.SIGKILL)
+                    else:
+                        if cancel == "term":
+                            speed.terminate()
+                        os.kill(speed.pid, signal.SIGCONT)
+                        finish(speed, 143 if cancel == "term" else 0)
+                finish(spawn(*cpu_job, "--", "/usr/bin/true"))
+            print("gpulock: waiting speed, priority, drain, timeout, TERM and crash ok", flush=True)
+
+            for kind in ("gpu", "shared", "speed"):
+                finish(spawn("run", "--class", kind, "--min-available-mib", "0", "/usr/bin/true"), 2)
+            finish(spawn(*cpu_job, "--min-available-mib", "-1", "/usr/bin/true"), 2)
+            for reading, expected in (("128", 0), ("127", 75), ("None", 75)):
+                before = len(rows("acquire", cpu_log=True))
+                finish(spawn(*cpu_job, "--min-available-mib", "128", "--", "/usr/bin/true",
+                             inject=f"with patch.dict(g['run'].__globals__, available_mib=lambda: {reading}):\n"
+                                    "    raise SystemExit(g['main']())"), expected)
+                assert not cpu.exists()
+                if expected:
+                    assert len(rows("acquire", cpu_log=True)) == before
+                    assert rows("timeout_memory", cpu_log=True)[-1]["exit_code"] == 75
+            retry = spawn("run", "--class", "cpu", "--timeout", "8",
+                          "--min-available-mib", "128", "--", "/usr/bin/true",
+                          inject="from unittest.mock import Mock\n"
+                                 "read = Mock(side_effect=[OSError(), 127, 128])\n"
+                                 "with patch.dict(g['run'].__globals__, available_mib=read):\n"
+                                 "    raise SystemExit(g['main']())")
+            eventually(lambda: any((root / "gpu.lock.cpu.queue").glob(f"*-{retry.pid}")))
+            finish(spawn("run", "--class", "speed", "--timeout", "0.5", "/usr/bin/true"))
+            finish(retry)
+            print("gpulock: memory timeout, retry without holding CPU and equality ok", flush=True)
+
+            # Crash before/after publication and retirement. Only a fully
+            # initialized, reclaimable CPU directory may ever be visible.
+            for transition in ("publish", "retire"):
+                for when in ("before", "after"):
+                    inject = f"""
+import os
+rename = os.rename
+def crash(src, dst):
+    public = str({'dst' if transition == 'publish' else 'src'}).endswith('.cpu')
+    if public and {when == 'before'}:
+        os._exit(91)
+    rename(src, dst)
+    if public:
+        os._exit(91)
+with patch('os.rename', crash):
+    raise SystemExit(g['main']())
+"""
+                    finish(spawn(*cpu_job, "--", "/usr/bin/true", inject=inject), 91)
+                    assert not cpu.exists() or (cpu / "pid").read_text().strip().isdigit()
+                    finish(spawn("run", "--class", "speed", "--timeout", "1", "/usr/bin/true"))
+                    finish(spawn(*cpu_job, "--", "/usr/bin/true"))
+            print("gpulock: crash recovery on both sides of CPU publication and retirement ok", flush=True)
             for priorities, expected in (((50, 50), ["first", "second"]),
                                          ((80, 10), ["second", "first"])):
                 (root / "order").unlink(missing_ok=True)
@@ -267,6 +440,7 @@ def check():
             started = time.monotonic()
             finish(spawn("run", "--timeout", "0.3", "--", "/usr/bin/true"), 124)
             assert time.monotonic() - started < 1.8
+            finish(spawn(*cpu_job, "--", "/usr/bin/true"), 124)
             assert lock.exists() and not (lock / "pid").exists()
             assert len(rows("reclaim")) == before and rows("timeout")[-1]["exit_code"] == 124
             finish(spawn("release"), 1)
@@ -305,7 +479,6 @@ def check():
             # The child is dead but another live group still forbids reclaiming.
             survivor = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
             processes.append(survivor)
-            groups.add(survivor.pid)
             (lock / "pgid").write_text(str(survivor.pid))
             finish(spawn("run", "--timeout", "0.3", "--", "/usr/bin/true"), 124)
             survivor.terminate()
@@ -317,7 +490,6 @@ def check():
 
             survivor = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
             processes.append(survivor)
-            groups.add(survivor.pid)
             lock.mkdir()
             for key in ("pid", "child_pid", "pgid"):
                 (lock / key).write_text(str(survivor.pid))
@@ -373,7 +545,6 @@ def check():
                           "signal.signal(signal.SIGHUP,done); time.sleep(60)")
                 process = spawn("run", "--", *PYTHON, "-c", parent)
                 eventually(ready.exists)
-                groups.add(int((lock / "pgid").read_text()))
                 process.send_signal(signum)
                 finish(process)
                 assert ended.exists() and not lock.exists()
@@ -387,7 +558,6 @@ def check():
                             f"pathlib.Path({str(ready)!r}).touch(); time.sleep(60)")
             eventually(ready.exists)
             pid = int((lock / "pgid").read_text())
-            groups.add(pid)
             process.terminate()
             eventually(ended.exists)
             assert process.poll() is None and lock.exists() and not dead(pid)
@@ -415,7 +585,6 @@ def check():
                                        "_GPU_LOCK_SURVIVOR_TERM_GRACE": "0.5"})
                 eventually(ready.exists)
                 pid = int((lock / "pgid").read_text())
-                groups.add(pid)
                 eventually(lambda: dead(pid))
                 assert lock.exists() and process.poll() is None
                 started = time.monotonic()
@@ -485,16 +654,17 @@ def check():
             assert json.loads(out)["state"] == "libre"
             print("gpulock: battery, low-power mode, pmset error and exit code ok", flush=True)
         finally:
-            if (lock / "pgid").exists():
-                groups.add(int((lock / "pgid").read_text()))
-            for pid in groups:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            # Target only current, still-live launchers. Never keep a history
+            # of numeric process groups for cleanup after they have drained.
             for process in processes:
                 if process.poll() is None:
-                    process.kill()
+                    process.terminate()
+            for process in processes:
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
                 process.communicate(timeout=5)
 
 
