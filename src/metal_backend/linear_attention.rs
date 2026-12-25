@@ -2702,7 +2702,7 @@ impl MetalExecutor {
         captures: Option<&[LinearAttentionMetalState]>,
         spec: LinearAttentionStepSpec,
         dims: LinearAttnResidentDims,
-        pool: Option<&mut ScratchPool>,
+        prefill: Option<LinearAttnRowPrefill<'_>>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         if rows == 0 {
@@ -2770,9 +2770,10 @@ impl MetalExecutor {
             value_dim,
             key_dim,
         } = dims;
+        let capture_taps = prefill.as_ref().is_some_and(|p| p.capture_taps);
         let mut scratch = RowScratch {
             executor: self,
-            pool,
+            pool: prefill.map(|p| p.pool),
         };
         enum PairOutput {
             // `offset`: byte offset of the pair within the row (non-zero
@@ -2853,11 +2854,7 @@ impl MetalExecutor {
         // captures slide it themselves; the state only advances after the captures.
         // Flash-Next (l2/σ) has its own batched conv/norm and rms-gate kernels,
         // with the bits of the single-row sequence.
-        let batched = spec.conv_kernel_dim == 4
-            && spec.key_head_dim == 128
-            && spec.value_head_dim == 128
-            && linear_delta_dk128_enabled()
-            && linear_rows_batched_enabled();
+        let batched = spec.batched_rows();
         let dn_u8 = dn_prefill::u8_gemm(spec, rows, batched, captures.is_some());
         // Full qkv|z|beta|gate projection in ONE row-wise matmul, like the
         // single-row path (`weights.full`, `SARAGOSSA_RUST_LINEAR_FULL_CONCAT`): four
@@ -2962,14 +2959,14 @@ impl MetalExecutor {
                         [rows, beta_gate_concat_len],
                         "linear_attn_rows_beta_gate_input",
                     )?;
-                    self.encode_matmul_weight_buffers(
+                    self.encode_dn_ba_projection(
                         encoder,
                         matmul_input,
-                        rows,
-                        in_dim,
+                        [rows, in_dim],
                         weight,
                         &buffer,
-                        false,
+                        spec,
+                        captures.is_some() || capture_taps,
                     )?;
                     PairOutput::Concat {
                         buffer,

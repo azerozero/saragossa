@@ -783,6 +783,12 @@ pub(crate) struct MetalLinearAttnResidentDenseWeights {
     pub norm_weight: Buffer,
 }
 
+/// Flash-Next prefill can collect DFlash taps without rollback captures.
+pub(crate) struct LinearAttnRowPrefill<'a> {
+    pub pool: &'a mut ScratchPool,
+    pub capture_taps: bool,
+}
+
 #[cfg(feature = "devtools")]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LinearAttentionStateDiff {

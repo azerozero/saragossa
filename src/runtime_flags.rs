@@ -470,6 +470,24 @@ pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
     ]
 }
 
+/// NOTE: Rounding both DeltaNet B+A operands to bf16 changes logits.
+/// Enabling this by default requires passing the held-out KL gate.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_ba_nax() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = DN_BA_NAX_TEST_OVERRIDE.with(Cell::get) {
+        return enabled && qwen4_prefill_fast();
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX", false))
+        && qwen4_prefill_fast()
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_dn_ba_nax<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DN_BA_NAX_TEST_OVERRIDE, enabled, run)
+}
+
 /// SIMD groups along M and N in one 64 × 64 DeltaNet projection tile.
 #[cfg(any(test, gpu_metal))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2212,6 +2230,7 @@ thread_local! {
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     #[cfg(feature = "devtools")]
     static DN_BASELINE: Cell<Option<bool>> = const { Cell::new(None) };
+    static DN_BA_NAX_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static DN_U8_TEST_OVERRIDE: Cell<Option<Option<DnU8Gemm>>> = const { Cell::new(None) };
     static QWEN4_MOE_SEG_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

@@ -112,6 +112,32 @@ pub(super) fn select(
     [scan && fused_seq, prework && aligned]
 }
 
+impl LinearAttentionStepSpec {
+    pub(super) fn batched_rows(self) -> bool {
+        self.conv_kernel_dim == 4
+            && self.key_head_dim == 128
+            && self.value_head_dim == 128
+            && linear_delta_dk128_enabled()
+            && linear_rows_batched_enabled()
+    }
+}
+
+fn fast_projection(
+    spec: LinearAttentionStepSpec,
+    rows: usize,
+    batched: bool,
+    captures: bool,
+) -> bool {
+    batched
+        && rows >= 32
+        && !captures
+        && spec.l2_qk_sigmoid_gate
+        && spec.num_key_heads == 16
+        && spec.num_value_heads == 32
+        && eligibility::fast_prefill_matmuls_active()
+        && !verify_strict_active()
+}
+
 /// NOTE: QSA has the same output projection dimensions. Only the batched
 /// Flash-Next DeltaNet caller can opt in, before it resolves individual weights.
 pub(super) fn u8_gemm(
@@ -121,19 +147,53 @@ pub(super) fn u8_gemm(
     captures: bool,
 ) -> Option<DnU8Gemm> {
     let mode = crate::runtime_flags::qwen4_dn_u8_gemm()?;
-    (batched
-        && rows >= 32
-        && !captures
-        && spec.l2_qk_sigmoid_gate
-        && spec.num_key_heads == 16
-        && spec.num_value_heads == 32
-        && crate::runtime_flags::qwen4_prefill_fast()
-        && eligibility::fast_prefill_matmuls_active()
-        && !verify_strict_active())
-    .then_some(mode)
+    (crate::runtime_flags::qwen4_prefill_fast() && fast_projection(spec, rows, batched, captures))
+        .then_some(mode)
+}
+
+impl MetalLinearWeightBuffers {
+    /// Keep the scratch estimate and dispatch limited to the measured f32 pair.
+    pub(crate) fn dn_ba_nax(
+        &self,
+        spec: LinearAttentionStepSpec,
+        rows: usize,
+        captures: bool,
+    ) -> bool {
+        crate::runtime_flags::qwen4_dn_ba_nax()
+            && matches!(
+                self,
+                Self::Dense {
+                    in_dim: 2048,
+                    out_dim: 64,
+                    ..
+                }
+            )
+            && fast_projection(spec, rows, spec.batched_rows(), captures)
+    }
 }
 
 impl MetalExecutor {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "projection buffers and row policy"
+    )]
+    pub(super) fn encode_dn_ba_projection(
+        &self,
+        encoder: &ComputeCommandEncoderRef,
+        input: &BufferRef,
+        [rows, k]: [usize; 2],
+        weight: &MetalLinearWeightBuffers,
+        output: &BufferRef,
+        spec: LinearAttentionStepSpec,
+        captures: bool,
+    ) -> Result<usize> {
+        if weight.dn_ba_nax(spec, rows, captures) {
+            self.encode_prefill_projection_buffers(encoder, input, rows, k, weight, output, false)
+        } else {
+            self.encode_matmul_weight_buffers(encoder, input, rows, k, weight, output, false)
+        }
+    }
+
     pub(super) fn dn_u8_pipeline(
         &self,
         mode: DnU8Gemm,
