@@ -1,18 +1,27 @@
 """Compare complete, same-device Olala witness logs from two revisions."""
 
+import argparse
 import re
-import sys
 from pathlib import Path
 
 
-def witnesses(path):
-    arms = ("exact", "E", "Xp", "v4-X", "u4", "u8")
-    keys = {(arm, mode) for arm in arms for mode in ("Exact", "Upstream")}
+def witnesses(path, quant=None):
+    if quant:
+        tag = "olala-quant"
+        keys = {(quant, arm) for arm in ("exact", "packed")}
+    else:
+        tag = "olala-witness"
+        arms = ("exact", "E", "Xp", "v4-X", "u4", "u8")
+        keys = {(arm, mode) for arm in arms for mode in ("Exact", "Upstream")}
     rows = {}
-    for arm, mode, words, paths in re.findall(
-        r"olala-witness (\S+) (\S+) ([0-9a-f]{16}) ([0-9a-f]{16})\b",
-        Path(path).read_text(),
-    ):
+    for line in Path(path).read_text().splitlines():
+        if tag + " " not in line:
+            continue
+        row = line.split(tag + " ", 1)[1]
+        match = re.fullmatch(r"(\S+) (\S+) ([0-9a-f]{16}) ([0-9a-f]{16})", row)
+        if not match:
+            raise SystemExit(f"{path}: malformed {tag} row")
+        arm, mode, words, paths = match.groups()
         key = (arm, mode)
         if key in rows or key not in keys:
             raise SystemExit(f"{path}: unexpected or repeated witness {key}")
@@ -23,10 +32,12 @@ def witnesses(path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: compare_olala_witnesses.py before.log after.log")
-    before, after = map(witnesses, sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--quant", choices=("u4", "u8"))
+    parser.add_argument("logs", nargs=2)
+    args = parser.parse_args()
+    before, after = (witnesses(path, args.quant) for path in args.logs)
     for name, pair in before.items():
         if pair != after[name]:
             raise SystemExit(f"{name} (bits, paths) {pair} != {after[name]}")
-    print("All 12 Olala bit and dispatch witnesses match.")
+    print(f"All {len(before)} Olala bit and dispatch witnesses match.")

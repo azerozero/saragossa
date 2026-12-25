@@ -9,6 +9,10 @@ on:
     paths:
       - .github/workflows/gpu-synthetic.yml
       - tests/gpu_synthetic_list.rs
+      - scripts/check_olala_ops.sh
+      - scripts/compare_olala_witnesses.py
+      - scripts/test_olala_witnesses.py
+      - "tests/fixtures/olala_mini/**"
       - "src/**"
       - tests/support/resident_qwen.rs
       - tests/support/qwen4exp_mini.rs
@@ -32,6 +36,31 @@ env:
   SARAGOSSA_RUST_GPU_TIMESTAMPS: '0'
 
 jobs:
+  olala-identity:
+    name: Olala pre-migration identity
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check out the formatted witness before the operations migration
+        uses: actions/checkout@v7
+        with:
+          ref: cf4498faca0355debc4d54e1e5788546d629dc5f
+          path: .tmp/olala-before
+          persist-credentials: false
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: stable-macos
+          save-if: false
+      - name: Compare both math modes on the same device
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/test_olala_witnesses.py
+          export CARGO_TARGET_DIR="$PWD/target"
+          bash scripts/check_olala_ops.sh identity "$RUNNER_TEMP/olala" .tmp/olala-before
+
   gpu-synthetic:
     name: Synthetic-weight GPU tests
     # The release PR only changes the version, changelog and lock after main's CI.

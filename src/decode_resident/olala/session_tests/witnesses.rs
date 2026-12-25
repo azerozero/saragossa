@@ -137,9 +137,47 @@ fn replay(gpu: &mut OlalaSession, fast: OlalaFast, bits: Option<usize>) -> Resul
 #[test]
 #[ignore = "Metal GPU, synthetic Olala session witnesses"]
 fn olala_session_bits_digest_synthetic() -> Result<()> {
+    let expected = runner_selection()?;
+    let ops = shared_ops();
     if ops_shadow() {
-        return olala_ops_shadow_synthetic();
+        let name = expected.as_deref().ok_or_else(|| {
+            crate::InferError::Config("isolated shadow requires OLALA_EXPECT_OPS".into())
+        })?;
+        let compared = compare_shadow(ops)?;
+        assert_eq!(compared, 12);
+        eprintln!("olala-shadow-ok {name} {compared}");
+        return Ok(());
     }
+    replay_sessions()?;
+    if let Some(name) = expected {
+        eprintln!("olala-replay-ok {name} 12");
+    }
+    Ok(())
+}
+
+fn runner_selection() -> Result<Option<String>> {
+    let expected = std::env::var("OLALA_EXPECT_OPS").ok();
+    if let Some(name) = expected.as_deref() {
+        check_selection(name, ops_shadow(), shared_ops())?;
+        let math = crate::runtime_flags::metal_flags::metal_fast_math_enabled();
+        assert_eq!(
+            std::env::var("SARAGOSSA_RUST_METAL_FAST_MATH").ok(),
+            Some(u8::from(math).to_string()),
+            "unexpected effective fast math"
+        );
+    }
+    Ok(expected)
+}
+
+#[test]
+fn runner_selection_matches_process() -> Result<()> {
+    if let Some(name) = runner_selection()? {
+        eprintln!("olala-selection-ok {name}");
+    }
+    Ok(())
+}
+
+fn replay_sessions() -> Result<()> {
     for (arm, fast, bits) in ARMS {
         let reference = reference(bits)?;
         for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
@@ -187,24 +225,104 @@ fn olala_ops_quantized_session_synthetic() -> Result<()> {
 #[test]
 #[ignore = "Metal GPU, synthetic legacy and shared Olala operations"]
 fn olala_ops_shadow_synthetic() -> Result<()> {
-    use crate::metal_backend::ops::shadow;
+    // NOTE: Only this explicit CI test supplies its own all-on candidate.
+    assert_eq!(compare_shadow(ALL_OLALA)?, 12);
+    Ok(())
+}
 
-    let mut candidate = shared_ops();
-    // NOTE: Arena compilation has its own witness outside Olala.
-    candidate.arena_compile = false;
-    if candidate == SharedOps::default() {
-        candidate = SharedOps {
-            arena_compile: false,
-            expert_compile: true,
-            linear: true,
-            moe_products: true,
-            moe_combine: true,
-            moe_plan: true,
-            scan: true,
-            norm: true,
-            kv_ring: true,
-        };
+const ALL_OLALA: SharedOps = SharedOps {
+    arena_compile: false,
+    expert_compile: true,
+    linear: true,
+    moe_products: true,
+    moe_combine: true,
+    moe_plan: true,
+    scan: true,
+    norm: true,
+    kv_ring: true,
+};
+
+// The runner supplies an expectation independent of the runtime flag reader.
+fn check_selection(name: &str, shadow: bool, actual: SharedOps) -> Result<()> {
+    let mut expected = SharedOps::default();
+    match name {
+        "off" => (),
+        "all" => {
+            expected = SharedOps {
+                arena_compile: true,
+                ..ALL_OLALA
+            }
+        }
+        "EXPERT_COMPILE" => expected.expert_compile = true,
+        "LINEAR" => expected.linear = true,
+        "NORM" => expected.norm = true,
+        "KV_RING" => expected.kv_ring = true,
+        "SCAN" => expected.scan = true,
+        "MOE_PLAN" => expected.moe_plan = true,
+        "MOE_PRODUCTS" => expected.moe_products = true,
+        "MOE_COMBINE" => expected.moe_combine = true,
+        _ => {
+            return Err(crate::InferError::Config(format!(
+                "unknown ops selection {name}"
+            )))
+        }
     }
+    let isolated = !matches!(name, "off" | "all");
+    if actual != expected || shadow != isolated {
+        return Err(crate::InferError::Config(format!(
+            "expected {name}, resolved {actual:?}, shadow={shadow}"
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_shadow_rejects_missing_flags() -> std::io::Result<()> {
+    // NOTE: Use fresh processes so the actual environment and OnceLock
+    // resolution are tested without touching other tests' flags.
+    const CHILD: &str = "OLALA_SELECTION_PROBE";
+    if let Ok(expected) = std::env::var(CHILD) {
+        let result = runner_selection();
+        assert_eq!(result.is_ok(), expected == "pass", "{result:?}");
+        return Ok(());
+    }
+    for (shadow, linear, extra) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_str()
+                .is_some_and(|k| k.starts_with("SARAGOSSA_OPS_") || k.starts_with("RETI_OPS_"))
+            {
+                cmd.env_remove(key);
+            }
+        }
+        for (key, set) in [("SHADOW", shadow), ("LINEAR", linear), ("SCAN", extra)] {
+            if set {
+                cmd.env(format!("SARAGOSSA_OPS_{key}"), "1");
+            }
+        }
+        let output = cmd.env("OLALA_EXPECT_OPS", "LINEAR")
+            .env("SARAGOSSA_RUST_METAL_FAST_MATH", "0")
+            .env(CHILD, if shadow && linear && !extra { "pass" } else { "fail" })
+            .args(["--exact", "decode_resident::olala::session_tests::witnesses::isolated_shadow_rejects_missing_flags"])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}"
+        );
+    }
+    Ok(())
+}
+
+fn compare_shadow(candidate: SharedOps) -> Result<usize> {
+    use crate::metal_backend::ops::shadow;
+    let mut compared = 0;
     for (arm, fast, bits) in ARMS {
         let reference = reference(bits)?;
         for mode in [OlalaStateMode::Exact, OlalaStateMode::Upstream] {
@@ -261,7 +379,8 @@ fn olala_ops_shadow_synthetic() -> Result<()> {
             };
             intermediates(old.words).compare(&intermediates(new.words), &label);
             old.output.compare(&new.output, &label);
+            compared += 1;
         }
     }
-    Ok(())
+    Ok(compared)
 }
