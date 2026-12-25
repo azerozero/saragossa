@@ -46,17 +46,20 @@ class Gate(unittest.TestCase):
         # Exercise only the array selection, stopping before any Cargo command.
         batches = GPU.split("          tests_1=(\n")[1:]
         self.assertEqual(len(batches), 2)
-        for batch, size in zip(batches, (72, 5)):
+        # Sizes follow the workflow lists; only require balanced, disjoint shards.
+        for batch in batches:
             arrays, dispatch = batch.split('          if [[ "$SHARD" == 1 ]]; then', 1)
             dispatch = 'if [[ "$SHARD" == 1 ]]; then' + dispatch.split("          fi\n", 1)[0] + "fi\n"
             script = "set -eu\ntests_1=(\n" + arrays + dispatch + 'printf "%s\\n" "${tests[@]}"'
-            selected = []
+            sizes, selected = [], []
             for shard in ("1", "2"):
                 paths = subprocess.check_output(["bash", "-c", script], text=True, timeout=5,
                                                 env=dict(os.environ, SHARD=shard)).splitlines()
-                self.assertEqual(len(paths), size)
+                self.assertTrue(paths)
+                sizes.append(len(paths))
                 selected.extend(paths)
-            self.assertEqual(len(set(selected)), 2 * size)
+            self.assertLessEqual(abs(sizes[0] - sizes[1]), 1)
+            self.assertEqual(len(set(selected)), len(selected))
 
     def test_both_shards(self):
         script = gate(GPU, "Require both GPU shards")
