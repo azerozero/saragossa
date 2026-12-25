@@ -112,6 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
           python3 -I -B tools/gpu_gate_test.py
+          python3 -I -B tools/test_trace_to_perfetto.py
           python3 -I -B tools/measure_audit.py --selftest
           python3 -I -B bench/competitors/results.py
           python3 -I -B bench/competitors/campaign.py

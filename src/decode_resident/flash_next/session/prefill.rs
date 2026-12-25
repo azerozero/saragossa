@@ -728,7 +728,10 @@ impl FlashNextSession {
         // (slot i % 2); a single-token chunk (only the last) is a replay.
         let mut context = self.ple_state.context.clone();
         if let Some((_, first)) = chunks.peek() {
+            let trace = self.trace.prefill("prefill chunk");
+            let staging = trace.start();
             self.stage_chunk(&buffers, 0, first, &mut context, None)?;
+            trace.finish("staging", staging);
         }
         while let Some((i, chunk)) = chunks.next() {
             if chunk.len() == 1 {
@@ -868,6 +871,8 @@ impl FlashNextSession {
                 self.capacity
             )));
         }
+        let trace = self.trace.prefill("prefill chunk");
+        let encoding = trace.start();
         let after_chunk = context.clone();
         let base = (self.position, self.ple_state.step);
         let kv_lens: Vec<Option<usize>> = self
@@ -924,15 +929,18 @@ impl FlashNextSession {
         encoders.end();
         #[cfg(feature = "devtools")]
         self.resolve_profile(profiler, command_buffer);
+        trace.finish("encode", encoding);
         let mut staged = Ok(());
         let committed = {
             let mut stage_next = || {
                 if let Some((next, next_slot)) = next {
+                    let staging = trace.start();
                     staged = self.stage_chunk(buffers, next_slot, next, context, None);
+                    trace.finish("staging", staging);
                 }
                 true
             };
-            profile.submit(command_buffer, Some(&mut stage_next))
+            profile.submit(trace, command_buffer, Some(&mut stage_next))
         };
         self.finish_submission(committed, base.0 + rows)?;
         self.ple_state.context = after_chunk;

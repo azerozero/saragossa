@@ -30,12 +30,18 @@ pub(crate) fn suspend_dispatch_barrier_scope() -> DispatchBarrierScopeGuard {
     })
 }
 
-/// GPU duration of a completed command buffer (`GPUEndTime - GPUStartTime`), in ns.
+/// GPU duration of a completed command buffer, in ns.
+pub(crate) fn command_buffer_gpu_ns(command_buffer: &metal::CommandBufferRef) -> u64 {
+    let (start, end) = command_buffer_gpu_times(command_buffer);
+    ((end - start).max(0.0) * 1e9) as u64
+}
+
+/// Both timestamps in Metal seconds, only valid after completion.
 #[allow(
     unsafe_code,
     reason = "metal-rs 0.33 does not expose GPUStartTime or GPUEndTime"
 )]
-pub(crate) fn command_buffer_gpu_ns(command_buffer: &metal::CommandBufferRef) -> u64 {
+pub(crate) fn command_buffer_gpu_times(command_buffer: &metal::CommandBufferRef) -> (f64, f64) {
     type TimeGetter = unsafe extern "C" fn(*mut Object, Sel) -> f64;
     static START: OnceLock<Sel> = OnceLock::new();
     static END: OnceLock<Sel> = OnceLock::new();
@@ -48,14 +54,13 @@ pub(crate) fn command_buffer_gpu_ns(command_buffer: &metal::CommandBufferRef) ->
     // `GPUStartTime` and `GPUEndTime` are `CFTimeInterval` properties
     // (double) without arguments, available since macOS 10.15. On arm64,
     // `objc_msgSend` returns a double in d0 with no `fpret` variant.
-    let (start, end) = unsafe {
+    unsafe {
         let send: TimeGetter = std::mem::transmute(objc_msgSend as *const ());
         let object = command_buffer.as_ptr().cast::<Object>();
         let start = *START.get_or_init(|| sel_registerName(c"GPUStartTime".as_ptr()));
         let end = *END.get_or_init(|| sel_registerName(c"GPUEndTime".as_ptr()));
         (send(object, start), send(object, end))
-    };
-    ((end - start).max(0.0) * 1e9) as u64
+    }
 }
 
 #[allow(
@@ -277,16 +282,28 @@ pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Resul
     commit_and_wait_measured::<false>(command_buffer).map(|_| ())
 }
 
+/// Timestamps remain absent on the ordinary, unmeasured path.
+#[derive(Default)]
+pub(crate) struct MeasuredWait {
+    pub(crate) started: Option<std::time::Instant>,
+    pub(crate) elapsed: std::time::Duration,
+    pub(crate) gpu: Option<(f64, f64)>,
+}
+
 /// Optionally isolate the blocking wait from submission and duty pacing.
 #[inline]
 pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
     command_buffer: &metal::CommandBufferRef,
-) -> Result<std::time::Duration> {
+) -> Result<MeasuredWait> {
     use std::sync::atomic::Ordering::Relaxed;
     let wait = || {
         let started = MEASURE.then(std::time::Instant::now);
         command_buffer.wait_until_completed();
-        started.map_or(std::time::Duration::ZERO, |start| start.elapsed())
+        MeasuredWait {
+            started,
+            gpu: None,
+            elapsed: started.map_or(std::time::Duration::ZERO, |start| start.elapsed()),
+        }
     };
     if commit_components_enabled() {
         let label = COMMIT_LABEL.with(std::cell::Cell::get);
@@ -302,9 +319,13 @@ pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
         DECODE_PROFILE_CB.fetch_add(1, Relaxed);
         let started = std::time::Instant::now();
         crate::thermal_guard::commit(command_buffer)?;
-        let elapsed = wait();
+        let mut elapsed = wait();
         DECODE_PROFILE_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        DECODE_PROFILE_GPU_NS.fetch_add(command_buffer_gpu_ns(command_buffer), Relaxed);
+        let (start, end) = command_buffer_gpu_times(command_buffer);
+        DECODE_PROFILE_GPU_NS.fetch_add(((end - start).max(0.0) * 1e9) as u64, Relaxed);
+        if MEASURE {
+            elapsed.gpu = Some((start, end));
+        }
         elapsed
     } else {
         crate::thermal_guard::commit(command_buffer)?;
@@ -337,7 +358,7 @@ pub(crate) fn commit_and_wait_with(
 pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
     command_buffer: &metal::CommandBufferRef,
     work: &mut dyn FnMut() -> bool,
-) -> Result<(bool, std::time::Duration)> {
+) -> Result<(bool, MeasuredWait)> {
     use std::sync::atomic::Ordering::Relaxed;
     let components = commit_components_enabled();
     let started = std::time::Instant::now();
@@ -367,7 +388,14 @@ pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
     }
     duty_pause(command_buffer);
     ensure_completed(command_buffer.status())?;
-    Ok((keep_going, elapsed))
+    Ok((
+        keep_going,
+        MeasuredWait {
+            started: MEASURE.then_some(wait_started),
+            elapsed,
+            gpu: None,
+        },
+    ))
 }
 
 #[cfg(test)]

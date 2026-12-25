@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 #[cfg(gpu_metal)]
-use crate::{metal_backend, Result};
+use crate::{chrome_trace::flash::Stage, Result};
 
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
@@ -27,13 +27,11 @@ pub(super) trait PrefillProfile: Sized {
     #[inline]
     fn submit(
         &mut self,
+        trace: Stage,
         command: &metal::CommandBufferRef,
         stage: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<()> {
-        match stage {
-            Some(work) => metal_backend::commit_and_wait_with(command, work).map(|_| ()),
-            None => metal_backend::commit_and_wait(command),
-        }
+        trace.submit(command, stage)
     }
 }
 
@@ -145,14 +143,12 @@ impl PrefillProfile for PrefillTimings {
     #[cfg(gpu_metal)]
     fn submit(
         &mut self,
+        trace: Stage,
         command: &metal::CommandBufferRef,
         stage: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<()> {
-        let wait = match stage {
-            Some(work) => metal_backend::commit_and_wait_with_measured::<true>(command, work)?.1,
-            None => metal_backend::commit_and_wait_measured::<true>(command)?,
-        };
-        self.add_submission(wait, metal_backend::command_buffer_gpu_ns(command));
+        let (wait, gpu_ns) = trace.measured(command, stage)?;
+        self.add_submission(wait, gpu_ns);
         Ok(())
     }
 }
