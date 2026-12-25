@@ -8,13 +8,14 @@ use super::{
     flash_sdpa_enabled, onepass_eligible, qsa_rows_enabled, split_k_supported, IndexerDims,
     QsaDecodeDims,
 };
+use crate::memory_guard::{MemoryGuard, MemoryGuardError};
 use crate::metal_backend::{checked_buffer, MetalExecutor};
 use crate::{InferError, Result};
 
 const KV_WIDTH: usize = 2 * 256;
 
-/// One pair of buffers per full trunk layer, sized to this request's last
-/// visible row. The session can reserve much more space for future decode.
+/// One pair of buffers per full trunk layer, ending at the last batched row.
+/// The session can reserve much more space for future decode.
 #[derive(Clone, Copy, Default)]
 pub(in crate::decode_resident::flash_next) struct MirrorPlan {
     pub(in crate::decode_resident::flash_next) tokens: usize,
@@ -22,20 +23,26 @@ pub(in crate::decode_resident::flash_next) struct MirrorPlan {
 }
 
 impl MirrorPlan {
-    /// Flash-Next pins every trunk layer's canonical K/V to dense f32.
-    /// Respect the row and split-K switches before charging any memory.
-    pub(in crate::decode_resident::flash_next) fn eligible(
+    /// Return the visible length at the last batched sparse dispatch.
+    pub(in crate::decode_resident::flash_next) fn eligible_end(
         dims: QsaDecodeDims,
         idx: IndexerDims,
         rows: usize,
-        end: usize,
-    ) -> bool {
-        crate::runtime_flags::qwen4_qsa_bf16_kv_enabled()
-            && end > dims.dense_max
+        base: usize,
+        tokens: usize,
+    ) -> Option<usize> {
+        if !crate::runtime_flags::qwen4_qsa_bf16_kv_enabled() || rows < 2 || tokens < 2 {
+            return None;
+        }
+        // NOTE: Replay consumes a singleton tail from the canonical f32 cache.
+        let batched = tokens - usize::from(tokens % rows == 1);
+        let end = base.saturating_add(batched);
+        (end > dims.dense_max
             && qsa_rows_enabled()
             && flash_sdpa_enabled()
             && split_k_supported(dims.heads, dims.kv_heads, idx)
-            && onepass_eligible((dims.heads, dims.kv_heads, dims.head_dim), idx, rows, false)
+            && onepass_eligible((dims.heads, dims.kv_heads, dims.head_dim), idx, rows, false))
+        .then_some(end)
     }
 
     fn buffer_bytes(self) -> u64 {
@@ -45,6 +52,22 @@ impl MirrorPlan {
 
     pub(in crate::decode_resident::flash_next) fn bytes(self) -> u64 {
         self.buffer_bytes().saturating_mul(2 * self.layers as u64)
+    }
+
+    /// Drop the optional mirror before evicting checkpoints or changing the
+    /// chunk shape. Only the required workspace can force a retry.
+    pub(in crate::decode_resident::flash_next) fn admit(
+        self,
+        guard: &MemoryGuard,
+        required: u64,
+    ) -> std::result::Result<Self, MemoryGuardError> {
+        let extra = self.bytes();
+        let total = required.saturating_add(extra);
+        if extra > 0 && guard.check_allocation(total).is_ok() {
+            return Ok(self);
+        }
+        guard.check_allocation(required)?;
+        Ok(Self::default())
     }
 
     pub(in crate::decode_resident::flash_next) fn allocate(
@@ -80,7 +103,7 @@ pub(in crate::decode_resident::flash_next) struct KvMirror {
 
 impl KvMirror {
     /// Backfill a dense or restored prefix on first use, then convert only
-    /// newly appended rows. Both conversions include a dispatch barrier.
+    /// newly appended rows. Both conversions follow the encoder's barrier policy.
     pub(super) fn extend(
         &self,
         executor: &MetalExecutor,

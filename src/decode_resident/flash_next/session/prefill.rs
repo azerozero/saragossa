@@ -254,10 +254,11 @@ impl FlashNextSession {
         } else {
             self.position
         };
-        let end = base.saturating_add(tokens).min(self.capacity);
-        if !MirrorPlan::eligible(self.qsa_dims, self.indexer_dims, rows.min(tokens), end) {
+        let Some(end) =
+            MirrorPlan::eligible_end(self.qsa_dims, self.indexer_dims, rows, base, tokens)
+        else {
             return Ok(MirrorPlan::default());
-        }
+        };
         let device = self.executor.device();
         if !self
             .kernels
@@ -273,7 +274,7 @@ impl FlashNextSession {
             .filter(|layer| matches!(layer.mixer, MixerWeights::Full(_)))
             .count();
         Ok(MirrorPlan {
-            tokens: end,
+            tokens: end.min(self.capacity),
             layers,
         })
     }
@@ -395,34 +396,37 @@ impl FlashNextSession {
         Ok(base.saturating_add(self.executor.missing_scratch_bytes(&scratch)?))
     }
 
-    /// First chunk tried by halving down to 16 whose [`Self::row_prefill_bytes`]
-    /// plus the consumer's staging fits under the process memory guard. The
+    /// First chunk size and optional QSA mirror admitted by the process guard.
+    /// Halve down to 16 only if the rows and consumer staging alone fail. The
     /// row buffers already budget both GPU residuals, retained through MTP
     /// seeding; only embeddings and buffer handles need additional storage.
     ///
     /// # Errors
     ///
     /// Returns [`InferError::MemoryGuard`] if 16 rows (or a shorter initial chunk) do not fit,
-    /// or a Metal error if the FAST scratch cache is poisoned.
+    /// or a Metal error if FAST scratch or pipeline preparation fails.
     fn guarded_prefill_rows(
         &mut self,
         mut rows: usize,
         tokens: usize,
         extra_bytes: impl Fn(usize) -> u64,
-    ) -> Result<usize> {
+    ) -> Result<(usize, MirrorPlan)> {
         let guard = crate::memory_guard::process_memory_guard();
         if rows > 1 {
             self.prefill_buffers.take_if(|b| !b.fits(rows));
         }
         loop {
+            // NOTE: Halving the chunk can turn a replay tail into a batched
+            // sparse row or vice versa. Keep the plan for the accepted shape.
+            let mirrors = self.qsa_mirror_plan(rows, tokens)?;
             // NOTE: Each eviction repeats the scratch estimate for the same
             // row count. Cache it per size if guard retries show up in profiles.
             let bytes = self
                 .row_prefill_bytes(rows, tokens)?
                 .saturating_add(extra_bytes(rows));
             // Release optional checkpoints before changing the cold shape.
-            match guard.check_allocation(bytes) {
-                Ok(()) => return Ok(rows),
+            match mirrors.admit(guard, bytes) {
+                Ok(plan) => return Ok((rows, plan)),
                 Err(error) => {
                     rows = crate::qwen4_generation::prefill_retry_rows(
                         rows,
@@ -737,11 +741,8 @@ impl FlashNextSession {
         }
         // A smaller chunk under memory pressure changes the bits only where the
         // exact NA applies (chunks of 32 rows or more), within K2.
-        let mirrors = self.qsa_mirror_plan(rows, tokens.len())?;
-        let rows =
-            self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len(), |rows| {
-                extra_bytes(rows).saturating_add(mirrors.bytes())
-            })?;
+        let (rows, mirrors) =
+            self.guarded_prefill_rows(rows.min(tokens.len().max(1)), tokens.len(), extra_bytes)?;
         profile.rows(rows);
         #[cfg(test)]
         {
@@ -760,8 +761,10 @@ impl FlashNextSession {
             }
             return Ok(());
         }
+        // NOTE: A failed mirror allocation must leave reusable row buffers in place.
+        let mirrors = mirrors.allocate(self.executor.device())?;
         let mut buffers = self.prefill_row_buffers(rows)?;
-        buffers.qsa_mirrors = mirrors.allocate(self.executor.device())?;
+        buffers.qsa_mirrors = mirrors;
         let mut chunks = tokens[reused..].chunks(rows).enumerate().peekable();
         // Host inputs of chunk i + 1 are staged while the GPU runs chunk i
         // (slot i % 2); a single-token chunk (only the last) is a replay.
@@ -1337,6 +1340,10 @@ impl FlashNextSession {
                     let rows_enabled = qsa_rows_enabled();
                     let batched = rows_enabled && layer.supported(base, rows);
                     if batched {
+                        debug_assert!(
+                            buffers.qsa_mirrors.is_empty()
+                                || full_index < buffers.qsa_mirrors.len()
+                        );
                         #[cfg(feature = "devtools")]
                         let encoder = encoders.at_stage(Brick::Qsa, "split/norm/rope")?;
                         #[cfg(feature = "devtools")]

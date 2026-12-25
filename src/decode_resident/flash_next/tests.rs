@@ -26,6 +26,8 @@ mod suffix;
 #[cfg(feature = "devtools")]
 mod verify_f;
 
+use std::process::Command;
+
 use metal::{Buffer, MTLResourceOptions};
 
 use super::attention::{dense_max_visible, encode_qsa, QsaDecodeDims, QsaLayerWeights, QsaScratch};
@@ -42,6 +44,39 @@ use crate::qwen4_exp::math::relative_error;
 use crate::qwen4_exp::residual::{combine, GatedResidual};
 use crate::test_support::metal_executor as executor;
 use crate::{AffineQuantizedTensor, InferError, LinearWeight, Result, Tensor};
+
+/// Start a fresh test process so cached flags cannot leak between cases.
+pub(super) fn flag_child(module: &str, test: &str) -> Command {
+    let (_, module) = module
+        .split_once("::")
+        .expect("invariant: nested test module");
+    let exe = std::env::current_exe().expect("invariant: current test executable");
+    let mut command = Command::new(exe);
+    let path = format!("{module}::{test}");
+    command.args(["--exact", &path, "--test-threads=1"]);
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_str()
+            .is_some_and(|n| n.starts_with("SARAGOSSA_") || n.starts_with("RETI_"))
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+pub(super) fn check_child(command: &mut Command, key: &str, mode: &str) {
+    let output = command
+        .env(key, mode)
+        .output()
+        .expect("invariant: child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{mode}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 /// Length of a brick oracle: `default`, or `SARAGOSSA_FLASH_NEXT_STEPS`
 /// for the long bisection (up to 2051 positions).

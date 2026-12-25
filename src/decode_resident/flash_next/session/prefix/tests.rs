@@ -156,6 +156,9 @@ fn qwen4_qsa_bf16_kv_prefill_identity() -> Result<()> {
         capture_dispatch_paths(|| prompt(&mut session, &tokens, false, 0))
     })?;
     const READER: &str = "qsa_onepass_bf16_kv ";
+    let fast = session.kernels.fast_prefill()?;
+    assert!(fast.qsa_onepass.is_some());
+    assert!(fast.qsa_onepass_bf16_kv.is_none());
     assert!(!control.iter().any(|p| p.starts_with(READER)));
     let state = session.state_digest()?;
     let next = continuation(&mut session, last, false)?;

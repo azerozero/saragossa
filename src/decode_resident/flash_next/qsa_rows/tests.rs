@@ -502,9 +502,8 @@ fn qwen4_qsa_onepass_32k_microbench() -> Result<()> {
         } else {
             None
         };
-        let _barriers = mirror
-            .as_ref()
-            .map(|_| crate::metal_backend::install_dispatch_barrier_scope());
+        // NOTE: Ordinary prefill relies on the serial encoder for ordering.
+        // Explicit conversion barriers belong only in the correctness oracle.
         let mut ns = [0_u64; 2];
         for round in 0..=3 {
             for candidate in [false, true, true, false] {
@@ -592,31 +591,88 @@ fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
 
 #[test]
 fn qsa_bf16_kv_requires_batched_sparse_onepass() {
-    let eligible = |rows, end| MirrorPlan::eligible(DIMS, INDEX, rows, end);
-    with_qwen4_prefill_fast(true, || {
-        with_qwen4_qsa_onepass(true, || {
-            with_qwen4_qsa_bf16_kv(false, || assert!(!eligible(2048, LONG)));
-            with_qwen4_qsa_bf16_kv(true, || {
-                for end in 2047..=2051 {
-                    assert!(!eligible(2048, end));
-                }
-                assert!(eligible(2048, 2052));
-                assert!(eligible(2, LONG));
-                assert!(!eligible(1, LONG));
-                assert!(!MirrorPlan::eligible(
-                    QsaDecodeDims {
-                        kv_heads: 4,
-                        ..DIMS
-                    },
-                    INDEX,
-                    2,
-                    LONG
-                ));
-                with_qwen4_qsa_onepass(false, || assert!(!eligible(2, LONG)));
-                with_qwen4_prefill_fast(false, || assert!(!eligible(2, LONG)));
-            });
-        })
-    });
+    use super::super::tests::{check_child, flag_child};
+
+    const CHILD: &str = "SARAGOSSA_TEST_QSA_MIRROR_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let end = |rows, base, tokens| MirrorPlan::eligible_end(DIMS, INDEX, rows, base, tokens);
+        if mode != "enabled" {
+            assert_eq!(end(2048, 0, LONG), None, "{mode}");
+            return;
+        }
+        for tokens in 2047..=2051 {
+            assert_eq!(end(2048, 0, tokens), None);
+        }
+        assert_eq!(end(2048, 0, 2052), Some(2052));
+        assert_eq!(end(2, 0, LONG), Some(LONG));
+        assert_eq!(end(1, 0, LONG), None);
+        assert_eq!(end(2048, LONG, 1), None);
+        let unsupported = QsaDecodeDims {
+            kv_heads: 4,
+            ..DIMS
+        };
+        assert_eq!(
+            MirrorPlan::eligible_end(unsupported, INDEX, 2, 0, LONG),
+            None
+        );
+
+        // NOTE: At seven rows, 293 dense chunks precede a single replay.
+        // Two successive guard halvings can change eligibility in both directions.
+        assert_eq!(end(7, 0, 2052), None);
+        assert_eq!(end(7, 0, 2053), Some(2053));
+        assert_eq!(end(586, 0, 2052), Some(2052));
+        assert_eq!(end(293, 0, 2052), None);
+        assert_eq!(end(146, 0, 2052), Some(2052));
+        assert_eq!(end(2048, 0, 4097), Some(4096));
+        assert_eq!(end(3, 2048, 4), None);
+        assert_eq!(end(4, 2048, 5), Some(2052));
+        return;
+    }
+    for (mode, value) in [
+        ("enabled", "1"),
+        ("SARAGOSSA_QWEN4_QSA_BF16_KV", "0"),
+        ("SARAGOSSA_QWEN4_PREFILL_FAST", "0"),
+        ("SARAGOSSA_QWEN4_QSA_ONEPASS", "0"),
+        ("SARAGOSSA_QWEN4_QSA_ROWS", "0"),
+        ("SARAGOSSA_RUST_FLASH_SDPA", "0"),
+        ("SARAGOSSA_RUST_SDPA_2PASS", "0"),
+        ("SARAGOSSA_RUST_SDPA_2PASS_MIN_LEN", "2049"),
+    ] {
+        let mut command = flag_child(
+            module_path!(),
+            "qsa_bf16_kv_requires_batched_sparse_onepass",
+        );
+        command.env("SARAGOSSA_QWEN4_QSA_BF16_KV", "1");
+        if mode != "enabled" {
+            command.env(mode, value);
+        }
+        check_child(&mut command, CHILD, mode);
+    }
+}
+
+#[test]
+fn qsa_bf16_kv_admission_preserves_required_workspace(
+) -> std::result::Result<(), crate::MemoryGuardError> {
+    let plan = MirrorPlan {
+        tokens: 4096,
+        layers: 10,
+    };
+    let cap = plan.bytes() + 1024;
+    let guard = crate::MemoryGuard::from_limits(
+        true,
+        crate::MemoryLimits {
+            static_cap: Some(cap),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        std::sync::Arc::new(|| Some(0)),
+    );
+    assert_eq!(plan.admit(&guard, 1024)?.bytes(), plan.bytes());
+    assert_eq!(plan.admit(&guard, 1025)?.bytes(), 0);
+    assert_eq!(plan.admit(&guard, cap)?.bytes(), 0);
+    assert!(matches!(plan.admit(&guard, cap + 1), Err(e) if e.requested == cap + 1));
+    Ok(())
 }
 
 #[test]

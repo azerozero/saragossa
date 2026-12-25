@@ -288,9 +288,9 @@ fn trunk_outputs(
     let retained = (tokens.len() * width * 4) as u64;
     let rows = rows.clamp(1, tokens.len());
     if rows > 1 {
+        let (guarded, _) = session.guarded_prefill_rows(rows, tokens.len(), |_| retained)?;
         assert_eq!(
-            session.guarded_prefill_rows(rows, tokens.len(), |_| retained)?,
-            rows,
+            guarded, rows,
             "memory guard changed the oracle's chunk shape"
         );
     } else {
