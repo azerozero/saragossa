@@ -61,14 +61,80 @@ fn check_gemm(paths: &[String], mode: Option<DnU8Gemm>, expected: usize) -> usiz
     count
 }
 
+pub(super) fn check_ba_nax(
+    paths: &[String],
+    requested: bool,
+    layers: usize,
+    prefix: &[usize],
+    rows: usize,
+) -> usize {
+    let count = paths
+        .iter()
+        .filter(|path| path.starts_with("gemm_nax_bf16_nt M=") && path.ends_with(" N=64 K=2048"))
+        .count();
+    let eligible = prefix
+        .chunks(rows)
+        .filter(|chunk| chunk.len() >= 32)
+        .count();
+    assert_eq!(
+        count,
+        if requested { layers * eligible } else { 0 },
+        "DeltaNet B+A NAX"
+    );
+    assert!(!requested || count > 0, "no eligible B+A dispatch");
+    count
+}
+
+#[test]
+fn ba_dispatch_count_excludes_other_shapes_and_short_tails() {
+    let mut paths = vec![
+        "gemm_nax_bf16_nt M=64 N=64 K=4096".into(),
+        "gemm_nax_bf16_nt M=64 N=640 K=2048".into(),
+        "other M=64 N=64 K=2048".into(),
+    ];
+    assert_eq!(check_ba_nax(&paths, false, 2, &[0; 159], 64), 0);
+    paths.extend(std::iter::repeat_n(
+        "gemm_nax_bf16_nt M=64 N=64 K=2048".into(),
+        4,
+    ));
+    assert_eq!(check_ba_nax(&paths, true, 2, &[0; 159], 64), 4);
+    paths.extend(std::iter::repeat_n(
+        "gemm_nax_bf16_nt M=32 N=64 K=2048".into(),
+        2,
+    ));
+    assert_eq!(check_ba_nax(&paths, true, 2, &[0; 160], 64), 6);
+}
+
+#[test]
+#[should_panic(expected = "DeltaNet B+A NAX")]
+fn ba_dispatch_count_rejects_resident_fallback() {
+    let paths = ["dense_qmv_fast_f32 M=32 N=64 K=2048".into()];
+    check_ba_nax(&paths, true, 1, &[0; 32], 32);
+}
+
 #[test]
 #[ignore = "real weights and diagnostic IDs, cold-prefix TTFT or per-block profile"]
 fn qwen4_dn_abba() -> DiagResult {
+    assert!(
+        runtime_flags::qwen4_dn_u8_gemm().is_none(),
+        "use qwen4_dn_u8_abba for GEMM"
+    );
+    dn_abba(None)
+}
+
+#[test]
+#[ignore = "real weights and diagnostic IDs, DeltaNet u8 off versus one schedule"]
+fn qwen4_dn_u8_abba() -> DiagResult {
+    let mode = runtime_flags::qwen4_dn_u8_gemm().ok_or("set DN_U8_GEMM to 4x1 or 2x2")?;
+    dn_abba(Some(mode))
+}
+
+fn dn_abba(gemm: Option<DnU8Gemm>) -> DiagResult {
     let ids = diag_ids()?;
     let (&last, prefix) = ids.split_last().ok_or("empty prompt")?;
     let rows = rows()?.min(prefix.len());
     let candidate = runtime_flags::qwen4_dn_requested();
-    let gemm = runtime_flags::qwen4_dn_u8_gemm();
+    let ba_nax = runtime_flags::qwen4_dn_ba_nax_requested();
     assert!(runtime_flags::qwen4_prefill_fast() && (gemm.is_some() || candidate != [false; 2]));
     assert!(
         !runtime_flags::qwen4_prefill_profile() && !runtime_flags::trace_dispatch_path_enabled()
@@ -86,7 +152,13 @@ fn qwen4_dn_abba() -> DiagResult {
     // Warm both routes and count their actual dispatches before the timed ABBA.
     run(
         &ids,
-        if profiled { "dn-profile" } else { "ar-dn" },
+        if profiled {
+            "dn-profile"
+        } else if gemm.is_some() {
+            "ar-dn-u8"
+        } else {
+            "ar-dn"
+        },
         1,
         false,
         |slot| {
@@ -109,6 +181,8 @@ fn qwen4_dn_abba() -> DiagResult {
                     })?;
                     let launches = check_gemm(&paths, mode, projections);
                     counts.insert("dn_u8_gemm".into(), launches.into());
+                    let ba = check_ba_nax(&paths, ba_nax, layers, prefix, rows);
+                    counts.insert("dn_ba_nax".into(), ba.into());
                     for (name, enabled, minimum) in [
                         ("dn_pipelined ", flags[0], 2),
                         ("dn_prework ", flags[1], 3),
@@ -171,7 +245,7 @@ fn qwen4_dn_abba() -> DiagResult {
                 rows,
                 reused: session.reused_prefix_tokens,
                 dispatch: serde_json::json!({
-                    "scan": flags[0], "prework": flags[1],
+                    "scan": flags[0], "prework": flags[1], "ba_nax": ba_nax,
                     "gemm": mode.map(|v| format!("{v:?}")), "warm_counts": counts,
                 }),
             })
@@ -187,6 +261,13 @@ fn prefill_bits(
 ) -> Result<(StateDigest, Vec<u32>)> {
     session.reset()?;
     let paths = metal_backend::capture_dispatch_paths(|| session.prefill_with_rows(prefix, rows))?;
+    check_ba_nax(
+        &paths,
+        runtime_flags::qwen4_dn_ba_nax(),
+        session.deltanet_and_moe().linear.len(),
+        prefix,
+        rows,
+    );
     if runtime_flags::qwen4_prefill_fast() {
         check_gemm(
             &paths,
@@ -205,6 +286,59 @@ fn prefill_bits(
         .expect("invariant: requested logits");
     assert!(logits.iter().all(|v| v.is_finite()));
     Ok((state, logits.into_iter().map(f32::to_bits).collect()))
+}
+
+#[test]
+#[ignore = "real full-depth Qwen4 weights and diagnostic IDs, DFlash projection controls"]
+fn qwen4_dn_tapped_prefill_identity() -> DiagResult {
+    use super::super::dflash::TARGET_TAPS;
+    use sha2::{Digest, Sha256};
+
+    let ids = diag_ids()?;
+    let (_, prefix) = ids.split_last().ok_or("empty prompt")?;
+    let rows = rows()?.min(prefix.len());
+    assert!(rows >= 32 && runtime_flags::qwen4_prefill_fast());
+    let mode = runtime_flags::qwen4_dn_u8_gemm().ok_or("set DN_U8_GEMM to 4x1 or 2x2")?;
+    assert!(runtime_flags::qwen4_dn_ba_nax(), "set DN_BA_NAX=1");
+    let mut session = dn_session(ids.len())?;
+    let layers = session.deltanet_and_moe().linear.len();
+    // NOTE: Establish both positive controls on the identical untapped partition.
+    let paths = metal_backend::capture_dispatch_paths(|| session.prefill_with_rows(prefix, rows))?;
+    assert_eq!(session.guarded_chunk_rows, rows);
+    check_gemm(
+        &paths,
+        Some(mode),
+        expected_projections(&session, prefix, rows),
+    );
+    let ba = check_ba_nax(&paths, true, layers, prefix, rows);
+    session.reset()?;
+    session.enable_dflash_taps(&TARGET_TAPS)?;
+    session.set_dflash_readback(false)?;
+    let width = session.dflash_tap_width()?;
+    let mut tapped = || -> Result<_> {
+        session.reset()?;
+        let mut observed = 0;
+        let mut digest = Sha256::new();
+        let paths = metal_backend::capture_dispatch_paths(|| {
+            session.prefill_dflash_with(prefix, false, &mut |_, n, buffer| {
+                let taps = metal_backend::read_f32_buffer(buffer, n * width)?;
+                digest.update(bytemuck::cast_slice::<f32, u8>(&taps));
+                observed += n;
+                Ok(())
+            })
+        })?;
+        assert_eq!(observed, prefix.len());
+        assert_eq!(session.guarded_chunk_rows, rows);
+        assert_eq!(session.reused_prefix_tokens, 0);
+        check_gemm(&paths, None, 0);
+        check_ba_nax(&paths, false, layers, prefix, rows);
+        Ok(digest.finalize())
+    };
+    let reference =
+        runtime_flags::with_dn_ba_nax(false, || runtime_flags::with_dn_u8_gemm(None, &mut tapped))?;
+    assert_eq!(reference, tapped()?, "DFlash taps changed");
+    println!("{mode:?} untapped B+A={ba}, zero candidate dispatches with identical taps");
+    Ok(())
 }
 
 #[test]
@@ -269,7 +403,9 @@ fn qwen4_dn_exact_control() -> DiagResult {
                 prefill_bits(&mut session, prefix, last, rows)
             })
         };
-        let (expected, logits) = run(true)?;
+        let (expected, logits) = runtime_flags::with_dn_ba_nax(false, || {
+            runtime_flags::with_dn_u8_gemm(None, || run(true))
+        })?;
         let (actual, got) = run(false)?;
         assert!(expected == actual, "exact trunk state changed");
         assert!(logits == got, "exact logits changed");
