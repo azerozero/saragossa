@@ -138,7 +138,10 @@ if [[ $mode != real ]]; then
   for math in 0 1; do
     export SARAGOSSA_RUST_METAL_FAST_MATH=$math
     select_ops unset
-    (cd "$baseline" && run_tests "before-$math" "$witness")
+    # NOTE: Cargo hashes workspace members without their path, so a shared
+    # target directory lets the baseline binary stand in for the candidate.
+    (cd "$baseline" && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}-baseline" \
+      run_tests "before-$math" "$witness")
     # A cached candidate binary must never stand in for the old witness.
     if grep -Fq 'olala-replay-ok ' "$logs/before-$math.log"; then
       echo "candidate replay marker in pre-migration log" >&2
