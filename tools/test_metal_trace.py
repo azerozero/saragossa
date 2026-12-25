@@ -166,8 +166,9 @@ if sys.argv[1] == "detach":
         self.assertEqual(self.journal(), [])
 
 
-
 class StopTests(unittest.TestCase):
+    # Linux keeps zombies signalable, so only macOS reaches the EPERM path.
+    @unittest.skipUnless(sys.platform == "darwin", "macOS EPERM semantics")
     def test_unreaped_group_counts_as_stopped(self):
         # macOS answers EPERM to killpg on a group holding only zombies.
         sys.path.insert(0, str(Path(__file__).resolve().parent))

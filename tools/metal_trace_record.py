@@ -44,8 +44,8 @@ def stop(ticket):
             time.sleep(0.05)
             os.killpg(pgid, signal.SIGKILL if time.monotonic() >= deadline else 0)
     except (ProcessLookupError, PermissionError):
-        # NOTE: macOS answers EPERM when only unreaped zombies remain in the
-        # group, so neither error leaves a member that can still use the GPU.
+        # NOTE: macOS answers EPERM when no member can be signalled, for
+        # instance when only unreaped zombies remain in the group.
         return True
 
 
