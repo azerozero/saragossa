@@ -166,5 +166,23 @@ if sys.argv[1] == "detach":
         self.assertEqual(self.journal(), [])
 
 
+
+class StopTests(unittest.TestCase):
+    def test_unreaped_group_counts_as_stopped(self):
+        # macOS answers EPERM to killpg on a group holding only zombies.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import metal_trace_record
+
+        child = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        try:
+            time.sleep(0.3)  # Exit without being reaped.
+            with tempfile.TemporaryDirectory() as folder:
+                ticket = Path(folder, "ticket")
+                ticket.write_text(str(child.pid))
+                self.assertTrue(metal_trace_record.stop(ticket))
+        finally:
+            child.wait()
+
+
 if __name__ == "__main__":
     unittest.main()

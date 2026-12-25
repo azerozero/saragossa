@@ -228,7 +228,7 @@ def run(lock, args, *, after_child=None):
         print("gpulock: nested CPU job would wait for its parent", file=sys.stderr)
         return 2
     start, acquired, child, stopped = time.monotonic(), None, None, 0
-    code, owned, ticket = 1, None, None
+    code, owned, ticket, cleanup_error = 1, None, None, None
     handles = contextlib.ExitStack()
     staging = None
     low_memory = False
@@ -398,8 +398,12 @@ def run(lock, args, *, after_child=None):
             child.wait()
             # A launch service can place the target outside the child's group.
             # Keep its cleanup in the lock holder even after a second signal.
+            # A failing hook must not skip the survivor sweep or the release.
             if after_child is not None:
-                after_child()
+                try:
+                    after_child()
+                except Exception as exc:  # noqa: BLE001 - re-raised after release
+                    cleanup_error = exc
             escalation = iter(((SURVIVOR_TERM_GRACE, signal.SIGTERM),
                                (float("inf"), signal.SIGKILL)))
             deadline = time.monotonic() + SURVIVOR_GRACE
@@ -431,6 +435,8 @@ def run(lock, args, *, after_child=None):
         handles.close()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+        if cleanup_error is not None:
+            raise cleanup_error
 
 
 def main(*, after_child=None):

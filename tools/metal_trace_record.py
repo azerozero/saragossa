@@ -43,7 +43,9 @@ def stop(ticket):
         while True:
             time.sleep(0.05)
             os.killpg(pgid, signal.SIGKILL if time.monotonic() >= deadline else 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # NOTE: macOS answers EPERM when only unreaped zombies remain in the
+        # group, so neither error leaves a member that can still use the GPU.
         return True
 
 
@@ -55,7 +57,9 @@ def record(template, limit, output, *command):
     for key, value in os.environ.items():
         if key == "GPU_LOCK_HELD" or key.startswith("SARAGOSSA_"):
             options.extend(["--env", f"{key}={value}"])
-    ticket = os.environ.pop("_METAL_TRACE_TICKET")
+    ticket = os.environ.pop("_METAL_TRACE_TICKET", None)
+    if ticket is None:
+        sys.exit("Metal recording must be started by tools/metal_trace.sh")
     args = ["xcrun", "xctrace", "record", "--template", template, "--time-limit", limit,
             "--output", output, "--target-stdout", "-", *options, "--launch", "--",
             sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--target",
