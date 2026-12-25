@@ -31,6 +31,7 @@ use super::{
     bind, dispatch, exact_bf16, quant, set_value, upload, weights, KernelLever, OlalaFast, Pass,
     Projections, TiledPrecision,
 };
+use crate::metal_backend::ops::moe::{ExpertDispatch, ExpertPolicy, ExpertShape};
 #[cfg(test)]
 use crate::metal_backend::read_f32_buffer;
 use crate::metal_backend::{
@@ -291,26 +292,6 @@ struct Dims {
     shared_inter: usize,
 }
 
-/// One decision for both products. Only Direct folds the weighted sum into
-/// the output kernel, and only the grouped paths consume offsets and slots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExpertDispatch {
-    Direct,
-    Parts,
-    GroupedSeq,
-    GroupedSimd,
-    GroupedNax,
-}
-
-impl ExpertDispatch {
-    fn grouped(self) -> bool {
-        matches!(
-            self,
-            Self::GroupedSeq | Self::GroupedSimd | Self::GroupedNax
-        )
-    }
-}
-
 /// Geodesics and MoE of Olala on Metal.
 pub(super) struct OlalaMoeMetal {
     executor: Arc<MetalExecutor>,
@@ -405,6 +386,19 @@ impl Dims {
             inter: c.routed_inter,
             shared_inter: c.shared_inter,
         })
+    }
+
+    fn expert_shape(self, rows: usize) -> Result<ExpertShape> {
+        ExpertShape::new(rows, [self.experts, self.top_k, self.latent, self.inter])
+    }
+
+    fn expert_policy(self, rows: usize, bf16: bool, fast: OlalaFast) -> ExpertPolicy {
+        ExpertPolicy {
+            bf16,
+            nax: fast.grouped_experts.is_some(),
+            simd: RowPlan::new(fast, rows).simd_experts,
+            reorganize: fast.reorg,
+        }
     }
 
     fn moe(self, rows: usize) -> [u32; 4] {
@@ -883,7 +877,7 @@ impl OlalaMoeMetal {
         if self.step(2) {
             linear.encode(encoder, &s.mid, d.hidden, &w.down, &s.latent)?;
         }
-        self.encode_experts(s, encoder, &w.experts, rows);
+        self.encode_experts(s, encoder, &w.experts, rows)?;
         if self.step(5) {
             linear.encode(encoder, &s.routed_latent, d.latent, &w.up, &s.routed)?;
         }
@@ -952,9 +946,24 @@ impl OlalaMoeMetal {
         encoder: &ComputeCommandEncoderRef,
         w: &Experts,
         rows: usize,
-    ) {
+    ) -> Result<()> {
         let d = self.dims;
-        let path = d.expert_dispatch(rows, w.bf16, self.fast);
+        let path = if crate::runtime_flags::shared_ops().moe_plan {
+            let shape = d.expert_shape(rows)?;
+            let path = shape.select(d.expert_policy(rows, w.bf16, self.fast));
+            if path == ExpertDispatch::GroupedNax
+                && self
+                    .plan_words
+                    .is_none_or(|words| words < 1 + 3 * shape.max_tiles())
+            {
+                return Err(InferError::Shape(
+                    "expert tile plan exceeds capacity".into(),
+                ));
+            }
+            path
+        } else {
+            d.expert_dispatch(rows, w.bf16, self.fast)
+        };
         #[cfg(test)]
         let path = if self.force_grouped_prefill && rows > 1 {
             ExpertDispatch::GroupedSeq
@@ -975,7 +984,7 @@ impl OlalaMoeMetal {
             self.encode_product(s, encoder, w, rows, path, true);
         }
         if !self.step(4) {
-            return;
+            return Ok(());
         }
         if path == ExpertDispatch::Direct {
             // Only the direct output folds the weighted sum into the dot products.
@@ -992,7 +1001,7 @@ impl OlalaMoeMetal {
             if w.bf16 && rows == 256 {
                 self.direct_256.set(self.direct_256.get() + 1);
             }
-            return;
+            return Ok(());
         }
         self.encode_product(s, encoder, w, rows, path, false);
         #[cfg(test)]
@@ -1003,6 +1012,7 @@ impl OlalaMoeMetal {
         bind(encoder, &[&s.partial, &s.weights, &s.routed_latent]);
         set_value(encoder, 3, &d.moe(rows));
         dispatch(encoder, ((rows * d.latent).div_ceil(256), 1), 256);
+        Ok(())
     }
 
     /// The two products swap K and N. The first gathers `[rows, latent]`

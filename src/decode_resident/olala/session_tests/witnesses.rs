@@ -169,6 +169,7 @@ fn olala_ops_shadow_synthetic() -> Result<()> {
             arena_compile: false,
             expert_compile: true,
             linear: true,
+            moe_plan: true,
             scan: true,
             norm: true,
             kv_ring: true,
@@ -193,6 +194,11 @@ fn olala_ops_shadow_synthetic() -> Result<()> {
             let new = run(candidate)?;
             let label = format!("{arm} {mode:?} {candidate:?}");
             assert!(old.visited.is_empty(), "{label}");
+            assert_eq!(
+                candidate.moe_plan,
+                new.visited.contains("moe_plan"),
+                "{label}"
+            );
             assert_eq!(candidate.scan, new.visited.contains("scan"), "{label}");
             assert_eq!(candidate.norm, new.visited.contains("norm"), "{label}");
             assert_eq!(

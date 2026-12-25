@@ -158,7 +158,7 @@ fn olala_grouped_experts_synthetic() -> Result<()> {
             moe.fast = mode;
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-            moe.encode_experts(&scratch, guard.encoder(), &w, rows);
+            moe.encode_experts(&scratch, guard.encoder(), &w, rows)?;
             guard.end();
             commit_and_wait(cb)?;
             read_f32_buffer(&scratch.routed_latent, rows * d.latent)
@@ -390,4 +390,38 @@ fn expert_dispatch_by_shape() {
     assert_eq!(d.max_tiles(2), 12);
     assert_eq!(d.max_tiles(256), 336);
     assert_eq!(d.max_tiles(1024), 624);
+}
+
+#[test]
+fn shared_expert_plans_match_every_legacy_dispatch() -> Result<()> {
+    for (latent, inter) in [(16, 32), (384, 768), (384, 752), (513, 768), (512, 1025)] {
+        let dims = Dims {
+            experts: 256,
+            latent,
+            inter,
+            ..synthetic_expert_dims()
+        };
+        for rows in [
+            1, 2, 8, 31, 32, 33, 255, 256, 257, 341, 342, 1023, 1024, 1025,
+        ] {
+            let shape = dims.expert_shape(rows)?;
+            assert_eq!(shape.max_tiles(), dims.max_tiles(rows));
+            for fast in [
+                OlalaFast::EXACT,
+                OlalaFast::BASELINE,
+                OlalaFast::REDUCTIONS,
+                OlalaFast::XP,
+                OlalaFast::ALL,
+            ] {
+                for bf16 in [false, true] {
+                    assert_eq!(
+                        shape.select(dims.expert_policy(rows, bf16, fast)),
+                        dims.expert_dispatch(rows, bf16, fast),
+                        "rows={rows}, latent={latent}, inter={inter}, bf16={bf16}, {fast:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }

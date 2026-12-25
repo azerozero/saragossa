@@ -2,6 +2,7 @@
 //! encoders and submission boundaries.
 
 pub(crate) mod linear;
+pub(crate) mod moe;
 pub(crate) mod norm;
 pub(crate) mod scan;
 #[cfg(test)]
