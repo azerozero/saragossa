@@ -131,3 +131,60 @@ includes 32×32, 32×64, 64×64 and a probe-only 128×64 specialization.
 Dense f32 B/A bypass that selector. The probe compares the resident path
 with the 64×32 bf16 NAX path and reports the sampled error. Tile timings
 do not change production dispatch or establish end-to-end speedup.
+
+## Packed u8 projections
+
+`SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM` is off by default. Choose `4x1`
+(`1` also selects it) or `2x2` to change how four SIMD groups share a
+64 × 64 output tile. Each group computes 16 × 64 or 32 × 32 elements,
+respectively. Both variants prefetch the next 64-wide K group's packed
+weights and affine parameters into registers. Two alternating 9 KiB
+threadgroup banks allow one barrier per K group. The extra bank and
+registers can reduce occupancy. Neither schedule has a measured speedup yet.
+
+Only batched FAST prefill with 16 key heads and 32 value heads can select
+these kernels. They replace the aligned gs64 unrolled u8 tile for QKV and
+Z (joined or split) and the output projection, starting at 32 rows.
+Disabling the u8 loader or unrolled tile retains the original selector.
+Dense B/A, QSA, verification, captures, decode and exact prefill keep their
+usual kernels. The candidate library compiles on first eligible use. An
+explicitly requested kernel that fails to compile reports an error.
+
+The activation conversion, bf16 affine rounding, K16 accumulation order
+and f32 stores follow FAST. Check every output bit against FAST and
+compare with the f32 CPU oracle before timing. The synthetic test uses
+nonzero weight offsets, guarded outputs and partial tiles up to 2048 rows.
+Run under the GPU lock on a Metal 4 device with NAX.
+
+```sh
+cargo test --release --locked --lib --features metal,devtools -- \
+  --ignored --nocapture --test-threads=1 --exact \
+  metal_backend::tests::na_gemm_u8_fast::dn_u8_gemm_matches_fast_and_cpu
+```
+
+For the checkpoint probes above, supply the model and prompt ID paths.
+Set `SARAGOSSA_DEV_LAYER_LIMIT=4` for one complete block during development.
+Unset it for full-depth comparisons at 4096 and 32768 tokens. Keep the
+pipelined scan on, prework off and profiling off in both arms.
+
+```sh
+export SARAGOSSA_QWEN4_PREFILL_FAST=1 SARAGOSSA_QWEN4_PREFILL_ROWS=2048
+export SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1 SARAGOSSA_QWEN4_PREFILL_DN_PREWORK=0
+export SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=4x1
+cargo test --release --locked --lib --features metal,devtools -- \
+  --ignored --nocapture --test-threads=1 --exact \
+  decode_resident::flash_next::tests::dn_measure::qwen4_dn_u8_identity \
+  decode_resident::flash_next::tests::dn_measure::qwen4_dn_projection_tiles
+for layout in 4x1 2x2; do
+  SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=$layout \
+    cargo test --release --locked --lib --features metal,devtools qwen4_dn_abba \
+    -- --ignored --nocapture --test-threads=1
+done
+```
+
+The identity test compares trunk state and next-token logit bits with
+both layouts requested, first in exact mode and then in FAST. The tile
+sweep includes both schedules when the flag is set. In that case the
+ABBA probe varies only the GEMM, checks actual dispatch counts during
+warm-up and keeps the scan and prework fixed. Unset the flag to restore
+the scan and prework comparison.
