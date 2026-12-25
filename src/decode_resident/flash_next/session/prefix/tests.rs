@@ -133,6 +133,67 @@ fn qwen4_prefix_identity_ar_4k_24k_32k() -> Result<()> {
 }
 
 #[test]
+#[ignore = "real weights, SARAGOSSA_QWEN4EXP_DIR and Apple family 10"]
+fn qwen4_qsa_bf16_kv_prefill_identity() -> Result<()> {
+    use crate::metal_backend::capture_dispatch_paths;
+    use crate::qwen_loader::qwen4_exp::Qwen4ExpLayerKind;
+    use crate::runtime_flags::with_qwen4_qsa_bf16_kv;
+
+    // NOTE: A 2048-row dense chunk, a mixed chunk, then seven sparse rows.
+    // Restore after the mixed chunk to force a fresh mirror of a sparse prefix.
+    let tokens = ids(2 * N + 8);
+    let mut session = open(false, tokens.len() + 4)?;
+    let layers = session
+        .ckpt
+        .config
+        .layer_kinds
+        .iter()
+        .filter(|&&kind| kind == Qwen4ExpLayerKind::Full)
+        .count();
+    assert!(layers > 0);
+    let last = tokens[tokens.len() - 1];
+    let control = with_qwen4_qsa_bf16_kv(false, || {
+        capture_dispatch_paths(|| prompt(&mut session, &tokens, false, 0))
+    })?;
+    const READER: &str = "qsa_onepass_bf16_kv ";
+    assert!(!control.iter().any(|p| p.starts_with(READER)));
+    let state = session.state_digest()?;
+    let next = continuation(&mut session, last, false)?;
+    with_qwen4_qsa_bf16_kv(true, || {
+        for hit in [0, 2 * N] {
+            if hit != 0 {
+                let mut other = tokens.clone();
+                other[hit] += 1;
+                session.configure_prefix_cache([1; 32], 4, 1 << 30);
+                prompt(&mut session, &other, false, 0)?;
+            }
+            let paths = capture_dispatch_paths(|| prompt(&mut session, &tokens, false, hit))?;
+            let reads: Vec<_> = paths
+                .iter()
+                .filter_map(|p| p.strip_prefix(READER))
+                .collect();
+            let mut expected = Vec::new();
+            if hit == 0 {
+                expected.extend(std::iter::repeat_n("M=2045 N=4096 K=4096", layers));
+            }
+            let tail = if hit == 0 {
+                "M=7 N=4103 K=7"
+            } else {
+                "M=7 N=4103 K=4103"
+            };
+            expected.extend(std::iter::repeat_n(tail, layers));
+            assert_eq!(reads, expected, "hit={hit}");
+            assert!(session.state_digest()? == state, "trunk state, hit={hit}");
+            assert!(
+                continuation(&mut session, last, false)? == next,
+                "AR logits, hit={hit}"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
 #[ignore = "Metal and SARAGOSSA_QWEN4EXP_DIR with MTP"]
 fn qwen4_prefix_identity_mtp_4k_24k_32k() -> Result<()> {
     assert!(

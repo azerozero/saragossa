@@ -405,7 +405,7 @@ fn selection_rejects_orphan_exemptions() {
 fn every_synthetic_ignored_test_is_listed_or_exempt() {
     let listed = workflow_names(GPU_WORKFLOW);
     assert!(
-        listed.len() >= 144 + HEAVY.len(),
+        listed.len() >= 145 + HEAVY.len(),
         "lost an ignored GPU test"
     );
     let mut files = Vec::new();

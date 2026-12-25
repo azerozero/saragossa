@@ -52,6 +52,7 @@ fn qwen4_default_kernels_and_controls() {
         assert!(resolved.install());
         let fast = !matches!(mode.as_str(), "E" | "exact");
         assert_eq!(flags::qwen4_prefill_fast(), fast);
+        assert_eq!(flags::qwen4_qsa_bf16_kv_enabled(), mode == "mirror");
         assert_eq!(prefill_rows(), if fast { 2048 } else { 1024 });
         assert_eq!(prefill_coop_enabled(fast), fast);
         assert_eq!(flags::qwen4_moe_seg_variant(), flags::MoeSegVariant::Bm32);
@@ -86,9 +87,12 @@ fn qwen4_default_kernels_and_controls() {
         }
         return;
     }
-    let arms = ["default", "F", "A", "E", "exact"];
+    let arms = ["default", "F", "A", "E", "exact", "mirror"];
     for mode in arms.into_iter().chain(SWITCHES) {
         let mut command = flag_child("qwen4_default_kernels_and_controls");
+        if matches!(mode, "mirror" | "exact" | "SARAGOSSA_QWEN4_QSA_ONEPASS") {
+            command.env("SARAGOSSA_QWEN4_QSA_BF16_KV", "1");
+        }
         if matches!(mode, "F" | "A" | "E") {
             for name in SWITCHES {
                 command.env(name, if mode == "F" { "1" } else { "0" });

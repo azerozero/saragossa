@@ -589,3 +589,117 @@ fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
         })
     })
 }
+
+#[test]
+fn qsa_bf16_kv_requires_batched_sparse_onepass() {
+    let eligible = |rows, end| MirrorPlan::eligible(DIMS, INDEX, rows, end);
+    with_qwen4_prefill_fast(true, || {
+        with_qwen4_qsa_onepass(true, || {
+            with_qwen4_qsa_bf16_kv(false, || assert!(!eligible(2048, LONG)));
+            with_qwen4_qsa_bf16_kv(true, || {
+                for end in 2047..=2051 {
+                    assert!(!eligible(2048, end));
+                }
+                assert!(eligible(2048, 2052));
+                assert!(eligible(2, LONG));
+                assert!(!eligible(1, LONG));
+                assert!(!MirrorPlan::eligible(
+                    QsaDecodeDims {
+                        kv_heads: 4,
+                        ..DIMS
+                    },
+                    INDEX,
+                    2,
+                    LONG
+                ));
+                with_qwen4_qsa_onepass(false, || assert!(!eligible(2, LONG)));
+                with_qwen4_prefill_fast(false, || assert!(!eligible(2, LONG)));
+            });
+        })
+    });
+}
+
+#[test]
+fn qsa_bf16_kv_budget_counts_both_planes_and_only_full_layers() {
+    assert_eq!(MirrorPlan::default().bytes(), 0);
+    for (tokens, layers, bytes) in [
+        (2052, 1, 2052 * 2048),
+        (4096, 10, 80 << 20),
+        (LONG, 10, 640 << 20),
+        (262_144, 10, 5_u64 << 30),
+    ] {
+        assert_eq!(MirrorPlan { tokens, layers }.bytes(), bytes);
+    }
+}
+
+#[test]
+#[ignore = "synthetic Metal bf16 KV mirror against the CPU rounding oracle"]
+fn qwen4_qsa_bf16_kv_append_bitwise() -> Result<()> {
+    use crate::metal_backend::{
+        checked_buffer, install_dispatch_barrier_scope, read_u16_buffer, write_u16_buffer_at,
+        EncoderEndGuard,
+    };
+    let _barriers = install_dispatch_barrier_scope();
+    let executor = MetalExecutor::new()?;
+    let device = executor.device();
+    let queue = device.new_command_queue();
+    let len = 9 * KV;
+    let alloc = |width| {
+        checked_buffer(
+            device,
+            len as u64 * width,
+            MTLResourceOptions::StorageModeShared,
+        )
+    };
+    let (keys, values) = (alloc(4)?, alloc(4)?);
+    let mirror = KvMirror {
+        keys: alloc(2)?,
+        values: alloc(2)?,
+        filled: Default::default(),
+    };
+    let mut rng = DeterministicF32::new(0x35b0_bf16);
+    let mut k = rng.fill(len, -2.0, 2.0);
+    // NOTE: Include signed zeros and both tie directions for round-to-nearest-even.
+    k[..4].copy_from_slice(&[
+        0.0,
+        -0.0,
+        f32::from_bits(0x3f80_8000),
+        f32::from_bits(0x3f81_8000),
+    ]);
+    let v = rng.fill(len, -1.0, 1.0);
+    write_f32_buffer(&keys, &k)?;
+    write_f32_buffer(&values, &v)?;
+    const GUARD: u16 = 0x7fc1;
+    for dst in [&mirror.keys, &mirror.values] {
+        write_u16_buffer_at(dst, 0, &vec![GUARD; len])?;
+    }
+    let extend = |end| -> Result<()> {
+        let command = queue.new_command_buffer();
+        let encoder = EncoderEndGuard::new(command.new_compute_command_encoder());
+        mirror.extend(&executor, encoder.encoder(), &keys, &values, end)?;
+        encoder.end();
+        commit_and_wait(command)
+    };
+    for end in [5, 8] {
+        extend(end)?;
+        for (src, dst) in [(&k, &mirror.keys), (&v, &mirror.values)] {
+            let got = read_u16_buffer(dst, len)?;
+            for (i, &bits) in got.iter().enumerate() {
+                let expected = if i < end * KV {
+                    (bf16_round_f32(src[i]).to_bits() >> 16) as u16
+                } else {
+                    GUARD
+                };
+                assert_eq!(bits, expected, "row end={end} element={i}");
+            }
+        }
+        // NOTE: Poison the source prefix to detect accidental re-conversion.
+        for src in [&keys, &values] {
+            write_f32_buffer(src, &vec![f32::NAN; end * KV])?;
+        }
+    }
+    assert!(extend(7).is_err());
+    assert!(extend(10).is_err());
+    assert_eq!(mirror.filled.get(), 8);
+    Ok(())
+}
