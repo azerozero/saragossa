@@ -13,6 +13,8 @@ mod layer_limit;
 mod moe_fast;
 #[cfg(feature = "devtools")]
 mod moe_seg_ttft;
+#[cfg(feature = "devtools")]
+mod ops;
 mod ple_hc_rows;
 #[cfg(feature = "devtools")]
 pub(super) mod prefill_ttft;
@@ -4437,7 +4439,7 @@ fn n2_resident_mtp_head_matches_cpu() {
 }
 
 /// Batched and replay verification against AR, bit for bit: after a context of
-/// `P` tokens of the N2 golden (dense and `P` = 2046..2052 when available,
+/// `P` tokens of the N2 golden (dense and `P` = 2046..2052 and 4099..4100,
 /// around the sparse regime entry), `verify` at R = 1..8 must return for
 /// each row the argmax and the hc residual before mixer of AR (same bits).
 /// Then, for each `k` from 0 to R - 1: `accept(k)` followed by a step on a
@@ -4448,20 +4450,24 @@ fn n2_resident_mtp_head_matches_cpu() {
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn resident_verify_rows_and_accept_match_ar_bitwise() {
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
-    let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
-        return;
-    };
-    let Some(golden) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_GOLDEN") else {
-        return;
-    };
-    let ids = n2_input_ids(std::path::Path::new(&golden));
+    #[cfg(feature = "devtools")]
+    ops::install_profile();
+    let dir = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR")
+        .expect("invariant: replay requires a checkpoint");
+    let golden = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_GOLDEN")
+        .expect("invariant: replay requires N2 inputs");
     let rows = super::session::VERIFY_ROWS;
-    let mut contexts = vec![62, 63, 64, 65, 2046, 2047, 2048, 2049];
-    for context in [2050, 2051, 2052, 4099, 4100] {
-        if ids.len() > context + rows {
-            contexts.push(context);
-        }
-    }
+    let contexts = [
+        62, 63, 64, 65, 2046, 2047, 2048, 2049, 2050, 2051, 2052, 4099, 4100,
+    ];
+    // NOTE: Short N2 fixtures must still exercise the second sparse boundary.
+    // These are forced inputs. AR computes the reference on the same device.
+    let ids: Vec<_> = n2_input_ids(&golden)
+        .into_iter()
+        .cycle()
+        .take(4100 + rows)
+        .collect();
+    assert_eq!(ids.len(), 4100 + rows);
     let capacity = contexts.iter().max().expect("invariant: nonempty contexts") + rows + 2;
     let open = || {
         FlashNextSession::open(
@@ -4494,10 +4500,12 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
         // AR references: steps t_0..t_7 (residual before mixer = output of the
         // last layer), then for each k, t_0..t_k and the divergent token.
         let mut want = Vec::new();
+        let mut logits = Vec::new();
         for &token in tokens {
-            let step = session
-                .step(token, false, true)
-                .expect("invariant: AR step");
+            let step = session.step(token, true, true).expect("invariant: AR step");
+            let projected = step.logits.expect("invariant: requested AR logits");
+            assert!(projected.iter().all(|v| v.is_finite()));
+            logits.push(bits(&projected));
             let layers = step.layers.expect("invariant: residuals");
             want.push((step.argmax, layers[layers.len() - 1].clone()));
         }
@@ -4511,27 +4519,48 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
             }
             let digest = state(&session);
             let step = session
-                .step(divergent, false, true)
+                .step(divergent, true, true)
                 .expect("invariant: continuation AR");
             continuations.push((
                 step.argmax,
                 step.layers.expect("invariant: residuals"),
                 digest,
+                bits(
+                    &step
+                        .logits
+                        .expect("invariant: requested continuation logits"),
+                ),
             ));
         }
         for count in 1..=rows {
             for batched in [false, true] {
                 session.verify_batched = Some(batched);
-                for (k, (argmax, reference, digest)) in continuations[..count].iter().enumerate() {
+                for (k, (argmax, reference, digest, next_logits)) in
+                    continuations[..count].iter().enumerate()
+                {
                     session.restore(&base).expect("invariant: resume");
                     // A process default (or an outer scope) enabling dense Steel
                     // must not leak into verification, and must be restored afterwards.
                     let got = super::qsa_rows::with_qsa_dense_steel(true, || {
-                        let got = session.verify(&tokens[..count]);
+                        let got = crate::metal_backend::ops::shadow::capture(|| {
+                            session.verify(&tokens[..count])
+                        });
                         assert!(super::qsa_rows::qsa_dense_steel_enabled());
                         got
                     })
                     .expect("invariant: verification");
+                    assert!(got.visited.is_empty(), "prefill plan entered verification");
+                    let actual: Vec<_> = got
+                        .words
+                        .iter()
+                        .filter(|(name, _)| name.ends_with("head logits"))
+                        .flat_map(|(_, words)| words.iter().copied())
+                        .collect();
+                    assert!(
+                        actual.iter().eq(logits[..count].iter().flatten()),
+                        "head logits batched={batched} R={count} P={context} k={k}"
+                    );
+                    let got = got.output;
                     assert!(
                         session.verify(tokens).is_err(),
                         "second verification accepted"
@@ -4561,11 +4590,16 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
                         "R {count}, P {context}, k {k}: accepted state (batched {batched})"
                     );
                     let after = session
-                        .step(divergent, false, true)
+                        .step(divergent, true, true)
                         .expect("invariant: continuation");
                     assert_eq!(
                         after.argmax, *argmax,
                         "batched {batched}, R {count}, P {context}, k {k} : argmax"
+                    );
+                    assert!(
+                        bits(&after.logits.expect("invariant: continuation logits"))
+                            == *next_logits,
+                        "continuation logits batched={batched} R={count} P={context} k={k}"
                     );
                     let layers = after.layers.expect("invariant: residuals");
                     for (layer, (x, y)) in layers.iter().zip(reference).enumerate() {

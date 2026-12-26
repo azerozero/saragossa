@@ -184,6 +184,7 @@ jobs:
             decode_resident::flash_next::tests::hc_decode::hc_boundary_verify_rows_bitwise
             decode_resident::flash_next::tests::qsa_indexed_ar::qwen4_qsa_indexed_ar_bitwise
             decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise
+            decode_resident::flash_next::tests::ops::flash_next_prefill_witness_synthetic
             decode_resident::flash_next::tests::suffix::synthetic::qwen4_suffix_matches_ar
             decode_resident::olala::mamba::scan_tests::olala_row_rotation_staged_matches_fused_bits_synthetic
             decode_resident::olala::olala_kv_row_norm_ring_bits_synthetic
