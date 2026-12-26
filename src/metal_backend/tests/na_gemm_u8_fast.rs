@@ -189,6 +189,87 @@ fn run_plan(
 }
 
 #[test]
+#[ignore = "synthetic DeltaNet u8 projections require Metal 4 NAX"]
+fn dn_u8_gemm_matches_fast_and_cpu() -> Result<()> {
+    use crate::runtime_flags::DnU8Gemm;
+    let ex = executor()?.ok_or_else(|| InferError::Metal("DeltaNet u8 requires NAX".into()))?;
+    let run = |case: &Case, m: usize, mode, label: &str| -> Result<Vec<f32>> {
+        let input = case.input(&ex, m)?;
+        let len = m * case.n;
+        let out = ex.buffer_from_slice(&vec![GUARD; len + 16], "dn_u8_output")?;
+        let cb = ex.queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        let paths = capture_dispatch_paths(|| {
+            ex.encode_dn_projection(
+                guard.encoder(),
+                &mut LinearNaxInput::new(&input, m, case.k),
+                &case.weight,
+                &out,
+                mode,
+            )
+        })?;
+        assert_eq!(
+            paths,
+            [
+                format!("f32_to_bf16 M={} N=1 K=0", m * case.k),
+                format!("{label}M={m} N={} K={}", case.n, case.k),
+            ]
+        );
+        guard.end();
+        commit_and_wait(cb)?;
+        let mut words = read_u32_buffer(&out, len + 16)?;
+        assert!(words[len..].iter().all(|&w| w == GUARD));
+        words.truncate(len);
+        Ok(words.into_iter().map(f32::from_bits).collect())
+    };
+    let check = || -> Result<()> {
+        for shape in [
+            SHAPES[5],
+            SHAPES[6],
+            ("DeltaNet qkv", 8192, 2048, 64),
+            ("DeltaNet z", 4096, 2048, 64),
+        ] {
+            let case = Case::new(&ex, shape)?;
+            if shape == SHAPES[5] {
+                with_qwen4_u8_flags([true, true, true, true, false], || {
+                    run(
+                        &case,
+                        32,
+                        Some(DnU8Gemm::Simd4x1),
+                        "gemm_nax_u8_gs64_m64n64_vec ",
+                    )
+                })?;
+                assert!(ex.dn_u8_library.get().is_none());
+                assert!(ex.dn_u8_gemm.iter().all(|slot| slot.get().is_none()));
+            }
+            let rows: &[usize] = if shape == SHAPES[5] || shape == SHAPES[6] {
+                &[32, 47, 63, 64, 65, 2047, 2048]
+            } else {
+                &[33, 127]
+            };
+            for &m in rows {
+                let reference = run(&case, m, None, "gemm_nax_u8_gs64_m64n64_vec_unroll ")?;
+                for (mode, label) in [
+                    (DnU8Gemm::Simd4x1, "dn_u8_gemm_4x1 "),
+                    (DnU8Gemm::Simd2x2, "dn_u8_gemm_2x2 "),
+                ] {
+                    let values = run(&case, m, Some(mode), label)?;
+                    let name = format!("{} {label}M={m}", shape.0);
+                    for (i, (&a, &b)) in reference.iter().zip(&values).enumerate() {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{name} output[{i}]");
+                    }
+                    case.assert_cpu(&name, &values);
+                }
+            }
+        }
+        Ok(())
+    };
+    with_qwen4_prefill_fast(true, || {
+        with_qwen4_u8_flags([true; 5], || with_fast_matmuls(true, check))
+    })
+}
+
+#[test]
 #[ignore = "synthetic full Qwen4 shapes require tiled u8 NA pipelines"]
 fn qwen4_u8_g0_cpu_shapes() -> Result<()> {
     let Some(executor) = executor()? else {

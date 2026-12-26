@@ -130,6 +130,7 @@ jobs:
             metal_backend::tests::rows_exact_matmul_formats
             metal_backend::tests::rows_exact_linear_block
             metal_backend::tests::dn_prefill::dn_pipelined_matches_current_scan
+            metal_backend::tests::dn_prefill::dn_ba_reuses_projection_input
             metal_backend::tests::rows_exact_moe_tail
             metal_backend::tests::moe_decode_fast::g0_moe_decode_combine_fused_bitwise
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
@@ -210,6 +211,7 @@ jobs:
             metal_backend::tests::rows_exact_norms_and_prologue
             metal_backend::tests::rows_exact_linear_stages
             metal_backend::tests::dn_prefill::dn_prework_matches_current_rows
+            metal_backend::tests::dn_prefill::dn_ba_nax_matches_cpu
             metal_backend::tests::moe_decode_fast::g0_moe_decode_topk_par_bitwise
             metal_backend::tests::moe_decode_fast::g0_moe_decode_router_wide_bitwise
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_verify_rows_bitwise

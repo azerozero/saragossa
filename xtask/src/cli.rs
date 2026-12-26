@@ -20,6 +20,8 @@ const MOE: &str = "SARAGOSSA_QWEN4_PREFILL_MOE_SEG";
 const QSA: &str = "SARAGOSSA_QWEN4_QSA_ONEPASS";
 const SCAN: &str = "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED";
 const PREWORK: &str = "SARAGOSSA_QWEN4_PREFILL_DN_PREWORK";
+const GEMM: &str = "SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM";
+const BA_NAX: &str = "SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX";
 const CLEAN: &[&str] = &[
     "SARAGOSSA_FLASH_NEXT_PROFILE",
     "SARAGOSSA_RUST_DECODE_PROFILE",
@@ -244,7 +246,23 @@ impl Options {
                     "unavailable segmented MoE schedule: {variant}"
                 );
             }
-            for key in [MOE, QSA, SCAN, PREWORK, "SARAGOSSA_QWEN4_PREFILL_FAST"] {
+            if let Some(value) = flags.get(GEMM) {
+                ensure!(
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "0" | "1" | "4x1" | "2x2"
+                    ),
+                    "use 0, 1, 4x1 or 2x2 for {GEMM}"
+                );
+            }
+            for key in [
+                MOE,
+                QSA,
+                SCAN,
+                PREWORK,
+                BA_NAX,
+                "SARAGOSSA_QWEN4_PREFILL_FAST",
+            ] {
                 if let Some(value) = flags.get(key) {
                     ensure!(matches!(value.as_str(), "0" | "1"), "use 0 or 1 for {key}");
                 }
@@ -259,17 +277,25 @@ impl Options {
             let switches: &[&str] = match o.endpoint() {
                 "ar-moe" => &[MOE],
                 "mtp1-qsa" => &[QSA],
-                "ar-dn" => &[SCAN, PREWORK],
+                "ar-dn" => {
+                    // NOTE: A suppresses both paths. FAST would implicitly enable scan in B.
+                    ensure!(a.contains_key(SCAN), "set {SCAN} explicitly in both arms");
+                    ensure!(
+                        [&o.flags, a, b]
+                            .iter()
+                            .all(|flags| flags.get(GEMM).is_none_or(|v| v == "0")),
+                        "use qwen4_dn_u8_abba to compare {GEMM}"
+                    );
+                    &[SCAN, PREWORK]
+                }
+                "ar-dn-u8" => &[GEMM],
                 _ => &[],
             };
             if !switches.is_empty() {
                 ensure!(a != b, "the in-process probe needs an off/on contrast");
                 for (key, value) in a {
                     if switches.contains(&key.as_str()) {
-                        ensure!(
-                            value == "0" && matches!(b[key].as_str(), "0" | "1"),
-                            "in-process probes require A=off, B=on"
-                        );
+                        ensure!(value == "0", "in-process probes require A=off, B=on");
                     } else {
                         ensure!(value == &b[key], "in-process probe cannot vary {key}");
                     }
@@ -286,6 +312,7 @@ impl Options {
         match self.tests[0].rsplit("::").next() {
             Some("qwen4_moe_seg_ttft_abba") => "ar-moe",
             Some("qwen4_dn_abba") => "ar-dn",
+            Some("qwen4_dn_u8_abba") => "ar-dn-u8",
             Some("qwen4_qsa_onepass_ttft_abba") => "mtp1-qsa",
             Some("qwen4_warm_prefill_ttft") => "ar",
             Some("qwen4_warm_mtp_ttft") => "mtp1",
@@ -294,13 +321,50 @@ impl Options {
     }
 
     pub fn single(&self) -> bool {
-        !matches!(self.endpoint(), "ar-moe" | "ar-dn" | "mtp1-qsa")
+        !matches!(
+            self.endpoint(),
+            "ar-moe" | "ar-dn" | "ar-dn-u8" | "mtp1-qsa"
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dn_arms_select_one_comparison() -> Result<()> {
+        let parse = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
+        let scan =
+            format!("abba --test qwen4_dn_abba --arm A={SCAN}=0 --arm B={SCAN}=1 --len 4096");
+        let gemm =
+            format!("abba --test qwen4_dn_u8_abba --arm A={GEMM}=0 --arm B={GEMM}=4x1 --len 4096");
+        for layout in ["1", "4x1", "2X2"] {
+            let options = parse(&format!(
+                "{} --env {SCAN}=1 --env {PREWORK}=0",
+                gemm.replace("4x1", layout)
+            ))?;
+            assert_eq!(options.endpoint(), "ar-dn-u8");
+            assert!(!options.single());
+        }
+        assert!(parse(&format!("{scan} --env {GEMM}=0")).is_ok());
+        assert!(parse(&scan.replace(SCAN, &format!("{SCAN}=0,{PREWORK}"))).is_ok());
+        for invalid in [
+            format!("{scan} --env {GEMM}=4x1"),
+            scan.replace(SCAN, &format!("{GEMM}=2x2,{SCAN}")),
+            scan.replace(SCAN, PREWORK),
+            scan.replace("dn_abba", "dn_u8_abba"),
+            gemm.replace("4x1", "4x2"),
+            gemm.replace("4x1", "0"),
+            gemm.replace("dn_u8_abba", "dn_abba"),
+            gemm.replace("=0 ", &format!("=0,{SCAN}=0 "))
+                .replace("=4x1 ", &format!("=4x1,{SCAN}=1 ")),
+            format!("{gemm} --env {GEMM}=1"),
+        ] {
+            assert!(parse(&invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn reject_confounded_or_malformed_designs_before_locking() {
         let valid = format!(

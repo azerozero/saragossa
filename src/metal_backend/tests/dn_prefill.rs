@@ -23,6 +23,35 @@ fn production_spec() -> LinearAttentionStepSpec {
 }
 
 #[test]
+fn dn_u8_gemm_scope_cpu() {
+    use crate::metal_backend::dn_prefill::u8_gemm;
+    use crate::runtime_flags::{with_dn_u8_gemm, with_qwen4_prefill_fast, DnU8Gemm};
+    let s = production_spec();
+    let selected = || u8_gemm(s, 2048, true, false);
+    for mode in [DnU8Gemm::Simd4x1, DnU8Gemm::Simd2x2] {
+        with_dn_u8_gemm(Some(mode), || {
+            assert_eq!(selected(), None);
+            with_fast_matmuls(true, || {
+                with_qwen4_prefill_fast(false, || assert_eq!(selected(), None));
+                with_qwen4_prefill_fast(true, || {
+                    with_dn_u8_gemm(None, || assert_eq!(selected(), None));
+                    assert_eq!(selected(), Some(mode));
+                    assert_eq!(u8_gemm(s, 31, true, false), None);
+                    assert_eq!(u8_gemm(s, 32, true, false), Some(mode));
+                    assert_eq!(u8_gemm(s, 2047, true, false), Some(mode));
+                    assert_eq!(u8_gemm(s, 2048, false, false), None);
+                    assert_eq!(u8_gemm(s, 2048, true, true), None);
+                    assert_eq!(u8_gemm(spec(), 2048, true, false), None);
+                    with_row_exact_matmuls(|| assert_eq!(selected(), None));
+                    let _greedy = install_verify_greedy_scope(true);
+                    with_verify_strict_override(true, || assert_eq!(selected(), None));
+                });
+            });
+        });
+    }
+}
+
+#[test]
 fn dn_prefill_scope_cpu() {
     use crate::metal_backend::dn_prefill::select;
     let eligible = |s, rows, captures, bf16| {
@@ -128,6 +157,142 @@ fn read_output(buffer: &BufferRef, len: usize) -> Result<Vec<f32>> {
     );
     out.truncate(len);
     Ok(out)
+}
+
+#[test]
+#[ignore = "synthetic DeltaNet projections on Metal with optional NAX"]
+fn dn_ba_reuses_projection_input() -> Result<()> {
+    use crate::runtime_flags::{with_dn_ba_nax, with_qwen4_prefill_fast};
+    let ex = MetalExecutor::new()?;
+    let (rows, k, n) = (33, 2048, 64);
+    let input = ex.buffer_from_slice(&samples(rows * k, 71, 1.0, 0.0), "dn_pair_lhs")?;
+    let weight = MetalLinearWeightBuffers::Dense {
+        rhs: ex.buffer_from_slice(&samples(n * k, 73, 0.02, 0.0), "dn_pair_rhs")?,
+        rhs_bf16: None,
+        out_dim: n,
+        in_dim: k,
+    };
+    let reference = output_buffer(&ex, rows * n)?;
+    let actual = output_buffer(&ex, rows * n)?;
+    let cb = ex.queue.new_command_buffer();
+    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+    let before = ex.linear_by_quant_shape_lhs_conversions();
+    let mut prepared = LinearNaxInput::new(&input, rows, k);
+    with_qwen4_prefill_fast(true, || {
+        with_fast_matmuls(true, || {
+            // NOTE: Project the same matrix twice to compare fresh and reused inputs bitwise.
+            ex.encode_dn_projection(guard.encoder(), &mut prepared, &weight, &reference, None)?;
+            with_dn_ba_nax(true, || {
+                ex.encode_dn_ba_projection(
+                    guard.encoder(),
+                    &mut prepared,
+                    &weight,
+                    &actual,
+                    production_spec(),
+                    false,
+                )
+            })
+        })
+    })?;
+    guard.end();
+    commit_and_wait(cb)?;
+    assert_eq!(
+        ex.linear_by_quant_shape_lhs_conversions() - before,
+        usize::from(ex.na_gemm_bf16_nt.is_some())
+    );
+    compare(
+        "B+A reuse",
+        &read_output(&reference, rows * n)?,
+        &read_output(&actual, rows * n)?,
+        0.0,
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "synthetic DeltaNet B+A projection on Metal, with NAX on Metal 4"]
+fn dn_ba_nax_matches_cpu() -> Result<()> {
+    use crate::runtime_flags::{with_dn_ba_nax, with_qwen4_prefill_fast};
+    const K: usize = 2048;
+    const N: usize = 64;
+    const PATTERNS: usize = 17;
+    let ex = MetalExecutor::new()?;
+    let nax = ex.na_gemm_bf16_nt.is_some();
+    assert!(nax || !ex.device.supports_family(metal::MTLGPUFamily::Metal4));
+
+    // Repeat 17 distinct rows across 64-row tile boundaries. The CPU oracle
+    // keeps both operands in f32 and covers every output, including the tail.
+    let x = Tensor::from_vec(vec![PATTERNS, K], samples(PATTERNS * K, 71, 1.0, 0.0))?;
+    let w = Tensor::from_vec(vec![N, K], samples(N * K, 73, 0.02, 0.0))?;
+    // NOTE: Keep the hosted f32 control small. Only NAX needs the long tile tails.
+    let sizes: &[usize] = if nax {
+        &[31, 32, 65, 2047, 2048]
+    } else {
+        &[31, 32, 65]
+    };
+    let repeats = sizes[sizes.len() - 1].div_ceil(PATTERNS);
+    let cpu = x.matmul_rhs_t(&w)?.data().repeat(repeats);
+    let input = ex.buffer_from_slice(&x.data().repeat(repeats), "dn_ba_lhs")?;
+    let weight = MetalLinearWeightBuffers::Dense {
+        rhs: ex.buffer_from_slice(w.data(), "dn_ba_rhs")?,
+        rhs_bf16: None,
+        out_dim: N,
+        in_dim: K,
+    };
+    let run = |rows, captures, expect_nax| -> Result<Vec<f32>> {
+        let out = output_buffer(&ex, rows * N)?;
+        let cb = ex.queue.new_command_buffer();
+        let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        let paths = capture_dispatch_paths(|| {
+            ex.encode_dn_ba_projection(
+                guard.encoder(),
+                &mut LinearNaxInput::new(&input, rows, K),
+                &weight,
+                &out,
+                production_spec(),
+                captures,
+            )
+            .map(|_| ())
+        })?;
+        guard.end();
+        commit_and_wait(cb)?;
+        // Both bf16 roundings contribute to the error. Bound max absolute
+        // and relative L2 error for this fixture, including near-zero dots.
+        let (kernel, tolerance) = if expect_nax {
+            ("gemm_nax_bf16_nt", 5e-3)
+        } else {
+            ("dense_qmv_fast_f32", 1e-5)
+        };
+        let label = format!("{kernel} M={rows} N={N} K={K}");
+        assert_eq!(paths.last(), Some(&label), "{paths:?}");
+        assert_eq!(paths.len(), if expect_nax { 3 } else { 1 }, "{paths:?}");
+        let actual = read_output(&out, rows * N)?;
+        compare(&label, &cpu[..rows * N], &actual, tolerance);
+        Ok(actual)
+    };
+    with_qwen4_prefill_fast(true, || {
+        with_fast_matmuls(true, || {
+            let baseline = with_dn_ba_nax(false, || run(65, false, false))?;
+            with_dn_ba_nax(true, || {
+                let control = || run(65, false, false);
+                for actual in [
+                    with_qwen4_prefill_fast(false, control)?,
+                    with_row_exact_matmuls(control)?,
+                    run(65, true, false)?,
+                    {
+                        let _greedy = install_verify_greedy_scope(true);
+                        with_verify_strict_override(true, control)?
+                    },
+                ] {
+                    compare("B+A fallback", &baseline, &actual, 0.0);
+                }
+                for &rows in sizes {
+                    run(rows, false, nax && rows >= 32)?;
+                }
+                Ok(())
+            })
+        })
+    })
 }
 
 fn scan(

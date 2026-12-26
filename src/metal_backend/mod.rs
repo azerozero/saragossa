@@ -385,6 +385,9 @@ pub struct MetalExecutor {
     linear_attn_gated_delta_f32: ComputePipelineState,
     linear_attn_gated_delta_dk128_tg4_f32: ComputePipelineState,
     dn_pipelined: dn_prefill::LazyPipeline<Option<ComputePipelineState>>,
+    dn_na_source: std::borrow::Cow<'static, str>,
+    dn_u8_library: dn_prefill::LazyPipeline<metal::Library>,
+    dn_u8_gemm: [dn_prefill::LazyPipeline; 2],
     dn_prework: dn_prefill::LazyPipeline,
     dn_norm_gate: dn_prefill::LazyPipeline,
     linear_attn_gated_delta_seq_dk128_tg4_f32: ComputePipelineState,
@@ -780,6 +783,12 @@ pub(crate) struct MetalLinearAttnResidentDenseWeights {
     pub a_log: Buffer,
     pub dt_bias: Buffer,
     pub norm_weight: Buffer,
+}
+
+/// Flash-Next prefill can collect DFlash taps without rollback captures.
+pub(crate) struct LinearAttnRowPrefill<'a> {
+    pub pool: &'a mut ScratchPool,
+    pub capture_taps: bool,
 }
 
 #[cfg(feature = "devtools")]

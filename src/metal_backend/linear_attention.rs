@@ -2702,7 +2702,7 @@ impl MetalExecutor {
         captures: Option<&[LinearAttentionMetalState]>,
         spec: LinearAttentionStepSpec,
         dims: LinearAttnResidentDims,
-        pool: Option<&mut ScratchPool>,
+        prefill: Option<LinearAttnRowPrefill<'_>>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         if rows == 0 {
@@ -2770,9 +2770,10 @@ impl MetalExecutor {
             value_dim,
             key_dim,
         } = dims;
+        let capture_taps = prefill.as_ref().is_some_and(|p| p.capture_taps);
         let mut scratch = RowScratch {
             executor: self,
-            pool,
+            pool: prefill.map(|p| p.pool),
         };
         enum PairOutput {
             // `offset`: byte offset of the pair within the row (non-zero
@@ -2853,11 +2854,9 @@ impl MetalExecutor {
         // captures slide it themselves; the state only advances after the captures.
         // Flash-Next (l2/σ) has its own batched conv/norm and rms-gate kernels,
         // with the bits of the single-row sequence.
-        let batched = spec.conv_kernel_dim == 4
-            && spec.key_head_dim == 128
-            && spec.value_head_dim == 128
-            && linear_delta_dk128_enabled()
-            && linear_rows_batched_enabled();
+        let batched = spec.batched_rows();
+        let capturing = captures.is_some() || capture_taps;
+        let dn_u8 = dn_prefill::u8_gemm(spec, rows, batched, capturing);
         // Full qkv|z|beta|gate projection in ONE row-wise matmul, like the
         // single-row path (`weights.full`, `SARAGOSSA_RUST_LINEAR_FULL_CONCAT`): four
         // dispatches (two of them 32-output qmm, pure latency) in one. The
@@ -2893,6 +2892,9 @@ impl MetalExecutor {
             }
             None => None,
         };
+        // NOTE: Only the opt-in B+A path can reuse the preceding conversion.
+        // Split QKV and Z retain their independent dispatches by default.
+        let mut prepared = LinearNaxInput::new(matmul_input, rows, in_dim);
         // Both views of a full projection borrow its capacity for the entire
         // scan. Only the Metal handles are cloned, the lease stays here.
         let qkv_z = if let Some((buffer, stride)) = &full_projection {
@@ -2905,15 +2907,7 @@ impl MetalExecutor {
             match &weights.qkv_z {
                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
                     let buffer = scratch.f32([rows, qkv_z_concat_len], "linear_attn_rows_qkv_z")?;
-                    self.encode_prefill_projection_buffers(
-                        encoder,
-                        matmul_input,
-                        rows,
-                        in_dim,
-                        weight,
-                        &buffer,
-                        false,
-                    )?;
+                    self.encode_dn_projection(encoder, &mut prepared, weight, &buffer, dn_u8)?;
                     PairOutput::Concat {
                         buffer,
                         stride: qkv_z_concat_len,
@@ -2923,24 +2917,14 @@ impl MetalExecutor {
                 MetalLinearAttnResidentPairWeights::Split { first, second } => {
                     let qkv_buffer = scratch.f32([rows, conv_dim], "linear_attn_rows_qkv")?;
                     let z_buffer = scratch.f32([rows, value_dim], "linear_attn_rows_z")?;
-                    self.encode_prefill_projection_buffers(
+                    self.encode_dn_projection(
                         encoder,
-                        matmul_input,
-                        rows,
-                        in_dim,
+                        &mut LinearNaxInput::new(matmul_input, rows, in_dim),
                         first,
                         &qkv_buffer,
-                        false,
+                        dn_u8,
                     )?;
-                    self.encode_prefill_projection_buffers(
-                        encoder,
-                        matmul_input,
-                        rows,
-                        in_dim,
-                        second,
-                        &z_buffer,
-                        false,
-                    )?;
+                    self.encode_dn_projection(encoder, &mut prepared, second, &z_buffer, dn_u8)?;
                     PairOutput::Split {
                         first: qkv_buffer,
                         first_stride: conv_dim,
@@ -2964,14 +2948,13 @@ impl MetalExecutor {
                         [rows, beta_gate_concat_len],
                         "linear_attn_rows_beta_gate_input",
                     )?;
-                    self.encode_matmul_weight_buffers(
+                    self.encode_dn_ba_projection(
                         encoder,
-                        matmul_input,
-                        rows,
-                        in_dim,
+                        &mut prepared,
                         weight,
                         &buffer,
-                        false,
+                        spec,
+                        capturing,
                     )?;
                     PairOutput::Concat {
                         buffer,
@@ -3341,17 +3324,13 @@ impl MetalExecutor {
             }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
-            return self
-                .encode_prefill_projection_buffers(
-                    encoder,
-                    &gated_batch_buffer,
-                    rows,
-                    value_dim,
-                    &weights.out_proj,
-                    output_buffer,
-                    false,
-                )
-                .map(|_| ());
+            return self.encode_dn_projection(
+                encoder,
+                &mut LinearNaxInput::new(&gated_batch_buffer, rows, value_dim),
+                &weights.out_proj,
+                output_buffer,
+                dn_u8,
+            );
         }
         // Keep the scalar fallback together: per-row boundaries would make
         // the sample count grow with tokens times layers.

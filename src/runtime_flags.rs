@@ -470,6 +470,106 @@ pub(crate) fn qwen4_dn_requested() -> [bool; 2] {
     ]
 }
 
+/// NOTE: Rounding both DeltaNet B+A operands to bf16 changes logits.
+/// Enabling this by default requires passing the held-out KL gate.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_ba_nax() -> bool {
+    if !qwen4_dn_ba_nax_requested() {
+        return false;
+    }
+    if !qwen4_prefill_fast() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| stderrln!("saragossa: DN_BA_NAX ignored because FAST is off"));
+        return false;
+    }
+    true
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_ba_nax_requested() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = DN_BA_NAX_TEST_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let Some(value) = env_var("SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX") else {
+            return false;
+        };
+        env_flag_value(&value).unwrap_or_else(|| {
+            stderrln!("saragossa: invalid DN_BA_NAX setting, expected 0 or 1. Leaving it off");
+            false
+        })
+    })
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_dn_ba_nax<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DN_BA_NAX_TEST_OVERRIDE, enabled, run)
+}
+
+/// SIMD groups along M and N in one 64 × 64 DeltaNet projection tile.
+#[cfg(any(test, gpu_metal))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DnU8Gemm {
+    Simd4x1,
+    Simd2x2,
+}
+
+#[cfg(any(test, gpu_metal))]
+fn dn_u8_gemm_value(value: Option<&str>) -> Option<DnU8Gemm> {
+    let value = value?.trim();
+    if value.eq_ignore_ascii_case("2x2") {
+        return Some(DnU8Gemm::Simd2x2);
+    }
+    match env_flag_value(value) {
+        Some(false) => None,
+        Some(true) => Some(DnU8Gemm::Simd4x1),
+        None if value.eq_ignore_ascii_case("4x1") => Some(DnU8Gemm::Simd4x1),
+        None => {
+            stderrln!(
+                "saragossa: invalid DN_U8_GEMM setting, expected 0, 1, 4x1 or 2x2. Leaving it off"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_dn_u8_gemm() -> Option<DnU8Gemm> {
+    #[cfg(test)]
+    if let Some(mode) = DN_U8_TEST_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: OnceLock<Option<DnU8Gemm>> = OnceLock::new();
+    *MODE.get_or_init(|| dn_u8_gemm_value(env_var("SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM").as_deref()))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_dn_u8_gemm<R>(mode: Option<DnU8Gemm>, run: impl FnOnce() -> R) -> R {
+    with_test_override(&DN_U8_TEST_OVERRIDE, mode, run)
+}
+
+#[test]
+fn dn_u8_gemm_requires_explicit_opt_in() {
+    for value in [
+        None,
+        Some("0"),
+        Some("OFF"),
+        Some("false"),
+        Some(""),
+        Some("4x2"),
+    ] {
+        assert_eq!(dn_u8_gemm_value(value), None);
+    }
+    for value in ["1", "on", "true", "4x1", " 4X1 "] {
+        assert_eq!(dn_u8_gemm_value(Some(value)), Some(DnU8Gemm::Simd4x1));
+    }
+    for value in ["2x2", " 2X2 "] {
+        assert_eq!(dn_u8_gemm_value(Some(value)), Some(DnU8Gemm::Simd2x2));
+    }
+}
+
 /// Compact single-expert tiles for Qwen4 FAST prefill only.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_prefill_moe_seg() -> bool {
@@ -2168,6 +2268,8 @@ thread_local! {
     static QKV_CONCAT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     #[cfg(feature = "devtools")]
     static DN_BASELINE: Cell<Option<bool>> = const { Cell::new(None) };
+    static DN_BA_NAX_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static DN_U8_TEST_OVERRIDE: Cell<Option<Option<DnU8Gemm>>> = const { Cell::new(None) };
     static QWEN4_MOE_SEG_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_PREFILL_FAST_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_MTP_SEED_STATE_ONLY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

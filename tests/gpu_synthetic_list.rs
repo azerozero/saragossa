@@ -122,6 +122,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ("micro_qmv_rows4_bit_exact_vs_rows1", "na"),
     // The u8 and HC cases need tiled pipelines. Attention needs a working
     // NAX reader, including the control for testing its kill switches.
+    ("dn_u8_gemm_matches_fast_and_cpu", "na"),
     ("qwen4_u8_g0_cpu_shapes", "na"),
     ("qwen4_u8_g0_split_k_bound", "na"),
     ("qwen4_u8_g0_loader_matches_t", "na"),
@@ -405,7 +406,7 @@ fn selection_rejects_orphan_exemptions() {
 fn every_synthetic_ignored_test_is_listed_or_exempt() {
     let listed = workflow_names(GPU_WORKFLOW);
     assert!(
-        listed.len() >= 145 + HEAVY.len(),
+        listed.len() >= 147 + HEAVY.len(),
         "lost an ignored GPU test"
     );
     let mut files = Vec::new();

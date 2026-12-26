@@ -98,22 +98,32 @@ fn warm_prefill(oracle: bool, mtp: bool) -> DiagResult {
             };
             // Trace only the discarded request. Counters below are outside the clock.
             let mut dn = [0; 2];
-            let (ttft, prefill, first) = if slot.warm && campaign {
+            let mut ba_nax = None;
+            let (ttft, prefill, first) = if slot.warm && (campaign || !mtp) {
                 let mut result = None;
                 let paths = capture_dispatch_paths(|| {
                     result = Some(request()?);
                     Ok(())
                 })?;
+                ba_nax = Some(super::dn_measure::check_ba_nax(
+                    &paths,
+                    runtime_flags::qwen4_dn_ba_nax_requested(),
+                    layers,
+                    prefix,
+                    expected,
+                ));
                 for (i, name) in ["dn_pipelined ", "dn_prework "].iter().enumerate() {
                     dn[i] = paths.iter().filter(|path| path.starts_with(name)).count();
-                    let eligible = prefix.chunks(expected).filter(|c| c.len() >= 2 + i).count();
-                    let requested = runtime_flags::qwen4_dn_requested()[i];
-                    assert_eq!(
-                        dn[i],
-                        if requested { layers * eligible } else { 0 },
-                        "{name}"
-                    );
-                    assert!(!requested || dn[i] > 0, "no eligible {name} dispatch");
+                    if campaign {
+                        let eligible = prefix.chunks(expected).filter(|c| c.len() >= 2 + i).count();
+                        let requested = runtime_flags::qwen4_dn_requested()[i];
+                        assert_eq!(
+                            dn[i],
+                            if requested { layers * eligible } else { 0 },
+                            "{name}"
+                        );
+                        assert!(!requested || dn[i] > 0, "no eligible {name} dispatch");
+                    }
                 }
                 result.ok_or("missing warmup")?
             } else {
@@ -150,7 +160,8 @@ fn warm_prefill(oracle: bool, mtp: bool) -> DiagResult {
                 rows,
                 reused: session.reused_prefix_tokens,
                 dispatch: serde_json::json!({"seg_calls": seg, "onepass_rows": onepass,
-                    "warm_dn": slot.warm.then_some(dn), "chunks": prefix.len().div_ceil(rows),
+                    "warm_dn": slot.warm.then_some(dn), "warm_dn_ba_nax": ba_nax,
+                    "chunks": prefix.len().div_ceil(rows),
                     "tail": prefix.len() % rows, "variant": format!("{:?}", runtime_flags::qwen4_moe_seg_variant())}),
             })
         });

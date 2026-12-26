@@ -32,8 +32,8 @@ use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
 #[cfg(all(test, feature = "devtools"))]
 use crate::metal_backend::row_trace;
 use crate::metal_backend::{
-    post_dispatch_barrier, with_fast_matmuls, MetalExecutor, MetalLinearAttnResidentPairWeights,
-    MetalLinearWeightBuffers,
+    post_dispatch_barrier, with_fast_matmuls, LinearAttnRowPrefill, MetalExecutor,
+    MetalLinearAttnResidentPairWeights, MetalLinearWeightBuffers,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpConfig;
@@ -338,7 +338,6 @@ impl FlashNextSession {
                         };
                     match &layer.mixer {
                         MixerWeights::Linear(w) => {
-                            // Flash-Next loads the beta/gate weights as dense f32.
                             match &w.qkv_z {
                                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
                                     projection(weight, false, true)
@@ -350,6 +349,14 @@ impl FlashNextSession {
                             }
                             if let Some(full) = &w.full {
                                 projection(&full.in_proj, false, true);
+                            }
+                            if let MetalLinearAttnResidentPairWeights::Concat(ba) = &w.beta_gate {
+                                if ba.dn_ba_nax(self.linear_spec, batch, self.dflash_taps.is_some())
+                                    && (w.full.is_none()
+                                        || !crate::runtime_flags::metal_flags::linear_full_concat_enabled())
+                                {
+                                    projection(ba, false, true);
+                                }
                             }
                             projection(&w.out_proj, false, true);
                         }
@@ -1258,7 +1265,10 @@ impl FlashNextSession {
                                     captures.as_deref(),
                                     self.linear_spec,
                                     self.linear_dims,
-                                    prefill.then_some(&mut self.prefill_scratch),
+                                    prefill.then_some(LinearAttnRowPrefill {
+                                        pool: &mut self.prefill_scratch,
+                                        capture_taps: buffers.dflash_taps.is_some(),
+                                    }),
                                     #[cfg(feature = "devtools")]
                                     stages.as_mut().map(|hook| hook as &mut _),
                                 )
