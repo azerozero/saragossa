@@ -173,12 +173,39 @@ pub(crate) fn stage_rows_batch(
     if ckpt.has_affine_ngrams() {
         crate::metal_backend::write_f32_rows(buffer, ids.iter().map(|row| ckpt.ngram_rows(row)), 1)
     } else {
-        let mut bytes = vec![0; ids.len() * ckpt.config.ple_dim];
-        for (row, target) in ids.iter().zip(bytes.chunks_mut(ckpt.config.ple_dim)) {
-            ckpt.ngram_rows_raw(row, target)?;
-        }
+        let bytes = raw_chunk_bytes(
+            ids,
+            ckpt.config.ngram_heads(),
+            ckpt.config.ple_dim,
+            |flat, out| ckpt.ngram_rows_raw(flat, out),
+        )?;
         write_u8_buffer(buffer, &bytes)
     }
+}
+
+fn raw_chunk_bytes(
+    ids: &[Vec<u64>],
+    heads: usize,
+    ple_dim: usize,
+    read: impl FnOnce(&[u64], &mut [u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    // NOTE: A short row and a long row could pass the loader's total size
+    // check together and shift the boundary between two tokens.
+    let mut flat = Vec::with_capacity(ids.len() * heads);
+    for row in ids {
+        if row.len() != heads {
+            return Err(InferError::Shape(format!(
+                "PLE: {} n-gram heads, expected {heads}",
+                row.len()
+            )));
+        }
+        flat.extend_from_slice(row);
+    }
+    // The loader assigns each ID its own byte range before Rayon schedules
+    // the reads, preserving token order and then head order within each token.
+    let mut bytes = vec![0; ids.len() * ple_dim];
+    read(&flat, &mut bytes)?;
+    Ok(bytes)
 }
 
 /// Batched lookup, projections, norms and gates, followed by a causal scan
@@ -479,4 +506,59 @@ pub(crate) fn encode_rms_norm_1p_at(
     set_value(encoder, 3, &(dims.hidden as u32));
     set_value(encoder, 4, &dims.eps);
     dispatch_groups(encoder, dims.hc, 1024);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rayon::prelude::*;
+
+    #[test]
+    fn raw_chunk_matches_serial_ngram_reads() -> Result<()> {
+        for (heads, width) in [(1, 3), (4, 7), (16, 8)] {
+            let ple_dim = heads * width;
+            let table: Vec<u8> = (0..37 * width).map(|i| (i * 13 % 127) as u8).collect();
+            let read = |ids: &[u64], out: &mut [u8]| -> Result<()> {
+                assert_eq!(out.len(), ids.len() * width);
+                out.par_chunks_mut(width)
+                    .zip(ids.par_iter())
+                    .for_each(|(slot, &id)| {
+                        let start = id as usize * width;
+                        slot.copy_from_slice(&table[start..start + width]);
+                    });
+                Ok(())
+            };
+            // Repeated, non-monotone IDs include both ends of the table.
+            let ids: Vec<Vec<u64>> = (0..67)
+                .map(|r| (0..heads).map(|h| ((r * 11 + h * 5) % 37) as u64).collect())
+                .collect();
+            for capacity in [1, 7, 32, 33] {
+                for chunk in ids.chunks(capacity) {
+                    let mut serial = vec![0; chunk.len() * ple_dim];
+                    for (row, target) in chunk.iter().zip(serial.chunks_mut(ple_dim)) {
+                        read(row, target)?;
+                    }
+                    let flat = raw_chunk_bytes(chunk, heads, ple_dim, read)?;
+                    assert_eq!(flat, serial, "heads={heads}, rows={}", chunk.len());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_chunk_rejects_mismatched_rows_even_when_the_total_fits() {
+        let ids = [vec![0], vec![1, 2, 3]];
+        assert!(raw_chunk_bytes(&ids, 2, 8, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn raw_chunk_propagates_read_errors_and_accepts_empty_chunks() -> Result<()> {
+        let failed = raw_chunk_bytes(&[vec![0, 1]], 2, 8, |_, _| {
+            Err(InferError::Config("pread".into()))
+        });
+        assert!(matches!(failed, Err(InferError::Config(_))));
+        assert!(raw_chunk_bytes(&[], 2, 8, |_, _| Ok(()))?.is_empty());
+        Ok(())
+    }
 }
