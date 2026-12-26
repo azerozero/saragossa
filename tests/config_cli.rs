@@ -172,6 +172,7 @@ fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
         "acceleration.qwen4_qsa_indexed_ar = true  # default",
         "acceleration.moe_shared_u8 = true for Flash-Next, false elsewhere  # default",
         "acceleration.qwen4_hc_boundary = true  # default",
+        "acceleration.qwen4_encode_ahead = false  # default",
     ] {
         assert!(text.contains(line), "{text}");
     }
@@ -179,11 +180,13 @@ fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
         .args(["print", "--profile", "fast"])
         .env("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT", "base")
         .env("SARAGOSSA_RUST_MOE_SHARED_U8", "0")
+        .env("SARAGOSSA_QWEN4_ENCODE_AHEAD", "1")
         .output()?;
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("acceleration.qwen4_prefill_moe_seg_variant = base  # env"));
     assert!(text.contains("acceleration.moe_shared_u8 = false  # env"));
+    assert!(text.contains("acceleration.qwen4_encode_ahead = true  # env"));
     Ok(())
 }
 

@@ -3,6 +3,36 @@
 use super::*;
 
 #[test]
+fn encode_ahead_is_an_explicit_profile_choice() {
+    let key = "SARAGOSSA_QWEN4_ENCODE_AHEAD";
+    for preset in [
+        None,
+        Some("fast"),
+        Some("exact"),
+        Some("throughput"),
+        Some("low-mem"),
+    ] {
+        let config = Resolved::resolve(preset, &[]).expect("invariant: built-in preset");
+        assert!(!config.profile.env_entries().contains_key(key));
+    }
+    for enabled in [true, false] {
+        let config = Resolved::resolve(
+            None,
+            &[format!("acceleration.qwen4_encode_ahead={enabled}")],
+        )
+        .expect("invariant: boolean override");
+        let value = config
+            .profile
+            .env_entries()
+            .remove(key)
+            .expect("invariant: explicit choice");
+        assert_eq!(value, enabled.to_string());
+        assert_eq!(super::super::env_flag_value(&value), Some(enabled));
+    }
+    assert!(Resolved::resolve(None, &["acceleration.qwen4_encode_ahead=2".into()]).is_err());
+}
+
+#[test]
 fn speculation_parses_and_validates() {
     for mode in ["off", "auto", "mtp", "dflash"] {
         let profile = Profile::parse(&format!(

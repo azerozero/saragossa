@@ -60,6 +60,8 @@ dense_bf16_la_ba_gemm = true
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AccelerationSection {
+    /// Record the next Flash-Next AR step or depth-one verifier before waiting.
+    pub qwen4_encode_ahead: Option<bool>,
     /// Non-exact Qwen4 prefill projections and cooperative experts.
     pub qwen4_prefill_fast: Option<bool>,
     /// Cooperative bf16 routed experts, independently overridable.
@@ -171,6 +173,12 @@ impl AccelerationSection {
 
     pub(super) fn rows(&self) -> Vec<Row> {
         let flags = [
+            (
+                "acceleration.qwen4_encode_ahead",
+                "SARAGOSSA_QWEN4_ENCODE_AHEAD",
+                "false",
+                self.qwen4_encode_ahead,
+            ),
             (
                 "acceleration.qwen4_prefill_fast",
                 "SARAGOSSA_QWEN4_PREFILL_FAST",
