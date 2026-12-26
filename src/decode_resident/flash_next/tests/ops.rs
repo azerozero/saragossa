@@ -11,6 +11,9 @@ use crate::sampling::{sample_token_top_k_top_p, DeterministicSampler};
 use crate::Result;
 use sha2::{Digest, Sha256};
 
+mod det8;
+mod slots;
+
 pub(super) fn install_profile() {
     if let Ok(profile) = std::env::var("OPS6_PROFILE") {
         assert!(matches!(profile.as_str(), "exact" | "F"));
@@ -94,7 +97,8 @@ fn replay(session: &mut FlashNextSession, len: usize, rows: usize, real: bool) -
                 layers.len(),
                 session.draft_target().config.layer_kinds.len()
             );
-            for layer in layers {
+            for mut layer in layers {
+                slots::canonicalize(&mut layer);
                 for (name, tensor) in layer {
                     hash.update(name);
                     words(&mut hash, &tensor);
