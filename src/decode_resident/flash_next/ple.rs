@@ -551,4 +551,14 @@ mod tests {
         let ids = [vec![0], vec![1, 2, 3]];
         assert!(raw_chunk_bytes(&ids, 2, 8, |_, _| Ok(())).is_err());
     }
+
+    #[test]
+    fn raw_chunk_propagates_read_errors_and_accepts_empty_chunks() -> Result<()> {
+        let failed = raw_chunk_bytes(&[vec![0, 1]], 2, 8, |_, _| {
+            Err(InferError::Config("pread".into()))
+        });
+        assert!(matches!(failed, Err(InferError::Config(_))));
+        assert!(raw_chunk_bytes(&[], 2, 8, |_, _| Ok(()))?.is_empty());
+        Ok(())
+    }
 }

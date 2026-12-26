@@ -212,7 +212,7 @@ impl CausalDecoder {
         max_draft_tokens: usize,
         adaptive_depth: bool,
         use_committed_mtp_history: bool,
-    ) -> Result<Option<crate::metal_backend::mtp_control::MtpD1Kernels>> {
+    ) -> Result<Option<crate::metal_backend::ops::mtp::MtpD1Kernels>> {
         Ok(
             if crate::runtime_flags::mtp_gpu_block_enabled()
             && max_draft_tokens == 1
@@ -229,7 +229,7 @@ impl CausalDecoder {
                     .resident
                     .as_ref()
                     .map(|arena| {
-                        crate::metal_backend::mtp_control::MtpD1Kernels::new(arena.state.device())
+                        crate::metal_backend::ops::mtp::MtpD1Kernels::new(arena.state.device())
                     })
                     .transpose()?
             } else {
@@ -242,7 +242,7 @@ impl CausalDecoder {
         state: &mut MtpDecodeState,
         options: &GenerationOptions,
         max_new_tokens: usize,
-        kernels: &crate::metal_backend::mtp_control::MtpD1Kernels,
+        kernels: &crate::metal_backend::ops::mtp::MtpD1Kernels,
     ) -> Result<Option<bool>> {
         let primary = state.pending;
         let MtpFinalState::Cpu(cpu_state) = &state.final_state else {
