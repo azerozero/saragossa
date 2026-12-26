@@ -9,6 +9,8 @@ use crate::{InferError, Result};
 pub(crate) struct FastPrefillKernels {
     pub(super) qsa_onepass: Option<ComputePipelineState>,
     pub(super) qsa_onepass_bf16_kv: Option<ComputePipelineState>,
+    /// The implicit default declined a failed build; keep the f32 reader.
+    qsa_bf16_kv_declined: bool,
     pub(super) hc_mix_rows_local: ComputePipelineState,
     pub(super) hc_combine_norm_rows: ComputePipelineState,
     pub(super) hc_norm_mirror_rows: ComputePipelineState,
@@ -60,6 +62,7 @@ impl FastPrefillKernels {
                 None
             },
             qsa_onepass_bf16_kv: None,
+            qsa_bf16_kv_declined: false,
             hc_mix_rows_local: next()?,
             hc_combine_norm_rows: next()?,
             hc_norm_mirror_rows: next()?,
@@ -84,14 +87,23 @@ impl FastPrefillKernels {
         if self.qsa_onepass.is_none() || !crate::runtime_flags::qwen4_qsa_bf16_kv_enabled() {
             return Ok(false);
         }
-        if self.qsa_onepass_bf16_kv.is_none() {
-            self.qsa_onepass_bf16_kv = Some(compile_qsa_onepass(
-                device,
-                include_str!("qsa_onepass_bf16_kv.metal"),
-                "flash_next_qsa_onepass_bf16_kv_d256_gqa8",
-            )?);
+        if self.qsa_onepass_bf16_kv.is_none() && !self.qsa_bf16_kv_declined {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            self.qsa_onepass_bf16_kv = crate::runtime_flags::build_default_kernel(
+                "SARAGOSSA_QWEN4_QSA_BF16_KV",
+                crate::runtime_flags::qwen4_qsa_bf16_kv_override(),
+                &WARNED,
+                || {
+                    compile_qsa_onepass(
+                        device,
+                        include_str!("qsa_onepass_bf16_kv.metal"),
+                        "flash_next_qsa_onepass_bf16_kv_d256_gqa8",
+                    )
+                },
+            )?;
+            self.qsa_bf16_kv_declined = self.qsa_onepass_bf16_kv.is_none();
         }
-        Ok(true)
+        Ok(self.qsa_onepass_bf16_kv.is_some())
     }
 }
 
