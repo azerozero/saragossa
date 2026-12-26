@@ -168,6 +168,8 @@ fn check_case(
                         ("ids", &s.indices, 8),
                         ("scores", &s.scores, 8),
                         ("shared_gate", &s.shared_gate, 1),
+                        ("hidden", &s.hidden, 8 * 512),
+                        ("shared_hidden", &s.shared_hidden, 512),
                         ("down", &s.down, 8 * H),
                         ("shared_down", &s.shared_down, H),
                     ],
@@ -175,6 +177,7 @@ fn check_case(
             } else {
                 let shape = ex.check_moe_shared_buffer_shapes(H, w, 8)?;
                 let s = ex.allocate_moe_shared_rows_scratch(rows, 8, &shape, None)?;
+                let routed = ex.private_f32_buffer(rows * 8 * 512, "moe_shared_rows_hidden")?;
                 shadow::save(
                     ex,
                     enc,
@@ -183,6 +186,8 @@ fn check_case(
                         ("ids", &s.indices, rows * 8),
                         ("scores", &s.scores, rows * 8),
                         ("shared_gate", &s.shared_gate, rows),
+                        ("hidden", &routed, rows * 8 * 512),
+                        ("shared_hidden", &s.shared_hidden, rows * 512),
                         ("down", &s.down, rows * 8 * H),
                         ("shared_down", &s.shared_down, rows * H),
                     ],
@@ -193,9 +198,13 @@ fn check_case(
             Ok(paths)
         })
     })?;
-    if rows == 1 {
-        assert_eq!(baseline.output.len(), 7, "{:?}", baseline.output);
-    }
+    // The verifier emits a label for the whole graph in addition to the kernels.
+    let launches = baseline
+        .output
+        .iter()
+        .filter(|path| !path.starts_with("moe_shared_verify_rows "))
+        .count();
+    assert_eq!(launches, 7, "{:?}", baseline.output);
     assert!(baseline
         .output
         .iter()
@@ -227,9 +236,14 @@ fn check_case(
     assert_eq!(folded.output.len(), 3, "{:?}", folded.output);
     assert!(folded.output[1].starts_with("moe_select_swiglu "));
     assert!(folded.output[2].starts_with("moe_down_combine "));
-    assert_eq!(folded.words.len(), 4);
-    for (old, new) in baseline.words.iter().zip(&folded.words) {
-        assert!(old == new, "{} case {case}", old.0);
+    assert_eq!(baseline.words.len(), 8);
+    assert_eq!(folded.words.len(), 6);
+    for ((name, old), (key, new)) in baseline.words.iter().zip(&folded.words) {
+        assert_eq!(name, key);
+        assert_eq!(old.len(), new.len(), "{name}");
+        for (index, (a, b)) in old.iter().zip(new).enumerate() {
+            assert_eq!(a, b, "{name} case {case} word {index}");
+        }
     }
     compare(&reference, &candidate, x.len(), "folded MoE")?;
     let y = read_f32_buffer(&candidate, x.len())?;
@@ -248,9 +262,9 @@ fn check_case(
             for col in 0..H {
                 let i = row * H + col;
                 let down = std::array::from_fn(|s| {
-                    f32::from_bits(baseline.words[4].1[(row * 8 + s) * H + col])
+                    f32::from_bits(baseline.words[6].1[(row * 8 + s) * H + col])
                 });
-                let shared = f32::from_bits(baseline.words[5].1[i]);
+                let shared = f32::from_bits(baseline.words[7].1[i]);
                 let acc = initial.as_ref().map_or(0.0, |v| v[i]);
                 let want = oracle::combine(acc, down, scores, shared, 0.0, false);
                 assert_eq!(want.to_bits(), y[i].to_bits(), "ordered sum {i}");

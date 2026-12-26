@@ -268,6 +268,14 @@ impl<'a> Decode<'a> {
                 ("shared_gate", scalar.as_ref(), rows),
             ];
             crate::metal_backend::ops::shadow::save(ex, enc, &routes)?;
+            crate::metal_backend::ops::shadow::save(
+                ex,
+                enc,
+                &[
+                    ("hidden", &hidden, rows * K * I),
+                    ("shared_hidden", &shared_hidden, rows * I),
+                ],
+            )?;
             #[cfg(feature = "devtools")]
             if rows == 2 {
                 crate::metal_backend::row_trace::save(ex, enc, &routes)?;
