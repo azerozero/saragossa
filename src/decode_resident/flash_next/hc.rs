@@ -796,7 +796,14 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     let mut project_normed = |weight: &MetalLinearWeightBuffers, output: &BufferRef| {
         if let Some(plan) = projection {
             #[cfg(test)]
-            crate::metal_backend::ops::shadow::visit("hc_projection");
+            crate::metal_backend::ops::shadow::visit_rows(
+                if std::ptr::eq(weight, &weights.down) {
+                    "hc_down"
+                } else {
+                    "hc_inject"
+                },
+                rows,
+            );
             plan.try_prepared(executor, encoder, &mut normed, weight, output)
         } else {
             executor.encode_linear_by_quant_shape_with_precision(
@@ -971,13 +978,17 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
             0,
         )?;
     } else if !match projection {
-        Some(plan) => plan.try_prepared(
-            executor,
-            encoder,
-            &mut LinearNaxInput::new(&scratch.low, rows, dims.lowrank),
-            &weights.up,
-            &scratch.up,
-        )?,
+        Some(plan) => {
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::visit_rows("hc_up", rows);
+            plan.try_prepared(
+                executor,
+                encoder,
+                &mut LinearNaxInput::new(&scratch.low, rows, dims.lowrank),
+                &weights.up,
+                &scratch.up,
+            )?
+        }
         None => executor.encode_linear_by_quant_shape(
             encoder,
             &scratch.low,

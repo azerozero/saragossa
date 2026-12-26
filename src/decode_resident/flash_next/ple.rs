@@ -238,6 +238,8 @@ pub(crate) fn encode_ple_rows(
     .into_iter();
     if let Some(plan) = projection {
         plan.encode_group(executor, encoder, embedding, weights.ple_dim, projections)?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::visit_rows("ple_group", rows);
     } else {
         executor.encode_shared_input_projections(
             encoder,

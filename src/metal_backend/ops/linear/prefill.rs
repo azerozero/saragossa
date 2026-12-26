@@ -12,12 +12,12 @@ impl ProjectionRows {
         Self::new(active, capacity, precision, false)
     }
 
+    /// One product with no shared conversion. In particular, split beta/gate
+    /// stays on the resident selector even during FAST prefill.
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit resident buffers and affine policy"
     )]
-    /// One product with no shared conversion. In particular, split beta/gate
-    /// stays on the resident selector even during FAST prefill.
     pub(crate) fn encode_resident(
         self,
         executor: &MetalExecutor,
@@ -30,7 +30,7 @@ impl ProjectionRows {
     ) -> Result<()> {
         executor.validate_linear_fallback_buffers(input, self.active, k, weight, output)?;
         #[cfg(test)]
-        super::super::shadow::visit("resident");
+        super::super::shadow::visit_rows("resident", self.active);
         executor.encode_matmul_weight_buffers(
             encoder,
             input,
@@ -57,7 +57,7 @@ impl ProjectionRows {
             executor.validate_linear_fallback_buffers(input, self.active, k, weight, output)?;
         }
         #[cfg(test)]
-        super::super::shadow::visit("resident_group");
+        super::super::shadow::visit_rows("resident_group", self.active);
         if self.precision.is_some() {
             executor.encode_shared_input_projections(encoder, input, self.active, k, projections)
         } else {
@@ -92,7 +92,7 @@ impl ProjectionRows {
         }
         executor.validate_linear_fallback_buffers(input, rows, k, weight, output)?;
         #[cfg(test)]
-        super::super::shadow::visit("prepared");
+        super::super::shadow::visit_rows("prepared", self.active);
         executor.encode_linear_by_quant_shape_with_precision(
             encoder,
             prepared,
@@ -113,8 +113,11 @@ impl ProjectionRows {
         output: &BufferRef,
         mode: Option<DnU8Gemm>,
     ) -> Result<()> {
+        if prepared.source().1[0] != self.active {
+            return Err(InferError::Shape("projection row count mismatch".into()));
+        }
         #[cfg(test)]
-        super::super::shadow::visit("delta_projection");
+        super::super::shadow::visit_rows("delta_projection", self.active);
         if self.precision.is_some() && mode.is_some() {
             return executor.encode_dn_projection(encoder, prepared, weight, output, mode);
         }

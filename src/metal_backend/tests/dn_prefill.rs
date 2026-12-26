@@ -152,7 +152,7 @@ fn output_buffer(ex: &MetalExecutor, len: usize) -> Result<Buffer> {
 fn read_output(buffer: &BufferRef, len: usize) -> Result<Vec<f32>> {
     let mut out = read_f32_buffer(buffer, len + TAIL)?;
     assert!(
-        out[len..].iter().all(|v| v.is_nan()),
+        out[len..].iter().all(|v| v.to_bits() == f32::NAN.to_bits()),
         "overrun after {len} floats"
     );
     out.truncate(len);
@@ -575,6 +575,10 @@ fn check_projection_views(ex: &MetalExecutor) -> Result<()> {
     let (capacity, k, n) = (33, 512, 64);
     let base = test_affine_varied_u8(n, k)?;
     let input = ex.buffer_from_slice(&samples(capacity * k, 13, 0.1, 0.0), "offset lhs")?;
+    let reference = ex.resolve_linear_weight_buffers(
+        &LinearWeight::AffineQuantized(base.clone()),
+        "unshifted projection",
+    )?;
     for sentinel in [0x7fc1, 0x3f80] {
         let shifted = offset_weight(ex, &base, [64, 128, 192], sentinel)?;
         let weight = ex.resolve_linear_weight_buffers(
@@ -582,14 +586,14 @@ fn check_projection_views(ex: &MetalExecutor) -> Result<()> {
             "offset projection",
         )?;
         for rows in [2, 8, 31, 32, 33] {
-            for fast in [false, true] {
-                let run = |planned| -> Result<_> {
+            for (fast, strict) in [(false, false), (true, false), (true, true)] {
+                let run = |weight: &MetalLinearWeightBuffers, planned| -> Result<_> {
                     let output = output_buffer(ex, capacity * n)?;
                     let cb = ex.queue.new_command_buffer();
                     let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
                     let paths = capture_dispatch_paths(|| {
                         let enc = guard.encoder();
-                        let group = std::iter::once((&weight, &*output));
+                        let group = std::iter::once((weight, &*output));
                         if planned {
                             ProjectionRows::prefill(rows, capacity, fast)?
                                 .encode_group(ex, enc, &input, k, group)?;
@@ -597,7 +601,7 @@ fn check_projection_views(ex: &MetalExecutor) -> Result<()> {
                             ex.encode_shared_input_projections(enc, &input, rows, k, group)?;
                         } else {
                             ex.encode_matmul_weight_buffers(
-                                enc, &input, rows, k, &weight, &output, true,
+                                enc, &input, rows, k, weight, &output, true,
                             )?;
                         }
                         Ok(())
@@ -605,7 +609,9 @@ fn check_projection_views(ex: &MetalExecutor) -> Result<()> {
                     guard.end();
                     commit_and_wait(cb)?;
                     let mut data = read_output(&output, capacity * n)?;
-                    assert!(data[rows * n..].iter().all(|v| v.is_nan()));
+                    assert!(data[rows * n..]
+                        .iter()
+                        .all(|v| v.to_bits() == f32::NAN.to_bits()));
                     data.truncate(rows * n);
                     assert!(data.iter().all(|v| v.is_finite()));
                     Ok((
@@ -613,9 +619,26 @@ fn check_projection_views(ex: &MetalExecutor) -> Result<()> {
                         paths,
                     ))
                 };
-                with_fast_matmuls(fast, || -> Result<()> {
-                    assert_eq!(run(false)?, run(true)?, "rows={rows} fast={fast}");
-                    Ok(())
+                let _scope = install_verify_greedy_scope(strict);
+                with_verify_strict_override(strict, || {
+                    with_row_exact_matmuls(|| {
+                        with_fast_matmuls(fast, || -> Result<()> {
+                            let expected = run(&reference, false)?;
+                            assert!(
+                                expected
+                                    .1
+                                    .iter()
+                                    .any(|path| path.contains(&format!(" M={rows} N={n} K={k}"))),
+                                "{:?}",
+                                expected.1
+                            );
+                            for planned in [false, true] {
+                                let actual = run(&weight, planned)?;
+                                assert_eq!(expected, actual, "rows={rows} fast={fast} strict={strict} planned={planned} sentinel={sentinel:x}");
+                            }
+                            Ok(())
+                        })
+                    })
                 })?;
             }
         }
@@ -643,6 +666,19 @@ fn prefill_ops_refuse_short_views_before_dispatch() -> Result<()> {
     let paths = capture_dispatch_paths(|| {
         for fast in [false, true] {
             let plan = ProjectionRows::prefill(rows, 64, fast)?;
+            let shorter = ProjectionRows::prefill(rows - 1, rows, fast)?;
+            let mut prepared = LinearNaxInput::new(&input, rows, k);
+            assert!(matches!(
+                shorter.encode_delta(
+                    &ex,
+                    guard.encoder(),
+                    &mut prepared,
+                    &weight,
+                    &good,
+                    Some(crate::runtime_flags::DnU8Gemm::Simd2x2),
+                ),
+                Err(crate::InferError::Shape(_))
+            ));
             let group = [(&weight, &*good), (&weight, &*short)];
             assert!(plan
                 .encode_group(&ex, guard.encoder(), &input, k, group.into_iter())
@@ -653,20 +689,28 @@ fn prefill_ops_refuse_short_views_before_dispatch() -> Result<()> {
     assert!(paths.is_empty());
     guard.end();
     commit_and_wait(cb)?;
-    assert!(read_output(&good, rows * n)?.iter().all(|v| v.is_nan()));
+    assert!(read_output(&good, rows * n)?
+        .iter()
+        .all(|v| v.to_bits() == f32::NAN.to_bits()));
 
     let state = output_buffer(&ex, 4 * 128 * 128)?;
     let out = output_buffer(&ex, rows * 4 * 128)?;
     let large = output_buffer(&ex, rows * 1024)?;
     let tiny = output_buffer(&ex, 1)?;
-    let mut inputs: [&BufferRef; 5] = [&large; 5];
+    let inputs: [&BufferRef; 5] = [&large; 5];
     assert!(DeltaScan::new(rows, spec(), inputs, &state, &out, false).is_ok());
     assert!(DeltaScan::new(rows, spec(), inputs, &state, &state, false).is_err());
     assert!(DeltaScan::new(rows, spec(), inputs, &tiny, &out, false).is_err());
+    assert!(DeltaScan::new(rows, spec(), inputs, &state, &tiny, false).is_err());
+    // Each alias has room for the widest input and its destination.
+    let wide_out = output_buffer(&ex, rows * 1024)?;
+    assert!(DeltaScan::new(rows, spec(), inputs, &state, &wide_out, true).is_ok());
     for slot in 0..5 {
-        inputs[slot] = &tiny;
-        assert!(DeltaScan::new(rows, spec(), inputs, &state, &out, true).is_err());
-        inputs[slot] = &large;
+        for alias in [&tiny, &state, &wide_out] {
+            let mut invalid = inputs;
+            invalid[slot] = alias;
+            assert!(DeltaScan::new(rows, spec(), invalid, &state, &wide_out, true).is_err());
+        }
     }
     check_projection_views(&ex)
 }

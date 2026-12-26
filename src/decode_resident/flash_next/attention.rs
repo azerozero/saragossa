@@ -321,6 +321,8 @@ pub(crate) fn encode_qsa_projections(
     .chain(qk);
     if let Some(plan) = projection {
         plan.encode_group(executor, encoder, x, dims.hidden, projections)?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::visit_rows("qsa_group", rows);
     } else if share_bf16_input {
         executor.encode_shared_input_projections(encoder, x, rows, dims.hidden, projections)?;
     } else {
@@ -480,6 +482,8 @@ pub(crate) fn encode_qsa_output(
             dims.q_dim(),
             true,
         )?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::visit_rows("qsa_output", rows);
     } else {
         executor.encode_matmul_weight_buffers(
             encoder,

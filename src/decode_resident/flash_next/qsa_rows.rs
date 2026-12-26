@@ -977,10 +977,8 @@ impl SparseRows<'_> {
             );
             post_dispatch_barrier(encoder);
             #[cfg(test)]
-            {
-                tests::record_onepass(rows);
-                crate::metal_backend::trace_dispatch_path("qsa_onepass", rows, q_heads, d);
-            }
+            tests::record_onepass(rows);
+            crate::metal_backend::trace_dispatch_path("qsa_onepass", rows, q_heads, d);
             return Ok(());
         }
         let blocks_of = |row: usize| {

@@ -654,9 +654,17 @@ impl FlashNextSession {
             Some(prompt),
             Some(&mut |session, base, count, output, profile: &mut P| {
                 let tokens = &prompt[base + 1..base + count + 1];
+                #[cfg(test)]
+                let before = crate::metal_backend::ops::shadow::plan_count();
                 profile.span(Phase::Seed, |profile| {
                     session.mtp_seed_chunk(output.residuals, tokens, output.spare, profile)
                 })?;
+                #[cfg(test)]
+                assert_eq!(
+                    before,
+                    crate::metal_backend::ops::shadow::plan_count(),
+                    "plan entered MTP history"
+                );
                 #[cfg(test)]
                 if let Some(observe) = observe_seed.as_deref_mut() {
                     observe(session, output.residuals, tokens)?;
@@ -1003,6 +1011,8 @@ impl FlashNextSession {
         base: usize,
     ) -> Result<()> {
         debug_assert!((1..=VERIFY_ROWS).contains(&rows));
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::verify(true, rows);
         let buffers = &verify.batched;
         #[cfg(test)]
         let width = self.hc_dims.width();
@@ -1133,9 +1143,9 @@ impl FlashNextSession {
         // NOTE: Neither verification nor MTP history writes may inherit the
         // trunk's prefill policy, even when they borrow the same scratch.
         let ops = if prefill {
-            crate::runtime_flags::shared_ops()
+            crate::runtime_flags::qwen4_ops()
         } else {
-            crate::runtime_flags::SharedOps::default()
+            crate::runtime_flags::Qwen4Ops::default()
         };
         let projection = if ops.linear {
             Some(ProjectionRows::prefill(rows, buffers.rows, fast)?)
@@ -1485,7 +1495,7 @@ impl FlashNextSession {
                 }
             }
             #[cfg(test)]
-            if prefill {
+            if prefill && crate::metal_backend::ops::shadow::active() {
                 crate::metal_backend::ops::shadow::save(
                     &self.executor,
                     encoders.at(match layer.mixer {

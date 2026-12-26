@@ -10,6 +10,9 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 struct Trace {
     layer: usize,
+    routes_only: bool,
+    rows: Vec<(&'static str, usize, usize)>,
+    verification: Vec<(bool, usize)>,
     entries: Vec<(String, Buffer)>,
     visited: BTreeSet<&'static str>,
 }
@@ -22,9 +25,22 @@ pub(crate) struct Capture<T> {
     pub(crate) output: T,
     pub(crate) words: Vec<(String, Vec<u32>)>,
     pub(crate) visited: BTreeSet<&'static str>,
+    pub(crate) rows: Vec<(&'static str, usize, usize)>,
+    pub(crate) verification: Vec<(bool, usize)>,
 }
 
 pub(crate) fn capture<T>(run: impl FnOnce() -> Result<T>) -> Result<Capture<T>> {
+    capture_mode(false, run)
+}
+
+/// Only top-k outputs. Long chunks must keep the production segmented MoE
+/// selector and must not allocate a full set of per-layer snapshots.
+#[cfg(feature = "devtools")]
+pub(crate) fn capture_routes<T>(run: impl FnOnce() -> Result<T>) -> Result<Capture<T>> {
+    capture_mode(true, run)
+}
+
+fn capture_mode<T>(routes_only: bool, run: impl FnOnce() -> Result<T>) -> Result<Capture<T>> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -33,7 +49,10 @@ pub(crate) fn capture<T>(run: impl FnOnce() -> Result<T>) -> Result<Capture<T>> 
     }
     assert!(TRACE.with_borrow(Option::is_none));
     let _reset = Reset;
-    TRACE.set(Some(Trace::default()));
+    TRACE.set(Some(Trace {
+        routes_only,
+        ..Trace::default()
+    }));
     let output = run()?;
     let trace = TRACE.take().expect("invariant: active shadow trace");
     let mut words = Vec::with_capacity(trace.entries.len());
@@ -47,7 +66,46 @@ pub(crate) fn capture<T>(run: impl FnOnce() -> Result<T>) -> Result<Capture<T>> 
         output,
         words,
         visited: trace.visited,
+        rows: trace.rows,
+        verification: trace.verification,
     })
+}
+
+pub(crate) fn active() -> bool {
+    TRACE.with_borrow(|slot| slot.as_ref().is_some_and(|t| !t.routes_only))
+}
+
+impl<T> Capture<T> {
+    pub(crate) fn assert_verification(&self, batched: bool, rows: usize) {
+        let expected = if batched {
+            vec![(true, rows)]
+        } else {
+            vec![(false, 1); rows]
+        };
+        assert_eq!(self.verification, expected, "actual verification encoder");
+        assert!(self.visited.is_empty(), "prefill plan entered verification");
+    }
+}
+
+pub(crate) fn verify(batched: bool, rows: usize) {
+    TRACE.with_borrow_mut(|slot| {
+        if let Some(trace) = slot {
+            trace.verification.push((batched, rows));
+        }
+    });
+}
+
+pub(crate) fn visit_rows(site: &'static str, rows: usize) {
+    TRACE.with_borrow_mut(|slot| {
+        if let Some(trace) = slot {
+            trace.visited.insert(site);
+            trace.rows.push((site, trace.layer, rows));
+        }
+    });
+}
+
+pub(crate) fn plan_count() -> usize {
+    TRACE.with_borrow(|slot| slot.as_ref().map_or(0, |t| t.rows.len()))
 }
 
 pub(crate) fn layer(layer: usize) {
@@ -71,8 +129,35 @@ pub(crate) fn save(
     encoder: &ComputeCommandEncoderRef,
     tensors: &[(&'static str, &BufferRef, usize)],
 ) -> Result<()> {
+    save_mode(executor, encoder, tensors, false)
+}
+
+#[cfg(feature = "devtools")]
+pub(crate) fn routes(
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    ids: &BufferRef,
+    scores: &BufferRef,
+    slots: usize,
+) -> Result<()> {
+    save_mode(
+        executor,
+        encoder,
+        &[("ids", ids, slots), ("scores", scores, slots)],
+        true,
+    )
+}
+
+fn save_mode(
+    executor: &MetalExecutor,
+    encoder: &ComputeCommandEncoderRef,
+    tensors: &[(&'static str, &BufferRef, usize)],
+    routes_only: bool,
+) -> Result<()> {
     TRACE.with_borrow_mut(|slot| {
-        let Some(trace) = slot else { return Ok(()) };
+        let Some(trace) = slot.as_mut().filter(|t| t.routes_only == routes_only) else {
+            return Ok(());
+        };
         post_dispatch_barrier(encoder);
         for &(name, source, len) in tensors {
             assert!(len <= source.length() as usize / 4, "{name}");
@@ -96,9 +181,21 @@ fn shadow_capture_is_scoped_on_error() -> Result<()> {
     });
     assert!(result.is_err());
     let fresh = capture(|| {
-        visit("fresh");
+        assert!(active());
+        layer(7);
+        visit_rows("fresh", 3);
+        assert_eq!(plan_count(), 1);
         Ok(())
     })?;
     assert_eq!(fresh.visited, BTreeSet::from(["fresh"]));
+    assert_eq!(fresh.rows, [("fresh", 7, 3)]);
+    let verification = capture_mode(true, || {
+        assert!(!active());
+        verify(true, 2);
+        Ok(())
+    })?;
+    verification.assert_verification(true, 2);
+    assert!(!active());
+    assert_eq!(plan_count(), 0);
     Ok(())
 }

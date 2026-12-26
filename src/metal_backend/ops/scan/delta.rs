@@ -81,7 +81,7 @@ impl<'a> DeltaScan<'a> {
             )?
         {
             #[cfg(test)]
-            super::super::shadow::visit("delta_pipelined");
+            super::super::shadow::visit_rows("delta_pipelined", rows);
             return Ok(());
         }
         let [conv, q, k, beta, decay] = self.inputs;
@@ -100,7 +100,7 @@ impl<'a> DeltaScan<'a> {
             self.spec,
         )?;
         #[cfg(test)]
-        super::super::shadow::visit("delta_sequence");
+        super::super::shadow::visit_rows("delta_sequence", rows);
         Ok(())
     }
 }
