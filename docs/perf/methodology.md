@@ -145,6 +145,57 @@ They use thread-local overrides on a session opened with the candidate
 pipelines. Only the listed switches may differ. The standalone probes retain
 their historical sample counts. Use xtask for randomized, admitted blocks.
 
+### Measure steady decode
+
+First run the ignored `tests::encode_ahead::qwen4_encode_ahead_full_depth_bitwise`
+oracle under `decode_resident::flash_next` with an MTP checkpoint in
+`SARAGOSSA_QWEN4EXP_DIR`. Omit `SARAGOSSA_QWEN4_DIAG_IDS` for the short
+prompt, then run with each measured ID file. Each arm opens independent
+storage. Require exact token IDs, captured logits (including rejected rows),
+residuals, QSA selections and score bits, recurrent state, KV, rings and
+MTP history. Forced acceptance and rejection use scalar trunk and MTP
+steps to check rollback and the next proposal. A serial fallback in an
+eligible candidate fails the probe.
+
+With the same checkpoint and prompt files as above, run each endpoint
+in a fresh output directory.
+
+```sh
+for task in ar mtp1
+do
+  cargo xtask abba --test "${probes}::decode_abba::qwen4_decode_${task}_abba" \
+    --arm A=SARAGOSSA_QWEN4_ENCODE_AHEAD=0 --arm B=SARAGOSSA_QWEN4_ENCODE_AHEAD=1 \
+    --len 4096,32768 --ids "$ids" --blocks 12 --owner decode --prio 15 \
+    --env SARAGOSSA_QWEN4_PREFILL_FAST=1 --env SARAGOSSA_QWEN4_PREFILL_ROWS=2048 \
+    --out ".tmp/decode-$task"
+done
+```
+
+With only the encode-ahead switch in the arms, each block opens one
+session, warms A and B, then resets before each ABBA or BAAB request.
+The test overrides the switch per slot. Values must be `0` or `1`, including
+deliberate A/A controls. Other arm keys select separate processes per
+scored slot. Sequential replay with a row setting of 0 or 1 reports one
+effective row. The runner compares the requested and effective flags and
+the SHA-256 of all 129 generated IDs across warmups, slots and blocks for
+each prompt, including on resume.
+
+Both endpoints time 128 tokens **after** first-token readback. The v1
+wire field `ttft_ns` carries this fixed-count decode duration, also stored
+in `dispatch.decode_ns`. Use `dispatch.tok_s` for throughput and divide
+decode time by `dispatch.cycles` for time per AR step or MTP cycle.
+The final MTP cycle can have zero draft depth. Only two-row cycles count
+towards `dispatch.pairs` and eligible prepared verifications.
+
+For diagnostics run either ignored endpoint directly with `devtools` and
+`SARAGOSSA_QWEN4_DECODE_TRACE=1` (off by default, cached at first use).
+The warm and measured requests have separate stderr begin/end markers.
+Each AR step or speculative draft and verification reports its position,
+whether it was prepared, CPU recording time (`decode_encode_us`) and
+the blocking tail (`decode_wait_us`). Prompt replay and DFlash are excluded.
+Encoding can overlap the preceding submission. These fields exclude duty
+pacing and their sum cannot measure GPU time. Keep tracing off for scoring.
+
 ### Profile after clean measurement
 
 ```sh
@@ -242,7 +293,9 @@ Archive the following files together and keep local paths private.
   A successful `job-N.json` records the artifact and raw observations.
   Each probe invocation emits one `SARAGOSSA_ABBA_V1` line with all its
   warm and measured slots. Match the exact order, block number, flags,
-  prompt hash, endpoint, rows, reuse and first token. Times are integer ns.
+  prompt hash, endpoint, rows, reuse and first token. Decode probes also
+  require the full generated-token hash and use `ttft_ns` for the 128-token
+  decode interval. Times are integer ns.
 - The runner replaces `partial.json` atomically after every accepted job
   and every gate veto. Each veto increments `excluded_jobs` and adds an
   entry to `exclusions` with the job, log, reason, phase and affected slot

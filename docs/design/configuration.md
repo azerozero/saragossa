@@ -288,6 +288,7 @@ and batch size at dispatch.
 | `qwen4_prefill_moe_seg_variant` | `"bm32"` with fused shared combine |
 | `qwen4_qsa_indexed_ar` | Indexed sparse attention during eligible AR steps |
 | `moe_shared_u8` | Fused shared projections for Flash-Next only. An explicit setting applies to all executors. |
+| `qwen4_encode_ahead` | Off. Record one AR step or a depth-one MTP verifier during the preceding submission. |
 | `qwen4_hc_boundary` | Two dispatches per eligible resident single-token hyper-connection site |
 
 Compact routing requires at least 1024 rows and the Qwen4 35B u4/gs64
@@ -303,6 +304,15 @@ measured a median TTFT speedup over grouped MoE of 1.0586× at 4k and
 1.0489× at 32k (`p_block=0.00049` at each length). The fused combine
 preserved the bits of the earlier two-pass BM32 implementation, which
 measured 1.043× and 1.042× in separate runs.
+
+### Flash-Next decode scheduling
+
+Set `SARAGOSSA_QWEN4_ENCODE_AHEAD=1` or
+`--set acceleration.qwen4_encode_ahead=true` to opt in. No preset enables it.
+The independent `SARAGOSSA_QWEN4_DECODE_TRACE=1` diagnostic requires
+`devtools`. Both switches default off and are cached at first use. Restart
+the process to change them. The [resident scheduling rules](../perf/flashnext-resident.md#recording-one-command-ahead)
+describe eligibility, late inputs and profiling exclusions.
 
 ### Flash-Next verification
 
