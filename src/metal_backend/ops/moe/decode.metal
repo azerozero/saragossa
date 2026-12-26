@@ -155,6 +155,7 @@ kernel void moe_select_swiglu(
     threadgroup Routes routes;
     threadgroup float projected[8];
     if (tile.y < n / 4u) {
+        #pragma METAL fp contract(off)
         // NOTE: Each SIMD group owns one slot, four outputs per slot.
         const uint id = select_route(logits + row * 256u, ids + row * 8u, scores + row * 8u,
                                      routes, sg, lane, tile.y == 0u);
@@ -164,8 +165,11 @@ kernel void moe_select_swiglu(
             const float a = simd_sum(g[i]);
             const float b = simd_sum(u[i]);
             if (lane == 0u) {
-                #pragma METAL fp contract(off)
-                hidden[(row * 8u + sg) * n + tile.y * 4u + i] = (a / (1.0f + exp(-a))) * b;
+                // NOTE: The gather selects the f32 activation before multiplying by up.
+                // Without its runtime activation branch, fast math can reassociate
+                // the multiply with the division even with contraction disabled.
+                volatile float activated = a / (1.0f + exp(-a));
+                hidden[(row * 8u + sg) * n + tile.y * 4u + i] = activated * b;
             }
         }
     } else if (tile.y == n / 2u) {
