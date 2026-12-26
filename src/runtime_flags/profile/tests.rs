@@ -390,6 +390,24 @@ fn load_reports_missing_file() {
 }
 
 #[test]
+fn moe_decode_needs_an_explicit_opt_in() {
+    let name = "SARAGOSSA_QWEN4_MOE_DECODE";
+    for preset in [
+        None,
+        Some("fast"),
+        Some("exact"),
+        Some("low-mem"),
+        Some("throughput"),
+    ] {
+        let resolved = Resolved::resolve(preset, &[]).expect("invariant: built-in profile");
+        assert!(!resolved.profile.env_entries().contains_key(name));
+    }
+    let enabled = Resolved::resolve(None, &["acceleration.qwen4_moe_decode=true".into()])
+        .expect("invariant: supported MoE override");
+    assert_eq!(enabled.profile.env_entries()[name], "true");
+}
+
+#[test]
 fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
     let exact = Resolved::resolve(Some("exact"), &[]).expect("invariant: exact preset");
     let flags = exact.profile.env_entries();

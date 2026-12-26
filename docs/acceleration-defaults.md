@@ -125,7 +125,7 @@ replay comparisons.
 | Fused u8 shared expert (gate, up and SwiGLU) | On for Flash-Next only | `SARAGOSSA_RUST_MOE_SHARED_U8=0` disables fusion. An explicit `1` opts in all eligible executors. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs and Flash-Next verification with u8 QMM2 | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
-| Three-dispatch MoE decode | Off | `SARAGOSSA_QWEN4_MOE_DECODE=1` opts into the 256-expert, top-8 u4 gs64 and shared u8 gs128 path. Other layouts keep the existing dispatches. | Flash-Next AR, MTP draft and two-row verification | [Eligibility](../src/metal_backend/ops/moe/decode.rs), [identity tests](../src/decode_resident/flash_next/tests/moe_decode.rs) |
+| Three-dispatch MoE decode | Off | `SARAGOSSA_QWEN4_MOE_DECODE=1` requires [eligible kernels and weights](#three-dispatch-moe-decode). | Flash-Next greedy AR, depth-one MTP draft and its two-row verification | [Eligibility](../src/metal_backend/ops/moe/decode.rs), [identity tests](../src/decode_resident/flash_next/tests/moe_decode.rs) |
 | Flash-Next decode kernels | Parallel top-8 selection over 256 experts, fused routed/shared outputs without a residual, and the wide f32 router are on for eligible shapes. | Set `SARAGOSSA_QWEN4_DEC_TOPK_PAR`, `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` or `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE` to `0` to disable each kernel. | Qwen4 | [Runtime flags](../src/runtime_flags.rs) |
 | Reduced draft vocabulary | Off. The full head remains the fallback. | `SARAGOSSA_QWEN4_DRAFT_VOCAB=32k` or `64k` | Qwen4 resident u6 proposal heads | [Eligibility and measurements](perf/flashnext-draft-vocab.md) |
 | Qwen4 row prefill | On. Chunks start at 2048 rows with FAST (default) or 1024 without it and can halve down to 16 under memory pressure. | `SARAGOSSA_QWEN4_PREFILL_ROWS=N` (`0` or `1` for token-by-token replay). See [profiles](#profiles) for reference arithmetic. | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
@@ -193,6 +193,37 @@ only if you explicitly set `SARAGOSSA_RUST_MOE_SHARED_U8=1`. Setting
 `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0` also skips the library and still
 warns once when shared u8 fusion is enabled. If the library or any pipeline
 fails to compile, the executor warns and continues with separate projections.
+
+## Three-dispatch MoE decode
+
+Set `SARAGOSSA_QWEN4_MOE_DECODE=1` before startup or pass
+`--set acceleration.qwen4_moe_decode=true`. No preset enables it. With the
+switch absent the executor skips the library and keeps the original encoders.
+The candidate runs the router, selection with gate/up and SwiGLU, then down
+projection with ordered combine. It applies only to greedy AR and full-head
+depth-one MTP drafts and their batched verification pairs. Prefill (including
+a two-row tail), replay, one-row verification, sampling, DFlash, compact
+heads, suffix, hybrid and deeper drafts keep their usual paths.
+
+- The specialization requires hidden width 2048, intermediate width 512,
+  256 experts, top 8, routed u4 groups of 64, shared u8 groups of 128 and
+  f32 router and scalar weights. Metal must support 32-wide SIMD groups,
+  256 threads for selection and 288 for combine.
+- Keep shared u8 enabled (`SARAGOSSA_RUST_MOE_SHARED_U8`), with the standard
+  fast u8 QMV or two-row QMM2 profile. Keep `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP`,
+  `SARAGOSSA_RUST_FUSED_GATE_UP`, `SARAGOSSA_RUST_DENSE_QMV_FAST` and
+  `SARAGOSSA_RUST_TOPK8_FAST` enabled. Leave `SARAGOSSA_RUST_GATHER_FAST`
+  unrestricted so gate/up and down are both eligible.
+- Single rows require `SARAGOSSA_QWEN4_DEC_TOPK_PAR`,
+  `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` and `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE`.
+  Pairs require `SARAGOSSA_QWEN4_VERIFY_BATCHED=1`,
+  `SARAGOSSA_RUST_MOE_VERIFY_TAIL=2` and
+  `SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS` of at least two.
+
+An unavailable library or incompatible profile or layout leaves the original
+encoders active. The executor reports compilation errors and warns once per
+row count on a declined request. Malformed affine or dense storage fails
+before dispatch. An error after dispatch propagates without retry.
 
 ## Merged and renamed flags
 
