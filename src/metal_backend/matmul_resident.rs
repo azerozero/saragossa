@@ -201,8 +201,10 @@ impl MetalExecutor {
         Ok(())
     }
 
+    /// One running f32 sum per lane, including across 512-column boundaries.
+    /// The caller checks that the weight width matches `in_dim`.
     #[inline]
-    fn encode_resident_dense_fallback(
+    pub(crate) fn encode_resident_dense_fallback(
         &self,
         encoder: &ComputeCommandEncoderRef,
         lhs_buffer: &BufferRef,

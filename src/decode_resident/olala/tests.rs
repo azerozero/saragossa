@@ -699,10 +699,71 @@ fn olala_blocks_metal_chain_routes_real() {
     }
 }
 
+// Mini's widest projection has K=128. Cross two 512-column blocks here
+// so the fast f32 selector would actually change the dispatch.
+fn check_aligned_f32_fallback(executor: &crate::metal_backend::MetalExecutor) -> Result<()> {
+    use super::{upload, weights, OlalaFast, Projections, TiledPrecision};
+    use crate::metal_backend::{
+        capture_dispatch_paths, commit_and_wait, ops::shadow, EncoderEndGuard,
+    };
+    use crate::olala_ref::tests::gemm::{rhs, samples};
+    use crate::runtime_flags::{with_shared_ops, SharedOps};
+
+    let (n, k) = (64, 1024);
+    let queue = executor.device().new_command_queue();
+    let input = upload(executor, &samples(32 * k, 17));
+    let weight = weights(executor, n, k, &rhs(n * k, 37), false, None)?;
+    for (rows, linear) in [
+        (32, None),
+        (32, Some(TiledPrecision::Precise)),
+        (31, Some(TiledPrecision::Fast)),
+        (1, Some(TiledPrecision::Fast)),
+    ] {
+        let mode = OlalaFast {
+            linear,
+            ..OlalaFast::EXACT
+        }
+        .projection_mode();
+        let run = |ops| {
+            with_shared_ops(ops, || {
+                shadow::capture(|| {
+                    let out = upload(executor, &vec![f32::NAN; rows * n]);
+                    let cb = queue.new_command_buffer();
+                    let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+                    let plan = Projections::new(executor, rows, 32, mode)?;
+                    let paths = capture_dispatch_paths(|| {
+                        plan.encode(guard.encoder(), &input, k, &weight, &out)
+                    })?;
+                    guard.end();
+                    commit_and_wait(cb)?;
+                    Ok(paths)
+                })
+            })
+        };
+        let old = run(SharedOps::default())?;
+        let new = run(SharedOps {
+            linear: true,
+            ..SharedOps::default()
+        })?;
+        assert!(old.visited.is_empty() && new.visited.contains("linear"));
+        assert_eq!(
+            old.output,
+            [format!("dense_matmul_rhs_t_f32 M={rows} N={n} K={k}")]
+        );
+        assert_eq!(old.output, new.output);
+        assert_eq!(old.words.len(), 1);
+        let (_, bits) = &old.words[0];
+        assert_eq!(bits.len(), rows * n);
+        assert!(bits.iter().all(|&v| f32::from_bits(v).is_finite()));
+        assert_eq!(old.words, new.words);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "Metal GPU, synthetic shared projections and rejected spans"]
 fn olala_ops_linear_synthetic() -> crate::Result<()> {
-    use super::{upload, weights, Projections, TiledPrecision};
+    use super::{upload, weights, ProjectionMode, Projections, TiledPrecision};
     use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
     use crate::runtime_flags::{with_shared_ops, SharedOps};
 
@@ -715,6 +776,7 @@ fn olala_ops_linear_synthetic() -> crate::Result<()> {
         super::quant_tests::check_ragged_tiles()?;
 
         let executor = MetalExecutor::new()?;
+        check_aligned_f32_fallback(&executor)?;
         let queue = executor.device().new_command_queue();
         let short = upload(&executor, &[1.0_f32; 63]);
         let weight = weights(&executor, 64, 64, &[1.0; 4096], true, None)?;
@@ -722,8 +784,12 @@ fn olala_ops_linear_synthetic() -> crate::Result<()> {
         let before = executor.linear_by_quant_shape_lhs_conversions();
         let cb = queue.new_command_buffer();
         let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
+        let mode = ProjectionMode {
+            nax: Some(TiledPrecision::Fast),
+            continuous_f32: false,
+        };
         for rows in [1, 31, 32] {
-            let plan = Projections::new(&executor, rows, 33, Some(TiledPrecision::Fast))?;
+            let plan = Projections::new(&executor, rows, 33, mode)?;
             assert!(plan
                 .encode(guard.encoder(), &short, 64, &weight, &out)
                 .is_err());
@@ -737,9 +803,44 @@ fn olala_ops_linear_synthetic() -> crate::Result<()> {
 }
 
 #[test]
+fn olala_exact_projection_selection() {
+    use super::{OlalaFast as Fast, ProjectionMode, TiledPrecision};
+
+    let resolve = |exact, list| {
+        Fast::DEFAULT
+            .resolve(exact, list, Fast::EXACT)
+            .projection_mode()
+    };
+    let continuous = ProjectionMode {
+        nax: None,
+        continuous_f32: true,
+    };
+    assert_eq!(resolve(true, Some("linear,reorg")), continuous);
+    assert_eq!(Fast::EXACT.projection_mode(), continuous);
+    for list in ["", "reorg", "grouped_experts"] {
+        assert_eq!(resolve(false, Some(list)), continuous, "{list}");
+    }
+    let qmv = ProjectionMode {
+        nax: None,
+        continuous_f32: false,
+    };
+    for list in ["weights", "weights,reorg"] {
+        assert_eq!(resolve(false, Some(list)), qmv, "{list}");
+    }
+    let nax = Some(TiledPrecision::Precise);
+    assert_eq!(
+        resolve(false, Some("linear,reorg")),
+        ProjectionMode { nax, ..continuous }
+    );
+    for fast in [Fast::DEFAULT, Fast::XP] {
+        assert_eq!(fast.projection_mode(), ProjectionMode { nax, ..qmv });
+    }
+}
+
+#[test]
 #[ignore = "Metal GPU, synthetic bf16 weights with NAX or QMV fallback"]
 fn olala_linear_precision_synthetic() -> crate::Result<()> {
-    use super::{upload, weights, Projections, TiledPrecision};
+    use super::{upload, weights, ProjectionMode, Projections, TiledPrecision};
     use crate::metal_backend::{commit_and_wait, read_f32_buffer, EncoderEndGuard, MetalExecutor};
     use crate::olala_ref::tests::gemm::{relative_l2, rhs, samples};
 
@@ -759,7 +860,11 @@ fn olala_linear_precision_synthetic() -> crate::Result<()> {
             let casts = executor.linear_by_quant_shape_lhs_conversions();
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
-            Projections::new(&executor, rows, 128, precision)?.encode(
+            let mode = ProjectionMode {
+                nax: precision,
+                continuous_f32: false,
+            };
+            Projections::new(&executor, rows, 128, mode)?.encode(
                 guard.encoder(),
                 &input,
                 k,

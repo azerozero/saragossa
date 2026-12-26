@@ -83,8 +83,10 @@ SARAGOSSA_OLALA_FAST="$v4_x" saragossa run "$model"
   Omitted fusions stay off. In a mixed list a minus entry disables its
   fusion regardless of order. For example, `moe_decode,-moe_decode`
   leaves no levers enabled before individual switches apply.
-  An empty value (`SARAGOSSA_OLALA_FAST=''`)
-  selects the oracle when all individual switches are unset.
+  An empty list (`SARAGOSSA_OLALA_FAST=`) resolves to `OlalaFast::EXACT`
+  when the individual switches are unset. Individual switches can still
+  add levers to that empty list. Unsetting the list restores the checkpoint
+  defaults.
   `SARAGOSSA_OLALA_FAST=weights,reorg` selects E.
   Packed u4/u8 checkpoints retain E by default because their expert
   kernels require exact-order reductions.
@@ -305,6 +307,65 @@ manifests can still be supplied to `--exclude`.
 The pilot labels Xp, X1p and X2p are development-only. Sealed manifests
 use X for the original Xp configuration. All launches
 discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
+
+## Exact projection order and fingerprints
+
+With the `weights` lever off, all six dense projections per layer use
+`dense_matmul_rhs_t_f32` in prefill and decode unless an explicitly
+requested NAX projection succeeds. Exact, `reorg` alone and
+`grouped_experts` alone therefore keep the same f32 accumulation order.
+The same rule applies when NAX declines a projection or a chunk has one row.
+With fast QMV enabled, this replaces `dense_qmv_fast_f32` where K is a
+multiple of 512 and N a multiple of 8. On Olala-v1.0-mini-7A1B that changes
+173 of 216 dispatches per pass without NAX. Dimensions below are [N, K].
+
+| Projection | Shape | Changed per pass |
+|---|---|---:|
+| Mamba fused input and mixer output | [7344, 1536], [1536, 3072] | 58 |
+| Attention mixer output | [1536, 4608] | 7 |
+| MoE down projection | [384, 1536] | 36 |
+| Shared expert fc_1 and fc_2 | [1536, 1536] each | 72 |
+
+The attention input [11908, 1536] and MoE up projection [1536, 384]
+already use this kernel. The bf16 head, routing and routed expert products
+are separate. The f32 reference paths trade row reuse for reproducibility.
+E, Xp and the bf16 and packed serving defaults all enable `weights` and
+keep their existing selectors.
+
+The blocked kernel starts a new subtotal every 16 products per lane.
+Exact and lossless bf16 QMV instead accumulate columns `lane + 32*i` in
+order across the whole row, then call `simd_sum` once. This removes a
+source of drift when fast math is off. As in the
+[CPU comparisons](../../src/decode_resident/olala/tests.rs), the final
+SIMD reduction can still round differently from a scalar CPU dot product.
+
+On the reference M5, `olala_session_bits_digest_real` requires one pair
+for exact, E, grouped E and weights on the pinned bf16 inputs. Logits and
+state hash to `a69ace60dacc1a50`, routes to `f125a04f196fbc4f`. Metal
+compiles the shared library at runtime. The macOS build and its Metal
+compiler can affect contraction and reassociation. Rust's `DefaultHasher`
+can also change with the toolchain.
+
+### Recheck a fingerprint after a toolchain change
+
+1. Record the revision, GPU, `sw_vers`, Xcode and Metal compiler versions
+   where available, and `rustc -Vv`. Verify config, greedy fixture and
+   checkpoint against `BF16_INPUTS_SHA256` in
+   [session_tests.rs](../../src/decode_resident/olala/session_tests.rs).
+   Set `SARAGOSSA_OLALA_QUANT=0` and use the original 113-case v3 corpus.
+2. Run `olala_projection_routing_golden_real`, `olala_session_reorg_matches_bits_real`,
+   `olala_session_bits_digest_real` and `olala_corpus_v3_real` with
+   (`SARAGOSSA_RUST_METAL_FAST_MATH`, `SARAGOSSA_RUST_DENSE_QMV_FAST`)
+   set to (1, 1), (0, 1) and (0, 0). Start a fresh process for each pair.
+   A `OnceLock` caches the QMV selector and built Metal pipelines retain
+   their compilation options. The thread-local math override applies to
+   new compilations on that thread. Check for zero reorganization gaps
+   with both f32 and bf16 weights at chunk sizes 256 and 1.
+3. Repeat on the same inputs and compare the same revision on the old
+   and new toolchains. Investigate any split by arm, chunk or mode and
+   any routing or v3 failure. Only after explaining a reproducible common
+   shift, update `BF16_EXACT` and `BF16_ROUTES` together with the recorded
+   evidence and rerun the matrix. Keep the bit comparisons and v3 limits.
 
 ## Single-token Mamba-3 decode
 

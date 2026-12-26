@@ -1,4 +1,4 @@
-//! Row projections whose bf16 fallback must use the decode reduction order.
+//! Row projections with an explicit f32 reduction order and decode-order bf16.
 
 use crate::metal_backend::eligibility::LinearLayout;
 use crate::metal_backend::{LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers};
@@ -11,6 +11,7 @@ pub(crate) struct ProjectionRows {
     active: usize,
     capacity: usize,
     precision: Option<TiledPrecision>,
+    continuous_f32: bool,
 }
 
 impl ProjectionRows {
@@ -18,6 +19,7 @@ impl ProjectionRows {
         active: usize,
         capacity: usize,
         precision: Option<TiledPrecision>,
+        continuous_f32: bool,
     ) -> Result<Self> {
         if active == 0 || active > capacity {
             return Err(InferError::Shape(format!(
@@ -28,6 +30,7 @@ impl ProjectionRows {
             active,
             capacity,
             precision: precision.filter(|_| active > 1),
+            continuous_f32,
         })
     }
 
@@ -62,6 +65,20 @@ impl ProjectionRows {
         // NOTE: A singleton skips NAX but still needs a safe QMV input span.
         executor.validate_linear_fallback_buffers(x, layout.rows, k, weight, y)?;
         match weight {
+            // Keep a single running sum per lane even for aligned rows.
+            MetalLinearWeightBuffers::Dense { rhs, in_dim, .. }
+                if self.continuous_f32 && *in_dim == k =>
+            {
+                executor.encode_resident_dense_fallback(
+                    encoder,
+                    x,
+                    rhs,
+                    y,
+                    layout.rows,
+                    layout.in_dim,
+                    layout.out_dim,
+                )?;
+            }
             MetalLinearWeightBuffers::DenseBf16 { rhs, in_dim, .. } if *in_dim == k => {
                 executor.encode_dense_qmv_rhs_bf16(
                     encoder,
@@ -92,7 +109,7 @@ impl ProjectionRows {
 #[test]
 fn projection_rows_keep_capacity_and_singleton_policy() -> Result<()> {
     for active in [0, 34, usize::MAX] {
-        assert!(ProjectionRows::new(active, 33, None).is_err());
+        assert!(ProjectionRows::new(active, 33, None, false).is_err());
     }
     for active in [1, 2, 8, 31, 32, 33] {
         for precision in [
@@ -100,9 +117,12 @@ fn projection_rows_keep_capacity_and_singleton_policy() -> Result<()> {
             Some(TiledPrecision::Fast),
             Some(TiledPrecision::Precise),
         ] {
-            let plan = ProjectionRows::new(active, 33, precision)?;
-            assert_eq!((plan.active, plan.capacity), (active, 33));
-            assert_eq!(plan.precision, if active == 1 { None } else { precision });
+            for continuous_f32 in [false, true] {
+                let plan = ProjectionRows::new(active, 33, precision, continuous_f32)?;
+                assert_eq!((plan.active, plan.capacity), (active, 33));
+                assert_eq!(plan.precision, if active == 1 { None } else { precision });
+                assert_eq!(plan.continuous_f32, continuous_f32);
+            }
         }
     }
     Ok(())

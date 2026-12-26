@@ -1766,11 +1766,8 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
             }
         }
     }
-    // E and the weights lever must stay bit-identical to exact
-    // (chunks of 256 and token by token). NOTE: the bf16 qmv accumulates
-    // continuously and the fast f32 qmv by sub-sums of 512 blocks: the source
-    // order differs, the observed identity likely comes from the
-    // Metal compiler's reassociation. This assertion guards it.
+    // Both f32 exact and bf16 QMV carry one sum per lane through the row.
+    // Check E, grouped E and weights against exact in either math mode.
     let (_, _, exact, exact_routes) = digests[0];
     for (name, chunk, digest, routes) in digests {
         assert_eq!(digest, exact, "{name}, chunks {chunk}: logits or states");
@@ -1778,6 +1775,7 @@ fn olala_session_bits_digest_real() -> std::io::Result<()> {
     }
     // Both paths share the differential gate. Check for common drift only on
     // the reference inputs. Avoid rereading 13 GB when both digests agree.
+    // See docs/perf/olala-v4.md before re-pinning after a Metal compiler change.
     const BF16_EXACT: u64 = 0xa69a_ce60_dacc_1a50;
     const BF16_ROUTES: u64 = 0xf125_a04f_196f_bc4f;
     let checkpoint = reference.checkpoint();

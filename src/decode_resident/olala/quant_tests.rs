@@ -181,8 +181,17 @@ pub(super) fn check_ragged_tiles() -> crate::Result<()> {
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
             let before = executor.linear_by_quant_shape_dispatches();
-            super::Projections::new(&executor, rows, 64, Some(super::TiledPrecision::Fast))?
-                .encode(guard.encoder(), &input, k, &weight, &out)?;
+            let mode = super::ProjectionMode {
+                nax: Some(super::TiledPrecision::Fast),
+                continuous_f32: false,
+            };
+            super::Projections::new(&executor, rows, 64, mode)?.encode(
+                guard.encoder(),
+                &input,
+                k,
+                &weight,
+                &out,
+            )?;
             guard.end();
             commit_and_wait(cb)?;
             let gemm = bits == 16 || (bits == 8 && n == 1536 && qmm_na_fused_tiled_enabled());

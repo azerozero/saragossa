@@ -867,7 +867,8 @@ impl OlalaMoeMetal {
     ) -> Result<()> {
         let rows = pass.rows();
         let d = self.dims;
-        let linear = Projections::new(&self.executor, rows, self.rows, self.fast.linear)?;
+        let linear =
+            Projections::new(&self.executor, rows, self.rows, self.fast.projection_mode())?;
         let w = self
             .layers
             .get(layer)

@@ -758,7 +758,7 @@ pub(crate) struct OlalaMambaMetal {
     layers: Vec<Option<MLayer>>,
     /// Maximum tokens per pass.
     rows: usize,
-    fast_linear: Option<super::TiledPrecision>,
+    projections: super::ProjectionMode,
     /// Only session calls apply upstream boundary rounding.
     pub(super) mode: OlalaStateMode,
     #[cfg(test)]
@@ -931,7 +931,7 @@ impl OlalaMambaMetal {
             rows,
             #[cfg(test)]
             tiled_dispatches: 0,
-            fast_linear: fast.linear,
+            projections: fast.projection_mode(),
             mode: OlalaStateMode::Exact,
             #[cfg(test)]
             fused_dispatches: 0,
@@ -1082,7 +1082,7 @@ impl OlalaMambaMetal {
     ) -> Result<()> {
         let rows = pass.rows();
         let lay = self.layout;
-        let linear = Projections::new(&self.executor, rows, self.rows, self.fast_linear)?;
+        let linear = Projections::new(&self.executor, rows, self.rows, self.projections)?;
         let kernels = &self.kernels;
         let state = self
             .layers
