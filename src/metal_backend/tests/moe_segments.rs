@@ -109,7 +109,7 @@ fn experts(ex: &MetalExecutor, n: usize, k: usize, seed: u32) -> Result<StackedA
     })
 }
 
-fn weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {
+pub(super) fn weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {
     let dense = |out_dim, in_dim, values: &[f32]| -> Result<_> {
         Ok(MetalLinearWeightBuffers::Dense {
             rhs: ex.buffer_from_slice(values, "seg dense")?,
@@ -138,7 +138,7 @@ fn weights(ex: &MetalExecutor) -> Result<MetalMoeSharedWeights> {
     })
 }
 
-fn with_shared_u8(
+pub(super) fn with_shared_u8(
     ex: &MetalExecutor,
     mut w: MetalMoeSharedWeights,
 ) -> Result<MetalMoeSharedWeights> {
