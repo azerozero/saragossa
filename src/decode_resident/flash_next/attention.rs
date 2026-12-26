@@ -456,6 +456,10 @@ fn encode_qsa_kv(
 
 /// `o_proj` over `rows` gated rows `[rows, heads·head_dim]` → `out
 /// [rows, hidden]`. Ends with a barrier.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit row buffers and projection policy"
+)]
 pub(crate) fn encode_qsa_output(
     executor: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,

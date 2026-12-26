@@ -128,6 +128,11 @@ fn replay(session: &mut FlashNextSession, len: usize, rows: usize, real: bool) -
             metal_flags::moe_shared_u8_enabled(true)
         );
     }
+    // Decode-only controls intentionally change the trace. Keep the original
+    // path-sensitive witness intact and expose its numerical part separately.
+    if real {
+        eprintln!("ops6-values trunk {len} {rows} {bits}");
+    }
     hash.update(bits);
     hash.update(format!("{paths:?}{next:?}{hc:?}"));
     Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
@@ -205,5 +210,155 @@ fn flash_next_prefill_witness_real() -> DiagResult {
         "ops6-witness dflash {}",
         witness(&mut session, bytemuck::cast_slice(taps.data()))?
     );
+    Ok(())
+}
+
+// Keep the two owners disjoint. In particular, never advance an SSM twice
+// in the same submission, and drop the first session before opening another.
+fn shadow_arm(
+    dir: &std::path::Path,
+    real: bool,
+    ops: flags::SharedOps,
+) -> Result<crate::metal_backend::ops::shadow::Capture<(String, Vec<String>)>> {
+    use crate::metal_backend::ops::shadow;
+    flags::with_shared_ops(ops, || {
+        let checkpoint = Qwen4ExpCheckpoint::open(dir)?;
+        if real {
+            assert_eq!(checkpoint.config.layer_kinds.len(), 40);
+            assert_eq!(checkpoint.native_layers, 40);
+        }
+        let guard = crate::MemoryGuard::process();
+        let mut session = FlashNextSession::open(checkpoint, 70, Some(&guard))?;
+        let mut hash = Sha256::new();
+        let trace = shadow::capture(|| {
+            capture(|| {
+                // A short second batch must read only its three active rows.
+                session.prefill_with_rows(&inputs(35), 32)?;
+                assert_eq!(session.guarded_chunk_rows, 32);
+                hash.update(witness(&mut session, &[])?);
+                if real {
+                    session.reset()?;
+                    session.prefill_mtp(&inputs(34))?;
+                    assert_eq!(session.mtp_rows(), Some(33));
+                    words(&mut hash, &session.mtp_state_digest()?);
+                    hash.update(witness(&mut session, &[])?);
+                }
+                session.reset()?;
+                session.enable_dflash_taps(if real { &TARGET_TAPS } else { &[0, 1] })?;
+                let taps = session.prefill_dflash_taps(&inputs(33))?;
+                words(&mut hash, bytemuck::cast_slice(taps.data()));
+                Ok(())
+            })
+        })?;
+        let base = session.checkpoint(Some(&guard))?;
+        session.verify_batched = Some(true);
+        let tokens = inputs(8);
+        for rows in 1..=8 {
+            for keep in 0..rows {
+                session.restore(&base)?;
+                let verification = shadow::capture(|| session.verify(&tokens[..rows]))?;
+                assert!(
+                    verification.visited.is_empty(),
+                    "prefill plan entered verify"
+                );
+                for row in verification.output {
+                    let taps = row.dflash_taps.expect("invariant: enabled verify taps");
+                    words(&mut hash, bytemuck::cast_slice(taps.data()));
+                    words(&mut hash, bytemuck::cast_slice(&row.residual));
+                    words(&mut hash, &[row.argmax]);
+                }
+                for (_, data) in verification.words {
+                    words(&mut hash, &data);
+                }
+                session.accept(keep)?;
+                assert_eq!(session.position(), 34 + keep);
+                hash.update(witness(&mut session, &[])?);
+            }
+        }
+        let digest = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Ok(shadow::Capture {
+            output: (digest, trace.output.1),
+            words: trace.words,
+            visited: trace.visited,
+        })
+    })
+}
+
+fn compare_shadow(dir: &std::path::Path, real: bool, candidate: flags::SharedOps) -> Result<()> {
+    let old = shadow_arm(dir, real, flags::SharedOps::default())?;
+    let new = shadow_arm(dir, real, candidate)?;
+    assert!(old.visited.is_empty());
+    for name in [
+        "hc_projection",
+        "resident_group",
+        "resident",
+        "delta_projection",
+    ] {
+        assert_eq!(new.visited.contains(name), candidate.linear, "{name}");
+    }
+    let pipeline = new.visited.contains("delta_pipelined");
+    let sequence = new.visited.contains("delta_sequence");
+    assert_eq!(pipeline || sequence, candidate.scan);
+    if real {
+        assert_eq!(pipeline, candidate.scan && flags::qwen4_dn_requested()[0]);
+    }
+    assert!(!old.words.is_empty());
+    assert_eq!(old.words.len(), new.words.len());
+    for ((name, a), (other, b)) in old.words.iter().zip(&new.words) {
+        assert_eq!(name, other);
+        assert_eq!(a.len(), b.len(), "{name}");
+        if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+            assert_eq!(a[i], b[i], "{name} at word {i}");
+        }
+    }
+    assert_eq!(
+        old.output.0, new.output.0,
+        "prefill, taps, rollback or continuation"
+    );
+    assert!(old.output.1 == new.output.1, "dispatch trace changed");
+    eprintln!("ops6-shadow-ok {candidate:?} snapshots={}", old.words.len());
+    Ok(())
+}
+
+#[test]
+#[ignore = "synthetic Metal Flash-Next prefill, DFlash taps and all acceptance lengths"]
+fn flash_next_ops_shadow_synthetic() -> DiagResult {
+    let dir = tempfile::tempdir()?;
+    resident_fixture(dir.path(), false, 3)?;
+    for fast in [false, true] {
+        flags::with_qwen4_prefill_fast(fast, || {
+            compare_shadow(
+                dir.path(),
+                false,
+                flags::SharedOps {
+                    linear: true,
+                    scan: true,
+                    ..Default::default()
+                },
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "real weights: full-depth oQ4e plus MTP, SARAGOSSA_QWEN4EXP_DIR"]
+fn flash_next_ops_shadow_real() -> DiagResult {
+    install_profile();
+    let dir =
+        crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR").ok_or("missing checkpoint")?;
+    let expected = std::env::var("OPS6_ROUTE")?;
+    assert!(matches!(expected.as_str(), "linear" | "scan" | "both"));
+    let candidate = flags::shared_ops();
+    assert!(flags::ops_shadow());
+    assert_eq!(
+        candidate,
+        flags::SharedOps {
+            linear: expected != "scan",
+            scan: expected != "linear",
+            ..Default::default()
+        }
+    );
+    compare_shadow(&dir, true, candidate)?;
     Ok(())
 }

@@ -2771,6 +2771,7 @@ impl MetalExecutor {
             key_dim,
         } = dims;
         let projection = prefill.as_ref().and_then(|p| p.projection);
+        let shared_scan = prefill.as_ref().is_some_and(|p| p.shared_scan);
         let capture_taps = prefill.as_ref().is_some_and(|p| p.capture_taps);
         let mut scratch = RowScratch {
             executor: self,
@@ -3222,6 +3223,27 @@ impl MetalExecutor {
                 fused_seq,
                 dn_prefill::vector_prework(rows, layout, z_offset, z_stride),
             );
+            // NOTE: Validate every span before prework can mutate the conv
+            // window. DFlash taps read HC, while rollback owns SSM captures.
+            let scan_inputs: [&BufferRef; 5] = [
+                &conv_out_rows,
+                &q_norm_rows,
+                &k_norm_rows,
+                &beta_rows,
+                &decay_rows,
+            ];
+            let scan = if ops::scan::use_sequence(shared_scan, fused_seq, captures.is_some()) {
+                Some(ops::scan::DeltaScan::new(
+                    rows,
+                    spec,
+                    scan_inputs,
+                    &state.ssm,
+                    &y_rows,
+                    pipelined,
+                )?)
+            } else {
+                None
+            };
             if prework {
                 self.encode_dn_prework(
                     encoder,
@@ -3282,21 +3304,20 @@ impl MetalExecutor {
                     "journaled linear-attn captures outside the fused scan ({capture_rows} captures, {rows} rows)"
                 )));
             }
-            let scanned = pipelined
-                && self.try_encode_dn_pipelined(
-                    encoder,
-                    [
-                        &conv_out_rows,
-                        &q_norm_rows,
-                        &k_norm_rows,
-                        &beta_rows,
-                        &decay_rows,
-                    ],
-                    &state.ssm,
-                    &y_rows,
-                    rows,
-                    spec,
-                )?;
+            let scanned = if let Some(scan) = scan {
+                scan.encode(self, encoder)?;
+                true
+            } else {
+                pipelined
+                    && self.try_encode_dn_pipelined(
+                        encoder,
+                        scan_inputs,
+                        &state.ssm,
+                        &y_rows,
+                        rows,
+                        spec,
+                    )?
+            };
             if fused_seq && !scanned {
                 let ssm_captures: Vec<&BufferRef> = captures
                     .map(|c| {
@@ -3365,6 +3386,18 @@ impl MetalExecutor {
             }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "norm/gate")?;
+            #[cfg(test)]
+            if scratch.pool.is_some() && fused_seq {
+                ops::shadow::save(
+                    self,
+                    encoder,
+                    &[
+                        ("DeltaNet scan", &y_rows, rows * value_dim),
+                        ("DeltaNet state", &state.ssm, state.ssm_len),
+                        ("DeltaNet convolution", &state.conv, state.conv_len),
+                    ],
+                )?;
+            }
             if prework {
                 self.encode_dn_norm_gate(
                     encoder,

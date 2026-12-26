@@ -73,6 +73,11 @@ impl<'a> StatefulScan<'a> {
         })
     }
 
+    /// Both DeltaNet encoders take the same checked in-place state and output.
+    pub(super) fn buffers(&self) -> (&'a BufferRef, &'a BufferRef) {
+        (self.state, self.output)
+    }
+
     /// NAX has separate initial/final slots, while Mamba uses one read/write
     /// slot. Both must leave the next chunk's input in the original storage.
     pub(crate) fn bind_in_place(

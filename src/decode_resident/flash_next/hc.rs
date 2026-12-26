@@ -795,6 +795,8 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     let mut normed = LinearNaxInput::with_bf16(&scratch.normed, rows, width, mirror);
     let mut project_normed = |weight: &MetalLinearWeightBuffers, output: &BufferRef| {
         if let Some(plan) = projection {
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::visit("hc_projection");
             plan.try_prepared(executor, encoder, &mut normed, weight, output)
         } else {
             executor.encode_linear_by_quant_shape_with_precision(

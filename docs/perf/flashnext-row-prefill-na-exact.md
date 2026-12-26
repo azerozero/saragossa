@@ -27,6 +27,29 @@ and `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it. Use `--profile exact`
 without overrides for reference arithmetic. The replay identity test
 (`qwen4_prefill_rows_match_replay`) disables FAST, dense Steel and exact NA.
 
+## Shared Metal operations in row prefill
+
+Two independent switches default to off. Set them before starting the process.
+They also control the corresponding [Olala operations](olala-ops.md).
+
+| Switch | Flash-Next scope |
+|---|---|
+| `SARAGOSSA_OPS_LINEAR=1` | Plan HC, QSA and DeltaNet projections and the batched FAST PLE products. Keep each site's existing conversion, offset and fallback rules. |
+| `SARAGOSSA_OPS_SCAN=1` | Check and bind the f32 DeltaNet sequence. The existing policy still chooses the pipelined or reference kernel. |
+
+Both plans apply to trunk batches of at least two rows, including the trunk
+part of MTP prefill. HC and QSA retain control of their own dispatches.
+Single-row decode, MTP history writes and speculative verification keep their
+own execution paths. Verification owns its state captures and rollback journal.
+
+The ignored `flash_next_ops_shadow_real` test runs independent sessions with
+the plans disabled and enabled. Set `SARAGOSSA_OPS_SHADOW=1` and select
+`OPS6_ROUTE=linear`, `scan` or `both` to match the enabled switches.
+It compares intermediate words, dispatches, DFlash taps, accepted states and
+continuations. Compare the frozen `flash_next_prefill_witness_real` output
+within each profile, switch configuration and Metal math mode separately.
+Any bit mismatch or missing expected dispatch blocks activation.
+
 ## Numerical gate: K2
 
 The exact NA default was originally judged by the frozen K2 criterion of the

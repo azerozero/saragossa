@@ -1132,7 +1132,12 @@ impl FlashNextSession {
         let fast = fast_prefill_projections(rows, verify.is_some());
         // NOTE: Neither verification nor MTP history writes may inherit the
         // trunk's prefill policy, even when they borrow the same scratch.
-        let projection = if prefill && crate::runtime_flags::shared_ops().linear {
+        let ops = if prefill {
+            crate::runtime_flags::shared_ops()
+        } else {
+            crate::runtime_flags::SharedOps::default()
+        };
+        let projection = if ops.linear {
             Some(ProjectionRows::prefill(rows, buffers.rows, fast)?)
         } else {
             None
@@ -1285,6 +1290,7 @@ impl FlashNextSession {
                                         pool: &mut self.prefill_scratch,
                                         capture_taps: buffers.dflash_taps.is_some(),
                                         projection,
+                                        shared_scan: ops.scan,
                                     }),
                                     #[cfg(feature = "devtools")]
                                     stages.as_mut().map(|hook| hook as &mut _),
