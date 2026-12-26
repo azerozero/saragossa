@@ -204,6 +204,22 @@ fn qwen4_dec_flag(
     *cached.get_or_init(|| env_flag(name, default))
 }
 
+/// Opt in to the three-launch affine MoE on Flash-Next decode and d1 verify.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_decode() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_MOE_DECODE_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_MOE_DECODE", false))
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_moe_decode<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_MOE_DECODE_OVERRIDE, enabled, run)
+}
+
 /// Parallel selection for the single-row 256-expert top-8 softmax.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_topk_par() -> bool {
@@ -2279,6 +2295,7 @@ thread_local! {
     static QWEN4_QSA_ONEPASS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_BF16_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_MOE_DECODE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_BOUNDARY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

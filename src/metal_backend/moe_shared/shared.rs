@@ -438,6 +438,29 @@ impl MetalExecutor {
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let level = crate::runtime_flags::moe_verify_tail_level();
+        // NOTE: Short prefill chunks and other families share this entry point.
+        if flash_next_verify
+            && rows == 2
+            && level == 2
+            && crate::runtime_flags::qwen4_moe_decode()
+            && rows <= crate::runtime_flags::moe_verify_shared_fused_max_rows()
+            && (ops::moe::decode::Decode {
+                input: input_buffer,
+                output: output_buffer,
+                weights,
+                hidden: in_dim,
+                top_k,
+                residual: Some(residual),
+            })
+            .try_encode(
+                self,
+                encoder,
+                #[cfg(feature = "devtools")]
+                stages.as_deref_mut(),
+            )?
+        {
+            return Ok(());
+        }
         if rows <= 1 || level == 0 {
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "generic MoE (merged)")?;

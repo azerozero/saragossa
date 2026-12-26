@@ -551,6 +551,10 @@ impl MetalExecutor {
             flags::fused_shared_gate_up_enabled(),
             || moe_shared::shared_u8::pipelines(&device),
         );
+        let moe_decode =
+            (flash_next && shared_u8.is_some() && crate::runtime_flags::qwen4_moe_decode())
+                .then(|| ops::moe::decode::Pipelines::new(&device))
+                .transpose()?;
         let dense_gemm_rhs_t_f32 = pipeline(&library, &device, "dense_gemm_rhs_t_f32")?;
         let affine_matmul_rhs_t_u32_f32 =
             pipeline(&library, &device, "affine_matmul_rhs_t_u32_f32")?;
@@ -1156,6 +1160,7 @@ impl MetalExecutor {
             qwen4_dec_topk8_par_f32,
             qwen4_dec_combine_f32,
             shared_u8,
+            moe_decode,
             dense_gemm_rhs_t_f32,
             affine_matmul_rhs_t_u32_f32,
             affine_qmv_fast_u4_gs64_f32,

@@ -85,7 +85,11 @@ pub(crate) enum MtpInput<'a> {
 enum MtpWork {
     SeedState,
     Residual,
-    Predict { logits: bool, reduced: bool },
+    Predict {
+        logits: bool,
+        reduced: bool,
+        draft: bool,
+    },
 }
 
 /// Output of an MTP step.
@@ -2532,8 +2536,7 @@ impl FlashNextSession {
         token: usize,
         logits: bool,
     ) -> Result<MtpOutput> {
-        let reduced = !logits && self.draft_head.is_some();
-        self.mtp_step_with(h, token, logits, false, reduced)
+        self.mtp_step_with(h, token, logits, false, true)
     }
 
     fn mtp_step_with(
@@ -2542,8 +2545,10 @@ impl FlashNextSession {
         token: usize,
         logits: bool,
         hidden: bool,
-        reduced: bool,
+        draft: bool,
     ) -> Result<MtpOutput> {
+        // NOTE: Non-FAST prompt replay also predicts a token, but uses mtp_step.
+        let reduced = draft && !logits && self.draft_head.is_some();
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -2606,7 +2611,17 @@ impl FlashNextSession {
                 Ok(())
             }),
         }
-        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits, reduced }));
+        .and_then(|()| {
+            self.encode_mtp(
+                &mut encoders,
+                rows,
+                MtpWork::Predict {
+                    logits,
+                    reduced,
+                    draft,
+                },
+            )
+        });
         if let Err(error) = encoded {
             drop(encoders);
             #[cfg(all(test, feature = "devtools"))]
@@ -2855,6 +2870,7 @@ impl FlashNextSession {
             hidden: c.hidden,
             top_k: c.top_k,
             qwen4_resident_decode: false,
+            moe_decode: matches!(work, MtpWork::Predict { draft: true, .. }),
             dflash_taps: None,
         };
         let mut cur = 1;
@@ -2896,7 +2912,10 @@ impl FlashNextSession {
             0,
             width,
         )?;
-        let MtpWork::Predict { logits, reduced } = work else {
+        let MtpWork::Predict {
+            logits, reduced, ..
+        } = work
+        else {
             // Protect the exposed residual before a rebuild reuses h.
             crate::metal_backend::post_dispatch_barrier(encoder);
             return Ok(());
@@ -2974,6 +2993,7 @@ impl FlashNextSession {
             hidden: c.hidden,
             top_k: c.top_k,
             qwen4_resident_decode,
+            moe_decode: qwen4_resident_decode,
             dflash_taps: self.dflash_taps.as_ref(),
         };
         for (index, (layer, state)) in self
@@ -3155,6 +3175,8 @@ struct LayerEncoder<'s> {
     hidden: usize,
     top_k: usize,
     qwen4_resident_decode: bool,
+    // NOTE: Draft predictions may fold the MoE. Replay and MTP seed rows retain their path.
+    moe_decode: bool,
     dflash_taps: Option<&'s DFlashTapCapture>,
 }
 
@@ -3354,19 +3376,37 @@ impl LayerEncoder<'_> {
         {
             #[cfg(feature = "devtools")]
             let mut stages = encoders.stage_hook(Brick::Moe);
-            self.executor.encode_moe_shared_buffers_staged(
-                encoder,
-                owned,
-                self.x,
-                None,
-                self.branch,
-                self.hidden,
-                &layer.moe,
-                self.top_k,
-                self.qwen4_resident_decode,
-                #[cfg(feature = "devtools")]
-                stages.as_mut().map(|hook| hook as &mut _),
-            )?;
+            let folded = self.moe_decode
+                && crate::runtime_flags::qwen4_moe_decode()
+                && crate::metal_backend::ops::moe::decode::Decode {
+                    input: self.x,
+                    output: self.branch,
+                    weights: &layer.moe,
+                    hidden: self.hidden,
+                    top_k: self.top_k,
+                    residual: None,
+                }
+                .try_encode(
+                    self.executor,
+                    encoder,
+                    #[cfg(feature = "devtools")]
+                    stages.as_mut().map(|hook| hook as &mut _),
+                )?;
+            if !folded {
+                self.executor.encode_moe_shared_buffers_staged(
+                    encoder,
+                    owned,
+                    self.x,
+                    None,
+                    self.branch,
+                    self.hidden,
+                    &layer.moe,
+                    self.top_k,
+                    self.qwen4_resident_decode,
+                    #[cfg(feature = "devtools")]
+                    stages.as_mut().map(|hook| hook as &mut _),
+                )?;
+            }
         }
         #[cfg(all(test, feature = "devtools"))]
         let encoder = encoders.at(Brick::Moe)?;
