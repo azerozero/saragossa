@@ -1,6 +1,9 @@
 //! Routed ReLU² expert plans. The router owns selection and rank order.
 //! Grouping never reads indices back to the CPU.
 
+#[cfg(test)]
+pub(in crate::metal_backend) mod oracle;
+
 use crate::metal_backend::byte_helpers::{checked_u32, set_u32_bytes};
 use crate::metal_backend::dimensions::checked_len;
 use crate::metal_backend::dispatch_row_groups;
