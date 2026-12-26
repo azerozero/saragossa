@@ -285,10 +285,9 @@ fn bench(mode: GenerationMode, endpoint: &str) -> DiagResult {
             slot.arm,
             slot.warm
         );
-        // NOTE: The ABBA wire field carries the scored duration. For these
-        // endpoints it covers exactly 128 outputs, starting at the last input.
+        // NOTE: The decode clock covers 128 outputs starting at the last input.
         Ok(Observation {
-            ttft: obs.decode,
+            elapsed: obs.decode,
             prefill: None,
             first: obs.tokens[0] as u32,
             rows: session.guarded_chunk_rows.max(1),

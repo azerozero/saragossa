@@ -340,7 +340,7 @@ mod tests {
     fn decode_moe_arms_require_an_isolated_switch() -> Result<()> {
         for mode in ["ar", "mtp1"] {
             let args = format!(
-                "abba --test moe_decode_{mode}_abba --len 4096,32768 --ids p{{len}}.ids --arm A={MOE_DECODE}=0 --arm B={MOE_DECODE}=1"
+                "abba --test decode_resident::flash_next::tests::moe_decode::moe_decode_{mode}_abba --len 4096,32768 --ids p{{len}}.ids --arm A={MOE_DECODE}=0 --arm B={MOE_DECODE}=1"
             );
             let parse = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
             let opts = parse(&args)?;

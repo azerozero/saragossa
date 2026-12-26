@@ -239,7 +239,7 @@ fn dn_abba(gemm: Option<DnU8Gemm>) -> DiagResult {
                 }
             }
             Ok(Observation {
-                ttft: elapsed,
+                elapsed,
                 prefill: None,
                 first: token,
                 rows,

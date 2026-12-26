@@ -136,14 +136,45 @@ kernel actually ran. Reject a fallback, unexpected partition or reused prefix.
 | `tests::dn_measure::qwen4_dn_abba` | One session, warm AB with dispatch counts, AR with explicit rows | Set `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED` in both arms. Optionally vary `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK`. Keep u8 GEMM off. |
 | `tests::dn_measure::qwen4_dn_u8_abba` | One session, warm AB with per-schedule dispatch counts, AR with explicit rows | `SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=0` in A and `4x1` or `2x2` in B. Keep scan, prework and B+A fixed. |
 | `qsa_rows::tests::qwen4_qsa_onepass_ttft_abba` | One session, warm BA, depth-one MTP to first callback, 2048 rows | `SARAGOSSA_QWEN4_QSA_ONEPASS` |
+| `tests::moe_decode::moe_decode_ar_abba` | One session per block, warm AB, 128 greedy AR outputs | `SARAGOSSA_QWEN4_MOE_DECODE` |
+| `tests::moe_decode::moe_decode_mtp1_abba` | One session per block, warm AB, 128 depth-one MTP outputs | `SARAGOSSA_QWEN4_MOE_DECODE` |
 
-For the four in-process probes, set the tested switch to 0 in A and
+For the six in-process probes, set the tested switch to 0 in A and
 enable it in B. Use a separate comparison for each u8 schedule.
 For a prework-only comparison, explicitly set the pipelined scan to 0
 in both arms because the in-process DeltaNet baseline suppresses both paths.
 They use thread-local overrides on a session opened with the candidate
 pipelines. Only the listed switches may differ. The standalone probes retain
 their historical sample counts. Use xtask for randomized, admitted blocks.
+
+### Flash-Next MoE decode
+
+First run the synthetic AR, verification, guard and projection tests and
+`decode_resident::flash_next::tests::moe_decode::moe_decode_trunk_and_rollback_bitwise`.
+Run real identity at both prompt lengths with Metal fast math on and off.
+Start with the decode switch absent. The cold control opens a separate
+executor, compares prefill, replay, state and continuation, and checks for
+zero folded launches. Stop on any changed word, missing launch or skip.
+
+For timing, both arms share a warm executor with the library loaded. Use
+identical prompt IDs, FAST prefill and 2048 rows in both arms. Vary only the
+decode switch. Discard warm AB after checking dispatch paths. The scored
+ABBA or BAAB slots exclude prefix processing and MTP seeding. The clock
+starts with the last input token and includes the first generated token,
+drafting, verification and rollback through output 128. These probes report
+`decode_ns` per take and `dispatch.decode_tok_s` for throughput. First-token
+probes retain `ttft_ns`. Divide the difference in median nanoseconds by
+128,000 for microseconds saved per output.
+
+```sh
+for probe in moe_decode_ar_abba moe_decode_mtp1_abba; do
+  cargo xtask abba --test "decode_resident::flash_next::tests::moe_decode::${probe}" \
+    --len 4096,32768 --ids "$ids" --blocks 12 --seed 20261226 \
+    --env SARAGOSSA_QWEN4_PREFILL_FAST=1 --env SARAGOSSA_QWEN4_PREFILL_ROWS=2048 \
+    --arm A=SARAGOSSA_QWEN4_MOE_DECODE=0 --arm B=SARAGOSSA_QWEN4_MOE_DECODE=1 \
+    --out ".tmp/$probe"
+done
+```
 
 ### Profile after clean measurement
 

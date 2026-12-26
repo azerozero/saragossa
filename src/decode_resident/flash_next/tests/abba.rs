@@ -6,7 +6,7 @@ use crate::test_support::abba::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(in crate::decode_resident::flash_next) struct Observation {
-    pub ttft: Duration,
+    pub elapsed: Duration,
     pub prefill: Option<Duration>,
     pub first: u32,
     pub rows: usize,
@@ -91,7 +91,7 @@ pub(in crate::decode_resident::flash_next) fn run(
     let single = blocks == 0;
     let profiled = super::super::profile::profile_requested();
     if profiled && external.is_some() {
-        return Err("cannot score a profiled TTFT".into());
+        return Err("cannot score a profiled measurement".into());
     }
     let mut first = [None; 2];
     let mut times = [Vec::new(), Vec::new()];
@@ -129,14 +129,16 @@ pub(in crate::decode_resident::flash_next) fn run(
                 "unstable first token"
             );
             assert_eq!(obs.reused, 0, "expected a cold prefix");
-            let ttft_ns = obs.ttft.as_nanos().try_into()?;
+            let elapsed_ns: u64 = obs.elapsed.as_nanos().try_into()?;
+            let decode = crate::test_support::abba::decode_endpoint(endpoint);
             if !position.warm {
-                times[arm].push(ttft_ns as f64);
+                times[arm].push(elapsed_ns as f64);
             }
             line.takes.push(Take {
                 position,
                 start_unix_ms,
-                ttft_ns,
+                ttft_ns: (!decode).then_some(elapsed_ns),
+                decode_ns: decode.then_some(elapsed_ns),
                 prefill_ns: obs.prefill.map(|d| d.as_nanos().try_into()).transpose()?,
                 first: obs.first,
                 rows: obs.rows,
