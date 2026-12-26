@@ -5037,8 +5037,8 @@ fn speculative_d1_rebuild_matches_ar_and_reports_failures() {
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4EXP_GOLDEN, SARAGOSSA_FLASH_NEXT_CORPUS"]
 fn speculative_greedy_matches_ar_bitwise() {
-    // Keep both the AR oracle and its draft-history reference on replay.
-    // Matched row-prefill coverage lives in ops::composition.
+    // generate_ar always replays. Only the draft sensitivity probes below
+    // switch to FAST, with their own matched prompt and sequential oracle.
     crate::runtime_flags::with_qwen4_prefill_fast(false, check_speculative_replay);
 }
 
@@ -5228,29 +5228,36 @@ fn check_speculative_replay() {
         );
     }
 
-    // MTP history oracle: the D_1 of each cycle (position p) must
-    // equal the draft of a sequential replay of the verified AR pairs
-    // (h_j, x_{j+1}). A forgotten truncation or pairs built on a wrong
-    // residual leave the tokens identical (the trunk always verifies) but
-    // change the drafts.
-    let reference_drafts = |session: &mut FlashNextSession, sequence: &[usize]| -> Vec<usize> {
+    // Replay the verified pairs (h_j, x_{j+1}) one at a time. FAST seeds
+    // through the penultimate prompt row, leaving the same last token for
+    // the first AR step as generate_speculative. Index D_1 by emitted tokens.
+    let reference_drafts = |session: &mut FlashNextSession, prompt: &[usize], tokens: &[usize]| {
         session.reset().expect("invariant: reset");
-        let mut drafts = Vec::with_capacity(sequence.len());
-        for j in 0..sequence.len() - 1 {
+        let start = prompt.len() - 1;
+        let prefix = if crate::runtime_flags::qwen4_prefill_fast() {
+            session.prefill_mtp(prompt).expect("invariant: FAST seed");
+            assert_eq!(session.mtp_rows(), Some(start));
+            &prompt[start..]
+        } else {
+            prompt
+        };
+        let mut drafts = Vec::with_capacity(tokens.len());
+        let mut current = prefix[0];
+        for &next in prefix[1..].iter().chain(tokens) {
             let row = session
-                .verify(&sequence[j..=j])
+                .verify(&[current])
                 .expect("invariant: reference step");
             session.accept(0).expect("invariant: acceptation");
             let step = session
-                .mtp_step(
-                    MtpInput::Host(&row[0].residual),
-                    sequence[j + 1],
-                    false,
-                    false,
-                )
+                .mtp_step(MtpInput::Host(&row[0].residual), next, false, false)
                 .expect("invariant: reference MTP step");
-            drafts.push(step.argmax as usize);
+            if session.position() >= prompt.len() {
+                assert_eq!(row[0].argmax as usize, next, "sequential AR token");
+                drafts.push(step.argmax as usize);
+            }
+            current = next;
         }
+        assert_eq!(drafts.len(), tokens.len());
         drafts
     };
     let first_drafts = |session: &mut FlashNextSession,
@@ -5274,57 +5281,60 @@ fn check_speculative_replay() {
             mutation,
             ..SpecOptions::default()
         };
+        // A replay leaves this test counter untouched, including across reset.
+        session.guarded_chunk_rows = 0;
         let out = generate_speculative(session, prompt, generated, 3, &[], &options)
             .expect("invariant: speculative");
         (out, seen.into_inner())
     };
+    let draft_gaps = |out: &Generation, drafts: &[Option<usize>], reference: &[usize]| {
+        let mut emitted = 0;
+        let mut gaps = 0;
+        for (c, cycle) in out.cycles.iter().enumerate() {
+            let draft = drafts.get(c).copied().flatten();
+            assert_eq!(draft.is_some(), cycle.depth > 0, "D_1 at cycle {c}");
+            gaps += usize::from(draft.is_some_and(|d| d != reference[emitted]));
+            emitted += 1 + cycle.accepted;
+        }
+        assert_eq!(emitted + 1, reference.len(), "last token stays pending");
+        gaps
+    };
+    // Replay can keep the same winning draft despite the extra KV rows
+    // (golden 512). Require actual argmax changes on the FAST trajectory,
+    // and independently check the exact number of leaked rows on replay.
     for index in [1, 6] {
         let (label, prompt) = &prompts[index];
-        let (spec, drafts) = first_drafts(&mut session, prompt, None);
-        let mut sequence = prompt.clone();
-        sequence.extend_from_slice(&spec.tokens);
-        let reference = reference_drafts(&mut session, &sequence);
-        // Position p of cycle c: p_0 = |prompt| − 1, p_{c+1} = p_c + 1 + k_c.
-        let mut p = prompt.len() - 1;
-        let mut mismatches = 0;
-        for (c, &k) in spec.accepted.iter().enumerate() {
-            mismatches += usize::from(
-                drafts
-                    .get(c)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|draft| draft != reference[p]),
-            );
-            p += 1 + k;
-        }
-        eprintln!(
-            "{label}: D_1 of {} cycles against the replay of the AR pairs, {mismatches} gaps",
-            spec.accepted.len()
-        );
-        assert_eq!(mismatches, 0, "{label}: drafts ≠ AR history");
-        for mutation in [SpecMutation::NoTruncate, SpecMutation::StaleHistory] {
-            let (mutated, drafts) = first_drafts(&mut session, prompt, Some(mutation));
-            assert_eq!(
-                mutated.tokens, spec.tokens,
-                "{label}: tokens under {mutation:?}"
-            );
-            let mut p = prompt.len() - 1;
-            let mut mismatches = 0;
-            for (c, &k) in mutated.accepted.iter().enumerate() {
-                mismatches += usize::from(
-                    drafts
-                        .get(c)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|draft| draft != reference[p]),
+        for fast in [false, true] {
+            crate::runtime_flags::with_qwen4_prefill_fast(fast, || {
+                let (spec, drafts) = first_drafts(&mut session, prompt, None);
+                let rows = session.guarded_chunk_rows;
+                assert_eq!(rows > 1, fast, "{label}: expected FAST={fast}");
+                let reference = reference_drafts(&mut session, prompt, &spec.tokens);
+                assert_eq!(session.guarded_chunk_rows, rows, "{label}: reference chunk");
+                let gaps = draft_gaps(&spec, &drafts, &reference);
+                eprintln!(
+                    "{label}, FAST={fast}: {} cycles, {gaps} D_1 gaps",
+                    spec.cycles.len()
                 );
-                p += 1 + k;
-            }
-            eprintln!("{label}, mutation {mutation:?}: {mismatches} D_1 gaps");
-            assert!(
-                mismatches > 0,
-                "{label}: mutation {mutation:?} not detected"
-            );
+                assert_eq!(gaps, 0, "{label}, FAST={fast}: drafts ≠ AR history");
+                if !fast {
+                    return;
+                }
+                for mutation in [SpecMutation::NoTruncate, SpecMutation::StaleHistory] {
+                    let (mutated, drafts) = first_drafts(&mut session, prompt, Some(mutation));
+                    assert_eq!(session.guarded_chunk_rows, rows, "{label}: mutation chunk");
+                    assert_eq!(
+                        mutated.tokens, spec.tokens,
+                        "{label}: tokens under {mutation:?}"
+                    );
+                    let mismatches = draft_gaps(&mutated, &drafts, &reference);
+                    eprintln!("{label}, FAST=true, mutation {mutation:?}: {mismatches} D_1 gaps");
+                    assert!(
+                        mismatches > 0,
+                        "{label}: mutation {mutation:?} not detected"
+                    );
+                }
+            });
         }
     }
 
@@ -5341,11 +5351,9 @@ fn check_speculative_replay() {
         let spec = generate_speculative(&mut session, prompt, budget, 3, &[], &none)
             .expect("invariant: speculative");
         let state = mtp_state(&mut session);
-        let mut sequence = prompt.clone();
-        sequence.extend_from_slice(&spec.tokens);
         // The last emitted token is not consumed: the history stops at
         // the pair of the second-to-last.
-        reference_drafts(&mut session, &sequence[..sequence.len() - 1]);
+        reference_drafts(&mut session, prompt, &spec.tokens[..budget - 1]);
         let reference = mtp_state(&mut session);
         assert!(state == reference, "{label}: MTP state ≠ sequential replay");
         for mutation in [
@@ -5357,8 +5365,24 @@ fn check_speculative_replay() {
                 mutation: Some(mutation),
                 ..SpecOptions::default()
             };
-            generate_speculative(&mut session, prompt, budget, 3, &[], &options)
+            let mutated = generate_speculative(&mut session, prompt, budget, 3, &[], &options)
                 .expect("invariant: mutated speculative");
+            assert_eq!(
+                mutated.tokens, spec.tokens,
+                "{label}: tokens under {mutation:?}"
+            );
+            if mutation == SpecMutation::NoTruncate {
+                // The anchor pair is verified even on a draftless cycle.
+                // Each chained draft leaves one extra row before the rebuild.
+                let extra: usize = mutated
+                    .cycles
+                    .iter()
+                    .map(|c| c.depth.saturating_sub(1))
+                    .sum();
+                assert!(extra > 0, "{label}: no chained drafts");
+                assert_eq!(session.mtp_rows(), Some(session.position() - 1 + extra));
+                eprintln!("{label}, replay NoTruncate: {extra} extra MTP rows");
+            }
             assert!(
                 mtp_state(&mut session) != reference,
                 "{label}: mutation {mutation:?} not detected by the MTP state"
@@ -5412,9 +5436,8 @@ fn check_speculative_replay() {
         assert_eq!(session.mtp_rows(), Some(length + 8), "{length}: MTP rows");
         assert_eq!(session.position(), length + 12, "{length}: trunk position");
         let state = mtp_state(&mut session);
-        let mut sequence = prompt.to_vec();
-        sequence.extend_from_slice(&reference.tokens);
-        reference_drafts(&mut session, &sequence[..=length + 8]);
+        // The prompt seeds length - 1 pairs. Replay through the cycle 2 anchor.
+        reference_drafts(&mut session, prompt, &reference.tokens[..=8]);
         assert!(
             mtp_state(&mut session) == state,
             "{length}: MTP history after a rebuild failure"
