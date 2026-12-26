@@ -731,6 +731,47 @@ fn admission_pauses_the_timeout_and_measurement_restarts_it() {
 }
 
 #[test]
+fn decode_resume_rechecks_the_whole_generated_stream() -> std::io::Result<()> {
+    let temp = fixture();
+    let dir = temp.path();
+    fs::write(dir.join("late-signal"), "")?;
+    let result = command(dir)
+        .args([
+            "abba",
+            "--bin",
+            "./probe",
+            "--test",
+            "tests::decode_abba::qwen4_decode_ar_abba",
+            "--out",
+            "run",
+            "--len",
+            "4",
+            "--ids",
+            "p4.ids",
+            "--blocks",
+            "3",
+            "--arm",
+            "A=SARAGOSSA_QWEN4_ENCODE_AHEAD=0",
+            "--arm",
+            "B=SARAGOSSA_QWEN4_ENCODE_AHEAD=1",
+        ])
+        .output()?;
+    assert!(!result.status.success());
+    assert_eq!(report(dir, "partial")["valid_jobs"], 1);
+    assert_eq!(read(dir, "slots").lines().count(), 1);
+    fs::remove_file(dir.join("late-signal"))?;
+    fs::write(dir.join("changed-tail"), "")?;
+    assert!(!resume(dir).status.success());
+    assert!(read(dir, "run/failure.json").contains("decode token stream mismatch"));
+    assert_eq!(report(dir, "partial")["valid_jobs"], 1);
+    assert!(!dir.join("run/results.json").exists());
+    fs::remove_file(dir.join("changed-tail"))?;
+    assert!(resume(dir).status.success());
+    assert_eq!(report(dir, "results")["valid_jobs"], 3);
+    Ok(())
+}
+
+#[test]
 fn successful_record_is_checkpointed_before_observing_a_late_signal() {
     let temp = fixture();
     let dir = temp.path();

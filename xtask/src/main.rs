@@ -136,8 +136,15 @@ fn campaign(o: &Options, log: &mut File, resume: bool) -> Result<()> {
         let completed = &progress.accepted[index];
         sensors.insert(i, completed.sensors.clone());
         if let Some(plan) = job.plan {
-            let block = score(plan, &completed.takes).map_err(anyhow::Error::msg)?;
             let cell = cells.entry(job.n).or_default();
+            runner::validate_decode(
+                &job.test,
+                &job.flags,
+                &job.arms,
+                cell.takes.first(),
+                &completed.takes,
+            )?;
+            let block = score(plan, &completed.takes).map_err(anyhow::Error::msg)?;
             ensure!(
                 cell.blocks.len() + 1 == block.block,
                 "duplicate or missing block"

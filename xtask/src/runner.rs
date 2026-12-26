@@ -1,7 +1,7 @@
 //! One gpulock child owns the complete block, including all warmups.
 use crate::{
-    abba::{hex, prompt_hash, Plan, ResultLine, Take, PREFIX},
-    cli::{Flags, Options, IDS, MODEL, PROFILE, ROWS},
+    abba::{hex, prompt_hash, Arm, Plan, ResultLine, Take, PREFIX},
+    cli::{decode_probe, Flags, Options, AHEAD, IDS, MODEL, PROFILE, ROWS},
     process,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -243,6 +243,12 @@ fn libtest(binary: &Path, job: &Job, flags: &Flags, plan: Option<Plan>) -> Resul
     cmd.envs(flags);
     if let Some(p) = plan {
         cmd.env("XTASK_PLAN", serde_json::to_string(&p)?);
+        if p.single.is_none() && decode_probe(test) {
+            cmd.env(
+                "XTASK_ENCODE_AHEAD_ARMS",
+                serde_json::to_string(&decode_arms(&job.flags, &job.arms)?)?,
+            );
+        }
     }
     let out =
         process::timed_output(&mut cmd, test, job.timeout_secs).context("execute library test")?;
@@ -386,6 +392,61 @@ fn validate_profile(text: &str, test: &str, n: usize, flags: &Flags) -> Result<(
     Ok(())
 }
 
+fn decode_arms(flags: &Flags, arms: &[Flags; 2]) -> Result<[bool; 2]> {
+    let setting = |arm: &Flags| match arm
+        .get(AHEAD)
+        .or_else(|| flags.get(AHEAD))
+        .map(String::as_str)
+    {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        _ => bail!("use 0 or 1 for {AHEAD}"),
+    };
+    Ok([setting(&arms[0])?, setting(&arms[1])?])
+}
+
+/// Check warm and scored slots before accepting a block. Replay this check
+/// against the first take of the cell when reconstructing a resumed campaign.
+pub fn validate_decode(
+    test: &str,
+    flags: &Flags,
+    arms: &[Flags; 2],
+    previous: Option<&Take>,
+    takes: &[Take],
+) -> Result<()> {
+    if !decode_probe(test) {
+        return Ok(());
+    }
+    let settings = decode_arms(flags, arms)?;
+    let first = previous
+        .or_else(|| takes.first())
+        .context("missing decode take")?;
+    let hash = first.dispatch["ids_sha256"]
+        .as_str()
+        .context("missing decode token hash")?;
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "malformed decode token hash"
+    );
+    for take in takes {
+        let d = &take.dispatch;
+        let enabled = settings[usize::from(take.position.arm == Arm::B)];
+        ensure!(
+            d["encode_ahead"].as_bool() == Some(enabled),
+            "decode arm mismatch"
+        );
+        ensure!(
+            d["decode_tokens"] == 128 && d["decode_ns"].as_u64() == Some(take.ttft_ns),
+            "invalid decode interval"
+        );
+        ensure!(
+            take.first == first.first && d["ids_sha256"].as_str() == Some(hash),
+            "decode token stream mismatch"
+        );
+    }
+    Ok(())
+}
+
 fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
     let mut flags = job.flags.clone();
     if job.mode != 0 {
@@ -421,6 +482,7 @@ fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
             takes.push(t);
         }
     }
+    validate_decode(&job.test, &job.flags, &job.arms, None, &takes)?;
     Ok(takes)
 }
 
@@ -583,6 +645,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decode_rejects_matching_first_token_with_a_different_continuation() -> Result<()> {
+        let test = "tests::decode_abba::qwen4_decode_ar_abba";
+        let arms = ["0", "1"].map(|v| Flags::from([(AHEAD.into(), v.into())]));
+        let plan = Plan {
+            block: 1,
+            reverse: false,
+            warm_b_first: false,
+            single: None,
+        };
+        let mut takes: Vec<_> = plan.slots().into_iter().map(|position| Take {
+            position, first: 7, start_unix_ms: 10, ttft_ns: 123, prefill_ns: None, rows: 1, reused: 0,
+            dispatch: serde_json::json!({"ids_sha256": prompt_hash(&[7,8]), "encode_ahead": position.arm == Arm::B,
+                "decode_tokens": 128, "decode_ns": 123}),
+        }).collect();
+        let check = |previous: Option<&Take>, current: &[Take]| {
+            validate_decode(test, &Flags::new(), &arms, previous, current)
+        };
+        check(None, &takes)?;
+        let previous = takes[0].clone();
+        for index in 0..takes.len() {
+            let mut changed = takes.clone();
+            changed[index].dispatch["ids_sha256"] = prompt_hash(&[7, 9]).into();
+            assert!(check(None, &changed).is_err());
+        }
+        for take in &mut takes {
+            take.position.block = 2;
+            take.dispatch["ids_sha256"] = prompt_hash(&[7, 9]).into();
+        }
+        check(None, &takes)?;
+        assert!(check(Some(&previous), &takes).is_err());
+        takes[1].dispatch["encode_ahead"] = false.into();
+        assert!(check(None, &takes).is_err());
+        takes[1].dispatch["encode_ahead"] = true.into();
+        takes[0].dispatch["ids_sha256"] = serde_json::Value::Null;
+        assert!(check(None, &takes).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn prefill_partition_rejects_missing_rows_and_empty_prefixes() {
         let mut flags = Flags::new();
         assert!(prefill_rows(&flags, 4).is_err());
@@ -590,6 +691,10 @@ mod tests {
         assert!(prefill_rows(&flags, 0).is_err());
         assert!(prefill_rows(&flags, 1).is_err());
         assert_eq!(prefill_rows(&flags, 3).unwrap(), 2);
+        for rows in ["0", "1"] {
+            flags.insert(ROWS.into(), rows.into());
+            assert_eq!(prefill_rows(&flags, 3).ok(), Some(1));
+        }
     }
 
     #[test]
