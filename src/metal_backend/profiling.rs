@@ -156,6 +156,8 @@ pub fn decode_profile_dispatch_shapes_snapshot() -> HashMap<DispatchProfileShape
 
 #[track_caller]
 pub(crate) fn profile_dispatch() {
+    #[cfg(test)]
+    TEST_DISPATCHES.with(|count| count.set(count.get().wrapping_add(1)));
     use std::sync::atomic::Ordering::Relaxed;
     if decode_profile_enabled() {
         DECODE_PROFILE_DISPATCHES.fetch_add(1, Relaxed);
@@ -178,6 +180,7 @@ pub(crate) fn profile_dispatch() {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static TEST_DISPATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // Observes the encoders called, without enabling global profiling in tests.
     static TEST_DISPATCH_SHAPES: std::cell::RefCell<Vec<DispatchProfileShape>> =
         const { std::cell::RefCell::new(Vec::new()) };

@@ -152,7 +152,7 @@ pub(super) fn measure(
         let mut input = prompt[prompt.len() - 1];
         let start = Instant::now();
         for _ in 0..COUNT {
-            input = session.step(input, false, false)?.argmax as usize;
+            input = session.greedy_step(input, false, false)?.argmax as usize;
             tokens.push(input);
         }
         return Ok(Measurement {

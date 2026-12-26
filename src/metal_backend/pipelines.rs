@@ -551,10 +551,18 @@ impl MetalExecutor {
             flags::fused_shared_gate_up_enabled(),
             || moe_shared::shared_u8::pipelines(&device),
         );
-        let moe_decode =
-            (flash_next && shared_u8.is_some() && crate::runtime_flags::qwen4_moe_decode())
-                .then(|| ops::moe::decode::Pipelines::new(&device))
-                .transpose()?;
+        let moe_decode = if flash_next
+            && shared_u8.is_some()
+            && crate::runtime_flags::qwen4_moe_decode()
+        {
+            ops::moe::decode::Pipelines::new(&device, &dense_matmul_rhs_t_f32)
+                .inspect_err(|error| {
+                    stderrln!("saragossa: optional MoE decode unavailable, using existing kernels ({error})");
+                })
+                .ok()
+        } else {
+            None
+        };
         let dense_gemm_rhs_t_f32 = pipeline(&library, &device, "dense_gemm_rhs_t_f32")?;
         let affine_matmul_rhs_t_u32_f32 =
             pipeline(&library, &device, "affine_matmul_rhs_t_u32_f32")?;

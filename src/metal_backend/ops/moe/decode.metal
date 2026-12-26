@@ -154,21 +154,21 @@ kernel void moe_select_swiglu(
     const device float* x = input + row * k;
     threadgroup Routes routes;
     threadgroup float projected[8];
-    if (tile.y < 128u) {
+    if (tile.y < n / 4u) {
         // NOTE: Each SIMD group owns one slot, four outputs per slot.
         const uint id = select_route(logits + row * 256u, ids + row * 8u, scores + row * 8u,
                                      routes, sg, lane, tile.y == 0u);
         float g[4] = {0.0f}, u[4] = {0.0f};
-        project_u4<true>(x, id * 512u + tile.y * 4u, lane, k, gate, gs, gb, up, us, ub, g, u);
+        project_u4<true>(x, id * n + tile.y * 4u, lane, k, gate, gs, gb, up, us, ub, g, u);
         for (uint i = 0u; i < 4u; ++i) {
             const float a = simd_sum(g[i]);
             const float b = simd_sum(u[i]);
             if (lane == 0u) {
                 #pragma METAL fp contract(off)
-                hidden[(row * 8u + sg) * 512u + tile.y * 4u + i] = (a / (1.0f + exp(-a))) * b;
+                hidden[(row * 8u + sg) * n + tile.y * 4u + i] = (a / (1.0f + exp(-a))) * b;
             }
         }
-    } else if (tile.y == 256u) {
+    } else if (tile.y == n / 2u) {
         if (sg == 0u) {
             float acc = 0.0f;
             for (uint i = lane; i < k; i += 32u) {
@@ -183,7 +183,7 @@ kernel void moe_select_swiglu(
         // NOTE: Four independent pairs retain the wide shared_u8 grid's
         // scalar loads and f32 rounding before the SwiGLU expression.
         const bool g = (sg & 1u) == 0u;
-        const uint col = (tile.y - 128u) * 4u + sg / 2u;
+        const uint col = (tile.y - n / 4u) * 4u + sg / 2u;
         float value[1] = {0.0f};
         shared_u8_qmv<128, 1>(x, g ? shared_gate : shared_up, g ? sgs : sus, g ? sgb : sub,
                               k, n, col, lane, value);
@@ -194,12 +194,13 @@ kernel void moe_select_swiglu(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (g && lane == 0u) {
             const float a = projected[sg];
-            shared_hidden[row * 512u + col] = (a / (1.0f + exp(-a))) * projected[sg + 1u];
+            shared_hidden[row * n + col] = (a / (1.0f + exp(-a))) * projected[sg + 1u];
         }
     }
 }
 
-kernel void moe_down_combine(
+template <bool VERIFY>
+kernel void moe_down_combine_impl(
     device const float* hidden [[buffer(0)]],
     device const float* shared_hidden [[buffer(1)]],
     device const ushort* down [[buffer(2)]],
@@ -225,10 +226,10 @@ kernel void moe_down_combine(
     float value[4] = {0.0f};
     if (sg < topk) {
         const uint slot = row * topk + sg;
-        project_u4<false>(hidden + slot * 512u, ids[slot] * dims.w + col, lane, dims.z,
+        project_u4<false>(hidden + slot * dims.z, ids[slot] * dims.w + col, lane, dims.z,
                           down, ds, db, nullptr, nullptr, nullptr, value, nullptr);
     } else {
-        shared_u8_qmv<128, 4>(shared_hidden + row * 512u, shared_down, sds, sdb,
+        shared_u8_qmv<128, 4>(shared_hidden + row * dims.z, shared_down, sds, sdb,
                               dims.z, dims.w, col, lane, value);
     }
     for (uint i = 0u; i < 4u; ++i) {
@@ -242,12 +243,12 @@ kernel void moe_down_combine(
         // NOTE: Keep the runtime loop bound, the original contraction policy
         // and AR's volatile store. Verify starts at the residual and has no
         // extra store between the weighted sum and the shared add.
-        const uint gid = row * 2048u + col + lane;
-        float acc = dims.y != 0u ? residual[gid] : 0.0f;
+        const uint gid = row * dims.w + col + lane;
+        float acc = VERIFY ? residual[gid] : 0.0f;
         for (uint slot = 0u; slot < topk; ++slot) {
             acc += partial[slot][lane] * scores[row * topk + slot];
         }
-        if (dims.y != 0u) {
+        if (VERIFY) {
             const float scale = 1.0f / (1.0f + fast::exp(-scalar[row]));
             output[gid] = acc + partial[topk][lane] * scale;
         } else {
@@ -257,3 +258,14 @@ kernel void moe_down_combine(
         }
     }
 }
+
+// NOTE: Specialize the initial accumulator so AR starts from literal +0
+// even when the compiler may discard the sign of a zero under fast math.
+#define MOE_DOWN(NAME, VERIFY) \
+    template [[host_name(#NAME)]] kernel void moe_down_combine_impl<VERIFY>( \
+        device const float*, device const float*, device const ushort*, device const bfloat*, \
+        device const bfloat*, device const uint*, device const bfloat*, device const bfloat*, \
+        device const uint*, device const float*, device const float*, device const float*, \
+        device float*, constant uint4&, uint, uint, uint2);
+MOE_DOWN(moe_down_combine, false)
+MOE_DOWN(moe_down_combine_verify, true)

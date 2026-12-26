@@ -2295,6 +2295,7 @@ thread_local! {
     static QWEN4_QSA_ONEPASS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_BF16_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static MOE_VERIFY_OVERRIDES: Cell<Option<(u8, usize)>> = const { Cell::new(None) };
     static QWEN4_MOE_DECODE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_BOUNDARY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -2486,6 +2487,10 @@ pub(crate) fn moe_verify_rows_override() -> Option<bool> {
 /// under `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`; `=0` restores the old path.
 #[cfg(gpu_metal)]
 pub(crate) fn moe_verify_tail_level() -> u8 {
+    #[cfg(test)]
+    if let Some((level, _)) = MOE_VERIFY_OVERRIDES.get() {
+        return level;
+    }
     static LEVEL: OnceLock<u8> = OnceLock::new();
     *LEVEL.get_or_init(|| {
         env_var("SARAGOSSA_RUST_MOE_VERIFY_TAIL")
@@ -2533,11 +2538,20 @@ pub(crate) fn moe_gather_slots() -> usize {
     })
 }
 
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_moe_verify_limits<R>(level: u8, rows: usize, run: impl FnOnce() -> R) -> R {
+    with_test_override(&MOE_VERIFY_OVERRIDES, (level, rows), run)
+}
+
 /// Maximum rows for the fused shared gate+up+SwiGLU of the verification
 /// (`SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS`): one threadgroup per row
 /// rereads the shared weights, beyond that the qmm2/skinny (single read) takes over.
 #[cfg(gpu_metal)]
 pub(crate) fn moe_verify_shared_fused_max_rows() -> usize {
+    #[cfg(test)]
+    if let Some((_, rows)) = MOE_VERIFY_OVERRIDES.get() {
+        return rows;
+    }
     static ROWS: OnceLock<usize> = OnceLock::new();
     *ROWS.get_or_init(|| {
         env_var("SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS")

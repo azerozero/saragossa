@@ -3,7 +3,7 @@
 
 /// Sort all valid experts, breaking equal values (including ±0) by lower ID.
 /// Missing winners become expert zero with a +0 weight.
-pub(in crate::metal_backend) fn routes(logits: &[f32]) -> ([u32; 8], [f32; 8]) {
+pub(crate) fn routes(logits: &[f32]) -> ([u32; 8], [f32; 8]) {
     let mut ranked: Vec<_> = logits
         .iter()
         .copied()
@@ -27,13 +27,7 @@ pub(in crate::metal_backend) fn routes(logits: &[f32]) -> ([u32; 8], [f32; 8]) {
 
 /// Reference for one 16-input lane of a u4 gs64 product. Unpack nibbles
 /// directly instead of scaling inputs to match the shader's integer masks.
-pub(in crate::metal_backend) fn lane(
-    x: &[f32; 16],
-    packed: u64,
-    scale: f32,
-    bias: f32,
-    prior: f32,
-) -> f32 {
+pub(crate) fn lane(x: &[f32; 16], packed: u64, scale: f32, bias: f32, prior: f32) -> f32 {
     let mut dot = 0.0;
     for (i, &v) in x.iter().enumerate() {
         dot = v.mul_add(((packed >> (4 * i)) & 15) as f32, dot);
@@ -47,7 +41,7 @@ pub(in crate::metal_backend) fn lane(
 
 /// Slot-ordered reduction for one output column. The contraction of a
 /// multiply and add into one rounded instruction depends on the math mode.
-pub(in crate::metal_backend) fn combine(
+pub(crate) fn combine(
     residual: f32,
     down: [f32; 8],
     weights: [f32; 8],
@@ -85,6 +79,13 @@ fn route_ties_and_empty_slots() {
 #[test]
 fn ordered_products_detect_reassociation_and_contraction() {
     assert_eq!(lane(&[1.; 16], 0xfedc_ba98_7654_3210, 0.5, -1., 3.), 47.);
+    let asymmetric = std::array::from_fn(|i| (i * i) as f32 - 40.);
+    let projected = |packed| lane(&asymmetric, packed, 0.5, -1., 0.);
+    assert_eq!(projected(0xfedc_ba98_7654_3210), 4200.);
+    assert_ne!(
+        projected(0xfedc_ba98_7654_3210),
+        projected(0x0123_4567_89ab_cdef)
+    );
     let down = [1e10, 1., -1e10, 2., 0., 0., 0., 0.];
     assert_eq!(combine(0., down, [0.125; 8], 1., 0., true), 0.75);
     let mut weights = [0.; 8];

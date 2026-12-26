@@ -313,6 +313,8 @@ pub(crate) struct FlashNextSession {
     index: Buffer,
     capture: Buffer,
     dflash_taps: Option<DFlashTapCapture>,
+    /// Set only around a greedy token or a depth-one draft/verify call.
+    fold_moe: bool,
     /// Keep one high-water mark per row role across chunks and session resets.
     prefill_scratch: ScratchPool,
     /// One idle trunk workspace. A prefill owns it until the last consumer finishes.
@@ -723,6 +725,7 @@ impl FlashNextSession {
                 .new_buffer(4, MTLResourceOptions::StorageModeShared),
             capture: zeros(&executor, c.layer_kinds.len() * width),
             dflash_taps: None,
+            fold_moe: false,
             prefill_scratch: ScratchPool::default(),
             prefill_buffers: None,
             hc_scratch: HcScratch {
@@ -1482,6 +1485,20 @@ impl FlashNextSession {
         Ok(bits)
     }
 
+    /// Include unused raw slots so a no-op restore cannot pass the rollback gate.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn mtp_raw_ring(&self) -> Result<(usize, Vec<u32>)> {
+        let Some(LayerState::Full(full)) = self.states.get(self.ckpt.config.layer_kinds.len())
+        else {
+            return Err(InferError::Config("missing MTP ring".into()));
+        };
+        let raw = &full.1.raw;
+        Ok((
+            self.indexer_dims.compress,
+            read_u32_buffer(raw, (raw.length() / 4) as usize)?,
+        ))
+    }
+
     /// Oracles: fingerprint of the MTP history (KV, pooled keys of the
     /// complete blocks, raw keys of the current block).
     #[cfg(test)]
@@ -2192,6 +2209,29 @@ impl FlashNextSession {
         Ok(())
     }
 
+    /// Scope the optimization to one internal operation. Do not infer the
+    /// generation mode from a short final batch or a host-resident draft.
+    pub(super) fn with_moe_decode<T>(
+        &mut self,
+        eligible: bool,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let enabled = eligible && crate::runtime_flags::qwen4_moe_decode();
+        let previous = std::mem::replace(&mut self.fold_moe, enabled);
+        let result = run(self);
+        self.fold_moe = previous;
+        result
+    }
+
+    pub(super) fn greedy_step(
+        &mut self,
+        token: usize,
+        logits: bool,
+        layers: bool,
+    ) -> Result<StepOutput> {
+        self.with_moe_decode(true, |s| s.step(token, logits, layers))
+    }
+
     /// Decodes `token` at the current position. `logits` and `layers` request
     /// reading back the logits and the per-layer residuals (oracles).
     ///
@@ -2870,7 +2910,7 @@ impl FlashNextSession {
             hidden: c.hidden,
             top_k: c.top_k,
             qwen4_resident_decode: false,
-            moe_decode: matches!(work, MtpWork::Predict { draft: true, .. }),
+            moe_decode: self.fold_moe && matches!(work, MtpWork::Predict { draft: true, .. }),
             dflash_taps: None,
         };
         let mut cur = 1;
@@ -2993,7 +3033,7 @@ impl FlashNextSession {
             hidden: c.hidden,
             top_k: c.top_k,
             qwen4_resident_decode,
-            moe_decode: qwen4_resident_decode,
+            moe_decode: self.fold_moe && qwen4_resident_decode,
             dflash_taps: self.dflash_taps.as_ref(),
         };
         for (index, (layer, state)) in self
@@ -3372,13 +3412,20 @@ impl LayerEncoder<'_> {
         if let Some(experts) = forced_routing.and_then(Option::take) {
             crate::metal_backend::force_next_topk(experts);
         }
-        let encoder = step_stage!(encoders, Moe, "router/top-k");
+        let encoder = step_stage!(
+            encoders,
+            Moe,
+            if self.moe_decode {
+                "router"
+            } else {
+                "router/top-k"
+            }
+        );
         {
             #[cfg(feature = "devtools")]
             let mut stages = encoders.stage_hook(Brick::Moe);
-            let folded = self.moe_decode
-                && crate::runtime_flags::qwen4_moe_decode()
-                && crate::metal_backend::ops::moe::decode::Decode {
+            if self.moe_decode {
+                crate::metal_backend::ops::moe::decode::Decode {
                     input: self.x,
                     output: self.branch,
                     weights: &layer.moe,
@@ -3386,13 +3433,16 @@ impl LayerEncoder<'_> {
                     top_k: self.top_k,
                     residual: None,
                 }
-                .try_encode(
+                .encode(
                     self.executor,
                     encoder,
+                    owned,
+                    self.qwen4_resident_decode,
+                    None,
                     #[cfg(feature = "devtools")]
                     stages.as_mut().map(|hook| hook as &mut _),
                 )?;
-            if !folded {
+            } else {
                 self.executor.encode_moe_shared_buffers_staged(
                     encoder,
                     owned,

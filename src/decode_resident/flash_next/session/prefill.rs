@@ -1462,11 +1462,14 @@ impl FlashNextSession {
             if prefill && !cooperative {
                 MetalExecutor::note_moe_seg_declined(rows, "cooperative prefill unavailable");
             }
+            let folded_pair = self.fold_moe && verify.is_some() && rows == 2;
             #[cfg(feature = "devtools")]
             let encoder = {
                 // Match the backend's first stage so merged paths do not
                 // sample an empty router stage.
-                let stage = if verify.is_none() && cooperative {
+                let stage = if folded_pair {
+                    "router"
+                } else if verify.is_none() && cooperative {
                     "router/top-k"
                 } else if rows <= 1 || crate::runtime_flags::moe_verify_tail_level() == 0 {
                     "generic MoE (merged)"
@@ -1514,21 +1517,41 @@ impl FlashNextSession {
                 #[cfg(test)]
                 let flash_verify = flash_verify
                     && self.verify_mutation != Some(super::VerifyMutation::LegacySharedGrid);
-                self.executor.encode_moe_shared_buffers_verify_rows(
-                    encoder,
-                    &mut owned,
-                    &buffers.x,
-                    &buffers.zero,
-                    &buffers.branch,
-                    rows,
-                    hidden,
-                    &layer.moe,
-                    top_k,
-                    flash_verify,
-                    prefill.then_some(&mut self.prefill_scratch),
-                    #[cfg(feature = "devtools")]
-                    stages.as_mut().map(|hook| hook as &mut _),
-                )?;
+                if folded_pair && flash_verify {
+                    crate::metal_backend::ops::moe::decode::Decode {
+                        input: &buffers.x,
+                        residual: Some(&buffers.zero),
+                        output: &buffers.branch,
+                        weights: &layer.moe,
+                        hidden,
+                        top_k,
+                    }
+                    .encode(
+                        &self.executor,
+                        encoder,
+                        &mut owned,
+                        true,
+                        Some(&mut self.prefill_scratch),
+                        #[cfg(feature = "devtools")]
+                        stages.as_mut().map(|hook| hook as &mut _),
+                    )?;
+                } else {
+                    self.executor.encode_moe_shared_buffers_verify_rows(
+                        encoder,
+                        &mut owned,
+                        &buffers.x,
+                        &buffers.zero,
+                        &buffers.branch,
+                        rows,
+                        hidden,
+                        &layer.moe,
+                        top_k,
+                        flash_verify,
+                        prefill.then_some(&mut self.prefill_scratch),
+                        #[cfg(feature = "devtools")]
+                        stages.as_mut().map(|hook| hook as &mut _),
+                    )?;
+                }
             }
             #[cfg(feature = "devtools")]
             let encoder = encoders.at(Brick::Moe)?;

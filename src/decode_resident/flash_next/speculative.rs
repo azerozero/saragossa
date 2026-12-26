@@ -166,7 +166,7 @@ fn generate_ar_streaming(
     let started = std::time::Instant::now();
     let mut current = *last;
     while out.tokens.len() < max_tokens {
-        let step = session.step(current, false, true)?;
+        let step = session.greedy_step(current, false, true)?;
         if out.tokens.is_empty() {
             out.first_step = started.elapsed();
         }
@@ -330,6 +330,9 @@ pub(crate) fn generate_speculative_streaming(
     if let Some(profile) = &mut session.draft_profile {
         profile.clear();
     }
+    // NOTE: Use the requested mode, even if a deeper or hybrid generation
+    // has room for only one proposal. Compact heads keep their existing path.
+    let fold_moe = depth == 1 && options.suffix.is_none() && session.draft_head.is_none();
     let mut cycle = 0;
     while out.tokens.len() < max_tokens {
         #[cfg(test)]
@@ -362,8 +365,9 @@ pub(crate) fn generate_speculative_streaming(
         let (drafts, clean) = if let Some(drafts) = proposal {
             (drafts, None)
         } else if mtp {
-            let (drafts, clean) =
-                options.mtp_chain(session, &h, y, depth.min(limit), cycle, out.tokens.len())?;
+            let (drafts, clean) = session.with_moe_decode(fold_moe, |s| {
+                options.mtp_chain(s, &h, y, depth.min(limit), cycle, out.tokens.len())
+            })?;
             (drafts, Some(clean))
         } else {
             // No match: keep the solo AR kernels and skip row captures.
@@ -394,7 +398,7 @@ pub(crate) fn generate_speculative_streaming(
         }
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
-        let verified = session.verify_readback(&rows, mtp);
+        let verified = session.with_moe_decode(fold_moe, |s| s.verify_readback(&rows, mtp));
         #[cfg(test)]
         let verify = phase_started.elapsed();
         #[cfg(test)]

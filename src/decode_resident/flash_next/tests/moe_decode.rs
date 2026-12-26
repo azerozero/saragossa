@@ -27,8 +27,7 @@ fn open(n: usize, mtp: bool) -> std::result::Result<FlashNextSession, Box<dyn st
         ckpt.config.mtp_layers = 0;
     }
     let guard = crate::memory_guard::process_memory_guard();
-    let session =
-        with_qwen4_moe_decode(true, || FlashNextSession::open(ckpt, n + 128, Some(guard)))?;
+    let session = FlashNextSession::open(ckpt, n + 128, Some(guard))?;
     assert_eq!(session.mtp_rows().is_some(), mtp);
     Ok(session)
 }
@@ -39,7 +38,14 @@ fn folded(paths: &[String], rows: usize) -> usize {
         paths.iter().filter(|p| p.starts_with(&prefix)).count()
     };
     let n = count("moe_select_swiglu");
-    assert_eq!(n, count("moe_down_combine"));
+    assert_eq!(
+        n,
+        count(if rows == 1 {
+            "moe_down_combine"
+        } else {
+            "moe_down_combine_verify"
+        })
+    );
     n
 }
 
@@ -71,6 +77,7 @@ struct Cycle {
     trace: Vec<row_trace::Layer>,
     committed: State,
     continuation: StepOutput,
+    next_draft: Vec<u32>,
 }
 
 fn cycle(
@@ -82,8 +89,11 @@ fn cycle(
     let first = s.verify(&[last])?;
     s.accept(0)?;
     let pending = first[0].argmax as usize;
-    let (draft, paths) =
-        capture(|| s.mtp_draft(MtpInput::Host(&first[0].residual), pending, true))?;
+    let (draft, paths) = capture(|| {
+        s.with_moe_decode(true, |s| {
+            s.mtp_draft(MtpInput::Host(&first[0].residual), pending, true)
+        })
+    })?;
     assert_eq!(folded(&paths, 1), usize::from(enabled), "MTP draft");
     let mut draft_bits = draft
         .routing
@@ -111,8 +121,11 @@ fn cycle(
     let clean = s.mtp_rows().expect("invariant: loaded MTP head");
     s.mtp_snapshot_raw()?;
     let proposal = proposal.unwrap_or(draft.argmax as usize);
-    let ((verified, mut trace), paths) =
-        capture(|| row_trace::capture(Capture::Free, || s.verify(&[pending, proposal])))?;
+    let ((verified, mut trace), paths) = capture(|| {
+        row_trace::capture(Capture::Free, || {
+            s.with_moe_decode(true, |s| s.verify(&[pending, proposal]))
+        })
+    })?;
     assert_eq!(folded(&paths, 2), if enabled { LAYERS } else { 0 });
     assert_eq!(trace.len(), LAYERS);
     for layer in &mut trace {
@@ -134,11 +147,17 @@ fn cycle(
         s.mtp_rebuild(&[(&verified[0].residual, proposal)], None)?;
     }
     let committed = state(s)?;
+    let next_draft = next_prediction(
+        s,
+        &verified[accepted].residual,
+        predictions[accepted],
+        enabled,
+    )?;
     let residuals = verified
         .into_iter()
         .flat_map(|r| r.residual.into_iter().map(f32::to_bits))
         .collect();
-    let (continuation, paths) = capture(|| s.step(predictions[accepted], true, true))?;
+    let (continuation, paths) = capture(|| s.greedy_step(predictions[accepted], true, true))?;
     assert_eq!(folded(&paths, 1), if enabled { LAYERS } else { 0 });
     Ok(Cycle {
         pending,
@@ -151,7 +170,152 @@ fn cycle(
         trace,
         committed,
         continuation,
+        next_draft,
     })
+}
+
+fn next_prediction(
+    s: &mut FlashNextSession,
+    h: &[f32],
+    token: usize,
+    enabled: bool,
+) -> Result<Vec<u32>> {
+    let (draft, paths) =
+        capture(|| s.with_moe_decode(true, |s| s.mtp_draft(MtpInput::Host(h), token, true)))?;
+    assert_eq!(
+        folded(&paths, 1),
+        usize::from(enabled),
+        "subsequent MTP draft"
+    );
+    let mut bits = vec![draft.argmax];
+    bits.extend(
+        draft
+            .routing
+            .expect("invariant: test captures draft routes"),
+    );
+    bits.extend(
+        draft
+            .logits
+            .expect("invariant: requested draft logits")
+            .into_iter()
+            .map(f32::to_bits),
+    );
+    Ok(bits)
+}
+
+/// Replay committed tokens one at a time without any speculative writes,
+/// acceptance of multiple rows, truncation or batched rebuild.
+fn replay_committed(s: &mut FlashNextSession, last: usize, cycle: &Cycle) -> Result<()> {
+    let mut row = s.verify(&[last])?.remove(0);
+    s.accept(0)?;
+    for &token in &[cycle.pending, cycle.proposal][..=cycle.accepted] {
+        assert_eq!(row.argmax as usize, token);
+        s.mtp_step(MtpInput::Host(&row.residual), token, false, false)?;
+        row = s.verify(&[token])?.remove(0);
+        s.accept(0)?;
+    }
+    assert!(state(s)? == cycle.committed, "committed-prefix replay");
+    let next = row.argmax as usize;
+    assert_eq!(next, cycle.predictions[cycle.accepted]);
+    assert!(
+        next_prediction(s, &row.residual, next, false)? == cycle.next_draft,
+        "replayed MTP prediction"
+    );
+    assert_step(&s.greedy_step(next, true, true)?, &cycle.continuation);
+    Ok(())
+}
+
+fn raw_rollback(s: &mut FlashNextSession, ids: &[usize]) -> Result<()> {
+    // NOTE: A real depth-one cycle has no chained row to truncate. Append
+    // one legacy speculative row separately, off the compression boundary.
+    s.prefill_mtp(&ids[..3])?;
+    let first = s.verify(&[ids[2]])?.remove(0);
+    s.accept(0)?;
+    let draft = s.with_moe_decode(true, |s| {
+        s.mtp_draft(MtpInput::Host(&first.residual), first.argmax as usize, true)
+    })?;
+    let clean = s.mtp_rows().expect("invariant: MTP history loaded");
+    let (compress, raw) = s.mtp_raw_ring()?;
+    assert!(!clean.is_multiple_of(compress));
+    let before = s.mtp_state_digest()?;
+    s.mtp_snapshot_raw()?;
+    let previous = s
+        .mtp_hidden_buffer()
+        .expect("invariant: MTP head loaded")
+        .clone();
+    let (_, paths) =
+        capture(|| s.mtp_draft(MtpInput::Resident(&previous), draft.argmax as usize, false))?;
+    assert_eq!(folded(&paths, 1), 0, "chained draft");
+    assert_eq!(s.mtp_rows(), Some(clean + 1));
+    assert_ne!(s.mtp_raw_ring()?.1, raw);
+    s.mtp_truncate(clean)?;
+    assert_eq!(s.mtp_rows(), Some(clean));
+    assert_eq!(s.mtp_raw_ring()?.1, raw);
+    assert!(s.mtp_state_digest()? == before, "truncated MTP history");
+    Ok(())
+}
+
+struct Prefix {
+    state: State,
+    continuation: StepOutput,
+}
+
+/// Start each path from empty state. A six-token prefix ends with a two-row
+/// chunk, regardless of the main prompt's partition.
+fn prefixes(s: &mut FlashNextSession, ids: &[usize], enabled: bool) -> Result<Vec<Prefix>> {
+    let empty = s.checkpoint(Some(crate::memory_guard::process_memory_guard()))?;
+    let mut results = Vec::new();
+    for (fast, rows) in [(true, 4), (false, 4), (false, 1), (false, 0)] {
+        s.restore(&empty)?;
+        runtime_flags::with_qwen4_prefill_fast(fast, || -> Result<()> {
+            let (_, paths) = capture(|| {
+                if rows != 0 {
+                    return s.prefill_with_rows(&ids[..6], rows);
+                }
+                // NOTE: Legacy non-FAST MTP replay predicts on each prompt pair.
+                for pair in ids[..7].windows(2) {
+                    let row = s.verify(&pair[..1])?.remove(0);
+                    s.accept(0)?;
+                    s.mtp_step(MtpInput::Host(&row.residual), pair[1], false, false)?;
+                }
+                Ok(())
+            })?;
+            assert_eq!(
+                folded(&paths, 1) + folded(&paths, 2),
+                0,
+                "prefill or replay"
+            );
+            if rows == 4 {
+                assert_eq!(s.guarded_chunk_rows, 4);
+                let count = |prefix: &str| paths.iter().filter(|p| p.starts_with(prefix)).count();
+                let verify = count("moe_shared_verify_rows M=2 ");
+                let coop = count("moe_shared_rows_coop M=2 ");
+                assert_eq!(verify + coop, LAYERS, "two-row prefill tail FAST={fast}");
+                if !fast {
+                    assert_eq!(verify, LAYERS, "non-FAST prefill");
+                }
+            }
+            let state = state(s)?;
+            let (continuation, paths) = capture(|| s.greedy_step(ids[6], true, true))?;
+            assert_eq!(folded(&paths, 1), if enabled { LAYERS } else { 0 });
+            results.push(Prefix {
+                state,
+                continuation,
+            });
+            Ok(())
+        })?;
+    }
+    s.restore(&empty)?;
+    raw_rollback(s, ids)?;
+    s.restore(&empty)?;
+    Ok(results)
+}
+
+fn seed(s: &mut FlashNextSession, ids: &[usize]) -> Result<State> {
+    let (_, paths) = capture(|| s.prefill_mtp(ids))?;
+    assert_eq!(folded(&paths, 1) + folded(&paths, 2), 0, "MTP prefill");
+    assert_eq!(s.mtp_rows(), Some(ids.len() - 1));
+    state(s)
 }
 
 #[test]
@@ -159,10 +323,35 @@ fn cycle(
 fn moe_decode_trunk_and_rollback_bitwise() -> DiagResult {
     let ids = diag_ids()?;
     let last = *ids.last().ok_or("empty prompt")?;
-    let mut s = open(ids.len(), true)?;
+    assert!(ids.len() >= 7);
+    assert!(runtime_flags::env_var_os("SARAGOSSA_QWEN4_MOE_DECODE").is_none());
+    assert!(
+        !runtime_flags::qwen4_moe_decode(),
+        "start with the decode flag absent"
+    );
+    // NOTE: Drop the cold executor before loading the candidate weights.
+    let (short, seeded, first) = {
+        let mut cold = open(ids.len(), true)?;
+        cold.verify_batched = Some(true);
+        let short = prefixes(&mut cold, &ids, false)?;
+        let seeded = seed(&mut cold, &ids)?;
+        let (first, paths) = capture(|| cold.greedy_step(last, true, true))?;
+        assert_eq!(folded(&paths, 1), 0);
+        (short, seeded, first)
+    };
+    let mut s = with_qwen4_moe_decode(true, || open(ids.len(), true))?;
     s.verify_batched = Some(true);
-    let (_, paths) = with_qwen4_moe_decode(true, || capture(|| s.prefill_mtp(&ids)))?;
-    assert_eq!(folded(&paths, 1) + folded(&paths, 2), 0, "prefill");
+    with_qwen4_moe_decode(true, || -> Result<()> {
+        let fresh = prefixes(&mut s, &ids, true)?;
+        assert_eq!(short.len(), fresh.len());
+        for (reference, candidate) in short.into_iter().zip(fresh) {
+            assert!(reference.state == candidate.state, "cold prefill state");
+            assert_step(&candidate.continuation, &reference.continuation);
+        }
+        assert!(seed(&mut s, &ids)? == seeded, "cold MTP prefill and seed");
+        Ok(())
+    })?;
+    drop(seeded);
     let base = s.checkpoint(Some(crate::memory_guard::process_memory_guard()))?;
     let mut ar = |enabled| -> Result<_> {
         s.restore(&base)?;
@@ -170,7 +359,7 @@ fn moe_decode_trunk_and_rollback_bitwise() -> DiagResult {
             let mut steps = Vec::new();
             let mut token = last;
             for _ in 0..8 {
-                let (step, paths) = capture(|| s.step(token, true, true))?;
+                let (step, paths) = capture(|| s.greedy_step(token, true, true))?;
                 assert_eq!(folded(&paths, 1), if enabled { LAYERS } else { 0 });
                 token = step.argmax as usize;
                 steps.push(step);
@@ -181,6 +370,7 @@ fn moe_decode_trunk_and_rollback_bitwise() -> DiagResult {
     {
         let (old, a) = ar(false)?;
         let (new, b) = ar(true)?;
+        assert_step(&new[0], &first);
         for (reference, candidate) in old.iter().zip(&new) {
             assert_step(candidate, reference);
         }
@@ -218,6 +408,10 @@ fn moe_decode_trunk_and_rollback_bitwise() -> DiagResult {
             "committed trunk, rings or MTP state"
         );
         assert_step(&b.continuation, &a.continuation);
+        assert!(a.next_draft == b.next_draft, "MTP continuation");
+        drop(b);
+        s.restore(&base)?;
+        with_qwen4_moe_decode(false, || replay_committed(&mut s, last, &a))?;
         seen[a.accepted] = true;
         // Exercise the opposite decision from the natural draft.
         next = Some(if a.accepted == 0 {
@@ -245,7 +439,7 @@ fn moe_decode_mtp1_abba() -> DiagResult {
 fn bench(mode: GenerationMode, endpoint: &str) -> DiagResult {
     let ids = diag_ids()?;
     let mtp = mode.mtp_depth() == 1;
-    let mut session = open(ids.len(), mtp)?;
+    let mut session = with_qwen4_moe_decode(true, || open(ids.len(), mtp))?;
     assert!(session.profiler_mut().is_none());
     assert!(!runtime_flags::decode_profile_enabled() && !runtime_flags::qwen4_prefill_profile());
     assert!(runtime_flags::qwen4_prefill_fast());
