@@ -2770,6 +2770,7 @@ impl MetalExecutor {
             value_dim,
             key_dim,
         } = dims;
+        let projection = prefill.as_ref().and_then(|p| p.projection);
         let capture_taps = prefill.as_ref().is_some_and(|p| p.capture_taps);
         let mut scratch = RowScratch {
             executor: self,
@@ -2857,6 +2858,16 @@ impl MetalExecutor {
         let batched = spec.batched_rows();
         let capturing = captures.is_some() || capture_taps;
         let dn_u8 = dn_prefill::u8_gemm(spec, rows, batched, capturing);
+        let project = |encoder: &ComputeCommandEncoderRef,
+                       input: &mut LinearNaxInput<'_>,
+                       weight: &MetalLinearWeightBuffers,
+                       output: &BufferRef| {
+            if let Some(plan) = projection {
+                plan.encode_delta(self, encoder, input, weight, output, dn_u8)
+            } else {
+                self.encode_dn_projection(encoder, input, weight, output, dn_u8)
+            }
+        };
         // Full qkv|z|beta|gate projection in ONE row-wise matmul, like the
         // single-row path (`weights.full`, `SARAGOSSA_RUST_LINEAR_FULL_CONCAT`): four
         // dispatches (two of them 32-output qmm, pure latency) in one. The
@@ -2874,15 +2885,27 @@ impl MetalExecutor {
                         InferError::Dimension("linear-attn full in_proj overflows".to_string())
                     })?;
                 let buffer = scratch.f32([rows, stride], "linear_attn_rows_in_proj_full")?;
-                let projected = self.encode_prefill_projection_buffers(
-                    encoder,
-                    matmul_input,
-                    rows,
-                    in_dim,
-                    in_proj,
-                    &buffer,
-                    false,
-                )?;
+                let projected = if let Some(plan) = projection {
+                    plan.encode_delta(
+                        self,
+                        encoder,
+                        &mut LinearNaxInput::new(matmul_input, rows, in_dim),
+                        in_proj,
+                        &buffer,
+                        None,
+                    )?;
+                    self.linear_weight_out_dim(in_proj)
+                } else {
+                    self.encode_prefill_projection_buffers(
+                        encoder,
+                        matmul_input,
+                        rows,
+                        in_dim,
+                        in_proj,
+                        &buffer,
+                        false,
+                    )?
+                };
                 if projected != stride {
                     return Err(InferError::Dimension(format!(
                         "linear-attn rows full in_proj outputs {projected}, expected {stride}"
@@ -2907,7 +2930,7 @@ impl MetalExecutor {
             match &weights.qkv_z {
                 MetalLinearAttnResidentPairWeights::Concat(weight) => {
                     let buffer = scratch.f32([rows, qkv_z_concat_len], "linear_attn_rows_qkv_z")?;
-                    self.encode_dn_projection(encoder, &mut prepared, weight, &buffer, dn_u8)?;
+                    project(encoder, &mut prepared, weight, &buffer)?;
                     PairOutput::Concat {
                         buffer,
                         stride: qkv_z_concat_len,
@@ -2917,14 +2940,13 @@ impl MetalExecutor {
                 MetalLinearAttnResidentPairWeights::Split { first, second } => {
                     let qkv_buffer = scratch.f32([rows, conv_dim], "linear_attn_rows_qkv")?;
                     let z_buffer = scratch.f32([rows, value_dim], "linear_attn_rows_z")?;
-                    self.encode_dn_projection(
+                    project(
                         encoder,
                         &mut LinearNaxInput::new(matmul_input, rows, in_dim),
                         first,
                         &qkv_buffer,
-                        dn_u8,
                     )?;
-                    self.encode_dn_projection(encoder, &mut prepared, second, &z_buffer, dn_u8)?;
+                    project(encoder, &mut prepared, second, &z_buffer)?;
                     PairOutput::Split {
                         first: qkv_buffer,
                         first_stride: conv_dim,
@@ -2935,6 +2957,22 @@ impl MetalExecutor {
             }
         };
 
+        let project_gate = |weight: &MetalLinearWeightBuffers, output: &BufferRef| -> Result<()> {
+            if let Some(plan) = projection {
+                plan.encode_resident(self, encoder, matmul_input, weight, output, in_dim, false)
+            } else {
+                self.encode_matmul_weight_buffers(
+                    encoder,
+                    matmul_input,
+                    rows,
+                    in_dim,
+                    weight,
+                    output,
+                    false,
+                )
+                .map(|_| ())
+            }
+        };
         let beta_gate = if let Some((buffer, stride)) = &full_projection {
             PairOutput::Concat {
                 buffer: RowBuffer::Handle(Buffer::clone(buffer)),
@@ -2948,14 +2986,22 @@ impl MetalExecutor {
                         [rows, beta_gate_concat_len],
                         "linear_attn_rows_beta_gate_input",
                     )?;
-                    self.encode_dn_ba_projection(
-                        encoder,
-                        &mut prepared,
-                        weight,
-                        &buffer,
-                        spec,
-                        capturing,
-                    )?;
+                    if let Some(plan) = projection {
+                        if weight.dn_ba_nax(spec, rows, capturing) {
+                            plan.encode_delta(self, encoder, &mut prepared, weight, &buffer, None)?;
+                        } else {
+                            project_gate(weight, &buffer)?;
+                        }
+                    } else {
+                        self.encode_dn_ba_projection(
+                            encoder,
+                            &mut prepared,
+                            weight,
+                            &buffer,
+                            spec,
+                            capturing,
+                        )?;
+                    }
                     PairOutput::Concat {
                         buffer,
                         stride: beta_gate_concat_len,
@@ -2967,24 +3013,8 @@ impl MetalExecutor {
                         scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_beta_input")?;
                     let gate_input_buffer =
                         scratch.f32([rows, spec.num_value_heads], "linear_attn_rows_gate_input")?;
-                    self.encode_matmul_weight_buffers(
-                        encoder,
-                        matmul_input,
-                        rows,
-                        in_dim,
-                        first,
-                        &beta_input_buffer,
-                        false,
-                    )?;
-                    self.encode_matmul_weight_buffers(
-                        encoder,
-                        matmul_input,
-                        rows,
-                        in_dim,
-                        second,
-                        &gate_input_buffer,
-                        false,
-                    )?;
+                    project_gate(first, &beta_input_buffer)?;
+                    project_gate(second, &gate_input_buffer)?;
                     PairOutput::Split {
                         first: beta_input_buffer,
                         first_stride: spec.num_value_heads,
@@ -2994,6 +3024,41 @@ impl MetalExecutor {
                 }
             }
         };
+
+        #[cfg(test)]
+        if scratch.pool.is_some() {
+            for pair in [&qkv_z, &beta_gate] {
+                match pair {
+                    PairOutput::Concat {
+                        buffer,
+                        stride,
+                        offset,
+                    } if *offset == 0 => {
+                        ops::shadow::save(
+                            self,
+                            encoder,
+                            &[("DeltaNet joined", buffer, rows * stride)],
+                        )?;
+                    }
+                    PairOutput::Concat { .. } => {} // Already captured in the full projection.
+                    PairOutput::Split {
+                        first,
+                        first_stride,
+                        second,
+                        second_stride,
+                    } => {
+                        ops::shadow::save(
+                            self,
+                            encoder,
+                            &[
+                                ("DeltaNet first", first, rows * first_stride),
+                                ("DeltaNet second", second, rows * second_stride),
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
 
         if tree_captures.is_some() && !batched {
             return Err(InferError::Config(
@@ -3324,12 +3389,11 @@ impl MetalExecutor {
             }
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
-            return self.encode_dn_projection(
+            return project(
                 encoder,
                 &mut LinearNaxInput::new(&gated_batch_buffer, rows, value_dim),
                 &weights.out_proj,
                 output_buffer,
-                dn_u8,
             );
         }
         // Keep the scalar fallback together: per-row boundaries would make
@@ -3481,6 +3545,14 @@ impl MetalExecutor {
         }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "out_proj")?;
+        if projection.is_some() {
+            return project(
+                encoder,
+                &mut LinearNaxInput::new(&gated_batch_buffer, rows, value_dim),
+                &weights.out_proj,
+                output_buffer,
+            );
+        }
         self.encode_prefill_projection_buffers(
             encoder,
             &gated_batch_buffer,

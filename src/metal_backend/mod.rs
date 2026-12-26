@@ -789,6 +789,7 @@ pub(crate) struct MetalLinearAttnResidentDenseWeights {
 pub(crate) struct LinearAttnRowPrefill<'a> {
     pub pool: &'a mut ScratchPool,
     pub capture_taps: bool,
+    pub projection: Option<ops::linear::ProjectionRows>,
 }
 
 #[cfg(feature = "devtools")]
