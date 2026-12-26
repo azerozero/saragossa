@@ -12,6 +12,9 @@ while IFS= read -r key; do
     case "$key" in SARAGOSSA_*|RETI_*|OPS6_*) unset "$key" ;; esac
 done < <(compgen -e)
 export SARAGOSSA_REQUIRE_METAL=1 SARAGOSSA_RUST_GPU_TIMESTAMPS=0
+# NOTE: The frozen witness predates the default-on QSA bf16 KV mirror (#596);
+# pin it off in both arms.
+export SARAGOSSA_QWEN4_QSA_BF16_KV=0
 op=decode_resident::flash_next::tests::ops
 witness="$op::flash_next_prefill_witness_synthetic"
 run() {
