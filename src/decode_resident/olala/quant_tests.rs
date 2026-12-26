@@ -181,7 +181,10 @@ pub(super) fn check_ragged_tiles() -> crate::Result<()> {
             let cb = queue.new_command_buffer();
             let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
             let before = executor.linear_by_quant_shape_dispatches();
-            let mode = super::ProjectionMode::Nax(super::TiledPrecision::Fast);
+            let mode = super::ProjectionMode {
+                nax: Some(super::TiledPrecision::Fast),
+                continuous_f32: false,
+            };
             super::Projections::new(&executor, rows, 64, mode)?.encode(
                 guard.encoder(),
                 &input,

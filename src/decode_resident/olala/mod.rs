@@ -745,21 +745,19 @@ fn fused_affine(ckpt: &OlalaCheckpoint, names: &[String]) -> Result<Option<Olala
     OlalaAffine::concat(&refs, rows).map(Some)
 }
 
-/// Only the oracle bypasses the shared f32 selector. A lever such as
-/// `reorg` alone also uploads f32 weights and must keep the usual dispatch.
+/// NAX eligibility and the f32 fallback are independent. Without `weights`,
+/// even a `reorg`-only run must keep the oracle's continuous accumulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProjectionMode {
-    Exact,
-    Qmv,
-    Nax(TiledPrecision),
+struct ProjectionMode {
+    nax: Option<TiledPrecision>,
+    continuous_f32: bool,
 }
 
 impl OlalaFast {
     fn projection_mode(self) -> ProjectionMode {
-        if self == Self::EXACT {
-            ProjectionMode::Exact
-        } else {
-            self.linear.map_or(ProjectionMode::Qmv, ProjectionMode::Nax)
+        ProjectionMode {
+            nax: self.linear,
+            continuous_f32: !self.weights,
         }
     }
 }
@@ -769,8 +767,8 @@ impl OlalaFast {
 struct Projections<'a> {
     executor: &'a MetalExecutor,
     rows: usize,
-    capacity: usize,
-    mode: ProjectionMode,
+    nax: Option<(TiledPrecision, usize)>,
+    continuous_f32: bool,
     shared: Option<ProjectionRows>,
 }
 
@@ -792,20 +790,11 @@ impl<'a> Projections<'a> {
         Ok(Self {
             executor,
             rows,
-            capacity,
-            mode: match mode {
-                ProjectionMode::Nax(_) if rows == 1 => ProjectionMode::Qmv,
-                _ => mode,
-            },
+            nax: mode.nax.filter(|_| rows > 1).map(|p| (p, capacity)),
+            continuous_f32: mode.continuous_f32,
             shared: crate::runtime_flags::shared_ops()
                 .linear
-                .then(|| {
-                    let precision = match mode {
-                        ProjectionMode::Nax(precision) => Some(precision),
-                        _ => None,
-                    };
-                    ProjectionRows::new(rows, capacity, precision, mode == ProjectionMode::Exact)
-                })
+                .then(|| ProjectionRows::new(rows, capacity, mode.nax, mode.continuous_f32))
                 .transpose()?,
         })
     }
@@ -853,8 +842,8 @@ impl<'a> Projections<'a> {
             post_dispatch_barrier(encoder);
             return Ok(());
         }
-        if let ProjectionMode::Nax(precision) = self.mode {
-            let mut input = LinearNaxInput::with_row_capacity(x, rows, k, self.capacity);
+        if let Some((precision, capacity)) = self.nax {
+            let mut input = LinearNaxInput::with_row_capacity(x, rows, k, capacity);
             if executor.encode_linear_by_quant_shape_with_precision(
                 encoder,
                 &mut input,
@@ -877,7 +866,7 @@ impl<'a> Projections<'a> {
                 out_dim,
                 in_dim,
                 ..
-            } if self.mode == ProjectionMode::Exact && *in_dim == k => {
+            } if self.continuous_f32 && *in_dim == k => {
                 executor.encode_resident_dense_fallback(encoder, x, rhs, y, rows, k, *out_dim)?;
             }
             MetalLinearWeightBuffers::DenseBf16 {

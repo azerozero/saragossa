@@ -305,7 +305,6 @@ pub(super) struct OlalaMoeMetal {
     /// Maximum rows per pass.
     rows: usize,
     fast: OlalaFast,
-    projections: super::ProjectionMode,
     /// Measurement: only step `k` of [`Self::encode`] is encoded (geodesic,
     /// router, down, expert input and output, up, shared expert,
     /// final geodesic, from 0 to 7, or the four fused stages).
@@ -649,9 +648,6 @@ impl OlalaMoeMetal {
         let (plan_words, grouped) = dims.grouped_plan(rows, fast.grouped_experts, |p| {
             executor.grouped_relu2_pipelines(p).is_some()
         });
-        // A missing grouped pipeline must not turn a single-lever run into
-        // the exact projection profile.
-        let projections = fast.projection_mode();
         fast.grouped_experts = grouped;
         Self {
             executor,
@@ -662,7 +658,6 @@ impl OlalaMoeMetal {
             plan_words,
             rows,
             fast,
-            projections,
             #[cfg(test)]
             only: std::cell::Cell::new(None),
             #[cfg(test)]
@@ -872,7 +867,8 @@ impl OlalaMoeMetal {
     ) -> Result<()> {
         let rows = pass.rows();
         let d = self.dims;
-        let linear = Projections::new(&self.executor, rows, self.rows, self.projections)?;
+        let linear =
+            Projections::new(&self.executor, rows, self.rows, self.fast.projection_mode())?;
         let w = self
             .layers
             .get(layer)

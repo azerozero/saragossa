@@ -744,6 +744,7 @@ fn olala_moe_decode_prefill_synthetic() -> Result<()> {
 #[test]
 #[ignore = "Metal GPU, bf16 weights: SARAGOSSA_OLALA_DIR"]
 fn olala_projection_routing_golden_real() -> Result<()> {
+    use super::TiledPrecision;
     use crate::olala_ref::tests::env_dir;
     use crate::qwen_loader::olala::{OlalaCheckpoint, OlalaLayerKind};
 
@@ -754,12 +755,22 @@ fn olala_projection_routing_golden_real() -> Result<()> {
             reorg: true,
             ..OlalaFast::EXACT
         },
+        // Split NAX declines f32 weights. Single-plane NAX can accept them
+        // for prefill, but must return to the same f32 order on short rows.
+        OlalaFast {
+            linear: Some(TiledPrecision::Precise),
+            ..OlalaFast::EXACT
+        },
+        OlalaFast {
+            linear: Some(TiledPrecision::Fast),
+            ..OlalaFast::EXACT
+        },
         OlalaFast::V4_X,
         OlalaFast::XP,
         OlalaFast::BASELINE,
         OlalaFast::BASELINE_LINEAR,
         OlalaFast {
-            linear: Some(super::TiledPrecision::Fast),
+            linear: Some(TiledPrecision::Fast),
             ..OlalaFast::BASELINE
         },
         OlalaFast::ALL,
@@ -772,8 +783,13 @@ fn olala_projection_routing_golden_real() -> Result<()> {
             mode,
         )?;
         let available = gpu.blocks.v.executor.linear_nax_test_pipelines_available();
+        let supported_weights = match mode.linear {
+            Some(TiledPrecision::Precise) => mode.weights,
+            Some(TiledPrecision::Fast) => true,
+            None => false,
+        };
         for rows in [256, 33, 31, 1] {
-            let nax = mode.linear.is_some() && rows >= 32 && available;
+            let nax = supported_weights && rows >= 32 && available;
             let before = gpu.blocks.v.executor.linear_by_quant_shape_dispatches();
             let tails = gpu.blocks.moe.fused_tails.get();
             let paths = crate::metal_backend::capture_dispatch_paths(|| {
@@ -790,10 +806,7 @@ fn olala_projection_routing_golden_real() -> Result<()> {
             assert_eq!(dispatches, if nax { 6 * layers.len() } else { 0 });
             eprintln!("{mode:?}, rows {rows}: {dispatches} shared NAX projections");
             let (aligned, fallback) = if !mode.weights {
-                let dense = "dense_matmul_rhs_t_f32";
-                let blocked = mode != OlalaFast::EXACT
-                    && crate::runtime_flags::metal_flags::dense_qmv_fast_enabled();
-                (if blocked { "dense_qmv_fast_f32" } else { dense }, dense)
+                ("dense_matmul_rhs_t_f32", "dense_matmul_rhs_t_f32")
             } else if rows == 1 {
                 ("dense_qmv_rhs_bf16_stage_f32", "dense_qmv_rhs_bf16_f32")
             } else {
@@ -801,13 +814,12 @@ fn olala_projection_routing_golden_real() -> Result<()> {
             };
             let mut paths = paths.iter();
             for (layer, kind) in layers.iter().enumerate() {
-                let (input, n, k) = match kind {
-                    OlalaLayerKind::Mamba => (aligned, 7344, 3072),
-                    OlalaLayerKind::Attention if !mode.weights => (fallback, 11908, 4608),
-                    OlalaLayerKind::Attention => (aligned, 11908, 4608),
+                let (n, k) = match kind {
+                    OlalaLayerKind::Mamba => (7344, 3072),
+                    OlalaLayerKind::Attention => (11908, 4608),
                 };
                 let projections = [
-                    (input, n, 1536),
+                    (aligned, n, 1536),
                     (aligned, 1536, k),
                     (aligned, 384, 1536),
                     (fallback, 1536, 384),
@@ -815,11 +827,15 @@ fn olala_projection_routing_golden_real() -> Result<()> {
                     (aligned, 1536, 1536),
                 ];
                 for (kernel, n, k) in projections.into_iter().take(if fused { 2 } else { 6 }) {
-                    let kernel = if nax && mode.linear == Some(super::TiledPrecision::Precise) {
+                    let kernel = if nax && mode.linear == Some(TiledPrecision::Precise) {
                         "gemm_nax_bf16_nt_tiled_x2"
                     } else if nax {
                         let cast = format!("f32_to_bf16 M={} N=1 K=0", rows * k);
                         assert_eq!(paths.next(), Some(&cast), "{mode:?} layer {layer}");
+                        if !mode.weights {
+                            let rhs = format!("f32_to_bf16 M={} N=1 K=0", n * k);
+                            assert_eq!(paths.next(), Some(&rhs), "{mode:?} layer {layer}");
+                        }
                         "gemm_nax_bf16_nt"
                     } else {
                         kernel
