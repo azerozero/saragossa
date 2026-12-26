@@ -19,7 +19,10 @@ fn qwen4_default_kernels_and_controls() {
         assert!(resolved.install());
         let fast = !matches!(mode.as_str(), "E" | "exact");
         assert_eq!(flags::qwen4_prefill_fast(), fast);
-        assert_eq!(flags::qwen4_qsa_bf16_kv_enabled(), mode == "mirror");
+        assert_eq!(
+            flags::qwen4_qsa_bf16_kv_enabled(),
+            flags::qwen4_qsa_onepass_enabled() && mode != "nomirror"
+        );
         assert_eq!(flags::with_dn_ba_nax(true, flags::qwen4_dn_ba_nax), fast);
         assert_eq!(flags::qwen4_dn_ba_nax(), mode == "ba");
         assert_eq!(
@@ -60,11 +63,16 @@ fn qwen4_default_kernels_and_controls() {
         }
         return;
     }
-    let arms = ["default", "F", "A", "E", "exact", "mirror", "ba", "gemm"];
+    let arms = [
+        "default", "F", "A", "E", "exact", "mirror", "nomirror", "ba", "gemm",
+    ];
     for mode in arms.into_iter().chain(SWITCHES) {
         let mut command = flag_child(module_path!(), "qwen4_default_kernels_and_controls");
         if matches!(mode, "mirror" | "exact" | "SARAGOSSA_QWEN4_QSA_ONEPASS") {
             command.env("SARAGOSSA_QWEN4_QSA_BF16_KV", "1");
+        }
+        if mode == "nomirror" {
+            command.env("SARAGOSSA_QWEN4_QSA_BF16_KV", "0");
         }
         if matches!(mode, "ba" | "E" | "exact") {
             command.env("SARAGOSSA_QWEN4_PREFILL_DN_BA_NAX", "1");

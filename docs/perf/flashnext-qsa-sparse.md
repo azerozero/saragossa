@@ -50,10 +50,13 @@ The bf16 arithmetic can change attention outputs. Set
 `SARAGOSSA_QWEN4_QSA_ONEPASS=0` for the indexed split-K path also used
 outside FAST. Disabling one-pass prefill leaves indexed AR unchanged.
 
-#### Experimental bf16 KV mirror
+#### bf16 KV mirror
 
-Set `SARAGOSSA_QWEN4_QSA_BF16_KV=1` before startup to test the separate
-one-pass reader. The switch defaults to off. It requires the same hardware,
+The separate one-pass reader is on by default. Set
+`SARAGOSSA_QWEN4_QSA_BF16_KV=0` before startup to restore the f32 reader.
+On M5 (main 7c997730, 12 ABBA blocks, 2,048 rows) it shortened warm prefill
+by ×1.032 at 4,096 tokens (95 % CI [1.023, 1.043]) and ×1.088 at 32,768
+(95 % CI [1.086, 1.090]), with bit-identical output. It requires the same hardware,
 shape and FAST settings as one-pass QSA. The default shader converts K and V
 from f32 on each read. The mirror uses the same native bf16 cast once per
 element and supplies eight adjacent values per aligned 16-byte pair.
