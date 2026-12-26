@@ -28,6 +28,7 @@ impl FlashNextSession {
                 .iter()
                 .map(|&(h, token)| (MtpInput::Host(h), 0, token)),
             false,
+            self.trace.decode("MTP commit"),
             &mut (),
             #[cfg(test)]
             fail_at,
@@ -56,6 +57,7 @@ impl FlashNextSession {
                 .enumerate()
                 .map(|(i, &token)| (MtpInput::Resident(residuals), i as u64 * stride, token)),
             crate::runtime_flags::qwen4_mtp_seed_state_only(),
+            self.trace.prefill("prefill MTP seed"),
             profile,
             #[cfg(test)]
             None,
@@ -68,6 +70,7 @@ impl FlashNextSession {
         &mut self,
         pairs: impl ExactSizeIterator<Item = (MtpInput<'a>, u64, usize)>,
         state_only_prefix: bool,
+        trace: crate::chrome_trace::flash::Stage,
         profile: &mut impl PrefillProfile,
         #[cfg(test)] fail_at: Option<usize>,
     ) -> Result<()> {
@@ -81,7 +84,7 @@ impl FlashNextSession {
         // rewriting embed or h[0] on the host would alias pending rows.
         let embeddings = zeros(&self.executor, count * self.ckpt.config.hidden);
         let mut inputs = Vec::with_capacity(count);
-        self.submit_mtp_history(rows, profile, |session, encoders| {
+        self.submit_history(rows, trace, profile, |session, encoders| {
             for (i, (h, offset, token)) in pairs.enumerate() {
                 #[cfg(test)]
                 if fail_at == Some(i) {
@@ -173,14 +176,30 @@ impl FlashNextSession {
             .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".into()))
     }
 
-    /// One transaction for a seed chunk or a decode rebuild. In particular,
-    /// a failed final row must roll back the entire unsubmitted prefix.
     pub(super) fn submit_mtp_history(
         &mut self,
         rows: usize,
         profile: &mut impl PrefillProfile,
         encode: impl FnOnce(&mut Self, &mut Encoders<'_>) -> Result<()>,
     ) -> Result<()> {
+        self.submit_history(
+            rows,
+            self.trace.prefill("prefill MTP seed"),
+            profile,
+            encode,
+        )
+    }
+
+    /// One transaction for a seed chunk or a decode rebuild. In particular,
+    /// a failed final row must roll back the entire unsubmitted prefix.
+    fn submit_history(
+        &mut self,
+        rows: usize,
+        trace: crate::chrome_trace::flash::Stage,
+        profile: &mut impl PrefillProfile,
+        encode: impl FnOnce(&mut Self, &mut Encoders<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let encoding = trace.start();
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         let mut encoders = Encoders::single(command_buffer);
@@ -196,7 +215,8 @@ impl FlashNextSession {
             return Err(error);
         }
         encoders.end();
-        let completed = profile.submit(command_buffer, None);
+        trace.finish("encode", encoding);
+        let completed = profile.submit(trace, command_buffer, None);
         #[cfg(test)]
         let completed = completed.and_then(|()| {
             if std::mem::take(&mut self.fail_mtp_rebuild_completion) {

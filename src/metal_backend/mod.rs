@@ -176,9 +176,9 @@ mod verify_tree;
 #[cfg_attr(not(feature = "stt"), allow(dead_code))]
 mod whisper_encode;
 
-pub(crate) use self::barriers::command_buffer_gpu_ns;
 #[doc(hidden)]
 pub use self::barriers::dump_commit_components;
+pub(crate) use self::barriers::{command_buffer_gpu_ns, command_buffer_gpu_times};
 pub(crate) use self::barriers::{
     commit_and_wait, commit_and_wait_measured, commit_and_wait_with, commit_and_wait_with_measured,
     commit_nonblocking, duty_pause, install_dispatch_barrier_scope, post_dispatch_barrier,

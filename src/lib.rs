@@ -18,6 +18,8 @@ mod audio_attention;
 mod audio_resample;
 pub mod catalog;
 pub mod chat_template;
+#[cfg(any(test, gpu_metal))]
+mod chrome_trace;
 pub mod config;
 #[cfg(gpu_metal)]
 pub(crate) mod decode_resident;

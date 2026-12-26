@@ -7063,3 +7063,109 @@ fn print_decode_verify_profile(
     }
     Ok(complete)
 }
+
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "Metal command buffer timestamps on synthetic Flash-Next weights"]
+fn qwen4_chrome_trace_synthetic() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::{fixture::resident_fixture, Qwen4ExpCheckpoint};
+    // Isolate the process-wide profile flags and writer from other tests.
+    const CHILD: &str = "SARAGOSSA_TEST_CHROME_TRACE_CHILD";
+    let dir = tempfile::tempdir()?;
+    if std::env::var_os(CHILD).is_some() {
+        resident_fixture(dir.path(), false, 3)?;
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("legacy")) {
+            use super::speculative::{generate_speculative, SpecOptions};
+            crate::qwen_loader::qwen4_exp::add_mtp_fixture(dir.path())?;
+            let mut session =
+                FlashNextSession::open(Qwen4ExpCheckpoint::open(dir.path())?, 8, None)?;
+            let run = generate_speculative(
+                &mut session,
+                &[1, 2, 3, 4],
+                1,
+                1,
+                &[],
+                &SpecOptions::default(),
+            )?;
+            assert_eq!(run.tokens.len(), 1);
+            assert_eq!(session.position(), 4);
+            return Ok(());
+        }
+        let mut session = FlashNextSession::open(Qwen4ExpCheckpoint::open(dir.path())?, 8, None)?;
+        session.prefill_with_rows(&[1, 2, 3, 4], 2)?;
+        session.step(5, false, false)?;
+        return Ok(());
+    }
+    let path = dir.path().join("trace.json");
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "decode_resident::flash_next::tests::qwen4_chrome_trace_synthetic",
+        ])
+        .env(CHILD, "1")
+        .env("SARAGOSSA_TRACE_CHROME", &path)
+        .env("SARAGOSSA_RUST_DECODE_PROFILE", "1")
+        .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "1")
+        .env("SARAGOSSA_FLASH_NEXT_PROFILE", "0")
+        .status()?;
+    assert!(status.success());
+    let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let events = trace["traceEvents"].as_array().ok_or("missing events")?;
+    for (stage, count) in [("prefill chunk", 2), ("AR step", 1)] {
+        let spans = || {
+            events
+                .iter()
+                .filter(|e| e["ph"] == "X" && e["name"] == stage)
+        };
+        assert_eq!(
+            spans()
+                .filter(|e| e["pid"] == 2 && e["dur"].as_f64().is_some_and(|d| d > 0.0))
+                .count(),
+            count
+        );
+        for lane in ["encode", "staging", "wait"] {
+            assert_eq!(
+                spans()
+                    .filter(|e| e["pid"] == 1 && e["cat"] == lane)
+                    .count(),
+                count
+            );
+        }
+    }
+    let path = dir.path().join("legacy.json");
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "decode_resident::flash_next::tests::qwen4_chrome_trace_synthetic",
+        ])
+        .env(CHILD, "legacy")
+        .env("SARAGOSSA_TRACE_CHROME", &path)
+        .env("SARAGOSSA_QWEN4_PREFILL_FAST", "0")
+        .env("SARAGOSSA_RUST_DECODE_PROFILE", "0")
+        .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "1")
+        .env("SARAGOSSA_FLASH_NEXT_PROFILE", "0")
+        .status()?;
+    assert!(status.success());
+    let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let events = trace["traceEvents"].as_array().ok_or("missing events")?;
+    for (stage, lane) in [
+        ("prefill MTP verify", "wait"),
+        ("prefill MTP commit", "accept"),
+        ("prefill MTP replay", "wait"),
+    ] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["ph"] == "X" && e["name"] == stage && e["cat"] == lane)
+                .count(),
+            3,
+            "{stage}"
+        );
+    }
+    assert!(!events
+        .iter()
+        .any(|e| e["name"] == "MTP verify" || e["name"] == "MTP commit"));
+    Ok(())
+}

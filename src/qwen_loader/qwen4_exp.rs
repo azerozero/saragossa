@@ -420,6 +420,8 @@ impl Drop for NgramPrefetch {
 
 /// Opened and validated `qwen4_exp` q4e8 checkpoint.
 pub struct Qwen4ExpCheckpoint {
+    #[cfg(any(gpu_metal, all(test, feature = "devtools")))]
+    pub(crate) trace_path: Option<&'static Path>,
     pub config: Qwen4ExpConfig,
     /// Validated trunk depth before applying the optional development limit.
     #[cfg(feature = "devtools")]
@@ -850,6 +852,8 @@ impl Qwen4ExpCheckpoint {
             Self::open_ngram(dir, &config)?
         };
         let mut checkpoint = Self {
+            #[cfg(any(gpu_metal, all(test, feature = "devtools")))]
+            trace_path: crate::runtime_flags::chrome_trace_path(),
             #[cfg(feature = "devtools")]
             native_layers: config.layer_kinds.len(),
             config,
@@ -1509,6 +1513,9 @@ impl Qwen4ExpCheckpoint {
     }
 }
 
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+pub(crate) use tests::add_mtp_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1559,14 +1566,8 @@ mod tests {
 
         let dst = tempfile::tempdir()?;
         fixture::resident_fixture(dst.path(), false, 4)?;
-        let config_path = dst.path().join("config.json");
-        edit_json(&config_path, |c| {
-            c["text_config"]["mtp_num_hidden_layers"] = 1.into()
-        });
-        let config = Qwen4ExpConfig::from_json(&read_json(&config_path)?)?;
+        let config = add_mtp_fixture(dst.path())?;
         let mtp = dst.path().join("mtp.safetensors");
-        let expected = expected_mtp_tensors(&config);
-        write_inventory(&mtp, &expected, 64, "");
         let open = || with_dev_layer_limit("3", || Qwen4ExpCheckpoint::open(dst.path()));
         let limited = open()?;
         assert_eq!(limited.native_layers, 4);
@@ -1590,6 +1591,7 @@ mod tests {
         assert_eq!(limited.mtp_input(&prefix, &ids)?.shape(), h.shape());
 
         // A missing sidecar tensor must still fail at native inventory validation.
+        let expected = expected_mtp_tensors(&config);
         write_inventory(&mtp, &expected, 64, "mtp.layers.0.self_attn.o_proj.scales");
         assert!(open().is_err());
         Ok(())
@@ -1726,6 +1728,22 @@ mod tests {
                 "hostile meta accepted"
             );
         }
+    }
+
+    #[cfg(feature = "devtools")]
+    pub(crate) fn add_mtp_fixture(dir: &Path) -> Result<Qwen4ExpConfig> {
+        let path = dir.join("config.json");
+        edit_json(&path, |c| {
+            c["text_config"]["mtp_num_hidden_layers"] = 1.into()
+        });
+        let config = Qwen4ExpConfig::from_json(&read_json(&path)?)?;
+        write_inventory(
+            &dir.join("mtp.safetensors"),
+            &expected_mtp_tensors(&config),
+            64,
+            "",
+        );
+        Ok(config)
     }
 
     /// Writes a minimal safetensors file (zero data) from an inventory.

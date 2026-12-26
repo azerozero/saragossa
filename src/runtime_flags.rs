@@ -344,8 +344,21 @@ pub(crate) fn qwen4_verify_batched_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_VERIFY_BATCHED", true))
 }
 
+/// Resolve the exact path once at checkpoint load. This read does not
+/// initialize environment_sha256(), which separately hashes engine variables.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn chrome_trace_path() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        env_var_os_exact("SARAGOSSA_TRACE_CHROME")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .as_deref()
+}
+
 /// Report one wall, wait and GPU breakdown per Qwen4 AR or FAST MTP prefill.
-#[cfg(gpu_metal)]
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_profile() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_PROFILE", false))
