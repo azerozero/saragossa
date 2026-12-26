@@ -42,6 +42,7 @@ macro_rules! step_stage {
     }};
 }
 
+mod ahead;
 pub(super) mod dflash;
 mod prefill;
 mod prefix;
@@ -263,7 +264,7 @@ pub(crate) struct StepOutput {
     pub(crate) qsa: Option<Vec<Option<QsaCapture>>>,
     /// CPU preparation before the commit (embedding, hashing, PLE reads).
     pub(crate) host: std::time::Duration,
-    /// CPU encoding of the command buffer (GPU idle during this time).
+    /// CPU encoding time, including work overlapped with the preceding step.
     pub(crate) encode: std::time::Duration,
 }
 
@@ -2214,36 +2215,8 @@ impl FlashNextSession {
             .map(|_| ())
     }
 
-    fn step_with(
-        &mut self,
-        token: usize,
-        logits: bool,
-        layers: bool,
-        head: bool,
-        qwen4_resident_decode: bool,
-        profile: &mut impl PrefillProfile,
-    ) -> Result<StepOutput> {
-        self.refuse_poisoned()?;
-        self.refuse_pending()?;
+    fn stage_token_ple(&mut self, token: usize) -> Result<NgramContext> {
         let c = &self.ckpt.config;
-        if self.position >= self.capacity {
-            return Err(InferError::Config(format!(
-                "resident Flash-Next: capacity of {} tokens reached",
-                self.capacity
-            )));
-        }
-        let host_started = std::time::Instant::now();
-        // The capture scratch is not read until after the input gather, so it
-        // also stages the HC-stream indices without aliasing the output h[0].
-        let gpu_embedding = self.resident_embedding().is_some();
-        self.stage_embeddings(
-            &[token],
-            if gpu_embedding {
-                &self.capture
-            } else {
-                &self.h[0]
-            },
-        )?;
         // PLE: hashing on a clone of the context (committed only if the step
         // succeeds) and n-gram reads finished before the commit.
         let p = &self.ckpt.ngram_params;
@@ -2262,6 +2235,39 @@ impl FlashNextSession {
             ));
         }
         stage_rows(&self.ckpt, &ids, &self.ple_state.bytes)?;
+        Ok(context)
+    }
+
+    fn step_with(
+        &mut self,
+        token: usize,
+        logits: bool,
+        layers: bool,
+        head: bool,
+        qwen4_resident_decode: bool,
+        profile: &mut impl PrefillProfile,
+    ) -> Result<StepOutput> {
+        self.refuse_poisoned()?;
+        self.refuse_pending()?;
+        if self.position >= self.capacity {
+            return Err(InferError::Config(format!(
+                "resident Flash-Next: capacity of {} tokens reached",
+                self.capacity
+            )));
+        }
+        let host_started = std::time::Instant::now();
+        // The capture scratch is not read until after the input gather, so it
+        // also stages the HC-stream indices without aliasing the output h[0].
+        let gpu_embedding = self.resident_embedding().is_some();
+        self.stage_embeddings(
+            &[token],
+            if gpu_embedding {
+                &self.capture
+            } else {
+                &self.h[0]
+            },
+        )?;
+        let context = self.stage_token_ple(token)?;
         let host = host_started.elapsed();
 
         // Metadata advanced during encoding, restored if it fails:
@@ -2331,8 +2337,24 @@ impl FlashNextSession {
         let encode = encode_started.elapsed();
         #[cfg(feature = "devtools")]
         self.resolve_profile(profiler, command_buffer);
-        self.finish_submission(profile.submit(command_buffer, None), self.position + 1)?;
+        let submitted = if head && crate::runtime_flags::qwen4_decode_trace() {
+            ahead::submit_traced(command_buffer, "ar", self.position, encode)
+        } else {
+            profile.submit(command_buffer, None)
+        };
+        self.finish_submission(submitted, self.position + 1)?;
         self.ple_state.context = context;
+        self.read_step(head, logits, layers, host, encode)
+    }
+
+    fn read_step(
+        &self,
+        head: bool,
+        logits: bool,
+        layers: bool,
+        host: std::time::Duration,
+        encode: std::time::Duration,
+    ) -> Result<StepOutput> {
         let width = self.hc_dims.width();
         let (vocab, layer_count) = (self.ckpt.config.vocab, self.ckpt.config.layer_kinds.len());
         let argmax = if head {

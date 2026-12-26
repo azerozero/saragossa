@@ -53,7 +53,7 @@ pub(crate) struct FlashNextWeights {
     pub(crate) mtp: Option<MtpWeights>,
     pub(crate) mixer: HcWeights,
     pub(crate) lm_head: MetalLinearWeightBuffers,
-    /// Gather table for batched MTP seeding or the resident DFlash block.
+    /// Gather table for MTP seeding, resident AR inputs or DFlash.
     pub(crate) embedding: Option<crate::metal_backend::MetalEmbeddingWeightBuffers>,
     pub(crate) ple: PleWeights,
     /// Sources of the buffers cached by address (see the header).
@@ -170,10 +170,11 @@ pub(crate) fn load_plan(ckpt: &Qwen4ExpCheckpoint) -> Vec<LoadStage> {
 }
 
 pub(super) fn load_seed_embedding(ckpt: &Qwen4ExpCheckpoint) -> bool {
-    ckpt.config.mtp_layers == 1
-        && crate::runtime_flags::qwen4_prefill_fast()
-        && crate::runtime_flags::qwen4_mtp_seed_state_only()
-        && crate::runtime_flags::qwen4_mtp_seed_batched()
+    crate::runtime_flags::qwen4_encode_ahead()
+        || (ckpt.config.mtp_layers == 1
+            && crate::runtime_flags::qwen4_prefill_fast()
+            && crate::runtime_flags::qwen4_mtp_seed_state_only()
+            && crate::runtime_flags::qwen4_mtp_seed_batched())
 }
 
 pub(super) fn embedding_stage(ckpt: &Qwen4ExpCheckpoint) -> LoadStage {

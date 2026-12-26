@@ -1,6 +1,7 @@
 //! Checked operation plans for resident graphs. Models own weights, state,
 //! encoders and submission boundaries.
 
+pub(crate) mod encode_ahead;
 pub(crate) mod linear;
 pub(crate) mod moe;
 pub(crate) mod norm;

@@ -247,6 +247,50 @@ pub(crate) fn with_qwen4_hc_boundary<R>(enabled: bool, run: impl FnOnce() -> R) 
     with_test_override(&QWEN4_HC_BOUNDARY_TEST_OVERRIDE, enabled, run)
 }
 
+/// Record a resident decode command during the preceding submission.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_encode_ahead() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_ENCODE_AHEAD_OVERRIDE.with(Cell::get) {
+        return enabled;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        qwen4_encode_ahead_value(env_var("SARAGOSSA_QWEN4_ENCODE_AHEAD").as_deref())
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+fn qwen4_encode_ahead_value(value: Option<&str>) -> bool {
+    value.and_then(env_flag_value).unwrap_or(false)
+}
+
+#[test]
+fn qwen4_encode_ahead_requires_opt_in() {
+    for value in [None, Some("0"), Some("invalid")] {
+        assert!(!qwen4_encode_ahead_value(value));
+    }
+    assert!(qwen4_encode_ahead_value(Some("1")));
+    #[cfg(all(gpu_metal, feature = "devtools"))]
+    with_qwen4_encode_ahead(false, || {
+        with_qwen4_encode_ahead(true, || assert!(qwen4_encode_ahead()));
+        assert!(!qwen4_encode_ahead());
+    });
+}
+
+#[cfg(all(test, gpu_metal, feature = "devtools"))]
+pub(crate) fn with_qwen4_encode_ahead<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_ENCODE_AHEAD_OVERRIDE, enabled, run)
+}
+
+/// Host times without splitting encoders or enabling GPU counter sampling.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_decode_trace() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    cfg!(feature = "devtools")
+        && *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_DECODE_TRACE", false))
+}
+
 /// Fuse hyper-connections only on resident, single-token trunk steps.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_hc_decode_fusion() -> bool {
@@ -2280,6 +2324,7 @@ thread_local! {
     static QWEN4_QSA_BF16_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_BOUNDARY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static QWEN4_ENCODE_AHEAD_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static ROPE_APPEND_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };

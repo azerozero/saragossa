@@ -288,9 +288,11 @@ impl FlashNextGenerator {
         let mut sampler = DeterministicSampler::new(options.seed);
         let sampled = mode == GenerationMode::Sampled;
         let mut input = last;
+        let reused = self.reused_prefix_tokens();
+        let mut steps = self.session.ar_steps(sampled, false);
         for index in 0..max_tokens {
             let started = Instant::now();
-            let step = self.session.step(input, sampled, false)?;
+            let step = steps.step(input, index + 1 < max_tokens)?;
             let token = if sampled {
                 let logits = step
                     .logits
@@ -312,7 +314,7 @@ impl FlashNextGenerator {
                 decode += started.elapsed();
                 decode_tokens += 1;
             }
-            if !output.push(token, &mut |id| on_token(id, self.reused_prefix_tokens())) {
+            if !output.push(token, &mut |id| on_token(id, reused)) {
                 break;
             }
             input = token;

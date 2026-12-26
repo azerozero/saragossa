@@ -165,8 +165,9 @@ fn generate_ar_streaming(
     // in the generation, like the first cycle of the speculative path.
     let started = std::time::Instant::now();
     let mut current = *last;
+    let mut steps = session.ar_steps(false, true);
     while out.tokens.len() < max_tokens {
-        let step = session.step(current, false, true)?;
+        let step = steps.step(current, out.tokens.len() + 1 < max_tokens)?;
         if out.tokens.is_empty() {
             out.first_step = started.elapsed();
         }
