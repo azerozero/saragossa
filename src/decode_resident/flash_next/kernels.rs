@@ -1219,12 +1219,16 @@ impl FlashNextKernels {
     }
 
     /// Compiles and checks FAST-only pipelines on first activation.
-    /// Call only from the multi-row FAST prefill branch, before staging inputs.
-    pub(crate) fn prepare_fast_prefill(&mut self, device: &Device) -> Result<()> {
-        if self.fast_prefill.is_none() {
-            self.fast_prefill = Some(FastPrefillKernels::new(device)?);
-        }
-        Ok(())
+    /// Multi-row FAST prefill prepares them during QSA mirror planning or
+    /// when allocating row buffers, before staging inputs.
+    pub(crate) fn prepare_fast_prefill(
+        &mut self,
+        device: &Device,
+    ) -> Result<&mut FastPrefillKernels> {
+        Ok(match &mut self.fast_prefill {
+            Some(kernels) => kernels,
+            slot @ None => slot.insert(FastPrefillKernels::new(device)?),
+        })
     }
 
     /// Accesses pipelines already prepared by the FAST prefill entry point.

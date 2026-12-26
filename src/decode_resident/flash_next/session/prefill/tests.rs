@@ -1,38 +1,5 @@
 use super::*;
-use std::process::Command;
-
-// Each child gets fresh profile and flag OnceLocks. No model or device is opened.
-fn flag_child(test: &str) -> Command {
-    let (_, module) = module_path!()
-        .split_once("::")
-        .expect("invariant: nested test module");
-    let exe = std::env::current_exe().expect("invariant: current test executable");
-    let mut command = Command::new(exe);
-    let path = format!("{module}::{test}");
-    command.args(["--exact", &path, "--test-threads=1"]);
-    for (name, _) in std::env::vars_os() {
-        if name
-            .to_str()
-            .is_some_and(|n| n.starts_with("SARAGOSSA_") || n.starts_with("RETI_"))
-        {
-            command.env_remove(name);
-        }
-    }
-    command
-}
-
-fn check_child(command: &mut Command, key: &str, mode: &str) {
-    let output = command
-        .env(key, mode)
-        .output()
-        .expect("invariant: child test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{mode}: {stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
+use crate::decode_resident::flash_next::tests::{check_child, flag_child};
 
 #[test]
 fn qwen4_default_kernels_and_controls() {
@@ -52,6 +19,7 @@ fn qwen4_default_kernels_and_controls() {
         assert!(resolved.install());
         let fast = !matches!(mode.as_str(), "E" | "exact");
         assert_eq!(flags::qwen4_prefill_fast(), fast);
+        assert_eq!(flags::qwen4_qsa_bf16_kv_enabled(), mode == "mirror");
         assert_eq!(prefill_rows(), if fast { 2048 } else { 1024 });
         assert_eq!(prefill_coop_enabled(fast), fast);
         assert_eq!(flags::qwen4_moe_seg_variant(), flags::MoeSegVariant::Bm32);
@@ -86,9 +54,12 @@ fn qwen4_default_kernels_and_controls() {
         }
         return;
     }
-    let arms = ["default", "F", "A", "E", "exact"];
+    let arms = ["default", "F", "A", "E", "exact", "mirror"];
     for mode in arms.into_iter().chain(SWITCHES) {
-        let mut command = flag_child("qwen4_default_kernels_and_controls");
+        let mut command = flag_child(module_path!(), "qwen4_default_kernels_and_controls");
+        if matches!(mode, "mirror" | "exact" | "SARAGOSSA_QWEN4_QSA_ONEPASS") {
+            command.env("SARAGOSSA_QWEN4_QSA_BF16_KV", "1");
+        }
         if matches!(mode, "F" | "A" | "E") {
             for name in SWITCHES {
                 command.env(name, if mode == "F" { "1" } else { "0" });
@@ -139,7 +110,7 @@ fn coop_overrides_win_over_fast() {
         return;
     }
     for mode in ["unset", "preset", "set", "env"] {
-        let mut command = flag_child("coop_overrides_win_over_fast");
+        let mut command = flag_child(module_path!(), "coop_overrides_win_over_fast");
         if mode == "env" {
             command.env("SARAGOSSA_QWEN4_PREFILL_COOP", "0");
         } else if mode == "set" {

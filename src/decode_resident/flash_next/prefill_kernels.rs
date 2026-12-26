@@ -8,6 +8,7 @@ use crate::{InferError, Result};
 /// FAST pipelines, separate from decode and verification.
 pub(crate) struct FastPrefillKernels {
     pub(super) qsa_onepass: Option<ComputePipelineState>,
+    pub(super) qsa_onepass_bf16_kv: Option<ComputePipelineState>,
     pub(super) hc_mix_rows_local: ComputePipelineState,
     pub(super) hc_combine_norm_rows: ComputePipelineState,
     pub(super) hc_norm_mirror_rows: ComputePipelineState,
@@ -47,11 +48,18 @@ impl FastPrefillKernels {
                     "SARAGOSSA_QWEN4_QSA_ONEPASS",
                     crate::runtime_flags::qwen4_qsa_onepass_override(),
                     &WARNED,
-                    || compile_qsa_onepass(device),
+                    || {
+                        compile_qsa_onepass(
+                            device,
+                            include_str!("qsa_onepass.metal"),
+                            "flash_next_qsa_onepass_d256_gqa8",
+                        )
+                    },
                 )?
             } else {
                 None
             },
+            qsa_onepass_bf16_kv: None,
             hc_mix_rows_local: next()?,
             hc_combine_norm_rows: next()?,
             hc_norm_mirror_rows: next()?,
@@ -70,14 +78,25 @@ impl FastPrefillKernels {
         }
         Ok(kernels)
     }
+
+    /// Build the separate reader only when a sparse request needs it.
+    pub(super) fn prepare_qsa_bf16_kv(&mut self, device: &Device) -> Result<bool> {
+        if self.qsa_onepass.is_none() || !crate::runtime_flags::qwen4_qsa_bf16_kv_enabled() {
+            return Ok(false);
+        }
+        if self.qsa_onepass_bf16_kv.is_none() {
+            self.qsa_onepass_bf16_kv = Some(compile_qsa_onepass(
+                device,
+                include_str!("qsa_onepass_bf16_kv.metal"),
+                "flash_next_qsa_onepass_bf16_kv_d256_gqa8",
+            )?);
+        }
+        Ok(true)
+    }
 }
 
-fn compile_qsa_onepass(device: &Device) -> Result<ComputePipelineState> {
-    let pso = compile_kernel(
-        device,
-        include_str!("qsa_onepass.metal"),
-        "flash_next_qsa_onepass_d256_gqa8",
-    )?;
+fn compile_qsa_onepass(device: &Device, source: &str, name: &str) -> Result<ComputePipelineState> {
+    let pso = compile_kernel(device, source, name)?;
     if pso.thread_execution_width() != 32 || pso.max_total_threads_per_threadgroup() < 64 {
         return Err(InferError::Metal(
             "one-pass QSA requires two 32-lane SIMD groups".into(),

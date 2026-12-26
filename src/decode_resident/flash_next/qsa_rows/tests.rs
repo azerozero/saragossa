@@ -8,7 +8,9 @@ use crate::metal_backend::{
     command_buffer_gpu_ns, commit_and_wait, read_f32_buffer, write_f32_buffer, write_u32_buffer,
 };
 use crate::qwen4_exp::math::relative_error;
-use crate::runtime_flags::{with_qwen4_prefill_fast, with_qwen4_qsa_onepass, with_qwen4_qsa_stage};
+use crate::runtime_flags::{
+    with_qwen4_prefill_fast, with_qwen4_qsa_bf16_kv, with_qwen4_qsa_onepass, with_qwen4_qsa_stage,
+};
 use metal::{Device, MTLResourceOptions};
 
 const INDEX: IndexerDims = IndexerDims {
@@ -21,6 +23,17 @@ const DIM: usize = 256;
 const Q: usize = 16 * DIM;
 const KV: usize = 2 * DIM;
 const LONG: usize = 32768;
+const DIMS: QsaDecodeDims = QsaDecodeDims {
+    hidden: 2560,
+    heads: 16,
+    kv_heads: 2,
+    head_dim: DIM,
+    rotary_dim: 64,
+    eps: 1e-6,
+    dense_max: 2051,
+    query_offset: 0,
+    index_query_offset: 0,
+};
 
 thread_local! {
     pub(super) static ONEPASS_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -179,6 +192,7 @@ fn qsa_indexed_verify_rows_bitwise() -> Result<()> {
             SparseRows {
                 kernels,
                 kv,
+                mirror: None,
                 idx: INDEX,
                 is_verify: true,
             }
@@ -251,7 +265,8 @@ impl Fixture {
         let mut fixture = Self::exact(position, first, rows)?;
         fixture
             .kernels
-            .prepare_fast_prefill(fixture.arena.device())?;
+            .prepare_fast_prefill(fixture.arena.device())?
+            .prepare_qsa_bf16_kv(fixture.arena.device())?;
         assert!(
             fixture.kernels.fast_prefill()?.qsa_onepass.is_some(),
             "QSA requires NAX"
@@ -266,17 +281,6 @@ impl Fixture {
         let arena = DecodeResidentState::new(device)?;
         let capacity = position + rows + 1;
         let kv = arena.full_attention_f32_for_test(capacity, 16, 2, DIM)?;
-        let dims = QsaDecodeDims {
-            hidden: 2560,
-            heads: 16,
-            kv_heads: 2,
-            head_dim: DIM,
-            rotary_dim: 64,
-            eps: 1e-6,
-            dense_max: 2051,
-            query_offset: 0,
-            index_query_offset: 0,
-        };
         let scratch = QsaRowsScratch::new(
             |len| {
                 arena
@@ -284,7 +288,7 @@ impl Fixture {
                     .new_buffer((len * 4) as u64, MTLResourceOptions::StorageModeShared)
             },
             first + rows + 1,
-            dims,
+            DIMS,
             INDEX,
             capacity,
         );
@@ -320,19 +324,21 @@ impl Fixture {
         Ok([q, k, v])
     }
 
-    fn run(&self, candidate: bool) -> Result<u64> {
+    fn run(&self, onepass: bool, mirror: Option<(&MetalExecutor, &KvMirror)>) -> Result<u64> {
         let command = self.arena.queue().new_command_buffer();
-        let encoder = command.new_compute_command_encoder();
+        let encoder =
+            crate::metal_backend::EncoderEndGuard::new(command.new_compute_command_encoder());
         ONEPASS_ROWS.set(0);
-        with_qwen4_qsa_onepass(candidate, || {
+        with_qwen4_qsa_onepass(onepass, || {
             SparseRows {
                 kernels: &self.kernels,
                 kv: &self.kv,
+                mirror,
                 idx: INDEX,
                 is_verify: false,
             }
             .encode(
-                encoder,
+                encoder.encoder(),
                 &self.scratch,
                 self.position,
                 self.first,
@@ -341,18 +347,22 @@ impl Fixture {
                 &mut None,
             )
         })?;
-        encoder.end_encoding();
+        encoder.end();
         commit_and_wait(command)?;
-        assert_eq!(ONEPASS_ROWS.get(), if candidate { self.rows } else { 0 });
+        assert_eq!(ONEPASS_ROWS.get(), if onepass { self.rows } else { 0 });
         Ok(command_buffer_gpu_ns(command))
     }
 
-    fn output(&self, candidate: bool) -> Result<Vec<f32>> {
+    fn output(
+        &self,
+        onepass: bool,
+        mirror: Option<(&MetalExecutor, &KvMirror)>,
+    ) -> Result<Vec<f32>> {
         let start = self.first * Q;
         let end = start + self.rows * Q;
         let guard = f32::from_bits(0x7fc0_dead);
         write_f32_buffer(&self.scratch.ctx, &vec![guard; end + Q])?;
-        self.run(candidate)?;
+        self.run(onepass, mirror)?;
         let out = read_f32_buffer(&self.scratch.ctx, end + Q)?;
         assert!(out[..start]
             .iter()
@@ -364,12 +374,24 @@ impl Fixture {
 
     fn compare(
         &self,
+        executor: &MetalExecutor,
         label: &str,
         limits: (f64, f64),
         inputs: Option<[Vec<f32>; 3]>,
     ) -> Result<Vec<f32>> {
-        let reference = self.output(false)?;
-        let got = self.output(true)?;
+        let reference = self.output(false, None)?;
+        let got = self.output(true, None)?;
+        let end = self.position + self.rows;
+        let mirrors = MirrorPlan {
+            tokens: end,
+            layers: 1,
+        }
+        .allocate(executor.device())?;
+        let mirrored = self.output(true, Some((executor, &mirrors[0])))?;
+        assert_eq!(mirrors[0].filled.get(), end);
+        for (i, (a, b)) in got.iter().zip(&mirrored).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{label} mirror at {i}");
+        }
         let check = |pair: &str, a: &[f32], b: &[f32], (max_abs, rel_l2): (f64, f64)| {
             assert_eq!(a.len(), b.len());
             let mut worst = (0.0_f64, 0.0_f64);
@@ -422,7 +444,9 @@ fn synthetic(run: impl FnOnce() -> Result<()>) -> Result<()> {
 #[test]
 #[ignore = "synthetic Metal oracle, requires Apple family 10 and the GPU lock"]
 fn qwen4_qsa_onepass_oracle() -> Result<()> {
-    synthetic(|| {
+    let executor = MetalExecutor::new()?;
+    let _barriers = crate::metal_backend::install_dispatch_barrier_scope();
+    let run = || {
         // A mixed dense/sparse pass and a long suffix crossing the reference
         // path's 64-row scratch boundary. Separate accumulation error from
         // the additional BF16 rounding of real f32 inputs.
@@ -432,9 +456,9 @@ fn qwen4_qsa_onepass_oracle() -> Result<()> {
             // an Apple family 10 GPU on 2026-12-22. The extra f32 input error
             // comes from the BF16 cast inside the one-pass kernel.
             let inputs = case.randomize(true)?;
-            case.compare("BF16 inputs", (3e-7, 2e-6), Some(inputs))?;
+            case.compare(&executor, "BF16 inputs", (3e-7, 2e-6), Some(inputs))?;
             let inputs = case.randomize(false)?;
-            case.compare("f32 inputs", (7e-4, 6e-3), Some(inputs))?;
+            case.compare(&executor, "f32 inputs", (7e-4, 6e-3), Some(inputs))?;
         }
 
         // Uniform logits. A dropped or repeated tail token shifts every
@@ -448,7 +472,7 @@ fn qwen4_qsa_onepass_oracle() -> Result<()> {
         v[(LONG - 1) * KV..].fill(f32::NAN);
         case.kv.seed(&vec![0.0; LONG * KV], &v, LONG)?;
         write_f32_buffer(&case.scratch.q_roped, &vec![0.0; 4 * Q])?;
-        let got = case.compare("tail", (0.0, 0.0), None)?;
+        let got = case.compare(&executor, "tail", (0.0, 0.0), None)?;
         for (tail, row) in got.chunks_exact(Q).enumerate() {
             // NOTE: The kernel multiplies by the f32 reciprocal. Direct
             // division rounds differently for the three-token tail.
@@ -457,7 +481,8 @@ fn qwen4_qsa_onepass_oracle() -> Result<()> {
             assert!(row.iter().all(|&x| x == expected));
         }
         Ok(())
-    })
+    };
+    synthetic(|| with_qwen4_qsa_bf16_kv(true, run))
 }
 
 #[test]
@@ -466,10 +491,33 @@ fn qwen4_qsa_onepass_32k_microbench() -> Result<()> {
     synthetic(|| {
         let mut case = Fixture::new(LONG - 2048, 0, 2048)?;
         case.randomize(false)?;
+        let mirror = if crate::runtime_flags::qwen4_qsa_bf16_kv_enabled() {
+            let executor = MetalExecutor::new()?;
+            let plan = MirrorPlan {
+                tokens: LONG,
+                layers: 1,
+            };
+            let buffers = plan.allocate(executor.device())?;
+            Some((executor, buffers))
+        } else {
+            None
+        };
+        // NOTE: Ordinary prefill relies on the serial encoder for ordering.
+        // Explicit conversion barriers belong only in the correctness oracle.
         let mut ns = [0_u64; 2];
         for round in 0..=3 {
             for candidate in [false, true, true, false] {
-                let elapsed = case.run(candidate)?;
+                let elapsed = if let Some((executor, buffers)) = &mirror {
+                    // NOTE: Warm-up fills the prefix. Each measured B includes
+                    // packing the last 2048 rows and reading the complete cache.
+                    let kv = &buffers[0];
+                    if candidate && round > 0 {
+                        kv.filled.set(case.position);
+                    }
+                    case.run(true, candidate.then_some((executor, kv)))?
+                } else {
+                    case.run(candidate, None)?
+                };
                 assert!(elapsed > 0, "missing Metal timestamps");
                 if round > 0 {
                     ns[usize::from(candidate)] += elapsed;
@@ -477,7 +525,12 @@ fn qwen4_qsa_onepass_32k_microbench() -> Result<()> {
             }
         }
         let [a, b] = ns.map(|total| total as f64 / (6.0 * case.rows as f64 * 1000.0));
-        eprintln!("QSA 32k, 2048 queries, GPU us/query/layer: staged={a:.3} onepass={b:.3} speedup={:.3}x", a / b);
+        let (control, candidate) = if mirror.is_some() {
+            ("onepass", "bf16_kv")
+        } else {
+            ("staged", "onepass")
+        };
+        eprintln!("QSA 32k, 2048 queries, GPU us/query/layer: {control}={a:.3} {candidate}={b:.3} speedup={:.3}x", a / b);
         Ok(())
     })
 }
@@ -534,4 +587,175 @@ fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
             dispatch: serde_json::json!({"onepass_rows": ONEPASS_ROWS.get()}),
         })
     })
+}
+
+#[test]
+fn qsa_bf16_kv_requires_batched_sparse_onepass() {
+    use super::super::tests::{check_child, flag_child};
+
+    const CHILD: &str = "SARAGOSSA_TEST_QSA_MIRROR_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let end = |rows, base, tokens| MirrorPlan::eligible_end(DIMS, INDEX, rows, base, tokens);
+        if mode != "enabled" {
+            assert_eq!(end(2048, 0, LONG), None, "{mode}");
+            return;
+        }
+        for tokens in 2047..=2051 {
+            assert_eq!(end(2048, 0, tokens), None);
+        }
+        assert_eq!(end(2048, 0, 2052), Some(2052));
+        assert_eq!(end(2, 0, LONG), Some(LONG));
+        assert_eq!(end(1, 0, LONG), None);
+        assert_eq!(end(2048, LONG, 1), None);
+        let unsupported = QsaDecodeDims {
+            kv_heads: 4,
+            ..DIMS
+        };
+        assert_eq!(
+            MirrorPlan::eligible_end(unsupported, INDEX, 2, 0, LONG),
+            None
+        );
+
+        // NOTE: At seven rows, 293 dense chunks precede a single replay.
+        // Two successive guard halvings can change eligibility in both directions.
+        assert_eq!(end(7, 0, 2052), None);
+        assert_eq!(end(7, 0, 2053), Some(2053));
+        assert_eq!(end(586, 0, 2052), Some(2052));
+        assert_eq!(end(293, 0, 2052), None);
+        assert_eq!(end(146, 0, 2052), Some(2052));
+        assert_eq!(end(2048, 0, 4097), Some(4096));
+        assert_eq!(end(3, 2048, 4), None);
+        assert_eq!(end(4, 2048, 5), Some(2052));
+        return;
+    }
+    for (mode, value) in [
+        ("enabled", "1"),
+        ("SARAGOSSA_QWEN4_QSA_BF16_KV", "0"),
+        ("SARAGOSSA_QWEN4_PREFILL_FAST", "0"),
+        ("SARAGOSSA_QWEN4_QSA_ONEPASS", "0"),
+        ("SARAGOSSA_QWEN4_QSA_ROWS", "0"),
+        ("SARAGOSSA_RUST_FLASH_SDPA", "0"),
+        ("SARAGOSSA_RUST_SDPA_2PASS", "0"),
+        ("SARAGOSSA_RUST_SDPA_2PASS_MIN_LEN", "2049"),
+    ] {
+        let mut command = flag_child(
+            module_path!(),
+            "qsa_bf16_kv_requires_batched_sparse_onepass",
+        );
+        command.env("SARAGOSSA_QWEN4_QSA_BF16_KV", "1");
+        if mode != "enabled" {
+            command.env(mode, value);
+        }
+        check_child(&mut command, CHILD, mode);
+    }
+}
+
+#[test]
+fn qsa_bf16_kv_admission_preserves_required_workspace(
+) -> std::result::Result<(), crate::MemoryGuardError> {
+    let plan = MirrorPlan {
+        tokens: 4096,
+        layers: 10,
+    };
+    let cap = plan.bytes() + 1024;
+    let guard = crate::MemoryGuard::from_limits(
+        true,
+        crate::MemoryLimits {
+            static_cap: Some(cap),
+            host_memory: None,
+            headroom_bytes: 0,
+            metal_cap: None,
+        },
+        std::sync::Arc::new(|| Some(0)),
+    );
+    assert_eq!(plan.admit(&guard, 1024)?.bytes(), plan.bytes());
+    assert_eq!(plan.admit(&guard, 1025)?.bytes(), 0);
+    assert_eq!(plan.admit(&guard, cap)?.bytes(), 0);
+    assert!(matches!(plan.admit(&guard, cap + 1), Err(e) if e.requested == cap + 1));
+    Ok(())
+}
+
+#[test]
+fn qsa_bf16_kv_budget_counts_both_planes_and_only_full_layers() {
+    assert_eq!(MirrorPlan::default().bytes(), 0);
+    for (tokens, layers, bytes) in [
+        (2052, 1, 2052 * 2048),
+        (4096, 10, 80 << 20),
+        (LONG, 10, 640 << 20),
+        (262_144, 10, 5_u64 << 30),
+    ] {
+        assert_eq!(MirrorPlan { tokens, layers }.bytes(), bytes);
+    }
+}
+
+#[test]
+#[ignore = "synthetic Metal bf16 KV mirror against the CPU rounding oracle"]
+fn qwen4_qsa_bf16_kv_append_bitwise() -> Result<()> {
+    use crate::metal_backend::{
+        checked_buffer, install_dispatch_barrier_scope, read_u16_buffer, write_u16_buffer_at,
+        EncoderEndGuard,
+    };
+    let _barriers = install_dispatch_barrier_scope();
+    let executor = MetalExecutor::new()?;
+    let device = executor.device();
+    let queue = device.new_command_queue();
+    let len = 9 * KV;
+    let alloc = |width| {
+        checked_buffer(
+            device,
+            len as u64 * width,
+            MTLResourceOptions::StorageModeShared,
+        )
+    };
+    let (keys, values) = (alloc(4)?, alloc(4)?);
+    let mirror = KvMirror {
+        keys: alloc(2)?,
+        values: alloc(2)?,
+        filled: Default::default(),
+    };
+    let mut rng = DeterministicF32::new(0x35b0_bf16);
+    let mut k = rng.fill(len, -2.0, 2.0);
+    // NOTE: Include signed zeros and both tie directions for round-to-nearest-even.
+    k[..4].copy_from_slice(&[
+        0.0,
+        -0.0,
+        f32::from_bits(0x3f80_8000),
+        f32::from_bits(0x3f81_8000),
+    ]);
+    let v = rng.fill(len, -1.0, 1.0);
+    write_f32_buffer(&keys, &k)?;
+    write_f32_buffer(&values, &v)?;
+    const GUARD: u16 = 0x7fc1;
+    for dst in [&mirror.keys, &mirror.values] {
+        write_u16_buffer_at(dst, 0, &vec![GUARD; len])?;
+    }
+    let extend = |end| -> Result<()> {
+        let command = queue.new_command_buffer();
+        let encoder = EncoderEndGuard::new(command.new_compute_command_encoder());
+        mirror.extend(&executor, encoder.encoder(), &keys, &values, end)?;
+        encoder.end();
+        commit_and_wait(command)
+    };
+    for end in [5, 8] {
+        extend(end)?;
+        for (src, dst) in [(&k, &mirror.keys), (&v, &mirror.values)] {
+            let got = read_u16_buffer(dst, len)?;
+            for (i, &bits) in got.iter().enumerate() {
+                let expected = if i < end * KV {
+                    (bf16_round_f32(src[i]).to_bits() >> 16) as u16
+                } else {
+                    GUARD
+                };
+                assert_eq!(bits, expected, "row end={end} element={i}");
+            }
+        }
+        // NOTE: Poison the source prefix to detect accidental re-conversion.
+        for src in [&keys, &values] {
+            write_f32_buffer(src, &vec![f32::NAN; end * KV])?;
+        }
+    }
+    assert!(extend(7).is_err());
+    assert!(extend(10).is_err());
+    assert_eq!(mirror.filled.get(), 8);
+    Ok(())
 }
