@@ -13,6 +13,7 @@ use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, MTLResourceOptions, MTL
 use super::hc::HcDims;
 use super::kernels::FlashNextKernels;
 use super::{dispatch_1d, dispatch_groups, set_value};
+use crate::metal_backend::ops::linear::ProjectionRows;
 use crate::metal_backend::{
     post_dispatch_barrier, write_f32_buffer, write_u8_buffer, MetalExecutor,
     MetalLinearWeightBuffers,
@@ -231,6 +232,7 @@ pub(crate) fn encode_ple_rows(
     h: &BufferRef,
     out: &BufferRef,
     captures: Option<&BufferRef>,
+    projection: Option<ProjectionRows>,
 ) -> Result<()> {
     if rows == 0 {
         return Ok(());
@@ -256,18 +258,34 @@ pub(crate) fn encode_ple_rows(
     } else {
         bytes
     };
-    executor.encode_shared_input_projections(
-        encoder,
-        embedding,
-        rows,
-        weights.ple_dim,
-        [
-            (&weights.key_proj, &*work.key),
-            (&weights.value_proj, &*work.value),
-        ]
-        .into_iter(),
-    )?;
+    let projections = [
+        (&weights.key_proj, &*work.key),
+        (&weights.value_proj, &*work.value),
+    ]
+    .into_iter();
+    if let Some(plan) = projection {
+        plan.encode_group(executor, encoder, embedding, weights.ple_dim, projections)?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::visit_rows("ple_group", rows);
+    } else {
+        executor.encode_shared_input_projections(
+            encoder,
+            embedding,
+            rows,
+            weights.ple_dim,
+            projections,
+        )?;
+    }
     post_dispatch_barrier(encoder);
+    #[cfg(test)]
+    crate::metal_backend::ops::shadow::save(
+        executor,
+        encoder,
+        &[
+            ("PLE key", &work.key, rows * width),
+            ("PLE value", &work.value, rows * dims.hidden),
+        ],
+    )?;
     for (input, norm, target) in [
         (&*work.key, &weights.norm_key, &work.key_normed),
         (h, &weights.norm_query, &work.query),

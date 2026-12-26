@@ -52,7 +52,7 @@ impl DecodeResidentState {
         let queue = device.new_command_queue();
         let scratch = ScratchPool::new(device.clone(), options);
         use crate::metal_backend::compile_batches;
-        let grouped = crate::runtime_flags::shared_ops().arena_compile;
+        let grouped = crate::runtime_flags::arena_compile_enabled();
         let attention = compile_batches(
             [
                 "attention_decode_naive_f32",

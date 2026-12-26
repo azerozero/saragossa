@@ -50,6 +50,7 @@ jobs:
               - '.github/workflows/rust.yml'
               - 'tools/gpu_gate_test.py'
               - 'scripts/check_olala_ops.sh'
+              - 'scripts/check_flash_next_ops.sh'
               - 'scripts/compare_olala_witnesses.py'
               - 'scripts/test_olala_witnesses.py'
             bench:

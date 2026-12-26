@@ -1261,6 +1261,8 @@ impl FlashNextSession {
         capture: bool,
     ) -> Result<()> {
         #[cfg(test)]
+        crate::metal_backend::ops::shadow::verify(false, 1);
+        #[cfg(test)]
         if self.fail_verify_row == Some(r) {
             return Err(InferError::Metal(format!(
                 "verification: injected encoding failure at row {r}"
