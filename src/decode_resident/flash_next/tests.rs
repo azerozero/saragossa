@@ -10,6 +10,8 @@ mod hc_down;
 mod hc_fast;
 #[cfg(feature = "devtools")]
 mod layer_limit;
+#[cfg(feature = "devtools")]
+mod moe_decode;
 mod moe_fast;
 #[cfg(feature = "devtools")]
 mod moe_seg_ttft;

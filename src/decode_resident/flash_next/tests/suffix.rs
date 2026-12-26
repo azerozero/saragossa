@@ -88,14 +88,14 @@ fn prompt(
     Ok(ids.into_iter().map(|id| id as usize).collect())
 }
 
-struct Measurement {
-    tokens: Vec<usize>,
-    decode: Duration,
-    cycles: usize,
-    accepted: usize,
+pub(super) struct Measurement {
+    pub(super) tokens: Vec<usize>,
+    pub(super) decode: Duration,
+    pub(super) cycles: usize,
+    pub(super) accepted: usize,
     suffix_cycles: usize,
     suffix_accepted: usize,
-    timings: Vec<CycleTiming>,
+    pub(super) timings: Vec<CycleTiming>,
 }
 
 /// Group after decode so formatting and aggregation stay outside the timer.
@@ -138,7 +138,7 @@ fn report_cycles(
     }
 }
 
-fn measure(
+pub(super) fn measure(
     session: &mut FlashNextSession,
     prompt: &[usize],
     mode: &GenerationMode,
