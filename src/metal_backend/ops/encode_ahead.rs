@@ -76,3 +76,44 @@ pub(crate) fn submit(
         next: recorded,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metal_backend::{read_u32_buffer, write_u32_buffer, MetalExecutor};
+    use crate::InferError;
+
+    #[test]
+    #[ignore = "Metal command lifetimes and late inputs on synthetic buffers"]
+    fn encode_ahead_late_input_and_cancellation() -> Result<()> {
+        let executor = MetalExecutor::new()?;
+        let device = executor.device();
+        let queue = device.new_command_queue();
+        let input = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
+        let output = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
+        let mut record = || {
+            Recording::new(&queue, |command| {
+                let blit = command.new_blit_command_encoder();
+                blit.copy_from_buffer(&input, 0, &output, 0, 4);
+                blit.end_encoding();
+                Ok(())
+            })
+        };
+        write_u32_buffer(&input, &[17])?;
+        let first = record()?.submit(Some(&mut record))?;
+        assert_eq!(read_u32_buffer(&output, 1)?, [17]);
+        write_u32_buffer(&input, &[23])?;
+        let second = first
+            .next
+            .expect("invariant: requested recording")?
+            .submit(Some(&mut record))?;
+        assert!(matches!(second.next, Some(Ok(_))));
+        drop(second);
+        write_u32_buffer(&input, &[31])?;
+        assert_eq!(read_u32_buffer(&output, 1)?, [23]);
+        let failed = record()?.submit(Some(&mut || Err(InferError::Metal("injected".into()))))?;
+        assert!(matches!(failed.next, Some(Err(_))));
+        assert_eq!(read_u32_buffer(&output, 1)?, [31]);
+        Ok(())
+    }
+}

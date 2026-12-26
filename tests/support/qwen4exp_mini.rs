@@ -10,6 +10,15 @@ pub(crate) fn resident_fixture(
     tie_head: bool,
     layers: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    resident_fixture_with_head(dst, tie_head, layers, false)
+}
+
+pub(crate) fn resident_fixture_with_head(
+    dst: &Path,
+    tie_head: bool,
+    layers: usize,
+    mtp: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(layers, 3 | 4));
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4exp_mini/source");
     let src = tempfile::tempdir()?;
@@ -37,6 +46,9 @@ pub(crate) fn resident_fixture(
             .as_array_mut()
             .ok_or("missing layer_types")?
             .push("linear_attention".into());
+    }
+    if mtp {
+        config["text_config"]["mtp_num_hidden_layers"] = 1.into();
     }
     fs::write(src.path().join("config.json"), serde_json::to_vec(&config)?)?;
     let shard = "model-00001-of-00001.safetensors";
@@ -69,7 +81,46 @@ pub(crate) fn resident_fixture(
                 data.clone(),
             ));
         }
+        if mtp {
+            // NOTE: Copy the expanded full-attention layer and final mixer
+            // under independent keys so the real converter builds the sidecar.
+            if let Some(key) = name
+                .strip_prefix("model.language_model.layers.2.")
+                .map(|tail| format!("mtp.layers.0.{tail}"))
+                .or_else(|| {
+                    name.strip_prefix("model.language_model.hyper_connection_mixer.")
+                        .map(|tail| format!("mtp.hyper_connection_mixer.{tail}"))
+                })
+            {
+                tensors.push((key, tensor.dtype(), shape.clone(), data.clone()));
+            }
+        }
         tensors.push((name.to_owned(), tensor.dtype(), shape, data));
+    }
+    if mtp {
+        for (key, shape) in [
+            ("fc_embedding", vec![64, 64]),
+            ("fc_hidden", vec![64, 64]),
+            ("pre_fc_norm_embedding", vec![64]),
+            ("pre_fc_norm_hidden", vec![128]),
+        ] {
+            let data = (0..shape.iter().product::<usize>())
+                .flat_map(|i| {
+                    let bits = if shape.len() == 2 && i % 65 == 0 {
+                        0x3f80_u16
+                    } else {
+                        0
+                    };
+                    bits.to_le_bytes()
+                })
+                .collect();
+            tensors.push((
+                format!("mtp.{key}.weight"),
+                safetensors::Dtype::BF16,
+                shape,
+                data,
+            ));
+        }
     }
     let weight_map: serde_json::Map<String, serde_json::Value> = tensors
         .iter()

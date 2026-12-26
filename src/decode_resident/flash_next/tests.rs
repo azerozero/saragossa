@@ -5,6 +5,8 @@ pub(super) mod abba;
 #[cfg(feature = "devtools")]
 mod dn_measure;
 mod draft_head;
+#[cfg(feature = "devtools")]
+mod encode_ahead;
 mod hc_decode;
 mod hc_down;
 mod hc_fast;
