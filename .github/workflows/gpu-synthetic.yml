@@ -338,6 +338,17 @@ jobs:
                 --test-threads=1 --nocapture 2>&1 | tee "$log"
             grep -F 'moe_seg variant=' "$log" >> "$GITHUB_STEP_SUMMARY"
           done
+      - name: Check out the frozen Flash-Next pre-routing witness
+        if: env.SHARD == '2'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 68f9abdcdd0d0e7bbd4104f8c657421e73d1fa45
+          path: .tmp/flash-next-before
+          persist-credentials: false
+      - name: Compare Flash-Next on the same device in both math modes
+        if: env.SHARD == '2'
+        shell: bash
+        run: bash scripts/check_flash_next_ops.sh .tmp/flash-next-before "$RUNNER_TEMP/flash-next"
       - name: Check direct loading on Metal
         if: env.SHARD == '1'
         shell: bash

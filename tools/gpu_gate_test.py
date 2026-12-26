@@ -42,6 +42,47 @@ class Gate(unittest.TestCase):
         self.assertIn("GPU: ${{ needs.gpu.result }}", RUST)
         self.assertIn("VERIFIED: ${{ needs.gpu.outputs.verified }}", RUST)
 
+    def test_flash_next_history(self):
+        pin = "68f9abdcdd0d0e7bbd4104f8c657421e73d1fa45"
+        script = "scripts/check_flash_next_ops.sh"
+        self.assertIn(f"- '{script}'", RUST)
+        self.assertIn(f"ref: {pin}\n          path: .tmp/flash-next-before", GPU)
+        self.assertIn(f"run: bash {script} .tmp/flash-next-before ", GPU)
+        source = (WORKFLOWS.parents[1] / script).read_text()
+        self.assertIn(f"rev-parse HEAD) == {pin} ]]", source)
+        # Exercise the real arm selection with a recording stand-in for the
+        # test runner. Each candidate must consume its own historical hashes.
+        with tempfile.TemporaryDirectory() as logs:
+            setup = r"""
+                set -euo pipefail
+                before=frozen
+                run() {
+                    printf '%s %s %s %s %s %s\n' "$2" "$3" "$SARAGOSSA_RUST_METAL_FAST_MATH" \
+                        "${SARAGOSSA_OPS_LINEAR:-x}${SARAGOSSA_OPS_SCAN:-x}" \
+                        "${SARAGOSSA_QWEN4_OPS_LINEAR:-x}${SARAGOSSA_QWEN4_OPS_SCAN:-x}" \
+                        "${OPS6_ROUTE:-x}"
+                    printf 'ops6-shadow-ok a\nops6-shadow-ok b\n' > "$logs/$2.log"
+                    echo "$SARAGOSSA_RUST_METAL_FAST_MATH" > "$logs/$2.sha"
+                    if [[ $2 == "${MISMATCH:-}" ]]; then echo changed >> "$logs/$2.sha"; fi
+                }
+            """
+            matrix = "for math in " + source.split("for math in ", 1)[1]
+            env = dict(logs=logs, witness="w", op="op")
+            command = ["bash", "-c", textwrap.dedent(setup) + matrix]
+            actual = subprocess.check_output(command, text=True, timeout=10, env=env)
+            mismatch = subprocess.run(command, capture_output=True, timeout=10,
+                                      env=dict(env, MISMATCH="both-olala1-m1"))
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn(b"+changed", mismatch.stdout)
+        expected = []
+        for math in ("0", "1"):
+            expected.append(f"before-{math} 1 {math} xx xx x")
+            for old in ("0", "1"):
+                for arm, switches in (("unset", "xx"), ("zero", "00"), ("linear", "1x"),
+                                      ("scan", "x1"), ("both", "11")):
+                    expected.append(f"{arm}-olala{old}-m{math} 2 {math} {old}{old} {switches} {arm}")
+        self.assertEqual(actual.splitlines(), expected)
+
     def test_shard_dispatch(self):
         # Exercise only the array selection, stopping before any Cargo command.
         batches = GPU.split("          tests_1=(\n")[1:]
