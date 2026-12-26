@@ -1,7 +1,7 @@
 //! Fresh prototype D1: two pre-encoded cycles, no CPU read between them.
 use super::super::*;
 use crate::decode_resident::{check_gpu_position_rows, GpuPosition};
-use crate::metal_backend::mtp_control::*;
+use crate::metal_backend::ops::mtp::*;
 use crate::metal_backend::{EncoderEndGuard, MetalExecutor};
 
 pub(in crate::decoder) struct MtpGpuBlockOutput {

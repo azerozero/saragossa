@@ -6,7 +6,7 @@
 
 use metal::CommandBufferRef;
 
-use crate::{metal_backend::commit_and_wait, Result};
+use crate::{chrome_trace::flash::Stage, Result};
 
 pub(super) trait CycleProfile: Sized {
     #[inline]
@@ -15,8 +15,13 @@ pub(super) trait CycleProfile: Sized {
     }
 
     #[inline]
-    fn submit(&mut self, _label: &'static str, command: &CommandBufferRef) -> Result<()> {
-        commit_and_wait(command)
+    fn submit(
+        &mut self,
+        _label: &'static str,
+        command: &CommandBufferRef,
+        trace: Stage,
+    ) -> Result<()> {
+        trace.submit(command, None)
     }
 
     #[inline]
@@ -159,9 +164,14 @@ mod enabled {
             result
         }
 
-        fn submit(&mut self, label: &'static str, command: &CommandBufferRef) -> Result<()> {
+        fn submit(
+            &mut self,
+            label: &'static str,
+            command: &CommandBufferRef,
+            trace: Stage,
+        ) -> Result<()> {
             let started = Instant::now();
-            let result = commit_and_wait(command);
+            let result = trace.submit(command, None);
             let wall = started.elapsed();
             // Each successful call submits one command buffer and waits once.
             // Read the completed buffer's timestamps without adding a wait.

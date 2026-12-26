@@ -282,7 +282,13 @@ impl ResidentDraft {
             rows,
         );
         encoder.end_encoding();
-        let result = result.and_then(|()| profile.submit("context_append", command));
+        let result = result.and_then(|()| {
+            profile.submit(
+                "context_append",
+                command,
+                session.trace.decode("DFlash append"),
+            )
+        });
         if result.is_err() {
             self.valid = false;
             session.poisoned = true;
@@ -330,7 +336,7 @@ impl ResidentDraft {
             .collect();
         profile.verify_rows(inputs.len());
         let rows = profile.span("verify", |profile| {
-            session.verify_readback_profiled(&inputs, false, profile)
+            session.verify_readback_profiled(&inputs, false, super::VerifyPhase::Decode, profile)
         })?;
         let accepted = profile.span("accept_rollback", |profile| {
             let accepted = proposals
@@ -466,7 +472,9 @@ impl ResidentDraft {
             )
         })();
         encoder.end_encoding();
-        if let Err(error) = result.and_then(|()| profile.submit("propose", command)) {
+        if let Err(error) = result.and_then(|()| {
+            profile.submit("propose", command, session.trace.decode("DFlash propose"))
+        }) {
             self.valid = false;
             session.poisoned = true;
             return Err(error);

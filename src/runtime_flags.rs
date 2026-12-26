@@ -344,8 +344,21 @@ pub(crate) fn qwen4_verify_batched_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_VERIFY_BATCHED", true))
 }
 
+/// Resolve the exact path once at checkpoint load. This read does not
+/// initialize environment_sha256(), which separately hashes engine variables.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn chrome_trace_path() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        env_var_os_exact("SARAGOSSA_TRACE_CHROME")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .as_deref()
+}
+
 /// Report one wall, wait and GPU breakdown per Qwen4 AR or FAST MTP prefill.
-#[cfg(gpu_metal)]
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_profile() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_PROFILE", false))
@@ -767,15 +780,25 @@ pub(crate) fn with_qwen4_qsa_onepass<R>(enabled: bool, run: impl FnOnce() -> R) 
 }
 
 /// Keep a temporary bf16 copy of K/V for one-pass sparse FAST prefill only.
+/// On by default; `SARAGOSSA_QWEN4_QSA_BF16_KV=0` restores the f32 reader.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_qsa_bf16_kv_enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_QSA_BF16_KV_TEST_OVERRIDE.with(Cell::get) {
         return enabled && qwen4_qsa_onepass_enabled();
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_BF16_KV", false))
-        && qwen4_qsa_onepass_enabled()
+    qwen4_qsa_bf16_kv_override().unwrap_or(true) && qwen4_qsa_onepass_enabled()
+}
+
+/// Explicit `SARAGOSSA_QWEN4_QSA_BF16_KV` setting; `None` is the default.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_bf16_kv_override() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_BF16_KV_TEST_OVERRIDE.with(Cell::get) {
+        return Some(enabled);
+    }
+    static SETTING: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_QSA_BF16_KV", &SETTING)
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -3546,7 +3569,11 @@ pub(crate) fn shared_ops() -> SharedOps {
         return ops;
     }
     static OPS: OnceLock<SharedOps> = OnceLock::new();
-    *OPS.get_or_init(|| read_shared_ops(|name| env_flag(name, false)))
+    // NOTE: The eight Olala-only switches default to on after bitwise identity
+    // on M5; the arena switch also changes other resident models, so it stays off.
+    *OPS.get_or_init(|| {
+        read_shared_ops(|name| env_flag(name, name != "SARAGOSSA_OPS_ARENA_COMPILE"))
+    })
 }
 
 #[cfg(gpu_metal)]

@@ -17,7 +17,7 @@ Set a switch in the left column to 0 before startup to disable that kernel.
   SARAGOSSA_QWEN4_QSA_INDEXED_AR        Indexed sparse AR attention
   SARAGOSSA_RUST_MOE_SHARED_U8          Fused u8 shared expert (default on for Flash-Next only)
   SARAGOSSA_QWEN4_HC_BOUNDARY           Two-dispatch hyper-connection boundaries
-SARAGOSSA_QWEN4_QSA_BF16_KV=1 enables a temporary bf16 KV mirror for one-pass sparse FAST prefill (off by default).
+  SARAGOSSA_QWEN4_QSA_BF16_KV           Temporary bf16 KV mirror for one-pass sparse prefill
 Use --profile exact for reference arithmetic. Inspect settings with saragossa config print.
 SARAGOSSA_DEV_LAYER_LIMIT=N keeps the first N trunk layers for development only.
 SARAGOSSA_QWEN4_DFLASH_DIR opts into resident BF16 DFlash2 drafting with Metal verification (devtools feature, without --mtp-depth).
