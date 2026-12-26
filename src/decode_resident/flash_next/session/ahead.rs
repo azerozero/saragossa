@@ -1,7 +1,9 @@
 //! Speculative command recording for the resident trunk. Only the CPU records
 //! ahead. The GPU sees the same sequence of committed positions as serial AR.
 
-use super::{Brick, Encoders, FlashNextSession, LayerState, StepOutput, TokenIo};
+use super::{
+    CycleProfile, Encoders, FlashNextSession, LayerState, PrefillProfile, StepOutput, TokenIo,
+};
 use crate::metal_backend::{commit_and_wait_measured, ops::encode_ahead::Recording};
 use crate::{InferError, Result};
 use std::time::{Duration, Instant};
@@ -13,39 +15,56 @@ pub(in super::super) struct ArSteps<'a> {
     session: &'a mut FlashNextSession,
     logits: bool,
     layers: bool,
-    indices: Option<Vec<u32>>,
+    enabled: bool,
+    first: bool,
+    #[cfg(all(test, feature = "devtools"))]
+    pub(in super::super) fail_completion: bool,
     next: Option<Result<Recording>>,
 }
 
 impl ArSteps<'_> {
+    #[cfg(all(test, feature = "devtools"))]
+    pub(in super::super) fn fail_successor(&mut self, layer: usize) {
+        assert!(matches!(self.next, Some(Ok(_))));
+        self.session.fail_encode_after_layer = Some(layer);
+    }
+
+    #[cfg(all(test, feature = "devtools"))]
+    pub(in super::super) fn has_successor(&self) -> bool {
+        self.next.is_some()
+    }
+
     pub(in super::super) fn step(&mut self, token: usize, more: bool) -> Result<StepOutput> {
         let s = &mut *self.session;
         let (logits, layers) = (self.logits, self.layers);
-        let Some(indices) = self.indices.as_mut() else {
+        // NOTE: The first call consumes the last prompt token (TTFT).
+        let trace_step =
+            !self.first && s.dflash_taps.is_none() && crate::runtime_flags::qwen4_decode_trace();
+        self.first = false;
+        if !self.enabled {
+            if trace_step {
+                let pos = s.position;
+                let mut timing = ArWait::default();
+                let step = s.step_with(token, logits, layers, true, true, &mut timing)?;
+                trace("ar", pos, false, step.encode, timing.0);
+                return Ok(step);
+            }
             return s.step(token, logits, layers);
-        };
-        s.refuse_poisoned()?;
-        s.refuse_pending()?;
-        let pos = s.position;
-        if pos >= s.capacity || token >= s.ckpt.config.vocab {
-            return Err(InferError::Config(
-                "invalid Flash-Next decode position or token".into(),
-            ));
         }
-        let prepared = self.next.is_some();
-        let current = match self.next.take() {
-            Some(command) => command?,
-            None => s.record_ar(pos, logits, layers)?,
+        s.check_step()?;
+        let pos = s.position;
+        let prepared = self.next.take().transpose()?;
+        // NOTE: The last submission has completed. Bind the same shared
+        // h[0] and PLE bytes as serial AR, even for an already recorded step.
+        let started = Instant::now();
+        s.stage_embeddings(&[token], &s.h[0])?;
+        let context = s.stage_token_ple(token)?;
+        let host = started.elapsed();
+        let (current, prepared) = match prepared {
+            Some(command) => (command, true),
+            None => (s.record_ar(pos, logits, layers)?, false),
         };
         let encode = current.encode;
-        let started = Instant::now();
-        // NOTE: The gather is the first reader of capture. Layer captures
-        // overwrite it only after the gather barrier. Neither input is touched
-        // while a previous command can still read it.
-        let context = s.stage_token_ple(token)?;
-        indices.fill(token as u32);
-        crate::metal_backend::write_u32_buffer(&s.capture, indices)?;
-        let host = started.elapsed();
         s.advance_recorded(1)?;
         let end = pos + 1;
         let submitted = if more && end < s.capacity {
@@ -53,9 +72,17 @@ impl ArSteps<'_> {
         } else {
             current.submit(None)
         };
+        #[cfg(all(test, feature = "devtools"))]
+        let submitted = if std::mem::take(&mut self.fail_completion) && submitted.is_ok() {
+            Err(InferError::Metal("AR completion failed (injected)".into()))
+        } else {
+            submitted
+        };
         s.finish_submission(
             submitted.map(|done| {
-                trace("ar", pos, prepared, encode, done.wait);
+                if trace_step {
+                    trace("ar", pos, prepared, encode, done.wait);
+                }
                 self.next = done.next;
             }),
             end,
@@ -72,8 +99,10 @@ impl ArSteps<'_> {
 impl FlashNextSession {
     pub(in super::super) fn ar_steps(&mut self, logits: bool, layers: bool) -> ArSteps<'_> {
         ArSteps {
-            indices: (self.can_record_ahead() && self.weights.embedding.is_some())
-                .then(|| vec![0; self.hc_dims.hc]),
+            enabled: self.can_record_ahead(),
+            first: true,
+            #[cfg(all(test, feature = "devtools"))]
+            fail_completion: false,
             session: self,
             logits,
             layers,
@@ -87,27 +116,18 @@ impl FlashNextSession {
         if self.profiler.is_some() {
             return false;
         }
-        crate::runtime_flags::qwen4_encode_ahead() && self.dflash_taps.is_none()
+        // NOTE: Dispatch counters include unsubmitted encoders. Keep the
+        // profiler serial so a cancelled recording cannot inflate its totals.
+        crate::runtime_flags::qwen4_encode_ahead()
+            && self.dflash_taps.is_none()
+            && !crate::runtime_flags::decode_profile_enabled()
+            && self.states[..self.weights.layers.len()].iter().all(
+                |state| !matches!(state, LayerState::Full(full) if full.0.len() != self.position),
+            )
     }
 
     fn record_ar(&mut self, pos: usize, logits: bool, layers: bool) -> Result<Recording> {
         self.record_trunk(pos, |s, encoders| {
-            let encoder = encoders.at(Brick::Hc)?;
-            let embedding =
-                s.weights.embedding.as_ref().ok_or_else(|| {
-                    InferError::Config("resident decode embedding missing".into())
-                })?;
-            s.executor.encode_embeddings_from_indices_scaled(
-                encoder,
-                embedding,
-                &s.capture,
-                &s.h[0],
-                s.hc_dims.hidden,
-                s.hc_dims.hc,
-                1.0,
-                false,
-            )?;
-            crate::metal_backend::post_dispatch_barrier(encoder);
             let io = TokenIo {
                 ple_bytes: s.ple_state.bytes.clone(),
                 index: s.index.clone(),
@@ -127,16 +147,12 @@ impl FlashNextSession {
     ) -> Result<Recording> {
         let (position, step) = (self.position, self.ple_state.step);
         let layers = self.weights.layers.len();
-        if self.states[..layers]
-            .iter()
-            .any(|state| matches!(state, LayerState::Full(full) if full.0.len() != pos))
-        {
-            return Err(InferError::Metal("inconsistent decode KV prefix".into()));
-        }
+        // NOTE: Eligibility checks the full prefix once. Each committed
+        // AR step then advances every trunk KV by exactly one row.
         self.position = pos;
         let queue = self.queue.clone();
-        let result = Recording::new(&queue, |command| {
-            let mut encoders = Encoders::single(command);
+        let result = Recording::new(&queue, |command, guard| {
+            let mut encoders = Encoders::with_guard(command, guard);
             encode(self, &mut encoders)?;
             encoders.end();
             Ok(())
@@ -166,15 +182,44 @@ impl FlashNextSession {
     }
 }
 
-pub(super) fn submit_traced(
-    command: &metal::CommandBufferRef,
-    phase: &str,
-    position: usize,
-    encode: Duration,
-) -> Result<()> {
-    let wait = commit_and_wait_measured::<true>(command)?;
-    trace(phase, position, false, encode, wait);
-    Ok(())
+#[derive(Default)]
+struct ArWait(Duration);
+
+impl PrefillProfile for ArWait {
+    fn submit(
+        &mut self,
+        command: &metal::CommandBufferRef,
+        _stage: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<()> {
+        self.0 = commit_and_wait_measured::<true>(command)?;
+        Ok(())
+    }
+}
+
+/// Installed only for a decode cycle. Prompt replay and DFlash retain
+/// their own submission and counter-readback scopes.
+pub(super) struct VerifyTrace {
+    pub(super) position: usize,
+    pub(super) started: Option<Instant>,
+    pub(super) recorded: Option<Duration>,
+}
+
+impl CycleProfile for VerifyTrace {
+    fn begin_verify(&mut self, recorded: Option<Duration>) {
+        self.recorded = recorded;
+        self.started = recorded.is_none().then(Instant::now);
+    }
+
+    fn submit(&mut self, label: &'static str, command: &metal::CommandBufferRef) -> Result<()> {
+        let encode = self
+            .started
+            .map(|s| s.elapsed())
+            .or(self.recorded)
+            .unwrap_or_default();
+        let wait = commit_and_wait_measured::<true>(command)?;
+        trace(label, self.position, self.recorded.is_some(), encode, wait);
+        Ok(())
+    }
 }
 
 pub(super) fn trace(
@@ -184,33 +229,50 @@ pub(super) fn trace(
     encode: Duration,
     wait: Duration,
 ) {
-    if crate::runtime_flags::qwen4_decode_trace() {
-        stderrln!(
-            "qwen4_decode phase={phase} pos={position} prepared={prepared} decode_encode_us={} decode_wait_us={}",
-            encode.as_micros(), wait.as_micros()
-        );
-    }
+    stderrln!(
+        "qwen4_decode phase={phase} pos={position} prepared={prepared} decode_encode_us={} decode_wait_us={}",
+        encode.as_micros(), wait.as_micros()
+    );
 }
 
 /// Only a two-row, batched depth-one verification is predictable at draft
 /// submission. The proposal and its PLE inputs are staged after readback.
 pub(in super::super) struct VerifyAhead {
+    // NOTE: Retaining this session-private buffer prevents address reuse
+    // even if the source session is dropped. KV growth changes capacity.
+    owner: metal::Buffer,
+    capacity: usize,
+    epoch: u64,
     position: usize,
     command: Result<Recording>,
 }
 
 impl VerifyAhead {
-    pub(super) fn submit(self, s: &mut FlashNextSession, rows: usize, batched: bool) -> Result<()> {
-        if self.position != s.position || rows != 2 || !batched {
-            return Err(InferError::Metal("stale depth-one verification".into()));
-        }
+    pub(super) fn matches(&self, s: &FlashNextSession) -> bool {
+        std::ptr::eq(&*self.owner, &*s.index)
+            && self.capacity == s.capacity
+            && self.epoch == s.epoch
+            && self.position == s.position
+            && s.can_record_ahead()
+    }
+
+    pub(super) fn submit(
+        self,
+        s: &mut FlashNextSession,
+        profile: &mut impl CycleProfile,
+    ) -> Result<()> {
+        #[cfg(test)]
+        let command = self
+            .command
+            .map_err(|error| InferError::Metal(format!("prepared verification: {error}")))?;
+        #[cfg(not(test))]
         let command = self.command?;
-        let encode = command.encode;
-        s.advance_recorded(rows)?;
-        let result = command.submit(None).map(|done| {
-            trace("verify", self.position, true, encode, done.wait);
-        });
-        s.finish_submission(result, self.position + rows)?;
+        profile.begin_verify(Some(command.encode));
+        s.advance_recorded(2)?;
+        let result = command.submit_with(|command| profile.submit("verify", command));
+        profile.span("counter_readback", |_| {
+            s.finish_submission(result, self.position + 2)
+        })?;
         #[cfg(all(test, feature = "devtools"))]
         {
             s.prepared_steps[1] += 1;
@@ -244,6 +306,12 @@ impl FlashNextSession {
         if let Some(encode) = encode {
             trace("draft", position, false, encode, done.wait);
         }
-        Ok(done.next.map(|command| VerifyAhead { position, command }))
+        Ok(done.next.map(|command| VerifyAhead {
+            owner: self.index.clone(),
+            capacity: self.capacity,
+            epoch: self.epoch,
+            position,
+            command,
+        }))
     }
 }

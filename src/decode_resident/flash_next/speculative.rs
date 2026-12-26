@@ -363,8 +363,19 @@ pub(crate) fn generate_speculative_streaming(
         let (drafts, clean, prepared) = if let Some(drafts) = proposal {
             (drafts, None, None)
         } else if mtp {
-            let (drafts, clean, prepared) =
-                options.mtp_chain(session, &h, y, depth.min(limit), cycle, out.tokens.len())?;
+            let d = depth.min(limit);
+            #[cfg(test)]
+            if options.fail_verify_cycle == Some(cycle) {
+                session.fail_verify_row = Some(d);
+            }
+            let chain = options.mtp_chain(session, &h, y, d, cycle, out.tokens.len());
+            #[cfg(test)]
+            if options.fail_verify_cycle == Some(cycle) && !matches!(&chain, Ok((_, _, None))) {
+                // NOTE: A prepared error must survive until verification.
+                // Disarm before any accidental retry can hit the same hook.
+                session.fail_verify_row = None;
+            }
+            let (drafts, clean, prepared) = chain?;
             (drafts, Some(clean), prepared)
         } else {
             // No match: keep the solo AR kernels and skip row captures.
@@ -390,7 +401,7 @@ pub(crate) fn generate_speculative_streaming(
         let mut rows = vec![y];
         rows.extend_from_slice(&drafts);
         #[cfg(test)]
-        if options.fail_verify_cycle == Some(cycle) {
+        if clean.is_none() && options.fail_verify_cycle == Some(cycle) {
             session.fail_verify_row = Some(rows.len() - 1);
         }
         #[cfg(test)]
@@ -569,16 +580,7 @@ impl SpecOptions<'_> {
         let mut prepared = None;
         for i in 0..d.max(1) {
             let step = if i == 0 {
-                #[cfg(test)]
-                if d == 1 && self.fail_verify_cycle == Some(cycle) {
-                    session.fail_verify_row = Some(1);
-                }
-                let step = session.mtp_draft(MtpInput::Host(h), y, logits, d == 1);
-                #[cfg(test)]
-                if d == 1 && self.fail_verify_cycle == Some(cycle) {
-                    session.fail_verify_row = None;
-                }
-                step
+                session.mtp_draft(MtpInput::Host(h), y, logits, d == 1)
             } else {
                 match session.mtp_hidden_buffer().cloned() {
                     Some(previous) => session.mtp_draft(

@@ -101,6 +101,7 @@ jobs:
             decode_resident::flash_next::tests::hc_decode::hc_decode_fusion_intermediates_bitwise
             decode_resident::flash_next::tests::hc_decode::hc_boundary_intermediates_bitwise
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_ar_synthetic
+            decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_hybrid_synthetic
             decode_resident::flash_next::tests::layer_limit::qwen4_layer_limit_matches_cpu_and_exact_replay
             decode_resident::flash_next::qsa_rows::tests::qsa_indexed_verify_rows_bitwise
             decode_resident::flash_next::qsa_rows::tests::qwen4_qsa_bf16_kv_append_bitwise
@@ -187,6 +188,7 @@ jobs:
             decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise
             metal_backend::ops::encode_ahead::tests::encode_ahead_late_input_and_cancellation
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_mtp_synthetic
+            decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_errors_synthetic
             decode_resident::flash_next::tests::suffix::synthetic::qwen4_suffix_matches_ar
             decode_resident::olala::mamba::scan_tests::olala_row_rotation_staged_matches_fused_bits_synthetic
             decode_resident::olala::olala_kv_row_norm_ring_bits_synthetic

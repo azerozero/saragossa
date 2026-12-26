@@ -10,6 +10,9 @@ use crate::{metal_backend::commit_and_wait, Result};
 
 pub(super) trait CycleProfile: Sized {
     #[inline]
+    fn begin_verify(&mut self, _recorded: Option<std::time::Duration>) {}
+
+    #[inline]
     fn span<T>(&mut self, _label: &'static str, run: impl FnOnce(&mut Self) -> T) -> T {
         run(self)
     }

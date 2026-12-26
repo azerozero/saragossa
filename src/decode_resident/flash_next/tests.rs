@@ -1997,8 +1997,13 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
         plan_only: false,
     })?;
     let ckpt = Qwen4ExpCheckpoint::open(dst.path())?;
-    let plan = load_plan(&ckpt);
+    let plan = crate::runtime_flags::with_qwen4_encode_ahead(false, || load_plan(&ckpt));
+    let candidate = crate::runtime_flags::with_qwen4_encode_ahead(true, || load_plan(&ckpt));
     assert_eq!(plan.len(), 3 + ckpt.config.layer_kinds.len());
+    assert!(plan
+        .iter()
+        .map(|s| (s.resident, s.transient))
+        .eq(candidate.iter().map(|s| (s.resident, s.transient))));
     let injection_bytes = (ckpt.config.hc_count * ckpt.config.hc_width() * 2) as u64;
     for (index, stage) in plan[3..].iter().enumerate() {
         let (packed, affine_meta, floats) =
@@ -2022,7 +2027,7 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
         before += stage.resident;
     }
     assert!(peak > total, "no transient peak: {peak} ≤ {total}");
-    let simulate = |cap: u64| -> Result<()> {
+    let simulate = |plan: &[super::weights::LoadStage], cap: u64| -> Result<()> {
         let current = Arc::new(AtomicU64::new(0));
         let probe = Arc::clone(&current);
         let guard = MemoryGuard::from_limits(
@@ -2035,17 +2040,20 @@ fn load_plan_guard_refuses_transient_peak_above_final_resident() -> Result<()> {
             },
             Arc::new(move || Some(probe.load(Ordering::Relaxed))),
         );
-        for stage in &plan {
+        for stage in plan {
             stage.check(Some(&guard))?;
             current.fetch_add(stage.resident, Ordering::Relaxed);
         }
         Ok(())
     };
-    assert!(
-        matches!(simulate(total), Err(InferError::MemoryGuard(_))),
-        "ceiling at the final resident accepted despite the peak"
-    );
-    simulate(peak)
+    for stages in [&plan, &candidate] {
+        assert!(
+            matches!(simulate(stages, total), Err(InferError::MemoryGuard(_))),
+            "ceiling at the final resident accepted despite the peak"
+        );
+        simulate(stages, peak)?;
+    }
+    Ok(())
 }
 
 /// GPU profile per brick after a 1024-token context (128 greedy steps).

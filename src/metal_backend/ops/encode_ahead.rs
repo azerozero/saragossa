@@ -7,13 +7,59 @@
 
 use std::time::{Duration, Instant};
 
-use metal::{CommandBuffer, CommandBufferRef, CommandQueueRef};
+use metal::foreign_types::ForeignTypeRef;
+use metal::objc::{runtime::Sel, Message};
+use metal::{
+    CommandBuffer, CommandBufferRef, CommandQueueRef, ComputeCommandEncoder,
+    ComputeCommandEncoderRef,
+};
 
-use crate::metal_backend::{commit_and_wait_measured, commit_and_wait_with_measured};
-use crate::Result;
+use crate::metal_backend::{
+    commit_and_wait_measured, commit_and_wait_with_measured, EncoderEndGuard,
+};
+use crate::{InferError, Result};
+
+// NOTE: metal-rs exposes both nullable selectors as unconditional references.
+// Check the raw +0 results before borrowing and retain them inside the pool.
+#[expect(unsafe_code, reason = "nullable Metal commandBuffer result")]
+fn checked_command(queue: &CommandQueueRef) -> Result<CommandBuffer> {
+    // SAFETY: The live queue accepts commandBuffer with no arguments and
+    // returns an autoreleased id<MTLCommandBuffer> or nil.
+    let raw = unsafe {
+        queue.send_message::<_, *mut metal::MTLCommandBuffer>(Sel::register("commandBuffer"), ())
+    }
+    .map_err(|error| InferError::Metal(format!("commandBuffer: {error:?}")))?;
+    if raw.is_null() {
+        return Err(InferError::Metal("Metal refused commandBuffer".into()));
+    }
+    // SAFETY: The non-null command is alive until the enclosing pool drains.
+    // to_owned retains it once so the recording can outlive that pool.
+    Ok(unsafe { CommandBufferRef::from_ptr(raw) }.to_owned())
+}
+
+#[expect(unsafe_code, reason = "nullable Metal computeCommandEncoder result")]
+fn checked_encoder(command: &CommandBufferRef) -> Result<ComputeCommandEncoder> {
+    // SAFETY: The live command accepts computeCommandEncoder with no arguments
+    // and returns an autoreleased id<MTLComputeCommandEncoder> or nil.
+    let raw = unsafe {
+        command.send_message::<_, *mut metal::MTLComputeCommandEncoder>(
+            Sel::register("computeCommandEncoder"),
+            (),
+        )
+    }
+    .map_err(|error| InferError::Metal(format!("computeCommandEncoder: {error:?}")))?;
+    if raw.is_null() {
+        return Err(InferError::Metal(
+            "Metal refused computeCommandEncoder".into(),
+        ));
+    }
+    // SAFETY: The pool still owns the non-null encoder. Retain the borrowed
+    // object before returning it to the caller's endEncoding guard.
+    Ok(unsafe { ComputeCommandEncoderRef::from_ptr(raw) }.to_owned())
+}
 
 /// Own the retained-reference command across autorelease pools. The model
-/// closes its encoders before returning and owns the logical buffer leases.
+/// owns its buffer leases. The guard ends the compute pass on every exit.
 pub(crate) struct Recording {
     command: CommandBuffer,
     pub(crate) encode: Duration,
@@ -22,20 +68,29 @@ pub(crate) struct Recording {
 impl Recording {
     pub(crate) fn new(
         queue: &CommandQueueRef,
-        encode: impl FnOnce(&CommandBufferRef) -> Result<()>,
+        encode: impl FnOnce(&CommandBufferRef, EncoderEndGuard<'_>) -> Result<()>,
     ) -> Result<Self> {
         let start = Instant::now();
         // NOTE: Bound autoreleased encoder lifetimes even when a server
         // thread cancels many recordings without draining an outer pool.
         let command = metal::objc::rc::autoreleasepool(|| -> Result<_> {
-            let command = queue.new_command_buffer().to_owned();
-            encode(&command)?;
+            let command = checked_command(queue)?;
+            let encoder = checked_encoder(&command)?;
+            encode(&command, EncoderEndGuard::new(&encoder))?;
             Ok(command)
         })?;
         Ok(Self {
             command,
             encode: start.elapsed(),
         })
+    }
+
+    /// Let a model's existing submission profiler own the final wait.
+    pub(crate) fn submit_with(
+        self,
+        submit: impl FnOnce(&CommandBufferRef) -> Result<()>,
+    ) -> Result<()> {
+        submit(&self.command)
     }
 
     /// Consume the recording exactly once, after staging its inputs.
@@ -81,7 +136,6 @@ pub(crate) fn submit(
 mod tests {
     use super::*;
     use crate::metal_backend::{read_u32_buffer, write_u32_buffer, MetalExecutor};
-    use crate::InferError;
 
     #[test]
     #[ignore = "Metal command lifetimes and late inputs on synthetic buffers"]
@@ -91,14 +145,15 @@ mod tests {
         let queue = device.new_command_queue();
         let input = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
         let output = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
-        let mut record = || {
-            Recording::new(&queue, |command| {
-                let blit = command.new_blit_command_encoder();
-                blit.copy_from_buffer(&input, 0, &output, 0, 4);
-                blit.end_encoding();
-                Ok(())
+        let copy = |src: &metal::BufferRef, dst: &metal::BufferRef| {
+            Recording::new(&queue, |_, guard| {
+                executor.encode_copy_u16(guard.encoder(), src, dst, 2)
             })
         };
+        let mut record = || copy(&input, &output);
+        let marker = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
+        let observed = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
+        write_u32_buffer(&marker, &[47])?;
         write_u32_buffer(&input, &[17])?;
         let first = record()?.submit(Some(&mut record))?;
         assert_eq!(read_u32_buffer(&output, 1)?, [17]);
@@ -108,8 +163,13 @@ mod tests {
             .expect("invariant: requested recording")?
             .submit(Some(&mut record))?;
         assert!(matches!(second.next, Some(Ok(_))));
-        drop(second);
+        assert_eq!(read_u32_buffer(&output, 1)?, [23]);
         write_u32_buffer(&input, &[31])?;
+        drop(second);
+        // NOTE: A mistaken commit on drop would copy 31 before this queue
+        // marker completes. Keep both host buffers untouched until then.
+        copy(&marker, &observed)?.submit(None)?;
+        assert_eq!(read_u32_buffer(&observed, 1)?, [47]);
         assert_eq!(read_u32_buffer(&output, 1)?, [23]);
         let failed = record()?.submit(Some(&mut || Err(InferError::Metal("injected".into()))))?;
         assert!(matches!(failed.next, Some(Err(_))));
