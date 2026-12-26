@@ -247,6 +247,7 @@ fn check_selection(name: &str, shadow: bool, actual: SharedOps) -> Result<()> {
     let mut expected = SharedOps::default();
     match name {
         "off" => (),
+        "default" => expected = ALL_OLALA,
         "all" => {
             expected = SharedOps {
                 arena_compile: true,
@@ -267,7 +268,7 @@ fn check_selection(name: &str, shadow: bool, actual: SharedOps) -> Result<()> {
             )))
         }
     }
-    let isolated = !matches!(name, "off" | "all");
+    let isolated = !matches!(name, "off" | "default" | "all");
     if actual != expected || shadow != isolated {
         return Err(crate::InferError::Config(format!(
             "expected {name}, resolved {actual:?}, shadow={shadow}"

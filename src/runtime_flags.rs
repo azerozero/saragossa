@@ -3446,7 +3446,11 @@ pub(crate) fn shared_ops() -> SharedOps {
         return ops;
     }
     static OPS: OnceLock<SharedOps> = OnceLock::new();
-    *OPS.get_or_init(|| read_shared_ops(|name| env_flag(name, false)))
+    // NOTE: The eight Olala-only switches default to on after bitwise identity
+    // on M5; the arena switch also changes other resident models, so it stays off.
+    *OPS.get_or_init(|| {
+        read_shared_ops(|name| env_flag(name, name != "SARAGOSSA_OPS_ARENA_COMPILE"))
+    })
 }
 
 #[cfg(gpu_metal)]
