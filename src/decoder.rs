@@ -2851,6 +2851,17 @@ impl CausalDecoder {
         Ok(())
     }
 
+    /// Estimated retained prompt state bytes. Count shared KV segments once.
+    pub fn cached_prefix_bytes(&self) -> u64 {
+        let cache = self.prefix_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        cache
+            .entries
+            .iter()
+            .map(|entry| entry.estimated_bytes_unseen(&mut seen))
+            .fold(0, u64::saturating_add)
+    }
+
     /// Empties the prefix cache. A warmup that populated it would change the
     /// path of the real run (prefix extension instead of a cold prefill,
     /// possible near-tie against AR).
