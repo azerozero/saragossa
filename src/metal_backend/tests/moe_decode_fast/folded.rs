@@ -10,6 +10,8 @@ use crate::metal_backend::profiling::TEST_DISPATCHES;
 use crate::runtime_flags::metal_flags::with_private_scratch_override;
 
 mod probes;
+#[cfg(feature = "devtools")]
+mod replay;
 
 use crate::metal_backend::tests::moe_segments;
 use crate::runtime_flags::with_qwen4_moe_decode;
@@ -29,8 +31,9 @@ fn moe_decode_verify_bitwise() -> Result<()> {
 }
 
 fn check(rows: usize) -> Result<()> {
+    let mut result = Ok(());
     for fast in [true, false] {
-        with_metal_fast_math_override(fast, || -> Result<()> {
+        let mode = with_metal_fast_math_override(fast, || -> Result<()> {
             let ex = with_qwen4_moe_decode(true, MetalExecutor::new_for_flash_next)?;
             let w = moe_segments::with_shared_u8(&ex, moe_segments::weights(&ex)?)?;
             let residual = ex.buffer_from_slice(&inputs(rows * H, 0), "verify residual")?;
@@ -58,9 +61,13 @@ fn check(rows: usize) -> Result<()> {
                 check_case(&ex, &w, &x, (rows == 2).then_some(&residual), case)?;
             }
             Ok(())
-        })?;
+        });
+        // A fast-math mismatch still needs the precise control in the same log.
+        // Keep the first error even when the second mode passes.
+        eprintln!("MoE rows={rows} fast_math={fast} result={mode:?}");
+        result = result.and(mode);
     }
-    Ok(())
+    result
 }
 
 fn submit(
@@ -132,6 +139,33 @@ fn mismatch(old: &[u32], new: &[u32]) -> Option<usize> {
     old.iter().zip(new).position(|(a, b)| a != b)
 }
 
+fn difference(old: &[u32], new: &[u32]) -> String {
+    let Some(i) = mismatch(old, new) else {
+        return "identical".into();
+    };
+    let count = old.iter().zip(new).filter(|(a, b)| a != b).count();
+    format!(
+        "{count}/{} differ, first={i} {:#010x} -> {:#010x}",
+        old.len(),
+        old[i],
+        new[i]
+    )
+}
+
+#[test]
+fn word_diagnostic_distinguishes_poison_and_rounding() {
+    let old = [0, 1.0_f32.to_bits()];
+    assert_eq!(difference(&old, &old), "identical");
+    assert_eq!(
+        difference(&old, &[0, GUARD]),
+        "1/2 differ, first=1 0x3f800000 -> 0x7fc0dead"
+    );
+    assert_eq!(
+        difference(&old, &[0x8000_0000, old[1] + 1]),
+        "2/2 differ, first=0 0x00000000 -> 0x80000000"
+    );
+}
+
 fn check_case(
     ex: &MetalExecutor,
     w: &MetalMoeSharedWeights,
@@ -167,6 +201,9 @@ fn check_case(
             )
         })?;
         assert_eq!(TEST_DISPATCHES.get() - before, 7, "{paths:?}");
+        assert!(paths
+            .iter()
+            .any(|p| p.starts_with("affine_gather_gate_up_swiglu_fast_u4_gs64_f32 ")));
         assert!(paths
             .iter()
             .any(|p| p.starts_with("affine_gather_qmv_fast_u4_")));
@@ -217,9 +254,32 @@ fn check_case(
     }
     let scratch = Scratch::new(ex, rows, pool.as_mut())?;
     let new = snapshot(&scratch, rows)?;
-    for (i, (name, buffer, n)) in fields(&scratch, rows).into_iter().enumerate() {
-        assert_eq!(mismatch(&old[i], &new[i]), None, "{name} case {case}");
-        if case == 0 {
+    // Both down kernels read every routed and shared hidden word. Inspect all
+    // outputs before the negative controls overwrite any of their inputs.
+    if old.iter().zip(&new).any(|(a, b)| mismatch(a, b).is_some()) {
+        let fast = crate::runtime_flags::metal_flags::metal_fast_math_enabled();
+        eprintln!("MoE rows={rows} case={case} fast_math={fast} legacy -> folded");
+        for (i, (name, _, _)) in fields(&scratch, rows).into_iter().enumerate() {
+            eprintln!("{name}: {}", difference(&old[i], &new[i]));
+        }
+        eprintln!(
+            "output: {}",
+            difference(
+                &read_u32_buffer(&reference, x.len())?,
+                &read_u32_buffer(&candidate, x.len())?
+            )
+        );
+        #[cfg(feature = "devtools")]
+        if let Some(i) = mismatch(&old[4], &new[4]) {
+            replay::hidden(ex, op, rows, &old, &new, i)?;
+        }
+        return Err(InferError::Metal(format!(
+            "MoE scratch mismatch rows={rows} case={case} fast_math={fast}"
+        )));
+    }
+    compare(&reference, &candidate, x.len(), "folded MoE")?;
+    if case == 0 {
+        for (i, (name, buffer, n)) in fields(&scratch, rows).into_iter().enumerate() {
             // NOTE: Simulate the last store being skipped and check that
             // the same comparator detects it for each physical buffer.
             let mut mutated = new[i].clone();
@@ -236,7 +296,6 @@ fn check_case(
             );
         }
     }
-    compare(&reference, &candidate, x.len(), "folded MoE")?;
     let y = read_f32_buffer(&candidate, x.len())?;
     assert!(y.iter().all(|v| v.is_finite()));
     let initial = residual.map(|r| read_f32_buffer(r, x.len())).transpose()?;
