@@ -188,6 +188,7 @@ fi
 suite=(
   decode_resident::olala::session::olala_projection_routing_golden_real
   decode_resident::olala::session_tests::olala_session_bits_digest_real
+  decode_resident::olala::session_tests::olala_session_reorg_matches_bits_real
   decode_resident::olala::session_tests::olala_session_greedy_matches_llamacpp_real
   decode_resident::olala::session_tests::olala_session_xp_chunk_smoke_real
   decode_resident::olala::session_tests::olala_session_chunked_prefill_matches_token_by_token_real
@@ -197,8 +198,9 @@ suite=(
   decode_resident::olala::corpus_tests::olala_corpus_quant_real
 )
 # NOTE: The old blocked f32 fallback could change the exact digest with
-# fast math off. Require the same real pins in both modes. OLALA_REAL_MATH=1
-# limits a run to the production mode.
+# fast math off. The digest, reorg, routing and v3 corpus tests were checked
+# in both modes; the rest of this suite was measured with fast math on.
+# OLALA_REAL_MATH=1 limits a run to the production mode.
 for math in ${OLALA_REAL_MATH:-0 1}; do
   export SARAGOSSA_RUST_METAL_FAST_MATH=$math
   for arm in off all; do
