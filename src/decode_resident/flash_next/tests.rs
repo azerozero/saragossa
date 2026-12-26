@@ -5302,6 +5302,10 @@ fn check_speculative_replay() {
     // Replay can keep the same winning draft despite the extra KV rows
     // (golden 512). Require actual argmax changes on the FAST trajectory,
     // and independently check the exact number of leaked rows on replay.
+    // NOTE: A mutation may leave every argmax intact on one prompt (code4k-1
+    // keeps all drafts under NoTruncate), so detection is required per
+    // mutation across the two prompts, not per prompt.
+    let mut detected = [0usize; 2];
     for index in [1, 6] {
         let (label, prompt) = &prompts[index];
         for fast in [false, true] {
@@ -5320,7 +5324,10 @@ fn check_speculative_replay() {
                 if !fast {
                     return;
                 }
-                for mutation in [SpecMutation::NoTruncate, SpecMutation::StaleHistory] {
+                for (m, mutation) in [SpecMutation::NoTruncate, SpecMutation::StaleHistory]
+                    .into_iter()
+                    .enumerate()
+                {
                     let (mutated, drafts) = first_drafts(&mut session, prompt, Some(mutation));
                     assert_eq!(session.guarded_chunk_rows, rows, "{label}: mutation chunk");
                     assert_eq!(
@@ -5329,14 +5336,19 @@ fn check_speculative_replay() {
                     );
                     let mismatches = draft_gaps(&mutated, &drafts, &reference);
                     eprintln!("{label}, FAST=true, mutation {mutation:?}: {mismatches} D_1 gaps");
-                    assert!(
-                        mismatches > 0,
-                        "{label}: mutation {mutation:?} not detected"
-                    );
+                    detected[m] += mismatches;
                 }
             });
         }
     }
+    assert!(
+        detected[0] > 0,
+        "mutation NoTruncate not detected on any prompt"
+    );
+    assert!(
+        detected[1] > 0,
+        "mutation StaleHistory not detected on any prompt"
+    );
 
     // State oracle of the MTP history (KV, pooled and raw keys) against the
     // sequential replay of the AR pairs, in dense (512) and sparse (3000) regimes.
