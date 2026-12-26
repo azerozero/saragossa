@@ -25,7 +25,7 @@
 //! the original error propagates, restoration is not guaranteed. Any
 //! invalidated session must reset before reusing its buffers.
 
-use super::session::{FlashNextSession, MtpInput};
+use super::session::{FlashNextSession, MtpInput, VerifyAhead};
 use crate::qwen4_generation::{accepted_prefix, suffix::SuffixDraft, GenerationMode};
 use crate::{InferError, Result};
 
@@ -360,12 +360,12 @@ pub(crate) fn generate_speculative_streaming(
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
         let proposal = suffix.as_mut().and_then(|tree| tree.propose(y, limit));
-        let (drafts, clean) = if let Some(drafts) = proposal {
-            (drafts, None)
+        let (drafts, clean, prepared) = if let Some(drafts) = proposal {
+            (drafts, None, None)
         } else if mtp {
-            let (drafts, clean) =
+            let (drafts, clean, prepared) =
                 options.mtp_chain(session, &h, y, depth.min(limit), cycle, out.tokens.len())?;
-            (drafts, Some(clean))
+            (drafts, Some(clean), prepared)
         } else {
             // No match: keep the solo AR kernels and skip row captures.
             #[cfg(test)]
@@ -395,7 +395,7 @@ pub(crate) fn generate_speculative_streaming(
         }
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
-        let verified = session.verify_readback(&rows, mtp);
+        let verified = session.verify_after_draft(&rows, mtp, prepared);
         #[cfg(test)]
         let verify = phase_started.elapsed();
         #[cfg(test)]
@@ -550,7 +550,7 @@ impl SpecOptions<'_> {
         d: usize,
         cycle: usize,
         emitted: usize,
-    ) -> Result<(Vec<usize>, usize)> {
+    ) -> Result<(Vec<usize>, usize, Option<VerifyAhead>)> {
         let base_rows = session
             .mtp_rows()
             .ok_or_else(|| InferError::Config("MTP head missing".to_string()))?;
@@ -566,22 +566,36 @@ impl SpecOptions<'_> {
         let logits = self.draft_vocab.is_some();
         #[cfg(not(test))]
         let logits = false;
+        let mut prepared = None;
         for i in 0..d.max(1) {
             let step = if i == 0 {
-                session.mtp_draft(MtpInput::Host(h), y, logits)
+                #[cfg(test)]
+                if d == 1 && self.fail_verify_cycle == Some(cycle) {
+                    session.fail_verify_row = Some(1);
+                }
+                let step = session.mtp_draft(MtpInput::Host(h), y, logits, d == 1);
+                #[cfg(test)]
+                if d == 1 && self.fail_verify_cycle == Some(cycle) {
+                    session.fail_verify_row = None;
+                }
+                step
             } else {
                 match session.mtp_hidden_buffer().cloned() {
-                    Some(previous) => {
-                        session.mtp_draft(MtpInput::Resident(&previous), drafts[i - 1], logits)
-                    }
+                    Some(previous) => session.mtp_draft(
+                        MtpInput::Resident(&previous),
+                        drafts[i - 1],
+                        logits,
+                        false,
+                    ),
                     None => Err(InferError::Config("MTP head missing".to_string())),
                 }
             };
-            let step = match step {
+            let (step, recording) = match step {
                 Ok(step) => step,
                 Err(error) => return Err(restore_mtp(session, Some(clean), error)),
             };
             if i == 0 {
+                prepared = recording;
                 if let Err(error) = session.mtp_snapshot_raw() {
                     return Err(restore_mtp(session, Some(clean), error));
                 }
@@ -608,7 +622,7 @@ impl SpecOptions<'_> {
                 );
             }
         }
-        Ok((drafts, clean))
+        Ok((drafts, clean, prepared))
     }
 }
 

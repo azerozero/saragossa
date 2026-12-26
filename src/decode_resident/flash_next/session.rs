@@ -43,6 +43,7 @@ macro_rules! step_stage {
 }
 
 mod ahead;
+pub(super) use ahead::VerifyAhead;
 pub(super) mod dflash;
 mod prefill;
 mod prefix;
@@ -347,6 +348,9 @@ pub(crate) struct FlashNextSession {
     pub(super) draft_profile: Option<super::profile::StepProfiler>,
     /// GPU and host state may disagree until a successful reset or restore.
     poisoned: bool,
+    /// Completed commands recorded during an earlier submission (AR, verify).
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) prepared_steps: [usize; 2],
     /// Chunk size selected by the last row prefill's memory guard.
     #[cfg(test)]
     pub(crate) guarded_chunk_rows: usize,
@@ -792,6 +796,8 @@ impl FlashNextSession {
             poisoned: false,
             #[cfg(all(test, feature = "devtools"))]
             draft_profile: None,
+            #[cfg(all(test, feature = "devtools"))]
+            prepared_steps: [0; 2],
             #[cfg(test)]
             guarded_chunk_rows: 0,
             #[cfg(test)]
@@ -1012,11 +1018,38 @@ impl FlashNextSession {
         self.verify_readback_profiled(tokens, readback, &mut ())
     }
 
+    fn batched_verify(&self) -> bool {
+        let batched = crate::runtime_flags::qwen4_verify_batched_enabled();
+        #[cfg(test)]
+        let batched = self.verify_batched.unwrap_or(batched);
+        // Row-exact matmuls do not cover dot4's reduction order, including presets.
+        batched && !crate::KernelProfile::for_legacy_executor().qmv_u8_dot4
+    }
+
     fn verify_readback_profiled(
         &mut self,
         tokens: &[usize],
         readback: bool,
         profile: &mut impl CycleProfile,
+    ) -> Result<Vec<VerifyRow>> {
+        self.verify_prepared(tokens, readback, profile, None)
+    }
+
+    pub(super) fn verify_after_draft(
+        &mut self,
+        tokens: &[usize],
+        readback: bool,
+        prepared: Option<VerifyAhead>,
+    ) -> Result<Vec<VerifyRow>> {
+        self.verify_prepared(tokens, readback, &mut (), prepared)
+    }
+
+    fn verify_prepared(
+        &mut self,
+        tokens: &[usize],
+        readback: bool,
+        profile: &mut impl CycleProfile,
+        prepared: Option<VerifyAhead>,
     ) -> Result<Vec<VerifyRow>> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
@@ -1034,16 +1067,12 @@ impl FlashNextSession {
             )));
         }
         let width = self.hc_dims.width();
-        let batched = crate::runtime_flags::qwen4_verify_batched_enabled();
-        #[cfg(test)]
-        let batched = self.verify_batched.unwrap_or(batched);
-        // Row-exact matmuls do not cover dot4's reduction order, including presets.
-        let batched = batched && !crate::KernelProfile::for_legacy_executor().qmv_u8_dot4;
+        let batched = self.batched_verify();
         let buffers = self
             .verify
             .take()
             .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))?;
-        let result = self.verify_with(&buffers, tokens, batched, profile);
+        let result = self.verify_with(&buffers, tokens, batched, profile, prepared);
         self.verify = Some(buffers);
         let pending = result?;
         // The rows are committed on the GPU: a failed read-back invalidates the
@@ -1117,10 +1146,12 @@ impl FlashNextSession {
         tokens: &[usize],
         batched: bool,
         profile: &mut impl CycleProfile,
+        prepared: Option<VerifyAhead>,
     ) -> Result<PendingVerify> {
         let c = &self.ckpt.config;
         let rows = tokens.len();
-        // Host inputs of all rows, prepared before encoding.
+        // NOTE: A prepared verifier already binds these slots. Fill them only
+        // after the draft has finished and before either path commits.
         let p = &self.ckpt.ngram_params;
         let mut context = self.ple_state.context.clone();
         let mut contexts = Vec::with_capacity(rows);
@@ -1146,6 +1177,18 @@ impl FlashNextSession {
             contexts.push(context.clone());
         }
         let base = (self.position, self.ple_state.step);
+        let pending = PendingVerify {
+            position: base.0,
+            ple_step: base.1,
+            contexts,
+            rows,
+        };
+        if let Some(prepared) = prepared {
+            prepared.submit(self, rows, batched)?;
+            return Ok(pending);
+        }
+        let trace = (self.dflash_taps.is_none() && crate::runtime_flags::qwen4_decode_trace())
+            .then(std::time::Instant::now);
         let kv_lens: Vec<Option<usize>> = self
             .states
             .iter()
@@ -1169,11 +1212,7 @@ impl FlashNextSession {
         #[cfg(not(feature = "devtools"))]
         let mut encoders = Encoders::single(command_buffer);
         let encoded = if batched {
-            crate::metal_backend::with_row_exact_matmuls(|| {
-                super::qsa_rows::with_qsa_dense_steel(false, || {
-                    self.encode_verify_rows(&mut encoders, buffers, rows, base.0)
-                })
-            })
+            self.encode_exact_verify(&mut encoders, buffers, rows, base.0)
         } else {
             let mut encoded = Ok(());
             for r in 0..rows {
@@ -1208,15 +1247,28 @@ impl FlashNextSession {
         encoders.end();
         #[cfg(feature = "devtools")]
         self.resolve_profile(profiler, command_buffer);
-        let submitted = profile.submit("verify", command_buffer);
+        let submitted = if let Some(started) = trace {
+            ahead::submit_traced(command_buffer, "verify", base.0, started.elapsed())
+        } else {
+            profile.submit("verify", command_buffer)
+        };
         profile.span("counter_readback", |_| {
             self.finish_submission(submitted, base.0 + rows)
         })?;
-        Ok(PendingVerify {
-            position: base.0,
-            ple_step: base.1,
-            contexts,
-            rows,
+        Ok(pending)
+    }
+
+    fn encode_exact_verify(
+        &mut self,
+        encoders: &mut Encoders<'_>,
+        buffers: &VerifyBuffers,
+        rows: usize,
+        position: usize,
+    ) -> Result<()> {
+        crate::metal_backend::with_row_exact_matmuls(|| {
+            super::qsa_rows::with_qsa_dense_steel(false, || {
+                self.encode_verify_rows(encoders, buffers, rows, position)
+            })
         })
     }
 
@@ -2543,7 +2595,8 @@ impl FlashNextSession {
         logits: bool,
         hidden: bool,
     ) -> Result<MtpOutput> {
-        self.mtp_step_with(h, token, logits, hidden, false)
+        self.mtp_step_with(h, token, logits, hidden, false, false)
+            .map(|(output, _)| output)
     }
 
     /// The mask oracle reads full logits. Only ordinary speculative predictions
@@ -2553,9 +2606,10 @@ impl FlashNextSession {
         h: MtpInput<'_>,
         token: usize,
         logits: bool,
-    ) -> Result<MtpOutput> {
+        prepare_verify: bool,
+    ) -> Result<(MtpOutput, Option<VerifyAhead>)> {
         let reduced = !logits && self.draft_head.is_some();
-        self.mtp_step_with(h, token, logits, false, reduced)
+        self.mtp_step_with(h, token, logits, false, reduced, prepare_verify)
     }
 
     fn mtp_step_with(
@@ -2565,7 +2619,8 @@ impl FlashNextSession {
         logits: bool,
         hidden: bool,
         reduced: bool,
-    ) -> Result<MtpOutput> {
+        prepare_verify: bool,
+    ) -> Result<(MtpOutput, Option<VerifyAhead>)> {
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -2599,6 +2654,7 @@ impl FlashNextSession {
             .as_ref()
             .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".to_string()))?;
         write_f32_buffer(&buffers.embed, row.data())?;
+        let trace = crate::runtime_flags::qwen4_decode_trace().then(std::time::Instant::now);
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         #[cfg(all(test, feature = "devtools"))]
@@ -2652,14 +2708,21 @@ impl FlashNextSession {
                 p.encode_resolve(command_buffer);
             }
         }
-        if let Err(error) = commit_and_wait(command_buffer) {
+        let submitted = if prepare_verify && self.can_record_ahead() && self.batched_verify() {
+            self.submit_draft_ahead(command_buffer, trace)
+        } else if let Some(started) = trace {
+            ahead::submit_traced(command_buffer, "draft", self.position, started.elapsed())
+                .map(|()| None)
+        } else {
+            commit_and_wait(command_buffer).map(|()| None)
+        };
+        let prepared = submitted.inspect_err(|_| {
             #[cfg(all(test, feature = "devtools"))]
             if let Some(p) = &mut self.draft_profile {
                 p.abort_step();
             }
             self.poisoned = true;
-            return Err(error);
-        }
+        })?;
         // The step is committed (row `rows` appended): a failed read-back
         // reports it explicitly, so that no resume replays the pair.
         let engaged = |error: InferError| {
@@ -2686,7 +2749,7 @@ impl FlashNextSession {
                 output.compact_argmax = true;
             }
         }
-        Ok(output)
+        Ok((output, prepared))
     }
 
     /// Read-backs of a submitted, finished MTP step.

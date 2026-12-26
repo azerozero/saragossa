@@ -60,6 +60,10 @@ impl ArSteps<'_> {
             }),
             end,
         )?;
+        #[cfg(all(test, feature = "devtools"))]
+        if prepared {
+            s.prepared_steps[0] += 1;
+        }
         s.ple_state.context = context;
         s.read_step(true, logits, layers, host, encode)
     }
@@ -185,5 +189,61 @@ pub(super) fn trace(
             "qwen4_decode phase={phase} pos={position} prepared={prepared} decode_encode_us={} decode_wait_us={}",
             encode.as_micros(), wait.as_micros()
         );
+    }
+}
+
+/// Only a two-row, batched depth-one verification is predictable at draft
+/// submission. The proposal and its PLE inputs are staged after readback.
+pub(in super::super) struct VerifyAhead {
+    position: usize,
+    command: Result<Recording>,
+}
+
+impl VerifyAhead {
+    pub(super) fn submit(self, s: &mut FlashNextSession, rows: usize, batched: bool) -> Result<()> {
+        if self.position != s.position || rows != 2 || !batched {
+            return Err(InferError::Metal("stale depth-one verification".into()));
+        }
+        let command = self.command?;
+        let encode = command.encode;
+        s.advance_recorded(rows)?;
+        let result = command.submit(None).map(|done| {
+            trace("verify", self.position, true, encode, done.wait);
+        });
+        s.finish_submission(result, self.position + rows)?;
+        #[cfg(all(test, feature = "devtools"))]
+        {
+            s.prepared_steps[1] += 1;
+        }
+        Ok(())
+    }
+}
+
+impl FlashNextSession {
+    pub(super) fn submit_draft_ahead(
+        &mut self,
+        draft: &metal::CommandBufferRef,
+        started: Option<Instant>,
+    ) -> Result<Option<VerifyAhead>> {
+        let position = self.position;
+        let encode = started.map(|start| start.elapsed());
+        let done = crate::metal_backend::ops::encode_ahead::submit(
+            draft,
+            Some(&mut || {
+                let buffers = self
+                    .verify
+                    .take()
+                    .ok_or_else(|| InferError::Config("verification buffers missing".into()))?;
+                let result = self.record_trunk(position, |s, encoders| {
+                    s.encode_exact_verify(encoders, &buffers, 2, position)
+                });
+                self.verify = Some(buffers);
+                result
+            }),
+        )?;
+        if let Some(encode) = encode {
+            trace("draft", position, false, encode, done.wait);
+        }
+        Ok(done.next.map(|command| VerifyAhead { position, command }))
     }
 }
