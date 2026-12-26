@@ -98,8 +98,8 @@ multiple lengths. A single input can also use `SARAGOSSA_QWEN4_DIAG_IDS`.
 export SARAGOSSA_QWEN4EXP_DIR="$CHECKPOINT"
 ids="$PROMPTS/p{len}.ids"
 probes=decode_resident::flash_next::tests
-off=SARAGOSSA_QWEN4_QSA_ONEPASS=0,SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0,SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0
-on=SARAGOSSA_QWEN4_QSA_ONEPASS=1,SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1,SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1
+off=SARAGOSSA_QWEN4_QSA_BF16_KV=0,SARAGOSSA_QWEN4_QSA_ONEPASS=0,SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0,SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0
+on=SARAGOSSA_QWEN4_QSA_BF16_KV=0,SARAGOSSA_QWEN4_QSA_ONEPASS=1,SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=1,SARAGOSSA_QWEN4_PREFILL_MOE_SEG=1
 for probe in qwen4_warm_prefill_ttft qwen4_warm_mtp_ttft
 do
   cargo xtask abba --test "${probes}::prefill_ttft::$probe" \
@@ -135,7 +135,7 @@ kernel actually ran. Reject a fallback, unexpected partition or reused prefix.
 | `tests::moe_seg_ttft::qwen4_moe_seg_ttft_abba` | One session per block, warm AB, AR, check segmented and tiled dispatches | `SARAGOSSA_QWEN4_PREFILL_MOE_SEG` |
 | `tests::dn_measure::qwen4_dn_abba` | One session, warm AB with dispatch counts, AR with explicit rows | Set `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED` in both arms. Optionally vary `SARAGOSSA_QWEN4_PREFILL_DN_PREWORK`. Keep u8 GEMM off. |
 | `tests::dn_measure::qwen4_dn_u8_abba` | One session, warm AB with per-schedule dispatch counts, AR with explicit rows | `SARAGOSSA_QWEN4_PREFILL_DN_U8_GEMM=0` in A and `4x1` or `2x2` in B. Keep scan, prework and B+A fixed. |
-| `qsa_rows::tests::qwen4_qsa_onepass_ttft_abba` | One session, warm BA, depth-one MTP to first callback, 2048 rows | `SARAGOSSA_QWEN4_QSA_ONEPASS` |
+| `qsa_rows::tests::qwen4_qsa_onepass_ttft_abba` | One session, warm BA, depth-one MTP to first callback, 2048 rows | `SARAGOSSA_QWEN4_QSA_ONEPASS`. Set `SARAGOSSA_QWEN4_QSA_BF16_KV=0` in both arms to isolate one-pass. |
 
 For the four in-process probes, set the tested switch to 0 in A and
 enable it in B. Use a separate comparison for each u8 schedule.

@@ -774,9 +774,18 @@ pub(crate) fn qwen4_qsa_bf16_kv_enabled() -> bool {
     if let Some(enabled) = QWEN4_QSA_BF16_KV_TEST_OVERRIDE.with(Cell::get) {
         return enabled && qwen4_qsa_onepass_enabled();
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_BF16_KV", true))
-        && qwen4_qsa_onepass_enabled()
+    qwen4_qsa_bf16_kv_override().unwrap_or(true) && qwen4_qsa_onepass_enabled()
+}
+
+/// Explicit `SARAGOSSA_QWEN4_QSA_BF16_KV` setting; `None` is the default.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_bf16_kv_override() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_BF16_KV_TEST_OVERRIDE.with(Cell::get) {
+        return Some(enabled);
+    }
+    static SETTING: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_QSA_BF16_KV", &SETTING)
 }
 
 #[cfg(all(test, gpu_metal))]

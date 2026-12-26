@@ -54,11 +54,12 @@ outside FAST. Disabling one-pass prefill leaves indexed AR unchanged.
 
 The separate one-pass reader is on by default. Set
 `SARAGOSSA_QWEN4_QSA_BF16_KV=0` before startup to restore the f32 reader.
-On M5 (main 7c997730, 12 ABBA blocks, 2,048 rows) it shortened warm prefill
-by ×1.032 at 4,096 tokens (95 % CI [1.023, 1.043]) and ×1.088 at 32,768
-(95 % CI [1.086, 1.090]), with bit-identical output. It requires the same hardware,
-shape and FAST settings as one-pass QSA. The default shader converts K and V
-from f32 on each read. The mirror uses the same native bf16 cast once per
+On M5 (main 7c997730, 12 ABBA blocks, 2,048 rows) warm prefill ran
+×1.032 faster at 4,096 tokens (95 % CI [1.023, 1.043]) and ×1.088 at
+32,768 (95 % CI [1.086, 1.090]), with bit-identical output. It requires
+the same hardware, shape and FAST settings as one-pass QSA. If the reader
+fails to build under the implicit default, prefill warns once and keeps
+the f32 reader. The f32 reader converts K and V on each read. The mirror uses the same native bf16 cast once per
 element and supplies eight adjacent values per aligned 16-byte pair.
 Queries, the indexer, dense attention and the f32 output keep their usual
 paths. Decode and verification continue to read the canonical cache.
@@ -70,7 +71,7 @@ the dense boundary, prefill allocates no mirror.
 
 The memory guard budgets 2,048 extra bytes per visible token through the
 last batched row per full trunk layer, or 80 MiB at 4,096 tokens and 640 MiB
-at 32,768 for ten layers. If the mirror does not fit, the guard retries
+at 32,768 and 5 GiB at 262,144 for ten layers. If the mirror does not fit, the guard retries
 the same chunk size with the original f32 reader before evicting cached
 buffers or checkpoints. If the required workspace still needs a smaller
 chunk, the guard recalculates the mirror budget for that partition.
