@@ -3,6 +3,8 @@
 #[cfg(feature = "devtools")]
 pub(super) mod abba;
 #[cfg(feature = "devtools")]
+mod decode_abba;
+#[cfg(feature = "devtools")]
 mod dn_measure;
 mod draft_head;
 #[cfg(feature = "devtools")]
