@@ -83,8 +83,10 @@ SARAGOSSA_OLALA_FAST="$v4_x" saragossa run "$model"
   Omitted fusions stay off. In a mixed list a minus entry disables its
   fusion regardless of order. For example, `moe_decode,-moe_decode`
   leaves no levers enabled before individual switches apply.
-  An empty value (`SARAGOSSA_OLALA_FAST=''`)
-  selects the oracle when all individual switches are unset.
+  An empty list (`SARAGOSSA_OLALA_FAST=`) resolves to `OlalaFast::EXACT`
+  when the individual switches are unset. Individual switches can still
+  add levers to that empty list. Unsetting the list restores the checkpoint
+  defaults.
   `SARAGOSSA_OLALA_FAST=weights,reorg` selects E.
   Packed u4/u8 checkpoints retain E by default because their expert
   kernels require exact-order reductions.
@@ -308,11 +310,14 @@ discard inherited `SARAGOSSA_*` and `RETI_*` flags before setting the arm.
 
 ## Exact projection order and fingerprints
 
-Only `OlalaFast::EXACT` forces `dense_matmul_rhs_t_f32` for the six dense
-projections per layer, in both prefill and decode. With fast QMV enabled
-this replaces `dense_qmv_fast_f32` where K is a multiple of 512 and N a
-multiple of 8. On Olala-v1.0-mini-7A1B that changes 173 of 216 dispatches
-per pass. Dimensions below are [N, K].
+With the `weights` lever off, all six dense projections per layer use
+`dense_matmul_rhs_t_f32` in prefill and decode unless an explicitly
+requested NAX projection succeeds. Exact, `reorg` alone and
+`grouped_experts` alone therefore keep the same f32 accumulation order.
+The same rule applies when NAX declines a projection or a chunk has one row.
+With fast QMV enabled, this replaces `dense_qmv_fast_f32` where K is a
+multiple of 512 and N a multiple of 8. On Olala-v1.0-mini-7A1B that changes
+173 of 216 dispatches per pass without NAX. Dimensions below are [N, K].
 
 | Projection | Shape | Changed per pass |
 |---|---|---:|
@@ -323,8 +328,9 @@ per pass. Dimensions below are [N, K].
 
 The attention input [11908, 1536] and MoE up projection [1536, 384]
 already use this kernel. The bf16 head, routing and routed expert products
-are separate. The oracle trades row reuse for reproducibility. E, Xp,
-serving defaults and even f32 `reorg` alone keep their existing selectors.
+are separate. The f32 reference paths trade row reuse for reproducibility.
+E, Xp and the bf16 and packed serving defaults all enable `weights` and
+keep their existing selectors.
 
 The blocked kernel starts a new subtotal every 16 products per lane.
 Exact and lossless bf16 QMV instead accumulate columns `lane + 32*i` in
@@ -347,12 +353,14 @@ can also change with the toolchain.
    checkpoint against `BF16_INPUTS_SHA256` in
    [session_tests.rs](../../src/decode_resident/olala/session_tests.rs).
    Set `SARAGOSSA_OLALA_QUANT=0` and use the original 113-case v3 corpus.
-2. Run `olala_projection_routing_golden_real`, `olala_session_bits_digest_real`
-   and `olala_corpus_v3_real` with fast math and fast QMV set to (1, 1),
-   (0, 1) and (0, 0). Use fresh processes for
-   `SARAGOSSA_RUST_METAL_FAST_MATH` and `SARAGOSSA_RUST_DENSE_QMV_FAST`.
-   Both flags are cached. The thread-local math override cannot replace
-   compiled pipelines or reset the QMV flag.
+2. Run `olala_projection_routing_golden_real`, `olala_session_reorg_matches_bits_real`,
+   `olala_session_bits_digest_real` and `olala_corpus_v3_real` with
+   (`SARAGOSSA_RUST_METAL_FAST_MATH`, `SARAGOSSA_RUST_DENSE_QMV_FAST`)
+   set to (1, 1), (0, 1) and (0, 0). Start a fresh process for each pair.
+   A `OnceLock` caches the QMV selector and built Metal pipelines retain
+   their compilation options. The thread-local math override applies to
+   new compilations on that thread. Check for zero reorganization gaps
+   with both f32 and bf16 weights at chunk sizes 256 and 1.
 3. Repeat on the same inputs and compare the same revision on the old
    and new toolchains. Investigate any split by arm, chunk or mode and
    any routing or v3 failure. Only after explaining a reproducible common

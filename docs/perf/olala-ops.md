@@ -43,6 +43,15 @@ six configurations and two state modes. Compare only within a math mode.
 Retain the environment record, fixture hashes and logs with the PR evidence.
 A standalone `witness` run only records the old tree.
 
+Both the `cf4498fa` witness and the shadow replay include
+`OlalaFast::EXACT` in the Exact and Upstream state modes. The widest
+projection in `olala_mini` has K=128. The old fast f32 kernel requires
+K divisible by 512, so the exact arm already used `dense_matmul_rhs_t_f32`.
+Keep all twelve comparisons intact. The synthetic linear test also checks
+K=1024, where the old selector could choose blocked accumulation. It checks
+the dispatch and output bits with `SARAGOSSA_OPS_LINEAR` off and on,
+including singleton rows and declined NAX requests.
+
 The full synthetic run also isolates each of the eight Olala switches.
 Test-only `SARAGOSSA_OPS_SHADOW` requires an independent expected selection
 and a completion record for all twelve pairs. Arena compilation has its own

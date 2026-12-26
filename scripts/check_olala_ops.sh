@@ -196,9 +196,9 @@ suite=(
   decode_resident::olala::corpus_tests::olala_corpus_v3_real
   decode_resident::olala::corpus_tests::olala_corpus_quant_real
 )
-# NOTE: olala_session_bits_digest_real and olala_corpus_v3_real assume fast
-# math on: with SARAGOSSA_RUST_METAL_FAST_MATH=0, main itself gives another
-# exact digest and fails them. OLALA_REAL_MATH="1" runs the production mode.
+# NOTE: The old blocked f32 fallback could change the exact digest with
+# fast math off. Require the same real pins in both modes. OLALA_REAL_MATH=1
+# limits a run to the production mode.
 for math in ${OLALA_REAL_MATH:-0 1}; do
   export SARAGOSSA_RUST_METAL_FAST_MATH=$math
   for arm in off all; do
