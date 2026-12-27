@@ -16,6 +16,15 @@ pub const PROFILE: &str = "decode_resident::flash_next::tests::profile_qwen4_row
 pub const ROWS: &str = "SARAGOSSA_QWEN4_PREFILL_ROWS";
 pub const MODEL: &str = "SARAGOSSA_QWEN4EXP_DIR";
 pub const IDS: &str = "SARAGOSSA_QWEN4_DIAG_IDS";
+pub const AHEAD: &str = "SARAGOSSA_QWEN4_ENCODE_AHEAD";
+
+pub fn decode_probe(test: &str) -> bool {
+    matches!(
+        test.rsplit("::").next(),
+        Some("qwen4_decode_ar_abba" | "qwen4_decode_mtp1_abba")
+    )
+}
+
 const MOE_DECODE: &str = "SARAGOSSA_QWEN4_MOE_DECODE";
 const MOE: &str = "SARAGOSSA_QWEN4_PREFILL_MOE_SEG";
 const QSA: &str = "SARAGOSSA_QWEN4_QSA_ONEPASS";
@@ -27,6 +36,7 @@ const CLEAN: &[&str] = &[
     "SARAGOSSA_FLASH_NEXT_PROFILE",
     "SARAGOSSA_RUST_DECODE_PROFILE",
     "SARAGOSSA_QWEN4_PREFILL_PROFILE",
+    "SARAGOSSA_QWEN4_DECODE_TRACE",
     "SARAGOSSA_RUST_GPU_TIMESTAMPS",
     "SARAGOSSA_RUST_GPU_COUNTERS",
     "SARAGOSSA_RUST_TRACE_DISPATCH_PATH",
@@ -258,6 +268,7 @@ impl Options {
             }
             for key in [
                 MOE,
+                AHEAD,
                 MOE_DECODE,
                 QSA,
                 SCAN,
@@ -326,6 +337,16 @@ impl Options {
     }
 
     pub fn single(&self) -> bool {
+        // NOTE: Only this switch has a thread-local decode override. Keep
+        // process isolation when comparing any other setting.
+        if decode_probe(self.endpoint())
+            && self
+                .arms
+                .iter()
+                .all(|a| a.len() == 1 && a.contains_key(AHEAD))
+        {
+            return false;
+        }
         !matches!(
             self.endpoint(),
             "ar-moe" | "ar-dn" | "ar-dn-u8" | "mtp1-qsa" | "decode-ar-moe" | "decode-mtp1-moe"
@@ -336,6 +357,22 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decode_arms_validate_explicit_values_and_allow_controls() -> Result<()> {
+        for task in ["ar", "mtp1"] {
+            let parse = |a, b| {
+                let cmd = format!("abba --test tests::qwen4_decode_{task}_abba --arm A={AHEAD}={a} --arm B={AHEAD}={b} --len 4096");
+                Options::parse(cmd.split_whitespace().map(str::to_owned))
+            };
+            for (a, b) in [("0", "1"), ("1", "0"), ("0", "0"), ("1", "1")] {
+                assert!(!parse(a, b)?.single());
+            }
+            assert!(parse("invalid", "0").is_err());
+            assert!(parse("0", "2").is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn decode_moe_arms_require_an_isolated_switch() -> Result<()> {
         for mode in ["ar", "mtp1"] {

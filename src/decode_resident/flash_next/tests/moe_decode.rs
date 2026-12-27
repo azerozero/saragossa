@@ -32,7 +32,7 @@ fn open(n: usize, mtp: bool) -> std::result::Result<FlashNextSession, Box<dyn st
     Ok(session)
 }
 
-fn folded(paths: &[String], rows: usize) -> usize {
+pub(super) fn folded(paths: &[String], rows: usize) -> usize {
     let count = |kernel: &str| {
         let prefix = format!("{kernel} M={rows} ");
         paths.iter().filter(|p| p.starts_with(&prefix)).count()
@@ -89,9 +89,9 @@ fn cycle(
     let first = s.verify(&[last])?;
     s.accept(0)?;
     let pending = first[0].argmax as usize;
-    let (draft, paths) = capture(|| {
+    let ((draft, _), paths) = capture(|| {
         s.with_moe_decode(true, |s| {
-            s.mtp_draft(MtpInput::Host(&first[0].residual), pending, true)
+            s.mtp_draft(MtpInput::Host(&first[0].residual), pending, true, false)
         })
     })?;
     assert_eq!(folded(&paths, 1), usize::from(enabled), "MTP draft");
@@ -180,8 +180,9 @@ fn next_prediction(
     token: usize,
     enabled: bool,
 ) -> Result<Vec<u32>> {
-    let (draft, paths) =
-        capture(|| s.with_moe_decode(true, |s| s.mtp_draft(MtpInput::Host(h), token, true)))?;
+    let ((draft, _), paths) = capture(|| {
+        s.with_moe_decode(true, |s| s.mtp_draft(MtpInput::Host(h), token, true, false))
+    })?;
     assert_eq!(
         folded(&paths, 1),
         usize::from(enabled),
@@ -231,8 +232,13 @@ fn raw_rollback(s: &mut FlashNextSession, ids: &[usize]) -> Result<()> {
     s.prefill_mtp(&ids[..3])?;
     let first = s.verify(&[ids[2]])?.remove(0);
     s.accept(0)?;
-    let draft = s.with_moe_decode(true, |s| {
-        s.mtp_draft(MtpInput::Host(&first.residual), first.argmax as usize, true)
+    let (draft, _) = s.with_moe_decode(true, |s| {
+        s.mtp_draft(
+            MtpInput::Host(&first.residual),
+            first.argmax as usize,
+            true,
+            false,
+        )
     })?;
     let clean = s.mtp_rows().expect("invariant: MTP history loaded");
     let (compress, raw) = s.mtp_raw_ring()?;
@@ -243,8 +249,14 @@ fn raw_rollback(s: &mut FlashNextSession, ids: &[usize]) -> Result<()> {
         .mtp_hidden_buffer()
         .expect("invariant: MTP head loaded")
         .clone();
-    let (_, paths) =
-        capture(|| s.mtp_draft(MtpInput::Resident(&previous), draft.argmax as usize, false))?;
+    let (_, paths) = capture(|| {
+        s.mtp_draft(
+            MtpInput::Resident(&previous),
+            draft.argmax as usize,
+            false,
+            false,
+        )
+    })?;
     assert_eq!(folded(&paths, 1), 0, "chained draft");
     assert_eq!(s.mtp_rows(), Some(clean + 1));
     assert_ne!(s.mtp_raw_ring()?.1, raw);

@@ -26,7 +26,7 @@ is given. Without a profile the engine uses the kernel defaults below.
 
 | Profile | Explicit policy |
 |---|---|
-| `exact` | Disables three-dispatch MoE decode, Qwen4 FAST, cooperative MoE, dense QSA Steel, exact-weight NA GEMM and automatic model kernel presets. Uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
+| `exact` | Disables encode-ahead, three-dispatch MoE decode, Qwen4 FAST, cooperative MoE, dense QSA Steel, exact-weight NA GEMM and automatic model kernel presets. Uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
 | `fast` | Enables Qwen4 FAST, cooperative MoE, dense QSA Steel, dense bf16 GEMM and b/a GEMMs. Single-product X1 and shared u8 fusion stay model-specific. These paths can change bits and are judged using KL. |
 | `low-mem` | Smaller server connection/queue/model/cache budgets and 4 GiB memory headroom. |
 | `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
@@ -81,6 +81,7 @@ export SARAGOSSA_QWEN4_QSA_INDEXED_AR=0
 export SARAGOSSA_RUST_MOE_SHARED_U8=0
 export SARAGOSSA_QWEN4_HC_BOUNDARY=0
 export SARAGOSSA_QWEN4_MOE_DECODE=0
+export SARAGOSSA_QWEN4_ENCODE_AHEAD=0
 ```
 
 For a two-row comparison with the original Flash-Next verifier, keep
@@ -93,11 +94,11 @@ also reproduce the original shared projection grid for longer batches.
 
 **`SARAGOSSA_QWEN4_PREFILL_FAST=0` alone does not select exact control E.**
 It leaves indexed QSA decode, shared u8 fusion, HC boundaries and
-three-dispatch MoE decode eligible.
+three-dispatch MoE decode eligible. It also leaves encode-ahead on.
 The campaign did not validate this configuration as a separate arm.
 
 For the 1024-row control E, use `--profile exact` without overrides or keep
-all seven switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
+all eight switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
 `SARAGOSSA_QWEN4_PREFILL_ROWS=1024`. Controls A and E leave DeltaNet prework,
 HC decode fusion and suffix drafting off and fused shared gate/up on. The
 `exact` preset additionally disables dense Steel and NA GEMM. Use it for
@@ -130,6 +131,8 @@ replay comparisons.
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
 | Three-dispatch MoE decode | On for [eligible kernels and weights](#three-dispatch-moe-decode) | `SARAGOSSA_QWEN4_MOE_DECODE=0` restores seven launches. | Flash-Next greedy AR, depth-one MTP draft and its two-row verification | [Eligibility](../src/metal_backend/ops/moe/decode.rs), [identity tests](../src/decode_resident/flash_next/tests/moe_decode.rs) |
 | Flash-Next decode kernels | Parallel top-8 selection over 256 experts, fused routed/shared outputs without a residual, and the wide f32 router are on for eligible shapes. | Set `SARAGOSSA_QWEN4_DEC_TOPK_PAR`, `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` or `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE` to `0` to disable each kernel. | Qwen4 | [Runtime flags](../src/runtime_flags.rs) |
+| Flash-Next encode-ahead | On | `SARAGOSSA_QWEN4_ENCODE_AHEAD=0` or `--set acceleration.qwen4_encode_ahead=false` restores serial recording. | Resident AR and eligible depth-one MTP cycles | [Scheduling and fallbacks](perf/flashnext-resident.md#recording-one-command-ahead), [decode measurements](#flash-next-encode-ahead) |
+| Flash-Next decode trace | Off | `SARAGOSSA_QWEN4_DECODE_TRACE=1` | `devtools` only, independent of encode-ahead | [Host encode and wait times](perf/methodology.md#measure-steady-decode) |
 | Reduced draft vocabulary | Off. The full head remains the fallback. | `SARAGOSSA_QWEN4_DRAFT_VOCAB=32k` or `64k` | Qwen4 resident u6 proposal heads | [Eligibility and measurements](perf/flashnext-draft-vocab.md) |
 | Qwen4 row prefill | On. Chunks start at 2048 rows with FAST (default) or 1024 without it and can halve down to 16 under memory pressure. | `SARAGOSSA_QWEN4_PREFILL_ROWS=N` (`0` or `1` for token-by-token replay). See [profiles](#profiles) for reference arithmetic. | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | [DeltaNet pipelined scan](perf/flashnext-deltanet-prefill.md) | On under FAST | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0` | Qwen4 FAST prefill, f32 state, no captures, sequence scan enabled, at least two rows | Eight-lane reductions and fused updates can change bits. |
@@ -152,6 +155,27 @@ replay comparisons.
 | Yield on keyboard or mouse input | Off. Once enabled, the share varies from 10% to 50% by default, capped by the configured share. | `--auto-yield`. Add `--set serve.auto_yield_dynamic=false` to hold `serve.auto_yield_share` (default 25%) while yielding. | `serve` on macOS | [GPU sharing](design/configuration.md#gpu-sharing) |
 | Work-conserving GPU yield (`serve` auto-yield) | Off | Opt-in `--auto-yield-adaptive`, `serve.auto_yield_adaptive`, `SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE=1` | All, `serve` on macOS | `Adaptive` in `serve/auto_yield.rs`; [configuration](design/configuration.md) |
 | Thermal regulation (`--power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` and `run` | [thermal-guarded](perf/thermal-guarded.md) |
+
+### Flash-Next encode-ahead
+
+The CPU records the next command while the GPU runs the previous one.
+The `exact` preset restores serial recording and disables three-dispatch
+MoE decode. Other presets inherit both defaults. An invalid encode-ahead
+environment value falls back to the profile setting or the engine default.
+
+Both schedules used the same kernels with three-dispatch MoE decode off
+in the measurements below. On Apple M5 Max with Qwen4-35B-A3B
+oQ4e-MTP (`fc7ae997`, FAST, 2048 rows), the identity checks matched bit
+for bit. Each [12-block ABBA comparison](perf/methodology.md#measure-steady-decode)
+timed 128 tokens after the first token. Rates are medians, with paired
+speedups and exact 95% confidence intervals.
+
+| Decode | Prompt tokens | Serial tok/s | Ahead tok/s | Speedup (95% CI) |
+|---|---:|---:|---:|---:|
+| AR | 4096 | 94.8 | 98.3 | 1.0366× [1.0360, 1.0372] |
+| AR | 32768 | 92.0 | 95.4 | 1.0371× [1.0339, 1.0403] |
+| MTP depth 1 | 4096 | 114.9 | 117.9 | 1.0259× [1.0232, 1.0281] |
+| MTP depth 1 | 32768 | 117.3 | 120.2 | 1.0255× [1.0210, 1.0301] |
 
 ### DeltaNet prefill
 

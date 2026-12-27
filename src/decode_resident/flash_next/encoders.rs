@@ -72,11 +72,19 @@ pub(crate) struct Encoders<'a> {
 impl<'a> Encoders<'a> {
     /// A single encoder for the whole step.
     pub(crate) fn single(command_buffer: &'a CommandBufferRef) -> Self {
+        Self::with_guard(
+            command_buffer,
+            EncoderEndGuard::new(command_buffer.new_compute_command_encoder()),
+        )
+    }
+
+    pub(super) fn with_guard(
+        command_buffer: &'a CommandBufferRef,
+        guard: EncoderEndGuard<'a>,
+    ) -> Self {
         Self {
             command_buffer,
-            guard: Some(EncoderEndGuard::new(
-                command_buffer.new_compute_command_encoder(),
-            )),
+            guard: Some(guard),
             current: None,
             #[cfg(feature = "devtools")]
             profiler: None,

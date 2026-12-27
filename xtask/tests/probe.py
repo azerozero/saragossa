@@ -87,6 +87,17 @@ if "XTASK_PLAN" in env:
     line = dict(revision="wrong" if Path("revision").exists() else "test-revision",
                 n=len(ids), prompt_sha256="wrong" if Path("prompt").exists() else digest,
                 endpoint=decode or ("ar" if single is not None else "ar-moe"), takes=takes)
+    if test.endswith("::qwen4_decode_ar_abba"):
+        settings = json.loads(env["XTASK_ENCODE_AHEAD_ARMS"])
+        assert single is None and settings == [False, True]
+        assert env["SARAGOSSA_QWEN4_DECODE_TRACE"] == "0"
+        line["endpoint"] = test
+        for take in takes:
+            # The first token stays 7, even across a divergent resume.
+            stream = b"7,9" if Path("changed-tail").exists() else b"7,8"
+            take["dispatch"] = dict(ids_sha256=hashlib.sha256(stream).hexdigest(),
+                                    encode_ahead=settings[take["position"]["arm"] == "B"],
+                                    decode_tokens=128, decode_ns=take["ttft_ns"])
     if not Path("missing").exists():
         for _ in range(2 if Path("duplicate").exists() else 1):
             print("SARAGOSSA_ABBA_V1", json.dumps(line))

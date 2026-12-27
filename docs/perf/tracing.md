@@ -14,6 +14,9 @@ python3 -I -B tools/gpulock.py run --owner qwen-trace --prio 25 -- \
 open https://ui.perfetto.dev
 ```
 
+`SARAGOSSA_RUST_DECODE_PROFILE=1` disables encode-ahead, so this trace
+shows serial command recording for both AR and MTP.
+
 Choose **Open trace file** and select `$out/trace.json`, or drop the file on
 the timeline. The trace contains stage names and timings. Keep trace files
 outside the checkout.

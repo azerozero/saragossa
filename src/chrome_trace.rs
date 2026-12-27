@@ -285,6 +285,16 @@ pub(crate) mod flash {
             }
         }
 
+        /// Decode diagnostics need only the blocking tail. Read GPU timestamps
+        /// only when a Chrome trace also needs the completed command.
+        #[cfg(gpu_metal)]
+        pub(crate) fn blocking_wait(self, command: &CommandBufferRef) -> Result<Duration> {
+            if self.active().is_some() {
+                return self.measured(command, None).map(|(wait, _)| wait);
+            }
+            Ok(metal_backend::commit_and_wait_measured::<true>(command)?.elapsed)
+        }
+
         #[cfg(gpu_metal)]
         pub(crate) fn measured(
             self,

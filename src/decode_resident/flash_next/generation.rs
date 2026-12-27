@@ -107,6 +107,11 @@ impl FlashNextGenerator {
         })
     }
 
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn session_for_test(&mut self) -> &mut FlashNextSession {
+        &mut self.session
+    }
+
     /// Maximum number of prompt and decoded input tokens held by this session.
     #[must_use]
     pub fn capacity(&self) -> usize {
@@ -288,13 +293,11 @@ impl FlashNextGenerator {
         let mut sampler = DeterministicSampler::new(options.seed);
         let sampled = mode == GenerationMode::Sampled;
         let mut input = last;
+        let reused = self.reused_prefix_tokens();
+        let mut steps = self.session.ar_steps(sampled, false, !sampled);
         for index in 0..max_tokens {
             let started = Instant::now();
-            let step = if sampled {
-                self.session.step(input, true, false)?
-            } else {
-                self.session.greedy_step(input, false, false)?
-            };
+            let step = steps.step(input, index + 1 < max_tokens)?;
             let token = if sampled {
                 let logits = step
                     .logits
@@ -316,7 +319,7 @@ impl FlashNextGenerator {
                 decode += started.elapsed();
                 decode_tokens += 1;
             }
-            if !output.push(token, &mut |id| on_token(id, self.reused_prefix_tokens())) {
+            if !output.push(token, &mut |id| on_token(id, reused)) {
                 break;
             }
             input = token;

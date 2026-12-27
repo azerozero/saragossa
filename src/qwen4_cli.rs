@@ -9,17 +9,20 @@ use crate::{cli_error, next_value, CliResult, RuntimeKind};
 
 const USAGE: &str = "saragossa qwen4-greedy <directory> (--check | --input-ids 1,2,...|@file [--max-tokens N] [--backend cpu|metal] [--mtp-depth 0..7] [--timings]) [--profile NAME|FILE] [--set section.key=value]...
 Profiles: exact, fast, low-mem, throughput or a TOML file. --config is an alias. SARAGOSSA_CONFIG supplies the default profile.
-Flash-Next Metal defaults to FAST prefill (2048 rows) and the following eligible kernels.
-Set a switch in the left column to 0 before startup to disable that kernel.
+Flash-Next Metal defaults to FAST prefill (2048 rows) and the following optimizations where eligible.
+Set a switch in the left column to 0 before startup to disable that optimization.
   SARAGOSSA_QWEN4_QSA_ONEPASS           One-pass sparse prefill
   SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED  Pipelined DeltaNet scan
   SARAGOSSA_QWEN4_PREFILL_MOE_SEG       Compact MoE (SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT=bm32)
   SARAGOSSA_QWEN4_QSA_INDEXED_AR        Indexed sparse AR attention
+  SARAGOSSA_QWEN4_ENCODE_AHEAD          Record one AR step or depth-one MTP verifier ahead on the CPU
   SARAGOSSA_RUST_MOE_SHARED_U8          Fused u8 shared expert (default on for Flash-Next only)
   SARAGOSSA_QWEN4_HC_BOUNDARY           Two-dispatch hyper-connection boundaries
   SARAGOSSA_QWEN4_QSA_BF16_KV           Temporary bf16 KV mirror for one-pass sparse prefill
   SARAGOSSA_QWEN4_MOE_DECODE            Three-dispatch MoE for greedy AR and depth-one MTP (requires shared u8)
 Use --profile exact for reference arithmetic. Inspect settings with saragossa config print.
+Use --set acceleration.qwen4_encode_ahead=false for serial command recording.
+SARAGOSSA_QWEN4_DECODE_TRACE=1 prints decode encode/wait times (devtools only, off by default).
 SARAGOSSA_DEV_LAYER_LIMIT=N keeps the first N trunk layers for development only.
 SARAGOSSA_QWEN4_DFLASH_DIR opts into resident BF16 DFlash2 drafting with Metal verification (devtools feature, without --mtp-depth).
 SARAGOSSA_QWEN4_DFLASH_WIDTH accepts adaptive (default), 8 or 4. SARAGOSSA_QWEN4_DFLASH_CALIBRATED=0 restores the DF04 4/8 adaptive rule.
