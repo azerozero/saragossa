@@ -945,6 +945,8 @@ impl MetalExecutor {
             top_k,
         )?;
         #[cfg(all(test, feature = "devtools"))]
+        ops::shadow::routes(self, encoder, &scratch.indices, &scratch.scores, total)?;
+        #[cfg(all(test, feature = "devtools"))]
         row_trace::before_grouping(self, encoder, &scratch, total, experts)?;
         // Only the padded kernels need sentinels. Compact descriptors carry live row counts.
         #[cfg(feature = "devtools")]

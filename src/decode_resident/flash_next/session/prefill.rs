@@ -29,6 +29,7 @@ use super::super::qsa_rows::{
 };
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
+use crate::metal_backend::ops::linear::ProjectionRows;
 #[cfg(all(test, feature = "devtools"))]
 use crate::metal_backend::row_trace;
 use crate::metal_backend::{
@@ -56,6 +57,7 @@ macro_rules! row_stage {
 #[derive(Default)]
 struct RowHc<'a> {
     fast: bool,
+    projection: Option<ProjectionRows>,
     norm_ready: bool,
     boundary: Option<&'a hc_boundary::Kernels>,
     pending: Option<hc_boundary::Site<'a>>,
@@ -652,9 +654,17 @@ impl FlashNextSession {
             Some(prompt),
             Some(&mut |session, base, count, output, profile: &mut P| {
                 let tokens = &prompt[base + 1..base + count + 1];
+                #[cfg(test)]
+                let before = crate::metal_backend::ops::shadow::plan_count();
                 profile.span(Phase::Seed, |profile| {
                     session.mtp_seed_chunk(output.residuals, tokens, output.spare, profile)
                 })?;
+                #[cfg(test)]
+                assert_eq!(
+                    before,
+                    crate::metal_backend::ops::shadow::plan_count(),
+                    "plan entered MTP history"
+                );
                 #[cfg(test)]
                 if let Some(observe) = observe_seed.as_deref_mut() {
                     observe(session, output.residuals, tokens)?;
@@ -777,7 +787,10 @@ impl FlashNextSession {
         // (slot i % 2); a single-token chunk (only the last) is a replay.
         let mut context = self.ple_state.context.clone();
         if let Some((_, first)) = chunks.peek() {
+            let trace = self.trace.prefill("prefill chunk");
+            let staging = trace.start();
             self.stage_chunk(&buffers, 0, first, &mut context, None)?;
+            trace.finish("staging", staging);
         }
         while let Some((i, chunk)) = chunks.next() {
             if chunk.len() == 1 {
@@ -918,6 +931,8 @@ impl FlashNextSession {
                 self.capacity
             )));
         }
+        let trace = self.trace.prefill("prefill chunk");
+        let encoding = trace.start();
         let after_chunk = context.clone();
         let base = (self.position, self.ple_state.step);
         let kv_lens: Vec<Option<usize>> = self
@@ -974,15 +989,18 @@ impl FlashNextSession {
         encoders.end();
         #[cfg(feature = "devtools")]
         self.resolve_profile(profiler, command_buffer);
+        trace.finish("encode", encoding);
         let mut staged = Ok(());
         let committed = {
             let mut stage_next = || {
                 if let Some((next, next_slot)) = next {
+                    let staging = trace.start();
                     staged = self.stage_chunk(buffers, next_slot, next, context, None);
+                    trace.finish("staging", staging);
                 }
                 true
             };
-            profile.submit(command_buffer, Some(&mut stage_next))
+            profile.submit(trace, command_buffer, Some(&mut stage_next))
         };
         self.finish_submission(committed, base.0 + rows)?;
         self.ple_state.context = after_chunk;
@@ -1001,6 +1019,8 @@ impl FlashNextSession {
         base: usize,
     ) -> Result<()> {
         debug_assert!((1..=VERIFY_ROWS).contains(&rows));
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::verify(true, rows);
         let buffers = &verify.batched;
         #[cfg(test)]
         let width = self.hc_dims.width();
@@ -1102,6 +1122,7 @@ impl FlashNextSession {
                 &buffers.h[cur],
                 &buffers.x,
                 false,
+                None,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;
@@ -1127,11 +1148,24 @@ impl FlashNextSession {
         // a completed chunk can give way to a different row count.
         let prefill = is_row_prefill(rows, verify.is_some());
         let fast = fast_prefill_projections(rows, verify.is_some());
+        // NOTE: Neither verification nor MTP history writes may inherit the
+        // trunk's prefill policy, even when they borrow the same scratch.
+        let ops = if prefill {
+            crate::runtime_flags::qwen4_ops()
+        } else {
+            crate::runtime_flags::Qwen4Ops::default()
+        };
+        let projection = if ops.linear {
+            Some(ProjectionRows::prefill(rows, buffers.rows, fast)?)
+        } else {
+            None
+        };
         let row_scratch = self.qsa_row_scratch();
         let mut owned = Vec::new();
         let mut cur = 0_usize;
         let mut hc = RowHc {
             fast,
+            projection,
             boundary: self.kernels.hc_boundary.as_ref().filter(|_| {
                 verify.is_some() && rows > 1 && crate::runtime_flags::qwen4_hc_boundary()
             }),
@@ -1139,6 +1173,10 @@ impl FlashNextSession {
         };
         let (mut linear_index, mut full_index) = (0, 0);
         for index in 0..self.weights.layers.len() {
+            #[cfg(test)]
+            if prefill {
+                crate::metal_backend::ops::shadow::layer(index);
+            }
             if index == ple_layer {
                 let encoder = row_stage!(encoders, Ple, "lookup/project/gate (merged)");
                 if fast {
@@ -1159,6 +1197,7 @@ impl FlashNextSession {
                             &buffers.h[cur],
                             &buffers.h[1 - cur],
                             None,
+                            projection,
                         )
                     })?;
                 } else {
@@ -1268,6 +1307,8 @@ impl FlashNextSession {
                                     prefill.then_some(LinearAttnRowPrefill {
                                         pool: &mut self.prefill_scratch,
                                         capture_taps: buffers.dflash_taps.is_some(),
+                                        projection,
+                                        shared_scan: ops.scan,
                                     }),
                                     #[cfg(feature = "devtools")]
                                     stages.as_mut().map(|hook| hook as &mut _),
@@ -1300,8 +1341,23 @@ impl FlashNextSession {
                             [q_gate, k, v],
                             Some((&indexer.qk_proj, qk)),
                             fast,
+                            projection,
                         )
                     })?;
+                    #[cfg(test)]
+                    if prefill {
+                        let [q, key, value, idx, _] = &row_scratch;
+                        crate::metal_backend::ops::shadow::save(
+                            &self.executor,
+                            encoder,
+                            &[
+                                ("QSA Q+gate", q_gate, rows * (q.length() as usize / 4)),
+                                ("QSA K", k, rows * (key.length() as usize / 4)),
+                                ("QSA V", v, rows * (value.length() as usize / 4)),
+                                ("QSA index", qk, rows * (idx.length() as usize / 4)),
+                            ],
+                        )?;
+                    }
                     if let Some(verify) = verify {
                         let d = self.indexer_dims.head_dim;
                         let stride = (self.indexer_dims.heads + 1) * d;
@@ -1435,6 +1491,7 @@ impl FlashNextSession {
                             gated,
                             rows,
                             &buffers.branch,
+                            projection,
                         )
                     })?;
                     full_index += 1;
@@ -1444,6 +1501,17 @@ impl FlashNextSession {
                         "layer {index}: weights and state of different kinds"
                     )))
                 }
+            }
+            #[cfg(test)]
+            if prefill && crate::metal_backend::ops::shadow::active() {
+                crate::metal_backend::ops::shadow::save(
+                    &self.executor,
+                    encoders.at(match layer.mixer {
+                        MixerWeights::Linear(_) => Brick::DeltaNet,
+                        MixerWeights::Full(_) => Brick::Qsa,
+                    })?,
+                    &[("attention output", &buffers.branch, rows * hidden)],
+                )?;
             }
             self.combine_rows(
                 encoders,
@@ -1630,6 +1698,7 @@ impl FlashNextSession {
                 &buffers.h[cur],
                 &buffers.x,
                 hc.norm_ready,
+                hc.projection,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )
@@ -1645,6 +1714,7 @@ impl FlashNextSession {
                 &buffers.h[cur],
                 &buffers.x,
                 false,
+                hc.projection,
                 #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )

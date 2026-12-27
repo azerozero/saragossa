@@ -254,6 +254,7 @@ fn check_ple_scan(
                     &h,
                     &got,
                     Some(&captures),
+                    None,
                 )
             })
         })?;
@@ -364,6 +365,7 @@ fn hc_combine_norm_and_local_mix_match_reference_bits() -> Result<()> {
                     &old_out,
                     &old_x,
                     true,
+                    None,
                     #[cfg(feature = "devtools")]
                     None,
                 )?;
@@ -378,6 +380,7 @@ fn hc_combine_norm_and_local_mix_match_reference_bits() -> Result<()> {
                     &new_out,
                     &new_x,
                     fuse_norm,
+                    None,
                     #[cfg(feature = "devtools")]
                     None,
                 )

@@ -100,6 +100,8 @@ jobs:
             decode_resident::olala::mamba::scan_tests::olala_mamba_tiled_scan_synthetic
             decode_resident::flash_next::tests::hc_decode::hc_decode_fusion_intermediates_bitwise
             decode_resident::flash_next::tests::hc_decode::hc_boundary_intermediates_bitwise
+            decode_resident::flash_next::tests::ops::flash_next_ops_shadow_synthetic
+            decode_resident::flash_next::tests::qwen4_chrome_trace_synthetic
             decode_resident::flash_next::tests::layer_limit::qwen4_layer_limit_matches_cpu_and_exact_replay
             decode_resident::flash_next::qsa_rows::tests::qsa_indexed_verify_rows_bitwise
             decode_resident::flash_next::qsa_rows::tests::qwen4_qsa_bf16_kv_append_bitwise
@@ -186,6 +188,8 @@ jobs:
             decode_resident::flash_next::tests::hc_decode::hc_boundary_verify_rows_bitwise
             decode_resident::flash_next::tests::qsa_indexed_ar::qwen4_qsa_indexed_ar_bitwise
             decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise
+            metal_backend::tests::dn_prefill::prefill_ops_refuse_short_views_before_dispatch
+            decode_resident::flash_next::tests::ops::flash_next_prefill_witness_synthetic
             decode_resident::flash_next::tests::suffix::synthetic::qwen4_suffix_matches_ar
             decode_resident::olala::mamba::scan_tests::olala_row_rotation_staged_matches_fused_bits_synthetic
             decode_resident::olala::olala_kv_row_norm_ring_bits_synthetic
@@ -339,6 +343,17 @@ jobs:
                 --test-threads=1 --nocapture 2>&1 | tee "$log"
             grep -F 'moe_seg variant=' "$log" >> "$GITHUB_STEP_SUMMARY"
           done
+      - name: Check out the frozen Flash-Next pre-routing witness
+        if: env.SHARD == '2'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 68f9abdcdd0d0e7bbd4104f8c657421e73d1fa45
+          path: .tmp/flash-next-before
+          persist-credentials: false
+      - name: Compare Flash-Next on the same device in both math modes
+        if: env.SHARD == '2'
+        shell: bash
+        run: bash scripts/check_flash_next_ops.sh .tmp/flash-next-before "$RUNNER_TEMP/flash-next"
       - name: Check direct loading on Metal
         if: env.SHARD == '1'
         shell: bash

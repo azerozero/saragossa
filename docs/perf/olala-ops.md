@@ -1,7 +1,8 @@
 # Olala operations migration
 
-All nine switches are migration-only and default to off. Set them before
-starting the process. Each enables one change independently of the model's
+The eight Olala switches default to on; `SARAGOSSA_OPS_ARENA_COMPILE`
+defaults to off because it also changes other resident models. Set `0` or
+`1` before starting the process. Each enables one change independently of the model's
 precision, routing and fusion settings.
 
 | Variable | With `1` |

@@ -360,8 +360,21 @@ pub(crate) fn qwen4_verify_batched_enabled() -> bool {
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_VERIFY_BATCHED", true))
 }
 
+/// Resolve the exact path once at checkpoint load. This read does not
+/// initialize environment_sha256(), which separately hashes engine variables.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn chrome_trace_path() -> Option<&'static std::path::Path> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        env_var_os_exact("SARAGOSSA_TRACE_CHROME")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .as_deref()
+}
+
 /// Report one wall, wait and GPU breakdown per Qwen4 AR or FAST MTP prefill.
-#[cfg(gpu_metal)]
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_profile() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_PREFILL_PROFILE", false))
@@ -783,15 +796,25 @@ pub(crate) fn with_qwen4_qsa_onepass<R>(enabled: bool, run: impl FnOnce() -> R) 
 }
 
 /// Keep a temporary bf16 copy of K/V for one-pass sparse FAST prefill only.
+/// On by default; `SARAGOSSA_QWEN4_QSA_BF16_KV=0` restores the f32 reader.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_qsa_bf16_kv_enabled() -> bool {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_QSA_BF16_KV_TEST_OVERRIDE.with(Cell::get) {
         return enabled && qwen4_qsa_onepass_enabled();
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_QSA_BF16_KV", false))
-        && qwen4_qsa_onepass_enabled()
+    qwen4_qsa_bf16_kv_override().unwrap_or(true) && qwen4_qsa_onepass_enabled()
+}
+
+/// Explicit `SARAGOSSA_QWEN4_QSA_BF16_KV` setting; `None` is the default.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_qsa_bf16_kv_override() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(enabled) = QWEN4_QSA_BF16_KV_TEST_OVERRIDE.with(Cell::get) {
+        return Some(enabled);
+    }
+    static SETTING: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_QSA_BF16_KV", &SETTING)
 }
 
 #[cfg(all(test, gpu_metal))]
@@ -3437,7 +3460,107 @@ pub(crate) fn prefill_resident_chunk_tokens() -> usize {
     })
 }
 
-/// Independent migration switches. Resolve once per process, with isolated
+/// Flash-Next rollout is independent of Olala, including under the exact preset.
+#[cfg(gpu_metal)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Qwen4Ops {
+    pub(crate) linear: bool,
+    pub(crate) scan: bool,
+}
+
+#[cfg(all(test, gpu_metal))]
+thread_local! {
+    static QWEN4_OPS_OVERRIDE: Cell<Option<Qwen4Ops>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_ops<R>(ops: Qwen4Ops, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_OPS_OVERRIDE, ops, run)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_ops() -> Qwen4Ops {
+    #[cfg(test)]
+    if let Some(ops) = QWEN4_OPS_OVERRIDE.get() {
+        return ops;
+    }
+    static OPS: OnceLock<Qwen4Ops> = OnceLock::new();
+    *OPS.get_or_init(|| Qwen4Ops {
+        linear: env_flag("SARAGOSSA_QWEN4_OPS_LINEAR", false),
+        scan: env_flag("SARAGOSSA_QWEN4_OPS_SCAN", false),
+    })
+}
+
+#[cfg(gpu_metal)]
+#[test]
+fn qwen4_ops_are_process_local_and_independent() -> std::io::Result<()> {
+    const CHILD: &str = "OPS6_FLAGS_CHILD";
+    if let Ok(arm) = std::env::var(CHILD) {
+        let expected = Qwen4Ops {
+            linear: matches!(arm.as_str(), "linear" | "both"),
+            scan: matches!(arm.as_str(), "scan" | "both"),
+        };
+        let olala = shared_ops();
+        let enabled = std::env::var("SARAGOSSA_OPS_LINEAR").as_deref() == Ok("1");
+        assert_eq!((olala.linear, olala.scan), (enabled, enabled));
+        let other = Qwen4Ops {
+            linear: !expected.linear,
+            scan: !expected.scan,
+        };
+        assert_eq!(qwen4_ops(), expected);
+        with_qwen4_ops(other, || {
+            assert_eq!(qwen4_ops(), other);
+            assert_eq!(shared_ops(), olala);
+            with_shared_ops(SharedOps::default(), || assert_eq!(qwen4_ops(), other));
+        });
+        assert_eq!(qwen4_ops(), expected);
+        return Ok(());
+    }
+    for olala in ["0", "1"] {
+        for arm in ["unset", "zero", "linear", "scan", "both"] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "runtime_flags::qwen4_ops_are_process_local_and_independent",
+                ])
+                .env(CHILD, arm);
+            for name in ["LINEAR", "SCAN"] {
+                child.env(format!("SARAGOSSA_OPS_{name}"), olala);
+                let key = format!("SARAGOSSA_QWEN4_OPS_{name}");
+                child
+                    .env_remove(format!("RETI_QWEN4_OPS_{name}"))
+                    .env_remove(&key);
+                if arm == "zero" {
+                    child.env(key, "0");
+                } else if arm == "both" || name.eq_ignore_ascii_case(arm) {
+                    child.env(key, "1");
+                }
+            }
+            let output = child.output()?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{arm} Olala={olala}: {output:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The arena spans model families. Creating it must not resolve or freeze
+/// Olala's operation switches in a Flash-Next process.
+#[cfg(gpu_metal)]
+pub(crate) fn arena_compile_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ops) = OPS_OVERRIDE.get() {
+        return ops.arena_compile;
+    }
+    static GROUPED: OnceLock<bool> = OnceLock::new();
+    *GROUPED.get_or_init(|| env_flag("SARAGOSSA_OPS_ARENA_COMPILE", false))
+}
+
+/// Olala migration switches. Resolve once per process, with isolated
 /// thread-local overrides for comparisons of two sessions in the same test.
 #[cfg(gpu_metal)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3477,7 +3600,11 @@ pub(crate) fn shared_ops() -> SharedOps {
         return ops;
     }
     static OPS: OnceLock<SharedOps> = OnceLock::new();
-    *OPS.get_or_init(|| read_shared_ops(|name| env_flag(name, false)))
+    // NOTE: The eight Olala-only switches default to on after bitwise identity
+    // on M5; the arena switch also changes other resident models, so it stays off.
+    *OPS.get_or_init(|| {
+        read_shared_ops(|name| env_flag(name, name != "SARAGOSSA_OPS_ARENA_COMPILE"))
+    })
 }
 
 #[cfg(gpu_metal)]
@@ -3559,6 +3686,10 @@ fn shared_ops_switches_are_independent_and_scoped() {
             let enabled = read_shared_ops(|name| name == key);
             assert_eq!(enabled, expected);
             assert_eq!(with_shared_ops(enabled, shared_ops), expected);
+            assert_eq!(
+                with_shared_ops(enabled, arena_compile_enabled),
+                expected.arena_compile
+            );
             assert_eq!(shared_ops(), off);
         }
     });

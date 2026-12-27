@@ -22,6 +22,7 @@ struct FlashNextSession {
     pending: Vec<usize>,
     history: Option<Vec<(Vec<f32>, usize)>>,
     replay_mtp: bool,
+    replay_verifications: usize,
     reused_prefix_tokens: usize,
     fail_verify_row: Option<usize>,
     skip_mtp_raw_restore: bool,
@@ -111,6 +112,12 @@ impl FlashNextSession {
 
     fn ensure_verifier(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    fn verify_replay(&mut self, token: usize) -> Result<Vec<Row>> {
+        assert!(self.replay_mtp);
+        self.replay_verifications += 1;
+        self.verify(&[token])
     }
 
     fn verify(&mut self, tokens: &[usize]) -> Result<Vec<Row>> {
@@ -342,5 +349,35 @@ fn moe_decode_uses_requested_depth_even_for_a_short_last_cycle() -> Result<()> {
             "depth={depth} suffix={suffix} compact={compact}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn legacy_prompt_ends_with_one_decode_verification(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    const CHILD: &str = "SARAGOSSA_TEST_LEGACY_PROMPT";
+    if crate::runtime_flags::env_var_os_exact(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "qwen4_generation::suffix_loop::legacy_prompt_ends_with_one_decode_verification",
+            ])
+            .env(CHILD, "1")
+            .env("SARAGOSSA_QWEN4_PREFILL_FAST", "0")
+            .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "1")
+            .env("SARAGOSSA_RUST_DECODE_PROFILE", "0")
+            .env_remove("SARAGOSSA_TRACE_CHROME")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let mut session = FlashNextSession {
+        history: Some(Vec::new()),
+        ..Default::default()
+    };
+    let run = generate_speculative(&mut session, PROMPT, 1, 1, &[], &SpecOptions::default())?;
+    assert_eq!(session.replay_verifications, PROMPT.len() - 1);
+    assert_eq!(session.committed, PROMPT);
+    assert_eq!(run.tokens, [6]);
     Ok(())
 }

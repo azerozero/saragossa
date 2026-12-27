@@ -213,6 +213,7 @@ fn hc_down_flags_g0() -> Result<()> {
                             &h,
                             &x,
                             false,
+                            None,
                             #[cfg(feature = "devtools")]
                             None,
                         )

@@ -27,6 +27,91 @@ and `SARAGOSSA_QWEN4_QSA_DENSE_STEEL=0` disables it. Use `--profile exact`
 without overrides for reference arithmetic. The replay identity test
 (`qwen4_prefill_rows_match_replay`) disables FAST, dense Steel and exact NA.
 
+## Shared Metal operations in row prefill
+
+Flash-Next resolves these switches once per process. Both default to off,
+independently of the [Olala operations](olala-ops.md). The common arena still
+has its own compilation setting.
+
+| Switch | Flash-Next scope |
+|---|---|
+| `SARAGOSSA_QWEN4_OPS_LINEAR=1` | Plan HC down, injection and up, QSA and DeltaNet projections, and batched FAST PLE products. Keep each site's conversion, offsets and fallback. The final HC mixer stays on its original path. |
+| `SARAGOSSA_QWEN4_OPS_SCAN=1` | Check and bind the f32 DeltaNet sequence. The existing policy still chooses the pipelined or reference kernel. |
+
+Only trunk batches of at least two rows qualify, including the trunk part
+of MTP prefill and DFlash tap collection. Single-row decode, MTP history
+writes and speculative verification retain their own paths. Verification
+owns its state captures and rollback journal. The opt-in plans reject short
+views, aliased scan state or output, and unsupported scan geometry before
+dispatch. The resident loader requires the L2/sigmoid variant.
+
+### Reproduce the identity checks
+
+On one Metal host, run the synthetic comparison from the candidate checkout.
+Use a fresh directory for the logs. The script compares the same mini fixture
+at the frozen revision and the candidate, with FAST off and on, both Metal
+math modes, and both settings of the Olala switches.
+
+```sh
+tmp=$(mktemp -d)
+git worktree add --detach "$tmp/before" 68f9abdcdd0d0e7bbd4104f8c657421e73d1fa45
+bash scripts/check_flash_next_ops.sh "$tmp/before" "$tmp/logs"
+```
+
+For the real checks, use an Apple GPU that supports the grouped path and a
+full 40-layer oQ4e checkpoint with MTP. Start with a clean environment and
+set `SARAGOSSA_QWEN4EXP_DIR` to that directory. Run each tuple in a fresh
+process. This example compares both plans with the original path under
+shipping defaults.
+
+```sh
+export SARAGOSSA_REQUIRE_METAL=1 SARAGOSSA_REQUIRE_REAL_MODELS=1
+export SARAGOSSA_RUST_GPU_TIMESTAMPS=0
+export OPS6_PROFILE=F OPS6_MASK=111111 SARAGOSSA_RUST_METAL_FAST_MATH=0
+export OPS6_ROUTE=both SARAGOSSA_QWEN4_OPS_LINEAR=1 SARAGOSSA_QWEN4_OPS_SCAN=1
+op=decode_resident::flash_next::tests::ops
+cargo test --locked --release --lib --features metal,devtools -- \
+  --ignored --exact "${op}::flash_next_ops_shadow_real" --test-threads=1 --nocapture
+```
+
+Repeat with math `1` and with `OPS6_PROFILE=exact OPS6_MASK=000000` for both
+math modes. The mask asserts the resolved settings in order of one-pass QSA,
+DeltaNet pipeline, segmented MoE, indexed AR, shared u8 and HC boundary.
+`OPS6_ROUTE` asserts the expected selection. Use `unset` with both switches
+absent, `zero` with both set to 0, `linear` or `scan` with only that switch
+set to 1, and `both` as above. The real shadow test takes the three enabled
+arms. It checks per-layer visits and dispatches, taps, verification encoders,
+every acceptance length and continuations. For `both`, also run
+`${op}::composition::flash_next_ops_composition_real` with
+`SARAGOSSA_QWEN4_DFLASH_DIR` pointing to the resident DFlash2 checkpoint.
+This checks long routed IDs and scores, matched FAST AR and MTP partitions,
+and resident DFlash continuation with tap readback disabled.
+
+The real `${op}::flash_next_prefill_witness_real` comparison requires all 18
+lines to agree within each tuple. At eight rows the grouped MoE scheduler
+uses an atomic increment to place slots within each expert. The scatter
+restores original slot order. After readback the test validates each slot
+against its expert, checks coverage and padding, then sorts only the live
+slot numbers within each expert. All numerical words and dispatches remain
+bit-exact. For the historical real run, the campaign script attaches that
+same validation to the test trace reader in a disposable archive, checks
+the frozen witness file's blob ID and records the reader checksums. The
+synthetic CI comparison uses the unmodified checkout.
+
+To diagnose the eight-row case, keep F, mask 111111 and math 0 from the
+example, then run two independent sessions in one test.
+
+```sh
+unset SARAGOSSA_QWEN4_OPS_LINEAR SARAGOSSA_QWEN4_OPS_SCAN
+export OPS6_ROUTE=unset
+cargo test --locked --release --lib --features metal,devtools -- \
+  --ignored --exact "${op}::det8::flash_next_det8" --test-threads=1 --nocapture
+```
+
+Each pass prints the raw and validated trunk hashes and 15 tensor hashes per
+layer. A change in the raw permutation alone is allowed. A failed slot check,
+a missing dispatch or a single changed numerical bit blocks activation.
+
 ## Numerical gate: K2
 
 The exact NA default was originally judged by the frozen K2 criterion of the

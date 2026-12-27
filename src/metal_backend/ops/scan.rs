@@ -1,5 +1,8 @@
-//! In-place MIMO recurrence over a checked StatefulScan. Angle progression,
-//! cache rounding and the fused decode pipeline remain with the model.
+//! In-place recurrences over checked state. History and capture policies
+//! remain with the model.
+
+mod delta;
+pub(in crate::metal_backend) use delta::{use_sequence, DeltaScan};
 
 use crate::metal_backend::byte_helpers::{checked_u32, set_u32_bytes};
 use crate::metal_backend::{dispatch_row_groups, StatefulScan};

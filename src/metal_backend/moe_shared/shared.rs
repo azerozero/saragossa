@@ -358,6 +358,14 @@ impl MetalExecutor {
             expert_count,
             top_k,
         )?;
+        #[cfg(all(test, feature = "devtools"))]
+        crate::metal_backend::ops::shadow::routes(
+            self,
+            encoder,
+            &scratch.indices,
+            &scratch.scores,
+            rows * top_k,
+        )?;
 
         let mut routed_phase = MoeRoutedSharedPhase {
             encoder,
@@ -490,6 +498,14 @@ impl MetalExecutor {
             rows,
             expert_count,
             top_k,
+        )?;
+        #[cfg(all(test, feature = "devtools"))]
+        crate::metal_backend::ops::shadow::routes(
+            self,
+            encoder,
+            &scratch.indices,
+            &scratch.scores,
+            rows * top_k,
         )?;
         if level == 1 {
             #[cfg(feature = "devtools")]

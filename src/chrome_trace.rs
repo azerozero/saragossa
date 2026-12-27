@@ -1,0 +1,477 @@
+//! Streaming Chrome Trace events. Host and Metal clocks have independent
+//! origins. Never infer a CPU/GPU gap from the two timelines.
+
+use serde_json::json;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const HOST: &str = "host Instant";
+const GPU: &str = "Metal GPUStartTime";
+
+// A thread owns only its current writer's lanes. Exiting drops all of them.
+// Track IDs, unlike thread-local lane indices, are unique throughout a file.
+#[derive(Default)]
+struct ThreadTracks {
+    writer_id: usize,
+    gpu_origin: Option<f64>,
+    lanes: HashMap<(&'static str, &'static str), usize>,
+}
+
+thread_local! {
+    static TRACKS: RefCell<ThreadTracks> = RefCell::default();
+}
+
+struct Writer {
+    file: File,
+    host_origin: Instant,
+    id: usize,
+    next_tid: usize,
+}
+
+impl Writer {
+    fn create(path: &Path) -> io::Result<Self> {
+        static NEXT_WRITER: AtomicUsize = AtomicUsize::new(1);
+        let mut file = File::create(path)?;
+        file.write_all(br#"{"traceEvents":[]}"#)?;
+        Ok(Self {
+            file,
+            host_origin: Instant::now(),
+            id: NEXT_WRITER.fetch_add(1, Ordering::Relaxed),
+            next_tid: 1,
+        })
+    }
+
+    fn host(
+        &mut self,
+        stage: &str,
+        lane: &'static str,
+        start: Instant,
+        elapsed: Duration,
+    ) -> io::Result<()> {
+        let Some(offset) = start.checked_duration_since(self.host_origin) else {
+            return Ok(());
+        };
+        self.event(
+            stage,
+            HOST,
+            lane,
+            offset.as_secs_f64(),
+            elapsed.as_secs_f64(),
+        )
+    }
+
+    fn gpu(&mut self, stage: &'static str, start: f64, end: f64) -> io::Result<()> {
+        if !start.is_finite() || !end.is_finite() || start <= 0.0 || end <= start {
+            return Ok(());
+        }
+        self.event(stage, GPU, stage, start, end - start)
+    }
+
+    fn event(
+        &mut self,
+        stage: &str,
+        clock: &'static str,
+        lane: &'static str,
+        start: f64,
+        dur: f64,
+    ) -> io::Result<()> {
+        let dur = dur * 1e6;
+        if dur <= 0.0 || !dur.is_finite() {
+            return Ok(());
+        }
+        let thread = std::thread::current().id();
+        let pid = if clock == HOST { 1 } else { 2 };
+        let label = if clock == HOST {
+            HOST.to_owned()
+        } else {
+            format!("{GPU} {thread:?}")
+        };
+        let next = self.next_tid;
+        let Some((ts, tid)) = TRACKS.with_borrow_mut(|tracks| {
+            if tracks.writer_id != self.id {
+                *tracks = ThreadTracks {
+                    writer_id: self.id,
+                    ..Default::default()
+                };
+            }
+            // Completions are ordered only within a submitting thread.
+            let ts = if clock == GPU {
+                (start - *tracks.gpu_origin.get_or_insert(start)) * 1e6
+            } else {
+                start * 1e6
+            };
+            if ts < 0.0 || !ts.is_finite() {
+                return None;
+            }
+            let tid = *tracks.lanes.entry((clock, lane)).or_insert(next);
+            Some((ts, tid))
+        }) else {
+            return Ok(());
+        };
+        let mut bytes = Vec::new();
+        if next > 1 {
+            bytes.push(b',');
+        }
+        if tid == next {
+            self.next_tid += 1;
+            serde_json::to_writer(
+                &mut bytes,
+                &json!({
+                    "ph":"M", "pid":pid, "tid":tid, "name":"thread_name",
+                    "args":{"name":format!("{lane} [{label}] {thread:?}")}
+                }),
+            )?;
+            bytes.push(b',');
+        }
+        serde_json::to_writer(
+            &mut bytes,
+            &json!({
+                "ph":"X", "pid":pid, "tid":tid, "name":stage, "cat":lane,
+                "ts":ts, "dur":dur, "args":{"clock":label}
+            }),
+        )?;
+        // Keep a complete document after every append, even for long-lived
+        // servers without an explicit profiling shutdown. No growing RAM log.
+        bytes.extend_from_slice(b"]}");
+        self.file.seek(SeekFrom::End(-2))?;
+        self.file.write_all(&bytes)
+    }
+}
+
+pub(crate) mod flash {
+    use super::*;
+    use crate::runtime_flags;
+    #[cfg(gpu_metal)]
+    use crate::{metal_backend, Result};
+    #[cfg(gpu_metal)]
+    use metal::CommandBufferRef;
+    use std::sync::{Mutex, OnceLock};
+
+    pub(super) struct Sink {
+        writer: Mutex<Option<Writer>>,
+        failed: AtomicBool,
+    }
+
+    impl Sink {
+        pub(super) fn new(writer: Writer) -> Self {
+            Self {
+                writer: Mutex::new(Some(writer)),
+                failed: AtomicBool::new(false),
+            }
+        }
+
+        #[cold]
+        fn write(&self, emit: impl FnOnce(&mut Writer) -> io::Result<()>) {
+            let Ok(mut writer) = self.writer.lock() else {
+                if !self.failed.swap(true, Ordering::Relaxed) {
+                    stderrln!("warning: disabling Chrome trace: writer lock poisoned");
+                }
+                return;
+            };
+            if let Some(Err(error)) = writer.as_mut().map(emit) {
+                self.failed.store(true, Ordering::Relaxed);
+                *writer = None;
+                stderrln!("warning: disabling Chrome trace: {error}");
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Tracing {
+        prefill: Option<&'static Sink>,
+        decode: Option<&'static Sink>,
+    }
+
+    impl Tracing {
+        pub(crate) fn configured(path: Option<&Path>, counters: bool) -> Self {
+            static OUTPUT: OnceLock<Option<Sink>> = OnceLock::new();
+            let Some(path) = path else {
+                return Self::default();
+            };
+            let decode = counters || runtime_flags::decode_profile_enabled();
+            let prefill = decode || runtime_flags::qwen4_prefill_profile();
+            if !prefill {
+                return Self::default();
+            }
+            let sink = OUTPUT
+                .get_or_init(|| match Writer::create(path) {
+                    Ok(writer) => Some(Sink::new(writer)),
+                    Err(error) => {
+                        stderrln!("warning: cannot create Chrome trace: {error}");
+                        None
+                    }
+                })
+                .as_ref();
+            Self {
+                prefill: sink,
+                decode: sink.filter(|_| decode),
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_sink(sink: &'static Sink) -> Self {
+            Self {
+                prefill: Some(sink),
+                decode: Some(sink),
+            }
+        }
+
+        #[inline]
+        pub(crate) fn prefill(self, stage: &'static str) -> Stage {
+            Stage {
+                sink: self.prefill,
+                stage,
+            }
+        }
+
+        #[inline]
+        pub(crate) fn decode(self, stage: &'static str) -> Stage {
+            Stage {
+                sink: self.decode,
+                stage,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct Stage {
+        sink: Option<&'static Sink>,
+        stage: &'static str,
+    }
+
+    impl Stage {
+        #[inline]
+        fn active(self) -> Option<&'static Sink> {
+            self.sink.filter(|s| !s.failed.load(Ordering::Relaxed))
+        }
+
+        #[inline]
+        pub(crate) fn start(self) -> Option<Instant> {
+            self.active().map(|_| Instant::now())
+        }
+
+        #[inline]
+        pub(crate) fn finish(self, lane: &'static str, started: Option<Instant>) {
+            if let Some(start) = started {
+                self.host(lane, start, start.elapsed());
+            }
+        }
+
+        #[inline]
+        pub(crate) fn host(self, lane: &'static str, start: Instant, elapsed: Duration) {
+            if let Some(sink) = self.active() {
+                sink.write(|writer| writer.host(self.stage, lane, start, elapsed));
+            }
+        }
+
+        #[cfg(gpu_metal)]
+        #[inline]
+        pub(crate) fn submit(
+            self,
+            command: &CommandBufferRef,
+            work: Option<&mut dyn FnMut() -> bool>,
+        ) -> Result<()> {
+            if self.active().is_some() {
+                return self.measured(command, work).map(|_| ());
+            }
+            match work {
+                Some(work) => metal_backend::commit_and_wait_with(command, work).map(|_| ()),
+                None => metal_backend::commit_and_wait(command),
+            }
+        }
+
+        #[cfg(gpu_metal)]
+        pub(crate) fn measured(
+            self,
+            command: &CommandBufferRef,
+            work: Option<&mut dyn FnMut() -> bool>,
+        ) -> Result<(Duration, u64)> {
+            let wait = match work {
+                Some(work) => {
+                    metal_backend::commit_and_wait_with_measured::<true>(command, work)?.1
+                }
+                None => metal_backend::commit_and_wait_measured::<true>(command)?,
+            };
+            let (start, end) = wait
+                .gpu
+                .unwrap_or_else(|| metal_backend::command_buffer_gpu_times(command));
+            if let Some(sink) = self.active() {
+                sink.write(|writer| {
+                    if let Some(since) = wait.started {
+                        writer.host(self.stage, "wait", since, wait.elapsed)?;
+                    }
+                    writer.gpu(self.stage, start, end)
+                });
+            }
+            Ok((wait.elapsed, ((end - start).max(0.0) * 1e9) as u64))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_schema_tracks_and_clock_origins() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.json");
+        let mut writer = Writer::create(&path)?;
+        let initial: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(initial, json!({"traceEvents": []}));
+        let host = writer.host_origin + Duration::from_micros(20);
+        writer.host("AR step", "encode", host, Duration::from_nanos(1500))?;
+        writer.gpu("AR step", 9000.0, 9000.000002)?;
+        writer.gpu("AR step", 9000.000005, 9000.000008)?;
+        writer.gpu("MTP verify", 9000.000010, 9000.000012)?;
+        for (start, end) in [(0.0, 1.0), (3.0, 3.0), (4.0, 1.0), (1.0, f64::NAN)] {
+            writer.gpu("bad", start, end)?;
+        }
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let events = trace["traceEvents"].as_array().unwrap();
+        let spans: Vec<_> = events.iter().filter(|e| e["ph"] == "X").collect();
+        assert_eq!(spans.len(), 4);
+        for span in &spans {
+            assert!(span["dur"].as_f64().unwrap() > 0.0);
+            assert!(span["ts"].as_f64().unwrap() >= 0.0);
+            assert!(events.iter().any(|e| e["ph"] == "M"
+                && e["name"] == "thread_name"
+                && e["tid"] == span["tid"]
+                && e["pid"] == span["pid"]
+                && e["args"]["name"]
+                    .as_str()
+                    .unwrap()
+                    .contains(span["args"]["clock"].as_str().unwrap())));
+        }
+        assert_eq!(spans[0]["ts"], 20.0);
+        assert_eq!(spans[0]["dur"], 1.5);
+        assert_eq!(spans[1]["ts"], 0.0);
+        assert_eq!(spans[1]["tid"], spans[2]["tid"]);
+        let end = spans[1]["ts"].as_f64().unwrap() + spans[1]["dur"].as_f64().unwrap();
+        assert!(end <= spans[2]["ts"].as_f64().unwrap());
+        assert_ne!(spans[2]["tid"], spans[3]["tid"]);
+        assert!((spans[2]["ts"].as_f64().unwrap() - 5.0).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn path_alone_does_not_activate_profiling() -> io::Result<()> {
+        const CHILD: &str = "SARAGOSSA_TEST_CHROME_PATH_ONLY";
+        if std::env::var_os(CHILD).is_some() {
+            let tracing =
+                flash::Tracing::configured(crate::runtime_flags::chrome_trace_path(), false);
+            assert!(tracing.prefill("prefill chunk").start().is_none());
+            assert!(tracing.decode("AR step").start().is_none());
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("unused.json");
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "chrome_trace::tests::path_alone_does_not_activate_profiling",
+            ])
+            .env(CHILD, "1")
+            .env("SARAGOSSA_TRACE_CHROME", &path)
+            .env("SARAGOSSA_RUST_DECODE_PROFILE", "0")
+            .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "0")
+            .status()?;
+        assert!(status.success());
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_trace_has_no_clock_or_output() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        const CHILD: &str = "SARAGOSSA_TEST_CHROME_DISABLED";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "chrome_trace::tests::disabled_trace_has_no_clock_or_output",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("SARAGOSSA_TRACE_CHROME")
+                .env("SARAGOSSA_RUST_DECODE_PROFILE", "1")
+                .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "1")
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert!(output.stderr.is_empty(), "{output:?}");
+            return Ok(());
+        }
+        #[cfg(feature = "devtools")]
+        let path = {
+            use crate::qwen_loader::qwen4_exp::{fixture::resident_fixture, Qwen4ExpCheckpoint};
+            let dir = tempfile::tempdir()?;
+            resident_fixture(dir.path(), false, 3)?;
+            Qwen4ExpCheckpoint::open(dir.path())?.trace_path
+        };
+        #[cfg(not(feature = "devtools"))]
+        let path = crate::runtime_flags::chrome_trace_path();
+        assert!(path.is_none());
+        for counters in [false, true] {
+            let tracing = flash::Tracing::configured(path, counters);
+            for stage in [tracing.prefill("prefill chunk"), tracing.decode("AR step")] {
+                let start = stage.start();
+                assert!(start.is_none());
+                stage.finish("encode", start);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_append_stops_subsequent_clocks() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.json");
+        let mut writer = Writer::create(&path)?;
+        writer.file = File::open(&path)?; // Read-only, so appending fails.
+        let sink = Box::leak(Box::new(flash::Sink::new(writer)));
+        let tracing = flash::Tracing::with_sink(sink);
+        let stage = tracing.decode("AR step");
+        let start = stage.start().unwrap();
+        stage.host("encode", start, Duration::from_micros(1));
+        assert!(tracing.prefill("prefill chunk").start().is_none());
+        assert!(stage.start().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn short_lived_threads_have_distinct_tracks_and_origins() -> io::Result<()> {
+        use std::collections::HashSet;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.json");
+        let mut writer = Writer::create(&path)?;
+        for index in 0..64 {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        TRACKS.with_borrow(|t| assert!(t.lanes.is_empty()));
+                        writer.gpu("AR step", 100.0 + index as f64, 101.0 + index as f64)?;
+                        TRACKS.with_borrow(|t| assert_eq!(t.lanes.len(), 1));
+                        Ok::<_, io::Error>(())
+                    })
+                    .join()
+                    .unwrap()
+            })?;
+        }
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let events = trace["traceEvents"].as_array().unwrap();
+        let mut tracks = HashSet::new();
+        let mut clocks = HashSet::new();
+        for span in events.iter().filter(|e| e["ph"] == "X") {
+            assert_eq!(span["ts"], 0.0);
+            assert!(tracks.insert(span["tid"].as_u64().unwrap()));
+            assert!(clocks.insert(span["args"]["clock"].as_str().unwrap()));
+        }
+        assert_eq!(tracks.len(), 64);
+        Ok(())
+    }
+}
