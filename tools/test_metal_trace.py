@@ -130,8 +130,8 @@ if sys.argv[1] == "detach":
         self.assertNotIn("a = b", json.dumps(row["cmd"]))
         self.assertFalse((self.root / "template-path").exists())
 
-    def timeline(self, option="--shader-timeline"):
-        return self.invoke("record", option, "--output", "out dir", "--time-limit", "12ms",
+    def timeline(self, option="--shader-timeline", *options):
+        return self.invoke("record", option, *options, "--output", "out dir", "--time-limit", "12ms",
                            "--", str(self.root / "target"), "test")
 
     def test_shader_timeline_uses_a_private_copy_under_lock(self):
@@ -146,8 +146,10 @@ if sys.argv[1] == "detach":
             {"NS.keys": [uid(4)], "NS.objects": [uid(6)]},
             "shaderprofiler", "other", False]}
         source.write_bytes(plistlib.dumps(original, fmt=plistlib.FMT_BINARY))
-        result = self.timeline()
+        result = self.timeline("--shader-timeline", "--owner", "astra-vis", "--prio", "25")
         self.assertEqual(result.returncode, 0, result.stderr)
+        row = self.journal()[0]
+        self.assertEqual((row["owner"], row["prio"]), ("astra-vis", 25))
         self.assertEqual(plistlib.loads(source.read_bytes()), original)
         objects = plistlib.loads((self.root / "template-used").read_bytes())["$objects"]
         for i in (2, 3):

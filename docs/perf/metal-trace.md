@@ -13,8 +13,10 @@ tools/metal_trace.sh export "$out"/*.trace "$out/export"
 
 The wrapper checks the installed template list for **Metal System Trace**.
 Recording refuses a nested `GPU_LOCK_HELD` and a one-minute load average of
-2.0 or more, checked before queueing and again under `gpulock` (owner
-`metal-trace`, priority 15). The queue timeout defaults to 300 seconds.
+2.0 or more, checked before queueing and again under `gpulock`. The lock
+defaults to `--owner metal-trace --prio 15`. Pass the campaign owner and
+priority (0–99) to the wrapper itself to avoid nesting locks.
+The queue timeout defaults to 300 seconds.
 Use `--timeout` with a positive whole number of seconds. The recording
 limit defaults to 30 seconds and accepts a positive integer followed by
 `ms`, `s`, `m` or `h`. Instruments chooses the bundle name in the output directory.

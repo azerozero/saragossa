@@ -5,6 +5,7 @@ umask 077
 
 usage() {
     echo 'Usage: metal_trace.sh record --output DIR [--time-limit 30s] [--timeout 300]
+                             [--owner metal-trace] [--prio 15]
                              [--shader-timeline[=FILE.tracetemplate]] -- COMMAND [ARG ...]
        metal_trace.sh export FILE.trace DIR' >&2
     exit 2
@@ -28,11 +29,15 @@ fi
 out=
 limit=30s
 timeout=300
+owner=metal-trace
+prio=15
 template='Metal System Trace'
 while [[ $# -ge 2 && $1 != -- ]]; do
     case $1 in
         --output) out=$2; shift 2 ;;
         --timeout) timeout=$2; shift 2 ;;
+        --owner) owner=$2; shift 2 ;;
+        --prio) prio=$2; shift 2 ;;
         --time-limit) limit=$2; shift 2 ;;
         --shader-timeline) template=--shader-timeline; shift ;;
         --shader-timeline=*.tracetemplate) template=${1#*=}; shift ;;
@@ -40,6 +45,7 @@ while [[ $# -ge 2 && $1 != -- ]]; do
     esac
 done
 [[ -n $out && $# -ge 2 && $1 == -- && $timeout =~ ^[1-9][0-9]{0,8}$ && $limit =~ ^[1-9][0-9]*(ms|s|m|h)$ ]] || usage
+[[ -n $owner && $prio =~ ^[0-9]{1,2}$ ]] || usage
 shift
 
 # Repeat after queueing, immediately before starting the recorder.
@@ -60,6 +66,6 @@ elif ! xcrun xctrace list templates | grep -Fx 'Metal System Trace' >/dev/null; 
 fi
 mkdir -p -- "$out"
 # The wrapper calls gpulock.main with a cleanup hook in the lock holder.
-exec python3 -I -B "$tools/metal_trace_record.py" run --owner metal-trace --prio 15 --timeout "$timeout" -- \
+exec python3 -I -B "$tools/metal_trace_record.py" run --owner "$owner" --prio "$prio" --timeout "$timeout" -- \
     python3 -I -B -c "$load_check" python3 -I -B "$tools/metal_trace_record.py" --record \
     "$template" "$limit" "$out" "$@"
