@@ -767,6 +767,55 @@ fn admission_pauses_the_timeout_and_measurement_restarts_it() {
 }
 
 #[test]
+fn decode_baseline_runs_the_matching_binary_for_every_slot() -> std::io::Result<()> {
+    let temp = fixture();
+    let dir = temp.path();
+    let revision = "a".repeat(40);
+    script(
+        dir,
+        "baseline",
+        &include_str!("probe.py").replace("test-revision", &revision),
+    );
+    let result = command(dir)
+        .env("SARAGOSSA_TRACE_CHROME", "unused.json")
+        .env("SARAGOSSA_TRACE_GPU_SECTIONS", "1")
+        .env("SARAGOSSA_RUST_DECODE_PROFILE_SITES", "1")
+        .args([
+            "abba",
+            "--baseline",
+            &format!("{revision}=./baseline"),
+            "--bin",
+            "./probe",
+            "--test",
+            "tests::decode_abba::qwen4_decode_ar_abba",
+            "--out",
+            "run",
+            "--len",
+            "4",
+            "--ids",
+            "p4.ids",
+            "--blocks",
+            "3",
+            "--env",
+            "SARAGOSSA_QWEN4_ENCODE_AHEAD=1",
+        ])
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let results = report(dir, "results");
+    assert_eq!(results["artifact"]["baseline"]["revision"], revision);
+    assert_eq!(results["artifact"]["revision"], "test-revision");
+    assert_eq!(results["summary"]["4"]["a"]["samples"], 6);
+    assert_eq!(results["summary"]["4"]["b"]["samples"], 6);
+    assert_eq!(read(dir, "tickets").lines().count(), 3);
+    assert_eq!(read(dir, "slots").lines().count(), 12);
+    Ok(())
+}
+
+#[test]
 fn decode_resume_rechecks_the_whole_generated_stream() -> std::io::Result<()> {
     let temp = fixture();
     let dir = temp.path();

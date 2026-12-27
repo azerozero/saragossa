@@ -22,7 +22,16 @@ fn root() -> &'static Path {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Baseline {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Artifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Baseline>,
     pub path: PathBuf,
     pub sha256: String,
     pub revision: String,
@@ -183,8 +192,24 @@ pub fn prepare(o: &Options) -> Result<Artifact> {
         Some(hex(hash.finalize()))
     };
     let device = output(Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]))?;
+    let sha256 = sha(&path)?;
+    let baseline = if let Some((rev, file)) = &o.baseline {
+        let digest = sha(file)?;
+        ensure!(
+            digest != sha256 && rev != &revision,
+            "expected two different revisions and binaries"
+        );
+        Some(Baseline {
+            path: file.clone(),
+            sha256: digest,
+            revision: rev.clone(),
+        })
+    } else {
+        None
+    };
     Ok(Artifact {
-        sha256: sha(&path)?,
+        baseline,
+        sha256,
         path,
         revision,
         model_sha256,
@@ -447,6 +472,24 @@ pub fn validate_decode(
     Ok(())
 }
 
+impl Artifact {
+    fn binaries_match(&self) -> Result<bool> {
+        if let Some(a) = &self.baseline {
+            if sha(&a.path)? != a.sha256 {
+                return Ok(false);
+            }
+        }
+        Ok(sha(&self.path)? == self.sha256)
+    }
+
+    fn executable(&self, arm: usize) -> (&Path, &str) {
+        if let (0, Some(a)) = (arm, &self.baseline) {
+            return (&a.path, &a.revision);
+        }
+        (&self.path, &self.revision)
+    }
+}
+
 fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
     let mut flags = job.flags.clone();
     if job.mode != 0 {
@@ -473,8 +516,9 @@ fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
             .single
             .map_or(1, |i| usize::from(current.order().as_bytes()[i] == b'B'));
         flags.extend(job.arms[arm].clone());
-        let text = libtest(&artifact.path, job, &flags, Some(current))?;
-        for t in parse(&text, job, current, &artifact.revision, &flags)? {
+        let (binary, revision) = artifact.executable(arm);
+        let text = libtest(binary, job, &flags, Some(current))?;
+        for t in parse(&text, job, current, revision, &flags)? {
             ensure!(
                 *first.get_or_insert(t.first) == t.first,
                 "first token identity mismatch"
@@ -494,7 +538,7 @@ pub fn worker() -> Result<()> {
     let job: Job = serde_json::from_reader(io::stdin().lock())?;
     let artifact = job.artifact.as_ref().context("missing prepared artifact")?;
     ensure!(
-        sha(&artifact.path)? == artifact.sha256 && model_files(&job.flags)? == artifact.model_files,
+        artifact.binaries_match()? && model_files(&job.flags)? == artifact.model_files,
         "binary or checkpoint changed between blocks"
     );
     if let Some(path) = job.flags.get(IDS) {
@@ -504,7 +548,7 @@ pub fn worker() -> Result<()> {
     let takes = run_tests(&job, artifact)?;
     gate("end")?;
     ensure!(
-        model_files(&job.flags)? == artifact.model_files && sha(&artifact.path)? == artifact.sha256,
+        model_files(&job.flags)? == artifact.model_files && artifact.binaries_match()?,
         "checkpoint or executable changed during block"
     );
     let file = File::create_new(env::var_os("XTASK_RECORD").context("missing block path")?)?;
@@ -643,6 +687,37 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_pins_both_binaries_and_selects_the_matching_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::write(&a, "A")?;
+        fs::write(&b, "B")?;
+        let artifact = Artifact {
+            baseline: Some(Baseline {
+                path: a.clone(),
+                revision: "main".into(),
+                sha256: sha(&a)?,
+            }),
+            path: b.clone(),
+            revision: "candidate".into(),
+            sha256: sha(&b)?,
+            model_sha256: None,
+            model_files: vec![],
+            device: String::new(),
+        };
+        assert_eq!(artifact.executable(0), (a.as_path(), "main"));
+        assert_eq!(artifact.executable(1), (b.as_path(), "candidate"));
+        assert!(artifact.binaries_match()?);
+        fs::write(&a, "changed")?;
+        assert!(!artifact.binaries_match()?);
+        fs::write(&a, "A")?;
+        fs::write(&b, "changed")?;
+        assert!(!artifact.binaries_match()?);
+        Ok(())
+    }
 
     #[test]
     fn decode_arms_inherit_the_engine_default_unless_overridden() -> Result<()> {

@@ -51,7 +51,14 @@ if "XTASK_PLAN" in env:
         if single is not None:
             if single != i:
                 continue
-            assert env["SARAGOSSA_QWEN4_PREFILL_MOE_SEG"] == str(int(arm == "B"))
+            if test.endswith("::qwen4_decode_ar_abba"):
+                assert Path(sys.argv[0]).name == ("baseline" if arm == "A" else "probe")
+                assert "XTASK_ENCODE_AHEAD_ARMS" not in env
+                assert "SARAGOSSA_TRACE_CHROME" not in env
+                assert "SARAGOSSA_TRACE_GPU_SECTIONS" not in env
+                assert env["SARAGOSSA_RUST_DECODE_PROFILE_SITES"] == "0"
+            else:
+                assert env["SARAGOSSA_QWEN4_PREFILL_MOE_SEG"] == str(int(arm == "B"))
             slots.append((i, arm, True))
         slots.append((i, arm, False))
     decode = {"moe_decode_ar_abba": "decode-ar-moe",
@@ -88,8 +95,12 @@ if "XTASK_PLAN" in env:
                 n=len(ids), prompt_sha256="wrong" if Path("prompt").exists() else digest,
                 endpoint=decode or ("ar" if single is not None else "ar-moe"), takes=takes)
     if test.endswith("::qwen4_decode_ar_abba"):
-        settings = json.loads(env["XTASK_ENCODE_AHEAD_ARMS"])
-        assert single is None and settings == [False, True]
+        if single is None:
+            settings = json.loads(env["XTASK_ENCODE_AHEAD_ARMS"])
+            assert settings == [False, True]
+        else:
+            assert env["SARAGOSSA_QWEN4_ENCODE_AHEAD"] == "1"
+            settings = [True, True]
         assert env["SARAGOSSA_QWEN4_DECODE_TRACE"] == "0"
         line["endpoint"] = test
         for take in takes:
