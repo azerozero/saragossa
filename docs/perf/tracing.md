@@ -22,7 +22,10 @@ the timeline. The trace contains stage names and timings. Keep trace files
 outside the checkout.
 
 - The path alone writes one `accelerations` instant at the first session
-  start and enables no profiler. The prefill flag covers prefill,
+  start and enables no profiler. The first session installs a thread-local
+  observation scope per step for lazy build failures. Only successful NAX
+  choices check that scope for first use, then that check stops.
+  The prefill flag covers prefill,
   including replay and MTP seeds. The decode flag covers prefill and decode.
   With `devtools`, `SARAGOSSA_FLASH_NEXT_PROFILE=1` or `2` also enables both.
   That profiler still uses its own encoder counters for its existing report.
@@ -49,7 +52,9 @@ outside the checkout.
 
 ## Attribute a Flash-Next decode step to sections and kernels
 
-Set `BIN` to the absolute path of a `saragossa` binary built from this checkout.
+Set `BIN` to the absolute path of a `saragossa` binary built from this checkout
+with `metal,devtools` for the `qwen4-greedy` command. The engine also supports
+sections with just `metal`.
 Set `MODEL` to the checkpoint directory and `IDS4096` to the path of a file
 containing exactly 4096 comma-separated token IDs.
 Start with 8–16 generated tokens. For sections alone, run the target under
@@ -91,16 +96,26 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   DeltaNet, HC, routed MoE including the router and combine, the shared expert,
   PLE, final norm/mixer and lm_head/argmax. Fused work stays with its dispatch,
   so the last HC combine can include the final norm. Shared and routed work
-  can alternate. Batched verification reports one merged MoE on the generic
-  path or in builds without `devtools`.
-  The **GPU section totals** instant sums milliseconds and launches by kind.
-  The first valid sample is anchored to the buffer start. Gaps are preserved.
-  Invalid pairs and intervals outside the buffer are omitted. Each buffer
-  holds at most 4096 samples (2048 pairs). A truncated step runs its remaining
-  work unsampled.
+  can alternate. Both builds split the rows path at the same boundaries.
+  A folded `moe=fused3` includes the shared expert in its three launches.
+  The generic rows fallback can also contain a merged MoE.
+- Each recorded buffer owns its counter pairs and resolve storage until
+  completion. An AR successor and a prepared MTP verifier can record while
+  the preceding buffer runs. Cancelled recordings emit no steps.
+  `encode` records `serial` or `ahead` for the submitted buffer.
+- **GPU section totals** sums milliseconds and launches by kind. Both
+  sampling modes use paired Metal CPU/GPU timestamps before and after the
+  work to convert counter ticks to nanoseconds. The first reserved start
+  anchors the sections to the buffer start. The offset is approximate.
+  If that sample is invalid, later samples cannot replace it. The summary
+  includes `expected`, `emitted`, `invalid`, `clipped` and `dropped` counts.
+  The limit is 4096 samples (2048 pairs) per buffer. The tail still runs
+  when the buffer fills.
 - **Metal kernels (xctrace)** shows recorded compute intervals. The converter
   queries `xctrace export --toc` then selects only the GPU intervals table
-  with `--xpath`. Missing tables produce a list of schemas. Use the process
+  with `--xpath`. For multiple runs, pass `--run NUMBER` from the TOC
+  (one-based position if unnumbered). The table must be unique in that run.
+  Missing tables produce a list of schemas. Use the process
   name shown by Instruments, or omit `--process` to include all processes.
   Some recordings expose only command labels. Those rows can span multiple
   kernels. The printed ranking sums interval time and counts over the whole
@@ -110,8 +125,10 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   with the first selected compute interval if needed. This single offset
   cannot correct drift, missing lead-in work or unrelated GPU activity.
 
-The switch requires a nonempty `SARAGOSSA_TRACE_CHROME` and enables decode
-profiling itself. Leave `SARAGOSSA_FLASH_NEXT_PROFILE` unset because that
+The switch requires a nonempty `SARAGOSSA_TRACE_CHROME`. It enables command
+spans and launch counts while preserving the normal encode-ahead policy.
+Leave `SARAGOSSA_RUST_DECODE_PROFILE` unset to keep that policy.
+Leave `SARAGOSSA_FLASH_NEXT_PROFILE` unset because that
 profiler takes precedence for encoder boundaries. With no timestamp counter,
 the ordinary trace remains available. Dispatch sampling keeps the single
 compute encoder and inserts sampling barriers. Stage sampling opens one
@@ -126,41 +143,47 @@ with profiling off.
 ## Compare a decode lever
 
 Use one session and one request per file. The `accelerations` event records
-each switch’s value and source (`env`, `profile`, `default` or `declined build`),
-the device, native NAX support, compiled NAX matmul availability and actual
-use. The first request adds MTP depth. Lazy build failures update the same
-event. Section arguments such as `encode`, `moe`, `matmul` and `topk` show
-which paths ran. The comparator prints the switch diff first. Repeat
-`--lever KEY` for each expected change, including source changes. Use
-`--allow-extra-diff` to allow other switch changes. Both traces must match
-on sampling mode, ordered decode buffer kinds and count after `--skip`,
-and any model and prompt metadata. New traces identify the local checkpoint
-by a hash of its path and config, and the prompt by a hash of its token IDs.
-If both snapshots are missing, the tool can only check the remaining metadata.
-It rejects empty, clipped or truncated steps. Positive A−B means time saved
-per step. Each share uses the sum of GPU section savings as the denominator.
-Host spans and Metal intervals are reported separately. Kernel attribution
-uses the approximate interval start. Stage-boundary splitting is for
-attribution only. Measure end-to-end gain with `cargo xtask abba` and tracing
-disabled.
+the device, NAX availability and use, and each switch’s value and source.
+The first resolved request supplies generation mode, MTP depth, suffix mode
+and prompt digest. A failed lazy build can amend the event. An oversized
+amendment warns and leaves the previous snapshot intact. `model_sha256`
+identifies the serialized checkpoint configuration. Identical configurations
+can have different weights, so use the same checkpoint for both runs.
 
-For the MoE experiment, use a binary with both tracing and the three-dispatch
-MoE implementation. A build with only the legacy driver reports
-`SARAGOSSA_QWEN4_MOE_DECODE` and `SARAGOSSA_QWEN4_ENCODE_AHEAD` as
-`declined build` and retains the requested values. A request alone cannot
-establish a gain. Check that the path actually changes on eligible layers.
+The comparator prints the switch diff and the observed per-section path
+changes. A section can report several choices joined by `+`. Repeat
+`--lever KEY` for each expected switch change, including source changes.
+`--allow-extra-diff` permits additional switch changes. Device, sampling mode,
+workload metadata and ordered decode stages must agree. Each measured buffer,
+including warm-up, must have one complete summary matching its slices and
+launch counts. Missing, invalid, clipped or truncated measurements fail
+comparison. Kernel deltas require full matched coverage of the retained
+launches on both sides. A partial export still permits a section comparison.
+
+Positive A−B is time saved per step. Shares use the sum of section savings.
+The comparator includes the shared expert on both sides when one driver
+folds it into MoE. A switch may have no
+observed effect when the driver declines a shape. Confirm a change from
+`legacy` to `fused3` on eligible layers. Measure end-to-end performance
+separately with tracing off.
 
 ```sh
 out=$(mktemp -d)
-for moe in 0 1; do
-  python3 -I -B tools/gpulock.py run --owner qwen-trace --prio 25 -- \
-    env SARAGOSSA_TRACE_CHROME="$out/moe-$moe.json" SARAGOSSA_TRACE_GPU_SECTIONS=1 \
-        SARAGOSSA_QWEN4_MOE_DECODE="$moe" \
-    "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
-      --input-ids "@$IDS4096" --max-tokens 16 --mtp-depth 0
+for moe in 0 default; do
+  (
+    unset SARAGOSSA_QWEN4_MOE_DECODE RETI_QWEN4_MOE_DECODE
+    unset SARAGOSSA_QWEN4_ENCODE_AHEAD RETI_QWEN4_ENCODE_AHEAD
+    unset SARAGOSSA_RUST_DECODE_PROFILE RETI_RUST_DECODE_PROFILE
+    unset SARAGOSSA_FLASH_NEXT_PROFILE RETI_FLASH_NEXT_PROFILE
+    if [ "$moe" = 0 ]; then export SARAGOSSA_QWEN4_MOE_DECODE=0; fi
+    python3 -I -B tools/gpulock.py run --owner qwen-trace --prio 25 -- \
+      env SARAGOSSA_TRACE_CHROME="$out/moe-$moe.json" SARAGOSSA_TRACE_GPU_SECTIONS=1 \
+      "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
+        --input-ids "@$IDS4096" --max-tokens 16 --mtp-depth 0
+  ) || exit 1
 done
-python3 -I -B tools/perfetto_compare.py "$out/moe-0.json" "$out/moe-1.json" \
-  --label-a off --label-b on --skip 2 --lever SARAGOSSA_QWEN4_MOE_DECODE \
+python3 -I -B tools/perfetto_compare.py "$out/moe-0.json" "$out/moe-default.json" \
+  --label-a off --label-b default --skip 2 --lever SARAGOSSA_QWEN4_MOE_DECODE \
   --out "$out/compared.json"
 ```
 
@@ -174,19 +197,19 @@ the two corresponding merged traces from the previous recipe. Run
 
 The first Flash-Next checkpoint load resolves the exact environment name
 once per process. An absent or empty path gives each session two empty
-optional timing sinks and no snapshot. Each trace stage checks an `Option`
-during staging, encoding, submission or acceptance. A timed scope also tests
+optional sinks. There is one branch on an `Option` per trace stage check
+(staging, encoding, submission or acceptance). A timed scope also tests
 its optional start at completion. With no sink these checks skip all trace
-clocks, failure flags, locking, allocations, GPU timestamp reads, writes and
-diagnostics. Dispatch annotations check thread-local recording state.
-Ordinary AR timers and any independently selected profilers still run.
-There is one inference path in the binary.
+clocks, failure flags, thread-local state, locking, allocations, GPU timestamp
+reads, writes and diagnostics. Ordinary AR timers and any independently
+selected profilers still run. There is one inference path in the binary.
 
-The CPU test `disabled_trace_has_no_clock_or_output` opens a synthetic
-checkpoint with the path removed and all three switches requested. It exercises
-the session's actual sink selection with counters off and on, checks that
-no stage starts a timer and captures stderr. This checks the disabled
-contract up to the Metal boundary. It does not measure throughput.
+The dispatch instrumentation checks a relaxed atomic flag before accessing
+thread-local state. Session initialization arms the flag only for an active
+section sink. The CPU test `disabled_trace_has_no_clock_or_output` removes
+the path while requesting the profiling switches. It exercises sink selection,
+a submission callback and dispatch choices, and checks stderr. It stops at
+the Metal boundary.
 
 GPU overhead is **unmeasured**. To measure it, build the parent of the
 tracing series (A) and the candidate (B) in release mode with matching

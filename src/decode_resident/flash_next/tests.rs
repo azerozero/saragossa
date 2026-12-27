@@ -7171,123 +7171,26 @@ fn print_decode_verify_profile(
     Ok(complete)
 }
 
-#[cfg(feature = "devtools")]
+mod gpu_sections;
+
 #[test]
 #[ignore = "Metal section counters on synthetic Flash-Next weights"]
 fn qwen4_gpu_sections_identity_synthetic() -> DiagResult {
-    use crate::qwen_loader::qwen4_exp::{fixture::resident_fixture, Qwen4ExpCheckpoint};
-    use metal::MTLCounterSamplingPoint::{AtDispatchBoundary, AtStageBoundary};
-    use sha2::{Digest, Sha256};
+    gpu_sections::identity(
+        module_path!(),
+        "qwen4_gpu_sections_identity_synthetic",
+        false,
+    )
+}
 
-    const CHILD: &str = "SARAGOSSA_TEST_GPU_SECTIONS";
-    if let Some(root) = std::env::var_os(CHILD) {
-        let root = std::path::Path::new(&root);
-        let mut session = FlashNextSession::open(Qwen4ExpCheckpoint::open(root)?, 32, None)?;
-        // Cross the mini checkpoint's sparse QSA threshold.
-        session.prefill_with_rows(&(1..=20).collect::<Vec<_>>(), 4)?;
-        let mut token = 21;
-        let mut witness = Vec::new();
-        for _ in 0..4 {
-            let step = session.step(token, false, true)?;
-            token = step.argmax as usize;
-            let mut hash = Sha256::new();
-            for layer in step.layers.ok_or("missing hidden states")? {
-                hash.update(bytemuck::cast_slice::<f32, u8>(&layer));
-            }
-            witness.push((token, hash.finalize().to_vec()));
-        }
-        std::fs::write(root.join("witness.json"), serde_json::to_vec(&witness)?)?;
-        return Ok(());
-    }
-
-    let dir = tempfile::tempdir()?;
-    resident_fixture(dir.path(), false, 3)?;
-    let run = |mode: &str| -> std::io::Result<Vec<u8>> {
-        let mut command = flag_child(module_path!(), "qwen4_gpu_sections_identity_synthetic");
-        command
-            .arg("--ignored")
-            .env(CHILD, dir.path())
-            .env("SARAGOSSA_RUST_DECODE_PROFILE", "1")
-            .env(
-                "SARAGOSSA_TRACE_CHROME",
-                dir.path().join(format!("{mode}.json")),
-            );
-        check_child(&mut command, "SARAGOSSA_TRACE_GPU_SECTIONS", mode);
-        std::fs::read(dir.path().join("witness.json"))
-    };
-    assert_eq!(
-        run("0")?,
-        run("1")?,
-        "token IDs or hidden-state hashes changed"
-    );
-    let read = |name| -> std::result::Result<serde_json::Value, Box<dyn std::error::Error>> {
-        Ok(serde_json::from_slice(&std::fs::read(
-            dir.path().join(name),
-        )?)?)
-    };
-    let off = read("0.json")?;
-    assert!(!off["traceEvents"]
-        .as_array()
-        .ok_or("missing events")?
-        .iter()
-        .any(|e| e["cat"] == "GPU section" || e["name"] == "GPU section totals"));
-    // Virtualized CI devices can expose no counter sets. They still run
-    // the identity comparison and must retain the ordinary GPU spans.
-    let on = read("1.json")?;
-    let events = on["traceEvents"].as_array().ok_or("missing events")?;
-    let snapshots: Vec<_> = events
-        .iter()
-        .filter(|e| e["name"] == "accelerations")
-        .collect();
-    assert_eq!(snapshots.len(), 1);
-    assert!(snapshots[0]["args"]["device"].is_string());
-    assert!(snapshots[0]["args"]["nax_available"].is_boolean());
-    for event in events.iter().filter(|e| e["cat"] == "GPU section") {
-        assert_eq!(event["args"]["encode"], "serial");
-        if event["name"] == "MoE" || event["name"] == "shared expert" {
-            assert!(event["args"]["moe"].is_string());
-        }
-    }
-    assert_eq!(
-        events
-            .iter()
-            .filter(|e| e["pid"] == 2 && e["name"] == "AR step")
-            .count(),
-        4
-    );
-    let device = metal::Device::system_default().ok_or("missing Metal device")?;
-    if crate::metal_backend::device_counter_sets(&device)
-        .iter()
-        .any(|set| set.name().to_ascii_lowercase().contains("timestamp"))
-        && (device.supports_counter_sampling(AtDispatchBoundary)
-            || device.supports_counter_sampling(AtStageBoundary))
-    {
-        let summaries: Vec<_> = events
-            .iter()
-            .filter(|e| e["name"] == "GPU section totals")
-            .collect();
-        assert_eq!(summaries.len(), 4);
-        for summary in summaries {
-            for name in [
-                "HC",
-                "PLE",
-                "DeltaNet",
-                "QSA",
-                "MoE",
-                "shared expert",
-                "final norm/mixer",
-                "lm_head/argmax",
-            ] {
-                let row = &summary["args"]["totals"][name];
-                assert!(
-                    row["launches"].as_u64().is_some_and(|n| n > 0),
-                    "{name}: {summary}"
-                );
-                assert!(row["ms"].as_f64().is_some_and(|ms| ms > 0.0));
-            }
-        }
-    }
-    Ok(())
+#[test]
+#[ignore = "Metal draft and verification counters on synthetic Flash-Next weights"]
+fn qwen4_gpu_sections_mtp_identity_synthetic() -> DiagResult {
+    gpu_sections::identity(
+        module_path!(),
+        "qwen4_gpu_sections_mtp_identity_synthetic",
+        true,
+    )
 }
 
 #[cfg(feature = "devtools")]

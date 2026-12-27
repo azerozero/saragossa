@@ -85,6 +85,7 @@ jobs:
           # A missing Metal device fails the job through the mandatory tests.
           # Keep the #[ignore] attributes until three stable CI passes.
           tests_1=(
+            decode_resident::flash_next::tests::qwen4_gpu_sections_mtp_identity_synthetic
             decoder::tests::mtp_bf16_busy_claim_memory_guard_cleans_setup
             decoder::tests::mtp_bf16_history_generation_adoption_and_f32_fallback
             decoder::tests::mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once
@@ -308,6 +309,14 @@ jobs:
           bf16=()
           for test in "${tests[@]}"; do
             case "$test" in
+              *::qwen4_gpu_sections_*identity_synthetic)
+                (export SARAGOSSA_TEST_SECTION_FIXTURE="$(mktemp -d "$RUNNER_TEMP/sections.XXXXXX")"
+                 export SARAGOSSA_TEST_ALLOW_NO_COUNTERS=1
+                 for features in metal,devtools metal; do
+                   cargo test --lib --no-default-features --features "$features" -- \
+                     --ignored --exact "$test" --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/sections.log"
+                   grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/sections.log"
+                 done) ;;
               decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
               *::moe_decode_default_bitwise|*::qwen4_decode_defaults_fallback_synthetic)
                 (unset SARAGOSSA_QWEN4_MOE_DECODE RETI_QWEN4_MOE_DECODE
