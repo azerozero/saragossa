@@ -324,21 +324,17 @@ fn moe_decode_trunk_and_rollback_bitwise() -> DiagResult {
     let ids = diag_ids()?;
     let last = *ids.last().ok_or("empty prompt")?;
     assert!(ids.len() >= 7);
-    assert!(runtime_flags::env_var_os("SARAGOSSA_QWEN4_MOE_DECODE").is_none());
-    assert!(
-        !runtime_flags::qwen4_moe_decode(),
-        "start with the decode flag absent"
-    );
-    // NOTE: Drop the cold executor before loading the candidate weights.
-    let (short, seeded, first) = {
+    // NOTE: Pin A through construction and dispatch. Drop its executor
+    // before loading the candidate weights with B explicitly enabled.
+    let (short, seeded, first) = with_qwen4_moe_decode(false, || {
         let mut cold = open(ids.len(), true)?;
         cold.verify_batched = Some(true);
         let short = prefixes(&mut cold, &ids, false)?;
         let seeded = seed(&mut cold, &ids)?;
         let (first, paths) = capture(|| cold.greedy_step(last, true, true))?;
         assert_eq!(folded(&paths, 1), 0);
-        (short, seeded, first)
-    };
+        Ok::<_, Box<dyn std::error::Error>>((short, seeded, first))
+    })?;
     let mut s = with_qwen4_moe_decode(true, || open(ids.len(), true))?;
     s.verify_batched = Some(true);
     with_qwen4_moe_decode(true, || -> Result<()> {

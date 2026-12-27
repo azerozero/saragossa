@@ -204,15 +204,20 @@ fn qwen4_dec_flag(
     *cached.get_or_init(|| env_flag(name, default))
 }
 
-/// Opt in to the three-launch affine MoE on Flash-Next decode and d1 verify.
+/// Three-launch affine MoE for eligible Flash-Next decode and d1 verification.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_moe_decode() -> bool {
+    qwen4_moe_decode_override().unwrap_or(true)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_decode_override() -> Option<bool> {
     #[cfg(test)]
     if let Some(enabled) = QWEN4_MOE_DECODE_OVERRIDE.with(Cell::get) {
-        return enabled;
+        return Some(enabled);
     }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_QWEN4_MOE_DECODE", false))
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    cached_flag("SARAGOSSA_QWEN4_MOE_DECODE", &ENABLED)
 }
 
 #[cfg(all(test, gpu_metal))]

@@ -5,13 +5,14 @@ use crate::decode_resident::flash_next::tests::{check_child, flag_child};
 fn qwen4_default_kernels_and_controls() {
     use crate::runtime_flags::{self as flags, metal_flags};
     const CHILD: &str = "SARAGOSSA_TEST_QWEN4_DEFAULTS_CHILD";
-    const SWITCHES: [&str; 6] = [
+    const SWITCHES: [&str; 7] = [
         "SARAGOSSA_QWEN4_QSA_ONEPASS",
         "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
         "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
         "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
         "SARAGOSSA_RUST_MOE_SHARED_U8",
         "SARAGOSSA_QWEN4_HC_BOUNDARY",
+        "SARAGOSSA_QWEN4_MOE_DECODE",
     ];
     if let Ok(mode) = std::env::var(CHILD) {
         let preset = (mode == "exact").then_some("exact");
@@ -46,6 +47,7 @@ fn qwen4_default_kernels_and_controls() {
             flags::qwen4_qsa_indexed_ar(),
             metal_flags::moe_shared_u8_enabled(true),
             flags::qwen4_hc_boundary(),
+            flags::qwen4_moe_decode(),
         ];
         let all_off = matches!(mode.as_str(), "A" | "E" | "exact");
         assert_eq!(actual, SWITCHES.map(|name| !all_off && mode != name));
@@ -54,11 +56,12 @@ fn qwen4_default_kernels_and_controls() {
             flags::qwen4_qsa_onepass_override(),
             flags::qwen4_dn_pipelined_override(),
             flags::qwen4_hc_boundary_override(),
+            flags::qwen4_moe_decode_override(),
         ];
         match mode.as_str() {
-            "default" => assert_eq!(overrides, [None; 3]),
-            "F" => assert_eq!(overrides, [Some(true); 3]),
-            "A" | "E" | "exact" => assert_eq!(overrides, [Some(false); 3]),
+            "default" => assert_eq!(overrides, [None; 4]),
+            "F" => assert_eq!(overrides, [Some(true); 4]),
+            "A" | "E" | "exact" => assert_eq!(overrides, [Some(false); 4]),
             _ => {}
         }
         return;

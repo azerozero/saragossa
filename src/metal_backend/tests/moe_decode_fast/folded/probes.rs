@@ -7,14 +7,7 @@ use crate::runtime_flags::{metal_flags::with_moe_shared_u8, with_moe_verify_limi
 #[test]
 #[ignore = "synthetic Metal cold construction, declines and invalid views"]
 fn moe_decode_guards() -> Result<()> {
-    for name in ["SARAGOSSA_QWEN4_MOE_DECODE", "RETI_QWEN4_MOE_DECODE"] {
-        assert!(
-            std::env::var_os(name).is_none(),
-            "unset {name} for the cold gate"
-        );
-    }
-    assert!(!crate::runtime_flags::qwen4_moe_decode());
-    let cold = MetalExecutor::new_for_flash_next()?;
+    let cold = with_qwen4_moe_decode(false, MetalExecutor::new_for_flash_next)?;
     assert!(cold.moe_decode.is_none());
     let w = moe_segments::with_shared_u8(&cold, moe_segments::weights(&cold)?)?;
     let input = cold.buffer_from_slice(&inputs(2 * H, 0), "MoE input")?;
@@ -28,7 +21,8 @@ fn moe_decode_guards() -> Result<()> {
         residual: None,
     };
     for residual in [None, Some(input.as_ref())] {
-        let paths = encode(&cold, Decode { residual, ..op }, None)?;
+        let paths =
+            with_qwen4_moe_decode(false, || encode(&cold, Decode { residual, ..op }, None))?;
         assert!(paths
             .iter()
             .any(|p| p.starts_with("affine_gather_qmv_fast_u4_")));

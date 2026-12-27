@@ -153,6 +153,10 @@ impl Scratch {
 }
 
 fn decline(rows: usize, reason: &str) -> bool {
+    // Implicit builds already warn once. Ineligible shapes are routine.
+    if runtime_flags::qwen4_moe_decode_override() != Some(true) {
+        return false;
+    }
     static SINGLE: std::sync::Once = std::sync::Once::new();
     static PAIR: std::sync::Once = std::sync::Once::new();
     let warned = if rows == 1 { &SINGLE } else { &PAIR };

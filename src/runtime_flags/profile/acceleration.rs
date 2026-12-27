@@ -19,6 +19,7 @@ qwen4_qsa_onepass = false
 qwen4_prefill_dn_pipelined = false
 qwen4_prefill_moe_seg = false
 qwen4_qsa_indexed_ar = false
+qwen4_moe_decode = false
 moe_shared_u8 = false
 qwen4_hc_boundary = false
 na_exact = \"off\"
@@ -76,7 +77,7 @@ pub struct AccelerationSection {
     pub qwen4_prefill_moe_seg_variant: Option<String>,
     /// Read selected K/V rows in place on sparse AR steps.
     pub qwen4_qsa_indexed_ar: Option<bool>,
-    /// Opt in to folded MoE for eligible Flash-Next greedy and depth-one steps.
+    /// Fold MoE for eligible Flash-Next greedy and depth-one steps.
     pub qwen4_moe_decode: Option<bool>,
     /// Fuse eligible u8 shared experts across all executors when explicitly set.
     pub moe_shared_u8: Option<bool>,
@@ -222,7 +223,7 @@ impl AccelerationSection {
             (
                 "acceleration.qwen4_moe_decode",
                 "SARAGOSSA_QWEN4_MOE_DECODE",
-                "false",
+                "true",
                 self.qwen4_moe_decode,
             ),
             (

@@ -390,21 +390,20 @@ fn load_reports_missing_file() {
 }
 
 #[test]
-fn moe_decode_needs_an_explicit_opt_in() {
+fn moe_decode_keeps_the_implicit_default_outside_exact() {
     let name = "SARAGOSSA_QWEN4_MOE_DECODE";
-    for preset in [
-        None,
-        Some("fast"),
-        Some("exact"),
-        Some("low-mem"),
-        Some("throughput"),
-    ] {
+    for preset in [None, Some("fast"), Some("low-mem"), Some("throughput")] {
         let resolved = Resolved::resolve(preset, &[]).expect("invariant: built-in profile");
         assert!(!resolved.profile.env_entries().contains_key(name));
+        assert!(resolved
+            .report_with(&|_| None)
+            .contains("acceleration.qwen4_moe_decode = true  # default"));
     }
-    let enabled = Resolved::resolve(None, &["acceleration.qwen4_moe_decode=true".into()])
-        .expect("invariant: supported MoE override");
-    assert_eq!(enabled.profile.env_entries()[name], "true");
+    for value in ["true", "false"] {
+        let resolved = Resolved::resolve(None, &[format!("acceleration.qwen4_moe_decode={value}")])
+            .expect("invariant: supported MoE override");
+        assert_eq!(resolved.profile.env_entries()[name], value);
+    }
 }
 
 #[test]
@@ -419,6 +418,7 @@ fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
         "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED",
         "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
         "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
+        "SARAGOSSA_QWEN4_MOE_DECODE",
         "SARAGOSSA_RUST_MOE_SHARED_U8",
         "SARAGOSSA_QWEN4_HC_BOUNDARY",
         "SARAGOSSA_RUST_DENSE_BF16_GEMM_X1",
