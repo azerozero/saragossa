@@ -721,6 +721,11 @@ impl FlashNextSession {
         let counters = super::profile::profile_requested();
         #[cfg(not(feature = "devtools"))]
         let counters = false;
+        if counters && crate::runtime_flags::trace_gpu_dispatch() {
+            return Err(InferError::Config(
+                "dispatch timing requires SARAGOSSA_FLASH_NEXT_PROFILE to be off".into(),
+            ));
+        }
         let moe_decode_available = crate::metal_backend::ops::moe::decode::available(
             &executor,
             c.hidden,
@@ -743,6 +748,7 @@ impl FlashNextSession {
         let sections = if trace.decode("AR step").sections_enabled() {
             match KernelTiming::new(executor.device(), c.layer_kinds.len()) {
                 Ok(timer) => Some(Box::new(timer)),
+                Err(error) if crate::runtime_flags::trace_gpu_dispatch() => return Err(error),
                 Err(error) => {
                     stderrln!("warning: GPU sections unavailable: {error}");
                     None
@@ -1352,16 +1358,18 @@ impl FlashNextSession {
         let command_buffer = queue.new_command_buffer();
         #[cfg(feature = "devtools")]
         let mut profiler = O::observe(|| self.profiler.take());
+        let dispatch = crate::metal_backend::Passes::new(command_buffer);
         #[cfg(feature = "devtools")]
         let mut encoders = match profiler.as_mut() {
             Some(profiler) => {
                 profiler.begin_step();
                 Encoders::<O>::profiled(command_buffer, profiler)
             }
-            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections),
+            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections, &dispatch),
         };
         #[cfg(not(feature = "devtools"))]
-        let mut encoders = Encoders::<O>::for_step(command_buffer, trace, &mut self.sections);
+        let mut encoders =
+            Encoders::<O>::for_step(command_buffer, trace, &mut self.sections, &dispatch);
         let encoded = if batched {
             self.encode_exact_verify(&mut encoders, buffers, rows, base.0)
         } else {
@@ -1375,7 +1383,7 @@ impl FlashNextSession {
             }
             encoded
         };
-        encoders.end_step(&mut self.sections);
+        let encoded = encoded.and(encoders.end_step(&mut self.sections));
         if let Err(error) = encoded {
             #[cfg(feature = "devtools")]
             if O::ENABLED {
@@ -2621,16 +2629,18 @@ impl FlashNextSession {
         let command_buffer = queue.new_command_buffer();
         #[cfg(feature = "devtools")]
         let mut profiler = O::observe(|| self.profiler.take());
+        let dispatch = crate::metal_backend::Passes::new(command_buffer);
         #[cfg(feature = "devtools")]
         let mut encoders = match profiler.as_mut() {
             Some(profiler) => {
                 profiler.begin_step();
                 Encoders::<O>::profiled(command_buffer, profiler)
             }
-            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections),
+            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections, &dispatch),
         };
         #[cfg(not(feature = "devtools"))]
-        let mut encoders = Encoders::<O>::for_step(command_buffer, trace, &mut self.sections);
+        let mut encoders =
+            Encoders::<O>::for_step(command_buffer, trace, &mut self.sections, &dispatch);
         let io = TokenIo {
             ple_bytes: self.ple_state.bytes.clone(),
             index: self.index.clone(),
@@ -2649,7 +2659,7 @@ impl FlashNextSession {
                 qwen4_resident_decode,
             )
         })();
-        encoders.end_step(&mut self.sections);
+        let encoded = encoded.and(encoders.end_step(&mut self.sections));
         if let Err(error) = encoded {
             #[cfg(feature = "devtools")]
             if O::ENABLED {
@@ -2996,16 +3006,18 @@ impl FlashNextSession {
         let command_buffer = queue.new_command_buffer();
         #[cfg(all(test, feature = "devtools"))]
         let mut profile = self.draft_profile.take();
+        let dispatch = crate::metal_backend::Passes::new(command_buffer);
         #[cfg(all(test, feature = "devtools"))]
         let mut encoders = match profile.as_mut() {
             Some(p) => {
                 p.begin_step();
                 Encoders::<O>::profiled(command_buffer, p)
             }
-            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections),
+            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections, &dispatch),
         };
         #[cfg(not(all(test, feature = "devtools")))]
-        let mut encoders = Encoders::<O>::for_step(command_buffer, trace, &mut self.sections);
+        let mut encoders =
+            Encoders::<O>::for_step(command_buffer, trace, &mut self.sections, &dispatch);
         encoders.layer(c.layer_kinds.len());
         let encoded = match h {
             MtpInput::Host(h) => write_step_buffer::<O, _>(&buffers.h[0], h),
@@ -3033,7 +3045,7 @@ impl FlashNextSession {
                 },
             )
         });
-        encoders.end_step(&mut self.sections);
+        let encoded = encoded.and(encoders.end_step(&mut self.sections));
         if let Err(error) = encoded {
             #[cfg(all(test, feature = "devtools"))]
             if let Some(mut p) = profile {
@@ -3195,7 +3207,7 @@ impl FlashNextSession {
                 hc: 1,
                 ..self.hc_dims
             },
-        );
+        )?;
         encode_rms_norm_1p(
             &self.kernels,
             encoder,
@@ -3203,7 +3215,7 @@ impl FlashNextSession {
             &weights.norm_hidden,
             &buffers.h_normed,
             self.hc_dims,
-        );
+        )?;
         crate::metal_backend::post_dispatch_barrier(&encoder);
         self.executor.encode_matmul_weight_buffers(
             encoder,
@@ -3233,7 +3245,7 @@ impl FlashNextSession {
             &buffers.fh,
             &buffers.fe,
             &buffers.h[1],
-        );
+        )?;
         if matches!(work, MtpWork::SeedState) {
             #[cfg(test)]
             {
@@ -3751,7 +3763,7 @@ impl LayerEncoder<'_> {
                     let complete = (position + 1) / self.indexer_dims.compress;
                     if complete > self.indexer_dims.keep {
                         let keep = self.indexer_dims.keep;
-                        encoder.set_compute_pipeline_state(&self.kernels.copy_u32);
+                        encoder.bind_pipeline(&self.kernels.copy_u32)?;
                         encoder.set_buffer(0, Some(&self.indexer_scratch.selected), 0);
                         encoder.set_buffer(1, Some(capture.selection), 0);
                         super::set_value(&encoder, 2, &[keep as u32, (capture.slot * keep) as u32]);
@@ -3786,7 +3798,7 @@ impl LayerEncoder<'_> {
             self.branch,
             &h[1 - *cur],
             Some(&layer.mlp_hc),
-        );
+        )?;
         *cur = 1 - *cur;
         let encoder = step_stage!(encoders, Hc, decode.mix_stage());
         {
@@ -3866,7 +3878,7 @@ impl LayerEncoder<'_> {
             let indices = crate::metal_backend::take_last_topk_indices().ok_or_else(|| {
                 InferError::Metal(format!("layer {index}: GPU routing not captured"))
             })?;
-            encoder.set_compute_pipeline_state(&self.kernels.copy_u32);
+            encoder.bind_pipeline(&self.kernels.copy_u32)?;
             encoder.set_buffer(0, Some(&indices), 0);
             encoder.set_buffer(1, Some(capture.routing), 0);
             super::set_value(
@@ -3889,7 +3901,7 @@ impl LayerEncoder<'_> {
             self.branch,
             &h[1 - *cur],
             next_hc,
-        );
+        )?;
         *cur = 1 - *cur;
         Ok(())
     }

@@ -4,6 +4,7 @@
 use super::super::{zeros, MtpInput, MtpOutput, MtpWork, StateDigest, VerifyRow};
 use super::{Brick, FlashNextSession, LayerState, DEFAULT_FAST_PREFILL_ROWS, DEFAULT_PREFILL_ROWS};
 use crate::decode_resident::flash_next::speculative::{generate_speculative, SpecOptions};
+use crate::metal_backend::observer::StageEncoder;
 use crate::metal_backend::{
     read_f32_buffer, read_f32_buffer_at, read_u32_buffer, write_f32_buffer, write_u32_buffer,
     write_u8_buffer,
@@ -136,7 +137,7 @@ fn qwen4_mtp_seed_gather_and_broadcast_bitwise() -> Result<()> {
             &streams,
             &embeddings,
             &output,
-        );
+        )?;
         encoder.end_encoding();
         commit_and_wait(cb)?;
         let got = read_u32_buffer(&output, values.len())?;
@@ -578,13 +579,13 @@ fn check_seed_projections(session: &mut FlashNextSession, rows: usize) -> Result
     write_u32_buffer(&indices, &ids)?;
     let embeddings = zeros(&session.executor, rows * dims.hidden);
     session.submit_mtp_history(0, &mut (), |s, encoders| {
-        let encoder = encoders.at(Brick::Hc)?;
+        let encoder = encoders.at(Brick::Hc)?.raw();
         s.gather_seed_embeddings(encoder, &indices, &embeddings, rows)?;
         s.encode_seed_fc(encoder, &buffers, residuals, &embeddings, input, rows)
     })?;
     let fh = read_u32_buffer(&buffers.hc.up, rows * width)?;
     session.submit_mtp_history(0, &mut (), |s, encoders| {
-        s.encode_seed_mixer(encoders.at(Brick::Hc)?, &buffers, input, rows)
+        s.encode_seed_mixer(encoders.at(Brick::Hc)?.raw(), &buffers, input, rows)
     })?;
     let history = session.mtp_state_digest()?;
     session.reset()?;
@@ -666,7 +667,7 @@ fn seed_chunk_failures() -> Result<()> {
         // Fail after the batched KV append advanced the host length but
         // before encoding the final full row. No commands may be submitted.
         let error = session.submit_mtp_history(1, &mut (), |s, encoders| {
-            s.encode_seed_mixer(encoders.at(Brick::Hc)?, &buffers, &residuals, 1)?;
+            s.encode_seed_mixer(encoders.at(Brick::Hc)?.raw(), &buffers, &residuals, 1)?;
             assert_eq!(s.mtp_rows(), Some(2));
             Err(InferError::Metal("injected final-row failure".into()))
         });

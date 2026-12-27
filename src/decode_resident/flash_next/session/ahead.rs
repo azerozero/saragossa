@@ -190,7 +190,6 @@ impl FlashNextSession {
         let layers = self.weights.layers.len();
         // NOTE: Eligibility checks the full prefix once. Each committed
         // AR step then advances every trunk KV by exactly one row.
-        self.position = pos;
         let queue = self.queue.clone();
         // A cancelled or stale command returns its lease without publishing
         // samples. A submitted recording returns it after readback.
@@ -200,24 +199,28 @@ impl FlashNextSession {
                 .as_ref()
                 .filter(|_| stage.sections_enabled())
                 .map(|pool| {
-                    pool.acquire(|| {
-                        KernelTiming::new_spare(self.executor.device(), layers)
-                            .map(Box::new)
-                            .map_err(|error| {
-                                stderrln!("warning: GPU sections unavailable: {error}")
-                            })
-                            .ok()
-                    })
+                    pool.acquire(
+                        || match KernelTiming::new_spare(self.executor.device(), layers) {
+                            Ok(timer) => Ok(Some(Box::new(timer))),
+                            Err(error) if crate::runtime_flags::trace_gpu_dispatch() => Err(error),
+                            Err(error) => {
+                                stderrln!("warning: GPU sections unavailable: {error}");
+                                Ok(None)
+                            }
+                        },
+                    )
                 })
+                .transpose()?
                 .unwrap_or_default()
         } else {
             Default::default()
         };
+        self.position = pos;
         let result = Recording::new::<O>(&queue, stage, sections, |command, guard, slot| {
-            let mut encoders = Encoders::recorded(command, guard, slot, mode);
+            let dispatch = crate::metal_backend::Passes::new(command);
+            let mut encoders = Encoders::recorded(command, guard, slot, &dispatch, mode);
             let result = encode(self, &mut encoders);
-            encoders.end_step(slot);
-            result
+            result.and(encoders.end_step(slot))
         });
         self.position = position;
         self.ple_state.step = step;

@@ -124,14 +124,14 @@ impl<'a> HcDecode<'a> {
         f: &BufferRef,
         out: &BufferRef,
         next: Option<&'a HcWeights>,
-    ) {
+    ) -> crate::Result<()> {
         debug_assert!(self.pending_norm.is_none() && self.pending_down.is_none());
         if let Some(site) = self.boundary.zip(next).and_then(|(kernels, weights)| {
             hc_boundary::Site::new(kernels, executor, dims, weights, 1)
         }) {
-            site.down(encoder, scratch, h, Some((f, out)));
+            site.down(encoder, scratch, h, Some((f, out)))?;
             self.pending_down = Some(site);
-            return;
+            return Ok(());
         }
         let next_norm = next.map(|weights| &*weights.norm);
         if let Some((fusion, norm)) = self
@@ -152,7 +152,7 @@ impl<'a> HcDecode<'a> {
                 out,
                 Some(norm),
                 None,
-            );
+            )?;
             self.pending_norm = Some(norm);
             #[cfg(test)]
             HC_DECODE_DISPATCHES.with(|counts| {
@@ -161,8 +161,9 @@ impl<'a> HcDecode<'a> {
             });
         } else {
             encoder.choice(crate::chrome_trace::paths::Choice::Combine);
-            encode_hc_combine(kernels, encoder, scratch, dims, h, f, out);
+            encode_hc_combine(kernels, encoder, scratch, dims, h, f, out)?;
         }
+        Ok(())
     }
 }
 
@@ -190,9 +191,9 @@ pub(super) fn encode_mtp_add_streams(
     fh: &BufferRef,
     fe: &BufferRef,
     out: &BufferRef,
-) {
+) -> crate::Result<()> {
     let width = dims.width();
-    encoder.set_compute_pipeline_state(&kernels.mtp_add_streams);
+    encoder.bind_pipeline(&kernels.mtp_add_streams)?;
     encoder.set_buffer(0, Some(fh), 0);
     encoder.set_buffer(1, Some(fe), 0);
     encoder.set_buffer(2, Some(out), 0);
@@ -203,6 +204,7 @@ pub(super) fn encode_mtp_add_streams(
         MTLSize::new(256, 1, 1),
     );
     post_dispatch_barrier(&encoder);
+    Ok(())
 }
 
 /// Mixes the streams `h` (`[hc·hidden]`) into the branch input `x`
@@ -229,16 +231,18 @@ pub(super) fn encode_hc_mix<'encoder>(
             debug_assert!(std::ptr::eq(site.weights, weights));
             Some(site)
         } else if decode.pending_norm.is_none() {
-            hc_boundary::Site::new(kernels, executor, dims, weights, 1).inspect(|site| {
-                site.down(encoder, scratch, h, None);
-            })
+            let site = hc_boundary::Site::new(kernels, executor, dims, weights, 1);
+            if let Some(site) = &site {
+                site.down(encoder, scratch, h, None)?;
+            }
+            site
         } else {
             None
         };
         if let Some(site) = site {
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "silu/up/mix/inject")?;
-            site.mix(encoder, scratch, x);
+            site.mix(encoder, scratch, x)?;
             return Ok(());
         }
     }
@@ -307,7 +311,7 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "norm")?;
         for (scratch, h) in scratches.iter().zip(h) {
-            encode_rms_norm_1p(kernels, encoder, h, &weights.norm, &scratch.normed, dims);
+            encode_rms_norm_1p(kernels, encoder, h, &weights.norm, &scratch.normed, dims)?;
         }
         post_dispatch_barrier(&encoder);
     }
@@ -342,7 +346,7 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
                 if let Some((fusion, weight)) = fused {
                     encoder.choice(crate::chrome_trace::paths::Choice::Inject);
                     encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
-                    encoder.set_compute_pipeline_state(&fusion.down_inject);
+                    encoder.bind_pipeline(&fusion.down_inject)?;
                     encoder.set_buffer(7, Some(weight), 0);
                     encoder.set_buffer(8, Some(&scratch.inject), 0);
                     set_value(&encoder, 9, &(INJECT_CHUNKS as u32));
@@ -351,7 +355,7 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
                 } else {
                     encoder.choice(crate::chrome_trace::paths::Choice::SplitK);
                     encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
-                    encoder.set_compute_pipeline_state(&kernels.qmv_u8_splitk);
+                    encoder.bind_pipeline(&kernels.qmv_u8_splitk)?;
                 }
                 encoder.set_buffer(0, Some(&scratch.normed), 0);
                 encoder.set_buffer(1, Some(packed), *packed_offset);
@@ -405,7 +409,7 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
         if let Some(inject) = separate_inject {
             // Injection: 4 rows too short for a GEMV; slices in parallel,
             // partial sums reduced in `encode_hc_combine`.
-            encoder.set_compute_pipeline_state(&kernels.hc_inject_partial);
+            encoder.bind_pipeline(&kernels.hc_inject_partial)?;
             encoder.set_buffer(0, Some(&scratch.normed), 0);
             encoder.set_buffer(1, Some(inject), 0);
             encoder.set_buffer(2, Some(&scratch.inject), 0);
@@ -418,7 +422,7 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
         }
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "silu/scale")?;
-        encoder.set_compute_pipeline_state(&kernels.hc_silu_scale);
+        encoder.bind_pipeline(&kernels.hc_silu_scale)?;
         let partial = if down_chunks == 1 {
             &scratch.low
         } else {
@@ -472,7 +476,7 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
     let row_bytes = (dims.hidden * std::mem::size_of::<f32>()) as u64;
     let width_bytes = (width * std::mem::size_of::<f32>()) as u64;
     for (r, scratch) in scratches.iter().enumerate() {
-        encoder.set_compute_pipeline_state(&kernels.hc_mix);
+        encoder.bind_pipeline(&kernels.hc_mix)?;
         encoder.set_buffer(0, Some(&scratch.normed), 0);
         match &up_rows {
             Some(rows) => encoder.set_buffer(1, Some(rows.up), r as u64 * width_bytes),
@@ -496,7 +500,7 @@ pub(crate) fn encode_hc_combine(
     h: &BufferRef,
     f: &BufferRef,
     out: &BufferRef,
-) {
+) -> crate::Result<()> {
     encode_hc_combine_rows(
         kernels,
         encoder,
@@ -504,7 +508,8 @@ pub(crate) fn encode_hc_combine(
         dims,
         &[(h, out)],
         f,
-    );
+    )?;
+    Ok(())
 }
 
 /// [`encode_hc_combine`] on several rows: row `r` combines `rows[r].0` with
@@ -516,10 +521,10 @@ pub(crate) fn encode_hc_combine_rows(
     dims: HcDims,
     rows: &[(&BufferRef, &BufferRef)],
     f: &BufferRef,
-) {
+) -> crate::Result<()> {
     let row_bytes = (dims.hidden * std::mem::size_of::<f32>()) as u64;
     for (r, (scratch, (h, out))) in scratches.iter().zip(rows).enumerate() {
-        encoder.set_compute_pipeline_state(&kernels.hc_combine);
+        encoder.bind_pipeline(&kernels.hc_combine)?;
         encoder.set_buffer(0, Some(*h), 0);
         encoder.set_buffer(1, Some(&scratch.inject), 0);
         encoder.set_buffer(2, Some(f), r as u64 * row_bytes);
@@ -532,6 +537,7 @@ pub(crate) fn encode_hc_combine_rows(
         dispatch_1d(encoder, dims.width());
     }
     post_dispatch_barrier(&encoder);
+    Ok(())
 }
 
 /// Hyper-connection scratch of contiguous rows (`[rows, ...]`), for
@@ -601,7 +607,7 @@ pub(crate) fn encode_hc_norm_rows(
     } else {
         &kernels.rms_norm_1p_groups_rows
     };
-    encoder.set_compute_pipeline_state(pipeline);
+    encoder.bind_pipeline(pipeline)?;
     encoder.set_buffer(0, Some(h), 0);
     encoder.set_buffer(1, Some(norm), 0);
     encoder.set_buffer(2, Some(&scratch.normed), 0);
@@ -863,7 +869,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
                         grid(DOWN_CHUNKS, out_dim.div_ceil(8), rows.div_ceil(8)),
                     )
                 };
-                encoder.set_compute_pipeline_state(pipeline);
+                encoder.bind_pipeline(pipeline)?;
                 encoder.set_buffer(0, Some(&scratch.normed), 0);
                 encoder.set_buffer(1, Some(packed), *packed_offset);
                 encoder.set_buffer(2, Some(scales), *scales_offset);
@@ -923,7 +929,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
             false
         };
         if projected {
-            encoder.set_compute_pipeline_state(&kernels.hc_inject_gemm_partials);
+            encoder.bind_pipeline(&kernels.hc_inject_gemm_partials)?;
             encoder.set_buffer(0, Some(&scratch.low), 0);
             encoder.set_buffer(1, Some(&scratch.inject), 0);
             set_value(
@@ -933,7 +939,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
             );
             dispatch_1d(encoder, rows * dims.hc * INJECT_CHUNKS);
         } else {
-            encoder.set_compute_pipeline_state(&kernels.hc_inject_partial_rows);
+            encoder.bind_pipeline(&kernels.hc_inject_partial_rows)?;
             encoder.set_buffer(0, Some(&scratch.normed), 0);
             encoder.set_buffer(1, Some(inject), 0);
             encoder.set_buffer(2, Some(&scratch.inject), 0);
@@ -964,7 +970,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     post_dispatch_barrier(&encoder);
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "silu/scale")?;
-    encoder.set_compute_pipeline_state(&kernels.hc_silu_scale_rows);
+    encoder.bind_pipeline(&kernels.hc_silu_scale_rows)?;
     encoder.set_buffer(0, Some(&scratch.down_partial), 0);
     encoder.set_buffer(1, Some(&scratch.low), 0);
     set_value(&encoder, 2, &(dims.lowrank as u32));
@@ -1040,7 +1046,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     post_dispatch_barrier(&encoder);
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "mix")?;
-    encoder.set_compute_pipeline_state(mix);
+    encoder.bind_pipeline(mix)?;
     encoder.set_buffer(0, Some(&scratch.normed), 0);
     encoder.set_buffer(1, Some(&scratch.up), 0);
     encoder.set_buffer(2, Some(x), 0);
@@ -1069,8 +1075,8 @@ pub(crate) fn encode_hc_combine_rows_contig(
     h: &BufferRef,
     f: &BufferRef,
     out: &BufferRef,
-) {
-    encoder.set_compute_pipeline_state(&kernels.hc_combine_rows);
+) -> crate::Result<()> {
+    encoder.bind_pipeline(&kernels.hc_combine_rows)?;
     encoder.set_buffer(0, Some(h), 0);
     encoder.set_buffer(1, Some(&scratch.inject), 0);
     encoder.set_buffer(2, Some(f), 0);
@@ -1086,6 +1092,7 @@ pub(crate) fn encode_hc_combine_rows_contig(
         MTLSize::new(256, 1, 1),
     );
     post_dispatch_barrier(&encoder);
+    Ok(())
 }
 
 /// Register storage in the fused kernel holds four columns per thread.
@@ -1124,7 +1131,7 @@ pub(crate) fn encode_hc_combine_norm_rows(
         out,
         next_norm,
         mirror.map(|buffer| &**buffer),
-    );
+    )?;
     Ok(())
 }
 
@@ -1145,9 +1152,9 @@ fn encode_combine_norm(
     out: &BufferRef,
     next_norm: Option<&BufferRef>,
     mirror: Option<&BufferRef>,
-) {
+) -> crate::Result<()> {
     debug_assert!(hc_combine_norm_supported(dims));
-    encoder.set_compute_pipeline_state(pipeline);
+    encoder.bind_pipeline(pipeline)?;
     encoder.set_buffer(0, Some(h), 0);
     encoder.set_buffer(1, Some(inject), 0);
     encoder.set_buffer(2, Some(f), 0);
@@ -1173,4 +1180,5 @@ fn encode_combine_norm(
         MTLSize::new(1024, 1, 1),
     );
     post_dispatch_barrier(&encoder);
+    Ok(())
 }

@@ -50,7 +50,8 @@ fn exercise_folded() -> DiagResult {
     let command = queue.new_command_buffer();
     let started = trace.start();
     let _scope = metal_backend::install_dispatch_barrier_scope();
-    let mut encoders: Encoders<'_> = Encoders::for_step(command, trace, &mut timer);
+    let dispatch = crate::metal_backend::Passes::new(command);
+    let mut encoders: Encoders<'_> = Encoders::for_step(command, trace, &mut timer, &dispatch);
     encoders.layer(0);
     let mut owned = Vec::new();
     let paths = metal_backend::capture_dispatch_paths(|| {
@@ -73,7 +74,7 @@ fn exercise_folded() -> DiagResult {
             stages.as_mut().map(|hook| hook as &mut _),
         )
     })?;
-    encoders.end_step(&mut timer);
+    encoders.end_step(&mut timer)?;
     trace.finish("encode", started);
     // Assert the selected driver independently of the timestamps in both arms.
     assert_eq!(paths.len(), 3, "{paths:?}");
@@ -151,7 +152,7 @@ fn exercise(path: &Path, mtp: bool) -> DiagResult {
     Ok(())
 }
 
-pub(super) fn identity(module: &str, test: &str, mtp: bool) -> DiagResult {
+pub(super) fn identity(module: &str, test: &str, mtp: bool, mode: &str) -> DiagResult {
     if let Some(root) = std::env::var_os(CHILD) {
         return if std::env::var_os(FOLDED).is_some() {
             exercise_folded()
@@ -201,7 +202,7 @@ pub(super) fn identity(module: &str, test: &str, mtp: bool) -> DiagResult {
             // flag_child removes engine variables and check_child captures
             // successful output. Pass through only the requested diagnostics.
             const DEBUG: &str = "SARAGOSSA_TRACE_GPU_SECTIONS_DEBUG";
-            if mode == "1" && std::env::var(DEBUG).as_deref() == Ok("1") {
+            if mode != "0" && std::env::var(DEBUG).as_deref() == Ok("1") {
                 command
                     .env(DEBUG, "1")
                     .arg("--nocapture")
@@ -230,7 +231,7 @@ pub(super) fn identity(module: &str, test: &str, mtp: bool) -> DiagResult {
         };
         assert_eq!(
             run("0")?,
-            run("1")?,
+            run(mode)?,
             "token, logit, residual or folded output bits changed"
         );
         let off: Value = serde_json::from_slice(&std::fs::read(dir.path().join("0.json"))?)?;
@@ -239,20 +240,23 @@ pub(super) fn identity(module: &str, test: &str, mtp: bool) -> DiagResult {
             .ok_or("missing events")?
             .iter()
             .any(|e| e["cat"] == "GPU section"
+                || e["cat"] == "GPU dispatch"
                 || e["name"] == "GPU section totals"
                 || e["name"] == "GPU section plan"
                 || e["name"] == "GPU section error"));
-        let on: Value = serde_json::from_slice(&std::fs::read(dir.path().join("1.json"))?)?;
+        let on: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(format!("{mode}.json")))?)?;
         check_trace(
             on["traceEvents"].as_array().ok_or("missing events")?,
             case,
             timed,
+            mode == "dispatch",
         )?;
     }
     Ok(())
 }
 
-fn check_trace(events: &[Value], case: Case, timed: bool) -> DiagResult {
+fn check_trace(events: &[Value], case: Case, timed: bool, split: bool) -> DiagResult {
     let snapshots: Vec<_> = events
         .iter()
         .filter(|e| e["name"] == "accelerations")
@@ -300,9 +304,13 @@ fn check_trace(events: &[Value], case: Case, timed: bool) -> DiagResult {
     }
 
     let mut slices = Vec::new();
+    let mut kernels = Vec::new();
     let mut index = 0;
     for event in events {
-        if event["cat"] == "GPU section" {
+        if event["cat"] == "GPU dispatch" {
+            assert!(timed && split);
+            kernels.push(event);
+        } else if event["cat"] == "GPU section" {
             assert!(timed);
             slices.push(event);
         } else if event["name"] == "GPU section totals" || event["name"] == "GPU section plan" {
@@ -314,8 +322,15 @@ fn check_trace(events: &[Value], case: Case, timed: bool) -> DiagResult {
             assert_eq!(event["ts"], parent["ts"]);
             let args = &event["args"];
             if timed {
-                check_times(args, parent, &slices)?;
+                check_times(args, parent, &slices, split)?;
             } else {
+                if split {
+                    kernels.extend(
+                        args["dispatches"]
+                            .as_array()
+                            .ok_or("missing dispatch plan")?,
+                    );
+                }
                 slices.extend(args["sections"].as_array().ok_or("missing encoder plan")?);
                 assert!(slices
                     .iter()
@@ -324,24 +339,81 @@ fn check_trace(events: &[Value], case: Case, timed: bool) -> DiagResult {
                         && s.get("dur").is_none()));
             }
             assert!(!slices.is_empty());
-            assert_eq!(args["expected"], slices.len(), "{event}");
+            let count = if split { kernels.len() } else { slices.len() };
+            assert_eq!(args["expected"], count, "{event}");
+            if timed {
+                assert_eq!(args["emitted"], count);
+            }
+            if split {
+                let mut launches = 0;
+                for (i, section) in slices.iter().enumerate() {
+                    assert_eq!(section["args"]["section_index"], i);
+                    let n = section["args"]["launches"].as_u64().ok_or("launches")? as usize;
+                    assert!(n > 0);
+                    for (j, kernel) in kernels[launches..launches + n].iter().enumerate() {
+                        assert!(kernel["name"].as_str().is_some_and(|s| !s.is_empty()));
+                        let a = &kernel["args"];
+                        assert_eq!(a["section"], section["name"]);
+                        assert_eq!(a["layer"], section["args"]["layer"]);
+                        assert_eq!(a["section_index"], i);
+                        assert_eq!(a["dispatch_index"], launches + j);
+                        assert_eq!(a["launches"], 1);
+                        if timed {
+                            assert_eq!(kernel["tid"], section["tid"]);
+                            assert_eq!(a["sampling_mode"], "dispatch");
+                            let start = kernel["ts"].as_f64().ok_or("dispatch time")?;
+                            let dur = kernel["dur"].as_f64().ok_or("dispatch duration")?;
+                            let base = section["ts"].as_f64().ok_or("section time")?;
+                            assert!(
+                                dur > 0.
+                                    && start >= base
+                                    && start + dur
+                                        <= base
+                                            + section["dur"].as_f64().ok_or("section duration")?
+                                            + 1e-6
+                            );
+                        } else {
+                            assert!(kernel.get("dur").is_none());
+                        }
+                    }
+                    launches += n;
+                }
+                assert_eq!(launches, kernels.len());
+                if case == Case::Folded {
+                    assert_eq!(
+                        kernels
+                            .iter()
+                            .map(|k| k["name"].as_str().unwrap())
+                            .collect::<Vec<_>>(),
+                        [
+                            "qwen4_dec_router_wide_f32",
+                            "moe_select_swiglu",
+                            "moe_down_combine"
+                        ]
+                    );
+                }
+            }
+            kernels.clear();
             assert_eq!(args["dropped"], 0);
             check_sections(&slices, stage, case, index)?;
             slices.clear();
             index += 1;
         }
     }
-    assert!(slices.is_empty());
+    assert!(slices.is_empty() && kernels.is_empty());
     assert_eq!(index, stages.len());
     Ok(())
 }
 
-fn check_times(args: &Value, parent: &Value, slices: &[&Value]) -> DiagResult {
-    assert!(matches!(
-        args["sampling_mode"].as_str(),
-        Some("stage_boundary" | "dispatch_boundary")
-    ));
-    assert_eq!(args["emitted"], slices.len(), "{args}");
+fn check_times(args: &Value, parent: &Value, slices: &[&Value], split: bool) -> DiagResult {
+    if split {
+        assert_eq!(args["sampling_mode"], "dispatch");
+    } else {
+        assert!(matches!(
+            args["sampling_mode"].as_str(),
+            Some("stage_boundary" | "dispatch_boundary")
+        ));
+    }
     assert_eq!(args["truncated"], false);
     for key in ["invalid", "clipped", "outside_buffer", "unresolved"] {
         assert_eq!(args[key], 0, "{key}: {args}");
@@ -368,6 +440,10 @@ fn check_times(args: &Value, parent: &Value, slices: &[&Value]) -> DiagResult {
         let exclusive = row["exclusive_ms"].as_f64().ok_or("exclusive")?;
         let sum = row["sum_ms"].as_f64().ok_or("sum")?;
         assert!(union > 0.0 && exclusive >= 0.0 && exclusive <= union && union <= sum);
+    }
+    if split {
+        assert!(args.get("untracked_ms").is_none());
+        return Ok(());
     }
     let union = args["all"]["union_ms"].as_f64().ok_or("step union")?;
     let untracked = args["untracked_ms"].as_f64().ok_or("untracked time")?;
@@ -456,10 +532,10 @@ fn untimed_plan_requires_the_selected_driver_and_cannot_replace_samples() -> Dia
             "args":{"encode":"serial", "layer":0, "moe":"fused3", "launches":3,
                     "topk":"fused", "sampling_mode":"untimed"}}]}}),
     );
-    check_trace(&events, Case::Folded, false)?;
+    check_trace(&events, Case::Folded, false, false)?;
     let rejects = |events: &[Value], timed| {
         !matches!(
-            std::panic::catch_unwind(|| check_trace(events, Case::Folded, timed)),
+            std::panic::catch_unwind(|| check_trace(events, Case::Folded, timed, false)),
             Ok(Ok(()))
         )
     };

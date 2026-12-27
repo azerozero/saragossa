@@ -422,7 +422,7 @@ pub(crate) fn encode_ple_at(
     let width = dims.width();
     let embedding = if let Some(lut) = &weights.lut {
         encoder.choice(crate::chrome_trace::paths::Choice::Gather);
-        encoder.set_compute_pipeline_state(&kernels.ple_gather);
+        encoder.bind_pipeline(&kernels.ple_gather)?;
         encoder.set_buffer(0, Some(bytes), 0);
         encoder.set_buffer(1, Some(lut), 0);
         encoder.set_buffer(2, Some(&scratch.emb), 0);
@@ -455,11 +455,11 @@ pub(crate) fn encode_ple_at(
         (&*scratch.key, 0, &weights.norm_key, &scratch.key_normed),
         (h, offset, &weights.norm_query, &scratch.query),
     ] {
-        encode_rms_norm_1p_at(kernels, encoder, input, input_offset, norm, target, dims);
+        encode_rms_norm_1p_at(kernels, encoder, input, input_offset, norm, target, dims)?;
     }
     post_dispatch_barrier(&encoder);
 
-    encoder.set_compute_pipeline_state(&kernels.ple_gate);
+    encoder.bind_pipeline(&kernels.ple_gate)?;
     encoder.set_buffer(0, Some(&scratch.key_normed), 0);
     encoder.set_buffer(1, Some(&scratch.query), 0);
     encoder.set_buffer(2, Some(&scratch.value), 0);
@@ -475,12 +475,12 @@ pub(crate) fn encode_ple_at(
         &weights.norm_conv,
         &scratch.normed,
         dims,
-    );
+    )?;
     post_dispatch_barrier(&encoder);
 
     let step = u32::try_from(state.step)
         .map_err(|_| InferError::Dimension(format!("PLE: step {} out of u32 range", state.step)))?;
-    encoder.set_compute_pipeline_state(&kernels.ple_conv_add);
+    encoder.bind_pipeline(&kernels.ple_conv_add)?;
     encoder.set_buffer(0, Some(h), offset);
     encoder.set_buffer(1, Some(&scratch.gated), 0);
     encoder.set_buffer(2, Some(&scratch.normed), 0);
@@ -511,8 +511,9 @@ pub(crate) fn encode_rms_norm_1p(
     weight: &BufferRef,
     out: &BufferRef,
     dims: HcDims,
-) {
-    encode_rms_norm_1p_at(kernels, encoder, input, 0, weight, out, dims);
+) -> crate::Result<()> {
+    encode_rms_norm_1p_at(kernels, encoder, input, 0, weight, out, dims)?;
+    Ok(())
 }
 
 /// [`encode_rms_norm_1p`] reading `input` from byte offset `input_offset`.
@@ -524,14 +525,15 @@ pub(crate) fn encode_rms_norm_1p_at(
     weight: &BufferRef,
     out: &BufferRef,
     dims: HcDims,
-) {
-    encoder.set_compute_pipeline_state(&kernels.rms_norm_1p_groups);
+) -> crate::Result<()> {
+    encoder.bind_pipeline(&kernels.rms_norm_1p_groups)?;
     encoder.set_buffer(0, Some(input), input_offset);
     encoder.set_buffer(1, Some(weight), 0);
     encoder.set_buffer(2, Some(out), 0);
     set_value(&encoder, 3, &(dims.hidden as u32));
     set_value(&encoder, 4, &dims.eps);
     dispatch_groups(encoder, dims.hc, 1024);
+    Ok(())
 }
 
 #[cfg(test)]

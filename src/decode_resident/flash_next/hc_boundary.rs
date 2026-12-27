@@ -152,11 +152,11 @@ impl<'a> Site<'a> {
         scratch: &HcRowsScratch,
         h: &BufferRef,
         combine: Option<(&BufferRef, &BufferRef)>,
-    ) {
+    ) -> crate::Result<()> {
         let dims = self.dims;
         encoder.choice(crate::chrome_trace::paths::Choice::Boundary);
         encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
-        encoder.set_compute_pipeline_state(&self.kernels.down);
+        encoder.bind_pipeline(&self.kernels.down)?;
         encoder.set_buffer(0, Some(h), 0);
         self.down.bind(&encoder);
         encoder.set_buffer(4, Some(&scratch.down_partial), 0);
@@ -197,6 +197,7 @@ impl<'a> Site<'a> {
                 mix,
             ));
         });
+        Ok(())
     }
 
     pub(super) fn mix(
@@ -204,12 +205,12 @@ impl<'a> Site<'a> {
         encoder: impl DispatchEncoder,
         scratch: &HcRowsScratch,
         x: &BufferRef,
-    ) {
+    ) -> crate::Result<()> {
         let dims = self.dims;
         let inject = self.weights.inject.as_deref();
         encoder.choice(crate::chrome_trace::paths::Choice::Boundary);
         encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
-        encoder.set_compute_pipeline_state(&self.kernels.mix);
+        encoder.bind_pipeline(&self.kernels.mix)?;
         encoder.set_buffer(0, Some(&scratch.down_partial), 0);
         self.up.bind(&encoder);
         encoder.set_buffer(4, Some(x), 0);
@@ -234,6 +235,7 @@ impl<'a> Site<'a> {
             let (combined, standalone, mix) = counts.get();
             counts.set((combined, standalone, mix + 1));
         });
+        Ok(())
     }
 }
 

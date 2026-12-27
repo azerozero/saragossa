@@ -180,7 +180,7 @@ fn hc_fast_down_up_and_inject_match_exact_synthetic() -> Result<()> {
                 })?;
                 encode_hc_combine_rows_contig(
                     &kernels, encoder, &scratch, dims, rows, &h, &branch, &output,
-                );
+                )?;
                 encoder.end_encoding();
                 commit_and_wait(cb)?;
                 let selected = fast && rows >= 32;

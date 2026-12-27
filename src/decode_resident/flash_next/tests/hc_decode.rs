@@ -121,13 +121,13 @@ fn check_verify_rows() -> Result<()> {
                 if fused {
                     let site = Site::new(boundary, &executor, dims, &weights, rows)
                         .expect("invariant: eligible verification shape");
-                    site.down(encoder, &scratch, &h, combine.then_some((&f, &out)));
-                    site.mix(encoder, &scratch, &x);
+                    site.down(encoder, &scratch, &h, combine.then_some((&f, &out)))?;
+                    site.mix(encoder, &scratch, &x)?;
                 } else {
                     if combine {
                         encode_hc_combine_rows_contig(
                             &kernels, encoder, &scratch, dims, rows, &h, &f, &out,
-                        );
+                        )?;
                     }
                     encode_hc_mix_rows_contig(
                         &kernels,
@@ -285,7 +285,7 @@ fn check_intermediates(mode: Mode) -> Result<()> {
                 &f,
                 &residual,
                 (case != Case::NoNextNorm).then_some(&weights),
-            );
+            )?;
             encode_hc_mix(
                 &kernels,
                 &executor,

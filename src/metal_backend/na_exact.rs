@@ -127,7 +127,7 @@ impl MetalExecutor {
             checked_u32(batch, "na_exact batch")?,
             checked_u32(in_dim, "na_exact in_dim")?,
         ];
-        encoder.set_compute_pipeline_state(&split);
+        encoder.bind_pipeline(&split)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(&pieces), 0);
         encoder.set_buffer(2, Some(&sums), 0);
@@ -146,7 +146,7 @@ impl MetalExecutor {
             checked_u32(in_dim, "na_exact in_dim")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(&gemm);
+        encoder.bind_pipeline(&gemm)?;
         encoder.set_buffer(0, Some(&pieces), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);

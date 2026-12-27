@@ -134,7 +134,7 @@ impl MetalExecutor {
             checked_u32(n, "shared u8 outputs")?,
             checked_u32(in_dim, "shared u8 width")?,
         ];
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(input), 0);
         bind(&encoder, 1, &gate);
         bind(&encoder, 4, &up);

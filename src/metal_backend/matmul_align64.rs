@@ -50,7 +50,7 @@ impl MetalExecutor {
             checked_u32(packed_cols, "qmv align64 packed_cols")?,
             checked_u32(groups, "qmv align64 groups")?,
         ];
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         encoder.set_buffer(0, Some(lhs_buffer), 0);
         encoder.set_buffer(1, Some(packed_buffer), packed_offset);
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);

@@ -637,7 +637,7 @@ impl MetalExecutor {
                     checked_u32(in_dim, "linear NAX K")?,
                     0,
                 ];
-                encoder.set_compute_pipeline_state(pipeline);
+                encoder.bind_pipeline(pipeline)?;
                 encoder.set_buffer(0, Some(lhs), 0);
                 encoder.set_buffer(1, Some(rhs), 0);
                 encoder.set_buffer(2, Some(output), 0);

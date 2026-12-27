@@ -1060,7 +1060,7 @@ impl MetalExecutor {
                     "affine_gather_qmv_tail_u4_gs64_f32",
                 )
             };
-            encoder.set_compute_pipeline_state(pipeline);
+            encoder.bind_pipeline(pipeline)?;
             encoder.set_buffer(0, Some(lhs_buffer), 0);
             encoder.set_buffer(1, Some(&weight.packed), weight.packed_offset);
             encoder.set_buffer(2, Some(&weight.scales), weight.scales_offset);
@@ -1098,7 +1098,7 @@ impl MetalExecutor {
             post_dispatch_barrier_buffer(&encoder, output_buffer);
             Ok(())
         } else {
-            encoder.set_compute_pipeline_state(&self.affine_gather_matmul_rhs_t_u32_f32);
+            encoder.bind_pipeline(&self.affine_gather_matmul_rhs_t_u32_f32)?;
             encoder.set_buffer(0, Some(lhs_buffer), 0);
             encoder.set_buffer(1, Some(&weight.packed), weight.packed_offset);
             encoder.set_buffer(2, Some(&weight.scales), weight.scales_offset);

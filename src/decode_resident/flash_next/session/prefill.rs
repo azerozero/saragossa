@@ -971,7 +971,7 @@ impl FlashNextSession {
             // host may restage `input[slot]` once this buffer completes.
             let encoder = row_stage!(encoders, Hc, "input copy");
             self.encode_embeddings(encoder, &buffers.input[slot], &buffers.h[0], rows)?;
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
             self.encode_rows(&mut encoders, buffers, rows, base.0, slot, None)
         });
         if let Err(error) = encoded {
@@ -1116,7 +1116,7 @@ impl FlashNextSession {
         if let Some(site) = pending {
             debug_assert!(std::ptr::eq(site.weights, &self.weights.mixer));
             let encoder = row_stage!(encoders, Mixer, "silu/up/mix/inject");
-            site.mix(encoder, &buffers.hc, &buffers.x);
+            site.mix(encoder, &buffers.hc, &buffers.x)?;
         } else {
             let encoder = row_stage!(encoders, Mixer, "norm");
             #[cfg(feature = "devtools")]
@@ -1678,14 +1678,14 @@ impl FlashNextSession {
                 hc_boundary::Site::new(boundary, &self.executor, self.hc_dims, weights, rows)
             {
                 let encoder = row_stage!(encoders, Hc, "norm/down");
-                site.down(encoder, &buffers.hc, &buffers.h[cur], None);
+                site.down(encoder, &buffers.hc, &buffers.h[cur], None)?;
                 Some(site)
             } else {
                 None
             };
             if let Some(site) = site {
                 let encoder = row_stage!(encoders, Hc, "silu/up/mix/inject");
-                site.mix(encoder, &buffers.hc, &buffers.x);
+                site.mix(encoder, &buffers.hc, &buffers.x)?;
                 return Ok(());
             }
         }
@@ -1754,7 +1754,7 @@ impl FlashNextSession {
                 &buffers.hc,
                 &buffers.h[cur],
                 Some((&buffers.branch, &buffers.h[1 - cur])),
-            );
+            )?;
             hc.pending = Some(site);
         } else if hc.fast && hc_combine_norm_supported(self.hc_dims) {
             encode_hc_combine_norm_rows(
@@ -1779,7 +1779,7 @@ impl FlashNextSession {
                 &buffers.h[cur],
                 &buffers.branch,
                 &buffers.h[1 - cur],
-            );
+            )?;
         }
         Ok(())
     }

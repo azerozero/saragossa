@@ -1482,8 +1482,7 @@ pub(super) fn compile_kernels(
             let function = library
                 .get_function(name, None)
                 .map_err(|error| InferError::Metal(format!("kernel function {name}: {error}")))?;
-            device
-                .new_compute_pipeline_state_with_function(&function)
+            crate::metal_backend::named_pipeline(device, &function, name)
                 .map_err(|error| InferError::Metal(format!("pipeline kernel {name}: {error}")))
         })
         .collect()

@@ -72,7 +72,7 @@ mod flags;
 mod kernel_timing;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use kernel_timing::device_counter_sets;
-pub(crate) use kernel_timing::KernelTiming;
+pub(crate) use kernel_timing::{DispatchSlot, KernelTiming, Passes};
 mod lightbatch_duo;
 mod lightbatch_multi;
 mod linear_attention;
@@ -230,7 +230,7 @@ use self::na_gemm::NA_GEMM_SRC;
 use self::observer::{DispatchEncoder, StageEncoder};
 #[cfg(test)]
 use self::pipelines::KernelSources;
-pub(crate) use self::pipelines::{compile_batches, compile_library, pipeline};
+pub(crate) use self::pipelines::{compile_batches, compile_library, named_pipeline, pipeline};
 #[cfg(test)]
 pub(crate) use self::profiling::{capturing_paths, take_dispatch_shapes_for_test};
 #[doc(hidden)]

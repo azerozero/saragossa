@@ -274,7 +274,7 @@ impl MetalExecutor {
             checked_u32(spec.num_value_heads, "DeltaNet value heads")?,
             0,
         ];
-        encoder.set_compute_pipeline_state(pipeline);
+        encoder.bind_pipeline(pipeline)?;
         for (index, input) in inputs.into_iter().enumerate() {
             encoder.set_buffer(index as u64, Some(input), 0);
         }
@@ -331,9 +331,9 @@ impl MetalExecutor {
             checked_u32(layout.qkv_stride / 4, "DeltaNet QKV stride")?,
             checked_u32(layout.gate_stride, "DeltaNet gate stride")?,
         ];
-        encoder.set_compute_pipeline_state(cached_pipeline(&self.dn_prework, || {
+        encoder.bind_pipeline(cached_pipeline(&self.dn_prework, || {
             self.compile_dn_pipeline(include_str!("dn_prework.metal"), "dn_prework", 32)
-        })?);
+        })?)?;
         for (i, input) in inputs.into_iter().chain(outputs).enumerate() {
             let offset = match i {
                 1 => layout.beta_offset,
@@ -371,9 +371,9 @@ impl MetalExecutor {
             checked_u32(spec.num_value_heads * 32, "DeltaNet Y stride")?,
             checked_u32(z_stride / 4, "DeltaNet Z stride")?,
         ];
-        encoder.set_compute_pipeline_state(cached_pipeline(&self.dn_norm_gate, || {
+        encoder.bind_pipeline(cached_pipeline(&self.dn_norm_gate, || {
             self.compile_dn_pipeline(include_str!("dn_prework.metal"), "dn_norm_gate", 32)
-        })?);
+        })?)?;
         for (i, buffer) in buffers.into_iter().enumerate() {
             encoder.set_buffer(i as u64, Some(buffer), if i == 1 { z_offset } else { 0 });
         }

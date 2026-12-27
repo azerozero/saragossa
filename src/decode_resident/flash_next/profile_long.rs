@@ -280,7 +280,7 @@ fn profile_qwen4_decode_topk_variants() -> DiagResult {
                 complete,
                 keep,
                 variant,
-            );
+            )?;
         }
         guard.end();
         gpu_ms(command_buffer)
@@ -653,7 +653,7 @@ fn profile_qsa_kernels(session: &FlashNextSession) -> DiagResult {
                         complete,
                         idx.keep,
                         variant,
-                    );
+                    )?;
                 }
                 QsaKernel::GatherKv => {
                     let (keys, values) = kv.dense_f32_buffers()?;

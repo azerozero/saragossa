@@ -297,10 +297,10 @@ impl IndexRows {
             .filter(|_| self.supports_batch(is_verify));
         let (x, y) = self.score_grid(batch.is_some())?;
         if let Some(batch) = batch {
-            encoder.set_compute_pipeline_state(batch);
+            encoder.bind_pipeline(batch)?;
             set_value(&encoder, 4, &[self.stride as u32, self.rows as u32]);
         } else {
-            encoder.set_compute_pipeline_state(&kernels.index_scores_rows);
+            encoder.bind_pipeline(&kernels.index_scores_rows)?;
             set_value(&encoder, 4, &(self.stride as u32));
         }
         encoder.set_buffer(0, Some(queries), 0);
@@ -329,10 +329,10 @@ impl IndexRows {
         encoder: impl DispatchEncoder,
         scores: &BufferRef,
         selected: &BufferRef,
-    ) {
+    ) -> crate::Result<()> {
         let c = self.idx.compress as u32;
         encoder.choice(crate::chrome_trace::paths::Choice::Rows);
-        encoder.set_compute_pipeline_state(&kernels.index_topk_rows);
+        encoder.bind_pipeline(&kernels.index_topk_rows)?;
         encoder.set_buffer(0, Some(scores), 0);
         encoder.set_buffer(1, Some(selected), 0);
         set_value(
@@ -347,6 +347,7 @@ impl IndexRows {
             MTLSize::new(1024, 1, 1),
         );
         post_dispatch_barrier(&encoder);
+        Ok(())
     }
 }
 
@@ -694,7 +695,7 @@ impl QsaRowsLayer<'_> {
     ) -> Result<()> {
         let position = u32::try_from(position)
             .map_err(|_| InferError::Dimension("RoPE position outside u32".to_string()))?;
-        encoder.set_compute_pipeline_state(&self.kernels.norm_rope_rows);
+        encoder.bind_pipeline(&self.kernels.norm_rope_rows)?;
         encoder.set_buffer(0, Some(input), offset);
         encoder.set_buffer(1, Some(gains), 0);
         encoder.set_buffer(2, Some(&self.weights.freqs), 0);
@@ -737,7 +738,7 @@ impl QsaRowsLayer<'_> {
         let first_block = base / c;
         let blocks = end / c - first_block;
         if blocks > 0 {
-            encoder.set_compute_pipeline_state(&self.kernels.index_pool_rows);
+            encoder.bind_pipeline(&self.kernels.index_pool_rows)?;
             encoder.set_buffer(0, Some(&self.state.raw), 0);
             encoder.set_buffer(1, Some(&self.indexer.k_norm), 0);
             encoder.set_buffer(2, Some(&self.weights.freqs), 0);
@@ -842,7 +843,7 @@ impl QsaRowsLayer<'_> {
         )?;
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, stages, "top-k")?;
-        index.encode_topk(self.kernels, encoder, &scratch.scores, &scratch.selected);
+        index.encode_topk(self.kernels, encoder, &scratch.scores, &scratch.selected)?;
         Ok(())
     }
 }
@@ -970,7 +971,7 @@ impl SparseRows<'_> {
             // Q and context include the dense prefix. Selection starts at
             // the first sparse row, and KV positions are absolute.
             let offset = (first * q_heads * d * f32_size) as u64;
-            encoder.set_compute_pipeline_state(pipeline);
+            encoder.bind_pipeline(pipeline)?;
             encoder.set_buffer(0, Some(&scratch.q_roped), offset);
             encoder.set_buffer(1, Some(keys), 0);
             encoder.set_buffer(2, Some(values), 0);
@@ -1032,7 +1033,7 @@ impl SparseRows<'_> {
             } else {
                 self.kernels.attention_indexed_rows(d, gqa)
             };
-            encoder.set_compute_pipeline_state(pipeline);
+            encoder.bind_pipeline(pipeline)?;
             encoder.set_buffer(0, Some(&scratch.q_roped), q_offset);
             encoder.set_buffer(1, Some(keys), 0);
             encoder.set_buffer(2, Some(values), 0);
@@ -1063,7 +1064,7 @@ impl SparseRows<'_> {
             post_dispatch_barrier(&encoder);
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, stages, "sparse attention pass 2")?;
-            encoder.set_compute_pipeline_state(self.kv.attention_2pass_2());
+            encoder.bind_pipeline(self.kv.attention_2pass_2())?;
             encoder.set_buffer(0, Some(&scratch.partials), 0);
             encoder.set_buffer(1, Some(&scratch.sums), 0);
             encoder.set_buffer(2, Some(&scratch.maxs), 0);

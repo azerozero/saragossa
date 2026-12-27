@@ -475,10 +475,24 @@ pub(crate) fn chrome_trace_path() -> Option<&'static std::path::Path> {
 /// Sections share the Chrome writer. A switch without a path enables nothing.
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn trace_gpu_sections() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        chrome_trace_path().is_some()
-            && env_var_exact("SARAGOSSA_TRACE_GPU_SECTIONS").as_deref() == Some("1")
+    trace_gpu_mode().is_some()
+}
+
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn trace_gpu_dispatch() -> bool {
+    trace_gpu_mode() == Some("dispatch")
+}
+
+#[cfg(any(test, gpu_metal))]
+fn trace_gpu_mode() -> Option<&'static str> {
+    static MODE: OnceLock<Option<&'static str>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        chrome_trace_path()?;
+        match env_var_exact("SARAGOSSA_TRACE_GPU_SECTIONS").as_deref() {
+            Some("1") => Some("sections"),
+            Some("dispatch") => Some("dispatch"),
+            _ => None,
+        }
     })
 }
 

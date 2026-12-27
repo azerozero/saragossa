@@ -65,7 +65,7 @@ pub(super) fn encode_topk(
     count: usize,
     keep: usize,
     variant: DecodeTopk,
-) {
+) -> crate::Result<()> {
     // B's device histogram/state dependencies must also hold when the caller
     // has not installed a barrier scope, as in isolated kernel measurements.
     let _barriers = install_dispatch_barrier_scope();
@@ -73,7 +73,7 @@ pub(super) fn encode_topk(
         #[cfg(test)]
         DecodeTopk::Oracle => {
             encoder.choice(crate::chrome_trace::paths::Choice::Single);
-            encoder.set_compute_pipeline_state(&kernels.index_topk);
+            encoder.bind_pipeline(&kernels.index_topk)?;
             encoder.set_buffer(0, Some(scores), 0);
             encoder.set_buffer(1, Some(selected), 0);
             set_value(&encoder, 2, &[count as u32, keep as u32]);
@@ -82,29 +82,52 @@ pub(super) fn encode_topk(
         DecodeTopk::B => {
             encoder.choice(crate::chrome_trace::paths::Choice::Grouped);
             let groups = count.div_ceil(SLICE);
-            encoder.set_buffer(0, Some(scores), 0);
-            encoder.set_buffer(1, Some(selected), 0);
-            encoder.set_buffer(2, Some(&scratch.partials), 0);
-            encoder.set_buffer(3, Some(&scratch.state), 0);
-            for shift in [21_u32, 10, 0] {
+            // The serial encoder retains bindings across all eight launches.
+            // A new pass must receive its own copy, including the radix digit.
+            let bind = |shift| {
+                encoder.set_buffer(0, Some(scores), 0);
+                encoder.set_buffer(1, Some(selected), 0);
+                encoder.set_buffer(2, Some(&scratch.partials), 0);
+                encoder.set_buffer(3, Some(&scratch.state), 0);
                 set_value(
                     &encoder,
                     4,
                     &[count as u32, keep as u32, groups as u32, shift],
                 );
-                encoder.set_compute_pipeline_state(&kernels.index_topk_decode_hist);
+            };
+            for shift in [21_u32, 10, 0] {
+                encoder.bind_pipeline(&kernels.index_topk_decode_hist)?;
+                if shift == 21 || encoder.split_dispatches() {
+                    bind(shift);
+                } else {
+                    set_value(
+                        &encoder,
+                        4,
+                        &[count as u32, keep as u32, groups as u32, shift],
+                    );
+                }
                 dispatch(encoder, groups, 256);
-                encoder.set_compute_pipeline_state(&kernels.index_topk_decode_merge);
+                encoder.bind_pipeline(&kernels.index_topk_decode_merge)?;
+                if encoder.split_dispatches() {
+                    bind(shift);
+                }
                 dispatch(encoder, 1, 1024);
             }
-            // T/r is now fixed in state. Every slice counts and compacts in
-            // parallel; the last merge no longer walks all scores in one group.
-            encoder.set_compute_pipeline_state(&kernels.index_topk_decode_count);
+            // T/r is fixed in state. Count and write retain their distinct
+            // threadgroup sizes even when each gets its own encoder.
+            encoder.bind_pipeline(&kernels.index_topk_decode_count)?;
+            if encoder.split_dispatches() {
+                bind(0);
+            }
             dispatch(encoder, groups, 256);
-            encoder.set_compute_pipeline_state(&kernels.index_topk_decode_write);
+            encoder.bind_pipeline(&kernels.index_topk_decode_write)?;
+            if encoder.split_dispatches() {
+                bind(0);
+            }
             dispatch(encoder, groups, 1024);
         }
     }
+    Ok(())
 }
 
 fn dispatch(encoder: impl DispatchEncoder, groups: usize, threads: u64) {
