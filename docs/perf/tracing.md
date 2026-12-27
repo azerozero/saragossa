@@ -288,10 +288,11 @@ length and one of the following counter settings.
 | `--sections` | `SARAGOSSA_TRACE_GPU_SECTIONS=1` | Encoder intervals plus section slices in Perfetto |
 | `--dispatch` | `SARAGOSSA_TRACE_GPU_SECTIONS=dispatch` | Exact kernel time and dispatch counts |
 
-With `--dispatch`, xtask accepts up to 512 tokens per capture. The
+With `--dispatch`, xtask accepts up to 255 tokens per capture. The
 converter allows 768,000 rows per decode table after process selection.
 That leaves room for two intervals per encoder at 745 launches per step
-plus 2,000 prefill encoders. Each full export still has a hard limit of
+plus 2,000 prefill encoders, with a further 2x margin for the converter's
+distinct-id and byte budgets, which are estimates. Each full export still has a hard limit of
 1,000,000 rows, with separate bounds on bytes, XML elements and references.
 
 The default template is Metal System Trace. Add `--shader-timeline` for

@@ -254,7 +254,7 @@ class ConversionTests(unittest.TestCase):
                 list(tool.intervals(xml, "123", decode=True))
 
     def test_dispatch_budget_covers_twice_the_maximum_xtask_capture(self):
-        self.assertLessEqual(2 * (512 * 745 + 2_000), tool.MAX_DECODE_ROWS)
+        self.assertLessEqual(4 * (255 * 745 + 2_000), tool.MAX_DECODE_ROWS)
         self.assertLess(tool.MAX_DECODE_ROWS, tool.MAX_EXPORTED_ROWS)
 
     def test_select_one_run_and_table(self):

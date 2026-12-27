@@ -84,8 +84,10 @@ impl Metal {
         );
         if self.counters.as_deref() == Some("dispatch") {
             // Match the converter's per-process decode budget. Allow two
-            // intervals per encoder, including the 2,000 prefill encoders.
-            const MAX_TOKENS: usize = (768_000 / 2 - 2_000) / 745;
+            // intervals per encoder, including the 2,000 prefill encoders,
+            // and keep a further 2x margin: the converter's distinct-id and
+            // byte budgets are sized from estimates, not measured rows.
+            const MAX_TOKENS: usize = (768_000 / 4 - 2_000) / 745;
             ensure!(
                 self.tokens <= MAX_TOKENS,
                 "--dispatch supports at most {MAX_TOKENS} --tokens per capture (encoder row limit)"
