@@ -579,7 +579,7 @@ fn qwen4_qsa_onepass_ttft_abba() -> super::super::tests::DiagResult {
         assert_eq!(session.guarded_chunk_rows, 2048, "unmatched prefill shape");
         assert_eq!(ONEPASS_ROWS.get(), if candidate { sparse } else { 0 });
         Ok(Observation {
-            ttft,
+            elapsed: ttft,
             first,
             prefill: None,
             rows: session.guarded_chunk_rows,

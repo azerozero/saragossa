@@ -93,24 +93,24 @@ fn qwen4_encode_ahead_errors_synthetic() -> DiagResult {
     arm(AHEAD_B, || -> DiagResult {
         let mut s = open(dir.path(), 3, false)?;
         let invalid = s
-            .ar_steps(false, false)
+            .ar_steps(false, false, true)
             .step(usize::MAX, true)
             .err()
             .ok_or("accepted invalid token")?;
         assert_eq!(invalid.to_string(), vocab);
-        s.ar_steps(false, false).step(1, true)?;
+        s.ar_steps(false, false, true).step(1, true)?;
         assert!(s.state_digest()? == one);
         s.fail_next_ngram_read = true;
-        assert!(s.ar_steps(false, false).step(2, true).is_err());
+        assert!(s.ar_steps(false, false, true).step(2, true).is_err());
         s.fail_encode_after_layer = Some(2);
-        assert!(s.ar_steps(false, false).step(2, true).is_err());
+        assert!(s.ar_steps(false, false, true).step(2, true).is_err());
         assert!(s.state_digest()? == one);
 
         for cancel in [false, true] {
             // NOTE: A reset ignores unused PLE slots without clearing them.
             // Compare partial rings only between cold sessions.
             let mut s = open(dir.path(), 3, false)?;
-            let mut steps = s.ar_steps(false, false);
+            let mut steps = s.ar_steps(false, false, true);
             steps.step(1, true)?;
             // Step two is already encoded. Only its successor can fail.
             steps.fail_successor(2);
@@ -123,7 +123,7 @@ fn qwen4_encode_ahead_errors_synthetic() -> DiagResult {
             }
             drop(steps);
             assert!(s.state_digest()? == two);
-            let mut steps = s.ar_steps(false, false);
+            let mut steps = s.ar_steps(false, false, true);
             assert_eq!(steps.step(3, true)?.argmax, last);
             assert!(!steps.has_successor());
             let error = steps.step(4, true).err().ok_or("accepted excess token")?;
@@ -133,7 +133,7 @@ fn qwen4_encode_ahead_errors_synthetic() -> DiagResult {
         }
 
         s.reset()?;
-        let mut steps = s.ar_steps(false, false);
+        let mut steps = s.ar_steps(false, false, true);
         steps.fail_completion = true;
         let error = steps
             .step(1, true)
@@ -277,7 +277,7 @@ fn check_ar(path: &Path, prompt: &[usize], require_sparse: bool) -> DiagResult {
                 let mut input = last;
                 let mut outputs = Vec::new();
                 let mut sparse = false;
-                let mut steps = s.ar_steps(logits, layers);
+                let mut steps = s.ar_steps(logits, layers, !logits);
                 for i in 0..8 {
                     let step = steps.step(input, i != 7)?;
                     let captured: Vec<_> = step.layers.iter().flatten().map(|v| bits(v)).collect();

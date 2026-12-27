@@ -289,7 +289,7 @@ impl FlashNextGenerator {
         let sampled = mode == GenerationMode::Sampled;
         let mut input = last;
         let reused = self.reused_prefix_tokens();
-        let mut steps = self.session.ar_steps(sampled, false);
+        let mut steps = self.session.ar_steps(sampled, false, !sampled);
         for index in 0..max_tokens {
             let started = Instant::now();
             let step = steps.step(input, index + 1 < max_tokens)?;

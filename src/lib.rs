@@ -54,6 +54,9 @@ pub mod metal_backend;
 #[path = "metal_backend/dimensions.rs"]
 mod metal_dimensions;
 pub mod mlp;
+#[cfg(all(test, not(gpu_metal)))]
+#[path = "metal_backend/ops/moe/oracle.rs"]
+mod moe_decode_oracle;
 pub mod norm;
 pub mod olala_chat;
 #[cfg(all(test, not(gpu_metal)))]

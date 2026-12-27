@@ -16,6 +16,7 @@ pub(in super::super) struct ArSteps<'a> {
     session: &'a mut FlashNextSession,
     logits: bool,
     layers: bool,
+    fold: bool,
     enabled: bool,
     first: bool,
     #[cfg(all(test, feature = "devtools"))]
@@ -36,69 +37,77 @@ impl ArSteps<'_> {
     }
 
     pub(in super::super) fn step(&mut self, token: usize, more: bool) -> Result<StepOutput> {
-        let s = &mut *self.session;
-        let (logits, layers) = (self.logits, self.layers);
-        // NOTE: The first call consumes the last prompt token (TTFT).
-        let trace_step =
-            !self.first && s.dflash_taps.is_none() && crate::runtime_flags::qwen4_decode_trace();
-        self.first = false;
-        if !self.enabled {
-            if trace_step {
-                let pos = s.position;
-                let mut timing = ArWait::default();
-                let step = s.step_with(token, logits, layers, true, true, &mut timing)?;
-                trace("ar", pos, false, step.encode, timing.0);
-                return Ok(step);
-            }
-            return s.step(token, logits, layers);
-        }
-        s.check_step()?;
-        let pos = s.position;
-        let prepared = self.next.take().transpose()?;
-        // NOTE: The last submission has completed. Bind the same shared
-        // h[0] and PLE bytes as serial AR, even for an already recorded step.
-        let started = Instant::now();
-        s.stage_embeddings(&[token], &s.h[0])?;
-        let context = s.stage_token_ple(token)?;
-        let host = started.elapsed();
-        let (current, prepared) = match prepared {
-            Some(command) => (command, true),
-            None => (s.record_ar(pos, logits, layers)?, false),
-        };
-        let encode = current.encode;
-        s.advance_recorded(1)?;
-        let end = pos + 1;
-        let submitted = if more && end < s.capacity {
-            current.submit(Some(&mut || s.record_ar(end, logits, layers)))
-        } else {
-            current.submit(None)
-        };
-        #[cfg(all(test, feature = "devtools"))]
-        let submitted = if std::mem::take(&mut self.fail_completion) && submitted.is_ok() {
-            Err(InferError::Metal("AR completion failed (injected)".into()))
-        } else {
-            submitted
-        };
-        s.finish_submission(
-            submitted.map(|done| {
+        // Scope folding to both recordings, including the serial fallback.
+        self.session.with_moe_decode(self.fold, |s| {
+            let (logits, layers) = (self.logits, self.layers);
+            // NOTE: The first call consumes the last prompt token (TTFT).
+            let trace_step = !self.first
+                && s.dflash_taps.is_none()
+                && crate::runtime_flags::qwen4_decode_trace();
+            self.first = false;
+            if !self.enabled {
                 if trace_step {
-                    trace("ar", pos, prepared, encode, done.wait);
+                    let pos = s.position;
+                    let mut timing = ArWait::default();
+                    let step = s.step_with(token, logits, layers, true, true, &mut timing)?;
+                    trace("ar", pos, false, step.encode, timing.0);
+                    return Ok(step);
                 }
-                self.next = done.next;
-            }),
-            end,
-        )?;
-        #[cfg(all(test, feature = "devtools"))]
-        if prepared {
-            s.prepared_steps[0] += 1;
-        }
-        s.ple_state.context = context;
-        s.read_step(true, logits, layers, host, encode)
+                return s.step(token, logits, layers);
+            }
+            s.check_step()?;
+            let pos = s.position;
+            let prepared = self.next.take().transpose()?;
+            // NOTE: The last submission has completed. Bind the same shared
+            // h[0] and PLE bytes as serial AR, even for an already recorded step.
+            let started = Instant::now();
+            s.stage_embeddings(&[token], &s.h[0])?;
+            let context = s.stage_token_ple(token)?;
+            let host = started.elapsed();
+            let (current, prepared) = match prepared {
+                Some(command) => (command, true),
+                None => (s.record_ar(pos, logits, layers)?, false),
+            };
+            let encode = current.encode;
+            s.advance_recorded(1)?;
+            let end = pos + 1;
+            let submitted = if more && end < s.capacity {
+                current.submit(Some(&mut || s.record_ar(end, logits, layers)))
+            } else {
+                current.submit(None)
+            };
+            #[cfg(all(test, feature = "devtools"))]
+            let submitted = if std::mem::take(&mut self.fail_completion) && submitted.is_ok() {
+                Err(InferError::Metal("AR completion failed (injected)".into()))
+            } else {
+                submitted
+            };
+            s.finish_submission(
+                submitted.map(|done| {
+                    if trace_step {
+                        trace("ar", pos, prepared, encode, done.wait);
+                    }
+                    self.next = done.next;
+                }),
+                end,
+            )?;
+            #[cfg(all(test, feature = "devtools"))]
+            if prepared {
+                s.prepared_steps[0] += 1;
+            }
+            s.ple_state.context = context;
+            s.read_step(true, logits, layers, host, encode)
+        })
     }
 }
 
 impl FlashNextSession {
-    pub(in super::super) fn ar_steps(&mut self, logits: bool, layers: bool) -> ArSteps<'_> {
+    pub(in super::super) fn ar_steps(
+        &mut self,
+        logits: bool,
+        layers: bool,
+        fold: bool,
+    ) -> ArSteps<'_> {
         ArSteps {
             enabled: self.can_record_ahead(),
             first: true,
@@ -107,6 +116,7 @@ impl FlashNextSession {
             session: self,
             logits,
             layers,
+            fold,
             next: None,
         }
     }

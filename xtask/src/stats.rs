@@ -50,7 +50,7 @@ impl Cell {
                 self.takes
                     .iter()
                     .filter(|t| !t.position.warm && t.position.arm == arm)
-                    .map(|t| t.ttft_ns as f64)
+                    .map(|t| t.elapsed_ns() as f64)
                     .collect(),
             )
         };

@@ -4,7 +4,7 @@
 //! `hc` streams), n-gram hashing and parallel read of the PLE rows before the
 //! commit, then on the GPU the trunk layers (attention hc, DeltaNet or dense QSA,
 //! MLP hc, MoE), the final mixer and the lm_head. Decode waits on each
-//! token. With opt-in recording the next command can already bind shared
+//! token. With encode-ahead the next command can already bind shared
 //! buffers, but the CPU writes embedding and PLE bytes only after the
 //! previous command completes and before the recorded command commits.
 
@@ -89,7 +89,11 @@ pub(crate) enum MtpInput<'a> {
 enum MtpWork {
     SeedState,
     Residual,
-    Predict { logits: bool, reduced: bool },
+    Predict {
+        logits: bool,
+        reduced: bool,
+        draft: bool,
+    },
 }
 
 enum MtpSource {
@@ -325,6 +329,10 @@ pub(crate) struct FlashNextSession {
     index: Buffer,
     capture: Buffer,
     dflash_taps: Option<DFlashTapCapture>,
+    /// The implicit route requires both the pipelines and compatible weights.
+    moe_decode_available: bool,
+    /// Set only around a greedy token or a depth-one draft/verify call.
+    fold_moe: bool,
     /// Keep one high-water mark per row role across chunks and session resets.
     prefill_scratch: ScratchPool,
     /// One idle trunk workspace. A prefill owns it until the last consumer finishes.
@@ -721,6 +729,16 @@ impl FlashNextSession {
             }),
             draft_head_checked: weights.mtp.is_some(),
             memory_guard: guard.cloned(),
+            moe_decode_available: crate::metal_backend::ops::moe::decode::available(
+                &executor,
+                c.hidden,
+                c.top_k,
+                weights
+                    .layers
+                    .iter()
+                    .chain(weights.mtp.iter().map(|mtp| &mtp.layer))
+                    .map(|layer| &layer.moe),
+            ),
             weights,
             draft_head,
             verify: None,
@@ -744,6 +762,7 @@ impl FlashNextSession {
                 .new_buffer(4, MTLResourceOptions::StorageModeShared),
             capture: zeros(&executor, c.layer_kinds.len() * width),
             dflash_taps: None,
+            fold_moe: false,
             prefill_scratch: ScratchPool::default(),
             prefill_buffers: None,
             hc_scratch: HcScratch {
@@ -1593,6 +1612,20 @@ impl FlashNextSession {
         Ok(bits)
     }
 
+    /// Include unused raw slots so a no-op restore cannot pass the rollback gate.
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn mtp_raw_ring(&self) -> Result<(usize, Vec<u32>)> {
+        let Some(LayerState::Full(full)) = self.states.get(self.ckpt.config.layer_kinds.len())
+        else {
+            return Err(InferError::Config("missing MTP ring".into()));
+        };
+        let raw = &full.1.raw;
+        Ok((
+            self.indexer_dims.compress,
+            read_u32_buffer(raw, (raw.length() / 4) as usize)?,
+        ))
+    }
+
     /// Oracles: fingerprint of the MTP history (KV, pooled keys of the
     /// complete blocks, raw keys of the current block).
     #[cfg(test)]
@@ -2309,6 +2342,30 @@ impl FlashNextSession {
         Ok(())
     }
 
+    /// Scope the optimization to one internal operation. Do not infer the
+    /// generation mode from a short final batch or a host-resident draft.
+    pub(super) fn with_moe_decode<T>(
+        &mut self,
+        eligible: bool,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let enabled = eligible && crate::runtime_flags::qwen4_moe_decode(self.moe_decode_available);
+        let previous = std::mem::replace(&mut self.fold_moe, enabled);
+        let result = run(self);
+        self.fold_moe = previous;
+        result
+    }
+
+    #[cfg(all(test, feature = "devtools"))]
+    pub(super) fn greedy_step(
+        &mut self,
+        token: usize,
+        logits: bool,
+        layers: bool,
+    ) -> Result<StepOutput> {
+        self.with_moe_decode(true, |s| s.step(token, logits, layers))
+    }
+
     /// Decodes `token` at the current position. `logits` and `layers` request
     /// reading back the logits and the per-layer residuals (oracles).
     ///
@@ -2688,7 +2745,7 @@ impl FlashNextSession {
         logits: bool,
         hidden: bool,
     ) -> Result<MtpOutput> {
-        self.mtp_step_with(h, token, logits, hidden, false, MtpSource::History)
+        self.mtp_step_with(h, token, logits, hidden, MtpSource::History)
             .map(|(output, _)| output)
     }
 
@@ -2701,15 +2758,7 @@ impl FlashNextSession {
         logits: bool,
         prepare_verify: bool,
     ) -> Result<(MtpOutput, Option<VerifyAhead>)> {
-        let reduced = !logits && self.draft_head.is_some();
-        self.mtp_step_with(
-            h,
-            token,
-            logits,
-            false,
-            reduced,
-            MtpSource::Draft { prepare_verify },
-        )
+        self.mtp_step_with(h, token, logits, false, MtpSource::Draft { prepare_verify })
     }
 
     fn mtp_step_with(
@@ -2718,7 +2767,6 @@ impl FlashNextSession {
         token: usize,
         logits: bool,
         hidden: bool,
-        reduced: bool,
         source: MtpSource,
     ) -> Result<(MtpOutput, Option<VerifyAhead>)> {
         self.refuse_poisoned()?;
@@ -2744,6 +2792,9 @@ impl FlashNextSession {
                 self.capacity
             )));
         }
+        // Prompt replay also predicts a token, but uses the full head and legacy MoE.
+        let draft = matches!(source, MtpSource::Draft { .. });
+        let reduced = draft && !logits && self.draft_head.is_some();
         let trace = match source {
             MtpSource::History => self.trace.prefill("prefill MTP replay"),
             MtpSource::Draft { .. } => self.trace.decode("MTP draft"),
@@ -2761,9 +2812,8 @@ impl FlashNextSession {
         write_f32_buffer(&buffers.embed, row.data())?;
         trace.finish("staging", staging);
         let encoding = trace.start();
-        let decode_started = (matches!(source, MtpSource::Draft { .. })
-            && crate::runtime_flags::qwen4_decode_trace())
-        .then(std::time::Instant::now);
+        let decode_started =
+            (draft && crate::runtime_flags::qwen4_decode_trace()).then(std::time::Instant::now);
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         #[cfg(all(test, feature = "devtools"))]
@@ -2793,7 +2843,17 @@ impl FlashNextSession {
                 Ok(())
             }),
         }
-        .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits, reduced }));
+        .and_then(|()| {
+            self.encode_mtp(
+                &mut encoders,
+                rows,
+                MtpWork::Predict {
+                    logits,
+                    reduced,
+                    draft,
+                },
+            )
+        });
         if let Err(error) = encoded {
             drop(encoders);
             #[cfg(all(test, feature = "devtools"))]
@@ -3060,6 +3120,7 @@ impl FlashNextSession {
             hidden: c.hidden,
             top_k: c.top_k,
             qwen4_resident_decode: false,
+            moe_decode: self.fold_moe && matches!(work, MtpWork::Predict { draft: true, .. }),
             dflash_taps: None,
         };
         let mut cur = 1;
@@ -3101,7 +3162,10 @@ impl FlashNextSession {
             0,
             width,
         )?;
-        let MtpWork::Predict { logits, reduced } = work else {
+        let MtpWork::Predict {
+            logits, reduced, ..
+        } = work
+        else {
             // Protect the exposed residual before a rebuild reuses h.
             crate::metal_backend::post_dispatch_barrier(encoder);
             return Ok(());
@@ -3179,6 +3243,7 @@ impl FlashNextSession {
             hidden: c.hidden,
             top_k: c.top_k,
             qwen4_resident_decode,
+            moe_decode: self.fold_moe && qwen4_resident_decode,
             dflash_taps: self.dflash_taps.as_ref(),
         };
         for (index, (layer, state)) in self
@@ -3360,6 +3425,8 @@ struct LayerEncoder<'s> {
     hidden: usize,
     top_k: usize,
     qwen4_resident_decode: bool,
+    // NOTE: Draft predictions may fold the MoE. Replay and MTP seed rows retain their path.
+    moe_decode: bool,
     dflash_taps: Option<&'s DFlashTapCapture>,
 }
 
@@ -3555,23 +3622,51 @@ impl LayerEncoder<'_> {
         if let Some(experts) = forced_routing.and_then(Option::take) {
             crate::metal_backend::force_next_topk(experts);
         }
-        let encoder = step_stage!(encoders, Moe, "router/top-k");
+        let encoder = step_stage!(
+            encoders,
+            Moe,
+            if self.moe_decode {
+                "router"
+            } else {
+                "router/top-k"
+            }
+        );
         {
             #[cfg(feature = "devtools")]
             let mut stages = encoders.stage_hook(Brick::Moe);
-            self.executor.encode_moe_shared_buffers_staged(
-                encoder,
-                owned,
-                self.x,
-                None,
-                self.branch,
-                self.hidden,
-                &layer.moe,
-                self.top_k,
-                self.qwen4_resident_decode,
-                #[cfg(feature = "devtools")]
-                stages.as_mut().map(|hook| hook as &mut _),
-            )?;
+            if self.moe_decode {
+                crate::metal_backend::ops::moe::decode::Decode {
+                    input: self.x,
+                    output: self.branch,
+                    weights: &layer.moe,
+                    hidden: self.hidden,
+                    top_k: self.top_k,
+                    residual: None,
+                }
+                .encode(
+                    self.executor,
+                    encoder,
+                    owned,
+                    self.qwen4_resident_decode,
+                    None,
+                    #[cfg(feature = "devtools")]
+                    stages.as_mut().map(|hook| hook as &mut _),
+                )?;
+            } else {
+                self.executor.encode_moe_shared_buffers_staged(
+                    encoder,
+                    owned,
+                    self.x,
+                    None,
+                    self.branch,
+                    self.hidden,
+                    &layer.moe,
+                    self.top_k,
+                    self.qwen4_resident_decode,
+                    #[cfg(feature = "devtools")]
+                    stages.as_mut().map(|hook| hook as &mut _),
+                )?;
+            }
         }
         #[cfg(all(test, feature = "devtools"))]
         let encoder = encoders.at(Brick::Moe)?;

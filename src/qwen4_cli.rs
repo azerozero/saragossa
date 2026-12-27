@@ -19,6 +19,7 @@ Set a switch in the left column to 0 before startup to disable that optimization
   SARAGOSSA_RUST_MOE_SHARED_U8          Fused u8 shared expert (default on for Flash-Next only)
   SARAGOSSA_QWEN4_HC_BOUNDARY           Two-dispatch hyper-connection boundaries
   SARAGOSSA_QWEN4_QSA_BF16_KV           Temporary bf16 KV mirror for one-pass sparse prefill
+  SARAGOSSA_QWEN4_MOE_DECODE            Three-dispatch MoE for greedy AR and depth-one MTP (requires shared u8)
 Use --profile exact for reference arithmetic. Inspect settings with saragossa config print.
 Use --set acceleration.qwen4_encode_ahead=false for serial command recording.
 SARAGOSSA_QWEN4_DECODE_TRACE=1 prints decode encode/wait times (devtools only, off by default).

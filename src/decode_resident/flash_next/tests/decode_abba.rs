@@ -91,7 +91,7 @@ fn measure(test: &str, mtp: bool) -> DiagResult {
                 } else {
                     s.begin_prompt(false)?;
                     s.prefill(prefix)?;
-                    let mut steps = s.ar_steps(false, false);
+                    let mut steps = s.ar_steps(false, false, true);
                     let mut tokens = Vec::with_capacity(DECODE + 1);
                     let mut input = steps.step(last, true)?.argmax as usize;
                     tokens.push(input);
@@ -121,7 +121,7 @@ fn measure(test: &str, mtp: bool) -> DiagResult {
                 Ok(Observation {
                     // NOTE: The v1 wire format calls the scored duration ttft_ns.
                     // These endpoints always score fixed-count decode wall time.
-                    ttft: decode,
+                    elapsed: decode,
                     prefill: None,
                     first: tokens[0] as u32,
                     rows: if super::super::session::prefill_rows() <= 1 {

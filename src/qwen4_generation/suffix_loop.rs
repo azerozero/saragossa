@@ -16,7 +16,8 @@ const PROMPT: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4,
 
 #[derive(Default)]
 struct FlashNextSession {
-    compact: Option<DraftVocab>,
+    draft_head: Option<DraftVocab>,
+    fold_requests: usize,
     committed: Vec<usize>,
     pending: Vec<usize>,
     history: Option<Vec<(Vec<f32>, usize)>>,
@@ -36,11 +37,16 @@ struct ArSteps<'a> {
     session: &'a mut FlashNextSession,
     logits: bool,
     capture: bool,
+    fold: bool,
 }
 
 impl ArSteps<'_> {
     fn step(&mut self, token: usize, _more: bool) -> Result<Row> {
-        self.session.step(token, self.logits, self.capture)
+        if self.fold {
+            self.session.greedy_step(token, self.logits, self.capture)
+        } else {
+            self.session.step(token, self.logits, self.capture)
+        }
     }
 }
 
@@ -59,6 +65,19 @@ struct Row {
 }
 
 impl FlashNextSession {
+    fn with_moe_decode<T>(
+        &mut self,
+        eligible: bool,
+        run: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.fold_requests += usize::from(eligible);
+        run(self)
+    }
+
+    fn greedy_step(&mut self, token: usize, logits: bool, capture: bool) -> Result<Row> {
+        self.with_moe_decode(true, |s| s.step(token, logits, capture))
+    }
+
     fn capacity(&self) -> usize {
         PROMPT.len() + 9
     }
@@ -107,11 +126,12 @@ impl FlashNextSession {
         }
     }
 
-    fn ar_steps(&mut self, logits: bool, capture: bool) -> ArSteps<'_> {
+    fn ar_steps(&mut self, logits: bool, capture: bool, fold: bool) -> ArSteps<'_> {
         ArSteps {
             session: self,
             logits,
             capture,
+            fold,
         }
     }
 
@@ -186,7 +206,7 @@ impl FlashNextSession {
         prepare_verify: bool,
     ) -> Result<(Row, Option<VerifyAhead>)> {
         let mut row = self.mtp_step(input, token, logits, false)?;
-        if let Some(map) = self.compact.as_ref().filter(|_| !logits) {
+        if let Some(map) = self.draft_head.as_ref().filter(|_| !logits) {
             row.argmax = map.global(u32::from(token == 91))?;
         }
         let prepared = prepare_verify.then_some(VerifyAhead {
@@ -331,7 +351,7 @@ fn suffix_and_hybrid_match_ar_and_rebuild_the_d1_history() -> Result<()> {
 fn hybrid_verifies_full_vocab_then_chains_compact_mtp_like_plain_mtp() -> Result<()> {
     let run = |suffix| -> Result<_> {
         let mut session = FlashNextSession {
-            compact: Some(DraftVocab::from_ranked(vec![91, 92], 100, 92)?),
+            draft_head: Some(DraftVocab::from_ranked(vec![91, 92], 100, 92)?),
             history: Some(Vec::new()),
             ..Default::default()
         };
@@ -352,6 +372,39 @@ fn hybrid_verifies_full_vocab_then_chains_compact_mtp_like_plain_mtp() -> Result
     assert_eq!(hybrid.accepted, [2, 2]);
     assert!(hybrid.cycles[0].suffix && !hybrid.cycles[1].suffix);
     assert_eq!(rebuilt, history);
+    Ok(())
+}
+
+#[test]
+fn moe_decode_uses_requested_depth_even_for_a_short_last_cycle() -> Result<()> {
+    for (depth, suffix, compact, fold) in [
+        (0, false, false, true),
+        (1, false, false, true),
+        (2, false, false, false),
+        (1, false, true, false),
+        (0, true, false, false),
+        (1, true, false, false),
+    ] {
+        let mut session = FlashNextSession {
+            history: (depth > 0).then(Vec::new),
+            draft_head: compact
+                .then(|| DraftVocab::from_ranked(vec![91, 92], 100, 92))
+                .transpose()?,
+            ..Default::default()
+        };
+        let options = SpecOptions {
+            suffix: suffix.then_some(crate::runtime_flags::DEFAULT_SUFFIX_PARAMS),
+            ..Default::default()
+        };
+        let run = generate_speculative(&mut session, PROMPT, 3, depth, &[], &options)?;
+        assert_eq!(run.tokens.len(), 3);
+        assert!(run.cycles.iter().all(|c| c.depth <= 1));
+        assert_eq!(
+            session.fold_requests > 0,
+            fold,
+            "depth={depth} suffix={suffix} compact={compact}"
+        );
+    }
     Ok(())
 }
 

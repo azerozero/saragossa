@@ -25,6 +25,7 @@ pub fn decode_probe(test: &str) -> bool {
     )
 }
 
+const MOE_DECODE: &str = "SARAGOSSA_QWEN4_MOE_DECODE";
 const MOE: &str = "SARAGOSSA_QWEN4_PREFILL_MOE_SEG";
 const QSA: &str = "SARAGOSSA_QWEN4_QSA_ONEPASS";
 const SCAN: &str = "SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED";
@@ -268,6 +269,7 @@ impl Options {
             for key in [
                 MOE,
                 AHEAD,
+                MOE_DECODE,
                 QSA,
                 SCAN,
                 PREWORK,
@@ -287,6 +289,7 @@ impl Options {
             );
             let switches: &[&str] = match o.endpoint() {
                 "ar-moe" => &[MOE],
+                "decode-ar-moe" | "decode-mtp1-moe" => &[MOE_DECODE],
                 "mtp1-qsa" => &[QSA],
                 "ar-dn" => {
                     // NOTE: A suppresses both paths. FAST would implicitly enable scan in B.
@@ -321,6 +324,8 @@ impl Options {
 
     pub fn endpoint(&self) -> &str {
         match self.tests[0].rsplit("::").next() {
+            Some("moe_decode_ar_abba") => "decode-ar-moe",
+            Some("moe_decode_mtp1_abba") => "decode-mtp1-moe",
             Some("qwen4_moe_seg_ttft_abba") => "ar-moe",
             Some("qwen4_dn_abba") => "ar-dn",
             Some("qwen4_dn_u8_abba") => "ar-dn-u8",
@@ -344,7 +349,7 @@ impl Options {
         }
         !matches!(
             self.endpoint(),
-            "ar-moe" | "ar-dn" | "ar-dn-u8" | "mtp1-qsa"
+            "ar-moe" | "ar-dn" | "ar-dn-u8" | "mtp1-qsa" | "decode-ar-moe" | "decode-mtp1-moe"
         )
     }
 }
@@ -364,6 +369,23 @@ mod tests {
             }
             assert!(parse("invalid", "0").is_err());
             assert!(parse("0", "2").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_moe_arms_require_an_isolated_switch() -> Result<()> {
+        for mode in ["ar", "mtp1"] {
+            let args = format!(
+                "abba --test decode_resident::flash_next::tests::moe_decode::moe_decode_{mode}_abba --len 4096,32768 --ids p{{len}}.ids --arm A={MOE_DECODE}=0 --arm B={MOE_DECODE}=1"
+            );
+            let parse = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
+            let opts = parse(&args)?;
+            assert!(!opts.single());
+            assert_eq!(opts.endpoint(), format!("decode-{mode}-moe"));
+            assert!(parse(&args.replace("=1", "=0")).is_err());
+            assert!(parse(&args.replace(MOE_DECODE, MOE)).is_err());
+            assert!(parse(&args.replace("=1", "=2")).is_err());
         }
         Ok(())
     }

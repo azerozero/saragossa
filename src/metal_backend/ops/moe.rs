@@ -1,5 +1,9 @@
-//! Routed ReLU² expert plans. The router owns selection and rank order.
-//! Grouping never reads indices back to the CPU.
+//! Routed expert plans. ReLU² products consume router order, while the
+//! affine SwiGLU decode also owns selection. Routes stay on the GPU.
+
+pub(crate) mod decode;
+#[cfg(test)]
+pub(in crate::metal_backend) mod oracle;
 
 use crate::metal_backend::byte_helpers::{checked_u32, set_u32_bytes};
 use crate::metal_backend::dimensions::checked_len;

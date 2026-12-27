@@ -436,7 +436,7 @@ pub fn validate_decode(
             "decode arm mismatch"
         );
         ensure!(
-            d["decode_tokens"] == 128 && d["decode_ns"].as_u64() == Some(take.ttft_ns),
+            d["decode_tokens"] == 128 && d["decode_ns"].as_u64() == Some(take.elapsed_ns()),
             "invalid decode interval"
         );
         ensure!(
@@ -665,7 +665,7 @@ mod tests {
             single: None,
         };
         let mut takes: Vec<_> = plan.slots().into_iter().map(|position| Take {
-            position, first: 7, start_unix_ms: 10, ttft_ns: 123, prefill_ns: None, rows: 1, reused: 0,
+            position, first: 7, start_unix_ms: 10, ttft_ns: Some(123), decode_ns: None, prefill_ns: None, rows: 1, reused: 0,
             dispatch: serde_json::json!({"ids_sha256": prompt_hash(&[7,8]), "encode_ahead": position.arm == Arm::B,
                 "decode_tokens": 128, "decode_ns": 123}),
         }).collect();

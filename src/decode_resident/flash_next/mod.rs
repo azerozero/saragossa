@@ -122,7 +122,7 @@ pub fn greedy_qwen4_ids(
     let mut input = last;
     let mut tokens = Vec::with_capacity(count);
     let mut first_step = None;
-    let mut steps = session.ar_steps(false, false);
+    let mut steps = session.ar_steps(false, false, true);
     for index in 0..count {
         input = steps.step(input, index + 1 < count)?.argmax as usize;
         tokens.push(input);

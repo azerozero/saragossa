@@ -287,6 +287,7 @@ and batch size at dispatch.
 | `qwen4_prefill_moe_seg` | Compact routing in eligible FAST cooperative prefill |
 | `qwen4_prefill_moe_seg_variant` | `"bm32"` with fused shared combine |
 | `qwen4_qsa_indexed_ar` | Indexed sparse attention during eligible AR steps |
+| `qwen4_moe_decode` | Three-dispatch MoE is on for eligible Flash-Next greedy AR and depth-one MTP. The `exact` preset disables it. See [requirements and measurements](../acceleration-defaults.md#three-dispatch-moe-decode). |
 | `moe_shared_u8` | Fused shared projections for Flash-Next only. An explicit setting applies to all executors. |
 | `qwen4_encode_ahead` | On. Record one AR step or an eligible depth-one MTP verifier during the preceding submission. |
 | `qwen4_hc_boundary` | Two dispatches per eligible resident single-token hyper-connection site |

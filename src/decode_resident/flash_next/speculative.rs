@@ -165,7 +165,7 @@ fn generate_ar_streaming(
     // in the generation, like the first cycle of the speculative path.
     let started = std::time::Instant::now();
     let mut current = *last;
-    let mut steps = session.ar_steps(false, true);
+    let mut steps = session.ar_steps(false, true, true);
     while out.tokens.len() < max_tokens {
         let step = steps.step(current, out.tokens.len() + 1 < max_tokens)?;
         if out.tokens.is_empty() {
@@ -333,6 +333,9 @@ pub(crate) fn generate_speculative_streaming(
     if let Some(profile) = &mut session.draft_profile {
         profile.clear();
     }
+    // NOTE: Use the requested mode, even if a deeper or hybrid generation
+    // has room for only one proposal. Compact heads keep their existing path.
+    let fold_moe = depth == 1 && options.suffix.is_none() && session.draft_head.is_none();
     let mut cycle = 0;
     while out.tokens.len() < max_tokens {
         #[cfg(test)]
@@ -370,7 +373,10 @@ pub(crate) fn generate_speculative_streaming(
             if options.fail_verify_cycle == Some(cycle) {
                 session.fail_verify_row = Some(d);
             }
-            let chain = options.mtp_chain(session, &h, y, d, cycle, out.tokens.len());
+            // The draft submission also records the two-row verifier.
+            let chain = session.with_moe_decode(fold_moe, |s| {
+                options.mtp_chain(s, &h, y, d, cycle, out.tokens.len())
+            });
             #[cfg(test)]
             if options.fail_verify_cycle == Some(cycle) && !matches!(&chain, Ok((_, _, None))) {
                 // NOTE: A prepared error must survive until verification.
@@ -408,7 +414,9 @@ pub(crate) fn generate_speculative_streaming(
         }
         #[cfg(test)]
         let phase_started = std::time::Instant::now();
-        let verified = session.verify_after_draft(&rows, mtp, prepared);
+        // A stale recording falls back to encoding the verifier here.
+        let verified =
+            session.with_moe_decode(fold_moe, |s| s.verify_after_draft(&rows, mtp, prepared));
         #[cfg(test)]
         let verify = phase_started.elapsed();
         #[cfg(test)]
