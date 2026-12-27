@@ -3,8 +3,10 @@
 //! A raw Metal reference preserves the legacy behaviour for other models.
 
 use super::kernel_timing::DispatchPass;
+use crate::{InferError, Result};
 use metal::{ComputeCommandEncoderRef, ComputePipelineStateRef};
 use std::ops::Deref;
+use std::ptr::NonNull;
 
 pub(crate) trait Observer: Sized {
     type Encoder<'a>: StageEncoder<'a, Observation = Self>;
@@ -196,13 +198,44 @@ impl Deref for Observed<'_> {
     }
 }
 
+fn checked_label_ptr<T>(ptr: *const T) -> Result<NonNull<T>> {
+    NonNull::new(ptr.cast_mut())
+        .ok_or_else(|| InferError::Metal("dispatch timing: missing pipeline label".into()))
+}
+
+// metal-rs exposes the nullable label as an unconditional &str. Keep both
+// the NSString and its UTF-8 storage local until the pass copies the name.
+#[expect(unsafe_code, reason = "nullable Metal pipeline label and UTF8String")]
+fn bind_dispatch_label(pass: &dyn DispatchPass, pipeline: &ComputePipelineStateRef) -> Result<()> {
+    use objc::runtime::{Object, Sel};
+    use objc::Message;
+    use std::ffi::{c_char, CStr};
+
+    let error = |e| InferError::Metal(format!("dispatch timing: pipeline label: {e}"));
+    // SAFETY: The live pipeline returns a borrowed NSString or nil from label.
+    let label: *const Object =
+        unsafe { pipeline.send_message(Sel::register("label"), ()) }.map_err(error)?;
+    let label = checked_label_ptr(label)?;
+    // SAFETY: The non-null NSString stays live in the current autorelease
+    // pool. UTF8String returns a nullable pointer to its C string.
+    let bytes: *const c_char =
+        unsafe { label.as_ref().send_message(Sel::register("UTF8String"), ()) }.map_err(error)?;
+    let bytes = checked_label_ptr(bytes)?;
+    // SAFETY: The non-null, NUL-terminated bytes remain valid through bind,
+    // which copies the label before the autorelease pool can drain.
+    let name = unsafe { CStr::from_ptr(bytes.as_ptr()) }
+        .to_str()
+        .map_err(|e| InferError::Metal(format!("dispatch timing: invalid pipeline label: {e}")))?;
+    pass.bind(name)
+}
+
 impl DispatchEncoder for Observed<'_> {
     type Observation = Active;
 
     #[inline]
     fn bind_pipeline(self, pipeline: &ComputePipelineStateRef) -> crate::Result<()> {
         if let Self::Split(pass) = self {
-            pass.bind(pipeline.label())?;
+            bind_dispatch_label(pass, pipeline)?;
         }
         self.set_compute_pipeline_state(pipeline);
         Ok(())
@@ -211,6 +244,20 @@ impl DispatchEncoder for Observed<'_> {
     fn split_dispatches(self) -> bool {
         matches!(self, Self::Split(_))
     }
+}
+
+#[test]
+fn nil_dispatch_label_and_utf8_storage_are_metal_errors() {
+    use std::ptr::null;
+
+    assert!(matches!(
+        checked_label_ptr(null::<objc::runtime::Object>()),
+        Err(InferError::Metal(_))
+    ));
+    assert!(matches!(
+        checked_label_ptr(null::<std::ffi::c_char>()),
+        Err(InferError::Metal(_))
+    ));
 }
 
 impl<'a> StageEncoder<'a> for Observed<'a> {
