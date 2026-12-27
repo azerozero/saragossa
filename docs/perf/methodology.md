@@ -149,12 +149,23 @@ their historical sample counts. Use xtask for randomized, admitted blocks.
 
 ### Flash-Next MoE decode
 
-First run the synthetic AR, verification, guard and projection tests and
+Run the following two tests in fresh processes with both
+`SARAGOSSA_QWEN4_MOE_DECODE` and `RETI_QWEN4_MOE_DECODE` unset.
+
+- `metal_backend::tests::moe_decode_fast::folded::moe_decode_default_bitwise`
+  checks three launches against seven on synthetic data in both math modes.
+- `decode_resident::flash_next::tests::moe_decode::moe_decode_default_greedy_bitwise`
+  checks one greedy step on the full checkpoint. It counts 40 folded
+  selections and 40 combined down projections and compares the output
+  bit for bit with `=0`.
+
+For the explicit comparisons, run the synthetic AR, verification, guard and
+projection tests and
 `decode_resident::flash_next::tests::moe_decode::moe_decode_trunk_and_rollback_bitwise`.
 Run real identity at both prompt lengths with Metal fast math on and off.
-Pass `--env SARAGOSSA_QWEN4_MOE_DECODE=0` to the oracle. The tests explicitly
-select A (`0`) and B (`1`) for both construction and dispatch. The cold
-control opens a separate executor and checks for zero folded launches.
+Pass `--env SARAGOSSA_QWEN4_MOE_DECODE=0` to these oracles. The full-trunk
+test explicitly selects A (`0`) and B (`1`) for construction and dispatch.
+The cold control opens a separate executor and checks for zero folded launches.
 Compare prefill, replay, state and continuation. Stop on any changed word,
 missing launch or skip.
 

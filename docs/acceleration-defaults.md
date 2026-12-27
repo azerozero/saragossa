@@ -26,7 +26,7 @@ is given. Without a profile the engine uses the kernel defaults below.
 
 | Profile | Explicit policy |
 |---|---|
-| `exact` | Disables the Flash-Next optimizations below, FAST, cooperative MoE, dense QSA Steel and exact-weight NA GEMM. Disables automatic model kernel presets and uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
+| `exact` | Disables three-dispatch MoE decode, Qwen4 FAST, cooperative MoE, dense QSA Steel, exact-weight NA GEMM and automatic model kernel presets. Uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
 | `fast` | Enables Qwen4 FAST, cooperative MoE, dense QSA Steel, dense bf16 GEMM and b/a GEMMs. Single-product X1 and shared u8 fusion stay model-specific. These paths can change bits and are judged using KL. |
 | `low-mem` | Smaller server connection/queue/model/cache budgets and 4 GiB memory headroom. |
 | `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
@@ -203,7 +203,8 @@ Flash-Next uses three launches per eligible MoE by default. Set
 `SARAGOSSA_QWEN4_MOE_DECODE=0` before startup or pass
 `--set acceleration.qwen4_moe_decode=false` to skip the library and restore
 seven launches. The `exact` preset disables this optimization. The `fast`
-preset leaves the default implicit.
+preset leaves the default implicit. An invalid environment value warns once
+and falls back to the profile setting or, if absent, the implicit default.
 
 The three launches run the router, selection with gate/up and SwiGLU, then
 down projection with ordered combine. This applies only to greedy AR and full-head
@@ -231,15 +232,19 @@ warns once and uses the original encoders. An explicit `=1` or
 `--set acceleration.qwen4_moe_decode=true` propagates that build error.
 An incompatible profile, layout or disabled prerequisite keeps the original
 encoders even when requested explicitly, with a warning once per row count
-for explicit requests. Malformed affine or dense storage fails before
-dispatch. An error after dispatch propagates without retry.
+for explicit requests. With the implicit default, a missing pipeline or
+incompatible checkpoint bypasses the folded encoder and its storage checks.
+The folded encoder rejects malformed affine or dense storage before dispatch.
+An error after dispatch propagates without retry.
 
-On Apple M5 with Qwen4-35B-A3B oQ4e-MTP at revision `f8864f9a`, the
+On Apple M5 Max with Qwen4-35B-A3B oQ4e-MTP at revision `f8864f9a`, the
 [identity checks](perf/methodology.md#flash-next-moe-decode) matched bit
 for bit at both prompt lengths with Metal fast math on and off. Each timing
 cell used 12 admitted ABBA/BAAB blocks with FAST prefill in 2048-row chunks.
-Rates are medians over 24 takes per arm, each covering 128 decode outputs
-after prefill and MTP seeding. The intervals refer to paired speedups.
+Both arms used serial recording without encode-ahead. Rates are medians
+over 24 takes per arm. Timing started at the last input token after prefill
+and MTP seeding and included the first generated token through output 128.
+The intervals refer to paired speedups.
 
 | Mode | Prompt tokens | A, seven launches (tok/s) | B, three launches (tok/s) | Speedup | Exact 95% interval |
 | --- | ---: | ---: | ---: | ---: | ---: |
