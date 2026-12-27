@@ -357,6 +357,16 @@ pub(crate) fn chrome_trace_path() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
+/// Sections share the Chrome writer. A switch without a path enables nothing.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn trace_gpu_sections() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env_var_exact("SARAGOSSA_TRACE_GPU_SECTIONS").as_deref() == Some("1")
+            && chrome_trace_path().is_some()
+    })
+}
+
 /// Report one wall, wait and GPU breakdown per Qwen4 AR or FAST MTP prefill.
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_profile() -> bool {
@@ -4115,7 +4125,8 @@ pub(crate) fn decode_profile_enabled() -> bool {
         return trace;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_PROFILE", false))
+    *ENABLED
+        .get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_PROFILE", false) || trace_gpu_sections())
 }
 
 #[cfg(any(test, gpu_metal))]

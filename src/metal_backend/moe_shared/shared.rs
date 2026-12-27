@@ -1,6 +1,5 @@
 //! Metal encoding of the routed MoE with a shared expert.
 
-#[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 
 use super::*;
@@ -212,15 +211,13 @@ impl MetalExecutor {
             weights,
             top_k,
             false,
-            #[cfg(feature = "devtools")]
             None,
         )
     }
 
-    /// Same resident dispatches, with optional devtools stage boundaries.
+    /// Same resident dispatches, with optional stage boundaries.
     /// Only Qwen4 single-row decode may opt into its parallel top-k.
     #[expect(clippy::too_many_arguments, reason = "Explicit resident MoE inputs")]
-    #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_moe_shared_buffers_staged<'encoder>(
         &self,
         encoder: &'encoder ComputeCommandEncoderRef,
@@ -232,7 +229,7 @@ impl MetalExecutor {
         weights: &MetalMoeSharedWeights,
         top_k: usize,
         qwen4_resident_decode: bool,
-        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+        mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
         let scratch = self.allocate_moe_shared_scratch(
@@ -256,23 +253,12 @@ impl MetalExecutor {
             scratch,
         };
 
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder = at_encoder_stage(context.encoder, &mut stages, "router/top-k")?;
-        }
+        context.encoder = at_encoder_stage(context.encoder, &mut stages, "router/top-k")?;
         self.encode_moe_shared_route_phase(&mut context)?;
         if moe_shared_route_overlap_enabled() {
-            self.encode_moe_shared_overlap_phases(
-                &mut context,
-                #[cfg(feature = "devtools")]
-                &mut stages,
-            )
+            self.encode_moe_shared_overlap_phases(&mut context, &mut stages)
         } else {
-            self.encode_moe_shared_sequential_phases(
-                &mut context,
-                #[cfg(feature = "devtools")]
-                &mut stages,
-            )
+            self.encode_moe_shared_sequential_phases(&mut context, &mut stages)
         }
     }
 

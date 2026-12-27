@@ -2,7 +2,7 @@
 
 use crate::runtime_flags::trace_prefill_enabled;
 
-use super::kernel_timing::{time_prefill_pass, PrefillKernelTiming};
+use super::kernel_timing::{time_prefill_pass, KernelTiming as PrefillKernelTiming};
 use super::*;
 
 mod admission;

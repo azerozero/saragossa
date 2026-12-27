@@ -25,8 +25,8 @@ use crate::chrome_trace::flash::{Stage, Tracing};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
 use crate::metal_backend::{
     checked_buffer, read_f32_buffer, read_u32_buffer, write_f32_buffer, write_f32_rows,
-    EncoderEndGuard, LinearAttentionMetalState, LinearAttentionStepSpec, LinearAttnResidentDims,
-    MetalExecutor, ScratchPool,
+    EncoderEndGuard, KernelTiming, LinearAttentionMetalState, LinearAttentionStepSpec,
+    LinearAttnResidentDims, MetalExecutor, ScratchPool,
 };
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
@@ -347,6 +347,7 @@ pub(crate) struct FlashNextSession {
     /// Initial (zero) DeltaNet states, for [`Self::reset`].
     initial_linear: Vec<Option<LinearAttentionMetalState>>,
     trace: Tracing,
+    sections: Option<Box<KernelTiming>>,
     /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
     #[cfg(feature = "devtools")]
     profiler: Option<super::profile::StepProfiler>,
@@ -693,8 +694,21 @@ impl FlashNextSession {
         let counters = super::profile::profile_requested();
         #[cfg(not(feature = "devtools"))]
         let counters = false;
+        let trace = Tracing::configured(ckpt.trace_path, counters);
+        let sections = if trace.decode("AR step").sections_enabled() {
+            match KernelTiming::new(executor.device(), c.layer_kinds.len()) {
+                Ok(timer) => Some(Box::new(timer)),
+                Err(error) => {
+                    stderrln!("warning: GPU sections unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut session = Self {
-            trace: Tracing::configured(ckpt.trace_path, counters),
+            trace,
+            sections,
             arena,
             kernels,
             queue: executor.device().new_command_queue(),
@@ -1192,10 +1206,10 @@ impl FlashNextSession {
                 profiler.begin_step();
                 Encoders::profiled(command_buffer, profiler)
             }
-            None => Encoders::single(command_buffer),
+            None => Encoders::for_step(command_buffer, trace, &mut self.sections),
         };
         #[cfg(not(feature = "devtools"))]
-        let mut encoders = Encoders::single(command_buffer);
+        let mut encoders = Encoders::for_step(command_buffer, trace, &mut self.sections);
         let encoded = if batched {
             crate::metal_backend::with_row_exact_matmuls(|| {
                 super::qsa_rows::with_qsa_dense_steel(false, || {
@@ -1213,8 +1227,8 @@ impl FlashNextSession {
             }
             encoded
         };
+        encoders.end_step(&mut self.sections, encoded.is_ok());
         if let Err(error) = encoded {
-            drop(encoders);
             #[cfg(feature = "devtools")]
             {
                 if let Some(profiler) = profiler.as_mut() {
@@ -1233,7 +1247,6 @@ impl FlashNextSession {
             }
             return Err(error);
         }
-        encoders.end();
         #[cfg(feature = "devtools")]
         self.resolve_profile(profiler, command_buffer);
         trace.finish("encode", encoding);
@@ -1241,6 +1254,7 @@ impl FlashNextSession {
         profile.span("counter_readback", |_| {
             self.finish_submission(submitted, base.0 + rows)
         })?;
+        trace.emit_sections(command_buffer, self.sections.as_deref());
         Ok(PendingVerify {
             phase,
             position: base.0,
@@ -2325,6 +2339,11 @@ impl FlashNextSession {
             })
             .collect();
         let ple_step = self.ple_state.step;
+        let trace = if head {
+            self.trace.decode("AR step")
+        } else {
+            self.trace.prefill("prefill replay")
+        };
         let encode_started = std::time::Instant::now();
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
@@ -2336,10 +2355,10 @@ impl FlashNextSession {
                 profiler.begin_step();
                 Encoders::profiled(command_buffer, profiler)
             }
-            None => Encoders::single(command_buffer),
+            None => Encoders::for_step(command_buffer, trace, &mut self.sections),
         };
         #[cfg(not(feature = "devtools"))]
-        let mut encoders = Encoders::single(command_buffer);
+        let mut encoders = Encoders::for_step(command_buffer, trace, &mut self.sections);
         let io = TokenIo {
             ple_bytes: self.ple_state.bytes.clone(),
             index: self.index.clone(),
@@ -2358,8 +2377,8 @@ impl FlashNextSession {
                 qwen4_resident_decode,
             )
         })();
+        encoders.end_step(&mut self.sections, encoded.is_ok());
         if let Err(error) = encoded {
-            drop(encoders);
             #[cfg(feature = "devtools")]
             {
                 if let Some(profiler) = profiler.as_mut() {
@@ -2377,21 +2396,16 @@ impl FlashNextSession {
             }
             return Err(error);
         }
-        encoders.end();
         let encode = encode_started.elapsed();
         #[cfg(feature = "devtools")]
         self.resolve_profile(profiler, command_buffer);
-        let trace = if head {
-            self.trace.decode("AR step")
-        } else {
-            self.trace.prefill("prefill replay")
-        };
         trace.host("staging", host_started, host);
         trace.host("encode", encode_started, encode);
         self.finish_submission(
             profile.submit(trace, command_buffer, None),
             self.position + 1,
         )?;
+        trace.emit_sections(command_buffer, self.sections.as_deref());
         self.ple_state.context = context;
         let width = self.hc_dims.width();
         let (vocab, layer_count) = (self.ckpt.config.vocab, self.ckpt.config.layer_kinds.len());
@@ -2680,10 +2694,11 @@ impl FlashNextSession {
                 p.begin_step();
                 Encoders::profiled(command_buffer, p)
             }
-            None => Encoders::single(command_buffer),
+            None => Encoders::for_step(command_buffer, trace, &mut self.sections),
         };
         #[cfg(not(all(test, feature = "devtools")))]
-        let mut encoders = Encoders::single(command_buffer);
+        let mut encoders = Encoders::for_step(command_buffer, trace, &mut self.sections);
+        encoders.layer(c.layer_kinds.len());
         let encoded = match h {
             MtpInput::Host(h) => write_f32_buffer(&buffers.h[0], h),
             MtpInput::Resident(source) => encoders.at(Brick::Hc).and_then(|encoder| {
@@ -2700,8 +2715,8 @@ impl FlashNextSession {
             }),
         }
         .and_then(|()| self.encode_mtp(&mut encoders, rows, MtpWork::Predict { logits, reduced }));
+        encoders.end_step(&mut self.sections, encoded.is_ok());
         if let Err(error) = encoded {
-            drop(encoders);
             #[cfg(all(test, feature = "devtools"))]
             if let Some(mut p) = profile {
                 p.abort_step();
@@ -2715,7 +2730,6 @@ impl FlashNextSession {
             }
             return Err(error);
         }
-        encoders.end();
         #[cfg(all(test, feature = "devtools"))]
         {
             self.draft_profile = profile;
@@ -2732,6 +2746,7 @@ impl FlashNextSession {
             self.poisoned = true;
             return Err(error);
         }
+        trace.emit_sections(command_buffer, self.sections.as_deref());
         // The step is committed (row `rows` appended): a failed read-back
         // reports it explicitly, so that no resume replays the pair.
         let engaged = |error: InferError| {
@@ -3077,6 +3092,7 @@ impl FlashNextSession {
             .zip(self.states.iter_mut())
             .enumerate()
         {
+            encoders.layer(index);
             if index == c.ple_layer {
                 let encoder = step_stage!(encoders, Ple, "lookup/project/gate (merged)");
                 encode_ple(
@@ -3446,8 +3462,7 @@ impl LayerEncoder<'_> {
         }
         let encoder = step_stage!(encoders, Moe, "router/top-k");
         {
-            #[cfg(feature = "devtools")]
-            let mut stages = encoders.stage_hook(Brick::Moe);
+            let mut stages = encoders.moe_hook();
             self.executor.encode_moe_shared_buffers_staged(
                 encoder,
                 owned,
@@ -3458,11 +3473,10 @@ impl LayerEncoder<'_> {
                 &layer.moe,
                 self.top_k,
                 self.qwen4_resident_decode,
-                #[cfg(feature = "devtools")]
                 stages.as_mut().map(|hook| hook as &mut _),
             )?;
         }
-        #[cfg(all(test, feature = "devtools"))]
+        #[cfg(test)]
         let encoder = encoders.at(Brick::Moe)?;
         #[cfg(test)]
         if crate::metal_backend::forced_topk_pending() {

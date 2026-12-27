@@ -13,6 +13,14 @@ use std::time::{Duration, Instant};
 const HOST: &str = "host Instant";
 const GPU: &str = "Metal GPUStartTime";
 
+pub(crate) struct GpuSection {
+    pub(crate) name: &'static str,
+    pub(crate) layer: Option<usize>,
+    pub(crate) launches: u64,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
 // A thread owns only its current writer's lanes. Exiting drops all of them.
 // Track IDs, unlike thread-local lane indices, are unique throughout a file.
 #[derive(Default)]
@@ -135,6 +143,78 @@ impl Writer {
                 "ts":ts, "dur":dur, "args":{"clock":label}
             }),
         )?;
+        self.append(bytes)
+    }
+
+    fn gpu_sections(
+        &mut self,
+        stage: &'static str,
+        (start, end): (f64, f64),
+        mode: &str,
+        truncated: bool,
+        sections: impl Iterator<Item = GpuSection>,
+    ) -> io::Result<()> {
+        // Use the completed parent on this thread. Counter nanoseconds and
+        // GPUStartTime do not necessarily share an epoch.
+        let Some((origin, tid)) = TRACKS.with_borrow(|tracks| {
+            (tracks.writer_id == self.id).then_some(())?;
+            Some((tracks.gpu_origin?, *tracks.lanes.get(&(GPU, stage))?))
+        }) else {
+            return Ok(());
+        };
+        if !start.is_finite() || !end.is_finite() || start < origin || end <= start {
+            return Ok(());
+        }
+        let ts = (start - origin) * 1e6;
+        let mut bytes = Vec::new();
+        let mut first = None;
+        let mut totals = std::collections::BTreeMap::new();
+        let mut clipped = 0;
+        for section in sections {
+            let base = *first.get_or_insert(section.start);
+            let Some(offset) = section.start.checked_sub(base) else {
+                continue;
+            };
+            let ns = section.end - section.start;
+            if (section.end - base) as f64 > (end - start) * 1e9 {
+                clipped += 1;
+                continue;
+            }
+            let total = totals.entry(section.name).or_insert((0_u128, 0_u64));
+            total.0 += u128::from(ns);
+            total.1 += section.launches;
+            bytes.push(b',');
+            serde_json::to_writer(
+                &mut bytes,
+                &json!({
+                    "ph":"X", "pid":2, "tid":tid, "name":section.name, "cat":"GPU section",
+                    "ts":ts + offset as f64 / 1e3, "dur":ns as f64 / 1e3,
+                    "args":{"layer":section.layer,"launches":section.launches,"sampling_mode":mode}
+                }),
+            )?;
+        }
+        let totals: serde_json::Map<_, _> = totals
+            .into_iter()
+            .map(|(name, (ns, launches))| {
+                (
+                    name.to_owned(),
+                    json!({"ms":ns as f64 / 1e6, "launches":launches}),
+                )
+            })
+            .collect();
+        bytes.push(b',');
+        serde_json::to_writer(
+            &mut bytes,
+            &json!({
+                "ph":"i", "s":"t", "pid":2, "tid":tid, "ts":ts,
+                "name":"GPU section totals", "cat":stage,
+                "args":{"totals":totals, "sampling_mode":mode, "truncated":truncated, "outside_buffer":clipped}
+            }),
+        )?;
+        self.append(bytes)
+    }
+
+    fn append(&mut self, mut bytes: Vec<u8>) -> io::Result<()> {
         // Keep a complete document after every append, even for long-lived
         // servers without an explicit profiling shutdown. No growing RAM log.
         bytes.extend_from_slice(b"]}");
@@ -185,6 +265,7 @@ pub(crate) mod flash {
     pub(crate) struct Tracing {
         prefill: Option<&'static Sink>,
         decode: Option<&'static Sink>,
+        sections: bool,
     }
 
     impl Tracing {
@@ -210,6 +291,7 @@ pub(crate) mod flash {
             Self {
                 prefill: sink,
                 decode: sink.filter(|_| decode),
+                sections: !counters && runtime_flags::trace_gpu_sections(),
             }
         }
 
@@ -218,6 +300,7 @@ pub(crate) mod flash {
             Self {
                 prefill: Some(sink),
                 decode: Some(sink),
+                sections: false,
             }
         }
 
@@ -226,6 +309,7 @@ pub(crate) mod flash {
             Stage {
                 sink: self.prefill,
                 stage,
+                sections: false,
             }
         }
 
@@ -234,6 +318,7 @@ pub(crate) mod flash {
             Stage {
                 sink: self.decode,
                 stage,
+                sections: self.sections,
             }
         }
     }
@@ -242,9 +327,44 @@ pub(crate) mod flash {
     pub(crate) struct Stage {
         sink: Option<&'static Sink>,
         stage: &'static str,
+        sections: bool,
     }
 
     impl Stage {
+        #[inline]
+        pub(crate) fn sections_enabled(self) -> bool {
+            self.sections && self.active().is_some()
+        }
+
+        #[cfg(gpu_metal)]
+        pub(crate) fn emit_sections(
+            self,
+            command: &CommandBufferRef,
+            timing: Option<&metal_backend::KernelTiming>,
+        ) {
+            let Some(timing) = timing.filter(|_| self.sections) else {
+                return;
+            };
+            let Some(sink) = self.active() else { return };
+            let mode = if timing.uses_dispatch_boundary() {
+                "dispatch_boundary"
+            } else {
+                "stage_boundary"
+            };
+            match timing.sections() {
+                Ok(sections) => sink.write(|writer| {
+                    writer.gpu_sections(
+                        self.stage,
+                        metal_backend::command_buffer_gpu_times(command),
+                        mode,
+                        timing.truncated(),
+                        sections,
+                    )
+                }),
+                Err(error) => stderrln!("warning: GPU section readback failed: {error}"),
+            }
+        }
+
         #[inline]
         fn active(self) -> Option<&'static Sink> {
             self.sink.filter(|s| !s.failed.load(Ordering::Relaxed))
@@ -318,6 +438,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sections_nest_on_the_parent_lane_and_sum_by_kind() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.json");
+        let mut writer = Writer::create(&path)?;
+        writer.gpu("prefill chunk", 9.0, 9.5)?;
+        writer.gpu("AR step", 10.0, 10.001)?;
+        let pair = |name, layer, launches, start, end| GpuSection {
+            name,
+            layer,
+            launches,
+            start,
+            end,
+        };
+        writer.gpu_sections(
+            "AR step",
+            (10.0, 10.001),
+            "stage_boundary",
+            true,
+            [
+                pair("HC", Some(0), 2, 50_000, 51_000),
+                pair("QSA", Some(0), 7, 52_500, 60_000),
+                pair("HC", Some(1), 3, 60_000, 62_000),
+                pair("lm_head/argmax", None, 2, 63_000, 1_100_000),
+            ]
+            .into_iter(),
+        )?;
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let events = trace["traceEvents"].as_array().unwrap();
+        let parent = events.iter().find(|e| e["name"] == "AR step").unwrap();
+        let sections: Vec<_> = events
+            .iter()
+            .filter(|e| e["cat"] == "GPU section")
+            .collect();
+        assert_eq!(sections.len(), 3);
+        for section in &sections {
+            assert_eq!(section["tid"], parent["tid"]);
+            assert_eq!(section["pid"], parent["pid"]);
+            assert_eq!(section["args"]["sampling_mode"], "stage_boundary");
+        }
+        assert_eq!(sections[0]["ts"], parent["ts"]);
+        assert_eq!(sections[1]["ts"], 1_000_002.5);
+        assert_eq!(sections[1]["dur"], 7.5);
+        assert_eq!(sections[2]["args"]["layer"], 1);
+        let summary = events.last().unwrap();
+        assert_eq!(summary["ph"], "i");
+        assert_eq!(
+            summary["args"]["totals"]["HC"],
+            json!({"ms":0.003,"launches":5})
+        );
+        assert_eq!(summary["args"]["outside_buffer"], 1);
+        assert_eq!(summary["args"]["truncated"], true);
+        Ok(())
+    }
+
+    #[test]
     fn trace_schema_tracks_and_clock_origins() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("trace.json");
@@ -360,6 +535,40 @@ mod tests {
     }
 
     #[test]
+    fn section_switch_requires_a_decode_sink() -> io::Result<()> {
+        const CHILD: &str = "SARAGOSSA_TEST_SECTION_SWITCH";
+        if let Some(value) = std::env::var_os(CHILD) {
+            let enabled = value == "1";
+            let trace =
+                flash::Tracing::configured(crate::runtime_flags::chrome_trace_path(), false);
+            assert!(!trace.prefill("prefill chunk").sections_enabled());
+            assert_eq!(trace.decode("AR step").sections_enabled(), enabled);
+            assert!(trace.decode("AR step").start().is_some());
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        for value in ["0", "1"] {
+            let path = dir.path().join(value);
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "chrome_trace::tests::section_switch_requires_a_decode_sink",
+                ])
+                .env(CHILD, value)
+                .env("SARAGOSSA_TRACE_CHROME", &path)
+                .env("SARAGOSSA_TRACE_GPU_SECTIONS", value)
+                .env(
+                    "SARAGOSSA_RUST_DECODE_PROFILE",
+                    if value == "1" { "0" } else { "1" },
+                )
+                .status()?;
+            assert!(status.success());
+            assert_eq!(std::fs::read(path)?, br#"{"traceEvents":[]}"#);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn path_alone_does_not_activate_profiling() -> io::Result<()> {
         const CHILD: &str = "SARAGOSSA_TEST_CHROME_PATH_ONLY";
         if std::env::var_os(CHILD).is_some() {
@@ -378,6 +587,7 @@ mod tests {
             ])
             .env(CHILD, "1")
             .env("SARAGOSSA_TRACE_CHROME", &path)
+            .env("SARAGOSSA_TRACE_GPU_SECTIONS", "0")
             .env("SARAGOSSA_RUST_DECODE_PROFILE", "0")
             .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "0")
             .status()?;
@@ -399,6 +609,7 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .env_remove("SARAGOSSA_TRACE_CHROME")
+                .env("SARAGOSSA_TRACE_GPU_SECTIONS", "1")
                 .env("SARAGOSSA_RUST_DECODE_PROFILE", "1")
                 .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "1")
                 .output()?;
@@ -416,9 +627,11 @@ mod tests {
         #[cfg(not(feature = "devtools"))]
         let path = crate::runtime_flags::chrome_trace_path();
         assert!(path.is_none());
+        assert!(!crate::runtime_flags::trace_gpu_sections());
         for counters in [false, true] {
             let tracing = flash::Tracing::configured(path, counters);
             for stage in [tracing.prefill("prefill chunk"), tracing.decode("AR step")] {
+                assert!(!stage.sections_enabled());
                 let start = stage.start();
                 assert!(start.is_none());
                 stage.finish("encode", start);

@@ -1374,7 +1374,7 @@ impl MetalExecutor {
                 guard.end();
             }
             if let Some(timing) = kernel_timing.as_ref() {
-                timing.encode_resolve(command_buffer)?;
+                timing.encode_resolve(command_buffer);
             }
             let wait_started = trace.then(std::time::Instant::now);
             crate::thermal_guard::commit(command_buffer)?;

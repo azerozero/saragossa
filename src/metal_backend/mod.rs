@@ -64,9 +64,7 @@ mod core;
 mod dimensions;
 mod dn_prefill;
 mod eligibility;
-#[cfg(any(test, feature = "devtools"))]
 mod encoder_stage;
-#[cfg(any(test, feature = "devtools"))]
 pub(crate) use encoder_stage::{at_encoder_stage, EncoderStageHook};
 #[cfg(test)]
 pub(crate) use encoder_stage::{capture_dispatch_paths, time_encoder_stages};
@@ -74,6 +72,7 @@ mod flags;
 mod kernel_timing;
 #[cfg(feature = "devtools")]
 pub(crate) use kernel_timing::device_counter_sets;
+pub(crate) use kernel_timing::KernelTiming;
 mod lightbatch_duo;
 mod lightbatch_multi;
 mod linear_attention;
@@ -223,7 +222,6 @@ use self::na_gemm::NA_GEMM_SRC;
 #[cfg(test)]
 use self::pipelines::KernelSources;
 pub(crate) use self::pipelines::{compile_batches, compile_library, pipeline};
-#[cfg(feature = "devtools")]
 pub(crate) use self::profiling::decode_profile_thread_dispatches;
 #[cfg(test)]
 pub(crate) use self::profiling::take_dispatch_shapes_for_test;

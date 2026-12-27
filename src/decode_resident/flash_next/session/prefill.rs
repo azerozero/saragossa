@@ -1173,6 +1173,7 @@ impl FlashNextSession {
         };
         let (mut linear_index, mut full_index) = (0, 0);
         for index in 0..self.weights.layers.len() {
+            encoders.layer(index);
             #[cfg(test)]
             if prefill {
                 crate::metal_backend::ops::shadow::layer(index);
@@ -1577,7 +1578,7 @@ impl FlashNextSession {
                 )?;
             } else {
                 #[cfg(feature = "devtools")]
-                let mut stages = encoders.stage_hook(Brick::Moe);
+                let mut stages = encoders.moe_hook();
                 let flash_verify = verify.is_some();
                 #[cfg(test)]
                 let flash_verify = flash_verify

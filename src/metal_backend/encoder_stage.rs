@@ -1,6 +1,6 @@
 //! Optional encoder boundaries for driver-level GPU sub-step profiling.
 //!
-//! Compiled only with `devtools` or in tests. The driver supplies the labels.
+//! The driver supplies the labels.
 
 use metal::ComputeCommandEncoderRef;
 

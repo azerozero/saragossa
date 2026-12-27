@@ -1,6 +1,7 @@
-//! Opt-in GPU timestamps for the resident prefill.
+//! Opt-in GPU timestamps for the resident prefill and Flash-Next decode.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use metal::{
     Buffer, CommandBufferRef, ComputeCommandEncoderRef, CounterSampleBuffer,
@@ -10,7 +11,8 @@ use metal::{
 
 use crate::{InferError, Result};
 
-use super::byte_len;
+use super::{byte_len, decode_profile_thread_dispatches, EncoderEndGuard};
+use crate::chrome_trace::GpuSection;
 
 const COUNTER_ERROR_VALUE: u64 = u64::MAX;
 
@@ -25,6 +27,8 @@ struct SamplePair {
     label: &'static str,
     start: usize,
     end: usize,
+    layer: Option<usize>,
+    launches: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -33,19 +37,21 @@ struct TimingAccum {
     calls: u64,
 }
 
-/// Aggregates the GPU timestamps of a resident prefill.
-pub(super) struct PrefillKernelTiming {
+/// Timestamp pairs for one command buffer. Decode reuses the storage across steps.
+pub(crate) struct KernelTiming {
     sample_buffer: CounterSampleBuffer,
     resolved_buffer: Buffer,
     sample_count: usize,
     next_sample: usize,
     mode: SamplingMode,
     pairs: Vec<SamplePair>,
+    open: Option<SamplePair>,
+    dispatch_clock: Option<(Instant, u64)>,
     /// Sections encoded without timestamps once the buffer is full.
     dropped: usize,
 }
 
-impl PrefillKernelTiming {
+impl KernelTiming {
     /// Builds the timestamp counter if the device exposes it.
     pub(super) fn try_new(device: &Device, layers: usize) -> Option<Self> {
         if !crate::runtime_flags::gpu_timestamps_enabled() {
@@ -60,7 +66,7 @@ impl PrefillKernelTiming {
         }
     }
 
-    fn new(device: &Device, layers: usize) -> Result<Self> {
+    pub(crate) fn new(device: &Device, layers: usize) -> Result<Self> {
         let (counter_set, available) = select_timestamp_counter_set(device);
         let counter_set = counter_set.ok_or_else(|| {
             InferError::Metal(format!(
@@ -101,7 +107,7 @@ impl PrefillKernelTiming {
             ))
         })?);
         descriptor.set_storage_mode(MTLStorageMode::Shared);
-        descriptor.set_label("reti prefill timestamp counters");
+        descriptor.set_label("GPU timestamp counters");
         let sample_buffer = device
             .new_counter_sample_buffer_with_descriptor(&descriptor)
             .map_err(|error| InferError::Metal(format!("MTLCounterSampleBuffer: {error}")))?;
@@ -120,11 +126,13 @@ impl PrefillKernelTiming {
             next_sample: 0,
             mode,
             pairs: Vec::new(),
+            open: None,
+            dispatch_clock: None,
             dropped: 0,
         })
     }
 
-    pub(super) fn uses_dispatch_boundary(&self) -> bool {
+    pub(crate) fn uses_dispatch_boundary(&self) -> bool {
         matches!(self.mode, SamplingMode::DispatchBoundary)
     }
 
@@ -140,20 +148,27 @@ impl PrefillKernelTiming {
             label,
             start: self.next_sample,
             end,
+            layer: None,
+            launches: 0,
         };
         self.next_sample = end + 1;
         Some(pair)
     }
 
-    fn encoder_attachment(
+    fn stage_encoder<'a>(
         &self,
+        command: &'a CommandBufferRef,
         pair: SamplePair,
-    ) -> metal::ComputePassSampleBufferAttachmentDescriptor {
+    ) -> &'a ComputeCommandEncoderRef {
         let attachment = metal::ComputePassSampleBufferAttachmentDescriptor::new();
         attachment.set_sample_buffer(&self.sample_buffer);
         attachment.set_start_of_encoder_sample_index(pair.start as u64);
         attachment.set_end_of_encoder_sample_index(pair.end as u64);
-        attachment
+        let descriptor = metal::ComputePassDescriptor::new();
+        descriptor
+            .sample_buffer_attachments()
+            .set_object_at(0, Some(&attachment));
+        command.compute_command_encoder_with_descriptor(descriptor)
     }
 
     fn begin_dispatch_sample(&self, encoder: &ComputeCommandEncoderRef, pair: SamplePair) {
@@ -168,25 +183,98 @@ impl PrefillKernelTiming {
         self.pairs.push(pair);
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.pairs.clear();
+        self.open = None;
+        self.next_sample = 0;
+        self.dropped = 0;
+        self.dispatch_clock = self.uses_dispatch_boundary().then(|| self.clock());
+    }
+
+    // Immediate-mode devices can return GPU ticks. Measure their rate over
+    // this step against monotonic time, without assuming a CPU tick unit.
+    fn clock(&self) -> (Instant, u64) {
+        let (mut cpu, mut gpu) = (0, 0);
+        self.resolved_buffer
+            .device()
+            .sample_timestamps(&mut cpu, &mut gpu);
+        (Instant::now(), gpu)
+    }
+
+    /// Consecutive groups of the same kind in one layer share a sample pair.
+    pub(crate) fn section<'a>(
+        &mut self,
+        command: &'a CommandBufferRef,
+        guard: &mut Option<EncoderEndGuard<'a>>,
+        label: &'static str,
+        layer: Option<usize>,
+    ) {
+        if self
+            .open
+            .is_some_and(|p| (p.label, p.layer) == (label, layer))
+            || self.dropped != 0
+        {
+            return;
+        }
+        self.close_section(guard);
+        let Some(mut pair) = self.reserve_pair(label) else {
+            // After the cap, encode the entire remaining tail on one encoder.
+            guard
+                .get_or_insert_with(|| EncoderEndGuard::new(command.new_compute_command_encoder()));
+            return;
+        };
+        pair.layer = layer;
+        pair.launches = decode_profile_thread_dispatches();
+        if self.uses_dispatch_boundary() {
+            let live = guard
+                .get_or_insert_with(|| EncoderEndGuard::new(command.new_compute_command_encoder()));
+            self.begin_dispatch_sample(live.encoder(), pair);
+        } else {
+            *guard = Some(EncoderEndGuard::new(self.stage_encoder(command, pair)));
+        }
+        self.open = Some(pair);
+    }
+
+    pub(crate) fn close_section(&mut self, guard: &mut Option<EncoderEndGuard<'_>>) {
+        let Some(mut pair) = self.open.take() else {
+            return;
+        };
+        if self.uses_dispatch_boundary() {
+            if let Some(live) = guard {
+                self.end_dispatch_sample(live.encoder(), pair);
+            }
+        } else if let Some(live) = guard.take() {
+            live.end();
+        }
+        pair.launches = decode_profile_thread_dispatches().wrapping_sub(pair.launches);
+        self.push_pair(pair);
+    }
+
+    pub(crate) fn truncated(&self) -> bool {
+        self.dropped != 0
+    }
+
     /// Encodes the resolution of the timestamps into a CPU-readable buffer.
-    pub(super) fn encode_resolve(&self, command_buffer: &CommandBufferRef) -> Result<()> {
+    pub(crate) fn encode_resolve(&self, command_buffer: &CommandBufferRef) {
+        if self.next_sample == 0 {
+            return;
+        }
         let blit = command_buffer.new_blit_command_encoder();
         blit.resolve_counters(
             &self.sample_buffer,
-            NSRange::new(0, self.sample_count as u64),
+            NSRange::new(0, self.next_sample as u64),
             &self.resolved_buffer,
             0,
         );
         blit.end_encoding();
-        Ok(())
     }
 
-    /// Prints the per-label table after `wait_until_completed`.
+    /// Only read after the resolving command buffer completes.
     #[allow(
         unsafe_code,
         reason = "reads a Shared MTLBuffer of counter results after the GPU wait"
     )]
-    pub(super) fn dump_report(&self) -> Result<()> {
+    fn samples(&self) -> Result<&[u64]> {
         let ptr = self.resolved_buffer.contents().cast::<u64>();
         if ptr.is_null() {
             return Err(InferError::Metal(
@@ -194,18 +282,56 @@ impl PrefillKernelTiming {
             ));
         }
         // SAFETY: `resolved_buffer` is StorageModeShared and sized for
-        // `sample_count` u64 values, and the command buffer that called
+        // at least `next_sample` aligned u64 values, and the command buffer that called
         // `resolveCounters` has completed before this read.
-        let samples = unsafe { std::slice::from_raw_parts(ptr, self.sample_count) };
-        let mut rows: HashMap<&'static str, TimingAccum> = HashMap::new();
-        for pair in &self.pairs {
-            let Some((&start, &end)) = samples.get(pair.start).zip(samples.get(pair.end)) else {
-                continue;
-            };
-            if start == COUNTER_ERROR_VALUE || end == COUNTER_ERROR_VALUE || end <= start {
-                continue;
+        Ok(unsafe { std::slice::from_raw_parts(ptr, self.next_sample) })
+    }
+
+    pub(crate) fn sections(&self) -> Result<impl Iterator<Item = GpuSection> + '_> {
+        let samples = self.samples()?;
+        let (base, scale) = if let Some((before, first)) = self.dispatch_clock {
+            let (after, last) = self.clock();
+            if last <= first {
+                return Err(InferError::Metal("invalid GPU clock calibration".into()));
             }
-            let entry = rows.entry(pair.label).or_default();
+            (
+                first,
+                (after - before).as_secs_f64() * 1e9 / (last - first) as f64,
+            )
+        } else {
+            (0, 1.0)
+        };
+        Ok(self.pairs.iter().filter_map(move |pair| {
+            let (&start, &end) = samples.get(pair.start).zip(samples.get(pair.end))?;
+            if start == 0 || start < base || end == COUNTER_ERROR_VALUE || end <= start {
+                return None;
+            }
+            let ns = |time| {
+                if base == 0 {
+                    time
+                } else {
+                    ((time - base) as f64 * scale).round() as u64
+                }
+            };
+            let (start, end) = (ns(start), ns(end));
+            (end > start).then_some(GpuSection {
+                name: pair.label,
+                layer: pair.layer,
+                launches: pair.launches,
+                start,
+                end,
+            })
+        }))
+    }
+
+    /// Prints the per-label table after `wait_until_completed`.
+    pub(super) fn dump_report(&self) -> Result<()> {
+        let mut rows: HashMap<&'static str, TimingAccum> = HashMap::new();
+        for GpuSection {
+            name, start, end, ..
+        } in self.sections()?
+        {
+            let entry = rows.entry(name).or_default();
             entry.total_ns += u128::from(end - start);
             entry.calls += 1;
         }
@@ -238,7 +364,7 @@ impl PrefillKernelTiming {
 
 /// Runs `encode` between two GPU samples if the timer is active.
 pub(super) fn time_prefill_pass<F>(
-    timing: Option<&mut PrefillKernelTiming>,
+    timing: Option<&mut KernelTiming>,
     command_buffer: &CommandBufferRef,
     fallback_encoder: Option<&ComputeCommandEncoderRef>,
     label: &'static str,
@@ -252,7 +378,7 @@ where
 
 /// Runs `encode` between two GPU samples and returns its value.
 pub(super) fn time_prefill_value<T, F>(
-    timing: Option<&mut PrefillKernelTiming>,
+    timing: Option<&mut KernelTiming>,
     command_buffer: &CommandBufferRef,
     fallback_encoder: Option<&ComputeCommandEncoderRef>,
     label: &'static str,
@@ -290,12 +416,7 @@ where
             result
         }
         SamplingMode::StageBoundary => {
-            let attachment = timer.encoder_attachment(pair);
-            let descriptor = metal::ComputePassDescriptor::new();
-            descriptor
-                .sample_buffer_attachments()
-                .set_object_at(0, Some(&attachment));
-            let encoder = command_buffer.compute_command_encoder_with_descriptor(descriptor);
+            let encoder = timer.stage_encoder(command_buffer, pair);
             let result = encode(encoder);
             encoder.end_encoding();
             timer.push_pair(pair);

@@ -1,11 +1,12 @@
-//! Encoders for one Flash-Next step: a single encoder in production. With the
+//! Flash-Next uses one encoder unless profiling splits a step. With the
 //! `devtools` profile, one encoder per brick (mode 1) or sub-step (mode 2),
 //! sampled at stage boundaries (the only counter mode on Apple GPUs).
 //! Mode 2 names stages for row prefill, resident decode and verification.
 
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 
-use crate::metal_backend::EncoderEndGuard;
+use crate::chrome_trace::flash::Stage;
+use crate::metal_backend::{EncoderEndGuard, KernelTiming};
 use crate::Result;
 
 /// One brick of a step, the unit the profile attributes time to.
@@ -23,6 +24,20 @@ pub(crate) enum Brick {
 }
 
 impl Brick {
+    fn section(self) -> &'static str {
+        match self {
+            Self::Ple => "PLE",
+            Self::Hc => "HC",
+            Self::DeltaNet => "DeltaNet",
+            Self::Qsa => "QSA",
+            Self::Moe => "MoE",
+            Self::Mixer => "final norm/mixer",
+            Self::LmHead => "lm_head/argmax",
+            #[cfg(feature = "devtools")]
+            Self::Sampling => "lm_head/argmax",
+        }
+    }
+
     #[cfg(feature = "devtools")]
     pub(crate) const ALL: [Brick; 8] = [
         Brick::Ple,
@@ -55,13 +70,12 @@ impl Brick {
 }
 
 /// Provides the encoder of each brick of a step.
-#[cfg_attr(
-    not(feature = "devtools"),
-    allow(dead_code, reason = "devtools profiling uses the encoder boundaries")
-)]
 pub(crate) struct Encoders<'a> {
     command_buffer: &'a CommandBufferRef,
     guard: Option<EncoderEndGuard<'a>>,
+    sections: Option<Box<KernelTiming>>,
+    layer: Option<usize>,
+    #[cfg(feature = "devtools")]
     current: Option<Brick>,
     #[cfg(feature = "devtools")]
     profiler: Option<&'a mut super::profile::StepProfiler>,
@@ -70,19 +84,48 @@ pub(crate) struct Encoders<'a> {
 }
 
 impl<'a> Encoders<'a> {
-    /// A single encoder for the whole step.
-    pub(crate) fn single(command_buffer: &'a CommandBufferRef) -> Self {
+    fn empty(command_buffer: &'a CommandBufferRef) -> Self {
         Self {
             command_buffer,
-            guard: Some(EncoderEndGuard::new(
-                command_buffer.new_compute_command_encoder(),
-            )),
+            guard: None,
+            sections: None,
+            layer: None,
+            #[cfg(feature = "devtools")]
             current: None,
             #[cfg(feature = "devtools")]
             profiler: None,
             #[cfg(feature = "devtools")]
             stage: None,
         }
+    }
+
+    /// A single encoder for the whole step.
+    pub(crate) fn single(command_buffer: &'a CommandBufferRef) -> Self {
+        Self {
+            guard: Some(EncoderEndGuard::new(
+                command_buffer.new_compute_command_encoder(),
+            )),
+            ..Self::empty(command_buffer)
+        }
+    }
+
+    pub(crate) fn for_step(
+        command: &'a CommandBufferRef,
+        trace: Stage,
+        slot: &mut Option<Box<KernelTiming>>,
+    ) -> Self {
+        let Some(mut timer) = slot.take_if(|_| trace.sections_enabled()) else {
+            return Self::single(command);
+        };
+        timer.reset();
+        Self {
+            sections: Some(timer),
+            ..Self::empty(command)
+        }
+    }
+
+    pub(crate) fn layer(&mut self, index: usize) {
+        self.layer = Some(index);
     }
 
     /// Sampled encoders, split by brick or by named stage as requested.
@@ -92,11 +135,8 @@ impl<'a> Encoders<'a> {
         profiler: &'a mut super::profile::StepProfiler,
     ) -> Self {
         Self {
-            command_buffer,
-            guard: None,
-            current: None,
             profiler: Some(profiler),
-            stage: None,
+            ..Self::empty(command_buffer)
         }
     }
 
@@ -112,8 +152,41 @@ impl<'a> Encoders<'a> {
         if self.profiler.is_some() && (self.current != Some(brick) || self.guard.is_none()) {
             self.open(brick, "whole brick")?;
         }
-        let _ = brick;
+        if let Some(timing) = &mut self.sections {
+            let layer = match brick {
+                Brick::Mixer | Brick::LmHead => None,
+                #[cfg(feature = "devtools")]
+                Brick::Sampling => None,
+                _ => self.layer,
+            };
+            timing.section(self.command_buffer, &mut self.guard, brick.section(), layer);
+        }
         self.encoder()
+    }
+
+    /// Reuse the MoE driver's existing group boundaries. Routed and shared
+    /// phases can alternate several times within a single layer.
+    pub(crate) fn moe_hook(
+        &mut self,
+    ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
+        let enabled = self.sections.is_some();
+        #[cfg(feature = "devtools")]
+        let enabled = enabled || self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
+        enabled.then_some(move |stage| {
+            if let Some(timing) = &mut self.sections {
+                let name = if stage == "shared expert" {
+                    stage
+                } else {
+                    "MoE"
+                };
+                timing.section(self.command_buffer, &mut self.guard, name, self.layer);
+                return self.encoder();
+            }
+            #[cfg(feature = "devtools")]
+            return self.at_stage(Brick::Moe, stage);
+            #[cfg(not(feature = "devtools"))]
+            self.encoder()
+        })
     }
 
     /// Encoder for a named sub-step; modes 0 and 1 retain `at`'s boundaries.
@@ -199,6 +272,21 @@ impl<'a> Encoders<'a> {
     pub(crate) fn end(mut self) {
         if let Some(guard) = self.guard.take() {
             guard.end();
+        }
+    }
+
+    /// Return the reusable counters even when encoding was rolled back.
+    pub(crate) fn end_step(mut self, slot: &mut Option<Box<KernelTiming>>, success: bool) {
+        if let Some(mut timer) = self.sections.take() {
+            let command = self.command_buffer;
+            timer.close_section(&mut self.guard);
+            self.end();
+            if success {
+                timer.encode_resolve(command);
+            }
+            *slot = Some(timer);
+        } else {
+            self.end();
         }
     }
 }
