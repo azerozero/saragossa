@@ -4,7 +4,8 @@ set -euo pipefail
 umask 077
 
 usage() {
-    echo 'Usage: metal_trace.sh record --output DIR [--time-limit 30s] [--timeout 300] -- COMMAND [ARG ...]
+    echo 'Usage: metal_trace.sh record --output DIR [--time-limit 30s] [--timeout 300]
+                             [--shader-timeline[=FILE.tracetemplate]] -- COMMAND [ARG ...]
        metal_trace.sh export FILE.trace DIR' >&2
     exit 2
 }
@@ -27,11 +28,14 @@ fi
 out=
 limit=30s
 timeout=300
+template='Metal System Trace'
 while [[ $# -ge 2 && $1 != -- ]]; do
     case $1 in
         --output) out=$2; shift 2 ;;
         --timeout) timeout=$2; shift 2 ;;
         --time-limit) limit=$2; shift 2 ;;
+        --shader-timeline) template=--shader-timeline; shift ;;
+        --shader-timeline=*.tracetemplate) template=${1#*=}; shift ;;
         *) usage ;;
     esac
 done
@@ -48,10 +52,10 @@ if len(sys.argv) > 1:
     os.execvp(sys.argv[1], sys.argv[1:])
 '
 python3 -I -B -c "$load_check"
-template='Metal System Trace'
-templates=$(xcrun xctrace list templates)
-if ! grep -Fxq "$template" <<< "$templates"; then
-    echo "Missing Xcode template: $template" >&2
+if [[ $template == *.tracetemplate ]]; then
+    [[ -f $template && -r $template ]] || { echo "Unreadable template: $template" >&2; exit 1; }
+elif ! xcrun xctrace list templates | grep -Fx 'Metal System Trace' >/dev/null; then
+    echo "Missing Xcode template: Metal System Trace" >&2
     exit 1
 fi
 mkdir -p -- "$out"

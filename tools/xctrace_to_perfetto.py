@@ -1,4 +1,4 @@
-"""Convert one Instruments GPU execution intervals table to Chrome trace JSON."""
+"""Convert Instruments compute encoder intervals or sampled Shader Timeline data to Chrome trace JSON."""
 
 import argparse
 from collections import defaultdict
@@ -18,12 +18,13 @@ from metal_trace_export import KERNEL_FIELDS, parse_xml, select_run, table_xpath
 from perf_io import atomic_outputs, check_outputs, InputBudget, LimitExceeded
 
 ENCODERS = "metal-gpu-intervals"
+SHADERS = "metal-shader-profiler-intervals"
 SCHEMAS = (ENCODERS, "metal-gpu-execution-intervals", "gpu-execution-intervals")
 LABELS = (*KERNEL_FIELDS, "pipeline-name", "pipeline-state", "pipeline", "pipeline-label", "pso-label",
           "label", "event-label", "formatted-label")
 
 
-def export(trace, directory, number=None):
+def export(trace, directory, number=None, *, shader_timeline=False):
     """Export exactly one table. Counter intervals alone can exceed 100 MiB."""
     command = ["xcrun", "xctrace", "export", "--input", str(trace), "--output"]
     toc = directory / "toc.xml"
@@ -31,9 +32,11 @@ def export(trace, directory, number=None):
     run, base = select_run(parse_xml(InputBudget(4).read(toc)), number)
     schemas = {t.get("schema") for t in run.findall("./data/table")
                if t.get("schema")}
-    schema = next((name for name in SCHEMAS if name in schemas), None)
+    choices = (SHADERS,) if shader_timeline else SCHEMAS
+    schema = next((name for name in choices if name in schemas), None)
     if not schema:
-        raise ValueError("No GPU execution intervals table. Available schemas (xctrace export --toc): "
+        kind = f"Shader Timeline ({SHADERS})" if shader_timeline else "GPU execution intervals"
+        raise ValueError(f"No {kind} table. Available schemas (xctrace export --toc): "
                          + (", ".join(sorted(schemas)) or "<none>"))
     table = directory / "gpu.xml"
     xpath = table_xpath(run, base, schema)
@@ -139,7 +142,8 @@ def read_intervals(elements, process, schema, pids=()):
             refs[elem.attrib["id"]] = elem
         if elem.tag == "schema":
             schemas += 1
-            if schemas > 1 or elem.get("name") not in SCHEMAS or (
+            allowed = (SHADERS,) if schema == SHADERS else SCHEMAS
+            if schemas > 1 or elem.get("name") not in allowed or (
                     schema is not None and elem.get("name") != schema):
                 raise ValueError("unexpected Instruments schema")
             columns = [(col.findtext("mnemonic") or "", col.get("unit") or col.findtext("unit"))
@@ -160,9 +164,11 @@ def read_intervals(elements, process, schema, pids=()):
         channel = label(fields, "channel-name", "gpu-channel-name")
         if channel and "compute" not in channel.lower():
             continue
+        if schema == SHADERS and not channel and label(fields, "shader-type").lower() not in ("compute", "kernel"):
+            continue
         start = nanoseconds(fields, "gpu-start-time", "gpu-start", "start", "start-time", "timestamp")
         duration = nanoseconds(fields, "gpu-duration", "duration", "gpu-time")
-        name = label(fields, *LABELS)
+        name = label(fields, "name", "label", "pso-label") if schema == SHADERS else label(fields, *LABELS)
         if start is None or not duration or not name or re.search(r"\bBlit Command\b", name):
             continue
         buffer_start = nanoseconds(fields, "command-buffer-start", "command-buffer-start-time",
@@ -172,7 +178,9 @@ def read_intervals(elements, process, schema, pids=()):
             args["process"] = app
         if pid:
             args["pid"] = pid
-        for key in ("cmdbuffer-id", "encoder-id", "gpu-submission-id"):
+        keys = (("label", "pso-label", "shader-type") if schema == SHADERS
+                else ("cmdbuffer-id", "encoder-id", "gpu-submission-id"))
+        for key in keys:
             value = label(fields, key)
             if value:
                 args[key] = value
@@ -183,6 +191,9 @@ def read_intervals(elements, process, schema, pids=()):
     if not emitted:
         target = f" for --process {process!r}" if process else ""
         found = ", ".join(sorted(seen)) or "<none>"
+        if schema == SHADERS:
+            raise ValueError(f"No labelled compute samples in {SHADERS}{target}. Processes found: {found}. "
+                             "Check that Shader Timeline was enabled in Metal Application recording options.")
         raise ValueError(f"No labelled GPU compute intervals with raw start and duration in ns{target}. "
                          f"Processes found: {found}. Use an exact name or PID.")
 
@@ -190,7 +201,9 @@ def read_intervals(elements, process, schema, pids=()):
 def convert(table, output, merge=None, top=20, process=None, schema=None, run=None):
     rows = sorted(intervals(table, process, schema, run), key=lambda row: row[0])
     track, category = "Metal encoders (xctrace)", "Metal encoder"
-    if schema and schema != ENCODERS:
+    if schema == SHADERS:
+        track, category = "Metal shader samples (xctrace)", "Metal shader sample"
+    elif schema and schema != ENCODERS:
         track, category = "Metal execution (xctrace)", "Metal"
     document = {"traceEvents": []}
     anchor = 0
@@ -230,9 +243,13 @@ def convert(table, output, merge=None, top=20, process=None, schema=None, run=No
     with atomic_outputs(output) as (stream,):
         json.dump(document, stream, allow_nan=False, separators=(",", ":"))
         stream.write("\n")
-    if any("Compute Command" in name for name in totals):
-        print("Warning: generic compute command labels can cover multiple kernels.", file=sys.stderr)
-    print("   total ms     rows  label")
+    if schema == SHADERS:
+        print("Shader Timeline estimates GPU time. Sample intervals do not count dispatches.", file=sys.stderr)
+        print(" sampled ms     rows  shader / label")
+    else:
+        if any("Compute Command" in name for name in totals):
+            print("Warning: generic compute command labels can cover multiple kernels.", file=sys.stderr)
+        print("   total ms     rows  label")
     for name in sorted(totals, key=lambda n: (-totals[n][0], n))[:top]:
         ns, count = totals[name]
         print(f"{ns / 1e6:11.6f} {count:8}  {name}")
@@ -244,6 +261,8 @@ def main():
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--merge", type=Path, help="existing SARAGOSSA_TRACE_CHROME file")
     parser.add_argument("--process", help="exact process name, launch executable name, PID or 'name (PID)'")
+    parser.add_argument("--shader-timeline", action="store_true",
+                        help="require sampled compute shader intervals instead of encoder intervals")
     parser.add_argument("--run", type=int, help="Instruments run number from the TOC")
     parser.add_argument("--top", type=int, default=20)
     args = parser.parse_args()
@@ -252,7 +271,7 @@ def main():
     try:
         check_outputs([args.trace] + ([args.merge] if args.merge else []), args.output)
         with tempfile.TemporaryDirectory() as tmp:
-            table, schema, run = export(args.trace, Path(tmp), args.run)
+            table, schema, run = export(args.trace, Path(tmp), args.run, shader_timeline=args.shader_timeline)
             convert(table, args.output, args.merge, args.top, args.process, schema, run)
     except (OSError, ValueError, LimitExceeded, ET.ParseError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Conversion failed: {error}\n")

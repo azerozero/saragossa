@@ -81,8 +81,63 @@ cmdbuffer-id encoder-id gpu-submission-id""", """
 <sentinel/><sentinel/><sentinel/><process fmt="python3 (999)"><pid>999</pid></process></row>
 """)
 
+SHADER_COLUMNS = """
+start duration name label pso-label event-name shader-type percent-of-kick total-kick-percent
+color event-priority process gpu channel-name event-depth connection-UUID"""
+SHADER_ROWS = """
+<row><start-time>3000</start-time><duration id="1">1800</duration>
+<metal-object-label>gemv</metal-object-label><metal-object-label>multiply</metal-object-label>
+<metal-object-label id="2" fmt="gemv pipeline"/><gpu-event-name/><metal-object-label>Kernel</metal-object-label>
+<percent/><percent/><render-buffer-depth/><metal-workload-priority/>
+<process id="3" fmt="python3 (123)"><pid>123</pid></process><metal-device-name>GPU</metal-device-name>
+<gpu-channel-name id="4">Compute</gpu-channel-name><metal-nesting-level/><connection-uuid64/></row>
+<row><start-time>4000</start-time><duration ref="1"/><sentinel/><sentinel/><metal-object-label ref="2"/>
+<sentinel/><sentinel/><sentinel/><sentinel/><sentinel/><sentinel/><process ref="3"/>
+<sentinel/><gpu-channel-name ref="4"/><sentinel/><sentinel/></row>
+<row><start-time>5000</start-time><duration ref="1"/><metal-object-label>draw</metal-object-label>
+<sentinel/><sentinel/><sentinel/><sentinel/><sentinel/><sentinel/><sentinel/><sentinel/>
+<process ref="3"/><sentinel/><gpu-channel-name>Vertex</gpu-channel-name><sentinel/><sentinel/></row>
+"""
+
 
 class ConversionTests(unittest.TestCase):
+    def test_shader_timeline_selects_samples_without_counting_launches(self):
+        def fake_export(command, check):
+            output = Path(command[command.index("--output") + 1])
+            if "--toc" in command:
+                output.write_text(TOC.replace("<run>", "<run>" + LAUNCH).replace(
+                    "<data>", '<data><table schema="metal-shader-profiler-intervals"/>'))
+            else:
+                self.assertIn('table[@schema="metal-shader-profiler-intervals"]', command[-1])
+                output.write_text(fixture(tool.SHADERS, SHADER_COLUMNS, SHADER_ROWS))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tool.subprocess, "run", side_effect=fake_export):
+            out = Path(tmp) / "samples.json"
+            args = ["convert", "fixture.trace", "--shader-timeline", "--process", "saragossa", "-o", str(out)]
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()) as table, \
+                    redirect_stderr(io.StringIO()) as warning:
+                tool.main()
+            self.assertIn("sampled ms", table.getvalue())
+            self.assertIn("do not count dispatches", warning.getvalue())
+            spans = [e for e in json.loads(out.read_text())["traceEvents"] if e["ph"] == "X"]
+            self.assertEqual([(e["name"], e["ts"], e["dur"]) for e in spans],
+                             [("gemv", 0, 1.8), ("gemv pipeline", 1, 1.8)])
+            self.assertEqual(spans[0]["args"]["label"], "multiply")
+            self.assertTrue(all(e["cat"] == "Metal shader sample" for e in spans))
+
+    def test_shader_timeline_never_falls_back_to_encoders(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tool.subprocess, "run") as run:
+            (Path(tmp) / "toc.xml").write_text(TOC)
+            with self.assertRaisesRegex(ValueError, "No Shader Timeline.*Available schemas"):
+                tool.export(Path("fixture.trace"), Path(tmp), shader_timeline=True)
+            run.assert_called_once()
+            xml, out = Path(tmp) / "gpu.xml", Path(tmp) / "result.json"
+            xml.write_text(fixture(tool.SHADERS, SHADER_COLUMNS, ""))
+            out.write_text("unchanged")
+            with self.assertRaisesRegex(ValueError, "No labelled compute samples.*Shader Timeline"):
+                tool.convert(xml, out, schema=tool.SHADERS)
+            self.assertEqual(out.read_text(), "unchanged")
+
     def test_wrapped_launch_and_encoder_ids(self):
         def fake_export(command, check):
             output = Path(command[command.index("--output") + 1])
