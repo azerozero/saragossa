@@ -101,6 +101,29 @@ class CompareTests(unittest.TestCase):
         self.compare(b, "--out", str(self.a), error="overwrite input")
         self.compare(b, "--skip", "-1", error="nonnegative")
 
+    def test_declined_lever_and_one_sided_kernels(self):
+        a, b = trace(False), trace(True)
+        for doc, requested in ((a, False), (b, True)):
+            doc["traceEvents"][0]["args"][LEVER] = {
+                "value": False, "source": "declined build", "requested": requested}
+        b["traceEvents"] = [e for e in b["traceEvents"] if e.get("cat") != "Metal"]
+        table = self.compare(b, "--lever", LEVER, a=a)
+        self.assertIn("no verified effective change", table)
+        self.assertIn("A only", table)
+        self.assertIn("MoE [L0] / gemv", table)
+
+    def test_incomplete_buffers_and_buffer_metadata(self):
+        for field in ("outside_buffer", "truncated"):
+            b = trace(True)
+            b["traceEvents"][-2]["args"][field] = 1
+            self.compare(b, "--lever", LEVER, error="clipped")
+        b = trace(True)
+        b["traceEvents"][-7]["args"] = {"prompt_sha256": "mismatch"}
+        self.compare(b, "--lever", LEVER, error="model/prompt")
+        b = trace(True)
+        b["traceEvents"] = b["traceEvents"][:-6]
+        self.compare(b, "--lever", LEVER, error="empty")
+
     def test_old_traces_and_zero_delta(self):
         a = trace(False)
         a["traceEvents"] = [e for e in a["traceEvents"]

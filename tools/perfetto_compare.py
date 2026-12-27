@@ -64,10 +64,12 @@ class Trace:
                 if self.accel is not None:
                     raise ValueError(f"{path}: multiple acceleration snapshots")
                 self.accel = e
-            if e["ph"] in ("M", "i", "I"):
-                self.meta.update(workload(args))
-                if name in ("model", "prompt"):
-                    self.meta[name] = args
+            for key, value in workload(args).items():
+                if key in self.meta and self.meta[key] != value:
+                    raise ValueError(f"{path}: conflicting model/prompt metadata")
+                self.meta[key] = value
+            if e["ph"] in ("M", "i", "I") and name in ("model", "prompt"):
+                self.meta[name] = args
             if name == "thread_name":
                 self.lanes[e["pid"], e["tid"]] = args["name"]
             if e["ph"] != "X" and name != SUMMARY:
@@ -107,16 +109,20 @@ class Trace:
                     raise ValueError(f"{path}: invalid launch count")
                 step.sections.append(e)
                 step.times[section_key(e)] += e["dur"] / 1000
-        steps = sorted((s for s in parents if s.gpu), key=lambda s: s.parent["ts"])
+        # A missing sample must not silently shift all later matches.
+        sampled = {s.parent["name"] for s in parents if s.gpu}
+        steps = sorted((s for s in parents if s.parent["name"] in sampled),
+                       key=lambda s: s.parent["ts"])
         if any(end(a.parent) > b.parent["ts"] + 1e-6 for a, b in zip(steps, steps[1:])) or len(
                 {s.parent.get("args", {}).get("clock") for s in steps}) > 1:
             raise ValueError(f"{path}: ambiguous overlapping steps or multiple GPU clocks")
         self.steps = steps[skip:]
         if not self.steps:
             raise ValueError(f"{path}: no GPU section steps after skip")
-        if any(not s.sections or any(e.get("args", {}).get("truncated") for e in s.gpu)
-               for s in self.steps):
-            raise ValueError(f"{path}: empty or truncated GPU section step")
+        for step in self.steps:
+            if not step.sections or any(e["args"].get("truncated") or e["args"].get("outside_buffer")
+                                        for e in step.gpu):
+                raise ValueError(f"{path}: empty, truncated or clipped GPU section step")
         # Match host spans by stage and occurrence, before discarding warm-up.
         by_name = defaultdict(list)
         for step in steps:
@@ -190,9 +196,11 @@ def verify(a, b, allowed, allow_extra):
     if extra and not allow_extra:
         raise ValueError("undeclared switch diff: " + ", ".join(sorted(extra))
                          + " (declare --lever KEY or use --allow-extra-diff)")
+    def effective(switch):
+        return switch.get("value") if isinstance(switch, dict) else switch
+
     for key in sorted(allowed):
-        if key not in diff or (isinstance(sb.get(key), dict) and
-                               sb[key].get("source") == "declined build"):
+        if key not in sa or key not in sb or effective(sa[key]) == effective(sb[key]):
             print(f"warning: {key} has no verified effective change")
     print("Stage-boundary splitting is for attribution only. Measure end-to-end gain with cargo xtask abba.")
 
@@ -229,7 +237,10 @@ def report(a, b):
     if a.has_kernels and b.has_kernels:
         table("Metal by start (approximate)", a.kernels, b.kernels)
     elif a.has_kernels or b.has_kernels:
-        print("Kernel comparison unavailable (Metal events on only one side).")
+        arm, rows = ("A", a.kernels) if a.has_kernels else ("B", b.kernels)
+        print(f"\nMetal by start (approximate, {arm} only)    ms/step    launches/step")
+        for name, (us, count) in sorted(rows.items(), key=lambda item: -item[1][0]):
+            print(f"{name:<40} {us / (1000 * n):11.6f} {count / n:16.2f}")
 
 
 def aligned(a, b):
