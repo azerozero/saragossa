@@ -75,22 +75,29 @@ impl DispatchSlot for Passes<'_> {
     }
 
     fn finish(&self, timer: &mut KernelTiming) -> Result<()> {
-        let Some(pass) = self.pass.get() else {
-            return Ok(());
-        };
-        drop(pass.guard.take());
-        let labels = pass.labels.take();
-        if labels.len() != timer.pairs.len() || labels.len() as u64 != pass.launches() {
-            return Err(InferError::Metal(format!(
-                "dispatch timing: {} bindings, {} launches, {} attributed pairs",
-                labels.len(),
-                pass.launches(),
-                timer.pairs.len()
-            )));
-        }
-        timer.dispatches = Some(labels);
+        timer.dispatches = Some(finish_pass(
+            self.pass.get().map(Box::as_ref),
+            timer.pairs.len(),
+        )?);
         Ok(())
     }
+}
+
+fn finish_pass(pass: Option<&Pass<'_>>, pairs: usize) -> Result<Vec<String>> {
+    let (labels, launches) = match pass {
+        Some(pass) => {
+            drop(pass.guard.take());
+            (pass.labels.take(), pass.launches())
+        }
+        None => (Vec::new(), 0),
+    };
+    if labels.len() != pairs || labels.len() as u64 != launches {
+        return Err(InferError::Metal(format!(
+            "dispatch timing: {} bindings, {launches} launches, {pairs} attributed pairs",
+            labels.len()
+        )));
+    }
+    Ok(labels)
 }
 
 impl Pass<'_> {
@@ -125,6 +132,13 @@ impl DispatchPass for Pass<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unopened_pass_requires_zero_pairs() -> Result<()> {
+        assert!(finish_pass(None, 0)?.is_empty());
+        assert!(matches!(finish_pass(None, 1), Err(InferError::Metal(_))));
+        Ok(())
+    }
 
     #[test]
     fn dispatch_cap_and_binding_mismatch_are_errors() {

@@ -385,14 +385,7 @@ impl MtpD1Kernels {
                 &crate::metal_backend::compile_options(true),
             )
             .map_err(|message| InferError::Metal(format!("library MTP D1: {message}")))?;
-        let pipeline = |name: &str| -> Result<ComputePipelineState> {
-            let function = library
-                .get_function(name, None)
-                .map_err(|message| InferError::Metal(format!("kernel {name}: {message}")))?;
-            device
-                .new_compute_pipeline_state_with_function(&function)
-                .map_err(|message| InferError::Metal(format!("pipeline {name}: {message}")))
-        };
+        let pipeline = |name| super::pipeline(&library, device, name);
         Ok(Self {
             decide: pipeline(DECIDE_KERNEL)?,
             select_hidden: pipeline(SELECT_KERNEL)?,

@@ -34,6 +34,16 @@ struct SamplePair {
 }
 
 impl SamplePair {
+    fn kernel(self, names: &[String]) -> Result<String> {
+        let index = self.start / 2;
+        names.get(index).cloned().ok_or_else(|| {
+            InferError::Metal(format!(
+                "dispatch timing: missing label for dispatch {index} ({} bindings)",
+                names.len()
+            ))
+        })
+    }
+
     fn raw(self, samples: &[u64]) -> Result<(u64, u64)> {
         let tick = |slot: usize| {
             samples.get(slot).copied().ok_or_else(|| {
@@ -584,8 +594,14 @@ impl KernelTiming {
         let clock =
             clock.ok_or_else(|| InferError::Metal("invalid GPU clock calibration".into()))?;
         let mut warned = false;
-        Ok(self.pairs.iter().map(move |pair| {
-            let raw = pair.raw(&samples).ok()?;
+        let mut sections = Vec::with_capacity(self.pairs.len());
+        for pair in &self.pairs {
+            let kernel = self
+                .dispatches
+                .as_deref()
+                .map(|names| pair.kernel(names))
+                .transpose()?;
+            let raw = pair.raw(&samples)?;
             let Some((start, end)) = clock.pair(raw.0, raw.1) else {
                 if !warned {
                     stderrln!(
@@ -600,21 +616,20 @@ impl KernelTiming {
                     );
                     warned = true;
                 }
-                return None;
+                sections.push(None);
+                continue;
             };
-            Some(GpuSection {
-                kernel: self
-                    .dispatches
-                    .as_ref()
-                    .map(|names| names[pair.start / 2].clone()),
+            sections.push(Some(GpuSection {
+                kernel,
                 name: pair.label,
                 layer: pair.layer,
                 launches: pair.launches,
                 paths: pair.paths,
                 start,
                 end,
-            })
-        }))
+            }));
+        }
+        Ok(sections.into_iter())
     }
 
     /// Prints the per-label table after `wait_until_completed`.
@@ -867,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_timestamp_slots_return_metal_errors() -> Result<()> {
+    fn missing_timestamp_slots_and_dispatch_labels_return_metal_errors() -> Result<()> {
         let pair = SamplePair {
             label: "HC",
             layer: None,
@@ -879,6 +894,11 @@ mod tests {
         assert_eq!(pair.raw(&[10, 20, 30, 40])?, (30, 40));
         assert!(matches!(pair.raw(&[10, 20]), Err(InferError::Metal(_))));
         assert!(matches!(pair.raw(&[10, 20, 30]), Err(InferError::Metal(_))));
+        assert_eq!(pair.kernel(&["a".into(), "b".into()])?, "b");
+        assert!(matches!(
+            pair.kernel(&["a".into()]),
+            Err(InferError::Metal(_))
+        ));
         Ok(())
     }
 
