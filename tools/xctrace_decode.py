@@ -117,7 +117,7 @@ def chrome_commands(events):
         if e.get("cat") == "Metal shader sample":
             raise ValueError("Use the original Chrome trace without imported shader samples")
     parents = [e for e in events if e.get("pid") == 2 and e.get("ph") == "X"
-               and e.get("cat") not in ("GPU section", "GPU untracked")]
+               and e.get("cat") not in ("GPU section", "GPU dispatch", "GPU untracked")]
     if not parents:
         return [], []
     seen = set()
@@ -201,17 +201,22 @@ class DecodeWindow:
     step_ns: float
     busy_ns: int
 
-    def report(self, top):
+    def report(self, top, *, encoders=False):
         groups = defaultdict(list)
         for row in self.rows:
             groups[family(row[2])].append(row)
         totals = {key: coverage(rows) for key, rows in groups.items()}
         scale = self.count * 1e6
         print(f"Decode: {self.count} AR steps via {self.method}, {self.step_ns / scale:.6f} ms/step")
-        print("sampled ms/step  % step     rows  kernel family")
+        if encoders:
+            print("encoder ms/step  % step     rows  encoder label")
+        else:
+            print("sampled ms/step  % step     rows  kernel family")
         for key in sorted(totals, key=lambda k: (-totals[k], k))[:top]:
             ns = totals[key]
             print(f"{ns / scale:15.6f} {100 * ns / self.step_ns:7.2f}% {len(groups[key]):8}  {key}")
+        if encoders:
+            return
         sampled = coverage(self.rows)
         idle = self.busy_ns - sampled
         print(f"Encoder busy {self.busy_ns / scale:.6f} ms/step, sampled {sampled / scale:.6f} ms/step")
@@ -220,7 +225,7 @@ class DecodeWindow:
 
 
 def decode_window(samples, encoders, events, run):
-    buffers = command_buffers(samples, encoders)
+    buffers = command_buffers(samples or [], encoders)
     prefix, steps = chrome_commands(events)
     expected = launch_steps(run, encoders[0][4]["pid"])
     selected, method = select_buffers(buffers, prefix, steps, expected)
@@ -240,6 +245,15 @@ def decode_window(samples, encoders, events, run):
     else:
         method += ", encoder span proxy"
     rows = []
+    if samples is None:
+        # The stock template has no Shader Timeline. Keep every activity
+        # interval for the selected commands, including fragmented encoders.
+        indices = {b.ident: i for i, b in enumerate(selected)}
+        for row in encoders:
+            ident = buffer_id(row[4]["cmdbuffer-id"])
+            if ident in indices:
+                row[4].update({"cmdbuffer-id": ident, "decode_step": indices[ident]})
+                rows.append(row)
     for index, command in enumerate(selected):
         for row in command.samples:
             row[4].update({"cmdbuffer-id": command.ident, "decode_step": index})

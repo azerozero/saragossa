@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xctrace_to_perfetto as tool
+from test_perfetto_compare import abba, dispatch_trace
 
 TOC = """<trace-toc><run><data><table schema="metal-gpu-counter-intervals"/>
 <table schema="metal-gpu-intervals"/><table schema="cpu-intervals"/></data></run></trace-toc>"""
@@ -315,7 +316,7 @@ class DecodeTests(unittest.TestCase):
         with patch.object(tool.subprocess, "run", side_effect=self.export) as run, \
                 patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as table:
             tool.main()
-            self.assertEqual(run.call_count, 3)
+            self.assertEqual(run.call_count, 2 if "--encoders" in options else 3)
         merged = json.loads(self.out.read_text())["traceEvents"]
         self.assertEqual(merged[:len(events or [])], events or [])
         return table.getvalue(), [e for e in merged if e["ph"] == "X" and e["pid"] == 3]
@@ -326,6 +327,27 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(ex.exception.code, 1)
         self.assertIn(message, error.getvalue())
         self.assertEqual(self.out.read_text(), "unchanged")
+
+    def test_stock_decode_and_exact_dispatch_totals(self):
+        table, spans = self.convert(self.parents, "--encoders", "--expect-steps", "2")
+        self.assertIn("encoder ms/step", table)
+        self.assertEqual([e["args"]["decode_step"] for e in spans], [0, 0, 0, 1])
+        events = dispatch_trace(self.parents)["traceEvents"]
+        path = self.root / "results.json"
+        path.write_text(json.dumps(abba()))
+        for mode in ("--encoders", "--shader-timeline"):
+            table, _ = self.convert(events, mode, "--require-mode", "dispatch", "--top", "1",
+                                    "--abba", str(path), "--abba-arm", "B", "--abba-len", "4096")
+            self.assertIn("0.100000 2 1.00 affine_qmv", " ".join(table.split()))
+            self.assertNotIn("mix", table)
+            self.assertNotIn("idle", table)
+            self.assertIn("0.300000 - 0.150000 = +0.150000", table)
+
+    def test_incomplete_stock_capture_cannot_publish(self):
+        for options in [("--expect-steps", "3"), ("--require-mode", "dispatch"), ("--untraced-ms", "1")]:
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.convert(self.parents, "--encoders", *options)
+            self.assertEqual(self.out.read_text(), "unchanged")
 
     def test_chrome_count_and_coverage(self):
         events = self.parents + [dict(self.parents[-1], pid=1), dict(self.parents[-1], cat="GPU section"),

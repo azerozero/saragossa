@@ -17,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from metal_trace_export import KERNEL_FIELDS, parse_xml, select_run, table_xpath, xml_elements
 from perf_io import atomic_outputs, check_outputs, InputBudget, LimitExceeded
 from xctrace_decode import decode_window
+from perfetto_compare import Trace
+from dispatch_report import DISPATCH, add_options, baselines, report_exact
 
 ENCODERS = "metal-gpu-intervals"
 SHADERS = "metal-shader-profiler-intervals"
@@ -86,8 +88,10 @@ def process_pids(run, process):
 
 def intervals(path, process=None, schema=None, run=None, *, decode=False):
     with path.open("rb") as stream:
+        # A split 64-step capture has 47,680 encoder rows. Reused cells
+        # can exceed 500k references while the table still fits in memory.
         elements = xml_elements(stream, InputBudget(192), 4_000_000, rows=300_000,
-                                references=500_000, detach=True)
+                                references=2_000_000 if decode else 500_000, detach=True)
         yield from read_intervals(elements, process, schema, process_pids(run, process), decode=decode)
 
 
@@ -142,6 +146,8 @@ def read_intervals(elements, process, schema, pids=(), *, decode=False):
         if elem.tag == "node":
             nodes += 1
         if "id" in elem.attrib:
+            if len(refs) >= 500_000:
+                raise LimitExceeded("too many distinct Instruments references")
             if elem.attrib["id"] in refs:
                 raise ValueError("duplicate Instruments reference")
             refs[elem.attrib["id"]] = elem
@@ -212,8 +218,10 @@ def read_intervals(elements, process, schema, pids=(), *, decode=False):
                          f"Processes found: {found}. Use an exact name or PID.")
 
 
-def convert(table, output, merge=None, top=20, process=None, schema=None, run=None, *, encoders=None):
-    rows = sorted(intervals(table, process, schema, run, decode=encoders is not None), key=lambda row: row[0])
+def convert(table, output, merge=None, top=20, process=None, schema=None, run=None, *,
+            encoders=None, encoder_window=False, untraced=None, expected_steps=None, require_mode=None,
+            ar_baseline=False):
+    rows = sorted(intervals(table, process, schema, run, decode=encoders is not None or encoder_window), key=lambda row: row[0])
     track, category = "Metal encoders (xctrace)", "Metal encoder"
     if schema == SHADERS:
         track, category = "Metal shader samples (xctrace)", "Metal shader sample"
@@ -228,13 +236,22 @@ def convert(table, output, merge=None, top=20, process=None, schema=None, run=No
                 or not all(isinstance(e, dict) for e in document["traceEvents"])):
             raise ValueError("Expected a SARAGOSSA_TRACE_CHROME document with traceEvents")
     window = None
-    if encoders is not None:
-        compute = intervals(encoders, process, ENCODERS, run, decode=True)
-        window = decode_window(rows, sorted(compute, key=lambda row: row[0]), document["traceEvents"], run)
+    if encoder_window or encoders is not None:
+        if encoder_window:
+            window = decode_window(None, rows, document["traceEvents"], run)
+        else:
+            compute = intervals(encoders, process, ENCODERS, run, decode=True)
+            window = decode_window(rows, sorted(compute, key=lambda row: row[0]), document["traceEvents"], run)
+        if expected_steps is not None:
+            captured = sum(e.get("pid") == 2 and e.get("ph") == "X" and e.get("name") == "AR step"
+                           for e in document["traceEvents"])
+            if window.count != expected_steps or captured != expected_steps:
+                raise ValueError(f"Expected {expected_steps} AR steps, captured {captured} in Chrome "
+                                 f"and {window.count} in Instruments")
         rows, origin, anchor = window.rows, window.origin, window.anchor
     elif merge:
         anchor = min((e["ts"] for e in document["traceEvents"]
-                      if e.get("pid") == 2 and e.get("ph") == "X" and e.get("cat") not in ("GPU section", "GPU untracked")
+                      if e.get("pid") == 2 and e.get("ph") == "X" and e.get("cat") not in ("GPU section", DISPATCH, "GPU untracked")
                       and isinstance(e.get("ts"), (float, int))), default=None)
         if anchor is None:
             raise ValueError("No GPU command buffer in the Chrome trace. Omit --merge for a "
@@ -246,6 +263,21 @@ def convert(table, output, merge=None, top=20, process=None, schema=None, run=No
             print("No command buffer start column. Aligning the first compute interval "
                   "to the first Chrome GPU buffer.", file=sys.stderr)
     events = document["traceEvents"]
+    exact = None
+    if (require_mode or untraced is not None or any(e.get("cat") == DISPATCH or
+            (e.get("name") == "GPU section totals" and e.get("args", {}).get("sampling_mode") == "dispatch")
+            for e in events)):
+        if not merge:
+            raise ValueError("GPU counter reports require --merge")
+        trace = Trace(merge, None, 0, doc=document)
+        if ar_baseline and any(s.parent["name"] != "AR step" for s in trace.steps):
+            raise ValueError("an AR decode ABBA requires an AR-only capture")
+        if trace.mode == "dispatch":
+            exact = trace
+        if require_mode and (require_mode == "dispatch") != bool(exact):
+            raise ValueError(f"Missing requested GPU counter mode {require_mode}")
+        if untraced is not None and not exact:
+            raise ValueError("overhead by difference requires a complete dispatch capture")
     totals = defaultdict(lambda: [0, 0])
     ends = []
     for start, duration, name, _, args in rows:
@@ -265,6 +297,12 @@ def convert(table, output, merge=None, top=20, process=None, schema=None, run=No
     with atomic_outputs(output) as (stream,):
         json.dump(document, stream, allow_nan=False, separators=(",", ":"))
         stream.write("\n")
+    if exact:
+        report_exact([exact], [untraced], top)
+        return
+    if encoder_window:
+        window.report(top, encoders=True)
+        return
     if schema == SHADERS:
         print("Shader Timeline estimates GPU time. Sample intervals do not count dispatches.", file=sys.stderr)
         if window:
@@ -286,23 +324,34 @@ def main():
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--merge", type=Path, help="existing SARAGOSSA_TRACE_CHROME file")
     parser.add_argument("--process", help="exact process name, launch executable name, PID or 'name (PID)'")
-    parser.add_argument("--shader-timeline", action="store_true",
+    tracks = parser.add_mutually_exclusive_group()
+    tracks.add_argument("--encoders", action="store_true", help="use stock encoder intervals for the decode window")
+    tracks.add_argument("--shader-timeline", action="store_true",
                         help="require sampled compute shader intervals instead of encoder intervals")
     parser.add_argument("--window", choices=("decode",),
-                        help="restrict Shader Timeline to Flash-Next AR steps (implies --shader-timeline)")
+                        help="restrict to AR steps (Shader Timeline unless --encoders)")
     parser.add_argument("--run", type=int, help="Instruments run number from the TOC")
     parser.add_argument("--top", type=int, default=20)
+    parser.add_argument("--expect-steps", type=int, help="reject partial AR captures")
+    parser.add_argument("--require-mode", choices=("sections", "dispatch"))
+    add_options(parser)
     args = parser.parse_args()
+    if args.expect_steps is not None and (not args.window or not args.merge or args.expect_steps <= 0):
+        parser.error("--expect-steps requires --merge, a decode window and a positive count")
     if args.top < 1:
         parser.error("--top must be positive")
     try:
-        check_outputs([args.trace] + ([args.merge] if args.merge else []), args.output)
+        check_outputs([p for p in (args.trace, args.merge, args.abba) if p], args.output)
+        untraced, = baselines(args)
         with tempfile.TemporaryDirectory() as tmp:
-            encoders = Path(tmp) / "encoders.xml" if args.window else None
+            encoders = Path(tmp) / "encoders.xml" if args.window and not args.encoders else None
             table, schema, run = export(args.trace, Path(tmp), args.run,
                                         shader_timeline=args.shader_timeline, encoders=encoders)
-            convert(table, args.output, args.merge, args.top, args.process, schema, run, encoders=encoders)
-    except (OSError, ValueError, LimitExceeded, ET.ParseError, subprocess.CalledProcessError) as error:
+            convert(table, args.output, args.merge, args.top, args.process, schema, run, encoders=encoders,
+                    encoder_window=bool(args.window and args.encoders), untraced=untraced,
+                    expected_steps=args.expect_steps, require_mode=args.require_mode,
+                    ar_baseline=args.abba is not None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, LimitExceeded, ET.ParseError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Conversion failed: {error}\n")
 
 

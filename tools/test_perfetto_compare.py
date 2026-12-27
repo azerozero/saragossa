@@ -48,6 +48,34 @@ def trace(on, count=3, mode="stage_boundary"):
     return {"traceEvents": events}
 
 
+def dispatch_trace(parents=None):
+    if parents is None:
+        parents = [dict(ph="X", pid=2, tid=1, name="AR step", ts=3000*i, dur=2000) for i in range(3)]
+    events = list(parents)
+    for parent in parents:
+        if parent["name"] != "AR step":
+            continue
+        ts = parent["ts"]
+        info = dict(sampling_mode="dispatch", section_index=0, layer=0, launches=2)
+        events.append(dict(parent, name="HC", cat="GPU section", args=info, dur=250))
+        for index, (name, offset, duration) in enumerate([("affine_qmv_4", 0, 100), ("mix", 200, 50)]):
+            args = dict(info, section="HC", dispatch_index=index, launches=1)
+            events.append(dict(parent, name=name, cat="GPU dispatch", ts=ts+offset, dur=duration, args=args))
+        row = dict(sum_ms=.25, union_ms=.25, exclusive_ms=.25, launches=2)
+        events.append(dict(ph="i", name="GPU section totals", cat="AR step", ts=ts,
+                           pid=2, tid=parent["tid"], args=dict(sampling_mode="dispatch", sections=1,
+                           truncated=False, expected=2, emitted=2, invalid=0, clipped=0, all=row, totals={"HC":row})))
+    return {"traceEvents": events}
+
+
+def abba():
+    takes = [dict(position=dict(arm=arm, warm=warm), dispatch=dict(decode_ns=1000000,
+                  decode_tokens=7 if warm else 128)) for arm in "AB" for warm in (True, False)]
+    return dict(status="passed", options=dict(tests=["probe::qwen4_decode_ar_abba"]),
+                cells={"4096":dict(takes=takes)}, summary={"4096":{
+                    "a":dict(median_ns=25600000), "b":dict(median_ns=38400000)}})
+
+
 class CompareTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -68,6 +96,45 @@ class CompareTests(unittest.TestCase):
             else:
                 tool.main()
         return table.getvalue()
+
+    def test_exact_dispatch_counts_skip_and_signed_residual(self):
+        a, b = dispatch_trace(), dispatch_trace()
+        b["traceEvents"][4]["name"] = "warmup_only"
+        table = self.compare(b, "--untraced-ms", ".2", "--untraced-ms", ".125",
+                             "--out", str(self.out), a=a)
+        self.assertIn("0.100000 2 1.00 0.100000 2 1.00 +0.000000 affine_qmv", " ".join(table.split()))
+        self.assertIn("0.150000 ms/step, 4 dispatches (2.00/step)", table)
+        self.assertIn("= +0.050000 ms/step", table)
+        self.assertIn("= -0.025000 ms/step", table)
+        for word in ("GPU untracked", "warmup_only", "approximate"):
+            self.assertNotIn(word, table)
+        merged = json.loads(self.out.read_text())["traceEvents"]
+        self.assertEqual(sum(e.get("cat") == "GPU dispatch" for e in merged), 8)
+
+    def test_dispatch_requires_complete_identity_even_before_skip(self):
+        for field, value in [("section", "other"), ("layer", 9), ("dispatch_index", 1),
+                             ("section_index", 1), ("launches", 2)]:
+            b = dispatch_trace()
+            b["traceEvents"][4]["args"][field] = value
+            self.compare(b, a=dispatch_trace(), error="incomplete")
+        b = dispatch_trace()
+        del b["traceEvents"][4]
+        self.compare(b, a=dispatch_trace(), error="incomplete")
+        self.compare(trace(True), "--lever", LEVER, "--untraced-ms", "1", error="requires a complete")
+        self.compare(dispatch_trace(), "--untraced-ms", "nan", a=dispatch_trace(), error="finite")
+
+    def test_abba_request_median_divided_by_scored_tokens(self):
+        doc = abba()
+        self.out.write_text(json.dumps(doc))
+        table = self.compare(dispatch_trace(), "--abba", str(self.out), a=dispatch_trace())
+        self.assertIn("0.200000 - 0.150000 = +0.050000", table)
+        self.assertIn("0.300000 - 0.150000 = +0.150000", table)
+        doc["cells"]["8192"] = {}
+        self.out.write_text(json.dumps(doc))
+        self.compare(dispatch_trace(), "--abba", str(self.out), a=dispatch_trace(), error="--abba-len")
+        doc["options"]["tests"] = ["qwen4_decode_mtp1_abba"]
+        self.out.write_text(json.dumps(doc))
+        self.compare(dispatch_trace(), "--abba", str(self.out), a=dispatch_trace(), error="AR decode")
 
     def test_savings_and_alignment(self):
         table = self.compare(trace(True), "--lever", LEVER, "--label-a", "off", "--out", str(self.out))
