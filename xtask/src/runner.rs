@@ -398,8 +398,8 @@ fn decode_arms(flags: &Flags, arms: &[Flags; 2]) -> Result<[bool; 2]> {
         .or_else(|| flags.get(AHEAD))
         .map(String::as_str)
     {
-        None | Some("0") => Ok(false),
-        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        None | Some("1") => Ok(true),
         _ => bail!("use 0 or 1 for {AHEAD}"),
     };
     Ok([setting(&arms[0])?, setting(&arms[1])?])
@@ -643,6 +643,16 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_arms_inherit_the_engine_default_unless_overridden() -> Result<()> {
+        let serial = Flags::from([(AHEAD.into(), "0".into())]);
+        let ahead = Flags::from([(AHEAD.into(), "1".into())]);
+        let arms = [Flags::new(), ahead];
+        assert_eq!(decode_arms(&Flags::new(), &arms)?, [true, true]);
+        assert_eq!(decode_arms(&serial, &arms)?, [false, true]);
+        Ok(())
+    }
 
     #[test]
     fn decode_rejects_matching_first_token_with_a_different_continuation() -> Result<()> {

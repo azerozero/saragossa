@@ -176,7 +176,7 @@ impl AccelerationSection {
             (
                 "acceleration.qwen4_encode_ahead",
                 "SARAGOSSA_QWEN4_ENCODE_AHEAD",
-                "false",
+                "true",
                 self.qwen4_encode_ahead,
             ),
             (

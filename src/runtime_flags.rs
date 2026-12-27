@@ -248,6 +248,7 @@ pub(crate) fn with_qwen4_hc_boundary<R>(enabled: bool, run: impl FnOnce() -> R) 
 }
 
 /// Record a resident decode command during the preceding submission.
+/// Set `SARAGOSSA_QWEN4_ENCODE_AHEAD=0` to restore serial recording.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_encode_ahead() -> bool {
     #[cfg(test)]
@@ -262,15 +263,17 @@ pub(crate) fn qwen4_encode_ahead() -> bool {
 
 #[cfg(any(test, gpu_metal))]
 fn qwen4_encode_ahead_value(value: Option<&str>) -> bool {
-    value.and_then(env_flag_value).unwrap_or(false)
+    value.and_then(env_flag_value).unwrap_or(true)
 }
 
 #[test]
-fn qwen4_encode_ahead_requires_opt_in() {
-    for value in [None, Some("0"), Some("invalid")] {
-        assert!(!qwen4_encode_ahead_value(value));
+fn qwen4_encode_ahead_defaults_on_and_respects_serial_overrides() {
+    for value in [None, Some("1"), Some("true"), Some("on"), Some("invalid")] {
+        assert!(qwen4_encode_ahead_value(value));
     }
-    assert!(qwen4_encode_ahead_value(Some("1")));
+    for value in ["0", "false", "off"] {
+        assert!(!qwen4_encode_ahead_value(Some(value)));
+    }
     #[cfg(all(gpu_metal, feature = "devtools"))]
     with_qwen4_encode_ahead(false, || {
         with_qwen4_encode_ahead(true, || assert!(qwen4_encode_ahead()));

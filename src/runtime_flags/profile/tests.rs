@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn encode_ahead_is_an_explicit_profile_choice() {
+fn presets_inherit_encode_ahead_and_allow_serial_overrides() {
     let key = "SARAGOSSA_QWEN4_ENCODE_AHEAD";
     for preset in [
         None,
@@ -14,6 +14,9 @@ fn encode_ahead_is_an_explicit_profile_choice() {
     ] {
         let config = Resolved::resolve(preset, &[]).expect("invariant: built-in preset");
         assert!(!config.profile.env_entries().contains_key(key));
+        assert!(config
+            .report_with(&|_| None)
+            .contains("acceleration.qwen4_encode_ahead = true  # default"));
     }
     for enabled in [true, false] {
         let config = Resolved::resolve(

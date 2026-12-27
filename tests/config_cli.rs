@@ -154,6 +154,18 @@ fn print_tracks_qwen4_fast_default_presets_and_overrides() -> std::io::Result<()
 }
 
 #[test]
+fn greedy_help_lists_encode_ahead_with_the_default_switches() -> std::io::Result<()> {
+    let output = cli().args(["qwen4-greedy", "--help"]).output()?;
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.lines().any(|line| line
+        .trim_start()
+        .starts_with("SARAGOSSA_QWEN4_ENCODE_AHEAD ")));
+    assert!(help.contains("--set acceleration.qwen4_encode_ahead=false"));
+    Ok(())
+}
+
+#[test]
 fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
     let output = run(&["print"]);
     assert!(output.status.success());
@@ -172,7 +184,7 @@ fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
         "acceleration.qwen4_qsa_indexed_ar = true  # default",
         "acceleration.moe_shared_u8 = true for Flash-Next, false elsewhere  # default",
         "acceleration.qwen4_hc_boundary = true  # default",
-        "acceleration.qwen4_encode_ahead = false  # default",
+        "acceleration.qwen4_encode_ahead = true  # default",
     ] {
         assert!(text.contains(line), "{text}");
     }
@@ -180,13 +192,13 @@ fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
         .args(["print", "--profile", "fast"])
         .env("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT", "base")
         .env("SARAGOSSA_RUST_MOE_SHARED_U8", "0")
-        .env("SARAGOSSA_QWEN4_ENCODE_AHEAD", "1")
+        .env("SARAGOSSA_QWEN4_ENCODE_AHEAD", "0")
         .output()?;
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("acceleration.qwen4_prefill_moe_seg_variant = base  # env"));
     assert!(text.contains("acceleration.moe_shared_u8 = false  # env"));
-    assert!(text.contains("acceleration.qwen4_encode_ahead = true  # env"));
+    assert!(text.contains("acceleration.qwen4_encode_ahead = false  # env"));
     Ok(())
 }
 
