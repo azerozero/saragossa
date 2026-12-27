@@ -17,7 +17,7 @@ LEVER = "SARAGOSSA_QWEN4_MOE_DECODE"
 
 def trace(on, count=3, mode="stage_boundary"):
     events = [dict(ph="i", name="accelerations", pid=1, tid=0, ts=0,
-                   args={LEVER: {"value": on, "source": "env"}, "model": "q4", "prompt_hash": "x"})]
+                   args={"device": "synthetic", LEVER: {"value": on, "source": "env"}, "model": "q4", "prompt_hash": "x"})]
     for i in range(count):
         ts = (123 if on else 0) + i * (2500 if on else 3500)
         host = 1_000_000 + ts
@@ -25,15 +25,26 @@ def trace(on, count=3, mode="stage_boundary"):
             events.append(dict(ph="X", pid=1, tid=lane, cat=lane, name="AR step", ts=host, dur=dur))
             host += dur
         events.append(dict(ph="X", pid=2, tid=1, name="AR step", cat="AR step", ts=ts, dur=2000))
+        totals, kernels = {}, []
         for name, layer, offset, dur, launches in (
                 ("MoE", 0, 0, 1200 if not on else (1000 if not i else 300 * i), 3 if on else 7),
                 ("HC", 0, 1250, 250 if on else 200, 1),
                 ("HC", 1, 1500, 100, 1), ("HC", 0, 1700, 100, 1)):
             events.append(dict(ph="X", pid=2, tid=1, name=name, cat="GPU section", ts=ts+offset,
                                dur=dur, args=dict(layer=layer, launches=launches, sampling_mode=mode)))
-        events.append(dict(ph="i", name="GPU section totals", pid=2, tid=1, ts=ts,
-                           args=dict(sampling_mode=mode, truncated=False)))
-        events.append(dict(ph="X", name="gemv", pid=3, tid=1, ts=ts+50, dur=100, cat="Metal"))
+            if name == "MoE":
+                events[-1]["args"]["moe"] = "fused3" if on else "legacy"
+            total = totals.setdefault(name, dict(ms=0., launches=0))
+            total["ms"] += dur / 1000
+            total["launches"] += launches
+            for j in range(launches):
+                first = name == "MoE" and j == 0
+                kernels.append(dict(ph="X", name="gemv" if first else "other", pid=3, tid=1,
+                                    ts=ts+offset+(50 if first else j), dur=100 if first else 1, cat="Metal"))
+        events.extend(kernels)
+        events.append(dict(ph="i", name="GPU section totals", cat="AR step", pid=2, tid=1, ts=ts,
+                           args=dict(sampling_mode=mode, truncated=False, expected=4, emitted=4,
+                                     invalid=0, clipped=0, totals=totals)))
     return {"traceEvents": events}
 
 
@@ -75,7 +86,7 @@ class CompareTests(unittest.TestCase):
         self.assertEqual([e["args"]["name"] for e in events if e["name"] == "process_name"][:2],
                          ["off", "B.json"])
         for pid in (1, 2):
-            starts = [e["ts"] for e in events if e["pid"] == pid and e.get("cat") == "AR step"]
+            starts = [e["ts"] for e in events if e["pid"] == pid and e.get("cat") == "AR step" and e["ph"] == "X"]
             self.assertEqual(starts, [0, 2001])
             self.assertEqual([e["ts"] for e in events if e["pid"] == pid and e["name"] == "gemv"],
                              [50, 2051])
@@ -115,14 +126,60 @@ class CompareTests(unittest.TestCase):
     def test_incomplete_buffers_and_buffer_metadata(self):
         for field in ("outside_buffer", "truncated"):
             b = trace(True)
-            b["traceEvents"][-2]["args"][field] = 1
+            b["traceEvents"][-1]["args"][field] = 1
             self.compare(b, "--lever", LEVER, error="clipped")
         b = trace(True)
-        b["traceEvents"][-7]["args"] = {"prompt_sha256": "mismatch"}
+        next(e for e in b["traceEvents"] if e.get("pid") == 2)["args"] = {"prompt_sha256": "mismatch"}
         self.compare(b, "--lever", LEVER, error="model/prompt")
         b = trace(True)
-        b["traceEvents"] = b["traceEvents"][:-6]
+        b["traceEvents"].pop()
         self.compare(b, "--lever", LEVER, error="empty")
+
+    def test_incomplete_measurements(self):
+        for key in ("invalid", "clipped", "expected", "emitted"):
+            b = trace(False)
+            b["traceEvents"][-1]["args"][key] = 1
+            self.compare(b, error="incomplete")
+        for key in ("ms", "launches"):
+            b = trace(False)
+            b["traceEvents"][-1]["args"]["totals"]["HC"][key] += 1
+            self.compare(b, error="incomplete")
+        for mutation in ("duplicate", "missing", "extra"):
+            b = trace(False)
+            events = b["traceEvents"]
+            if mutation == "duplicate":
+                events.append(events[-1])
+            elif mutation == "missing":
+                events.remove([e for e in events if e["name"] == "MoE"][1])
+            else:
+                events.append(dict(ph="X", name="MTP verify", pid=2, tid=2, ts=12000, dur=100))
+            self.assertNotIn("saving =", self.compare(b, error="incomplete"))
+
+    def test_kernel_coverage_after_skip(self):
+        for partial in (True, False):
+            b = trace(False)
+            for e in reversed(b["traceEvents"]):
+                if e.get("cat") == "Metal":
+                    e["ts"] = 1
+                    if partial:
+                        break
+            report = self.compare(b)
+            self.assertIn("Metal deltas unavailable", report)
+            self.assertNotIn("gemv 0.100000 0.000000", " ".join(report.split()))
+
+    def test_metadata_conflicts_and_observed_paths(self):
+        b = trace(True)
+        self.assertIn("path MoE [L0] moe", self.compare(b, "--lever", LEVER))
+        b["traceEvents"][0]["args"]["device"] = "another"
+        self.compare(b, "--allow-extra-diff", error="device")
+        b = trace(False)
+        b.update(model="wrong", metadata={"model": "q4"})
+        self.compare(b, error="conflicting")
+        for name in ("model", "prompt"):
+            b = trace(False)
+            b[name] = "q4"
+            b["traceEvents"].append(dict(name=name, ph="M", args={"value": "different"}))
+            self.compare(b, error="conflicting")
 
     def test_old_traces_and_zero_delta(self):
         a = trace(False)

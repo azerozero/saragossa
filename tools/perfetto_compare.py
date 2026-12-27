@@ -16,6 +16,8 @@ from perf_io import atomic_outputs, check_outputs, InputBudget, LimitExceeded
 HOST = ("encode", "wait", "submit")
 SECTION = "GPU section"
 SUMMARY = "GPU section totals"
+MEASURED = {"AR step", "MTP draft", "MTP verify", "target verify"}
+PATHS = ("encode", "moe", "matmul", "topk", "attention", "ple", "delta", "hc")
 
 
 def workload(obj):
@@ -46,12 +48,55 @@ class Step:
                    ([max(map(end, self.host)) - self.host[0]["ts"]] if self.host else []))
 
 
+def check_step(step, path):
+    summaries = [e for e in step.gpu if e["name"] == SUMMARY]
+    error = ValueError(f"{path}: empty, incomplete, invalid, truncated or clipped GPU section step")
+    if len(summaries) != 1 or not step.sections:
+        raise error
+    summary = summaries[0]
+    info = summary["args"]
+    if (summary["ph"] != "i" or summary["ts"] != step.parent["ts"]
+            or summary.get("cat") != step.parent["name"] or info.get("truncated") is not False):
+        raise error
+    for key, count in (("expected", len(step.sections)), ("emitted", len(step.sections)),
+                       ("invalid", 0), ("clipped", 0), ("outside_buffer", 0)):
+        value = info.get(key, 0 if key == "outside_buffer" else None)
+        if type(value) is not int or value != count:
+            raise error
+    totals = defaultdict(lambda: [0., 0])
+    previous = step.parent["ts"]
+    for e in step.sections:
+        if e["ph"] != "X" or e["ts"] + 1e-6 < previous:
+            raise error
+        previous = end(e)
+        row = totals[e["name"]]
+        row[0] += e["dur"] / 1000
+        row[1] += e["args"]["launches"]
+    if totals.keys() != info.get("totals", {}).keys():
+        raise error
+    for name, (ms, count) in totals.items():
+        expected = info["totals"][name]
+        if (type(expected.get("launches")) is not int or expected["launches"] != count
+                or type(expected.get("ms")) not in (int, float)
+                or not math.isclose(ms, expected["ms"], rel_tol=1e-10, abs_tol=1e-12)):
+            raise error
+
+
 class Trace:
     def __init__(self, path, label, skip):
         self.label = label or path.name
         doc = json.loads(InputBudget(128).read(path))
         events = doc["traceEvents"]
-        self.meta = {**workload(doc), **workload(doc.get("metadata", {}))}
+        self.meta = {}
+
+        def merge(values):
+            for key, value in values.items():
+                if key in self.meta and self.meta[key] != value:
+                    raise ValueError(f"{path}: conflicting model/prompt metadata ({key})")
+                self.meta[key] = value
+
+        merge(workload(doc))
+        merge(workload(doc.get("metadata", {})))
         self.accel = None
         self.lanes = {}
         modes = set()
@@ -64,12 +109,12 @@ class Trace:
                 if self.accel is not None:
                     raise ValueError(f"{path}: multiple acceleration snapshots")
                 self.accel = e
-            for key, value in workload(args).items():
-                if key in self.meta and self.meta[key] != value:
-                    raise ValueError(f"{path}: conflicting model/prompt metadata")
-                self.meta[key] = value
+            merge(workload(e))
+            merge(workload(args))
             if e["ph"] in ("M", "i", "I") and name in ("model", "prompt"):
-                self.meta[name] = args
+                merge({name: args.get(name, args.get("value", args.get("name", args)))})
+            if name == "GPU section error":
+                raise ValueError(f"{path}: missing GPU section measurements")
             if name == "thread_name":
                 self.lanes[e["pid"], e["tid"]] = args["name"]
             if e["ph"] != "X" and name != SUMMARY:
@@ -89,7 +134,7 @@ class Trace:
         if len(modes) != 1 or not all(isinstance(m, str) and m for m in modes):
             raise ValueError(f"{path}: missing or mixed GPU section sampling mode")
         self.mode = modes.pop()
-        self.has_kernels = bool(kernels)
+        self.paths = defaultdict(set)
 
         # Submitting threads have independent GPU epochs. A timestamp alone
         # cannot order buffers across those domains.
@@ -98,6 +143,8 @@ class Trace:
             lanes[step.parent["tid"]].append(step)
         starts = {tid: [s.parent["ts"] for s in lane] for tid, lane in lanes.items()}
         for e in sorted(slices, key=lambda item: item["ts"]):
+            if e["pid"] != 2:
+                raise ValueError(f"{path}: invalid GPU section lane")
             tid = e["tid"]
             i = bisect_right(starts.get(tid, []), e["ts"]) - 1
             if i < 0 or end(e) > end(lanes[tid][i].parent) + 1e-6:
@@ -105,24 +152,22 @@ class Trace:
             step = lanes[tid][i]
             step.gpu.append(e)
             if e["name"] != SUMMARY:
-                if not isinstance(e["args"]["launches"], int) or e["args"]["launches"] < 0:
+                if type(e["args"]["launches"]) is not int or e["args"]["launches"] < 0:
                     raise ValueError(f"{path}: invalid launch count")
                 step.sections.append(e)
                 step.times[section_key(e)] += e["dur"] / 1000
         # A missing sample must not silently shift all later matches.
-        sampled = {s.parent["name"] for s in parents if s.gpu}
-        steps = sorted((s for s in parents if s.parent["name"] in sampled),
+        steps = sorted((s for s in parents if s.gpu or s.parent["name"] in MEASURED
+                        or s.parent.get("args", {}).get("sections_requested")),
                        key=lambda s: s.parent["ts"])
         if any(end(a.parent) > b.parent["ts"] + 1e-6 for a, b in zip(steps, steps[1:])) or len(
                 {s.parent.get("args", {}).get("clock") for s in steps}) > 1:
             raise ValueError(f"{path}: ambiguous overlapping steps or multiple GPU clocks")
+        for step in steps:
+            check_step(step, path)
         self.steps = steps[skip:]
         if not self.steps:
             raise ValueError(f"{path}: no GPU section steps after skip")
-        for step in self.steps:
-            if not step.sections or any(e["args"].get("truncated") or e["args"].get("outside_buffer")
-                                        for e in step.gpu):
-                raise ValueError(f"{path}: empty, truncated or clipped GPU section step")
         # Match host spans by stage and occurrence, before discarding warm-up.
         by_name = defaultdict(list)
         for step in steps:
@@ -142,6 +187,9 @@ class Trace:
             for e in step.host:
                 self.host[e["cat"]] += e["dur"]
             for e in step.sections:
+                for key in PATHS:
+                    if key in e["args"]:
+                        self.paths[section_key(e), key].add(e["args"][key])
                 row = self.rows[section_key(e)]
                 row[0] += e["dur"]
                 row[1] += e["args"]["launches"]
@@ -149,6 +197,8 @@ class Trace:
         # by its start, without assuming that it ends in the same section.
         times = [s.parent["ts"] for s in self.steps]
         section_starts = [[e["ts"] for e in s.sections] for s in self.steps]
+        counts = [[0] * len(step.sections) for step in self.steps]
+        valid = True
         for e in kernels:
             i = bisect_right(times, e["ts"]) - 1
             if i < 0 or e["ts"] >= end(self.steps[i].parent):
@@ -156,11 +206,21 @@ class Trace:
             step = self.steps[i]
             step.gpu.append(e)
             j = bisect_right(section_starts[i], e["ts"]) - 1
-            key = (section_key(step.sections[j]) if j >= 0 and e["ts"] < end(step.sections[j])
-                   else "gap")
+            if (j < 0 or end(e) > end(step.sections[j]) + 1e-6
+                    or "Compute Command" in e["name"]):
+                valid = False
+                continue
+            counts[i][j] += 1
+            key = section_key(step.sections[j])
             row = self.kernels[f"{key} / {e['name']}"]
             row[0] += e["dur"]
             row[1] += 1
+
+        # A partial Instruments export can contain plausible intervals for
+        # every step while missing a single launch. Require exact coverage.
+        self.has_kernels = bool(self.kernels) and valid and all(
+            actual == e["args"]["launches"]
+            for step, row in zip(self.steps, counts) for e, actual in zip(step.sections, row))
 
     def switches(self):
         if self.accel is None:
@@ -184,6 +244,16 @@ def verify(a, b, allowed, allow_extra):
         print(f"{arm}  {t.label}  sampling_mode={t.mode}  steps={len(t.steps)}"
               f"  device={args.get('device', '?')}  nax_available={args.get('nax_available', '?')}"
               f"  nax_selected={args.get('nax_selected', '?')}")
+    for key in ("device", "native_nax", "nax_available"):
+        values = [(t.accel or {}).get("args", {}).get(key) for t in (a, b)]
+        if values[0] != values[1]:
+            raise ValueError(f"device metadata differs ({key})")
+    changed = set()
+    for section, key in sorted(a.paths.keys() | b.paths.keys()):
+        left, right = (sorted(t.paths.get((section, key), ())) for t in (a, b))
+        if left != right:
+            changed.add(key)
+            print(f"  path {section} {key}: {left} -> {right}")
     if a.mode != b.mode:
         raise ValueError("sampling mode differs")
     if len(a.steps) != len(b.steps):
@@ -202,6 +272,9 @@ def verify(a, b, allowed, allow_extra):
     for key in sorted(allowed):
         if key not in sa or key not in sb or effective(sa[key]) == effective(sb[key]):
             print(f"warning: {key} has no verified effective change")
+        observed = {"SARAGOSSA_QWEN4_MOE_DECODE": "moe", "SARAGOSSA_QWEN4_ENCODE_AHEAD": "encode"}
+        if key in observed and observed[key] not in changed:
+            print(f"warning: {key} has no observed path change")
     print("Stage-boundary splitting is for attribution only. Measure end-to-end gain with cargo xtask abba.")
 
 
@@ -236,11 +309,13 @@ def report(a, b):
         print(f"{'host ' + lane:<33} {' '.join(pair)} {saving}")
     if a.has_kernels and b.has_kernels:
         table("Metal by start (approximate)", a.kernels, b.kernels)
-    elif a.has_kernels or b.has_kernels:
-        arm, rows = ("A", a.kernels) if a.has_kernels else ("B", b.kernels)
-        print(f"\nMetal by start (approximate, {arm} only)    ms/step    launches/step")
-        for name, (us, count) in sorted(rows.items(), key=lambda item: -item[1][0]):
-            print(f"{name:<40} {us / (1000 * n):11.6f} {count / n:16.2f}")
+    else:
+        print("\nMetal deltas unavailable (missing or incomplete matched kernel coverage)")
+        if a.has_kernels or b.has_kernels:
+            arm, rows = ("A", a.kernels) if a.has_kernels else ("B", b.kernels)
+            print(f"Metal by start (approximate, {arm} only)    ms/step    launches/step")
+            for name, (us, count) in sorted(rows.items(), key=lambda item: -item[1][0]):
+                print(f"{name:<40} {us / (1000 * n):11.6f} {count / n:16.2f}")
 
 
 def aligned(a, b):

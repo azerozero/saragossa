@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+import heapq
 import json
 from pathlib import Path
 import re
@@ -11,7 +12,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from metal_trace_export import KERNEL_FIELDS, parse_xml
+from metal_trace_export import KERNEL_FIELDS, parse_xml, select_run, table_xpath, xml_elements
 from perf_io import atomic_outputs, check_outputs, InputBudget, LimitExceeded
 
 SCHEMAS = ("metal-gpu-execution-intervals", "gpu-execution-intervals", "metal-gpu-intervals")
@@ -20,29 +21,41 @@ LABELS = (*KERNEL_FIELDS, "pipeline-name", "pipeline-state", "pipeline", "pipeli
           "label", "event-label", "formatted-label")
 
 
-def export(trace, directory):
+def export(trace, directory, number=None):
     """Export exactly one table. Counter intervals alone can exceed 100 MiB."""
     command = ["xcrun", "xctrace", "export", "--input", str(trace), "--output"]
     toc = directory / "toc.xml"
     subprocess.run([*command, str(toc), "--toc"], check=True)
-    schemas = {t.get("schema") for t in parse_xml(InputBudget(4).read(toc)).iter("table")
+    run, base = select_run(parse_xml(InputBudget(4).read(toc)), number)
+    schemas = {t.get("schema") for t in run.findall("./data/table")
                if t.get("schema")}
     schema = next((name for name in SCHEMAS if name in schemas), None)
     if not schema:
         raise ValueError("No GPU execution intervals table. Available schemas (xctrace export --toc): "
                          + (", ".join(sorted(schemas)) or "<none>"))
     table = directory / "gpu.xml"
-    xpath = f'/trace-toc/run/data/table[@schema="{schema}"]'
+    xpath = table_xpath(run, base, schema)
     subprocess.run([*command, str(table), "--xpath", xpath], check=True)
-    return table
+    return table, schema
 
 
-def intervals(path, process=None):
+def intervals(path, process=None, schema=None):
+    with path.open("rb") as stream:
+        elements = xml_elements(stream, InputBudget(192), 4_000_000, rows=300_000,
+                                references=500_000, detach=True)
+        yield from read_intervals(elements, process, schema)
+
+
+def read_intervals(elements, process, schema):
     """Resolve Instruments id/ref cells and column mnemonics, retaining raw ns."""
     refs, columns = {}, []
 
     def resolve(cell):
-        return refs.get(cell.get("ref"), cell)
+        if "ref" not in cell.attrib:
+            return cell
+        if cell.get("ref") not in refs:
+            raise ValueError("unresolved Instruments reference")
+        return refs[cell.get("ref")]
 
     def nanoseconds(fields, *keys):
         for key in keys:
@@ -67,10 +80,19 @@ def intervals(path, process=None):
                     return value
         return ""
 
-    for _, elem in ET.iterparse(path):
+    nodes = schemas = 0
+    for elem in elements:
+        if elem.tag == "node":
+            nodes += 1
         if "id" in elem.attrib:
+            if elem.attrib["id"] in refs:
+                raise ValueError("duplicate Instruments reference")
             refs[elem.attrib["id"]] = elem
         if elem.tag == "schema":
+            schemas += 1
+            if schemas > 1 or elem.get("name") not in SCHEMAS or (
+                    schema is not None and elem.get("name") != schema):
+                raise ValueError("unexpected Instruments schema")
             columns = [(col.findtext("mnemonic") or "", col.get("unit") or col.findtext("unit"))
                        for col in elem.findall("col")]
         if elem.tag != "row":
@@ -93,10 +115,12 @@ def intervals(path, process=None):
         buffer_start = nanoseconds(fields, "command-buffer-start", "command-buffer-start-time",
                                    "cmdbuffer-start")
         yield start, duration, name, buffer_start
+    if nodes != 1 or (schema is not None and schemas != 1):
+        raise ValueError("expected one Instruments node with the selected schema")
 
 
-def convert(table, output, merge=None, top=20, process=None):
-    rows = sorted(intervals(table, process), key=lambda row: row[0])
+def convert(table, output, merge=None, top=20, process=None, schema=None):
+    rows = sorted(intervals(table, process, schema), key=lambda row: row[0])
     if not rows:
         raise ValueError("No labelled GPU compute intervals with raw start and duration in ns. "
                          "Check the process filter and the recording in Instruments.")
@@ -123,12 +147,13 @@ def convert(table, output, merge=None, top=20, process=None):
     ends = []
     for start, duration, name, _ in rows:
         # Keep overlapping dispatches visible, even when they cross in Perfetto.
-        lane = next((i for i, end in enumerate(ends) if end <= start), len(ends))
-        if lane == len(ends):
-            ends.append(0)
+        if ends and ends[0][0] <= start:
+            _, lane = heapq.heappop(ends)
+        else:
+            lane = len(ends)
             events.append({"ph": "M", "pid": 3, "tid": lane + 1, "name": "thread_name",
                            "args": {"name": TRACK}})
-        ends[lane] = start + duration
+        heapq.heappush(ends, (start + duration, lane))
         events.append({"ph": "X", "cat": "Metal", "pid": 3, "tid": lane + 1, "name": name,
                        "ts": anchor + (start - origin) / 1000, "dur": duration / 1000})
         totals[name][0] += duration
@@ -150,6 +175,7 @@ def main():
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--merge", type=Path, help="existing SARAGOSSA_TRACE_CHROME file")
     parser.add_argument("--process", help="exact process name, without PID")
+    parser.add_argument("--run", type=int, help="Instruments run number from the TOC")
     parser.add_argument("--top", type=int, default=20)
     args = parser.parse_args()
     if args.top < 1:
@@ -157,8 +183,8 @@ def main():
     try:
         check_outputs([args.trace] + ([args.merge] if args.merge else []), args.output)
         with tempfile.TemporaryDirectory() as tmp:
-            table = export(args.trace, Path(tmp))
-            convert(table, args.output, args.merge, args.top, args.process)
+            table, schema = export(args.trace, Path(tmp), args.run)
+            convert(table, args.output, args.merge, args.top, args.process, schema)
     except (OSError, ValueError, LimitExceeded, ET.ParseError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Conversion failed: {error}\n")
 

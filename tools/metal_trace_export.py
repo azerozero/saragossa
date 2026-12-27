@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from perf_io import atomic_outputs, InputBudget, LimitExceeded
@@ -19,21 +20,85 @@ KERNEL_FIELDS = ("kernel-name", "kernel", "function-name", "metal-function", "co
                  "pipeline-state-name")
 
 
+def xml_elements(stream, budget, elements, rows=250_000, references=250_000, *, detach=False):
+    """Expat decodes the declaration before invoking any entity handler."""
+    parser = expat.ParserCreate()
+    tree, stack, ready = ET.TreeBuilder(), [], []
+
+    def refuse(*_):
+        raise ValueError("unexpected XML document type or entity")
+
+    def start(name, attrs):
+        nonlocal elements, rows, references
+        elements -= 1
+        rows -= name == "row"
+        references -= "id" in attrs
+        if min(elements, rows, references) < 0 or len(stack) >= 128:
+            raise LimitExceeded("XML element, row, reference or depth limit exceeded")
+        if detach and name in ("schema", "row") and (not stack or stack[-1].tag != "node"):
+            raise ValueError("Instruments schema or row outside selected node")
+        stack.append(tree.start(name, attrs))
+
+    def end(name):
+        elem = tree.end(name)
+        stack.pop()
+        if detach and name == "row" and stack:
+            stack[-1].remove(elem)
+        ready.append(elem)
+
+    parser.StartDoctypeDeclHandler = parser.EntityDeclHandler = refuse
+    parser.ExternalEntityRefHandler = parser.UnparsedEntityDeclHandler = refuse
+    parser.StartElementHandler, parser.EndElementHandler = start, end
+    parser.CharacterDataHandler = tree.data
+    try:
+        while True:
+            chunk = stream.read(64 * 1024)
+            budget.charge(len(chunk))
+            parser.Parse(chunk, not chunk)
+            yield from ready
+            ready.clear()
+            if not chunk:
+                tree.close()
+                return
+    except expat.ExpatError as error:
+        raise ET.ParseError(str(error)) from error
+
+
 def parse_xml(data):
-    # Bound the tree (including the id/ref index) during parsing.
-    if b"<!DOCTYPE" in data:
-        raise ValueError("unexpected XML document type")
-    parser = ET.iterparse(io.BytesIO(data), events=("start",))
-    for count, _ in enumerate(parser, 1):
-        if count > MAX_ELEMENTS:
-            raise LimitExceeded(f"more than {MAX_ELEMENTS} XML elements")
-    return parser.root
+    for root in xml_elements(io.BytesIO(data), InputBudget(64), MAX_ELEMENTS):
+        pass
+    return root
+
+
+def select_run(toc, number=None):
+    """Select one run by its TOC number (one-based position if absent)."""
+    runs = toc.findall("./run")
+    if len(runs) > 1 and number is None:
+        raise ValueError("multiple Instruments runs, specify --run NUMBER")
+    choices = [(i, r) for i, r in enumerate(runs, 1)
+               if number is None or r.get("number", str(i)) == str(number)]
+    if len(choices) != 1:
+        raise ValueError("no unique Instruments run selected")
+    i, run = choices[0]
+    value = run.get("number")
+    if value is not None and not re.fullmatch(r"[0-9]+", value):
+        raise ValueError("invalid Instruments run number")
+    predicate = f'@number="{value}"' if value else str(i)
+    return run, f"/trace-toc/run[{predicate}]/data"
+
+
+def table_xpath(run, base, schema):
+    matches = [t for t in run.findall("./data/table") if t.get("schema") == schema]
+    if len(matches) != 1 or not re.fullmatch(r"[a-zA-Z0-9_.-]+", schema):
+        raise ValueError(f"no unique Instruments table for {schema}")
+    return f'{base}/table[@schema="{schema}"]'
 
 
 def candidates(toc):
     """Only interpolate schema identifiers advertised by the local TOC."""
     seen = set()
-    for table in toc.findall("./run/data/table"):
+    run = toc if toc.tag == "run" else select_run(toc)[0]
+    for table in run.findall("./data/table"):
         name = table.get("schema", "")
         if (re.fullmatch(r"[a-zA-Z0-9_.-]+", name) and name not in seen
                 and re.search(r"gpu|metal", name, re.I)
@@ -80,7 +145,7 @@ def summarize(root, schema):
             sorted(totals.items(), key=lambda item: (-item[1]["gpu_ns"], item[0]))]
 
 
-def export(trace, directory):
+def export(trace, directory, number=None):
     directory.mkdir(parents=True, exist_ok=False)
     budget = InputBudget(64)
 
@@ -92,12 +157,21 @@ def export(trace, directory):
 
     toc = xml("toc.xml", "--toc")
     result = {"schema": None, "kernels": []}
-    for index, schema in enumerate(candidates(toc)):
+    if toc.findall("./run") or number is not None:
+        run, base = select_run(toc, number)
+        schemas = candidates(run)
+    else:
+        schemas = ()
+    for index, schema in enumerate(schemas):
         if index >= MAX_TABLES:
             raise LimitExceeded(f"more than {MAX_TABLES} candidate tables")
-        xpath = f'/trace-toc/run/data/table[@schema="{schema}"]'
+        xpath = table_xpath(run, base, schema)
         try:
-            rows = summarize(xml(f"table-{index}.xml", "--xpath", xpath), schema)
+            root = xml(f"table-{index}.xml", "--xpath", xpath)
+            if len(list(root.iter("node"))) != 1 or any(
+                    s.get("name", schema) != schema for s in root.iter("schema")):
+                raise ValueError("unexpected Instruments table or schema")
+            rows = summarize(root, schema)
         except (subprocess.CalledProcessError, ET.ParseError) as error:
             print(f"Skipping {schema}: {error}", file=sys.stderr)
             continue
@@ -116,8 +190,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--run", type=int)
     args = parser.parse_args()
     try:
-        export(args.trace, args.directory)
+        export(args.trace, args.directory, args.run)
     except (OSError, ValueError, LimitExceeded, ET.ParseError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Export failed: {error}\n")

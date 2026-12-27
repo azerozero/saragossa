@@ -45,7 +45,7 @@ class ConversionTests(unittest.TestCase):
             if command[-1] == "--toc":
                 dest.write_text(TOC)
             else:
-                self.assertEqual(command[-2:], ["--xpath", '/trace-toc/run/data/table[@schema="metal-gpu-intervals"]'])
+                self.assertEqual(command[-2:], ["--xpath", '/trace-toc/run[1]/data/table[@schema="metal-gpu-intervals"]'])
                 dest.write_text(TABLE)
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(tool.subprocess, "run", side_effect=fake_export) as run:
@@ -73,6 +73,45 @@ class ConversionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Available schemas.*cpu-intervals.*metal-gpu-counter-intervals"):
                 tool.export(Path("fixture.trace"), Path(tmp))
             run.assert_called_once()
+
+    def test_dtd_and_entity_rejected_before_expansion(self):
+        for encoding in ("utf-8", "utf-16", "utf-16-be"):
+            for decl in ('<!DOCTYPE node [<!ENTITY x "expanded">]>',
+                         '<!DOCTYPE node SYSTEM "file:///missing">'):
+                xml = (" " * 65530 + decl + "<node>&x;</node>").encode(encoding)
+                with self.subTest(encoding=encoding, decl=decl):
+                    with self.assertRaisesRegex(ValueError, "document type"):
+                        tool.parse_xml(xml)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / "gpu.xml"
+                        path.write_bytes(xml)
+                        with self.assertRaisesRegex(ValueError, "document type"):
+                            list(tool.intervals(path))
+
+    def test_stream_limits(self):
+        xml = b'<node><row><str id="1">mix</str></row></node>'
+        for options in (dict(elements=2), dict(rows=0), dict(references=0), dict(mib=0)):
+            with self.subTest(options=options), self.assertRaises(tool.LimitExceeded):
+                budget = tool.InputBudget(options.pop("mib", 1))
+                list(tool.xml_elements(io.BytesIO(xml), budget, **{"elements": 100, **options}))
+
+    def test_select_one_run_and_table(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tool.subprocess, "run") as run:
+            toc = Path(tmp) / "toc.xml"
+            toc.write_text(TOC.replace("<run>", '<run number="1"/><run number="3">'))
+            with self.assertRaisesRegex(ValueError, "multiple Instruments runs"):
+                tool.export(Path("fixture.trace"), Path(tmp))
+            path, schema = tool.export(Path("fixture.trace"), Path(tmp), 3)
+            self.assertIn('run[@number="3"]', run.call_args.args[0][-1])
+            path.write_text(TABLE.replace(schema, "other"))
+            with self.assertRaisesRegex(ValueError, "schema"):
+                list(tool.intervals(path, schema=schema))
+            path.write_text(TABLE.replace("</trace-query-result>", "<node/></trace-query-result>"))
+            with self.assertRaisesRegex(ValueError, "one Instruments node"):
+                list(tool.intervals(path, schema=schema))
+            toc.write_text(TOC.replace("</data>", f'<table schema="{schema}"/></data>'))
+            with self.assertRaisesRegex(ValueError, "unique Instruments table"):
+                tool.export(Path("fixture.trace"), Path(tmp))
 
     def test_standalone_label_only(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as warning:
