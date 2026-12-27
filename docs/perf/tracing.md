@@ -148,15 +148,16 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   counts rows across the whole recording, including prefill. Overlapping
   intervals can exceed wall time. One label can cover many kernels.
 
-The converter queries `xctrace export --toc` and selects one table with
+The converter queries `xctrace export --toc` and selects tables with
 `--xpath`. For multiple runs, pass `--run NUMBER` from the TOC (one-based
-position if unnumbered). The table must be unique in that run.
+position if unnumbered). Each requested table must be unique in that run.
 `--process saragossa` also matches the launch PID when Instruments keeps
 the Python helper's name after `exec`. For ambiguous names, pass a PID or
 `'name (PID)'` from the diagnostic. Omit the filter to include all processes.
 
-Without `--merge`, the earliest selected interval starts at zero. Use this
-mode if the Chrome file contains only `accelerations`. A merge needs a GPU
+For whole-run imports without `--merge`, the earliest selected interval
+starts at zero. Use this mode if the Chrome file contains only
+`accelerations`. A whole-run merge needs a GPU
 command buffer in that file. It aligns the first GPU buffer starts, using
 the first selected interval when Instruments lacks a buffer start. The
 offset can be misleading if Instruments includes prefill and the Chrome
@@ -173,19 +174,28 @@ values 1 and 2 mark those edges. They supply no additional dispatch boundaries.
 The 4,096-token prompt and 16-token AR run produced 30 non-blit compute
 intervals across 18 encoders, including 16 single-interval decode encoders.
 
-For **approximate time by shader**, request [Shader Timeline](https://developer.apple.com/videos/play/wwdc2020/10605/?time=445)
-in a fresh run with section profiling off. Apple samples the shaders
-executing within an encoder. Short dispatches can be missed. The number
-of sample intervals cannot establish a launch count.
+For **approximate time by shader during decode**, request
+[Shader Timeline](https://developer.apple.com/videos/play/wwdc2020/10605/?time=445)
+with section profiling off. Use one fixed-count AR request. Set `BIN`,
+`MODEL` and `IDS4096` as above. The wrapper takes the GPU lock. The
+decode profiler disables encode-ahead and writes GPU command times to
+the Chrome file from this same run.
 
 ```sh
+set -eu
 out=$(mktemp -d)
-tools/metal_trace.sh record --shader-timeline --output "$out" --time-limit 40s -- \
-  "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
-    --input-ids "@$IDS4096" --max-tokens 16 --mtp-depth 0
-xcrun xctrace list runs --input "$out"/*.trace --verbose | grep 'Shader Timeline'
+echo "$out"
+unset SARAGOSSA_TRACE_GPU_SECTIONS SARAGOSSA_FLASH_NEXT_PROFILE SARAGOSSA_QWEN4_SUFFIX
+SARAGOSSA_TRACE_CHROME="$out/run.json" SARAGOSSA_RUST_DECODE_PROFILE=1 \
+  tools/metal_trace.sh record --owner astra-vis --prio 25 \
+    --shader-timeline --output "$out" --time-limit 40s -- \
+    "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
+      --input-ids "@$IDS4096" --max-tokens 64 --mtp-depth 0
+xcrun xctrace list runs --input "$out"/*.trace --verbose | grep 'Shader Timeline: Enabled'
 python3 -I -B tools/xctrace_to_perfetto.py "$out"/*.trace --process saragossa \
-  --shader-timeline --top 20 -o "$out/shaders.json"
+  --shader-timeline --window decode --merge "$out/run.json" --top 30 \
+  -o "$out/decode.json" > "$out/top.txt"
+cat "$out/top.txt"
 ```
 
 The [template copy is experimental](metal-trace.md#request-shader-timeline).
@@ -193,8 +203,51 @@ Verify that Instruments reports Shader Timeline enabled and that the
 converter finds labelled compute samples in `metal-shader-profiler-intervals`.
 It fails if the table is missing or empty. The **Metal shader samples
 (xctrace)** track uses sample durations and ranks by shader name, falling
-back to function or pipeline labels. Omit the converter flag to inspect
-the encoder track from the same recording.
+back to function or pipeline labels. Omit `--window decode` to rank the
+whole capture. Omit both `--shader-timeline` and `--window decode` to
+inspect the encoder track.
+
+#### How the decode window is selected
+
+`--window decode` implies `--shader-timeline`. The converter groups compute
+intervals from `metal-gpu-intervals` by `cmdbuffer-id` for one PID and GPU.
+Several active intervals can belong to one buffer. Each AR buffer counts
+as one step, including the first step that consumes the last prompt token.
+
+1. With `--merge`, the converter looks for complete `AR step` events on the
+   Chrome GPU track (PID 2). If their arguments contain `cmdbuffer-id`,
+   it matches distinct IDs in order. Partial or conflicting IDs fail.
+2. The current engine emits GPU times without IDs. The converter takes the
+   last N compute buffers, where N is the Chrome AR step count. The preceding
+   buffers must match the prefill count. One time offset must fit all selected
+   encoder spans inside their respective Chrome GPU slices. Host timestamps
+   play no role. The merged file keeps the original Chrome events.
+3. For an older recording without Chrome GPU slices, omit `--merge`. The
+   selected PID must have exited successfully from `qwen4-greedy` with
+   `--mtp-depth 0` and an explicit `--max-tokens N`. The buffer immediately
+   before the last N must contain a bulk prefill sample (`steel_attention_*`,
+   `moe_seg_*`, `gemm_nax_*` or `flash_next_ple_conv_add_rows_*`). The same
+   boundary check applies if Chrome has only AR slices. The converter
+   rejects a tail with bulk prefill samples, conflicting counts or
+   overlapping buffers.
+
+Only samples wholly inside active decode encoder intervals are imported.
+The sample arguments include the buffer ID and zero-based `decode_step`.
+Without Chrome GPU slices, zero is the first decode encoder start.
+The table drops numeric pipeline suffixes and groups specializations of
+`affine_qmv`, `dense_qmv`, `flash_next_index_topk_decode`, `argmax`,
+`steel_attention`, `moe_seg` and `gemm_nax`. Perfetto keeps the original names.
+
+Each family reports its sampled time divided by **all** selected steps and
+its share of total GPU step time. With no Chrome GPU times, the first
+encoder start to the last encoder end in each buffer approximates step time.
+Overlaps count once per family. Different families can overlap.
+The **inter-dispatch / idle** estimate subtracts the union of all sampled
+intervals from the union of active encoder intervals, including families
+outside `--top`. It excludes gaps between encoders. Short dispatches can
+escape sampling, so the residual includes unobserved work and cannot
+establish GPU idleness. Sample rows do not count launches.
+Run `python3 -I -B tools/test_xctrace_to_perfetto.py` for offline tests.
 
 For **per-dispatch GPU timing**, each dispatch needs its own measured
 boundaries and an identity linking the pair to the kernel. A device with
