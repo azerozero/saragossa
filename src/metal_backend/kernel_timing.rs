@@ -8,6 +8,7 @@ use metal::{
 use crate::{InferError, Result};
 
 use super::byte_helpers::{byte_len, ensure_completed};
+use super::ops::encode_ahead::checked_encoder;
 use super::{decode_profile_thread_dispatches, EncoderEndGuard};
 use crate::chrome_trace::{paths, GpuSection};
 
@@ -179,6 +180,14 @@ impl KernelTiming {
     }
 
     pub(crate) fn new(device: &Device, layers: usize) -> Result<Self> {
+        Self::allocate(device, layers, true)
+    }
+
+    pub(crate) fn new_spare(device: &Device, layers: usize) -> Result<Self> {
+        Self::allocate(device, layers, false)
+    }
+
+    fn allocate(device: &Device, layers: usize, announce: bool) -> Result<Self> {
         let (counter_set, available) = select_timestamp_counter_set(device);
         let counter_set = counter_set.ok_or_else(|| {
             InferError::Metal(format!(
@@ -194,10 +203,12 @@ impl KernelTiming {
         {
             SamplingMode::DispatchBoundary
         } else if device.supports_counter_sampling(MTLCounterSamplingPoint::AtStageBoundary) {
-            stderrln!(
-                "gpu_timestamps dispatch_boundary=unsupported; fallback=stage_boundary \
+            if announce {
+                stderrln!(
+                    "gpu_timestamps dispatch_boundary=unsupported; fallback=stage_boundary \
                  overhead=high attribution=not_representative"
-            );
+                );
+            }
             SamplingMode::StageBoundary
         } else {
             return Err(InferError::Metal(
@@ -223,10 +234,12 @@ impl KernelTiming {
         let sample_buffer = device
             .new_counter_sample_buffer_with_descriptor(&descriptor)
             .map_err(|error| InferError::Metal(format!("MTLCounterSampleBuffer: {error}")))?;
-        stderrln!(
-            "gpu_timestamps active: counter_set={} mode={mode:?} samples={sample_count}",
-            counter_set.name()
-        );
+        if announce {
+            stderrln!(
+                "gpu_timestamps active: counter_set={} mode={mode:?} samples={sample_count}",
+                counter_set.name()
+            );
+        }
         Ok(Self {
             sample_buffer,
             device: device.clone(),
@@ -268,7 +281,7 @@ impl KernelTiming {
         &self,
         command: &'a CommandBufferRef,
         pair: SamplePair,
-    ) -> &'a ComputeCommandEncoderRef {
+    ) -> Result<&'a ComputeCommandEncoderRef> {
         let attachment = metal::ComputePassSampleBufferAttachmentDescriptor::new();
         attachment.set_sample_buffer(&self.sample_buffer);
         attachment.set_start_of_encoder_sample_index(pair.start as u64);
@@ -277,7 +290,7 @@ impl KernelTiming {
         descriptor
             .sample_buffer_attachments()
             .set_object_at(0, Some(&attachment));
-        command.compute_command_encoder_with_descriptor(descriptor)
+        checked_encoder(command, Some(descriptor))
     }
 
     fn begin_dispatch_sample(&self, encoder: &ComputeCommandEncoderRef, pair: SamplePair) {
@@ -309,30 +322,33 @@ impl KernelTiming {
         guard: &mut Option<EncoderEndGuard<'a>>,
         label: &'static str,
         layer: Option<usize>,
-    ) {
+    ) -> Result<()> {
         if self
             .open
             .is_some_and(|p| (p.label, p.layer) == (label, layer))
             || self.last_dropped == Some((label, layer))
         {
-            return;
+            return Ok(());
         }
         self.close_section(guard);
         let Some(mut pair) = self.reserve_pair(label) else {
             self.last_dropped = Some((label, layer));
             // After the cap, encode the entire remaining tail on one encoder.
-            guard
-                .get_or_insert_with(|| EncoderEndGuard::new(command.new_compute_command_encoder()));
-            return;
+            if guard.is_none() {
+                *guard = Some(EncoderEndGuard::new(checked_encoder(command, None)?));
+            }
+            return Ok(());
         };
         pair.layer = layer;
         pair.launches = decode_profile_thread_dispatches();
         if self.uses_dispatch_boundary() {
-            let live = guard
-                .get_or_insert_with(|| EncoderEndGuard::new(command.new_compute_command_encoder()));
+            let live = match guard {
+                Some(live) => live,
+                None => guard.insert(EncoderEndGuard::new(checked_encoder(command, None)?)),
+            };
             self.begin_dispatch_sample(live.encoder(), pair);
         } else {
-            *guard = Some(EncoderEndGuard::new(self.stage_encoder(command, pair)));
+            *guard = Some(EncoderEndGuard::new(self.stage_encoder(command, pair)?));
         }
         let previous = self.pairs.last().filter(|prev| {
             matches!(label, "MoE" | "shared expert")
@@ -341,6 +357,7 @@ impl KernelTiming {
         });
         paths::begin(self.encoding, previous.map(|p| p.paths));
         self.open = Some(pair);
+        Ok(())
     }
 
     pub(crate) fn close_section(&mut self, guard: &mut Option<EncoderEndGuard<'_>>) {
@@ -473,7 +490,7 @@ where
         if let Some(encoder) = fallback_encoder {
             return encode(encoder);
         }
-        let encoder = command_buffer.new_compute_command_encoder();
+        let encoder = checked_encoder(command_buffer, None)?;
         let result = encode(encoder);
         encoder.end_encoding();
         return result;
@@ -490,7 +507,7 @@ where
             result
         }
         SamplingMode::StageBoundary => {
-            let encoder = timer.stage_encoder(command_buffer, pair);
+            let encoder = timer.stage_encoder(command_buffer, pair)?;
             let result = encode(encoder);
             encoder.end_encoding();
             timer.push_pair(pair);

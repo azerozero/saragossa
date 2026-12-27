@@ -89,7 +89,6 @@ impl ArSteps<'_> {
                 if trace_step {
                     trace("ar", pos, prepared, encode, done.wait);
                 }
-                s.spare_sections = done.sections;
                 self.next = done.next;
             });
             s.finish_submission(result, end)?;
@@ -172,19 +171,22 @@ impl FlashNextSession {
         // AR step then advances every trunk KV by exactly one row.
         self.position = pos;
         let queue = self.queue.clone();
-        // Each live recording owns its sample buffer and pairs. Only a
-        // completed submission returns them to the session for reuse.
+        // A cancelled or stale command returns its lease without publishing
+        // samples. A submitted recording returns it after readback.
         let _observation = self.trace.observe();
-        let sections = if stage.sections_enabled() && self.sections.is_some() {
-            self.spare_sections.take().or_else(|| {
-                KernelTiming::new(self.executor.device(), layers)
-                    .map(Box::new)
-                    .map_err(|error| stderrln!("warning: GPU sections unavailable: {error}"))
-                    .ok()
+        let sections = self
+            .spare_sections
+            .as_ref()
+            .filter(|_| stage.sections_enabled())
+            .map(|pool| {
+                pool.acquire(|| {
+                    KernelTiming::new_spare(self.executor.device(), layers)
+                        .map(Box::new)
+                        .map_err(|error| stderrln!("warning: GPU sections unavailable: {error}"))
+                        .ok()
+                })
             })
-        } else {
-            None
-        };
+            .unwrap_or_default();
         let result = Recording::new(&queue, stage, sections, |command, guard, slot| {
             let mut encoders = Encoders::recorded(command, guard, slot, mode);
             let result = encode(self, &mut encoders);
@@ -310,9 +312,7 @@ impl VerifyAhead {
         let command = self.command?;
         profile.begin_verify(Some(command.encode));
         s.advance_recorded(2)?;
-        let result = command
-            .submit_with(|command| profile.submit("verify", command, stage))
-            .map(|sections| s.spare_sections = sections);
+        let result = command.submit_with(|command| profile.submit("verify", command, stage));
         profile.span("counter_readback", |_| {
             s.finish_submission(result, self.position + 2)
         })?;

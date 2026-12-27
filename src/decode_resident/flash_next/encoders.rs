@@ -180,7 +180,7 @@ impl<'a> Encoders<'a> {
                 Brick::Sampling => None,
                 _ => self.layer,
             };
-            timing.section(self.command_buffer, &mut self.guard, brick.section(), layer);
+            timing.section(self.command_buffer, &mut self.guard, brick.section(), layer)?;
         }
         self.encoder()
     }
@@ -200,7 +200,7 @@ impl<'a> Encoders<'a> {
                 } else {
                     "MoE"
                 };
-                timing.section(self.command_buffer, &mut self.guard, name, self.layer);
+                timing.section(self.command_buffer, &mut self.guard, name, self.layer)?;
                 return self.encoder();
             }
             #[cfg(feature = "devtools")]

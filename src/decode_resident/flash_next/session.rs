@@ -364,7 +364,7 @@ pub(crate) struct FlashNextSession {
     initial_linear: Vec<Option<LinearAttentionMetalState>>,
     pub(super) trace: Tracing,
     sections: Option<Box<KernelTiming>>,
-    spare_sections: Option<Box<KernelTiming>>,
+    spare_sections: Option<crate::metal_backend::ops::encode_ahead::SectionPool>,
     /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
     #[cfg(feature = "devtools")]
     profiler: Option<super::profile::StepProfiler>,
@@ -746,8 +746,8 @@ impl FlashNextSession {
         };
         let mut session = Self {
             trace,
+            spare_sections: sections.as_ref().map(|_| Default::default()),
             sections,
-            spare_sections: None,
             arena,
             kernels,
             queue: executor.device().new_command_queue(),
