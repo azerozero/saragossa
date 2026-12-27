@@ -47,8 +47,11 @@ fn qwen4_default_kernels_and_controls() {
             flags::qwen4_qsa_indexed_ar(),
             metal_flags::moe_shared_u8_enabled(true),
             flags::qwen4_hc_boundary(),
-            flags::qwen4_moe_decode(),
+            flags::qwen4_moe_decode(true),
         ];
+        // A missing library or an incompatible checkpoint bypasses the
+        // folded encoder unless the caller explicitly requested diagnostics.
+        assert_eq!(flags::qwen4_moe_decode(false), mode == "F");
         let all_off = matches!(mode.as_str(), "A" | "E" | "exact");
         assert_eq!(actual, SWITCHES.map(|name| !all_off && mode != name));
         // Only implicit defaults may fall back on a kernel build failure.

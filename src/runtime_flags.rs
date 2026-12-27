@@ -204,20 +204,43 @@ fn qwen4_dec_flag(
     *cached.get_or_init(|| env_flag(name, default))
 }
 
-/// Three-launch affine MoE for eligible Flash-Next decode and d1 verification.
+/// Only explicit requests enter folded validation and decline diagnostics
+/// when the executor or checkpoint cannot use three-launch MoE.
 #[cfg(gpu_metal)]
-pub(crate) fn qwen4_moe_decode() -> bool {
-    qwen4_moe_decode_override().unwrap_or(true)
+pub(crate) fn qwen4_moe_decode(available: bool) -> bool {
+    qwen4_moe_decode_override().unwrap_or(available)
 }
 
-#[cfg(gpu_metal)]
+// NOTE: Other cached flags retain their existing invalid-value policy.
+// For MoE decode, a typo must not override the exact preset or turn the
+// implicit default into an explicit request to build the pipelines.
+fn parse_qwen4_moe_decode(value: &str) -> Option<bool> {
+    let setting = env_flag_value(value);
+    if setting.is_none() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!(
+                "saragossa: invalid SARAGOSSA_QWEN4_MOE_DECODE, expected 0/false/off or 1/true/on. \
+                 Using the profile or default"
+            );
+        });
+    }
+    setting
+}
+
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_moe_decode_override() -> Option<bool> {
-    #[cfg(test)]
+    #[cfg(all(test, gpu_metal))]
     if let Some(enabled) = QWEN4_MOE_DECODE_OVERRIDE.with(Cell::get) {
         return Some(enabled);
     }
+    const NAME: &str = "SARAGOSSA_QWEN4_MOE_DECODE";
     static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
-    cached_flag("SARAGOSSA_QWEN4_MOE_DECODE", &ENABLED)
+    *ENABLED.get_or_init(|| {
+        let value = env_var(NAME)?;
+        parse_qwen4_moe_decode(&value)
+            .or_else(|| profile::lookup(NAME).as_deref().and_then(env_flag_value))
+    })
 }
 
 #[cfg(all(test, gpu_metal))]

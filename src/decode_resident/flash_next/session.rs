@@ -321,6 +321,8 @@ pub(crate) struct FlashNextSession {
     index: Buffer,
     capture: Buffer,
     dflash_taps: Option<DFlashTapCapture>,
+    /// The implicit route requires both the pipelines and compatible weights.
+    moe_decode_available: bool,
     /// Set only around a greedy token or a depth-one draft/verify call.
     fold_moe: bool,
     /// Keep one high-water mark per row role across chunks and session resets.
@@ -716,6 +718,16 @@ impl FlashNextSession {
             }),
             draft_head_checked: weights.mtp.is_some(),
             memory_guard: guard.cloned(),
+            moe_decode_available: crate::metal_backend::ops::moe::decode::available(
+                &executor,
+                c.hidden,
+                c.top_k,
+                weights
+                    .layers
+                    .iter()
+                    .chain(weights.mtp.iter().map(|mtp| &mtp.layer))
+                    .map(|layer| &layer.moe),
+            ),
             weights,
             draft_head,
             verify: None,
@@ -2266,7 +2278,7 @@ impl FlashNextSession {
         eligible: bool,
         run: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        let enabled = eligible && crate::runtime_flags::qwen4_moe_decode();
+        let enabled = eligible && crate::runtime_flags::qwen4_moe_decode(self.moe_decode_available);
         let previous = std::mem::replace(&mut self.fold_moe, enabled);
         let result = run(self);
         self.fold_moe = previous;

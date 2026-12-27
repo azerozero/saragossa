@@ -2,6 +2,7 @@
 //! cannot produce reliably (zero times NaN contaminates every output).
 
 use super::*;
+use crate::metal_backend::ops::moe::decode::available;
 use crate::runtime_flags::{metal_flags::with_moe_shared_u8, with_moe_verify_limits};
 
 #[test]
@@ -10,6 +11,7 @@ fn moe_decode_guards() -> Result<()> {
     let cold = with_qwen4_moe_decode(false, MetalExecutor::new_for_flash_next)?;
     assert!(cold.moe_decode.is_none());
     let w = moe_segments::with_shared_u8(&cold, moe_segments::weights(&cold)?)?;
+    assert!(!available(&cold, H, 8, [&w].into_iter()));
     let input = cold.buffer_from_slice(&inputs(2 * H, 0), "MoE input")?;
     let output = guarded(&cold, 2 * H)?;
     let op = Decode {
@@ -31,6 +33,11 @@ fn moe_decode_guards() -> Result<()> {
     with_qwen4_moe_decode(true, || {
         let ex = MetalExecutor::new_for_flash_next()?;
         assert!(ex.moe_decode.is_some());
+        assert!(available(&ex, H, 8, [&w].into_iter()));
+        assert!(!available(&ex, H, 7, [&w].into_iter()));
+        let mut other = w.clone();
+        other.stacked.gate.group_size = 128;
+        assert!(!available(&ex, H, 8, [&w, &other].into_iter()));
         // NOTE: Exercise fallback after optional pipeline refusal as well.
         fallback(&cold, op)?;
         for residual in [None, Some(input.as_ref())] {

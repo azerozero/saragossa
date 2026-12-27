@@ -407,6 +407,52 @@ fn moe_decode_keeps_the_implicit_default_outside_exact() {
 }
 
 #[test]
+fn moe_decode_invalid_env_warns_once_and_preserves_the_profile() -> std::io::Result<()> {
+    const CHILD: &str = "SARAGOSSA_TEST_MOE_DECODE_PROFILE";
+    const NAME: &str = "SARAGOSSA_QWEN4_MOE_DECODE";
+    if let Ok(arm) = std::env::var(CHILD) {
+        let preset = (arm != "default").then_some("exact");
+        let resolved = Resolved::resolve(preset, &[]).expect("invariant: built-in preset");
+        assert!(resolved.install());
+        let (expected, line) = match arm.as_str() {
+            "default" => (None, "true  # default"),
+            "exact" => (Some(false), "false  # preset exact"),
+            _ => (Some(true), "true  # env SARAGOSSA_QWEN4_MOE_DECODE"),
+        };
+        for _ in 0..2 {
+            assert_eq!(super::super::qwen4_moe_decode_override(), expected);
+            assert!(resolved
+                .report()
+                .contains(&format!("acceleration.qwen4_moe_decode = {line}\n")));
+        }
+        return Ok(());
+    }
+
+    // Each child installs a fresh profile and reads the process cache.
+    for (arm, value, warnings) in [("default", "yes", 1), ("exact", "2", 1), ("on", " On ", 0)] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "runtime_flags::profile::tests::moe_decode_invalid_env_warns_once_and_preserves_the_profile",
+                "--nocapture",
+            ])
+            .env(CHILD, arm)
+            .env(NAME, value)
+            .env("RETI_QWEN4_MOE_DECODE", "1")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{arm}: {stderr}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert_eq!(
+            stderr.matches("invalid SARAGOSSA_QWEN4_MOE_DECODE").count(),
+            warnings,
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
     let exact = Resolved::resolve(Some("exact"), &[]).expect("invariant: exact preset");
     let flags = exact.profile.env_entries();

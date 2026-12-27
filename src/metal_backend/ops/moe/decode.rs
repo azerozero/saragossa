@@ -166,23 +166,24 @@ fn decline(rows: usize, reason: &str) -> bool {
     false
 }
 
-impl<'a> Decode<'a> {
-    fn eligible(&self, ex: &MetalExecutor, rows: usize) -> Option<Shared<'a>> {
-        let w = self.weights;
+/// Check immutable checkpoint layouts once, before choosing the session's
+/// default route. The executor is built before the weights are loaded.
+pub(crate) fn available<'a>(
+    ex: &MetalExecutor,
+    hidden: usize,
+    top_k: usize,
+    mut layers: impl Iterator<Item = &'a MetalMoeSharedWeights>,
+) -> bool {
+    ex.moe_decode.is_some()
+        && hidden == H
+        && top_k == K
+        && layers.all(|w| Shared::from_weights(w).is_some())
+}
+
+impl<'a> Shared<'a> {
+    fn from_weights(w: &'a MetalMoeSharedWeights) -> Option<Self> {
         let s = &w.stacked;
-        if self.hidden != H
-            || self.top_k != K
-            || ex.shared_u8.is_none()
-            || moe_shared_u8_override() == Some(false)
-            || !fused_shared_gate_up_enabled()
-            || !topk8_fast_enabled()
-            || !can_use_dense_qmv_fast(rows, H, EXPERTS)
-            || !ex.can_use_fast_gather_pair_qmv(rows, &s.gate, &s.up)
-            || !can_use_fast_gather_qmv(rows * K, &s.down)
-            || !routed_view(&s.gate, I, H)
-            || !routed_view(&s.up, I, H)
-            || !routed_view(&s.down, H, I)
-        {
+        if !routed_view(&s.gate, I, H) || !routed_view(&s.up, I, H) || !routed_view(&s.down, H, I) {
             return None;
         }
         let dense = |weight: &'a MetalLinearWeightBuffers, n| match weight {
@@ -209,7 +210,29 @@ impl<'a> Decode<'a> {
             if (view.n, view.k, view.gs) != (n, k, 128) {
                 return None;
             }
-            match ex.select_resident_affine_matmul_kernel(rows, k, n, 128, 8, false) {
+        }
+        Some(shared)
+    }
+}
+
+impl<'a> Decode<'a> {
+    fn eligible(&self, ex: &MetalExecutor, rows: usize) -> Option<Shared<'a>> {
+        let s = &self.weights.stacked;
+        if self.hidden != H
+            || self.top_k != K
+            || ex.shared_u8.is_none()
+            || moe_shared_u8_override() == Some(false)
+            || !fused_shared_gate_up_enabled()
+            || !topk8_fast_enabled()
+            || !can_use_dense_qmv_fast(rows, H, EXPERTS)
+            || !ex.can_use_fast_gather_pair_qmv(rows, &s.gate, &s.up)
+            || !can_use_fast_gather_qmv(rows * K, &s.down)
+        {
+            return None;
+        }
+        let shared = Shared::from_weights(self.weights)?;
+        for view in [&shared.gate, &shared.up, &shared.down] {
+            match ex.select_resident_affine_matmul_kernel(rows, view.k, view.n, 128, 8, false) {
                 AffineMatmulKernel::FastQmvU8 => {}
                 AffineMatmulKernel::Qmm2 if rows == 2 => {}
                 _ => return None,
@@ -232,7 +255,7 @@ impl<'a> Decode<'a> {
         mut pool: Option<&mut ScratchPool>,
         #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
-        if runtime_flags::qwen4_moe_decode()
+        if runtime_flags::qwen4_moe_decode(ex.moe_decode.is_some())
             && self.try_encode(
                 ex,
                 enc,
