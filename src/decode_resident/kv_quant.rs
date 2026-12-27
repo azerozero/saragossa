@@ -5,6 +5,7 @@ use super::gpu_position::to_u32;
 use super::kernels::compile_kernels;
 use super::utils::byte_offset;
 use super::*;
+use crate::metal_backend::observer::DispatchEncoder;
 use rayon::prelude::*;
 
 /// Encoding of ONE resident K or V tensor.
@@ -661,7 +662,7 @@ impl QuantTensor {
     )]
     pub(super) fn encode_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         payload: &GpuTensor,
         input: &BufferRef,
         input_offset: u64,
@@ -691,12 +692,12 @@ impl QuantTensor {
             p.as_ptr().cast::<c_void>(),
         );
         let width = self.quantize.thread_execution_width().max(1);
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_threads(
             MTLSize::new(threads as u64, 1, 1),
             MTLSize::new(width, 1, 1),
         );
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         Ok(())
     }
 

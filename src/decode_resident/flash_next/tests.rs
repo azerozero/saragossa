@@ -7174,6 +7174,97 @@ fn print_decode_verify_profile(
 mod gpu_sections;
 
 #[test]
+fn disabled_dispatch_helpers_never_read_observation_statics() {
+    use crate::chrome_trace::paths::Choice;
+    use crate::metal_backend::observer::{take_reads, Active, DispatchEncoder, Observer};
+    use crate::metal_backend::{profile_dispatch_shape, trace_dispatch_path, DispatchProfileShape};
+    use std::cell::Cell;
+
+    // Replace only the final Metal call. The production dispatch helpers
+    // and selector hooks are identical to the ones used by a trunk step.
+    struct Cpu<'a, O>(&'a Cell<u64>, std::marker::PhantomData<O>);
+    impl<O> Copy for Cpu<'_, O> {}
+    impl<O> Clone for Cpu<'_, O> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<O> std::ops::Deref for Cpu<'_, O> {
+        type Target = metal::ComputeCommandEncoderRef;
+        fn deref(&self) -> &Self::Target {
+            unreachable!("CPU test reached Metal")
+        }
+    }
+    impl<O: Observer> DispatchEncoder for Cpu<'_, O> {
+        type Observation = O;
+        fn launch_groups(self, grid: metal::MTLSize, threads: metal::MTLSize) {
+            self.0.set(self.0.get() + grid.width * threads.width);
+        }
+    }
+
+    fn exercise<O: Observer>() -> usize {
+        let launched = Cell::new(0);
+        let encoder = Cpu::<O>(&launched, std::marker::PhantomData);
+        take_reads();
+        for choice in [Choice::Qmv, Choice::Simd, Choice::Nax, Choice::Legacy7] {
+            encoder.choice(choice);
+            encoder.observe(|| trace_dispatch_path("cpu", 1, 64, 32));
+            encoder.observe(|| {
+                profile_dispatch_shape(DispatchProfileShape::matmul("cpu", 1, 32, 64, 0, 32))
+            });
+            super::dispatch_1d(encoder, 257);
+            super::dispatch_groups(encoder, 3, 32);
+        }
+        assert_eq!(launched.get(), 4 * (512 + 96));
+        take_reads()
+    }
+
+    assert_eq!(exercise::<()>(), 0);
+    // Positive control detects broken instrumentation even with all flags unset.
+    assert!(exercise::<Active>() >= 20);
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "Metal observer parity on synthetic Flash-Next weights"]
+fn qwen4_observer_identity_synthetic() -> DiagResult {
+    use crate::metal_backend::observer::take_reads;
+    use crate::qwen_loader::qwen4_exp::{fixture::resident_fixture, Qwen4ExpCheckpoint};
+
+    let dir = tempfile::tempdir()?;
+    resident_fixture(dir.path(), false, 3)?;
+    let run = |observe| -> Result<_> {
+        let mut session =
+            FlashNextSession::open(Qwen4ExpCheckpoint::open_full(dir.path())?, 32, None)?;
+        assert!(!session.observe, "run without profiling or trace flags");
+        session.observe = observe;
+        session.prefill_with_rows(&(1..=20).collect::<Vec<_>>(), 4)?;
+        take_reads();
+        let mut output = Vec::new();
+        // Serial first, then an ahead recording and its successor.
+        let mut save = |step: super::session::StepOutput| {
+            output.push(step.argmax);
+            let token = step.argmax as usize;
+            output.extend(step.logits.unwrap().into_iter().map(f32::to_bits));
+            output.extend(step.layers.unwrap().into_iter().flatten().map(f32::to_bits));
+            token
+        };
+        let next = save(session.step(21, true, true)?);
+        crate::runtime_flags::with_qwen4_encode_ahead(true, || -> Result<()> {
+            let mut steps = session.ar_steps(true, true, true);
+            let next = save(steps.step(next, true)?);
+            save(steps.step(next, false)?);
+            Ok(())
+        })?;
+        assert_eq!(session.prepared_steps[0], 1);
+        assert_eq!(take_reads() > 0, observe);
+        Ok(output)
+    };
+    assert_eq!(run(false)?, run(true)?);
+    Ok(())
+}
+
+#[test]
 #[ignore = "Metal section counters on synthetic Flash-Next weights"]
 fn qwen4_gpu_sections_identity_synthetic() -> DiagResult {
     gpu_sections::identity(

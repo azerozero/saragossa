@@ -178,7 +178,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_rms_norm_rows_matching_solo(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         weight_buffer: &BufferRef,
         output_buffer: &BufferRef,

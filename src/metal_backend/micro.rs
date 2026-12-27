@@ -125,7 +125,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_micro(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs: &BufferRef,
         output: &BufferRef,
         batch: usize,
@@ -148,7 +148,7 @@ impl MetalExecutor {
     /// Micro GEMM on an lhs already in bf16 (`batch >= 16`, `in_dim % 64 == 0`).
     pub(super) fn encode_micro_gemm_bf16(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_bf16: &BufferRef,
         output: &BufferRef,
         batch: usize,
@@ -167,7 +167,7 @@ impl MetalExecutor {
     )]
     fn encode_micro_dispatch(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         output: &BufferRef,
         batch: usize,
@@ -191,7 +191,7 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(&weight.scales), 0);
         encoder.set_buffer(4, Some(output), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             5,
             &[
                 checked_u32(batch, "micro M")?,
@@ -200,7 +200,7 @@ impl MetalExecutor {
             ],
             "micro_dims",
         )?;
-        profile_dispatch();
+        encoder.profile_dispatch();
         if use_gemm {
             encoder.dispatch_thread_groups(
                 MTLSize::new(
@@ -220,7 +220,7 @@ impl MetalExecutor {
                 MTLSize::new(128, 1, 1),
             );
         }
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(weight.out_dim)
     }
 
@@ -301,7 +301,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_micro_embedding(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         weight: &MicroWeightBuffers,
         indices: &BufferRef,
         offset: u64,
@@ -321,7 +321,7 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(indices), offset);
         encoder.set_buffer(3, Some(output), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             4,
             &[
                 checked_u32(dim, "micro embedding dim")?,
@@ -329,14 +329,14 @@ impl MetalExecutor {
             ],
             "micro_embed_dims",
         )?;
-        set_f32_bytes(encoder, 5, &[scale], "micro_embed_scale")?;
-        set_u32_bytes(encoder, 6, &[u32::from(recast)], "micro_embed_recast")?;
-        profile_dispatch();
+        set_f32_bytes(&encoder, 5, &[scale], "micro_embed_scale")?;
+        set_u32_bytes(&encoder, 6, &[u32::from(recast)], "micro_embed_recast")?;
+        encoder.profile_dispatch();
         encoder.dispatch_threads(
             MTLSize::new(dim as u64, tokens as u64, 1),
             MTLSize::new(256, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output);
+        post_dispatch_barrier_buffer(&encoder, output);
         Ok(())
     }
 }

@@ -4,6 +4,7 @@
 
 use metal::ComputeCommandEncoderRef;
 
+use super::observer::{Observer, StageEncoder};
 use crate::Result;
 
 /// A driver-owned boundary hook returning an encoder retained by its command
@@ -18,13 +19,17 @@ pub(crate) type EncoderStageHook<'encoder, 'hook> =
 /// # Errors
 ///
 /// Propagates errors from the caller's hook.
-pub(crate) fn at_encoder_stage<'a>(
-    encoder: &'a ComputeCommandEncoderRef,
+#[inline]
+pub(crate) fn at_encoder_stage<'a, E: StageEncoder<'a>>(
+    encoder: E,
     hook: &mut Option<&mut EncoderStageHook<'a, '_>>,
     label: &'static str,
-) -> Result<&'a ComputeCommandEncoderRef> {
+) -> Result<E> {
+    if !E::Observation::ENABLED {
+        return Ok(encoder);
+    }
     match hook {
-        Some(hook) => hook(label),
+        Some(hook) => hook(label).map(E::from),
         None => Ok(encoder),
     }
 }

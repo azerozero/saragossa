@@ -87,7 +87,7 @@ impl MetalExecutor {
     /// kernel accepts the prepared bf16 input with the common tiled bindings.
     pub(crate) fn encode_shared_input_projections<'a>(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         rows: usize,
         in_dim: usize,
@@ -209,7 +209,7 @@ impl MetalExecutor {
     /// threadgroup S = 16 (3.9 ms against 4.2 in device). R = 16: device only.
     pub(super) fn encode_affine_qmvt_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed: &BufferRef,
         packed_offset: NSUInteger,
@@ -244,8 +244,8 @@ impl MetalExecutor {
             encoder.set_buffer(4, Some(output_buffer), 0);
             set_u32_bytes(encoder, 5, &dims, "qmvt_dims")
         };
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path("qmvt_u4_gs64_f32", batch, out_dim, in_dim);
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path("qmvt_u4_gs64_f32", batch, out_dim, in_dim));
         #[cfg(test)]
         QMVT_DISPATCHES.with(|count| count.set(count.get() + 1));
         if batch > QMVT_TG_MAX_BATCH
@@ -273,7 +273,7 @@ impl MetalExecutor {
                 encoder.set_buffer(1, Some(&xt), 0);
                 encoder.set_buffer(2, Some(&sums), 0);
                 set_u32_bytes(
-                    encoder,
+                    &encoder,
                     3,
                     &[
                         checked_u32(in_dim, "qmvt in_dim")?,
@@ -281,7 +281,7 @@ impl MetalExecutor {
                     ],
                     "qmvt_prep_shape",
                 )?;
-                profile_dispatch();
+                encoder.profile_dispatch();
                 encoder.dispatch_thread_groups(
                     MTLSize::new(
                         checked_nsuint(lanes.div_ceil(256), "qmvt prep groups")?,
@@ -290,20 +290,20 @@ impl MetalExecutor {
                     ),
                     MTLSize::new(256, 1, 1),
                 );
-                post_dispatch_barrier(encoder);
+                post_dispatch_barrier(&encoder);
             }
             let main = self.qmvt_pipeline(&format!("affine_qmvt_dev_u4_gs64_f32_r{batch}"))?;
             encoder.set_compute_pipeline_state(&main);
             encoder.set_buffer(0, Some(&xt), 0);
-            set_weights(encoder)?;
+            set_weights(&encoder)?;
             encoder.set_buffer(6, Some(&sums), 0);
-            profile_dispatch();
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(1, checked_nsuint(out_dim / 4, "qmvt out tiles")?, 1),
                 MTLSize::new(64, 1, 1),
             );
             // Full barrier: the prep of the next matmul rewrites `xt`.
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
             return Ok(());
         }
         let simdgroups = if out_dim >= QMVT_WIDE_OUT_DIM { 16 } else { 8 };
@@ -312,8 +312,8 @@ impl MetalExecutor {
         ))?;
         encoder.set_compute_pipeline_state(&main);
         encoder.set_buffer(0, Some(lhs_buffer), 0);
-        set_weights(encoder)?;
-        profile_dispatch();
+        set_weights(&encoder)?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 1,
@@ -322,13 +322,13 @@ impl MetalExecutor {
             ),
             MTLSize::new(checked_nsuint(32 * simdgroups, "qmvt threads")?, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
     pub(super) fn encode_affine_qmm_skinny_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed: &BufferRef,
         packed_offset: NSUInteger,
@@ -361,26 +361,28 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales), scales_offset);
         encoder.set_buffer(3, Some(biases), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, &dims, "qmm_skinny_dims")?;
-        set_u32_bytes(encoder, 6, &batch_u32, "qmm_skinny_batch")?;
+        set_u32_bytes(&encoder, 5, &dims, "qmm_skinny_dims")?;
+        set_u32_bytes(&encoder, 6, &batch_u32, "qmm_skinny_batch")?;
         let (profile_name, kernel_name) = match bits {
             2 => ("qmm_skinny_u2_gs64", "qmm_skinny_u2_gs64_f32"),
             3 => ("qmm_skinny_u3_gs64", "qmm_skinny_u3_gs64_f32"),
             _ => ("qmm_skinny_u4_gs64", "qmm_skinny_u4_gs64_f32"),
         };
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            profile_name,
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            bits,
-        ));
-        crate::chrome_trace::paths::Choice::Nax.record();
-        trace_dispatch_path(kernel_name, batch, out_dim, in_dim);
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                profile_name,
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                bits,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder.observe(|| trace_dispatch_path(kernel_name, batch, out_dim, in_dim));
         #[cfg(test)]
         SKINNY_DISPATCHES.with(|count| count.set(count.get() + 1));
-        profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(out_dim / 32, "qmm skinny out tiles")?,
@@ -389,7 +391,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(128, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -399,7 +401,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_affine_qmm_na_fused_tiled_u8_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -470,17 +472,19 @@ impl MetalExecutor {
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
         encoder.set_bytes(5, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            profile_label,
-            batch,
-            in_dim,
-            out_dim,
-            group_size,
-            8,
-        ));
-        crate::chrome_trace::paths::Choice::Nax.record();
-        trace_dispatch_path(label, batch, out_dim, in_dim);
-        profile_dispatch();
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                profile_label,
+                batch,
+                in_dim,
+                out_dim,
+                group_size,
+                8,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder.observe(|| trace_dispatch_path(label, batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         let width = pso.thread_execution_width().max(1);
         encoder.dispatch_thread_groups(
             MTLSize::new(
@@ -490,13 +494,13 @@ impl MetalExecutor {
             ),
             MTLSize::new(width * 4, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
     pub(super) fn encode_affine_qmm_na_fused_tiled_u4_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -599,7 +603,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_affine_qmm_na_fused_tiled_ub_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -638,7 +642,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_affine_qmm_na_fused_tiled_u4_align64_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1021,7 +1025,7 @@ impl MetalExecutor {
 
     fn encode_affine_qmm_na_fused_tiled_u4_pipeline(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1071,7 +1075,7 @@ impl MetalExecutor {
     /// Tiled gs64 GEMM with its prepared input (f32 for the u4 x3/x4 variants).
     pub(super) fn dispatch_affine_qmm_na_tiled_gs64(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         pso: &ComputePipelineState,
         lhs_bf16: &BufferRef,
         packed_buffer: &BufferRef,
@@ -1120,17 +1124,19 @@ impl MetalExecutor {
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
         encoder.set_bytes(5, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            profile_label,
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            bits,
-        ));
-        crate::chrome_trace::paths::Choice::Nax.record();
-        trace_dispatch_path(label, batch, out_dim, in_dim);
-        profile_dispatch();
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                profile_label,
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                bits,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder.observe(|| trace_dispatch_path(label, batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         let width = pso.thread_execution_width().max(1);
         encoder.dispatch_thread_groups(
             MTLSize::new(
@@ -1140,7 +1146,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(width * 4, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -1150,7 +1156,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_affine_qmm_na_qb_u8_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1198,21 +1204,23 @@ impl MetalExecutor {
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
         encoder.set_bytes(5, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            if group_size == QMM_NA_GS128_GROUP_SIZE {
-                "qmm_na_qb_u8_gs128"
-            } else {
-                "qmm_na_qb_u8_gs64"
-            },
-            batch,
-            in_dim,
-            out_dim,
-            group_size,
-            8,
-        ));
-        crate::chrome_trace::paths::Choice::Nax.record();
-        trace_dispatch_path(label, batch, out_dim, in_dim);
-        profile_dispatch();
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                if group_size == QMM_NA_GS128_GROUP_SIZE {
+                    "qmm_na_qb_u8_gs128"
+                } else {
+                    "qmm_na_qb_u8_gs64"
+                },
+                batch,
+                in_dim,
+                out_dim,
+                group_size,
+                8,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder.observe(|| trace_dispatch_path(label, batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch.div_ceil(16), "qmm na qb batch tiles")?,
@@ -1221,13 +1229,13 @@ impl MetalExecutor {
             ),
             MTLSize::new(32, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
     pub(super) fn encode_affine_qmv_one_u8_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1253,29 +1261,32 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, &dims, "qmv_one_u8_dims")?;
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            "affine_qmv_one_u8_gs64",
-            batch,
-            in_dim,
-            1,
-            FAST_QMV_GROUP_SIZE,
-            8,
-        ));
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path("affine_qmv_one_fast_u8_gs64_f32", batch, 1, in_dim);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 5, &dims, "qmv_one_u8_dims")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                "affine_qmv_one_u8_gs64",
+                batch,
+                in_dim,
+                1,
+                FAST_QMV_GROUP_SIZE,
+                8,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder
+            .observe(|| trace_dispatch_path("affine_qmv_one_fast_u8_gs64_f32", batch, 1, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(checked_nsuint(batch, "qmv one u8 batch")?, 1, 1),
             MTLSize::new(32, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
     pub(super) fn encode_affine_qmv_u2_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1302,23 +1313,27 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, &dims, "qmv_u2_dims")?;
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            "affine_qmv_u2_aligned_gs64",
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            FAST_QMV_U2_BITS,
-        ));
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path(
-            "affine_qmv_fast_aligned_u2_gs64_f32",
-            batch,
-            out_dim,
-            in_dim,
-        );
-        profile_dispatch();
+        set_u32_bytes(&encoder, 5, &dims, "qmv_u2_dims")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                "affine_qmv_u2_aligned_gs64",
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                FAST_QMV_U2_BITS,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| {
+            trace_dispatch_path(
+                "affine_qmv_fast_aligned_u2_gs64_f32",
+                batch,
+                out_dim,
+                in_dim,
+            )
+        });
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch, "qmv u2 batch")?,
@@ -1327,7 +1342,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -1337,7 +1352,7 @@ impl MetalExecutor {
     /// the speculative verification at small M and the qmv fallbacks at any M.
     pub(super) fn encode_affine_qmv_rows_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         bits: usize,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
@@ -1371,9 +1386,9 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, dims, "qmv_rows_dims")?;
+        set_u32_bytes(&encoder, 5, dims, "qmv_rows_dims")?;
         set_u32_bytes(
-            encoder,
+            &encoder,
             6,
             &[checked_u32(batch, "qmv rows batch")?],
             "qmv_rows_batch",
@@ -1385,17 +1400,19 @@ impl MetalExecutor {
             5 => "affine_qmv_u5_aligned_gs64",
             _ => "affine_qmv_u6_aligned_gs64",
         };
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            profile_label,
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            bits,
-        ));
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path(name, batch, out_dim, in_dim);
-        profile_dispatch();
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                profile_label,
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                bits,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(name, batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch.div_ceil(rows), "qmv rows tiles")?,
@@ -1404,13 +1421,13 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
     pub(super) fn encode_affine_qmv_u3_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1453,23 +1470,27 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, &dims, "qmv_u3_dims")?;
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            "affine_qmv_u3_aligned_gs64",
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            FAST_QMV_U3_BITS,
-        ));
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path(
-            "affine_qmv_fast_aligned_u3_gs64_f32",
-            batch,
-            out_dim,
-            in_dim,
-        );
-        profile_dispatch();
+        set_u32_bytes(&encoder, 5, &dims, "qmv_u3_dims")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                "affine_qmv_u3_aligned_gs64",
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                FAST_QMV_U3_BITS,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| {
+            trace_dispatch_path(
+                "affine_qmv_fast_aligned_u3_gs64_f32",
+                batch,
+                out_dim,
+                in_dim,
+            )
+        });
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch, "qmv u3 batch")?,
@@ -1478,7 +1499,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -1490,7 +1511,7 @@ impl MetalExecutor {
     /// biases as scalar bfloat (alignment 2), without vector loads.
     pub(super) fn encode_affine_qmm_batched_u6_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1518,19 +1539,23 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, &dims, "qmm_u6_dims")?;
-        set_u32_bytes(encoder, 6, &batch_u32, "qmm_u6_batch")?;
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            "affine_qmm_batched_u6_gs64",
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            FAST_QMV_U6_BITS,
-        ));
-        crate::chrome_trace::paths::Choice::Simd.record();
-        trace_dispatch_path("affine_qmm_batched_u6_gs64_f32", batch, out_dim, in_dim);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 5, &dims, "qmm_u6_dims")?;
+        set_u32_bytes(&encoder, 6, &batch_u32, "qmm_u6_batch")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                "affine_qmm_batched_u6_gs64",
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                FAST_QMV_U6_BITS,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Simd);
+        encoder.observe(|| {
+            trace_dispatch_path("affine_qmm_batched_u6_gs64_f32", batch, out_dim, in_dim)
+        });
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch.div_ceil(U6_QMM_BATCH_TILE), "qmm u6 batch tiles")?,
@@ -1539,13 +1564,13 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
     pub(super) fn encode_affine_qmv_u5_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1602,18 +1627,20 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, &dims, "qmv_u5_dims")?;
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            profile_label,
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            FAST_QMV_U5_BITS,
-        ));
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path(kernel_name, batch, out_dim, in_dim);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 5, &dims, "qmv_u5_dims")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                profile_label,
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                FAST_QMV_U5_BITS,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch, "qmv u5 batch")?,
@@ -1625,13 +1652,13 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
     pub(super) fn encode_affine_qmv_u6_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -1688,18 +1715,20 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, &dims, "qmv_u6_dims")?;
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            profile_label,
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            FAST_QMV_U6_BITS,
-        ));
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path(kernel_name, batch, out_dim, in_dim);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 5, &dims, "qmv_u6_dims")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                profile_label,
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                FAST_QMV_U6_BITS,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch, "qmv u6 batch")?,
@@ -1711,7 +1740,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -1782,7 +1811,7 @@ impl MetalExecutor {
 
     pub(crate) fn encode_embeddings_from_indices_scaled(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         embedding: &MetalEmbeddingWeightBuffers,
         indices: &BufferRef,
         output: &BufferRef,
@@ -1810,7 +1839,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_embedding_from_index_buffers_with_offset_scaled(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         embedding: &MetalEmbeddingWeightBuffers,
         index_buffer: &BufferRef,
         index_offset: u64,
@@ -1860,10 +1889,10 @@ impl MetalExecutor {
                 encoder.set_buffer(0, Some(table), 0);
                 encoder.set_buffer(1, Some(index_buffer), index_offset);
                 encoder.set_buffer(2, Some(output_buffer), 0);
-                set_u32_bytes(encoder, 3, &dims, "embedding_dense_dims")?;
-                set_f32_bytes(encoder, 4, &[embedding_scale], "embedding_dense_scale")?;
+                set_u32_bytes(&encoder, 3, &dims, "embedding_dense_dims")?;
+                set_f32_bytes(&encoder, 4, &[embedding_scale], "embedding_dense_scale")?;
                 set_u32_bytes(
-                    encoder,
+                    &encoder,
                     5,
                     &[u32::from(recast_bf16)],
                     "embedding_dense_recast_bf16",
@@ -1906,18 +1935,18 @@ impl MetalExecutor {
                 encoder.set_buffer(2, Some(biases), *biases_offset);
                 encoder.set_buffer(3, Some(index_buffer), index_offset);
                 encoder.set_buffer(4, Some(output_buffer), 0);
-                set_u32_bytes(encoder, 5, &dims, "embedding_affine_dims")?;
-                set_u32_bytes(encoder, 6, &quant, "embedding_affine_quant")?;
-                set_f32_bytes(encoder, 7, &[embedding_scale], "embedding_affine_scale")?;
+                set_u32_bytes(&encoder, 5, &dims, "embedding_affine_dims")?;
+                set_u32_bytes(&encoder, 6, &quant, "embedding_affine_quant")?;
+                set_f32_bytes(&encoder, 7, &[embedding_scale], "embedding_affine_scale")?;
                 set_u32_bytes(
-                    encoder,
+                    &encoder,
                     8,
                     &[u32::from(recast_bf16)],
                     "embedding_affine_recast_bf16",
                 )?;
             }
         }
-        profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_threads(
             MTLSize::new(
                 checked_nsuint(expected_dim, "embedding dim")?,
@@ -1926,7 +1955,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(256, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -1936,7 +1965,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_matmul_weight_buffers_rms_prologue(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         rms_weight_buffer: &BufferRef,
         rms_eps: f32,
@@ -2007,11 +2036,11 @@ impl MetalExecutor {
         encoder.set_buffer(3, Some(scales), *scales_offset);
         encoder.set_buffer(4, Some(biases), *biases_offset);
         encoder.set_buffer(5, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 6, &fast_dims, "rms_qmv_dims")?;
-        set_f32_bytes(encoder, 7, &[rms_eps], "rms_qmv_eps")?;
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path(kernel_name, 1, *out_dim, in_dim);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 6, &fast_dims, "rms_qmv_dims")?;
+        set_f32_bytes(&encoder, 7, &[rms_eps], "rms_qmv_eps")?;
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, 1, *out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 1,
@@ -2020,7 +2049,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(Some(*out_dim))
     }
 
@@ -2086,7 +2115,7 @@ impl MetalExecutor {
 
     pub(crate) fn encode_copy_with_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         input_offset: u64,
         output_buffer: &BufferRef,
@@ -2097,13 +2126,13 @@ impl MetalExecutor {
         encoder.set_compute_pipeline_state(&self.copy_f32);
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(output_buffer), output_offset);
-        set_u32_bytes(encoder, 2, &[len_u32], "copy_len")?;
+        set_u32_bytes(&encoder, 2, &[len_u32], "copy_len")?;
         self.dispatch_1d(encoder, &self.copy_f32, len)
     }
 
     pub(crate) fn encode_copy_u16(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         output_buffer: &BufferRef,
         len: usize,
@@ -2113,7 +2142,7 @@ impl MetalExecutor {
 
     pub(crate) fn encode_copy_u16_with_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         input_offset: u64,
         output_buffer: &BufferRef,
@@ -2124,7 +2153,7 @@ impl MetalExecutor {
         encoder.set_compute_pipeline_state(&self.copy_u16);
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(output_buffer), output_offset);
-        set_u32_bytes(encoder, 2, &[len_u32], "copy_u16_len")?;
+        set_u32_bytes(&encoder, 2, &[len_u32], "copy_u16_len")?;
         self.dispatch_1d(encoder, &self.copy_u16, len)
     }
 
@@ -2132,7 +2161,7 @@ impl MetalExecutor {
     /// Exposed as `pub(crate)` for the input/final norm of the resident decode (1c).
     pub(crate) fn encode_rms_norm_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         weight_buffer: &BufferRef,
         output_buffer: &BufferRef,
@@ -2160,7 +2189,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_rms_norm_rows_strided(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         input_offset: u64,
         weight_buffer: &BufferRef,
@@ -2176,25 +2205,25 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(weight_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), output_offset);
         set_u32_bytes(
-            encoder,
+            &encoder,
             3,
             &[checked_u32(dim, "rms strided dim")?],
             "rms_strided_dim",
         )?;
-        set_f32_bytes(encoder, 4, &[eps], "rms_strided_eps")?;
+        set_f32_bytes(&encoder, 4, &[eps], "rms_strided_eps")?;
         set_u32_bytes(
-            encoder,
+            &encoder,
             5,
             &[checked_u32(out_stride, "rms strided stride")?],
             "rms_strided_stride",
         )?;
-        trace_dispatch_path("rms_norm_rows_f32", rows, dim, 0);
-        profile_dispatch();
+        encoder.observe(|| trace_dispatch_path("rms_norm_rows_f32", rows, dim, 0));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(checked_nsuint(rows, "rms strided rows")?, 1, 1),
             MTLSize::new(MATMUL_ROW_TG_WIDTH, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -2208,7 +2237,7 @@ impl MetalExecutor {
     /// Returns an error if `dim % 512 != 0` (precondition of the fused kernels).
     pub(crate) fn encode_rms_norm_simd_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         weight_buffer: &BufferRef,
         output_buffer: &BufferRef,
@@ -2226,19 +2255,19 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(weight_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             3,
             &[checked_u32(dim, "rms simd rows dim")?],
             "rms_simd_rows_dim",
         )?;
-        set_f32_bytes(encoder, 4, &[eps], "rms_simd_rows_eps")?;
-        trace_dispatch_path("rms_norm_simd_rows_f32", rows, dim, 0);
-        profile_dispatch();
+        set_f32_bytes(&encoder, 4, &[eps], "rms_simd_rows_eps")?;
+        encoder.observe(|| trace_dispatch_path("rms_norm_simd_rows_f32", rows, dim, 0));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(checked_nsuint(rows, "rms simd rows")?, 1, 1),
             MTLSize::new(32, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -2249,7 +2278,7 @@ impl MetalExecutor {
     /// Returns an error if `dim % 256 != 0`.
     pub(crate) fn encode_rms_norm_simd_u3_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         weight_buffer: &BufferRef,
         output_buffer: &BufferRef,
@@ -2267,19 +2296,19 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(weight_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             3,
             &[checked_u32(dim, "rms simd u3 rows dim")?],
             "rms_simd_u3_rows_dim",
         )?;
-        set_f32_bytes(encoder, 4, &[eps], "rms_simd_u3_rows_eps")?;
-        trace_dispatch_path("rms_norm_simd_u3_rows_f32", rows, dim, 0);
-        profile_dispatch();
+        set_f32_bytes(&encoder, 4, &[eps], "rms_simd_u3_rows_eps")?;
+        encoder.observe(|| trace_dispatch_path("rms_norm_simd_u3_rows_f32", rows, dim, 0));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(checked_nsuint(rows, "rms simd u3 rows")?, 1, 1),
             MTLSize::new(32, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 
@@ -2323,7 +2352,7 @@ impl MetalExecutor {
 
     pub(crate) fn encode_swiglu(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         gate_buffer: &BufferRef,
         up_buffer: &BufferRef,
@@ -2335,8 +2364,8 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(gate_buffer), 0);
         encoder.set_buffer(1, Some(up_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 3, &[len_u32], "swiglu_len")?;
-        trace_dispatch_path("swiglu_f32", len, 1, 0);
+        set_u32_bytes(&encoder, 3, &[len_u32], "swiglu_len")?;
+        encoder.observe(|| trace_dispatch_path("swiglu_f32", len, 1, 0));
         self.dispatch_1d(encoder, &self.swiglu_f32, len)
     }
 
@@ -2403,13 +2432,13 @@ impl MetalExecutor {
     #[track_caller]
     pub(super) fn dispatch_qmv(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         pipeline: &ComputePipelineState,
         out_dim: usize,
         batch: usize,
     ) -> Result<()> {
         let threads_per_group = self.qmv_thread_group_size(pipeline);
-        profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(out_dim, "out_dim")?,
@@ -2418,22 +2447,22 @@ impl MetalExecutor {
             ),
             MTLSize::new(threads_per_group, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
     #[track_caller]
     pub(super) fn dispatch_1d(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         pipeline: &ComputePipelineState,
         len: usize,
     ) -> Result<()> {
         let width = pipeline.thread_execution_width().max(1);
         let threads = checked_nsuint(len, "threads")?;
-        profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_threads(MTLSize::new(threads, 1, 1), MTLSize::new(width, 1, 1));
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 }

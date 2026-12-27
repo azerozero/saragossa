@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-// One relaxed load at each selector. Never inspect TLS without a live
-// section sink or a pending first-use observation.
+// Only active and legacy encoders reach this flag. Never inspect TLS
+// without a live section sink or a pending first-use observation.
 static OBSERVATIONS: AtomicU8 = AtomicU8::new(0);
 const SECTIONS: u8 = 1;
 const WATCH_NAX: u8 = 2;
@@ -25,6 +25,8 @@ pub(super) fn nax_seen() {
 
 #[inline]
 pub(crate) fn enabled() -> bool {
+    #[cfg(all(test, gpu_metal))]
+    crate::metal_backend::observer::note_read();
     OBSERVATIONS.load(Ordering::Relaxed) & SECTIONS != 0
 }
 
@@ -99,6 +101,8 @@ impl Choice {
 
     #[inline]
     pub(crate) fn record(self) {
+        #[cfg(all(test, gpu_metal))]
+        crate::metal_backend::observer::note_read();
         let flags = OBSERVATIONS.load(Ordering::Relaxed);
         if flags & WATCH_NAX != 0 && matches!(self, Self::Nax | Self::OnePass) {
             super::metadata::selected_nax();

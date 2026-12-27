@@ -381,7 +381,7 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
                 #[cfg(feature = "devtools")]
                 let _trace = crate::runtime_flags::pairwise::Guard::set(Default::default(), true)?;
                 // This selects stage_rows_batch, including its E4M3/affine branch.
-                session.stage_chunk(
+                session.stage_chunk::<crate::metal_backend::observer::Active>(
                     &buffers,
                     slot,
                     chunk_tokens,
@@ -408,7 +408,11 @@ fn fast_staging_context_and_replay_tail_match_explicit_replay() -> Result<()> {
                     );
                     assert_eq!(got_ids, want_ids);
                     assert_eq!(contexts[row], expected_context);
-                    stage_rows(&session.ckpt, want_ids, &scalar)?;
+                    stage_rows::<crate::metal_backend::observer::Active>(
+                        &session.ckpt,
+                        want_ids,
+                        &scalar,
+                    )?;
                     expected_words.extend(read_u32_buffer(&scalar, words)?);
                 }
                 let staged = &buffers.ple.as_ref().expect("invariant: FAST scratch").input[slot];

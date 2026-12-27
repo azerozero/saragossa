@@ -150,6 +150,7 @@ pub(crate) use self::prefill::with_prefill_kv_layout_override;
 pub(crate) use self::prefill::with_prefill_kv_reserve;
 #[cfg(test)]
 pub(crate) use self::prefill::{with_router_capture, RouterCapture};
+pub(crate) mod observer;
 mod profiling;
 pub(crate) mod resident_buffers;
 pub(crate) mod rope;
@@ -181,17 +182,21 @@ pub(crate) use self::barriers::{command_buffer_gpu_ns, command_buffer_gpu_times}
 pub(crate) use self::barriers::{
     commit_and_wait, commit_and_wait_measured, commit_and_wait_with, commit_and_wait_with_measured,
     commit_nonblocking, duty_pause, install_dispatch_barrier_scope, post_dispatch_barrier,
-    wait_for_completion, EncoderEndGuard,
+    submit_unobserved, wait_for_completion, EncoderEndGuard,
 };
 #[cfg(test)]
 pub(crate) use self::barriers::{take_duty_trace, TRACE_UNTHROTTLED_DUTY};
 pub(crate) use self::byte_helpers::read_u16_buffer;
 #[cfg(any(feature = "tts", feature = "denoise"))]
 pub(crate) use self::byte_helpers::shared_f32_buffer;
-pub(crate) use self::byte_helpers::{read_f32_buffer, read_f32_buffer_at, read_u32_buffer};
+#[cfg(test)]
+pub(crate) use self::byte_helpers::write_u8_buffer;
 pub(crate) use self::byte_helpers::{
-    write_f32_buffer, write_f32_buffer_at, write_f32_rows, write_u16_buffer_at, write_u32_buffer,
-    write_u8_buffer,
+    read_f32_buffer, read_f32_buffer_at, read_step_buffer, read_u32_buffer,
+};
+pub(crate) use self::byte_helpers::{
+    write_f32_buffer, write_f32_buffer_at, write_f32_rows, write_step_buffer, write_u16_buffer_at,
+    write_u32_buffer,
 };
 use self::core::*;
 pub(crate) use self::dimensions::{LinearAttentionStepSpec, LinearAttnResidentDims};
@@ -222,17 +227,18 @@ pub(crate) use self::matmul::whisper_decode_attn_bf16_enabled;
 pub(crate) use self::matmul::whisper_decode_bf16_qmv_enabled;
 pub(crate) use self::na_exact::NA_EXACT_MIN_BATCH;
 use self::na_gemm::NA_GEMM_SRC;
+use self::observer::{DispatchEncoder, StageEncoder};
 #[cfg(test)]
 use self::pipelines::KernelSources;
 pub(crate) use self::pipelines::{compile_batches, compile_library, pipeline};
-pub(crate) use self::profiling::decode_profile_thread_dispatches;
 #[cfg(test)]
-pub(crate) use self::profiling::take_dispatch_shapes_for_test;
+pub(crate) use self::profiling::{capturing_paths, take_dispatch_shapes_for_test};
 #[doc(hidden)]
 pub use self::profiling::{
     decode_profile_dispatch_shapes_snapshot, decode_profile_dispatch_sites_snapshot,
     decode_profile_gpu_ns, decode_profile_snapshot, DispatchProfileShape, DispatchProfileSite,
 };
+pub(crate) use self::profiling::{decode_profile_sites_enabled, decode_profile_thread_dispatches};
 pub(crate) use self::profiling::{profile_dispatch, profile_dispatch_shape, trace_dispatch_path};
 pub(crate) use self::scratch::install_scratch_namespace;
 pub use self::scratch::set_scratch_engine;

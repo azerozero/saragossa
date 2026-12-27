@@ -24,11 +24,14 @@ use super::prefill_profile::PrefillProfile;
 use super::weights::{FlashNextWeights, LayerWeights, LoadStage, MixerWeights};
 use crate::chrome_trace::flash::{Stage, Tracing};
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
+use crate::metal_backend::observer::{Active, DispatchEncoder, Observer};
 use crate::metal_backend::{
-    checked_buffer, read_f32_buffer, read_u32_buffer, write_f32_buffer, write_f32_rows,
-    EncoderEndGuard, KernelTiming, LinearAttentionMetalState, LinearAttentionStepSpec,
-    LinearAttnResidentDims, MetalExecutor, ScratchPool,
+    checked_buffer, read_step_buffer, write_f32_rows, write_step_buffer, EncoderEndGuard,
+    KernelTiming, LinearAttentionMetalState, LinearAttentionStepSpec, LinearAttnResidentDims,
+    MetalExecutor, ScratchPool,
 };
+#[cfg(test)]
+use crate::metal_backend::{read_f32_buffer, read_u32_buffer};
 use crate::qwen4_exp::ngram::NgramContext;
 use crate::qwen_loader::qwen4_exp::{Qwen4ExpCheckpoint, Qwen4ExpConfig};
 use crate::{InferError, MemoryGuard, Result};
@@ -363,6 +366,10 @@ pub(crate) struct FlashNextSession {
     /// Initial (zero) DeltaNet states, for [`Self::reset`].
     initial_linear: Vec<Option<LinearAttentionMetalState>>,
     pub(super) trace: Tracing,
+    /// Resolve instrumentation once, before recording any dispatches.
+    pub(super) observe: bool,
+    decode_profile: bool,
+    decode_trace: bool,
     sections: Option<Box<KernelTiming>>,
     spare_sections: Option<crate::metal_backend::ops::encode_ahead::SectionPool>,
     /// Per-block GPU profile (`SARAGOSSA_FLASH_NEXT_PROFILE=1`).
@@ -744,7 +751,19 @@ impl FlashNextSession {
         } else {
             None
         };
+        let decode_profile = crate::runtime_flags::decode_profile_enabled();
+        let decode_trace = crate::runtime_flags::qwen4_decode_trace();
+        let observe = ckpt.trace_path.is_some()
+            || counters
+            || decode_trace
+            || crate::runtime_flags::commit_components_enabled()
+            || decode_profile
+            || crate::metal_backend::decode_profile_sites_enabled()
+            || crate::runtime_flags::trace_dispatch_path_enabled();
         let mut session = Self {
+            observe,
+            decode_profile,
+            decode_trace,
             trace,
             spare_sections: sections.as_ref().map(|_| Default::default()),
             sections,
@@ -1032,13 +1051,17 @@ impl FlashNextSession {
 
     // Once submitted, a failed wait or counter read cannot roll back the GPU.
     // Discard only the incomplete samples and refuse reuse before a reset.
-    fn finish_submission(&mut self, result: Result<()>, end: usize) -> Result<()> {
+    fn finish_submission<O: Observer>(&mut self, result: Result<()>, end: usize) -> Result<()> {
         #[cfg(feature = "devtools")]
-        let result = match &mut self.profiler {
-            Some(p) => result
-                .and_then(|()| p.end_step())
-                .inspect_err(|_| p.abort_step()),
-            None => result,
+        let result = if O::ENABLED {
+            match &mut self.profiler {
+                Some(p) => result
+                    .and_then(|()| p.end_step())
+                    .inspect_err(|_| p.abort_step()),
+                None => result,
+            }
+        } else {
+            result
         };
         crate::qwen4_generation::publish_position(
             result,
@@ -1111,7 +1134,7 @@ impl FlashNextSession {
         readback: bool,
         prepared: Option<VerifyAhead>,
     ) -> Result<Vec<VerifyRow>> {
-        if crate::runtime_flags::qwen4_decode_trace() && self.dflash_taps.is_none() {
+        if self.decode_trace && self.dflash_taps.is_none() {
             let mut trace = ahead::VerifyTrace {
                 position: self.position,
                 started: None,
@@ -1129,6 +1152,21 @@ impl FlashNextSession {
     }
 
     fn verify_prepared(
+        &mut self,
+        tokens: &[usize],
+        readback: bool,
+        phase: VerifyPhase,
+        profile: &mut impl CycleProfile,
+        prepared: Option<VerifyAhead>,
+    ) -> Result<Vec<VerifyRow>> {
+        if self.observing() {
+            self.verify_prepared_observer::<Active>(tokens, readback, phase, profile, prepared)
+        } else {
+            self.verify_prepared_observer::<()>(tokens, readback, phase, profile, prepared)
+        }
+    }
+
+    fn verify_prepared_observer<O: Observer>(
         &mut self,
         tokens: &[usize],
         readback: bool,
@@ -1157,7 +1195,7 @@ impl FlashNextSession {
             .verify
             .take()
             .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))?;
-        let result = self.verify_with(&buffers, tokens, batched, phase, profile, prepared);
+        let result = self.verify_with::<O>(&buffers, tokens, batched, phase, profile, prepared);
         self.verify = Some(buffers);
         let pending = result?;
         // The rows are committed on the GPU: a failed read-back invalidates the
@@ -1168,7 +1206,7 @@ impl FlashNextSession {
                 .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))
                 .and_then(|buffers| {
                     let indices = batched
-                        .then(|| read_u32_buffer(&buffers.indices, rows))
+                        .then(|| read_step_buffer::<O, u32>(&buffers.indices, rows))
                         .transpose()?;
                     #[cfg(all(test, feature = "devtools"))]
                     let tap_width = self
@@ -1180,7 +1218,7 @@ impl FlashNextSession {
                         .dflash_taps
                         .as_ref()
                         .filter(|_| readback)
-                        .map(|buffer| read_f32_buffer(buffer, rows * tap_width))
+                        .map(|buffer| read_step_buffer::<O, f32>(buffer, rows * tap_width))
                         .transpose()?;
                     (0..rows)
                         .map(|r| {
@@ -1198,13 +1236,15 @@ impl FlashNextSession {
                                 argmax: if let Some(indices) = &indices {
                                     indices.get(r).copied()
                                 } else {
-                                    read_u32_buffer(&buffers.index[r], 1)?.first().copied()
+                                    read_step_buffer::<O, u32>(&buffers.index[r], 1)?
+                                        .first()
+                                        .copied()
                                 }
                                 .ok_or_else(|| {
                                     InferError::Metal("verification argmax missing".to_string())
                                 })?,
                                 residual: if readback {
-                                    read_f32_buffer(&buffers.residual[r], width)?
+                                    read_step_buffer::<O, f32>(&buffers.residual[r], width)?
                                 } else {
                                     Vec::new()
                                 },
@@ -1225,7 +1265,21 @@ impl FlashNextSession {
         }
     }
 
-    fn verify_with(
+    #[inline]
+    fn observing(&self) -> bool {
+        // Test probes can start after opening the session.
+        #[cfg(test)]
+        if crate::metal_backend::capturing_paths() {
+            return true;
+        }
+        #[cfg(all(test, feature = "devtools"))]
+        if self.draft_profile.is_some() {
+            return true;
+        }
+        self.observe
+    }
+
+    fn verify_with<O: Observer>(
         &mut self,
         buffers: &VerifyBuffers,
         tokens: &[usize],
@@ -1236,20 +1290,20 @@ impl FlashNextSession {
     ) -> Result<PendingVerify> {
         let c = &self.ckpt.config;
         let rows = tokens.len();
-        let _observation = self.trace.observe();
-        let trace = match phase {
+        let _observation = O::observe(|| self.trace.observe());
+        let trace = O::observe(|| match phase {
             VerifyPhase::Prefill => self.trace.prefill("prefill MTP verify"),
             VerifyPhase::Decode if self.mtp.is_some() => self.trace.decode("MTP verify"),
             VerifyPhase::Decode => self.trace.decode("target verify"),
-        };
-        let staging = trace.start();
+        });
+        let staging = O::observe(|| trace.start());
         // NOTE: A prepared verifier already binds these slots. Fill them only
         // after the draft has finished and before either path commits.
         let p = &self.ckpt.ngram_params;
         let mut context = self.ple_state.context.clone();
         let mut contexts = Vec::with_capacity(rows);
         if batched {
-            self.stage_chunk(
+            self.stage_chunk::<O>(
                 &buffers.batched,
                 0,
                 tokens,
@@ -1258,7 +1312,7 @@ impl FlashNextSession {
             )?;
         }
         for (r, &token) in tokens.iter().enumerate().filter(|_| !batched) {
-            self.stage_embeddings(&[token], &buffers.embed[r])?;
+            self.stage_embeddings::<O>(&[token], &buffers.embed[r])?;
             let ids = context.step(
                 token as u64,
                 c.heads_per_ngram,
@@ -1266,11 +1320,11 @@ impl FlashNextSession {
                 &p.vocab_sizes,
                 &p.offsets,
             );
-            stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[r])?;
+            stage_rows::<O>(&self.ckpt, &ids, &buffers.ple_bytes[r])?;
             contexts.push(context.clone());
         }
-        trace.finish("staging", staging);
-        let encoding = trace.start();
+        O::observe(|| trace.finish("staging", staging));
+        let encoding = O::observe(|| trace.start());
         let base = (self.position, self.ple_state.step);
         let pending = PendingVerify {
             phase,
@@ -1282,7 +1336,7 @@ impl FlashNextSession {
         // NOTE: A stale or ineligible command is inert. Record the current
         // request normally. A matching command's deferred error must propagate.
         if let Some(prepared) = prepared.filter(|p| batched && rows == 2 && p.matches(self)) {
-            prepared.submit(self, profile, trace)?;
+            prepared.submit::<O>(self, profile, trace)?;
             return Ok(pending);
         }
         profile.begin_verify(None);
@@ -1297,17 +1351,17 @@ impl FlashNextSession {
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         #[cfg(feature = "devtools")]
-        let mut profiler = self.profiler.take();
+        let mut profiler = O::observe(|| self.profiler.take());
         #[cfg(feature = "devtools")]
         let mut encoders = match profiler.as_mut() {
             Some(profiler) => {
                 profiler.begin_step();
-                Encoders::profiled(command_buffer, profiler)
+                Encoders::<O>::profiled(command_buffer, profiler)
             }
-            None => Encoders::for_step(command_buffer, trace, &mut self.sections),
+            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections),
         };
         #[cfg(not(feature = "devtools"))]
-        let mut encoders = Encoders::for_step(command_buffer, trace, &mut self.sections);
+        let mut encoders = Encoders::<O>::for_step(command_buffer, trace, &mut self.sections);
         let encoded = if batched {
             self.encode_exact_verify(&mut encoders, buffers, rows, base.0)
         } else {
@@ -1324,7 +1378,7 @@ impl FlashNextSession {
         encoders.end_step(&mut self.sections);
         if let Err(error) = encoded {
             #[cfg(feature = "devtools")]
-            {
+            if O::ENABLED {
                 if let Some(profiler) = profiler.as_mut() {
                     profiler.abort_step();
                 }
@@ -1342,19 +1396,21 @@ impl FlashNextSession {
             return Err(error);
         }
         #[cfg(feature = "devtools")]
-        self.resolve_profile(profiler, command_buffer);
-        trace.finish("encode", encoding);
-        let submitted = profile.submit("verify", command_buffer, trace);
+        if O::ENABLED {
+            self.resolve_profile(profiler, command_buffer);
+        }
+        O::observe(|| trace.finish("encode", encoding));
+        let submitted = profile.submit::<O>("verify", command_buffer, trace);
         profile.span("counter_readback", |_| {
-            self.finish_submission(submitted, base.0 + rows)
+            self.finish_submission::<O>(submitted, base.0 + rows)
         })?;
-        trace.emit_sections(command_buffer, self.sections.as_deref());
+        O::observe(|| trace.emit_sections(command_buffer, self.sections.as_deref()));
         Ok(pending)
     }
 
-    fn encode_exact_verify(
+    fn encode_exact_verify<O: Observer>(
         &mut self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         buffers: &VerifyBuffers,
         rows: usize,
         position: usize,
@@ -1369,9 +1425,9 @@ impl FlashNextSession {
     /// Row `r` of a verification: embedding of the row into `h[0]`, trunk step
     /// (PLE, layers, mixer, argmax), residual copy, then state captures
     /// if a row follows.
-    fn encode_verify_row(
+    fn encode_verify_row<O: Observer>(
         &mut self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         buffers: &VerifyBuffers,
         r: usize,
         capture: bool,
@@ -1395,7 +1451,7 @@ impl FlashNextSession {
         encoders.clear_layer();
         let encoder = encoders.at(Brick::Hc)?;
         self.encode_embeddings(encoder, &buffers.embed[input], &self.h[0], 1)?;
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         let io = TokenIo {
             ple_bytes: buffers.ple_bytes[input].clone(),
             index: buffers.index[r].clone(),
@@ -1405,7 +1461,7 @@ impl FlashNextSession {
         if let (Some(taps), Some(output)) = (&self.dflash_taps, &buffers.dflash_taps) {
             let width = taps.layers.len() * self.ckpt.config.hidden;
             let encoder = encoders.at(Brick::Hc)?;
-            crate::metal_backend::post_dispatch_barrier(encoder);
+            crate::metal_backend::post_dispatch_barrier(&encoder);
             self.executor.encode_copy_with_offsets(
                 encoder,
                 &taps.buffer,
@@ -1414,13 +1470,13 @@ impl FlashNextSession {
                 (r * width * 4) as u64,
                 width,
             )?;
-            crate::metal_backend::post_dispatch_barrier(encoder);
+            crate::metal_backend::post_dispatch_barrier(&encoder);
         }
         if !capture {
             return Ok(());
         }
         let encoder = encoders.at(Brick::Hc)?;
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         let c = &self.ckpt.config;
         let (mut linear, mut full) = (0, 0);
         for state in &self.states[..c.layer_kinds.len()] {
@@ -1455,7 +1511,7 @@ impl FlashNextSession {
             0,
             ring,
         )?;
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1476,6 +1532,18 @@ impl FlashNextSession {
     }
 
     fn accept_profiled(&mut self, k: usize, profile: &mut impl CycleProfile) -> Result<()> {
+        if self.observing() {
+            self.accept_profiled_observer::<Active>(k, profile)
+        } else {
+            self.accept_profiled_observer::<()>(k, profile)
+        }
+    }
+
+    fn accept_profiled_observer<O: Observer>(
+        &mut self,
+        k: usize,
+        profile: &mut impl CycleProfile,
+    ) -> Result<()> {
         let rows = self
             .pending
             .as_ref()
@@ -1506,20 +1574,20 @@ impl FlashNextSession {
         };
         #[cfg(not(test))]
         let capture = k;
-        let trace = match pending.phase {
+        let trace = O::observe(|| match pending.phase {
             VerifyPhase::Prefill => self.trace.prefill("prefill MTP commit"),
             VerifyPhase::Decode if self.mtp.is_some() => self.trace.decode("MTP commit"),
             VerifyPhase::Decode => self.trace.decode("target commit"),
-        };
-        let commit = trace.start();
+        });
+        let commit = O::observe(|| trace.start());
         if k + 1 < pending.rows {
-            let encoding = trace.start();
+            let encoding = O::observe(|| trace.start());
             let buffers = self
                 .verify
                 .as_ref()
                 .ok_or_else(|| InferError::Config("verification buffers missing".to_string()))?;
             let command_buffer = self.queue.new_command_buffer();
-            let encoder = command_buffer.new_compute_command_encoder();
+            let encoder = O::Encoder::from(command_buffer.new_compute_command_encoder());
             let (mut linear, mut full) = (0, 0);
             let mut restored = Ok(());
             for state in &self.states[..c.layer_kinds.len()] {
@@ -1560,10 +1628,10 @@ impl FlashNextSession {
                 );
             }
             encoder.end_encoding();
-            trace.finish("encode", encoding);
+            O::observe(|| trace.finish("encode", encoding));
             // A partial restore would leave mixed states.
             if let Err(error) =
-                restored.and_then(|()| profile.submit("rollback", command_buffer, trace))
+                restored.and_then(|()| profile.submit::<O>("rollback", command_buffer, trace))
             {
                 self.poisoned = true;
                 return Err(error);
@@ -1588,7 +1656,7 @@ impl FlashNextSession {
         self.position = pending.position + k + 1;
         self.ple_state.step = pending.ple_step + k + 1;
         self.ple_state.context = pending.contexts[k].clone();
-        trace.finish("accept", commit);
+        O::observe(|| trace.finish("accept", commit));
         #[cfg(test)]
         match mutation {
             Some(VerifyMutation::PleStepOff) => self.ple_state.step -= 1,
@@ -1882,6 +1950,7 @@ impl FlashNextSession {
     #[cfg(all(test, feature = "devtools"))]
     pub(super) fn enable_profiling(&mut self) -> Result<()> {
         self.profiler = Some(super::profile::StepProfiler::new(self.executor.device())?);
+        self.observe = true;
         Ok(())
     }
 
@@ -1900,13 +1969,14 @@ impl FlashNextSession {
     /// Reads back the QSA selection and scores of the last step (oracles). The
     /// position has already advanced: the step read back is `position − 1`.
     #[cfg(test)]
-    fn read_qsa_capture(&self) -> Result<Vec<Option<QsaCapture>>> {
+    fn read_qsa_capture<O: Observer>(&self) -> Result<Vec<Option<QsaCapture>>> {
         let c = &self.ckpt.config;
         let keep = self.indexer_dims.keep;
         let complete = self.position / self.indexer_dims.compress;
         let stride = self.capacity / self.indexer_dims.compress + 1;
-        let selections = read_u32_buffer(&self.selection_capture, c.layer_kinds.len() * keep)?;
-        let scores = read_f32_buffer(&self.score_capture, c.layer_kinds.len() * stride)?;
+        let selections =
+            read_step_buffer::<O, u32>(&self.selection_capture, c.layer_kinds.len() * keep)?;
+        let scores = read_step_buffer::<O, f32>(&self.score_capture, c.layer_kinds.len() * stride)?;
         Ok(c.layer_kinds
             .iter()
             .enumerate()
@@ -2214,15 +2284,29 @@ impl FlashNextSession {
     }
 
     fn copy_f32_traced(&self, src: &Buffer, dst: &Buffer, len: usize, trace: Stage) -> Result<()> {
-        let encoding = trace.start();
+        if self.observing() {
+            self.copy_f32_traced_observer::<Active>(src, dst, len, trace)
+        } else {
+            self.copy_f32_traced_observer::<()>(src, dst, len, trace)
+        }
+    }
+
+    fn copy_f32_traced_observer<O: Observer>(
+        &self,
+        src: &Buffer,
+        dst: &Buffer,
+        len: usize,
+        trace: Stage,
+    ) -> Result<()> {
+        let encoding = O::observe(|| trace.start());
         let command_buffer = self.queue.new_command_buffer();
-        let encoder = command_buffer.new_compute_command_encoder();
-        let guard = EncoderEndGuard::new(encoder);
+        let encoder = O::Encoder::from(command_buffer.new_compute_command_encoder());
+        let guard = EncoderEndGuard::new(&encoder);
         self.executor
             .encode_copy_with_offsets(encoder, src, 0, dst, 0, len)?;
         guard.end();
-        trace.finish("encode", encoding);
-        trace.submit(command_buffer, None)
+        O::observe(|| trace.finish("encode", encoding));
+        O::submit(command_buffer, trace)
     }
 
     pub(super) fn draft_target(&self) -> &Qwen4ExpCheckpoint {
@@ -2311,7 +2395,11 @@ impl FlashNextSession {
             .and(self.weights.embedding.as_ref())
     }
 
-    fn stage_embeddings(&self, tokens: &[usize], output: &metal::BufferRef) -> Result<()> {
+    fn stage_embeddings<O: Observer>(
+        &self,
+        tokens: &[usize],
+        output: &metal::BufferRef,
+    ) -> Result<()> {
         let c = &self.ckpt.config;
         if tokens.iter().any(|&token| token >= c.vocab) {
             return Err(InferError::Config(
@@ -2323,7 +2411,7 @@ impl FlashNextSession {
                 .iter()
                 .flat_map(|&id| std::iter::repeat_n(id as u32, c.hc_count))
                 .collect();
-            crate::metal_backend::write_u32_buffer(output, &indices)
+            write_step_buffer::<O, _>(output, &indices)
         } else {
             // Write directly into the idle shared slot. A second host copy
             // of 2048 × 8192 f32 streams would allocate 64 MiB per pass.
@@ -2333,13 +2421,13 @@ impl FlashNextSession {
                     .affine_rows(&table, None, token..token + 1)
                     .map(crate::Tensor::into_data)
             });
-            write_f32_rows(output, rows, c.hc_count)
+            write_f32_rows::<O>(output, rows, c.hc_count)
         }
     }
 
     fn encode_embeddings(
         &self,
-        encoder: &metal::ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &metal::BufferRef,
         output: &metal::BufferRef,
         rows: usize,
@@ -2365,7 +2453,7 @@ impl FlashNextSession {
                 rows * self.hc_dims.width(),
             )?;
         }
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -2419,7 +2507,7 @@ impl FlashNextSession {
             .map(|_| ())
     }
 
-    fn stage_token_ple(&mut self, token: usize) -> Result<NgramContext> {
+    fn stage_token_ple<O: Observer>(&mut self, token: usize) -> Result<NgramContext> {
         let c = &self.ckpt.config;
         // PLE: hashing on a clone of the context (committed only if the step
         // succeeds) and n-gram reads finished before the commit.
@@ -2438,7 +2526,7 @@ impl FlashNextSession {
                 "n-gram read failure (injected)".to_string(),
             ));
         }
-        stage_rows(&self.ckpt, &ids, &self.ple_state.bytes)?;
+        stage_rows::<O>(&self.ckpt, &ids, &self.ple_state.bytes)?;
         Ok(context)
     }
 
@@ -2463,12 +2551,42 @@ impl FlashNextSession {
         qwen4_resident_decode: bool,
         profile: &mut impl PrefillProfile,
     ) -> Result<StepOutput> {
+        if self.observing() {
+            self.step_with_observer::<Active>(
+                token,
+                logits,
+                layers,
+                head,
+                qwen4_resident_decode,
+                profile,
+            )
+        } else {
+            self.step_with_observer::<()>(
+                token,
+                logits,
+                layers,
+                head,
+                qwen4_resident_decode,
+                profile,
+            )
+        }
+    }
+
+    fn step_with_observer<O: Observer>(
+        &mut self,
+        token: usize,
+        logits: bool,
+        layers: bool,
+        head: bool,
+        qwen4_resident_decode: bool,
+        profile: &mut impl PrefillProfile,
+    ) -> Result<StepOutput> {
         self.check_step()?;
         let host_started = std::time::Instant::now();
         // The capture scratch is not read until after the input gather, so it
         // also stages the HC-stream indices without aliasing the output h[0].
         let gpu_embedding = self.resident_embedding().is_some();
-        self.stage_embeddings(
+        self.stage_embeddings::<O>(
             &[token],
             if gpu_embedding {
                 &self.capture
@@ -2476,7 +2594,7 @@ impl FlashNextSession {
                 &self.h[0]
             },
         )?;
-        let context = self.stage_token_ple(token)?;
+        let context = self.stage_token_ple::<O>(token)?;
         let host = host_started.elapsed();
 
         // Metadata advanced during encoding, restored if it fails:
@@ -2490,27 +2608,29 @@ impl FlashNextSession {
             })
             .collect();
         let ple_step = self.ple_state.step;
-        let _observation = self.trace.observe();
-        let trace = if head {
-            self.trace.decode("AR step")
-        } else {
-            self.trace.prefill("prefill replay")
-        };
+        let _observation = O::observe(|| self.trace.observe());
+        let trace = O::observe(|| {
+            if head {
+                self.trace.decode("AR step")
+            } else {
+                self.trace.prefill("prefill replay")
+            }
+        });
         let encode_started = std::time::Instant::now();
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         #[cfg(feature = "devtools")]
-        let mut profiler = self.profiler.take();
+        let mut profiler = O::observe(|| self.profiler.take());
         #[cfg(feature = "devtools")]
         let mut encoders = match profiler.as_mut() {
             Some(profiler) => {
                 profiler.begin_step();
-                Encoders::profiled(command_buffer, profiler)
+                Encoders::<O>::profiled(command_buffer, profiler)
             }
-            None => Encoders::for_step(command_buffer, trace, &mut self.sections),
+            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections),
         };
         #[cfg(not(feature = "devtools"))]
-        let mut encoders = Encoders::for_step(command_buffer, trace, &mut self.sections);
+        let mut encoders = Encoders::<O>::for_step(command_buffer, trace, &mut self.sections);
         let io = TokenIo {
             ple_bytes: self.ple_state.bytes.clone(),
             index: self.index.clone(),
@@ -2532,7 +2652,7 @@ impl FlashNextSession {
         encoders.end_step(&mut self.sections);
         if let Err(error) = encoded {
             #[cfg(feature = "devtools")]
-            {
+            if O::ENABLED {
                 if let Some(profiler) = profiler.as_mut() {
                     profiler.abort_step();
                 }
@@ -2550,19 +2670,27 @@ impl FlashNextSession {
         }
         let encode = encode_started.elapsed();
         #[cfg(feature = "devtools")]
-        self.resolve_profile(profiler, command_buffer);
-        trace.host("staging", host_started, host);
-        trace.host("encode", encode_started, encode);
-        self.finish_submission(
-            profile.submit(trace, command_buffer, None),
+        if O::ENABLED {
+            self.resolve_profile(profiler, command_buffer);
+        }
+        O::observe(|| {
+            trace.host("staging", host_started, host);
+            trace.host("encode", encode_started, encode);
+        });
+        self.finish_submission::<O>(
+            if !O::ENABLED && head {
+                O::submit(command_buffer, trace)
+            } else {
+                profile.submit(trace, command_buffer, None)
+            },
             self.position + 1,
         )?;
-        trace.emit_sections(command_buffer, self.sections.as_deref());
+        O::observe(|| trace.emit_sections(command_buffer, self.sections.as_deref()));
         self.ple_state.context = context;
-        self.read_step(head, logits, layers, host, encode)
+        self.read_step::<O>(head, logits, layers, host, encode)
     }
 
-    fn read_step(
+    fn read_step<O: Observer>(
         &self,
         head: bool,
         logits: bool,
@@ -2573,7 +2701,7 @@ impl FlashNextSession {
         let width = self.hc_dims.width();
         let (vocab, layer_count) = (self.ckpt.config.vocab, self.ckpt.config.layer_kinds.len());
         let argmax = if head {
-            read_u32_buffer(&self.index, 1)?
+            read_step_buffer::<O, u32>(&self.index, 1)?
                 .first()
                 .copied()
                 .ok_or_else(|| InferError::Metal("resident argmax missing".to_string()))?
@@ -2588,29 +2716,35 @@ impl FlashNextSession {
                 .filter(|taps| taps.readback)
                 .map(|taps| {
                     let width = taps.layers.len() * self.ckpt.config.hidden;
-                    crate::Tensor::from_vec(vec![1, width], read_f32_buffer(&taps.buffer, width)?)
+                    crate::Tensor::from_vec(
+                        vec![1, width],
+                        read_step_buffer::<O, f32>(&taps.buffer, width)?,
+                    )
                 })
                 .transpose()?,
             logits: logits
-                .then(|| read_f32_buffer(&self.logits, vocab))
+                .then(|| read_step_buffer::<O, f32>(&self.logits, vocab))
                 .transpose()?,
             layers: layers
                 .then(|| {
-                    read_f32_buffer(&self.capture, layer_count * width)
+                    read_step_buffer::<O, f32>(&self.capture, layer_count * width)
                         .map(|all| all.chunks_exact(width).map(<[f32]>::to_vec).collect())
                 })
                 .transpose()?,
             #[cfg(test)]
-            qsa: layers.then(|| self.read_qsa_capture()).transpose()?,
+            qsa: layers.then(|| self.read_qsa_capture::<O>()).transpose()?,
             #[cfg(test)]
             routing: layers
                 .then(|| {
-                    read_u32_buffer(&self.routing_capture, layer_count * self.ckpt.config.top_k)
-                        .map(|all| {
-                            all.chunks_exact(self.ckpt.config.top_k)
-                                .map(<[u32]>::to_vec)
-                                .collect()
-                        })
+                    read_step_buffer::<O, u32>(
+                        &self.routing_capture,
+                        layer_count * self.ckpt.config.top_k,
+                    )
+                    .map(|all| {
+                        all.chunks_exact(self.ckpt.config.top_k)
+                            .map(<[u32]>::to_vec)
+                            .collect()
+                    })
                 })
                 .transpose()?,
             host,
@@ -2797,7 +2931,22 @@ impl FlashNextSession {
         hidden: bool,
         source: MtpSource,
     ) -> Result<(MtpOutput, Option<VerifyAhead>)> {
-        let _observation = self.trace.observe();
+        if self.observing() {
+            self.mtp_step_with_observer::<Active>(h, token, logits, hidden, source)
+        } else {
+            self.mtp_step_with_observer::<()>(h, token, logits, hidden, source)
+        }
+    }
+
+    fn mtp_step_with_observer<O: Observer>(
+        &mut self,
+        h: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+        hidden: bool,
+        source: MtpSource,
+    ) -> Result<(MtpOutput, Option<VerifyAhead>)> {
+        let _observation = O::observe(|| self.trace.observe());
         self.refuse_poisoned()?;
         self.refuse_pending()?;
         let c = &self.ckpt.config;
@@ -2824,11 +2973,11 @@ impl FlashNextSession {
         // Prompt replay also predicts a token, but uses the full head and legacy MoE.
         let draft = matches!(source, MtpSource::Draft { .. });
         let reduced = draft && !logits && self.draft_head.is_some();
-        let trace = match source {
+        let trace = O::observe(|| match source {
             MtpSource::History => self.trace.prefill("prefill MTP replay"),
             MtpSource::Draft { .. } => self.trace.decode("MTP draft"),
-        };
-        let staging = trace.start();
+        });
+        let staging = O::observe(|| trace.start());
         let row = self.ckpt.affine_rows(
             &Qwen4ExpCheckpoint::trunk("embed_tokens"),
             None,
@@ -2838,11 +2987,11 @@ impl FlashNextSession {
             .mtp
             .as_ref()
             .ok_or_else(|| InferError::Config("Flash-Next: MTP head missing".to_string()))?;
-        write_f32_buffer(&buffers.embed, row.data())?;
-        trace.finish("staging", staging);
-        let encoding = trace.start();
+        write_step_buffer::<O, _>(&buffers.embed, row.data())?;
+        O::observe(|| trace.finish("staging", staging));
+        let encoding = O::observe(|| trace.start());
         let decode_started =
-            (draft && crate::runtime_flags::qwen4_decode_trace()).then(std::time::Instant::now);
+            (O::ENABLED && draft && self.decode_trace).then(std::time::Instant::now);
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
         #[cfg(all(test, feature = "devtools"))]
@@ -2851,15 +3000,15 @@ impl FlashNextSession {
         let mut encoders = match profile.as_mut() {
             Some(p) => {
                 p.begin_step();
-                Encoders::profiled(command_buffer, p)
+                Encoders::<O>::profiled(command_buffer, p)
             }
-            None => Encoders::for_step(command_buffer, trace, &mut self.sections),
+            None => Encoders::<O>::for_step(command_buffer, trace, &mut self.sections),
         };
         #[cfg(not(all(test, feature = "devtools")))]
-        let mut encoders = Encoders::for_step(command_buffer, trace, &mut self.sections);
+        let mut encoders = Encoders::<O>::for_step(command_buffer, trace, &mut self.sections);
         encoders.layer(c.layer_kinds.len());
         let encoded = match h {
-            MtpInput::Host(h) => write_f32_buffer(&buffers.h[0], h),
+            MtpInput::Host(h) => write_step_buffer::<O, _>(&buffers.h[0], h),
             MtpInput::Resident(source) => encoders.at(Brick::Hc).and_then(|encoder| {
                 self.executor.encode_copy_with_offsets(
                     encoder,
@@ -2869,7 +3018,7 @@ impl FlashNextSession {
                     0,
                     width,
                 )?;
-                crate::metal_backend::post_dispatch_barrier(encoder);
+                crate::metal_backend::post_dispatch_barrier(&encoder);
                 Ok(())
             }),
         }
@@ -2906,7 +3055,7 @@ impl FlashNextSession {
                 p.encode_resolve(command_buffer);
             }
         }
-        trace.finish("encode", encoding);
+        O::observe(|| trace.finish("encode", encoding));
         let submitted = if matches!(
             source,
             MtpSource::Draft {
@@ -2915,7 +3064,7 @@ impl FlashNextSession {
         ) && self.can_record_ahead()
             && self.batched_verify()
         {
-            self.submit_draft_ahead(command_buffer, decode_started, trace)
+            self.submit_draft_ahead::<O>(command_buffer, decode_started, trace)
         } else if let Some(started) = decode_started {
             let encode = started.elapsed();
             trace.blocking_wait(command_buffer).map(|wait| {
@@ -2923,7 +3072,7 @@ impl FlashNextSession {
                 None
             })
         } else {
-            trace.submit(command_buffer, None).map(|()| None)
+            O::submit(command_buffer, trace).map(|()| None)
         };
         let prepared = submitted.inspect_err(|_| {
             #[cfg(all(test, feature = "devtools"))]
@@ -2932,7 +3081,7 @@ impl FlashNextSession {
             }
             self.poisoned = true;
         })?;
-        trace.emit_sections(command_buffer, self.sections.as_deref());
+        O::observe(|| trace.emit_sections(command_buffer, self.sections.as_deref()));
         // The step is committed (row `rows` appended): a failed read-back
         // reports it explicitly, so that no resume replays the pair.
         let engaged = |error: InferError| {
@@ -2947,7 +3096,7 @@ impl FlashNextSession {
                 .map_err(engaged)?;
         }
         let mut output = self
-            .mtp_post_commit(rows, logits, hidden)
+            .mtp_post_commit::<O>(rows, logits, hidden)
             .map_err(engaged)?;
         if let Some(head) = self.draft_head.as_ref().filter(|_| reduced) {
             output.argmax = head.global(output.argmax).map_err(|error| {
@@ -2963,12 +3112,17 @@ impl FlashNextSession {
     }
 
     /// Read-backs of a submitted, finished MTP step.
-    fn mtp_post_commit(&self, rows: usize, logits: bool, hidden: bool) -> Result<MtpOutput> {
+    fn mtp_post_commit<O: Observer>(
+        &self,
+        rows: usize,
+        logits: bool,
+        hidden: bool,
+    ) -> Result<MtpOutput> {
         // `rows` is only used for oracle captures.
         #[cfg(not(test))]
         let _ = rows;
         let width = self.hc_dims.width();
-        let argmax = read_u32_buffer(&self.index, 1)?
+        let argmax = read_step_buffer::<O, u32>(&self.index, 1)?
             .first()
             .copied()
             .ok_or_else(|| InferError::Metal("argmax MTP absent".to_string()))?;
@@ -2980,22 +3134,24 @@ impl FlashNextSession {
             #[cfg(all(test, feature = "devtools"))]
             compact_argmax: false,
             logits: logits
-                .then(|| read_f32_buffer(&self.logits, c.vocab))
+                .then(|| read_step_buffer::<O, f32>(&self.logits, c.vocab))
                 .transpose()?,
             hidden: match (hidden, &self.mtp) {
-                (true, Some(m)) => Some(read_f32_buffer(&m.out, width)?),
+                (true, Some(m)) => Some(read_step_buffer::<O, f32>(&m.out, width)?),
                 _ => None,
             },
             #[cfg(test)]
-            input: read_f32_buffer(&self.mtp_input_capture, width)?,
+            input: read_step_buffer::<O, f32>(&self.mtp_input_capture, width)?,
             #[cfg(test)]
             qsa: {
                 let complete = (rows + 1) / self.indexer_dims.compress;
                 let keep = self.indexer_dims.keep;
                 if complete > keep {
                     let stride = self.capacity / self.indexer_dims.compress + 1;
-                    let selection = read_u32_buffer(&self.selection_capture, (slot + 1) * keep)?;
-                    let scores = read_f32_buffer(&self.score_capture, (slot + 1) * stride)?;
+                    let selection =
+                        read_step_buffer::<O, u32>(&self.selection_capture, (slot + 1) * keep)?;
+                    let scores =
+                        read_step_buffer::<O, f32>(&self.score_capture, (slot + 1) * stride)?;
                     Some((
                         selection[slot * keep..(slot + 1) * keep].to_vec(),
                         scores[slot * stride..slot * stride + complete].to_vec(),
@@ -3006,7 +3162,7 @@ impl FlashNextSession {
             },
             #[cfg(test)]
             routing: Some(
-                read_u32_buffer(&self.routing_capture, (slot + 1) * c.top_k)?
+                read_step_buffer::<O, u32>(&self.routing_capture, (slot + 1) * c.top_k)?
                     [slot * c.top_k..(slot + 1) * c.top_k]
                     .to_vec(),
             ),
@@ -3015,9 +3171,9 @@ impl FlashNextSession {
 
     /// Encodes the per-stream FC input and advances MTP history at row `rows`.
     /// Only residuals and predictions require the rest of the layer.
-    fn encode_mtp(
+    fn encode_mtp<O: Observer>(
         &mut self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         rows: usize,
         work: MtpWork,
     ) -> Result<()> {
@@ -3048,7 +3204,7 @@ impl FlashNextSession {
             &buffers.h_normed,
             self.hc_dims,
         );
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         self.executor.encode_matmul_weight_buffers(
             encoder,
             &buffers.e_normed,
@@ -3068,7 +3224,7 @@ impl FlashNextSession {
             &buffers.fh,
             true,
         )?;
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         super::hc::encode_mtp_add_streams(
             &self.kernels,
             encoder,
@@ -3131,7 +3287,7 @@ impl FlashNextSession {
                 0,
                 width,
             )?;
-            crate::metal_backend::post_dispatch_barrier(encoder);
+            crate::metal_backend::post_dispatch_barrier(&encoder);
         }
         let ctx = LayerEncoder {
             kernels: &self.kernels,
@@ -3197,7 +3353,7 @@ impl FlashNextSession {
         } = work
         else {
             // Protect the exposed residual before a rebuild reuses h.
-            crate::metal_backend::post_dispatch_barrier(encoder);
+            crate::metal_backend::post_dispatch_barrier(&encoder);
             return Ok(());
         };
         encode_hc_mix(
@@ -3242,9 +3398,9 @@ impl FlashNextSession {
     }
 
     /// Encodes the layers, the final mixer and the lm_head of the current token.
-    fn encode_token(
+    fn encode_token<O: Observer>(
         &mut self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         logits: bool,
         layers: bool,
         head: bool,
@@ -3492,9 +3648,9 @@ impl LayerEncoder<'_> {
         clippy::too_many_arguments,
         reason = "Metal encoding: explicit state, compact KV, residuals and oracles"
     )]
-    fn encode<'weights>(
+    fn encode<'weights, O: Observer>(
         &self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         owned: &mut Vec<Buffer>,
         gathered: &mut FullAttentionMetalState,
         layer: &'weights LayerWeights,
@@ -3598,7 +3754,7 @@ impl LayerEncoder<'_> {
                         encoder.set_compute_pipeline_state(&self.kernels.copy_u32);
                         encoder.set_buffer(0, Some(&self.indexer_scratch.selected), 0);
                         encoder.set_buffer(1, Some(capture.selection), 0);
-                        super::set_value(encoder, 2, &[keep as u32, (capture.slot * keep) as u32]);
+                        super::set_value(&encoder, 2, &[keep as u32, (capture.slot * keep) as u32]);
                         super::dispatch_1d(encoder, keep);
                         self.executor.encode_copy_with_offsets(
                             encoder,
@@ -3608,7 +3764,7 @@ impl LayerEncoder<'_> {
                             (capture.slot * capture.stride * std::mem::size_of::<f32>()) as u64,
                             complete,
                         )?;
-                        crate::metal_backend::post_dispatch_barrier(encoder);
+                        crate::metal_backend::post_dispatch_barrier(&encoder);
                     }
                 }
             }
@@ -3619,7 +3775,7 @@ impl LayerEncoder<'_> {
             }
         }
         let encoder = step_stage!(encoders, Hc, "combine");
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         decode.combine(
             self.kernels,
             self.executor,
@@ -3714,15 +3870,15 @@ impl LayerEncoder<'_> {
             encoder.set_buffer(0, Some(&indices), 0);
             encoder.set_buffer(1, Some(capture.routing), 0);
             super::set_value(
-                encoder,
+                &encoder,
                 2,
                 &[self.top_k as u32, (capture.slot * self.top_k) as u32],
             );
             super::dispatch_1d(encoder, self.top_k);
-            crate::metal_backend::post_dispatch_barrier(encoder);
+            crate::metal_backend::post_dispatch_barrier(&encoder);
         }
         let encoder = step_stage!(encoders, Hc, "combine");
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         decode.combine(
             self.kernels,
             self.executor,

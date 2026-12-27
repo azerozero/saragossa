@@ -1,8 +1,9 @@
 //! Token-major bf16 K/V for sparse one-pass QSA. The f32 cache owns history.
 
+use crate::metal_backend::observer::DispatchEncoder;
 use std::cell::Cell;
 
-use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, Device, MTLResourceOptions};
+use metal::{Buffer, BufferRef, Device, MTLResourceOptions};
 
 use super::{
     flash_sdpa_enabled, onepass_eligible, qsa_rows_enabled, split_k_supported, IndexerDims,
@@ -107,7 +108,7 @@ impl KvMirror {
     pub(super) fn extend(
         &self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         keys: &BufferRef,
         values: &BufferRef,
         end: usize,

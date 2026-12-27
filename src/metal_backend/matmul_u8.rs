@@ -206,7 +206,7 @@ impl MetalExecutor {
     /// budget authoritative for both joined and separate QKV and Z weights.
     pub(super) fn encode_dn_projection(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         prepared: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
@@ -257,7 +257,7 @@ impl MetalExecutor {
     /// partials share the existing scratch cache and are fully overwritten.
     pub(super) fn dispatch_u8_tiled(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs: &BufferRef,
         weight: &U8TiledWeight<'_>,
         output: &BufferRef,
@@ -273,7 +273,7 @@ impl MetalExecutor {
     )]
     fn dispatch_u8_kernel(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs: &BufferRef,
         weight: &U8TiledWeight<'_>,
         output: &BufferRef,
@@ -319,7 +319,7 @@ impl MetalExecutor {
         encoder.set_buffer(3, Some(weight.biases), weight.offsets[2]);
         encoder.set_buffer(4, Some(target), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             5,
             &[
                 checked_u32(rows, "u8 rows")?,
@@ -329,12 +329,14 @@ impl MetalExecutor {
             ],
             "u8 tiled dimensions",
         )?;
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            label, rows, weight.k, weight.n, weight.gs, 8,
-        ));
-        crate::chrome_trace::paths::Choice::Nax.record();
-        trace_dispatch_path(label, rows, weight.n, weight.k);
-        profile_dispatch();
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                label, rows, weight.k, weight.n, weight.gs, 8,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder.observe(|| trace_dispatch_path(label, rows, weight.n, weight.k));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 (weight.n / plan.bn) as u64,
@@ -343,7 +345,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(((plan.bm / 32) * (plan.bn / 32) * 32) as u64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, target);
+        post_dispatch_barrier_buffer(&encoder, target);
         if let Some(partials) = partials {
             let reduce = self
                 .qwen4_u8_reduce
@@ -353,7 +355,7 @@ impl MetalExecutor {
             encoder.set_buffer(0, Some(&partials), 0);
             encoder.set_buffer(1, Some(output), 0);
             set_u32_bytes(
-                encoder,
+                &encoder,
                 2,
                 &[
                     checked_u32(count, "u8 reduction count")?,
@@ -361,9 +363,11 @@ impl MetalExecutor {
                 ],
                 "u8 reduction dimensions",
             )?;
-            trace_dispatch_path("gemm_nax_u8_reduce", rows, weight.n, plan.split_k);
+            encoder.observe(|| {
+                trace_dispatch_path("gemm_nax_u8_reduce", rows, weight.n, plan.split_k)
+            });
             self.dispatch_1d(encoder, reduce, count)?;
-            post_dispatch_barrier_buffer(encoder, output);
+            post_dispatch_barrier_buffer(&encoder, output);
         }
         Ok(())
     }
@@ -372,7 +376,7 @@ impl MetalExecutor {
     /// This route preserves T's 64x64 geometry and allocates no new scratch.
     pub(super) fn try_dispatch_u8_loader(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs: &BufferRef,
         weight: &U8TiledWeight<'_>,
         output: &BufferRef,

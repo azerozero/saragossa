@@ -953,7 +953,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_gather_matmul(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         lhs_buffer: &BufferRef,
         lhs_rows: usize,
@@ -1067,20 +1067,23 @@ impl MetalExecutor {
             encoder.set_buffer(3, Some(&weight.biases), weight.biases_offset);
             encoder.set_buffer(4, Some(indices_buffer), 0);
             encoder.set_buffer(5, Some(output_buffer), 0);
-            set_u32_bytes(encoder, 6, &dims, "gather_dims")?;
-            set_u32_bytes(encoder, 7, &quant, "gather_quant")?;
-            profile_dispatch_shape(DispatchProfileShape::gather(
-                profile_label,
-                lhs_rows,
-                topk,
-                weight.in_dim,
-                weight.out_dim,
-                weight.group_size,
-                weight.bits,
-            ));
-            crate::chrome_trace::paths::Choice::Qmv.record();
-            trace_dispatch_path(kernel_name, topk, weight.out_dim, weight.in_dim);
-            profile_dispatch();
+            set_u32_bytes(&encoder, 6, &dims, "gather_dims")?;
+            set_u32_bytes(&encoder, 7, &quant, "gather_quant")?;
+            encoder.observe(|| {
+                profile_dispatch_shape(DispatchProfileShape::gather(
+                    profile_label,
+                    lhs_rows,
+                    topk,
+                    weight.in_dim,
+                    weight.out_dim,
+                    weight.group_size,
+                    weight.bits,
+                ))
+            });
+            encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+            encoder
+                .observe(|| trace_dispatch_path(kernel_name, topk, weight.out_dim, weight.in_dim));
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(
                     checked_nsuint(topk, "gather topk")?,
@@ -1092,7 +1095,7 @@ impl MetalExecutor {
                 ),
                 MTLSize::new(threads_per_threadgroup, 1, 1),
             );
-            post_dispatch_barrier_buffer(encoder, output_buffer);
+            post_dispatch_barrier_buffer(&encoder, output_buffer);
             Ok(())
         } else {
             encoder.set_compute_pipeline_state(&self.affine_gather_matmul_rhs_t_u32_f32);
@@ -1102,15 +1105,17 @@ impl MetalExecutor {
             encoder.set_buffer(3, Some(&weight.biases), weight.biases_offset);
             encoder.set_buffer(4, Some(indices_buffer), 0);
             encoder.set_buffer(5, Some(output_buffer), 0);
-            set_u32_bytes(encoder, 6, &dims, "gather_dims")?;
-            set_u32_bytes(encoder, 7, &quant, "gather_quant")?;
-            crate::chrome_trace::paths::Choice::Simd.record();
-            trace_dispatch_path(
-                "affine_gather_matmul_rhs_t_u32_f32",
-                topk,
-                weight.out_dim,
-                weight.in_dim,
-            );
+            set_u32_bytes(&encoder, 6, &dims, "gather_dims")?;
+            set_u32_bytes(&encoder, 7, &quant, "gather_quant")?;
+            encoder.choice(crate::chrome_trace::paths::Choice::Simd);
+            encoder.observe(|| {
+                trace_dispatch_path(
+                    "affine_gather_matmul_rhs_t_u32_f32",
+                    topk,
+                    weight.out_dim,
+                    weight.in_dim,
+                )
+            });
             self.dispatch_qmv(
                 encoder,
                 &self.affine_gather_matmul_rhs_t_u32_f32,

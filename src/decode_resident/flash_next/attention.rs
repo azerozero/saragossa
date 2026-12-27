@@ -15,7 +15,8 @@
 //! `1 + w` gain applied only once, `q_proj` interleaved (query | gate) per
 //! head, partial RoPE, f32 KV, `σ` gate before `o_proj`.
 
-use metal::{Buffer, BufferRef, ComputeCommandEncoderRef};
+use crate::metal_backend::observer::DispatchEncoder;
+use metal::{Buffer, BufferRef};
 
 use metal::MTLSize;
 
@@ -65,7 +66,7 @@ impl IndexerWeights {
     pub(super) fn encode_seed_key(
         &self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         x: &BufferRef,
         shape: [usize; 2],
         qk: &BufferRef,
@@ -198,7 +199,7 @@ pub(crate) fn encode_qsa(
     arena: &DecodeResidentState,
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     kv: &mut FullAttentionMetalState,
     weights: &QsaLayerWeights,
     scratch: &QsaScratch,
@@ -247,7 +248,7 @@ pub(crate) fn encode_qsa(
 pub(super) fn encode_qsa_seed(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     kv: &mut FullAttentionMetalState,
     weights: &QsaLayerWeights,
     scratch: &QsaScratch,
@@ -276,7 +277,7 @@ pub(super) fn encode_qsa_seed(
         &index_scratch.qk,
         idx,
     )?;
-    post_dispatch_barrier(encoder);
+    post_dispatch_barrier(&encoder);
     encode_qsa_kv(kernels, encoder, kv, weights, scratch, dims, position)?;
     encode_index_key(
         kernels,
@@ -302,7 +303,7 @@ pub(super) fn encode_qsa_seed(
 )]
 pub(crate) fn encode_qsa_projections(
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     weights: &QsaLayerWeights,
     dims: QsaDecodeDims,
     x: &BufferRef,
@@ -338,7 +339,7 @@ pub(crate) fn encode_qsa_projections(
             )?;
         }
     }
-    post_dispatch_barrier(encoder);
+    post_dispatch_barrier(&encoder);
     Ok(())
 }
 
@@ -353,7 +354,7 @@ pub(crate) fn encode_qsa_core(
     arena: &DecodeResidentState,
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     kv: &mut FullAttentionMetalState,
     weights: &QsaLayerWeights,
     scratch: &QsaScratch,
@@ -407,7 +408,7 @@ pub(crate) fn encode_qsa_core(
         None => None,
     };
     if selection.is_none() {
-        crate::chrome_trace::paths::Choice::Dense.record();
+        encoder.choice(crate::chrome_trace::paths::Choice::Dense);
     }
     match selection {
         Some(selection) => selection.encode(
@@ -436,7 +437,7 @@ pub(crate) fn encode_qsa_core(
 
 fn encode_qsa_kv(
     kernels: &FlashNextKernels,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     kv: &mut FullAttentionMetalState,
     weights: &QsaLayerWeights,
     scratch: &QsaScratch,
@@ -467,7 +468,7 @@ fn encode_qsa_kv(
 )]
 pub(crate) fn encode_qsa_output(
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     weights: &QsaLayerWeights,
     dims: QsaDecodeDims,
     gated: &BufferRef,
@@ -498,7 +499,7 @@ pub(crate) fn encode_qsa_output(
             true,
         )?;
     }
-    post_dispatch_barrier(encoder);
+    post_dispatch_barrier(&encoder);
     Ok(())
 }
 
@@ -510,7 +511,7 @@ pub(crate) fn encode_qsa_output(
 )]
 pub(crate) fn encode_norm_rope(
     kernels: &FlashNextKernels,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     input: &BufferRef,
     gains: &BufferRef,
     freqs: &BufferRef,
@@ -529,17 +530,17 @@ pub(crate) fn encode_norm_rope(
     encoder.set_buffer(2, Some(freqs), 0);
     encoder.set_buffer(3, Some(out), 0);
     set_value(
-        encoder,
+        &encoder,
         4,
         &[head_dim as u32, (rotary_dim / 2) as u32, position, 0],
     );
-    set_value(encoder, 5, &eps);
-    crate::metal_backend::profile_dispatch();
+    set_value(&encoder, 5, &eps);
+    encoder.profile_dispatch();
     encoder.dispatch_thread_groups(
         MTLSize::new(heads as u64, 1, 1),
         MTLSize::new(head_dim as u64, 1, 1),
     );
-    post_dispatch_barrier(encoder);
+    post_dispatch_barrier(&encoder);
     Ok(())
 }
 
@@ -552,7 +553,7 @@ pub(crate) fn encode_norm_rope(
 fn encode_index_key(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     freqs: &BufferRef,
     weights: &IndexerWeights,
     state: &IndexerState,
@@ -573,7 +574,7 @@ fn encode_index_key(
         ((position % idx.compress) * d) as u64 * f32_size,
         d,
     )?;
-    post_dispatch_barrier(encoder);
+    post_dispatch_barrier(&encoder);
     if position % idx.compress == idx.compress - 1 {
         let block = position / idx.compress;
         encoder.set_compute_pipeline_state(&kernels.index_pool);
@@ -582,7 +583,7 @@ fn encode_index_key(
         encoder.set_buffer(2, Some(freqs), 0);
         encoder.set_buffer(3, Some(&state.pooled), 0);
         set_value(
-            encoder,
+            &encoder,
             4,
             &[
                 d as u32,
@@ -591,10 +592,10 @@ fn encode_index_key(
                 (dims.rotary_dim / 2) as u32,
             ],
         );
-        set_value(encoder, 5, &dims.eps);
-        crate::metal_backend::profile_dispatch();
+        set_value(&encoder, 5, &dims.eps);
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(d as u64, 1, 1));
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
     }
     Ok(())
 }
@@ -605,7 +606,7 @@ fn encode_index_key(
 fn encode_indexer<'a>(
     kernels: &FlashNextKernels,
     executor: &MetalExecutor,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     freqs: &BufferRef,
     sparse: QsaSparse<'a>,
     dims: QsaDecodeDims,
@@ -666,16 +667,16 @@ fn encode_indexer<'a>(
     encoder.set_buffer(1, Some(&state.pooled), 0);
     encoder.set_buffer(2, Some(&scratch.scores), 0);
     set_value(
-        encoder,
+        &encoder,
         3,
         &[idx.heads as u32, d as u32, complete as u32, 0],
     );
-    crate::metal_backend::profile_dispatch();
+    encoder.profile_dispatch();
     encoder.dispatch_thread_groups(
         MTLSize::new(complete.div_ceil(8) as u64, 1, 1),
         MTLSize::new(256, 1, 1),
     );
-    post_dispatch_barrier(encoder);
+    post_dispatch_barrier(&encoder);
     #[cfg(not(test))]
     let skip_index_topk = false;
     if !skip_index_topk {
@@ -712,9 +713,9 @@ fn encode_indexer<'a>(
             encoder.set_compute_pipeline_state(&kernels.copy_u32);
             encoder.set_buffer(0, Some(&forced_buffer), 0);
             encoder.set_buffer(1, Some(&scratch.selected), 0);
-            set_value(encoder, 2, &[idx.keep as u32, 0]);
+            set_value(&encoder, 2, &[idx.keep as u32, 0]);
             super::dispatch_1d(encoder, idx.keep);
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
         }
     }
     Ok(Some(selection))
@@ -751,7 +752,7 @@ impl<'a> SelectedKv<'a> {
     pub(super) fn encode(
         self,
         kernels: &FlashNextKernels,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         kv: &FullAttentionMetalState,
         [q, scores, ctx]: [&BufferRef; 3],
     ) -> Result<()> {
@@ -775,14 +776,23 @@ impl<'a> SelectedKv<'a> {
                 count,
             )?
         {
-            crate::chrome_trace::paths::Choice::Indexed.record();
+            encoder.choice(crate::chrome_trace::paths::Choice::Indexed);
             #[cfg(test)]
-            crate::metal_backend::trace_dispatch_path("qsa_indexed_single", 1, idx.keep, visible);
+            encoder.observe(|| {
+                crate::metal_backend::trace_dispatch_path(
+                    "qsa_indexed_single",
+                    1,
+                    idx.keep,
+                    visible,
+                )
+            });
             return Ok(());
         }
-        crate::chrome_trace::paths::Choice::GatherAttention.record();
+        encoder.choice(crate::chrome_trace::paths::Choice::GatherAttention);
         #[cfg(test)]
-        crate::metal_backend::trace_dispatch_path("qsa_gather", 1, idx.keep, visible);
+        encoder.observe(|| {
+            crate::metal_backend::trace_dispatch_path("qsa_gather", 1, idx.keep, visible)
+        });
         let kv_dim = kv.kv_dim();
         let (keys, values) = kv.dense_f32_buffers()?;
         let (gathered_keys, gathered_values) = gathered.dense_f32_buffers()?;
@@ -793,7 +803,7 @@ impl<'a> SelectedKv<'a> {
         encoder.set_buffer(3, Some(gathered_keys), 0);
         encoder.set_buffer(4, Some(gathered_values), 0);
         set_value(
-            encoder,
+            &encoder,
             5,
             &[
                 kv_dim as u32,
@@ -802,13 +812,13 @@ impl<'a> SelectedKv<'a> {
                 visible as u32,
             ],
         );
-        set_value(encoder, 6, &(idx.compress as u32));
-        crate::metal_backend::profile_dispatch();
+        set_value(&encoder, 6, &(idx.compress as u32));
+        encoder.profile_dispatch();
         encoder.dispatch_threads(
             MTLSize::new(kv_dim as u64, count as u64, 1),
             MTLSize::new(256, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         gathered.set_gathered_len(count)?;
         gathered.encode_attention_decode_windowed(encoder, q, scores, ctx, 0)
     }

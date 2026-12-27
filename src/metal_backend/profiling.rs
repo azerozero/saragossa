@@ -10,8 +10,8 @@ use super::*;
 // Per-token split: `encode_us` (CPU, derived = total - wait - read) / `wait_us`
 // (CPU blocked on the GPU in `wait_until_completed`) / `read_us` (GPU->CPU
 // readback) plus the number of command buffers per token. Global atomics (decode
-// is single-threaded); zero overhead when the flag is absent (only a cached bool
-// check). Guides the 1b/1c prioritization of resident decode.
+// is single-threaded). Legacy paths check a cached flag. Unobserved Flash-Next
+// steps bypass these entry points entirely.
 // ---------------------------------------------------------------------------
 pub(super) static DECODE_PROFILE_CB: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -104,7 +104,9 @@ pub(super) fn decode_profile_enabled() -> bool {
     crate::runtime_flags::decode_profile_enabled()
 }
 
-fn decode_profile_sites_enabled() -> bool {
+pub(crate) fn decode_profile_sites_enabled() -> bool {
+    #[cfg(all(test, gpu_metal))]
+    crate::metal_backend::observer::note_read();
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_DECODE_PROFILE_SITES", false))
 }
@@ -126,6 +128,8 @@ pub fn decode_profile_snapshot() -> (u64, u64, u64, u64) {
 /// Cumulative dispatches on this thread, zero without decode profiling.
 /// Encoding and snapshots for a profiled step must stay on the same thread.
 pub(crate) fn decode_profile_thread_dispatches() -> u64 {
+    #[cfg(all(test, gpu_metal))]
+    crate::metal_backend::observer::note_read();
     DECODE_PROFILE_THREAD_DISPATCHES.with(std::cell::Cell::get)
 }
 
@@ -152,6 +156,8 @@ pub fn decode_profile_dispatch_shapes_snapshot() -> HashMap<DispatchProfileShape
         .unwrap_or_default()
 }
 
+// NOTE: Raw encoders retain this dynamic entry point for other models.
+// Flash-Next dispatches reach it only through the active observer.
 #[track_caller]
 pub(crate) fn profile_dispatch() {
     #[cfg(test)]
@@ -232,6 +238,11 @@ pub(crate) fn take_prefill_f32_to_bf16_shapes() -> Vec<(usize, u64)> {
 #[cfg(test)]
 thread_local! {
     pub(super) static OFFSET_TEST_DISPATCHES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn capturing_paths() -> bool {
+    OFFSET_TEST_DISPATCHES.with_borrow(Option::is_some)
 }
 
 pub(crate) fn trace_dispatch_path(kernel: &str, batch: usize, out_dim: usize, in_dim: usize) {

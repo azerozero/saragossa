@@ -271,7 +271,7 @@ impl MetalExecutor {
 
     fn encode_capture_linear_attn_state(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         state: &LinearAttentionMetalState,
         capture: &LinearAttentionMetalState,
     ) -> Result<()> {
@@ -287,7 +287,7 @@ impl MetalExecutor {
 
     fn encode_capture_linear_attn_ssm_state(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         state: &LinearAttentionMetalState,
         capture: &LinearAttentionMetalState,
     ) -> Result<()> {
@@ -301,7 +301,7 @@ impl MetalExecutor {
     /// capture of the GPU MTP block, conditionally restored on GPU.
     pub(crate) fn encode_capture_linear_attn_states(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         pairs: &[(&LinearAttentionMetalState, &LinearAttentionMetalState)],
     ) -> Result<()> {
         for (state, capture) in pairs {
@@ -312,7 +312,7 @@ impl MetalExecutor {
 
     fn encode_capture_linear_attn_conv_state(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         state: &LinearAttentionMetalState,
         capture: &LinearAttentionMetalState,
     ) -> Result<()> {
@@ -1617,7 +1617,7 @@ impl MetalExecutor {
     /// here: a stream row runs exactly the solo dispatches.
     pub(super) fn encode_linear_attn_row_core(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         sources: LinearAttnRowSources<'_>,
         weights: LinearAttnCoreWeights<'_>,
         state: &LinearAttentionMetalState,
@@ -1767,7 +1767,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_linear_attn_resident_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         input_norm: Option<(&BufferRef, f32)>,
         output_buffer: &BufferRef,
@@ -1863,7 +1863,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_linear_attn_resident_dense_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input_buffer: &BufferRef,
         input_norm: Option<(&BufferRef, f32)>,
         output_buffer: &BufferRef,
@@ -1964,7 +1964,7 @@ impl MetalExecutor {
                     false,
                 )?;
                 drop(barrier_guard);
-                memory_barrier_buffers(encoder);
+                memory_barrier_buffers(&encoder);
                 (qkv_dim, z_beta_gate_dim)
             } else {
                 let qkv_dim = self.encode_matmul_weight_buffers(
@@ -2126,7 +2126,7 @@ impl MetalExecutor {
         };
         drop(barrier_guard);
         if coalesce_pair_barriers {
-            memory_barrier_buffers(encoder);
+            memory_barrier_buffers(&encoder);
         }
 
         let (qkv, z) = match &qkv_z {
@@ -2692,7 +2692,7 @@ impl MetalExecutor {
     #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_linear_attn_resident_dense_buffers_rows<'encoder>(
         &self,
-        encoder: &'encoder ComputeCommandEncoderRef,
+        encoder: impl StageEncoder<'encoder>,
         input_buffer: &BufferRef,
         input_norm: Option<(&BufferRef, f32)>,
         output_buffer: &BufferRef,
@@ -2859,7 +2859,7 @@ impl MetalExecutor {
         let batched = spec.batched_rows();
         let capturing = captures.is_some() || capture_taps;
         let dn_u8 = dn_prefill::u8_gemm(spec, rows, batched, capturing);
-        let project = |encoder: &ComputeCommandEncoderRef,
+        let project = |encoder,
                        input: &mut LinearNaxInput<'_>,
                        weight: &MetalLinearWeightBuffers,
                        output: &BufferRef| {
@@ -3037,7 +3037,7 @@ impl MetalExecutor {
                     } if *offset == 0 => {
                         ops::shadow::save(
                             self,
-                            encoder,
+                            &encoder,
                             &[("DeltaNet joined", buffer, rows * stride)],
                         )?;
                     }
@@ -3050,7 +3050,7 @@ impl MetalExecutor {
                     } => {
                         ops::shadow::save(
                             self,
-                            encoder,
+                            &encoder,
                             &[
                                 ("DeltaNet first", first, rows * first_stride),
                                 ("DeltaNet second", second, rows * second_stride),
@@ -3390,7 +3390,7 @@ impl MetalExecutor {
             if scratch.pool.is_some() && fused_seq {
                 ops::shadow::save(
                     self,
-                    encoder,
+                    &encoder,
                     &[
                         ("DeltaNet scan", &y_rows, rows * value_dim),
                         ("DeltaNet state", &state.ssm, state.ssm_len),
@@ -3467,7 +3467,7 @@ impl MetalExecutor {
                     )?;
                 }
             }
-            memory_barrier_buffers(encoder);
+            memory_barrier_buffers(&encoder);
             match &beta_gate {
                 PairOutput::Concat { buffer, stride, .. } => {
                     let beta_offset =

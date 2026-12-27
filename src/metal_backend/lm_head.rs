@@ -346,9 +346,9 @@ impl MetalExecutor {
         )
     }
 
-    pub(crate) fn encode_lm_head_argmax_buffers(
+    pub(crate) fn encode_lm_head_argmax_buffers<'encoder>(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl StageEncoder<'encoder>,
         owned_buffers: &mut Vec<metal::Buffer>,
         input_buffer: &BufferRef,
         lm_head: &MetalLinearWeightBuffers,
@@ -371,7 +371,7 @@ impl MetalExecutor {
     #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_lm_head_argmax_buffers_staged<'encoder>(
         &self,
-        encoder: &'encoder ComputeCommandEncoderRef,
+        encoder: impl StageEncoder<'encoder>,
         owned_buffers: &mut Vec<metal::Buffer>,
         input_buffer: &BufferRef,
         lm_head: &MetalLinearWeightBuffers,
@@ -462,7 +462,7 @@ impl MetalExecutor {
             )));
         }
         #[cfg(test)]
-        super::ops::shadow::save(self, encoder, &[("head logits", &logits_buffer, out_dim)])?;
+        super::ops::shadow::save(self, &encoder, &[("head logits", &logits_buffer, out_dim)])?;
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "argmax")?;
         self.encode_argmax(
@@ -786,7 +786,7 @@ impl MetalExecutor {
     #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_lm_head_argmax_rows_buffers_staged<'encoder>(
         &self,
-        encoder: &'encoder ComputeCommandEncoderRef,
+        encoder: impl StageEncoder<'encoder>,
         input_buffer: &BufferRef,
         lm_head: &MetalLinearWeightBuffers,
         index_buffer: &BufferRef,
@@ -841,14 +841,14 @@ impl MetalExecutor {
         #[cfg(test)]
         super::ops::shadow::save(
             self,
-            encoder,
+            &encoder,
             &[("head logits", &logits_buffer, logits_len)],
         )?;
         #[cfg(all(test, feature = "devtools"))]
         if row_trace::active() {
             row_trace::save(
                 self,
-                encoder,
+                &encoder,
                 &[("verify_logits", &logits_buffer, logits_len)],
             )?;
         }
@@ -1063,7 +1063,7 @@ impl MetalExecutor {
     #[allow(clippy::needless_lifetimes)]
     fn encode_lm_head_argmax_fast_buffers_with_offsets<'encoder>(
         &self,
-        encoder: &'encoder ComputeCommandEncoderRef,
+        encoder: impl StageEncoder<'encoder>,
         _owned_buffers: &mut Vec<metal::Buffer>,
         input_buffer: &BufferRef,
         lm_head: &MetalLinearWeightBuffers,
@@ -1111,7 +1111,7 @@ impl MetalExecutor {
             checked_u32(*packed_cols, "argmax fast packed_cols")?,
             checked_u32(*groups, "argmax fast groups")?,
         ];
-        crate::chrome_trace::paths::Choice::Qmv.record();
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
         encoder.set_compute_pipeline_state(&self.affine_argmax_qmv_fast_u4_gs64_f32);
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(packed), *packed_offset);
@@ -1119,8 +1119,8 @@ impl MetalExecutor {
         encoder.set_buffer(3, Some(biases), *biases_offset);
         encoder.set_buffer(4, Some(&partial_values), 0);
         encoder.set_buffer(5, Some(&partial_indices), 0);
-        set_u32_bytes(encoder, 6, &dims, "argmax_fast_dims")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 6, &dims, "argmax_fast_dims")?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(1, "argmax fast batch")?,
@@ -1129,7 +1129,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "argmax")?;
         self.encode_argmax_finalize_with_offset(
@@ -1270,7 +1270,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_argmax(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         logits_buffer: &BufferRef,
         partial_values: &BufferRef,
@@ -1297,7 +1297,7 @@ impl MetalExecutor {
 
     fn encode_argmax_blocks(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         logits_buffer: &BufferRef,
         partial_values: &BufferRef,
         partial_indices: &BufferRef,
@@ -1315,7 +1315,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_argmax_blocks_with_offset(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         logits_buffer: &BufferRef,
         logits_offset: u64,
         partial_values: &BufferRef,
@@ -1330,19 +1330,19 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(logits_buffer), logits_offset);
         encoder.set_buffer(1, Some(partial_values), 0);
         encoder.set_buffer(2, Some(partial_indices), 0);
-        set_u32_bytes(encoder, 3, &[count], "argmax_count")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 3, &[count], "argmax_count")?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(NSUInteger::from(partial_count), 1, 1),
             MTLSize::new(LM_HEAD_TG_WIDTH, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
     pub(super) fn encode_argmax_finalize(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         partial_values: &BufferRef,
         partial_indices: &BufferRef,
         output_index: &BufferRef,
@@ -1360,7 +1360,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_argmax_finalize_with_offset(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         partial_values: &BufferRef,
         partial_indices: &BufferRef,
         output_index: &BufferRef,
@@ -1372,10 +1372,10 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(partial_values), 0);
         encoder.set_buffer(1, Some(partial_indices), 0);
         encoder.set_buffer(2, Some(output_index), output_offset);
-        set_u32_bytes(encoder, 3, &[partial_count], "argmax_partial_count")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 3, &[partial_count], "argmax_partial_count")?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(LM_HEAD_TG_WIDTH, 1, 1));
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 

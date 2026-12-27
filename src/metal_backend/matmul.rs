@@ -331,7 +331,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_dense_bf16_weight(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs: &BufferRef,
         rhs: &BufferRef,
         out: &BufferRef,
@@ -385,7 +385,7 @@ impl MetalExecutor {
     )]
     pub(super) fn dispatch_dense_bf16_gemm_x1(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         pso: &ComputePipelineState,
         lhs_bf16: &BufferRef,
         rhs: &BufferRef,
@@ -405,9 +405,9 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(rhs), 0);
         encoder.set_buffer(2, Some(out), 0);
         encoder.set_bytes(3, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
-        crate::chrome_trace::paths::Choice::Nax.record();
-        trace_dispatch_path("gemm_nax_bf16_nt_bn128", batch, out_dim, in_dim);
-        profile_dispatch();
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder.observe(|| trace_dispatch_path("gemm_nax_bf16_nt_bn128", batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(out_dim / 128, "bf16 gemm out tiles")?,
@@ -417,7 +417,7 @@ impl MetalExecutor {
             MTLSize::new(pso.thread_execution_width().max(1) * 8, 1, 1),
         );
         // Full barrier: the A scratch is rewritten by the next GEMM.
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -464,7 +464,7 @@ impl MetalExecutor {
     /// Tiled NA GEMM `C[M,N] = A[M,K]·B[N,K]^T`, A f32 split into hi + lo, B bf16.
     pub(super) fn encode_dense_bf16_gemm(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         pso: &ComputePipelineState,
         lhs: &BufferRef,
         rhs_bf16: &BufferRef,
@@ -484,9 +484,10 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(rhs_bf16), 0);
         encoder.set_buffer(2, Some(out), 0);
         encoder.set_bytes(3, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
-        crate::chrome_trace::paths::Choice::Nax.record();
-        trace_dispatch_path("gemm_nax_bf16_nt_tiled_x2", batch, out_dim, in_dim);
-        profile_dispatch();
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder
+            .observe(|| trace_dispatch_path("gemm_nax_bf16_nt_tiled_x2", batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch.div_ceil(64), "bf16 gemm batch tiles")?,
@@ -495,7 +496,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(128, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, out);
+        post_dispatch_barrier_buffer(&encoder, out);
         Ok(())
     }
 
@@ -506,7 +507,7 @@ impl MetalExecutor {
     /// Returns an error if a dimension overflows or if Metal fails.
     pub(crate) fn encode_dense_qmv_rhs_bf16(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs: &BufferRef,
         rhs_bf16: &BufferRef,
         out: &BufferRef,
@@ -521,7 +522,7 @@ impl MetalExecutor {
     #[expect(clippy::too_many_arguments, reason = "low-level qmv (dims + buffers)")]
     pub(crate) fn encode_dense_qmv_rhs_bf16_at(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs: &BufferRef,
         rhs_bf16: &BufferRef,
         out: &BufferRef,
@@ -594,9 +595,9 @@ impl MetalExecutor {
         } else {
             self.qmv_thread_group_size(pipeline)
         };
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path(name, batch, out_dim, in_dim);
-        profile_dispatch();
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(name, batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(out_dim.div_ceil(rows_per_group), "bf16 qmv out_dim")?,
@@ -605,7 +606,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(threads_per_group, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 

@@ -3,9 +3,10 @@
 //! dispatch may fall back to the original sequence kernel.
 
 use crate::metal_backend::byte_helpers::{byte_len, checked_len};
+use crate::metal_backend::observer::DispatchEncoder;
 use crate::metal_backend::{LinearAttentionStepSpec, MetalExecutor, StatefulScan};
 use crate::{InferError, Result};
-use metal::{BufferRef, ComputeCommandEncoderRef};
+use metal::BufferRef;
 
 pub(in crate::metal_backend) struct DeltaScan<'a> {
     scan: StatefulScan<'a>,
@@ -66,7 +67,7 @@ impl<'a> DeltaScan<'a> {
     pub(in crate::metal_backend) fn encode(
         self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
     ) -> Result<()> {
         let (state, output) = self.scan.buffers();
         let rows = self.scan.steps as usize;

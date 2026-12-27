@@ -1,12 +1,13 @@
 //! Row projections with an explicit f32 reduction order and decode-order bf16.
 
+use crate::metal_backend::observer::DispatchEncoder;
 mod prefill;
 
 use crate::metal_backend::eligibility::LinearLayout;
 use crate::metal_backend::{LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers};
 use crate::runtime_flags::TiledPrecision;
 use crate::{InferError, Result};
-use metal::{BufferRef, ComputeCommandEncoderRef};
+use metal::BufferRef;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProjectionRows {
@@ -41,7 +42,7 @@ impl ProjectionRows {
     pub(crate) fn encode(
         self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         x: &BufferRef,
         k: usize,
         weight: &MetalLinearWeightBuffers,

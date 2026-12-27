@@ -22,6 +22,7 @@ use super::utils::{
     byte_offset, flash_sdpa_enabled, sdpa_2pass_blocks, sdpa_2pass_enabled, sdpa_2pass_min_len,
 };
 use super::*;
+use crate::metal_backend::observer::DispatchEncoder;
 use crate::metal_backend::VerifyTree;
 use std::rc::Rc;
 
@@ -975,7 +976,7 @@ impl FullAttentionMetalState {
     )]
     pub(super) fn encode_append_kv_rows(
         &mut self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         kernels: &RowsKernels,
         k_buf: &BufferRef,
         k_offset: u64,
@@ -1045,11 +1046,11 @@ impl FullAttentionMetalState {
             encoder.set_compute_pipeline_state(pipeline);
             encoder.set_buffer(0, Some(input), offset);
             encoder.set_buffer(1, Some(output), output_offset);
-            set_bytes(encoder, 2, &p);
+            set_bytes(&encoder, 2, &p);
             let width = pipeline.thread_execution_width().max(1);
-            crate::metal_backend::profile_dispatch();
+            encoder.profile_dispatch();
             encoder.dispatch_threads(MTLSize::new(u64::from(n), 1, 1), MTLSize::new(width, 1, 1));
-            crate::metal_backend::post_dispatch_barrier(encoder);
+            crate::metal_backend::post_dispatch_barrier(&encoder);
         }
         self.advance_len(rows)
     }
@@ -1100,7 +1101,7 @@ impl FullAttentionMetalState {
     )]
     pub(super) fn encode_attention_decode_rows_chunked(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         kernels: &RowsKernels,
         q_rows: &BufferRef,
         out_rows: &BufferRef,
@@ -1264,17 +1265,17 @@ impl FullAttentionMetalState {
                 encoder.set_buffer(1, Some(self.keys().buffer()), 0);
                 encoder.set_buffer(2, Some(self.values().buffer()), 0);
                 encoder.set_buffer(3, Some(out_rows), row_offset);
-                set_bytes(encoder, 4, &dims);
-                set_bytes(encoder, 5, &[window_u32]);
+                set_bytes(&encoder, 4, &dims);
+                set_bytes(&encoder, 5, &[window_u32]);
                 if let Some(tree) = &tree {
-                    set_bytes(encoder, 6, &tree_attention_bytes(tree, len - rows, start)?);
+                    set_bytes(&encoder, 6, &tree_attention_bytes(tree, len - rows, start)?);
                 }
-                crate::metal_backend::profile_dispatch();
+                encoder.profile_dispatch();
                 encoder.dispatch_thread_groups(
                     MTLSize::new(u64::from(dims[0]), to_u64(chunk, "attention rows")?, 1),
                     MTLSize::new(1024, 1, 1),
                 );
-                crate::metal_backend::post_dispatch_barrier(encoder);
+                crate::metal_backend::post_dispatch_barrier(&encoder);
                 start += chunk;
                 continue;
             }
@@ -1304,17 +1305,17 @@ impl FullAttentionMetalState {
             encoder.set_buffer(3, Some(partials.tensor().buffer()), 0);
             encoder.set_buffer(4, Some(sums.tensor().buffer()), 0);
             encoder.set_buffer(5, Some(maxs.tensor().buffer()), 0);
-            set_bytes(encoder, 6, &dims);
+            set_bytes(&encoder, 6, &dims);
             if let Some(quant) = quant {
                 encoder.set_buffer(7, Some(quant.keys.scales().buffer()), 0);
                 encoder.set_buffer(8, Some(quant.values.scales().buffer()), 0);
             } else {
-                set_bytes(encoder, 7, &[window_u32]);
+                set_bytes(&encoder, 7, &[window_u32]);
             }
             if let Some(tree) = &tree {
-                set_bytes(encoder, 8, &tree_attention_bytes(tree, len - rows, start)?);
+                set_bytes(&encoder, 8, &tree_attention_bytes(tree, len - rows, start)?);
             }
-            crate::metal_backend::profile_dispatch();
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(u64::from(kv_heads_u32), u64::from(blocks_u32), 1),
                 MTLSize::new(
@@ -1323,20 +1324,20 @@ impl FullAttentionMetalState {
                     to_u64(chunk, "attention rows chunk")?,
                 ),
             );
-            crate::metal_backend::post_dispatch_barrier(encoder);
+            crate::metal_backend::post_dispatch_barrier(&encoder);
 
             encoder.set_compute_pipeline_state(pass2);
             encoder.set_buffer(0, Some(partials.tensor().buffer()), 0);
             encoder.set_buffer(1, Some(sums.tensor().buffer()), 0);
             encoder.set_buffer(2, Some(maxs.tensor().buffer()), 0);
             encoder.set_buffer(3, Some(out_rows), row_offset);
-            set_bytes(encoder, 4, &[blocks_u32]);
-            crate::metal_backend::profile_dispatch();
+            set_bytes(&encoder, 4, &[blocks_u32]);
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(to_u64(q_heads * chunk, "attention rows slots")?, 1, 1),
                 MTLSize::new(32, 32, 1),
             );
-            crate::metal_backend::post_dispatch_barrier(encoder);
+            crate::metal_backend::post_dispatch_barrier(&encoder);
             start += chunk;
         }
         Ok(())

@@ -1,6 +1,7 @@
 //! Three-dispatch affine SwiGLU MoE for a single token or a pair of
 //! verification rows. The model decides which calls are decode work.
 
+use crate::metal_backend::observer::{DispatchEncoder, StageEncoder};
 mod storage;
 
 use crate::metal_backend::byte_helpers::{byte_len, set_u32_bytes};
@@ -245,7 +246,7 @@ impl<'a> Decode<'a> {
     pub(crate) fn encode<'encoder>(
         self,
         ex: &MetalExecutor,
-        enc: &'encoder ComputeCommandEncoderRef,
+        enc: impl StageEncoder<'encoder>,
         owned: &mut Vec<Buffer>,
         resident: bool,
         mut pool: Option<&mut ScratchPool>,
@@ -292,7 +293,7 @@ impl<'a> Decode<'a> {
     fn try_encode<'encoder>(
         self,
         ex: &MetalExecutor,
-        enc: &'encoder ComputeCommandEncoderRef,
+        enc: impl StageEncoder<'encoder>,
         pool: Option<&mut ScratchPool>,
         mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<bool> {
@@ -354,14 +355,14 @@ impl<'a> Decode<'a> {
         self.select(enc, p, &shared, &scratch, rows)?;
         let enc = at_encoder_stage(enc, &mut stages, "down and ordered combine")?;
         self.down(enc, p, &shared, &scratch, rows)?;
-        crate::chrome_trace::paths::Choice::Fused.record();
-        crate::chrome_trace::paths::Choice::FusedTopk.record();
-        crate::chrome_trace::paths::Choice::Qmv.record();
+        enc.choice(crate::chrome_trace::paths::Choice::Fused);
+        enc.choice(crate::chrome_trace::paths::Choice::FusedTopk);
+        enc.choice(crate::chrome_trace::paths::Choice::Qmv);
         #[cfg(all(test, feature = "devtools"))]
         if rows == 2 {
             crate::metal_backend::row_trace::save(
                 ex,
-                enc,
+                &enc,
                 &[
                     ("logits", logits.as_ref(), rows * EXPERTS),
                     ("ids", scratch.ids.as_ref(), rows * K),
@@ -375,7 +376,7 @@ impl<'a> Decode<'a> {
 
     fn select(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DispatchEncoder,
         p: &Pipelines,
         shared: &Shared<'_>,
         scratch: &Scratch,
@@ -384,19 +385,21 @@ impl<'a> Decode<'a> {
         enc.set_compute_pipeline_state(&p.select);
         enc.set_buffer(0, Some(self.input), 0);
         enc.set_buffer(1, Some(&scratch.logits), 0);
-        bind_routed(enc, 2, &self.weights.stacked.gate);
-        bind_routed(enc, 5, &self.weights.stacked.up);
-        bind_shared(enc, 8, &shared.gate);
-        bind_shared(enc, 11, &shared.up);
+        bind_routed(&enc, 2, &self.weights.stacked.gate);
+        bind_routed(&enc, 5, &self.weights.stacked.up);
+        bind_shared(&enc, 8, &shared.gate);
+        bind_shared(&enc, 11, &shared.up);
         enc.set_buffer(14, Some(shared.scalar), 0);
         enc.set_buffer(15, Some(&scratch.ids), 0);
         enc.set_buffer(16, Some(&scratch.scores), 0);
         enc.set_buffer(17, Some(&scratch.hidden), 0);
         enc.set_buffer(18, Some(&scratch.shared_hidden), 0);
         enc.set_buffer(19, Some(&scratch.scalar), 0);
-        set_u32_bytes(enc, 20, &[I as u32, H as u32], "MoE selection")?;
-        profile_dispatch_shape(DispatchProfileShape::gather(SELECT, rows, K, H, I, 64, 4));
-        trace_dispatch_path(SELECT, rows, I, H);
+        set_u32_bytes(&enc, 20, &[I as u32, H as u32], "MoE selection")?;
+        enc.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::gather(SELECT, rows, K, H, I, 64, 4))
+        });
+        enc.observe(|| trace_dispatch_path(SELECT, rows, I, H));
         dispatch_row_groups(enc, (rows, I / 4 * 2 + 1), 256);
 
         Ok(())
@@ -404,7 +407,7 @@ impl<'a> Decode<'a> {
 
     fn down(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DispatchEncoder,
         p: &Pipelines,
         shared: &Shared<'_>,
         scratch: &Scratch,
@@ -413,22 +416,24 @@ impl<'a> Decode<'a> {
         enc.set_compute_pipeline_state(&p.down[rows - 1]);
         enc.set_buffer(0, Some(&scratch.hidden), 0);
         enc.set_buffer(1, Some(&scratch.shared_hidden), 0);
-        bind_routed(enc, 2, &self.weights.stacked.down);
-        bind_shared(enc, 5, &shared.down);
+        bind_routed(&enc, 2, &self.weights.stacked.down);
+        bind_shared(&enc, 5, &shared.down);
         enc.set_buffer(8, Some(&scratch.ids), 0);
         enc.set_buffer(9, Some(&scratch.scores), 0);
         enc.set_buffer(10, Some(&scratch.scalar), 0);
         enc.set_buffer(11, Some(self.residual.unwrap_or(self.input)), 0);
         enc.set_buffer(12, Some(self.output), 0);
         set_u32_bytes(
-            enc,
+            &enc,
             13,
             &[K as u32, u32::from(rows == 2), I as u32, H as u32],
             "MoE combine",
         )?;
         let kind = DOWN[rows - 1];
-        profile_dispatch_shape(DispatchProfileShape::gather(kind, rows, K, I, H, 64, 4));
-        trace_dispatch_path(kind, rows, H, I);
+        enc.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::gather(kind, rows, K, I, H, 64, 4))
+        });
+        enc.observe(|| trace_dispatch_path(kind, rows, H, I));
         dispatch_row_groups(enc, (rows, H / 4), 288);
 
         Ok(())

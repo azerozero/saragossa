@@ -24,16 +24,16 @@ pub(super) fn require_rows<T>(
 
 /// One barrier per dispatch, including the angle pass before a parallel rotation.
 pub(crate) fn dispatch_row_groups(
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     groups: (usize, usize),
     threads: usize,
 ) {
-    profile_dispatch();
+    encoder.profile_dispatch();
     encoder.dispatch_thread_groups(
         MTLSize::new(groups.0 as u64, groups.1 as u64, 1),
         MTLSize::new(threads as u64, 1, 1),
     );
-    post_dispatch_barrier(encoder);
+    post_dispatch_barrier(&encoder);
 }
 
 /// Check a bf16 KV ring `[ring, heads, D]` and return its checked row dimensions.
@@ -142,7 +142,7 @@ impl<'a> RowRmsNorm<'a> {
     /// the bits before the next projection.
     pub(crate) fn encode(
         self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         pipeline: &ComputePipelineState,
         [rows, stride, d]: [usize; 3],
         [input, gain, aux, output]: [&BufferRef; 4],
@@ -157,10 +157,10 @@ impl<'a> RowRmsNorm<'a> {
         for (index, buffer) in [input, gain, aux, output].into_iter().enumerate() {
             encoder.set_buffer(index as u64, Some(buffer), 0);
         }
-        set_u32_bytes(encoder, 4, plan.dimensions(), "row norm dims")?;
-        set_f32_bytes(encoder, 5, &[eps], "row norm epsilon")?;
+        set_u32_bytes(&encoder, 4, plan.dimensions(), "row norm dims")?;
+        set_f32_bytes(&encoder, 5, &[eps], "row norm epsilon")?;
         if let Some(row_scale) = plan.row_scale {
-            set_f32_bytes(encoder, 6, row_scale, "row norm scales")?;
+            set_f32_bytes(&encoder, 6, row_scale, "row norm scales")?;
         }
         dispatch_row_groups(encoder, (plan.groups, rows), d);
         Ok(())
@@ -1976,7 +1976,7 @@ impl MetalExecutor {
     /// caller can fall back.
     pub(crate) fn encode_steel_causal_attention_prefill(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         q_buffer: &BufferRef,
         k_buffer: &BufferRef,
         v_buffer: &BufferRef,
@@ -2079,9 +2079,9 @@ impl MetalExecutor {
             std::mem::size_of::<SteelAttnParams>() as NSUInteger,
             (&params as *const SteelAttnParams).cast::<c_void>(),
         );
-        profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(grid, MTLSize::new(32, threads_y, 1));
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(true)
     }
 

@@ -50,7 +50,7 @@ fn exercise_folded() -> DiagResult {
     let command = queue.new_command_buffer();
     let started = trace.start();
     let _scope = metal_backend::install_dispatch_barrier_scope();
-    let mut encoders = Encoders::for_step(command, trace, &mut timer);
+    let mut encoders: Encoders<'_> = Encoders::for_step(command, trace, &mut timer);
     encoders.layer(0);
     let mut owned = Vec::new();
     let paths = metal_backend::capture_dispatch_paths(|| {

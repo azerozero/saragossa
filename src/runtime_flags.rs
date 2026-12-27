@@ -4263,12 +4263,16 @@ pub(crate) fn prefill_profile_sections_enabled() -> bool {
 
 #[cfg(gpu_metal)]
 pub(crate) fn trace_dispatch_path_enabled() -> bool {
+    #[cfg(all(test, gpu_metal))]
+    crate::metal_backend::observer::note_read();
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_DISPATCH_PATH", false))
 }
 
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn decode_profile_enabled() -> bool {
+    #[cfg(all(test, gpu_metal))]
+    crate::metal_backend::observer::note_read();
     #[cfg(all(gpu_metal, feature = "devtools"))]
     if let Some(trace) = pairwise::traced() {
         return trace;

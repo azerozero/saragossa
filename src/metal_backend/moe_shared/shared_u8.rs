@@ -40,7 +40,7 @@ impl MetalExecutor {
     )]
     pub(in crate::metal_backend) fn encode_shared_u8(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         gate: &MetalLinearWeightBuffers,
         up: &MetalLinearWeightBuffers,
@@ -136,25 +136,27 @@ impl MetalExecutor {
         ];
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(input), 0);
-        bind(encoder, 1, &gate);
-        bind(encoder, 4, &up);
+        bind(&encoder, 1, &gate);
+        bind(&encoder, 4, &up);
         // Bind valid buffers even when the scalar tile is absent.
-        bind(encoder, 7, single.as_ref().unwrap_or(&gate));
+        bind(&encoder, 7, single.as_ref().unwrap_or(&gate));
         encoder.set_buffer(10, Some(hidden), 0);
         encoder.set_buffer(11, Some(scalar_out), 0);
-        set_u32_bytes(encoder, 12, &dims, "shared_u8_dims")?;
+        set_u32_bytes(&encoder, 12, &dims, "shared_u8_dims")?;
         encoder.set_buffer(13, Some(dense.unwrap_or(input)), 0);
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            NAMES[index],
-            rows,
-            in_dim,
-            n,
-            gate.gs,
-            8,
-        ));
-        crate::chrome_trace::paths::Choice::Qmv.record();
-        trace_dispatch_path(NAMES[index], rows, n, in_dim);
-        profile_dispatch();
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                NAMES[index],
+                rows,
+                in_dim,
+                n,
+                gate.gs,
+                8,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(NAMES[index], rows, n, in_dim));
+        encoder.profile_dispatch();
         // Two SIMD groups per tile, one each for gate and up. The wide
         // grid reserves tile zero for the scalar and one tile per output.
         let tiles = if dense.is_some() {
@@ -166,7 +168,7 @@ impl MetalExecutor {
             MTLSize::new(rows as u64, tiles as u64, 1),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(true)
     }
 }

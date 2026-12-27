@@ -151,7 +151,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_conv_with_offset(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         qkv_buffer: &BufferRef,
         qkv_offset: u64,
         conv_weight_buffer: &BufferRef,
@@ -179,7 +179,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_conv_with_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         qkv_buffer: &BufferRef,
         qkv_offset: u64,
         conv_weight_buffer: &BufferRef,
@@ -204,7 +204,7 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(conv_weight_buffer), 0);
         encoder.set_buffer(2, Some(conv_state_buffer), 0);
         encoder.set_buffer(3, Some(conv_out_buffer), conv_out_offset);
-        set_u32_bytes(encoder, 4, &dims, "linear_attn_conv_dims")?;
+        set_u32_bytes(&encoder, 4, &dims, "linear_attn_conv_dims")?;
         self.dispatch_1d(encoder, pipeline, conv_dim)
     }
 
@@ -245,7 +245,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_norm_gates_with_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         conv_out_buffer: &BufferRef,
         beta_input_buffer: &BufferRef,
         beta_input_offset: u64,
@@ -287,7 +287,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_norm_gates_with_all_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         conv_out_buffer: &BufferRef,
         conv_out_offset: u64,
         beta_input_buffer: &BufferRef,
@@ -339,14 +339,14 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(k_norm_buffer), k_norm_offset);
         encoder.set_buffer(7, Some(beta_buffer), beta_offset);
         encoder.set_buffer(8, Some(decay_buffer), decay_offset);
-        set_u32_bytes(encoder, 9, &dims, "linear_attn_norm_dims")?;
-        set_f32_bytes(encoder, 10, &scales, "linear_attn_norm_scales")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 9, &dims, "linear_attn_norm_dims")?;
+        set_f32_bytes(&encoder, 10, &scales, "linear_attn_norm_scales")?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(checked_nsuint(groups, "linear-attn norm groups")?, 1, 1),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -439,7 +439,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_gated_delta_seq_captures_dk128(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         conv_out_buffer: &BufferRef,
         q_norm_buffer: &BufferRef,
         k_norm_buffer: &BufferRef,
@@ -482,7 +482,7 @@ impl MetalExecutor {
             checked_u32(spec.key_head_dim, "linear-attn seq key dim")?,
             checked_u32(repeat, "linear-attn seq repeat")?,
         ];
-        crate::chrome_trace::paths::Choice::Sequential.record();
+        encoder.choice(crate::chrome_trace::paths::Choice::Sequential);
         encoder.set_compute_pipeline_state(&self.linear_attn_gated_delta_seq_capture_dk128_tg4_f32);
         encoder.set_buffer(0, Some(conv_out_buffer), 0);
         encoder.set_buffer(1, Some(q_norm_buffer), 0);
@@ -491,15 +491,15 @@ impl MetalExecutor {
         encoder.set_buffer(4, Some(decay_buffer), 0);
         encoder.set_buffer(5, Some(ssm_state_buffer), 0);
         encoder.set_buffer(6, Some(y_buffer), 0);
-        set_u32_bytes(encoder, 7, &dims, "linear_attn_seq_delta_dims")?;
+        set_u32_bytes(&encoder, 7, &dims, "linear_attn_seq_delta_dims")?;
         set_u32_bytes(
-            encoder,
+            &encoder,
             8,
             &[checked_u32(steps, "linear-attn seq steps")?],
             "linear_attn_seq_delta_steps",
         )?;
         set_u32_bytes(
-            encoder,
+            &encoder,
             9,
             &[checked_u32(
                 if journal { 0 } else { captures.len() },
@@ -508,7 +508,7 @@ impl MetalExecutor {
             "linear_attn_seq_delta_captures",
         )?;
         set_u32_bytes(
-            encoder,
+            &encoder,
             18,
             &[u32::from(journal)],
             "linear_attn_seq_delta_journal",
@@ -519,7 +519,7 @@ impl MetalExecutor {
             let buffer = captures.get(slot).or(captures.first()).copied();
             encoder.set_buffer(10 + slot as u64, buffer.or(Some(ssm_state_buffer)), 0);
         }
-        profile_dispatch();
+        encoder.profile_dispatch();
         let value_head_dim = checked_nsuint(spec.value_head_dim, "linear-attn seq value dim")?;
         let tg_rows = self
             .kernel_profile
@@ -533,7 +533,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, tg_rows, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -547,7 +547,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_gated_delta_tree_journal_dk128(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         conv_out_buffer: &BufferRef,
         q_norm_buffer: &BufferRef,
         k_norm_buffer: &BufferRef,
@@ -589,16 +589,16 @@ impl MetalExecutor {
         encoder.set_buffer(4, Some(decay_buffer), 0);
         encoder.set_buffer(5, Some(ssm_state_buffer), 0);
         encoder.set_buffer(6, Some(y_buffer), 0);
-        set_u32_bytes(encoder, 7, &dims, "linear_attn_tree_scan_dims")?;
+        set_u32_bytes(&encoder, 7, &dims, "linear_attn_tree_scan_dims")?;
         set_u32_bytes(
-            encoder,
+            &encoder,
             8,
             &[checked_u32(steps, "linear-attn tree scan steps")?],
             "linear_attn_tree_scan_steps",
         )?;
         encoder.set_buffer(9, Some(journal_buffer), 0);
-        set_u32_bytes(encoder, 10, parents, "linear_attn_tree_scan_parents")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 10, parents, "linear_attn_tree_scan_parents")?;
+        encoder.profile_dispatch();
         let value_head_dim =
             checked_nsuint(spec.value_head_dim, "linear-attn tree scan value dim")?;
         let tg_rows = self
@@ -613,7 +613,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, tg_rows, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -786,7 +786,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_conv_norm_gates_k4_dk128_with_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         qkv_buffer: &BufferRef,
         qkv_offset: u64,
         beta_input_buffer: &BufferRef,
@@ -836,7 +836,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_conv_norm_gates_k4_dk128_with_all_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         qkv_buffer: &BufferRef,
         qkv_offset: u64,
         beta_input_buffer: &BufferRef,
@@ -887,11 +887,13 @@ impl MetalExecutor {
         encoder.set_buffer(9, Some(k_norm_buffer), k_norm_offset);
         encoder.set_buffer(10, Some(beta_buffer), beta_offset);
         encoder.set_buffer(11, Some(decay_buffer), decay_offset);
-        set_u32_bytes(encoder, 12, &dims, "linear_attn_fused_conv_norm_dims")?;
-        set_f32_bytes(encoder, 13, &scales, "linear_attn_fused_conv_norm_scales")?;
+        set_u32_bytes(&encoder, 12, &dims, "linear_attn_fused_conv_norm_dims")?;
+        set_f32_bytes(&encoder, 13, &scales, "linear_attn_fused_conv_norm_scales")?;
         #[cfg(feature = "devtools")]
-        crate::runtime_flags::pairwise::mark(crate::runtime_flags::pairwise::Hit::P3);
-        profile_dispatch();
+        encoder.observe(|| {
+            crate::runtime_flags::pairwise::mark(crate::runtime_flags::pairwise::Hit::P3)
+        });
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(groups, "linear-attn fused conv norm groups")?,
@@ -900,7 +902,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -915,7 +917,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_conv_norm_gates_k4_dk128_batch(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         qkv_buffer: &BufferRef,
         beta_input_buffer: &BufferRef,
         gate_input_buffer: &BufferRef,
@@ -977,7 +979,7 @@ impl MetalExecutor {
             &self.linear_attn_conv_norm_gates_k4_dk128_batch_f32
         });
         if let Some(tree) = tree {
-            set_u32_bytes(encoder, 16, tree, "linear_attn_batch_conv_norm_tree")?;
+            set_u32_bytes(&encoder, 16, tree, "linear_attn_batch_conv_norm_tree")?;
         }
         encoder.set_buffer(0, Some(qkv_buffer), 0);
         encoder.set_buffer(1, Some(beta_input_buffer), layout.beta_offset);
@@ -991,10 +993,10 @@ impl MetalExecutor {
         encoder.set_buffer(9, Some(k_norm_buffer), 0);
         encoder.set_buffer(10, Some(beta_buffer), 0);
         encoder.set_buffer(11, Some(decay_buffer), 0);
-        set_u32_bytes(encoder, 12, &dims, "linear_attn_batch_conv_norm_dims")?;
-        set_f32_bytes(encoder, 13, &scales, "linear_attn_batch_conv_norm_scales")?;
+        set_u32_bytes(&encoder, 12, &dims, "linear_attn_batch_conv_norm_dims")?;
+        set_f32_bytes(&encoder, 13, &scales, "linear_attn_batch_conv_norm_scales")?;
         set_u32_bytes(
-            encoder,
+            &encoder,
             14,
             &[batch_u32],
             "linear_attn_batch_conv_norm_batch",
@@ -1003,8 +1005,13 @@ impl MetalExecutor {
             checked_u32(layout.qkv_stride, "linear-attn batch qkv stride")?,
             checked_u32(layout.gate_stride, "linear-attn batch gate stride")?,
         ];
-        set_u32_bytes(encoder, 15, &strides, "linear_attn_batch_conv_norm_strides")?;
-        profile_dispatch();
+        set_u32_bytes(
+            &encoder,
+            15,
+            &strides,
+            "linear_attn_batch_conv_norm_strides",
+        )?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(groups, "linear-attn batch conv norm groups")?,
@@ -1016,7 +1023,7 @@ impl MetalExecutor {
         // The conv read the initial state; the slide sets it to the last 3 tokens.
         // MTP verification defers it: its captures still read the initial state.
         if finalize_state {
-            memory_barrier_buffers(encoder);
+            memory_barrier_buffers(&encoder);
             self.encode_linear_attn_conv_state_shift(
                 encoder,
                 qkv_buffer,
@@ -1027,7 +1034,7 @@ impl MetalExecutor {
                 batch,
             )?;
         }
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1039,7 +1046,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_conv_state_shift(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         qkv_buffer: &BufferRef,
         qkv_stride: usize,
         state_in: &BufferRef,
@@ -1058,8 +1065,8 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(qkv_buffer), 0);
         encoder.set_buffer(1, Some(state_in), 0);
         encoder.set_buffer(2, Some(state_out), 0);
-        set_u32_bytes(encoder, 3, &dims, "linear_attn_shift_dims")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 3, &dims, "linear_attn_shift_dims")?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(conv_dim.div_ceil(64), "linear-attn shift groups")?,
@@ -1068,7 +1075,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1081,7 +1088,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_conv_state_tree(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         qkv_buffer: &BufferRef,
         qkv_stride: usize,
         state_in: &BufferRef,
@@ -1109,9 +1116,9 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(qkv_buffer), 0);
         encoder.set_buffer(1, Some(state_in), 0);
         encoder.set_buffer(2, Some(state_out), 0);
-        set_u32_bytes(encoder, 3, &dims, "linear_attn_conv_tree_dims")?;
-        set_u32_bytes(encoder, 4, tree, "linear_attn_conv_tree")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 3, &dims, "linear_attn_conv_tree_dims")?;
+        set_u32_bytes(&encoder, 4, tree, "linear_attn_conv_tree")?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(conv_dim.div_ceil(64), "linear-attn tree conv groups")?,
@@ -1120,7 +1127,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1130,7 +1137,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_norm_gates_inv_dk128_with_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         conv_out_buffer: &BufferRef,
         beta_input_buffer: &BufferRef,
         beta_input_offset: u64,
@@ -1169,20 +1176,20 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(k_inv_buffer), 0);
         encoder.set_buffer(7, Some(beta_buffer), 0);
         encoder.set_buffer(8, Some(decay_buffer), 0);
-        set_u32_bytes(encoder, 9, &dims, "linear_attn_inv_norm_dims")?;
-        set_f32_bytes(encoder, 10, &scales, "linear_attn_inv_norm_scales")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 9, &dims, "linear_attn_inv_norm_dims")?;
+        set_f32_bytes(&encoder, 10, &scales, "linear_attn_inv_norm_scales")?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(checked_nsuint(groups, "linear-attn inv norm groups")?, 1, 1),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
     pub(super) fn encode_linear_attn_gated_delta(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         conv_out_buffer: &BufferRef,
         q_norm_buffer: &BufferRef,
         k_norm_buffer: &BufferRef,
@@ -1216,7 +1223,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_gated_delta_row(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         conv_out_buffer: &BufferRef,
         q_norm_buffer: &BufferRef,
         k_norm_buffer: &BufferRef,
@@ -1257,13 +1264,13 @@ impl MetalExecutor {
             ));
         }
         let pipeline = if ssm_bf16 {
-            crate::chrome_trace::paths::Choice::Dk128Bf16.record();
+            encoder.choice(crate::chrome_trace::paths::Choice::Dk128Bf16);
             &self.linear_attn_gated_delta_dk128_bf16_tg4_f32
         } else if use_dk128 {
-            crate::chrome_trace::paths::Choice::Dk128.record();
+            encoder.choice(crate::chrome_trace::paths::Choice::Dk128);
             &self.linear_attn_gated_delta_dk128_tg4_f32
         } else {
-            crate::chrome_trace::paths::Choice::Generic.record();
+            encoder.choice(crate::chrome_trace::paths::Choice::Generic);
             &self.linear_attn_gated_delta_f32
         };
         encoder.set_compute_pipeline_state(pipeline);
@@ -1274,8 +1281,8 @@ impl MetalExecutor {
         encoder.set_buffer(4, Some(decay_buffer), head_offset);
         encoder.set_buffer(5, Some(ssm_state_buffer), 0);
         encoder.set_buffer(6, Some(y_buffer), y_offset);
-        set_u32_bytes(encoder, 7, &dims, "linear_attn_delta_dims")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 7, &dims, "linear_attn_delta_dims")?;
+        encoder.profile_dispatch();
         if use_dk128 {
             let value_head_dim = checked_nsuint(spec.value_head_dim, "linear-attn value dim")?;
             let tg_rows = self
@@ -1300,7 +1307,7 @@ impl MetalExecutor {
                 MTLSize::new(LINEAR_ATTN_TG_WIDTH, 1, 1),
             );
         }
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1310,7 +1317,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_gated_delta_inv_dk128(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         conv_out_buffer: &BufferRef,
         q_inv_buffer: &BufferRef,
         k_inv_buffer: &BufferRef,
@@ -1336,7 +1343,7 @@ impl MetalExecutor {
             .kernel_profile
             .linear_delta_tg_rows(false)
             .min(value_head_dim);
-        crate::chrome_trace::paths::Choice::Inverse.record();
+        encoder.choice(crate::chrome_trace::paths::Choice::Inverse);
         encoder.set_compute_pipeline_state(&self.linear_attn_gated_delta_inv_dk128_tg4_f32);
         encoder.set_buffer(0, Some(conv_out_buffer), 0);
         encoder.set_buffer(1, Some(q_inv_buffer), 0);
@@ -1345,8 +1352,8 @@ impl MetalExecutor {
         encoder.set_buffer(4, Some(decay_buffer), 0);
         encoder.set_buffer(5, Some(ssm_state_buffer), 0);
         encoder.set_buffer(6, Some(y_buffer), 0);
-        set_u32_bytes(encoder, 7, &dims, "linear_attn_inv_delta_dims")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 7, &dims, "linear_attn_inv_delta_dims")?;
+        encoder.profile_dispatch();
         encoder.dispatch_threads(
             MTLSize::new(
                 LINEAR_ATTN_TG_WIDTH,
@@ -1355,7 +1362,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, tg_rows, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1385,7 +1392,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_rms_gate_with_offset(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         y_buffer: &BufferRef,
         z_buffer: &BufferRef,
         z_offset: u64,
@@ -1412,7 +1419,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_linear_attn_rms_gate_with_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         y_buffer: &BufferRef,
         y_offset: u64,
         z_buffer: &BufferRef,
@@ -1445,9 +1452,9 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(z_buffer), z_offset);
         encoder.set_buffer(2, Some(norm_weight_buffer), 0);
         encoder.set_buffer(3, Some(gated_buffer), gated_offset);
-        set_u32_bytes(encoder, 4, &dims, "linear_attn_rms_dims")?;
-        set_f32_bytes(encoder, 5, &[spec.rms_eps], "linear_attn_rms_eps")?;
-        profile_dispatch();
+        set_u32_bytes(&encoder, 4, &dims, "linear_attn_rms_dims")?;
+        set_f32_bytes(&encoder, 5, &[spec.rms_eps], "linear_attn_rms_eps")?;
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(spec.num_value_heads, "linear-attn rms heads")?,
@@ -1456,7 +1463,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1464,7 +1471,7 @@ impl MetalExecutor {
     /// a per-token loop). Contiguous `[batch, value_dim]` buffers. value_head_dim=128.
     pub(super) fn encode_linear_attn_rms_gate_batch(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         y_buffer: &BufferRef,
         z_buffer: &BufferRef,
         z_offset: u64,
@@ -1488,15 +1495,15 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(z_buffer), z_offset);
         encoder.set_buffer(2, Some(norm_weight_buffer), 0);
         encoder.set_buffer(3, Some(gated_buffer), 0);
-        set_u32_bytes(encoder, 4, &dims, "linear_attn_rms_batch_dims")?;
-        set_f32_bytes(encoder, 5, &[spec.rms_eps], "linear_attn_rms_eps")?;
+        set_u32_bytes(&encoder, 4, &dims, "linear_attn_rms_batch_dims")?;
+        set_f32_bytes(&encoder, 5, &[spec.rms_eps], "linear_attn_rms_eps")?;
         set_u32_bytes(
-            encoder,
+            &encoder,
             6,
             &[checked_u32(z_stride, "linear-attn rms z stride")?],
             "linear_attn_rms_z_stride",
         )?;
-        profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(spec.num_value_heads, "linear-attn rms batch heads")?,
@@ -1505,7 +1512,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(LINEAR_ATTN_TG_WIDTH, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 }

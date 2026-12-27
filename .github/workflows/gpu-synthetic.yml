@@ -106,6 +106,7 @@ jobs:
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_hybrid_synthetic
             decode_resident::flash_next::tests::ops::flash_next_ops_shadow_synthetic
             decode_resident::flash_next::tests::qwen4_chrome_trace_synthetic
+            decode_resident::flash_next::tests::qwen4_observer_identity_synthetic
             decode_resident::flash_next::tests::layer_limit::qwen4_layer_limit_matches_cpu_and_exact_replay
             decode_resident::flash_next::qsa_rows::tests::qsa_indexed_verify_rows_bitwise
             decode_resident::flash_next::qsa_rows::tests::qwen4_qsa_bf16_kv_append_bitwise

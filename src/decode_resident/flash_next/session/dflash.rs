@@ -7,6 +7,9 @@ use super::super::cycle_profile::CycleProfile;
 use super::{zeros, FlashNextSession};
 use crate::decode_resident::dflash::DFlashResident;
 use crate::dflash::{DFlashDraft, DFlashDraftInfo};
+// NOTE: The independent DFlash drafter retains legacy dispatch and submit
+// instrumentation. Its Flash-Next target uses the session observer.
+use crate::metal_backend::observer::Active;
 use crate::metal_backend::{read_f32_buffer, read_u32_buffer, write_u32_buffer};
 use crate::{ForwardRuntime, InferError, LinearWeight, Result};
 
@@ -283,7 +286,7 @@ impl ResidentDraft {
         );
         encoder.end_encoding();
         let result = result.and_then(|()| {
-            profile.submit(
+            profile.submit::<Active>(
                 "context_append",
                 command,
                 session.trace.decode("DFlash append"),
@@ -473,7 +476,7 @@ impl ResidentDraft {
         })();
         encoder.end_encoding();
         if let Err(error) = result.and_then(|()| {
-            profile.submit("propose", command, session.trace.decode("DFlash propose"))
+            profile.submit::<Active>("propose", command, session.trace.decode("DFlash propose"))
         }) {
             self.valid = false;
             session.poisoned = true;

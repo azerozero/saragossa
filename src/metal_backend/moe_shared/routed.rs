@@ -524,7 +524,7 @@ impl MetalExecutor {
     /// Returns an error if a size overflows or if a dispatch fails.
     pub(super) fn encode_moe_shared_routed_phase(
         &self,
-        context: &mut MoeRoutedSharedPhase<'_>,
+        context: &mut MoeRoutedSharedPhase<'_, impl DispatchEncoder>,
     ) -> Result<()> {
         let fused = self.encode_moe_shared_routed_gate_up_phase(context)?;
         if !fused {
@@ -547,7 +547,7 @@ impl MetalExecutor {
     /// Returns an error if a gather or a fused dispatch fails.
     pub(super) fn encode_moe_shared_routed_gate_up_phase(
         &self,
-        context: &mut MoeRoutedSharedPhase<'_>,
+        context: &mut MoeRoutedSharedPhase<'_, impl DispatchEncoder>,
     ) -> Result<bool> {
         let fused = self.encode_gather_gate_up_swiglu(
             context.encoder,
@@ -592,7 +592,7 @@ impl MetalExecutor {
     /// Returns an error if the down gather fails.
     pub(super) fn encode_moe_shared_routed_down_phase(
         &self,
-        context: &mut MoeRoutedSharedPhase<'_>,
+        context: &mut MoeRoutedSharedPhase<'_, impl DispatchEncoder>,
     ) -> Result<()> {
         self.encode_gather_matmul(
             context.encoder,

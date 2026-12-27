@@ -348,6 +348,20 @@ impl<F: FnOnce()> Drop for DrainOnDrop<F> {
     }
 }
 
+/// Flash-Next already ruled out command and component profiling at open.
+/// Keep the submission guard, unwind drain and duty accounting identical.
+pub(crate) fn submit_unobserved(
+    command: &metal::CommandBufferRef,
+    work: impl FnOnce(),
+) -> Result<()> {
+    crate::thermal_guard::commit(command)?;
+    let drain = DrainOnDrop(Some(|| command.wait_until_completed()));
+    work();
+    drop(drain);
+    duty_pause(command);
+    ensure_completed(command.status())
+}
+
 pub(crate) fn commit_and_wait_with(
     command_buffer: &metal::CommandBufferRef,
     work: &mut dyn FnMut() -> bool,

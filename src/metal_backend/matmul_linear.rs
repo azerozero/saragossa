@@ -109,7 +109,7 @@ impl<'a> LinearNaxInput<'a> {
     pub(super) fn bf16_input(
         &mut self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
     ) -> Result<&Buffer> {
         let lhs = match &mut self.bf16 {
             Some(lhs) => lhs,
@@ -168,7 +168,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_prefill_projection_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         rows: usize,
         in_dim: usize,
@@ -197,7 +197,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_linear_by_quant_shape_or_fallback(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         rows: usize,
         in_dim: usize,
@@ -445,7 +445,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_linear_by_quant_shape(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         rows: usize,
         in_dim: usize,
@@ -466,7 +466,7 @@ impl MetalExecutor {
     /// delegates to the existing resident selector with its current policy.
     pub(crate) fn encode_linear_prepared_or_fallback(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
@@ -505,7 +505,7 @@ impl MetalExecutor {
     /// Callers select precision explicitly, independent of Olala flags.
     pub(crate) fn encode_linear_by_quant_shape_with_precision(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
@@ -539,14 +539,16 @@ impl MetalExecutor {
             let Some(pipeline) = self.linear_precise_pipeline(out_dim) else {
                 return Ok(false);
             };
-            profile_dispatch_shape(DispatchProfileShape::matmul(
-                "linear_nax_bf16_nt_precise",
-                rows,
-                in_dim,
-                out_dim,
-                0,
-                16,
-            ));
+            encoder.observe(|| {
+                profile_dispatch_shape(DispatchProfileShape::matmul(
+                    "linear_nax_bf16_nt_precise",
+                    rows,
+                    in_dim,
+                    out_dim,
+                    0,
+                    16,
+                ))
+            });
             self.encode_dense_bf16_gemm(
                 encoder,
                 pipeline,
@@ -639,23 +641,25 @@ impl MetalExecutor {
                 encoder.set_buffer(0, Some(lhs), 0);
                 encoder.set_buffer(1, Some(rhs), 0);
                 encoder.set_buffer(2, Some(output), 0);
-                set_u32_bytes(encoder, 3, &mnk, "linear NAX dimensions")?;
-                profile_dispatch_shape(DispatchProfileShape::matmul(
-                    "linear_nax_bf16_nt",
-                    rows,
-                    in_dim,
-                    out_dim,
-                    0,
-                    16,
-                ));
-                crate::chrome_trace::paths::Choice::Nax.record();
-                trace_dispatch_path("gemm_nax_bf16_nt", rows, out_dim, in_dim);
-                profile_dispatch();
+                set_u32_bytes(&encoder, 3, &mnk, "linear NAX dimensions")?;
+                encoder.observe(|| {
+                    profile_dispatch_shape(DispatchProfileShape::matmul(
+                        "linear_nax_bf16_nt",
+                        rows,
+                        in_dim,
+                        out_dim,
+                        0,
+                        16,
+                    ))
+                });
+                encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+                encoder.observe(|| trace_dispatch_path("gemm_nax_bf16_nt", rows, out_dim, in_dim));
+                encoder.profile_dispatch();
                 encoder.dispatch_thread_groups(
                     MTLSize::new(rows.div_ceil(64) as u64, out_dim.div_ceil(32) as u64, 1),
                     MTLSize::new(128, 1, 1),
                 );
-                post_dispatch_barrier_buffer(encoder, output);
+                post_dispatch_barrier_buffer(&encoder, output);
             }
             _ => {
                 return Err(InferError::Config(

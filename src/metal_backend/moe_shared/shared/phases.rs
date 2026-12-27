@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl MoeSharedBufferEncodeContext<'_, '_> {
+impl<E> MoeSharedBufferEncodeContext<'_, E> {
     /// Restrict the decode-only dispatches to the Qwen4-35B shared MoE shape.
     pub(super) fn is_qwen4_decode_shape(&self) -> bool {
         self.in_dim == 2048
@@ -131,7 +131,7 @@ impl MetalExecutor {
     /// Returns an error if the router or the top-k fails.
     pub(super) fn encode_moe_shared_route_phase(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, '_>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl DispatchEncoder>,
     ) -> Result<()> {
         let qwen4_resident_decode =
             context.qwen4_resident_decode && context.is_qwen4_decode_shape();
@@ -180,7 +180,7 @@ impl MetalExecutor {
     /// Returns an error if a phase or a fusion fails.
     pub(super) fn encode_moe_shared_overlap_phases<'encoder>(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, 'encoder>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl StageEncoder<'encoder>>,
         stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         // The routed‖shared overlap suspends the per-dispatch barriers to let
@@ -201,7 +201,7 @@ impl MetalExecutor {
             self.encode_moe_shared_routed_gate_up_phase(&mut context.routed_phase())?;
         context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
         let shared_fused = self.encode_moe_shared_gate_up_phase(context)?;
-        memory_barrier_buffers(context.encoder);
+        memory_barrier_buffers(&context.encoder);
         if !routed_fused {
             context.encoder = at_encoder_stage(context.encoder, stages, "activation")?;
             self.encode_swiglu(
@@ -224,12 +224,12 @@ impl MetalExecutor {
                 context.shape.shared_inter_dim,
             )?;
         }
-        memory_barrier_buffers(context.encoder);
+        memory_barrier_buffers(&context.encoder);
         if self.encode_moe_shared_overlap_down_phase(context, stages)? {
             drop(barrier_guard);
             return Ok(());
         }
-        memory_barrier_buffers(context.encoder);
+        memory_barrier_buffers(&context.encoder);
         drop(barrier_guard);
         context.encoder = at_encoder_stage(context.encoder, stages, "combine")?;
         self.encode_moe_shared_combine_phase(context)
@@ -242,7 +242,7 @@ impl MetalExecutor {
     /// Returns an error if a projection or an activation fails.
     pub(super) fn encode_moe_shared_sequential_phases<'encoder>(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, 'encoder>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl StageEncoder<'encoder>>,
         stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         context.encoder =
@@ -288,7 +288,7 @@ impl MetalExecutor {
     /// Returns an error if a projection or a fusion fails.
     pub(super) fn encode_moe_shared_gate_up_phase(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, '_>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl DispatchEncoder>,
     ) -> Result<bool> {
         if self.encode_shared_u8(
             context.encoder,
@@ -404,7 +404,7 @@ impl MetalExecutor {
     /// Returns an error if a projection or the final fusion fails.
     pub(super) fn encode_moe_shared_overlap_down_phase<'encoder>(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, 'encoder>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl StageEncoder<'encoder>>,
         stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<bool> {
         // Fused tail: weighted gather-down + residual + shared in ONE dispatch.
@@ -416,7 +416,7 @@ impl MetalExecutor {
             context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
             self.encode_moe_shared_down_phase(context)?;
             shared_down_done = true;
-            memory_barrier_buffers(context.encoder);
+            memory_barrier_buffers(&context.encoder);
             if let Some(residual_buffer) = context.residual {
                 context.encoder =
                     at_encoder_stage(context.encoder, stages, "routed down/combine (fused)")?;
@@ -452,7 +452,7 @@ impl MetalExecutor {
     /// Returns an error if the projection fails or if its dimension disagrees.
     pub(super) fn encode_moe_shared_down_phase(
         &self,
-        context: &MoeSharedBufferEncodeContext<'_, '_>,
+        context: &MoeSharedBufferEncodeContext<'_, impl DispatchEncoder>,
     ) -> Result<()> {
         let projected_shared_down_dim = self.encode_matmul_weight_buffers(
             context.encoder,
@@ -479,7 +479,7 @@ impl MetalExecutor {
     /// Returns an error if the reduction or the shared add fails.
     pub(super) fn encode_moe_shared_combine_phase(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, '_>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl DispatchEncoder>,
     ) -> Result<()> {
         match context.residual {
             Some(residual_buffer) => self.encode_weighted_sum_add_shared_topk(
@@ -539,7 +539,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_moe_shared_rows_expert_phase(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         owned_buffers: &mut Vec<Buffer>,
         input_buffer: &BufferRef,
         rows: usize,
@@ -589,7 +589,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_moe_shared_rows_gate_up(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         owned_buffers: &mut Vec<Buffer>,
         input_buffer: &BufferRef,
         rows: usize,
@@ -697,7 +697,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_moe_shared_rows_combine_phase(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         owned_buffers: &mut Vec<Buffer>,
         residual: Option<&BufferRef>,
         output_buffer: &BufferRef,

@@ -349,7 +349,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_moe_g_fill(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         buf: &BufferRef,
         n: usize,
         value: u32,
@@ -361,18 +361,18 @@ impl MetalExecutor {
         encoder.set_compute_pipeline_state(pso);
         encoder.set_buffer(0, Some(buf), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             1,
             &[checked_u32(n, "fill n")?, value],
             "moe_g_fill_nv",
         )?;
-        trace_dispatch_path("moe_g_fill_u32", n, 1, 0);
+        encoder.observe(|| trace_dispatch_path("moe_g_fill_u32", n, 1, 0));
         self.dispatch_1d(encoder, pso, n)
     }
 
     pub(super) fn encode_moe_g_histogram(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         indices: &BufferRef,
         counts: &BufferRef,
         total: usize,
@@ -385,12 +385,12 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(indices), 0);
         encoder.set_buffer(1, Some(counts), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             2,
             &[checked_u32(total, "hist total")?],
             "moe_g_hist_total",
         )?;
-        trace_dispatch_path("moe_g_histogram", total, 1, 0);
+        encoder.observe(|| trace_dispatch_path("moe_g_histogram", total, 1, 0));
         self.dispatch_1d(encoder, pso, total)
     }
 
@@ -400,7 +400,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_moe_g_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         counts: &BufferRef,
         padded_offset: &BufferRef,
         tile_expert: &BufferRef,
@@ -418,7 +418,7 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(tile_expert), 0);
         encoder.set_buffer(3, Some(cursor), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             4,
             &[
                 checked_u32(experts, "offsets experts")?,
@@ -426,13 +426,13 @@ impl MetalExecutor {
             ],
             "moe_g_off_e",
         )?;
-        trace_dispatch_path("moe_g_offsets", 1, experts, 0);
+        encoder.observe(|| trace_dispatch_path("moe_g_offsets", 1, experts, 0));
         self.dispatch_1d(encoder, pso, 1)
     }
 
     pub(super) fn encode_moe_g_perm(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         indices: &BufferRef,
         cursor: &BufferRef,
         perm: &BufferRef,
@@ -447,12 +447,12 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(cursor), 0);
         encoder.set_buffer(2, Some(perm), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             3,
             &[checked_u32(total, "perm total")?],
             "moe_g_perm_total",
         )?;
-        trace_dispatch_path("moe_g_perm", total, 1, 0);
+        encoder.observe(|| trace_dispatch_path("moe_g_perm", total, 1, 0));
         self.dispatch_1d(encoder, pso, total)
     }
 

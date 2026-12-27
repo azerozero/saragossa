@@ -6,6 +6,7 @@
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 
 use crate::chrome_trace::{flash::Stage, paths::Encoding};
+use crate::metal_backend::observer::{Active, Observer, StageEncoder};
 use crate::metal_backend::{EncoderEndGuard, KernelTiming};
 use crate::Result;
 
@@ -70,7 +71,8 @@ impl Brick {
 }
 
 /// Provides the encoder of each brick of a step.
-pub(crate) struct Encoders<'a> {
+pub(crate) struct Encoders<'a, O = Active> {
+    observer: std::marker::PhantomData<O>,
     command_buffer: &'a CommandBufferRef,
     guard: Option<EncoderEndGuard<'a>>,
     sections: Option<Box<KernelTiming>>,
@@ -83,9 +85,10 @@ pub(crate) struct Encoders<'a> {
     stage: Option<&'static str>,
 }
 
-impl<'a> Encoders<'a> {
+impl<'a, O: Observer> Encoders<'a, O> {
     fn empty(command_buffer: &'a CommandBufferRef) -> Self {
         Self {
+            observer: std::marker::PhantomData,
             command_buffer,
             guard: None,
             sections: None,
@@ -114,6 +117,9 @@ impl<'a> Encoders<'a> {
         trace: Stage,
         slot: &mut Option<Box<KernelTiming>>,
     ) -> Self {
+        if !O::ENABLED {
+            return Self::single(command);
+        }
         let Some(mut timer) = slot.take_if(|_| trace.sections_enabled()) else {
             return Self::single(command);
         };
@@ -130,7 +136,7 @@ impl<'a> Encoders<'a> {
         slot: &mut Option<Box<KernelTiming>>,
         mode: Encoding,
     ) -> Self {
-        let mut sections = slot.take();
+        let mut sections = if O::ENABLED { slot.take() } else { None };
         if let Some(timer) = &mut sections {
             timer.reset(mode);
         }
@@ -142,11 +148,15 @@ impl<'a> Encoders<'a> {
     }
 
     pub(crate) fn clear_layer(&mut self) {
-        self.layer = None;
+        if O::ENABLED {
+            self.layer = None;
+        }
     }
 
     pub(crate) fn layer(&mut self, index: usize) {
-        self.layer = Some(index);
+        if O::ENABLED {
+            self.layer = Some(index);
+        }
     }
 
     /// Sampled encoders, split by brick or by named stage as requested.
@@ -168,7 +178,10 @@ impl<'a> Encoders<'a> {
     ///
     /// Returns an error if the profile sample buffer is full.
     #[inline]
-    pub(crate) fn at(&mut self, brick: Brick) -> Result<&'a ComputeCommandEncoderRef> {
+    pub(crate) fn at(&mut self, brick: Brick) -> Result<O::Encoder<'a>> {
+        if !O::ENABLED {
+            return self.encoder();
+        }
         #[cfg(feature = "devtools")]
         if self.profiler.is_some() && (self.current != Some(brick) || self.guard.is_none()) {
             self.open(brick, "whole brick")?;
@@ -190,9 +203,10 @@ impl<'a> Encoders<'a> {
     pub(crate) fn moe_hook(
         &mut self,
     ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
-        let enabled = self.sections.is_some();
+        let enabled = O::ENABLED && self.sections.is_some();
         #[cfg(feature = "devtools")]
-        let enabled = enabled || self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
+        let enabled =
+            enabled || O::ENABLED && self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
         enabled.then_some(move |stage| {
             if let Some(timing) = &mut self.sections {
                 let name = if stage == "shared expert" {
@@ -201,12 +215,12 @@ impl<'a> Encoders<'a> {
                     "MoE"
                 };
                 timing.section(self.command_buffer, &mut self.guard, name, self.layer)?;
-                return self.encoder();
+                return self.encoder().map(StageEncoder::raw);
             }
             #[cfg(feature = "devtools")]
-            return self.at_stage(Brick::Moe, stage);
+            return self.at_stage(Brick::Moe, stage).map(StageEncoder::raw);
             #[cfg(not(feature = "devtools"))]
-            self.encoder()
+            self.encoder().map(StageEncoder::raw)
         })
     }
 
@@ -217,12 +231,8 @@ impl<'a> Encoders<'a> {
     ///
     /// Returns an error if the profile sample buffer is full.
     #[cfg(feature = "devtools")]
-    pub(crate) fn at_stage(
-        &mut self,
-        brick: Brick,
-        stage: &'static str,
-    ) -> Result<&'a ComputeCommandEncoderRef> {
-        if !self.profiler.as_ref().is_some_and(|p| p.stages_enabled()) {
+    pub(crate) fn at_stage(&mut self, brick: Brick, stage: &'static str) -> Result<O::Encoder<'a>> {
+        if !O::ENABLED || !self.profiler.as_ref().is_some_and(|p| p.stages_enabled()) {
             return self.at(brick);
         }
         if self.current != Some(brick) || self.stage != Some(stage) || self.guard.is_none() {
@@ -239,8 +249,8 @@ impl<'a> Encoders<'a> {
         &mut self,
         brick: Brick,
     ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
-        let enabled = self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
-        enabled.then_some(move |stage| self.at_stage(brick, stage))
+        let enabled = O::ENABLED && self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
+        enabled.then_some(move |stage| self.at_stage(brick, stage).map(StageEncoder::raw))
     }
 
     /// Separates projection from greedy sampling in both profile modes.
@@ -249,14 +259,14 @@ impl<'a> Encoders<'a> {
     pub(crate) fn head_hook(
         &mut self,
     ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
-        let enabled = self.profiler.is_some();
+        let enabled = O::ENABLED && self.profiler.is_some();
         enabled.then_some(move |stage| {
             let brick = if stage == "argmax" {
                 Brick::Sampling
             } else {
                 Brick::LmHead
             };
-            self.at_stage(brick, stage)
+            self.at_stage(brick, stage).map(StageEncoder::raw)
         })
     }
 
@@ -282,10 +292,10 @@ impl<'a> Encoders<'a> {
 
     /// Borrows the live encoder without changing its stage.
     #[inline]
-    fn encoder(&self) -> Result<&'a ComputeCommandEncoderRef> {
+    fn encoder(&self) -> Result<O::Encoder<'a>> {
         self.guard
             .as_ref()
-            .map(EncoderEndGuard::encoder)
+            .map(|guard| O::Encoder::from(guard.encoder()))
             .ok_or_else(|| crate::InferError::Metal("Flash-Next encoder missing".to_string()))
     }
 
@@ -298,6 +308,9 @@ impl<'a> Encoders<'a> {
 
     /// Return the reusable counters even when encoding was rolled back.
     pub(crate) fn end_step(mut self, slot: &mut Option<Box<KernelTiming>>) {
+        if !O::ENABLED {
+            return self.end();
+        }
         if let Some(mut timer) = self.sections.take() {
             timer.close_section(&mut self.guard);
             *slot = Some(timer);

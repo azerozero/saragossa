@@ -29,6 +29,7 @@ use super::super::qsa_rows::{
 };
 use super::super::weights::MixerWeights;
 use super::{zeros, FlashNextSession, LayerState, VerifyBuffers, VERIFY_ROWS};
+use crate::metal_backend::observer::{Observer, StageEncoder};
 use crate::metal_backend::ops::linear::ProjectionRows;
 #[cfg(all(test, feature = "devtools"))]
 use crate::metal_backend::row_trace;
@@ -790,7 +791,13 @@ impl FlashNextSession {
         if let Some((_, first)) = chunks.peek() {
             let trace = self.trace.prefill("prefill chunk");
             let staging = trace.start();
-            self.stage_chunk(&buffers, 0, first, &mut context, None)?;
+            self.stage_chunk::<crate::metal_backend::observer::Active>(
+                &buffers,
+                0,
+                first,
+                &mut context,
+                None,
+            )?;
             trace.finish("staging", staging);
         }
         while let Some((i, chunk)) = chunks.next() {
@@ -870,7 +877,7 @@ impl FlashNextSession {
 
     /// Host inputs of `tokens` into slot `slot`: embedding streams and PLE
     /// bytes; `context` advances over the tokens.
-    pub(super) fn stage_chunk(
+    pub(super) fn stage_chunk<O: Observer>(
         &self,
         buffers: &RowBuffers,
         slot: usize,
@@ -885,7 +892,7 @@ impl FlashNextSession {
             )));
         }
         let p = &self.ckpt.ngram_params;
-        self.stage_embeddings(tokens, &buffers.input[slot])?;
+        self.stage_embeddings::<O>(tokens, &buffers.input[slot])?;
         let mut ple_ids = Vec::new();
         for (r, &token) in tokens.iter().enumerate() {
             let ids = context.step(
@@ -898,14 +905,14 @@ impl FlashNextSession {
             if buffers.ple.is_some() {
                 ple_ids.push(ids);
             } else {
-                stage_rows(&self.ckpt, &ids, &buffers.ple_bytes[slot][r])?;
+                stage_rows::<O>(&self.ckpt, &ids, &buffers.ple_bytes[slot][r])?;
             }
             if let Some(contexts) = contexts.as_mut() {
                 contexts.push(context.clone());
             }
         }
         if let Some(ple) = &buffers.ple {
-            stage_rows_batch(&self.ckpt, &ple_ids, &ple.input[slot])?;
+            stage_rows_batch::<O>(&self.ckpt, &ple_ids, &ple.input[slot])?;
         }
         Ok(())
     }
@@ -950,7 +957,7 @@ impl FlashNextSession {
         #[cfg(feature = "devtools")]
         let mut profiler = self.profiler.take();
         #[cfg(feature = "devtools")]
-        let mut encoders = match profiler.as_mut() {
+        let mut encoders: Encoders<'_> = match profiler.as_mut() {
             Some(profiler) => {
                 profiler.begin_step();
                 Encoders::profiled(command_buffer, profiler)
@@ -958,7 +965,7 @@ impl FlashNextSession {
             None => Encoders::single(command_buffer),
         };
         #[cfg(not(feature = "devtools"))]
-        let mut encoders = Encoders::single(command_buffer);
+        let mut encoders: Encoders<'_> = Encoders::single(command_buffer);
         let encoded = crate::metal_backend::with_row_exact_matmuls(|| {
             // The staged streams become the residual rows on the GPU, so the
             // host may restage `input[slot]` once this buffer completes.
@@ -996,14 +1003,16 @@ impl FlashNextSession {
             let mut stage_next = || {
                 if let Some((next, next_slot)) = next {
                     let staging = trace.start();
-                    staged = self.stage_chunk(buffers, next_slot, next, context, None);
+                    staged = self.stage_chunk::<crate::metal_backend::observer::Active>(
+                        buffers, next_slot, next, context, None,
+                    );
                     trace.finish("staging", staging);
                 }
                 true
             };
             profile.submit(trace, command_buffer, Some(&mut stage_next))
         };
-        self.finish_submission(committed, base.0 + rows)?;
+        self.finish_submission::<crate::metal_backend::observer::Active>(committed, base.0 + rows)?;
         self.ple_state.context = after_chunk;
         staged?;
         encoded
@@ -1012,9 +1021,9 @@ impl FlashNextSession {
     /// Encodes the shared row trunk, then every row's final mixer and argmax.
     /// Full captures keep the existing acceptance path independent of the
     /// DeltaNet journal layout and work for every prefix, including one row.
-    pub(super) fn encode_verify_rows(
+    pub(super) fn encode_verify_rows<O: Observer>(
         &mut self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         verify: &VerifyBuffers,
         rows: usize,
         base: usize,
@@ -1040,7 +1049,7 @@ impl FlashNextSession {
                 )?;
             }
         }
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         self.encode_rows(encoders, buffers, rows, base, 0, Some(verify))?;
         let encoder = row_stage!(encoders, LmHead, "projection (may fuse partial argmax)");
         // The row-exact scope selects the u6 qmv rows path. Reduction uses
@@ -1063,15 +1072,15 @@ impl FlashNextSession {
         }
         #[cfg(feature = "devtools")]
         let encoder = encoders.at(Brick::Sampling)?;
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
     /// Capture every pre-mixer residual even when the last combine already
     /// computed the mixer's down partials.
-    fn encode_verify_mixer(
+    fn encode_verify_mixer<O: Observer>(
         &self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         verify: &VerifyBuffers,
         rows: usize,
         cur: usize,
@@ -1133,9 +1142,9 @@ impl FlashNextSession {
 
     /// Encodes the trunk layers of `rows` rows starting at `base`, returning
     /// the residual's ping-pong slot before the final mixer.
-    fn encode_rows(
+    fn encode_rows<O: Observer>(
         &mut self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         buffers: &RowBuffers,
         rows: usize,
         base: usize,
@@ -1148,6 +1157,8 @@ impl FlashNextSession {
         // The session keeps the storage through commit_and_wait_with, so only
         // a completed chunk can give way to a different row count.
         let prefill = is_row_prefill(rows, verify.is_some());
+        // NOTE: Only bulk prefill may unwrap the observer with encoder.raw()
+        // for FAST or cooperative kernels. Verification uses typed encoders.
         let fast = fast_prefill_projections(rows, verify.is_some());
         // NOTE: Neither verification nor MTP history writes may inherit the
         // trunk's prefill policy, even when they borrow the same scratch.
@@ -1189,7 +1200,7 @@ impl FlashNextSession {
                         encode_ple_rows(
                             &self.kernels,
                             &self.executor,
-                            encoder,
+                            encoder.raw(),
                             &self.weights.ple,
                             &mut self.ple_state,
                             &scratch.input[slot],
@@ -1237,7 +1248,7 @@ impl FlashNextSession {
                                 0,
                                 (self.ple_state.ring.length() / 4) as usize,
                             )?;
-                            post_dispatch_barrier(encoder);
+                            post_dispatch_barrier(&encoder);
                         }
                     }
                 }
@@ -1252,7 +1263,7 @@ impl FlashNextSession {
             if row_trace::begin_layer(index) {
                 row_trace::save(
                     &self.executor,
-                    encoders.at(Brick::Hc)?,
+                    &*encoders.at(Brick::Hc)?,
                     &[
                         ("input", &buffers.h[cur], rows * c.hc_width()),
                         ("attention_hc", &buffers.x, rows * hidden),
@@ -1273,7 +1284,7 @@ impl FlashNextSession {
                             hidden,
                         )?;
                     }
-                    post_dispatch_barrier(encoder);
+                    post_dispatch_barrier(&encoder);
                 }
             }
             match (&layer.mixer, &mut self.states[index]) {
@@ -1320,7 +1331,7 @@ impl FlashNextSession {
                     // A sub-step hook may have ended the original encoder.
                     #[cfg(feature = "devtools")]
                     let encoder = encoders.at(Brick::DeltaNet)?;
-                    post_dispatch_barrier(encoder);
+                    post_dispatch_barrier(&encoder);
                     linear_index += 1;
                 }
                 (MixerWeights::Full(w), LayerState::Full(full)) => {
@@ -1351,7 +1362,7 @@ impl FlashNextSession {
                         let [q, key, value, idx, _] = &row_scratch;
                         crate::metal_backend::ops::shadow::save(
                             &self.executor,
-                            encoder,
+                            &encoder,
                             &[
                                 ("QSA Q+gate", q_gate, rows * (q.length() as usize / 4)),
                                 ("QSA K", k, rows * (key.length() as usize / 4)),
@@ -1381,7 +1392,7 @@ impl FlashNextSession {
                                 0,
                                 (indexer_state.raw.length() / 4) as usize,
                             )?;
-                            post_dispatch_barrier(encoder);
+                            post_dispatch_barrier(&encoder);
                             self.executor.encode_copy_with_offsets(
                                 encoder,
                                 qk,
@@ -1390,7 +1401,7 @@ impl FlashNextSession {
                                 (((base + r) % self.indexer_dims.compress) * d * 4) as u64,
                                 d,
                             )?;
-                            post_dispatch_barrier(encoder);
+                            post_dispatch_barrier(&encoder);
                         }
                     }
                     let mut layer = QsaRowsLayer {
@@ -1446,7 +1457,7 @@ impl FlashNextSession {
                                 len,
                             )?;
                         }
-                        post_dispatch_barrier(encoder);
+                        post_dispatch_barrier(&encoder);
                         encode_qsa_core(
                             &self.arena,
                             &self.kernels,
@@ -1470,7 +1481,7 @@ impl FlashNextSession {
                             }),
                             base + r,
                         )?;
-                        post_dispatch_barrier(encoder);
+                        post_dispatch_barrier(&encoder);
                         let len = row_scratch[4].length() as usize / 4;
                         self.executor.encode_copy_with_offsets(
                             encoder,
@@ -1480,7 +1491,7 @@ impl FlashNextSession {
                             (r * len * 4) as u64,
                             len,
                         )?;
-                        post_dispatch_barrier(encoder);
+                        post_dispatch_barrier(&encoder);
                     }
                     #[cfg(feature = "devtools")]
                     let encoder = encoders.at_stage(Brick::Qsa, "out_proj")?;
@@ -1508,7 +1519,7 @@ impl FlashNextSession {
             if prefill && crate::metal_backend::ops::shadow::active() {
                 crate::metal_backend::ops::shadow::save(
                     &self.executor,
-                    encoders.at(match layer.mixer {
+                    &*encoders.at(match layer.mixer {
                         MixerWeights::Linear(_) => Brick::DeltaNet,
                         MixerWeights::Full(_) => Brick::Qsa,
                     })?,
@@ -1537,7 +1548,9 @@ impl FlashNextSession {
             let encoder = {
                 // Match the backend's first stage so merged paths do not
                 // sample an empty router stage.
-                let stage = if folded_pair {
+                let stage = if !O::ENABLED {
+                    ""
+                } else if folded_pair {
                     "router"
                 } else if verify.is_none() && cooperative {
                     "router/top-k"
@@ -1553,7 +1566,7 @@ impl FlashNextSession {
             #[cfg(all(test, feature = "devtools"))]
             row_trace::save(
                 &self.executor,
-                encoder,
+                &encoder,
                 &[
                     ("attention", &buffers.branch, rows * hidden),
                     ("attention_residual", &buffers.h[cur], rows * c.hc_width()),
@@ -1564,7 +1577,7 @@ impl FlashNextSession {
                 // Cooperative routing can change the prefill bits.
                 let mut stages = encoders.moe_hook();
                 self.executor.encode_moe_shared_rows_coop(
-                    encoder,
+                    encoder.raw(),
                     &mut owned,
                     &buffers.x,
                     None,
@@ -1619,7 +1632,7 @@ impl FlashNextSession {
                 }
             }
             let encoder = encoders.at(Brick::Moe)?;
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
             // PLE transforms the residual before the next attention HC.
             let next = match self.weights.layers.get(index + 1) {
                 Some(_) if index + 1 == ple_layer => None,
@@ -1632,7 +1645,7 @@ impl FlashNextSession {
             if row_trace::active() {
                 row_trace::save(
                     &self.executor,
-                    encoders.at(Brick::Hc)?,
+                    &*encoders.at(Brick::Hc)?,
                     &[
                         ("combine", &buffers.branch, rows * hidden),
                         ("residual", &buffers.h[cur], rows * c.hc_width()),
@@ -1648,9 +1661,9 @@ impl FlashNextSession {
     }
 
     /// The initial mix and the one after PLE must start from the residual.
-    fn mix_hc_rows(
+    fn mix_hc_rows<O: Observer>(
         &self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         buffers: &RowBuffers,
         weights: &HcWeights,
         rows: usize,
@@ -1687,7 +1700,7 @@ impl FlashNextSession {
             encode_hc_mix_rows_contig_fast(
                 &self.kernels,
                 &self.executor,
-                encoder,
+                encoder.raw(),
                 weights,
                 &buffers.hc,
                 self.hc_dims,
@@ -1719,9 +1732,9 @@ impl FlashNextSession {
     }
 
     /// Prepare the next site only when nothing changes the residual first.
-    fn combine_rows<'a>(
+    fn combine_rows<'a, O: Observer>(
         &self,
-        encoders: &mut Encoders<'_>,
+        encoders: &mut Encoders<'_, O>,
         buffers: &RowBuffers,
         rows: usize,
         cur: usize,

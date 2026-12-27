@@ -311,7 +311,13 @@ fn trunk_outputs(
             );
         } else {
             let mut context = session.ple_state.context.clone();
-            session.stage_chunk(&buffers, 0, chunk, &mut context, None)?;
+            session.stage_chunk::<crate::metal_backend::observer::Active>(
+                &buffers,
+                0,
+                chunk,
+                &mut context,
+                None,
+            )?;
             let cur = session.prefill_chunk(&buffers, 0, chunk, &mut context, None, &mut ())?;
             let all = read_f32_buffer(&buffers.h[cur], chunk.len() * width)?;
             outputs.extend(all.chunks_exact(width).map(<[f32]>::to_vec));

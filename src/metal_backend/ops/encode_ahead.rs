@@ -16,7 +16,7 @@ use metal::{
 };
 
 use crate::chrome_trace::flash::Stage;
-use crate::metal_backend::{EncoderEndGuard, KernelTiming};
+use crate::metal_backend::{observer::Observer, EncoderEndGuard, KernelTiming};
 use crate::{InferError, Result};
 
 // NOTE: metal-rs exposes both nullable selectors as unconditional references.
@@ -118,7 +118,7 @@ pub(crate) struct Recording {
 }
 
 impl Recording {
-    pub(crate) fn new(
+    pub(crate) fn new<O: Observer>(
         queue: &CommandQueueRef,
         trace: Stage,
         mut sections: SectionLease,
@@ -133,7 +133,7 @@ impl Recording {
         // thread cancels many recordings without draining an outer pool.
         let command = metal::objc::rc::autoreleasepool(|| -> Result<_> {
             let command = checked_command(queue)?;
-            let encoder = if sections.timer.is_some() {
+            let encoder = if O::ENABLED && sections.timer.is_some() {
                 None
             } else {
                 Some(checked_encoder(&command, None)?.to_owned())
@@ -156,11 +156,14 @@ impl Recording {
     }
 
     /// Let a model's existing submission profiler own the final wait.
-    pub(crate) fn submit_with(
+    pub(crate) fn submit_with<O: Observer>(
         self,
         submit: impl FnOnce(&CommandBufferRef) -> Result<()>,
     ) -> Result<()> {
         submit(&self.command)?;
+        if !O::ENABLED {
+            return Ok(());
+        }
         self.trace.host("encode", self.start, self.encode);
         self.trace
             .emit_sections(&self.command, self.sections.timer.as_deref());
@@ -168,11 +171,14 @@ impl Recording {
     }
 
     /// Consume the recording exactly once, after staging its inputs.
-    pub(crate) fn submit(
+    pub(crate) fn submit<O: Observer>(
         self,
         next: Option<&mut dyn FnMut() -> Result<Self>>,
     ) -> Result<Completion> {
-        let done = submit(&self.command, next, self.trace)?;
+        let done = submit::<O>(&self.command, next, self.trace)?;
+        if !O::ENABLED {
+            return Ok(done);
+        }
         self.trace.host("encode", self.start, self.encode);
         self.trace
             .emit_sections(&self.command, self.sections.timer.as_deref());
@@ -190,13 +196,18 @@ pub(crate) struct Completion {
 /// Also accepts a model's ordinary first command (e.g. a draft). The backend
 /// guards admission, drains on unwind and checks GPU status before returning
 /// the next recording. A submission failure discards any speculative result.
-pub(crate) fn submit(
+pub(crate) fn submit<O: Observer>(
     current: &CommandBufferRef,
     next: Option<&mut dyn FnMut() -> Result<Recording>>,
     trace: Stage,
 ) -> Result<Completion> {
     let mut recorded = None;
-    let wait = if let Some(record) = next {
+    let wait = if !O::ENABLED {
+        crate::metal_backend::submit_unobserved(current, || {
+            recorded = next.map(|record| record());
+        })?;
+        Duration::ZERO
+    } else if let Some(record) = next {
         trace.blocking_wait_with(
             current,
             Some(&mut || {
@@ -227,7 +238,7 @@ mod tests {
         let input = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
         let output = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
         let copy = |src: &metal::BufferRef, dst: &metal::BufferRef| {
-            Recording::new(
+            Recording::new::<()>(
                 &queue,
                 Stage::default(),
                 SectionLease::default(),
@@ -242,23 +253,24 @@ mod tests {
         let observed = device.new_buffer(4, metal::MTLResourceOptions::StorageModeShared);
         write_u32_buffer(&marker, &[47])?;
         write_u32_buffer(&input, &[17])?;
-        let first = record()?.submit(Some(&mut record))?;
+        let first = record()?.submit::<()>(Some(&mut record))?;
         assert_eq!(read_u32_buffer(&output, 1)?, [17]);
         write_u32_buffer(&input, &[23])?;
         let second = first
             .next
             .expect("invariant: requested recording")?
-            .submit(Some(&mut record))?;
+            .submit::<()>(Some(&mut record))?;
         assert!(matches!(second.next, Some(Ok(_))));
         assert_eq!(read_u32_buffer(&output, 1)?, [23]);
         write_u32_buffer(&input, &[31])?;
         drop(second);
         // NOTE: A mistaken commit on drop would copy 31 before this queue
         // marker completes. Keep both host buffers untouched until then.
-        copy(&marker, &observed)?.submit(None)?;
+        copy(&marker, &observed)?.submit::<()>(None)?;
         assert_eq!(read_u32_buffer(&observed, 1)?, [47]);
         assert_eq!(read_u32_buffer(&output, 1)?, [23]);
-        let failed = record()?.submit(Some(&mut || Err(InferError::Metal("injected".into()))))?;
+        let failed =
+            record()?.submit::<()>(Some(&mut || Err(InferError::Metal("injected".into()))))?;
         assert!(matches!(failed.next, Some(Err(_))));
         assert_eq!(read_u32_buffer(&output, 1)?, [31]);
         Ok(())

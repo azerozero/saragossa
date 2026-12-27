@@ -5,22 +5,39 @@ use super::profiling::DECODE_PROFILE_READ_NS;
 use super::shared_rows::{SharedElement, SharedRows};
 use super::*;
 
-#[allow(
-    unsafe_code,
-    reason = "read of a shared MTLBuffer after wait_until_completed"
-)]
 fn read_pod_buffer<T: SharedElement>(
     buffer: &BufferRef,
     offset: usize,
     len: usize,
 ) -> Result<Vec<T>> {
-    let read_started = decode_profile_enabled().then(std::time::Instant::now);
+    read_buffer::<observer::Active, T>(buffer, offset, len)
+}
+
+pub(crate) fn read_step_buffer<O: observer::Observer, T: SharedElement>(
+    buffer: &BufferRef,
+    len: usize,
+) -> Result<Vec<T>> {
+    read_buffer::<O, T>(buffer, 0, len)
+}
+
+#[allow(
+    unsafe_code,
+    reason = "read of a shared MTLBuffer after wait_until_completed"
+)]
+fn read_buffer<O: observer::Observer, T: SharedElement>(
+    buffer: &BufferRef,
+    offset: usize,
+    len: usize,
+) -> Result<Vec<T>> {
+    let read_started = (O::ENABLED && decode_profile_enabled()).then(std::time::Instant::now);
     // SAFETY: GPU writes are complete and the range stays frozen during
     // the copy; SharedRows checks the size and alignment of the Pod elements.
     let source = unsafe { SharedRows::<T>::borrow(buffer, offset, len)? };
     let out = source.to_vec();
     #[cfg(feature = "devtools")]
-    crate::runtime_flags::pairwise::record_io(false, std::mem::size_of_val(out.as_slice()));
+    O::observe(|| {
+        crate::runtime_flags::pairwise::record_io(false, std::mem::size_of_val(out.as_slice()))
+    });
     if let Some(started) = read_started {
         DECODE_PROFILE_READ_NS.fetch_add(
             started.elapsed().as_nanos() as u64,
@@ -67,14 +84,29 @@ fn copy_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[
 }
 
 fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
+    write_buffer::<observer::Active, T>(buffer, offset, data)
+}
+
+pub(crate) fn write_step_buffer<O: observer::Observer, T: SharedElement>(
+    buffer: &BufferRef,
+    data: &[T],
+) -> Result<()> {
+    write_buffer::<O, T>(buffer, 0, data)
+}
+
+fn write_buffer<O: observer::Observer, T: SharedElement>(
+    buffer: &BufferRef,
+    offset: usize,
+    data: &[T],
+) -> Result<()> {
     copy_pod_buffer(buffer, offset, data)?;
     #[cfg(feature = "devtools")]
-    crate::runtime_flags::pairwise::record_io(true, std::mem::size_of_val(data));
+    O::observe(|| crate::runtime_flags::pairwise::record_io(true, std::mem::size_of_val(data)));
     Ok(())
 }
 
 /// Stage one logical upload without collecting the expanded chunk on the host.
-pub(crate) fn write_f32_rows(
+pub(crate) fn write_f32_rows<O: observer::Observer>(
     buffer: &BufferRef,
     rows: impl Iterator<Item = Result<Vec<f32>>>,
     repeats: usize,
@@ -88,7 +120,7 @@ pub(crate) fn write_f32_rows(
         }
     }
     #[cfg(feature = "devtools")]
-    crate::runtime_flags::pairwise::record_io(true, offset * size_of::<f32>());
+    O::observe(|| crate::runtime_flags::pairwise::record_io(true, offset * size_of::<f32>()));
     Ok(())
 }
 
@@ -102,6 +134,7 @@ pub(crate) fn write_f32_buffer_at(buffer: &BufferRef, offset: usize, data: &[f32
 }
 
 /// Writes raw bytes (E4M3 rows of the Flash-Next PLE).
+#[cfg(test)]
 pub(crate) fn write_u8_buffer(buffer: &BufferRef, data: &[u8]) -> Result<()> {
     write_pod_buffer(buffer, 0, data)
 }

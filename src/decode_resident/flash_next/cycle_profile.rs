@@ -18,13 +18,13 @@ pub(super) trait CycleProfile: Sized {
     }
 
     #[inline]
-    fn submit(
+    fn submit<O: crate::metal_backend::observer::Observer>(
         &mut self,
         _label: &'static str,
         command: &CommandBufferRef,
         trace: Stage,
     ) -> Result<()> {
-        trace.submit(command, None)
+        O::submit(command, trace)
     }
 
     #[inline]
@@ -167,7 +167,7 @@ mod enabled {
             result
         }
 
-        fn submit(
+        fn submit<O: crate::metal_backend::observer::Observer>(
             &mut self,
             label: &'static str,
             command: &CommandBufferRef,
