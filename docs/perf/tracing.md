@@ -264,8 +264,14 @@ SARAGOSSA_QWEN4EXP_DIR="$MODEL" cargo xtask profile --metal \
   --owner astra-vis --prio 25 --top 20 --out "$out"
 ```
 
-Instruments launches `saragossa qwen4-greedy` directly with the Metal backend,
-timings, the ID file, a fixed token count and MTP depth zero. The recorder
+Instruments launches a helper that registers the target process group
+before replacing itself with `saragossa qwen4-greedy`. The lock holder
+stops any surviving group members before releasing the ticket, even if
+the watchdog kills the worker. `--timeout-secs` also sets the Instruments
+recording limit, including loading and prefill.
+
+The request uses the Metal backend, timings, the ID file, a fixed token
+count and MTP depth zero. The recorder
 passes an absolute `SARAGOSSA_TRACE_CHROME` path and enables
 `SARAGOSSA_RUST_DECODE_PROFILE=1` for serial GPU command times. Choose one
 length and one of the following counter settings.
@@ -276,10 +282,14 @@ length and one of the following counter settings.
 | `--sections` | `SARAGOSSA_TRACE_GPU_SECTIONS=1` | Encoder intervals plus section slices in Perfetto |
 | `--dispatch` | `SARAGOSSA_TRACE_GPU_SECTIONS=dispatch` | Exact kernel time and dispatch counts |
 
+With `--dispatch`, xtask accepts up to 400 tokens per capture. This
+budgets about 745 encoder rows per step plus 2,000 rows for prefill
+within the converter's 300,000-row limit. Fragmented encoders or a
+different launch count can use more rows.
+
 The default template is Metal System Trace. Add `--shader-timeline` for
 the experimental sample track. With that option the table ranks sampled
-shaders unless exact dispatch counters are present. Python prepares the
-optional template and handles offline export. It never launches the target.
+shaders unless exact dispatch counters are present.
 
 After release of the GPU lock, xtask exports the selected run and merges
 the decode window with the original Chrome events in `decode.json`. It

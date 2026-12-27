@@ -1,4 +1,4 @@
-//! Single-request Metal recording. Instruments launches the engine directly.
+//! Single-request Metal recording with a registered Instruments target.
 //! Only recording holds the GPU ticket. Export can be retried from partial.json.
 use crate::{
     cli::{Flags, Options, IDS, MODEL},
@@ -82,6 +82,15 @@ impl Metal {
             self.tokens > 0 && self.top > 0,
             "expected positive --tokens and --top"
         );
+        if self.counters.as_deref() == Some("dispatch") {
+            // xctrace_to_perfetto.py limits each table to 300,000 rows.
+            // Budget 745 encoders per split step, leaving room for prefill.
+            const MAX_TOKENS: usize = (300_000 - 2_000) / 745;
+            ensure!(
+                self.tokens <= MAX_TOKENS,
+                "--dispatch supports at most {MAX_TOKENS} --tokens per capture (encoder row limit)"
+            );
+        }
         if self.abba.is_some() || self.abba_arm.is_some() {
             ensure!(
                 self.abba.as_ref().is_some_and(|p| p.is_file())
@@ -128,27 +137,18 @@ impl Metal {
         };
         let model = Path::new(job.flags.get(MODEL).context("missing model")?).canonicalize()?;
         let ids = Path::new(job.flags.get(IDS).context("missing prompt")?).canonicalize()?;
-        let mut cmd = Command::new("xcrun");
-        cmd.args(["xctrace", "record", "--template"])
-            .arg(template)
-            .arg("--output")
-            .arg(base.with_extension("trace"))
-            .args(["--target-stdout", "-"]);
         let mut flags = job.flags.clone();
         flags.remove(IDS);
         flags.remove(MODEL);
-        flags.insert("GPU_LOCK_HELD".into(), env::var("GPU_LOCK_HELD")?);
-        flags.insert(
-            "SARAGOSSA_TRACE_CHROME".into(),
-            base.with_extension("chrome.json")
-                .to_str()
-                .context("invalid trace path")?
-                .to_owned(),
-        );
-        for (key, value) in flags {
-            cmd.arg("--env").arg(format!("{key}={value}"));
-        }
-        cmd.args(["--launch", "--"])
+        // --record forwards the engine flags and GPU_LOCK_HELD, sets the
+        // Instruments time limit and registers the target group before exec.
+        let mut cmd = tool("metal_trace_record.py");
+        cmd.envs(flags)
+            .env("SARAGOSSA_TRACE_CHROME", base.with_extension("chrome.json"))
+            .arg("--record")
+            .arg(template)
+            .arg(format!("{}s", job.timeout_secs))
+            .arg(base.with_extension("trace"))
             .arg(binary)
             .arg("qwen4-greedy")
             .arg(model)

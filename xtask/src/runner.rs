@@ -665,9 +665,16 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
     let mut input = tempfile::tempfile()?;
     serde_json::to_writer(&mut input, job)?;
     input.rewind()?;
+    // The Metal lock holder registers an after_child hook. It outlives both
+    // the worker watchdog and the Instruments launcher on interruption.
+    let lock = if job.metal.is_some() {
+        "tools/metal_trace_record.py"
+    } else {
+        "tools/gpulock.py"
+    };
     let mut cmd = Command::new("python3");
     cmd.args(["-I", "-B"])
-        .arg(root().join("tools/gpulock.py"))
+        .arg(root().join(lock))
         .args([
             "run",
             "--owner",

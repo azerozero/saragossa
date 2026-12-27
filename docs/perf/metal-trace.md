@@ -1,7 +1,7 @@
 # Record a Metal System Trace
 
 For a fixed-count Flash-Next AR profile, [use xtask](tracing.md#record-and-merge-one-ar-request-with-xtask)
-to launch `saragossa` directly, apply the campaign admission rules and
+to launch `saragossa` under the campaign admission rules and
 produce a merged Perfetto file with a decode-only table. The shell
 instructions below support arbitrary target commands.
 
