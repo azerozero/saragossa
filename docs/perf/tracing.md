@@ -154,6 +154,16 @@ samples on the CPU after command completion. Extra boundaries can change
 timings. Use these runs for attribution and measure throughput separately
 with profiling off.
 
+The synthetic identity tests compare sections off and on in separate
+processes. They cover AR cancellation, a standalone 2048-wide folded MoE,
+MTP draft, batched verification and serial replay. The 64-wide mini trunk
+exercises the fallback. In test builds only, CI can set
+`SARAGOSSA_TEST_ALLOW_NO_COUNTERS=1` on devices without a timestamp set.
+It then checks the actual split encoders, labels, launch counts, ordering,
+host and command spans, and output bits using an untimed plan. No GPU
+durations are invented. An advertised timestamp set always requires full
+sample and timing checks, including the final head.
+
 ### Stage sampling can reverse the apparent effect of folding
 
 On a 40-layer M5 Max capture, the traced fused buffers took 10.081 ms per

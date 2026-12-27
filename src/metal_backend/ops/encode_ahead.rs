@@ -76,6 +76,11 @@ pub(crate) struct SectionLease {
 }
 
 impl SectionPool {
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> usize {
+        self.0.lock().unwrap().iter().flatten().count()
+    }
+
     pub(crate) fn acquire(&self, new: impl FnOnce() -> Option<Box<KernelTiming>>) -> SectionLease {
         let spare = self
             .0

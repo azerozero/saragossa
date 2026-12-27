@@ -103,6 +103,11 @@ impl ArSteps<'_> {
 }
 
 impl FlashNextSession {
+    #[cfg(test)]
+    pub(in super::super) fn idle_section_timers(&self) -> usize {
+        self.spare_sections.as_ref().map_or(0, |pool| pool.idle())
+    }
+
     pub(in super::super) fn ar_steps(
         &mut self,
         logits: bool,

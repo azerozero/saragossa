@@ -474,6 +474,21 @@ pub(crate) mod flash {
                 return;
             };
             let Some(sink) = self.active() else { return };
+            #[cfg(test)]
+            if let Some(plan) = timing.untimed_plan() {
+                sink.write(|writer| {
+                    let (origin, tid) = TRACKS.with_borrow(|tracks| {
+                        assert_eq!(tracks.writer_id, writer.id);
+                        (tracks.gpu_origin.unwrap(), tracks.lanes[&(GPU, self.stage)])
+                    });
+                    let (start, _) = metal_backend::command_buffer_gpu_times(command);
+                    writer.append(serde_json::to_vec(&json!({
+                        "ph":"i", "s":"t", "pid":2, "tid":tid, "ts":(start-origin)*1e6,
+                        "name":"GPU section plan", "cat":self.stage, "args":plan
+                    }))?)
+                });
+                return;
+            }
             let mode = if timing.uses_dispatch_boundary() {
                 "dispatch_boundary"
             } else {

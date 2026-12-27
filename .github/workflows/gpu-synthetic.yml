@@ -313,7 +313,9 @@ jobs:
                 (export SARAGOSSA_TEST_SECTION_FIXTURE="$(mktemp -d "$RUNNER_TEMP/sections.XXXXXX")"
                  export SARAGOSSA_TEST_ALLOW_NO_COUNTERS=1
                  for features in metal,devtools metal; do
-                   cargo test --lib --no-default-features --features "$features" -- \
+                   flags=(--features "$features")
+                   if [[ "$features" == metal ]]; then flags+=(--no-default-features); fi
+                   cargo test --lib "${flags[@]}" -- \
                      --ignored --exact "$test" --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/sections.log"
                    grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/sections.log"
                  done) ;;

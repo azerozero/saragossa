@@ -130,7 +130,7 @@ impl Paths {
         self.bits = (self.bits & !MOE_MASK) | driver.bit();
     }
 
-    pub(super) fn args(self, layer: Option<usize>, launches: u64, mode: &str) -> Value {
+    pub(crate) fn args(self, layer: Option<usize>, launches: u64, mode: &str) -> Value {
         let encode = match self.encode {
             Encoding::Serial => "serial",
             Encoding::Ahead => "ahead",

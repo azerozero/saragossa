@@ -150,7 +150,8 @@ fn resolve_timestamps(buffer: &metal::CounterSampleBufferRef, range: NSRange) ->
 
 /// Timestamp pairs for one command buffer. Decode reuses the storage across steps.
 pub(crate) struct KernelTiming {
-    sample_buffer: CounterSampleBuffer,
+    // Absent only for the test-only encoder plan on counterless runners.
+    sample_buffer: Option<CounterSampleBuffer>,
     device: Device,
     sample_count: usize,
     next_sample: usize,
@@ -188,7 +189,29 @@ impl KernelTiming {
     }
 
     fn allocate(device: &Device, layers: usize, announce: bool) -> Result<Self> {
+        let sample_count = layers
+            .checked_mul(96)
+            .and_then(|count| count.checked_add(128))
+            .ok_or_else(|| InferError::Metal("sample_count GPU timing overflows".to_string()))?;
+        // NOTE: Metal refuses an MTLCounterSampleBuffer larger than 32 KiB, i.e.
+        // 4096 u64 timestamps; 8192 made the 64-layer models fail.
+        let sample_count = sample_count.clamp(256, 4096);
         let (counter_set, available) = select_timestamp_counter_set(device);
+        // Hosted Metal devices can lack timestamp counters. Exercise real
+        // encoder splits and launch accounting without fabricating samples.
+        // Never downgrade an advertised counter set or an allocation error.
+        #[cfg(test)]
+        if counter_set.is_none()
+            && std::env::var_os("SARAGOSSA_TEST_GPU_SECTIONS").is_some()
+            && std::env::var_os("SARAGOSSA_TEST_ALLOW_NO_COUNTERS").is_some()
+        {
+            return Ok(Self::with_buffer(
+                device,
+                sample_count,
+                SamplingMode::StageBoundary,
+                None,
+            ));
+        }
         let counter_set = counter_set.ok_or_else(|| {
             InferError::Metal(format!(
                 "no timestamp MTLCounterSet available (sets: {})",
@@ -215,13 +238,6 @@ impl KernelTiming {
                 "counter sampling unavailable at dispatch/stage boundaries".to_string(),
             ));
         };
-        let sample_count = layers
-            .checked_mul(96)
-            .and_then(|count| count.checked_add(128))
-            .ok_or_else(|| InferError::Metal("sample_count GPU timing overflows".to_string()))?;
-        // NOTE: Metal refuses an MTLCounterSampleBuffer larger than 32 KiB, i.e.
-        // 4096 u64 timestamps; 8192 made the 64-layer models fail.
-        let sample_count = sample_count.clamp(256, 4096);
         let descriptor = CounterSampleBufferDescriptor::new();
         descriptor.set_counter_set(&counter_set);
         descriptor.set_sample_count(u64::try_from(sample_count).map_err(|_| {
@@ -240,7 +256,25 @@ impl KernelTiming {
                 counter_set.name()
             );
         }
-        Ok(Self {
+        Ok(Self::with_buffer(
+            device,
+            sample_count,
+            mode,
+            Some(sample_buffer),
+        ))
+    }
+
+    fn with_buffer(
+        device: &Device,
+        sample_count: usize,
+        mode: SamplingMode,
+        sample_buffer: Option<CounterSampleBuffer>,
+    ) -> Self {
+        Self {
+            clock_start: sample_buffer
+                .as_ref()
+                .map(|_| sample_clock(device))
+                .unwrap_or_default(),
             sample_buffer,
             device: device.clone(),
             sample_count,
@@ -249,9 +283,21 @@ impl KernelTiming {
             pairs: Vec::new(),
             open: None,
             encoding: paths::Encoding::Serial,
-            clock_start: sample_clock(device),
             dropped: 0,
             last_dropped: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn untimed_plan(&self) -> Option<serde_json::Value> {
+        self.sample_buffer.is_none().then(|| {
+            assert!(self.open.is_none());
+            assert_eq!(self.next_sample, 2 * self.pairs.len());
+            let sections: Vec<_> = self.pairs.iter().map(|pair| serde_json::json!({
+                "name":pair.label, "args":pair.paths.args(pair.layer, pair.launches, "untimed")
+            })).collect();
+            serde_json::json!({"sections":sections, "expected":self.next_sample/2 + self.dropped,
+                               "dropped":self.dropped})
         })
     }
 
@@ -282,8 +328,11 @@ impl KernelTiming {
         command: &'a CommandBufferRef,
         pair: SamplePair,
     ) -> Result<&'a ComputeCommandEncoderRef> {
+        let Some(buffer) = &self.sample_buffer else {
+            return checked_encoder(command, None);
+        };
         let attachment = metal::ComputePassSampleBufferAttachmentDescriptor::new();
-        attachment.set_sample_buffer(&self.sample_buffer);
+        attachment.set_sample_buffer(buffer);
         attachment.set_start_of_encoder_sample_index(pair.start as u64);
         attachment.set_end_of_encoder_sample_index(pair.end as u64);
         let descriptor = metal::ComputePassDescriptor::new();
@@ -294,11 +343,15 @@ impl KernelTiming {
     }
 
     fn begin_dispatch_sample(&self, encoder: &ComputeCommandEncoderRef, pair: SamplePair) {
-        encoder.sample_counters_in_buffer(&self.sample_buffer, pair.start as u64, true);
+        if let Some(buffer) = &self.sample_buffer {
+            encoder.sample_counters_in_buffer(buffer, pair.start as u64, true);
+        }
     }
 
     fn end_dispatch_sample(&self, encoder: &ComputeCommandEncoderRef, pair: SamplePair) {
-        encoder.sample_counters_in_buffer(&self.sample_buffer, pair.end as u64, true);
+        if let Some(buffer) = &self.sample_buffer {
+            encoder.sample_counters_in_buffer(buffer, pair.end as u64, true);
+        }
     }
 
     fn push_pair(&mut self, pair: SamplePair) {
@@ -312,7 +365,9 @@ impl KernelTiming {
         self.next_sample = 0;
         self.dropped = 0;
         self.last_dropped = None;
-        self.clock_start = sample_clock(&self.device);
+        if self.sample_buffer.is_some() {
+            self.clock_start = sample_clock(&self.device);
+        }
     }
 
     /// Consecutive groups of the same kind in one layer share a sample pair.
@@ -386,7 +441,11 @@ impl KernelTiming {
         command: &CommandBufferRef,
     ) -> Result<impl Iterator<Item = Option<GpuSection>> + '_> {
         let range = resolve_range(command.status(), self.next_sample, self.pairs.len())?;
-        let samples = resolve_timestamps(&self.sample_buffer, range)?;
+        let buffer = self
+            .sample_buffer
+            .as_ref()
+            .ok_or_else(|| InferError::Metal("cannot resolve an untimed encoder plan".into()))?;
+        let samples = resolve_timestamps(buffer, range)?;
         let clock = Calibration::new(self.clock_start, sample_clock(&self.device));
         let mut warned = false;
         Ok(self.pairs.iter().map(move |pair| {
