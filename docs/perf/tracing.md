@@ -112,6 +112,10 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   the preceding buffer runs. Cancelled recordings emit no steps.
   `encode` records `serial` or `ahead` for the submitted buffer.
 - **GPU section totals** gives three times per kind per command buffer.
+  In `dispatch` mode, each section is an envelope from its first dispatch
+  start to its last dispatch end. All three times include inter-encoder
+  gaps inside that envelope. For kernel time alone, sum the **GPU dispatch**
+  durations.
   `union_ms` counts each covered instant once. `exclusive_ms` counts the
   part of that union with no other kind active. `sum_ms` adds all pass
   lengths, including concurrent work. `launches` is always additive.

@@ -104,12 +104,16 @@ class CompareTests(unittest.TestCase):
                              "--out", str(self.out), a=a)
         self.assertIn("0.100000 2 1.00 0.100000 2 1.00 +0.000000 affine_qmv", " ".join(table.split()))
         self.assertIn("0.150000 ms/step, 4 dispatches (2.00/step)", table)
+        self.assertIn("Section envelopes include inter-encoder gaps", table)
+        self.assertIn("GPU section total (envelopes) 0.250000 0.250000", " ".join(table.split()))
         self.assertIn("= +0.050000 ms/step", table)
         self.assertIn("= -0.025000 ms/step", table)
         for word in ("GPU untracked", "warmup_only", "approximate"):
             self.assertNotIn(word, table)
         merged = json.loads(self.out.read_text())["traceEvents"]
         self.assertEqual(sum(e.get("cat") == "GPU dispatch" for e in merged), 8)
+        self.assertTrue(any(e["ph"] == "C" and e["name"] == "GPU section total (envelopes)"
+                            for e in merged))
 
     def test_dispatch_requires_complete_identity_even_before_skip(self):
         for field, value in [("section", "other"), ("layer", 9), ("dispatch_index", 1),
@@ -141,6 +145,7 @@ class CompareTests(unittest.TestCase):
         self.assertTrue(table.startswith("switch diff"))
         self.assertIn(LEVER, table)
         self.assertIn("B.json  sampling_mode=stage_boundary  steps=2", table)
+        self.assertNotIn("envelopes", table)
         self.assertIn("cargo xtask abba", table)
         lines = [" ".join(row.split()) for row in table.splitlines()]
         self.assertIn("MoE [L0] 1.200000 0.450000 +0.750000 1.200000 0.450000 +0.750000 1.200000 0.450000 7.00 3.00", lines)

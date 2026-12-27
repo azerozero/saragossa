@@ -403,6 +403,10 @@ def verify(a, b, allowed, allow_extra):
     print("Stage-boundary splitting is for attribution only. Measure end-to-end gain with cargo xtask abba.")
 
 
+def section_total_label(mode):
+    return "GPU section total (envelopes)" if mode == "dispatch" else "GPU section total"
+
+
 def report(a, b, untraced=(None, None)):
     n = len(a.steps)
     scale = 1000 * n
@@ -415,13 +419,15 @@ def report(a, b, untraced=(None, None)):
                 for key in left.keys() | right.keys()]
         rows.sort(key=lambda r: (r[2].union - r[1].union, r[0]))
         if total:
-            rows.append(("GPU section total", a.total, b.total))
+            rows.append((section_total_label(a.mode), a.total, b.total))
         for name, x, y in rows:
             print(f"{name:<33} {x.union/scale:11.6f} {y.union/scale:11.6f} {(x.union-y.union)/scale:+11.6f}"
                   f" {x.exclusive/scale:12.6f} {y.exclusive/scale:12.6f} {(x.exclusive-y.exclusive)/scale:+13.6f}"
                   f" {x.summed/scale:11.6f} {y.summed/scale:11.6f} {x.launches/n:11.2f} {y.launches/n:11.2f}")
 
     print("Times in ms/step, savings = A-B. Sums include concurrent passes.")
+    if a.mode == "dispatch":
+        print("Section envelopes include inter-encoder gaps. Use the exact kernel sum for dispatch time.")
     table("kind", a.kinds, b.kinds, True)
     table("section by layer", a.rows, b.rows)
     print(f"\n{'elapsed ms/step':<33} {'A':>11} {'B':>11} {'A-B':>11}")
@@ -476,7 +482,7 @@ def aligned(a, b):
                 yield dict(e, pid=pid, tid=lanes[key], ts=offset + (e["ts"] - origin))
         def counters(step):
             return {**step.times, **{f"kind / {k}": v for k, v in step.kinds.items()},
-                    "GPU section total": step.total}
+                    section_total_label(a.mode): step.total}
         left, right = counters(x), counters(y)
         current = left.keys() | right.keys()
         for key in sorted(current | previous):
