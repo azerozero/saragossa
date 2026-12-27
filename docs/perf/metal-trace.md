@@ -32,13 +32,49 @@ the group to disappear before releasing the lock. A second interrupt can
 kill the recorder while the lock holder still handles cleanup. Use foreground
 commands whose workers stay in that group. Startup includes the helper.
 
+The helper calls `exec` in the same PID. Instruments can still display
+`python3`. The [Perfetto converter](tracing.md#inspect-flash-next-sections-and-metal-encoders)
+uses the launch arguments and the selected run's process list to resolve
+`--process saragossa`. A numeric PID also works.
+
+## Request Shader Timeline
+
+Shader Timeline is a **Metal Application** recording option. Xcode 27.3's
+`xctrace list instruments` has no standalone Shader Timeline instrument.
+[Xcode's JSON interface](https://developer.apple.com/documentation/xcode-release-notes/xcode-27-release-notes)
+accepts settings advertised by `--show-recording-options`. No public JSON
+key for Shader Timeline has been verified here. The wrapper uses
+`xctrace record --template PATH`.
+
+- `--shader-timeline` requests sampled shader data using a private copy of
+  the installed Metal System Trace template. The wrapper sets its
+  `shaderprofiler` boolean and removes the copy when the lock holder exits.
+  The archive layout is undocumented. This experimental path was checked
+  against the Xcode 27.3 template offline. A different layout can cause
+  the wrapper to stop before launch.
+- To use an [Instruments template](https://developer.apple.com/library/archive/documentation/AnalysisTools/Conceptual/instruments_help-collection/)
+  directly, open Metal System Trace, choose **Recording Options → Metal
+  Application**, enable **Shader Timeline**, then choose **File → Save As
+  Template**. Pass `--shader-timeline="/path/to/Saved.tracetemplate"` in
+  place of the bare flag.
+
+Check the recorded setting with `xcrun xctrace list runs --input FILE.trace
+--verbose`. This output can include environment variables. Keep it private.
+Use [the sample conversion recipe](tracing.md#shader-timeline-and-per-dispatch-timing)
+to verify that the table contains compute samples. Shader Timeline estimates
+time by shader. Exact GPU intervals for individual dispatches require
+separate measurements.
+
+## Export a kernel summary
+
 Export can run under an existing lock. It never launches the workload.
 Use a new export directory. It receives `toc.xml`, the candidate tables from
 `xctrace export --xpath` and `summary.json`. The first usable table supplies
-per-kernel calls and summed GPU nanoseconds across the recording. Concurrent
-dispatches can overlap. The sum can exceed elapsed time. Some Xcode versions
-only expose command buffers or CPU-side durations. In that case the kernel
-list is empty. Inspect the TOC or open the bundle in Instruments.
+row counts and summed GPU nanoseconds grouped by kernel or pipeline field.
+Concurrent work can overlap. The sum can exceed elapsed time. The stock
+Xcode 27.3 `metal-gpu-intervals` table has encoder labels and no kernel
+column. An empty kernel list is expected when no usable table exists.
+Use `xctrace_to_perfetto.py` for encoder intervals or sampled shaders.
 
 Only raw positive nanoseconds from GPU duration or GPU time columns count.
 A generic duration is accepted only for the Metal GPU intervals schema

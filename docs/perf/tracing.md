@@ -50,7 +50,7 @@ outside the checkout.
   Compare gaps within one clock and thread only. Matching horizontal positions
   across clock domains do **not** establish concurrency or queue latency.
 
-## Attribute a Flash-Next decode step to sections and kernels
+## Inspect Flash-Next sections and Metal encoders
 
 Set `BIN` to the absolute path of a `saragossa` binary built from this checkout
 with `metal,devtools` for the `qwen4-greedy` command. The engine also supports
@@ -68,13 +68,19 @@ python3 -I -B tools/gpulock.py run --owner qwen-trace --prio 25 -- \
     --input-ids "@$IDS4096" --max-tokens 16 --mtp-depth 0
 ```
 
-For kernel intervals, capture the **same run** as its Chrome trace. The
-[recording wrapper](metal-trace.md) takes its own lock, forwards the trace
-variables and runs `xcrun xctrace record --template 'Metal System Trace' --time-limit 30s`
-with a launch window. The limit includes loading and prefill. Check that the
-target finished, and adjust it if necessary.
+The default **Metal System Trace** gives GPU activity intervals per encoder
+in `metal-gpu-intervals`. In ordinary Flash-Next AR decode a single serial
+compute encoder contains the dispatches for a token. Expect one interval per
+step on this path. An encoder can also have several active intervals, as
+seen during prefill. Stage sampling splits the encoder at section boundaries.
+
+To see encoder intervals alongside sections, capture both in the **same run**.
+The [recording wrapper](metal-trace.md) takes its own lock and forwards the
+trace variables. The time limit includes loading and prefill. Check that
+the target finished before interpreting the trace.
 
 ```sh
+out=$(mktemp -d)
 SARAGOSSA_TRACE_CHROME="$out/run.json" SARAGOSSA_TRACE_GPU_SECTIONS=1 \
   tools/metal_trace.sh record --output "$out" --time-limit 30s -- \
   "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
@@ -136,21 +142,72 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   is unknown. Internal gaps name the adjacent passes, layers and zero-based
   index of the following section. These inferred intervals have no launches
   and never count as samples. Incomplete steps omit them.
-- **Metal kernels (xctrace)** shows recorded compute intervals. The converter
-  queries `xctrace export --toc` then selects only the GPU intervals table
-  with `--xpath`. For multiple runs, pass `--run NUMBER` from the TOC
-  (one-based position if unnumbered). The table must be unique in that run.
-  Missing tables produce a list of schemas. Use the process
-  name shown by Instruments, or omit `--process` to include all processes.
-  Some recordings expose only command labels. Those rows can span multiple
-  kernels. The printed ranking sums interval time and counts over the whole
-  capture, including prefill. Overlapping intervals can exceed wall time.
-  Without `--merge` the earliest compute interval starts at zero. A merge
-  aligns the first GPU buffer starts, approximating the Instruments start
-  with the first selected compute interval if needed. This single offset
-  cannot correct drift, missing lead-in work or unrelated GPU activity.
+- **Metal encoders (xctrace)** shows labelled compute intervals, excluding
+  blits. Inspect `process`, `pid`, `cmdbuffer-id`, `encoder-id` and
+  `gpu-submission-id` in the slice arguments. The ranking sums time and
+  counts rows across the whole recording, including prefill. Overlapping
+  intervals can exceed wall time. One label can cover many kernels.
 
-The switch requires a nonempty `SARAGOSSA_TRACE_CHROME`. It enables command
+The converter queries `xctrace export --toc` and selects one table with
+`--xpath`. For multiple runs, pass `--run NUMBER` from the TOC (one-based
+position if unnumbered). The table must be unique in that run.
+`--process saragossa` also matches the launch PID when Instruments keeps
+the Python helper's name after `exec`. For ambiguous names, pass a PID or
+`'name (PID)'` from the diagnostic. Omit the filter to include all processes.
+
+Without `--merge`, the earliest selected interval starts at zero. Use this
+mode if the Chrome file contains only `accelerations`. A merge needs a GPU
+command buffer in that file. It aligns the first GPU buffer starts, using
+the first selected interval when Instruments lacks a buffer start. The
+offset can be misleading if Instruments includes prefill and the Chrome
+trace starts at decode. It cannot correct drift or unrelated GPU activity.
+
+### Shader Timeline and per-dispatch timing
+
+On an M5 Max with Xcode 27.3, the stock template reported Shader Timeline
+disabled. Both `metal-shader-profiler-intervals` and
+`gpu-shader-profiler-interval` appeared in the TOC with zero rows. The
+2,068 rows in `metal-gpu-execution-points` matched the start and end of all
+1,034 GPU intervals exactly by submission ID and timestamp. The `function`
+values 1 and 2 mark those edges. They supply no additional dispatch boundaries.
+The 4,096-token prompt and 16-token AR run produced 30 non-blit compute
+intervals across 18 encoders, including 16 single-interval decode encoders.
+
+For **approximate time by shader**, request [Shader Timeline](https://developer.apple.com/videos/play/wwdc2020/10605/?time=445)
+in a fresh run with section profiling off. Apple samples the shaders
+executing within an encoder. Short dispatches can be missed. The number
+of sample intervals cannot establish a launch count.
+
+```sh
+out=$(mktemp -d)
+tools/metal_trace.sh record --shader-timeline --output "$out" --time-limit 40s -- \
+  "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
+    --input-ids "@$IDS4096" --max-tokens 16 --mtp-depth 0
+xcrun xctrace list runs --input "$out"/*.trace --verbose | grep 'Shader Timeline'
+python3 -I -B tools/xctrace_to_perfetto.py "$out"/*.trace --process saragossa \
+  --shader-timeline --top 20 -o "$out/shaders.json"
+```
+
+The [template copy is experimental](metal-trace.md#request-shader-timeline).
+Verify that Instruments reports Shader Timeline enabled and that the
+converter finds labelled compute samples in `metal-shader-profiler-intervals`.
+It fails if the table is missing or empty. The **Metal shader samples
+(xctrace)** track uses sample durations and ranks by shader name, falling
+back to function or pipeline labels. Omit the converter flag to inspect
+the encoder track from the same recording.
+
+For **per-dispatch GPU timing**, each dispatch needs its own measured
+boundaries and an identity linking the pair to the kernel. A device with
+[dispatch-boundary counter sampling](https://developer.apple.com/documentation/metal/sampling-gpu-data-into-counter-sample-buffers)
+can take timestamps around each dispatch. With stage boundaries alone,
+isolating one dispatch per compute pass would change the workload.
+The engine's section counters bracket groups of launches. Neither trace
+recipe above provides a pair of timestamps for each kernel invocation.
+
+### Section sampling overhead
+
+`SARAGOSSA_TRACE_GPU_SECTIONS=1` requires a nonempty
+`SARAGOSSA_TRACE_CHROME`. It enables command
 spans and launch counts while preserving the normal encode-ahead policy.
 Leave `SARAGOSSA_RUST_DECODE_PROFILE` unset to keep that policy.
 Leave `SARAGOSSA_FLASH_NEXT_PROFILE` unset because that
@@ -265,8 +322,8 @@ python3 -I -B tools/perfetto_compare.py "$out/moe-0.json" "$out/moe-default.json
 
 Open `compared.json` in Perfetto for the two aligned runs and per-step A−B
 counters in milliseconds. Each host timeline starts at its first matched
-span because its clock is independent. For a kernel breakdown, substitute
-the two corresponding merged traces from the previous recipe. Run
+span because its clock is independent. The comparator excludes encoder
+intervals and Shader Timeline samples from kernel launch coverage. Run
 `python3 -I -B tools/test_perfetto_compare.py` for the CPU-only self-test.
 
 ## Disabled path
