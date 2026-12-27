@@ -18,7 +18,8 @@ Choose **Open trace file** and select `$out/trace.json`, or drop the file on
 the timeline. The trace contains stage names and timings. Keep trace files
 outside the checkout.
 
-- The path alone enables no profiler. The prefill flag covers prefill,
+- The path alone writes one `accelerations` instant at the first session
+  start and enables no profiler. The prefill flag covers prefill,
   including replay and MTP seeds. The decode flag covers prefill and decode.
   With `devtools`, `SARAGOSSA_FLASH_NEXT_PROFILE=1` or `2` also enables both.
   That profiler still uses its own encoder counters for its existing report.
@@ -77,9 +78,10 @@ open https://ui.perfetto.dev
 
 Choose **Open trace file** and load `merged.json` or `sections.json`.
 
-- **Host** spans show staging, encoding and blocking waits. **GPU command
-  buffers** show elapsed device time. Each submitting thread has its own
-  GPU origin. Keep comparisons within a clock domain.
+- **Host** spans show staging, encoding, submission (including the thermal
+  guard) and blocking waits. **GPU command buffers** show elapsed device
+  time. Each submitting thread has its own GPU origin. Keep comparisons
+  within a clock domain.
 - **GPU sections** appear inside AR buffers, MTP draft and target verification.
   Inspect `layer` (zero-based, null outside layers), `launches` and
   `sampling_mode`. QSA includes index selection and top-k. Other slices cover
@@ -118,16 +120,64 @@ the same command buffer. Extra boundaries can serialize work and change
 timings. Use these runs for attribution and measure throughput separately
 with profiling off.
 
+## Compare a decode lever
+
+Use one session and one request per file. The `accelerations` event records
+each switch’s value and source (`env`, `profile`, `default` or `declined build`),
+the device, native NAX support, compiled NAX matmul availability and actual
+use. The first request adds MTP depth. Lazy build failures update the same
+event. Section arguments such as `encode`, `moe`, `matmul` and `topk` show
+which paths ran. The comparator prints the switch diff first. Repeat
+`--lever KEY` for each expected change, including source changes. Use
+`--allow-extra-diff` to allow other switch changes. Both traces must match
+on sampling mode, ordered decode buffer kinds and count after `--skip`,
+and any model and prompt metadata. New traces identify the local checkpoint
+by a hash of its path and config, and the prompt by a hash of its token IDs.
+If both snapshots are missing, the tool can only check the remaining metadata.
+It rejects empty, clipped or truncated steps. Positive A−B means time saved
+per step. Each share uses the sum of GPU section savings as the denominator.
+Host spans and Metal intervals are reported separately. Kernel attribution
+uses the approximate interval start. Stage-boundary splitting is for
+attribution only. Measure end-to-end gain with `cargo xtask abba` and tracing
+disabled.
+
+For the MoE experiment, use a binary with both tracing and the three-dispatch
+MoE implementation. A build with only the legacy driver reports
+`SARAGOSSA_QWEN4_MOE_DECODE` and `SARAGOSSA_QWEN4_ENCODE_AHEAD` as
+`declined build` and retains the requested values. A request alone cannot
+establish a gain. Check that the path actually changes on eligible layers.
+
+```sh
+out=$(mktemp -d)
+for moe in 0 1; do
+  python3 -I -B tools/gpulock.py run --owner qwen-trace --prio 25 -- \
+    env SARAGOSSA_TRACE_CHROME="$out/moe-$moe.json" SARAGOSSA_TRACE_GPU_SECTIONS=1 \
+        SARAGOSSA_QWEN4_MOE_DECODE="$moe" \
+    "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
+      --input-ids "@$IDS4096" --max-tokens 16 --mtp-depth 0
+done
+python3 -I -B tools/perfetto_compare.py "$out/moe-0.json" "$out/moe-1.json" \
+  --label-a off --label-b on --skip 2 --lever SARAGOSSA_QWEN4_MOE_DECODE \
+  --out "$out/compared.json"
+```
+
+Open `compared.json` in Perfetto for the two aligned runs and per-step A−B
+counters in milliseconds. Each host timeline starts at its first matched
+span because its clock is independent. For a kernel breakdown, substitute
+the two corresponding merged traces from the previous recipe. Run
+`python3 -I -B tools/test_perfetto_compare.py` for the CPU-only self-test.
+
 ## Disabled path and measurement
 
 The first Flash-Next checkpoint load resolves the exact environment name
 once per process. An absent or empty path gives each session two empty
-optional sinks. There is one branch on an `Option` per trace stage check
-(staging, encoding, submission or acceptance). A timed scope also tests
+optional timing sinks and no snapshot. Each trace stage checks an `Option`
+during staging, encoding, submission or acceptance. A timed scope also tests
 its optional start at completion. With no sink these checks skip all trace
-clocks, failure flags, thread-local state, locking, allocations, GPU timestamp
-reads, writes and diagnostics. Ordinary AR timers and any independently
-selected profilers still run. There is one inference path in the binary.
+clocks, failure flags, locking, allocations, GPU timestamp reads, writes and
+diagnostics. Dispatch annotations check thread-local recording state.
+Ordinary AR timers and any independently selected profilers still run.
+There is one inference path in the binary.
 
 The CPU test `disabled_trace_has_no_clock_or_output` opens a synthetic
 checkpoint with the path removed and all three switches requested. It exercises
