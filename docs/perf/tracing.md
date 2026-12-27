@@ -338,8 +338,13 @@ Throughput impact is unmeasured. Start at the clean candidate root with
 `MODEL` set to an absolute checkpoint directory and `PROMPTS` to a directory
 containing `p4096.ids` and `p32768.ids` of the corresponding lengths. Use
 an up-to-date `origin/main` with the same decode probe. Build both release
-test binaries with the same toolchain and flags. Copy each executable
-before reusing the target directory.
+test binaries with the same toolchain and flags. Copy each executable and
+save its Cargo artifact settings before reusing the target directory.
+For `--baseline`, xtask requires a `<libtest>.build.json` file next to
+each binary. It checks the SHA-256 of each copy and compares the profile
+directory, Cargo profile fields and resolved feature set before requesting
+the first ticket. These records do not capture arbitrary `RUSTFLAGS` or
+the compiler version.
 
 ```sh
 set -eu
@@ -357,12 +362,25 @@ build_probe() (
     --features metal,devtools --no-run --message-format=json-render-diagnostics \
     > "$run/$2.jsonl"
   python3 -I -B - "$run/$2.jsonl" "$run/$2" <<'PY'
-import json, shutil, sys
+import hashlib, json, os, shutil, sys
+from pathlib import Path
 with open(sys.argv[1]) as log:
-    binary, = (r["executable"] for r in map(json.loads, log)
-               if r["reason"] == "compiler-artifact" and r["profile"]["test"]
-               and r["target"]["name"] == "saragossa" and r.get("executable"))
+    artifact, = (r for r in map(json.loads, log)
+                 if r["reason"] == "compiler-artifact" and r["profile"]["test"]
+                 and r["target"]["name"] == "saragossa" and r["target"]["kind"] == ["lib"]
+                 and r.get("executable"))
+binary = Path(artifact["executable"])
+profile_dir = binary.relative_to(os.environ["CARGO_TARGET_DIR"]).parts[0]
+if profile_dir != "release":
+    raise SystemExit(f"expected a native release build, got {binary}")
 shutil.copy2(binary, sys.argv[2])
+digest = hashlib.sha256()
+with open(sys.argv[2], "rb") as copy:
+    for chunk in iter(lambda: copy.read(1024 * 1024), b""):
+        digest.update(chunk)
+with open(sys.argv[2] + ".build.json", "x") as meta:
+    json.dump(dict(sha256=digest.hexdigest(), profile_dir=profile_dir,
+                   profile=artifact["profile"], features=artifact["features"]), meta)
 PY
 )
 build_probe "$run/main" A
@@ -381,8 +399,8 @@ export SARAGOSSA_QWEN4EXP_DIR="$MODEL"
 
 Run the built xtask directly. It acquires one GPU ticket per block, strips
 inherited tracing settings and uses identical flags for both revisions.
-Keep both worktrees and binaries in place through any resume. Each of the
-12 balanced ABBA/BAAB blocks per length uses a fresh process for each
+Keep both worktrees, binaries and build records in place through any resume.
+Each of the 12 balanced ABBA/BAAB blocks per length uses a fresh process per
 slot, with a warm request before measurement. The probe times 128 AR
 tokens after first-token readback. The runner checks both executable
 hashes, the reported revisions, prompt identity, partition, encode-ahead

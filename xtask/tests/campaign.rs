@@ -766,18 +766,31 @@ fn admission_pauses_the_timeout_and_measurement_restarts_it() {
     }
 }
 
-#[test]
-fn decode_baseline_runs_the_matching_binary_for_every_slot() -> std::io::Result<()> {
-    let temp = fixture();
-    let dir = temp.path();
-    let revision = "a".repeat(40);
+fn comparison(dir: &Path, revision: &str) -> std::io::Result<Command> {
+    use sha2::{Digest, Sha256};
+
     script(
         dir,
         "baseline",
-        &include_str!("probe.py").replace("test-revision", &revision),
+        &include_str!("probe.py").replace("test-revision", revision),
     );
-    let result = command(dir)
-        .env("SARAGOSSA_TRACE_CHROME", "unused.json")
+    for (name, features) in [
+        ("baseline", ["metal", "devtools"]),
+        ("probe", ["devtools", "metal"]),
+    ] {
+        let hash: String = Sha256::digest(fs::read(dir.join(name))?)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let record = serde_json::json!({
+            "sha256": hash, "features": features, "profile_dir": "release",
+            "profile": {"opt_level": "3", "debuginfo": 0, "test": true,
+                        "debug_assertions": false, "overflow_checks": false}
+        });
+        fs::write(dir.join(format!("{name}.build.json")), record.to_string())?;
+    }
+    let mut cmd = command(dir);
+    cmd.env("SARAGOSSA_TRACE_CHROME", "unused.json")
         .env("SARAGOSSA_TRACE_GPU_SECTIONS", "1")
         .env("SARAGOSSA_RUST_DECODE_PROFILE_SITES", "1")
         .args([
@@ -798,8 +811,58 @@ fn decode_baseline_runs_the_matching_binary_for_every_slot() -> std::io::Result<
             "3",
             "--env",
             "SARAGOSSA_QWEN4_ENCODE_AHEAD=1",
-        ])
-        .output()?;
+        ]);
+    Ok(cmd)
+}
+
+#[test]
+fn decode_baseline_refuses_incompatible_builds_before_a_ticket() -> std::io::Result<()> {
+    for (field, value, reason) in [
+        (
+            "/profile_dir",
+            serde_json::json!("debug"),
+            "profiles differ",
+        ),
+        (
+            "/profile/opt_level",
+            serde_json::json!("2"),
+            "profiles differ",
+        ),
+        ("/features", serde_json::json!(["metal"]), "features differ"),
+        ("/sha256", serde_json::json!("stale"), "stale libtest"),
+        ("/profile", Value::Null, "incomplete Cargo libtest profile"),
+    ] {
+        let temp = fixture();
+        let dir = temp.path();
+        let mut cmd = comparison(dir, &"a".repeat(40))?;
+        let mut record: Value = serde_json::from_str(&read(dir, "probe.build.json"))?;
+        *record.pointer_mut(field).unwrap() = value;
+        fs::write(dir.join("probe.build.json"), record.to_string())?;
+        let result = cmd.output()?;
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(reason),
+            "{result:?}"
+        );
+        assert!(!dir.join("tickets").exists());
+    }
+    let temp = fixture();
+    let dir = temp.path();
+    let mut cmd = comparison(dir, &"a".repeat(40))?;
+    fs::remove_file(dir.join("baseline.build.json"))?;
+    let result = cmd.output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("open libtest build metadata"));
+    assert!(!dir.join("tickets").exists());
+    Ok(())
+}
+
+#[test]
+fn decode_baseline_runs_the_matching_binary_for_every_slot() -> std::io::Result<()> {
+    let temp = fixture();
+    let dir = temp.path();
+    let revision = "a".repeat(40);
+    let result = comparison(dir, &revision)?.output()?;
     assert!(
         result.status.success(),
         "{}",
@@ -807,6 +870,10 @@ fn decode_baseline_runs_the_matching_binary_for_every_slot() -> std::io::Result<
     );
     let results = report(dir, "results");
     assert_eq!(results["artifact"]["baseline"]["revision"], revision);
+    assert_eq!(
+        results["artifact"]["baseline"]["build"]["features"],
+        serde_json::json!(["devtools", "metal"])
+    );
     assert_eq!(results["artifact"]["revision"], "test-revision");
     assert_eq!(results["summary"]["4"]["a"]["samples"], 6);
     assert_eq!(results["summary"]["4"]["b"]["samples"], 6);

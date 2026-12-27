@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -26,12 +27,56 @@ pub struct Baseline {
     pub path: PathBuf,
     pub sha256: String,
     pub revision: String,
+    build: LibtestBuild,
+}
+
+// Older revisions cannot report their build settings from inside the probe.
+// Keep Cargo's artifact metadata with the copied file and pin it on resume.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LibtestBuild {
+    profile_dir: String,
+    profile: serde_json::Value,
+    features: BTreeSet<String>,
+}
+
+impl LibtestBuild {
+    fn read(binary: &Path, digest: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Record {
+            sha256: String,
+            #[serde(flatten)]
+            build: LibtestBuild,
+        }
+
+        let mut path = binary.as_os_str().to_owned();
+        path.push(".build.json");
+        let record: Record = serde_json::from_reader(
+            File::open(&path).with_context(|| format!("open libtest build metadata {path:?}"))?,
+        )
+        .with_context(|| format!("invalid libtest build metadata {path:?}"))?;
+        ensure!(
+            record.sha256 == digest,
+            "stale libtest build metadata {path:?}"
+        );
+        let build = record.build;
+        let profile = &build.profile;
+        ensure!(
+            !build.profile_dir.is_empty()
+                && profile["test"] == true
+                && profile["opt_level"].is_string()
+                && profile["debug_assertions"].is_boolean()
+                && profile["overflow_checks"].is_boolean()
+                && profile.get("debuginfo").is_some(),
+            "incomplete Cargo libtest profile in {path:?}"
+        );
+        Ok(build)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Artifact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub baseline: Option<Baseline>,
+    pub baseline: Option<Box<Baseline>>,
     pub path: PathBuf,
     pub sha256: String,
     pub revision: String,
@@ -176,6 +221,32 @@ pub fn prepare(o: &Options) -> Result<Artifact> {
     {
         revision.push_str("-dirty");
     }
+    let sha256 = sha(&path)?;
+    let baseline = if let Some((rev, file)) = &o.baseline {
+        let digest = sha(file)?;
+        ensure!(
+            digest != sha256 && rev != &revision,
+            "expected two different revisions and binaries"
+        );
+        let build = LibtestBuild::read(file, &digest)?;
+        let candidate = LibtestBuild::read(&path, &sha256)?;
+        ensure!(
+            build.profile_dir == candidate.profile_dir && build.profile == candidate.profile,
+            "libtest build profiles differ"
+        );
+        ensure!(
+            build.features == candidate.features,
+            "libtest features differ"
+        );
+        Some(Box::new(Baseline {
+            path: file.clone(),
+            sha256: digest,
+            revision: rev.clone(),
+            build,
+        }))
+    } else {
+        None
+    };
     let files = model_files(&o.flags)?;
     let model_sha256 = if files.is_empty() {
         None
@@ -192,21 +263,6 @@ pub fn prepare(o: &Options) -> Result<Artifact> {
         Some(hex(hash.finalize()))
     };
     let device = output(Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]))?;
-    let sha256 = sha(&path)?;
-    let baseline = if let Some((rev, file)) = &o.baseline {
-        let digest = sha(file)?;
-        ensure!(
-            digest != sha256 && rev != &revision,
-            "expected two different revisions and binaries"
-        );
-        Some(Baseline {
-            path: file.clone(),
-            sha256: digest,
-            revision: rev.clone(),
-        })
-    } else {
-        None
-    };
     Ok(Artifact {
         baseline,
         sha256,
@@ -696,11 +752,16 @@ mod tests {
         fs::write(&a, "A")?;
         fs::write(&b, "B")?;
         let artifact = Artifact {
-            baseline: Some(Baseline {
+            baseline: Some(Box::new(Baseline {
                 path: a.clone(),
                 revision: "main".into(),
                 sha256: sha(&a)?,
-            }),
+                build: LibtestBuild {
+                    profile_dir: "release".into(),
+                    profile: serde_json::json!({"test": true}),
+                    features: BTreeSet::new(),
+                },
+            })),
             path: b.clone(),
             revision: "candidate".into(),
             sha256: sha(&b)?,

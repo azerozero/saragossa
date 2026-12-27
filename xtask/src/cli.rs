@@ -9,6 +9,7 @@ cargo xtask abba --test DECODE_PATH --baseline SHA=LIBTEST_A --bin LIBTEST_B --l
 cargo xtask profile [--test PATH] [--mode 1|2|both] [--len 4096,32768]
 cargo xtask oracle --test PATH [--test PATH ...] [--len 4096,32768]
 cargo xtask resume DIR/partial.json
+With --baseline, both libtests require matching LIBTEST.build.json files (docs/perf/tracing.md).
 Common options: --timeout-secs 3600 --owner NAME --prio 15 --out NEW_DIR --bin LIBTEST --ids 'p{len}.ids' --env KEY=VALUE --allow-daemon NAME
 Use exact ignored library paths, SARAGOSSA_QWEN4EXP_DIR and --ids or SARAGOSSA_QWEN4_DIAG_IDS.
 Run outside gpulock. See docs/perf/methodology.md.";
