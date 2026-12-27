@@ -172,11 +172,24 @@ fn check_trace(events: &[Value], mtp: bool, batched: bool) -> DiagResult {
             assert_eq!(event["cat"], stage);
             let args = &event["args"];
             assert!(!slices.is_empty());
-            assert_eq!(args["expected"], slices.len());
-            assert_eq!(args["emitted"], slices.len());
-            for key in ["invalid", "clipped", "dropped"] {
+            assert_eq!(args["expected"], slices.len(), "{event}");
+            assert_eq!(args["emitted"], slices.len(), "{event}");
+            assert_eq!(args["truncated"], false);
+            for key in ["invalid", "clipped", "outside_buffer", "dropped"] {
                 assert_eq!(args[key], 0, "{event}");
             }
+            assert_eq!(slices.last().unwrap()["name"], "lm_head/argmax", "{event}");
+            assert_eq!(
+                slices
+                    .iter()
+                    .filter(|s| s["name"] == "lm_head/argmax")
+                    .count(),
+                if stage == "MTP verify" && !batched {
+                    2
+                } else {
+                    1
+                }
+            );
             let rows = stage == "MTP verify" && batched;
             let ahead = rows || (!mtp && index > 0);
             for slice in &slices {
@@ -215,13 +228,6 @@ fn check_trace(events: &[Value], mtp: bool, batched: bool) -> DiagResult {
                     .filter(|s| s["name"] == "HC" && s["args"]["layer"].is_null())
                     .collect();
                 assert!(staging.len() >= 2);
-                assert_eq!(
-                    slices
-                        .iter()
-                        .filter(|s| s["name"] == "lm_head/argmax")
-                        .count(),
-                    2
-                );
                 let first = slices
                     .iter()
                     .position(|s| s["name"] == "lm_head/argmax")

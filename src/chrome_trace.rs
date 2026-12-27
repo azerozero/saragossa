@@ -419,7 +419,7 @@ pub(crate) mod flash {
             } else {
                 "stage_boundary"
             };
-            match timing.sections() {
+            match timing.sections(command) {
                 Ok(sections) => sink.write(|writer| {
                     writer.gpu_sections(
                         self.stage,

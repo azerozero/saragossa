@@ -172,7 +172,7 @@ impl FlashNextSession {
         // AR step then advances every trunk KV by exactly one row.
         self.position = pos;
         let queue = self.queue.clone();
-        // Each live recording owns its resolve buffer and pairs. Only a
+        // Each live recording owns its sample buffer and pairs. Only a
         // completed submission returns them to the session for reuse.
         let _observation = self.trace.observe();
         let sections = if stage.sections_enabled() && self.sections.is_some() {
@@ -188,7 +188,7 @@ impl FlashNextSession {
         let result = Recording::new(&queue, stage, sections, |command, guard, slot| {
             let mut encoders = Encoders::recorded(command, guard, slot, mode);
             let result = encode(self, &mut encoders);
-            encoders.end_step(slot, result.is_ok());
+            encoders.end_step(slot);
             result
         });
         self.position = position;

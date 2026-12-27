@@ -99,7 +99,7 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   can alternate. Both builds split the rows path at the same boundaries.
   A folded `moe=fused3` includes the shared expert in its three launches.
   The generic rows fallback can also contain a merged MoE.
-- Each recorded buffer owns its counter pairs and resolve storage until
+- Each recorded buffer owns its counter pairs and shared sample storage until
   completion. An AR successor and a prepared MTP verifier can record while
   the preceding buffer runs. Cancelled recordings emit no steps.
   `encode` records `serial` or `ahead` for the submitted buffer.
@@ -135,8 +135,8 @@ compute encoder and inserts sampling barriers. Stage sampling opens one
 compute encoder per contiguous section. For example, three HC sections,
 one attention section and three to five alternating MoE sections per layer
 give roughly **7–9 encoders per layer** plus PLE, the mixer and the head,
-versus one compute encoder per token. Both modes add one resolve blit in
-the same command buffer. Extra boundaries can serialize work and change
+versus one compute encoder per token. Both modes resolve the reserved
+samples on the CPU after command completion. Extra boundaries can change
 timings. Use these runs for attribution and measure throughput separately
 with profiling off.
 

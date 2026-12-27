@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 
 use metal::{
-    Buffer, CommandBufferRef, ComputeCommandEncoderRef, CounterSampleBuffer,
-    CounterSampleBufferDescriptor, Device, MTLCounterSamplingPoint, MTLResourceOptions,
-    MTLStorageMode, NSRange,
+    CommandBufferRef, ComputeCommandEncoderRef, CounterSampleBuffer, CounterSampleBufferDescriptor,
+    Device, MTLCommandBufferStatus, MTLCounterSamplingPoint, MTLStorageMode, NSRange,
 };
 
 use crate::{InferError, Result};
 
-use super::{byte_len, decode_profile_thread_dispatches, EncoderEndGuard};
+use super::byte_helpers::{byte_len, ensure_completed};
+use super::{decode_profile_thread_dispatches, EncoderEndGuard};
 use crate::chrome_trace::{paths, GpuSection};
 
 const COUNTER_ERROR_VALUE: u64 = u64::MAX;
@@ -79,6 +79,62 @@ fn reserve(next: &mut usize, capacity: usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+// A blit in the sampled command can overlap the last compute pass. Resolve
+// the shared samples on the CPU only once every encoder has finished.
+fn resolve_range(status: MTLCommandBufferStatus, next: usize, closed: usize) -> Result<NSRange> {
+    ensure_completed(status)?;
+    if closed.checked_mul(2) != Some(next) {
+        return Err(InferError::Metal(format!(
+            "GPU timing: {next} reserved samples for {closed} closed pairs"
+        )));
+    }
+    Ok(NSRange::new(0, next as u64))
+}
+
+// metal-rs 0.33 calculates the copy size from the length of an empty Vec
+// in resolve_counter_range. Check the NSData length and copy it directly.
+#[expect(unsafe_code, reason = "checked Metal timestamp readback from NSData")]
+fn resolve_timestamps(buffer: &metal::CounterSampleBufferRef, range: NSRange) -> Result<Vec<u64>> {
+    use objc::runtime::{Object, Sel};
+    use objc::Message;
+
+    if range.length == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = byte_len::<u64>(range.length as usize)?;
+    let error = |e| InferError::Metal(format!("resolveCounterRange: {e}"));
+    objc::rc::autoreleasepool(|| {
+        // SAFETY: The completed shared timestamp buffer owns the reserved
+        // range. The nullable NSData stays live throughout this pool.
+        let data = unsafe {
+            buffer
+                .send_message::<_, *const Object>(Sel::register("resolveCounterRange:"), (range,))
+                .map_err(error)?
+                .as_ref()
+        }
+        .ok_or_else(|| InferError::Metal("resolveCounterRange returned nil".into()))?;
+        // SAFETY: NSData.length returns its byte count as NSUInteger.
+        let length: u64 =
+            unsafe { data.send_message(Sel::register("length"), ()) }.map_err(error)?;
+        if length != bytes {
+            return Err(InferError::Metal(format!(
+                "GPU timing: resolved {length} bytes, expected {bytes}"
+            )));
+        }
+        let mut samples = vec![0_u64; range.length as usize];
+        // SAFETY: Both NSData and the aligned u64 destination contain exactly
+        // `bytes` bytes. getBytes:length: copies synchronously inside the pool.
+        unsafe {
+            data.send_message::<_, ()>(
+                Sel::register("getBytes:length:"),
+                (samples.as_mut_ptr(), bytes),
+            )
+        }
+        .map_err(error)?;
+        Ok(samples)
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct TimingAccum {
     total_ns: u128,
@@ -88,7 +144,7 @@ struct TimingAccum {
 /// Timestamp pairs for one command buffer. Decode reuses the storage across steps.
 pub(crate) struct KernelTiming {
     sample_buffer: CounterSampleBuffer,
-    resolved_buffer: Buffer,
+    device: Device,
     sample_count: usize,
     next_sample: usize,
     mode: SamplingMode,
@@ -161,17 +217,13 @@ impl KernelTiming {
         let sample_buffer = device
             .new_counter_sample_buffer_with_descriptor(&descriptor)
             .map_err(|error| InferError::Metal(format!("MTLCounterSampleBuffer: {error}")))?;
-        let resolved_buffer = device.new_buffer(
-            byte_len::<u64>(sample_count)?,
-            MTLResourceOptions::StorageModeShared,
-        );
         stderrln!(
             "gpu_timestamps active: counter_set={} mode={mode:?} samples={sample_count}",
             counter_set.name()
         );
         Ok(Self {
             sample_buffer,
-            resolved_buffer,
+            device: device.clone(),
             sample_count,
             next_sample: 0,
             mode,
@@ -241,7 +293,7 @@ impl KernelTiming {
         self.next_sample = 0;
         self.dropped = 0;
         self.last_dropped = None;
-        self.clock_start = sample_clock(self.resolved_buffer.device());
+        self.clock_start = sample_clock(&self.device);
     }
 
     /// Consecutive groups of the same kind in one layer share a sample pair.
@@ -305,47 +357,33 @@ impl KernelTiming {
         self.dropped
     }
 
-    /// Encodes the resolution of the timestamps into a CPU-readable buffer.
-    pub(crate) fn encode_resolve(&self, command_buffer: &CommandBufferRef) {
-        if self.next_sample == 0 {
-            return;
-        }
-        let blit = command_buffer.new_blit_command_encoder();
-        blit.resolve_counters(
-            &self.sample_buffer,
-            NSRange::new(0, self.next_sample as u64),
-            &self.resolved_buffer,
-            0,
-        );
-        blit.end_encoding();
-    }
-
-    /// Only read after the resolving command buffer completes.
-    #[allow(
-        unsafe_code,
-        reason = "reads a Shared MTLBuffer of counter results after the GPU wait"
-    )]
-    fn samples(&self) -> Result<&[u64]> {
-        let ptr = self.resolved_buffer.contents().cast::<u64>();
-        if ptr.is_null() {
-            return Err(InferError::Metal(
-                "GPU timing results MTLBuffer has no CPU pointer".to_string(),
-            ));
-        }
-        // SAFETY: `resolved_buffer` is StorageModeShared and sized for
-        // at least `next_sample` aligned u64 values, and the command buffer that called
-        // `resolveCounters` has completed before this read.
-        Ok(unsafe { std::slice::from_raw_parts(ptr, self.next_sample) })
-    }
-
-    pub(crate) fn sections(&self) -> Result<impl Iterator<Item = Option<GpuSection>> + '_> {
-        let clock = Calibration::new(
-            self.clock_start,
-            sample_clock(self.resolved_buffer.device()),
-        );
-        let samples = self.samples()?;
+    pub(crate) fn sections(
+        &self,
+        command: &CommandBufferRef,
+    ) -> Result<impl Iterator<Item = Option<GpuSection>> + '_> {
+        let range = resolve_range(command.status(), self.next_sample, self.pairs.len())?;
+        let samples = resolve_timestamps(&self.sample_buffer, range)?;
+        let clock = Calibration::new(self.clock_start, sample_clock(&self.device));
+        let mut warned = false;
         Ok(self.pairs.iter().map(move |pair| {
-            let (start, end) = clock?.pair(*samples.get(pair.start)?, *samples.get(pair.end)?)?;
+            let clock = clock?;
+            let raw = (*samples.get(pair.start)?, *samples.get(pair.end)?);
+            let Some((start, end)) = clock.pair(raw.0, raw.1) else {
+                if !warned {
+                    stderrln!(
+                        "gpu_timestamps invalid label={} slots={}/{} ticks={}/{} clock={}..{}",
+                        pair.label,
+                        pair.start,
+                        pair.end,
+                        raw.0,
+                        raw.1,
+                        clock.first,
+                        clock.last
+                    );
+                    warned = true;
+                }
+                return None;
+            };
             Some(GpuSection {
                 name: pair.label,
                 layer: pair.layer,
@@ -358,11 +396,11 @@ impl KernelTiming {
     }
 
     /// Prints the per-label table after `wait_until_completed`.
-    pub(super) fn dump_report(&self) -> Result<()> {
+    pub(super) fn dump_report(&self, command: &CommandBufferRef) -> Result<()> {
         let mut rows: HashMap<&'static str, TimingAccum> = HashMap::new();
         for GpuSection {
             name, start, end, ..
-        } in self.sections()?.flatten()
+        } in self.sections(command)?.flatten()
         {
             let entry = rows.entry(name).or_default();
             entry.total_ns += u128::from(end - start);
@@ -512,6 +550,47 @@ mod tests {
         }
         assert_eq!(reserve(&mut next, 4096), None);
         assert_eq!(next, 4096);
+    }
+
+    #[test]
+    fn resolve_includes_the_head_only_after_the_last_encoder_completes() -> Result<()> {
+        use MTLCommandBufferStatus::{Completed, Scheduled};
+
+        // Synthetic AR, folded AR, legacy AR, and an exactly full buffer.
+        // Both sampling modes address the same zero-based timestamp slots.
+        for (pairs, capacity) in [(30, 416), (203, 3968), (363, 3968), (2048, 4096)] {
+            let mut next = 0;
+            let mut counters = vec![COUNTER_ERROR_VALUE; capacity];
+            let slots: Vec<_> = (0..pairs)
+                .map(|i| {
+                    let (start, end) = reserve(&mut next, capacity).unwrap();
+                    counters[start] = 100 + 2 * i as u64;
+                    if i + 1 < pairs {
+                        counters[end] = counters[start] + 1;
+                    }
+                    (start, end)
+                })
+                .collect();
+            let (start, end) = slots[pairs - 1];
+            assert_eq!((start, end), (pairs * 2 - 2, pairs * 2 - 1));
+            let clock = Calibration::new((1, 100), (5001, 5100)).unwrap();
+            assert_eq!(clock.pair(counters[start], counters[end]), None);
+            assert!(resolve_range(Scheduled, next, pairs).is_err());
+            assert!(resolve_range(Completed, next, pairs - 1).is_err());
+
+            counters[end] = counters[start] + 1;
+            let range = resolve_range(Completed, next, pairs)?;
+            assert_eq!((range.location, range.length), (0, (end + 1) as u64));
+            let samples = &counters[..range.length as usize];
+            for (i, (a, b)) in slots.into_iter().enumerate() {
+                let offset = 2 * i as u64;
+                assert_eq!(
+                    clock.pair(samples[a], samples[b]),
+                    Some((offset, offset + 1))
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

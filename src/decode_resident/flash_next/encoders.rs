@@ -297,17 +297,11 @@ impl<'a> Encoders<'a> {
     }
 
     /// Return the reusable counters even when encoding was rolled back.
-    pub(crate) fn end_step(mut self, slot: &mut Option<Box<KernelTiming>>, success: bool) {
+    pub(crate) fn end_step(mut self, slot: &mut Option<Box<KernelTiming>>) {
         if let Some(mut timer) = self.sections.take() {
-            let command = self.command_buffer;
             timer.close_section(&mut self.guard);
-            self.end();
-            if success {
-                timer.encode_resolve(command);
-            }
             *slot = Some(timer);
-        } else {
-            self.end();
         }
+        self.end();
     }
 }

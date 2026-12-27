@@ -1321,7 +1321,7 @@ impl FlashNextSession {
             }
             encoded
         };
-        encoders.end_step(&mut self.sections, encoded.is_ok());
+        encoders.end_step(&mut self.sections);
         if let Err(error) = encoded {
             #[cfg(feature = "devtools")]
             {
@@ -2529,7 +2529,7 @@ impl FlashNextSession {
                 qwen4_resident_decode,
             )
         })();
-        encoders.end_step(&mut self.sections, encoded.is_ok());
+        encoders.end_step(&mut self.sections);
         if let Err(error) = encoded {
             #[cfg(feature = "devtools")]
             {
@@ -2884,7 +2884,7 @@ impl FlashNextSession {
                 },
             )
         });
-        encoders.end_step(&mut self.sections, encoded.is_ok());
+        encoders.end_step(&mut self.sections);
         if let Err(error) = encoded {
             #[cfg(all(test, feature = "devtools"))]
             if let Some(mut p) = profile {
