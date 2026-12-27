@@ -21,20 +21,31 @@ const H: usize = 2048;
 #[test]
 #[ignore = "synthetic Metal affine MoE decode, both math modes"]
 fn moe_decode_ar_bitwise() -> Result<()> {
+    with_qwen4_moe_decode(true, || with_private_scratch_override(false, || check(1)))
+}
+
+#[test]
+#[ignore = "synthetic Metal implicit MoE decode versus seven legacy launches"]
+fn moe_decode_default_bitwise() -> Result<()> {
+    assert_eq!(crate::runtime_flags::qwen4_moe_decode_override(), None);
+    // Let both construction and the three-launch candidate use the default.
+    // Only the seven-launch reference inside check_case overrides the flag.
     with_private_scratch_override(false, || check(1))
 }
 
 #[test]
 #[ignore = "synthetic Metal two-row affine MoE decode, both math modes"]
 fn moe_decode_verify_bitwise() -> Result<()> {
-    with_private_scratch_override(false, || with_row_exact_matmuls(|| check(2)))
+    with_qwen4_moe_decode(true, || {
+        with_private_scratch_override(false, || with_row_exact_matmuls(|| check(2)))
+    })
 }
 
 fn check(rows: usize) -> Result<()> {
     let mut result = Ok(());
     for fast in [true, false] {
         let mode = with_metal_fast_math_override(fast, || -> Result<()> {
-            let ex = with_qwen4_moe_decode(true, MetalExecutor::new_for_flash_next)?;
+            let ex = MetalExecutor::new_for_flash_next()?;
             let w = moe_segments::with_shared_u8(&ex, moe_segments::weights(&ex)?)?;
             let residual = ex.buffer_from_slice(&inputs(rows * H, 0), "verify residual")?;
             assert!(ex.moe_decode.is_some(), "folded pipelines missing");
@@ -229,7 +240,7 @@ fn check_case(
     poison(&Scratch::new(ex, rows, pool.as_mut())?, rows, &old[1])?;
     take_dispatch_shapes_for_test();
     let before = TEST_DISPATCHES.get();
-    let paths = with_qwen4_moe_decode(true, || encode(ex, op, pool.as_mut()))?;
+    let paths = encode(ex, op, pool.as_mut())?;
     assert_eq!(TEST_DISPATCHES.get() - before, 3, "{paths:?}");
     let kind = if rows == 1 {
         "moe_down_combine"

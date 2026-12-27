@@ -136,6 +136,7 @@ jobs:
             metal_backend::tests::rows_exact_moe_tail
             metal_backend::tests::moe_decode_fast::g0_moe_decode_combine_fused_bitwise
             metal_backend::tests::moe_decode_fast::folded::moe_decode_ar_bitwise
+            metal_backend::tests::moe_decode_fast::folded::moe_decode_default_bitwise
             metal_backend::tests::moe_decode_fast::folded::probes::moe_decode_projection_and_routes
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
             # Always check the names. Run these separately where MPP is available.
@@ -301,6 +302,9 @@ jobs:
           for test in "${tests[@]}"; do
             case "$test" in
               decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
+              *::moe_decode_default_bitwise)
+                (unset SARAGOSSA_QWEN4_MOE_DECODE RETI_QWEN4_MOE_DECODE
+                 run_oracles "$test") ;;
               *::affine_qmm8_u4_gs64_matches_qmv_for_3_to_31_rows)
                 SARAGOSSA_RUST_QMM8=1 run_oracles "$test" ;;
               *::dense_bf16_file_storage_has_no_f32_copy)

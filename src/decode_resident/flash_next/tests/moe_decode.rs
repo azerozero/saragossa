@@ -319,6 +319,21 @@ fn seed(s: &mut FlashNextSession, ids: &[usize]) -> Result<State> {
 }
 
 #[test]
+#[ignore = "real weights: implicit greedy MoE decode on the full Flash-Next trunk"]
+fn moe_decode_default_greedy_bitwise() -> DiagResult {
+    assert_eq!(runtime_flags::qwen4_moe_decode_override(), None);
+    let mut session = open(1, false)?;
+    let (candidate, paths) = capture(|| session.greedy_step(0, true, true))?;
+    assert_eq!(folded(&paths, 1), LAYERS, "implicit greedy decode");
+    session.reset()?;
+    let (reference, paths) =
+        with_qwen4_moe_decode(false, || capture(|| session.greedy_step(0, true, true)))?;
+    assert_eq!(folded(&paths, 1), 0, "legacy greedy decode");
+    assert_step(&candidate, &reference);
+    Ok(())
+}
+
+#[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4_DIAG_IDS"]
 fn moe_decode_trunk_and_rollback_bitwise() -> DiagResult {
     let ids = diag_ids()?;
