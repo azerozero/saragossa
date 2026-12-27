@@ -32,9 +32,12 @@ def xml_elements(stream, budget, elements, rows=250_000, references=250_000, *, 
         nonlocal elements, rows, references
         elements -= 1
         rows -= name == "row"
-        references -= "id" in attrs
+        references -= ("id" in attrs) + ("ref" in attrs)
         if min(elements, rows, references) < 0 or len(stack) >= 128:
             raise LimitExceeded("XML element, row, reference or depth limit exceeded")
+        if (detach and ("id" in attrs or "ref" in attrs) and name != "node"
+                and not any(parent.tag == "node" for parent in stack)):
+            raise ValueError("Instruments reference outside selected node")
         if detach and name in ("schema", "row") and (not stack or stack[-1].tag != "node"):
             raise ValueError("Instruments schema or row outside selected node")
         stack.append(tree.start(name, attrs))
@@ -109,14 +112,22 @@ def candidates(toc):
 
 def summarize(root, schema):
     """Use raw nanoseconds, never formatted values or CPU encoder lifetimes."""
-    refs = {e.attrib["id"]: e for e in root.iter() if "id" in e.attrib}
     totals = defaultdict(lambda: {"calls": 0, "gpu_ns": 0})
     for node in root.iter("node"):
+        refs = {}
+        for elem in node.iter():
+            if "id" in elem.attrib:
+                if elem.attrib["id"] in refs:
+                    raise ValueError("duplicate Instruments reference")
+                refs[elem.attrib["id"]] = elem
         columns = node.findall("./schema/col")
         for row in node.findall("row"):
             fields = {}
             for index, cell in enumerate(row):
-                cell = refs.get(cell.get("ref"), cell)
+                if "ref" in cell.attrib:
+                    if cell.get("ref") not in refs:
+                        raise ValueError("unresolved Instruments reference")
+                    cell = refs[cell.get("ref")]
                 col = columns[index] if index < len(columns) else None
                 mnemonic = col.findtext("mnemonic", "") if col is not None else ""
                 name = (mnemonic or cell.tag).lower()
@@ -168,8 +179,8 @@ def export(trace, directory, number=None):
         xpath = table_xpath(run, base, schema)
         try:
             root = xml(f"table-{index}.xml", "--xpath", xpath)
-            if len(list(root.iter("node"))) != 1 or any(
-                    s.get("name", schema) != schema for s in root.iter("schema")):
+            nodes = list(root.iter("node"))
+            if len(nodes) != 1 or [s.get("name") for s in nodes[0].findall("schema")] != [schema]:
                 raise ValueError("unexpected Instruments table or schema")
             rows = summarize(root, schema)
         except (subprocess.CalledProcessError, ET.ParseError) as error:

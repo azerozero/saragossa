@@ -136,7 +136,7 @@ class CompareTests(unittest.TestCase):
         self.compare(b, "--lever", LEVER, error="empty")
 
     def test_incomplete_measurements(self):
-        for key in ("invalid", "clipped", "expected", "emitted"):
+        for key in ("invalid", "clipped", "dropped", "expected", "emitted"):
             b = trace(False)
             b["traceEvents"][-1]["args"][key] = 1
             self.compare(b, error="incomplete")
@@ -180,6 +180,33 @@ class CompareTests(unittest.TestCase):
             b[name] = "q4"
             b["traceEvents"].append(dict(name=name, ph="M", args={"value": "different"}))
             self.compare(b, error="conflicting")
+
+    def test_unmatched_layer_refused_and_folded_shared_cost_reunited(self):
+        b = trace(False)
+        next(e for e in reversed(b["traceEvents"]) if e["name"] == "HC")["args"]["layer"] = 9
+        self.compare(b, error="section coverage")
+        a = trace(False)
+        for e in a["traceEvents"]:
+            if e["name"] == "MoE":
+                e.update(dur=1000)
+                e["args"]["launches"] = 6
+                a["traceEvents"].append(dict(e, name="shared expert", ts=e["ts"]+1000, dur=200,
+                                               args=dict(e["args"], launches=1)))
+            if e["name"] == "GPU section totals":
+                e["args"].update(expected=5, emitted=5)
+                e["args"]["totals"].update({"MoE": dict(ms=1., launches=6),
+                                             "shared expert": dict(ms=.2, launches=1)})
+        report = self.compare(trace(True), "--lever", LEVER, a=a)
+        self.assertIn("MoE [L0] includes shared expert on both sides", report)
+        self.assertIn("MoE [L0] 1.200000 0.450000 +0.750000", " ".join(report.split()))
+
+    def test_conflicting_named_hash_or_alternate_field(self):
+        for name, args in (("prompt_hash", {"value": "different"}),
+                           ("model", {"model": "q4", "value": "contradiction"})):
+            b = trace(False)
+            b["traceEvents"].append(dict(name=name, ph="M", args=args))
+            self.compare(b, error="conflicting")
+        self.compare(trace(False, mode="unknown"), error="sampling mode")
 
     def test_old_traces_and_zero_delta(self):
         a = trace(False)

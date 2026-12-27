@@ -106,6 +106,9 @@ class ConversionTests(unittest.TestCase):
             path.write_text(TABLE.replace(schema, "other"))
             with self.assertRaisesRegex(ValueError, "schema"):
                 list(tool.intervals(path, schema=schema))
+            path.write_text(TABLE.replace("<node>", '<str id="42">outside</str><node>'))
+            with self.assertRaisesRegex(ValueError, "reference outside"):
+                list(tool.intervals(path, schema=schema))
             path.write_text(TABLE.replace("</trace-query-result>", "<node/></trace-query-result>"))
             with self.assertRaisesRegex(ValueError, "one Instruments node"):
                 list(tool.intervals(path, schema=schema))

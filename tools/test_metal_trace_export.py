@@ -49,12 +49,15 @@ class ExportTests(unittest.TestCase):
             else:
                 self.assertEqual(command[-2], "--xpath")
                 if "metal-gpu-command-buffer" in command[-1]:
-                    output.write_text("<node><row><kernel>cpu</kernel><duration>44</duration></row></node>")
+                    output.write_text('<node><schema name="metal-gpu-command-buffer"/>'
+                                      '<row><kernel>cpu</kernel><duration>44</duration></row></node>')
                 elif "metal-gpu-intervals" in command[-1]:
-                    output.write_text('<node><row><kernel>formatted</kernel><duration fmt="44"/></row></node>')
+                    output.write_text('<node><schema name="metal-gpu-intervals"/>'
+                                      '<row><kernel>formatted</kernel><duration fmt="44"/></row></node>')
                 else:
                     self.assertIn('schema="metal-gpu-kernel"', command[-1])
-                    output.write_text("<trace-query-result><node><row><kernel>add</kernel>"
+                    output.write_text('<trace-query-result><node><schema name="metal-gpu-kernel"/>'
+                                      "<row><kernel>add</kernel>"
                                       "<gpu-time>90</gpu-time></row></node></trace-query-result>")
 
         with tempfile.TemporaryDirectory() as temp, patch("metal_trace_export.subprocess.run", synthetic_export):
@@ -76,6 +79,12 @@ class ExportTests(unittest.TestCase):
             with self.assertRaises(LimitExceeded):
                 export(Path("example.trace"), dest)
             self.assertFalse((dest / "summary.json").exists())
+
+    def test_references_are_local_to_one_table(self):
+        for xml in ('<node><row><str id="1"/><str id="1"/></row></node>',
+                    '<root><str id="1"/><node><row><str ref="1"/></row></node></root>'):
+            with self.assertRaisesRegex(ValueError, "reference"):
+                summarize(ET.fromstring(xml), "metal-gpu-intervals")
 
     def test_no_invented_kernel_names(self):
         root = ET.fromstring("""<trace-query-result><node>

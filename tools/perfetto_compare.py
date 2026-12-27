@@ -20,9 +20,12 @@ MEASURED = {"AR step", "MTP draft", "MTP verify", "target verify"}
 PATHS = ("encode", "moe", "matmul", "topk", "attention", "ple", "delta", "hc")
 
 
+def workload_key(key):
+    return key in ("model", "prompt") or key.startswith(("model_", "prompt_"))
+
+
 def workload(obj):
-    return {k: v for k, v in obj.items()
-            if k in ("model", "prompt") or k.startswith(("model_", "prompt_"))}
+    return {k: v for k, v in obj.items() if workload_key(k)}
 
 
 def end(event):
@@ -59,8 +62,8 @@ def check_step(step, path):
             or summary.get("cat") != step.parent["name"] or info.get("truncated") is not False):
         raise error
     for key, count in (("expected", len(step.sections)), ("emitted", len(step.sections)),
-                       ("invalid", 0), ("clipped", 0), ("outside_buffer", 0)):
-        value = info.get(key, 0 if key == "outside_buffer" else None)
+                       ("invalid", 0), ("clipped", 0), ("outside_buffer", 0), ("dropped", 0)):
+        value = info.get(key, 0 if key in ("outside_buffer", "dropped") else None)
         if type(value) is not int or value != count:
             raise error
     totals = defaultdict(lambda: [0., 0])
@@ -111,8 +114,12 @@ class Trace:
                 self.accel = e
             merge(workload(e))
             merge(workload(args))
-            if e["ph"] in ("M", "i", "I") and name in ("model", "prompt"):
-                merge({name: args.get(name, args.get("value", args.get("name", args)))})
+            if e["ph"] in ("M", "i", "I") and workload_key(name):
+                fields = [key for key in (name, "value", "name") if key in args]
+                for key in fields:
+                    merge({name: args[key]})
+                if not fields:
+                    merge({name: args})
             if name == "GPU section error":
                 raise ValueError(f"{path}: missing GPU section measurements")
             if name == "thread_name":
@@ -131,7 +138,7 @@ class Trace:
                 parents.append(Step(e))
             elif e["pid"] == 1 and cat in HOST:
                 hosts[name, cat].append(e)
-        if len(modes) != 1 or not all(isinstance(m, str) and m for m in modes):
+        if len(modes) != 1 or not modes <= {"dispatch_boundary", "stage_boundary"}:
             raise ValueError(f"{path}: missing or mixed GPU section sampling mode")
         self.mode = modes.pop()
         self.paths = defaultdict(set)
@@ -193,8 +200,8 @@ class Trace:
                 row = self.rows[section_key(e)]
                 row[0] += e["dur"]
                 row[1] += e["args"]["launches"]
-        # Instruments is aligned approximately. Attribute a kernel once,
-        # by its start, without assuming that it ends in the same section.
+        # Instruments alignment is approximate. A crossing interval cannot
+        # establish complete coverage, even if its start matches a section.
         times = [s.parent["ts"] for s in self.steps]
         section_starts = [[e["ts"] for e in s.sections] for s in self.steps]
         counts = [[0] * len(step.sections) for step in self.steps]
@@ -231,6 +238,33 @@ class Trace:
                                     or (isinstance(v, dict) and "source" in v)})
 
 
+def match_sections(a, b):
+    # Fused MoE has no separate shared interval. Compare the same work in
+    # both arms, while retaining the original slices in the aligned trace.
+    merged = set()
+    for x, y in zip(a.steps, b.steps):
+        for step in (x, y):
+            for e in step.sections:
+                if e["name"] == "MoE" and e["args"].get("moe") == "fused3":
+                    merged.add(section_key(e))
+    for key in sorted(merged):
+        shared = key.replace("MoE", "shared expert", 1)
+        if not any(shared in t.rows for t in (a, b)):
+            continue
+        print(f"  {key} includes shared expert on both sides")
+        for t in (a, b):
+            if shared in t.rows:
+                us, launches = t.rows.pop(shared)
+                t.rows[key][0] += us
+                t.rows[key][1] += launches
+            for step in t.steps:
+                if shared in step.times:
+                    step.times[key] += step.times.pop(shared)
+    for i, (x, y) in enumerate(zip(a.steps, b.steps), 1):
+        if x.times.keys() != y.times.keys():
+            raise ValueError(f"incomplete or incompatible section coverage at step {i}")
+
+
 def verify(a, b, allowed, allow_extra):
     sa, sb = a.switches(), b.switches()
     diff = {k for k in sa.keys() | sb.keys() if k not in sa or k not in sb or sa[k] != sb[k]}
@@ -262,6 +296,7 @@ def verify(a, b, allowed, allow_extra):
         raise ValueError("model/prompt metadata differs or is missing on one side")
     if any(x.parent["name"] != y.parent["name"] for x, y in zip(a.steps, b.steps)):
         raise ValueError("decode step kinds differ")
+    match_sections(a, b)
     extra = diff - allowed
     if extra and not allow_extra:
         raise ValueError("undeclared switch diff: " + ", ".join(sorted(extra))
