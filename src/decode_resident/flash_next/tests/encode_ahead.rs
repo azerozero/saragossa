@@ -12,10 +12,22 @@ use crate::runtime_flags::{self, with_qwen4_prefill_fast};
 use crate::Result;
 use std::path::Path;
 
+// Pin both arms even when the process inherits a different default.
+const SERIAL_A: bool = false;
+const AHEAD_B: bool = true;
+
 // NOTE: Drain autoreleased command and encoder references before the next
 // cold open. Only host observations may outlive the session under test.
 fn arm<T>(enabled: bool, run: impl FnOnce() -> T) -> T {
-    runtime_flags::with_qwen4_encode_ahead(enabled, || metal::objc::rc::autoreleasepool(run))
+    runtime_flags::with_qwen4_encode_ahead(enabled, || {
+        assert_eq!(runtime_flags::qwen4_encode_ahead(), enabled);
+        eprintln!(
+            "identity arm={} SARAGOSSA_QWEN4_ENCODE_AHEAD={}",
+            if enabled { "B" } else { "A" },
+            u8::from(enabled)
+        );
+        metal::objc::rc::autoreleasepool(run)
+    })
 }
 
 fn bits(values: &[f32]) -> Vec<u32> {
@@ -52,7 +64,7 @@ fn qwen4_encode_ahead_errors_synthetic() -> DiagResult {
     let dir = tempfile::tempdir()?;
     fixture::resident_fixture(dir.path(), false, 3)?;
     let (one, two, last, full, capacity, vocab) = arm(
-        false,
+        SERIAL_A,
         || -> std::result::Result<_, Box<dyn std::error::Error>> {
             let mut s = open(dir.path(), 3, false)?;
             let vocab = s
@@ -78,7 +90,7 @@ fn qwen4_encode_ahead_errors_synthetic() -> DiagResult {
             ))
         },
     )?;
-    arm(true, || -> DiagResult {
+    arm(AHEAD_B, || -> DiagResult {
         let mut s = open(dir.path(), 3, false)?;
         let invalid = s
             .ar_steps(false, false)
@@ -156,7 +168,7 @@ fn qwen4_encode_ahead_hybrid_synthetic() -> DiagResult {
         with_qwen4_prefill_fast(fast, || {
             runtime_flags::with_qwen4_mtp_seed_state_only(true, || {
                 runtime_flags::with_qwen4_mtp_seed_batched(true, || {
-                    for enabled in [false, true] {
+                    for enabled in [SERIAL_A, AHEAD_B] {
                         arm(enabled, || {
                             let plan = super::super::weights::load_plan(&ckpt);
                             let base = 4 + ckpt.config.layer_kinds.len();
@@ -213,8 +225,8 @@ fn qwen4_encode_ahead_hybrid_synthetic() -> DiagResult {
                 },
             )
         };
-        assert!(run(false)? == run(true)?);
-        arm(true, || -> DiagResult {
+        assert!(run(SERIAL_A)? == run(AHEAD_B)?);
+        arm(AHEAD_B, || -> DiagResult {
             for other_session in [false, true] {
                 // Both fresh sessions must have the same epoch. Only the
                 // owner check can reject the foreign command in that case.
@@ -303,7 +315,7 @@ fn check_ar(path: &Path, prompt: &[usize], require_sparse: bool) -> DiagResult {
             })
         };
         assert!(
-            run(false)? == run(true)?,
+            run(SERIAL_A)? == run(AHEAD_B)?,
             "AR differs, logits={logits} layers={layers}"
         );
     }
@@ -432,10 +444,13 @@ fn check_mtp(path: &Path, prompt: &[usize]) -> DiagResult {
             Ok((run.tokens, run.accepted, residuals, state(&s)?))
         })
     };
-    assert!(natural(false)? == natural(true)?, "MTP generation differs");
+    assert!(
+        natural(SERIAL_A)? == natural(AHEAD_B)?,
+        "MTP generation differs"
+    );
 
     for keep in [0, 1] {
-        let expected = arm(false, || scalar(path, prompt, keep))?;
+        let expected = arm(SERIAL_A, || scalar(path, prompt, keep))?;
         let y = expected.tokens[0];
         let target = expected.tokens[1];
         let forced = if keep == 1 {
@@ -475,11 +490,11 @@ fn check_mtp(path: &Path, prompt: &[usize]) -> DiagResult {
             })
         };
         assert!(
-            capture(false)? == capture(true)?,
+            capture(SERIAL_A)? == capture(AHEAD_B)?,
             "verify trace differs, keep={keep}"
         );
 
-        for enabled in [false, true] {
+        for enabled in [SERIAL_A, AHEAD_B] {
             arm(enabled, || -> DiagResult {
                 let mut s = open(path, capacity, true)?;
                 let override_draft = |_: usize, _: usize, _: usize, _: usize| forced;

@@ -32,6 +32,24 @@ enum MtpInput<'a> {
     Resident(&'a [f32]),
 }
 
+struct ArSteps<'a> {
+    session: &'a mut FlashNextSession,
+    logits: bool,
+    capture: bool,
+}
+
+impl ArSteps<'_> {
+    fn step(&mut self, token: usize, _more: bool) -> Result<Row> {
+        self.session.step(token, self.logits, self.capture)
+    }
+}
+
+// The CPU oracle tracks the draft's handoff without recording any GPU work.
+struct VerifyAhead {
+    position: usize,
+    anchor: usize,
+}
+
 #[derive(Default)]
 struct Row {
     argmax: u32,
@@ -89,6 +107,14 @@ impl FlashNextSession {
         }
     }
 
+    fn ar_steps(&mut self, logits: bool, capture: bool) -> ArSteps<'_> {
+        ArSteps {
+            session: self,
+            logits,
+            capture,
+        }
+    }
+
     fn step(&mut self, token: usize, _: bool, capture: bool) -> Result<Row> {
         let mut row = self.row(token, 0);
         row.layers = capture.then(|| vec![row.residual.clone()]);
@@ -108,6 +134,20 @@ impl FlashNextSession {
 
     fn verify(&mut self, tokens: &[usize]) -> Result<Vec<Row>> {
         self.verify_readback(tokens, true)
+    }
+
+    fn verify_after_draft(
+        &mut self,
+        tokens: &[usize],
+        capture: bool,
+        prepared: Option<VerifyAhead>,
+    ) -> Result<Vec<Row>> {
+        if let Some(command) = prepared {
+            assert_eq!(tokens.len(), 2);
+            assert_eq!(command.position, self.position());
+            assert_eq!(command.anchor, tokens[0]);
+        }
+        self.verify_readback(tokens, capture)
     }
 
     fn verify_readback(&mut self, tokens: &[usize], capture: bool) -> Result<Vec<Row>> {
@@ -138,12 +178,22 @@ impl FlashNextSession {
         Ok(Row::default()) // Always miss so d1 appends one anchor per step.
     }
 
-    fn mtp_draft(&mut self, input: MtpInput<'_>, token: usize, logits: bool) -> Result<Row> {
+    fn mtp_draft(
+        &mut self,
+        input: MtpInput<'_>,
+        token: usize,
+        logits: bool,
+        prepare_verify: bool,
+    ) -> Result<(Row, Option<VerifyAhead>)> {
         let mut row = self.mtp_step(input, token, logits, false)?;
         if let Some(map) = self.compact.as_ref().filter(|_| !logits) {
             row.argmax = map.global(u32::from(token == 91))?;
         }
-        Ok(row)
+        let prepared = prepare_verify.then_some(VerifyAhead {
+            position: self.position(),
+            anchor: token,
+        });
+        Ok((row, prepared))
     }
 
     fn mtp_hidden_buffer(&self) -> Option<&[f32; 2]> {
