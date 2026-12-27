@@ -264,5 +264,152 @@ class ConversionTests(unittest.TestCase):
             self.assertIn("multiple kernels", warning.getvalue())
 
 
+class DecodeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.out = self.root / "decode.json"
+        self.out.write_text("unchanged")
+        self.launch = LAUNCH.replace('pid="123"\n', 'pid="123" return-exit-status="0"\n').replace(
+            'qwen4-greedy"', 'qwen4-greedy /model --max-tokens 2 --mtp-depth 0"')
+        # Milliseconds. One prefill command and two AR commands. Overlapping
+        # intervals in command 42 leave a genuine hole from 16 to 18.
+        self.encoders = [(1, 3, 41), (5, 3, 41), (11, 4, 42), (14, 2, 42),
+                         (18, 2, 42), (31, 10, 43)]
+        self.samples = [(1, 3, "steel_attention_f32 (9)"), (5, 1, "mix (1)"),
+                        (10, 2, "cross-start"), (11, 3, "mix (1)"), (12, 3, "mix (2)"),
+                        (14, 2, "other"), (15, 4, "cross-gap"), (16, 2, "gap"),
+                        (18, 2, "mix (1)"), (25, 1, "between"), (31, 1, "mix (2)"),
+                        (40, 2, "cross-end"), (41, 1, "after")]
+        self.parents = [{"ph": "X", "pid": 2, "tid": 3, "name": "prefill chunk", "ts": 0, "dur": 7000},
+                        {"ph": "X", "pid": 2, "tid": 4, "name": "AR step", "ts": 10000, "dur": 10000},
+                        {"ph": "X", "pid": 2, "tid": 4, "name": "AR step", "ts": 30000, "dur": 10000}]
+
+    def export(self, command, check):
+        dest = Path(command[command.index("--output") + 1])
+        if "--toc" in command:
+            dest.write_text(f'<trace-toc><run number="1"/><run number="3">{self.launch}<data>'
+                            f'<table schema="{tool.SHADERS}"/><table schema="{tool.ENCODERS}"/>'
+                            '</data></run></trace-toc>')
+            return
+        self.assertIn('run[@number="3"]', command[-1])
+        if tool.SHADERS in command[-1]:
+            schema, key, rows = tool.SHADERS, "name", self.samples
+        else:
+            self.assertIn(tool.ENCODERS, command[-1])
+            schema, key, rows = tool.ENCODERS, "cmdbuffer-id", self.encoders
+        # Reverse export order. The encoder rows have no human-readable label.
+        data = "".join(f'<row><start>{t * 10**6}</start><duration>{d * 10**6}</duration>'
+                       f'<str>{v}</str><channel>Compute</channel><process fmt="python3 (123)"/></row>'
+                       for t, d, v in reversed(rows))
+        dest.write_text(fixture(schema, "start duration " + key + " channel-name process", data))
+
+    def convert(self, events=None, *options):
+        argv = ["convert", "fixture.trace", "--process", "saragossa", "--run", "3",
+                "--window", "decode", "-o", str(self.out), *options]
+        if events is not None:
+            source = self.root / "run.json"
+            source.write_text(json.dumps({"traceEvents": events}))
+            argv += ["--merge", str(source)]
+        with patch.object(tool.subprocess, "run", side_effect=self.export) as run, \
+                patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as table:
+            tool.main()
+            self.assertEqual(run.call_count, 3)
+        merged = json.loads(self.out.read_text())["traceEvents"]
+        self.assertEqual(merged[:len(events or [])], events or [])
+        return table.getvalue(), [e for e in merged if e["ph"] == "X" and e["pid"] == 3]
+
+    def refused(self, message, events=None):
+        with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as ex:
+            self.convert(events)
+        self.assertEqual(ex.exception.code, 1)
+        self.assertIn(message, error.getvalue())
+        self.assertEqual(self.out.read_text(), "unchanged")
+
+    def test_chrome_count_and_coverage(self):
+        events = self.parents + [dict(self.parents[-1], pid=1), dict(self.parents[-1], cat="GPU section"),
+                                 dict(self.parents[-1], cat="GPU untracked")]
+        table, spans = self.convert(events, "--shader-timeline", "--top", "1")
+        self.assertIn("2 AR steps via trailing buffers after prefill (Chrome)", table)
+        self.assertEqual(table.splitlines()[2].split(), ["3.500000", "35.00%", "4", "mix"])
+        self.assertNotIn("other", table)
+        self.assertIn("Encoder busy 8.500000 ms/step, sampled 4.000000 ms/step", table)
+        self.assertIn("inter-dispatch / idle estimate: 4.500000 ms/step (45.00%", table)
+        self.assertEqual([(e["name"], e["ts"]) for e in spans],
+                         [("mix (1)", 10000), ("mix (2)", 11000), ("other", 13000),
+                          ("mix (1)", 17000), ("mix (2)", 30000)])
+        self.assertEqual([e["args"]["decode_step"] for e in spans], [0, 0, 0, 0, 1])
+        self.assertEqual([e["args"]["cmdbuffer-id"] for e in spans], ["42"] * 4 + ["43"])
+
+    def test_explicit_ids_override_tail(self):
+        self.encoders.append((42, 3, 44))
+        self.samples.append((42, 2, "cleanup"))
+        for event, ident in zip(self.parents[1:], ("0x2a", 43)):
+            event["args"] = {"cmdbuffer-id": ident}
+        table, spans = self.convert(self.parents)
+        self.assertIn("via Chrome cmdbuffer-id", table)
+        self.assertEqual(len(spans), 5)
+        self.assertNotIn("cleanup", table)
+
+    def test_launch_count_without_chrome_slices(self):
+        for events in (None, [{"ph": "i", "pid": 1, "name": "accelerations"}]):
+            table, spans = self.convert(events)
+            self.assertIn("2 AR steps via trailing buffers after prefill (launch)", table)
+            self.assertIn("encoder span proxy, 9.500000 ms/step", table)
+            self.assertEqual(spans[0]["ts"], 0)
+            self.assertEqual(len(spans), 5)
+
+    def test_conflicting_chrome_evidence_never_falls_back(self):
+        a, b, c = self.parents
+        self.refused("AR generation", [{"name": "accelerations", "args": {"generation_mode": {"value": "suffix"}}}])
+        self.refused("original Chrome", [{"cat": "Metal shader sample"}])
+        self.refused("step count", [a, b])
+        self.refused("prefill cmdbuffer-id", [dict(a, args={"cmdbuffer-id": 42}), b, c])
+        self.refused("serial Chrome", [a, b, dict(c, tid=9)])
+        self.refused("serial Chrome", [a, b, dict(c, name="MTP draft")])
+        self.refused("common GPU time offset", [a, b, dict(c, ts=35000)])
+        b["args"] = {"cmdbuffer-id": 42}
+        self.refused("cmdbuffer-id", self.parents)
+        for ident in (42, 99, "bad"):
+            self.refused("cmdbuffer-id", [a, b, dict(c, args={"cmdbuffer-id": ident})])
+
+    def test_unproven_tail_or_incomplete_capture(self):
+        launch = self.launch
+        self.launch = LAUNCH
+        self.refused("unambiguous AR count")
+        self.launch = launch.replace('status="0"', 'status="1"')
+        self.refused("Incomplete Instruments launch")
+        self.launch = launch.replace("depth 0", "depth 1")
+        self.refused("--mtp-depth 0")
+        self.launch = launch
+        self.samples.pop(0)
+        self.refused("No sampled bulk prefill")
+        self.samples = [(2, 1, "moe_seg_down_plain")]
+        self.refused("No shader samples")
+        self.samples.append((31, 1, "gemm_nax_u8"))
+        self.refused("Bulk prefill kernel inside")
+
+    def test_refuse_ambiguous_buffers(self):
+        for row, message in [((42, 1, 41), "reused"), ((19, 3, 44), "Overlapping"),
+                             ((42, 1, ""), "cmdbuffer-id"), ((42, 1, 44), "prefill count")]:
+            self.encoders.append(row)
+            self.refused(message, self.parents)
+            self.encoders.pop()
+
+    def test_refuse_two_processes_or_devices(self):
+        samples = [(1, 1, "mix", None, {"pid": "123", "gpu": "A"})]
+        for pid, gpu in (("456", "A"), ("123", "B"), ("", "A")):
+            encoders = [(0, 3, "compute", None, {"pid": pid, "gpu": gpu, "cmdbuffer-id": "1"})]
+            with self.assertRaisesRegex(ValueError, "one PID and GPU"):
+                tool.decode_window(samples, encoders, [], None)
+
+    def test_step_with_no_samples_still_counts(self):
+        self.samples = [(11, 3, "affine_qmv_fast_u6 (9)"), (14, 2, "affine_qmv_fast_u8 (7)")]
+        table, _ = self.convert(self.parents)
+        self.assertEqual(table.splitlines()[2].split(), ["2.500000", "25.00%", "2", "affine_qmv"])
+        self.assertIn("inter-dispatch / idle estimate: 6.000000 ms/step (60.00%", table)
+
+
 if __name__ == "__main__":
     unittest.main()
