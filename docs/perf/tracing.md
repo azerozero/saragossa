@@ -116,7 +116,7 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   part of that union with no other kind active. `sum_ms` adds all pass
   lengths, including concurrent work. `launches` is always additive.
   The `all` row measures the union across kinds, the time covered by
-  exactly one kind, and the sum of all spans. Both sampling modes use
+  exactly one kind, and the sum of all spans. All counter modes use
   paired Metal CPU/GPU timestamps before and after the
   work to convert counter ticks to nanoseconds. The first reserved start
   anchors the sections to the buffer start. The offset is approximate.
@@ -133,9 +133,9 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   repeats `clipped` for older readers. `unresolved` covers reserved pairs
   missing from readback, including failed resolution or calibration.
   `dropped` counts sections that could not reserve a pair.
-  The limit is 4096 samples (2048 pairs) per buffer. The tail still runs
-  when the buffer fills.
-- **GPU untracked** slices cover the complement of the measured union
+  The limit is 4096 samples (2048 pairs) per buffer. Section mode keeps
+  encoding the tail and reports dropped pairs. Dispatch mode fails at the limit.
+- In section mode **GPU untracked** slices cover the complement of the measured union
   in a complete parent. `untracked_ms` includes the internal gaps and the
   remaining buffer edges. The latter appear at the end because the first
   sample anchors the trace. Their true split between startup and teardown
@@ -209,7 +209,8 @@ inspect the encoder track.
 
 #### How the decode window is selected
 
-`--window decode` implies `--shader-timeline`. The converter groups compute
+`--window decode` defaults to Shader Timeline. Add `--encoders` to use
+the stock template instead. The converter groups compute
 intervals from `metal-gpu-intervals` by `cmdbuffer-id` for one PID and GPU.
 Several active intervals can belong to one buffer. Each AR buffer counts
 as one step, including the first step that consumes the last prompt token.
@@ -249,13 +250,98 @@ escape sampling, so the residual includes unobserved work and cannot
 establish GPU idleness. Sample rows do not count launches.
 Run `python3 -I -B tools/test_xctrace_to_perfetto.py` for offline tests.
 
-For **per-dispatch GPU timing**, each dispatch needs its own measured
-boundaries and an identity linking the pair to the kernel. A device with
-[dispatch-boundary counter sampling](https://developer.apple.com/documentation/metal/sampling-gpu-data-into-counter-sample-buffers)
-can take timestamps around each dispatch. With stage boundaries alone,
-isolating one dispatch per compute pass would change the workload.
-The engine's section counters bracket groups of launches. Neither trace
-recipe above provides a pair of timestamps for each kernel invocation.
+## Record and merge one AR request with xtask
+
+Use a release `saragossa` executable built with `metal,devtools`. Set `BIN`,
+`MODEL` and `IDS4096` as above. Start xtask outside gpulock. It checks the
+prompt length, pins the binary and checkpoint, and requests its own ticket.
+The usual rest, admission, competitor, temperature, pause and retry rules apply.
+
+```sh
+out=$(mktemp -d)/profile
+SARAGOSSA_QWEN4EXP_DIR="$MODEL" cargo xtask profile --metal \
+  --bin "$BIN" --ids "$IDS4096" --len 4096 --tokens 64 --dispatch \
+  --owner astra-vis --prio 25 --top 20 --out "$out"
+```
+
+Instruments launches `saragossa qwen4-greedy` directly with the Metal backend,
+timings, the ID file, a fixed token count and MTP depth zero. The recorder
+passes an absolute `SARAGOSSA_TRACE_CHROME` path and enables
+`SARAGOSSA_RUST_DECODE_PROFILE=1` for serial GPU command times. Choose one
+length and one of the following counter settings.
+
+| Option | Engine setting | Top table |
+| --- | --- | --- |
+| Neither counter flag | Unset | Encoder intervals |
+| `--sections` | `SARAGOSSA_TRACE_GPU_SECTIONS=1` | Encoder intervals plus section slices in Perfetto |
+| `--dispatch` | `SARAGOSSA_TRACE_GPU_SECTIONS=dispatch` | Exact kernel time and dispatch counts |
+
+The default template is Metal System Trace. Add `--shader-timeline` for
+the experimental sample track. With that option the table ranks sampled
+shaders unless exact dispatch counters are present. Python prepares the
+optional template and handles offline export. It never launches the target.
+
+After release of the GPU lock, xtask exports the selected run and merges
+the decode window with the original Chrome events in `decode.json`. It
+prints the table and saves it in `top.txt`. The usual first attempt leaves
+`job-1.trace` and `job-1.chrome.json` in the same private directory. Retries
+have distinct stems. A partial AR count or missing requested counters fails
+conversion. If export fails after a successful recording, use
+`cargo xtask resume "$out/partial.json"` to repeat conversion from that capture.
+The [shell wrapper](metal-trace.md) remains available for arbitrary targets.
+
+## Exact dispatch timing and overhead by difference
+
+To capture without Instruments, change the section example to
+`SARAGOSSA_TRACE_GPU_SECTIONS=dispatch` and keep `SARAGOSSA_TRACE_CHROME`.
+This mode requires stage-boundary timestamps and a separate compute encoder
+per Flash-Next decode launch. It rejects the simultaneous devtools brick
+profiler (`SARAGOSSA_FLASH_NEXT_PROFILE=1` or `2`).
+Each **GPU dispatch** slice carries its
+pipeline label as the name and records the section, layer, zero-based
+`section_index` and zero-based `dispatch_index` within the command buffer.
+The parent **GPU section** spans its first to last child. Its envelope can
+include gaps. The summary counts expected and emitted *dispatch pairs* and
+reports the number of section envelopes separately in `sections`.
+A 745-launch step uses 1490 samples. The next launch after 2048 fails
+encoding before submission because the command buffer has 4096 samples.
+
+**Splitting removes overlap and adds encoder cost.** Each calibrated
+duration measures a real kernel invocation under this split schedule.
+The gaps between these encoders cannot measure production overhead.
+Dispatch traces therefore omit inferred untracked intervals. Compute the
+residual only by difference, using an independent untraced measurement of
+the same workload, hardware and switches. A negative result is possible.
+It can reflect lost overlap or measurement variation. It cannot establish
+idle time or the cost of a particular barrier.
+
+The converter and `perfetto_compare.py` group dispatches by kernel family, sum their durations
+and divide by the number of retained steps. They show total counts and counts
+per step. The residual subtracts the **full** kernel sum, including families
+outside `--top`, from untraced milliseconds per step. Pass a measured
+`--untraced-ms` to either tool or to xtask with `--dispatch`. In a comparison,
+repeat the flag for B or supply one common baseline. Alternatively use a
+passed AR decode ABBA campaign. Choose the corresponding arm for a single
+capture. The comparator reads both arms in A, B order. With xtask, pass
+`--dispatch --abba "$ABBA/results.json" --abba-arm B`. It selects the
+recorded prompt length automatically.
+
+```sh
+python3 -I -B tools/xctrace_to_perfetto.py "$out/job-1.trace" \
+  --process saragossa --encoders --window decode --merge "$out/job-1.chrome.json" \
+  --abba "$ABBA/results.json" --abba-len 4096 --abba-arm B --top 20 \
+  -o "$out/with-baseline.json"
+python3 -I -B tools/perfetto_compare.py "$A" "$B" --skip 2 \
+  --lever SARAGOSSA_QWEN4_MOE_DECODE --abba "$ABBA/results.json" --abba-len 4096
+```
+
+The importer uses the arm's request median in nanoseconds divided by one
+million and by the decode token count from scored takes. Warm-ups do not
+supply that divisor. Select `--abba-len` for a multi-length campaign.
+Check that the prompt, checkpoint and arm settings match the captures.
+Use `--encoders --window decode` for stock encoder intervals or
+`--shader-timeline --window decode` for samples. Both retain the exact
+counter result when merging a dispatch capture.
 
 ### Section sampling overhead
 
@@ -265,8 +351,8 @@ spans and launch counts while preserving the normal encode-ahead policy.
 Leave `SARAGOSSA_RUST_DECODE_PROFILE` unset to keep that policy.
 Leave `SARAGOSSA_FLASH_NEXT_PROFILE` unset because that
 profiler takes precedence for encoder boundaries. With no timestamp counter,
-the ordinary trace remains available. Dispatch sampling keeps the single
-compute encoder and inserts sampling barriers. Stage sampling opens one
+the ordinary trace remains available. For sections, dispatch-boundary
+sampling keeps the single compute encoder and inserts sampling barriers. Stage sampling opens one
 compute encoder per contiguous section. For example, three HC sections,
 one attention section and three to five alternating MoE sections per layer
 give roughly **7–9 encoders per layer** plus PLE, the mixer and the head,
@@ -347,7 +433,7 @@ exclusive time computed separately in each buffer. The layer table treats
 different layers as different groups. When one driver folds the shared
 expert into MoE, the comparator relabels that layer on both sides before
 computing either metric. The sum columns diagnose overlap only. The
-command buffer and its untracked time appear separately. Older summaries
+command buffer and, in section mode, its untracked time appear separately. Older summaries
 with only `ms` are checked against the sum and recomputed from the slices.
 A switch may have no observed effect when the driver declines a shape. Confirm a change from
 `legacy7` to `fused3` on eligible layers. Measure end-to-end performance
@@ -383,7 +469,7 @@ intervals and Shader Timeline samples from kernel launch coverage. Run
 
 Flash-Next resolves observation once when opening a session. A nonempty
 `SARAGOSSA_TRACE_CHROME` path selects the active observer, including when
-`SARAGOSSA_TRACE_GPU_SECTIONS=1` requests section counters. The section
+`SARAGOSSA_TRACE_GPU_SECTIONS=1` or `dispatch` requests counters. The section
 switch alone has no effect. The other opt-ins are the devtools brick
 profiler, `SARAGOSSA_QWEN4_DECODE_TRACE`, `SARAGOSSA_RUST_TRACE_COMPONENTS`,
 `SARAGOSSA_RUST_DECODE_PROFILE`, `SARAGOSSA_RUST_DECODE_PROFILE_SITES` and
