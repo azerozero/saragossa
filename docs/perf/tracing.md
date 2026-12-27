@@ -264,33 +264,108 @@ span because its clock is independent. For a kernel breakdown, substitute
 the two corresponding merged traces from the previous recipe. Run
 `python3 -I -B tools/test_perfetto_compare.py` for the CPU-only self-test.
 
-## Disabled path and measurement
+## Disabled path
 
-The first Flash-Next checkpoint load resolves the exact environment name
-once per process. An absent or empty path gives each session two empty
-optional sinks. There is one branch on an `Option` per trace stage check
-(staging, encoding, submission or acceptance). A timed scope also tests
-its optional start at completion. With no sink these checks skip all trace
-clocks, failure flags, thread-local state, locking, allocations, GPU timestamp
-reads, writes and diagnostics. Ordinary AR timers and any independently
-selected profilers still run. There is one inference path in the binary.
+Flash-Next resolves observation once when opening a session. A nonempty
+`SARAGOSSA_TRACE_CHROME` path selects the active observer, including when
+`SARAGOSSA_TRACE_GPU_SECTIONS=1` requests section counters. The section
+switch alone has no effect. The other opt-ins are the devtools brick
+profiler, `SARAGOSSA_QWEN4_DECODE_TRACE`, `SARAGOSSA_RUST_TRACE_COMPONENTS`,
+`SARAGOSSA_RUST_DECODE_PROFILE`, `SARAGOSSA_RUST_DECODE_PROFILE_SITES` and
+`SARAGOSSA_RUST_TRACE_DISPATCH_PATH`. Site and shape counts still require
+both the decode profile and the sites switch.
 
-The dispatch instrumentation checks a relaxed atomic flag before accessing
-thread-local state. Session initialization arms the flag only for an active
-section sink. The CPU test `disabled_trace_has_no_clock_or_output` removes
-the path while requesting the profiling switches. It exercises sink selection,
-a submission callback and dispatch choices, and checks stderr. It stops at
-the Metal boundary.
+At each step boundary the cached decision selects one of two compiled
+implementations. This includes serial AR, ahead recording, MTP draft,
+verification and rollback. In the disabled implementation the encoder
+carries the `()` observer. Its dispatch and selector hooks are inline no-ops.
+They read no trace or profile atomics, `OnceLock`s, thread-local state or
+optional sinks. They do not build profile shapes or look up dispatch sites.
+The active implementation keeps the existing counters, path selection
+records and trace sinks.
 
-The overhead of **disabled** tracing is unmeasured. To measure it, build the parent of the
-tracing series (A) and the candidate (B) in release mode with matching
-features. Unset the trace variable in both. Under the same GPU lock,
-warm both binaries, then repeat A–B–B–A blocks with identical model, prompt
-IDs, token budget, flags and power and thermal limits. Run AR and MTP separately.
-Compare generated token bytes and diagnostic fields (excluding elapsed
-values and build IDs) before comparing throughput. Record revisions, hardware,
-block count, paired B/A throughput and its confidence interval with the run.
-Do not infer a zero-cost result from the source or CPU test.
+This contract covers observation work in Flash-Next decode. Kernel policy,
+Metal barriers, thermal admission, completion checks and durations returned
+in step outputs still apply. Bulk prefill, the separate DFlash drafter and
+other models retain their existing instrumentation entry points.
+
+The CPU test `disabled_dispatch_helpers_never_read_observation_statics`
+replaces the final Metal launch with a counter. It runs the dispatch and
+selector helpers with both observers, requires zero accessor reads with
+`()` and checks that the active control detects reads. The ignored Metal
+test below compares token IDs and every logit and hidden-state bit on
+synthetic weights. Run it in a clean shell with the trace and profile
+switches unset.
+
+```sh
+export CARGO_TARGET_DIR="$HOME/workspace/cargo-target.noindex/vis" CARGO_BUILD_JOBS=4
+python3 -I -B tools/gpulock.py run --owner astra-vis --prio 25 -- \
+  cargo test --locked --release --lib -p saragossa --features metal,devtools -- \
+  --ignored --exact decode_resident::flash_next::tests::qwen4_observer_identity_synthetic \
+  --test-threads=1
+```
+
+### Compare disabled AR decode against main
+
+Throughput impact is unmeasured. Start at the clean candidate root with
+`MODEL` set to an absolute checkpoint directory and `PROMPTS` to a directory
+containing `p4096.ids` and `p32768.ids` of the corresponding lengths. Use
+an up-to-date `origin/main` with the same decode probe. Build both release
+test binaries with the same toolchain and flags. Copy each executable
+before reusing the target directory.
+
+```sh
+set -eu
+export CARGO_TARGET_DIR="$HOME/workspace/cargo-target.noindex/vis" CARGO_BUILD_JOBS=4
+run=$(mktemp -d)
+base=$(git rev-parse origin/main)
+git worktree add --detach "$run/main" "$base"
+
+locked_build() {
+  python3 -I -B tools/gpulock.py run --class cpu --owner astra-vis --prio 25 -- "$@"
+}
+build_probe() (
+  cd "$1"
+  locked_build cargo test --locked --release --lib -p saragossa \
+    --features metal,devtools --no-run --message-format=json-render-diagnostics \
+    > "$run/$2.jsonl"
+  python3 -I -B - "$run/$2.jsonl" "$run/$2" <<'PY'
+import json, shutil, sys
+with open(sys.argv[1]) as log:
+    binary, = (r["executable"] for r in map(json.loads, log)
+               if r["reason"] == "compiler-artifact" and r["profile"]["test"]
+               and r["target"]["name"] == "saragossa" and r.get("executable"))
+shutil.copy2(binary, sys.argv[2])
+PY
+)
+build_probe "$run/main" A
+build_probe "$PWD" B
+locked_build cargo build --locked -p xtask
+
+export SARAGOSSA_QWEN4EXP_DIR="$MODEL"
+"$CARGO_TARGET_DIR/debug/xtask" abba \
+  --test decode_resident::flash_next::tests::decode_abba::qwen4_decode_ar_abba \
+  --baseline "$base=$run/A" --bin "$run/B" \
+  --ids "$PROMPTS/p{len}.ids" --len 4096,32768 --blocks 12 \
+  --env SARAGOSSA_QWEN4_ENCODE_AHEAD=1 --env SARAGOSSA_QWEN4_PREFILL_FAST=1 \
+  --env SARAGOSSA_QWEN4_PREFILL_ROWS=2048 \
+  --owner astra-vis --prio 25 --out "$run/abba"
+```
+
+Run the built xtask directly. It acquires one GPU ticket per block, strips
+inherited tracing settings and uses identical flags for both revisions.
+Keep both worktrees and binaries in place through any resume. Each of the
+12 balanced ABBA/BAAB blocks per length uses a fresh process for each
+slot, with a warm request before measurement. The probe times 128 AR
+tokens after first-token readback. The runner checks both executable
+hashes, the reported revisions, prompt identity, partition, encode-ahead
+setting and the hash of all 129 generated IDs.
+
+Report the paired B/A throughput ratio and `exact_95` interval for each
+length from `$run/abba/results.json`. Set an equivalence margin before
+running. For example, with a 1% margin, report “no measurable cost within
+1%” only if both intervals lie entirely inside [0.99, 1.01]. An interval
+that includes 1 and extends below 0.99 leaves that slowdown unresolved.
 
 ## Convert an older log
 
