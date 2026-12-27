@@ -136,7 +136,6 @@ jobs:
             metal_backend::tests::rows_exact_moe_tail
             metal_backend::tests::moe_decode_fast::g0_moe_decode_combine_fused_bitwise
             metal_backend::tests::moe_decode_fast::folded::moe_decode_ar_bitwise
-            metal_backend::tests::moe_decode_fast::folded::moe_decode_default_bitwise
             metal_backend::tests::moe_decode_fast::folded::probes::moe_decode_projection_and_routes
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_qmv_bitwise
             # Always check the names. Run these separately where MPP is available.
@@ -222,6 +221,7 @@ jobs:
             metal_backend::tests::moe_decode_fast::g0_moe_decode_topk_par_bitwise
             metal_backend::tests::moe_decode_fast::folded::moe_decode_verify_bitwise
             metal_backend::tests::moe_decode_fast::folded::probes::moe_decode_guards
+            metal_backend::tests::moe_decode_fast::folded::moe_decode_default_bitwise
             metal_backend::tests::moe_decode_fast::g0_moe_decode_router_wide_bitwise
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_verify_rows_bitwise
             metal_backend::tests::moe_decode_fast::shared_u8::shared_u8_declines_before_writing
