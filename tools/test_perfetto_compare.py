@@ -137,7 +137,7 @@ class CompareTests(unittest.TestCase):
         self.compare(b, "--lever", LEVER, error="empty")
 
     def test_incomplete_measurements(self):
-        for key in ("invalid", "clipped", "dropped", "expected", "emitted"):
+        for key in ("invalid", "clipped", "dropped", "unresolved", "expected", "emitted"):
             b = trace(False)
             b["traceEvents"][-1]["args"][key] = 1
             self.compare(b, error="incomplete")

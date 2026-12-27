@@ -108,8 +108,9 @@ def check_step(step, path):
             or summary.get("cat") != step.parent["name"] or info.get("truncated") is not False):
         raise error
     for key, count in (("expected", len(step.sections)), ("emitted", len(step.sections)),
-                       ("invalid", 0), ("clipped", 0), ("outside_buffer", 0), ("dropped", 0)):
-        value = info.get(key, 0 if key in ("outside_buffer", "dropped") else None)
+                       ("invalid", 0), ("clipped", 0), ("outside_buffer", 0), ("dropped", 0),
+                       ("unresolved", 0)):
+        value = info.get(key, 0 if key in ("outside_buffer", "dropped", "unresolved") else None)
         if type(value) is not int or value != count:
             raise error
     if any(e["ph"] != "X" for e in step.sections):
