@@ -8,6 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -22,7 +23,60 @@ fn root() -> &'static Path {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Baseline {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub revision: String,
+    build: LibtestBuild,
+}
+
+// Older revisions cannot report their build settings from inside the probe.
+// Keep Cargo's artifact metadata with the copied file and pin it on resume.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LibtestBuild {
+    profile_dir: String,
+    profile: serde_json::Value,
+    features: BTreeSet<String>,
+}
+
+impl LibtestBuild {
+    fn read(binary: &Path, digest: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Record {
+            sha256: String,
+            #[serde(flatten)]
+            build: LibtestBuild,
+        }
+
+        let mut path = binary.as_os_str().to_owned();
+        path.push(".build.json");
+        let record: Record = serde_json::from_reader(
+            File::open(&path).with_context(|| format!("open libtest build metadata {path:?}"))?,
+        )
+        .with_context(|| format!("invalid libtest build metadata {path:?}"))?;
+        ensure!(
+            record.sha256 == digest,
+            "stale libtest build metadata {path:?}"
+        );
+        let build = record.build;
+        let profile = &build.profile;
+        ensure!(
+            !build.profile_dir.is_empty()
+                && profile["test"] == true
+                && profile["opt_level"].is_string()
+                && profile["debug_assertions"].is_boolean()
+                && profile["overflow_checks"].is_boolean()
+                && profile.get("debuginfo").is_some(),
+            "incomplete Cargo libtest profile in {path:?}"
+        );
+        Ok(build)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Artifact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Box<Baseline>>,
     pub path: PathBuf,
     pub sha256: String,
     pub revision: String,
@@ -167,6 +221,32 @@ pub fn prepare(o: &Options) -> Result<Artifact> {
     {
         revision.push_str("-dirty");
     }
+    let sha256 = sha(&path)?;
+    let baseline = if let Some((rev, file)) = &o.baseline {
+        let digest = sha(file)?;
+        ensure!(
+            digest != sha256 && rev != &revision,
+            "expected two different revisions and binaries"
+        );
+        let build = LibtestBuild::read(file, &digest)?;
+        let candidate = LibtestBuild::read(&path, &sha256)?;
+        ensure!(
+            build.profile_dir == candidate.profile_dir && build.profile == candidate.profile,
+            "libtest build profiles differ"
+        );
+        ensure!(
+            build.features == candidate.features,
+            "libtest features differ"
+        );
+        Some(Box::new(Baseline {
+            path: file.clone(),
+            sha256: digest,
+            revision: rev.clone(),
+            build,
+        }))
+    } else {
+        None
+    };
     let files = model_files(&o.flags)?;
     let model_sha256 = if files.is_empty() {
         None
@@ -184,7 +264,8 @@ pub fn prepare(o: &Options) -> Result<Artifact> {
     };
     let device = output(Command::new("sysctl").args(["-n", "machdep.cpu.brand_string"]))?;
     Ok(Artifact {
-        sha256: sha(&path)?,
+        baseline,
+        sha256,
         path,
         revision,
         model_sha256,
@@ -447,6 +528,24 @@ pub fn validate_decode(
     Ok(())
 }
 
+impl Artifact {
+    fn binaries_match(&self) -> Result<bool> {
+        if let Some(a) = &self.baseline {
+            if sha(&a.path)? != a.sha256 {
+                return Ok(false);
+            }
+        }
+        Ok(sha(&self.path)? == self.sha256)
+    }
+
+    fn executable(&self, arm: usize) -> (&Path, &str) {
+        if let (0, Some(a)) = (arm, &self.baseline) {
+            return (&a.path, &a.revision);
+        }
+        (&self.path, &self.revision)
+    }
+}
+
 fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
     let mut flags = job.flags.clone();
     if job.mode != 0 {
@@ -473,8 +572,9 @@ fn run_tests(job: &Job, artifact: &Artifact) -> Result<Vec<Take>> {
             .single
             .map_or(1, |i| usize::from(current.order().as_bytes()[i] == b'B'));
         flags.extend(job.arms[arm].clone());
-        let text = libtest(&artifact.path, job, &flags, Some(current))?;
-        for t in parse(&text, job, current, &artifact.revision, &flags)? {
+        let (binary, revision) = artifact.executable(arm);
+        let text = libtest(binary, job, &flags, Some(current))?;
+        for t in parse(&text, job, current, revision, &flags)? {
             ensure!(
                 *first.get_or_insert(t.first) == t.first,
                 "first token identity mismatch"
@@ -494,7 +594,7 @@ pub fn worker() -> Result<()> {
     let job: Job = serde_json::from_reader(io::stdin().lock())?;
     let artifact = job.artifact.as_ref().context("missing prepared artifact")?;
     ensure!(
-        sha(&artifact.path)? == artifact.sha256 && model_files(&job.flags)? == artifact.model_files,
+        artifact.binaries_match()? && model_files(&job.flags)? == artifact.model_files,
         "binary or checkpoint changed between blocks"
     );
     if let Some(path) = job.flags.get(IDS) {
@@ -504,7 +604,7 @@ pub fn worker() -> Result<()> {
     let takes = run_tests(&job, artifact)?;
     gate("end")?;
     ensure!(
-        model_files(&job.flags)? == artifact.model_files && sha(&artifact.path)? == artifact.sha256,
+        model_files(&job.flags)? == artifact.model_files && artifact.binaries_match()?,
         "checkpoint or executable changed during block"
     );
     let file = File::create_new(env::var_os("XTASK_RECORD").context("missing block path")?)?;
@@ -643,6 +743,42 @@ pub fn locked(o: &Options, job: &Job, index: usize, stem: &str) -> Result<Attemp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_pins_both_binaries_and_selects_the_matching_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        fs::write(&a, "A")?;
+        fs::write(&b, "B")?;
+        let artifact = Artifact {
+            baseline: Some(Box::new(Baseline {
+                path: a.clone(),
+                revision: "main".into(),
+                sha256: sha(&a)?,
+                build: LibtestBuild {
+                    profile_dir: "release".into(),
+                    profile: serde_json::json!({"test": true}),
+                    features: BTreeSet::new(),
+                },
+            })),
+            path: b.clone(),
+            revision: "candidate".into(),
+            sha256: sha(&b)?,
+            model_sha256: None,
+            model_files: vec![],
+            device: String::new(),
+        };
+        assert_eq!(artifact.executable(0), (a.as_path(), "main"));
+        assert_eq!(artifact.executable(1), (b.as_path(), "candidate"));
+        assert!(artifact.binaries_match()?);
+        fs::write(&a, "changed")?;
+        assert!(!artifact.binaries_match()?);
+        fs::write(&a, "A")?;
+        fs::write(&b, "changed")?;
+        assert!(!artifact.binaries_match()?);
+        Ok(())
+    }
 
     #[test]
     fn decode_arms_inherit_the_engine_default_unless_overridden() -> Result<()> {

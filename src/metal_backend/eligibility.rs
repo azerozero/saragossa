@@ -335,7 +335,7 @@ pub(super) fn qmvt_small_enabled() -> bool {
 /// served by the aligned qmv: MTP/DFlash verification (u5/u6 have no
 /// skinny), strict mode and prefill fallbacks. Same bits as the single-row qmv.
 /// Kill-switch `SARAGOSSA_RUST_QMV_ROWS=0` (replicated qmv).
-pub(super) fn qmv_rows_enabled() -> bool {
+pub(crate) fn qmv_rows_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_RUST_QMV_ROWS", true))
 }
@@ -502,6 +502,19 @@ pub(super) struct SkinnyPolicy {
     pub(super) kernel: Option<SkinnyKernel>,
 }
 
+pub(crate) fn trace_skinny_settings() -> (bool, Option<usize>, Option<&'static str>) {
+    let policy = SkinnyPolicy::current();
+    (
+        policy.qmvt_small,
+        policy.min_batch,
+        policy.kernel.map(|k| match k {
+            SkinnyKernel::Bf16 => "bf16",
+            SkinnyKernel::X2 => "x2",
+            SkinnyKernel::X3 => "x3",
+        }),
+    )
+}
+
 impl SkinnyPolicy {
     /// Policy of this process (and of the test overrides of this thread).
     pub(super) fn current() -> Self {
@@ -563,7 +576,7 @@ impl SkinnyPolicy {
     }
 }
 
-pub(super) fn qmm8_enabled() -> bool {
+pub(crate) fn qmm8_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| crate::runtime_flags::env_flag("SARAGOSSA_RUST_QMM8", false))
 }
@@ -1109,7 +1122,7 @@ pub(crate) fn row_exact_scope() -> bool {
 /// that the replicated qmv only exceeds from 32 rows on gate/up and qkv, 48 on
 /// down and o_proj; only lm_head (636 MB) prefers the NA from 16. At 16 rows, the old
 /// threshold cost 2.6 ms more per layer on the MLP (M=16 verification: 366 ms).
-pub(super) fn qmm_na_min_batch() -> usize {
+pub(crate) fn qmm_na_min_batch() -> usize {
     static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
         crate::runtime_flags::env_var("SARAGOSSA_RUST_QMM_NA_MIN_BATCH")

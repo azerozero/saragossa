@@ -21,7 +21,7 @@ impl ProjectionRows {
     pub(crate) fn encode_resident(
         self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
@@ -48,7 +48,7 @@ impl ProjectionRows {
     pub(crate) fn encode_group<'a>(
         self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         k: usize,
         projections: impl Iterator<Item = (&'a MetalLinearWeightBuffers, &'a BufferRef)> + Clone,
@@ -81,7 +81,7 @@ impl ProjectionRows {
     pub(crate) fn try_prepared(
         self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         prepared: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
@@ -107,7 +107,7 @@ impl ProjectionRows {
     pub(in crate::metal_backend) fn encode_delta(
         self,
         executor: &MetalExecutor,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         prepared: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,

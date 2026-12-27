@@ -4,6 +4,7 @@
 //! without the Qwen layer orchestrator: Flash-Next has no `input_norm`
 //! or `post_attention_norm`, but has 4-stream hyper-connections.
 
+mod accelerations;
 mod attention;
 mod cycle_profile;
 mod dflash;
@@ -29,6 +30,7 @@ mod weights;
 #[cfg(test)]
 mod tests;
 
+use crate::metal_backend::observer::DispatchEncoder;
 use metal::{ComputeCommandEncoderRef, MTLSize};
 
 #[cfg(feature = "devtools")]
@@ -45,18 +47,18 @@ fn set_value<T>(encoder: &ComputeCommandEncoderRef, index: u64, value: &T) {
 }
 
 /// 1D dispatch of one thread per element, threadgroups of 256.
-fn dispatch_1d(encoder: &ComputeCommandEncoderRef, n: usize) {
-    crate::metal_backend::profile_dispatch();
-    encoder.dispatch_thread_groups(
+fn dispatch_1d(encoder: impl DispatchEncoder, n: usize) {
+    encoder.profile_dispatch();
+    encoder.launch_groups(
         MTLSize::new(n.div_ceil(256) as u64, 1, 1),
         MTLSize::new(256, 1, 1),
     );
 }
 
 /// Dispatch of `groups` threadgroups of `width` threads (norms, per-stream reductions).
-fn dispatch_groups(encoder: &ComputeCommandEncoderRef, groups: usize, width: u64) {
-    crate::metal_backend::profile_dispatch();
-    encoder.dispatch_thread_groups(MTLSize::new(groups as u64, 1, 1), MTLSize::new(width, 1, 1));
+fn dispatch_groups(encoder: impl DispatchEncoder, groups: usize, width: u64) {
+    encoder.profile_dispatch();
+    encoder.launch_groups(MTLSize::new(groups as u64, 1, 1), MTLSize::new(width, 1, 1));
 }
 
 /// Result of [`greedy_qwen4_ids`]: generated ids and phase timings.
@@ -116,6 +118,9 @@ pub fn greedy_qwen4_ids(
     )?;
     let load = started.elapsed();
     let started = std::time::Instant::now();
+    session
+        .trace
+        .request(prompt, &crate::qwen4_generation::GenerationMode::Greedy);
     session.prefill(prefix)?;
     let prefill = started.elapsed();
     let started = std::time::Instant::now();
@@ -182,6 +187,7 @@ pub fn speculative_qwen4_ids(
         Some(crate::memory_guard::process_memory_guard()),
     )?;
     let load = started.elapsed();
+    session.trace.request(prompt, &mode);
     let generation = speculative::generate_speculative(
         &mut session,
         prompt,

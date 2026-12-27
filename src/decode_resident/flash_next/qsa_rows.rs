@@ -18,6 +18,7 @@
 //! `SARAGOSSA_QWEN4_QSA_BF16_KV`, on by default, to amortize the bf16 casts
 //! across queries.
 
+use crate::metal_backend::observer::{DispatchEncoder, StageEncoder};
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 
@@ -285,7 +286,7 @@ impl IndexRows {
     pub(super) fn encode_scores(
         &self,
         kernels: &FlashNextKernels,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         [queries, pooled, scores]: [&BufferRef; 3],
         is_verify: bool,
     ) -> Result<()> {
@@ -297,16 +298,16 @@ impl IndexRows {
         let (x, y) = self.score_grid(batch.is_some())?;
         if let Some(batch) = batch {
             encoder.set_compute_pipeline_state(batch);
-            set_value(encoder, 4, &[self.stride as u32, self.rows as u32]);
+            set_value(&encoder, 4, &[self.stride as u32, self.rows as u32]);
         } else {
             encoder.set_compute_pipeline_state(&kernels.index_scores_rows);
-            set_value(encoder, 4, &(self.stride as u32));
+            set_value(&encoder, 4, &(self.stride as u32));
         }
         encoder.set_buffer(0, Some(queries), 0);
         encoder.set_buffer(1, Some(pooled), 0);
         encoder.set_buffer(2, Some(scores), 0);
         set_value(
-            encoder,
+            &encoder,
             3,
             &[
                 idx.heads as u32,
@@ -315,36 +316,37 @@ impl IndexRows {
                 idx.compress as u32,
             ],
         );
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder
             .dispatch_thread_groups(MTLSize::new(x as u64, y as u64, 1), MTLSize::new(256, 1, 1));
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
     pub(super) fn encode_topk(
         &self,
         kernels: &FlashNextKernels,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         scores: &BufferRef,
         selected: &BufferRef,
     ) {
         let c = self.idx.compress as u32;
+        encoder.choice(crate::chrome_trace::paths::Choice::Rows);
         encoder.set_compute_pipeline_state(&kernels.index_topk_rows);
         encoder.set_buffer(0, Some(scores), 0);
         encoder.set_buffer(1, Some(selected), 0);
         set_value(
-            encoder,
+            &encoder,
             2,
             &[self.first_visible as u32, c, c, self.stride as u32],
         );
-        set_value(encoder, 3, &(self.idx.keep as u32));
-        crate::metal_backend::profile_dispatch();
+        set_value(&encoder, 3, &(self.idx.keep as u32));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(self.rows as u64, 1, 1),
             MTLSize::new(1024, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
     }
 }
 
@@ -490,7 +492,7 @@ impl QsaRowsLayer<'_> {
     #[allow(clippy::needless_lifetimes)]
     pub(super) fn encode<'encoder>(
         &mut self,
-        encoder: &'encoder ComputeCommandEncoderRef,
+        encoder: impl StageEncoder<'encoder>,
         scratch: &QsaRowsScratch,
         [q_gate, k, v, qk]: [&BufferRef; 4],
         gated: &BufferRef,
@@ -619,7 +621,7 @@ impl QsaRowsLayer<'_> {
     /// scope, or the MTP verify row attention when disabled or out of scope.
     fn encode_dense_attention(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         scratch: &QsaRowsScratch,
         base: usize,
         dense: usize,
@@ -657,9 +659,11 @@ impl QsaRowsLayer<'_> {
                 None,
                 false,
             )? {
+                encoder.choice(crate::chrome_trace::paths::Choice::Steel);
                 return Ok(());
             }
         }
+        encoder.choice(crate::chrome_trace::paths::Choice::DenseRows);
         self.kv.encode_attention_decode_rows_chunked(
             encoder,
             self.arena.rows_kernels()?,
@@ -679,7 +683,7 @@ impl QsaRowsLayer<'_> {
     )]
     fn norm_rope_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         (input, offset, in_stride): (&BufferRef, u64, usize),
         gains: &BufferRef,
         (out, out_stride): (&BufferRef, usize),
@@ -696,7 +700,7 @@ impl QsaRowsLayer<'_> {
         encoder.set_buffer(2, Some(&self.weights.freqs), 0);
         encoder.set_buffer(3, Some(out), 0);
         set_value(
-            encoder,
+            &encoder,
             4,
             &[
                 head_dim as u32,
@@ -705,14 +709,14 @@ impl QsaRowsLayer<'_> {
                 0,
             ],
         );
-        set_value(encoder, 5, &self.dims.eps);
-        set_value(encoder, 6, &[in_stride as u32, out_stride as u32]);
-        crate::metal_backend::profile_dispatch();
+        set_value(&encoder, 5, &self.dims.eps);
+        set_value(&encoder, 6, &[in_stride as u32, out_stride as u32]);
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(heads as u64, rows as u64, 1),
             MTLSize::new(head_dim as u64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -720,7 +724,7 @@ impl QsaRowsLayer<'_> {
     /// the raw keys of the block in progress, as the per-row path does.
     fn pool_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         qk: &BufferRef,
         qk_stride: usize,
         key_offset: usize,
@@ -739,7 +743,7 @@ impl QsaRowsLayer<'_> {
             encoder.set_buffer(2, Some(&self.weights.freqs), 0);
             encoder.set_buffer(3, Some(&self.state.pooled), 0);
             set_value(
-                encoder,
+                &encoder,
                 4,
                 &[
                     d as u32,
@@ -748,19 +752,19 @@ impl QsaRowsLayer<'_> {
                     (self.dims.rotary_dim / 2) as u32,
                 ],
             );
-            set_value(encoder, 5, &self.dims.eps);
+            set_value(&encoder, 5, &self.dims.eps);
             set_value(
-                encoder,
+                &encoder,
                 6,
                 &[base as u32, qk_stride as u32, key_offset as u32, 0],
             );
             encoder.set_buffer(7, Some(qk), 0);
-            crate::metal_backend::profile_dispatch();
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(blocks as u64, 1, 1),
                 MTLSize::new(d as u64, 1, 1),
             );
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
         }
         let f32_size = std::mem::size_of::<f32>() as u64;
         // Keep every ring slot identical to replay, including the suffix of
@@ -775,7 +779,7 @@ impl QsaRowsLayer<'_> {
                 d,
             )?;
         }
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -791,7 +795,7 @@ impl QsaRowsLayer<'_> {
     #[allow(clippy::needless_lifetimes)]
     fn select_rows<'encoder>(
         &self,
-        encoder: &'encoder ComputeCommandEncoderRef,
+        encoder: impl StageEncoder<'encoder>,
         scratch: &QsaRowsScratch,
         qk: &BufferRef,
         qk_stride: usize,
@@ -908,7 +912,7 @@ impl SparseRows<'_> {
     #[allow(clippy::needless_lifetimes)]
     fn encode<'encoder>(
         &self,
-        encoder: &'encoder ComputeCommandEncoderRef,
+        encoder: impl StageEncoder<'encoder>,
         scratch: &QsaRowsScratch,
         position: usize,
         first: usize,
@@ -948,12 +952,14 @@ impl SparseRows<'_> {
                 if end > self.kv.len() {
                     return Err(InferError::Dimension("QSA mirror beyond live KV".into()));
                 }
-                crate::metal_backend::trace_dispatch_path(
-                    "qsa_onepass_bf16_kv",
-                    rows,
-                    end,
-                    end.saturating_sub(mirror.filled.get()),
-                );
+                encoder.observe(|| {
+                    crate::metal_backend::trace_dispatch_path(
+                        "qsa_onepass_bf16_kv",
+                        rows,
+                        end,
+                        end.saturating_sub(mirror.filled.get()),
+                    )
+                });
                 mirror.extend(executor, encoder, keys, values, end)?;
                 (reader, &*mirror.keys, &*mirror.values)
             } else {
@@ -970,16 +976,19 @@ impl SparseRows<'_> {
             encoder.set_buffer(2, Some(values), 0);
             encoder.set_buffer(3, Some(&scratch.selected), 0);
             encoder.set_buffer(4, Some(&scratch.ctx), offset);
-            set_value(encoder, 5, &((position + 1) as u32));
-            crate::metal_backend::profile_dispatch();
+            set_value(&encoder, 5, &((position + 1) as u32));
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(rows as u64, kv_heads as u64, 1),
                 MTLSize::new(64, 1, 1),
             );
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
             #[cfg(test)]
             tests::record_onepass(rows);
-            crate::metal_backend::trace_dispatch_path("qsa_onepass", rows, q_heads, d);
+            encoder.choice(crate::chrome_trace::paths::Choice::OnePass);
+            encoder.observe(|| {
+                crate::metal_backend::trace_dispatch_path("qsa_onepass", rows, q_heads, d)
+            });
             return Ok(());
         }
         let blocks_of = |row: usize| {
@@ -1008,14 +1017,17 @@ impl SparseRows<'_> {
             // Verification shares the AR pass with one selection per query.
             #[cfg(test)]
             if self.is_verify {
-                crate::metal_backend::trace_dispatch_path(
-                    "qsa_indexed_rows",
-                    count,
-                    idx.keep,
-                    position + start + 1,
-                );
+                encoder.observe(|| {
+                    crate::metal_backend::trace_dispatch_path(
+                        "qsa_indexed_rows",
+                        count,
+                        idx.keep,
+                        position + start + 1,
+                    )
+                });
             }
             let pipeline = if self.is_verify {
+                encoder.choice(crate::chrome_trace::paths::Choice::IndexedRows);
                 &self.kernels.attention_indexed
             } else {
                 self.kernels.attention_indexed_rows(d, gqa)
@@ -1028,7 +1040,7 @@ impl SparseRows<'_> {
             encoder.set_buffer(4, Some(&scratch.sums), 0);
             encoder.set_buffer(5, Some(&scratch.maxs), 0);
             set_value(
-                encoder,
+                &encoder,
                 6,
                 &[
                     q_heads as u32,
@@ -1042,13 +1054,13 @@ impl SparseRows<'_> {
                 Some(&scratch.selected),
                 (start * idx.keep * std::mem::size_of::<u32>()) as u64,
             );
-            set_value(encoder, 8, &[idx.keep as u32, idx.compress as u32]);
-            crate::metal_backend::profile_dispatch();
+            set_value(&encoder, 8, &[idx.keep as u32, idx.compress as u32]);
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(kv_heads as u64, blocks as u64, count as u64),
                 MTLSize::new(32, gqa as u64, 1),
             );
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
             #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, stages, "sparse attention pass 2")?;
             encoder.set_compute_pipeline_state(self.kv.attention_2pass_2());
@@ -1056,13 +1068,13 @@ impl SparseRows<'_> {
             encoder.set_buffer(1, Some(&scratch.sums), 0);
             encoder.set_buffer(2, Some(&scratch.maxs), 0);
             encoder.set_buffer(3, Some(&scratch.ctx), q_offset);
-            set_value(encoder, 4, &(blocks as u32));
-            crate::metal_backend::profile_dispatch();
+            set_value(&encoder, 4, &(blocks as u32));
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new((q_heads * count) as u64, 1, 1),
                 MTLSize::new(32, 32, 1),
             );
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
             start += count;
         }
         Ok(())

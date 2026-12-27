@@ -454,11 +454,14 @@ pub(crate) fn na_exact_variant() -> Option<char> {
     if let Some(forced) = NA_EXACT_TEST_OVERRIDE.with(std::cell::Cell::get) {
         return forced;
     }
+    na_exact_override().unwrap_or_else(|| crate::metal_backend::row_exact_scope().then_some('b'))
+}
+
+pub(crate) fn na_exact_override() -> Option<Option<char>> {
     static FORCED: OnceLock<Option<Option<char>>> = OnceLock::new();
-    let forced = *FORCED.get_or_init(|| {
+    *FORCED.get_or_init(|| {
         parse_na_exact(crate::runtime_flags::env_var("SARAGOSSA_RUST_NA_EXACT").as_deref())
-    });
-    forced.unwrap_or_else(|| crate::metal_backend::row_exact_scope().then_some('b'))
+    })
 }
 
 /// `Some(variant)` when the flag forces one (`None` = forced off), `None`

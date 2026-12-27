@@ -88,15 +88,7 @@ fn malformed(ex: &MetalExecutor, op: Decode<'_>) -> Result<()> {
         let guard = EncoderEndGuard::new(cb.new_compute_command_encoder());
         let mut owned = Vec::new();
         let paths = capture_dispatch_paths(|| {
-            let result = bad.encode(
-                ex,
-                guard.encoder(),
-                &mut owned,
-                true,
-                None,
-                #[cfg(feature = "devtools")]
-                None,
-            );
+            let result = bad.encode(ex, guard.encoder(), &mut owned, true, None, None);
             assert!(
                 matches!(result, Err(InferError::Dimension(_))),
                 "{result:?}"

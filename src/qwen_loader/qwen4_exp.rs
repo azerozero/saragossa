@@ -422,6 +422,8 @@ impl Drop for NgramPrefetch {
 pub struct Qwen4ExpCheckpoint {
     #[cfg(any(gpu_metal, all(test, feature = "devtools")))]
     pub(crate) trace_path: Option<&'static Path>,
+    #[cfg(gpu_metal)]
+    pub(crate) trace_config_digest: Option<String>,
     pub config: Qwen4ExpConfig,
     /// Validated trunk depth before applying the optional development limit.
     #[cfg(feature = "devtools")]
@@ -782,6 +784,10 @@ pub(crate) fn validate_mlx_headers(
 }
 
 impl Qwen4ExpCheckpoint {
+    pub(crate) fn ngram_prefetch_enabled() -> bool {
+        crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_NGRAM_PREFETCH", true)
+    }
+
     /// Opens a Flash-Next folder from `convert-qwen4exp` or an MLX Qwen4-MoE checkpoint.
     /// With `devtools`, apply the development limit only after validating the
     /// entire checkpoint, including the n-gram table and any MTP sidecar.
@@ -854,6 +860,11 @@ impl Qwen4ExpCheckpoint {
         let mut checkpoint = Self {
             #[cfg(any(gpu_metal, all(test, feature = "devtools")))]
             trace_path: crate::runtime_flags::chrome_trace_path(),
+            #[cfg(gpu_metal)]
+            trace_config_digest: crate::runtime_flags::chrome_trace_path().map(|_| {
+                use sha2::{Digest, Sha256};
+                crate::hex(Sha256::digest(config_json.to_string().as_bytes()))
+            }),
             #[cfg(feature = "devtools")]
             native_layers: config.layer_kinds.len(),
             config,
@@ -1415,7 +1426,7 @@ impl Qwen4ExpCheckpoint {
     /// prefetch, and dropping the returned handle stops it (failed load).
     /// `SARAGOSSA_QWEN4_NGRAM_PREFETCH=0` turns it off (`None`).
     pub fn prefetch_ngrams(&self) -> Option<NgramPrefetch> {
-        if !crate::runtime_flags::env_flag("SARAGOSSA_QWEN4_NGRAM_PREFETCH", true) {
+        if !Self::ngram_prefetch_enabled() {
             return None;
         }
         let ranges = match self.ngram_file_ranges() {

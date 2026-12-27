@@ -35,6 +35,16 @@ struct Options {
     calibration: Option<Calibration>,
 }
 
+pub(super) fn trace_width() -> &'static str {
+    match Width::parse(runtime_flags::env_var(QWEN4_DFLASH_WIDTH_ENV).as_deref()) {
+        Some(Width::Four) => "4",
+        Some(Width::Eight) => "8",
+        Some(Width::Adaptive) => "adaptive",
+        Some(Width::LegacyAdaptive) => "legacy adaptive",
+        None => "invalid",
+    }
+}
+
 impl Options {
     fn from_env(oracle: bool) -> Result<Self> {
         let value = runtime_flags::env_var(QWEN4_DFLASH_WIDTH_ENV);
@@ -450,6 +460,7 @@ fn generate_profiled(
             "invalid DFlash prompt or capacity".into(),
         ));
     }
+    session.trace.request_mode(prompt, 0, "dflash");
     let mut stats = Qwen4DFlashStats::default();
     let mut run = Qwen4GreedyRun {
         tokens: Vec::with_capacity(count),

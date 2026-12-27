@@ -1373,16 +1373,13 @@ impl MetalExecutor {
             if let Some(guard) = encoder_guard.take() {
                 guard.end();
             }
-            if let Some(timing) = kernel_timing.as_ref() {
-                timing.encode_resolve(command_buffer)?;
-            }
             let wait_started = trace.then(std::time::Instant::now);
             crate::thermal_guard::commit(command_buffer)?;
             command_buffer.wait_until_completed();
             crate::metal_backend::duty_pause(command_buffer);
             ensure_completed(command_buffer.status())?;
             if let Some(timing) = kernel_timing.as_ref() {
-                if let Err(error) = timing.dump_report() {
+                if let Err(error) = timing.dump_report(command_buffer) {
                     stderrln!("gpu_timestamps report_error={error}");
                 }
             }
@@ -2188,7 +2185,6 @@ impl MetalExecutor {
                                 false,
                                 false,
                                 None,
-                                #[cfg(feature = "devtools")]
                                 None,
                             )
                         },

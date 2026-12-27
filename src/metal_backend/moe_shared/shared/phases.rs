@@ -2,9 +2,9 @@
 
 use super::*;
 
-impl MoeSharedBufferEncodeContext<'_, '_> {
+impl<E> MoeSharedBufferEncodeContext<'_, E> {
     /// Restrict the decode-only dispatches to the Qwen4-35B shared MoE shape.
-    fn is_qwen4_decode_shape(&self) -> bool {
+    pub(super) fn is_qwen4_decode_shape(&self) -> bool {
         self.in_dim == 2048
             && self.shape.out_dim == 2048
             && self.shape.expert_count == 256
@@ -131,7 +131,7 @@ impl MetalExecutor {
     /// Returns an error if the router or the top-k fails.
     pub(super) fn encode_moe_shared_route_phase(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, '_>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl DispatchEncoder>,
     ) -> Result<()> {
         let qwen4_resident_decode =
             context.qwen4_resident_decode && context.is_qwen4_decode_shape();
@@ -178,11 +178,10 @@ impl MetalExecutor {
     /// # Errors
     ///
     /// Returns an error if a phase or a fusion fails.
-    #[allow(clippy::needless_lifetimes)]
     pub(super) fn encode_moe_shared_overlap_phases<'encoder>(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, 'encoder>,
-        #[cfg(feature = "devtools")] stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl StageEncoder<'encoder>>,
+        stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         // The routed‖shared overlap suspends the per-dispatch barriers to let
         // the two experts overlap. It is a no-op in SERIAL (the serial encoder
@@ -196,24 +195,15 @@ impl MetalExecutor {
         } else {
             suspend_dispatch_barrier_scope()
         };
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder =
-                at_encoder_stage(context.encoder, stages, "routed gate/up (may fuse SwiGLU)")?;
-        }
+        context.encoder =
+            at_encoder_stage(context.encoder, stages, "routed gate/up (may fuse SwiGLU)")?;
         let routed_fused =
             self.encode_moe_shared_routed_gate_up_phase(&mut context.routed_phase())?;
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
-        }
+        context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
         let shared_fused = self.encode_moe_shared_gate_up_phase(context)?;
-        memory_barrier_buffers(context.encoder);
+        memory_barrier_buffers(&context.encoder);
         if !routed_fused {
-            #[cfg(feature = "devtools")]
-            {
-                context.encoder = at_encoder_stage(context.encoder, stages, "activation")?;
-            }
+            context.encoder = at_encoder_stage(context.encoder, stages, "activation")?;
             self.encode_swiglu(
                 context.encoder,
                 context.owned_buffers,
@@ -224,10 +214,7 @@ impl MetalExecutor {
             )?;
         }
         if !shared_fused {
-            #[cfg(feature = "devtools")]
-            {
-                context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
-            }
+            context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
             self.encode_swiglu(
                 context.encoder,
                 context.owned_buffers,
@@ -237,21 +224,14 @@ impl MetalExecutor {
                 context.shape.shared_inter_dim,
             )?;
         }
-        memory_barrier_buffers(context.encoder);
-        if self.encode_moe_shared_overlap_down_phase(
-            context,
-            #[cfg(feature = "devtools")]
-            stages,
-        )? {
+        memory_barrier_buffers(&context.encoder);
+        if self.encode_moe_shared_overlap_down_phase(context, stages)? {
             drop(barrier_guard);
             return Ok(());
         }
-        memory_barrier_buffers(context.encoder);
+        memory_barrier_buffers(&context.encoder);
         drop(barrier_guard);
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder = at_encoder_stage(context.encoder, stages, "combine")?;
-        }
+        context.encoder = at_encoder_stage(context.encoder, stages, "combine")?;
         self.encode_moe_shared_combine_phase(context)
     }
 
@@ -260,24 +240,17 @@ impl MetalExecutor {
     /// # Errors
     ///
     /// Returns an error if a projection or an activation fails.
-    #[allow(clippy::needless_lifetimes)]
     pub(super) fn encode_moe_shared_sequential_phases<'encoder>(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, 'encoder>,
-        #[cfg(feature = "devtools")] stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl StageEncoder<'encoder>>,
+        stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder =
-                at_encoder_stage(context.encoder, stages, "routed gate/up (may fuse SwiGLU)")?;
-        }
+        context.encoder =
+            at_encoder_stage(context.encoder, stages, "routed gate/up (may fuse SwiGLU)")?;
         let routed_fused =
             self.encode_moe_shared_routed_gate_up_phase(&mut context.routed_phase())?;
         if !routed_fused {
-            #[cfg(feature = "devtools")]
-            {
-                context.encoder = at_encoder_stage(context.encoder, stages, "activation")?;
-            }
+            context.encoder = at_encoder_stage(context.encoder, stages, "activation")?;
             self.encode_swiglu(
                 context.encoder,
                 context.owned_buffers,
@@ -287,21 +260,12 @@ impl MetalExecutor {
                 checked_len(context.top_k, context.shape.inter_dim, "moe shared swiglu")?,
             )?;
         }
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder = at_encoder_stage(context.encoder, stages, "routed down")?;
-        }
+        context.encoder = at_encoder_stage(context.encoder, stages, "routed down")?;
         self.encode_moe_shared_routed_down_phase(&mut context.routed_phase())?;
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
-        }
+        context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
         let shared_fused = self.encode_moe_shared_gate_up_phase(context)?;
         if !shared_fused {
-            #[cfg(feature = "devtools")]
-            {
-                context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
-            }
+            context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
             self.encode_swiglu(
                 context.encoder,
                 context.owned_buffers,
@@ -311,15 +275,9 @@ impl MetalExecutor {
                 context.shape.shared_inter_dim,
             )?;
         }
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
-        }
+        context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
         self.encode_moe_shared_down_phase(context)?;
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder = at_encoder_stage(context.encoder, stages, "combine")?;
-        }
+        context.encoder = at_encoder_stage(context.encoder, stages, "combine")?;
         self.encode_moe_shared_combine_phase(context)
     }
 
@@ -330,7 +288,7 @@ impl MetalExecutor {
     /// Returns an error if a projection or a fusion fails.
     pub(super) fn encode_moe_shared_gate_up_phase(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, '_>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl DispatchEncoder>,
     ) -> Result<bool> {
         if self.encode_shared_u8(
             context.encoder,
@@ -444,11 +402,10 @@ impl MetalExecutor {
     /// # Errors
     ///
     /// Returns an error if a projection or the final fusion fails.
-    #[allow(clippy::needless_lifetimes)]
     pub(super) fn encode_moe_shared_overlap_down_phase<'encoder>(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, 'encoder>,
-        #[cfg(feature = "devtools")] stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl StageEncoder<'encoder>>,
+        stages: &mut Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<bool> {
         // Fused tail: weighted gather-down + residual + shared in ONE dispatch.
         // The kernel reads shared_down and the scalar gate, so the shared
@@ -456,19 +413,13 @@ impl MetalExecutor {
         // shared-down-before-routed-down inversion and the early return if the kernel accepts.
         let mut shared_down_done = false;
         if context.residual.is_some() && self.kernel_profile.fused_moe_down_weighted_u8 {
-            #[cfg(feature = "devtools")]
-            {
-                context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
-            }
+            context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
             self.encode_moe_shared_down_phase(context)?;
             shared_down_done = true;
-            memory_barrier_buffers(context.encoder);
+            memory_barrier_buffers(&context.encoder);
             if let Some(residual_buffer) = context.residual {
-                #[cfg(feature = "devtools")]
-                {
-                    context.encoder =
-                        at_encoder_stage(context.encoder, stages, "routed down/combine (fused)")?;
-                }
+                context.encoder =
+                    at_encoder_stage(context.encoder, stages, "routed down/combine (fused)")?;
                 if self.encode_gather_down_weighted_shared_u8_gs64(
                     context.encoder,
                     &context.scratch.hidden,
@@ -485,16 +436,10 @@ impl MetalExecutor {
                 }
             }
         }
-        #[cfg(feature = "devtools")]
-        {
-            context.encoder = at_encoder_stage(context.encoder, stages, "routed down")?;
-        }
+        context.encoder = at_encoder_stage(context.encoder, stages, "routed down")?;
         self.encode_moe_shared_routed_down_phase(&mut context.routed_phase())?;
         if !shared_down_done {
-            #[cfg(feature = "devtools")]
-            {
-                context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
-            }
+            context.encoder = at_encoder_stage(context.encoder, stages, "shared expert")?;
             self.encode_moe_shared_down_phase(context)?;
         }
         Ok(false)
@@ -507,7 +452,7 @@ impl MetalExecutor {
     /// Returns an error if the projection fails or if its dimension disagrees.
     pub(super) fn encode_moe_shared_down_phase(
         &self,
-        context: &MoeSharedBufferEncodeContext<'_, '_>,
+        context: &MoeSharedBufferEncodeContext<'_, impl DispatchEncoder>,
     ) -> Result<()> {
         let projected_shared_down_dim = self.encode_matmul_weight_buffers(
             context.encoder,
@@ -534,7 +479,7 @@ impl MetalExecutor {
     /// Returns an error if the reduction or the shared add fails.
     pub(super) fn encode_moe_shared_combine_phase(
         &self,
-        context: &mut MoeSharedBufferEncodeContext<'_, '_>,
+        context: &mut MoeSharedBufferEncodeContext<'_, impl DispatchEncoder>,
     ) -> Result<()> {
         match context.residual {
             Some(residual_buffer) => self.encode_weighted_sum_add_shared_topk(
@@ -594,7 +539,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_moe_shared_rows_expert_phase(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         owned_buffers: &mut Vec<Buffer>,
         input_buffer: &BufferRef,
         rows: usize,
@@ -644,7 +589,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_moe_shared_rows_gate_up(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         owned_buffers: &mut Vec<Buffer>,
         input_buffer: &BufferRef,
         rows: usize,
@@ -752,7 +697,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_moe_shared_rows_combine_phase(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         owned_buffers: &mut Vec<Buffer>,
         residual: Option<&BufferRef>,
         output_buffer: &BufferRef,

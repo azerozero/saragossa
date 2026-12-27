@@ -146,6 +146,7 @@ fn generate_ar_streaming(
     let (last, context) = prompt
         .split_last()
         .ok_or_else(|| InferError::Config("empty prompt".to_string()))?;
+    session.trace.request(prompt, &GenerationMode::Greedy);
     session.reset()?;
     let prefill_started = std::time::Instant::now();
     for &token in context {
@@ -245,6 +246,12 @@ pub(crate) fn generate_speculative_streaming(
     // Only legacy MTP replays the whole prompt here. Hybrid uses row prefill
     // even without FAST, including when tree admission falls back to MTP.
     let replay_mtp = mtp && options.suffix.is_none() && !crate::runtime_flags::qwen4_prefill_fast();
+    let request = match (mtp, options.suffix.is_some()) {
+        (true, true) => GenerationMode::Hybrid { depth },
+        (false, true) => GenerationMode::Suffix,
+        _ => GenerationMode::Speculative { depth },
+    };
+    session.trace.request(prompt, &request);
     session.begin_prompt(replay_mtp)?;
     let prefill_started = std::time::Instant::now();
     let mut suffix = if let Some(params) = options.suffix {

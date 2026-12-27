@@ -1,6 +1,7 @@
 //! Three-dispatch affine SwiGLU MoE for a single token or a pair of
 //! verification rows. The model decides which calls are decode work.
 
+use crate::metal_backend::observer::{DispatchEncoder, StageEncoder};
 mod storage;
 
 use crate::metal_backend::byte_helpers::{byte_len, set_u32_bytes};
@@ -11,7 +12,6 @@ use crate::metal_backend::flags::{
 use crate::metal_backend::matmul_select::AffineMatmulKernel;
 use crate::metal_backend::matmul_u8::U8TiledWeight;
 use crate::metal_backend::scratch::{RowBuffer, RowScratch};
-#[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 use crate::metal_backend::{
     compile_library, dispatch_row_groups, pipeline, profile_dispatch_shape, trace_dispatch_path,
@@ -243,26 +243,17 @@ impl<'a> Decode<'a> {
 
     /// One selector for the model and synthetic gates. Only a clean decline
     /// may enter the legacy encoder. Drafts retain their original router policy.
-    // NOTE: The hook ties the encoder lifetime to the profiler only with devtools.
-    // An expect attribute would be unfulfilled in that configuration.
-    #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode<'encoder>(
         self,
         ex: &MetalExecutor,
-        enc: &'encoder ComputeCommandEncoderRef,
+        enc: impl StageEncoder<'encoder>,
         owned: &mut Vec<Buffer>,
         resident: bool,
         mut pool: Option<&mut ScratchPool>,
-        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+        mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         if runtime_flags::qwen4_moe_decode(ex.moe_decode.is_some())
-            && self.try_encode(
-                ex,
-                enc,
-                pool.as_deref_mut(),
-                #[cfg(feature = "devtools")]
-                stages.as_deref_mut(),
-            )?
+            && self.try_encode(ex, enc, pool.as_deref_mut(), stages.as_deref_mut())?
         {
             return Ok(());
         }
@@ -279,7 +270,6 @@ impl<'a> Decode<'a> {
                 self.top_k,
                 true,
                 pool,
-                #[cfg(feature = "devtools")]
                 stages,
             )
         } else {
@@ -293,7 +283,6 @@ impl<'a> Decode<'a> {
                 self.weights,
                 self.top_k,
                 resident,
-                #[cfg(feature = "devtools")]
                 stages,
             )
         }
@@ -301,14 +290,12 @@ impl<'a> Decode<'a> {
 
     /// A decline leaves the encoder untouched. After the router has dispatched,
     /// errors propagate to the owner of the command buffer.
-    // NOTE: The named lifetime is only required by the optional devtools hook.
-    #[allow(clippy::needless_lifetimes)]
     fn try_encode<'encoder>(
         self,
         ex: &MetalExecutor,
-        enc: &'encoder ComputeCommandEncoderRef,
+        enc: impl StageEncoder<'encoder>,
         pool: Option<&mut ScratchPool>,
-        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+        mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<bool> {
         let rows = if self.residual.is_some() { 2 } else { 1 };
         storage::validate(ex, self.weights, self.hidden, self.top_k)?;
@@ -364,17 +351,18 @@ impl<'a> Decode<'a> {
             ex.encode_matmul_weight_buffers(enc, self.input, rows, H, &w.router, logits, false)?;
         }
 
-        #[cfg(feature = "devtools")]
         let enc = at_encoder_stage(enc, &mut stages, "selection and gate/up")?;
         self.select(enc, p, &shared, &scratch, rows)?;
-        #[cfg(feature = "devtools")]
         let enc = at_encoder_stage(enc, &mut stages, "down and ordered combine")?;
         self.down(enc, p, &shared, &scratch, rows)?;
+        enc.choice(crate::chrome_trace::paths::Choice::Fused);
+        enc.choice(crate::chrome_trace::paths::Choice::FusedTopk);
+        enc.choice(crate::chrome_trace::paths::Choice::Qmv);
         #[cfg(all(test, feature = "devtools"))]
         if rows == 2 {
             crate::metal_backend::row_trace::save(
                 ex,
-                enc,
+                &enc,
                 &[
                     ("logits", logits.as_ref(), rows * EXPERTS),
                     ("ids", scratch.ids.as_ref(), rows * K),
@@ -388,7 +376,7 @@ impl<'a> Decode<'a> {
 
     fn select(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DispatchEncoder,
         p: &Pipelines,
         shared: &Shared<'_>,
         scratch: &Scratch,
@@ -397,19 +385,21 @@ impl<'a> Decode<'a> {
         enc.set_compute_pipeline_state(&p.select);
         enc.set_buffer(0, Some(self.input), 0);
         enc.set_buffer(1, Some(&scratch.logits), 0);
-        bind_routed(enc, 2, &self.weights.stacked.gate);
-        bind_routed(enc, 5, &self.weights.stacked.up);
-        bind_shared(enc, 8, &shared.gate);
-        bind_shared(enc, 11, &shared.up);
+        bind_routed(&enc, 2, &self.weights.stacked.gate);
+        bind_routed(&enc, 5, &self.weights.stacked.up);
+        bind_shared(&enc, 8, &shared.gate);
+        bind_shared(&enc, 11, &shared.up);
         enc.set_buffer(14, Some(shared.scalar), 0);
         enc.set_buffer(15, Some(&scratch.ids), 0);
         enc.set_buffer(16, Some(&scratch.scores), 0);
         enc.set_buffer(17, Some(&scratch.hidden), 0);
         enc.set_buffer(18, Some(&scratch.shared_hidden), 0);
         enc.set_buffer(19, Some(&scratch.scalar), 0);
-        set_u32_bytes(enc, 20, &[I as u32, H as u32], "MoE selection")?;
-        profile_dispatch_shape(DispatchProfileShape::gather(SELECT, rows, K, H, I, 64, 4));
-        trace_dispatch_path(SELECT, rows, I, H);
+        set_u32_bytes(&enc, 20, &[I as u32, H as u32], "MoE selection")?;
+        enc.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::gather(SELECT, rows, K, H, I, 64, 4))
+        });
+        enc.observe(|| trace_dispatch_path(SELECT, rows, I, H));
         dispatch_row_groups(enc, (rows, I / 4 * 2 + 1), 256);
 
         Ok(())
@@ -417,7 +407,7 @@ impl<'a> Decode<'a> {
 
     fn down(
         &self,
-        enc: &ComputeCommandEncoderRef,
+        enc: impl DispatchEncoder,
         p: &Pipelines,
         shared: &Shared<'_>,
         scratch: &Scratch,
@@ -426,22 +416,24 @@ impl<'a> Decode<'a> {
         enc.set_compute_pipeline_state(&p.down[rows - 1]);
         enc.set_buffer(0, Some(&scratch.hidden), 0);
         enc.set_buffer(1, Some(&scratch.shared_hidden), 0);
-        bind_routed(enc, 2, &self.weights.stacked.down);
-        bind_shared(enc, 5, &shared.down);
+        bind_routed(&enc, 2, &self.weights.stacked.down);
+        bind_shared(&enc, 5, &shared.down);
         enc.set_buffer(8, Some(&scratch.ids), 0);
         enc.set_buffer(9, Some(&scratch.scores), 0);
         enc.set_buffer(10, Some(&scratch.scalar), 0);
         enc.set_buffer(11, Some(self.residual.unwrap_or(self.input)), 0);
         enc.set_buffer(12, Some(self.output), 0);
         set_u32_bytes(
-            enc,
+            &enc,
             13,
             &[K as u32, u32::from(rows == 2), I as u32, H as u32],
             "MoE combine",
         )?;
         let kind = DOWN[rows - 1];
-        profile_dispatch_shape(DispatchProfileShape::gather(kind, rows, K, I, H, 64, 4));
-        trace_dispatch_path(kind, rows, H, I);
+        enc.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::gather(kind, rows, K, I, H, 64, 4))
+        });
+        enc.observe(|| trace_dispatch_path(kind, rows, H, I));
         dispatch_row_groups(enc, (rows, H / 4), 288);
 
         Ok(())

@@ -1,6 +1,7 @@
 //! Decode-only exact radix selection; prefill keeps the independent rows kernel.
 
-use metal::{Buffer, BufferRef, ComputeCommandEncoderRef, Device, MTLResourceOptions, MTLSize};
+use crate::metal_backend::observer::DispatchEncoder;
+use metal::{Buffer, BufferRef, Device, MTLResourceOptions, MTLSize};
 
 use super::kernels::FlashNextKernels;
 use super::set_value;
@@ -57,7 +58,7 @@ impl TopkScratch {
 )]
 pub(super) fn encode_topk(
     kernels: &FlashNextKernels,
-    encoder: &ComputeCommandEncoderRef,
+    encoder: impl DispatchEncoder,
     scores: &BufferRef,
     selected: &BufferRef,
     scratch: &TopkScratch,
@@ -71,13 +72,15 @@ pub(super) fn encode_topk(
     match variant {
         #[cfg(test)]
         DecodeTopk::Oracle => {
+            encoder.choice(crate::chrome_trace::paths::Choice::Single);
             encoder.set_compute_pipeline_state(&kernels.index_topk);
             encoder.set_buffer(0, Some(scores), 0);
             encoder.set_buffer(1, Some(selected), 0);
-            set_value(encoder, 2, &[count as u32, keep as u32]);
+            set_value(&encoder, 2, &[count as u32, keep as u32]);
             dispatch(encoder, 1, 1024);
         }
         DecodeTopk::B => {
+            encoder.choice(crate::chrome_trace::paths::Choice::Grouped);
             let groups = count.div_ceil(SLICE);
             encoder.set_buffer(0, Some(scores), 0);
             encoder.set_buffer(1, Some(selected), 0);
@@ -85,7 +88,7 @@ pub(super) fn encode_topk(
             encoder.set_buffer(3, Some(&scratch.state), 0);
             for shift in [21_u32, 10, 0] {
                 set_value(
-                    encoder,
+                    &encoder,
                     4,
                     &[count as u32, keep as u32, groups as u32, shift],
                 );
@@ -104,11 +107,11 @@ pub(super) fn encode_topk(
     }
 }
 
-fn dispatch(encoder: &ComputeCommandEncoderRef, groups: usize, threads: u64) {
-    crate::metal_backend::profile_dispatch();
+fn dispatch(encoder: impl DispatchEncoder, groups: usize, threads: u64) {
+    encoder.profile_dispatch();
     encoder.dispatch_thread_groups(
         MTLSize::new(groups as u64, 1, 1),
         MTLSize::new(threads, 1, 1),
     );
-    post_dispatch_barrier(encoder);
+    post_dispatch_barrier(&encoder);
 }

@@ -31,7 +31,7 @@ impl MetalExecutor {
     /// Returns an error if a buffer cannot be allocated or a dispatch fails.
     pub(super) fn encode_moe_slot_order(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         indices: &BufferRef,
         slots: usize,
         experts: usize,
@@ -103,7 +103,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_gather_gate_up_swiglu_ordered(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         lhs_rows: usize,
         gate: &StackedAffineBuffers,
@@ -141,17 +141,23 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(&up.biases), up.biases_offset);
         encoder.set_buffer(7, Some(indices_buffer), 0);
         encoder.set_buffer(8, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 9, &gather_dims(gate, topk)?, "gate_up_dims")?;
-        set_u32_bytes(encoder, 10, &gather_quant(gate, lhs_rows)?, "gate_up_quant")?;
-        set_u32_bytes(encoder, 11, &[0], "gate_up_activation")?;
+        set_u32_bytes(&encoder, 9, &gather_dims(gate, topk)?, "gate_up_dims")?;
+        set_u32_bytes(
+            &encoder,
+            10,
+            &gather_quant(gate, lhs_rows)?,
+            "gate_up_quant",
+        )?;
+        set_u32_bytes(&encoder, 11, &[0], "gate_up_activation")?;
         encoder.set_buffer(12, Some(&order.order), 0);
-        trace_dispatch_path(kernel_name, topk, gate.out_dim, gate.in_dim);
-        profile_dispatch();
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, topk, gate.out_dim, gate.in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             gather_grid(order.tiles, gate.out_dim)?,
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(true)
     }
 
@@ -167,7 +173,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_gather_matmul_ordered(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         lhs_rows: usize,
         weight: &StackedAffineBuffers,
@@ -201,16 +207,22 @@ impl MetalExecutor {
         encoder.set_buffer(3, Some(&weight.biases), weight.biases_offset);
         encoder.set_buffer(4, Some(indices_buffer), 0);
         encoder.set_buffer(5, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 6, &gather_dims(weight, topk)?, "gather_dims")?;
-        set_u32_bytes(encoder, 7, &gather_quant(weight, lhs_rows)?, "gather_quant")?;
+        set_u32_bytes(&encoder, 6, &gather_dims(weight, topk)?, "gather_dims")?;
+        set_u32_bytes(
+            &encoder,
+            7,
+            &gather_quant(weight, lhs_rows)?,
+            "gather_quant",
+        )?;
         encoder.set_buffer(8, Some(&order.order), 0);
-        trace_dispatch_path(kernel_name, topk, weight.out_dim, weight.in_dim);
-        profile_dispatch();
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, topk, weight.out_dim, weight.in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             gather_grid(order.tiles, weight.out_dim)?,
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(true)
     }
 }

@@ -165,13 +165,25 @@ impl KernelEnvironment {
         ))
     }
 
-    fn for_preset(&self, preset: Option<crate::runtime_preset::RuntimePreset>) -> KernelProfile {
-        let profile = self.explicit.unwrap_or_else(|| {
+    fn selected(&self, preset: Option<crate::runtime_preset::RuntimePreset>) -> KernelOptProfile {
+        self.explicit.unwrap_or_else(|| {
             preset.map_or(KernelOptProfile::Default, |preset| {
                 KernelOptProfile::parse(preset.opt_profile)
             })
-        });
-        self.profiles[profile as usize]
+        })
+    }
+
+    fn for_preset(&self, preset: Option<crate::runtime_preset::RuntimePreset>) -> KernelProfile {
+        self.profiles[self.selected(preset) as usize]
+    }
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn legacy_profile_name() -> &'static str {
+    match environment().selected(crate::runtime_preset::LEGACY_PRESET.get().copied()) {
+        KernelOptProfile::Default => "default",
+        KernelOptProfile::Qwen36Oq8 => "qwen36-oq8",
+        KernelOptProfile::ExploreFused => "explore-fused",
     }
 }
 

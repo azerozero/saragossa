@@ -901,5 +901,33 @@ pub(super) fn lookup(name: &str) -> Option<String> {
     INSTALLED.get()?.get(name).cloned()
 }
 
+/// Provenance only. The caller supplies the value from the actual reader.
+/// An invalid boolean masks the file and falls back to the reader default.
+#[cfg(gpu_metal)]
+pub(crate) fn switch_source(name: &str, boolean: bool) -> &'static str {
+    if forced(name).is_some() {
+        return "profile";
+    }
+    if let Some((_, value)) = environment_value(name, &|key| std::env::var(key).ok()) {
+        if boolean && super::env_flag_value(&value).is_none() {
+            return "default";
+        }
+        return "env";
+    }
+    if lookup(name).is_some() {
+        "profile"
+    } else {
+        "default"
+    }
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn acceleration_keys() -> impl Iterator<Item = &'static str> {
+    AccelerationSection::default()
+        .rows()
+        .into_iter()
+        .filter_map(|row| row.env)
+}
+
 #[cfg(test)]
 mod tests;

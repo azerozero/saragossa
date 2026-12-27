@@ -9,7 +9,7 @@ impl MetalExecutor {
     /// Encodes the f32 → bf16 conversion `[n]` (+ barrier).
     pub(crate) fn encode_f32_to_bf16(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         out_bf16: &BufferRef,
         n: usize,
@@ -21,7 +21,7 @@ impl MetalExecutor {
     /// element `start` of both buffers (+ barrier).
     pub(crate) fn encode_f32_to_bf16_at(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         out_bf16: &BufferRef,
         start: usize,
@@ -34,7 +34,7 @@ impl MetalExecutor {
     /// for the input (f32) and the output (bf16).
     pub(crate) fn encode_f32_to_bf16_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         input_start: usize,
         out_bf16: &BufferRef,
@@ -42,19 +42,19 @@ impl MetalExecutor {
         n: usize,
     ) -> Result<()> {
         let n_u32 = checked_u32(n, "f32_to_bf16 n")?;
-        record_prefill_f32_to_bf16_shape(n);
+        encoder.observe(|| record_prefill_f32_to_bf16_shape(n));
         encoder.set_compute_pipeline_state(&self.f32_to_bf16);
         encoder.set_buffer(0, Some(input), byte_len::<f32>(input_start)?);
         encoder.set_buffer(1, Some(out_bf16), byte_len::<u16>(out_start)?);
         encoder.set_bytes(2, 4, std::ptr::from_ref(&n_u32).cast::<c_void>());
         let width = self.f32_to_bf16.thread_execution_width().max(1);
-        trace_dispatch_path("f32_to_bf16", n, 1, 0);
-        profile_dispatch();
+        encoder.observe(|| trace_dispatch_path("f32_to_bf16", n, 1, 0));
+        encoder.profile_dispatch();
         encoder.dispatch_threads(
             MTLSize::new(checked_nsuint(n, "f32_to_bf16 n")?, 1, 1),
             MTLSize::new(width, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -246,6 +246,7 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(out), 0);
         encoder.set_bytes(3, 16, mnk.as_ptr().cast::<c_void>());
         let width = pso.thread_execution_width().max(1);
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(
             if tile_n == 128 {
                 "gemm_nax_bf16_bn128"

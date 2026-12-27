@@ -3,7 +3,8 @@
 use super::{
     zeros, Brick, Encoders, FlashNextSession, LayerState, MtpInput, MtpWork, PrefillProfile,
 };
-use crate::metal_backend::{post_dispatch_barrier, write_f32_buffer, write_f32_buffer_at};
+use crate::metal_backend::observer::{Active, Observer};
+use crate::metal_backend::{post_dispatch_barrier, write_step_buffer, write_step_buffer_at};
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 use crate::{InferError, Result};
 
@@ -23,16 +24,29 @@ impl FlashNextSession {
         pairs: &[(&[f32], usize)],
         #[cfg(test)] fail_at: Option<usize>,
     ) -> Result<()> {
-        self.mtp_rebuild_inputs(
-            pairs
-                .iter()
-                .map(|&(h, token)| (MtpInput::Host(h), 0, token)),
-            false,
-            self.trace.decode("MTP commit"),
-            &mut (),
-            #[cfg(test)]
-            fail_at,
-        )
+        let inputs = pairs
+            .iter()
+            .map(|&(h, token)| (MtpInput::Host(h), 0, token));
+        if self.observing() {
+            let _observation = self.trace.observe();
+            self.mtp_rebuild_inputs::<Active>(
+                inputs,
+                false,
+                self.trace.decode("MTP commit"),
+                &mut (),
+                #[cfg(test)]
+                fail_at,
+            )
+        } else {
+            self.mtp_rebuild_inputs::<()>(
+                inputs,
+                false,
+                Default::default(),
+                &mut (),
+                #[cfg(test)]
+                fail_at,
+            )
+        }
     }
 
     /// Seeds a completed prefill chunk from contiguous GPU residuals. The
@@ -51,7 +65,7 @@ impl FlashNextSession {
         profile: &mut impl PrefillProfile,
     ) -> Result<()> {
         let stride = (self.hc_dims.width() * std::mem::size_of::<f32>()) as u64;
-        self.mtp_rebuild_inputs(
+        self.mtp_rebuild_inputs::<Active>(
             tokens
                 .iter()
                 .enumerate()
@@ -66,7 +80,7 @@ impl FlashNextSession {
 
     /// Each input carries a byte offset (zero for a host residual). Only
     /// prefill may omit intermediate residuals. Decode rebuilds stay full.
-    fn mtp_rebuild_inputs<'a>(
+    fn mtp_rebuild_inputs<'a, O: Observer>(
         &mut self,
         pairs: impl ExactSizeIterator<Item = (MtpInput<'a>, u64, usize)>,
         state_only_prefix: bool,
@@ -84,7 +98,7 @@ impl FlashNextSession {
         // rewriting embed or h[0] on the host would alias pending rows.
         let embeddings = zeros(&self.executor, count * self.ckpt.config.hidden);
         let mut inputs = Vec::with_capacity(count);
-        self.submit_history(rows, trace, profile, |session, encoders| {
+        self.submit_history::<O>(rows, trace, profile, |session, encoders| {
             for (i, (h, offset, token)) in pairs.enumerate() {
                 #[cfg(test)]
                 if fail_at == Some(i) {
@@ -114,7 +128,7 @@ impl FlashNextSession {
                             )));
                         }
                         let residual = zeros(&session.executor, width);
-                        write_f32_buffer(&residual, h)?;
+                        write_step_buffer::<O, _>(&residual, h)?;
                         residual
                     }
                     MtpInput::Resident(source) => {
@@ -135,7 +149,7 @@ impl FlashNextSession {
                     None,
                     token..token + 1,
                 )?;
-                write_f32_buffer_at(&embeddings, i * c.hidden, row.data())?;
+                write_step_buffer_at::<O, _>(&embeddings, i * c.hidden, row.data())?;
                 let buffers = session.mtp.as_ref().ok_or_else(|| {
                     InferError::Config("Flash-Next: MTP head missing".to_string())
                 })?;
@@ -156,7 +170,7 @@ impl FlashNextSession {
                     0,
                     c.hidden,
                 )?;
-                post_dispatch_barrier(encoder);
+                post_dispatch_barrier(&encoder);
                 inputs.push(residual);
                 let work = if state_only_prefix && i + 1 < count {
                     MtpWork::SeedState
@@ -182,7 +196,7 @@ impl FlashNextSession {
         profile: &mut impl PrefillProfile,
         encode: impl FnOnce(&mut Self, &mut Encoders<'_>) -> Result<()>,
     ) -> Result<()> {
-        self.submit_history(
+        self.submit_history::<Active>(
             rows,
             self.trace.prefill("prefill MTP seed"),
             profile,
@@ -192,17 +206,17 @@ impl FlashNextSession {
 
     /// One transaction for a seed chunk or a decode rebuild. In particular,
     /// a failed final row must roll back the entire unsubmitted prefix.
-    fn submit_history(
+    fn submit_history<O: Observer>(
         &mut self,
         rows: usize,
         trace: crate::chrome_trace::flash::Stage,
         profile: &mut impl PrefillProfile,
-        encode: impl FnOnce(&mut Self, &mut Encoders<'_>) -> Result<()>,
+        encode: impl FnOnce(&mut Self, &mut Encoders<'_, O>) -> Result<()>,
     ) -> Result<()> {
-        let encoding = trace.start();
+        let encoding = O::observe(|| trace.start());
         let queue = self.queue.clone();
         let command_buffer = queue.new_command_buffer();
-        let mut encoders = Encoders::single(command_buffer);
+        let mut encoders = Encoders::<O>::single(command_buffer);
         if let Err(error) = encode(self, &mut encoders) {
             drop(encoders);
             // Encoded rows only advanced host KV lengths; their raw-key and
@@ -215,8 +229,12 @@ impl FlashNextSession {
             return Err(error);
         }
         encoders.end();
-        trace.finish("encode", encoding);
-        let completed = profile.submit(trace, command_buffer, None);
+        O::observe(|| trace.finish("encode", encoding));
+        let completed = if O::ENABLED {
+            profile.submit(trace, command_buffer, None)
+        } else {
+            O::submit(command_buffer, trace)
+        };
         #[cfg(test)]
         let completed = completed.and_then(|()| {
             if std::mem::take(&mut self.fail_mtp_rebuild_completion) {

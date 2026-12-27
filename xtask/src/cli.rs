@@ -5,9 +5,11 @@ use std::{collections::BTreeMap, env, path::PathBuf, time::SystemTime};
 pub type Flags = BTreeMap<String, String>;
 
 pub const HELP: &str = "cargo xtask abba --test PATH --arm A=KEY=VALUE,... --arm B=KEY=VALUE,... --len 4096,32768 --blocks 3|12 [--seed N] [--margin 1.05]
+cargo xtask abba --test DECODE_PATH --baseline SHA=LIBTEST_A --bin LIBTEST_B --len 4096,32768 --blocks 12
 cargo xtask profile [--test PATH] [--mode 1|2|both] [--len 4096,32768]
 cargo xtask oracle --test PATH [--test PATH ...] [--len 4096,32768]
 cargo xtask resume DIR/partial.json
+With --baseline, both libtests require matching LIBTEST.build.json files (docs/perf/tracing.md).
 Common options: --timeout-secs 3600 --owner NAME --prio 15 --out NEW_DIR --bin LIBTEST --ids 'p{len}.ids' --env KEY=VALUE --allow-daemon NAME
 Use exact ignored library paths, SARAGOSSA_QWEN4EXP_DIR and --ids or SARAGOSSA_QWEN4_DIAG_IDS.
 Run outside gpulock. See docs/perf/methodology.md.";
@@ -40,6 +42,8 @@ const CLEAN: &[&str] = &[
     "SARAGOSSA_RUST_GPU_TIMESTAMPS",
     "SARAGOSSA_RUST_GPU_COUNTERS",
     "SARAGOSSA_RUST_TRACE_DISPATCH_PATH",
+    "SARAGOSSA_RUST_DECODE_PROFILE_SITES",
+    "SARAGOSSA_RUST_TRACE_COMPONENTS",
 ];
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,6 +58,8 @@ pub struct Options {
     pub prio: u8,
     pub out: PathBuf,
     pub binary: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<(String, PathBuf)>,
     pub ids: Option<String>,
     pub modes: Vec<u8>,
     pub seed: u64,
@@ -108,6 +114,7 @@ impl Options {
                     .as_nanos()
             )),
             binary: None,
+            baseline: None,
             ids: env::var(IDS).ok(),
             modes: vec![1, 2],
             seed: getrandom::u64()?,
@@ -152,6 +159,17 @@ impl Options {
                 }
                 "--out" => options.out = val.into(),
                 "--bin" => options.binary = Some(PathBuf::from(val).canonicalize()?),
+                "--baseline" if options.command == "abba" => {
+                    let (revision, path) = val.split_once('=').context("expected SHA=LIBTEST_A")?;
+                    ensure!(
+                        revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "use a full baseline commit SHA"
+                    );
+                    options.baseline = Some((
+                        revision.to_ascii_lowercase(),
+                        PathBuf::from(path).canonicalize()?,
+                    ));
+                }
                 "--owner" => options.owner = val,
                 "--prio" => options.prio = val.parse()?,
                 "--ids" => options.ids = Some(val),
@@ -283,10 +301,25 @@ impl Options {
         }
         if o.command == "abba" {
             let [a, b] = &o.arms;
-            ensure!(
-                !a.is_empty() && a.keys().eq(b.keys()),
-                "A and B must explicitly set the same keys"
-            );
+            if let Some((_, baseline)) = &o.baseline {
+                ensure!(
+                    decode_probe(o.endpoint()) && a.is_empty() && b.is_empty(),
+                    "--baseline requires a decode probe and common --env settings only"
+                );
+                let candidate = o
+                    .binary
+                    .as_ref()
+                    .context("supply the candidate with --bin")?;
+                ensure!(
+                    baseline != candidate && baseline.is_file() && candidate.is_file(),
+                    "expected two distinct libtest files"
+                );
+            } else {
+                ensure!(
+                    !a.is_empty() && a.keys().eq(b.keys()),
+                    "A and B must explicitly set the same keys"
+                );
+            }
             let switches: &[&str] = match o.endpoint() {
                 "ar-moe" => &[MOE],
                 "decode-ar-moe" | "decode-mtp1-moe" => &[MOE_DECODE],
@@ -337,6 +370,9 @@ impl Options {
     }
 
     pub fn single(&self) -> bool {
+        if self.baseline.is_some() {
+            return true;
+        }
         // NOTE: Only this switch has a thread-local decode override. Keep
         // process isolation when comparing any other setting.
         if decode_probe(self.endpoint())
@@ -357,6 +393,32 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_uses_separate_decode_processes_and_common_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, "A")?;
+        std::fs::write(&b, "B")?;
+        let base = format!(
+            "abba --test qwen4_decode_ar_abba --len 4096,32768 --blocks 12 --ids p{{len}}.ids --baseline {}={}",
+            "a".repeat(40),
+            a.display()
+        );
+        let args = format!("{base} --bin {} --env {AHEAD}=1", b.display());
+        let parse = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned));
+        let options = parse(&args)?;
+        assert!(options.single());
+        assert_eq!(options.baseline.unwrap().1, a.canonicalize()?);
+        assert!(parse(&base).is_err());
+        assert!(parse(&args.replace("qwen4_decode_ar_abba", "qwen4_warm_prefill_ttft")).is_err());
+        assert!(parse(&args.replace(&"a".repeat(40), "main")).is_err());
+        assert!(parse(&format!("{args} --arm A={AHEAD}=0 --arm B={AHEAD}=1")).is_err());
+        assert!(parse(&format!("{base} --bin {}", a.display())).is_err());
+        Ok(())
+    }
+
     #[test]
     fn decode_arms_validate_explicit_values_and_allow_controls() -> Result<()> {
         for task in ["ar", "mtp1"] {

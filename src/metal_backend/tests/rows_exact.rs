@@ -1026,7 +1026,6 @@ fn rows_exact_moe_tail_body() -> Result<()> {
                 top_k,
                 false,
                 None,
-                #[cfg(feature = "devtools")]
                 None,
             )
         })?;

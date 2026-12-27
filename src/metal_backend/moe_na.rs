@@ -173,6 +173,7 @@ impl MetalExecutor {
         encoder.set_buffer(5, Some(tile_expert), 0);
         encoder.set_buffer(6, Some(perm), 0);
         encoder.set_bytes(7, 16, mnkt.as_ptr().cast::<c_void>());
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path("gemm_nax_coop_qb_grouped_gather", max_m, n, k);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -268,6 +269,7 @@ impl MetalExecutor {
         encoder.set_bytes(10, 16, mnkt.as_ptr().cast::<c_void>());
         #[cfg(all(test, feature = "devtools"))]
         row_trace::trace_swiglu(self, encoder, kernel_name, n)?;
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(kernel_name, max_m, n, k);
         profile_dispatch();
         encoder.dispatch_thread_groups(coop_grid(max_m, n, tiled), coop_threads(tiled));
@@ -337,6 +339,7 @@ impl MetalExecutor {
         encoder.set_buffer(5, Some(tile_expert), 0);
         encoder.set_buffer(6, Some(perm), 0);
         encoder.set_bytes(7, 16, mnk.as_ptr().cast::<c_void>());
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(kernel_name, max_m, n, k);
         profile_dispatch();
         encoder.dispatch_thread_groups(coop_grid(max_m, n, tiled), coop_threads(tiled));
@@ -346,7 +349,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_moe_g_fill(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         buf: &BufferRef,
         n: usize,
         value: u32,
@@ -358,18 +361,18 @@ impl MetalExecutor {
         encoder.set_compute_pipeline_state(pso);
         encoder.set_buffer(0, Some(buf), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             1,
             &[checked_u32(n, "fill n")?, value],
             "moe_g_fill_nv",
         )?;
-        trace_dispatch_path("moe_g_fill_u32", n, 1, 0);
+        encoder.observe(|| trace_dispatch_path("moe_g_fill_u32", n, 1, 0));
         self.dispatch_1d(encoder, pso, n)
     }
 
     pub(super) fn encode_moe_g_histogram(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         indices: &BufferRef,
         counts: &BufferRef,
         total: usize,
@@ -382,12 +385,12 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(indices), 0);
         encoder.set_buffer(1, Some(counts), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             2,
             &[checked_u32(total, "hist total")?],
             "moe_g_hist_total",
         )?;
-        trace_dispatch_path("moe_g_histogram", total, 1, 0);
+        encoder.observe(|| trace_dispatch_path("moe_g_histogram", total, 1, 0));
         self.dispatch_1d(encoder, pso, total)
     }
 
@@ -397,7 +400,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_moe_g_offsets(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         counts: &BufferRef,
         padded_offset: &BufferRef,
         tile_expert: &BufferRef,
@@ -415,7 +418,7 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(tile_expert), 0);
         encoder.set_buffer(3, Some(cursor), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             4,
             &[
                 checked_u32(experts, "offsets experts")?,
@@ -423,13 +426,13 @@ impl MetalExecutor {
             ],
             "moe_g_off_e",
         )?;
-        trace_dispatch_path("moe_g_offsets", 1, experts, 0);
+        encoder.observe(|| trace_dispatch_path("moe_g_offsets", 1, experts, 0));
         self.dispatch_1d(encoder, pso, 1)
     }
 
     pub(super) fn encode_moe_g_perm(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         indices: &BufferRef,
         cursor: &BufferRef,
         perm: &BufferRef,
@@ -444,12 +447,12 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(cursor), 0);
         encoder.set_buffer(2, Some(perm), 0);
         set_u32_bytes(
-            encoder,
+            &encoder,
             3,
             &[checked_u32(total, "perm total")?],
             "moe_g_perm_total",
         )?;
-        trace_dispatch_path("moe_g_perm", total, 1, 0);
+        encoder.observe(|| trace_dispatch_path("moe_g_perm", total, 1, 0));
         self.dispatch_1d(encoder, pso, total)
     }
 
@@ -847,9 +850,6 @@ impl MetalExecutor {
         clippy::too_many_arguments,
         reason = "hot MoE encoder: buffers, dimensions and weights stay aligned with the Metal bindings"
     )]
-    // NOTE: The named lifetime binds the devtools stage hook; other feature
-    // sets keep the single-encoder signature.
-    #[allow(clippy::needless_lifetimes)]
     pub(crate) fn encode_moe_shared_rows_coop<'encoder>(
         &self,
         encoder: &'encoder ComputeCommandEncoderRef,
@@ -864,7 +864,7 @@ impl MetalExecutor {
         use_verify_row_topk: bool,
         fast_router: bool,
         pool: Option<&mut ScratchPool>,
-        #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
+        mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
     ) -> Result<()> {
         let shape = self.check_moe_shared_buffer_shapes(in_dim, weights, top_k)?;
         let experts = shape.expert_count;
@@ -872,6 +872,7 @@ impl MetalExecutor {
         let out_dim = shape.out_dim;
         let shared_inter = shape.shared_inter_dim;
         let hidden = in_dim;
+        crate::chrome_trace::paths::Choice::Coop.record();
         trace_dispatch_path("moe_shared_rows_coop", rows, out_dim, in_dim);
         let total = checked_len(rows, top_k, "moe coop total")?;
         let scratch = self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool)?;
@@ -913,7 +914,6 @@ impl MetalExecutor {
         let hidden2_bf16 = self.private_bf16_buffer(swn, "moe_coop_h2b")?;
 
         // Router and row-major top-k.
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "router/top-k")?;
         // Keep the router's bf16 token mirror live through both gate/up sites.
         let mut prepared = super::matmul_linear::LinearNaxInput::new(input_buffer, rows, in_dim);
@@ -949,7 +949,6 @@ impl MetalExecutor {
         #[cfg(all(test, feature = "devtools"))]
         row_trace::before_grouping(self, encoder, &scratch, total, experts)?;
         // Only the padded kernels need sentinels. Compact descriptors carry live row counts.
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "grouping/offsets")?;
         self.encode_moe_g_fill(encoder, &counts, experts, 0)?;
         if segments.is_none() {
@@ -981,7 +980,6 @@ impl MetalExecutor {
         }
         // DIAGNOSTIC perf: SARAGOSSA_RUST_MOE_COOP_SKIP_GEMM skips the 3 grouped GEMMs
         // (WRONG output) → the delta vs the full version = the cost of the routed GEMM.
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "gate/up")?;
         let fused_swiglu = !skip_gemm && moe_coop_fused_swiglu_enabled();
         if let Some(seg) = segments {
@@ -1044,7 +1042,6 @@ impl MetalExecutor {
             self.encode_f32_to_bf16(encoder, &hidden2, &hidden2_bf16, swn)?;
         }
         if !skip_gemm {
-            #[cfg(feature = "devtools")]
             let encoder = at_encoder_stage(encoder, &mut stages, "down")?;
             if let Some(seg) = segments {
                 seg.down(
@@ -1071,7 +1068,6 @@ impl MetalExecutor {
         }
         // Shared expert. DIAGNOSTIC: SKIP_SHARED skips
         // the 3 shared projections (per-token, qmv) → the delta = their cost.
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "shared expert")?;
         let skip_shared = crate::runtime_flags::moe_coop_skip_shared();
         let gate_dim = self.encode_matmul_weight_buffers(
@@ -1163,7 +1159,6 @@ impl MetalExecutor {
                 });
             }
         }
-        #[cfg(feature = "devtools")]
         let encoder = at_encoder_stage(encoder, &mut stages, "combine")?;
         #[cfg(all(test, feature = "devtools"))]
         row_trace::experts(self, encoder, &scratch, (rows, experts, top_k, out_dim))?;
@@ -1258,7 +1253,6 @@ impl MetalExecutor {
             false,
             false,
             None,
-            #[cfg(feature = "devtools")]
             None,
         )?;
         guard.end();

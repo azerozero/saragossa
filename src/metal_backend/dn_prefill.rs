@@ -179,7 +179,7 @@ impl MetalLinearWeightBuffers {
 impl MetalExecutor {
     pub(super) fn encode_dn_ba_projection(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         prepared: &mut LinearNaxInput<'_>,
         weight: &MetalLinearWeightBuffers,
         output: &BufferRef,
@@ -247,7 +247,7 @@ impl MetalExecutor {
     /// A declined scan leaves the encoder and recurrent state untouched.
     pub(super) fn try_encode_dn_pipelined(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         inputs: [&BufferRef; 5],
         state: &BufferRef,
         output: &BufferRef,
@@ -278,15 +278,15 @@ impl MetalExecutor {
         for (index, input) in inputs.into_iter().enumerate() {
             encoder.set_buffer(index as u64, Some(input), 0);
         }
-        scan.bind_in_place(encoder, [5, 5], 6);
-        set_u32_bytes(encoder, 7, &dims, "dn_pipelined_dims")?;
-        trace_dispatch_path("dn_pipelined", rows, spec.num_value_heads, 128);
-        profile_dispatch();
+        scan.bind_in_place(&encoder, [5, 5], 6);
+        set_u32_bytes(&encoder, 7, &dims, "dn_pipelined_dims")?;
+        encoder.observe(|| trace_dispatch_path("dn_pipelined", rows, spec.num_value_heads, 128));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(128 / 16, u64::from(dims[2]), 1),
             MTLSize::new(128, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(true)
     }
 }
@@ -308,7 +308,7 @@ pub(super) fn vector_prework(
 impl MetalExecutor {
     pub(super) fn encode_dn_prework(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         inputs: [&BufferRef; 7],
         outputs: [&BufferRef; 5],
         rows: usize,
@@ -342,10 +342,10 @@ impl MetalExecutor {
             };
             encoder.set_buffer(i as u64, Some(input), offset);
         }
-        set_u32_bytes(encoder, 12, &dims, "dn_prework_dims")?;
-        set_u32_bytes(encoder, 13, &strides, "dn_prework_strides")?;
-        trace_dispatch_path("dn_prework", rows, spec.num_value_heads, 128);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 12, &dims, "dn_prework_dims")?;
+        set_u32_bytes(&encoder, 13, &strides, "dn_prework_strides")?;
+        encoder.observe(|| trace_dispatch_path("dn_prework", rows, spec.num_value_heads, 128));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 2 * u64::from(dims[0]) + u64::from(dims[1]),
@@ -354,13 +354,13 @@ impl MetalExecutor {
             ),
             MTLSize::new(32, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
     pub(super) fn encode_dn_norm_gate(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         buffers: [&BufferRef; 4],
         z_offset: u64,
         z_stride: usize,
@@ -377,15 +377,15 @@ impl MetalExecutor {
         for (i, buffer) in buffers.into_iter().enumerate() {
             encoder.set_buffer(i as u64, Some(buffer), if i == 1 { z_offset } else { 0 });
         }
-        set_u32_bytes(encoder, 4, &strides, "dn_norm_gate_strides")?;
-        set_f32_bytes(encoder, 5, &[spec.rms_eps], "dn_norm_gate_eps")?;
-        trace_dispatch_path("dn_norm_gate", rows, spec.num_value_heads, 128);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 4, &strides, "dn_norm_gate_strides")?;
+        set_f32_bytes(&encoder, 5, &[spec.rms_eps], "dn_norm_gate_eps")?;
+        encoder.observe(|| trace_dispatch_path("dn_norm_gate", rows, spec.num_value_heads, 128));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(spec.num_value_heads as u64, rows as u64, 1),
             MTLSize::new(32, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 }

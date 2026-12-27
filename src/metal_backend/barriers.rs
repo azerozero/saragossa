@@ -279,12 +279,13 @@ pub(crate) fn duty_pause(command_buffer: &metal::CommandBufferRef) {
 /// Under `SARAGOSSA_RUST_DECODE_PROFILE`, counts the command buffer and times the
 /// wait. Outside profiling: strictly the old behavior (commit+wait+ensure).
 pub(crate) fn commit_and_wait(command_buffer: &metal::CommandBufferRef) -> Result<()> {
-    commit_and_wait_measured::<false>(command_buffer).map(|_| ())
+    commit_and_wait_measured::<false>(command_buffer, false).map(|_| ())
 }
 
 /// Timestamps remain absent on the ordinary, unmeasured path.
 #[derive(Default)]
 pub(crate) struct MeasuredWait {
+    pub(crate) submission: Option<(std::time::Instant, std::time::Duration)>,
     pub(crate) started: Option<std::time::Instant>,
     pub(crate) elapsed: std::time::Duration,
     pub(crate) gpu: Option<(f64, f64)>,
@@ -294,22 +295,25 @@ pub(crate) struct MeasuredWait {
 #[inline]
 pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
     command_buffer: &metal::CommandBufferRef,
+    trace_submit: bool,
 ) -> Result<MeasuredWait> {
     use std::sync::atomic::Ordering::Relaxed;
-    let wait = || {
+    let submit_and_wait = || -> Result<MeasuredWait> {
+        let submit = trace_submit.then(std::time::Instant::now);
+        crate::thermal_guard::commit(command_buffer)?;
         let started = MEASURE.then(std::time::Instant::now);
         command_buffer.wait_until_completed();
-        MeasuredWait {
+        Ok(MeasuredWait {
+            submission: submit.zip(started).map(|(from, to)| (from, to - from)),
             started,
             gpu: None,
             elapsed: started.map_or(std::time::Duration::ZERO, |start| start.elapsed()),
-        }
+        })
     };
     if commit_components_enabled() {
         let label = COMMIT_LABEL.with(std::cell::Cell::get);
         let started = std::time::Instant::now();
-        crate::thermal_guard::commit(command_buffer)?;
-        let elapsed = wait();
+        let elapsed = submit_and_wait()?;
         record_commit_component(label, started.elapsed().as_secs_f64());
         duty_pause(command_buffer);
         ensure_completed(command_buffer.status())?;
@@ -318,8 +322,7 @@ pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
     let elapsed = if decode_profile_enabled() {
         DECODE_PROFILE_CB.fetch_add(1, Relaxed);
         let started = std::time::Instant::now();
-        crate::thermal_guard::commit(command_buffer)?;
-        let mut elapsed = wait();
+        let mut elapsed = submit_and_wait()?;
         DECODE_PROFILE_WAIT_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         let (start, end) = command_buffer_gpu_times(command_buffer);
         DECODE_PROFILE_GPU_NS.fetch_add(((end - start).max(0.0) * 1e9) as u64, Relaxed);
@@ -328,8 +331,7 @@ pub(crate) fn commit_and_wait_measured<const MEASURE: bool>(
         }
         elapsed
     } else {
-        crate::thermal_guard::commit(command_buffer)?;
-        wait()
+        submit_and_wait()?
     };
     duty_pause(command_buffer);
     ensure_completed(command_buffer.status())?;
@@ -346,11 +348,26 @@ impl<F: FnOnce()> Drop for DrainOnDrop<F> {
     }
 }
 
+/// Flash-Next already ruled out command and component profiling at open.
+/// Keep the submission guard, unwind drain and duty accounting identical.
+pub(crate) fn submit_unobserved(
+    command: &metal::CommandBufferRef,
+    work: impl FnOnce(),
+) -> Result<()> {
+    crate::thermal_guard::commit(command)?;
+    let drain = DrainOnDrop(Some(|| command.wait_until_completed()));
+    work();
+    drop(drain);
+    duty_pause(command);
+    ensure_completed(command.status())
+}
+
 pub(crate) fn commit_and_wait_with(
     command_buffer: &metal::CommandBufferRef,
     work: &mut dyn FnMut() -> bool,
 ) -> Result<bool> {
-    commit_and_wait_with_measured::<false>(command_buffer, work).map(|(keep_going, _)| keep_going)
+    commit_and_wait_with_measured::<false>(command_buffer, work, false)
+        .map(|(keep_going, _)| keep_going)
 }
 
 /// The overlap callback runs before the wait and is never charged to it.
@@ -358,6 +375,7 @@ pub(crate) fn commit_and_wait_with(
 pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
     command_buffer: &metal::CommandBufferRef,
     work: &mut dyn FnMut() -> bool,
+    trace_submit: bool,
 ) -> Result<(bool, MeasuredWait)> {
     use std::sync::atomic::Ordering::Relaxed;
     let components = commit_components_enabled();
@@ -368,6 +386,7 @@ pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
         commit_nonblocking(command_buffer)?;
     }
     let drain = DrainOnDrop(Some(|| command_buffer.wait_until_completed()));
+    let submission = trace_submit.then(|| (started, started.elapsed()));
     #[cfg(feature = "devtools")]
     crate::runtime_flags::pairwise::mark(crate::runtime_flags::pairwise::Hit::Overlap);
     let keep_going = work();
@@ -391,6 +410,7 @@ pub(crate) fn commit_and_wait_with_measured<const MEASURE: bool>(
     Ok((
         keep_going,
         MeasuredWait {
+            submission,
             started: MEASURE.then_some(wait_started),
             elapsed,
             gpu: None,

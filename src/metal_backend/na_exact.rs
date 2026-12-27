@@ -85,7 +85,7 @@ impl MetalExecutor {
     )]
     pub(super) fn encode_affine_qmm_na_exact_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -133,12 +133,12 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(&sums), 0);
         encoder.set_buffer(3, Some(&rscale), 0);
         encoder.set_bytes(4, 8, mk.as_ptr().cast::<std::ffi::c_void>());
-        profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(checked_nsuint(batch, "na_exact split rows")?, 1, 1),
             MTLSize::new(256, 1, 1),
         );
-        post_dispatch_barrier_buffers(encoder, &[&pieces, &sums, &rscale]);
+        post_dispatch_barrier_buffers(&encoder, &[&pieces, &sums, &rscale]);
         // `uint3` takes 16 bytes in MSL.
         let mnk = [
             checked_u32(batch, "na_exact batch")?,
@@ -155,8 +155,9 @@ impl MetalExecutor {
         encoder.set_bytes(5, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
         encoder.set_buffer(6, Some(&sums), 0);
         encoder.set_buffer(7, Some(&rscale), 0);
-        trace_dispatch_path("gemm_nax_qb_exact", batch, out_dim, in_dim);
-        profile_dispatch();
+        encoder.choice(crate::chrome_trace::paths::Choice::Nax);
+        encoder.observe(|| trace_dispatch_path("gemm_nax_qb_exact", batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch.div_ceil(64), "na_exact batch tiles")?,
@@ -166,7 +167,7 @@ impl MetalExecutor {
             MTLSize::new(256, 1, 1),
         );
         // The pooled pieces/sums/rscale are rewritten by the next exact matmul.
-        post_dispatch_barrier_buffers(encoder, &[output_buffer, &pieces, &sums, &rscale]);
+        post_dispatch_barrier_buffers(&encoder, &[output_buffer, &pieces, &sums, &rscale]);
         Ok(())
     }
 }

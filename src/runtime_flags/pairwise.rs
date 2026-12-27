@@ -120,6 +120,8 @@ pub(crate) fn io() -> [u64; 4] {
     IO.get()
 }
 pub(crate) fn record_io(upload: bool, bytes: usize) {
+    #[cfg(all(test, gpu_metal))]
+    crate::metal_backend::observer::note_read();
     if traced() == Some(true) {
         let mut io = IO.get();
         let index = if upload { 2 } else { 0 };

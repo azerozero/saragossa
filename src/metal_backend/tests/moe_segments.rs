@@ -341,20 +341,7 @@ fn run(
             let guard = EncoderEndGuard::new(enc);
             let mut owned = Vec::new();
             ex.encode_moe_shared_rows_coop(
-                enc,
-                &mut owned,
-                input,
-                None,
-                &out,
-                rows,
-                H,
-                weights,
-                8,
-                true,
-                true,
-                None,
-                #[cfg(feature = "devtools")]
-                None,
+                enc, &mut owned, input, None, &out, rows, H, weights, 8, true, true, None, None,
             )?;
             guard.end();
             commit_and_wait(cb)

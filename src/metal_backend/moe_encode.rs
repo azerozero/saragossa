@@ -101,7 +101,7 @@ pub(crate) fn forced_topk_pending() -> bool {
 impl MetalExecutor {
     pub(super) fn encode_gather_gate_up_swiglu(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         lhs_buffer: &BufferRef,
         lhs_rows: usize,
@@ -153,7 +153,7 @@ impl MetalExecutor {
 
     fn encode_gather_gate_up_activation(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         lhs_buffer: &BufferRef,
         lhs_rows: usize,
@@ -226,13 +226,14 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(&up.biases), up.biases_offset);
         encoder.set_buffer(7, Some(indices_buffer), 0);
         encoder.set_buffer(8, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 9, &dims, "gate_up_dims")?;
-        set_u32_bytes(encoder, 10, &quant, "gate_up_quant")?;
+        set_u32_bytes(&encoder, 9, &dims, "gate_up_dims")?;
+        set_u32_bytes(&encoder, 10, &quant, "gate_up_quant")?;
         if gate.bits == FAST_QMV_BITS {
-            set_u32_bytes(encoder, 11, &[u32::from(geglu)], "gate_up_activation")?;
+            set_u32_bytes(&encoder, 11, &[u32::from(geglu)], "gate_up_activation")?;
         }
-        trace_dispatch_path(kernel_name, topk, gate.out_dim, gate.in_dim);
-        profile_dispatch();
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, topk, gate.out_dim, gate.in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(topk, "gate/up topk")?,
@@ -244,7 +245,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(true)
     }
 
@@ -349,6 +350,7 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(&up_biases), up_biases_offset);
         encoder.set_buffer(7, Some(output_buffer), 0);
         set_u32_bytes(encoder, 8, &dims, "shared_gate_up_dims")?;
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, 1, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -365,7 +367,7 @@ impl MetalExecutor {
 
     pub(crate) fn encode_gate_up_swiglu_fast_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         gate: &MetalLinearWeightBuffers,
         up: &MetalLinearWeightBuffers,
@@ -390,7 +392,7 @@ impl MetalExecutor {
     /// against qmm2/skinny depends on `rows` (measured by the caller).
     pub(crate) fn encode_gate_up_swiglu_fast_buffers_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         gate: &MetalLinearWeightBuffers,
         up: &MetalLinearWeightBuffers,
@@ -482,9 +484,10 @@ impl MetalExecutor {
         encoder.set_buffer(5, Some(up_scales), *up_scales_offset);
         encoder.set_buffer(6, Some(up_biases), *up_biases_offset);
         encoder.set_buffer(7, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 8, &dims, "shared_gate_up_dims")?;
-        trace_dispatch_path(kernel_name, rows, *gate_out, in_dim);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 8, &dims, "shared_gate_up_dims")?;
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, rows, *gate_out, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(rows, "shared gate/up rows")?,
@@ -493,7 +496,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(true)
     }
 
@@ -503,7 +506,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_qmv_plus_shared_gate_fast_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         weight: &MetalLinearWeightBuffers,
         shared_gate: &MetalLinearWeightBuffers,
@@ -574,14 +577,17 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(shared_gate_biases), *shared_gate_biases_offset);
         encoder.set_buffer(7, Some(output_buffer), 0);
         encoder.set_buffer(8, Some(shared_gate_buffer), 0);
-        set_u32_bytes(encoder, 9, &dims, "shared_gate_qmv_dims")?;
-        trace_dispatch_path(
-            "affine_qmv_plus_one_fast_aligned_u8_gs64_f32",
-            1,
-            out_dim.saturating_add(1),
-            in_dim,
-        );
-        profile_dispatch();
+        set_u32_bytes(&encoder, 9, &dims, "shared_gate_qmv_dims")?;
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| {
+            trace_dispatch_path(
+                "affine_qmv_plus_one_fast_aligned_u8_gs64_f32",
+                1,
+                out_dim.saturating_add(1),
+                in_dim,
+            )
+        });
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 1,
@@ -593,7 +599,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(true)
     }
 
@@ -603,7 +609,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_gate_up_swiglu_shared_gate_fast_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         gate: &MetalLinearWeightBuffers,
         up: &MetalLinearWeightBuffers,
@@ -708,9 +714,10 @@ impl MetalExecutor {
         encoder.set_buffer(9, Some(shared_gate_biases), *shared_gate_biases_offset);
         encoder.set_buffer(10, Some(output_buffer), 0);
         encoder.set_buffer(11, Some(shared_gate_buffer), 0);
-        set_u32_bytes(encoder, 12, &dims, "shared_gate_up_scalar_dims")?;
-        trace_dispatch_path(kernel_name, 1, gate_out.saturating_add(1), in_dim);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 12, &dims, "shared_gate_up_scalar_dims")?;
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, 1, gate_out.saturating_add(1), in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 1,
@@ -722,7 +729,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(true)
     }
 
@@ -772,7 +779,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_weighted_sum_topk(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         src_buffer: &BufferRef,
         scores_buffer: &BufferRef,
@@ -788,15 +795,15 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(scores_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 3, &dims, "weighted_dims")?;
-        trace_dispatch_path("weighted_sum_topk_f32", 1, out_dim, topk);
+        set_u32_bytes(&encoder, 3, &dims, "weighted_dims")?;
+        encoder.observe(|| trace_dispatch_path("weighted_sum_topk_f32", 1, out_dim, topk));
         self.dispatch_1d(encoder, &self.weighted_sum_topk_f32, out_dim)
     }
 
     /// No-residual single-row combine with the old weighted-sum store rounding.
     pub(super) fn encode_qwen4_dec_combine(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         src: &BufferRef,
         scores: &BufferRef,
         shared: &BufferRef,
@@ -814,8 +821,8 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(shared), 0);
         encoder.set_buffer(3, Some(gate), 0);
         encoder.set_buffer(4, Some(output), 0);
-        set_u32_bytes(encoder, 5, &[8, 2048], "decode combine dims")?;
-        trace_dispatch_path("qwen4_dec_combine_f32", 1, out_dim, topk);
+        set_u32_bytes(&encoder, 5, &[8, 2048], "decode combine dims")?;
+        encoder.observe(|| trace_dispatch_path("qwen4_dec_combine_f32", 1, out_dim, topk));
         self.dispatch_1d(encoder, &self.qwen4_dec_combine_f32, out_dim)?;
         Ok(true)
     }
@@ -849,7 +856,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_weighted_sum_grouped_topk(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         src_buffer: &BufferRef,
         scores_buffer: &BufferRef,
@@ -869,14 +876,16 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(scores_buffer), 0);
         encoder.set_buffer(2, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 3, &dims, "weighted_grouped_dims")?;
-        trace_dispatch_path("weighted_sum_grouped_topk_f32", rows, out_dim, topk_per_row);
+        set_u32_bytes(&encoder, 3, &dims, "weighted_grouped_dims")?;
+        encoder.observe(|| {
+            trace_dispatch_path("weighted_sum_grouped_topk_f32", rows, out_dim, topk_per_row)
+        });
         self.dispatch_1d(encoder, &self.weighted_sum_grouped_topk_f32, len)
     }
 
     pub(super) fn encode_weighted_sum_add_grouped_topk(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         src_buffer: &BufferRef,
         scores_buffer: &BufferRef,
@@ -905,7 +914,7 @@ impl MetalExecutor {
     /// same dispatch (expression of the single-row combine).
     pub(super) fn encode_weighted_sum_add_grouped_topk_shared(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         src_buffer: &BufferRef,
         scores_buffer: &BufferRef,
         residual_buffer: &BufferRef,
@@ -931,19 +940,21 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(scores_buffer), 0);
         encoder.set_buffer(2, Some(residual_buffer), 0);
         encoder.set_buffer(3, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 4, &dims, "weighted_grouped_add_dims")?;
+        set_u32_bytes(&encoder, 4, &dims, "weighted_grouped_add_dims")?;
         encoder.set_buffer(5, Some(shared_buffer), 0);
         encoder.set_buffer(6, Some(shared_gate_buffer), 0);
-        trace_dispatch_path(
-            if shared.is_some() {
-                "weighted_sum_add_grouped_topk_f32+shared"
-            } else {
-                "weighted_sum_add_grouped_topk_f32"
-            },
-            rows,
-            out_dim,
-            topk_per_row,
-        );
+        encoder.observe(|| {
+            trace_dispatch_path(
+                if shared.is_some() {
+                    "weighted_sum_add_grouped_topk_f32+shared"
+                } else {
+                    "weighted_sum_add_grouped_topk_f32"
+                },
+                rows,
+                out_dim,
+                topk_per_row,
+            )
+        });
         self.dispatch_1d(encoder, &self.weighted_sum_add_grouped_topk_f32, len)
     }
 
@@ -978,7 +989,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_weighted_sum_add_shared_topk(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         src_buffer: &BufferRef,
         scores_buffer: &BufferRef,
         residual_buffer: &BufferRef,
@@ -999,8 +1010,9 @@ impl MetalExecutor {
         encoder.set_buffer(3, Some(shared_buffer), 0);
         encoder.set_buffer(4, Some(shared_gate_buffer), 0);
         encoder.set_buffer(5, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 6, &dims, "weighted_shared_dims")?;
-        trace_dispatch_path("weighted_sum_add_shared_topk_f32", 1, out_dim, topk);
+        set_u32_bytes(&encoder, 6, &dims, "weighted_shared_dims")?;
+        encoder
+            .observe(|| trace_dispatch_path("weighted_sum_add_shared_topk_f32", 1, out_dim, topk));
         self.dispatch_1d(encoder, &self.weighted_sum_add_shared_topk_f32, out_dim)
     }
 
@@ -1010,7 +1022,7 @@ impl MetalExecutor {
     )]
     pub(crate) fn encode_gather_down_weighted_shared_u8_gs64(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         weight: &StackedAffineBuffers,
         indices_buffer: &BufferRef,
@@ -1051,24 +1063,29 @@ impl MetalExecutor {
         encoder.set_buffer(7, Some(shared_buffer), 0);
         encoder.set_buffer(8, Some(shared_gate_buffer), 0);
         encoder.set_buffer(9, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 10, &dims, "down_weighted_dims")?;
-        set_u32_bytes(encoder, 11, &[groups], "down_weighted_groups")?;
-        profile_dispatch_shape(DispatchProfileShape::gather(
-            "gather_down_weighted_shared_u8_gs64",
-            topk,
-            topk,
-            weight.in_dim,
-            weight.out_dim,
-            weight.group_size,
-            weight.bits,
-        ));
-        trace_dispatch_path(
-            "affine_gather_down_weighted_shared_fast_u8_gs64_f32",
-            topk,
-            weight.out_dim,
-            weight.in_dim,
-        );
-        profile_dispatch();
+        set_u32_bytes(&encoder, 10, &dims, "down_weighted_dims")?;
+        set_u32_bytes(&encoder, 11, &[groups], "down_weighted_groups")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::gather(
+                "gather_down_weighted_shared_u8_gs64",
+                topk,
+                topk,
+                weight.in_dim,
+                weight.out_dim,
+                weight.group_size,
+                weight.bits,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| {
+            trace_dispatch_path(
+                "affine_gather_down_weighted_shared_fast_u8_gs64_f32",
+                topk,
+                weight.out_dim,
+                weight.in_dim,
+            )
+        });
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(weight.out_dim.div_ceil(8), "down weighted out groups")?,
@@ -1077,13 +1094,13 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(true)
     }
 
     pub(super) fn encode_add_sigmoid_scaled(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         src_buffer: &BufferRef,
         gate_buffer: &BufferRef,
         dst_buffer: &BufferRef,
@@ -1094,14 +1111,14 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(gate_buffer), 0);
         encoder.set_buffer(2, Some(dst_buffer), 0);
-        set_u32_bytes(encoder, 3, &[len_u32], "sigmoid_scaled_add_len")?;
-        trace_dispatch_path("add_sigmoid_scaled_f32", 1, len, 0);
+        set_u32_bytes(&encoder, 3, &[len_u32], "sigmoid_scaled_add_len")?;
+        encoder.observe(|| trace_dispatch_path("add_sigmoid_scaled_f32", 1, len, 0));
         self.dispatch_1d(encoder, &self.add_sigmoid_scaled_f32, len)
     }
 
     pub(super) fn encode_add_sigmoid_scaled_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         src_buffer: &BufferRef,
         gate_buffer: &BufferRef,
         dst_buffer: &BufferRef,
@@ -1122,8 +1139,8 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(src_buffer), 0);
         encoder.set_buffer(1, Some(gate_buffer), 0);
         encoder.set_buffer(2, Some(dst_buffer), 0);
-        set_u32_bytes(encoder, 3, &dims, "sigmoid_scaled_rows_dims")?;
-        trace_dispatch_path("add_sigmoid_scaled_rows_f32", rows, row_dim, 0);
+        set_u32_bytes(&encoder, 3, &dims, "sigmoid_scaled_rows_dims")?;
+        encoder.observe(|| trace_dispatch_path("add_sigmoid_scaled_rows_f32", rows, row_dim, 0));
         self.dispatch_1d(encoder, &self.add_sigmoid_scaled_rows_f32, len)
     }
 
@@ -1131,7 +1148,7 @@ impl MetalExecutor {
     /// matching router dimensions alone must not opt other callers in.
     pub(super) fn encode_topk_softmax(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         _owned_buffers: &mut Vec<metal::Buffer>,
         logits_buffer: &BufferRef,
         indices_buffer: &BufferRef,
@@ -1156,10 +1173,10 @@ impl MetalExecutor {
             encoder.set_buffer(1, Some(&forced_buffer), 0);
             encoder.set_buffer(2, Some(indices_buffer), 0);
             encoder.set_buffer(3, Some(scores_buffer), 0);
-            set_u32_bytes(encoder, 4, &[checked_u32(topk, "topk")?], "topk_forced")?;
+            set_u32_bytes(&encoder, 4, &[checked_u32(topk, "topk")?], "topk_forced")?;
             encoder.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(1, 1, 1));
             _owned_buffers.push(forced_buffer);
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
             return Ok(());
         }
         let dims = [
@@ -1191,32 +1208,47 @@ impl MetalExecutor {
             encoder.set_buffer(0, Some(logits_buffer), 0);
             encoder.set_buffer(1, Some(indices_buffer), 0);
             encoder.set_buffer(2, Some(scores_buffer), 0);
-            set_u32_bytes(encoder, 3, &dims, "topk_dims")?;
-            trace_dispatch_path("topk_softmax_wide_f32", 1, topk, count);
-            profile_dispatch();
+            set_u32_bytes(&encoder, 3, &dims, "topk_dims")?;
+            encoder.choice(crate::chrome_trace::paths::Choice::Parallel);
+            encoder.observe(|| trace_dispatch_path("topk_softmax_wide_f32", 1, topk, count));
+            encoder.profile_dispatch();
             encoder.dispatch_thread_groups(
                 MTLSize::new(1, 1, 1),
                 MTLSize::new(TOPK_WIDE_MAX_COUNT as u64, 1, 1),
             );
-            post_dispatch_barrier(encoder);
+            post_dispatch_barrier(&encoder);
             return Ok(());
         }
-        let (pipeline, kernel_name) = if decode_parallel {
-            (&self.qwen4_dec_topk8_par_f32, "qwen4_dec_topk8_par_f32")
+        use crate::chrome_trace::paths::Choice;
+        let (pipeline, kernel_name, path) = if decode_parallel {
+            (
+                &self.qwen4_dec_topk8_par_f32,
+                "qwen4_dec_topk8_par_f32",
+                Choice::Parallel,
+            )
         } else if fast_topk8 {
-            (&self.topk8_softmax_256_f32, "topk8_softmax_256_f32")
+            (
+                &self.topk8_softmax_256_f32,
+                "topk8_softmax_256_f32",
+                Choice::Single,
+            )
         } else if parallel {
-            (&self.topk_softmax_f32, "topk_softmax_f32")
+            (&self.topk_softmax_f32, "topk_softmax_f32", Choice::Parallel)
         } else {
-            (&self.topk_softmax_serial_f32, "topk_softmax_serial_f32")
+            (
+                &self.topk_softmax_serial_f32,
+                "topk_softmax_serial_f32",
+                Choice::Single,
+            )
         };
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(logits_buffer), 0);
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);
-        set_u32_bytes(encoder, 3, &dims, "topk_dims")?;
-        trace_dispatch_path(kernel_name, 1, topk, count);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 3, &dims, "topk_dims")?;
+        encoder.choice(path);
+        encoder.observe(|| trace_dispatch_path(kernel_name, 1, topk, count));
+        encoder.profile_dispatch();
         if fast_topk8 || parallel {
             encoder.dispatch_thread_groups(
                 MTLSize::new(1, 1, 1),
@@ -1234,7 +1266,7 @@ impl MetalExecutor {
             let width = pipeline.thread_execution_width().max(1);
             encoder.dispatch_threads(MTLSize::new(1, 1, 1), MTLSize::new(width, 1, 1));
         }
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1346,7 +1378,7 @@ impl MetalExecutor {
 
     pub(super) fn encode_topk_softmax_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         logits_buffer: &BufferRef,
         indices_buffer: &BufferRef,
         scores_buffer: &BufferRef,
@@ -1369,8 +1401,9 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(logits_buffer), 0);
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);
-        set_u32_bytes(encoder, 3, &dims, "topk_rows_dims")?;
-        trace_dispatch_path("topk_softmax_rows_f32", rows, topk, count);
+        set_u32_bytes(&encoder, 3, &dims, "topk_rows_dims")?;
+        encoder.choice(crate::chrome_trace::paths::Choice::Rows);
+        encoder.observe(|| trace_dispatch_path("topk_softmax_rows_f32", rows, topk, count));
         self.dispatch_1d(encoder, &self.topk_softmax_rows_f32, rows)
     }
 
@@ -1386,7 +1419,7 @@ impl MetalExecutor {
     /// [`Self::encode_topk_softmax_rows`], if `rows` is zero or `topk` invalid.
     pub(super) fn encode_topk_softmax_verify_rows(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         logits_buffer: &BufferRef,
         indices_buffer: &BufferRef,
         scores_buffer: &BufferRef,
@@ -1413,14 +1446,15 @@ impl MetalExecutor {
         encoder.set_buffer(0, Some(logits_buffer), 0);
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);
-        set_u32_bytes(encoder, 3, &dims, "topk8_rows_dims")?;
-        trace_dispatch_path("topk8_softmax_256_rows_f32", rows, topk, count);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 3, &dims, "topk8_rows_dims")?;
+        encoder.choice(crate::chrome_trace::paths::Choice::Rows);
+        encoder.observe(|| trace_dispatch_path("topk8_softmax_256_rows_f32", rows, topk, count));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(checked_nsuint(rows, "topk8 rows")?, 1, 1),
             MTLSize::new(TOPK_SOFTMAX_TG_WIDTH, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         Ok(())
     }
 

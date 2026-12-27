@@ -263,6 +263,7 @@ impl MetalExecutor {
             .get_or_init(|| match Pipelines::new(&self.device, library) {
                 Ok(pso) => Some(pso),
                 Err(error) => {
+                    crate::chrome_trace::declined("SARAGOSSA_QWEN4_PREFILL_MOE_SEG");
                     Self::note_moe_seg_declined(rows, error);
                     None
                 }

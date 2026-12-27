@@ -14,6 +14,10 @@ pub(crate) mod olala;
 pub(crate) mod pairwise;
 
 mod profile;
+#[cfg(all(test, gpu_metal))]
+pub(crate) use profile::acceleration_keys;
+#[cfg(gpu_metal)]
+pub(crate) use profile::switch_source;
 pub use profile::{
     AccelerationSection, ModelEntry, Profile, ProfileError, Resolved, ServeSection,
     SpeculationSection, HOT_KEYS, PRESETS,
@@ -468,6 +472,25 @@ pub(crate) fn chrome_trace_path() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
+/// Sections share the Chrome writer. A switch without a path enables nothing.
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn trace_gpu_sections() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        chrome_trace_path().is_some()
+            && env_var_exact("SARAGOSSA_TRACE_GPU_SECTIONS").as_deref() == Some("1")
+    })
+}
+
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn trace_gpu_sections_debug() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        trace_gpu_sections()
+            && env_var_exact("SARAGOSSA_TRACE_GPU_SECTIONS_DEBUG").as_deref() == Some("1")
+    })
+}
+
 /// Report one wall, wait and GPU breakdown per Qwen4 AR or FAST MTP prefill.
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_profile() -> bool {
@@ -534,6 +557,8 @@ pub(crate) fn build_default_kernel<T>(
     }
     match build() {
         Err(crate::InferError::Metal(error)) if setting.is_none() => {
+            #[cfg(gpu_metal)]
+            crate::chrome_trace::declined(switch);
             warned.call_once(|| {
                 stderrln!("saragossa: {error}. Falling back to {switch}=0");
             });
@@ -737,7 +762,7 @@ impl MoeSegVariant {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::Single => "single",
@@ -3698,9 +3723,12 @@ pub(crate) fn shared_ops() -> SharedOps {
     static OPS: OnceLock<SharedOps> = OnceLock::new();
     // NOTE: The eight Olala-only switches default to on after bitwise identity
     // on M5; the arena switch also changes other resident models, so it stays off.
-    *OPS.get_or_init(|| {
-        read_shared_ops(|name| env_flag(name, name != "SARAGOSSA_OPS_ARENA_COMPILE"))
-    })
+    *OPS.get_or_init(shared_ops_settings)
+}
+
+#[cfg(gpu_metal)]
+pub(crate) fn shared_ops_settings() -> SharedOps {
+    read_shared_ops(|name| env_flag(name, name != "SARAGOSSA_OPS_ARENA_COMPILE"))
 }
 
 #[cfg(gpu_metal)]
@@ -3839,7 +3867,11 @@ pub(crate) fn olala_fast_linear() -> Option<TiledPrecision> {
 
 /// Precision of the left operand in a tiled NAX product.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(serde::Serialize), serde(rename_all = "lowercase"))]
+#[cfg_attr(
+    any(gpu_metal, test),
+    derive(serde::Serialize),
+    serde(rename_all = "lowercase")
+)]
 pub(crate) enum TiledPrecision {
     Fast,
     Precise,
@@ -4231,12 +4263,16 @@ pub(crate) fn prefill_profile_sections_enabled() -> bool {
 
 #[cfg(gpu_metal)]
 pub(crate) fn trace_dispatch_path_enabled() -> bool {
+    #[cfg(all(test, gpu_metal))]
+    crate::metal_backend::observer::note_read();
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env_flag("SARAGOSSA_RUST_TRACE_DISPATCH_PATH", false))
 }
 
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn decode_profile_enabled() -> bool {
+    #[cfg(all(test, gpu_metal))]
+    crate::metal_backend::observer::note_read();
     #[cfg(all(gpu_metal, feature = "devtools"))]
     if let Some(trace) = pairwise::traced() {
         return trace;

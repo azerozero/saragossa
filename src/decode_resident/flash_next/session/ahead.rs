@@ -4,8 +4,10 @@
 use super::{
     CycleProfile, Encoders, FlashNextSession, LayerState, PrefillProfile, StepOutput, TokenIo,
 };
-use crate::chrome_trace::flash::Stage;
+use crate::chrome_trace::{flash::Stage, paths::Encoding};
+use crate::metal_backend::observer::{Active, Observer};
 use crate::metal_backend::ops::encode_ahead::Recording;
+use crate::metal_backend::KernelTiming;
 use crate::{InferError, Result};
 use std::time::{Duration, Instant};
 
@@ -37,23 +39,30 @@ impl ArSteps<'_> {
     }
 
     pub(in super::super) fn step(&mut self, token: usize, more: bool) -> Result<StepOutput> {
+        if self.session.observing() {
+            self.step_observed::<Active>(token, more)
+        } else {
+            self.step_observed::<()>(token, more)
+        }
+    }
+
+    fn step_observed<O: Observer>(&mut self, token: usize, more: bool) -> Result<StepOutput> {
         // Scope folding to both recordings, including the serial fallback.
         self.session.with_moe_decode(self.fold, |s| {
             let (logits, layers) = (self.logits, self.layers);
             // NOTE: The first call consumes the last prompt token (TTFT).
-            let trace_step = !self.first
-                && s.dflash_taps.is_none()
-                && crate::runtime_flags::qwen4_decode_trace();
+            let trace_step = O::ENABLED && !self.first && s.dflash_taps.is_none() && s.decode_trace;
             self.first = false;
             if !self.enabled {
                 if trace_step {
                     let pos = s.position;
                     let mut timing = ArWait::default();
-                    let step = s.step_with(token, logits, layers, true, true, &mut timing)?;
+                    let step =
+                        s.step_with_observer::<O>(token, logits, layers, true, true, &mut timing)?;
                     trace("ar", pos, false, step.encode, timing.0);
                     return Ok(step);
                 }
-                return s.step(token, logits, layers);
+                return s.step_with_observer::<O>(token, logits, layers, true, true, &mut ());
             }
             s.check_step()?;
             let pos = s.position;
@@ -61,20 +70,25 @@ impl ArSteps<'_> {
             // NOTE: The last submission has completed. Bind the same shared
             // h[0] and PLE bytes as serial AR, even for an already recorded step.
             let started = Instant::now();
-            s.stage_embeddings(&[token], &s.h[0])?;
-            let context = s.stage_token_ple(token)?;
+            s.stage_embeddings::<O>(&[token], &s.h[0])?;
+            let context = s.stage_token_ple::<O>(token)?;
             let host = started.elapsed();
             let (current, prepared) = match prepared {
                 Some(command) => (command, true),
-                None => (s.record_ar(pos, logits, layers)?, false),
+                None => (
+                    s.record_ar::<O>(pos, logits, layers, Encoding::Serial)?,
+                    false,
+                ),
             };
             let encode = current.encode;
             s.advance_recorded(1)?;
             let end = pos + 1;
             let submitted = if more && end < s.capacity {
-                current.submit(Some(&mut || s.record_ar(end, logits, layers)))
+                current.submit::<O>(Some(&mut || {
+                    s.record_ar::<O>(end, logits, layers, Encoding::Ahead)
+                }))
             } else {
-                current.submit(None)
+                current.submit::<O>(None)
             };
             #[cfg(all(test, feature = "devtools"))]
             let submitted = if std::mem::take(&mut self.fail_completion) && submitted.is_ok() {
@@ -82,26 +96,29 @@ impl ArSteps<'_> {
             } else {
                 submitted
             };
-            s.finish_submission(
-                submitted.map(|done| {
-                    if trace_step {
-                        trace("ar", pos, prepared, encode, done.wait);
-                    }
-                    self.next = done.next;
-                }),
-                end,
-            )?;
+            let result = submitted.map(|done| {
+                if trace_step {
+                    trace("ar", pos, prepared, encode, done.wait);
+                }
+                self.next = done.next;
+            });
+            s.finish_submission::<O>(result, end)?;
             #[cfg(all(test, feature = "devtools"))]
             if prepared {
                 s.prepared_steps[0] += 1;
             }
             s.ple_state.context = context;
-            s.read_step(true, logits, layers, host, encode)
+            s.read_step::<O>(true, logits, layers, host, encode)
         })
     }
 }
 
 impl FlashNextSession {
+    #[cfg(test)]
+    pub(in super::super) fn idle_section_timers(&self) -> usize {
+        self.spare_sections.as_ref().map_or(0, |pool| pool.idle())
+    }
+
     pub(in super::super) fn ar_steps(
         &mut self,
         logits: bool,
@@ -131,30 +148,43 @@ impl FlashNextSession {
         // profiler serial so a cancelled recording cannot inflate its totals.
         crate::runtime_flags::qwen4_encode_ahead()
             && self.dflash_taps.is_none()
-            && !crate::runtime_flags::decode_profile_enabled()
+            && !self.decode_profile
             && self.states[..self.weights.layers.len()].iter().all(
                 |state| !matches!(state, LayerState::Full(full) if full.0.len() != self.position),
             )
     }
 
-    fn record_ar(&mut self, pos: usize, logits: bool, layers: bool) -> Result<Recording> {
-        self.record_trunk(pos, |s, encoders| {
-            let io = TokenIo {
-                ple_bytes: s.ple_state.bytes.clone(),
-                index: s.index.clone(),
-                residual: None,
-            };
-            s.encode_token(encoders, logits, layers, true, &io, true)
-        })
+    fn record_ar<O: Observer>(
+        &mut self,
+        pos: usize,
+        logits: bool,
+        layers: bool,
+        mode: Encoding,
+    ) -> Result<Recording> {
+        self.record_trunk::<O>(
+            pos,
+            O::observe(|| self.trace.decode("AR step")),
+            mode,
+            |s, encoders| {
+                let io = TokenIo {
+                    ple_bytes: s.ple_state.bytes.clone(),
+                    index: s.index.clone(),
+                    residual: None,
+                };
+                s.encode_token(encoders, logits, layers, true, &io, true)
+            },
+        )
     }
 
     /// The encoders advance logical KV lengths and PLE time while recording.
     /// Restore them immediately, including on partial failure. The draft's
     /// separate history (last state) must never be rewound with the trunk.
-    fn record_trunk(
+    fn record_trunk<O: Observer>(
         &mut self,
         pos: usize,
-        encode: impl FnOnce(&mut Self, &mut Encoders<'_>) -> Result<()>,
+        stage: Stage,
+        mode: Encoding,
+        encode: impl FnOnce(&mut Self, &mut Encoders<'_, O>) -> Result<()>,
     ) -> Result<Recording> {
         let (position, step) = (self.position, self.ple_state.step);
         let layers = self.weights.layers.len();
@@ -162,11 +192,32 @@ impl FlashNextSession {
         // AR step then advances every trunk KV by exactly one row.
         self.position = pos;
         let queue = self.queue.clone();
-        let result = Recording::new(&queue, |command, guard| {
-            let mut encoders = Encoders::with_guard(command, guard);
-            encode(self, &mut encoders)?;
-            encoders.end();
-            Ok(())
+        // A cancelled or stale command returns its lease without publishing
+        // samples. A submitted recording returns it after readback.
+        let _observation = O::observe(|| self.trace.observe());
+        let sections = if O::ENABLED {
+            self.spare_sections
+                .as_ref()
+                .filter(|_| stage.sections_enabled())
+                .map(|pool| {
+                    pool.acquire(|| {
+                        KernelTiming::new_spare(self.executor.device(), layers)
+                            .map(Box::new)
+                            .map_err(|error| {
+                                stderrln!("warning: GPU sections unavailable: {error}")
+                            })
+                            .ok()
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let result = Recording::new::<O>(&queue, stage, sections, |command, guard, slot| {
+            let mut encoders = Encoders::recorded(command, guard, slot, mode);
+            let result = encode(self, &mut encoders);
+            encoders.end_step(slot);
+            result
         });
         self.position = position;
         self.ple_state.step = step;
@@ -222,7 +273,7 @@ impl CycleProfile for VerifyTrace {
         self.started = recorded.is_none().then(Instant::now);
     }
 
-    fn submit(
+    fn submit<O: Observer>(
         &mut self,
         label: &'static str,
         command: &metal::CommandBufferRef,
@@ -273,7 +324,7 @@ impl VerifyAhead {
             && s.can_record_ahead()
     }
 
-    pub(super) fn submit(
+    pub(super) fn submit<O: Observer>(
         self,
         s: &mut FlashNextSession,
         profile: &mut impl CycleProfile,
@@ -287,9 +338,10 @@ impl VerifyAhead {
         let command = self.command?;
         profile.begin_verify(Some(command.encode));
         s.advance_recorded(2)?;
-        let result = command.submit_with(|command| profile.submit("verify", command, stage));
+        let result =
+            command.submit_with::<O>(|command| profile.submit::<O>("verify", command, stage));
         profile.span("counter_readback", |_| {
-            s.finish_submission(result, self.position + 2)
+            s.finish_submission::<O>(result, self.position + 2)
         })?;
         #[cfg(all(test, feature = "devtools"))]
         {
@@ -300,26 +352,31 @@ impl VerifyAhead {
 }
 
 impl FlashNextSession {
-    pub(super) fn submit_draft_ahead(
+    pub(super) fn submit_draft_ahead<O: Observer>(
         &mut self,
         draft: &metal::CommandBufferRef,
         started: Option<Instant>,
+        stage: Stage,
     ) -> Result<Option<VerifyAhead>> {
         let position = self.position;
         let encode = started.map(|start| start.elapsed());
-        let done = crate::metal_backend::ops::encode_ahead::submit(
+        let done = crate::metal_backend::ops::encode_ahead::submit::<O>(
             draft,
             Some(&mut || {
                 let buffers = self
                     .verify
                     .take()
                     .ok_or_else(|| InferError::Config("verification buffers missing".into()))?;
-                let result = self.record_trunk(position, |s, encoders| {
-                    s.encode_exact_verify(encoders, &buffers, 2, position)
-                });
+                let result = self.record_trunk::<O>(
+                    position,
+                    O::observe(|| self.trace.decode("MTP verify")),
+                    Encoding::Ahead,
+                    |s, encoders| s.encode_exact_verify(encoders, &buffers, 2, position),
+                );
                 self.verify = Some(buffers);
                 result
             }),
+            stage,
         )?;
         if let Some(encode) = encode {
             trace("draft", position, false, encode, done.wait);

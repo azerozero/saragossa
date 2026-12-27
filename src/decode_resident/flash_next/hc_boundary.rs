@@ -1,6 +1,7 @@
 //! Resident and verification HC. Split at the only cross-stream dependency: the eight
 //! down partials must all be visible before any group starts the up QMV.
 
+use crate::metal_backend::observer::DispatchEncoder;
 use metal::{BufferRef, ComputeCommandEncoderRef, ComputePipelineState, Device, MTLSize};
 
 use super::super::kernels::compile_kernels;
@@ -147,18 +148,20 @@ impl<'a> Site<'a> {
     /// The first mix and the one after PLE read an already materialized row.
     pub(super) fn down(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         scratch: &HcRowsScratch,
         h: &BufferRef,
         combine: Option<(&BufferRef, &BufferRef)>,
     ) {
         let dims = self.dims;
+        encoder.choice(crate::chrome_trace::paths::Choice::Boundary);
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
         encoder.set_compute_pipeline_state(&self.kernels.down);
         encoder.set_buffer(0, Some(h), 0);
-        self.down.bind(encoder);
+        self.down.bind(&encoder);
         encoder.set_buffer(4, Some(&scratch.down_partial), 0);
         set_value(
-            encoder,
+            &encoder,
             5,
             &[
                 dims.hidden as u32,
@@ -174,8 +177,8 @@ impl<'a> Site<'a> {
         encoder.set_buffer(8, Some(out), 0);
         encoder.set_buffer(9, Some(&self.weights.norm), 0);
         encoder.set_buffer(10, Some(&scratch.normed), 0);
-        set_value(encoder, 11, &dims.eps);
-        crate::metal_backend::profile_dispatch();
+        set_value(&encoder, 11, &dims.eps);
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 DOWN_CHUNKS as u64,
@@ -184,7 +187,7 @@ impl<'a> Site<'a> {
             ),
             MTLSize::new(1024, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         #[cfg(test)]
         DISPATCHES.with(|counts| {
             let (combined, standalone, mix) = counts.get();
@@ -198,23 +201,25 @@ impl<'a> Site<'a> {
 
     pub(super) fn mix(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         scratch: &HcRowsScratch,
         x: &BufferRef,
     ) {
         let dims = self.dims;
         let inject = self.weights.inject.as_deref();
+        encoder.choice(crate::chrome_trace::paths::Choice::Boundary);
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
         encoder.set_compute_pipeline_state(&self.kernels.mix);
         encoder.set_buffer(0, Some(&scratch.down_partial), 0);
-        self.up.bind(encoder);
+        self.up.bind(&encoder);
         encoder.set_buffer(4, Some(x), 0);
-        set_value(encoder, 5, &[dims.hidden as u32, dims.lowrank as u32]);
+        set_value(&encoder, 5, &[dims.hidden as u32, dims.lowrank as u32]);
         encoder.set_buffer(6, Some(&scratch.normed), 0);
         encoder.set_buffer(7, Some(inject.unwrap_or(&self.weights.norm)), 0);
         encoder.set_buffer(8, Some(&scratch.inject), 0);
         encoder.set_buffer(9, Some(&scratch.low), 0);
         encoder.set_buffer(10, Some(&scratch.up), 0);
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 mix_tiles(dims, inject.is_some()) as u64,
@@ -223,7 +228,7 @@ impl<'a> Site<'a> {
             ),
             MTLSize::new(512, 1, 1),
         );
-        post_dispatch_barrier(encoder);
+        post_dispatch_barrier(&encoder);
         #[cfg(test)]
         DISPATCHES.with(|counts| {
             let (combined, standalone, mix) = counts.get();

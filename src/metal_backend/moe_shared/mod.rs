@@ -92,8 +92,8 @@ struct MoeSharedLinearShape<'a> {
     shared_down_proj: &'a Linear,
 }
 
-struct MoeRoutedSharedPhase<'a> {
-    encoder: &'a ComputeCommandEncoderRef,
+struct MoeRoutedSharedPhase<'a, E> {
+    encoder: E,
     owned_buffers: &'a mut Vec<Buffer>,
     input_buffer: &'a BufferRef,
     rows: usize,

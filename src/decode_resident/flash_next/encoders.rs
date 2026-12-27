@@ -1,11 +1,13 @@
-//! Encoders for one Flash-Next step: a single encoder in production. With the
+//! Flash-Next uses one encoder unless profiling splits a step. With the
 //! `devtools` profile, one encoder per brick (mode 1) or sub-step (mode 2),
 //! sampled at stage boundaries (the only counter mode on Apple GPUs).
 //! Mode 2 names stages for row prefill, resident decode and verification.
 
 use metal::{CommandBufferRef, ComputeCommandEncoderRef};
 
-use crate::metal_backend::EncoderEndGuard;
+use crate::chrome_trace::{flash::Stage, paths::Encoding};
+use crate::metal_backend::observer::{Active, Observer, StageEncoder};
+use crate::metal_backend::{EncoderEndGuard, KernelTiming};
 use crate::Result;
 
 /// One brick of a step, the unit the profile attributes time to.
@@ -23,6 +25,20 @@ pub(crate) enum Brick {
 }
 
 impl Brick {
+    fn section(self) -> &'static str {
+        match self {
+            Self::Ple => "PLE",
+            Self::Hc => "HC",
+            Self::DeltaNet => "DeltaNet",
+            Self::Qsa => "QSA",
+            Self::Moe => "MoE",
+            Self::Mixer => "final norm/mixer",
+            Self::LmHead => "lm_head/argmax",
+            #[cfg(feature = "devtools")]
+            Self::Sampling => "lm_head/argmax",
+        }
+    }
+
     #[cfg(feature = "devtools")]
     pub(crate) const ALL: [Brick; 8] = [
         Brick::Ple,
@@ -55,13 +71,13 @@ impl Brick {
 }
 
 /// Provides the encoder of each brick of a step.
-#[cfg_attr(
-    not(feature = "devtools"),
-    allow(dead_code, reason = "devtools profiling uses the encoder boundaries")
-)]
-pub(crate) struct Encoders<'a> {
+pub(crate) struct Encoders<'a, O = Active> {
+    observer: std::marker::PhantomData<O>,
     command_buffer: &'a CommandBufferRef,
     guard: Option<EncoderEndGuard<'a>>,
+    sections: Option<Box<KernelTiming>>,
+    layer: Option<usize>,
+    #[cfg(feature = "devtools")]
     current: Option<Brick>,
     #[cfg(feature = "devtools")]
     profiler: Option<&'a mut super::profile::StepProfiler>,
@@ -69,27 +85,77 @@ pub(crate) struct Encoders<'a> {
     stage: Option<&'static str>,
 }
 
-impl<'a> Encoders<'a> {
-    /// A single encoder for the whole step.
-    pub(crate) fn single(command_buffer: &'a CommandBufferRef) -> Self {
-        Self::with_guard(
-            command_buffer,
-            EncoderEndGuard::new(command_buffer.new_compute_command_encoder()),
-        )
-    }
-
-    pub(super) fn with_guard(
-        command_buffer: &'a CommandBufferRef,
-        guard: EncoderEndGuard<'a>,
-    ) -> Self {
+impl<'a, O: Observer> Encoders<'a, O> {
+    fn empty(command_buffer: &'a CommandBufferRef) -> Self {
         Self {
+            observer: std::marker::PhantomData,
             command_buffer,
-            guard: Some(guard),
+            guard: None,
+            sections: None,
+            layer: None,
+            #[cfg(feature = "devtools")]
             current: None,
             #[cfg(feature = "devtools")]
             profiler: None,
             #[cfg(feature = "devtools")]
             stage: None,
+        }
+    }
+
+    /// A single encoder for the whole step.
+    pub(crate) fn single(command_buffer: &'a CommandBufferRef) -> Self {
+        Self {
+            guard: Some(EncoderEndGuard::new(
+                command_buffer.new_compute_command_encoder(),
+            )),
+            ..Self::empty(command_buffer)
+        }
+    }
+
+    pub(crate) fn for_step(
+        command: &'a CommandBufferRef,
+        trace: Stage,
+        slot: &mut Option<Box<KernelTiming>>,
+    ) -> Self {
+        if !O::ENABLED {
+            return Self::single(command);
+        }
+        let Some(mut timer) = slot.take_if(|_| trace.sections_enabled()) else {
+            return Self::single(command);
+        };
+        timer.reset(Encoding::Serial);
+        Self {
+            sections: Some(timer),
+            ..Self::empty(command)
+        }
+    }
+
+    pub(super) fn recorded(
+        command: &'a CommandBufferRef,
+        guard: Option<EncoderEndGuard<'a>>,
+        slot: &mut Option<Box<KernelTiming>>,
+        mode: Encoding,
+    ) -> Self {
+        let mut sections = if O::ENABLED { slot.take() } else { None };
+        if let Some(timer) = &mut sections {
+            timer.reset(mode);
+        }
+        Self {
+            guard,
+            sections,
+            ..Self::empty(command)
+        }
+    }
+
+    pub(crate) fn clear_layer(&mut self) {
+        if O::ENABLED {
+            self.layer = None;
+        }
+    }
+
+    pub(crate) fn layer(&mut self, index: usize) {
+        if O::ENABLED {
+            self.layer = Some(index);
         }
     }
 
@@ -100,11 +166,8 @@ impl<'a> Encoders<'a> {
         profiler: &'a mut super::profile::StepProfiler,
     ) -> Self {
         Self {
-            command_buffer,
-            guard: None,
-            current: None,
             profiler: Some(profiler),
-            stage: None,
+            ..Self::empty(command_buffer)
         }
     }
 
@@ -115,13 +178,50 @@ impl<'a> Encoders<'a> {
     ///
     /// Returns an error if the profile sample buffer is full.
     #[inline]
-    pub(crate) fn at(&mut self, brick: Brick) -> Result<&'a ComputeCommandEncoderRef> {
+    pub(crate) fn at(&mut self, brick: Brick) -> Result<O::Encoder<'a>> {
+        if !O::ENABLED {
+            return self.encoder();
+        }
         #[cfg(feature = "devtools")]
         if self.profiler.is_some() && (self.current != Some(brick) || self.guard.is_none()) {
             self.open(brick, "whole brick")?;
         }
-        let _ = brick;
+        if let Some(timing) = &mut self.sections {
+            let layer = match brick {
+                Brick::Mixer | Brick::LmHead => None,
+                #[cfg(feature = "devtools")]
+                Brick::Sampling => None,
+                _ => self.layer,
+            };
+            timing.section(self.command_buffer, &mut self.guard, brick.section(), layer)?;
+        }
         self.encoder()
+    }
+
+    /// Reuse the MoE driver's existing group boundaries. Routed and shared
+    /// phases can alternate several times within a single layer.
+    pub(crate) fn moe_hook(
+        &mut self,
+    ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
+        let enabled = O::ENABLED && self.sections.is_some();
+        #[cfg(feature = "devtools")]
+        let enabled =
+            enabled || O::ENABLED && self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
+        enabled.then_some(move |stage| {
+            if let Some(timing) = &mut self.sections {
+                let name = if stage == "shared expert" {
+                    stage
+                } else {
+                    "MoE"
+                };
+                timing.section(self.command_buffer, &mut self.guard, name, self.layer)?;
+                return self.encoder().map(StageEncoder::raw);
+            }
+            #[cfg(feature = "devtools")]
+            return self.at_stage(Brick::Moe, stage).map(StageEncoder::raw);
+            #[cfg(not(feature = "devtools"))]
+            self.encoder().map(StageEncoder::raw)
+        })
     }
 
     /// Encoder for a named sub-step; modes 0 and 1 retain `at`'s boundaries.
@@ -131,12 +231,8 @@ impl<'a> Encoders<'a> {
     ///
     /// Returns an error if the profile sample buffer is full.
     #[cfg(feature = "devtools")]
-    pub(crate) fn at_stage(
-        &mut self,
-        brick: Brick,
-        stage: &'static str,
-    ) -> Result<&'a ComputeCommandEncoderRef> {
-        if !self.profiler.as_ref().is_some_and(|p| p.stages_enabled()) {
+    pub(crate) fn at_stage(&mut self, brick: Brick, stage: &'static str) -> Result<O::Encoder<'a>> {
+        if !O::ENABLED || !self.profiler.as_ref().is_some_and(|p| p.stages_enabled()) {
             return self.at(brick);
         }
         if self.current != Some(brick) || self.stage != Some(stage) || self.guard.is_none() {
@@ -153,8 +249,8 @@ impl<'a> Encoders<'a> {
         &mut self,
         brick: Brick,
     ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
-        let enabled = self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
-        enabled.then_some(move |stage| self.at_stage(brick, stage))
+        let enabled = O::ENABLED && self.profiler.as_ref().is_some_and(|p| p.stages_enabled());
+        enabled.then_some(move |stage| self.at_stage(brick, stage).map(StageEncoder::raw))
     }
 
     /// Separates projection from greedy sampling in both profile modes.
@@ -163,14 +259,14 @@ impl<'a> Encoders<'a> {
     pub(crate) fn head_hook(
         &mut self,
     ) -> Option<impl FnMut(&'static str) -> Result<&'a ComputeCommandEncoderRef> + '_> {
-        let enabled = self.profiler.is_some();
+        let enabled = O::ENABLED && self.profiler.is_some();
         enabled.then_some(move |stage| {
             let brick = if stage == "argmax" {
                 Brick::Sampling
             } else {
                 Brick::LmHead
             };
-            self.at_stage(brick, stage)
+            self.at_stage(brick, stage).map(StageEncoder::raw)
         })
     }
 
@@ -196,10 +292,10 @@ impl<'a> Encoders<'a> {
 
     /// Borrows the live encoder without changing its stage.
     #[inline]
-    fn encoder(&self) -> Result<&'a ComputeCommandEncoderRef> {
+    fn encoder(&self) -> Result<O::Encoder<'a>> {
         self.guard
             .as_ref()
-            .map(EncoderEndGuard::encoder)
+            .map(|guard| O::Encoder::from(guard.encoder()))
             .ok_or_else(|| crate::InferError::Metal("Flash-Next encoder missing".to_string()))
     }
 
@@ -208,5 +304,17 @@ impl<'a> Encoders<'a> {
         if let Some(guard) = self.guard.take() {
             guard.end();
         }
+    }
+
+    /// Return the reusable counters even when encoding was rolled back.
+    pub(crate) fn end_step(mut self, slot: &mut Option<Box<KernelTiming>>) {
+        if !O::ENABLED {
+            return self.end();
+        }
+        if let Some(mut timer) = self.sections.take() {
+            timer.close_section(&mut self.guard);
+            *slot = Some(timer);
+        }
+        self.end();
     }
 }

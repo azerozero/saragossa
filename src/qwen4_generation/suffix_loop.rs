@@ -16,6 +16,7 @@ const PROMPT: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2, 3, 4,
 
 #[derive(Default)]
 struct FlashNextSession {
+    trace: crate::chrome_trace::flash::Tracing,
     draft_head: Option<DraftVocab>,
     fold_requests: usize,
     committed: Vec<usize>,
@@ -427,11 +428,21 @@ fn legacy_prompt_ends_with_one_decode_verification(
         assert!(status.success());
         return Ok(());
     }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("trace.json");
     let mut session = FlashNextSession {
+        trace: crate::chrome_trace::flash::Tracing::configured(Some(&path), false, || {
+            serde_json::json!({})
+        }),
         history: Some(Vec::new()),
         ..Default::default()
     };
     let run = generate_speculative(&mut session, PROMPT, 1, 1, &[], &SpecOptions::default())?;
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let snapshot = &doc["traceEvents"][0];
+    assert_eq!(snapshot["name"], "accelerations");
+    assert_eq!(snapshot["args"]["mtp_depth"]["value"], 1);
+    assert!(snapshot["args"]["prompt_sha256"].is_string());
     assert_eq!(session.replay_verifications, PROMPT.len() - 1);
     assert_eq!(session.committed, PROMPT);
     assert_eq!(run.tokens, [6]);

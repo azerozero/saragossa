@@ -230,6 +230,7 @@ impl FlashNextGenerator {
                 "Qwen4 generation exceeds session capacity".into(),
             ));
         }
+        self.session.trace.request(prompt, &mode);
         let mut output = GeneratedTokens::new(options, max_tokens);
         if let GenerationMode::DFlash { draft_model } = &mode {
             self.reset()?;

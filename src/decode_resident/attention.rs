@@ -11,6 +11,7 @@ use super::utils::{
     sdpa_2pass_min_len, write_f32_as_bf16_at, write_f32_at,
 };
 use super::*;
+use crate::metal_backend::observer::DispatchEncoder;
 use crate::metal_backend::EncoderEndGuard;
 
 #[cfg(test)]
@@ -374,7 +375,7 @@ impl DecodeResidentState {
     /// Returns an error if a dimension overflows.
     pub(crate) fn encode_split_q_gate(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         proj: &BufferRef,
         q_out: &BufferRef,
         gate_out: &BufferRef,
@@ -390,7 +391,7 @@ impl DecodeResidentState {
     )]
     pub(super) fn encode_split_q_gate_with_offset(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         proj: &BufferRef,
         proj_offset: u64,
         q_out: &BufferRef,
@@ -417,9 +418,9 @@ impl DecodeResidentState {
             dims.as_ptr().cast::<c_void>(),
         );
         let width = self.split_q_gate_kernel.thread_execution_width().max(1);
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_threads(MTLSize::new(q_dim as u64, 1, 1), MTLSize::new(width, 1, 1));
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -431,7 +432,7 @@ impl DecodeResidentState {
     /// Returns an error if `n` overflows `u32`.
     pub(crate) fn encode_attn_gate(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         ctx: &BufferRef,
         gate: &BufferRef,
         out: &BufferRef,
@@ -449,9 +450,9 @@ impl DecodeResidentState {
             std::ptr::from_ref(&len).cast::<c_void>(),
         );
         let width = self.attn_gate_kernel.thread_execution_width().max(1);
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_threads(MTLSize::new(n as u64, 1, 1), MTLSize::new(width, 1, 1));
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1465,7 +1466,7 @@ impl FullAttentionMetalState {
 
     pub(crate) fn encode_attention_decode_windowed(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         q_buf: &BufferRef,
         scores_buf: &BufferRef,
         out_buf: &BufferRef,
@@ -1560,7 +1561,7 @@ impl FullAttentionMetalState {
     )]
     fn encode_attention_decode_dims(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         q_buf: &BufferRef,
         scores_buf: &BufferRef,
         out_buf: &BufferRef,
@@ -1653,11 +1654,11 @@ impl FullAttentionMetalState {
         encoder.set_buffer(2, Some(self.values.buffer()), 0);
         if use_flash {
             encoder.set_buffer(3, Some(out_buf), 0);
-            sdpa_dims.bind(encoder, 4);
+            sdpa_dims.bind(&encoder, 4);
         } else {
             encoder.set_buffer(3, Some(scores_buf), 0);
             encoder.set_buffer(4, Some(out_buf), 0);
-            sdpa_dims.bind(encoder, 5);
+            sdpa_dims.bind(&encoder, 5);
             let window_start = u32::try_from(window_start)
                 .map_err(|_| InferError::Dimension("window_start outside u32".to_string()))?;
             encoder.set_bytes(
@@ -1666,12 +1667,12 @@ impl FullAttentionMetalState {
                 std::ptr::from_ref(&window_start).cast::<c_void>(),
             );
         }
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(u64::from(to_u32(self.q_heads, "q_heads")?), 1, 1),
             MTLSize::new(threads, 1, 1),
         );
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1685,7 +1686,7 @@ impl FullAttentionMetalState {
     )]
     fn encode_attention_decode_sink(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         q_buf: &BufferRef,
         scores_buf: &BufferRef,
         out_buf: &BufferRef,
@@ -1747,7 +1748,7 @@ impl FullAttentionMetalState {
     /// the dims can be rebuilt here.
     fn encode_attention_decode_sink_windowed_2pass(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         q_buf: &BufferRef,
         out_buf: &BufferRef,
         window_start: usize,
@@ -1790,7 +1791,7 @@ impl FullAttentionMetalState {
     )]
     fn encode_attention_decode_sink_naive(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         q_buf: &BufferRef,
         scores_buf: &BufferRef,
         out_buf: &BufferRef,
@@ -1815,19 +1816,19 @@ impl FullAttentionMetalState {
         encoder.set_buffer(2, Some(self.values.buffer()), 0);
         encoder.set_buffer(3, Some(scores_buf), 0);
         encoder.set_buffer(4, Some(out_buf), 0);
-        sdpa_dims.bind(encoder, 5);
+        sdpa_dims.bind(&encoder, 5);
         encoder.set_bytes(
             6,
             std::mem::size_of::<u32>() as u64,
             std::ptr::from_ref(&window_start).cast::<c_void>(),
         );
         encoder.set_buffer(7, Some(&sinks.buffer), 0);
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(u64::from(to_u32(self.q_heads, "q_heads")?), 1, 1),
             MTLSize::new(256, 1, 1),
         );
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         Ok(())
     }
 
@@ -1847,7 +1848,7 @@ impl FullAttentionMetalState {
     /// the split count and scratch must match the compact attention.
     pub(super) fn try_encode_indexed_decode(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         pipeline: &ComputePipelineState,
         [q, out, selected]: [&BufferRef; 3],
         [keep, compress]: [usize; 2],
@@ -1900,7 +1901,7 @@ impl FullAttentionMetalState {
     )]
     fn encode_attention_decode_2pass(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         q_buf: &BufferRef,
         out_buf: &BufferRef,
         len_bound: usize,
@@ -1965,7 +1966,7 @@ impl FullAttentionMetalState {
         encoder.set_buffer(3, Some(partials.tensor().buffer()), 0);
         encoder.set_buffer(4, Some(sums.tensor().buffer()), 0);
         encoder.set_buffer(5, Some(maxs.tensor().buffer()), 0);
-        dims.bind(encoder, 6);
+        dims.bind(&encoder, 6);
         if let SplitKv::Indexed {
             selected,
             selection,
@@ -1982,12 +1983,12 @@ impl FullAttentionMetalState {
             encoder.set_buffer(7, Some(quant.keys.scales().buffer()), 0);
             encoder.set_buffer(8, Some(quant.values.scales().buffer()), 0);
         }
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(u64::from(kv_heads), u64::from(blocks_u32), 1),
             MTLSize::new(32, u64::try_from(gqa).unwrap_or(1), 1),
         );
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
 
         // Pass 2: reduction of the blocks per q_head.
         let pass2 = match (self.head_dim, sinks) {
@@ -2018,12 +2019,12 @@ impl FullAttentionMetalState {
         if let Some(sinks) = sinks {
             encoder.set_buffer(5, Some(&sinks.buffer), 0);
         }
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(u64::from(to_u32(self.q_heads, "2pass q_heads")?), 1, 1),
             MTLSize::new(32, 32, 1),
         );
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         #[cfg(test)]
         if let Some(mut captures) = CAPTURE_SPLIT_K.take() {
             captures.push([partials, sums, maxs]);
@@ -2043,7 +2044,7 @@ impl FullAttentionMetalState {
     /// Returns an error (overflow) if the KV capacity is reached.
     pub(crate) fn encode_append_kv(
         &mut self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         k_buf: &BufferRef,
         v_buf: &BufferRef,
     ) -> Result<()> {
@@ -2052,7 +2053,7 @@ impl FullAttentionMetalState {
 
     pub(crate) fn encode_append_kv_with_offsets(
         &mut self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         k_buf: &BufferRef,
         k_offset: u64,
         v_buf: &BufferRef,
@@ -2329,7 +2330,7 @@ impl FullAttentionMetalState {
     )]
     fn encode_copy_at(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         input: &BufferRef,
         input_offset: u64,
         input_element: GpuElement,
@@ -2361,9 +2362,9 @@ impl FullAttentionMetalState {
             std::ptr::from_ref(&len).cast::<c_void>(),
         );
         let width = pipeline.thread_execution_width().max(1);
-        crate::metal_backend::profile_dispatch();
+        encoder.profile_dispatch();
         encoder.dispatch_threads(MTLSize::new(n as u64, 1, 1), MTLSize::new(width, 1, 1));
-        crate::metal_backend::post_dispatch_barrier(encoder);
+        crate::metal_backend::post_dispatch_barrier(&encoder);
         Ok(())
     }
 }

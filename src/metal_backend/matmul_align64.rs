@@ -11,7 +11,7 @@ impl MetalExecutor {
     #[inline]
     pub(super) fn encode_affine_qmv_align64_buffers(
         &self,
-        encoder: &ComputeCommandEncoderRef,
+        encoder: impl DispatchEncoder,
         lhs_buffer: &BufferRef,
         packed_buffer: &BufferRef,
         packed_offset: NSUInteger,
@@ -56,17 +56,20 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(scales_buffer), scales_offset);
         encoder.set_buffer(3, Some(biases_buffer), biases_offset);
         encoder.set_buffer(4, Some(output_buffer), 0);
-        set_u32_bytes(encoder, 5, &fast_dims, "qmv_align64_dims")?;
-        profile_dispatch_shape(DispatchProfileShape::matmul(
-            profile_label,
-            batch,
-            in_dim,
-            out_dim,
-            FAST_QMV_GROUP_SIZE,
-            bits,
-        ));
-        trace_dispatch_path(kernel_name, batch, out_dim, in_dim);
-        profile_dispatch();
+        set_u32_bytes(&encoder, 5, &fast_dims, "qmv_align64_dims")?;
+        encoder.observe(|| {
+            profile_dispatch_shape(DispatchProfileShape::matmul(
+                profile_label,
+                batch,
+                in_dim,
+                out_dim,
+                FAST_QMV_GROUP_SIZE,
+                bits,
+            ))
+        });
+        encoder.choice(crate::chrome_trace::paths::Choice::Qmv);
+        encoder.observe(|| trace_dispatch_path(kernel_name, batch, out_dim, in_dim));
+        encoder.profile_dispatch();
         encoder.dispatch_thread_groups(
             MTLSize::new(
                 checked_nsuint(batch, "qmv align64 batch")?,
@@ -75,7 +78,7 @@ impl MetalExecutor {
             ),
             MTLSize::new(64, 1, 1),
         );
-        post_dispatch_barrier_buffer(encoder, output_buffer);
+        post_dispatch_barrier_buffer(&encoder, output_buffer);
         Ok(())
     }
 }

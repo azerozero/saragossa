@@ -85,6 +85,7 @@ jobs:
           # A missing Metal device fails the job through the mandatory tests.
           # Keep the #[ignore] attributes until three stable CI passes.
           tests_1=(
+            decode_resident::flash_next::tests::qwen4_gpu_sections_mtp_identity_synthetic
             decoder::tests::mtp_bf16_busy_claim_memory_guard_cleans_setup
             decoder::tests::mtp_bf16_history_generation_adoption_and_f32_fallback
             decoder::tests::mtp_bf16_post_seed_refusal_rebuilds_f32_and_streams_once
@@ -105,6 +106,7 @@ jobs:
             decode_resident::flash_next::tests::encode_ahead::qwen4_encode_ahead_hybrid_synthetic
             decode_resident::flash_next::tests::ops::flash_next_ops_shadow_synthetic
             decode_resident::flash_next::tests::qwen4_chrome_trace_synthetic
+            decode_resident::flash_next::tests::qwen4_observer_identity_synthetic
             decode_resident::flash_next::tests::layer_limit::qwen4_layer_limit_matches_cpu_and_exact_replay
             decode_resident::flash_next::qsa_rows::tests::qsa_indexed_verify_rows_bitwise
             decode_resident::flash_next::qsa_rows::tests::qwen4_qsa_bf16_kv_append_bitwise
@@ -189,6 +191,7 @@ jobs:
             decode_resident::olala::session_tests::olala_moe_decode_determinism_synthetic
             decode_resident::flash_next::tests::draft_head::native_u6_subset_matches_masked_logits
             decode_resident::flash_next::tests::hc_decode::hc_boundary_verify_rows_bitwise
+            decode_resident::flash_next::tests::qwen4_gpu_sections_identity_synthetic
             decode_resident::flash_next::tests::qsa_indexed_ar::qwen4_qsa_indexed_ar_bitwise
             decode_resident::flash_next::tests::qsa_scores::qwen4_qsa_batch_selection_bitwise
             metal_backend::ops::encode_ahead::tests::encode_ahead_late_input_and_cancellation
@@ -307,6 +310,17 @@ jobs:
           bf16=()
           for test in "${tests[@]}"; do
             case "$test" in
+              *::qwen4_gpu_sections_*identity_synthetic)
+                (SARAGOSSA_TEST_SECTION_FIXTURE="$(mktemp -d "$RUNNER_TEMP/sections.XXXXXX")"
+                 export SARAGOSSA_TEST_SECTION_FIXTURE
+                 export SARAGOSSA_TEST_ALLOW_NO_COUNTERS=1
+                 for features in metal,devtools metal; do
+                   flags=(--features "$features")
+                   if [[ "$features" == metal ]]; then flags+=(--no-default-features); fi
+                   cargo test --lib "${flags[@]}" -- \
+                     --ignored --exact "$test" --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/sections.log"
+                   grep -F 'test result: ok. 1 passed' "$RUNNER_TEMP/sections.log"
+                 done) ;;
               decoder::tests::mtp_bf16_*) bf16+=("$test") ;;
               *::moe_decode_default_bitwise|*::qwen4_decode_defaults_fallback_synthetic)
                 (unset SARAGOSSA_QWEN4_MOE_DECODE RETI_QWEN4_MOE_DECODE
