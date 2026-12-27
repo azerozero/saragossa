@@ -312,8 +312,20 @@ fn qwen4_encode_ahead_value(
     value: Option<&str>,
     fallback: impl FnOnce() -> Option<String>,
 ) -> bool {
-    value
-        .and_then(env_flag_value)
+    let setting = value.and_then(|value| {
+        let setting = env_flag_value(value);
+        if setting.is_none() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                stderrln!(
+                    "saragossa: invalid SARAGOSSA_QWEN4_ENCODE_AHEAD, expected 0/false/off or \
+                     1/true/on. Using the profile or default"
+                );
+            });
+        }
+        setting
+    });
+    setting
         .or_else(|| fallback().as_deref().and_then(env_flag_value))
         .unwrap_or(true)
 }
