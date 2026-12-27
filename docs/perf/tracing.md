@@ -114,8 +114,18 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   paired Metal CPU/GPU timestamps before and after the
   work to convert counter ticks to nanoseconds. The first reserved start
   anchors the sections to the buffer start. The offset is approximate.
-  If that sample is invalid, later samples cannot replace it. The summary
-  includes `expected`, `emitted`, `invalid`, `clipped` and `dropped` counts.
+  If that sample is invalid, later samples cannot replace it. The command
+  clock and counters can disagree slightly at the end. A section that
+  starts inside the buffer and overruns by at most 85 ns can finish at
+  the last whole nanosecond inside the parent. Its `end_adjustment_ns`
+  records the correction. Both the slice and totals use that end.
+  Larger overruns and wholly outside sections count as `clipped`.
+- Each expected pair counts once in
+  `expected = emitted + invalid + clipped + dropped + unresolved`.
+  `invalid` covers unusable samples or parent times. `outside_buffer`
+  repeats `clipped` for older readers. `unresolved` covers reserved pairs
+  missing from readback, including failed resolution or calibration.
+  `dropped` counts sections that could not reserve a pair.
   The limit is 4096 samples (2048 pairs) per buffer. The tail still runs
   when the buffer fills.
 - **GPU untracked** slices cover the complement of the measured union
@@ -153,6 +163,11 @@ versus one compute encoder per token. Both modes resolve the reserved
 samples on the CPU after command completion. Extra boundaries can change
 timings. Use these runs for attribution and measure throughput separately
 with profiling off.
+
+For a short diagnostic run, add `SARAGOSSA_TRACE_GPU_SECTIONS_DEBUG=1`
+to the section capture. On stderr, `gpu_sections_debug` reports the last
+two pairs of each buffer, including raw ticks, both CPU/GPU calibration
+points and the signed overrun in nanoseconds before any correction.
 
 The synthetic identity tests compare sections off and on in separate
 processes. They cover AR cancellation, a standalone 2048-wide folded MoE,
@@ -205,7 +220,7 @@ changes. A section can report several choices joined by `+`. Repeat
 `--allow-extra-diff` permits additional switch changes. Device, sampling mode,
 workload metadata and ordered decode stages must agree. Each measured buffer,
 including warm-up, must have one complete summary matching its slices and
-launch counts. Missing, invalid, clipped or truncated measurements fail
+launch counts. Missing, unresolved, invalid, clipped or truncated measurements fail
 comparison. Overlapping samples are valid in either mode. A warning flags
 any retained step where the sum exceeds the union by more than 10% for a
 row or the whole step. Kernel deltas require full matched

@@ -436,6 +436,10 @@ impl KernelTiming {
         self.dropped
     }
 
+    pub(crate) fn reserved_pairs(&self) -> usize {
+        self.next_sample / 2
+    }
+
     pub(crate) fn sections(
         &self,
         command: &CommandBufferRef,
@@ -446,10 +450,45 @@ impl KernelTiming {
             .as_ref()
             .ok_or_else(|| InferError::Metal("cannot resolve an untimed encoder plan".into()))?;
         let samples = resolve_timestamps(buffer, range)?;
-        let clock = Calibration::new(self.clock_start, sample_clock(&self.device));
+        let clock_end = sample_clock(&self.device);
+        let clock = Calibration::new(self.clock_start, clock_end);
+        if let Some(&base) = samples
+            .first()
+            .filter(|_| crate::runtime_flags::trace_gpu_sections_debug())
+        {
+            let (start, end) = super::command_buffer_gpu_times(command);
+            let parent_ns = (end - start) * 1e9;
+            // resolve_range checked every reservation is closed and the
+            // readback contains exactly the reserved slots, starting at 0.
+            for pair in &self.pairs[self.pairs.len().saturating_sub(2)..] {
+                let raw = (samples[pair.start], samples[pair.end]);
+                let overrun = clock.and_then(|c| c.pair(base, raw.1)).map_or_else(
+                    || "unavailable".to_owned(),
+                    |(_, ns)| format!("{:.3}", ns as f64 - parent_ns),
+                );
+                stderrln!(
+                    "gpu_sections_debug buffer_start={start:.12} mode={:?} encode={:?} \
+                     label={:?} slots={}/{} raw_start={} raw_end={} raw_base={base} \
+                     cpu_ns={}..{} gpu_ticks={}..{} parent_ns={parent_ns:.3} \
+                     overrun_ns={overrun}",
+                    self.mode,
+                    self.encoding,
+                    pair.label,
+                    pair.start,
+                    pair.end,
+                    raw.0,
+                    raw.1,
+                    self.clock_start.0,
+                    clock_end.0,
+                    self.clock_start.1,
+                    clock_end.1,
+                );
+            }
+        }
+        let clock =
+            clock.ok_or_else(|| InferError::Metal("invalid GPU clock calibration".into()))?;
         let mut warned = false;
         Ok(self.pairs.iter().map(move |pair| {
-            let clock = clock?;
             let raw = (*samples.get(pair.start)?, *samples.get(pair.end)?);
             let Some((start, end)) = clock.pair(raw.0, raw.1) else {
                 if !warned {

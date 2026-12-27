@@ -482,6 +482,15 @@ pub(crate) fn trace_gpu_sections() -> bool {
     })
 }
 
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn trace_gpu_sections_debug() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        trace_gpu_sections()
+            && env_var_exact("SARAGOSSA_TRACE_GPU_SECTIONS_DEBUG").as_deref() == Some("1")
+    })
+}
+
 /// Report one wall, wait and GPU breakdown per Qwen4 AR or FAST MTP prefill.
 #[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_prefill_profile() -> bool {

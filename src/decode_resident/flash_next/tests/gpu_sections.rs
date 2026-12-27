@@ -198,6 +198,15 @@ pub(super) fn identity(module: &str, test: &str, mtp: bool) -> DiagResult {
         let run = |mode: &str| {
             let witness = dir.path().join(format!("witness-{mode}"));
             let mut command = flag_child(module, test);
+            // flag_child removes engine variables and check_child captures
+            // successful output. Pass through only the requested diagnostics.
+            const DEBUG: &str = "SARAGOSSA_TRACE_GPU_SECTIONS_DEBUG";
+            if mode == "1" && std::env::var(DEBUG).as_deref() == Ok("1") {
+                command
+                    .env(DEBUG, "1")
+                    .arg("--nocapture")
+                    .stderr(std::process::Stdio::inherit());
+            }
             if !timed {
                 command.env(ALLOW_NO_COUNTERS, "1");
             }
@@ -334,8 +343,8 @@ fn check_times(args: &Value, parent: &Value, slices: &[&Value]) -> DiagResult {
     ));
     assert_eq!(args["emitted"], slices.len(), "{args}");
     assert_eq!(args["truncated"], false);
-    for key in ["invalid", "clipped", "outside_buffer"] {
-        assert_eq!(args[key], 0, "{args}");
+    for key in ["invalid", "clipped", "outside_buffer", "unresolved"] {
+        assert_eq!(args[key], 0, "{key}: {args}");
     }
     let start = parent["ts"].as_f64().ok_or("parent time")?;
     let duration = parent["dur"].as_f64().ok_or("parent duration")?;
