@@ -31,6 +31,18 @@ struct SamplePair {
 }
 
 impl SamplePair {
+    fn raw(self, samples: &[u64]) -> Result<(u64, u64)> {
+        let tick = |slot: usize| {
+            samples.get(slot).copied().ok_or_else(|| {
+                InferError::Metal(format!(
+                    "GPU timing: slot {slot} outside {} resolved samples",
+                    samples.len()
+                ))
+            })
+        };
+        Ok((tick(self.start)?, tick(self.end)?))
+    }
+
     // The legacy driver knows its final variant only after the combine.
     // Label earlier routed and shared phases of this same invocation.
     fn finish_legacy_phases(self, previous: &mut [Self]) {
@@ -79,6 +91,13 @@ impl Calibration {
         };
         let pair = (ns(start), ns(end));
         (pair.1 > pair.0).then_some(pair)
+    }
+
+    fn overrun_ns(self, base: u64, raw_end: u64, parent_ns: f64) -> Option<f64> {
+        // The writer anchors the first reserved sample to the command start.
+        // Calibration can start much earlier, especially for ahead recordings.
+        let (start, end) = self.pair(base, raw_end)?;
+        Some((end - start) as f64 - parent_ns)
     }
 }
 
@@ -458,14 +477,11 @@ impl KernelTiming {
         {
             let (start, end) = super::command_buffer_gpu_times(command);
             let parent_ns = (end - start) * 1e9;
-            // resolve_range checked every reservation is closed and the
-            // readback contains exactly the reserved slots, starting at 0.
-            for pair in &self.pairs[self.pairs.len().saturating_sub(2)..] {
-                let raw = (samples[pair.start], samples[pair.end]);
-                let overrun = clock.and_then(|c| c.pair(base, raw.1)).map_or_else(
-                    || "unavailable".to_owned(),
-                    |(_, ns)| format!("{:.3}", ns as f64 - parent_ns),
-                );
+            for pair in self.pairs.iter().skip(self.pairs.len().saturating_sub(2)) {
+                let raw = pair.raw(&samples)?;
+                let overrun = clock
+                    .and_then(|c| c.overrun_ns(base, raw.1, parent_ns))
+                    .map_or_else(|| "unavailable".to_owned(), |ns| format!("{ns:.3}"));
                 stderrln!(
                     "gpu_sections_debug buffer_start={start:.12} mode={:?} encode={:?} \
                      label={:?} slots={}/{} raw_start={} raw_end={} raw_base={base} \
@@ -489,7 +505,7 @@ impl KernelTiming {
             clock.ok_or_else(|| InferError::Metal("invalid GPU clock calibration".into()))?;
         let mut warned = false;
         Ok(self.pairs.iter().map(move |pair| {
-            let raw = (*samples.get(pair.start)?, *samples.get(pair.end)?);
+            let raw = pair.raw(&samples).ok()?;
             let Some((start, end)) = clock.pair(raw.0, raw.1) else {
                 if !warned {
                     stderrln!(
@@ -748,6 +764,32 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_overrun_excludes_the_calibration_lead_in() {
+        let clock = Calibration::new((1, 100), (20_001, 10_100)).unwrap();
+        // At two ns/tick the first reserved slot is 12,000 ns into calibration.
+        assert_eq!(clock.overrun_ns(6100, 6621, 1000.5), Some(41.5));
+        assert_eq!(clock.overrun_ns(6100, 6600, 1000.0), Some(0.0));
+        assert_eq!(clock.overrun_ns(6100, 6200, 1000.0), Some(-800.0));
+        assert_eq!(clock.overrun_ns(6100, COUNTER_ERROR_VALUE, 1000.0), None);
+    }
+
+    #[test]
+    fn missing_timestamp_slots_return_metal_errors() -> Result<()> {
+        let pair = SamplePair {
+            label: "HC",
+            layer: None,
+            launches: 1,
+            paths: paths::Paths::default(),
+            start: 2,
+            end: 3,
+        };
+        assert_eq!(pair.raw(&[10, 20, 30, 40])?, (30, 40));
+        assert!(matches!(pair.raw(&[10, 20]), Err(InferError::Metal(_))));
+        assert!(matches!(pair.raw(&[10, 20, 30]), Err(InferError::Metal(_))));
         Ok(())
     }
 

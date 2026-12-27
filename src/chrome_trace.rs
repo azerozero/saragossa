@@ -19,9 +19,9 @@ pub(crate) mod paths;
 const HOST: &str = "host Instant";
 const GPU: &str = "Metal GPUStartTime";
 
-// The command clock and calibrated counters quantize each endpoint
-// independently. Allow two 41.67 ns ticks observed on Apple silicon plus
-// integer rounding. Never extend the parent or admit a wholly outside span.
+// The command clock and calibrated counters differed by one 41.67 ns tick
+// on M5 Max. Allow two ticks plus integer rounding, without extending
+// the parent or admitting a wholly outside span.
 const EDGE_TOLERANCE_NS: f64 = 85.0;
 
 pub(crate) struct GpuSection {
@@ -210,7 +210,9 @@ impl Writer {
         let mut measured = Vec::new();
         // Reservations are independent of the number of results returned by
         // Metal. An empty readback must still produce a failed summary.
-        let expected = reserved + dropped;
+        let expected = reserved.checked_add(dropped).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "GPU section count overflow")
+        })?;
         let (mut invalid, mut clipped, mut unresolved) = (0, 0, 0);
         let duration_ns = duration * 1e3;
         for index in 0..reserved {
@@ -266,10 +268,11 @@ impl Writer {
         }
         let emitted = measured.len();
         let accounted = emitted + invalid + clipped + dropped + unresolved;
-        debug_assert_eq!(expected, accounted);
-        // Release captures must also fail closed on an inconsistent batch.
         if expected != accounted || sections.next().is_some() {
-            return Err(io::Error::other("GPU section reservation count mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "GPU section reservation count mismatch",
+            ));
         }
         let coverage = intervals::measure(&measured);
         let totals: serde_json::Map<_, _> = coverage
@@ -282,9 +285,13 @@ impl Writer {
         let complete = emitted == expected && emitted > 0;
         let untracked = complete.then(|| (duration - coverage.all.union_ns as f64 / 1e3).max(0.0));
         if complete {
-            let base = measured[0].start;
+            let base = first.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing GPU section origin")
+            })?;
             for &(left, right) in &coverage.gaps {
-                let (a, b) = (&measured[left], &measured[right]);
+                let (a, b) = measured.get(left).zip(measured.get(right)).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid GPU gap indices")
+                })?;
                 let cause = if mode == "stage_boundary" {
                     "between sampled compute encoders"
                 } else {
@@ -748,16 +755,28 @@ mod tests {
             // An error resolving the whole buffer yields no iterator items.
             writer.gpu_sections("AR step", (2.0, 2.001), mode, 363, 0, std::iter::empty())?;
             // An unreserved result cannot be attributed to this buffer.
-            assert!(writer
+            let extra = writer
                 .gpu_sections(
                     "AR step",
                     (2.0, 2.001),
                     mode,
                     0,
                     0,
-                    [pair(10, 20)].into_iter()
+                    [pair(10, 20)].into_iter(),
                 )
-                .is_err());
+                .unwrap_err();
+            assert_eq!(extra.kind(), io::ErrorKind::InvalidData);
+            let overflow = writer
+                .gpu_sections(
+                    "AR step",
+                    (2.0, 2.001),
+                    mode,
+                    usize::MAX,
+                    1,
+                    std::iter::empty(),
+                )
+                .unwrap_err();
+            assert_eq!(overflow.kind(), io::ErrorKind::InvalidData);
         }
         let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
         let summaries: Vec<_> = trace["traceEvents"]

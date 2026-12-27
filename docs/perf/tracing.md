@@ -115,8 +115,9 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   work to convert counter ticks to nanoseconds. The first reserved start
   anchors the sections to the buffer start. The offset is approximate.
   If that sample is invalid, later samples cannot replace it. The command
-  clock and counters can disagree slightly at the end. A section that
-  starts inside the buffer and overruns by at most 85 ns can finish at
+  clock and counters disagreed by up to one 41.67 ns tick on M5 Max.
+  The 85 ns tolerance allows two ticks plus integer rounding. A section
+  that starts inside the buffer and overruns by at most 85 ns can finish at
   the last whole nanosecond inside the parent. Its `end_adjustment_ns`
   records the correction. Both the slice and totals use that end.
   Larger overruns and wholly outside sections count as `clipped`.
@@ -166,8 +167,12 @@ with profiling off.
 
 For a short diagnostic run, add `SARAGOSSA_TRACE_GPU_SECTIONS_DEBUG=1`
 to the section capture. On stderr, `gpu_sections_debug` reports the last
-two pairs of each buffer, including raw ticks, both CPU/GPU calibration
-points and the signed overrun in nanoseconds before any correction.
+two pairs of each buffer, including raw ticks and both CPU/GPU calibration
+points. Before any correction, `overrun_ns` subtracts the command buffer
+duration from the calibrated interval between the **first reserved start**
+and that pair's end. It excludes the delay from calibration to the first
+sample. A negative value means the pair ends inside the anchored interval.
+An invalid calibration or interval yields `unavailable`.
 
 The synthetic identity tests compare sections off and on in separate
 processes. They cover AR cancellation, a standalone 2048-wide folded MoE,
