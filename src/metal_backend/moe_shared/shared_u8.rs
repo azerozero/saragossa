@@ -152,6 +152,7 @@ impl MetalExecutor {
             gate.gs,
             8,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(NAMES[index], rows, n, in_dim);
         profile_dispatch();
         // Two SIMD groups per tile, one each for gate and up. The wide

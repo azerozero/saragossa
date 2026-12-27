@@ -330,7 +330,7 @@ impl IndexRows {
         selected: &BufferRef,
     ) {
         let c = self.idx.compress as u32;
-        crate::chrome_trace::paths::record(|p| p.topk = Some("rows"));
+        crate::chrome_trace::paths::Choice::Rows.record();
         encoder.set_compute_pipeline_state(&kernels.index_topk_rows);
         encoder.set_buffer(0, Some(scores), 0);
         encoder.set_buffer(1, Some(selected), 0);
@@ -658,11 +658,11 @@ impl QsaRowsLayer<'_> {
                 None,
                 false,
             )? {
-                crate::chrome_trace::paths::record(|p| p.attention = Some("steel"));
+                crate::chrome_trace::paths::Choice::Steel.record();
                 return Ok(());
             }
         }
-        crate::chrome_trace::paths::record(|p| p.attention = Some("dense rows"));
+        crate::chrome_trace::paths::Choice::DenseRows.record();
         self.kv.encode_attention_decode_rows_chunked(
             encoder,
             self.arena.rows_kernels()?,
@@ -982,6 +982,7 @@ impl SparseRows<'_> {
             post_dispatch_barrier(encoder);
             #[cfg(test)]
             tests::record_onepass(rows);
+            crate::chrome_trace::paths::Choice::OnePass.record();
             crate::metal_backend::trace_dispatch_path("qsa_onepass", rows, q_heads, d);
             return Ok(());
         }
@@ -1019,7 +1020,7 @@ impl SparseRows<'_> {
                 );
             }
             let pipeline = if self.is_verify {
-                crate::chrome_trace::paths::record(|p| p.attention = Some("indexed rows"));
+                crate::chrome_trace::paths::Choice::IndexedRows.record();
                 &self.kernels.attention_indexed
             } else {
                 self.kernels.attention_indexed_rows(d, gqa)

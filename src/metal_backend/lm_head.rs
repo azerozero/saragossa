@@ -1111,7 +1111,7 @@ impl MetalExecutor {
             checked_u32(*packed_cols, "argmax fast packed_cols")?,
             checked_u32(*groups, "argmax fast groups")?,
         ];
-        crate::chrome_trace::paths::record(|p| p.qmv());
+        crate::chrome_trace::paths::Choice::Qmv.record();
         encoder.set_compute_pipeline_state(&self.affine_argmax_qmv_fast_u4_gs64_f32);
         encoder.set_buffer(0, Some(input_buffer), input_offset);
         encoder.set_buffer(1, Some(packed), *packed_offset);
@@ -1219,7 +1219,7 @@ impl MetalExecutor {
             checked_u32(*packed_cols, "argmax fast packed_cols")?,
             checked_u32(groups, "argmax fast groups")?,
         ];
-        crate::chrome_trace::paths::record(|p| p.qmv());
+        crate::chrome_trace::paths::Choice::Qmv.record();
         encoder.set_compute_pipeline_state(&self.affine_argmax_qmv_fast_u4_gs64_f32);
         encoder.set_buffer(0, Some(input_buffer), 0);
         encoder.set_buffer(1, Some(&packed_buffer), packed_offset);

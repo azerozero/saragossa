@@ -405,6 +405,7 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(rhs), 0);
         encoder.set_buffer(2, Some(out), 0);
         encoder.set_bytes(3, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path("gemm_nax_bf16_nt_bn128", batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -483,6 +484,7 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(rhs_bf16), 0);
         encoder.set_buffer(2, Some(out), 0);
         encoder.set_bytes(3, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path("gemm_nax_bf16_nt_tiled_x2", batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -592,6 +594,7 @@ impl MetalExecutor {
         } else {
             self.qmv_thread_group_size(pipeline)
         };
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(name, batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -788,6 +791,7 @@ impl MetalExecutor {
                 || can_use_fast_affine_qmm2_u3(batch, in_dim, weight)
                 || can_use_fast_affine_qmm2_u8(batch, in_dim, weight))
         {
+            crate::chrome_trace::paths::Choice::Simd.record();
             trace_dispatch_path("standalone_qmm2", batch, *out_dim, in_dim);
             let fast_dims = [
                 checked_u32(*out_dim, "qmm2 out_dim")?,
@@ -824,6 +828,7 @@ impl MetalExecutor {
             );
             post_dispatch_barrier(encoder);
         } else if aligned_weights && can_use_fast_affine_qmv(batch, in_dim, weight) {
+            crate::chrome_trace::paths::Choice::Qmv.record();
             trace_dispatch_path("standalone_qmv_u4", batch, *out_dim, in_dim);
             let fast_dims = [
                 checked_u32(*out_dim, "fast out_dim")?,
@@ -933,6 +938,7 @@ impl MetalExecutor {
                 groups,
             )?;
         } else if aligned_weights && can_use_fast_affine_qmv_u8(batch, in_dim, weight) {
+            crate::chrome_trace::paths::Choice::Qmv.record();
             trace_dispatch_path("standalone_qmv_u8", batch, *out_dim, in_dim);
             let fast_dims = [
                 checked_u32(*out_dim, "fast u8 out_dim")?,
@@ -964,6 +970,7 @@ impl MetalExecutor {
             );
             post_dispatch_barrier(encoder);
         } else {
+            crate::chrome_trace::paths::Choice::Simd.record();
             trace_dispatch_path("affine_matmul_rhs_t_u32_f32", batch, *out_dim, in_dim);
             encoder.set_compute_pipeline_state(&self.affine_matmul_rhs_t_u32_f32);
             encoder.set_buffer(0, Some(&lhs_buffer), 0);

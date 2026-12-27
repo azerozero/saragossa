@@ -714,8 +714,24 @@ impl FlashNextSession {
         let counters = super::profile::profile_requested();
         #[cfg(not(feature = "devtools"))]
         let counters = false;
+        let moe_decode_available = crate::metal_backend::ops::moe::decode::available(
+            &executor,
+            c.hidden,
+            c.top_k,
+            weights
+                .layers
+                .iter()
+                .chain(weights.mtp.iter().map(|mtp| &mtp.layer))
+                .map(|layer| &layer.moe),
+        );
         let trace = Tracing::configured(ckpt.trace_path, counters, || {
-            super::accelerations::snapshot(&executor, &kernels, &ckpt, draft_head.as_ref())
+            super::accelerations::snapshot(
+                &executor,
+                &kernels,
+                &ckpt,
+                draft_head.as_ref(),
+                moe_decode_available,
+            )
         });
         let sections = if trace.decode("AR step").sections_enabled() {
             match KernelTiming::new(executor.device(), c.layer_kinds.len()) {
@@ -747,16 +763,7 @@ impl FlashNextSession {
             }),
             draft_head_checked: weights.mtp.is_some(),
             memory_guard: guard.cloned(),
-            moe_decode_available: crate::metal_backend::ops::moe::decode::available(
-                &executor,
-                c.hidden,
-                c.top_k,
-                weights
-                    .layers
-                    .iter()
-                    .chain(weights.mtp.iter().map(|mtp| &mtp.layer))
-                    .map(|layer| &layer.moe),
-            ),
+            moe_decode_available,
             weights,
             draft_head,
             verify: None,
@@ -3690,7 +3697,6 @@ impl LayerEncoder<'_> {
                 )?;
             }
         }
-        encoders.finish_moe(false);
         #[cfg(test)]
         let encoder = encoders.at(Brick::Moe)?;
         #[cfg(test)]

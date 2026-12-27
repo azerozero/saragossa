@@ -145,6 +145,7 @@ impl MetalExecutor {
         set_u32_bytes(encoder, 10, &gather_quant(gate, lhs_rows)?, "gate_up_quant")?;
         set_u32_bytes(encoder, 11, &[0], "gate_up_activation")?;
         encoder.set_buffer(12, Some(&order.order), 0);
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, topk, gate.out_dim, gate.in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -204,6 +205,7 @@ impl MetalExecutor {
         set_u32_bytes(encoder, 6, &gather_dims(weight, topk)?, "gather_dims")?;
         set_u32_bytes(encoder, 7, &gather_quant(weight, lhs_rows)?, "gather_quant")?;
         encoder.set_buffer(8, Some(&order.order), 0);
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, topk, weight.out_dim, weight.in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(

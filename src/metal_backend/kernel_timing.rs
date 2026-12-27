@@ -1,7 +1,6 @@
 //! Opt-in GPU timestamps for the resident prefill and Flash-Next decode.
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use metal::{
     Buffer, CommandBufferRef, ComputeCommandEncoderRef, CounterSampleBuffer,
@@ -32,53 +31,52 @@ struct SamplePair {
     paths: paths::Paths,
 }
 
-fn tag_moe(
-    pairs: &mut [SamplePair],
-    layer: Option<usize>,
-    current: u64,
-    rows: bool,
-) -> &'static str {
-    let count = pairs
-        .iter()
-        .rev()
-        .take_while(|p| p.layer == layer && matches!(p.label, "MoE" | "shared expert"))
-        .count();
-    let start = pairs.len() - count;
-    let group = &mut pairs[start..];
-    let launches = current + group.iter().map(|p| p.launches).sum::<u64>();
-    let path = if rows {
-        "rows"
-    } else if launches == 7 {
-        "legacy7"
-    } else {
-        "legacy"
-    };
-    for pair in group {
-        pair.paths.moe = Some(path);
-    }
-    path
+/// Metal reports CPU samples in nanoseconds. Subtract the independent
+/// epochs before scaling GPU ticks, preserving precision on long uptimes.
+#[derive(Clone, Copy)]
+struct Calibration {
+    first: u64,
+    last: u64,
+    elapsed_ns: u64,
 }
 
-#[test]
-fn moe_paths_cover_only_the_current_routed_and_shared_groups() {
-    let pair = |label, layer, launches| SamplePair {
-        label,
-        layer: Some(layer),
-        launches,
-        start: 0,
-        end: 1,
-        paths: paths::Paths::default(),
-    };
-    let mut pairs = [
-        pair("MoE", 0, 3),
-        pair("MoE", 1, 2),
-        pair("shared expert", 1, 3),
-    ];
-    assert_eq!(tag_moe(&mut pairs, Some(1), 2, false), "legacy7");
-    assert_eq!(pairs[0].paths.moe, None);
-    assert!(pairs[1..].iter().all(|p| p.paths.moe == Some("legacy7")));
-    assert_eq!(tag_moe(&mut pairs, Some(1), 1, false), "legacy");
-    assert_eq!(tag_moe(&mut pairs, Some(1), 2, true), "rows");
+impl Calibration {
+    fn new((cpu, first): (u64, u64), (end, last): (u64, u64)) -> Option<Self> {
+        (cpu != 0
+            && first != 0
+            && end > cpu
+            && last > first
+            && end != COUNTER_ERROR_VALUE
+            && last != COUNTER_ERROR_VALUE)
+            .then(|| Self {
+                first,
+                last,
+                elapsed_ns: end - cpu,
+            })
+    }
+
+    fn pair(self, start: u64, end: u64) -> Option<(u64, u64)> {
+        if start < self.first || end <= start || end > self.last {
+            return None;
+        }
+        let ticks = u128::from(self.last - self.first);
+        let ns = |time| {
+            let offset = u128::from(time - self.first) * u128::from(self.elapsed_ns);
+            ((offset + ticks / 2) / ticks) as u64
+        };
+        let pair = (ns(start), ns(end));
+        (pair.1 > pair.0).then_some(pair)
+    }
+}
+
+fn reserve(next: &mut usize, capacity: usize) -> Option<(usize, usize)> {
+    let start = *next;
+    let end = start.checked_add(1)?;
+    if end >= capacity {
+        return None;
+    }
+    *next = end + 1;
+    Some((start, end))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -97,9 +95,10 @@ pub(crate) struct KernelTiming {
     pairs: Vec<SamplePair>,
     open: Option<SamplePair>,
     encoding: paths::Encoding,
-    dispatch_clock: Option<(Instant, u64)>,
+    clock_start: (u64, u64),
     /// Sections encoded without timestamps once the buffer is full.
     dropped: usize,
+    last_dropped: Option<(&'static str, Option<usize>)>,
 }
 
 impl KernelTiming {
@@ -179,8 +178,9 @@ impl KernelTiming {
             pairs: Vec::new(),
             open: None,
             encoding: paths::Encoding::Serial,
-            dispatch_clock: None,
+            clock_start: sample_clock(device),
             dropped: 0,
+            last_dropped: None,
         })
     }
 
@@ -191,20 +191,18 @@ impl KernelTiming {
     /// Reserves two samples; `None` once the buffer is full (the profile is then
     /// truncated and the following sections are not timed).
     fn reserve_pair(&mut self, label: &'static str) -> Option<SamplePair> {
-        let end = self.next_sample.checked_add(1)?;
-        if end >= self.sample_count {
+        let Some((start, end)) = reserve(&mut self.next_sample, self.sample_count) else {
             self.dropped += 1;
             return None;
-        }
+        };
         let pair = SamplePair {
             label,
-            start: self.next_sample,
+            start,
             end,
             layer: None,
             launches: 0,
             paths: paths::Paths::default(),
         };
-        self.next_sample = end + 1;
         Some(pair)
     }
 
@@ -242,17 +240,8 @@ impl KernelTiming {
         self.open = None;
         self.next_sample = 0;
         self.dropped = 0;
-        self.dispatch_clock = self.uses_dispatch_boundary().then(|| self.clock());
-    }
-
-    // Immediate-mode devices can return GPU ticks. Measure their rate over
-    // this step against monotonic time, without assuming a CPU tick unit.
-    fn clock(&self) -> (Instant, u64) {
-        let (mut cpu, mut gpu) = (0, 0);
-        self.resolved_buffer
-            .device()
-            .sample_timestamps(&mut cpu, &mut gpu);
-        (Instant::now(), gpu)
+        self.last_dropped = None;
+        self.clock_start = sample_clock(self.resolved_buffer.device());
     }
 
     /// Consecutive groups of the same kind in one layer share a sample pair.
@@ -266,12 +255,13 @@ impl KernelTiming {
         if self
             .open
             .is_some_and(|p| (p.label, p.layer) == (label, layer))
-            || self.dropped != 0
+            || self.last_dropped == Some((label, layer))
         {
             return;
         }
         self.close_section(guard);
         let Some(mut pair) = self.reserve_pair(label) else {
+            self.last_dropped = Some((label, layer));
             // After the cap, encode the entire remaining tail on one encoder.
             guard
                 .get_or_insert_with(|| EncoderEndGuard::new(command.new_compute_command_encoder()));
@@ -286,7 +276,12 @@ impl KernelTiming {
         } else {
             *guard = Some(EncoderEndGuard::new(self.stage_encoder(command, pair)));
         }
-        paths::begin(self.encoding);
+        let previous = self.pairs.last().filter(|prev| {
+            matches!(label, "MoE" | "shared expert")
+                && prev.layer == layer
+                && matches!(prev.label, "MoE" | "shared expert")
+        });
+        paths::begin(self.encoding, previous.map(|p| p.paths));
         self.open = Some(pair);
     }
 
@@ -306,17 +301,8 @@ impl KernelTiming {
         self.push_pair(pair);
     }
 
-    /// One resident MoE call spans alternating routed and shared sections.
-    /// Only call the legacy path seven launches when all seven were emitted.
-    pub(crate) fn finish_moe(&mut self, rows: bool) {
-        let Some(open) = self.open else { return };
-        let launches = decode_profile_thread_dispatches().wrapping_sub(open.launches);
-        let path = tag_moe(&mut self.pairs, open.layer, launches, rows);
-        paths::record(|p| p.moe = Some(path));
-    }
-
-    pub(crate) fn truncated(&self) -> bool {
-        self.dropped != 0
+    pub(crate) fn dropped(&self) -> usize {
+        self.dropped
     }
 
     /// Encodes the resolution of the timestamps into a CPU-readable buffer.
@@ -352,34 +338,15 @@ impl KernelTiming {
         Ok(unsafe { std::slice::from_raw_parts(ptr, self.next_sample) })
     }
 
-    pub(crate) fn sections(&self) -> Result<impl Iterator<Item = GpuSection> + '_> {
+    pub(crate) fn sections(&self) -> Result<impl Iterator<Item = Option<GpuSection>> + '_> {
+        let clock = Calibration::new(
+            self.clock_start,
+            sample_clock(self.resolved_buffer.device()),
+        );
         let samples = self.samples()?;
-        let (base, scale) = if let Some((before, first)) = self.dispatch_clock {
-            let (after, last) = self.clock();
-            if last <= first {
-                return Err(InferError::Metal("invalid GPU clock calibration".into()));
-            }
-            (
-                first,
-                (after - before).as_secs_f64() * 1e9 / (last - first) as f64,
-            )
-        } else {
-            (0, 1.0)
-        };
-        Ok(self.pairs.iter().filter_map(move |pair| {
-            let (&start, &end) = samples.get(pair.start).zip(samples.get(pair.end))?;
-            if start == 0 || start < base || end == COUNTER_ERROR_VALUE || end <= start {
-                return None;
-            }
-            let ns = |time| {
-                if base == 0 {
-                    time
-                } else {
-                    ((time - base) as f64 * scale).round() as u64
-                }
-            };
-            let (start, end) = (ns(start), ns(end));
-            (end > start).then_some(GpuSection {
+        Ok(self.pairs.iter().map(move |pair| {
+            let (start, end) = clock?.pair(*samples.get(pair.start)?, *samples.get(pair.end)?)?;
+            Some(GpuSection {
                 name: pair.label,
                 layer: pair.layer,
                 launches: pair.launches,
@@ -395,7 +362,7 @@ impl KernelTiming {
         let mut rows: HashMap<&'static str, TimingAccum> = HashMap::new();
         for GpuSection {
             name, start, end, ..
-        } in self.sections()?
+        } in self.sections()?.flatten()
         {
             let entry = rows.entry(name).or_default();
             entry.total_ns += u128::from(end - start);
@@ -525,4 +492,45 @@ fn select_timestamp_counter_set(device: &Device) -> (Option<metal::CounterSet>, 
         available.push(name);
     }
     (selected, available)
+}
+
+fn sample_clock(device: &metal::DeviceRef) -> (u64, u64) {
+    let (mut cpu, mut gpu) = (0, 0);
+    device.sample_timestamps(&mut cpu, &mut gpu);
+    (cpu, gpu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_sample_pairs_never_wrap() {
+        let mut next = 0;
+        for i in 0..2048 {
+            assert_eq!(reserve(&mut next, 4096), Some((2 * i, 2 * i + 1)));
+        }
+        assert_eq!(reserve(&mut next, 4096), None);
+        assert_eq!(next, 4096);
+    }
+
+    #[test]
+    fn paired_clocks_scale_ticks_and_reject_invalid_samples() {
+        let base = (9_000_000_000_000_000, 320);
+        let clock = Calibration::new(base, (base.0 + 300, 440)).unwrap();
+        assert_eq!(clock.pair(330, 350), Some((25, 75)));
+        for pair in [
+            (0, 321),
+            (319, 360),
+            (320, 320),
+            (340, 330),
+            (350, 441),
+            (400, u64::MAX),
+        ] {
+            assert!(clock.pair(pair.0, pair.1).is_none());
+        }
+        for end in [(base.0, 330), (base.0 + 1, 320), (base.0 + 1, u64::MAX)] {
+            assert!(Calibration::new(base, end).is_none());
+        }
+    }
 }

@@ -189,16 +189,21 @@ fn check_case(
     let (old, down, shared_down) = {
         let _namespace = install_scratch_namespace(1);
         let before = TEST_DISPATCHES.get();
-        let paths = with_qwen4_moe_decode(false, || {
-            encode(
-                ex,
-                Decode {
-                    output: &reference,
-                    ..op
-                },
-                None,
-            )
-        })?;
+        let paths = crate::chrome_trace::paths::observe_moe(
+            || {
+                with_qwen4_moe_decode(false, || {
+                    encode(
+                        ex,
+                        Decode {
+                            output: &reference,
+                            ..op
+                        },
+                        None,
+                    )
+                })
+            },
+            if rows == 1 { "legacy" } else { "rows" },
+        )?;
         assert_eq!(TEST_DISPATCHES.get() - before, 7, "{paths:?}");
         assert!(paths
             .iter()
@@ -228,7 +233,8 @@ fn check_case(
     poison(&Scratch::new(ex, rows, pool.as_mut())?, rows, &old[1])?;
     take_dispatch_shapes_for_test();
     let before = TEST_DISPATCHES.get();
-    let paths = encode(ex, op, pool.as_mut())?;
+    let paths =
+        crate::chrome_trace::paths::observe_moe(|| encode(ex, op, pool.as_mut()), "fused3")?;
     assert_eq!(TEST_DISPATCHES.get() - before, 3, "{paths:?}");
     let kind = if rows == 1 {
         "moe_down_combine"

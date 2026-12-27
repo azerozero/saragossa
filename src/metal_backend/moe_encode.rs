@@ -231,6 +231,7 @@ impl MetalExecutor {
         if gate.bits == FAST_QMV_BITS {
             set_u32_bytes(encoder, 11, &[u32::from(geglu)], "gate_up_activation")?;
         }
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, topk, gate.out_dim, gate.in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -349,6 +350,7 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(&up_biases), up_biases_offset);
         encoder.set_buffer(7, Some(output_buffer), 0);
         set_u32_bytes(encoder, 8, &dims, "shared_gate_up_dims")?;
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, 1, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -483,6 +485,7 @@ impl MetalExecutor {
         encoder.set_buffer(6, Some(up_biases), *up_biases_offset);
         encoder.set_buffer(7, Some(output_buffer), 0);
         set_u32_bytes(encoder, 8, &dims, "shared_gate_up_dims")?;
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, rows, *gate_out, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -575,6 +578,7 @@ impl MetalExecutor {
         encoder.set_buffer(7, Some(output_buffer), 0);
         encoder.set_buffer(8, Some(shared_gate_buffer), 0);
         set_u32_bytes(encoder, 9, &dims, "shared_gate_qmv_dims")?;
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(
             "affine_qmv_plus_one_fast_aligned_u8_gs64_f32",
             1,
@@ -709,6 +713,7 @@ impl MetalExecutor {
         encoder.set_buffer(10, Some(output_buffer), 0);
         encoder.set_buffer(11, Some(shared_gate_buffer), 0);
         set_u32_bytes(encoder, 12, &dims, "shared_gate_up_scalar_dims")?;
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, 1, gate_out.saturating_add(1), in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -1062,6 +1067,7 @@ impl MetalExecutor {
             weight.group_size,
             weight.bits,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(
             "affine_gather_down_weighted_shared_fast_u8_gs64_f32",
             topk,
@@ -1192,6 +1198,7 @@ impl MetalExecutor {
             encoder.set_buffer(1, Some(indices_buffer), 0);
             encoder.set_buffer(2, Some(scores_buffer), 0);
             set_u32_bytes(encoder, 3, &dims, "topk_dims")?;
+            crate::chrome_trace::paths::Choice::Parallel.record();
             trace_dispatch_path("topk_softmax_wide_f32", 1, topk, count);
             profile_dispatch();
             encoder.dispatch_thread_groups(
@@ -1201,20 +1208,34 @@ impl MetalExecutor {
             post_dispatch_barrier(encoder);
             return Ok(());
         }
-        let (pipeline, kernel_name) = if decode_parallel {
-            (&self.qwen4_dec_topk8_par_f32, "qwen4_dec_topk8_par_f32")
+        use crate::chrome_trace::paths::Choice;
+        let (pipeline, kernel_name, path) = if decode_parallel {
+            (
+                &self.qwen4_dec_topk8_par_f32,
+                "qwen4_dec_topk8_par_f32",
+                Choice::Parallel,
+            )
         } else if fast_topk8 {
-            (&self.topk8_softmax_256_f32, "topk8_softmax_256_f32")
+            (
+                &self.topk8_softmax_256_f32,
+                "topk8_softmax_256_f32",
+                Choice::Single,
+            )
         } else if parallel {
-            (&self.topk_softmax_f32, "topk_softmax_f32")
+            (&self.topk_softmax_f32, "topk_softmax_f32", Choice::Parallel)
         } else {
-            (&self.topk_softmax_serial_f32, "topk_softmax_serial_f32")
+            (
+                &self.topk_softmax_serial_f32,
+                "topk_softmax_serial_f32",
+                Choice::Single,
+            )
         };
         encoder.set_compute_pipeline_state(pipeline);
         encoder.set_buffer(0, Some(logits_buffer), 0);
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);
         set_u32_bytes(encoder, 3, &dims, "topk_dims")?;
+        path.record();
         trace_dispatch_path(kernel_name, 1, topk, count);
         profile_dispatch();
         if fast_topk8 || parallel {
@@ -1370,6 +1391,7 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);
         set_u32_bytes(encoder, 3, &dims, "topk_rows_dims")?;
+        crate::chrome_trace::paths::Choice::Rows.record();
         trace_dispatch_path("topk_softmax_rows_f32", rows, topk, count);
         self.dispatch_1d(encoder, &self.topk_softmax_rows_f32, rows)
     }
@@ -1414,6 +1436,7 @@ impl MetalExecutor {
         encoder.set_buffer(1, Some(indices_buffer), 0);
         encoder.set_buffer(2, Some(scores_buffer), 0);
         set_u32_bytes(encoder, 3, &dims, "topk8_rows_dims")?;
+        crate::chrome_trace::paths::Choice::Rows.record();
         trace_dispatch_path("topk8_softmax_256_rows_f32", rows, topk, count);
         profile_dispatch();
         encoder.dispatch_thread_groups(

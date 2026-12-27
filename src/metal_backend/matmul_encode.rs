@@ -244,6 +244,7 @@ impl MetalExecutor {
             encoder.set_buffer(4, Some(output_buffer), 0);
             set_u32_bytes(encoder, 5, &dims, "qmvt_dims")
         };
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path("qmvt_u4_gs64_f32", batch, out_dim, in_dim);
         #[cfg(test)]
         QMVT_DISPATCHES.with(|count| count.set(count.get() + 1));
@@ -375,6 +376,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             bits,
         ));
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(kernel_name, batch, out_dim, in_dim);
         #[cfg(test)]
         SKINNY_DISPATCHES.with(|count| count.set(count.get() + 1));
@@ -476,6 +478,7 @@ impl MetalExecutor {
             group_size,
             8,
         ));
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(label, batch, out_dim, in_dim);
         profile_dispatch();
         let width = pso.thread_execution_width().max(1);
@@ -910,6 +913,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             4,
         ));
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(
             "gemm_nax_coop_qb_tiled_u4_gate_up_swiglu",
             batch,
@@ -991,6 +995,7 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(u), 0);
         encoder.set_buffer(3, Some(&hidden_bf16), 0);
         encoder.set_bytes(4, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path("gemm_nax_bf16_nt_gate_up_swiglu", batch, inter_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -1123,6 +1128,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             bits,
         ));
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(label, batch, out_dim, in_dim);
         profile_dispatch();
         let width = pso.thread_execution_width().max(1);
@@ -1204,6 +1210,7 @@ impl MetalExecutor {
             group_size,
             8,
         ));
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(label, batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -1255,6 +1262,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             8,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path("affine_qmv_one_fast_u8_gs64_f32", batch, 1, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -1303,6 +1311,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             FAST_QMV_U2_BITS,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(
             "affine_qmv_fast_aligned_u2_gs64_f32",
             batch,
@@ -1384,6 +1393,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             bits,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(name, batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -1452,6 +1462,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             FAST_QMV_U3_BITS,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(
             "affine_qmv_fast_aligned_u3_gs64_f32",
             batch,
@@ -1517,6 +1528,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             FAST_QMV_U6_BITS,
         ));
+        crate::chrome_trace::paths::Choice::Simd.record();
         trace_dispatch_path("affine_qmm_batched_u6_gs64_f32", batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -1599,6 +1611,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             FAST_QMV_U5_BITS,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -1684,6 +1697,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             FAST_QMV_U6_BITS,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -1995,6 +2009,7 @@ impl MetalExecutor {
         encoder.set_buffer(5, Some(output_buffer), 0);
         set_u32_bytes(encoder, 6, &fast_dims, "rms_qmv_dims")?;
         set_f32_bytes(encoder, 7, &[rms_eps], "rms_qmv_eps")?;
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, 1, *out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(

@@ -354,6 +354,9 @@ impl<'a> Decode<'a> {
         self.select(enc, p, &shared, &scratch, rows)?;
         let enc = at_encoder_stage(enc, &mut stages, "down and ordered combine")?;
         self.down(enc, p, &shared, &scratch, rows)?;
+        crate::chrome_trace::paths::Choice::Fused.record();
+        crate::chrome_trace::paths::Choice::FusedTopk.record();
+        crate::chrome_trace::paths::Choice::Qmv.record();
         #[cfg(all(test, feature = "devtools"))]
         if rows == 2 {
             crate::metal_backend::row_trace::save(

@@ -117,7 +117,9 @@ pub fn greedy_qwen4_ids(
     )?;
     let load = started.elapsed();
     let started = std::time::Instant::now();
-    session.trace.request(prompt, 0);
+    session
+        .trace
+        .request(prompt, &crate::qwen4_generation::GenerationMode::Greedy);
     session.prefill(prefix)?;
     let prefill = started.elapsed();
     let started = std::time::Instant::now();
@@ -184,6 +186,7 @@ pub fn speculative_qwen4_ids(
         Some(crate::memory_guard::process_memory_guard()),
     )?;
     let load = started.elapsed();
+    session.trace.request(prompt, &mode);
     let generation = speculative::generate_speculative(
         &mut session,
         prompt,

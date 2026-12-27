@@ -648,6 +648,7 @@ impl MetalExecutor {
                     0,
                     16,
                 ));
+                crate::chrome_trace::paths::Choice::Nax.record();
                 trace_dispatch_path("gemm_nax_bf16_nt", rows, out_dim, in_dim);
                 profile_dispatch();
                 encoder.dispatch_thread_groups(

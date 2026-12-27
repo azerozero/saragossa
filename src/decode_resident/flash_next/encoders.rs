@@ -141,12 +141,6 @@ impl<'a> Encoders<'a> {
         }
     }
 
-    pub(crate) fn finish_moe(&mut self, rows: bool) {
-        if let Some(timing) = &mut self.sections {
-            timing.finish_moe(rows);
-        }
-    }
-
     pub(crate) fn clear_layer(&mut self) {
         self.layer = None;
     }

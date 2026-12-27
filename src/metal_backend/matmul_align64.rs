@@ -65,6 +65,7 @@ impl MetalExecutor {
             FAST_QMV_GROUP_SIZE,
             bits,
         ));
+        crate::chrome_trace::paths::Choice::Qmv.record();
         trace_dispatch_path(kernel_name, batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(

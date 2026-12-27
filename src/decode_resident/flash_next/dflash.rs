@@ -460,7 +460,7 @@ fn generate_profiled(
             "invalid DFlash prompt or capacity".into(),
         ));
     }
-    session.trace.request(prompt, 0);
+    session.trace.request_mode(prompt, 0, "dflash");
     let mut stats = Qwen4DFlashStats::default();
     let mut run = Qwen4GreedyRun {
         tokens: Vec::with_capacity(count),

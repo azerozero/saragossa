@@ -5,8 +5,18 @@ use super::{
     flash::{Sink, Tracing},
     *,
 };
+use crate::qwen4_generation::GenerationMode;
 use serde_json::Value;
 use std::cell::Cell;
+
+// Only the first session can amend the snapshot. NAX observations stop
+// as soon as the first successful selector has been recorded.
+static HEADER: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn enable() {
+    HEADER.store(true, Ordering::Relaxed);
+    paths::watch_nax();
+}
 
 const PREFIX: &[u8] = br#"{"traceEvents":["#;
 
@@ -33,15 +43,16 @@ impl Writer {
         let Some(snapshot) = self.snapshot.as_mut() else {
             return Ok(());
         };
-        if !edit(&mut snapshot.event["args"]) {
+        let mut event = snapshot.event.clone();
+        if !edit(&mut event["args"]) {
             return Ok(());
         }
-        let mut bytes = serde_json::to_vec(&snapshot.event)?;
+        let mut bytes = serde_json::to_vec(&event)?;
         if bytes.len() > snapshot.reserved {
-            return Err(io::Error::other(
-                "Chrome trace metadata exceeded reserved space",
-            ));
+            stderrln!("warning: skipping oversized Chrome trace metadata update");
+            return Ok(());
         }
+        snapshot.event = event;
         bytes.resize(snapshot.reserved, b' ');
         self.file.seek(SeekFrom::Start(PREFIX.len() as u64))?;
         self.file.write_all(&bytes)
@@ -63,10 +74,20 @@ impl Drop for Observation {
 impl Tracing {
     pub(crate) fn observe(self) -> Option<Observation> {
         self.header
+            .filter(|sink| !sink.failed.load(Ordering::Relaxed))
             .map(|sink| Observation(SESSION.replace(Some(sink))))
     }
 
-    pub(crate) fn request(self, prompt: &[usize], depth: usize) {
+    pub(crate) fn request(self, prompt: &[usize], mode: &GenerationMode) {
+        let path = if matches!(mode, GenerationMode::Sampled) {
+            "sampled"
+        } else {
+            mode.decode_path()
+        };
+        self.request_mode(prompt, mode.mtp_depth(), path);
+    }
+
+    pub(crate) fn request_mode(self, prompt: &[usize], depth: usize, path: &str) {
         let Some(sink) = self.header else { return };
         sink.write(|writer| {
             writer.amend(|args| {
@@ -80,6 +101,14 @@ impl Tracing {
                 }
                 args["prompt_sha256"] = json!(crate::hex(digest.finalize()));
                 args["mtp_depth"] = json!({"value":depth, "source":"request"});
+                args["generation_mode"] = json!({"value":path, "source":"request"});
+                args["SARAGOSSA_RUST_MTP_DECODE"] = json!({"value":depth > 0, "source":"request"});
+                let suffix = match path {
+                    "suffix" => "only",
+                    "hybrid" => "hybrid",
+                    _ => "off",
+                };
+                args["SARAGOSSA_QWEN4_SUFFIX"] = json!({"value":suffix, "source":"request"});
                 true
             })
         });
@@ -87,16 +116,12 @@ impl Tracing {
 }
 
 #[inline]
-pub(super) fn observing() -> bool {
-    SESSION.get().is_some()
-}
-
 pub(super) fn selected_nax() {
     if let Some(sink) = SESSION.get() {
         if !sink.nax_seen.load(Ordering::Relaxed) && !sink.nax_seen.swap(true, Ordering::Relaxed) {
+            paths::nax_seen();
             sink.write(|writer| {
                 writer.amend(|args| {
-                    args["nax_available"] = json!(true);
                     args["nax_selected"] = json!(true);
                     true
                 })
@@ -106,6 +131,9 @@ pub(super) fn selected_nax() {
 }
 
 pub(crate) fn declined(switch: &str) {
+    if !HEADER.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(sink) = SESSION.get() {
         sink.write(|writer| {
             writer.amend(|args| {
@@ -127,6 +155,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_amendment_preserves_writer_and_header() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.json");
+        let mut writer = Writer::create(&path)?;
+        writer.start_snapshot(json!({}))?;
+        writer.amend(|args| {
+            args["oversized"] = json!("x".repeat(1024));
+            true
+        })?;
+        let sink = Box::leak(Box::new(Sink::new(writer)));
+        Tracing::with_sink(sink).request(&[3], &GenerationMode::Greedy);
+        sink.write(|w| w.gpu("AR step", 1.0, 1.01));
+        let doc: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let args = &doc["traceEvents"][0]["args"];
+        assert!(args.get("oversized").is_none());
+        assert_eq!(args["SARAGOSSA_QWEN4_SUFFIX"]["value"], "off");
+        assert_eq!(args["SARAGOSSA_RUST_MTP_DECODE"]["value"], false);
+        assert_eq!(doc["traceEvents"][2]["name"], "AR step");
+        Ok(())
+    }
+
+    #[test]
     fn first_request_and_lazy_choices_preserve_existing_events() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("trace.json");
@@ -136,11 +186,12 @@ mod tests {
         writer.gpu("AR step", 1.0, 1.001)?;
         let sink = Box::leak(Box::new(Sink::new(writer)));
         let tracing = Tracing::with_sink(sink);
-        tracing.request(&[1, 2, 3], 3);
-        tracing.request(&[4], 0);
+        enable();
+        tracing.request(&[1, 2, 3], &GenerationMode::Speculative { depth: 3 });
+        tracing.request(&[4], &GenerationMode::Greedy);
         {
             let _scope = tracing.observe();
-            super::super::paths::dispatch("gemm_nax_bf16_nt");
+            super::super::paths::Choice::Nax.record();
             declined("SARAGOSSA_QWEN4_QSA_ONEPASS");
         }
         declined("SARAGOSSA_QWEN4_QSA_BF16_KV");

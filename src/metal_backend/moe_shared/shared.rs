@@ -253,6 +253,7 @@ impl MetalExecutor {
             scratch,
         };
 
+        crate::chrome_trace::paths::Choice::Legacy.record();
         context.encoder = at_encoder_stage(context.encoder, &mut stages, "router/top-k")?;
         self.encode_moe_shared_route_phase(&mut context)?;
         if moe_shared_route_overlap_enabled() {
@@ -430,6 +431,7 @@ impl MetalExecutor {
     ) -> Result<()> {
         let level = crate::runtime_flags::moe_verify_tail_level();
         if rows <= 1 || level == 0 {
+            crate::chrome_trace::paths::Choice::GenericRows.record();
             let encoder = at_encoder_stage(encoder, &mut stages, "generic MoE (merged)")?;
             return self.encode_moe_shared_buffers_rows(
                 encoder,
@@ -488,6 +490,7 @@ impl MetalExecutor {
             rows * top_k,
         )?;
         if level == 1 {
+            crate::chrome_trace::paths::Choice::TopkRowsOnly.record();
             let encoder = at_encoder_stage(encoder, &mut stages, "routed expert (merged)")?;
             // Ablation: top-k only, the rest follows the generic batched path.
             let mut routed_phase = MoeRoutedSharedPhase {
@@ -531,6 +534,7 @@ impl MetalExecutor {
             );
         }
 
+        crate::chrome_trace::paths::Choice::VerifyRows.record();
         // Single-row order: routed gate/up, scalar gate and shared gate/up,
         // then routed down, shared down, combine.
         let mut routed_phase = MoeRoutedSharedPhase {

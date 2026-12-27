@@ -9,16 +9,16 @@ use crate::metal_backend::MetalExecutor;
 use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
 use crate::runtime_flags::{self as flags, metal_flags as metal};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 pub(super) fn snapshot(
     executor: &MetalExecutor,
     kernels: &FlashNextKernels,
     ckpt: &Qwen4ExpCheckpoint,
     draft: Option<&DraftHead>,
+    moe_available: bool,
 ) -> Value {
     let (nax, skinny) = executor.trace_matmul_settings();
-    let mut args = settings(skinny);
+    let mut args = settings(skinny, moe_available);
     if ckpt.config.mtp_layers == 0 {
         args["mtp_depth"] = json!({"value":0,"source":"default"});
     }
@@ -26,12 +26,9 @@ pub(super) fn snapshot(
     args["nax_available"] = json!(nax);
     args["nax_selected"] = json!(false);
     args["native_nax"] = json!(prefill_kernels::supports_qsa_nax(executor.device()));
-    // Identify this local checkpoint and its effective geometry without
-    // disclosing a directory, prompt token IDs or touching the weight files.
-    let mut id = Sha256::new();
-    id.update(ckpt.directory().as_os_str().as_encoded_bytes());
-    id.update(format!("{:?}", ckpt.config));
-    args["model_sha256"] = json!(crate::hex(id.finalize()));
+    args["model_sha256"] = json!(ckpt.trace_config_digest);
+    args["model_layers"] = json!(ckpt.config.layer_kinds.len());
+    args["model_mtp_layers"] = json!(ckpt.config.mtp_layers);
     args["SARAGOSSA_QWEN4_DRAFT_VOCAB"]["value"] = json!(draft.map_or(0, |d| d.map.ids().len()));
     for (key, built) in [
         ("SARAGOSSA_QWEN4_HC_BOUNDARY", kernels.hc_boundary.is_some()),
@@ -51,7 +48,7 @@ pub(super) fn snapshot(
 
 // Also exercised without constructing a device. Defaults that depend on
 // FAST, numerical scopes or the kernel preset must come from the readers.
-fn settings(skinny: bool) -> Value {
+fn settings(skinny: bool, moe_available: bool) -> Value {
     let mut args = json!({"mtp_depth":{"value":null,"source":"request"}});
     fn insert(args: &mut Value, key: &str, value: Value) {
         let source = flags::switch_source(key, value.is_boolean());
@@ -68,7 +65,7 @@ fn settings(skinny: bool) -> Value {
     setting!("QWEN4_PREFILL_FAST", fast);
     setting!(
         "QWEN4_NGRAM_PREFETCH",
-        flags::env_flag("SARAGOSSA_QWEN4_NGRAM_PREFETCH", true)
+        Qwen4ExpCheckpoint::ngram_prefetch_enabled()
     );
     setting!("QWEN4_PREFILL_COOP", prefill::prefill_coop_enabled(fast));
     setting!("QWEN4_PREFILL_ROWS", prefill::prefill_rows());
@@ -121,20 +118,9 @@ fn settings(skinny: bool) -> Value {
     setting!("QWEN4_DRAFT_VOCAB", flags::qwen4_draft_vocab().unwrap_or(0));
     setting!("QWEN4_DFLASH_ORACLE", flags::qwen4_dflash_oracle());
     setting!("QWEN4_DFLASH_WIDTH", super::dflash::trace_width());
-    let suffix = crate::qwen4_generation::greedy_mode(flags::env_var, 1);
-    setting!(
-        "RUST_MTP_DECODE",
-        !matches!(suffix, Ok(crate::qwen4_generation::GenerationMode::Greedy))
-    );
-    setting!(
-        "QWEN4_SUFFIX",
-        match suffix {
-            Ok(crate::qwen4_generation::GenerationMode::Suffix) => "only",
-            Ok(crate::qwen4_generation::GenerationMode::Hybrid { .. }) => "hybrid",
-            Ok(_) => "off",
-            Err(_) => "invalid",
-        }
-    );
+    // The generation entry point fills these from the resolved request.
+    setting!("RUST_MTP_DECODE", Value::Null);
+    setting!("QWEN4_SUFFIX", Value::Null);
     setting!(
         "QWEN4_SUFFIX_PARAMS",
         flags::qwen4_suffix_params(flags::env_var)
@@ -144,14 +130,38 @@ fn settings(skinny: bool) -> Value {
     );
     setting!("QWEN4_DFLASH_CALIBRATED", flags::qwen4_dflash_calibrated());
 
-    // Neither implementation is linked into this driver. Preserve a typed
-    // request for comparisons without claiming the kernel was available.
-    for key in ["SARAGOSSA_QWEN4_MOE_DECODE", "SARAGOSSA_QWEN4_ENCODE_AHEAD"] {
-        let requested = flags::env_var(key)
-            .as_deref()
-            .and_then(flags::env_flag_value);
-        args[key] = json!({"value":false, "source":"declined build", "requested":requested});
-    }
+    setting!("QWEN4_MOE_DECODE", flags::qwen4_moe_decode(moe_available));
+    setting!("QWEN4_ENCODE_AHEAD", flags::qwen4_encode_ahead());
+    setting!(
+        "RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS",
+        flags::moe_verify_shared_fused_max_rows()
+    );
+    setting!("RUST_MOE_GATHER_SLOTS", flags::moe_gather_slots());
+    setting!("RUST_QMV_ROWS", crate::metal_backend::qmv_rows_enabled());
+    setting!("RUST_QMM8", crate::metal_backend::qmm8_enabled());
+    setting!(
+        "RUST_QMM_NA_MIN_BATCH",
+        crate::metal_backend::qmm_na_min_batch()
+    );
+    setting!(
+        "RUST_QMM_NA_DEQUANT_MAX_BYTES",
+        flags::qmm_na_dequant_max_bytes()
+    );
+    setting!(
+        "RUST_DENSE_BF16_QMV_ROWS",
+        flags::dense_bf16_qmv_rows_enabled()
+    );
+    setting!("RUST_PRIVATE_SCRATCH", metal::private_scratch_enabled());
+    setting!("RUST_QMVT_PREP_REPEAT", metal::qmvt_prep_repeat());
+    let (small, min, kernel) = crate::metal_backend::trace_skinny_settings();
+    setting!("RUST_QMVT_SMALL", small);
+    setting!("RUST_QMM_SKINNY_MIN_BATCH", min);
+    setting!("RUST_QMM_SKINNY_KERNEL", kernel);
+    #[cfg(feature = "devtools")]
+    setting!(
+        "RUST_DFLASH_SKINNY_BF16",
+        crate::metal_backend::dflash_skinny_bf16()
+    );
 
     let profile = crate::KernelProfile::for_legacy_executor();
     setting!(
@@ -332,7 +342,7 @@ fn settings(skinny: bool) -> Value {
             None => "off",
         }
     );
-    let exact = metal::parse_na_exact(flags::env_var("SARAGOSSA_RUST_NA_EXACT").as_deref());
+    let exact = metal::na_exact_override();
     setting!(
         "RUST_NA_EXACT",
         match exact {
@@ -415,8 +425,33 @@ mod tests {
         }
         let profile = flags::Resolved::resolve(Some("exact"), &[])?;
         assert!(profile.install());
-        let args = settings(true);
-        for key in flags::acceleration_keys() {
+        let args = settings(true, false);
+        let selectors = [
+            include_str!("../../runtime_flags/metal_flags.rs"),
+            include_str!("../../metal_backend/eligibility.rs"),
+        ];
+        let metal_keys = selectors
+            .iter()
+            .flat_map(|source| source.split('"'))
+            .filter(|key| {
+                key.starts_with("SARAGOSSA_RUST_")
+                    && key
+                        .bytes()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                    && !matches!(
+                        *key,
+                        "SARAGOSSA_RUST_FLINT_MOE_COOP"
+                            | "SARAGOSSA_RUST_FLINT_MOE_COOP_TILED"
+                            | "SARAGOSSA_RUST_LINEAR_CHUNKED"
+                    )
+                    && (cfg!(feature = "devtools") || *key != "SARAGOSSA_RUST_DFLASH_SKINNY_BF16")
+            });
+        for key in flags::acceleration_keys().chain(metal_keys).chain([
+            "SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS",
+            "SARAGOSSA_RUST_MOE_GATHER_SLOTS",
+            "SARAGOSSA_QWEN4_NGRAM_PREFETCH",
+            "SARAGOSSA_RUST_DENSE_BF16_QMV_ROWS",
+        ]) {
             assert!(
                 args[key].get("value").is_some() && args[key]["source"].is_string(),
                 "{key}"
@@ -434,9 +469,9 @@ mod tests {
         assert_eq!(args["SARAGOSSA_QWEN4_OPS_SCAN"]["value"], false);
         assert_eq!(args["SARAGOSSA_OPS_SCAN"]["value"], true);
         let moe = &args["SARAGOSSA_QWEN4_MOE_DECODE"];
-        assert_eq!(moe["source"], "declined build");
-        assert_eq!(moe["requested"], true);
-        assert_eq!(moe["value"], false);
+        assert_eq!(moe["source"], "env");
+        assert_eq!(moe["value"], true);
+        assert_eq!(args["SARAGOSSA_QWEN4_ENCODE_AHEAD"]["value"], false);
         Ok(())
     }
 }

@@ -155,6 +155,7 @@ impl MetalExecutor {
         encoder.set_bytes(5, 16, mnk.as_ptr().cast::<std::ffi::c_void>());
         encoder.set_buffer(6, Some(&sums), 0);
         encoder.set_buffer(7, Some(&rscale), 0);
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path("gemm_nax_qb_exact", batch, out_dim, in_dim);
         profile_dispatch();
         encoder.dispatch_thread_groups(

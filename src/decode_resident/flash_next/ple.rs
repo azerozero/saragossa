@@ -247,7 +247,7 @@ pub(crate) fn encode_ple_rows(
     let work = &scratch.work;
     let width = dims.width();
     let embedding = if let Some(lut) = &weights.lut {
-        crate::chrome_trace::paths::record(|p| p.ple = Some("gather"));
+        crate::chrome_trace::paths::Choice::Gather.record();
         encoder.set_compute_pipeline_state(&kernels.ple_gather);
         encoder.set_buffer(0, Some(bytes), 0);
         encoder.set_buffer(1, Some(lut), 0);
@@ -257,7 +257,7 @@ pub(crate) fn encode_ple_rows(
         post_dispatch_barrier(encoder);
         &*work.emb
     } else {
-        crate::chrome_trace::paths::record(|p| p.ple = Some("dequantized"));
+        crate::chrome_trace::paths::Choice::Dequantized.record();
         bytes
     };
     let projections = [
@@ -417,7 +417,7 @@ pub(crate) fn encode_ple_at(
 ) -> Result<()> {
     let width = dims.width();
     let embedding = if let Some(lut) = &weights.lut {
-        crate::chrome_trace::paths::record(|p| p.ple = Some("gather"));
+        crate::chrome_trace::paths::Choice::Gather.record();
         encoder.set_compute_pipeline_state(&kernels.ple_gather);
         encoder.set_buffer(0, Some(bytes), 0);
         encoder.set_buffer(1, Some(lut), 0);
@@ -428,7 +428,7 @@ pub(crate) fn encode_ple_at(
         &*scratch.emb
     } else {
         // The MLX affine rows are already dequantized in the shared buffer.
-        crate::chrome_trace::paths::record(|p| p.ple = Some("dequantized"));
+        crate::chrome_trace::paths::Choice::Dequantized.record();
         bytes
     };
 

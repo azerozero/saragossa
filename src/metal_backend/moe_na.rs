@@ -173,6 +173,7 @@ impl MetalExecutor {
         encoder.set_buffer(5, Some(tile_expert), 0);
         encoder.set_buffer(6, Some(perm), 0);
         encoder.set_bytes(7, 16, mnkt.as_ptr().cast::<c_void>());
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path("gemm_nax_coop_qb_grouped_gather", max_m, n, k);
         profile_dispatch();
         encoder.dispatch_thread_groups(
@@ -268,6 +269,7 @@ impl MetalExecutor {
         encoder.set_bytes(10, 16, mnkt.as_ptr().cast::<c_void>());
         #[cfg(all(test, feature = "devtools"))]
         row_trace::trace_swiglu(self, encoder, kernel_name, n)?;
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(kernel_name, max_m, n, k);
         profile_dispatch();
         encoder.dispatch_thread_groups(coop_grid(max_m, n, tiled), coop_threads(tiled));
@@ -337,6 +339,7 @@ impl MetalExecutor {
         encoder.set_buffer(5, Some(tile_expert), 0);
         encoder.set_buffer(6, Some(perm), 0);
         encoder.set_bytes(7, 16, mnk.as_ptr().cast::<c_void>());
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(kernel_name, max_m, n, k);
         profile_dispatch();
         encoder.dispatch_thread_groups(coop_grid(max_m, n, tiled), coop_threads(tiled));
@@ -869,6 +872,7 @@ impl MetalExecutor {
         let out_dim = shape.out_dim;
         let shared_inter = shape.shared_inter_dim;
         let hidden = in_dim;
+        crate::chrome_trace::paths::Choice::Coop.record();
         trace_dispatch_path("moe_shared_rows_coop", rows, out_dim, in_dim);
         let total = checked_len(rows, top_k, "moe coop total")?;
         let scratch = self.allocate_moe_shared_rows_scratch(rows, top_k, &shape, pool)?;

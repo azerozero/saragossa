@@ -332,6 +332,7 @@ impl MetalExecutor {
         profile_dispatch_shape(DispatchProfileShape::matmul(
             label, rows, weight.k, weight.n, weight.gs, 8,
         ));
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(label, rows, weight.n, weight.k);
         profile_dispatch();
         encoder.dispatch_thread_groups(

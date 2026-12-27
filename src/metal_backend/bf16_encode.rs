@@ -246,6 +246,7 @@ impl MetalExecutor {
         encoder.set_buffer(2, Some(out), 0);
         encoder.set_bytes(3, 16, mnk.as_ptr().cast::<c_void>());
         let width = pso.thread_execution_width().max(1);
+        crate::chrome_trace::paths::Choice::Nax.record();
         trace_dispatch_path(
             if tile_n == 128 {
                 "gemm_nax_bf16_bn128"

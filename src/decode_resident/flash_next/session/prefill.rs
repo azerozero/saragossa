@@ -1618,7 +1618,6 @@ impl FlashNextSession {
                     )?;
                 }
             }
-            encoders.finish_moe(rows > 1);
             let encoder = encoders.at(Brick::Moe)?;
             post_dispatch_barrier(encoder);
             // PLE transforms the residual before the next attention HC.

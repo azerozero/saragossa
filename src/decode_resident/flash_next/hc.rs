@@ -138,7 +138,7 @@ impl<'a> HcDecode<'a> {
             .zip(next_norm)
             .filter(|_| hc_combine_norm_supported(dims))
         {
-            crate::chrome_trace::paths::record(|p| p.hc = Some("combine/norm"));
+            crate::chrome_trace::paths::Choice::CombineNorm.record();
             encode_combine_norm(
                 &fusion.combine_norm,
                 encoder,
@@ -159,7 +159,7 @@ impl<'a> HcDecode<'a> {
                 counts.set((combine + 1, down));
             });
         } else {
-            crate::chrome_trace::paths::record(|p| p.hc = Some("combine"));
+            crate::chrome_trace::paths::Choice::Combine.record();
             encode_hc_combine(kernels, encoder, scratch, dims, h, f, out);
         }
     }
@@ -339,10 +339,8 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
                 let mut tiles = out_dim.div_ceil(8);
                 let fused = decode.fused.zip(inject).filter(|_| single);
                 if let Some((fusion, weight)) = fused {
-                    crate::chrome_trace::paths::record(|p| {
-                        p.hc = Some("down/inject");
-                        p.qmv();
-                    });
+                    crate::chrome_trace::paths::Choice::Inject.record();
+                    crate::chrome_trace::paths::Choice::Qmv.record();
                     encoder.set_compute_pipeline_state(&fusion.down_inject);
                     encoder.set_buffer(7, Some(weight), 0);
                     encoder.set_buffer(8, Some(&scratch.inject), 0);
@@ -350,10 +348,8 @@ pub(super) fn encode_hc_mix_rows<'encoder>(
                     tiles += dims.hc * (INJECT_CHUNKS / DOWN_CHUNKS);
                     separate_inject = None;
                 } else {
-                    crate::chrome_trace::paths::record(|p| {
-                        p.hc = Some("split-k");
-                        p.qmv();
-                    });
+                    crate::chrome_trace::paths::Choice::SplitK.record();
+                    crate::chrome_trace::paths::Choice::Qmv.record();
                     encoder.set_compute_pipeline_state(&kernels.qmv_u8_splitk);
                 }
                 encoder.set_buffer(0, Some(&scratch.normed), 0);

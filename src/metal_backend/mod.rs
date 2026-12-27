@@ -70,7 +70,7 @@ pub(crate) use encoder_stage::{at_encoder_stage, EncoderStageHook};
 pub(crate) use encoder_stage::{capture_dispatch_paths, time_encoder_stages};
 mod flags;
 mod kernel_timing;
-#[cfg(feature = "devtools")]
+#[cfg(any(feature = "devtools", test))]
 pub(crate) use kernel_timing::device_counter_sets;
 pub(crate) use kernel_timing::KernelTiming;
 mod lightbatch_duo;
@@ -199,7 +199,10 @@ pub(crate) use self::dimensions::{LinearAttentionStepSpec, LinearAttnResidentDim
 pub(crate) use self::eligibility::dflash_skinny_bf16;
 #[cfg(any(feature = "devtools", test))]
 pub(crate) use self::eligibility::install_qmm_skinny_bf16_scope;
-pub(crate) use self::eligibility::{row_exact_scope, with_fast_matmuls, with_row_exact_matmuls};
+pub(crate) use self::eligibility::{
+    qmm8_enabled, qmm_na_min_batch, qmv_rows_enabled, row_exact_scope, trace_skinny_settings,
+    with_fast_matmuls, with_row_exact_matmuls,
+};
 pub(crate) use self::flags::resident_concurrent_enabled;
 #[cfg(test)]
 pub(crate) use self::flags::with_na_exact_variant;

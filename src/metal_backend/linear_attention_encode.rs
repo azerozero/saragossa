@@ -482,7 +482,7 @@ impl MetalExecutor {
             checked_u32(spec.key_head_dim, "linear-attn seq key dim")?,
             checked_u32(repeat, "linear-attn seq repeat")?,
         ];
-        crate::chrome_trace::paths::record(|p| p.delta = Some("sequential capture"));
+        crate::chrome_trace::paths::Choice::Sequential.record();
         encoder.set_compute_pipeline_state(&self.linear_attn_gated_delta_seq_capture_dk128_tg4_f32);
         encoder.set_buffer(0, Some(conv_out_buffer), 0);
         encoder.set_buffer(1, Some(q_norm_buffer), 0);
@@ -1257,13 +1257,13 @@ impl MetalExecutor {
             ));
         }
         let pipeline = if ssm_bf16 {
-            crate::chrome_trace::paths::record(|p| p.delta = Some("dk128 bf16"));
+            crate::chrome_trace::paths::Choice::Dk128Bf16.record();
             &self.linear_attn_gated_delta_dk128_bf16_tg4_f32
         } else if use_dk128 {
-            crate::chrome_trace::paths::record(|p| p.delta = Some("dk128"));
+            crate::chrome_trace::paths::Choice::Dk128.record();
             &self.linear_attn_gated_delta_dk128_tg4_f32
         } else {
-            crate::chrome_trace::paths::record(|p| p.delta = Some("generic"));
+            crate::chrome_trace::paths::Choice::Generic.record();
             &self.linear_attn_gated_delta_f32
         };
         encoder.set_compute_pipeline_state(pipeline);
@@ -1336,7 +1336,7 @@ impl MetalExecutor {
             .kernel_profile
             .linear_delta_tg_rows(false)
             .min(value_head_dim);
-        crate::chrome_trace::paths::record(|p| p.delta = Some("inverse dk128"));
+        crate::chrome_trace::paths::Choice::Inverse.record();
         encoder.set_compute_pipeline_state(&self.linear_attn_gated_delta_inv_dk128_tg4_f32);
         encoder.set_buffer(0, Some(conv_out_buffer), 0);
         encoder.set_buffer(1, Some(q_inv_buffer), 0);

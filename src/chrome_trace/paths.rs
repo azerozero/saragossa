@@ -3,17 +3,29 @@
 
 use serde_json::{json, Value};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
-static SECTIONS: AtomicBool = AtomicBool::new(false);
+// One relaxed load at each selector. Never inspect TLS without a live
+// section sink or a pending first-use observation.
+static OBSERVATIONS: AtomicU8 = AtomicU8::new(0);
+const SECTIONS: u8 = 1;
+const WATCH_NAX: u8 = 2;
 
 pub(super) fn enable_sections() {
-    SECTIONS.store(true, Ordering::Relaxed);
+    OBSERVATIONS.fetch_or(SECTIONS, Ordering::Relaxed);
+}
+
+pub(super) fn watch_nax() {
+    OBSERVATIONS.fetch_or(WATCH_NAX, Ordering::Relaxed);
+}
+
+pub(super) fn nax_seen() {
+    OBSERVATIONS.fetch_and(!WATCH_NAX, Ordering::Relaxed);
 }
 
 #[inline]
 pub(crate) fn enabled() -> bool {
-    SECTIONS.load(Ordering::Relaxed)
+    OBSERVATIONS.load(Ordering::Relaxed) & SECTIONS != 0
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,125 +35,116 @@ pub(crate) enum Encoding {
     Ahead,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Paths {
-    matmul: u8,
-    pub(crate) ple: Option<&'static str>,
-    pub(crate) delta: Option<&'static str>,
-    pub(crate) topk: Option<&'static str>,
-    pub(crate) attention: Option<&'static str>,
-    pub(crate) moe: Option<&'static str>,
-    pub(crate) hc: Option<&'static str>,
-    pub(crate) encode: Encoding,
+// A selector records a typed choice at the successful branch. Labels are
+// formatted once, after completion. A section may visit several branches.
+macro_rules! choices {
+    ($($key:literal => { $($variant:ident: $text:literal),+ }),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Choice { $($($variant,)+)+ }
+
+        const LABELS: &[(&str, &[(Choice, &str)])] = &[
+            $(($key, &[$((Choice::$variant, $text)),+]),)+
+        ];
+    }
 }
 
-const QMV: u8 = 1;
-const SIMD: u8 = 2;
-const NAX: u8 = 4;
+choices! {
+    "matmul" => { Qmv: "qmv", Simd: "simd", Nax: "nax" },
+    "moe" => { Legacy: "legacy", Fused: "fused3", GenericRows: "generic rows",
+               TopkRowsOnly: "rows top-k only", VerifyRows: "rows", Coop: "coop" },
+    "topk" => { Single: "single", Parallel: "parallel", Grouped: "grouped", Rows: "rows",
+                FusedTopk: "fused" },
+    "ple" => { Gather: "gather", Dequantized: "dequantized" },
+    "attention" => { Dense: "dense", Indexed: "indexed", GatherAttention: "gather",
+                     Steel: "steel", DenseRows: "dense rows", IndexedRows: "indexed rows",
+                     OnePass: "one-pass NAX" },
+    "hc" => { CombineNorm: "combine/norm", Combine: "combine", Inject: "down/inject",
+              SplitK: "split-k", Boundary: "boundary" },
+    "delta" => { Sequential: "sequential capture", Dk128Bf16: "dk128 bf16", Dk128: "dk128",
+                 Generic: "generic", Inverse: "inverse dk128" },
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Paths {
+    bits: u64,
+    encode: Encoding,
+}
 
 thread_local! {
     static OPEN: Cell<Option<Paths>> = const { Cell::new(None) };
 }
 
-pub(crate) fn begin(encode: Encoding) {
-    OPEN.set(Some(Paths {
-        encode,
-        ..Paths::default()
-    }));
+pub(crate) fn begin(encode: Encoding, previous_moe: Option<Paths>) {
+    // Shared and routed phases belong to the same selected driver.
+    let bits = previous_moe.map_or(0, |p| p.bits & MOE_MASK);
+    OPEN.set(Some(Paths { bits, encode }));
 }
+
+const MOE_MASK: u64 = Choice::Legacy.bit()
+    | Choice::Fused.bit()
+    | Choice::GenericRows.bit()
+    | Choice::TopkRowsOnly.bit()
+    | Choice::VerifyRows.bit()
+    | Choice::Coop.bit();
 
 pub(crate) fn finish() -> Paths {
     OPEN.take().unwrap_or_default()
 }
 
-#[inline]
-pub(crate) fn record(edit: impl FnOnce(&mut Paths)) {
-    if !enabled() {
-        return;
+impl Choice {
+    const fn bit(self) -> u64 {
+        1 << (self as u8)
     }
-    if let Some(mut paths) = OPEN.get() {
-        edit(&mut paths);
-        OPEN.set(Some(paths));
-    }
-}
 
-// These labels come from trace_dispatch_path after the concrete pipeline
-// has been chosen, including alignment, batch and device fallbacks.
-#[inline]
-pub(crate) fn dispatch(kernel: &str) {
-    if super::metadata::observing() || OPEN.get().is_some() {
-        observe_dispatch(kernel);
+    #[inline]
+    pub(crate) fn record(self) {
+        let flags = OBSERVATIONS.load(Ordering::Relaxed);
+        if flags & WATCH_NAX != 0 && matches!(self, Self::Nax | Self::OnePass) {
+            super::metadata::selected_nax();
+        }
+        if flags & SECTIONS != 0 {
+            self.add();
+        }
     }
-}
 
-#[cold]
-fn observe_dispatch(kernel: &str) {
-    let nax = kernel.starts_with("gemm_nax")
-        || kernel.starts_with("qmm_na")
-        || kernel.starts_with("qmm_skinny_");
-    if nax {
-        super::metadata::selected_nax();
+    #[cold]
+    fn add(self) {
+        if let Some(mut paths) = OPEN.get() {
+            paths.bits |= self.bit();
+            OPEN.set(Some(paths));
+        }
     }
-    record(|path| {
-        if nax {
-            path.matmul |= NAX;
-        } else if kernel.contains("qmv")
-            || kernel.starts_with("affine_gate_up_")
-            || kernel.starts_with("affine_gather_gate_up_")
-            || kernel.starts_with("affine_gather_down_weighted_")
-            || kernel == "qwen4_dec_router_wide_f32"
-        {
-            path.matmul |= QMV;
-        } else if kernel.contains("matmul_rhs") || kernel.contains("qmm") {
-            path.matmul |= SIMD;
-        }
-        match kernel {
-            "qwen4_dec_topk8_par_f32" | "topk_softmax_wide_f32" => path.topk = Some("parallel"),
-            "topk8_softmax_256_f32" | "topk_softmax_f32" | "topk_softmax_serial_f32" => {
-                path.topk = Some("single")
-            }
-            "topk_softmax_rows_f32" | "topk8_softmax_256_rows_f32" => path.topk = Some("rows"),
-            _ => {}
-        }
-    });
 }
 
 impl Paths {
-    pub(crate) fn qmv(&mut self) {
-        self.matmul |= QMV;
-    }
-
     pub(super) fn args(self, layer: Option<usize>, launches: u64, mode: &str) -> Value {
+        let encode = match self.encode {
+            Encoding::Serial => "serial",
+            Encoding::Ahead => "ahead",
+        };
         let mut args = json!({"layer":layer, "launches":launches, "sampling_mode":mode,
-                              "encode":match self.encode { Encoding::Serial => "serial", Encoding::Ahead => "ahead" }});
-        for (key, value) in [
-            ("ple", self.ple),
-            ("delta", self.delta),
-            ("moe", self.moe),
-            ("topk", self.topk),
-            ("attention", self.attention),
-            ("hc", self.hc),
-        ] {
-            if let Some(value) = value {
-                args[key] = json!(value);
+                              "encode":encode});
+        for &(key, labels) in LABELS {
+            let values: Vec<_> = labels
+                .iter()
+                .filter_map(|(choice, label)| (self.bits & choice.bit() != 0).then_some(*label))
+                .collect();
+            if !values.is_empty() {
+                args[key] = json!(values.join("+"));
             }
-        }
-        if self.matmul != 0 {
-            args["matmul"] = json!(
-                [
-                    "",
-                    "qmv",
-                    "simd",
-                    "qmv+simd",
-                    "nax",
-                    "qmv+nax",
-                    "simd+nax",
-                    "qmv+simd+nax"
-                ][self.matmul as usize]
-            );
         }
         args
     }
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn observe_moe<T>(run: impl FnOnce() -> T, expected: &str) -> T {
+    enable_sections();
+    begin(Encoding::Serial, None);
+    let output = run();
+    // The test passes no launch count to the selector.
+    assert_eq!(finish().args(None, 0, "test")["moe"], expected);
+    output
 }
 
 #[cfg(test)]
@@ -149,28 +152,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn matmul_dispatch_sites_record_typed_families() {
+        // Check the pipeline dispatch sites, including dynamically selected
+        // pipeline names. Helpers that only prepare inputs are outside this set.
+        for source in [
+            include_str!("../metal_backend/matmul.rs"),
+            include_str!("../metal_backend/matmul_resident.rs"),
+            include_str!("../metal_backend/matmul_weight.rs"),
+            include_str!("../metal_backend/matmul_align64.rs"),
+            include_str!("../metal_backend/matmul_linear.rs"),
+            include_str!("../metal_backend/matmul_u8.rs"),
+            include_str!("../metal_backend/matmul_encode.rs")
+                .split("fn encode_dequant_qweight_to_bf16_t")
+                .next()
+                .unwrap(),
+        ] {
+            let mut observed = false;
+            for (index, line) in source.lines().enumerate() {
+                if line.contains("fn ") {
+                    observed = false;
+                }
+                if ["Choice::Qmv", "Choice::Simd", "Choice::Nax"]
+                    .iter()
+                    .any(|v| line.contains(v))
+                {
+                    observed = true;
+                }
+                if line.contains("trace_dispatch_path(") {
+                    assert!(
+                        observed,
+                        "unclassified matmul dispatch at {}: {line}",
+                        index + 1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_observed_paths_belong_to_the_current_section() {
-        record(|p| p.moe = Some("legacy7"));
         enable_sections();
-        begin(Encoding::Serial);
-        dispatch("affine_qmv_fast_aligned_u6_gs64_f32");
-        dispatch("qmm_na_fused_tiled_u8_gs64");
-        dispatch("topk8_softmax_256_f32");
-        record(|p| p.qmv());
+        Choice::Legacy.record();
+        begin(Encoding::Ahead, None);
+        for choice in [
+            Choice::Qmv,
+            Choice::Nax,
+            Choice::Qmv,
+            Choice::Single,
+            Choice::Parallel,
+        ] {
+            choice.record();
+        }
         let args = finish().args(Some(1), 4, "dispatch_boundary");
         assert_eq!(args["matmul"], "qmv+nax");
-        assert_eq!(args["topk"], "single");
-        assert_eq!(args["encode"], "serial");
+        assert_eq!(args["topk"], "single+parallel");
+        assert_eq!(args["encode"], "ahead");
         assert!(args.get("moe").is_none());
-        enable_sections();
-        begin(Encoding::Serial);
-        dispatch("dense_matmul_rhs_t_f32");
-        assert_eq!(finish().args(None, 1, "stage_boundary")["matmul"], "simd");
-        enable_sections();
-        begin(Encoding::Serial);
-        assert!(finish()
-            .args(None, 1, "stage_boundary")
-            .get("matmul")
-            .is_none());
+        begin(Encoding::Serial, None);
+        Choice::VerifyRows.record();
+        Choice::Simd.record();
+        let routed = finish();
+        begin(Encoding::Serial, Some(routed));
+        let shared = finish().args(None, 7, "stage_boundary");
+        assert_eq!(shared["moe"], "rows");
+        assert!(shared.get("matmul").is_none());
+        begin(Encoding::Serial, None);
+        Choice::Fused.record();
+        assert_eq!(finish().args(None, 7, "stage_boundary")["moe"], "fused3");
     }
 }
