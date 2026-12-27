@@ -152,9 +152,11 @@ their historical sample counts. Use xtask for randomized, admitted blocks.
 First run the synthetic AR, verification, guard and projection tests and
 `decode_resident::flash_next::tests::moe_decode::moe_decode_trunk_and_rollback_bitwise`.
 Run real identity at both prompt lengths with Metal fast math on and off.
-Start with the decode switch absent. The cold control opens a separate
-executor, compares prefill, replay, state and continuation, and checks for
-zero folded launches. Stop on any changed word, missing launch or skip.
+Pass `--env SARAGOSSA_QWEN4_MOE_DECODE=0` to the oracle. The tests explicitly
+select A (`0`) and B (`1`) for both construction and dispatch. The cold
+control opens a separate executor and checks for zero folded launches.
+Compare prefill, replay, state and continuation. Stop on any changed word,
+missing launch or skip.
 
 For timing, both arms share a warm executor with the library loaded. Use
 identical prompt IDs, FAST prefill and 2048 rows in both arms. Vary only the
