@@ -157,8 +157,10 @@ changes. A section can report several choices joined by `+`. Repeat
 workload metadata and ordered decode stages must agree. Each measured buffer,
 including warm-up, must have one complete summary matching its slices and
 launch counts. Missing, invalid, clipped or truncated measurements fail
-comparison. Kernel deltas require full matched coverage of the retained
-launches on both sides. A partial export still permits a section comparison.
+comparison. Stage intervals can overlap, so the sum of section durations
+counts concurrent work in each pass. Kernel deltas require full matched
+coverage of the retained launches on both sides. A kernel that intersects
+multiple passes or a partial export still permits a section comparison.
 
 Positive A−B is time saved per step. Shares use the sum of section savings.
 The comparator includes the shared expert on both sides when one driver

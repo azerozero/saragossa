@@ -5,6 +5,7 @@ import argparse
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import accumulate
 import json
 import math
 from pathlib import Path
@@ -44,6 +45,7 @@ class Step:
     host: list = field(default_factory=list)
     gpu: list = field(default_factory=list)
     times: dict = field(default_factory=lambda: defaultdict(float))
+    overlap: bool = False
 
     def width(self):
         # The host and GPU clocks have unrelated epochs.
@@ -69,9 +71,15 @@ def check_step(step, path):
     totals = defaultdict(lambda: [0., 0])
     previous = step.parent["ts"]
     for e in step.sections:
-        if e["ph"] != "X" or e["ts"] + 1e-6 < previous:
+        if e["ph"] != "X":
             raise error
-        previous = end(e)
+        if e["ts"] + 1e-6 < previous:
+            # Separate compute passes can overlap, including routed and shared
+            # experts. Dispatch samples use barriers inside a single encoder.
+            if info["sampling_mode"] != "stage_boundary":
+                raise error
+            step.overlap = True
+        previous = max(previous, end(e))
         row = totals[e["name"]]
         row[0] += e["dur"] / 1000
         row[1] += e["args"]["launches"]
@@ -204,6 +212,9 @@ class Trace:
         # establish complete coverage, even if its start matches a section.
         times = [s.parent["ts"] for s in self.steps]
         section_starts = [[e["ts"] for e in s.sections] for s in self.steps]
+        # A kernel must be exclusive to one section for its whole duration.
+        # A nested pass may finish earlier than a pass that started before it.
+        latest_ends = [list(accumulate(map(end, s.sections), max)) for s in self.steps]
         counts = [[0] * len(step.sections) for step in self.steps]
         valid = True
         for e in kernels:
@@ -214,6 +225,8 @@ class Trace:
             step.gpu.append(e)
             j = bisect_right(section_starts[i], e["ts"]) - 1
             if (j < 0 or end(e) > end(step.sections[j]) + 1e-6
+                    or (j > 0 and latest_ends[i][j - 1] > e["ts"] + 1e-6)
+                    or (j + 1 < len(step.sections) and end(e) > section_starts[i][j + 1] + 1e-6)
                     or "Compute Command" in e["name"]):
                 valid = False
                 continue
@@ -290,6 +303,8 @@ def verify(a, b, allowed, allow_extra):
             print(f"  path {section} {key}: {left} -> {right}")
     if a.mode != b.mode:
         raise ValueError("sampling mode differs")
+    if any(step.overlap for t in (a, b) for step in t.steps):
+        print("Stage intervals overlap. Section sums count concurrent time in each pass.")
     if len(a.steps) != len(b.steps):
         raise ValueError("step count after skip differs")
     if a.meta != b.meta:

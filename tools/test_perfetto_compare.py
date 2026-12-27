@@ -167,6 +167,26 @@ class CompareTests(unittest.TestCase):
             self.assertIn("Metal deltas unavailable", report)
             self.assertNotIn("gemv 0.100000 0.000000", " ".join(report.split()))
 
+    def test_stage_overlap_preserves_complete_totals_and_checks_kernel_ambiguity(self):
+        # The second HC starts slightly before the first ends. The same
+        # overlap would be invalid between barriered dispatch samples.
+        for mode in ("stage_boundary", "dispatch_boundary"):
+            b = trace(False, mode=mode)
+            events = b["traceEvents"]
+            hc = [e for e in events if e["name"] == "HC"][-2]
+            hc["ts"] -= 50.333
+            if mode == "dispatch_boundary":
+                self.compare(b, a=trace(False, mode=mode), error="incomplete")
+                continue
+            report = self.compare(b)
+            self.assertIn("Stage intervals overlap", report)
+            self.assertNotIn("Metal deltas unavailable", report)
+            kernel = next(e for e in events if e.get("cat") == "Metal" and e["ts"] > hc["ts"])
+            kernel["ts"] = hc["ts"]
+            self.assertIn("Metal deltas unavailable", self.compare(b))
+            events[-1]["args"]["invalid"] = 1
+            self.compare(b, error="incomplete")
+
     def test_metadata_conflicts_and_observed_paths(self):
         b = trace(True)
         self.assertIn("path MoE [L0] moe", self.compare(b, "--lever", LEVER))
