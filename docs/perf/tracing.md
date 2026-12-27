@@ -25,7 +25,8 @@ outside the checkout.
 - With FAST off and no suffix, legacy MTP replays every prompt token.
   Prefill covers the head replay and the trunk verification and acceptance
   before the last prompt token. Its final trunk step belongs to decode.
-- Export adds no GPU synchronization, command buffers or encoder boundaries.
+- Ordinary Chrome export adds no GPU synchronization, command buffers or
+  encoder boundaries. GPU section sampling below adds counter work.
   While tracing, the writer serializes allocation, JSON encoding, seeking
   and appending under a mutex. This can perturb host timings. Use separate
   runs for throughput. Each process truncates the file once and keeps it
@@ -42,6 +43,81 @@ outside the checkout.
   Compare gaps within one clock and thread only. Matching horizontal positions
   across clock domains do **not** establish concurrency or queue latency.
 
+## Attribute a Flash-Next decode step to sections and kernels
+
+Set `BIN` to the absolute path of a `saragossa` binary built from this checkout.
+Set `MODEL` to the checkpoint directory and `IDS4096` to the path of a file
+containing exactly 4096 comma-separated token IDs.
+Start with 8–16 generated tokens. For sections alone, run the target under
+the GPU lock with both trace variables set.
+
+```sh
+out=$(mktemp -d)
+python3 -I -B tools/gpulock.py run --owner qwen-trace --prio 25 -- \
+  env SARAGOSSA_TRACE_CHROME="$out/sections.json" SARAGOSSA_TRACE_GPU_SECTIONS=1 \
+  "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
+    --input-ids "@$IDS4096" --max-tokens 16 --mtp-depth 0
+```
+
+For kernel intervals, capture the **same run** as its Chrome trace. The
+[recording wrapper](metal-trace.md) takes its own lock, forwards the trace
+variables and runs `xcrun xctrace record --template 'Metal System Trace' --time-limit 30s`
+with a launch window. The limit includes loading and prefill. Check that the
+target finished, and adjust it if necessary.
+
+```sh
+SARAGOSSA_TRACE_CHROME="$out/run.json" SARAGOSSA_TRACE_GPU_SECTIONS=1 \
+  tools/metal_trace.sh record --output "$out" --time-limit 30s -- \
+  "$BIN" qwen4-greedy "$MODEL" --backend metal --timings \
+    --input-ids "@$IDS4096" --max-tokens 16 --mtp-depth 0
+python3 -I -B tools/xctrace_to_perfetto.py "$out"/*.trace --process saragossa \
+  --merge "$out/run.json" --top 20 -o "$out/merged.json"
+open https://ui.perfetto.dev
+```
+
+Choose **Open trace file** and load `merged.json` or `sections.json`.
+
+- **Host** spans show staging, encoding and blocking waits. **GPU command
+  buffers** show elapsed device time. Each submitting thread has its own
+  GPU origin. Keep comparisons within a clock domain.
+- **GPU sections** appear inside AR buffers, MTP draft and target verification.
+  Inspect `layer` (zero-based, null outside layers), `launches` and
+  `sampling_mode`. QSA includes index selection and top-k. Other slices cover
+  DeltaNet, HC, routed MoE including the router and combine, the shared expert,
+  PLE, final norm/mixer and lm_head/argmax. Fused work stays with its dispatch,
+  so the last HC combine can include the final norm. Shared and routed work
+  can alternate. Batched verification reports one merged MoE on the generic
+  path or in builds without `devtools`.
+  The **GPU section totals** instant sums milliseconds and launches by kind.
+  The first valid sample is anchored to the buffer start. Gaps are preserved.
+  Invalid pairs and intervals outside the buffer are omitted. Each buffer
+  holds at most 4096 samples (2048 pairs). A truncated step runs its remaining
+  work unsampled.
+- **Metal kernels (xctrace)** shows recorded compute intervals. The converter
+  queries `xctrace export --toc` then selects only the GPU intervals table
+  with `--xpath`. Missing tables produce a list of schemas. Use the process
+  name shown by Instruments, or omit `--process` to include all processes.
+  Some recordings expose only command labels. Those rows can span multiple
+  kernels. The printed ranking sums interval time and counts over the whole
+  capture, including prefill. Overlapping intervals can exceed wall time.
+  Without `--merge` the earliest compute interval starts at zero. A merge
+  aligns the first GPU buffer starts, approximating the Instruments start
+  with the first selected compute interval if needed. This single offset
+  cannot correct drift, missing lead-in work or unrelated GPU activity.
+
+The switch requires a nonempty `SARAGOSSA_TRACE_CHROME` and enables decode
+profiling itself. Leave `SARAGOSSA_FLASH_NEXT_PROFILE` unset because that
+profiler takes precedence for encoder boundaries. With no timestamp counter,
+the ordinary trace remains available. Dispatch sampling keeps the single
+compute encoder and inserts sampling barriers. Stage sampling opens one
+compute encoder per contiguous section. For example, three HC sections,
+one attention section and three to five alternating MoE sections per layer
+give roughly **7–9 encoders per layer** plus PLE, the mixer and the head,
+versus one compute encoder per token. Both modes add one resolve blit in
+the same command buffer. Extra boundaries can serialize work and change
+timings. Use these runs for attribution and measure throughput separately
+with profiling off.
+
 ## Disabled path and measurement
 
 The first Flash-Next checkpoint load resolves the exact environment name
@@ -54,7 +130,7 @@ reads, writes and diagnostics. Ordinary AR timers and any independently
 selected profilers still run. There is one inference path in the binary.
 
 The CPU test `disabled_trace_has_no_clock_or_output` opens a synthetic
-checkpoint with the path removed and both profilers requested. It exercises
+checkpoint with the path removed and all three switches requested. It exercises
 the session's actual sink selection with counters off and on, checks that
 no stage starts a timer and captures stderr. This checks the disabled
 contract up to the Metal boundary. It does not measure throughput.
