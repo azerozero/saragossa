@@ -273,29 +273,51 @@ switch alone has no effect. The other opt-ins are the devtools brick
 profiler, `SARAGOSSA_QWEN4_DECODE_TRACE`, `SARAGOSSA_RUST_TRACE_COMPONENTS`,
 `SARAGOSSA_RUST_DECODE_PROFILE`, `SARAGOSSA_RUST_DECODE_PROFILE_SITES` and
 `SARAGOSSA_RUST_TRACE_DISPATCH_PATH`. Site and shape counts still require
-both the decode profile and the sites switch.
+both the decode profile and the sites switch. The observer choice and the
+decode-profile guard for encode-ahead are latched at session open. Changing
+flags or entering a devtools pairwise guard later does not reselect either
+one. Set them before opening the session. For process-wide cached flags,
+start a fresh process.
 
 At each step boundary the cached decision selects one of two compiled
 implementations. This includes serial AR, ahead recording, MTP draft,
-verification and rollback. In the disabled implementation the encoder
+verification, rollback and the MTP history rebuild for accepted pairs or
+a hybrid anchor. In the disabled implementation the encoder
 carries the `()` observer. Its dispatch and selector hooks are inline no-ops.
 They read no trace or profile atomics, `OnceLock`s, thread-local state or
 optional sinks. They do not build profile shapes or look up dispatch sites.
 The active implementation keeps the existing counters, path selection
-records and trace sinks.
+records and trace sinks. The rebuild uses the same observer for residual
+and embedding uploads, dispatches and submission. It still submits one
+buffer for a nonempty batch and waits for completion.
 
-This contract covers observation work in Flash-Next decode. Kernel policy,
-Metal barriers, thermal admission, completion checks and durations returned
-in step outputs still apply. Bulk prefill, the separate DFlash drafter and
-other models retain their existing instrumentation entry points.
+The separate DFlash drafter retains its own instrumentation. Its Flash-Next
+target follows the session observer. Bulk prefill (including MTP seeding)
+and other models also keep their existing instrumentation.
+
+With observation off, the following work remains in Flash-Next decode.
+
+- Each step entry checks the cached decision. Host staging and encoding
+  still read the clock for `StepOutput.host` and `StepOutput.encode`.
+- Each `Encoders::at` checks for a live encoder at a brick boundary.
+  The MoE stage hook is a constant `None` and the stage helper immediately
+  returns the same encoder.
+- Kernel selectors such as HC and QSA still consult cached or thread-local
+  policy. Each `post_dispatch_barrier*` call reads the thread-local Metal
+  barrier scope.
+- Unobserved submission keeps thermal admission, draining on unwind, duty
+  pacing and the completion status check.
 
 The CPU test `disabled_dispatch_helpers_never_read_observation_statics`
 replaces the final Metal launch with a counter. It runs the dispatch and
 selector helpers with both observers, requires zero accessor reads with
 `()` and checks that the active control detects reads. The ignored Metal
-test below compares token IDs and every logit and hidden-state bit on
-synthetic weights. Run it in a clean shell with the trace and profile
-switches unset.
+test below checks the read counter with both observers on synthetic
+weights. It compares token IDs, logits and hidden-state bits for serial
+and ahead AR. It then forces a depth-one MTP draft to match AR, checks
+that the verified pair was appended and compares residual and MTP history
+bits. The MTP read count starts at the first pending token, after prompt
+processing. Run it in a clean shell with the trace and profile switches unset.
 
 ```sh
 export CARGO_TARGET_DIR="$HOME/workspace/cargo-target.noindex/vis" CARGO_BUILD_JOBS=4

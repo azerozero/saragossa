@@ -84,17 +84,17 @@ fn copy_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[
 }
 
 fn write_pod_buffer<T: SharedElement>(buffer: &BufferRef, offset: usize, data: &[T]) -> Result<()> {
-    write_buffer::<observer::Active, T>(buffer, offset, data)
+    write_step_buffer_at::<observer::Active, T>(buffer, offset, data)
 }
 
 pub(crate) fn write_step_buffer<O: observer::Observer, T: SharedElement>(
     buffer: &BufferRef,
     data: &[T],
 ) -> Result<()> {
-    write_buffer::<O, T>(buffer, 0, data)
+    write_step_buffer_at::<O, T>(buffer, 0, data)
 }
 
-fn write_buffer<O: observer::Observer, T: SharedElement>(
+pub(crate) fn write_step_buffer_at<O: observer::Observer, T: SharedElement>(
     buffer: &BufferRef,
     offset: usize,
     data: &[T],

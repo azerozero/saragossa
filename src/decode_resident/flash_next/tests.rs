@@ -7228,16 +7228,24 @@ fn disabled_dispatch_helpers_never_read_observation_statics() {
 #[test]
 #[ignore = "Metal observer parity on synthetic Flash-Next weights"]
 fn qwen4_observer_identity_synthetic() -> DiagResult {
+    use super::speculative::{generate_ar, generate_speculative_streaming, SpecOptions};
     use crate::metal_backend::observer::take_reads;
-    use crate::qwen_loader::qwen4_exp::{fixture::resident_fixture, Qwen4ExpCheckpoint};
+    use crate::qwen_loader::qwen4_exp::{fixture::resident_fixture_with_head, Qwen4ExpCheckpoint};
 
     let dir = tempfile::tempdir()?;
-    resident_fixture(dir.path(), false, 3)?;
-    let run = |observe| -> Result<_> {
-        let mut session =
-            FlashNextSession::open(Qwen4ExpCheckpoint::open_full(dir.path())?, 32, None)?;
+    resident_fixture_with_head(dir.path(), false, 3, true)?;
+    let open = |observe, mtp: bool| -> Result<_> {
+        let mut ckpt = Qwen4ExpCheckpoint::open_full(dir.path())?;
+        if !mtp {
+            ckpt.config.mtp_layers = 0;
+        }
+        let mut session = FlashNextSession::open(ckpt, 32, None)?;
         assert!(!session.observe, "run without profiling or trace flags");
         session.observe = observe;
+        Ok(session)
+    };
+    let run = |observe| -> Result<_> {
+        let mut session = open(observe, false)?;
         session.prefill_with_rows(&(1..=20).collect::<Vec<_>>(), 4)?;
         take_reads();
         let mut output = Vec::new();
@@ -7261,6 +7269,44 @@ fn qwen4_observer_identity_synthetic() -> DiagResult {
         Ok(output)
     };
     assert_eq!(run(false)?, run(true)?);
+
+    // Force the AR continuation so the only D1 cycle accepts its draft
+    // and appends the verified pair even when the natural draft misses.
+    let prompt = [1, 2, 3, 4, 5];
+    let reference = generate_ar(&mut open(false, false)?, &prompt, 3, &[])?;
+    let force = |_, _, _, _| reference.tokens[1];
+    let options = SpecOptions {
+        overrides: Some(&force),
+        ..SpecOptions::default()
+    };
+    let run_mtp = |observe| -> Result<_> {
+        let mut session = open(observe, true)?;
+        let mut first = true;
+        let output =
+            generate_speculative_streaming(&mut session, &prompt, 3, 1, &[], &options, |_, _| {
+                // The first pending token separates prompt work from decode.
+                if std::mem::take(&mut first) {
+                    take_reads();
+                }
+                true
+            })?;
+        let reads = take_reads();
+        assert_eq!(output.accepted, [1]);
+        assert_eq!(session.mtp_rows(), Some(prompt.len() + 1));
+        assert_eq!(reads > 0, observe, "D1 observation reads: {reads}");
+        assert_eq!(output.tokens, reference.tokens);
+        let bits: Vec<_> = output
+            .residuals
+            .into_iter()
+            .flatten()
+            .map(f32::to_bits)
+            .collect();
+        Ok((bits, session.mtp_state_digest()?))
+    };
+    crate::runtime_flags::with_qwen4_prefill_fast(false, || -> Result<()> {
+        assert_eq!(run_mtp(false)?, run_mtp(true)?);
+        Ok(())
+    })?;
     Ok(())
 }
 

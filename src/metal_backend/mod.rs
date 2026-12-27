@@ -195,8 +195,8 @@ pub(crate) use self::byte_helpers::{
     read_f32_buffer, read_f32_buffer_at, read_step_buffer, read_u32_buffer,
 };
 pub(crate) use self::byte_helpers::{
-    write_f32_buffer, write_f32_buffer_at, write_f32_rows, write_step_buffer, write_u16_buffer_at,
-    write_u32_buffer,
+    write_f32_buffer, write_f32_buffer_at, write_f32_rows, write_step_buffer, write_step_buffer_at,
+    write_u16_buffer_at, write_u32_buffer,
 };
 use self::core::*;
 pub(crate) use self::dimensions::{LinearAttentionStepSpec, LinearAttnResidentDims};
