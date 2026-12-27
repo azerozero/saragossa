@@ -307,7 +307,9 @@ pub(crate) fn generate_speculative_streaming(
             out.prefill = prefill_started.elapsed();
             started = std::time::Instant::now();
         }
-        let row = if mtp {
+        let row = if j + 1 < prompt.len() {
+            session.verify_replay(token)?
+        } else if mtp {
             session.verify(&[token])?
         } else {
             session.verify_readback(&[token], false)?

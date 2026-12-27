@@ -172,6 +172,7 @@ fn hc_fast_down_up_and_inject_match_exact_synthetic() -> Result<()> {
                             &h,
                             &x,
                             fast,
+                            None,
                             #[cfg(feature = "devtools")]
                             None,
                         )

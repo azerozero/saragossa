@@ -3367,7 +3367,7 @@ fn mtp_gpu_block_d2_and_capacity_fallback_without_mutation() -> Result<()> {
         .resident
         .as_ref()
         .expect("invariant: resident setup succeeded");
-    let kernels = crate::metal_backend::mtp_control::MtpD1Kernels::new(arena.state.device())?;
+    let kernels = crate::metal_backend::ops::mtp::MtpD1Kernels::new(arena.state.device())?;
     let position = cache.position;
     let lengths: Vec<_> = cache
         .layers

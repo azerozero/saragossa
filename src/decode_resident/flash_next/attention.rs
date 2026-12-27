@@ -23,6 +23,7 @@ use super::index_topk::{encode_topk, DecodeTopk, TopkScratch};
 use super::kernels::FlashNextKernels;
 use super::set_value;
 use crate::decode_resident::{DecodeResidentState, FullAttentionMetalState};
+use crate::metal_backend::ops::linear::ProjectionRows;
 use crate::metal_backend::{post_dispatch_barrier, MetalExecutor, MetalLinearWeightBuffers};
 use crate::{InferError, Result};
 
@@ -220,11 +221,21 @@ pub(crate) fn encode_qsa(
         [&scratch.q_gate, &scratch.k_raw, &scratch.v],
         qk,
         false,
+        None,
     )?;
     encode_qsa_core(
         arena, kernels, executor, encoder, kv, weights, scratch, dims, sparse, position,
     )?;
-    encode_qsa_output(executor, encoder, weights, dims, &scratch.gated, 1, out)
+    encode_qsa_output(
+        executor,
+        encoder,
+        weights,
+        dims,
+        &scratch.gated,
+        1,
+        out,
+        None,
+    )
 }
 
 /// Append the history of one independent MTP seed row. Both writes use
@@ -299,6 +310,7 @@ pub(crate) fn encode_qsa_projections(
     [q_gate, k, v]: [&BufferRef; 3],
     qk: Option<(&MetalLinearWeightBuffers, &BufferRef)>,
     share_bf16_input: bool,
+    projection: Option<ProjectionRows>,
 ) -> Result<()> {
     let projections = [
         (&weights.q_proj, q_gate),
@@ -307,7 +319,11 @@ pub(crate) fn encode_qsa_projections(
     ]
     .into_iter()
     .chain(qk);
-    if share_bf16_input {
+    if let Some(plan) = projection {
+        plan.encode_group(executor, encoder, x, dims.hidden, projections)?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::visit_rows("qsa_group", rows);
+    } else if share_bf16_input {
         executor.encode_shared_input_projections(encoder, x, rows, dims.hidden, projections)?;
     } else {
         for (weight, target) in projections {
@@ -442,6 +458,10 @@ fn encode_qsa_kv(
 
 /// `o_proj` over `rows` gated rows `[rows, heads·head_dim]` → `out
 /// [rows, hidden]`. Ends with a barrier.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit row buffers and projection policy"
+)]
 pub(crate) fn encode_qsa_output(
     executor: &MetalExecutor,
     encoder: &ComputeCommandEncoderRef,
@@ -450,16 +470,31 @@ pub(crate) fn encode_qsa_output(
     gated: &BufferRef,
     rows: usize,
     out: &BufferRef,
+    projection: Option<ProjectionRows>,
 ) -> Result<()> {
-    executor.encode_matmul_weight_buffers(
-        encoder,
-        gated,
-        rows,
-        dims.q_dim(),
-        &weights.o_proj,
-        out,
-        true,
-    )?;
+    if let Some(plan) = projection {
+        plan.encode_resident(
+            executor,
+            encoder,
+            gated,
+            &weights.o_proj,
+            out,
+            dims.q_dim(),
+            true,
+        )?;
+        #[cfg(test)]
+        crate::metal_backend::ops::shadow::visit_rows("qsa_output", rows);
+    } else {
+        executor.encode_matmul_weight_buffers(
+            encoder,
+            gated,
+            rows,
+            dims.q_dim(),
+            &weights.o_proj,
+            out,
+            true,
+        )?;
+    }
     post_dispatch_barrier(encoder);
     Ok(())
 }

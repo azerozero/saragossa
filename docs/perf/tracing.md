@@ -1,0 +1,99 @@
+# Trace Flash-Next in Perfetto
+
+Set `MODEL` to a local Flash-Next checkpoint and `IDS` to a prompt ID file.
+Use one fresh, writable JSON path per process. For AR use depth 0. For MTP
+use a checkpoint with the draft head and repeat with depth 1.
+
+```sh
+out=$(mktemp -d)
+python3 -I -B tools/gpulock.py run --owner qwen-trace --prio 25 -- \
+  env SARAGOSSA_QWEN4_PREFILL_PROFILE=1 SARAGOSSA_RUST_DECODE_PROFILE=1 \
+      SARAGOSSA_TRACE_CHROME="$out/trace.json" \
+  saragossa qwen4-greedy "$MODEL" --backend metal --timings \
+    --input-ids "@$IDS" --max-tokens 32 --mtp-depth 0
+open https://ui.perfetto.dev
+```
+
+Choose **Open trace file** and select `$out/trace.json`, or drop the file on
+the timeline. The trace contains stage names and timings. Keep trace files
+outside the checkout.
+
+- The path alone enables no profiler. The prefill flag covers prefill,
+  including replay and MTP seeds. The decode flag covers prefill and decode.
+  With `devtools`, `SARAGOSSA_FLASH_NEXT_PROFILE=1` or `2` also enables both.
+  That profiler still uses its own encoder counters for its existing report.
+- With FAST off and no suffix, legacy MTP replays every prompt token.
+  Prefill covers the head replay and the trunk verification and acceptance
+  before the last prompt token. Its final trunk step belongs to decode.
+- Export adds no GPU synchronization, command buffers or encoder boundaries.
+  While tracing, the writer serializes allocation, JSON encoding, seeking
+  and appending under a mutex. This can perturb host timings. Use separate
+  runs for throughput. Each process truncates the file once and keeps it
+  readable after completed appends. The file grows without a size cap.
+  Thread-local tracks and GPU origins expire when the submitting thread exits.
+  A write error or poisoned writer warns once and disables further tracing.
+  A failed inference step can return before its open spans are emitted.
+- Chrome complete events use microseconds. Host tracks share a monotonic
+  `Instant` origin. The wait covers the blocking call, excluding overlapped
+  staging and duty pacing. The accept scope includes any rollback. A full
+  acceptance can complete entirely on the host. GPU tracks use completed
+  command buffers' `GPUStartTime` and `GPUEndTime`, relative to the first
+  valid buffer on each submitting thread. Invalid GPU pairs are skipped.
+  Compare gaps within one clock and thread only. Matching horizontal positions
+  across clock domains do **not** establish concurrency or queue latency.
+
+## Disabled path and measurement
+
+The first Flash-Next checkpoint load resolves the exact environment name
+once per process. An absent or empty path gives each session two empty
+optional sinks. There is one branch on an `Option` per trace stage check
+(staging, encoding, submission or acceptance). A timed scope also tests
+its optional start at completion. With no sink these checks skip all trace
+clocks, failure flags, thread-local state, locking, allocations, GPU timestamp
+reads, writes and diagnostics. Ordinary AR timers and any independently
+selected profilers still run. There is one inference path in the binary.
+
+The CPU test `disabled_trace_has_no_clock_or_output` opens a synthetic
+checkpoint with the path removed and both profilers requested. It exercises
+the session's actual sink selection with counters off and on, checks that
+no stage starts a timer and captures stderr. This checks the disabled
+contract up to the Metal boundary. It does not measure throughput.
+
+GPU overhead is **unmeasured**. To measure it, build the parent of the
+tracing series (A) and the candidate (B) in release mode with matching
+features. Unset the trace variable in both. Under the same GPU lock,
+warm both binaries, then repeat A–B–B–A blocks with identical model, prompt
+IDs, token budget, flags and power and thermal limits. Run AR and MTP separately.
+Compare generated token bytes and diagnostic fields (excluding elapsed
+values and build IDs) before comparing throughput. Record revisions, hardware,
+block count, paired B/A throughput and its confidence interval with the run.
+Do not infer a zero-cost result from the source or CPU test.
+
+## Convert an older log
+
+```sh
+python3 -I -B tools/trace_to_perfetto.py run/*/serve.log -o "$out/old.json"
+open https://ui.perfetto.dev
+```
+
+Each input gets its own process. `qwen4_prefill_profile` millisecond totals,
+`FR_LOAD` and `FR_RESULT` host nanoseconds, GPU counts ending in `_gpu_ns`
+and valid GPU span/union summaries have no start time. Each field uses its
+own **duration only** track, concatenated in log order, with
+`args.synthetic=true`. These totals may overlap. Never add them to recover
+elapsed time. The converter discards tokens, hashes and unrelated log text.
+
+For measured intervals, use `FR_INTERVAL {"stage":"verify","clock":"GPU counter ns","begin_ns":1000,"end_ns":2400}`
+or `FR_INTERVALS {"stage":"draft","intervals":[[1000,1300],[1200,1600]]}`.
+The converter also accepts `record.intervals`, `start_ns` in place of
+`begin_ns`, and `interval stage=verify clock=host start_ns=100 end_ns=300`.
+It rebases each file and clock independently and separates crossing slices.
+
+A pair must use one complete endpoint family. GPU-prefixed pairs use
+`Metal GPUStartTime`. Unlabelled pairs inherit the enclosing clock, including
+`record.clock`. Conflicting or partial pairs are skipped. The converter reads
+up to 64 MiB total and 100,000 spans. Interval labels are limited to 1,024
+characters. It streams duration events to a temporary file and sorts
+measured intervals one input at a time. Output must be distinct
+from all input files, including hard links. Exceeding a limit leaves any
+previous output intact.

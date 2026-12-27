@@ -4,6 +4,7 @@
 //! `x = mean_s(a ⊙ n)`, injection `2σ(W_inject·n/hc)` on the unnormalized
 //! residual: `H′_s = H_s + inj_s·F(x)`. The final mixer has no injection.
 
+use crate::metal_backend::ops::linear::ProjectionRows;
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
 
@@ -638,6 +639,7 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
     h: &BufferRef,
     x: &BufferRef,
     fast: bool,
+    projection: Option<ProjectionRows>,
     #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     encode_hc_mix_rows_contig_impl(
@@ -651,6 +653,7 @@ pub(crate) fn encode_hc_mix_rows_contig<'encoder>(
         h,
         x,
         HcRowMode::Standard { fast },
+        projection,
         #[cfg(feature = "devtools")]
         stages,
     )
@@ -674,6 +677,7 @@ pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
     h: &BufferRef,
     x: &BufferRef,
     norm_ready: bool,
+    projection: Option<ProjectionRows>,
     #[cfg(feature = "devtools")] stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     encode_hc_mix_rows_contig_impl(
@@ -687,6 +691,7 @@ pub(crate) fn encode_hc_mix_rows_contig_fast<'encoder>(
         h,
         x,
         HcRowMode::Fused { norm_ready },
+        projection,
         #[cfg(feature = "devtools")]
         stages,
     )
@@ -717,6 +722,7 @@ pub(super) fn encode_hc_seed_rows(
         h,
         x,
         HcRowMode::Seed,
+        None,
         #[cfg(feature = "devtools")]
         None,
     )
@@ -744,6 +750,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     h: &BufferRef,
     x: &BufferRef,
     mode: HcRowMode,
+    projection: Option<ProjectionRows>,
     #[cfg(feature = "devtools")] mut stages: Option<&mut EncoderStageHook<'encoder, '_>>,
 ) -> Result<()> {
     let (fast, fast_norm_ready, seed) = match mode {
@@ -786,13 +793,29 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
     #[cfg(feature = "devtools")]
     let encoder = at_encoder_stage(encoder, &mut stages, "down/inject")?;
     let mut normed = LinearNaxInput::with_bf16(&scratch.normed, rows, width, mirror);
-    let down_chunks = if executor.encode_linear_by_quant_shape_with_precision(
-        encoder,
-        &mut normed,
-        &weights.down,
-        &scratch.down_partial,
-        fast.then_some(TiledPrecision::Fast),
-    )? {
+    let mut project_normed = |weight: &MetalLinearWeightBuffers, output: &BufferRef| {
+        if let Some(plan) = projection {
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::visit_rows(
+                if std::ptr::eq(weight, &weights.down) {
+                    "hc_down"
+                } else {
+                    "hc_inject"
+                },
+                rows,
+            );
+            plan.try_prepared(executor, encoder, &mut normed, weight, output)
+        } else {
+            executor.encode_linear_by_quant_shape_with_precision(
+                encoder,
+                &mut normed,
+                weight,
+                output,
+                fast.then_some(TiledPrecision::Fast),
+            )
+        }
+    };
+    let down_chunks = if project_normed(&weights.down, &scratch.down_partial)? {
         1
     } else {
         if fast {
@@ -886,13 +909,7 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
         // injection outputs, then restore the partial-sum ABI for combine.
         let projected = if fast && dims.lowrank >= dims.hc {
             match weights.inject_linear(dims) {
-                Some(weight) => executor.encode_linear_by_quant_shape_with_precision(
-                    encoder,
-                    &mut normed,
-                    &weight,
-                    &scratch.low,
-                    fast.then_some(TiledPrecision::Fast),
-                )?,
+                Some(weight) => project_normed(&weight, &scratch.low)?,
                 None => false,
             }
         } else {
@@ -917,6 +934,21 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
                 MTLSize::new(256, 1, 1),
             );
         }
+    }
+    #[cfg(test)]
+    if !seed && weights.inject.is_some() {
+        crate::metal_backend::ops::shadow::save(
+            executor,
+            encoder,
+            &[
+                (
+                    "HC down",
+                    &scratch.down_partial,
+                    rows * dims.lowrank * down_chunks,
+                ),
+                ("HC inject", &scratch.inject, rows * dims.hc * INJECT_CHUNKS),
+            ],
+        )?;
     }
     post_dispatch_barrier(encoder);
     #[cfg(feature = "devtools")]
@@ -945,15 +977,28 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
             &scratch.up,
             0,
         )?;
-    } else if !executor.encode_linear_by_quant_shape(
-        encoder,
-        &scratch.low,
-        rows,
-        dims.lowrank,
-        &weights.up,
-        &scratch.up,
-        fast,
-    )? {
+    } else if !match projection {
+        Some(plan) => {
+            #[cfg(test)]
+            crate::metal_backend::ops::shadow::visit_rows("hc_up", rows);
+            plan.try_prepared(
+                executor,
+                encoder,
+                &mut LinearNaxInput::new(&scratch.low, rows, dims.lowrank),
+                &weights.up,
+                &scratch.up,
+            )?
+        }
+        None => executor.encode_linear_by_quant_shape(
+            encoder,
+            &scratch.low,
+            rows,
+            dims.lowrank,
+            &weights.up,
+            &scratch.up,
+            fast,
+        )?,
+    } {
         if fast {
             executor.validate_linear_fallback_buffers(
                 &scratch.low,
@@ -971,6 +1016,14 @@ fn encode_hc_mix_rows_contig_impl<'encoder>(
             &weights.up,
             &scratch.up,
             true,
+        )?;
+    }
+    #[cfg(test)]
+    if !seed {
+        crate::metal_backend::ops::shadow::save(
+            executor,
+            encoder,
+            &[("HC up", &scratch.up, rows * width)],
         )?;
     }
     post_dispatch_barrier(encoder);

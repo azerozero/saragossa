@@ -4,6 +4,7 @@
 pub(crate) mod encode_ahead;
 pub(crate) mod linear;
 pub(crate) mod moe;
+pub(crate) mod mtp;
 pub(crate) mod norm;
 pub(crate) mod scan;
 #[cfg(test)]

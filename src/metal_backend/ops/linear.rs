@@ -1,5 +1,7 @@
 //! Row projections with an explicit f32 reduction order and decode-order bf16.
 
+mod prefill;
+
 use crate::metal_backend::eligibility::LinearLayout;
 use crate::metal_backend::{LinearNaxInput, MetalExecutor, MetalLinearWeightBuffers};
 use crate::runtime_flags::TiledPrecision;

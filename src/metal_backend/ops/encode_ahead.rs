@@ -127,7 +127,7 @@ pub(crate) fn submit(
         commit_and_wait_measured::<true>(current)?
     };
     Ok(Completion {
-        wait,
+        wait: wait.elapsed,
         next: recorded,
     })
 }

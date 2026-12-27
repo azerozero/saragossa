@@ -4,7 +4,8 @@
 use super::{
     CycleProfile, Encoders, FlashNextSession, LayerState, PrefillProfile, StepOutput, TokenIo,
 };
-use crate::metal_backend::{commit_and_wait_measured, ops::encode_ahead::Recording};
+use crate::chrome_trace::flash::Stage;
+use crate::metal_backend::ops::encode_ahead::Recording;
 use crate::{InferError, Result};
 use std::time::{Duration, Instant};
 
@@ -188,10 +189,11 @@ struct ArWait(Duration);
 impl PrefillProfile for ArWait {
     fn submit(
         &mut self,
+        trace: Stage,
         command: &metal::CommandBufferRef,
         _stage: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<()> {
-        self.0 = commit_and_wait_measured::<true>(command)?;
+        self.0 = trace.blocking_wait(command)?;
         Ok(())
     }
 }
@@ -210,13 +212,18 @@ impl CycleProfile for VerifyTrace {
         self.started = recorded.is_none().then(Instant::now);
     }
 
-    fn submit(&mut self, label: &'static str, command: &metal::CommandBufferRef) -> Result<()> {
+    fn submit(
+        &mut self,
+        label: &'static str,
+        command: &metal::CommandBufferRef,
+        stage: Stage,
+    ) -> Result<()> {
         let encode = self
             .started
             .map(|s| s.elapsed())
             .or(self.recorded)
             .unwrap_or_default();
-        let wait = commit_and_wait_measured::<true>(command)?;
+        let wait = stage.blocking_wait(command)?;
         trace(label, self.position, self.recorded.is_some(), encode, wait);
         Ok(())
     }
@@ -260,6 +267,7 @@ impl VerifyAhead {
         self,
         s: &mut FlashNextSession,
         profile: &mut impl CycleProfile,
+        stage: Stage,
     ) -> Result<()> {
         #[cfg(test)]
         let command = self
@@ -269,7 +277,7 @@ impl VerifyAhead {
         let command = self.command?;
         profile.begin_verify(Some(command.encode));
         s.advance_recorded(2)?;
-        let result = command.submit_with(|command| profile.submit("verify", command));
+        let result = command.submit_with(|command| profile.submit("verify", command, stage));
         profile.span("counter_readback", |_| {
             s.finish_submission(result, self.position + 2)
         })?;

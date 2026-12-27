@@ -140,6 +140,7 @@ fn check_verify_rows() -> Result<()> {
                         if combine { &out } else { &h },
                         &x,
                         false,
+                        None,
                         #[cfg(feature = "devtools")]
                         None,
                     )?;

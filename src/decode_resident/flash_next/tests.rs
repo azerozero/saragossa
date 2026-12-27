@@ -17,6 +17,8 @@ mod layer_limit;
 mod moe_fast;
 #[cfg(feature = "devtools")]
 mod moe_seg_ttft;
+#[cfg(feature = "devtools")]
+mod ops;
 mod ple_hc_rows;
 #[cfg(feature = "devtools")]
 pub(super) mod prefill_ttft;
@@ -4449,7 +4451,7 @@ fn n2_resident_mtp_head_matches_cpu() {
 }
 
 /// Batched and replay verification against AR, bit for bit: after a context of
-/// `P` tokens of the N2 golden (dense and `P` = 2046..2052 when available,
+/// `P` tokens of the N2 golden (dense and `P` = 2046..2052 and 4099..4100,
 /// around the sparse regime entry), `verify` at R = 1..8 must return for
 /// each row the argmax and the hc residual before mixer of AR (same bits).
 /// Then, for each `k` from 0 to R - 1: `accept(k)` followed by a step on a
@@ -4460,20 +4462,30 @@ fn n2_resident_mtp_head_matches_cpu() {
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR and SARAGOSSA_QWEN4EXP_GOLDEN"]
 fn resident_verify_rows_and_accept_match_ar_bitwise() {
     use crate::qwen_loader::qwen4_exp::Qwen4ExpCheckpoint;
+    #[cfg(feature = "devtools")]
+    ops::install_profile();
     let Some(dir) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_DIR") else {
         return;
     };
     let Some(golden) = crate::test_support::local_dir("SARAGOSSA_QWEN4EXP_GOLDEN") else {
         return;
     };
-    let ids = n2_input_ids(std::path::Path::new(&golden));
+    assert!(
+        !crate::KernelProfile::for_legacy_executor().qmv_u8_dot4,
+        "dot4 disables batched verification"
+    );
     let rows = super::session::VERIFY_ROWS;
-    let mut contexts = vec![62, 63, 64, 65, 2046, 2047, 2048, 2049];
-    for context in [2050, 2051, 2052, 4099, 4100] {
-        if ids.len() > context + rows {
-            contexts.push(context);
-        }
-    }
+    let contexts = [
+        62, 63, 64, 65, 2046, 2047, 2048, 2049, 2050, 2051, 2052, 4099, 4100,
+    ];
+    // NOTE: Short N2 fixtures must still exercise the second sparse boundary.
+    // These are forced inputs. AR computes the reference on the same device.
+    let ids: Vec<_> = n2_input_ids(&golden)
+        .into_iter()
+        .cycle()
+        .take(4100 + rows)
+        .collect();
+    assert_eq!(ids.len(), 4100 + rows);
     let capacity = contexts.iter().max().expect("invariant: nonempty contexts") + rows + 2;
     let open = || {
         FlashNextSession::open(
@@ -4506,10 +4518,12 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
         // AR references: steps t_0..t_7 (residual before mixer = output of the
         // last layer), then for each k, t_0..t_k and the divergent token.
         let mut want = Vec::new();
+        let mut logits = Vec::new();
         for &token in tokens {
-            let step = session
-                .step(token, false, true)
-                .expect("invariant: AR step");
+            let step = session.step(token, true, true).expect("invariant: AR step");
+            let projected = step.logits.expect("invariant: requested AR logits");
+            assert!(projected.iter().all(|v| v.is_finite()));
+            logits.push(bits(&projected));
             let layers = step.layers.expect("invariant: residuals");
             want.push((step.argmax, layers[layers.len() - 1].clone()));
         }
@@ -4523,27 +4537,49 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
             }
             let digest = state(&session);
             let step = session
-                .step(divergent, false, true)
+                .step(divergent, true, true)
                 .expect("invariant: continuation AR");
             continuations.push((
                 step.argmax,
                 step.layers.expect("invariant: residuals"),
                 digest,
+                bits(
+                    &step
+                        .logits
+                        .expect("invariant: requested continuation logits"),
+                ),
             ));
         }
         for count in 1..=rows {
             for batched in [false, true] {
                 session.verify_batched = Some(batched);
-                for (k, (argmax, reference, digest)) in continuations[..count].iter().enumerate() {
+                for (k, (argmax, reference, digest, next_logits)) in
+                    continuations[..count].iter().enumerate()
+                {
                     session.restore(&base).expect("invariant: resume");
                     // A process default (or an outer scope) enabling dense Steel
                     // must not leak into verification, and must be restored afterwards.
                     let got = super::qsa_rows::with_qsa_dense_steel(true, || {
-                        let got = session.verify(&tokens[..count]);
+                        let got = crate::metal_backend::ops::shadow::capture(|| {
+                            session.verify(&tokens[..count])
+                        });
                         assert!(super::qsa_rows::qsa_dense_steel_enabled());
                         got
                     })
                     .expect("invariant: verification");
+                    let actual: Vec<_> = got
+                        .words
+                        .iter()
+                        .filter(|(name, _)| name.ends_with("head logits"))
+                        .flat_map(|(_, words)| words.iter().copied())
+                        .collect();
+                    assert!(
+                        actual.iter().eq(logits[..count].iter().flatten()),
+                        "head logits batched={batched} R={count} P={context} k={k}"
+                    );
+                    got.assert_verification(batched, count);
+                    let got = got.output;
+                    assert_eq!(got.len(), count);
                     assert!(
                         session.verify(tokens).is_err(),
                         "second verification accepted"
@@ -4573,13 +4609,19 @@ fn resident_verify_rows_and_accept_match_ar_bitwise() {
                         "R {count}, P {context}, k {k}: accepted state (batched {batched})"
                     );
                     let after = session
-                        .step(divergent, false, true)
+                        .step(divergent, true, true)
                         .expect("invariant: continuation");
                     assert_eq!(
                         after.argmax, *argmax,
                         "batched {batched}, R {count}, P {context}, k {k} : argmax"
                     );
+                    assert!(
+                        bits(&after.logits.expect("invariant: continuation logits"))
+                            == *next_logits,
+                        "continuation logits batched={batched} R={count} P={context} k={k}"
+                    );
                     let layers = after.layers.expect("invariant: residuals");
+                    assert_eq!(layers.len(), reference.len());
                     for (layer, (x, y)) in layers.iter().zip(reference).enumerate() {
                         assert_eq!(
                             bits(x),
@@ -5007,6 +5049,12 @@ fn speculative_d1_rebuild_matches_ar_and_reports_failures() {
 #[test]
 #[ignore = "real weights: SARAGOSSA_QWEN4EXP_DIR, SARAGOSSA_QWEN4EXP_GOLDEN, SARAGOSSA_FLASH_NEXT_CORPUS"]
 fn speculative_greedy_matches_ar_bitwise() {
+    // generate_ar always replays. Only the draft sensitivity probes below
+    // switch to FAST, with their own matched prompt and sequential oracle.
+    crate::runtime_flags::with_qwen4_prefill_fast(false, check_speculative_replay);
+}
+
+fn check_speculative_replay() {
     use super::session::MtpInput;
     use super::speculative::{
         generate_ar, generate_speculative, Generation, SpecMutation, SpecOptions,
@@ -5192,29 +5240,36 @@ fn speculative_greedy_matches_ar_bitwise() {
         );
     }
 
-    // MTP history oracle: the D_1 of each cycle (position p) must
-    // equal the draft of a sequential replay of the verified AR pairs
-    // (h_j, x_{j+1}). A forgotten truncation or pairs built on a wrong
-    // residual leave the tokens identical (the trunk always verifies) but
-    // change the drafts.
-    let reference_drafts = |session: &mut FlashNextSession, sequence: &[usize]| -> Vec<usize> {
+    // Replay the verified pairs (h_j, x_{j+1}) one at a time. FAST seeds
+    // through the penultimate prompt row, leaving the same last token for
+    // the first AR step as generate_speculative. Index D_1 by emitted tokens.
+    let reference_drafts = |session: &mut FlashNextSession, prompt: &[usize], tokens: &[usize]| {
         session.reset().expect("invariant: reset");
-        let mut drafts = Vec::with_capacity(sequence.len());
-        for j in 0..sequence.len() - 1 {
+        let start = prompt.len() - 1;
+        let prefix = if crate::runtime_flags::qwen4_prefill_fast() {
+            session.prefill_mtp(prompt).expect("invariant: FAST seed");
+            assert_eq!(session.mtp_rows(), Some(start));
+            &prompt[start..]
+        } else {
+            prompt
+        };
+        let mut drafts = Vec::with_capacity(tokens.len());
+        let mut current = prefix[0];
+        for &next in prefix[1..].iter().chain(tokens) {
             let row = session
-                .verify(&sequence[j..=j])
+                .verify(&[current])
                 .expect("invariant: reference step");
             session.accept(0).expect("invariant: acceptation");
             let step = session
-                .mtp_step(
-                    MtpInput::Host(&row[0].residual),
-                    sequence[j + 1],
-                    false,
-                    false,
-                )
+                .mtp_step(MtpInput::Host(&row[0].residual), next, false, false)
                 .expect("invariant: reference MTP step");
-            drafts.push(step.argmax as usize);
+            if session.position() >= prompt.len() {
+                assert_eq!(row[0].argmax as usize, next, "sequential AR token");
+                drafts.push(step.argmax as usize);
+            }
+            current = next;
         }
+        assert_eq!(drafts.len(), tokens.len());
         drafts
     };
     let first_drafts = |session: &mut FlashNextSession,
@@ -5238,59 +5293,74 @@ fn speculative_greedy_matches_ar_bitwise() {
             mutation,
             ..SpecOptions::default()
         };
+        // A replay leaves this test counter untouched, including across reset.
+        session.guarded_chunk_rows = 0;
         let out = generate_speculative(session, prompt, generated, 3, &[], &options)
             .expect("invariant: speculative");
         (out, seen.into_inner())
     };
+    let draft_gaps = |out: &Generation, drafts: &[Option<usize>], reference: &[usize]| {
+        let mut emitted = 0;
+        let mut gaps = 0;
+        for (c, cycle) in out.cycles.iter().enumerate() {
+            let draft = drafts.get(c).copied().flatten();
+            assert_eq!(draft.is_some(), cycle.depth > 0, "D_1 at cycle {c}");
+            gaps += usize::from(draft.is_some_and(|d| d != reference[emitted]));
+            emitted += 1 + cycle.accepted;
+        }
+        assert_eq!(emitted + 1, reference.len(), "last token stays pending");
+        gaps
+    };
+    // Replay can keep the same winning draft despite the extra KV rows
+    // (golden 512). Require actual argmax changes on the FAST trajectory,
+    // and independently check the exact number of leaked rows on replay.
+    // NOTE: A mutation may leave every argmax intact on one prompt (code4k-1
+    // keeps all drafts under NoTruncate), so detection is required per
+    // mutation across the two prompts, not per prompt.
+    let mut detected = [0usize; 2];
     for index in [1, 6] {
         let (label, prompt) = &prompts[index];
-        let (spec, drafts) = first_drafts(&mut session, prompt, None);
-        let mut sequence = prompt.clone();
-        sequence.extend_from_slice(&spec.tokens);
-        let reference = reference_drafts(&mut session, &sequence);
-        // Position p of cycle c: p_0 = |prompt| − 1, p_{c+1} = p_c + 1 + k_c.
-        let mut p = prompt.len() - 1;
-        let mut mismatches = 0;
-        for (c, &k) in spec.accepted.iter().enumerate() {
-            mismatches += usize::from(
-                drafts
-                    .get(c)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|draft| draft != reference[p]),
-            );
-            p += 1 + k;
-        }
-        eprintln!(
-            "{label}: D_1 of {} cycles against the replay of the AR pairs, {mismatches} gaps",
-            spec.accepted.len()
-        );
-        assert_eq!(mismatches, 0, "{label}: drafts ≠ AR history");
-        for mutation in [SpecMutation::NoTruncate, SpecMutation::StaleHistory] {
-            let (mutated, drafts) = first_drafts(&mut session, prompt, Some(mutation));
-            assert_eq!(
-                mutated.tokens, spec.tokens,
-                "{label}: tokens under {mutation:?}"
-            );
-            let mut p = prompt.len() - 1;
-            let mut mismatches = 0;
-            for (c, &k) in mutated.accepted.iter().enumerate() {
-                mismatches += usize::from(
-                    drafts
-                        .get(c)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|draft| draft != reference[p]),
+        for fast in [false, true] {
+            crate::runtime_flags::with_qwen4_prefill_fast(fast, || {
+                let (spec, drafts) = first_drafts(&mut session, prompt, None);
+                let rows = session.guarded_chunk_rows;
+                assert_eq!(rows > 1, fast, "{label}: expected FAST={fast}");
+                let reference = reference_drafts(&mut session, prompt, &spec.tokens);
+                assert_eq!(session.guarded_chunk_rows, rows, "{label}: reference chunk");
+                let gaps = draft_gaps(&spec, &drafts, &reference);
+                eprintln!(
+                    "{label}, FAST={fast}: {} cycles, {gaps} D_1 gaps",
+                    spec.cycles.len()
                 );
-                p += 1 + k;
-            }
-            eprintln!("{label}, mutation {mutation:?}: {mismatches} D_1 gaps");
-            assert!(
-                mismatches > 0,
-                "{label}: mutation {mutation:?} not detected"
-            );
+                assert_eq!(gaps, 0, "{label}, FAST={fast}: drafts ≠ AR history");
+                if !fast {
+                    return;
+                }
+                for (m, mutation) in [SpecMutation::NoTruncate, SpecMutation::StaleHistory]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (mutated, drafts) = first_drafts(&mut session, prompt, Some(mutation));
+                    assert_eq!(session.guarded_chunk_rows, rows, "{label}: mutation chunk");
+                    assert_eq!(
+                        mutated.tokens, spec.tokens,
+                        "{label}: tokens under {mutation:?}"
+                    );
+                    let mismatches = draft_gaps(&mutated, &drafts, &reference);
+                    eprintln!("{label}, FAST=true, mutation {mutation:?}: {mismatches} D_1 gaps");
+                    detected[m] += mismatches;
+                }
+            });
         }
     }
+    assert!(
+        detected[0] > 0,
+        "mutation NoTruncate not detected on any prompt"
+    );
+    assert!(
+        detected[1] > 0,
+        "mutation StaleHistory not detected on any prompt"
+    );
 
     // State oracle of the MTP history (KV, pooled and raw keys) against the
     // sequential replay of the AR pairs, in dense (512) and sparse (3000) regimes.
@@ -5305,11 +5375,9 @@ fn speculative_greedy_matches_ar_bitwise() {
         let spec = generate_speculative(&mut session, prompt, budget, 3, &[], &none)
             .expect("invariant: speculative");
         let state = mtp_state(&mut session);
-        let mut sequence = prompt.clone();
-        sequence.extend_from_slice(&spec.tokens);
         // The last emitted token is not consumed: the history stops at
         // the pair of the second-to-last.
-        reference_drafts(&mut session, &sequence[..sequence.len() - 1]);
+        reference_drafts(&mut session, prompt, &spec.tokens[..budget - 1]);
         let reference = mtp_state(&mut session);
         assert!(state == reference, "{label}: MTP state ≠ sequential replay");
         for mutation in [
@@ -5321,8 +5389,24 @@ fn speculative_greedy_matches_ar_bitwise() {
                 mutation: Some(mutation),
                 ..SpecOptions::default()
             };
-            generate_speculative(&mut session, prompt, budget, 3, &[], &options)
+            let mutated = generate_speculative(&mut session, prompt, budget, 3, &[], &options)
                 .expect("invariant: mutated speculative");
+            assert_eq!(
+                mutated.tokens, spec.tokens,
+                "{label}: tokens under {mutation:?}"
+            );
+            if mutation == SpecMutation::NoTruncate {
+                // The anchor pair is verified even on a draftless cycle.
+                // Each chained draft leaves one extra row before the rebuild.
+                let extra: usize = mutated
+                    .cycles
+                    .iter()
+                    .map(|c| c.depth.saturating_sub(1))
+                    .sum();
+                assert!(extra > 0, "{label}: no chained drafts");
+                assert_eq!(session.mtp_rows(), Some(session.position() - 1 + extra));
+                eprintln!("{label}, replay NoTruncate: {extra} extra MTP rows");
+            }
             assert!(
                 mtp_state(&mut session) != reference,
                 "{label}: mutation {mutation:?} not detected by the MTP state"
@@ -5376,9 +5460,8 @@ fn speculative_greedy_matches_ar_bitwise() {
         assert_eq!(session.mtp_rows(), Some(length + 8), "{length}: MTP rows");
         assert_eq!(session.position(), length + 12, "{length}: trunk position");
         let state = mtp_state(&mut session);
-        let mut sequence = prompt.to_vec();
-        sequence.extend_from_slice(&reference.tokens);
-        reference_drafts(&mut session, &sequence[..=length + 8]);
+        // The prompt seeds length - 1 pairs. Replay through the cycle 2 anchor.
+        reference_drafts(&mut session, prompt, &reference.tokens[..=8]);
         assert!(
             mtp_state(&mut session) == state,
             "{length}: MTP history after a rebuild failure"
@@ -7074,4 +7157,110 @@ fn print_decode_verify_profile(
         }
     }
     Ok(complete)
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+#[ignore = "Metal command buffer timestamps on synthetic Flash-Next weights"]
+fn qwen4_chrome_trace_synthetic() -> DiagResult {
+    use crate::qwen_loader::qwen4_exp::{fixture::resident_fixture, Qwen4ExpCheckpoint};
+    // Isolate the process-wide profile flags and writer from other tests.
+    const CHILD: &str = "SARAGOSSA_TEST_CHROME_TRACE_CHILD";
+    let dir = tempfile::tempdir()?;
+    if std::env::var_os(CHILD).is_some() {
+        resident_fixture(dir.path(), false, 3)?;
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("legacy")) {
+            use super::speculative::{generate_speculative, SpecOptions};
+            crate::qwen_loader::qwen4_exp::add_mtp_fixture(dir.path())?;
+            let mut session =
+                FlashNextSession::open(Qwen4ExpCheckpoint::open(dir.path())?, 8, None)?;
+            let run = generate_speculative(
+                &mut session,
+                &[1, 2, 3, 4],
+                1,
+                1,
+                &[],
+                &SpecOptions::default(),
+            )?;
+            assert_eq!(run.tokens.len(), 1);
+            assert_eq!(session.position(), 4);
+            return Ok(());
+        }
+        let mut session = FlashNextSession::open(Qwen4ExpCheckpoint::open(dir.path())?, 8, None)?;
+        session.prefill_with_rows(&[1, 2, 3, 4], 2)?;
+        session.step(5, false, false)?;
+        return Ok(());
+    }
+    let path = dir.path().join("trace.json");
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "decode_resident::flash_next::tests::qwen4_chrome_trace_synthetic",
+        ])
+        .env(CHILD, "1")
+        .env("SARAGOSSA_TRACE_CHROME", &path)
+        .env("SARAGOSSA_RUST_DECODE_PROFILE", "1")
+        .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "1")
+        .env("SARAGOSSA_FLASH_NEXT_PROFILE", "0")
+        .status()?;
+    assert!(status.success());
+    let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let events = trace["traceEvents"].as_array().ok_or("missing events")?;
+    for (stage, count) in [("prefill chunk", 2), ("AR step", 1)] {
+        let spans = || {
+            events
+                .iter()
+                .filter(|e| e["ph"] == "X" && e["name"] == stage)
+        };
+        assert_eq!(
+            spans()
+                .filter(|e| e["pid"] == 2 && e["dur"].as_f64().is_some_and(|d| d > 0.0))
+                .count(),
+            count
+        );
+        for lane in ["encode", "staging", "wait"] {
+            assert_eq!(
+                spans()
+                    .filter(|e| e["pid"] == 1 && e["cat"] == lane)
+                    .count(),
+                count
+            );
+        }
+    }
+    let path = dir.path().join("legacy.json");
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "decode_resident::flash_next::tests::qwen4_chrome_trace_synthetic",
+        ])
+        .env(CHILD, "legacy")
+        .env("SARAGOSSA_TRACE_CHROME", &path)
+        .env("SARAGOSSA_QWEN4_PREFILL_FAST", "0")
+        .env("SARAGOSSA_RUST_DECODE_PROFILE", "0")
+        .env("SARAGOSSA_QWEN4_PREFILL_PROFILE", "1")
+        .env("SARAGOSSA_FLASH_NEXT_PROFILE", "0")
+        .status()?;
+    assert!(status.success());
+    let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let events = trace["traceEvents"].as_array().ok_or("missing events")?;
+    for (stage, lane) in [
+        ("prefill MTP verify", "wait"),
+        ("prefill MTP commit", "accept"),
+        ("prefill MTP replay", "wait"),
+    ] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["ph"] == "X" && e["name"] == stage && e["cat"] == lane)
+                .count(),
+            3,
+            "{stage}"
+        );
+    }
+    assert!(!events
+        .iter()
+        .any(|e| e["name"] == "MTP verify" || e["name"] == "MTP commit"));
+    Ok(())
 }

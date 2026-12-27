@@ -15,7 +15,8 @@
 //! `SARAGOSSA_QWEN4_QSA_ONEPASS=0` restores indexed split-K, also used
 //! outside FAST and on unsupported GPUs. Both use the same f32 cache and
 //! top-k selection. One-pass can mirror that cache with
-//! `SARAGOSSA_QWEN4_QSA_BF16_KV=1` to amortize the bf16 casts across queries.
+//! `SARAGOSSA_QWEN4_QSA_BF16_KV`, on by default, to amortize the bf16 casts
+//! across queries.
 
 #[cfg(feature = "devtools")]
 use crate::metal_backend::{at_encoder_stage, EncoderStageHook};
@@ -978,6 +979,7 @@ impl SparseRows<'_> {
             post_dispatch_barrier(encoder);
             #[cfg(test)]
             tests::record_onepass(rows);
+            crate::metal_backend::trace_dispatch_path("qsa_onepass", rows, q_heads, d);
             return Ok(());
         }
         let blocks_of = |row: usize| {

@@ -79,7 +79,8 @@ select_ops() {
     fi
   done
   case "$1" in
-    unset|off) export OLALA_EXPECT_OPS=off ;;
+    unset) export OLALA_EXPECT_OPS=default ;;
+    off) export OLALA_EXPECT_OPS=off ;;
     all) export OLALA_EXPECT_OPS=all ;;
     *) export SARAGOSSA_OPS_SHADOW=1 OLALA_EXPECT_OPS="$1" ;;
   esac

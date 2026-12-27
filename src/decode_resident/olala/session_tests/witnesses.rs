@@ -247,6 +247,7 @@ fn check_selection(name: &str, shadow: bool, actual: SharedOps) -> Result<()> {
     let mut expected = SharedOps::default();
     match name {
         "off" => (),
+        "default" => expected = ALL_OLALA,
         "all" => {
             expected = SharedOps {
                 arena_compile: true,
@@ -267,7 +268,7 @@ fn check_selection(name: &str, shadow: bool, actual: SharedOps) -> Result<()> {
             )))
         }
     }
-    let isolated = !matches!(name, "off" | "all");
+    let isolated = !matches!(name, "off" | "default" | "all");
     if actual != expected || shadow != isolated {
         return Err(crate::InferError::Config(format!(
             "expected {name}, resolved {actual:?}, shadow={shadow}"
@@ -300,6 +301,21 @@ fn isolated_shadow_rejects_missing_flags() -> std::io::Result<()> {
             {
                 cmd.env_remove(key);
             }
+        }
+        // NOTE: The Olala switches default to on, so an isolated selection
+        // must spell out every other switch as 0.
+        for key in [
+            "ARENA_COMPILE",
+            "EXPERT_COMPILE",
+            "LINEAR",
+            "NORM",
+            "KV_RING",
+            "SCAN",
+            "MOE_PLAN",
+            "MOE_PRODUCTS",
+            "MOE_COMBINE",
+        ] {
+            cmd.env(format!("SARAGOSSA_OPS_{key}"), "0");
         }
         for (key, set) in [("SHADOW", shadow), ("LINEAR", linear), ("SCAN", extra)] {
             if set {
