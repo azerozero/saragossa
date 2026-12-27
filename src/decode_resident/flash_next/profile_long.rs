@@ -81,12 +81,12 @@ fn profile_qwen4_decode_long_context() -> DiagResult {
         ids.len()
     );
     session.prefill(prefix)?;
-    let mut next = session.step(last, false, false)?.argmax as usize;
+    let mut next = session.greedy_step(last, false, false)?.argmax as usize;
     if profiled {
         println!("PROFILE_MODE per-brick only; T_step_ms, QSA_KERNEL and BW require profile=0");
         session.profiler_mut().ok_or("missing profiler")?.clear();
         for _ in 0..64 {
-            next = session.step(next, false, false)?.argmax as usize;
+            next = session.greedy_step(next, false, false)?.argmax as usize;
         }
         let report = session.profiler_mut().ok_or("missing profiler")?.report();
         let gpu = report.sum_ms_per_step;
@@ -113,11 +113,11 @@ fn profile_qwen4_decode_long_context() -> DiagResult {
     } else {
         println!("PROFILE_MODE unprofiled wall time and isolated GPU kernels");
         for _ in 0..4 {
-            next = session.step(next, false, false)?.argmax as usize;
+            next = session.greedy_step(next, false, false)?.argmax as usize;
         }
         let started = Instant::now();
         for _ in 0..64 {
-            next = session.step(next, false, false)?.argmax as usize;
+            next = session.greedy_step(next, false, false)?.argmax as usize;
         }
         println!(
             "T_step_ms {:.6}",
@@ -154,10 +154,10 @@ fn ablate_qwen4_decode_topk() -> DiagResult {
         "top-k ablation requires SARAGOSSA_FLASH_NEXT_PROFILE=0"
     );
     session.prefill(prefix)?;
-    let mut next = session.step(last, false, false)?.argmax as usize;
+    let mut next = session.greedy_step(last, false, false)?.argmax as usize;
     // Normal warm-up initializes the shared selection before any skipped top-k.
     for _ in 0..4 {
-        next = session.step(next, false, false)?.argmax as usize;
+        next = session.greedy_step(next, false, false)?.argmax as usize;
     }
 
     const ARMS: [char; 8] = ['A', 'B', 'B', 'A', 'B', 'A', 'A', 'B'];
@@ -169,7 +169,7 @@ fn ablate_qwen4_decode_topk() -> DiagResult {
         for _ in 0..STEPS {
             // Each arm feeds back its own argmax, with no reference-token replay.
             // `step` waits for GPU completion before returning.
-            next = session.step(next, false, false)?.argmax as usize;
+            next = session.greedy_step(next, false, false)?.argmax as usize;
         }
         let ms_per_step = started.elapsed().as_secs_f64() * 1e3 / STEPS as f64;
         times[block] = ms_per_step;
@@ -227,7 +227,7 @@ fn profile_qwen4_decode_topk_variants() -> DiagResult {
     // layers=true enables the existing per-layer GPU score/selection captures
     // during the first real decode after prefill, before any scratch overwrite.
     let captured = session
-        .step(last, false, true)?
+        .greedy_step(last, false, true)?
         .qsa
         .ok_or("missing per-layer QSA captures")?;
     let captures: Vec<_> = captured
@@ -796,14 +796,14 @@ fn profile_qwen4_verify_rows() -> DiagResult {
         println!("VERIFY_PROFILE unavailable: verify uses Encoders::single; skipping 8 x verify(4); ratios use profiled single steps");
     }
     session.prefill(prefix)?;
-    let mut next = session.step(last, false, false)?.argmax as usize;
+    let mut next = session.greedy_step(last, false, false)?.argmax as usize;
     assert!(session.position() + 5 * (4 + 10) <= session.capacity());
     let mut step_ms = Vec::with_capacity(20);
     let mut verify_ms: [Vec<f64>; VERIFY_ROWS] = std::array::from_fn(|_| Vec::with_capacity(5));
     for _ in 0..5 {
         for _ in 0..4 {
             let started = Instant::now();
-            let output = session.step(next, false, false)?;
+            let output = session.greedy_step(next, false, false)?;
             step_ms.push(started.elapsed().as_secs_f64() * 1e3);
             next = output.argmax as usize;
         }

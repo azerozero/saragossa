@@ -290,7 +290,11 @@ impl FlashNextGenerator {
         let mut input = last;
         for index in 0..max_tokens {
             let started = Instant::now();
-            let step = self.session.step(input, sampled, false)?;
+            let step = if sampled {
+                self.session.step(input, true, false)?
+            } else {
+                self.session.greedy_step(input, false, false)?
+            };
             let token = if sampled {
                 let logits = step
                     .logits

@@ -26,7 +26,7 @@ is given. Without a profile the engine uses the kernel defaults below.
 
 | Profile | Explicit policy |
 |---|---|
-| `exact` | Disables the six Flash-Next optimizations below, FAST, cooperative MoE, dense QSA Steel and exact-weight NA GEMM. Disables automatic model kernel presets and uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
+| `exact` | Disables three-dispatch MoE decode, Qwen4 FAST, cooperative MoE, dense QSA Steel, exact-weight NA GEMM and automatic model kernel presets. Uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
 | `fast` | Enables Qwen4 FAST, cooperative MoE, dense QSA Steel, dense bf16 GEMM and b/a GEMMs. Single-product X1 and shared u8 fusion stay model-specific. These paths can change bits and are judged using KL. |
 | `low-mem` | Smaller server connection/queue/model/cache budgets and 4 GiB memory headroom. |
 | `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
@@ -57,17 +57,18 @@ separate maximum-token cap remains unchanged.
 
 ### Flash-Next controls
 
-With no profile or overrides, Flash-Next uses the six paths below where
-supported. Prefill can change logits and greedy continuations. The campaign
-enabled all six switches explicitly on revision `197fe3b4` and passed two
+With no profile or overrides, Flash-Next uses the eligible kernels below.
+Prefill can change logits and greedy continuations. The original campaign
+enabled the first six switches explicitly on revision `197fe3b4` and passed two
 32-prompt checks on Qwen4-35B-A3B oQ4e-MTP.
 Mean KL from the MLX f32 target was 0.443 times the MLX bf16 baseline on
 the known panel and 0.509 times that baseline on the unseen panel. These
 are separate quality results for the full configuration.
 
-If Metal cannot build the HC boundary, one-pass QSA or pipelined DeltaNet
-kernel enabled by default, the engine warns once per switch and uses the
-same path as `=0`. With an explicit `=1`, the engine returns the build error.
+If Metal cannot build the HC boundary, one-pass QSA, pipelined DeltaNet or
+[three-dispatch MoE decode](#three-dispatch-moe-decode) kernel enabled by
+default, the engine warns once per switch and uses the same path as `=0`.
+With an explicit `=1`, the engine returns the build error.
 
 To restore the previous FAST defaults (control A), start a new process
 with these settings in an otherwise clean environment.
@@ -79,6 +80,7 @@ export SARAGOSSA_QWEN4_PREFILL_MOE_SEG=0
 export SARAGOSSA_QWEN4_QSA_INDEXED_AR=0
 export SARAGOSSA_RUST_MOE_SHARED_U8=0
 export SARAGOSSA_QWEN4_HC_BOUNDARY=0
+export SARAGOSSA_QWEN4_MOE_DECODE=0
 ```
 
 For a two-row comparison with the original Flash-Next verifier, keep
@@ -90,11 +92,12 @@ The [verification tests](../src/decode_resident/flash_next/tests/verify_f.rs)
 also reproduce the original shared projection grid for longer batches.
 
 **`SARAGOSSA_QWEN4_PREFILL_FAST=0` alone does not select exact control E.**
-It leaves indexed QSA decode, shared u8 fusion and HC boundaries eligible.
+It leaves indexed QSA decode, shared u8 fusion, HC boundaries and
+three-dispatch MoE decode eligible.
 The campaign did not validate this configuration as a separate arm.
 
 For the 1024-row control E, use `--profile exact` without overrides or keep
-all six switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
+all seven switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
 `SARAGOSSA_QWEN4_PREFILL_ROWS=1024`. Controls A and E leave DeltaNet prework,
 HC decode fusion and suffix drafting off and fused shared gate/up on. The
 `exact` preset additionally disables dense Steel and NA GEMM. Use it for
@@ -125,6 +128,7 @@ replay comparisons.
 | Fused u8 shared expert (gate, up and SwiGLU) | On for Flash-Next only | `SARAGOSSA_RUST_MOE_SHARED_U8=0` disables fusion. An explicit `1` opts in all eligible executors. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs and Flash-Next verification with u8 QMM2 | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
+| Three-dispatch MoE decode | On for [eligible kernels and weights](#three-dispatch-moe-decode) | `SARAGOSSA_QWEN4_MOE_DECODE=0` restores seven launches. | Flash-Next greedy AR, depth-one MTP draft and its two-row verification | [Eligibility](../src/metal_backend/ops/moe/decode.rs), [identity tests](../src/decode_resident/flash_next/tests/moe_decode.rs) |
 | Flash-Next decode kernels | Parallel top-8 selection over 256 experts, fused routed/shared outputs without a residual, and the wide f32 router are on for eligible shapes. | Set `SARAGOSSA_QWEN4_DEC_TOPK_PAR`, `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` or `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE` to `0` to disable each kernel. | Qwen4 | [Runtime flags](../src/runtime_flags.rs) |
 | Reduced draft vocabulary | Off. The full head remains the fallback. | `SARAGOSSA_QWEN4_DRAFT_VOCAB=32k` or `64k` | Qwen4 resident u6 proposal heads | [Eligibility and measurements](perf/flashnext-draft-vocab.md) |
 | Qwen4 row prefill | On. Chunks start at 2048 rows with FAST (default) or 1024 without it and can halve down to 16 under memory pressure. | `SARAGOSSA_QWEN4_PREFILL_ROWS=N` (`0` or `1` for token-by-token replay). See [profiles](#profiles) for reference arithmetic. | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
@@ -192,6 +196,62 @@ only if you explicitly set `SARAGOSSA_RUST_MOE_SHARED_U8=1`. Setting
 `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP=0` also skips the library and still
 warns once when shared u8 fusion is enabled. If the library or any pipeline
 fails to compile, the executor warns and continues with separate projections.
+
+## Three-dispatch MoE decode
+
+Flash-Next uses three launches per eligible MoE by default. Set
+`SARAGOSSA_QWEN4_MOE_DECODE=0` before startup or pass
+`--set acceleration.qwen4_moe_decode=false` to skip the library and restore
+seven launches. The `exact` preset disables this optimization. The `fast`
+preset leaves the default implicit. An invalid environment value warns once
+and falls back to the profile setting or, if absent, the implicit default.
+
+The three launches run the router, selection with gate/up and SwiGLU, then
+down projection with ordered combine. This applies only to greedy AR and full-head
+depth-one MTP drafts and their batched verification pairs. Prefill (including
+a two-row tail), replay, one-row verification, sampling, DFlash, compact
+heads, suffix, hybrid and deeper drafts keep their usual paths.
+
+- The specialization requires hidden width 2048, intermediate width 512,
+  256 experts, top 8, routed u4 groups of 64, shared u8 groups of 128 and
+  f32 router and scalar weights. Metal must support 32-wide SIMD groups,
+  256 threads for selection and 288 for combine.
+- Keep shared u8 enabled (`SARAGOSSA_RUST_MOE_SHARED_U8`), with the standard
+  fast u8 QMV or two-row QMM2 profile. Keep `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP`,
+  `SARAGOSSA_RUST_FUSED_GATE_UP`, `SARAGOSSA_RUST_DENSE_QMV_FAST` and
+  `SARAGOSSA_RUST_TOPK8_FAST` enabled. Leave `SARAGOSSA_RUST_GATHER_FAST`
+  unrestricted so gate/up and down are both eligible.
+- Single rows require `SARAGOSSA_QWEN4_DEC_TOPK_PAR`,
+  `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` and `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE`.
+  Pairs require `SARAGOSSA_QWEN4_VERIFY_BATCHED=1`,
+  `SARAGOSSA_RUST_MOE_VERIFY_TAIL=2` and
+  `SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS` of at least two.
+
+If the MoE decode library or pipeline fails to build, the implicit default
+warns once and uses the original encoders. An explicit `=1` or
+`--set acceleration.qwen4_moe_decode=true` propagates that build error.
+An incompatible profile, layout or disabled prerequisite keeps the original
+encoders even when requested explicitly, with a warning once per row count
+for explicit requests. With the implicit default, a missing pipeline or
+incompatible checkpoint bypasses the folded encoder and its storage checks.
+The folded encoder rejects malformed affine or dense storage before dispatch.
+An error after dispatch propagates without retry.
+
+On Apple M5 Max with Qwen4-35B-A3B oQ4e-MTP at revision `f8864f9a`, the
+[identity checks](perf/methodology.md#flash-next-moe-decode) matched bit
+for bit at both prompt lengths with Metal fast math on and off. Each timing
+cell used 12 admitted ABBA/BAAB blocks with FAST prefill in 2048-row chunks.
+Both arms used serial recording without encode-ahead. Rates are medians
+over 24 takes per arm. Timing started at the last input token after prefill
+and MTP seeding and included the first generated token through output 128.
+The intervals refer to paired speedups.
+
+| Mode | Prompt tokens | A, seven launches (tok/s) | B, three launches (tok/s) | Speedup | Exact 95% interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Greedy AR | 4096 | 94.7 | 104.0 | 1.0987× | [1.0981, 1.0992] |
+| Greedy AR | 32768 | 91.6 | 100.2 | 1.0960× | [1.0926, 1.0993] |
+| MTP depth 1 | 4096 | 114.4 | 129.7 | 1.1347× | [1.1338, 1.1355] |
+| MTP depth 1 | 32768 | 115.2 | 129.1 | 1.1245× | [1.1182, 1.1318] |
 
 ## Merged and renamed flags
 

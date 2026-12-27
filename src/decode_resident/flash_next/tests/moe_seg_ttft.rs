@@ -50,7 +50,7 @@ fn qwen4_moe_seg_ttft_abba() -> DiagResult {
         assert_eq!(bm32 + calls, tiled, "unexpected fallback in {:?}", slot.arm);
         assert_eq!(session.guarded_chunk_rows, rows, "guard changed partition");
         Ok(Observation {
-            ttft,
+            elapsed: ttft,
             prefill: None,
             first,
             rows,

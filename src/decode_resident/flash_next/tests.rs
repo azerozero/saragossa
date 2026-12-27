@@ -10,6 +10,8 @@ mod hc_down;
 mod hc_fast;
 #[cfg(feature = "devtools")]
 mod layer_limit;
+#[cfg(feature = "devtools")]
+mod moe_decode;
 mod moe_fast;
 #[cfg(feature = "devtools")]
 mod moe_seg_ttft;
@@ -7025,11 +7027,16 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         );
     }
     session.verify_batched = Some(true);
+    // NOTE: Profile the same eligible calls as greedy AR and depth-one
+    // verification. DFlash and wider verify windows keep the legacy path.
+    let ar_step = |session: &mut FlashNextSession, token| {
+        session.with_moe_decode(!dflash, |s| s.step(token, false, false))
+    };
     // Prefill's last token produces the pending greedy token at exactly the
     // requested context length. FAST is allowed only on the prefill prefix.
     let seed = session.without_profiling(|session| {
         session.prefill(prefix)?;
-        Ok(session.step(last, false, false)?.argmax as usize)
+        Ok(ar_step(session, last)?.argmax as usize)
     })?;
     let checkpoint = session.checkpoint(Some(&guard))?;
     let tokens = session.without_profiling(|session| {
@@ -7037,7 +7044,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         let mut tokens = Vec::with_capacity(max_rows);
         for _ in 0..max_rows {
             tokens.push(next);
-            next = session.step(next, false, false)?.argmax as usize;
+            next = ar_step(session, next)?.argmax as usize;
         }
         Ok(tokens)
     })?;
@@ -7046,7 +7053,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
     let mut next = seed;
     let started = Instant::now();
     for _ in 0..steps {
-        next = session.step(next, false, false)?.argmax as usize;
+        next = ar_step(&mut session, next)?.argmax as usize;
     }
     let wall = started.elapsed();
     let ar = print_decode_verify_profile(
@@ -7058,9 +7065,14 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         None,
     )?;
     for rows in sizes {
+        let verify = |session: &mut FlashNextSession| {
+            session.with_moe_decode(!dflash && rows == 2, |s| {
+                s.verify_readback(&tokens[..rows], false)
+            })
+        };
         session.restore(&checkpoint)?;
         session.without_profiling(|session| {
-            session.verify_readback(&tokens[..rows], false)?;
+            verify(session)?;
             session.accept(rows - 1)
         })?;
         session.profiler_mut().ok_or("missing profiler")?.clear();
@@ -7068,7 +7080,7 @@ fn profile_qwen4_decode_verify() -> DiagResult {
         for _ in 0..steps {
             session.restore(&checkpoint)?;
             let started = Instant::now();
-            session.verify_readback(&tokens[..rows], false)?;
+            verify(&mut session)?;
             wall += started.elapsed();
             session.accept(rows - 1)?;
         }

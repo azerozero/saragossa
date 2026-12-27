@@ -204,6 +204,50 @@ fn qwen4_dec_flag(
     *cached.get_or_init(|| env_flag(name, default))
 }
 
+/// Only explicit requests enter folded validation and decline diagnostics
+/// when the executor or checkpoint cannot use three-launch MoE.
+#[cfg(gpu_metal)]
+pub(crate) fn qwen4_moe_decode(available: bool) -> bool {
+    qwen4_moe_decode_override().unwrap_or(available)
+}
+
+// NOTE: Other cached flags retain their existing invalid-value policy.
+// For MoE decode, a typo must not override the exact preset or turn the
+// implicit default into an explicit request to build the pipelines.
+fn parse_qwen4_moe_decode(value: &str) -> Option<bool> {
+    let setting = env_flag_value(value);
+    if setting.is_none() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            stderrln!(
+                "saragossa: invalid SARAGOSSA_QWEN4_MOE_DECODE, expected 0/false/off or 1/true/on. \
+                 Using the profile or default"
+            );
+        });
+    }
+    setting
+}
+
+#[cfg(any(test, gpu_metal))]
+pub(crate) fn qwen4_moe_decode_override() -> Option<bool> {
+    #[cfg(all(test, gpu_metal))]
+    if let Some(enabled) = QWEN4_MOE_DECODE_OVERRIDE.with(Cell::get) {
+        return Some(enabled);
+    }
+    const NAME: &str = "SARAGOSSA_QWEN4_MOE_DECODE";
+    static ENABLED: OnceLock<Option<bool>> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = env_var(NAME)?;
+        parse_qwen4_moe_decode(&value)
+            .or_else(|| profile::lookup(NAME).as_deref().and_then(env_flag_value))
+    })
+}
+
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_qwen4_moe_decode<R>(enabled: bool, run: impl FnOnce() -> R) -> R {
+    with_test_override(&QWEN4_MOE_DECODE_OVERRIDE, enabled, run)
+}
+
 /// Parallel selection for the single-row 256-expert top-8 softmax.
 #[cfg(gpu_metal)]
 pub(crate) fn qwen4_dec_topk_par() -> bool {
@@ -2302,6 +2346,8 @@ thread_local! {
     static QWEN4_QSA_ONEPASS_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_BF16_KV_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_QSA_STAGE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    static MOE_VERIFY_OVERRIDES: Cell<Option<(u8, usize)>> = const { Cell::new(None) };
+    static QWEN4_MOE_DECODE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_BOUNDARY_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static QWEN4_HC_DECODE_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static PREFILL_RESIDENT_TEST_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -2492,6 +2538,10 @@ pub(crate) fn moe_verify_rows_override() -> Option<bool> {
 /// under `SARAGOSSA_RUST_MOE_VERIFY_ROWS=1`; `=0` restores the old path.
 #[cfg(gpu_metal)]
 pub(crate) fn moe_verify_tail_level() -> u8 {
+    #[cfg(test)]
+    if let Some((level, _)) = MOE_VERIFY_OVERRIDES.get() {
+        return level;
+    }
     static LEVEL: OnceLock<u8> = OnceLock::new();
     *LEVEL.get_or_init(|| {
         env_var("SARAGOSSA_RUST_MOE_VERIFY_TAIL")
@@ -2539,11 +2589,20 @@ pub(crate) fn moe_gather_slots() -> usize {
     })
 }
 
+#[cfg(all(test, gpu_metal))]
+pub(crate) fn with_moe_verify_limits<R>(level: u8, rows: usize, run: impl FnOnce() -> R) -> R {
+    with_test_override(&MOE_VERIFY_OVERRIDES, (level, rows), run)
+}
+
 /// Maximum rows for the fused shared gate+up+SwiGLU of the verification
 /// (`SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS`): one threadgroup per row
 /// rereads the shared weights, beyond that the qmm2/skinny (single read) takes over.
 #[cfg(gpu_metal)]
 pub(crate) fn moe_verify_shared_fused_max_rows() -> usize {
+    #[cfg(test)]
+    if let Some((_, rows)) = MOE_VERIFY_OVERRIDES.get() {
+        return rows;
+    }
     static ROWS: OnceLock<usize> = OnceLock::new();
     *ROWS.get_or_init(|| {
         env_var("SARAGOSSA_RUST_MOE_VERIFY_SHARED_FUSED_MAX_ROWS")

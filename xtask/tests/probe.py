@@ -54,6 +54,8 @@ if "XTASK_PLAN" in env:
             assert env["SARAGOSSA_QWEN4_PREFILL_MOE_SEG"] == str(int(arm == "B"))
             slots.append((i, arm, True))
         slots.append((i, arm, False))
+    decode = {"moe_decode_ar_abba": "decode-ar-moe",
+              "moe_decode_mtp1_abba": "decode-mtp1-moe"}.get(test.split("::")[-1])
     takes = []
     for i, arm, warm in slots:
         pos = dict(block=plan["block"], slot=i, arm=arm, warm=warm)
@@ -69,6 +71,8 @@ if "XTASK_PLAN" in env:
         takes.append(dict(position=pos, start_unix_ms=1, ttft_ns=999 if warm else (200 if arm == "A" else 100),
                           first=7 if arm == "A" or not Path("mismatch").exists() else 9,
                           rows=2, reused=0, dispatch={}))
+        if decode and not Path("wrong-clock").exists():
+            takes[-1]["decode_ns"] = takes[-1].pop("ttft_ns")
     if Path("slot").exists():
         takes.append(takes[-1])
     if Path("warm").exists():
@@ -82,7 +86,7 @@ if "XTASK_PLAN" in env:
     digest = hashlib.sha256(b"".join(i.to_bytes(8, "little") for i in ids)).hexdigest()
     line = dict(revision="wrong" if Path("revision").exists() else "test-revision",
                 n=len(ids), prompt_sha256="wrong" if Path("prompt").exists() else digest,
-                endpoint="ar" if single is not None else "ar-moe", takes=takes)
+                endpoint=decode or ("ar" if single is not None else "ar-moe"), takes=takes)
     if not Path("missing").exists():
         for _ in range(2 if Path("duplicate").exists() else 1):
             print("SARAGOSSA_ABBA_V1", json.dumps(line))

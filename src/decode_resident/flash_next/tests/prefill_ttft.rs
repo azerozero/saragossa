@@ -154,7 +154,7 @@ fn warm_prefill(oracle: bool, mtp: bool) -> DiagResult {
                 );
             }
             Ok(Observation {
-                ttft,
+                elapsed: ttft,
                 prefill,
                 first,
                 rows,
