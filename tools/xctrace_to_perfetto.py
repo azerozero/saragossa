@@ -132,7 +132,7 @@ def convert(table, output, merge=None, top=20, process=None, schema=None):
         if not isinstance(document, dict) or not isinstance(document.get("traceEvents"), list):
             raise ValueError("Expected a SARAGOSSA_TRACE_CHROME document with traceEvents")
         anchor = min((e["ts"] for e in document["traceEvents"]
-                      if e.get("pid") == 2 and e.get("ph") == "X" and e.get("cat") != "GPU section"
+                      if e.get("pid") == 2 and e.get("ph") == "X" and e.get("cat") not in ("GPU section", "GPU untracked")
                       and isinstance(e.get("ts"), (float, int))), default=None)
         if anchor is None:
             raise ValueError("No GPU command buffer in the Chrome trace")

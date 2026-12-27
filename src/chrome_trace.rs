@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) mod intervals;
 mod metadata;
 #[cfg(gpu_metal)]
 pub(crate) use metadata::declined;
@@ -42,6 +43,7 @@ thread_local! {
 
 struct Writer {
     file: File,
+    has_events: bool,
     host_origin: Instant,
     id: usize,
     next_tid: usize,
@@ -55,6 +57,7 @@ impl Writer {
         file.write_all(br#"{"traceEvents":[]}"#)?;
         Ok(Self {
             file,
+            has_events: false,
             host_origin: Instant::now(),
             id: NEXT_WRITER.fetch_add(1, Ordering::Relaxed),
             next_tid: 1,
@@ -96,11 +99,8 @@ impl Writer {
     ) -> io::Result<()> {
         if !start.is_finite() || !end.is_finite() || start <= 0.0 || end <= start {
             if sections {
-                let mut bytes = serde_json::to_vec(&json!({"ph":"i", "s":"p", "pid":2, "tid":0,
+                let bytes = serde_json::to_vec(&json!({"ph":"i", "s":"p", "pid":2, "tid":0,
                     "ts":0, "name":"GPU section error", "cat":stage}))?;
-                if self.snapshot.is_some() || self.next_tid > 1 {
-                    bytes.insert(0, b',');
-                }
                 return self.append(bytes);
             }
             return Ok(());
@@ -151,9 +151,6 @@ impl Writer {
             return Ok(());
         };
         let mut bytes = Vec::new();
-        if next > 1 || self.snapshot.is_some() {
-            bytes.push(b',');
-        }
         if tid == next {
             self.next_tid += 1;
             serde_json::to_writer(
@@ -185,21 +182,38 @@ impl Writer {
     ) -> io::Result<()> {
         // Use the completed parent on this thread. Counter nanoseconds and
         // GPUStartTime do not necessarily share an epoch.
-        let Some((origin, tid)) = TRACKS.with_borrow(|tracks| {
+        let parent = TRACKS.with_borrow(|tracks| {
             (tracks.writer_id == self.id).then_some(())?;
             Some((tracks.gpu_origin?, *tracks.lanes.get(&(GPU, stage))?))
-        }) else {
-            return Ok(());
-        };
-        if !start.is_finite() || !end.is_finite() || start < origin || end <= start {
-            return Ok(());
-        }
+        });
+        let (origin, tid) = parent.unwrap_or_default();
         let ts = (start - origin) * 1e6;
+        let duration = (end - start) * 1e6;
+        if parent.is_none()
+            || !ts.is_finite()
+            || ts < 0.0
+            || !duration.is_finite()
+            || duration <= 0.0
+        {
+            let count = sections.count();
+            let cause = if parent.is_none() {
+                "missing parent lane"
+            } else {
+                "invalid parent time"
+            };
+            return self.append(serde_json::to_vec(&json!({
+                "ph":"i", "s":"t", "pid":2, "tid":tid, "ts":0,
+                "name":"GPU section totals", "cat":stage,
+                "args":{"cause":cause, "sampling_mode":mode, "expected":count+dropped,
+                        "emitted":0, "invalid":count, "clipped":0, "dropped":dropped,
+                        "truncated":dropped != 0, "totals":{}}
+            }))?);
+        }
         let mut bytes = Vec::new();
         let mut sections = sections.peekable();
         let first = sections.peek().and_then(|s| s.as_ref()).map(|s| s.start);
-        let mut totals = std::collections::BTreeMap::new();
-        let (mut expected, mut emitted, mut invalid, mut clipped) = (dropped, 0, 0, 0);
+        let mut measured = Vec::new();
+        let (mut expected, mut invalid, mut clipped) = (dropped, 0, 0);
         for section in sections {
             expected += 1;
             let Some(section) = section else {
@@ -215,16 +229,18 @@ impl Writer {
                 clipped += 1;
                 continue;
             };
+            if section.end <= section.start {
+                invalid += 1;
+                continue;
+            }
             let ns = section.end - section.start;
             if (section.end - base) as f64 > (end - start) * 1e9 {
                 clipped += 1;
                 continue;
             }
-            emitted += 1;
-            let total = totals.entry(section.name).or_insert((0_u128, 0_u64));
-            total.0 += u128::from(ns);
-            total.1 += section.launches;
-            bytes.push(b',');
+            if !bytes.is_empty() {
+                bytes.push(b',');
+            }
             serde_json::to_writer(
                 &mut bytes,
                 &json!({
@@ -233,23 +249,63 @@ impl Writer {
                     "args":section.paths.args(section.layer, section.launches, mode)
                 }),
             )?;
+            measured.push(section);
         }
-        let totals: serde_json::Map<_, _> = totals
-            .into_iter()
-            .map(|(name, (ns, launches))| {
-                (
-                    name.to_owned(),
-                    json!({"ms":ns as f64 / 1e6, "launches":launches}),
-                )
-            })
+        let emitted = measured.len();
+        let coverage = intervals::measure(&measured);
+        let totals: serde_json::Map<_, _> = coverage
+            .kinds
+            .iter()
+            .map(|(name, times)| (name.to_string(), times.json()))
             .collect();
-        bytes.push(b',');
+        // Missing samples can hide real work. Only label gaps in a complete
+        // buffer, and never turn the inferred complement into sample pairs.
+        let complete = emitted == expected && emitted > 0;
+        let untracked = complete.then(|| (duration - coverage.all.union_ns as f64 / 1e3).max(0.0));
+        if complete {
+            let base = measured[0].start;
+            for &(left, right) in &coverage.gaps {
+                let (a, b) = (&measured[left], &measured[right]);
+                let cause = if mode == "stage_boundary" {
+                    "between sampled compute encoders"
+                } else {
+                    "between dispatch samples"
+                };
+                bytes.push(b',');
+                serde_json::to_writer(
+                    &mut bytes,
+                    &json!({
+                        "ph":"X","pid":2,"tid":tid,"cat":"GPU untracked","name":"untracked",
+                        "ts":ts + (a.end - base) as f64 / 1e3, "dur":(b.start - a.end) as f64 / 1e3,
+                        "args":{"cause":cause,"after":a.name,"after_layer":a.layer,
+                                "before":b.name,"before_layer":b.layer,"section_index":right}
+                    }),
+                )?;
+            }
+            let last = measured.iter().map(|s| s.end).max().unwrap_or(base);
+            let extent = (last - base) as f64 / 1e3;
+            if duration > extent {
+                bytes.push(b',');
+                serde_json::to_writer(
+                    &mut bytes,
+                    &json!({
+                        "ph":"X","pid":2,"tid":tid,"cat":"GPU untracked","name":"untracked",
+                        "ts":ts + extent, "dur":duration - extent,
+                        "args":{"cause":"buffer edges outside the first-to-last sample range"}
+                    }),
+                )?;
+            }
+        }
+        if !bytes.is_empty() {
+            bytes.push(b',');
+        }
         serde_json::to_writer(
             &mut bytes,
             &json!({
                 "ph":"i", "s":"t", "pid":2, "tid":tid, "ts":ts,
                 "name":"GPU section totals", "cat":stage,
-                "args":{"totals":totals, "sampling_mode":mode, "truncated":dropped != 0,
+                "args":{"totals":totals, "all":coverage.all.json(),
+                        "untracked_ms":untracked.map(|us| us / 1e3), "sampling_mode":mode, "truncated":dropped != 0,
                         "expected":expected,"emitted":emitted,"invalid":invalid,"clipped":clipped,
                         "outside_buffer":clipped, "dropped":dropped}
             }),
@@ -262,6 +318,10 @@ impl Writer {
         // servers without an explicit profiling shutdown. No growing RAM log.
         bytes.extend_from_slice(b"]}");
         self.file.seek(SeekFrom::End(-2))?;
+        if self.has_events {
+            self.file.write_all(b",")?;
+        }
+        self.has_events = true;
         self.file.write_all(&bytes)
     }
 }
@@ -597,7 +657,7 @@ mod tests {
         assert_eq!(summary["ph"], "i");
         assert_eq!(
             summary["args"]["totals"]["HC"],
-            json!({"ms":0.003,"launches":5})
+            json!({"union_ms":0.003,"exclusive_ms":0.003,"sum_ms":0.003,"launches":5})
         );
         assert_eq!(summary["args"]["outside_buffer"], 1);
         assert_eq!(summary["args"]["truncated"], true);
@@ -605,6 +665,100 @@ mod tests {
         assert_eq!(summary["args"]["invalid"], 1);
         assert_eq!(summary["args"]["clipped"], 1);
         assert_eq!(summary["args"]["emitted"], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_experts_and_inter_encoder_gaps_are_disjoint() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.json");
+        let mut writer = Writer::create(&path)?;
+        writer.command("AR step", 1.0, 1.001, true)?;
+        let pair = |name, start, end| {
+            Some(GpuSection {
+                name,
+                layer: Some(15),
+                launches: 1,
+                paths: paths::Paths::default(),
+                start,
+                end,
+            })
+        };
+        writer.gpu_sections(
+            "AR step",
+            (1.0, 1.001),
+            "stage_boundary",
+            0,
+            [
+                pair("MoE", 129_460, 169_460),
+                pair("shared expert", 129_920, 166_920),
+                pair("MoE", 160_000, 170_000),
+                pair("HC", 697_000, 707_000),
+            ]
+            .into_iter(),
+        )?;
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let events = trace["traceEvents"].as_array().unwrap();
+        let summary = &events.last().unwrap()["args"];
+        assert_eq!(summary["expected"], 4);
+        assert_eq!(summary["emitted"], 4);
+        assert_eq!(
+            summary["totals"]["MoE"],
+            json!({
+                "sum_ms":0.05, "union_ms":0.04054, "exclusive_ms":0.00354, "launches":2
+            })
+        );
+        assert_eq!(summary["totals"]["shared expert"]["exclusive_ms"], 0.0);
+        assert_eq!(
+            summary["all"],
+            json!({
+                "sum_ms":0.097, "union_ms":0.05054, "exclusive_ms":0.01354, "launches":4
+            })
+        );
+        let gaps: Vec<_> = events.iter().filter(|e| e["name"] == "untracked").collect();
+        assert_eq!(gaps.len(), 2);
+        assert_eq!(gaps[0]["ts"], 40.54);
+        assert_eq!(gaps[0]["dur"], 527.0);
+        assert_eq!(gaps[0]["args"]["before_layer"], 15);
+        assert_eq!(gaps[0]["args"]["cause"], "between sampled compute encoders");
+        assert!((summary["untracked_ms"].as_f64().unwrap() - 0.94946).abs() < 1e-10);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_invalid_parent_keeps_a_failed_summary() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("trace.json");
+        let mut writer = Writer::create(&path)?;
+        writer.gpu_sections(
+            "AR step",
+            (1.0, 2.0),
+            "stage_boundary",
+            0,
+            [None].into_iter(),
+        )?;
+        writer.command("AR step", 1.0, 2.0, true)?;
+        writer.gpu_sections(
+            "AR step",
+            (2.0, f64::NAN),
+            "stage_boundary",
+            0,
+            [None].into_iter(),
+        )?;
+        let trace: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let events = trace["traceEvents"].as_array().unwrap();
+        let summaries: Vec<_> = events
+            .iter()
+            .filter(|e| e["name"] == "GPU section totals")
+            .collect();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0]["args"]["cause"], "missing parent lane");
+        assert_eq!(summaries[1]["args"]["cause"], "invalid parent time");
+        for e in summaries {
+            assert_eq!(e["args"]["expected"], 1);
+            assert_eq!(e["args"]["invalid"], 1);
+            assert_eq!(e["args"]["emitted"], 0);
+        }
         Ok(())
     }
 

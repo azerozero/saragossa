@@ -1,7 +1,5 @@
 //! Opt-in GPU timestamps for the resident prefill and Flash-Next decode.
 
-use std::collections::HashMap;
-
 use metal::{
     CommandBufferRef, ComputeCommandEncoderRef, CounterSampleBuffer, CounterSampleBufferDescriptor,
     Device, MTLCommandBufferStatus, MTLCounterSamplingPoint, MTLStorageMode, NSRange,
@@ -147,12 +145,6 @@ fn resolve_timestamps(buffer: &metal::CounterSampleBufferRef, range: NSRange) ->
         .map_err(error)?;
         Ok(samples)
     })
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct TimingAccum {
-    total_ns: u128,
-    calls: u64,
 }
 
 /// Timestamp pairs for one command buffer. Decode reuses the storage across steps.
@@ -412,36 +404,32 @@ impl KernelTiming {
 
     /// Prints the per-label table after `wait_until_completed`.
     pub(super) fn dump_report(&self, command: &CommandBufferRef) -> Result<()> {
-        let mut rows: HashMap<&'static str, TimingAccum> = HashMap::new();
-        for GpuSection {
-            name, start, end, ..
-        } in self.sections(command)?.flatten()
-        {
-            let entry = rows.entry(name).or_default();
-            entry.total_ns += u128::from(end - start);
-            entry.calls += 1;
-        }
-        let denominator = rows.values().map(|row| row.total_ns).sum::<u128>();
+        let sections: Vec<_> = self.sections(command)?.flatten().collect();
+        let coverage = crate::chrome_trace::intervals::measure(&sections);
+        let denominator = coverage.all.union_ns;
         if denominator == 0 {
             stderrln!("gpu_timestamps no_valid_samples=1");
             return Ok(());
         }
-        let mut sorted = rows.into_iter().collect::<Vec<_>>();
-        sorted.sort_by_key(|(_, row)| std::cmp::Reverse(row.total_ns));
+        let mut sorted = coverage.kinds.into_iter().collect::<Vec<_>>();
+        sorted.sort_by_key(|(_, row)| std::cmp::Reverse(row.union_ns));
         stderrln!(
-            "gpu_timestamps summary mode={:?} samples={} used_pairs={} dropped_sections={} total_ms={:.3}",
+            "gpu_timestamps summary mode={:?} samples={} used_pairs={} dropped_sections={} union_ms={:.3} exclusive_ms={:.3} sum_ms={:.3}",
             self.mode,
             self.next_sample,
             self.pairs.len(),
             self.dropped,
-            denominator as f64 / 1.0e6
+            denominator as f64 / 1e6,
+            coverage.all.exclusive_ns as f64 / 1e6,
+            coverage.all.sum_ns as f64 / 1e6,
         );
-        for (label, accum) in sorted {
-            let total_ms = accum.total_ns as f64 / 1.0e6;
-            let pct = accum.total_ns as f64 * 100.0 / denominator as f64;
+        for (label, row) in sorted {
             stderrln!(
-                "gpu_timestamps label={label} calls={} total_ms={total_ms:.3} pct={pct:.2}",
-                accum.calls
+                "gpu_timestamps label={label} calls={} union_ms={:.3} exclusive_ms={:.3} sum_ms={:.3}",
+                row.calls,
+                row.union_ns as f64 / 1e6,
+                row.exclusive_ns as f64 / 1e6,
+                row.sum_ns as f64 / 1e6,
             );
         }
         Ok(())

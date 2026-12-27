@@ -39,13 +39,57 @@ def section_key(event):
 
 
 @dataclass
+class Times:
+    # Microseconds within one step. Add these only across disjoint steps.
+    union: float = 0.
+    exclusive: float = 0.
+    summed: float = 0.
+    launches: int = 0
+
+    def add(self, row):
+        self.union += row.union
+        self.exclusive += row.exclusive
+        self.summed += row.summed
+        self.launches += row.launches
+
+
+def measure(intervals):
+    """Sweep (event, group, launches) triples. Nested passes share a group."""
+    rows, total, edges = defaultdict(Times), Times(), []
+    for e, name, launches in intervals:
+        for row in (rows[name], total):
+            row.summed += e["dur"]
+            row.launches += launches
+        edges.extend(((e["ts"], 1, name), (end(e), -1, name)))
+    active = {}
+    previous = 0
+    for time, change, name in sorted(edges):
+        span = time - previous
+        if active:
+            total.union += span
+            if len(active) == 1:
+                rows[next(iter(active))].exclusive += span
+                total.exclusive += span
+        count, start = active.get(name, (0, time))
+        if count + change:
+            active[name] = count + change, start
+        else:
+            rows[name].union += time - start
+            del active[name]
+        previous = time
+    return rows, total
+
+
+@dataclass
 class Step:
     parent: dict
     sections: list = field(default_factory=list)
     host: list = field(default_factory=list)
     gpu: list = field(default_factory=list)
-    times: dict = field(default_factory=lambda: defaultdict(float))
-    overlap: bool = False
+    times: dict = field(default_factory=dict)
+    kinds: dict = field(default_factory=dict)
+    total: Times = field(default_factory=Times)
+    kernels: list = field(default_factory=list)
 
     def width(self):
         # The host and GPU clocks have unrelated epochs.
@@ -68,29 +112,35 @@ def check_step(step, path):
         value = info.get(key, 0 if key in ("outside_buffer", "dropped") else None)
         if type(value) is not int or value != count:
             raise error
-    totals = defaultdict(lambda: [0., 0])
-    previous = step.parent["ts"]
-    for e in step.sections:
-        if e["ph"] != "X":
-            raise error
-        if e["ts"] + 1e-6 < previous:
-            # Separate compute passes can overlap, including routed and shared
-            # experts. Dispatch samples use barriers inside a single encoder.
-            if info["sampling_mode"] != "stage_boundary":
-                raise error
-            step.overlap = True
-        previous = max(previous, end(e))
-        row = totals[e["name"]]
-        row[0] += e["dur"] / 1000
-        row[1] += e["args"]["launches"]
+    if any(e["ph"] != "X" for e in step.sections):
+        raise error
+    totals, all_sections = measure((e, e["name"], e["args"]["launches"]) for e in step.sections)
     if totals.keys() != info.get("totals", {}).keys():
         raise error
-    for name, (ms, count) in totals.items():
-        expected = info["totals"][name]
-        if (type(expected.get("launches")) is not int or expected["launches"] != count
-                or type(expected.get("ms")) not in (int, float)
-                or not math.isclose(ms, expected["ms"], rel_tol=1e-10, abs_tol=1e-12)):
+
+    def check_time(value, us):
+        # Chrome timestamps are absolute microseconds rounded to doubles.
+        if type(value) not in (int, float) or not math.isclose(
+                value, us / 1000, rel_tol=1e-10, abs_tol=1e-8):
             raise error
+
+    def check_row(expected, row):
+        if type(expected.get("launches")) is not int or expected["launches"] != row.launches:
+            raise error
+        if "ms" in expected and "all" not in info:
+            # Older captures stored only the sum. Recompute all savings.
+            check_time(expected["ms"], row.summed)
+        else:
+            check_time(expected.get("sum_ms"), row.summed)
+            check_time(expected.get("union_ms"), row.union)
+            check_time(expected.get("exclusive_ms"), row.exclusive)
+
+    for name, row in totals.items():
+        check_row(info["totals"][name], row)
+    if "all" in info:
+        check_row(info["all"], all_sections)
+    if "untracked_ms" in info:
+        check_time(info["untracked_ms"], step.parent["dur"] - all_sections.union)
 
 
 class Trace:
@@ -135,11 +185,12 @@ class Trace:
             if e["ph"] != "X" and name != SUMMARY:
                 continue
             if not math.isfinite(e["ts"]) or not math.isfinite(end(e)) or (
-                    e["ph"] == "X" and e["dur"] <= 0):
+                    e["ph"] == "X" and (e["dur"] <= 0 or end(e) <= e["ts"])):
                 raise ValueError(f"{path}: invalid interval for {name}")
-            if cat == SECTION or name == SUMMARY:
+            if cat in (SECTION, "GPU untracked") or name == SUMMARY:
                 slices.append(e)
-                modes.add(args["sampling_mode"])
+                if cat != "GPU untracked":
+                    modes.add(args["sampling_mode"])
             elif cat == "Metal":
                 kernels.append(e)
             elif e["pid"] == 2:
@@ -166,11 +217,10 @@ class Trace:
                 raise ValueError(f"{path}: GPU section outside its command buffer")
             step = lanes[tid][i]
             step.gpu.append(e)
-            if e["name"] != SUMMARY:
+            if e.get("cat") == SECTION:
                 if type(e["args"]["launches"]) is not int or e["args"]["launches"] < 0:
                     raise ValueError(f"{path}: invalid launch count")
                 step.sections.append(e)
-                step.times[section_key(e)] += e["dur"] / 1000
         # A missing sample must not silently shift all later matches.
         steps = sorted((s for s in parents if s.gpu or s.parent["name"] in MEASURED
                         or s.parent.get("args", {}).get("sections_requested")),
@@ -194,8 +244,10 @@ class Trace:
                 raise ValueError(f"{path}: incomplete host {cat} spans for {name}")
             for step, span in zip(by_name[name], sorted(spans, key=lambda e: e["ts"])):
                 step.host.append(span)
-        self.rows = defaultdict(lambda: [0., 0])
-        self.kernels = defaultdict(lambda: [0., 0])
+        self.rows = defaultdict(Times)
+        self.kinds = defaultdict(Times)
+        self.total = Times()
+        self.kernels = defaultdict(Times)
         self.host = defaultdict(float)
         for step in self.steps:
             step.host.sort(key=lambda e: e["ts"])
@@ -205,9 +257,6 @@ class Trace:
                 for key in PATHS:
                     if key in e["args"]:
                         self.paths[section_key(e), key].add(e["args"][key])
-                row = self.rows[section_key(e)]
-                row[0] += e["dur"]
-                row[1] += e["args"]["launches"]
         # Instruments alignment is approximate. A crossing interval cannot
         # establish complete coverage, even if its start matches a section.
         times = [s.parent["ts"] for s in self.steps]
@@ -232,9 +281,11 @@ class Trace:
                 continue
             counts[i][j] += 1
             key = section_key(step.sections[j])
-            row = self.kernels[f"{key} / {e['name']}"]
-            row[0] += e["dur"]
-            row[1] += 1
+            step.kernels.append((e, f"{key} / {e['name']}", 1))
+        for step in self.steps:
+            rows, _ = measure(step.kernels)
+            for name, row in rows.items():
+                self.kernels[name].add(row)
 
         # A partial Instruments export can contain plausible intervals for
         # every step while missing a single launch. Require exact coverage.
@@ -260,19 +311,33 @@ def match_sections(a, b):
             for e in step.sections:
                 if e["name"] == "MoE" and e["args"].get("moe") == "fused3":
                     merged.add(section_key(e))
-    for key in sorted(merged):
-        shared = key.replace("MoE", "shared expert", 1)
-        if not any(shared in t.rows for t in (a, b)):
-            continue
-        print(f"  {key} includes shared expert on both sides")
-        for t in (a, b):
-            if shared in t.rows:
-                us, launches = t.rows.pop(shared)
-                t.rows[key][0] += us
-                t.rows[key][1] += launches
-            for step in t.steps:
-                if shared in step.times:
-                    step.times[key] += step.times.pop(shared)
+    aliases = {key.replace("MoE", "shared expert", 1): key for key in merged}
+    shared = {section_key(e) for t in (a, b) for s in t.steps for e in s.sections
+              if e["name"] == "shared expert"}
+    for key in sorted(shared & aliases.keys()):
+        print(f"  {aliases[key]} includes shared expert on both sides")
+    for arm, t in zip("AB", (a, b)):
+        warnings = set()
+        for step in t.steps:
+            # Relabel before sweeping. Adding even the per-kind unions here
+            # would double count concurrent routed and shared phases.
+            spans = []
+            for e in step.sections:
+                key = section_key(e)
+                spans.append((e, aliases.get(key, key), e["args"]["launches"]))
+            step.times, _ = measure(spans)
+            step.kinds, step.total = measure(
+                (e, "MoE" if section_key(e) in aliases else e["name"], n) for e, _, n in spans)
+            t.total.add(step.total)
+            for rows, dest in ((step.times, t.rows), (step.kinds, t.kinds)):
+                for key, row in rows.items():
+                    dest[key].add(row)
+            for key, row in [("all sections", step.total), *step.kinds.items(), *step.times.items()]:
+                if row.summed > row.union * 1.10 + 1e-6:
+                    warnings.add(key)
+        if warnings:
+            print(f"warning: {arm} sum exceeds union by more than 10% in at least one step: "
+                  + ", ".join(sorted(warnings)))
     for i, (x, y) in enumerate(zip(a.steps, b.steps), 1):
         if x.times.keys() != y.times.keys():
             raise ValueError(f"incomplete or incompatible section coverage at step {i}")
@@ -303,8 +368,6 @@ def verify(a, b, allowed, allow_extra):
             print(f"  path {section} {key}: {left} -> {right}")
     if a.mode != b.mode:
         raise ValueError("sampling mode differs")
-    if any(step.overlap for t in (a, b) for step in t.steps):
-        print("Stage intervals overlap. Section sums count concurrent time in each pass.")
     if len(a.steps) != len(b.steps):
         raise ValueError("step count after skip differs")
     if a.meta != b.meta:
@@ -330,24 +393,31 @@ def verify(a, b, allowed, allow_extra):
 
 def report(a, b):
     n = len(a.steps)
-    delta = (sum(r[0] for r in a.rows.values()) - sum(r[0] for r in b.rows.values())) / (1000 * n)
+    scale = 1000 * n
 
     def table(title, left, right, total=False):
-        print(f"\n{title:<33} {'A ms/step':>11} {'B ms/step':>11} {'A-B ms':>11}"
-              f" {'A launches/step':>16} {'B launches/step':>16} {'share':>9}")
-        rows = []
-        for name in left.keys() | right.keys():
-            x, u = left.get(name, (0, 0))
-            y, v = right.get(name, (0, 0))
-            rows.append((name, x / (1000 * n), y / (1000 * n), u / n, v / n))
-        rows.sort(key=lambda r: (r[2] - r[1], r[0]))
+        print(f"\n{title:<33} {'A union':>11} {'B union':>11} {'A-B union':>11}"
+              f" {'A exclusive':>12} {'B exclusive':>12} {'A-B exclusive':>13}"
+              f" {'A sum':>11} {'B sum':>11} {'A launches':>11} {'B launches':>11}")
+        rows = [(key, left.get(key, Times()), right.get(key, Times()))
+                for key in left.keys() | right.keys()]
+        rows.sort(key=lambda r: (r[2].union - r[1].union, r[0]))
         if total:
-            rows.append(("GPU section total", *(sum(c) for c in zip(*(r[1:] for r in rows)))))
-        for name, x, y, u, v in rows:
-            share = f"{100 * (x-y) / delta:.1f}%" if abs(delta) > 1e-12 else "n/a"
-            print(f"{name:<33} {x:11.6f} {y:11.6f} {x-y:+11.6f} {u:16.2f} {v:16.2f} {share:>9}")
+            rows.append(("GPU section total", a.total, b.total))
+        for name, x, y in rows:
+            print(f"{name:<33} {x.union/scale:11.6f} {y.union/scale:11.6f} {(x.union-y.union)/scale:+11.6f}"
+                  f" {x.exclusive/scale:12.6f} {y.exclusive/scale:12.6f} {(x.exclusive-y.exclusive)/scale:+13.6f}"
+                  f" {x.summed/scale:11.6f} {y.summed/scale:11.6f} {x.launches/n:11.2f} {y.launches/n:11.2f}")
 
-    table("section (saving = A-B)", a.rows, b.rows, True)
+    print("Times in ms/step, savings = A-B. Sums include concurrent passes.")
+    table("kind", a.kinds, b.kinds, True)
+    table("section by layer", a.rows, b.rows)
+    print(f"\n{'elapsed ms/step':<33} {'A':>11} {'B':>11} {'A-B':>11}")
+    parents = [sum(step.parent["dur"] for step in t.steps) / scale for t in (a, b)]
+    for name, (x, y) in (("GPU command buffer", parents),
+                         ("GPU untracked", [max(0., p - t.total.union / scale)
+                                            for p, t in zip(parents, (a, b))])):
+        print(f"{name:<33} {x:11.6f} {y:11.6f} {x-y:+11.6f}")
     for lane in (*HOST, "total"):
         def host_ms(t):
             us = sum(t.host.values()) if lane == "total" and t.host else t.host.get(lane)
@@ -363,9 +433,9 @@ def report(a, b):
         print("\nMetal deltas unavailable (missing or incomplete matched kernel coverage)")
         if a.has_kernels or b.has_kernels:
             arm, rows = ("A", a.kernels) if a.has_kernels else ("B", b.kernels)
-            print(f"Metal by start (approximate, {arm} only)    ms/step    launches/step")
-            for name, (us, count) in sorted(rows.items(), key=lambda item: -item[1][0]):
-                print(f"{name:<40} {us / (1000 * n):11.6f} {count / n:16.2f}")
+            print(f"Metal by start (approximate, {arm} only)    union ms/step    launches/step")
+            for name, row in sorted(rows.items(), key=lambda item: -item[1].union):
+                print(f"{name:<40} {row.union / scale:11.6f} {row.launches / n:16.2f}")
 
 
 def aligned(a, b):
@@ -388,10 +458,16 @@ def aligned(a, b):
                     yield dict(ph="M", name="thread_name", pid=pid, tid=lanes[key], args={"name": label})
                 origin = step.host[0]["ts"] if e["pid"] == 1 else step.parent["ts"]
                 yield dict(e, pid=pid, tid=lanes[key], ts=offset + (e["ts"] - origin))
-        current = x.times.keys() | y.times.keys()
+        def counters(step):
+            return {**step.times, **{f"kind / {k}": v for k, v in step.kinds.items()},
+                    "GPU section total": step.total}
+        left, right = counters(x), counters(y)
+        current = left.keys() | right.keys()
         for key in sorted(current | previous):
+            u, v = left.get(key, Times()), right.get(key, Times())
             yield dict(ph="C", pid=3, tid=0, name=key, ts=offset,
-                       args={"ms": x.times.get(key, 0.) - y.times.get(key, 0.)})
+                       args={"union_ms": (u.union - v.union) / 1000,
+                             "exclusive_ms": (u.exclusive - v.exclusive) / 1000})
         previous = current
         offset += max(x.width(), y.width()) + 1
 

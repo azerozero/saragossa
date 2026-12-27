@@ -51,6 +51,7 @@ class ConversionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(tool.subprocess, "run", side_effect=fake_export) as run:
             source, out = Path(tmp) / "trace.json", Path(tmp) / "merged.json"
             original = [{"ph": "X", "pid": 1, "ts": 0}, {"ph": "X", "pid": 2, "ts": 42.5}]
+            original.append({"ph": "X", "pid": 2, "ts": 2, "cat": "GPU untracked"})
             source.write_text(json.dumps({"traceEvents": original}))
             args = ["convert", "fixture.trace", "--merge", str(source), "--process", "saragossa",
                     "-o", str(out), "--top", "1"]
@@ -58,9 +59,9 @@ class ConversionTests(unittest.TestCase):
                 tool.main()
             self.assertEqual(run.call_count, 2)
             events = json.loads(out.read_text())["traceEvents"]
-            self.assertEqual(events[:2], original)
-            self.assertEqual(events[2]["args"]["name"], "Metal kernels (xctrace)")
-            spans = [e for e in events[2:] if e["ph"] == "X"]
+            self.assertEqual(events[:3], original)
+            self.assertEqual(events[3]["args"]["name"], "Metal kernels (xctrace)")
+            spans = [e for e in events[3:] if e["ph"] == "X"]
             self.assertEqual([(e["name"], e["ts"], e["dur"]) for e in spans],
                              [("mix", 43, 1.999), ("argmax", 44, 2.222), ("mix", 51, 1.999)])
             self.assertNotEqual(spans[0]["tid"], spans[1]["tid"])

@@ -212,7 +212,7 @@ fn check_trace(events: &[Value], mtp: bool, batched: bool) -> DiagResult {
                     row["launches"].as_u64().is_some_and(|n| n > 0),
                     "{name}: {event}"
                 );
-                assert!(row["ms"].as_f64().is_some_and(|ms| ms > 0.0));
+                assert!(row["union_ms"].as_f64().is_some_and(|ms| ms > 0.0));
             }
             if stage == "AR step" {
                 for name in ["PLE", "DeltaNet", "final norm/mixer"] {

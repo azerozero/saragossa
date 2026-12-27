@@ -98,21 +98,33 @@ Choose **Open trace file** and load `merged.json` or `sections.json`.
   so the last HC combine can include the final norm. Shared and routed work
   can alternate. Both builds split the rows path at the same boundaries.
   A folded `moe=fused3` includes the shared expert in its three launches.
-  For `moe=legacy7`, add the routed and shared slices of the layer to
-  recover all seven launches. Other single-row fallbacks use `moe=legacy`.
+  For `moe=legacy7`, add the routed and shared **launch counts** of the
+  layer to recover all seven launches. The intervals can overlap. Other single-row fallbacks use `moe=legacy`.
   The generic rows fallback can also contain a merged MoE.
 - Each recorded buffer owns its counter pairs and shared sample storage until
   completion. An AR successor and a prepared MTP verifier can record while
   the preceding buffer runs. Cancelled recordings emit no steps.
   `encode` records `serial` or `ahead` for the submitted buffer.
-- **GPU section totals** sums milliseconds and launches by kind. Both
-  sampling modes use paired Metal CPU/GPU timestamps before and after the
+- **GPU section totals** gives three times per kind per command buffer.
+  `union_ms` counts each covered instant once. `exclusive_ms` counts the
+  part of that union with no other kind active. `sum_ms` adds all pass
+  lengths, including concurrent work. `launches` is always additive.
+  The `all` row measures the union across kinds, the time covered by
+  exactly one kind, and the sum of all spans. Both sampling modes use
+  paired Metal CPU/GPU timestamps before and after the
   work to convert counter ticks to nanoseconds. The first reserved start
   anchors the sections to the buffer start. The offset is approximate.
   If that sample is invalid, later samples cannot replace it. The summary
   includes `expected`, `emitted`, `invalid`, `clipped` and `dropped` counts.
   The limit is 4096 samples (2048 pairs) per buffer. The tail still runs
   when the buffer fills.
+- **GPU untracked** slices cover the complement of the measured union
+  in a complete parent. `untracked_ms` includes the internal gaps and the
+  remaining buffer edges. The latter appear at the end because the first
+  sample anchors the trace. Their true split between startup and teardown
+  is unknown. Internal gaps name the adjacent passes, layers and zero-based
+  index of the following section. These inferred intervals have no launches
+  and never count as samples. Incomplete steps omit them.
 - **Metal kernels (xctrace)** shows recorded compute intervals. The converter
   queries `xctrace export --toc` then selects only the GPU intervals table
   with `--xpath`. For multiple runs, pass `--run NUMBER` from the TOC
@@ -142,6 +154,31 @@ samples on the CPU after command completion. Extra boundaries can change
 timings. Use these runs for attribution and measure throughput separately
 with profiling off.
 
+### Stage sampling can reverse the apparent effect of folding
+
+On a 40-layer M5 Max capture, the traced fused buffers took 10.081 ms per
+AR step versus 9.170 ms for legacy after two warm-ups. An independent
+untraced ABBA found fused about 0.94 ms/step faster. Section tracing
+perturbs this comparison. The old captures also lacked the final head
+sample, so only the internal gaps and completed parent times are useful
+for this diagnosis.
+
+In all 16 fused steps the two large gaps precede sections 80 and 160,
+the final HC combine of layers 15 and 31. Internal gaps averaged 1.069 ms
+per step versus 0.028 ms in legacy. The three folded dispatches are already
+inside the preceding MoE encoder. The next operation in the layer is the
+HC encoder switch and its buffer barrier. There is no intervening model
+dispatch, CPU wait or counter resolve. Stage sampling ends one compute
+pass and starts another there. Resolution runs after completion. The gaps
+also occur on the first serial recording. Encode-ahead records the next
+buffer on the CPU and never submits it in the middle of this one.
+
+The observable boundary is a gap between sampled encoders. The timestamps
+cannot distinguish driver scheduling, synchronization and device idle
+time. Keep that time untracked. To isolate the overhead, compare the same
+switch arms with sections off and on, then repeat with encode-ahead off.
+Use an untraced ABBA for the throughput decision.
+
 ## Compare a decode lever
 
 Use one session and one request per file. The `accelerations` event records
@@ -159,15 +196,20 @@ changes. A section can report several choices joined by `+`. Repeat
 workload metadata and ordered decode stages must agree. Each measured buffer,
 including warm-up, must have one complete summary matching its slices and
 launch counts. Missing, invalid, clipped or truncated measurements fail
-comparison. Stage intervals can overlap, so the sum of section durations
-counts concurrent work in each pass. Kernel deltas require full matched
+comparison. Overlapping samples are valid in either mode. A warning flags
+any retained step where the sum exceeds the union by more than 10% for a
+row or the whole step. Kernel deltas require full matched
 coverage of the retained launches on both sides. A kernel that intersects
 multiple passes or a partial export still permits a section comparison.
 
-Positive A−B is time saved per step. Shares use the sum of section savings.
-The comparator includes the shared expert on both sides when one driver
-folds it into MoE. A switch may have no
-observed effect when the driver declines a shape. Confirm a change from
+Positive A−B is time saved per step. The tables average the union and
+exclusive time computed separately in each buffer. The layer table treats
+different layers as different groups. When one driver folds the shared
+expert into MoE, the comparator relabels that layer on both sides before
+computing either metric. The sum columns diagnose overlap only. The
+command buffer and its untracked time appear separately. Older summaries
+with only `ms` are checked against the sum and recomputed from the slices.
+A switch may have no observed effect when the driver declines a shape. Confirm a change from
 `legacy7` to `fused3` on eligible layers. Measure end-to-end performance
 separately with tracing off.
 
@@ -215,7 +257,7 @@ the path while requesting the profiling switches. It exercises sink selection,
 a submission callback and dispatch choices, and checks stderr. It stops at
 the Metal boundary.
 
-GPU overhead is **unmeasured**. To measure it, build the parent of the
+The overhead of **disabled** tracing is unmeasured. To measure it, build the parent of the
 tracing series (A) and the candidate (B) in release mode with matching
 features. Unset the trace variable in both. Under the same GPU lock,
 warm both binaries, then repeat A–B–B–A blocks with identical model, prompt

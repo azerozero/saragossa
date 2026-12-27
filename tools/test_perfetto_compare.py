@@ -76,12 +76,12 @@ class CompareTests(unittest.TestCase):
         self.assertIn("B.json  sampling_mode=stage_boundary  steps=2", table)
         self.assertIn("cargo xtask abba", table)
         lines = [" ".join(row.split()) for row in table.splitlines()]
-        self.assertIn("MoE [L0] 1.200000 0.450000 +0.750000 7.00 3.00 107.1%", lines)
-        self.assertIn("HC [L0] 0.300000 0.350000 -0.050000 2.00 2.00 -7.1%", lines)
+        self.assertIn("MoE [L0] 1.200000 0.450000 +0.750000 1.200000 0.450000 +0.750000 1.200000 0.450000 7.00 3.00", lines)
+        self.assertIn("HC [L0] 0.300000 0.350000 -0.050000 0.300000 0.350000 -0.050000 0.300000 0.350000 2.00 2.00", lines)
         self.assertLess(table.index("MoE [L0]"), table.index("HC [L1]"))
         self.assertLess(table.index("HC [L1]"), table.index("HC [L0]"))
         self.assertIn("host total 0.610000 0.410000 +0.200000", lines)
-        self.assertIn("MoE [L0] / gemv 0.100000 0.100000 +0.000000 1.00 1.00 0.0%", lines)
+        self.assertIn("MoE [L0] / gemv 0.100000 0.100000 +0.000000 0.100000 0.100000 +0.000000 0.100000 0.100000 1.00 1.00", lines)
         events = json.loads(self.out.read_text())["traceEvents"]
         self.assertEqual([e["args"]["name"] for e in events if e["name"] == "process_name"][:2],
                          ["off", "B.json"])
@@ -93,7 +93,8 @@ class CompareTests(unittest.TestCase):
         counters = [e for e in events if e["ph"] == "C" and e["name"] == "MoE [L0]"]
         self.assertEqual([e["ts"] for e in counters], [0, 2001])
         for e, ms in zip(counters, (0.9, 0.6)):
-            self.assertAlmostEqual(e["args"]["ms"], ms)
+            self.assertAlmostEqual(e["args"]["union_ms"], ms)
+            self.assertAlmostEqual(e["args"]["exclusive_ms"], ms)
 
     def test_refusals(self):
         for b, error in ((trace(True, mode="dispatch_boundary"), "sampling mode"),
@@ -168,24 +169,91 @@ class CompareTests(unittest.TestCase):
             self.assertNotIn("gemv 0.100000 0.000000", " ".join(report.split()))
 
     def test_stage_overlap_preserves_complete_totals_and_checks_kernel_ambiguity(self):
-        # The second HC starts slightly before the first ends. The same
-        # overlap would be invalid between barriered dispatch samples.
+        # The second HC starts a few ticks before the first ends.
         for mode in ("stage_boundary", "dispatch_boundary"):
             b = trace(False, mode=mode)
             events = b["traceEvents"]
             hc = [e for e in events if e["name"] == "HC"][-2]
             hc["ts"] -= 50.333
-            if mode == "dispatch_boundary":
-                self.compare(b, a=trace(False, mode=mode), error="incomplete")
-                continue
-            report = self.compare(b)
-            self.assertIn("Stage intervals overlap", report)
+            a = trace(False, mode=mode)
+            report = self.compare(b, a=a)
+            self.assertIn("HC 0.400000 0.399833 +0.000167", " ".join(report.split()))
+            self.assertNotIn("10%", report)
             self.assertNotIn("Metal deltas unavailable", report)
             kernel = next(e for e in events if e.get("cat") == "Metal" and e["ts"] > hc["ts"])
             kernel["ts"] = hc["ts"]
-            self.assertIn("Metal deltas unavailable", self.compare(b))
+            self.assertIn("Metal deltas unavailable", self.compare(b, a=a))
             events[-1]["args"]["invalid"] = 1
-            self.compare(b, error="incomplete")
+            self.compare(b, a=a, error="incomplete")
+
+    def test_routed_shared_overlap_is_merged_before_savings(self):
+        def fixture(fused):
+            events = []
+            def times(union, exclusive, summed, launches):
+                return dict(union_ms=union/1000, exclusive_ms=exclusive/1000,
+                            sum_ms=summed/1000, launches=launches)
+            for ts in (0, 1000, 2000):
+                def emit(name, cat, offset, dur, **args):
+                    events.append(dict(ph="X", pid=2, tid=1, name=name, cat=cat,
+                                       ts=ts+offset, dur=dur, args=args))
+                emit("AR step", "AR step", 0, 600)
+                mode = "stage_boundary"
+                def section(name, offset, dur, launches, **args):
+                    emit(name, "GPU section", offset, dur, layer=15, sampling_mode=mode,
+                         launches=launches, **args)
+                if fused:
+                    section("MoE", 0, 59, 3, moe="fused3")
+                    emit("untracked", "GPU untracked", 59, 527, cause="between sampled compute encoders")
+                    section("HC", 586, 10, 1)
+                    totals = {"MoE": times(59, 59, 59, 3), "HC": times(10, 10, 10, 1)}
+                    total, count = times(69, 69, 69, 4), 2
+                else:
+                    # Starts at 129.46 and 129.92 us relative to the original
+                    # command. The first HC overlaps the combine by 0.25 us.
+                    section("MoE", 0, 40, 3, moe="legacy7")
+                    section("shared expert", .46, 37, 1, moe="legacy7")
+                    section("shared expert", 37.46, 7, 1, moe="legacy7")
+                    section("MoE", 40, 15, 1, moe="legacy7")
+                    section("MoE", 55, 5, 1, moe="legacy7")
+                    section("HC", 59.75, 10, 1)
+                    totals = {"MoE": times(60, 15.75, 60, 5), "shared expert": times(44, 0, 44, 2),
+                              "HC": times(10, 9.75, 10, 1)}
+                    total, count = times(69.75, 25.5, 114, 8), 6
+                events.append(dict(ph="i", name=tool.SUMMARY, cat="AR step", pid=2, tid=1, ts=ts,
+                                   args=dict(sampling_mode=mode, truncated=False, expected=count,
+                                             emitted=count, invalid=0, clipped=0, totals=totals,
+                                             all=total, untracked_ms=.6-total["union_ms"])))
+            return {"traceEvents": events}
+        a, b = fixture(False), fixture(True)
+        report = self.compare(b, "--out", str(self.out), a=a)
+        self.assertIn("warning: A sum exceeds union by more than 10%", report)
+        self.assertNotIn("warning: B", report)
+        rows = [" ".join(line.split()) for line in report.splitlines()]
+        self.assertIn("MoE [L15] 0.060000 0.059000 +0.001000 0.059750 0.059000 +0.000750 "
+                      "0.104000 0.059000 7.00 3.00", rows)
+        self.assertIn("GPU section total 0.069750 0.069000 +0.000750 0.069500 0.069000 +0.000500 "
+                      "0.114000 0.069000 8.00 4.00", rows)
+        self.assertIn("GPU untracked 0.530250 0.531000 -0.000750", rows)
+        events = json.loads(self.out.read_text())["traceEvents"]
+        self.assertEqual(len([e for e in events if e["name"] == "untracked"]), 2)
+        counters = [e["args"] for e in events if e["name"] == "kind / MoE"]
+        self.assertEqual(len(counters), 2)
+        for counter in counters:
+            self.assertAlmostEqual(counter["union_ms"], .001)
+            self.assertAlmostEqual(counter["exclusive_ms"], .00075)
+        for key in ("union_ms", "exclusive_ms", "sum_ms"):
+            broken = fixture(False)
+            broken["traceEvents"][-1]["args"]["totals"]["MoE"][key] += .001
+            self.compare(b, a=broken, error="incomplete")
+
+    def test_nested_and_touching_intervals(self):
+        intervals = [(dict(ts=t, dur=d), name, 1) for name, t, d in (
+            ("MoE", 2, 4), ("MoE", 0, 10), ("MoE", 10, 2),
+            ("HC", 5, 3), ("shared expert", 5, 2))]
+        rows, total = tool.measure(intervals)
+        self.assertEqual(rows["MoE"], tool.Times(12, 9, 16, 3))
+        self.assertEqual(rows["HC"], tool.Times(3, 0, 3, 1))
+        self.assertEqual(total, tool.Times(12, 9, 21, 5))
 
     def test_metadata_conflicts_and_observed_paths(self):
         b = trace(True)
