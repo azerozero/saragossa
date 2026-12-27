@@ -199,10 +199,10 @@ per step. Bench memory peak: 76.2 GB.
 
 ### Recording one command ahead
 
-`SARAGOSSA_QWEN4_ENCODE_AHEAD=1` opts into CPU recording during the
-previous GPU submission. The switch defaults off and is cached at first
-use. At most one command is committed and waiting for completion. Recording
-binds buffers and encodes work without submitting it. After completion,
+By default the CPU records the next command during the previous GPU
+submission. Set `SARAGOSSA_QWEN4_ENCODE_AHEAD=0` before first use to restore
+serial recording. At most one command waits for completion. Recording binds
+buffers and encodes work without submitting it. After completion,
 the CPU writes the sampled token's ordinary dequantized embedding into
 `h[0]` and fills the PLE slots before committing the next AR command.
 The same input and kernels serve greedy and sampled AR. No additional

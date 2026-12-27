@@ -125,9 +125,9 @@ replay comparisons.
 | Fused u8 shared expert (gate, up and SwiGLU) | On for Flash-Next only | `SARAGOSSA_RUST_MOE_SHARED_U8=0` disables fusion. An explicit `1` opts in all eligible executors. Requires `SARAGOSSA_RUST_FUSED_SHARED_GATE_UP` (on by default). | Resident Qwen MoE with separate gs64 or gs128 u8 QMVs and Flash-Next verification with u8 QMM2 | [Dispatch conditions](../src/metal_backend/moe_shared/shared_u8.rs), [bitwise tests](../src/metal_backend/tests/moe_decode_fast/shared_u8.rs) |
 | Tiled MoE cooperative kernels | On (sigmoid router always, softmax when dense enough) | `SARAGOSSA_RUST_MOE_COOP_TILED=0` | Qwen MoE, Flint | `flint_moe_coop_tiled_enabled` in `runtime_flags/metal_flags.rs` |
 | Flint Steel sink attention, windowed KV | On | `SARAGOSSA_RUST_FLINT_PREFILL_STEEL=0`, `SARAGOSSA_RUST_FLINT_WINDOW_KV=0` | Flint | `flint_prefill_steel_enabled`, `flint_window_kv_enabled` in `runtime_flags.rs` |
-| Flash-Next encode-ahead | Off in every preset | `SARAGOSSA_QWEN4_ENCODE_AHEAD=1` or `--set acceleration.qwen4_encode_ahead=true` | Resident AR and eligible depth-one MTP cycles. No additional embedding table. | [Scheduling and fallbacks](perf/flashnext-resident.md#recording-one-command-ahead), [decode measurements](perf/methodology.md#measure-steady-decode) |
-| Flash-Next decode trace | Off | `SARAGOSSA_QWEN4_DECODE_TRACE=1` | `devtools` only, independent of encode-ahead | [Host encode and wait times](perf/methodology.md#measure-steady-decode) |
 | Flash-Next decode kernels | Parallel top-8 selection over 256 experts, fused routed/shared outputs without a residual, and the wide f32 router are on for eligible shapes. | Set `SARAGOSSA_QWEN4_DEC_TOPK_PAR`, `SARAGOSSA_QWEN4_DEC_COMBINE_FUSED` or `SARAGOSSA_QWEN4_DEC_ROUTER_WIDE` to `0` to disable each kernel. | Qwen4 | [Runtime flags](../src/runtime_flags.rs) |
+| Flash-Next encode-ahead | On | `SARAGOSSA_QWEN4_ENCODE_AHEAD=0` or `--set acceleration.qwen4_encode_ahead=false` restores serial recording. | Resident AR and eligible depth-one MTP cycles | [Scheduling and fallbacks](perf/flashnext-resident.md#recording-one-command-ahead), [decode measurements](#flash-next-encode-ahead) |
+| Flash-Next decode trace | Off | `SARAGOSSA_QWEN4_DECODE_TRACE=1` | `devtools` only, independent of encode-ahead | [Host encode and wait times](perf/methodology.md#measure-steady-decode) |
 | Reduced draft vocabulary | Off. The full head remains the fallback. | `SARAGOSSA_QWEN4_DRAFT_VOCAB=32k` or `64k` | Qwen4 resident u6 proposal heads | [Eligibility and measurements](perf/flashnext-draft-vocab.md) |
 | Qwen4 row prefill | On. Chunks start at 2048 rows with FAST (default) or 1024 without it and can halve down to 16 under memory pressure. | `SARAGOSSA_QWEN4_PREFILL_ROWS=N` (`0` or `1` for token-by-token replay). See [profiles](#profiles) for reference arithmetic. | Qwen4 Flash-Next | [flashnext-row-prefill-na-exact](perf/flashnext-row-prefill-na-exact.md) |
 | [DeltaNet pipelined scan](perf/flashnext-deltanet-prefill.md) | On under FAST | `SARAGOSSA_QWEN4_PREFILL_DN_PIPELINED=0` | Qwen4 FAST prefill, f32 state, no captures, sequence scan enabled, at least two rows | Eight-lane reductions and fused updates can change bits. |
@@ -150,6 +150,22 @@ replay comparisons.
 | Yield on keyboard or mouse input | Off. Once enabled, the share varies from 10% to 50% by default, capped by the configured share. | `--auto-yield`. Add `--set serve.auto_yield_dynamic=false` to hold `serve.auto_yield_share` (default 25%) while yielding. | `serve` on macOS | [GPU sharing](design/configuration.md#gpu-sharing) |
 | Work-conserving GPU yield (`serve` auto-yield) | Off | Opt-in `--auto-yield-adaptive`, `serve.auto_yield_adaptive`, `SARAGOSSA_SERVE_AUTO_YIELD_ADAPTIVE=1` | All, `serve` on macOS | `Adaptive` in `serve/auto_yield.rs`; [configuration](design/configuration.md) |
 | Thermal regulation (`--power`) | Off (`--power default`) | Opt-in `--power quiet\|auto\|guarded`; `SARAGOSSA_RUST_POWER_QUIET=0` ignores it | All, `serve` and `run` | [thermal-guarded](perf/thermal-guarded.md) |
+
+### Flash-Next encode-ahead
+
+The CPU records the next command while the GPU runs the previous one.
+Both schedules use the same kernels. On Apple M5 Max with Qwen4-35B-A3B
+oQ4e-MTP (`fc7ae997`, FAST, 2048 rows), the identity checks matched bit
+for bit. Each [12-block ABBA comparison](perf/methodology.md#measure-steady-decode)
+timed 128 tokens after the first token. Rates are medians, with paired
+speedups and exact 95% confidence intervals.
+
+| Decode | Prompt tokens | Serial tok/s | Ahead tok/s | Speedup (95% CI) |
+|---|---:|---:|---:|---:|
+| AR | 4096 | 94.8 | 98.3 | 1.0366× [1.0360, 1.0372] |
+| AR | 32768 | 92.0 | 95.4 | 1.0371× [1.0339, 1.0403] |
+| MTP depth 1 | 4096 | 114.9 | 117.9 | 1.0259× [1.0232, 1.0281] |
+| MTP depth 1 | 32768 | 117.3 | 120.2 | 1.0255× [1.0210, 1.0301] |
 
 ### DeltaNet prefill
 
