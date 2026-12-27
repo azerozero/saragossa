@@ -120,6 +120,16 @@ if sys.argv[1] == "detach":
         self.assertEqual(self.journal()[-1]["event"], "release")
         self.assertFalse((self.root / "recorded").exists())
 
+    def test_missing_ticket_names_both_recording_entry_points(self):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "metal_trace_record.py", "--record",
+             "Metal System Trace", "1s", "out", "unused"],
+            cwd=self.root, env=dict(self.env, GPU_LOCK_HELD="fake"), capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tools/metal_trace.sh", result.stderr)
+        self.assertIn("cargo xtask profile --metal", result.stderr)
+        self.assertFalse((self.root / "recorded").exists())
+
     def test_argv_environment_and_stdout(self):
         args = ["a b", "", "a'b", "$(exit 8)", "*"]
         result = self.record(*args)

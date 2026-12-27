@@ -11,7 +11,7 @@ out = Path(args[args.index("--output") + 1])
 if args[0] == "record":
     assert Path("started").exists() and os.environ["GPU_LOCK_HELD"] == "fake"
     Path("recorded").touch()
-    assert args[args.index("--time-limit") + 1] == ("2s" if Path("hang").exists() else "3600s")
+    assert args[args.index("--time-limit") + 1] == ("1000ms" if Path("hang").exists() else "3540s")
     if Path("bad-record").exists():
         sys.exit(1)
     template = args[args.index("--template") + 1]

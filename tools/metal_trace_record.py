@@ -97,7 +97,7 @@ def record(template, limit, output, *command):
             options.extend(["--env", f"{key}={value}"])
     ticket = os.environ.pop("_METAL_TRACE_TICKET", None)
     if ticket is None:
-        sys.exit("Metal recording must be started by tools/metal_trace.sh")
+        sys.exit("Metal recording must be started by tools/metal_trace.sh or cargo xtask profile --metal")
     if template == "--shader-timeline":
         template = shader_template(Path(ticket).with_name("Shader Timeline.tracetemplate"))
         print("Requesting sampled Shader Timeline via an experimental template copy. "

@@ -271,8 +271,10 @@ SARAGOSSA_QWEN4EXP_DIR="$MODEL" cargo xtask profile --metal \
 Instruments launches a helper that registers the target process group
 before replacing itself with `saragossa qwen4-greedy`. The lock holder
 stops any surviving group members before releasing the ticket, even if
-the watchdog kills the worker. `--timeout-secs` also sets the Instruments
-recording limit, including loading and prefill.
+the watchdog kills the worker. Instruments stops recording 60 seconds
+before the `--timeout-secs` watchdog so it can save the trace. For timeouts
+under 120 seconds it uses half the time to record. Loading and prefill
+count toward the recording limit.
 
 The request uses the Metal backend, timings, the ID file, a fixed token
 count and MTP depth zero. The recorder
@@ -286,10 +288,11 @@ length and one of the following counter settings.
 | `--sections` | `SARAGOSSA_TRACE_GPU_SECTIONS=1` | Encoder intervals plus section slices in Perfetto |
 | `--dispatch` | `SARAGOSSA_TRACE_GPU_SECTIONS=dispatch` | Exact kernel time and dispatch counts |
 
-With `--dispatch`, xtask accepts up to 400 tokens per capture. This
-budgets about 745 encoder rows per step plus 2,000 rows for prefill
-within the converter's 300,000-row limit. Fragmented encoders or a
-different launch count can use more rows.
+With `--dispatch`, xtask accepts up to 512 tokens per capture. The
+converter allows 768,000 rows per decode table after process selection.
+That leaves room for two intervals per encoder at 745 launches per step
+plus 2,000 prefill encoders. Each full export still has a hard limit of
+1,000,000 rows, with separate bounds on bytes, XML elements and references.
 
 The default template is Metal System Trace. Add `--shader-timeline` for
 the experimental sample track. With that option the table ranks sampled

@@ -25,6 +25,10 @@ SHADERS = "metal-shader-profiler-intervals"
 SCHEMAS = (ENCODERS, "metal-gpu-execution-intervals", "gpu-execution-intervals")
 LABELS = (*KERNEL_FIELDS, "pipeline-name", "pipeline-state", "pipeline", "pipeline-label", "pso-label",
           "label", "event-label", "formatted-label")
+MAX_EXPORTED_ROWS = 1_000_000
+MAX_ROWS = 300_000
+# Two intervals per encoder for 512 split steps at 745 launches plus prefill.
+MAX_DECODE_ROWS = 768_000
 
 
 def export(trace, directory, number=None, *, shader_timeline=False, encoders=None):
@@ -88,10 +92,12 @@ def process_pids(run, process):
 
 def intervals(path, process=None, schema=None, run=None, *, decode=False):
     with path.open("rb") as stream:
-        # A split 64-step capture has 47,680 encoder rows. Reused cells
-        # can exceed 500k references while the table still fits in memory.
-        elements = xml_elements(stream, InputBudget(192), 4_000_000, rows=300_000,
-                                references=2_000_000 if decode else 500_000, detach=True)
+        # Bound the entire export independently of the selected process.
+        # A stock encoder row can contain about 26 elements and 25 id/ref
+        # attributes. Split decode needs room for hundreds of thousands.
+        elements = xml_elements(stream, InputBudget(768 if decode else 192),
+                                24_000_000 if decode else 4_000_000, rows=MAX_EXPORTED_ROWS,
+                                references=20_000_000 if decode else 500_000, detach=True)
         yield from read_intervals(elements, process, schema, process_pids(run, process), decode=decode)
 
 
@@ -139,14 +145,16 @@ def read_intervals(elements, process, schema, pids=(), *, decode=False):
                 pid = (resolve(child).text or "").strip() or pid
         return name, pid
 
-    nodes = schemas = 0
+    nodes = schemas = matched = 0
+    row_limit = MAX_DECODE_ROWS if decode else MAX_ROWS
+    id_limit = 4_000_000 if decode else 500_000
     seen = set()
     emitted = False
     for elem in elements:
         if elem.tag == "node":
             nodes += 1
         if "id" in elem.attrib:
-            if len(refs) >= 500_000:
+            if len(refs) >= id_limit:
                 raise LimitExceeded("too many distinct Instruments references")
             if elem.attrib["id"] in refs:
                 raise ValueError("duplicate Instruments reference")
@@ -168,10 +176,15 @@ def read_intervals(elements, process, schema, pids=(), *, decode=False):
         elem.clear()
         app, pid = identity(fields)
         display = f"{app} ({pid})" if pid else app
-        if display:
+        if display and len(seen) < 100:
             seen.add(display)
+        # Instruments can define a cell on an unrelated row and reuse it
+        # later. Resolve those references before charging the process quota.
         if process and process not in (app, pid, display) and pid not in pids:
             continue
+        matched += 1
+        if matched > row_limit:
+            raise LimitExceeded(f"more than {row_limit} matching Instruments rows")
         channel = label(fields, "channel-name", "gpu-channel-name")
         if channel and "compute" not in channel.lower():
             continue
@@ -231,7 +244,8 @@ def convert(table, output, merge=None, top=20, process=None, schema=None, run=No
     anchor = 0
     origin = rows[0][0]
     if merge:
-        document = json.loads(InputBudget(64).read(merge))
+        # The Chrome trace also contains one event per split dispatch.
+        document = json.loads(InputBudget(192 if require_mode == "dispatch" else 64).read(merge))
         if (not isinstance(document, dict) or not isinstance(document.get("traceEvents"), list)
                 or not all(isinstance(e, dict) for e in document["traceEvents"])):
             raise ValueError("Expected a SARAGOSSA_TRACE_CHROME document with traceEvents")

@@ -1188,7 +1188,7 @@ fn metal_reaps_detached_target_after_recorder_exit_or_watchdog_kill() {
 
 #[test]
 fn metal_rejects_oversized_dispatch_tables_before_admission() {
-    for tokens in ["401".to_owned(), usize::MAX.to_string()] {
+    for tokens in ["513".to_owned(), usize::MAX.to_string()] {
         let temp = fixture();
         let dir = temp.path();
         let output = metal_cli_with_tokens(dir, &tokens)
@@ -1199,7 +1199,7 @@ fn metal_rejects_oversized_dispatch_tables_before_admission() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("encoder row limit"));
         assert!(!dir.join("tickets").exists());
     }
-    for (mode, tokens) in [("--dispatch", "400"), ("--sections", "401")] {
+    for (mode, tokens) in [("--dispatch", "512"), ("--sections", "513")] {
         let temp = fixture();
         let dir = temp.path();
         fs::write(dir.join("deny-start"), "").unwrap();

@@ -83,9 +83,9 @@ impl Metal {
             "expected positive --tokens and --top"
         );
         if self.counters.as_deref() == Some("dispatch") {
-            // xctrace_to_perfetto.py limits each table to 300,000 rows.
-            // Budget 745 encoders per split step, leaving room for prefill.
-            const MAX_TOKENS: usize = (300_000 - 2_000) / 745;
+            // Match the converter's per-process decode budget. Allow two
+            // intervals per encoder, including the 2,000 prefill encoders.
+            const MAX_TOKENS: usize = (768_000 / 2 - 2_000) / 745;
             ensure!(
                 self.tokens <= MAX_TOKENS,
                 "--dispatch supports at most {MAX_TOKENS} --tokens per capture (encoder row limit)"
@@ -147,7 +147,7 @@ impl Metal {
             .env("SARAGOSSA_TRACE_CHROME", base.with_extension("chrome.json"))
             .arg("--record")
             .arg(template)
-            .arg(format!("{}s", job.timeout_secs))
+            .arg(recording_limit(job.timeout_secs))
             .arg(base.with_extension("trace"))
             .arg(binary)
             .arg("qwen4-greedy")
@@ -208,6 +208,16 @@ impl Metal {
     }
 }
 
+// Leave xctrace up to a minute to save the trace before the watchdog
+// kills the worker group. Short timeouts reserve half for saving.
+fn recording_limit(timeout_secs: u64) -> String {
+    if timeout_secs < 120 {
+        format!("{}ms", timeout_secs * 500)
+    } else {
+        format!("{}s", timeout_secs - 60)
+    }
+}
+
 fn tool(name: &str) -> Command {
     let mut cmd = Command::new("python3");
     cmd.args(["-I", "-B"]).arg(root().join("tools").join(name));
@@ -251,4 +261,12 @@ fn record_slot(cmd: &mut Command, seconds: u64) -> Result<()> {
     result?;
     ensure!(status.success(), "Metal slot gate failed");
     Ok(())
+}
+
+#[test]
+fn recording_limit_reserves_time_to_save_even_for_short_timeouts() {
+    assert_eq!(recording_limit(1), "500ms");
+    assert_eq!(recording_limit(119), "59500ms");
+    assert_eq!(recording_limit(120), "60s");
+    assert_eq!(recording_limit(3600), "3540s");
 }

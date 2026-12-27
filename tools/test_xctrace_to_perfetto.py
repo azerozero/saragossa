@@ -233,6 +233,30 @@ class ConversionTests(unittest.TestCase):
                 budget = tool.InputBudget(options.pop("mib", 1))
                 list(tool.xml_elements(io.BytesIO(xml), budget, **{"elements": 100, **options}))
 
+    def test_row_budget_follows_process_selection_and_preserves_shared_cells(self):
+        other = ('<row><start>1</start><duration id="1">10</duration>'
+                 '<label id="2">mix</label><process fmt="other (99)"/></row>')
+        target = ('<row><start>2</start><duration ref="1"/><label ref="2"/>'
+                  '<process fmt="python3 (123)"/></row>')
+        run = tool.parse_xml(f"<run>{LAUNCH}</run>".encode())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(tool, "MAX_DECODE_ROWS", 1):
+            xml = Path(tmp) / "gpu.xml"
+            xml.write_text(f"<node>{other}{target}</node>")
+            rows = list(tool.intervals(xml, "saragossa", run=run, decode=True))
+            self.assertEqual([row[:3] for row in rows], [(2, 10, "mix")])
+            with self.assertRaisesRegex(tool.LimitExceeded, "matching Instruments rows"):
+                list(tool.intervals(xml, decode=True))
+            with patch.object(tool, "MAX_EXPORTED_ROWS", 1), self.assertRaisesRegex(
+                    tool.LimitExceeded, "XML element"):
+                list(tool.intervals(xml, "123", decode=True))
+            xml.write_text(f"<node>{other}{target}{target}</node>")
+            with self.assertRaisesRegex(tool.LimitExceeded, "matching Instruments rows"):
+                list(tool.intervals(xml, "123", decode=True))
+
+    def test_dispatch_budget_covers_twice_the_maximum_xtask_capture(self):
+        self.assertLessEqual(2 * (512 * 745 + 2_000), tool.MAX_DECODE_ROWS)
+        self.assertLess(tool.MAX_DECODE_ROWS, tool.MAX_EXPORTED_ROWS)
+
     def test_select_one_run_and_table(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(tool.subprocess, "run") as run:
             toc = Path(tmp) / "toc.xml"
