@@ -293,30 +293,38 @@ pub(crate) fn with_qwen4_hc_boundary<R>(enabled: bool, run: impl FnOnce() -> R) 
 
 /// Record a resident decode command during the preceding submission.
 /// Set `SARAGOSSA_QWEN4_ENCODE_AHEAD=0` to restore serial recording.
-#[cfg(gpu_metal)]
+#[cfg(any(test, gpu_metal))]
 pub(crate) fn qwen4_encode_ahead() -> bool {
-    #[cfg(test)]
+    #[cfg(all(test, gpu_metal))]
     if let Some(enabled) = QWEN4_ENCODE_AHEAD_OVERRIDE.with(Cell::get) {
         return enabled;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        qwen4_encode_ahead_value(env_var("SARAGOSSA_QWEN4_ENCODE_AHEAD").as_deref())
+        const NAME: &str = "SARAGOSSA_QWEN4_ENCODE_AHEAD";
+        // An invalid override must not turn recording back on under exact.
+        qwen4_encode_ahead_value(env_var(NAME).as_deref(), || profile::lookup(NAME))
     })
 }
 
 #[cfg(any(test, gpu_metal))]
-fn qwen4_encode_ahead_value(value: Option<&str>) -> bool {
-    value.and_then(env_flag_value).unwrap_or(true)
+fn qwen4_encode_ahead_value(
+    value: Option<&str>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> bool {
+    value
+        .and_then(env_flag_value)
+        .or_else(|| fallback().as_deref().and_then(env_flag_value))
+        .unwrap_or(true)
 }
 
 #[test]
 fn qwen4_encode_ahead_defaults_on_and_respects_serial_overrides() {
     for value in [None, Some("1"), Some("true"), Some("on"), Some("invalid")] {
-        assert!(qwen4_encode_ahead_value(value));
+        assert!(qwen4_encode_ahead_value(value, || None));
     }
     for value in ["0", "false", "off"] {
-        assert!(!qwen4_encode_ahead_value(Some(value)));
+        assert!(!qwen4_encode_ahead_value(Some(value), || None));
     }
     #[cfg(all(gpu_metal, feature = "devtools"))]
     with_qwen4_encode_ahead(false, || {

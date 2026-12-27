@@ -205,10 +205,10 @@ serial recording. At most one command waits for completion. Recording binds
 buffers and encodes work without submitting it. After completion,
 the CPU writes the sampled token's ordinary dequantized embedding into
 `h[0]` and fills the PLE slots before committing the next AR command.
-The same input and kernels serve greedy and sampled AR. No additional
-embedding table is loaded. The weight budget, prefill partition policy
-and MTP seed eligibility stay unchanged. A recording temporarily retains
-one command buffer and its resource references.
+Greedy and sampled AR share this recording schedule. Only eligible greedy
+steps fold MoE. No additional embedding table is loaded. The weight budget,
+prefill partition policy and MTP seed eligibility stay unchanged. A recording
+temporarily retains one command buffer and its resource references.
 
 An effective MTP depth of one permits recording a two-row verifier during
 the draft when batched verification is eligible. A longer chain can reach

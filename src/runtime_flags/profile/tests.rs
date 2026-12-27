@@ -3,15 +3,9 @@
 use super::*;
 
 #[test]
-fn presets_inherit_encode_ahead_and_allow_serial_overrides() {
+fn encode_ahead_is_implicit_outside_exact_and_accepts_overrides() {
     let key = "SARAGOSSA_QWEN4_ENCODE_AHEAD";
-    for preset in [
-        None,
-        Some("fast"),
-        Some("exact"),
-        Some("throughput"),
-        Some("low-mem"),
-    ] {
+    for preset in [None, Some("fast"), Some("throughput"), Some("low-mem")] {
         let config = Resolved::resolve(preset, &[]).expect("invariant: built-in preset");
         assert!(!config.profile.env_entries().contains_key(key));
         assert!(config
@@ -20,7 +14,7 @@ fn presets_inherit_encode_ahead_and_allow_serial_overrides() {
     }
     for enabled in [true, false] {
         let config = Resolved::resolve(
-            None,
+            Some("exact"),
             &[format!("acceleration.qwen4_encode_ahead={enabled}")],
         )
         .expect("invariant: boolean override");
@@ -454,6 +448,7 @@ fn moe_decode_invalid_env_warns_once_and_preserves_the_profile() -> std::io::Res
         };
         for _ in 0..2 {
             assert_eq!(super::super::qwen4_moe_decode_override(), expected);
+            assert_eq!(super::super::qwen4_encode_ahead(), expected.unwrap_or(true));
             assert!(resolved
                 .report()
                 .contains(&format!("acceleration.qwen4_moe_decode = {line}\n")));
@@ -472,6 +467,8 @@ fn moe_decode_invalid_env_warns_once_and_preserves_the_profile() -> std::io::Res
             .env(CHILD, arm)
             .env(NAME, value)
             .env("RETI_QWEN4_MOE_DECODE", "1")
+            .env("SARAGOSSA_QWEN4_ENCODE_AHEAD", value)
+            .env("RETI_QWEN4_ENCODE_AHEAD", "1")
             .output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{arm}: {stderr}");
@@ -498,6 +495,7 @@ fn exact_and_fast_select_existing_kernels_without_changing_defaults() {
         "SARAGOSSA_QWEN4_PREFILL_MOE_SEG",
         "SARAGOSSA_QWEN4_QSA_INDEXED_AR",
         "SARAGOSSA_QWEN4_MOE_DECODE",
+        "SARAGOSSA_QWEN4_ENCODE_AHEAD",
         "SARAGOSSA_RUST_MOE_SHARED_U8",
         "SARAGOSSA_QWEN4_HC_BOUNDARY",
         "SARAGOSSA_RUST_DENSE_BF16_GEMM_X1",

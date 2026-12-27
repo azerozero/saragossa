@@ -20,6 +20,7 @@ qwen4_prefill_dn_pipelined = false
 qwen4_prefill_moe_seg = false
 qwen4_qsa_indexed_ar = false
 qwen4_moe_decode = false
+qwen4_encode_ahead = false
 moe_shared_u8 = false
 qwen4_hc_boundary = false
 na_exact = \"off\"

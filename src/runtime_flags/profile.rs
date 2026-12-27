@@ -311,6 +311,7 @@ impl Row {
         matches!(
             self.key,
             "acceleration.qwen4_moe_decode"
+                | "acceleration.qwen4_encode_ahead"
                 | "serve.max_tok_s"
                 | "serve.idle_unload_secs"
                 | "serve.auto_yield"

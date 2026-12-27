@@ -289,7 +289,7 @@ and batch size at dispatch.
 | `qwen4_qsa_indexed_ar` | Indexed sparse attention during eligible AR steps |
 | `qwen4_moe_decode` | Three-dispatch MoE is on for eligible Flash-Next greedy AR and depth-one MTP. The `exact` preset disables it. See [requirements and measurements](../acceleration-defaults.md#three-dispatch-moe-decode). |
 | `moe_shared_u8` | Fused shared projections for Flash-Next only. An explicit setting applies to all executors. |
-| `qwen4_encode_ahead` | On. Record one AR step or an eligible depth-one MTP verifier during the preceding submission. |
+| `qwen4_encode_ahead` | On except under `exact`. Record one AR step or an eligible depth-one MTP verifier during the preceding submission. |
 | `qwen4_hc_boundary` | Two dispatches per eligible resident single-token hyper-connection site |
 
 Compact routing requires at least 1024 rows and the Qwen4 35B u4/gs64
@@ -308,8 +308,9 @@ measured 1.043× and 1.042× in separate runs.
 
 ### Flash-Next decode scheduling
 
-All presets inherit encode-ahead by default. Set `SARAGOSSA_QWEN4_ENCODE_AHEAD=0`
-or `--set acceleration.qwen4_encode_ahead=false` to restore serial recording.
+The `exact` preset disables both encode-ahead and three-dispatch MoE decode.
+Other presets inherit the engine defaults. To select serial recording alone,
+set `SARAGOSSA_QWEN4_ENCODE_AHEAD=0` or `--set acceleration.qwen4_encode_ahead=false`.
 The independent `SARAGOSSA_QWEN4_DECODE_TRACE=1` diagnostic requires
 `devtools` and defaults off. Both switches are cached at first use. Restart
 the process to change them. The [resident scheduling rules](../perf/flashnext-resident.md#recording-one-command-ahead)

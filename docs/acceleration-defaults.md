@@ -26,7 +26,7 @@ is given. Without a profile the engine uses the kernel defaults below.
 
 | Profile | Explicit policy |
 |---|---|
-| `exact` | Disables three-dispatch MoE decode, Qwen4 FAST, cooperative MoE, dense QSA Steel, exact-weight NA GEMM and automatic model kernel presets. Uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
+| `exact` | Disables encode-ahead, three-dispatch MoE decode, Qwen4 FAST, cooperative MoE, dense QSA Steel, exact-weight NA GEMM and automatic model kernel presets. Uses reference prefill, f32 KV/state, per-row matmuls, strict greedy verification and Olala's f32 reference kernels. |
 | `fast` | Enables Qwen4 FAST, cooperative MoE, dense QSA Steel, dense bf16 GEMM and b/a GEMMs. Single-product X1 and shared u8 fusion stay model-specific. These paths can change bits and are judged using KL. |
 | `low-mem` | Smaller server connection/queue/model/cache budgets and 4 GiB memory headroom. |
 | `throughput` | Larger server connection/queue/model/cache budgets and enhance concurrency. |
@@ -81,6 +81,7 @@ export SARAGOSSA_QWEN4_QSA_INDEXED_AR=0
 export SARAGOSSA_RUST_MOE_SHARED_U8=0
 export SARAGOSSA_QWEN4_HC_BOUNDARY=0
 export SARAGOSSA_QWEN4_MOE_DECODE=0
+export SARAGOSSA_QWEN4_ENCODE_AHEAD=0
 ```
 
 For a two-row comparison with the original Flash-Next verifier, keep
@@ -93,11 +94,11 @@ also reproduce the original shared projection grid for longer batches.
 
 **`SARAGOSSA_QWEN4_PREFILL_FAST=0` alone does not select exact control E.**
 It leaves indexed QSA decode, shared u8 fusion, HC boundaries and
-three-dispatch MoE decode eligible.
+three-dispatch MoE decode eligible. It also leaves encode-ahead on.
 The campaign did not validate this configuration as a separate arm.
 
 For the 1024-row control E, use `--profile exact` without overrides or keep
-all seven switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
+all eight switches above off and set `SARAGOSSA_QWEN4_PREFILL_FAST=0` and
 `SARAGOSSA_QWEN4_PREFILL_ROWS=1024`. Controls A and E leave DeltaNet prework,
 HC decode fusion and suffix drafting off and fused shared gate/up on. The
 `exact` preset additionally disables dense Steel and NA GEMM. Use it for
@@ -158,7 +159,12 @@ replay comparisons.
 ### Flash-Next encode-ahead
 
 The CPU records the next command while the GPU runs the previous one.
-Both schedules use the same kernels. On Apple M5 Max with Qwen4-35B-A3B
+The `exact` preset restores serial recording and disables three-dispatch
+MoE decode. Other presets inherit both defaults. An invalid encode-ahead
+environment value falls back to the profile setting or the engine default.
+
+Both schedules used the same kernels with three-dispatch MoE decode off
+in the measurements below. On Apple M5 Max with Qwen4-35B-A3B
 oQ4e-MTP (`fc7ae997`, FAST, 2048 rows), the identity checks matched bit
 for bit. Each [12-block ABBA comparison](perf/methodology.md#measure-steady-decode)
 timed 128 tokens after the first token. Rates are medians, with paired

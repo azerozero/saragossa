@@ -195,6 +195,22 @@ fn print_tracks_flash_next_kernels_and_schedule() -> std::io::Result<()> {
     ] {
         assert!(text.contains(line), "{text}");
     }
+    for value in [None, Some("invalid")] {
+        let mut cmd = command();
+        cmd.args(["print", "--profile", "exact"]);
+        if let Some(value) = value {
+            cmd.env("SARAGOSSA_QWEN4_ENCODE_AHEAD", value);
+        }
+        let output = cmd.output()?;
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        for key in ["qwen4_moe_decode", "qwen4_encode_ahead"] {
+            assert!(
+                text.contains(&format!("acceleration.{key} = false  # preset exact")),
+                "{text}"
+            );
+        }
+    }
     let output = command()
         .args(["print", "--profile", "fast"])
         .env("SARAGOSSA_QWEN4_PREFILL_MOE_SEG_VARIANT", "base")
